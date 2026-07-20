@@ -146,7 +146,7 @@ flowchart LR
 | `crates/njavac-compiler/src/sema.rs` | Semantic model, class-shape validation, promotion helpers, and `analyze` |
 | `crates/njavac-compiler/src/sema/analyzer.rs` | Method scopes, local IDs, slots, definite assignment, and frame-local snapshots |
 | `crates/njavac-compiler/src/sema/analyzer/attribution.rs` | Expression validation, types, assignment checks, and call resolution |
-| `crates/njavac-compiler/src/sema/constants.rs` | Attribution-time constant predicates, boolean outcome flow, and zero-divisor evaluation |
+| `crates/njavac-compiler/src/sema/constants.rs` | Attribution-time constant predicates, numeric comparisons, and boolean outcome flow |
 
 See [Frontend](../architecture/frontend.md) and
 [Semantics](../architecture/semantics.md).
@@ -198,8 +198,9 @@ execution observer, oracle, finding, minimization, and verification modules unde
 `crates/njavac-fuzz/src/bin/fuzz/`. It compiles candidates through the stable
 facade and inspects divergences through the independent class reader. Stable
 compiler-peculiarity coverage belongs in typed scheduled generators such as
-`generate/long_branch.rs` and `generate/line_terminators.rs`. Source-layout cases
-outside the normal LF renderer use an explicit scheduled rendering path.
+`generate/long_branch.rs`, `generate/line_terminators.rs`, and
+`generate/zero_divisor.rs`. Source-layout cases outside the normal LF renderer use
+an explicit scheduled rendering path.
 `model.rs` owns the case classification consumed by the run policy and worker
 verifier.
 

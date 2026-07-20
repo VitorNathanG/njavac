@@ -2,11 +2,14 @@ mod expression;
 mod line_terminators;
 mod long_branch;
 mod statement;
+mod zero_divisor;
 
 use crate::model::Prog;
 
 pub(super) fn scheduled(index: u64) -> Option<Prog> {
-    long_branch::scheduled(index).or_else(|| line_terminators::scheduled(index))
+    long_branch::scheduled(index)
+        .or_else(|| line_terminators::scheduled(index))
+        .or_else(|| zero_divisor::scheduled(index))
 }
 
 // SplitMix64 is deterministic, seeded, dependency-free, and rung-invariant.
@@ -92,7 +95,9 @@ mod tests {
         assert_eq!(scheduled(1).unwrap().kind, CaseKind::LongConditionalFat);
         assert_eq!(scheduled(2).unwrap().kind, CaseKind::LongGotoFat);
         assert_eq!(scheduled(3).unwrap().kind, CaseKind::MixedLineTerminators);
-        assert!(scheduled(4).is_none());
+        assert_eq!(scheduled(4).unwrap().kind, CaseKind::IntegralZeroLiteral);
+        assert_eq!(scheduled(5).unwrap().kind, CaseKind::IntegralZeroLocal);
+        assert!(scheduled(6).is_none());
     }
 
     #[test]

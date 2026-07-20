@@ -16,7 +16,10 @@ pub(super) enum Const {
 /// Evaluate a maximal constant subtree to a single typed value, or `None` if any
 /// leaf is a local. Uses wrapping integer arithmetic and exact IEEE-754 float
 /// arithmetic with JLS shift masking, so a folded constant is bit-identical to
-/// what the unfolded bytecode would compute.
+/// what the unfolded bytecode would compute. Integral `/` and `%` by zero are
+/// deliberately unavailable: pinned javac emits a runtime operation for ordinary
+/// expressions instead of folding them. `IntegralZeroLiteral.java` and
+/// `IntegralZeroLocal.java` pin literal and non-literal left operands.
 pub(super) fn fold(exprs: &ExprArena, expr: ExprId) -> Option<Const> {
     fold_impl(exprs, expr, false)
 }
@@ -60,7 +63,7 @@ fn fold_impl(exprs: &ExprArena, expr: ExprId, strict_logical: bool) -> Option<Co
             if *op == BinOp::UShr && matches!(l, Const::Long(_)) && matches!(r, Const::Long(_)) {
                 return None;
             }
-            eval_binary(*op, l, r)
+            eval_binary(*op, l, r)?
         }
         ExprKind::Compare { op, left, right } => Const::Int(eval_compare(
             *op,
@@ -130,10 +133,10 @@ fn bitnot_const(c: Const) -> Const {
     }
 }
 
-fn eval_binary(op: BinOp, l: Const, r: Const) -> Const {
+fn eval_binary(op: BinOp, l: Const, r: Const) -> Option<Const> {
     if op.is_shift() {
         // Shift distance masked with the JLS width; left operand keeps its type.
-        return match l {
+        return Some(match l {
             Const::Long(v) => {
                 let s = (to_i32(r) & 63) as u32;
                 Const::Long(match op {
@@ -153,14 +156,24 @@ fn eval_binary(op: BinOp, l: Const, r: Const) -> Const {
                     _ => unreachable!(),
                 })
             }
-        };
+        });
     }
-    match promote_const(l, r) {
+    let promoted = promote_const(l, r);
+    if matches!(op, BinOp::Div | BinOp::Rem)
+        && match promoted {
+            StackTy::Int => to_i32(r) == 0,
+            StackTy::Long => to_i64(r) == 0,
+            StackTy::Float | StackTy::Double => false,
+        }
+    {
+        return None;
+    }
+    Some(match promoted {
         StackTy::Int => Const::Int(int_op(op, to_i32(l), to_i32(r))),
         StackTy::Long => Const::Long(long_op(op, to_i64(l), to_i64(r))),
         StackTy::Float => Const::Float(float_op(op, to_f32(l), to_f32(r))),
         StackTy::Double => Const::Double(double_op(op, to_f64(l), to_f64(r))),
-    }
+    })
 }
 
 fn int_op(op: BinOp, a: i32, b: i32) -> i32 {

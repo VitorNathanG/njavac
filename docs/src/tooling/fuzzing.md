@@ -183,7 +183,7 @@ reads confined to dead `&&`/`||` operands. These scenarios are appended after
 ordinary random statements and leave every new local assigned after its final
 observed read.
 
-The first four generated indices are a stable scheduled prefix:
+The first six generated indices are a stable scheduled prefix:
 
 | Index | Scenario | Exact fixture |
 | --- | --- | --- |
@@ -191,13 +191,16 @@ The first four generated indices are a stable scheduled prefix:
 | `1` | Conditional overflow at `+32768` and global fat-code behavior | `fixtures/branches/LongBranchFat.java` |
 | `2` | Unconditional overflow at `+32768` and global fat-code behavior | `fixtures/branches/LongGotoFat.java` |
 | `3` | LF, bare CR, and CRLF source lines plus `//` termination | `fixtures/basics/MixedLineTerminators.java` |
+| `4` | Literal integral division by zero remains a runtime operation | `fixtures/operators/IntegralZeroLiteral.java` |
+| `5` | Local-left integral remainder by a folded zero remains a runtime operation | `fixtures/operators/IntegralZeroLocal.java` |
 
-All four cases use the typed model. The first three use the normal renderer and
+All six cases use the typed model. The first three use the normal renderer and
 intentionally exceed the random generator's usual method size and local count;
 their source shape and byte-count arithmetic live in
 `crates/njavac-fuzz/src/bin/fuzz/generate/long_branch.rs`. The fourth uses the
 explicit source-layout renderer selected by
-`crates/njavac-fuzz/src/bin/fuzz/generate/line_terminators.rs`. `CaseKind` in
+`crates/njavac-fuzz/src/bin/fuzz/generate/line_terminators.rs`. The final two use
+the normal renderer and are defined in `generate/zero_divisor.rs`. `CaseKind` in
 `model.rs` carries guaranteed-coverage classification through the run policy and
 worker verifier. The fixtures remain the exact regression authority, while the
 scheduled cases routinely exercise the corresponding compiler decisions. Unit

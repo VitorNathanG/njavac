@@ -186,6 +186,8 @@ pub(super) enum CaseKind {
     LongConditionalFat,
     LongGotoFat,
     MixedLineTerminators,
+    IntegralZeroLiteral,
+    IntegralZeroLocal,
 }
 
 impl CaseKind {
@@ -200,6 +202,8 @@ impl CaseKind {
             CaseKind::LongConditionalFat => "long-conditional-32768",
             CaseKind::LongGotoFat => "long-goto-32768",
             CaseKind::MixedLineTerminators => "mixed-line-terminators",
+            CaseKind::IntegralZeroLiteral => "integral-zero-literal",
+            CaseKind::IntegralZeroLocal => "integral-zero-local",
         }
     }
 }

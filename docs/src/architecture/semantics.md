@@ -114,25 +114,21 @@ used only to recognize `System.out.println` are inspected textually and can reta
 - Primitive cast checks.
 - Assignment and compound-assignment compatibility.
 - Definite-assignment checks for local reads.
-- Integral constant-zero rejection for `/` and `%`.
 - Supported call spelling, arity, argument checks, and parameter selection.
 
 `sema::unary_promote` and `sema::binary_promote` are the shared current promotion
 functions. `sema::constants` contains the narrow constant queries attribution
 needs. That module is not the general javac-compatible folding authority. Its
 constant-expression test is currently a syntax-only approximation used for
-assignment conversion, its numeric evaluator supports integral-zero detection
-and constant comparisons, and its conservative boolean-flow query distinguishes
-impossible constant and short-circuit outcomes for definite assignment.
+assignment conversion, its numeric evaluator supports constant comparisons, and
+its conservative boolean-flow query distinguishes impossible constant and
+short-circuit outcomes for definite assignment.
 
-Two consequences prevent sema from serving as a complete Java-validity oracle:
+One consequence prevents sema from serving as a complete Java-validity oracle:
 
 - Constant narrowing assignment is not range-checked at attribution time. The
   syntax-only predicate can accept an out-of-range value that Java rejects, after
   which lowering narrows it.
-- Integral zero-divisor checking evaluates the right operand in isolation. It
-  therefore rejects valid runtime expressions such as `x / 0` and
-  `x % (1 - 1)`, even though the complete expression is not constant.
 
 These boundaries are reflected in
 [language support](../reference/language-support.md#expressions). The pinned

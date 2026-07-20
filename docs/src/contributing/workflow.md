@@ -103,6 +103,13 @@ coverage: rejection by javac, an njavac unsupported diagnostic, syntax failure,
 internal panic, or behavioral mismatch must fail the fuzz run rather than enter
 an expected-rejection tally.
 
+For a scenario that protects abrupt completion, make the target operation the
+first reachable abrupt operation in the generated program. Give independently
+meaningful abrupt signatures separate scheduled cases, keep their setup
+non-abrupt, and place an observable continuation after each target. An earlier
+exception can otherwise make the observer report equivalent behavior while
+hiding a later defect.
+
 The exact fixture remains the authoritative regression oracle. The fuzzer case
 complements it by exercising the same compiler peculiarity routinely across the
 differential pipeline. Document the relationship in the generator and in the

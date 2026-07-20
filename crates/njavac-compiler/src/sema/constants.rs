@@ -132,8 +132,9 @@ pub(super) fn is_constant_expression(exprs: &ExprArena, expr: ExprId) -> bool {
     }
 }
 
-/// Numeric constant evaluation needed only to identify an integral zero divisor.
-/// It mirrors the folding arithmetic that can reach codegen's integer `/` and `%`.
+/// Numeric constant evaluation used by attribution-time constant comparisons and
+/// boolean outcome flow. Integral division or remainder by zero is unavailable
+/// rather than evaluated because it completes abruptly at runtime.
 #[derive(Clone, Copy)]
 pub(super) enum NumericConst {
     Int(i32),
@@ -143,10 +144,6 @@ pub(super) enum NumericConst {
 }
 
 impl NumericConst {
-    pub(super) fn is_zero(self) -> bool {
-        matches!(self, Self::Int(0) | Self::Long(0))
-    }
-
     fn rank(self) -> u8 {
         match self {
             Self::Int(_) => 0,

@@ -12,8 +12,6 @@ accidental or overly broad acceptances are excluded:
 
 - A public class name that does not match the reference source filename.
 - An out-of-range implicit constant assignment to `byte`, `short`, or `char`.
-- An integral `/` or `%` expression whose right operand is a constant zero; sema
-  currently rejects these valid runtime expressions.
 - A main-parameter `String` or `System.out.println` target whose leading simple
   name is shadowed and therefore does not denote the hard-coded library class.
 
@@ -215,18 +213,13 @@ target type's Java range. Sema currently checks constant-expression shape but no
 that range, so njavac can accept and wrap an invalid out-of-range assignment. Such
 an accidental acceptance is excluded by the valid-reference precondition.
 
-Integral `/` and `%` have an additional current defect: sema rejects an expression
-whenever its right operand alone evaluates to constant zero. Ordinary Java
-expressions such as `1 / 0`, `x / 0`, and `x % (1 - 1)` are valid and complete
-abruptly at runtime; they are not compile-time errors merely because the divisor
-is constant. Runtime zero reached through a local divisor, such as `x / divisor`,
-is accepted.
-
 Supported constant primitive subtrees are folded with wrapping integer arithmetic,
 IEEE-754 floating arithmetic, Java shift masking, comparisons, casts, and boolean
-logic. Expressions involving locals normally emit runtime operations, subject to
-the integral zero-divisor over-rejection above. Pinned black-box output establishes
-one retained exception: a constant `long >>> long` expression is not folded.
+logic. Integral `/` and `%` by constant zero are not folded; ordinary expression
+contexts emit the runtime operation and complete abruptly with `ArithmeticException`.
+Expressions involving locals normally emit runtime operations. Pinned black-box
+output establishes one retained exception: a constant `long >>> long` expression
+is not folded.
 
 ## Printing
 

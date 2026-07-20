@@ -2,9 +2,7 @@ use crate::ast::{BinOp, CallArgs, CmpOp, ExprArena, ExprId, ExprKind, LogOp, Pri
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::span::Span;
 
-use super::super::constants::{
-    NumericConst, boolean_flow, eval_numeric_constant, is_constant_expression,
-};
+use super::super::constants::{boolean_flow, is_constant_expression};
 use super::super::{ResolvedCall, binary_promote, unary_promote};
 use super::MethodAnalyzer;
 
@@ -94,7 +92,7 @@ impl MethodAnalyzer {
             ExprKind::Binary { op, left, right } => {
                 let left_ty = self.validate_expr(*left, span, exprs)?;
                 let right_ty = self.validate_expr(*right, span, exprs)?;
-                self.validate_binary(*op, &left_ty, &right_ty, *right, span, exprs)?
+                self.validate_binary(*op, &left_ty, &right_ty, span)?
             }
             ExprKind::Compare { op, left, right } => {
                 let left_ty = self.validate_expr(*left, span, exprs)?;
@@ -199,9 +197,7 @@ impl MethodAnalyzer {
         op: BinOp,
         left: &Type,
         right: &Type,
-        right_expr: ExprId,
         span: Span,
-        exprs: &ExprArena,
     ) -> CompileResult<Type> {
         if op == BinOp::Add && (left.is_string() || right.is_string()) {
             return Err(Diagnostic::unsupported_semantic(
@@ -228,15 +224,6 @@ impl MethodAnalyzer {
             self.require_numeric(right, span, "arithmetic operator")?;
         }
         let result = binary_promote(left.primitive(), right.primitive());
-        if matches!(op, BinOp::Div | BinOp::Rem)
-            && result.is_integral()
-            && eval_numeric_constant(exprs, right_expr).is_some_and(NumericConst::is_zero)
-        {
-            return Err(Diagnostic::semantic(
-                span,
-                "integral division or remainder by zero",
-            ));
-        }
         Ok(result.into())
     }
 
