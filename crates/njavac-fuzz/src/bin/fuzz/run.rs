@@ -10,7 +10,9 @@ use crate::generate::{Gen, Rng};
 use crate::javac::{JavacWorker, assert_batch_classes, derive_java, worker_src_path};
 use crate::model::Prog;
 use crate::observe::{ObserveWorker, observer_src_path};
-use crate::oracle::{ByteOutcome, classify, njavac_compile};
+use crate::oracle::{
+    ByteOutcome, ExpectedRejectionFailure, ExpectedRejectionOutcome, classify, njavac_compile,
+};
 use crate::render::render;
 
 #[derive(Default)]
@@ -24,11 +26,182 @@ struct Tally {
     njavac_unsupported: u64,
     njavac_syntax_error: u64,
     njavac_internal_panic: u64,
+    expected_rejection_pass: u64,
+    expected_rejection_failure: u64,
     findings: u64,
     lines: u64,
     javac_time: Duration,
     njavac_time: Duration,
     observer_time: Duration,
+}
+
+impl Tally {
+    fn processed(&self) -> u64 {
+        self.exact
+            + self.byte_divergent
+            + self.generator_invalid
+            + self.njavac_unsupported
+            + self.njavac_syntax_error
+            + self.njavac_internal_panic
+            + self.expected_rejection_pass
+            + self.expected_rejection_failure
+    }
+
+    fn record_expected_rejection(&mut self, passed: bool) {
+        if passed {
+            self.expected_rejection_pass += 1;
+        } else {
+            self.expected_rejection_failure += 1;
+            self.scheduled_failures += 1;
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CompilerFindingAction {
+    kind: &'static str,
+    detail: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CaseActions {
+    report: Option<CompilerFindingAction>,
+    diff: bool,
+    observe: bool,
+    dump_unsupported: bool,
+}
+
+impl CaseActions {
+    fn none() -> Self {
+        Self {
+            report: None,
+            diff: false,
+            observe: false,
+            dump_unsupported: false,
+        }
+    }
+}
+
+fn expected_rejection_actions(failure: Option<&ExpectedRejectionFailure>) -> CaseActions {
+    let Some(failure) = failure else {
+        return CaseActions::none();
+    };
+    let (kind, detail) = match failure {
+        ExpectedRejectionFailure::JavacAccepted { expected } => (
+            "scheduled-expected-rejection-javac-accepted",
+            format!(
+                "expected: javac rejects and njavac returns {expected}\nactual: javac emitted a class"
+            ),
+        ),
+        ExpectedRejectionFailure::NjavacAccepted { expected, byte_len } => (
+            "scheduled-expected-rejection-njavac-accepted",
+            format!(
+                "expected: javac rejects and njavac returns {expected}\nactual: njavac emitted a {byte_len}-byte class"
+            ),
+        ),
+        ExpectedRejectionFailure::DiagnosticMismatch { expected, actual } => (
+            "scheduled-expected-rejection-diagnostic-mismatch",
+            format!(
+                "expected: javac rejects and njavac returns {expected}\nactual: njavac returned {} ({})",
+                actual.code, actual.message
+            ),
+        ),
+        ExpectedRejectionFailure::InternalPanic { expected, detail } => (
+            "scheduled-expected-rejection-internal-panic",
+            format!(
+                "expected: javac rejects and njavac returns {expected}\nactual: njavac panicked ({detail})"
+            ),
+        ),
+    };
+    CaseActions {
+        report: Some(CompilerFindingAction { kind, detail }),
+        diff: false,
+        observe: false,
+        dump_unsupported: false,
+    }
+}
+
+fn stop_after_hard_finding(keep_going: bool) -> bool {
+    !keep_going
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExpectedRejectionControl {
+    Continue,
+    Stop,
+}
+
+trait ExpectedRejectionEffects {
+    fn report(&mut self, action: &CompilerFindingAction);
+    fn diff(&mut self);
+    fn observe(&mut self);
+    fn dump_unsupported(&mut self);
+}
+
+struct ProductionExpectedRejectionEffects<'a> {
+    cfg: &'a Config,
+    prog: &'a Prog,
+    source: &'a str,
+}
+
+impl ExpectedRejectionEffects for ProductionExpectedRejectionEffects<'_> {
+    fn report(&mut self, action: &CompilerFindingAction) {
+        report_compiler_finding(
+            self.cfg,
+            self.prog,
+            self.source,
+            action.kind,
+            &action.detail,
+        );
+    }
+
+    fn diff(&mut self) {
+        unreachable!("expected-rejection dispatch requested a class diff")
+    }
+
+    fn observe(&mut self) {
+        unreachable!("expected-rejection dispatch requested observation")
+    }
+
+    fn dump_unsupported(&mut self) {
+        unreachable!("expected-rejection dispatch requested an unsupported dump")
+    }
+}
+
+fn handle_expected_rejection<E: ExpectedRejectionEffects>(
+    outcome: &ExpectedRejectionOutcome,
+    keep_going: bool,
+    tally: &mut Tally,
+    effects: &mut E,
+) -> ExpectedRejectionControl {
+    let failure = match outcome {
+        ExpectedRejectionOutcome::Pass => {
+            tally.record_expected_rejection(true);
+            None
+        }
+        ExpectedRejectionOutcome::Failure(failure) => {
+            tally.record_expected_rejection(false);
+            Some(failure)
+        }
+    };
+    let actions = expected_rejection_actions(failure);
+    if let Some(report) = &actions.report {
+        effects.report(report);
+    }
+    if actions.diff {
+        effects.diff();
+    }
+    if actions.observe {
+        effects.observe();
+    }
+    if actions.dump_unsupported {
+        effects.dump_unsupported();
+    }
+    if failure.is_some() && stop_after_hard_finding(keep_going) {
+        ExpectedRejectionControl::Stop
+    } else {
+        ExpectedRejectionControl::Continue
+    }
 }
 
 /// A fresh seed for a bare `make fuzz`: wall-clock nanoseconds and pid mixed
@@ -95,7 +268,7 @@ pub(super) fn run(cfg: &Config) -> ! {
             let t_njavac = Instant::now();
             let got = njavac_compile(s, &p.name.source_arg);
             tally.njavac_time += t_njavac.elapsed();
-            match classify(want.map(Vec::as_slice), got) {
+            match classify(p.kind.expectation(), want.map(Vec::as_slice), got) {
                 ByteOutcome::GeneratorInvalid => {
                     tally.generator_invalid += 1;
                     if p.kind.is_scheduled() {
@@ -213,14 +386,29 @@ pub(super) fn run(cfg: &Config) -> ! {
                         finish_and_exit(&tally, cfg.count, &byte_sigs, &behavior_sigs);
                     }
                 }
+                ByteOutcome::ExpectedRejection(outcome) => {
+                    debug_assert!(p.kind.is_scheduled());
+                    let mut effects = ProductionExpectedRejectionEffects {
+                        cfg,
+                        prog: p,
+                        source: s,
+                    };
+                    if handle_expected_rejection(&outcome, cfg.keep_going, &mut tally, &mut effects)
+                        == ExpectedRejectionControl::Stop
+                    {
+                        finish_and_exit(&tally, cfg.count, &byte_sigs, &behavior_sigs);
+                    }
+                }
             }
         }
 
         n += this;
         println!(
-            "  progress {n}/{}  scheduled={} exact={} behavior-match={} byte-divergent={} gen-invalid={} njavac-unsupported={} njavac-syntax-error={} njavac-internal-panic={} behavioral-findings={} lines={}",
+            "  progress {n}/{}  scheduled={} expected-reject-pass={} expected-reject-fail={} exact={} behavior-match={} byte-divergent={} gen-invalid={} njavac-unsupported={} njavac-syntax-error={} njavac-internal-panic={} behavioral-findings={} lines={}",
             cfg.count,
             tally.scheduled,
+            tally.expected_rejection_pass,
+            tally.expected_rejection_failure,
             tally.exact,
             tally.behavior_match,
             tally.byte_divergent,
@@ -241,15 +429,12 @@ pub(super) fn run(cfg: &Config) -> ! {
 
 fn summary(t: &Tally, count: u64) {
     debug_assert_eq!(t.byte_divergent, t.behavior_match + t.findings);
-    let processed = t.exact
-        + t.byte_divergent
-        + t.generator_invalid
-        + t.njavac_unsupported
-        + t.njavac_syntax_error
-        + t.njavac_internal_panic;
+    let processed = t.processed();
     println!(
-        "\nfuzz done: {processed}/{count} cases  scheduled={} exact={} behavior-match={} byte-divergent={} gen-invalid={} njavac-unsupported={} njavac-syntax-error={} njavac-internal-panic={} behavioral-findings={}  ({} lines compiled)",
+        "\nfuzz done: {processed}/{count} cases  scheduled={} expected-reject-pass={} expected-reject-fail={} exact={} behavior-match={} byte-divergent={} gen-invalid={} njavac-unsupported={} njavac-syntax-error={} njavac-internal-panic={} behavioral-findings={}  ({} lines compiled)",
         t.scheduled,
+        t.expected_rejection_pass,
+        t.expected_rejection_failure,
         t.exact,
         t.behavior_match,
         t.byte_divergent,
@@ -299,6 +484,7 @@ fn summary(t: &Tally, count: u64) {
 
 fn has_hard_findings(t: &Tally) -> bool {
     t.scheduled_failures > 0
+        || t.expected_rejection_failure > 0
         || t.findings > 0
         || t.njavac_syntax_error > 0
         || t.njavac_internal_panic > 0
@@ -341,12 +527,221 @@ fn java_line_count(source: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::java_line_count;
+    use njavac::diagnostic::{Diagnostic, DiagnosticCode};
+    use njavac::span::Span;
+
+    use super::{
+        CompilerFindingAction, ExpectedRejectionControl, ExpectedRejectionEffects,
+        ExpectedRejectionFailure, ExpectedRejectionOutcome, Tally, handle_expected_rejection,
+        has_hard_findings, java_line_count, stop_after_hard_finding,
+    };
+
+    #[derive(Default)]
+    struct RecordingEffects {
+        reports: Vec<CompilerFindingAction>,
+        diffs: u32,
+        observations: u32,
+        unsupported_dumps: u32,
+    }
+
+    impl ExpectedRejectionEffects for RecordingEffects {
+        fn report(&mut self, action: &CompilerFindingAction) {
+            self.reports.push(action.clone());
+        }
+
+        fn diff(&mut self) {
+            self.diffs += 1;
+        }
+
+        fn observe(&mut self) {
+            self.observations += 1;
+        }
+
+        fn dump_unsupported(&mut self) {
+            self.unsupported_dumps += 1;
+        }
+    }
 
     #[test]
     fn line_count_treats_crlf_as_one_java_line_terminator() {
         assert_eq!(java_line_count(""), 0);
         assert_eq!(java_line_count("lf\nbare-cr\rcrlf\r\nlast"), 4);
         assert_eq!(java_line_count("lf\nbare-cr\rcrlf\r\n"), 3);
+    }
+
+    #[test]
+    fn expected_rejection_tallies_are_single_terminal_outcomes() {
+        let mut pass = Tally::default();
+        pass.scheduled = 1;
+        pass.record_expected_rejection(true);
+        assert_eq!(pass.processed(), 1);
+        assert_eq!(pass.expected_rejection_pass, 1);
+        assert_eq!(pass.expected_rejection_failure, 0);
+        assert_eq!(pass.generator_invalid, 0);
+        assert_eq!(pass.scheduled_failures, 0);
+        assert!(!has_hard_findings(&pass));
+
+        let mut failure = Tally::default();
+        failure.scheduled = 1;
+        failure.record_expected_rejection(false);
+        assert_eq!(failure.processed(), 1);
+        assert_eq!(failure.expected_rejection_pass, 0);
+        assert_eq!(failure.expected_rejection_failure, 1);
+        assert_eq!(failure.generator_invalid, 0);
+        assert_eq!(failure.scheduled_failures, 1);
+        assert!(has_hard_findings(&failure));
+    }
+
+    #[test]
+    fn every_existing_terminal_counter_contributes_once() {
+        let counters = [
+            Tally {
+                exact: 1,
+                ..Tally::default()
+            },
+            Tally {
+                byte_divergent: 1,
+                ..Tally::default()
+            },
+            Tally {
+                generator_invalid: 1,
+                ..Tally::default()
+            },
+            Tally {
+                njavac_unsupported: 1,
+                ..Tally::default()
+            },
+            Tally {
+                njavac_syntax_error: 1,
+                ..Tally::default()
+            },
+            Tally {
+                njavac_internal_panic: 1,
+                ..Tally::default()
+            },
+        ];
+        assert!(counters.iter().all(|tally| tally.processed() == 1));
+    }
+
+    #[test]
+    fn expected_rejection_actions_are_exclusive_and_stable() {
+        let mut pass_tally = Tally::default();
+        let mut pass_effects = RecordingEffects::default();
+        assert_eq!(
+            handle_expected_rejection(
+                &ExpectedRejectionOutcome::Pass,
+                false,
+                &mut pass_tally,
+                &mut pass_effects,
+            ),
+            ExpectedRejectionControl::Continue
+        );
+        assert_eq!(pass_tally.processed(), 1);
+        assert_eq!(pass_tally.expected_rejection_pass, 1);
+        assert_eq!(pass_tally.scheduled_failures, 0);
+        assert!(pass_effects.reports.is_empty());
+        assert_eq!(pass_effects.diffs, 0);
+        assert_eq!(pass_effects.observations, 0);
+        assert_eq!(pass_effects.unsupported_dumps, 0);
+
+        let unsupported_mismatch = Diagnostic::error(
+            DiagnosticCode::UnsupportedSemantic,
+            Span::empty(0),
+            "wrong code",
+        );
+        let syntax_mismatch = Diagnostic::error(
+            DiagnosticCode::ParseError,
+            Span::empty(0),
+            "wrong syntax code",
+        );
+        let cases = [
+            (
+                ExpectedRejectionFailure::JavacAccepted {
+                    expected: DiagnosticCode::SemanticError,
+                },
+                "scheduled-expected-rejection-javac-accepted",
+                "actual: javac emitted a class",
+            ),
+            (
+                ExpectedRejectionFailure::NjavacAccepted {
+                    expected: DiagnosticCode::SemanticError,
+                    byte_len: 17,
+                },
+                "scheduled-expected-rejection-njavac-accepted",
+                "actual: njavac emitted a 17-byte class",
+            ),
+            (
+                ExpectedRejectionFailure::DiagnosticMismatch {
+                    expected: DiagnosticCode::SemanticError,
+                    actual: unsupported_mismatch,
+                },
+                "scheduled-expected-rejection-diagnostic-mismatch",
+                "actual: njavac returned NJS1001 (wrong code)",
+            ),
+            (
+                ExpectedRejectionFailure::DiagnosticMismatch {
+                    expected: DiagnosticCode::SemanticError,
+                    actual: syntax_mismatch,
+                },
+                "scheduled-expected-rejection-diagnostic-mismatch",
+                "actual: njavac returned NJP0001 (wrong syntax code)",
+            ),
+            (
+                ExpectedRejectionFailure::InternalPanic {
+                    expected: DiagnosticCode::SemanticError,
+                    detail: "boom".to_string(),
+                },
+                "scheduled-expected-rejection-internal-panic",
+                "actual: njavac panicked (boom)",
+            ),
+        ];
+
+        for (failure, expected_kind, actual_detail) in cases {
+            let mut tally = Tally::default();
+            let mut effects = RecordingEffects::default();
+            assert_eq!(
+                handle_expected_rejection(
+                    &ExpectedRejectionOutcome::Failure(failure),
+                    false,
+                    &mut tally,
+                    &mut effects,
+                ),
+                ExpectedRejectionControl::Stop
+            );
+            assert_eq!(tally.processed(), 1);
+            assert_eq!(tally.expected_rejection_failure, 1);
+            assert_eq!(tally.scheduled_failures, 1);
+            assert!(has_hard_findings(&tally));
+            assert_eq!(effects.diffs, 0);
+            assert_eq!(effects.observations, 0);
+            assert_eq!(effects.unsupported_dumps, 0);
+            let expected_detail =
+                format!("expected: javac rejects and njavac returns NJS0001\n{actual_detail}");
+            assert_eq!(
+                effects.reports,
+                vec![CompilerFindingAction {
+                    kind: expected_kind,
+                    detail: expected_detail,
+                }]
+            );
+        }
+
+        assert!(stop_after_hard_finding(false));
+        assert!(!stop_after_hard_finding(true));
+
+        let mut keep_going_tally = Tally::default();
+        let mut keep_going_effects = RecordingEffects::default();
+        assert_eq!(
+            handle_expected_rejection(
+                &ExpectedRejectionOutcome::Failure(ExpectedRejectionFailure::JavacAccepted {
+                    expected: DiagnosticCode::SemanticError,
+                }),
+                true,
+                &mut keep_going_tally,
+                &mut keep_going_effects,
+            ),
+            ExpectedRejectionControl::Continue
+        );
+        assert_eq!(keep_going_effects.reports.len(), 1);
     }
 }

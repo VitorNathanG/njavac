@@ -1,3 +1,5 @@
+use njavac::diagnostic::DiagnosticCode;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Ty {
     Int,
@@ -190,6 +192,15 @@ pub(super) enum CaseKind {
     IntegralZeroLocal,
 }
 
+/// The result a generated case requires from the reference and candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CaseExpectation {
+    Accepted,
+    /// Dormant until a named scheduled rejection case is added.
+    #[allow(dead_code)]
+    RejectedWith(DiagnosticCode),
+}
+
 impl CaseKind {
     pub(super) fn is_scheduled(self) -> bool {
         self != CaseKind::Random
@@ -204,6 +215,18 @@ impl CaseKind {
             CaseKind::MixedLineTerminators => "mixed-line-terminators",
             CaseKind::IntegralZeroLiteral => "integral-zero-literal",
             CaseKind::IntegralZeroLocal => "integral-zero-local",
+        }
+    }
+
+    pub(super) fn expectation(self) -> CaseExpectation {
+        match self {
+            CaseKind::Random
+            | CaseKind::LongConditionalBoundary
+            | CaseKind::LongConditionalFat
+            | CaseKind::LongGotoFat
+            | CaseKind::MixedLineTerminators
+            | CaseKind::IntegralZeroLiteral
+            | CaseKind::IntegralZeroLocal => CaseExpectation::Accepted,
         }
     }
 }

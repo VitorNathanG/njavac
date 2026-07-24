@@ -83,7 +83,7 @@ pub(super) struct Gen {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::CaseKind;
+    use crate::model::{CaseExpectation, CaseKind};
     use crate::render::render;
 
     #[test]
@@ -98,6 +98,13 @@ mod tests {
         assert_eq!(scheduled(4).unwrap().kind, CaseKind::IntegralZeroLiteral);
         assert_eq!(scheduled(5).unwrap().kind, CaseKind::IntegralZeroLocal);
         assert!(scheduled(6).is_none());
+        for index in 0..6 {
+            assert_eq!(
+                scheduled(index).unwrap().kind.expectation(),
+                CaseExpectation::Accepted
+            );
+        }
+        assert_eq!(CaseKind::Random.expectation(), CaseExpectation::Accepted);
     }
 
     #[test]

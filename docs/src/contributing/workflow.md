@@ -98,10 +98,12 @@ generation is not evidence that the scenario will be reached routinely.
 Express the scenario through the typed generator model when possible. Reserve a
 stable scheduled case when random generation cannot reliably reach the required
 shape or scale, and continue consuming the normal random case so later generated
-programs retain their established seed mapping. A scheduled case is guaranteed
-coverage: rejection by javac, an njavac unsupported diagnostic, syntax failure,
-internal panic, or behavioral mismatch must fail the fuzz run rather than enter
-an expected-rejection tally.
+programs retain their established seed mapping. Each scheduled case declares
+whether it expects acceptance or javac rejection plus one exact structured njavac
+diagnostic code. An acceptance-expected case fails on rejection or an njavac
+unsupported result. A rejection-expected case passes only when javac rejects and
+njavac returns that exact code; unexpected acceptance, another diagnostic, or a
+panic is a hard finding. [Fuzzing](../tooling/fuzzing.md) owns the detailed oracle.
 
 For a scenario that protects abrupt completion, make the target operation the
 first reachable abrupt operation in the generated program. Give independently
@@ -110,9 +112,11 @@ non-abrupt, and place an observable continuation after each target. An earlier
 exception can otherwise make the observer report equivalent behavior while
 hiding a later defect.
 
-The exact fixture remains the authoritative regression oracle. The fuzzer case
-complements it by exercising the same compiler peculiarity routinely across the
-differential pipeline. Document the relationship in the generator and in the
+For accepted output, the exact fixture remains the authoritative regression
+oracle. A scheduled case complements it by exercising the same compiler
+peculiarity routinely across the differential pipeline. A rejected source shape
+instead needs a focused compiler rejection test plus the scheduled exact-code
+oracle. Document the relationship in the generator and in the
 [fuzzing guide](../tooling/fuzzing.md).
 
 ## Acceptance gates

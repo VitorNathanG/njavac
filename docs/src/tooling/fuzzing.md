@@ -11,13 +11,23 @@ known compiler peculiarities on every sufficiently large run.
 
 ```mermaid
 flowchart TD
-    Program[Seeded generated program] --> Javac[Persistent in-memory javac worker]
+    Program[Seeded generated program] --> Expect[Declared case expectation]
+    Program --> Javac[Persistent in-memory javac worker]
     Program --> Njavac[njavac in process]
     Javac --> Accepted{Did javac emit a class?}
-    Accepted -->|No| ScheduledReject{Scheduled case?}
-    ScheduledReject -->|No| Invalid[generator-invalid telemetry]
-    ScheduledReject -->|Yes| Coverage[Hard scheduled coverage finding]
-    Accepted -->|Yes| Candidate{njavac outcome}
+    Accepted -->|No| RejectExpected{Rejection expected?}
+    Expect --> RejectExpected
+    RejectExpected -->|No, random| Invalid[generator-invalid telemetry]
+    RejectExpected -->|No, scheduled| Coverage[Hard scheduled coverage finding]
+    RejectExpected -->|Yes| ExactCode{Exact njavac code?}
+    ExactCode -->|Yes| ExpectedPass[Expected-rejection pass]
+    ExactCode -->|No| ExpectedFail[Hard expectation finding]
+    Accepted -->|Yes| AcceptExpected{Acceptance expected?}
+    Expect --> AcceptExpected
+    AcceptExpected -->|No| ExpectedFail
+    AcceptExpected -->|Yes| Candidate{njavac outcome}
+    Njavac --> ExactCode
+    Njavac --> Candidate
     Candidate -->|Unsupported random| Unsupported[njavac-unsupported telemetry]
     Candidate -->|Unsupported scheduled| Coverage
     Candidate -->|Syntax diagnostic| Syntax[Hard compiler finding]
@@ -30,21 +40,29 @@ flowchart TD
     Same -->|No| Behavior[Hard behavioral finding]
 ```
 
-Javac rejection takes precedence regardless of what njavac did because the oracle
-has no usable reference class for that case. For a random case this normally means
-the generator produced invalid reference input, but an unexpected count can
-indicate a worker failure as described under [Reference worker](#reference-worker).
-For a scheduled case, javac rejection means guaranteed coverage failed and is a
-hard finding. When javac accepts, the outcomes are classified as follows:
+Every case declares an acceptance or exact-diagnostic rejection expectation. All
+current random and scheduled cases declare acceptance; the rejection path is
+dormant until a named scheduled case uses it. For an acceptance-expected random
+case, javac rejection is generator-invalid telemetry. For an acceptance-expected
+scheduled case, rejection means guaranteed coverage failed and is hard. A
+rejection-expected case passes only when javac rejects and njavac returns the
+declared exact [`DiagnosticCode`](../reference/diagnostics.md#codes-and-classification).
+Matching does not use the broad error kind, message, or span. Javac acceptance,
+njavac class bytes, another diagnostic code, or a panic is a hard expectation
+finding. No rejection-expected outcome enters byte diffing or observation.
+
+The complete expectation-aware outcomes are classified as follows:
 
 | Outcome | Operational treatment | Product meaning |
 | --- | --- | --- |
 | Both emit identical bytes | Exact pass | Exact fuzzer pass against the worker; worker verification separately checks sampled CLI equivalence. |
 | Bytes differ, observations match | Telemetry; normal `make fuzz` can exit zero | The current generated behavior check passes; the physical difference remains byte-retention telemetry. |
 | Bytes and observations differ | Hard finding and nonzero exit | Behavioral compiler bug. |
-| Javac rejects a random case | `generator-invalid` telemetry | Generator escaped valid Java or the intended reference surface. |
+| Javac rejects an acceptance-expected random case | `generator-invalid` telemetry | Generator escaped valid Java or the intended reference surface. |
 | Javac accepts a random case, njavac returns `Unsupported` | `njavac-unsupported` telemetry | Valid Java reached a deliberate compiler boundary. Review whether the generator exceeded current scope. |
-| Scheduled case is rejected by javac or unsupported by njavac | Hard compiler finding and nonzero exit | Guaranteed structural coverage failed. |
+| Acceptance-expected scheduled case is rejected by javac or unsupported by njavac | Hard compiler finding and nonzero exit | Guaranteed accepted structural coverage failed. |
+| Rejection-expected scheduled case matches javac rejection and the exact njavac code | Dedicated expected-rejection pass | The declared rejection shape was retained. |
+| Rejection-expected scheduled case has any other outcome | Hard compiler finding and nonzero exit | Reference acceptance or candidate bytes, wrong code, or panic violated the declaration. |
 | Javac accepts, njavac returns a syntax diagnostic | Hard compiler finding | Invalid rejection of reference-accepted input. |
 | Javac accepts, njavac panics | Hard compiler finding | Internal invariant failure. |
 
@@ -94,6 +112,9 @@ With keep-going enabled, the summary groups byte divergences by normalized
 structural path and behavioral findings by which observation fields differ. This
 is useful for a census, but a broad unexpected census is evidence that the model
 or change boundary is wrong, not an invitation to patch signatures individually.
+Expected-rejection passes and failures have dedicated terminal counters; a
+failure also counts as one scheduled coverage failure and writes exactly one
+compiler-finding bundle.
 
 ## Reference worker
 
@@ -114,9 +135,12 @@ The worker is an optimization, not an independent authority. `make fuzz-verify`
 generates `COUNT` programs from one seed, compiles that sample through both the
 worker and the configured `javac` CLI batch, and compares acceptance and bytes.
 A pass supports equivalence only over that generated sample; it is not exhaustive
-proof for all inputs or batch shapes. Run it after any JDK bump or edit to the
-worker, its naming, options, file manager, protocol, or batching, and record the
-sample controls.
+proof for all inputs or batch shapes. Both reference paths rejecting is agreement
+for a random case or a declared rejection expectation, but remains a failure for
+an acceptance-expected scheduled case. Either path accepting a rejection-expected
+case is a failure. Worker verification cannot check njavac's diagnostic code. Run
+it after any JDK bump or edit to the worker, its naming, options, file manager,
+protocol, or batching, and record the sample controls.
 
 `FuzzJavac.java` suppresses compiler diagnostics and converts a caught
 `RuntimeException` into whatever partial class set had already been emitted. The
@@ -183,7 +207,8 @@ reads confined to dead `&&`/`||` operands. These scenarios are appended after
 ordinary random statements and leave every new local assigned after its final
 observed read.
 
-The first six generated indices are a stable scheduled prefix:
+The first six generated indices are a stable scheduled prefix. Every current case
+declares an acceptance expectation:
 
 | Index | Scenario | Exact fixture |
 | --- | --- | --- |
@@ -201,8 +226,9 @@ their source shape and byte-count arithmetic live in
 explicit source-layout renderer selected by
 `crates/njavac-fuzz/src/bin/fuzz/generate/line_terminators.rs`. The final two use
 the normal renderer and are defined in `generate/zero_divisor.rs`. `CaseKind` in
-`model.rs` carries guaranteed-coverage classification through the run policy and
-worker verifier. The fixtures remain the exact regression authority, while the
+`model.rs` carries guaranteed-coverage classification and the declared expectation
+through the run policy and worker verifier. The fixtures remain the exact
+regression authority, while the
 scheduled cases routinely exercise the corresponding compiler decisions. Unit
 tests pin branch arithmetic, exact mixed-terminator rendering, and preservation of
 the later random stream. The fixed fuzz smoke compiles all scheduled cases through
@@ -225,7 +251,8 @@ targets, which explicitly select the host identity.
 | --- | --- |
 | Behavioral finding | Raw `<Class>.java`, structural `<Class>.diff` when available, and `<Class>.observe` at the output root. |
 | Syntax rejection or panic | Source and details under `compiler-findings/syntax-error/` or `compiler-findings/internal-panic/`. |
-| Scheduled rejection or unsupported result | Source and details under the corresponding `compiler-findings/scheduled-*/` directory. |
+| Acceptance-expected scheduled rejection or unsupported result | Source and details under the corresponding `compiler-findings/scheduled-*/` directory. |
+| Expected-rejection mismatch | Source and expected/actual details under one of `compiler-findings/scheduled-expected-rejection-javac-accepted/`, `scheduled-expected-rejection-njavac-accepted/`, `scheduled-expected-rejection-diagnostic-mismatch/`, or `scheduled-expected-rejection-internal-panic/`. |
 | Unsupported case | Up to the first 20 sources and diagnostics under `unsupported/`. |
 | Worker/CLI mismatch | Up to the first 20 sources and available `.cli.class` and `.worker.class` files under `worker-mismatch/`. |
 | Self-test | A synthetic minimized Java source and structural diff at the output root. |
@@ -257,7 +284,9 @@ candidate outcome classification, selects a compilable generated program,
 minimizes with an acceptance-only synthetic predicate, and writes a Java source
 plus structural diff. It does not exercise a normal behavioral finding, observer
 capture, worker protocol equivalence, keep-going aggregation, or every artifact
-kind. Its minimizer corpus uses random-only generation because the large stable
+kind. Dormant expected-rejection policy is protected by Rust unit matrices run by
+`make test`, not by a live generated case. Its minimizer corpus uses random-only
+generation because the large stable
 scheduled programs are coverage probes rather than useful reduction-pass inputs.
 
 Fuzzer compile-time statistics are useful operational feedback but are not a

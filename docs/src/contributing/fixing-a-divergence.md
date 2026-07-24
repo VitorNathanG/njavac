@@ -21,7 +21,9 @@ fuzzer. Preserve the distinction between:
 | javac accepts, njavac returns `Unsupported` | Coverage telemetry unless the input is inside the agreed support contract. |
 | javac accepts, njavac returns a syntax diagnostic | Invalid candidate rejection. |
 | javac accepts, njavac panics | Internal compiler defect. |
-| javac rejects | Invalid generator/probe input for compatibility purposes. |
+| javac rejects an acceptance-expected random case or ordinary probe | Invalid input for compatibility purposes. |
+| javac rejects an acceptance-expected scheduled case | Hard loss of guaranteed coverage. |
+| javac rejects a rejection-expected scheduled case | The reference side satisfies the declared expectation; njavac must return the declared exact diagnostic code. See [Fuzzing](../tooling/fuzzing.md). |
 
 Execution observation is evidence, not universal proof of semantic equivalence.
 Use evidence appropriate to the physical surface that changed; the current fuzzer

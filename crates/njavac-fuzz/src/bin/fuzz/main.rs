@@ -20,10 +20,18 @@
 //! | both accept, bytes and observation differ | behavioral bug         | FINDING             |
 //! | both accept, bytes differ, observation equal | compatibility drift   | telemetry           |
 //! | both accept, bytes equal         | exact                         | pass                |
-//! | javac rejects (no `.class`)      | generator emitted bad Java    | `generator-invalid` |
-//! | javac accepts, njavac returns Unsupported | valid but out of subset | `njavac-unsupported` telemetry |
+//! | javac rejects an acceptance-expected random case | generator emitted bad Java | `generator-invalid` |
+//! | javac rejects an acceptance-expected scheduled case | guaranteed coverage failed | compiler finding |
+//! | javac rejects and njavac returns the scheduled exact code | expected rejection | pass |
+//! | either compiler violates a scheduled rejection expectation | expectation mismatch | compiler finding |
+//! | javac accepts an acceptance-expected random case, njavac returns Unsupported | valid but out of subset | `njavac-unsupported` telemetry |
+//! | javac accepts an acceptance-expected scheduled case, njavac returns Unsupported | guaranteed coverage failed | compiler finding |
 //! | javac accepts, njavac returns SyntaxError | invalid njavac rejection | compiler finding    |
 //! | javac accepts, njavac panics     | njavac invariant failure      | compiler finding    |
+//!
+//! Every current random and scheduled case expects acceptance. The exact-code
+//! rejection path is dormant infrastructure for a future named scheduled case;
+//! it never invokes byte comparison or the execution observer.
 //!
 //! The observation layer deliberately provides empirical semantic confidence, not
 //! proof: unobserved state can hide a wrong compilation. The generator therefore

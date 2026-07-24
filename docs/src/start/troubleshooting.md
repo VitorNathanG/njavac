@@ -138,9 +138,10 @@ direct host binary but not these recipes unless a recipe explicitly adds them.
 
 ## `make fuzz` exits zero with byte divergences
 
-The fuzzer's operational hard-fail condition is behavioral difference, invalid
-njavac syntax rejection, or panic. A byte divergence whose observer output matches
-is telemetry, so the process can exit zero.
+The fuzzer's operational hard-fail conditions include behavioral difference,
+invalid njavac rejection, panic, scheduled acceptance-coverage failure, and a
+scheduled expected-rejection mismatch. A byte divergence whose observer output
+matches is telemetry, so the process can exit zero.
 
 Matching observations satisfy the fuzzer's behavioral check for its current
 generated subset, while the physical difference remains byte-retention telemetry.
@@ -157,8 +158,11 @@ run.
 
 Hard findings normally persist under ignored `fuzz-out/` because Make bind-mounts
 that directory into the fuzz image. Byte-only behavior matches print telemetry but
-do not write a normal artifact bundle. Unsupported and worker mismatch dumps are
-capped, so the summary count may exceed the number of saved examples.
+do not write a normal artifact bundle. Expected-rejection mismatches use dedicated
+compiler-finding directories whose paths and detail payloads are listed in the
+[fuzzer artifact map](../tooling/fuzzing.md#artifacts). Unsupported and worker
+mismatch dumps are capped, so the summary count may exceed the number of saved
+examples.
 
 With the default stop-on-finding mode, the run exits after its first hard finding.
 Use the binary's documented keep-going mode through `FUZZFLAGS` only when a census
@@ -203,9 +207,11 @@ over the selected verification sample.
 
 Worker verification covers only the generated sample selected by its seed, count,
 batch, and current generator. A pass is evidence for that sample, not proof over
-all programs or batching shapes. Unexpected worker rejection can also mask a
-caught Java compiler `RuntimeException`, because the worker suppresses diagnostics
-and returns a partial class set.
+all programs or batching shapes. Both CLI and worker must reject a scheduled case
+that declares a rejection expectation; either accepting it is a mismatch. Worker
+verification cannot check njavac's diagnostic code. Unexpected worker rejection
+can also mask a caught Java compiler `RuntimeException`, because the worker
+suppresses diagnostics and returns a partial class set.
 
 ## The fuzzer exits with no panic diagnostic
 
