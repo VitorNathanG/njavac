@@ -1,9 +1,10 @@
 use crate::Config;
 use crate::generate::{Gen, Rng};
 use crate::javac::{
-    JavacWorker, assert_batch_classes, assert_no_unexpected_classes, derive_java, reset_dir,
-    run_javac_batch, worker_src_path,
+    JavacWorker, assert_no_unexpected_classes, derive_java, reset_dir, run_javac_batch,
+    worker_src_path,
 };
+use crate::javac_tasks::{execute_worker_tasks, one_full_batch_task};
 use crate::model::{CaseExpectation, Prog};
 use crate::render::render;
 
@@ -89,15 +90,15 @@ pub(crate) fn verify_worker(cfg: &Config) -> i32 {
         let argfile = scratch.join("files.txt");
         std::fs::write(&argfile, &argfile_body).expect("write argfile");
         run_javac_batch(&cfg.javac, &cli_out, &argfile);
-        assert_no_unexpected_classes(&cli_out, &progs);
+        assert_no_unexpected_classes(&cli_out, progs.iter().map(|p| p.name.class.as_str()));
 
         let units: Vec<(&str, &str)> = progs
             .iter()
             .zip(&sources)
             .map(|(p, s)| (p.name.class.as_str(), s.as_str()))
             .collect();
-        let wclasses = worker.compile_batch(&units);
-        assert_batch_classes(&wclasses, &progs);
+        let tasks = one_full_batch_task(units.len());
+        let wclasses = execute_worker_tasks(&mut worker, &units, &tasks).classes;
 
         for (p, s) in progs.iter().zip(&sources) {
             let cli = std::fs::read(cli_out.join(format!("{}.class", p.name.class))).ok();

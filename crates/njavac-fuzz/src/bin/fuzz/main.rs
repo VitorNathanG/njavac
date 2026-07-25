@@ -48,6 +48,7 @@
 mod finding;
 mod generate;
 mod javac;
+mod javac_tasks;
 mod minimize;
 mod model;
 mod observe;

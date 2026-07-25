@@ -7,7 +7,8 @@ use crate::finding::{
     report_finding,
 };
 use crate::generate::{Gen, Rng};
-use crate::javac::{JavacWorker, assert_batch_classes, derive_java, worker_src_path};
+use crate::javac::{JavacWorker, derive_java, worker_src_path};
+use crate::javac_tasks::{execute_worker_tasks, one_full_batch_task};
 use crate::model::Prog;
 use crate::observe::{ObserveWorker, observer_src_path};
 use crate::oracle::{
@@ -254,10 +255,10 @@ pub(super) fn run(cfg: &Config) -> ! {
             .zip(&sources)
             .map(|(p, s)| (p.name.class.as_str(), s.as_str()))
             .collect();
-        let t_javac = Instant::now();
-        let classes = worker.compile_batch(&units);
-        tally.javac_time += t_javac.elapsed();
-        assert_batch_classes(&classes, &progs);
+        let tasks = one_full_batch_task(units.len());
+        let output = execute_worker_tasks(&mut worker, &units, &tasks);
+        tally.javac_time += output.compile_time;
+        let classes = output.classes;
 
         for (p, s) in progs.iter().zip(&sources) {
             if p.kind.is_scheduled() {

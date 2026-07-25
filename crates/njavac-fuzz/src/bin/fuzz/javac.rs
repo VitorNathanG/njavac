@@ -3,8 +3,6 @@ use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-use crate::model::Prog;
-
 pub(super) fn reset_dir(dir: &Path) {
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir).expect("create dir");
@@ -143,8 +141,11 @@ fn read_frame(r: &mut impl Read) -> std::io::Result<Vec<u8>> {
 }
 
 /// Every class javac emitted for the batch must belong to an expected unit.
-pub(super) fn assert_batch_classes(classes: &HashMap<String, Vec<u8>>, progs: &[Prog]) {
-    let expected: HashSet<&str> = progs.iter().map(|p| p.name.class.as_str()).collect();
+pub(super) fn assert_batch_classes<'a>(
+    classes: &HashMap<String, Vec<u8>>,
+    expected_names: impl IntoIterator<Item = &'a str>,
+) {
+    let expected: HashSet<&str> = expected_names.into_iter().collect();
     for name in classes.keys() {
         assert!(
             expected.contains(name.as_str()),
@@ -154,10 +155,13 @@ pub(super) fn assert_batch_classes(classes: &HashMap<String, Vec<u8>>, progs: &[
     }
 }
 
-pub(super) fn assert_no_unexpected_classes(javac_out: &Path, progs: &[Prog]) {
-    let expected: HashSet<String> = progs
-        .iter()
-        .map(|p| format!("{}.class", p.name.class))
+pub(super) fn assert_no_unexpected_classes<'a>(
+    javac_out: &Path,
+    expected_names: impl IntoIterator<Item = &'a str>,
+) {
+    let expected: HashSet<String> = expected_names
+        .into_iter()
+        .map(|name| format!("{name}.class"))
         .collect();
     if let Ok(rd) = std::fs::read_dir(javac_out) {
         for e in rd.flatten() {
