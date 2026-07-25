@@ -1,10 +1,7 @@
 use crate::Config;
 use crate::generate::{Gen, Rng};
-use crate::javac::{
-    JavacWorker, assert_no_unexpected_classes, derive_java, reset_dir, run_javac_batch,
-    worker_src_path,
-};
-use crate::javac_tasks::{execute_worker_tasks, one_full_batch_task};
+use crate::javac::{JavacWorker, derive_java, reset_dir, worker_src_path};
+use crate::javac_tasks::{execute_cli_tasks, execute_worker_tasks, one_full_batch_task};
 use crate::model::{CaseExpectation, Prog};
 use crate::render::render;
 
@@ -49,7 +46,7 @@ fn worker_decision(
 pub(crate) fn verify_worker(cfg: &Config) -> i32 {
     let scratch = std::env::temp_dir().join(format!("njavac-fuzz-verify-{}", cfg.seed));
     let src_dir = scratch.join("src");
-    let cli_out = scratch.join("out");
+    let cli_task_root = scratch.join("cli-tasks");
     reset_dir(&scratch);
     std::fs::create_dir_all(&src_dir).expect("create src dir");
 
@@ -79,34 +76,36 @@ pub(crate) fn verify_worker(cfg: &Config) -> i32 {
         let progs: Vec<Prog> = (0..this).map(|k| g.gen_prog(n + k)).collect();
         let sources: Vec<String> = progs.iter().map(render).collect();
 
-        reset_dir(&cli_out);
-        let mut argfile_body = String::new();
+        let mut source_paths = Vec::with_capacity(progs.len());
         for (p, s) in progs.iter().zip(&sources) {
             let path = src_dir.join(&p.name.java_file);
             std::fs::write(&path, s).expect("write source");
-            argfile_body.push_str(&path.display().to_string());
-            argfile_body.push('\n');
+            source_paths.push(path);
         }
-        let argfile = scratch.join("files.txt");
-        std::fs::write(&argfile, &argfile_body).expect("write argfile");
-        run_javac_batch(&cfg.javac, &cli_out, &argfile);
-        assert_no_unexpected_classes(&cli_out, progs.iter().map(|p| p.name.class.as_str()));
 
-        let units: Vec<(&str, &str)> = progs
+        let cli_units: Vec<(&str, &std::path::Path)> = progs
+            .iter()
+            .zip(&source_paths)
+            .map(|(p, path)| (p.name.class.as_str(), path.as_path()))
+            .collect();
+        let worker_units: Vec<(&str, &str)> = progs
             .iter()
             .zip(&sources)
             .map(|(p, s)| (p.name.class.as_str(), s.as_str()))
             .collect();
-        let tasks = one_full_batch_task(units.len());
-        let wclasses = execute_worker_tasks(&mut worker, &units, &tasks).classes;
+        let tasks = one_full_batch_task(worker_units.len());
+        let cli_result = execute_cli_tasks(&cfg.javac, &cli_task_root, &cli_units, &tasks);
+        let _statuses = cli_result.statuses;
+        let cli_classes = cli_result.classes;
+        let wclasses = execute_worker_tasks(&mut worker, &worker_units, &tasks).classes;
 
         for (p, s) in progs.iter().zip(&sources) {
-            let cli = std::fs::read(cli_out.join(format!("{}.class", p.name.class))).ok();
+            let cli = cli_classes.get(&p.name.class);
             let wrk = wclasses.get(&p.name.class);
             let decision = worker_decision(
                 p.kind.expectation(),
                 p.kind.is_scheduled(),
-                cli.as_deref(),
+                cli.map(Vec::as_slice),
                 wrk.map(Vec::as_slice),
             );
             match decision {
@@ -120,7 +119,7 @@ pub(crate) fn verify_worker(cfg: &Config) -> i32 {
                         let dir = cfg.out_dir.join("worker-mismatch");
                         let _ = std::fs::create_dir_all(&dir);
                         let _ = std::fs::write(dir.join(&p.name.java_file), s);
-                        if let Some(a) = &cli {
+                        if let Some(a) = cli {
                             let _ =
                                 std::fs::write(dir.join(format!("{}.cli.class", p.name.class)), a);
                         }

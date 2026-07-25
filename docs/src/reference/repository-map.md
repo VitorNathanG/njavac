@@ -203,9 +203,10 @@ compiler-peculiarity coverage belongs in typed scheduled generators such as
 `generate/zero_divisor.rs`. Source-layout cases outside the normal LF renderer use
 an explicit scheduled rendering path.
 `model.rs` owns the case classification consumed by the run policy and worker
-verifier. `javac_tasks.rs` owns expectation-neutral execution of caller-supplied
-javac task ranges, per-task emitted-class validation, compile-duration
-aggregation, and duplicate-safe class-map merging.
+verifier. `javac_tasks.rs` owns expectation-neutral worker and CLI execution of
+caller-supplied javac task ranges, per-task emitted-class validation, worker
+compile-duration aggregation, ordered CLI task statuses, and duplicate-safe
+class-map merging.
 
 ## Java-side tools and fixtures
 

@@ -155,6 +155,8 @@ pub(super) fn assert_batch_classes<'a>(
     }
 }
 
+/// Reject unexpected direct `.class` entries in one output directory. This is
+/// intentionally nonrecursive so task collectors retain one scanning policy.
 pub(super) fn assert_no_unexpected_classes<'a>(
     javac_out: &Path,
     expected_names: impl IntoIterator<Item = &'a str>,
