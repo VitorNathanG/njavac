@@ -5,6 +5,23 @@ use Ty::*;
 
 const STRINGS: [&str; 6] = ["", "x", "hello", "a b c", "12345", "Java"];
 
+/// Deepest `if` nesting the random generator produces. Nesting is the coverage
+/// axis worth spending on: goto-compaction fixpoints, frame merges, and
+/// pending-line joins are decided by how many merge points interact, and each
+/// added level creates another join the shallower shapes never reach.
+const MAX_IF_DEPTH: u32 = 4;
+
+/// Statements per branch arm, narrowing as nesting deepens. A constant width `w`
+/// would make one top-level branch carry up to `w^MAX_IF_DEPTH` statements, and
+/// `push_observed` then adds one `println` per live local at every nested `if`, so
+/// the rendered program grows far faster than the width suggests. Tapering keeps a
+/// deeply nested program close to the size of a shallow one, which is what lets
+/// `MAX_IF_DEPTH` rise while every method stays well inside the 65,535-byte `Code`
+/// limit that the assembler enforces with a panic.
+fn branch_width(depth: u32) -> usize {
+    5usize.saturating_sub(depth as usize).max(1)
+}
+
 impl Gen {
     fn push_observed(out: &mut Vec<FStmt>, stmt: FStmt, local_count: usize) {
         let observed = match &stmt {
@@ -32,7 +49,7 @@ impl Gen {
         }
         menu.push(4);
         menu.push(4);
-        if depth < 2 {
+        if depth < MAX_IF_DEPTH {
             menu.push(5);
         }
         match *self.rng.pick(&menu.clone()) {
@@ -161,7 +178,7 @@ impl Gen {
 
     fn branch_body(&mut self, env: &[Ty], depth: u32) -> Vec<FStmt> {
         debug_assert!(!CAPS.decls_in_branches);
-        let n = 1 + self.rng.below(3);
+        let n = 1 + self.rng.below(branch_width(depth));
         let mut out = Vec::new();
         for _ in 0..n {
             let has_local = !env.is_empty();
@@ -174,7 +191,7 @@ impl Gen {
             if has_numeric {
                 menu.push(3);
             }
-            if depth < 2 {
+            if depth < MAX_IF_DEPTH {
                 menu.push(5);
             }
             let choice = *self.rng.pick(&menu.clone());
@@ -327,7 +344,10 @@ impl Gen {
 
     pub(crate) fn gen_random_prog(&mut self, n: u64) -> Prog {
         let mut env: Vec<Ty> = Vec::new();
-        let nstmt = 5 + self.rng.below(10);
+        // More top-level statements mean more live locals, which is what makes a
+        // later branch merge a wide verifier-frame decision rather than a one- or
+        // two-slot one.
+        let nstmt = 8 + self.rng.below(23);
         let mut body = Vec::with_capacity(nstmt);
         for i in 0..nstmt {
             let stmt = if i < 2 {
@@ -351,5 +371,65 @@ impl Gen {
     pub(crate) fn gen_prog(&mut self, n: u64) -> Prog {
         let random = self.gen_random_prog(n);
         super::scheduled(n).unwrap_or(random)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Rng;
+    use super::*;
+
+    /// Deepest `if` nesting and total statement count in one body.
+    fn shape(stmts: &[FStmt], depth: u32) -> (u32, usize) {
+        let mut deepest = depth;
+        let mut total = 0;
+        for stmt in stmts {
+            total += 1;
+            if let FStmt::If { then_b, else_b, .. } = stmt {
+                for arm in [Some(then_b), else_b.as_ref()].into_iter().flatten() {
+                    let (arm_depth, arm_total) = shape(arm, depth + 1);
+                    deepest = deepest.max(arm_depth);
+                    total += arm_total;
+                }
+            }
+        }
+        (deepest, total)
+    }
+
+    /// The generator's own size contract. The assembler enforces the JVM's
+    /// 65,535-byte `Code` limit with a panic rather than a diagnostic, so an
+    /// unbounded generator would manufacture that panic instead of finding
+    /// divergences. Raising `MAX_IF_DEPTH` without a matching `branch_width` taper
+    /// is exactly the change this test exists to reject; the lower bounds separately
+    /// catch a taper that silences the generator's depth entirely.
+    #[test]
+    fn random_bodies_stay_inside_the_generator_size_contract() {
+        let mut generator = Gen {
+            rng: Rng::new(0xC0FF_EE12_3456_789A),
+        };
+        let mut deepest = 0;
+        let mut largest = 0;
+        for index in 7..600 {
+            let prog = generator.gen_prog(index);
+            let (depth, total) = shape(&prog.body, 0);
+            assert!(
+                depth <= MAX_IF_DEPTH,
+                "program {index} nested {depth} deep, past MAX_IF_DEPTH {MAX_IF_DEPTH}"
+            );
+            assert!(
+                total <= 4000,
+                "program {index} produced {total} statements; the taper stopped bounding size"
+            );
+            deepest = deepest.max(depth);
+            largest = largest.max(total);
+        }
+        assert_eq!(
+            deepest, MAX_IF_DEPTH,
+            "the sample never reached MAX_IF_DEPTH; nesting coverage regressed"
+        );
+        assert!(
+            largest >= 80,
+            "largest sampled body was only {largest} statements; size coverage regressed"
+        );
     }
 }

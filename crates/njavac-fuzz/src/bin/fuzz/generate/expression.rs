@@ -129,7 +129,12 @@ impl Gen {
         if target == Boolean {
             return self.bool_expr(env, mode, budget);
         }
-        if *budget <= 0 || self.rng.ratio(2, 5) {
+        // Early-leaf probability, not the budget, is what bounds tree depth: a
+        // per-node bail chance of `p` caps expected depth near `1/p` however large
+        // the budget is. Keep it low enough that a large budget is actually spent
+        // on depth, since promotion, folding, and narrowing interact only once
+        // several operators nest.
+        if *budget <= 0 || self.rng.ratio(1, 5) {
             return self.leaf(env, target);
         }
         match target {
@@ -322,7 +327,17 @@ impl Gen {
         }
     }
 
+    /// Node allowance for one generated expression tree. The distribution is
+    /// deliberately bimodal: most trees stay small enough to keep programs
+    /// readable and the run fast, while a minority are large enough to stack
+    /// several promotions, casts, and folds in one expression. A single uniform
+    /// range cannot do both, because widening it enough to reach deep trees also
+    /// removes the cheap cases that make a run cover many programs.
     pub(super) fn fresh_budget(&mut self) -> i32 {
-        4 + self.rng.below(9) as i32
+        if self.rng.ratio(1, 6) {
+            18 + self.rng.below(19) as i32
+        } else {
+            6 + self.rng.below(12) as i32
+        }
     }
 }

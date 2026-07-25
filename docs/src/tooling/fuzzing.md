@@ -197,6 +197,18 @@ assignments, increment/decrement statements, printing, and `if`/`else` shapes.
 Declarations remain at method-body top level; branch-local declarations are
 disabled. Ternary expressions and loops are disabled.
 
+Random program shape is tuned for interaction coverage rather than for small
+reproductions. Bodies nest `if` statements several levels deep, expression budgets
+are bimodal so a minority of trees stack many promotions and casts at once, and the
+statements generated per branch arm taper as nesting deepens. The taper is
+load-bearing: a constant arm width would make one top-level branch grow like
+`width^depth`, and `push_observed` adds a `println` per live local at every nested
+`if`, so an untapered generator would manufacture the assembler's 65,535-byte
+`Code` panic instead of finding divergences. `MAX_IF_DEPTH` and `branch_width` in
+`crates/njavac-fuzz/src/bin/fuzz/generate/statement.rs` are the executable
+authority for that shape, and a unit test there pins the resulting size and depth
+contract in both directions.
+
 Boolean generation distinguishes branch booleans from value booleans so it does
 not manufacture unsupported nonempty-stack materialization. Deliberate grouping
 is represented explicitly because grouping can change javac's bytecode. Generated
