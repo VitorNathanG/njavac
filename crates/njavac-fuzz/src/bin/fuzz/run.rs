@@ -31,6 +31,7 @@ struct Tally {
     expected_rejection_failure: u64,
     findings: u64,
     lines: u64,
+    characters: u64,
     javac_time: Duration,
     njavac_time: Duration,
     observer_time: Duration,
@@ -265,7 +266,9 @@ pub(super) fn run(cfg: &Config) -> ! {
             if p.kind.is_scheduled() {
                 tally.scheduled += 1;
             }
-            tally.lines += java_line_count(s) as u64;
+            let (lines, characters) = source_size(s);
+            tally.lines += lines as u64;
+            tally.characters += characters as u64;
             let want = classes.get(&p.name.class);
             let t_njavac = Instant::now();
             let got = njavac_compile(s, &p.name.source_arg);
@@ -433,7 +436,7 @@ fn summary(t: &Tally, count: u64) {
     debug_assert_eq!(t.byte_divergent, t.behavior_match + t.findings);
     let processed = t.processed();
     println!(
-        "\nfuzz done: {processed}/{count} cases  scheduled={} expected-reject-pass={} expected-reject-fail={} exact={} behavior-match={} byte-divergent={} gen-invalid={} njavac-unsupported={} njavac-syntax-error={} njavac-internal-panic={} behavioral-findings={}  ({} lines compiled)",
+        "\nfuzz done: {processed}/{count} cases  scheduled={} expected-reject-pass={} expected-reject-fail={} exact={} behavior-match={} byte-divergent={} gen-invalid={} njavac-unsupported={} njavac-syntax-error={} njavac-internal-panic={} behavioral-findings={}  ({} lines, {} chars compiled)",
         t.scheduled,
         t.expected_rejection_pass,
         t.expected_rejection_failure,
@@ -445,7 +448,8 @@ fn summary(t: &Tally, count: u64) {
         t.njavac_syntax_error,
         t.njavac_internal_panic,
         t.findings,
-        t.lines
+        t.lines,
+        t.characters,
     );
     let (jt, nt, n) = (
         t.javac_time.as_secs_f64(),
@@ -453,11 +457,24 @@ fn summary(t: &Tally, count: u64) {
         processed.max(1) as f64,
     );
     let ratio = if nt > 0.0 { jt / nt } else { 0.0 };
+    let lines = t.lines as f64;
+    let characters = t.characters as f64;
+    let chars_per_line = if lines > 0.0 { characters / lines } else { 0.0 };
+    let lines_per_second = if nt > 0.0 { lines / nt } else { 0.0 };
+    let chars_per_second = if nt > 0.0 { characters / nt } else { 0.0 };
+    println!(
+        "  source shape: {:.1} lines/prog  |  {:.1} chars/line  |  {:.1} chars/prog",
+        lines / n,
+        chars_per_line,
+        characters / n,
+    );
     println!(
         "  compile time: javac(worker) {jt:.3}s ({:.3} ms/prog, incl. one-time JVM warmup + IPC)  |  \
-         njavac {nt:.3}s ({:.1} µs/prog)  |  njavac ~{ratio:.0}x faster end-to-end",
+         njavac {nt:.3}s ({:.1} µs/prog, {lines_per_second:.0} lines/s, {:.2} Mchars/s)  |  \
+         njavac ~{ratio:.0}x faster end-to-end",
         jt * 1e3 / n,
         nt * 1e6 / n,
+        chars_per_second / 1e6,
     );
     if t.findings > 0 {
         println!(
@@ -527,6 +544,10 @@ fn java_line_count(source: &str) -> usize {
     count + usize::from(!source.is_empty() && !matches!(bytes.last(), Some(b'\r') | Some(b'\n')))
 }
 
+fn source_size(source: &str) -> (usize, usize) {
+    (java_line_count(source), source.chars().count())
+}
+
 #[cfg(test)]
 mod tests {
     use njavac::diagnostic::{Diagnostic, DiagnosticCode};
@@ -535,7 +556,7 @@ mod tests {
     use super::{
         CompilerFindingAction, ExpectedRejectionControl, ExpectedRejectionEffects,
         ExpectedRejectionFailure, ExpectedRejectionOutcome, Tally, handle_expected_rejection,
-        has_hard_findings, java_line_count, stop_after_hard_finding,
+        has_hard_findings, source_size, stop_after_hard_finding,
     };
 
     #[derive(Default)]
@@ -565,10 +586,13 @@ mod tests {
     }
 
     #[test]
-    fn line_count_treats_crlf_as_one_java_line_terminator() {
-        assert_eq!(java_line_count(""), 0);
-        assert_eq!(java_line_count("lf\nbare-cr\rcrlf\r\nlast"), 4);
-        assert_eq!(java_line_count("lf\nbare-cr\rcrlf\r\n"), 3);
+    fn source_size_counts_java_lines_and_unicode_scalars() {
+        assert_eq!(source_size(""), (0, 0));
+        let mixed = "lf\nbare-cr\rcrlf\r\nlast";
+        assert_eq!(source_size(mixed), (4, mixed.chars().count()));
+        let terminated = "lf\nbare-cr\rcrlf\r\n";
+        assert_eq!(source_size(terminated), (3, terminated.chars().count()));
+        assert_eq!(source_size("é\n"), (1, 2));
     }
 
     #[test]

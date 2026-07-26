@@ -309,6 +309,11 @@ aggregation, or every artifact kind. Its minimizer corpus uses random-only
 generation because the large stable scheduled programs are coverage probes rather
 than useful reduction-pass inputs.
 
-Fuzzer compile-time statistics are useful operational feedback but are not a
-benchmark. Use [Benchmarking and Profiling](profiling.md) or `make benchmark` for
-performance claims.
+The final summary reports total rendered lines and Unicode scalar values, average
+lines per program, characters per line, characters per program, and njavac
+throughput in lines and characters per second. Character counts include source
+line terminators. These compile-time statistics are useful operational feedback
+for comparing recorded runs whose generator and source distribution are known,
+but they are not a controlled benchmark. Use
+[Benchmarking and Profiling](profiling.md) or `make benchmark` for performance
+claims.
