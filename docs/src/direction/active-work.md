@@ -7,6 +7,17 @@ Language-feature ordering lives in [Language Rungs](language-rungs.md). Unordere
 non-active improvements live in [Deferred Work](deferred-work.md). Target
 boundaries live in [Architecture Direction](architecture.md).
 
+## Open fuzzer findings
+
+- **Keep minimized self-test artifacts coherent.**
+  `crates/njavac-fuzz/src/bin/fuzz/minimize.rs::selftest` captures candidate
+  bytes before minimization, recompiles the minimized program without retaining
+  its candidate bytes, and then mutates the stale pre-minimization bytes for the
+  structural `.diff`. The emitted minimized `.java` and `.diff` can therefore
+  describe different compilations. Fix `selftest` to produce the `.diff` from
+  the minimized recompilation's candidate bytes, with a regression that verifies
+  both emitted artifacts describe the same minimized compilation.
+
 ## 1. Implicit narrowing range validation
 
 Validate the folded value before accepting implicit constant assignment narrowing
@@ -48,11 +59,3 @@ ordered [language rungs](language-rungs.md). If a rung exposes another structura
 prerequisite, add the correct tidy-first infrastructure item here and land it
 separately from the feature. Do not preserve a flawed boundary to minimize the
 change.
-
-## Open fuzzer findings
-
-No open findings.
-
-When a finding appears, handle one signature at a time: reproduce, minimize, fix,
-run authoritative verification, add a documented regression test, and then delete
-the finding from this page before starting another.

@@ -8,8 +8,8 @@ use crate::finding::{
 };
 use crate::generate::{Gen, Rng};
 use crate::javac::{JavacWorker, derive_java, worker_src_path};
-use crate::javac_tasks::{execute_worker_tasks, one_full_batch_task};
-use crate::model::Prog;
+use crate::javac_tasks::execute_worker_tasks;
+use crate::model::{Prog, javac_task_ranges};
 use crate::observe::{ObserveWorker, observer_src_path};
 use crate::oracle::{
     ByteOutcome, ExpectedRejectionFailure, ExpectedRejectionOutcome, classify, njavac_compile,
@@ -242,8 +242,9 @@ pub(super) fn run(cfg: &Config) -> ! {
         cfg.seed
     );
 
-    // Generate every batch completely before either compiler sees it. The single
-    // shared RNG stream therefore remains independent of compiler outcomes.
+    // Generate every outer batch completely before either compiler sees it. The
+    // shared RNG stream therefore remains independent of compiler outcomes; case
+    // expectations subsequently partition the reference javac tasks.
     let mut n: u64 = 0;
     while n < cfg.count {
         let this = cfg.batch.min(cfg.count - n);
@@ -255,7 +256,7 @@ pub(super) fn run(cfg: &Config) -> ! {
             .zip(&sources)
             .map(|(p, s)| (p.name.class.as_str(), s.as_str()))
             .collect();
-        let tasks = one_full_batch_task(units.len());
+        let tasks = javac_task_ranges(progs.iter().map(|p| p.kind.expectation()));
         let output = execute_worker_tasks(&mut worker, &units, &tasks);
         tally.javac_time += output.compile_time;
         let classes = output.classes;

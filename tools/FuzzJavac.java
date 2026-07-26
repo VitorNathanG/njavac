@@ -25,10 +25,11 @@
 // StandardJavaFileManager are reused for speed, so empirical CLI equivalence is a
 // required gate rather than an assumption about implementation internals.
 //
-// BATCHING. Compiling each program in a separate task is much slower, so a request
-// carries many units and compiles them in one task. The reply is the set of classes
-// produced; the fuzzer maps each class back by name and treats an expected class
-// that is absent as that unit's javac rejection.
+// BATCHING. Each request is one caller-selected javac task. The Rust parent
+// partitions an outer generated batch into maximal acceptance-expected runs and
+// singleton rejection-expected tasks. The reply is the set of classes produced;
+// the parent maps each class back by name and treats an absent expected class as
+// that unit's javac rejection.
 //
 // PROTOCOL (big-endian, DataInput/DataOutputStream on both ends; lock-step
 // request→response). Request:  int nUnits, then per unit { int nameLen, name utf8,
@@ -72,9 +73,9 @@ public final class FuzzJavac {
             MemFileManager fm = new MemFileManager(std);
             try {
                 // null Writer (compiler chatter), no-op diagnostic sink, NO options
-                // (match the CLI defaults), no extra classes — the whole batch in
-                // ONE task. Errors in some units don't stop classfile output for the
-                // rest (call() returns false but the good classes are still written).
+                // (match the CLI defaults), no extra classes. One protocol request
+                // is one caller-selected javac task; the response contains whatever
+                // classes that task emitted.
                 comp.getTask(null, fm, d -> {}, null, null, units).call();
             } catch (RuntimeException e) {
                 // A compiler blowup leaves whatever was already written. The protocol

@@ -45,7 +45,7 @@ pub(super) fn derive_java(javac: &str) -> String {
 }
 
 /// A persistent in-memory `javac` worker (`tools/FuzzJavac.java`, source-launched
-/// once). The protocol is documented in that unchanged worker source.
+/// once). The protocol is documented in that worker source.
 pub(super) struct JavacWorker {
     child: Child,
     /// `Option` so `Drop` can `take()` it to close the pipe (EOF -> worker exits)
@@ -77,8 +77,8 @@ impl JavacWorker {
         }
     }
 
-    /// Compile a whole batch in one javac task. Missing expected classes are
-    /// rejects; unexpected classes are guarded separately and remain fatal.
+    /// Compile one caller-supplied request as one javac task. Missing expected
+    /// classes are rejects; unexpected classes are guarded separately and fatal.
     pub(super) fn compile_batch(&mut self, units: &[(&str, &str)]) -> HashMap<String, Vec<u8>> {
         self.request_batch(units)
             .unwrap_or_else(|e| panic!("fuzz: javac worker protocol error ({e}) — worker crashed?"))

@@ -15,9 +15,9 @@
 #   make probe       FILE=Probe.java           # disassemble a probe with the configured javac (javap -v -p)
 #   make src-diff    FILE=Probe.java           # diff BOTH compilers on one source (byte + classdiff + javap)
 #   make diff        A=a.class B=b.class       # structural class-file diff, in-container
-#   make fuzz        [SEED=n] [COUNT=n]        # exact + behavioral differential fuzz (random seed unless pinned)
-#   make fuzz-verify [COUNT=n]                 # sample worker output against the configured javac CLI
-#   make fuzz-selftest                         # exercise narrow synthetic outcome/minimizer plumbing
+#   make fuzz        [SEED=n] [COUNT=n]        # differential fuzz; outer batches partition into javac tasks
+#   make fuzz-verify [COUNT=n]                 # compare partitioned worker and configured CLI tasks
+#   make fuzz-selftest                         # exercise task isolation and outcome/minimizer plumbing
 #   make fuzz-observe-verify                   # exercise the persistent execution observer
 #   make image                                 # build the fixture-acceptance image
 #   make docs                                  # serve the maintainer guide at localhost:3000
@@ -172,15 +172,15 @@ diff: image  ## structural class-file diff in-container: make diff A=x.class B=y
 	@test -n "$(A)" && test -n "$(B)" || { echo "usage: make diff A=a.class B=b.class"; exit 2; }
 	docker run --rm -v "$(CURDIR):/w" -w /w --entrypoint classdiff $(IMAGE) $(A) $(B)
 
-fuzz: fuzz-image  ## exact + behavioral fuzz of scheduled and random in-scope Java: make fuzz [SEED=n] [COUNT=n] [BATCH=n]
+fuzz: fuzz-image  ## fuzz in outer batches partitioned into javac tasks: make fuzz [SEED=n] [COUNT=n] [BATCH=n]
 	docker run --rm -v "$(CURDIR)/fuzz-out:/work/fuzz-out" $(FUZZ_IMAGE) \
 	  $(if $(SEED),--seed $(SEED),) --count $(COUNT) $(if $(BATCH),--batch $(BATCH),) $(FUZZFLAGS)
 
-fuzz-verify: fuzz-image  ## sample the javac worker against the configured CLI: make fuzz-verify [COUNT=n]
+fuzz-verify: fuzz-image  ## compare matching partitioned javac worker and CLI tasks: make fuzz-verify [COUNT=n]
 	docker run --rm -v "$(CURDIR)/fuzz-out:/work/fuzz-out" $(FUZZ_IMAGE) \
 	  $(if $(SEED),--seed $(SEED),) --count $(COUNT) $(if $(BATCH),--batch $(BATCH),) --verify-worker
 
-fuzz-selftest: fuzz-image  ## exercise narrow synthetic outcome/minimizer plumbing
+fuzz-selftest: fuzz-image  ## exercise javac task isolation and synthetic outcome/minimizer plumbing
 	docker run --rm -v "$(CURDIR)/fuzz-out:/work/fuzz-out" $(FUZZ_IMAGE) --selftest
 
 fuzz-observe-verify: fuzz-image  ## exercise the persistent JVM observer and its timeout restart

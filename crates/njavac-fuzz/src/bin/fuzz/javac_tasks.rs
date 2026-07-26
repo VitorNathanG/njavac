@@ -20,10 +20,6 @@ pub(super) struct WorkerTaskOutput {
     pub(super) compile_time: Duration,
 }
 
-pub(super) fn one_full_batch_task(unit_count: usize) -> [Range<usize>; 1] {
-    [0..unit_count]
-}
-
 pub(super) fn execute_worker_tasks(
     worker: &mut JavacWorker,
     units: &[(&str, &str)],
@@ -131,7 +127,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
-    use super::{execute_cli_tasks_with, execute_tasks_with, one_full_batch_task};
+    use super::{execute_cli_tasks_with, execute_tasks_with};
 
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -158,12 +154,6 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
-    }
-
-    #[test]
-    fn one_full_batch_task_is_exactly_the_outer_batch() {
-        assert_eq!(one_full_batch_task(0), [0..0]);
-        assert_eq!(one_full_batch_task(7), [0..7]);
     }
 
     #[test]

@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use njavac::diagnostic::DiagnosticCode;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -196,9 +198,36 @@ pub(super) enum CaseKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CaseExpectation {
     Accepted,
-    /// Dormant until a named scheduled rejection case is added.
-    #[allow(dead_code)]
+    /// No generated random or scheduled case currently uses this expectation;
+    /// the live javac-task isolation self-test does.
     RejectedWith(DiagnosticCode),
+}
+
+pub(super) fn javac_task_ranges(
+    expectations: impl IntoIterator<Item = CaseExpectation>,
+) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut accepted_start = None;
+    let mut count = 0;
+
+    for (index, expectation) in expectations.into_iter().enumerate() {
+        count = index + 1;
+        match expectation {
+            CaseExpectation::Accepted => {
+                accepted_start.get_or_insert(index);
+            }
+            CaseExpectation::RejectedWith(_) => {
+                if let Some(start) = accepted_start.take() {
+                    ranges.push(start..index);
+                }
+                ranges.push(index..index + 1);
+            }
+        }
+    }
+    if let Some(start) = accepted_start {
+        ranges.push(start..count);
+    }
+    ranges
 }
 
 impl CaseKind {
@@ -261,5 +290,30 @@ pub(super) fn ident(n: u64) -> Ident {
         source_arg: java_file.clone(),
         java_file,
         class,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use njavac::diagnostic::DiagnosticCode;
+
+    use super::{CaseExpectation, javac_task_ranges};
+
+    const A: CaseExpectation = CaseExpectation::Accepted;
+    const R: CaseExpectation = CaseExpectation::RejectedWith(DiagnosticCode::SemanticError);
+
+    #[test]
+    fn javac_tasks_partition_expectations_in_order() {
+        assert_eq!(javac_task_ranges([]), []);
+        assert_eq!(javac_task_ranges([A]), [0..1]);
+        assert_eq!(javac_task_ranges([R]), [0..1]);
+        assert_eq!(javac_task_ranges([A, A, A]), [0..3]);
+        assert_eq!(javac_task_ranges([R, R, R]), [0..1, 1..2, 2..3]);
+        assert_eq!(javac_task_ranges([A, R, A]), [0..1, 1..2, 2..3]);
+        assert_eq!(
+            javac_task_ranges([A, A, R, R, A, A]),
+            [0..2, 2..3, 3..4, 4..6]
+        );
+        assert_eq!(javac_task_ranges([R, A, A, R]), [0..1, 1..3, 3..4]);
     }
 }

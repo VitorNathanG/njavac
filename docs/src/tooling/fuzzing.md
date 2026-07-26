@@ -84,10 +84,11 @@ unchanged. Reproducing the full run also requires the same commit and
 self-contained fuzz image, `COUNT`, `BATCH`, forwarded flags, and output/stop mode.
 That image binds the fuzzer binary, reference JDK, worker, and observer sources to
 one build context.
-`COUNT` determines how much of the stream is visited; `BATCH` changes which source
-units share one javac task and can therefore affect the oracle even though it does
-not change generation order. Record the image identity, complete printed header,
-and invocation, not only `SEED`.
+`COUNT` determines how much of the stream is visited. `BATCH` sets the outer
+generation and progress unit without changing generation order. Within each outer
+batch, the source model groups maximal acceptance-expected runs into javac tasks
+and gives every rejection-expected case a singleton task. Record the image
+identity, complete printed header, and invocation, not only `SEED`.
 
 `COUNT` and `BATCH` must be positive decimal integers. The current parser does not
 validate that contract reliably: malformed named values can silently retain a
@@ -118,11 +119,12 @@ compiler-finding bundle.
 
 ## Reference worker
 
-`tools/FuzzJavac.java` is source-launched once by the configured Java runtime. It keeps
-one JVM hot, receives framed source strings over a pipe, and returns class bytes
-from an in-memory file manager. It writes neither source nor class files to disk.
-Each batch uses one javac task so compiler context setup is amortized similarly to
-a CLI batch.
+`tools/FuzzJavac.java` is source-launched once by the configured Java runtime. It
+keeps one JVM hot, receives framed source strings over a pipe, and returns class
+bytes from an in-memory file manager. It writes neither source nor class files to
+disk. Each request is one model-selected javac task. Current generated random and
+scheduled cases all expect acceptance, so an ordinary outer batch remains one
+accepted task; the fixed self-test also exercises a singleton expected rejection.
 
 The class name, virtual `<Class>.java` filename, and njavac `source_file` argument
 come from one generator naming chokepoint. That invariant matters because the
@@ -132,15 +134,16 @@ part of a multi-class program; a missing expected class is treated as javac
 rejection for that program.
 
 The worker is an optimization, not an independent authority. `make fuzz-verify`
-generates `COUNT` programs from one seed, compiles that sample through both the
-worker and the configured `javac` CLI batch, and compares acceptance and bytes.
-A pass supports equivalence only over that generated sample; it is not exhaustive
-proof for all inputs or batch shapes. Both reference paths rejecting is agreement
-for a random case or a declared rejection expectation, but remains a failure for
-an acceptance-expected scheduled case. Either path accepting a rejection-expected
-case is a failure. Worker verification cannot check njavac's diagnostic code. Run
-it after any JDK bump or edit to the worker, its naming, options, file manager,
-protocol, or batching, and record the sample controls.
+generates `COUNT` programs from one seed, derives one ordered task partition, and
+passes the same ranges to the worker and configured `javac` CLI collectors. CLI
+task status is mapped to every case in that range. Accepted cases remain governed
+by class presence and bytes even when a multi-source task exits nonzero. A declared
+rejection agrees only when its singleton CLI task exits nonzero and neither path
+emits its class; a successful CLI task with no class is a divergence. A pass
+supports equivalence only over that generated sample, not every input or task
+shape. Worker verification cannot check njavac's diagnostic code. Run it after any
+JDK bump or edit to the worker, naming, options, file manager, protocol, or task
+partitioning, and record the sample controls.
 
 `FuzzJavac.java` suppresses compiler diagnostics and converts a caught
 `RuntimeException` into whatever partial class set had already been emitted. The
@@ -267,7 +270,7 @@ targets, which explicitly select the host identity.
 | Expected-rejection mismatch | Source and expected/actual details under one of `compiler-findings/scheduled-expected-rejection-javac-accepted/`, `scheduled-expected-rejection-njavac-accepted/`, `scheduled-expected-rejection-diagnostic-mismatch/`, or `scheduled-expected-rejection-internal-panic/`. |
 | Unsupported case | Up to the first 20 sources and diagnostics under `unsupported/`. |
 | Worker/CLI mismatch | Up to the first 20 sources and available `.cli.class` and `.worker.class` files under `worker-mismatch/`. |
-| Self-test | A synthetic minimized Java source and structural diff at the output root. |
+| Self-test | The minimizer subcheck writes a synthetic minimized Java source and structural diff at the output root. The task-isolation subcheck leaves no artifact. |
 | Byte-only drift | Signature and example in terminal telemetry; no normal finding bundle is written. |
 
 Only `/work/fuzz-out` is bind-mounted by the Make targets. A custom `--out-dir`
@@ -288,18 +291,19 @@ documented fixture described in [Fixtures and Goldens](fixtures-and-goldens.md).
 | --- | --- |
 | Compiler behavior or language rung | `make fuzz` with a recorded seed on failure |
 | JDK, javac worker, worker protocol, or virtual source naming | `make fuzz-verify` |
-| Finding capture, minimization, or report writing | `make fuzz-selftest` |
+| Javac task isolation, finding capture, minimization, or report writing | `make fuzz-selftest` |
 | Observer, timeout, output capture, or execution isolation | `make fuzz-observe-verify` |
 
-`make fuzz-selftest` has deliberately narrow coverage. It checks synthetic
-candidate outcome classification, selects a compilable generated program,
-minimizes with an acceptance-only synthetic predicate, and writes a Java source
-plus structural diff. It does not exercise a normal behavioral finding, observer
-capture, worker protocol equivalence, keep-going aggregation, or every artifact
-kind. Dormant expected-rejection policy is protected by Rust unit matrices run by
-`make test`, not by a live generated case. Its minimizer corpus uses random-only
-generation because the large stable
-scheduled programs are coverage probes rather than useful reduction-pass inputs.
+`make fuzz-selftest` always runs two independent checks. The live check sends a
+fixed accepted/rejected/accepted sequence through the production task partition,
+CLI and worker collectors, status mapper, and worker decision policy; its owned
+temporary sources and classes are removed on exit. The existing synthetic check
+captures candidate outcomes, selects a compilable generated program, minimizes
+with an acceptance-only predicate, and writes a Java source plus structural diff.
+The target still does not exercise a normal behavioral finding, observer capture,
+keep-going aggregation, or every artifact kind. Its minimizer corpus uses
+random-only generation because the large stable scheduled programs are coverage
+probes rather than useful reduction-pass inputs.
 
 Fuzzer compile-time statistics are useful operational feedback but are not a
 benchmark. Use [Benchmarking and Profiling](profiling.md) or `make benchmark` for

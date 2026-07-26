@@ -29,9 +29,10 @@
 //! | javac accepts, njavac returns SyntaxError | invalid njavac rejection | compiler finding    |
 //! | javac accepts, njavac panics     | njavac invariant failure      | compiler finding    |
 //!
-//! Every current random and scheduled case expects acceptance. The exact-code
-//! rejection path is dormant infrastructure for a future named scheduled case;
-//! it never invokes byte comparison or the execution observer.
+//! Every current random and scheduled case expects acceptance. Rust tests cover
+//! exact-code rejection classification. The live self-test exercises a
+//! rejection-expected singleton between accepted javac tasks without adding a
+//! generated case; expected rejection never invokes byte comparison or the observer.
 //!
 //! The observation layer deliberately provides empirical semantic confidence, not
 //! proof: unobserved state can hide a wrong compilation. The generator therefore
@@ -140,8 +141,12 @@ impl Config {
                          [--selftest] [--verify-worker] [--verify-observer] [--javac PATH]\n\
                          \n  <seed> / --seed  pin the seed; OMIT for a fresh random seed each run\
                          \n                   (printed so a finding reproduces with `make fuzz SEED=<n>`)\
+                         \n  --batch N        outer generated batch size; expectations partition each batch\
+                         \n                   into one or more javac tasks\
                          \n  --keep-going     don't stop at the first finding; enumerate distinct ones\
-                          \n  --verify-worker  prove the in-memory javac worker == the javac CLI byte-for-byte\
+                         \n  --selftest       always run live javac-task isolation and synthetic\
+                         \n                   outcome/minimizer checks\
+                         \n  --verify-worker  prove the in-memory javac worker == the javac CLI byte-for-byte\
                           \n                   over <count> generated programs (run after any JDK bump)\
                           \n  --verify-observer exercise return, throw, invalid-class, difference, and timeout paths"
                     );
@@ -181,7 +186,7 @@ fn main() {
         return;
     }
     if cfg.selftest {
-        std::process::exit(minimize::selftest(&cfg));
+        std::process::exit(run_selftests(&cfg));
     }
     if cfg.verify_observer {
         std::process::exit(verify::verify_observer(&cfg));
@@ -200,6 +205,55 @@ fn main() {
     run::run(&cfg);
 }
 
+fn run_selftests(cfg: &Config) -> i32 {
+    let (status, messages) = run_selftests_with(
+        || {
+            let status = minimize::selftest(cfg);
+            if status == 0 {
+                Ok(())
+            } else {
+                Err(format!("exited with status {status}"))
+            }
+        },
+        || verify::verify_task_isolation(cfg),
+    );
+    for message in messages {
+        println!("{message}");
+    }
+    status
+}
+
+fn run_selftests_with(
+    minimize: impl FnOnce() -> Result<(), String>,
+    isolation: impl FnOnce() -> Result<(), String>,
+) -> (i32, Vec<String>) {
+    let minimize = run_one_selftest("outcome/minimizer self-test", minimize);
+    let isolation = run_one_selftest("javac task-isolation self-test", isolation);
+    let status = if minimize.0 & isolation.0 { 0 } else { 1 };
+    (status, vec![minimize.1, isolation.1])
+}
+
+fn run_one_selftest(name: &str, test: impl FnOnce() -> Result<(), String>) -> (bool, String) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(test)) {
+        Ok(Ok(())) => (true, format!("{name}: pass")),
+        Ok(Err(detail)) => (false, format!("{name}: {detail}")),
+        Err(payload) => (
+            false,
+            format!("{name}: panic: {}", panic_payload(payload.as_ref())),
+        ),
+    }
+}
+
+fn panic_payload(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(detail) = payload.downcast_ref::<&str>() {
+        detail
+    } else if let Some(detail) = payload.downcast_ref::<String>() {
+        detail.as_str()
+    } else {
+        "non-string panic payload"
+    }
+}
+
 /// Print each generated source with no compiler interaction.
 fn dump_sources(cfg: &Config) {
     let mut g = Gen {
@@ -209,5 +263,80 @@ fn dump_sources(cfg: &Config) {
         let prog = g.gen_prog(k);
         println!("// ===== {} =====", prog.name.class);
         print!("{}", render(&prog));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::run_selftests_with;
+
+    #[test]
+    fn both_selftests_must_run_and_pass() {
+        let isolation_ran = Cell::new(false);
+        let (status, _) = run_selftests_with(
+            || Ok(()),
+            || {
+                isolation_ran.set(true);
+                Ok(())
+            },
+        );
+        assert_eq!(status, 0);
+        assert!(isolation_ran.get());
+
+        let isolation_ran = Cell::new(false);
+        let (status, _) = run_selftests_with(
+            || Err("minimize failed".to_string()),
+            || {
+                isolation_ran.set(true);
+                Ok(())
+            },
+        );
+        assert_eq!(status, 1);
+        assert!(isolation_ran.get());
+
+        assert_eq!(
+            run_selftests_with(|| Ok(()), || Err("isolation failed".to_string())).0,
+            1
+        );
+        assert_eq!(
+            run_selftests_with(
+                || Err("minimize failed".to_string()),
+                || Err("isolation failed".to_string())
+            )
+            .0,
+            1
+        );
+    }
+
+    #[test]
+    fn selftest_panics_are_independent_and_preserve_payloads() {
+        let isolation_ran = Cell::new(false);
+        let (status, messages) = run_selftests_with(
+            || panic!("borrowed panic"),
+            || {
+                isolation_ran.set(true);
+                Ok(())
+            },
+        );
+        assert_eq!(status, 1);
+        assert!(isolation_ran.get());
+        assert!(messages[0].contains("borrowed panic"));
+
+        let (_, messages) = run_selftests_with(
+            || std::panic::panic_any(String::from("owned panic")),
+            || Ok(()),
+        );
+        assert!(messages[0].contains("owned panic"));
+
+        let (_, messages) = run_selftests_with(
+            || Ok(()),
+            || std::panic::panic_any(String::from("isolation panic")),
+        );
+        assert!(messages[1].contains("isolation panic"));
+
+        let (_, messages) = run_selftests_with(|| std::panic::panic_any(7u32), || Ok(()));
+        assert!(messages[0].contains("non-string panic payload"));
     }
 }
