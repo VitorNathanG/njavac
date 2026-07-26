@@ -302,10 +302,12 @@ CLI and worker collectors, status mapper, and worker decision policy; its owned
 temporary sources and classes are removed on exit. The existing synthetic check
 captures candidate outcomes, selects a compilable generated program, minimizes
 with an acceptance-only predicate, and writes a Java source plus structural diff.
-The target still does not exercise a normal behavioral finding, observer capture,
-keep-going aggregation, or every artifact kind. Its minimizer corpus uses
-random-only generation because the large stable scheduled programs are coverage
-probes rather than useful reduction-pass inputs.
+It recompiles the emitted source and verifies that the emitted diff describes
+that minimized candidate rather than the pre-minimization compilation. The target
+still does not exercise a normal behavioral finding, observer capture, keep-going
+aggregation, or every artifact kind. Its minimizer corpus uses random-only
+generation because the large stable scheduled programs are coverage probes rather
+than useful reduction-pass inputs.
 
 Fuzzer compile-time statistics are useful operational feedback but are not a
 benchmark. Use [Benchmarking and Profiling](profiling.md) or `make benchmark` for

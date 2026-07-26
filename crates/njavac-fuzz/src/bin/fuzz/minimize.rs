@@ -1,9 +1,9 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::Config;
 use crate::generate::{Gen, Rng};
 use crate::javac::{reset_dir, run_javac_one};
-use crate::model::{FExpr, FStmt, PrintArg, Prog};
+use crate::model::{FExpr, FStmt, Ident, PrintArg, Prog};
 use crate::oracle::{njavac_compile, selftest_outcome_capture};
 use crate::render::render;
 
@@ -12,6 +12,13 @@ pub(super) struct MinHarness {
     dir: PathBuf,
     spawns: u32,
     cap: u32,
+}
+
+struct AcceptedCompilation {
+    name: Ident,
+    source: String,
+    reference: Vec<u8>,
+    candidate: Vec<u8>,
 }
 
 impl MinHarness {
@@ -27,17 +34,22 @@ impl MinHarness {
     }
 
     /// Compile a program with both compilers under its own fixed name.
-    pub(super) fn compile_both(&mut self, prog: &Prog) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
-        let src = render(prog);
+    fn compile_accepted(&mut self, prog: &Prog) -> Option<AcceptedCompilation> {
+        let source = render(prog);
         let out = self.dir.join("out");
         reset_dir(&out);
         let srcfile = self.dir.join(&prog.name.java_file);
-        std::fs::write(&srcfile, &src).expect("write min source");
+        std::fs::write(&srcfile, &source).expect("write min source");
         self.spawns += 1;
         run_javac_one(&self.javac, &out, &srcfile);
-        let want = std::fs::read(out.join(format!("{}.class", prog.name.class))).ok();
-        let got = njavac_compile(&src, &prog.name.source_arg).accepted_bytes();
-        (want, got)
+        let reference = std::fs::read(out.join(format!("{}.class", prog.name.class))).ok()?;
+        let candidate = njavac_compile(&source, &prog.name.source_arg).accepted_bytes()?;
+        Some(AcceptedCompilation {
+            name: prog.name.clone(),
+            source,
+            reference,
+            candidate,
+        })
     }
 }
 
@@ -194,25 +206,17 @@ pub(super) fn selftest(cfg: &Config) -> i32 {
     };
     for k in 0..200 {
         let prog = g.gen_random_prog(k);
-        let (want, got) = h.inner.compile_both(&prog);
-        if let (Some(_), Some(mut bytes)) = (want, got) {
+        if h.inner.compile_accepted(&prog).is_some() {
             let minimized = minimize_selftest(&prog, &mut h);
-            let _ = std::fs::create_dir_all(&cfg.out_dir);
-            let src = render(&minimized);
-            let out_java = cfg.out_dir.join(&minimized.name.java_file);
-            std::fs::write(&out_java, &src).expect("write selftest source");
-            let (a, _) = h.inner.compile_both(&minimized);
-            if let Some(a) = a {
-                if !bytes.is_empty() {
-                    let last = bytes.len() - 1;
-                    bytes[last] ^= 0xFF;
-                }
-                if let Some(rep) = njavac_classdump::diff_report(&a, &bytes) {
-                    let _ = std::fs::write(
-                        cfg.out_dir.join(format!("{}.diff", minimized.name.class)),
-                        &rep,
-                    );
-                }
+            let Some(compiled) = h.inner.compile_accepted(&minimized) else {
+                continue;
+            };
+            if compiled.reference != compiled.candidate {
+                continue;
+            }
+            if let Err(detail) = emit_selftest_artifacts(&cfg.out_dir, compiled) {
+                eprintln!("SELFTEST FAILED: incoherent minimized artifacts: {detail}");
+                return 1;
             }
             println!(
                 "SELFTEST OK: minimized case + diff written to {}",
@@ -221,8 +225,44 @@ pub(super) fn selftest(cfg: &Config) -> i32 {
             return 0;
         }
     }
-    eprintln!("SELFTEST FAILED: no compilable program in 200 tries (generator broken?)");
+    eprintln!("SELFTEST FAILED: no byte-identical compilable program in 200 tries");
     1
+}
+
+fn synthetic_diff(reference: &[u8], candidate: &[u8]) -> Option<String> {
+    let mut divergent = candidate.to_vec();
+    *divergent.last_mut()? ^= 0xFF;
+    njavac_classdump::diff_report(reference, &divergent)
+}
+
+fn emit_selftest_artifacts(out_dir: &Path, compiled: AcceptedCompilation) -> Result<(), String> {
+    std::fs::create_dir_all(out_dir)
+        .map_err(|error| format!("create {}: {error}", out_dir.display()))?;
+    let java_path = out_dir.join(&compiled.name.java_file);
+    let diff_path = out_dir.join(format!("{}.diff", compiled.name.class));
+    std::fs::write(&java_path, &compiled.source)
+        .map_err(|error| format!("write {}: {error}", java_path.display()))?;
+    let source = std::fs::read_to_string(&java_path)
+        .map_err(|error| format!("read {}: {error}", java_path.display()))?;
+    if source != compiled.source {
+        return Err(format!(
+            "{} does not contain compiled source",
+            java_path.display()
+        ));
+    }
+    let candidate = njavac_compile(&source, &compiled.name.source_arg)
+        .accepted_bytes()
+        .ok_or_else(|| format!("candidate rejected {}", java_path.display()))?;
+    if candidate != compiled.candidate {
+        return Err(format!(
+            "recompiling {} did not reproduce candidate bytes",
+            java_path.display()
+        ));
+    }
+    let report = synthetic_diff(&compiled.reference, &candidate)
+        .ok_or_else(|| "emitted candidate class was empty".to_string())?;
+    std::fs::write(&diff_path, report)
+        .map_err(|error| format!("write {}: {error}", diff_path.display()))
 }
 
 struct SelftestHarness {
@@ -240,8 +280,7 @@ fn minimize_selftest(prog: &Prog, h: &mut SelftestHarness) -> Prog {
             }
             let mut cand = cur.clone();
             cand.body.remove(i);
-            let (a, b) = h.inner.compile_both(&cand);
-            if a.is_some() && b.is_some() && h.inner.spawns < h.inner.cap {
+            if h.inner.compile_accepted(&cand).is_some() && h.inner.spawns < h.inner.cap {
                 cur = cand;
                 improved = true;
                 break;
@@ -254,8 +293,7 @@ fn minimize_selftest(prog: &Prog, h: &mut SelftestHarness) -> Prog {
             for reduced in stmt_paren_reductions(&cur.body[i]) {
                 let mut cand = cur.clone();
                 cand.body[i] = reduced;
-                let (a, b) = h.inner.compile_both(&cand);
-                if a.is_some() && b.is_some() && h.inner.spawns < h.inner.cap {
+                if h.inner.compile_accepted(&cand).is_some() && h.inner.spawns < h.inner.cap {
                     cur = cand;
                     improved = true;
                     break 'expressions;
