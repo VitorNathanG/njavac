@@ -1,5 +1,6 @@
 use super::super::stack::StackTy;
 use crate::ast::{BinOp, PrimitiveType};
+use crate::sema::Conversion;
 
 use super::super::constant::*;
 use super::super::instruction::*;
@@ -157,8 +158,10 @@ impl Gen<'_> {
         }
     }
 
-    /// Emit the conversion from `from` to `to`, if any, adjusting the stack.
-    pub(super) fn emit_convert(&mut self, from: PrimitiveType, to: PrimitiveType) {
+    /// Emit the physical JVM sequence for a conversion selected by attribution.
+    pub(super) fn emit_conversion(&mut self, conversion: Conversion) {
+        let from = conversion.source();
+        let to = conversion.target();
         if from == to {
             return;
         }

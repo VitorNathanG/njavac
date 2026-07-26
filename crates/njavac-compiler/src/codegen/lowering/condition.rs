@@ -1,6 +1,5 @@
-use crate::ast::{CmpOp, ExprId, ExprKind, LogOp, PrimitiveType, Stmt};
+use crate::ast::{CmpOp, ExprId, ExprKind, LogOp, Stmt};
 use crate::classfile::VerificationType;
-use crate::sema;
 use crate::span::Span;
 
 use super::super::condition::*;
@@ -121,7 +120,7 @@ impl Gen<'_> {
         // This query requires the complete subtree to be available as a lowering
         // immediate. Non-strict shortcuts (`true || local`) stay structural so
         // grouping, negation, and casts retain their observable lowering history.
-        if let Some(c) = lowering_const(self.exprs, e) {
+        if let Some(c) = lowering_const(self.info, self.exprs, e) {
             return if to_i32(c) != 0 {
                 cond_true()
             } else {
@@ -136,7 +135,7 @@ impl Gen<'_> {
                 self.gen_bool_value(*expr);
                 cond_stack_test()
             }
-            ExprKind::Compare { op, left, right } => self.gen_compare_cond(*op, *left, *right),
+            ExprKind::Compare { op, left, right } => self.gen_compare_cond(e, *op, *left, *right),
             ExprKind::Logical {
                 op: LogOp::And,
                 left,
@@ -186,33 +185,37 @@ impl Gen<'_> {
     /// `lcmp`/`fcmp*`/`dcmp*`), but *not* the branch — the deciding test opcode
     /// (true polarity) is returned pending. Its operands are popped when the
     /// branch is finally emitted, in `emit_test_branch`.
-    fn gen_compare_cond(&mut self, op: CmpOp, left: ExprId, right: ExprId) -> CondItem {
-        let p = sema::binary_promote(
-            sema::type_of(left, self.info).primitive(),
-            sema::type_of(right, self.info).primitive(),
-        );
+    fn gen_compare_cond(
+        &mut self,
+        expr: ExprId,
+        op: CmpOp,
+        left: ExprId,
+        right: ExprId,
+    ) -> CondItem {
+        let facts = self.info.binary(expr);
+        let p = facts.promoted_type();
         let opcode = match p.stack() {
             StackTy::Int => {
                 // Pinned probes use compare-with-zero opcodes for `x <op> 0`, but
                 // only when the folded zero is the right operand.
-                if matches!(fold(self.exprs, right), Some(Const::Int(0))) {
-                    self.gen_promoted_operand(left, PrimitiveType::Int);
+                if matches!(fold(self.info, self.exprs, right), Some(Const::Int(0))) {
+                    self.gen_converted_operand(left, facts.left());
                     int_zero_branch(op, true)
                 } else {
-                    self.gen_promoted_operand(left, PrimitiveType::Int);
-                    self.gen_promoted_operand(right, PrimitiveType::Int);
+                    self.gen_converted_operand(left, facts.left());
+                    self.gen_converted_operand(right, facts.right());
                     int_icmp_branch(op, true)
                 }
             }
             StackTy::Long => {
-                self.gen_promoted_operand(left, PrimitiveType::Long);
-                self.gen_promoted_operand(right, PrimitiveType::Long);
+                self.gen_converted_operand(left, facts.left());
+                self.gen_converted_operand(right, facts.right());
                 self.emit_op(LCMP);
                 int_zero_branch(op, true)
             }
             StackTy::Float => {
-                self.gen_promoted_operand(left, PrimitiveType::Float);
-                self.gen_promoted_operand(right, PrimitiveType::Float);
+                self.gen_converted_operand(left, facts.left());
+                self.gen_converted_operand(right, facts.right());
                 self.emit_op(if matches!(op, CmpOp::Lt | CmpOp::Le) {
                     FCMPG
                 } else {
@@ -221,8 +224,8 @@ impl Gen<'_> {
                 int_zero_branch(op, true)
             }
             StackTy::Double => {
-                self.gen_promoted_operand(left, PrimitiveType::Double);
-                self.gen_promoted_operand(right, PrimitiveType::Double);
+                self.gen_converted_operand(left, facts.left());
+                self.gen_converted_operand(right, facts.right());
                 self.emit_op(if matches!(op, CmpOp::Lt | CmpOp::Le) {
                     DCMPG
                 } else {
@@ -308,7 +311,7 @@ impl Gen<'_> {
     /// empty base operand stack (the non-empty case needs full_frames — a later
     /// rung). Codegen preflight rejects that shape, leaving this assert as an
     /// invariant guard.
-    pub(super) fn gen_bool_value(&mut self, cond: ExprId) -> PrimitiveType {
+    pub(super) fn gen_bool_value(&mut self, cond: ExprId) {
         assert!(
             self.emitter.stack_depth() == 0,
             "materialized boolean with non-empty operand stack is unsupported"
@@ -326,7 +329,7 @@ impl Gen<'_> {
             && c.origin == CondOrigin::Ordinary
             && c.materialization == Materialization::BareAllowed
         {
-            return PrimitiveType::Boolean;
+            return;
         }
 
         let is_false = c.is_false();
@@ -355,7 +358,6 @@ impl Gen<'_> {
             self.place_label(lmerge);
             self.add_frame(vec![VerificationType::Integer]);
         }
-        PrimitiveType::Boolean
     }
 
     /// Emit branch opcode `op` to a fresh label and return it as a one-site chain.

@@ -1,8 +1,8 @@
 # Semantics
 
 Semantic analysis validates the modeled subset shape, resolves local and library
-names, assigns local slots, checks definite assignment, records expression result
-types, and produces verifier-local snapshots. Its facade is
+names, assigns local slots, checks definite assignment, records expression types
+and conversions, and produces verifier-local snapshots. Its facade is
 `crates/njavac-compiler/src/sema.rs`; the main implementation is in
 `crates/njavac-compiler/src/sema/analyzer.rs` and
 `crates/njavac-compiler/src/sema/analyzer/attribution.rs`.
@@ -33,21 +33,24 @@ method. `Analysis` records the expression arena's private identity and an ordere
 method vector. Current language validation requires exactly one supported
 `main`, so only one `MethodInfo` is produced even though the storage is a vector.
 
-`MethodInfo` is the semantic handoff to lowering. It contains:
+`Analysis` also carries the selected invocation for the implicit superclass
+constructor. Each `MethodInfo` is the semantic handoff for one source method and
+contains:
 
 | Fact | Representation | Consumer |
 | --- | --- | --- |
 | Declaration order and types | `Vec<LocalInfo>` | Local loads/stores and descriptors |
 | Name occurrence resolution | `Span -> LocalId` map | `slot`, `ty`, and `declared_type` queries |
 | Maximum physical local usage | `max_locals: u16` | `Code.max_locals` |
-| Attributed expression result types | Dense `ExprId`-relative `Vec<Option<Type>>` | Value and condition lowering |
-| Resolved calls | Small `(ExprId, ResolvedCall)` table | Call lowering |
+| Attributed expression facts | Parallel dense `ExprId`-relative tables of result `Type` and compact operand-conversion/promoted-type facts | Value, condition, and constant lowering |
+| Resolved calls | Sparse `(ExprId, ResolvedCall)` table with receiver, invocation, and argument conversions | Call lowering |
 | Method-entry verifier locals | Snapshot index | Initial `StackMapTable` comparison state |
-| Statement entry/exit verifier locals | `Stmt.span -> snapshot indices` | Branch-target frame requests |
+| Statement facts | `Stmt.span ->` entry/exit snapshots plus assignment or compound conversions | Stores, compound operations, and branch-target frame requests |
 
 Most internal tables are private. Codegen reads them through methods such as
-`MethodInfo::slot`, `MethodInfo::expr_type`, `MethodInfo::call`, and the frame
-snapshot accessors.
+`MethodInfo::slot`, `MethodInfo::expr_type`, `MethodInfo::binary`,
+`MethodInfo::assignment_conversion`, `MethodInfo::call`, and the frame snapshot
+accessors.
 
 ## Local identity and scopes
 
@@ -104,7 +107,8 @@ not maintain a second local-flow model.
 ## Expression attribution
 
 `MethodAnalyzer::validate_expr` recursively checks value expressions and records
-their result types by `ExprId`. Structural call-target `Name` and `Select` nodes
+their result types, selected primitive operand conversions, and promoted operation
+types by `ExprId`. Structural call-target `Name` and `Select` nodes
 used only to recognize `System.out.println` are inspected textually and can retain
 `None` in the dense table. Attribution owns:
 
@@ -112,13 +116,13 @@ used only to recognize `System.out.println` are inspected textually and can reta
 - Unary and binary numeric result promotion.
 - Boolean, equality, and relational operand checks.
 - Primitive cast checks.
-- Assignment and compound-assignment compatibility.
+- Assignment and compound-assignment compatibility and selected conversions.
 - Definite-assignment checks for local reads.
 - Supported call spelling, arity, argument checks, and parameter selection.
 
-`sema::unary_promote` and `sema::binary_promote` are the shared current promotion
-functions. `sema::constants` contains the narrow constant queries attribution
-needs. That module is not the general javac-compatible folding authority. Its
+The private `unary_promote` and `binary_promote` functions are used only while
+building attributed facts. `sema::constants` contains the narrow constant queries
+attribution needs. That module is not the general javac-compatible folding authority. Its
 numeric evaluator supplies folded values for implicit constant narrowing and
 constant comparisons. Its conservative boolean-flow query distinguishes
 impossible constant and short-circuit outcomes for definite assignment.
@@ -135,14 +139,10 @@ the exact dotted spelling `System.out.println` with one supported argument. It
 does not perform Java symbol lookup or detect a declaration that shadows `System`.
 The main-parameter parser similarly maps the exact simple spelling `String`
 directly to `java/lang/String`, without checking whether the source class shadows
-that name. `resolve_call` records `ResolvedCall::Println { parameter_type }`;
-`byte` and `short` select the `int` parameter type.
-
-This removes source-name inspection from lowering, but the resolved fact is not
-yet complete. Lowering still hard-codes the owner, member name, invocation kind,
-and descriptor table from `parameter_type`. The target semantic fact will carry
-all of those selected values so lowering only emits a resolved invocation.
-See [lowering](lowering.md#semantic-facts-consumed-and-recomputed).
+that name. The resolved call carries the selected `System.out` receiver field,
+method owner and member, invocation kind, descriptor, parameter types, return
+type, and argument conversions. `byte` and `short` arguments select the `int`
+parameter type. Lowering receives no library spelling or descriptor table.
 
 ## Position accuracy
 
@@ -155,26 +155,18 @@ a renderer limit.
 
 ## Semantic boundary
 
-Sema currently owns the subset's modeled checks and result types, but the
-approximations above mean it does not decide complete Java validity. It must not
-choose physical JVM instruction forms, constant-pool order, branch layout, or
-frame encodings. Conversely, lowering must not resolve locals or call targets by
-source spelling.
-
-The boundary is not complete yet: lowering recomputes promoted operand types,
-conversion steps, assignment coercions, and javac-compatible constant values from
-the AST plus sema result types. These are known current mechanics, not the target
-ownership model.
+Sema owns the subset's modeled checks, result types, promoted operand types,
+conversions, resolved invocations, and local layout, but the approximations above
+mean it does not decide complete Java validity. It must not choose physical JVM
+instruction forms, constant-pool order, branch layout, folding policy, or frame
+encodings. Conversely, lowering does not resolve locals or call targets by source
+spelling and does not recompute Java promotion or conversion decisions. It still
+evaluates constant values needed by its physical folding policy; strict semantic
+constant facts remain a broader target.
 
 ## Target direction
 
-The intended semantic layer will become the sole authority for Java symbols,
-types, conversions, constants, overload resolution, flow, and local layout. Side
-tables keyed by stable syntax IDs will record complete expression facts, including
-conversion sequences and resolved invocation descriptors. Source type syntax will
-remain distinct from canonical semantic types.
-
-That target does not require introducing a generic type arena or resolver before
-a language rung needs one. The immediate structural direction is smaller: finish
-the facts already recomputed by current lowering while preserving every emitted
-byte.
+The intended semantic layer will additionally become the sole authority for Java
+constant values as the language requires them. Source type syntax will remain
+distinct from canonical semantic types. This direction does not require a generic
+type arena or resolver before a language rung gives one a concrete responsibility.

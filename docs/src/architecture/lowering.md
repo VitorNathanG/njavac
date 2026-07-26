@@ -67,7 +67,7 @@ Current planning always emits:
 - No fields or interfaces.
 - One `SourceFile` class attribute using the library's `source_file` argument.
 
-`gen_init` emits `aload_0`, invokes the modeled superclass constructor, and
+`gen_init` emits `aload_0`, consumes sema's resolved superclass invocation, and
 returns. `gen_method` builds its descriptor from parsed parameter and return
 `Type`s, lowers statements in order, and appends a `return` carrying the method
 closing-brace line.
@@ -89,11 +89,13 @@ Value lowering distinguishes:
 - Branch-valued booleans, which require condition lowering and possible 0/1
   materialization.
 
-Assignments call `gen_coerced`, which folds a constant directly to the target
-type or emits a runtime conversion. Binary operations emit the left operand and
-its widening before the right operand, preserving the pinned output's instruction
-and pool encounter order. Shift distance lowering is separate because the JVM
-consumes an `int` distance even for a `long` left operand.
+Assignments consume the statement's attributed conversion, folding a constant
+directly to the selected target type or emitting its runtime physical form.
+Binary operations consume attributed operand conversions and promoted type, then
+emit the left operand and its widening before the right operand. This preserves
+the pinned output's instruction and pool encounter order. Shift distance lowering
+is separate because the JVM consumes an `int` distance even when attribution
+retains a `long` right operand.
 
 Compound assignment has a selected `iinc`, `wide iinc`, or general
 load/operate/narrow/store form. The exact delta boundaries and int-family
@@ -113,9 +115,10 @@ There are two related lowering queries in
 
 Keeping these concepts separate preserves observable history for grouped,
 negated, or cast logical expressions even when runtime semantics are statically
-known. Folding uses wrapping integer behavior, IEEE-754 operations, primitive
-casts, and Java shift masking. Pool insertion later canonicalizes NaN payloads;
-folding itself keeps ordinary Rust floating values.
+known. Folding uses attributed promoted types and conversion targets with wrapping
+integer behavior, IEEE-754 operations, primitive casts, and Java shift masking.
+Pool insertion later canonicalizes NaN payloads; folding itself keeps ordinary
+Rust floating values.
 
 The precise exceptional and boolean cases are documented beside `fold_impl`.
 They should be changed only with a complete black-box corpus, not summarized into
@@ -156,27 +159,23 @@ The detailed provenance transitions belong to doc comments in
 `crates/njavac-compiler/src/codegen/lowering/condition.rs`. They are intentionally not reproduced as a
 state table here.
 
-## Semantic facts consumed and recomputed
+## Semantic facts consumed
 
-Lowering correctly consumes these semantic authorities:
+Lowering consumes these semantic authorities:
 
 - Local occurrence to `LocalId`, declared primitive type, and physical slot.
 - `max_locals`.
-- Expression result `Type`.
+- Expression result `Type`, operand conversions, and promoted operation type.
+- Assignment and compound-assignment conversions.
 - Statement entry and exit verifier-local snapshots.
-- The selected `ResolvedCall` variant and `println` parameter type.
+- Complete receiver-field and invocation facts, including descriptors, parameter
+  and return types, and argument conversions.
+- The implicit superclass-constructor invocation.
 
-It currently recomputes these Java facts:
-
-- Unary and binary promoted operand types.
-- Conversion sequences and narrowing operations.
-- Constant values used by folding and assignment coercion.
-- The resolved `println` owner, member, invocation opcode, and descriptor from
-  the selected parameter type.
-
-This is a known boundary gap. The target is for sema to record conversions and a
-complete resolved invocation while lowering remains responsible for the exact
-physical expression and control-flow shape observed in pinned output.
+Lowering maps semantic conversions to exact JVM instruction sequences and applies
+the pinned compiler's folding policy. It evaluates constant subtrees for that
+policy but does not select Java operand promotion, assignment conversion, or
+library signatures.
 
 ## Handoff to assembly and class writing
 
@@ -194,8 +193,8 @@ phase 1 of pool ordering. Structural constants are added later by the
 
 ## Target direction
 
-The target lowering layer receives fully attributed syntax and emits ordered
-class/method plans plus typed symbolic instructions. It will not resolve names,
-infer result types, or reconstruct invocation descriptors. Feature-specific
+Lowering receives attributed syntax and emits ordered class/method plans plus
+symbolic instructions. It does not resolve names, infer result types, or
+reconstruct invocation descriptors. Feature-specific
 lowering files appear only when a real language feature gives them a substantial
 responsibility; there is no planned generic SSA or optimizer layer.

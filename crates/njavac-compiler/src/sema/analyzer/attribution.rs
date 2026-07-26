@@ -3,7 +3,10 @@ use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::span::Span;
 
 use super::super::constants::{NumericConst, boolean_flow, eval_numeric_constant};
-use super::super::{ResolvedCall, binary_promote, unary_promote};
+use super::super::{
+    BinaryExpressionFacts, CompoundAssignmentFacts, Conversion, ExpressionAttribution,
+    ResolvedCall, binary_promote, unary_promote,
+};
 use super::MethodAnalyzer;
 
 fn is_numeric(ty: &Type) -> bool {
@@ -74,14 +77,14 @@ impl MethodAnalyzer {
         exprs: &ExprArena,
     ) -> CompileResult<Type> {
         let mut resolved_call = None;
-        let ty = match &exprs[expr] {
-            ExprKind::IntLit(_) => PrimitiveType::Int.into(),
-            ExprKind::LongLit(_) => PrimitiveType::Long.into(),
-            ExprKind::FloatLit(_) => PrimitiveType::Float.into(),
-            ExprKind::DoubleLit(_) => PrimitiveType::Double.into(),
-            ExprKind::BoolLit(_) => PrimitiveType::Boolean.into(),
-            ExprKind::CharLit(_) => PrimitiveType::Char.into(),
-            ExprKind::StringLit(_) => Type::string(),
+        let (ty, attribution) = match &exprs[expr] {
+            ExprKind::IntLit(_) => (PrimitiveType::Int.into(), ExpressionAttribution::Leaf),
+            ExprKind::LongLit(_) => (PrimitiveType::Long.into(), ExpressionAttribution::Leaf),
+            ExprKind::FloatLit(_) => (PrimitiveType::Float.into(), ExpressionAttribution::Leaf),
+            ExprKind::DoubleLit(_) => (PrimitiveType::Double.into(), ExpressionAttribution::Leaf),
+            ExprKind::BoolLit(_) => (PrimitiveType::Boolean.into(), ExpressionAttribution::Leaf),
+            ExprKind::CharLit(_) => (PrimitiveType::Char.into(), ExpressionAttribution::Leaf),
+            ExprKind::StringLit(_) => (Type::string(), ExpressionAttribution::Leaf),
             ExprKind::Name(name) => {
                 let (_, ty) = self.read_local(name)?;
                 if ty.as_primitive().is_none() {
@@ -90,7 +93,7 @@ impl MethodAnalyzer {
                         "using the String[] parameter as a value is unsupported",
                     ));
                 }
-                ty
+                (ty, ExpressionAttribution::Leaf)
             }
             ExprKind::Select { .. } => {
                 return Err(Diagnostic::semantic(
@@ -101,19 +104,42 @@ impl MethodAnalyzer {
             ExprKind::Neg(inner) => {
                 let ty = self.validate_expr(*inner, span, exprs)?;
                 self.require_numeric(&ty, span, "unary `-`")?;
-                unary_promote(ty.primitive()).into()
+                let promoted: Type = unary_promote(ty.primitive()).into();
+                (
+                    promoted.clone(),
+                    ExpressionAttribution::Operand(Conversion::new(
+                        ty.primitive(),
+                        promoted.primitive(),
+                    )),
+                )
             }
             ExprKind::BitNot(inner) => {
                 let ty = self.validate_expr(*inner, span, exprs)?;
                 self.require_integral(&ty, span, "unary `~`")?;
-                unary_promote(ty.primitive()).into()
+                let promoted: Type = unary_promote(ty.primitive()).into();
+                (
+                    promoted.clone(),
+                    ExpressionAttribution::Operand(Conversion::new(
+                        ty.primitive(),
+                        promoted.primitive(),
+                    )),
+                )
             }
             ExprKind::Not(inner) => {
                 let ty = self.validate_expr(*inner, span, exprs)?;
                 self.require_boolean(&ty, span, "unary `!`")?;
-                PrimitiveType::Boolean.into()
+                (
+                    PrimitiveType::Boolean.into(),
+                    ExpressionAttribution::Operand(Conversion::new(
+                        PrimitiveType::Boolean,
+                        PrimitiveType::Boolean,
+                    )),
+                )
             }
-            ExprKind::Paren(inner) => self.validate_expr(*inner, span, exprs)?,
+            ExprKind::Paren(inner) => {
+                let ty = self.validate_expr(*inner, span, exprs)?;
+                (ty, ExpressionAttribution::Leaf)
+            }
             ExprKind::Cast { ty, expr } => {
                 let source = self.validate_expr(*expr, span, exprs)?;
                 let target = ty.clone();
@@ -122,18 +148,28 @@ impl MethodAnalyzer {
                 {
                     return Err(Diagnostic::semantic(span, "invalid primitive cast"));
                 }
-                target
+                (
+                    target.clone(),
+                    ExpressionAttribution::Operand(Conversion::new(
+                        source.primitive(),
+                        target.primitive(),
+                    )),
+                )
             }
             ExprKind::Binary { op, left, right } => {
                 let left_ty = self.validate_expr(*left, span, exprs)?;
                 let right_ty = self.validate_expr(*right, span, exprs)?;
-                self.validate_binary(*op, &left_ty, &right_ty, span)?
+                let (ty, facts) = self.validate_binary(*op, left_ty, right_ty, span)?;
+                (ty, ExpressionAttribution::Binary(facts))
             }
             ExprKind::Compare { op, left, right } => {
                 let left_ty = self.validate_expr(*left, span, exprs)?;
                 let right_ty = self.validate_expr(*right, span, exprs)?;
-                self.validate_compare(*op, &left_ty, &right_ty, span)?;
-                PrimitiveType::Boolean.into()
+                let facts = self.validate_compare(*op, left_ty, right_ty, span)?;
+                (
+                    PrimitiveType::Boolean.into(),
+                    ExpressionAttribution::Binary(facts),
+                )
             }
             ExprKind::Logical { op, left, right } => {
                 let left_ty = self.validate_expr(*left, span, exprs)?;
@@ -149,26 +185,42 @@ impl MethodAnalyzer {
                 let right_ty = right_ty?;
                 self.require_boolean(&left_ty, span, "logical operator")?;
                 self.require_boolean(&right_ty, span, "logical operator")?;
-                PrimitiveType::Boolean.into()
+                (
+                    PrimitiveType::Boolean.into(),
+                    ExpressionAttribution::Binary(BinaryExpressionFacts {
+                        left: Conversion::new(PrimitiveType::Boolean, PrimitiveType::Boolean),
+                        right: Conversion::new(PrimitiveType::Boolean, PrimitiveType::Boolean),
+                        promoted_type: PrimitiveType::Boolean,
+                    }),
+                )
             }
             ExprKind::Call { target, args } => {
                 let call = self.resolve_call(*target, args, span, exprs)?;
-                let return_type = call.return_type();
+                let return_type = call.invocation().return_type().clone();
                 resolved_call = Some(call);
-                return_type
+                (return_type, ExpressionAttribution::Leaf)
             }
         };
-        let base = *self.expr_type_base.get_or_insert(expr.index());
+        let base = *self.expr_facts_base.get_or_insert(expr.index());
         let index = expr
             .index()
             .checked_sub(base)
             .expect("expression validation order crossed method boundaries");
         if self.expr_types.len() <= index {
             self.expr_types.resize_with(index + 1, || None);
+            self.expr_attributions
+                .resize(index + 1, ExpressionAttribution::Missing);
         }
         match &self.expr_types[index] {
             Some(previous) => assert_eq!(previous, &ty, "expression type changed between visits"),
             None => self.expr_types[index] = Some(ty.clone()),
+        }
+        match self.expr_attributions[index] {
+            ExpressionAttribution::Missing => self.expr_attributions[index] = attribution,
+            previous => assert_eq!(
+                previous, attribution,
+                "expression attribution changed between visits"
+            ),
         }
         if let Some(call) = resolved_call {
             if let Some((_, previous)) = self.calls.iter().find(|(id, _)| *id == expr) {
@@ -213,8 +265,8 @@ impl MethodAnalyzer {
         }
         let parameter = match argument.as_primitive() {
             Some(PrimitiveType::Byte | PrimitiveType::Short) => PrimitiveType::Int.into(),
-            Some(_) => argument,
-            None if argument.is_string() => argument,
+            Some(_) => argument.clone(),
+            None if argument.is_string() => argument.clone(),
             None => {
                 return Err(Diagnostic::unsupported_semantic(
                     span,
@@ -222,18 +274,16 @@ impl MethodAnalyzer {
                 ));
             }
         };
-        Ok(ResolvedCall::Println {
-            parameter_type: parameter,
-        })
+        Ok(ResolvedCall::println(argument, parameter))
     }
 
     fn validate_binary(
         &self,
         op: BinOp,
-        left: &Type,
-        right: &Type,
+        left: Type,
+        right: Type,
         span: Span,
-    ) -> CompileResult<Type> {
+    ) -> CompileResult<(Type, BinaryExpressionFacts)> {
         if op == BinOp::Add && (left.is_string() || right.is_string()) {
             return Err(Diagnostic::unsupported_semantic(
                 span,
@@ -244,31 +294,54 @@ impl MethodAnalyzer {
             && left.is_boolean()
             && right.is_boolean()
         {
-            return Ok(PrimitiveType::Boolean.into());
+            return Ok((
+                PrimitiveType::Boolean.into(),
+                BinaryExpressionFacts {
+                    left: Conversion::new(PrimitiveType::Boolean, PrimitiveType::Boolean),
+                    right: Conversion::new(PrimitiveType::Boolean, PrimitiveType::Boolean),
+                    promoted_type: PrimitiveType::Boolean,
+                },
+            ));
         }
         if op.is_shift() {
-            self.require_integral(left, span, "shift operator")?;
-            self.require_integral(right, span, "shift operator")?;
-            return Ok(unary_promote(left.primitive()).into());
+            self.require_integral(&left, span, "shift operator")?;
+            self.require_integral(&right, span, "shift operator")?;
+            let promoted = unary_promote(left.primitive());
+            let right_promoted = unary_promote(right.primitive());
+            return Ok((
+                promoted.into(),
+                BinaryExpressionFacts {
+                    left: Conversion::new(left.primitive(), promoted),
+                    right: Conversion::new(right.primitive(), right_promoted),
+                    promoted_type: promoted,
+                },
+            ));
         }
         if matches!(op, BinOp::And | BinOp::Or | BinOp::Xor) {
-            self.require_integral(left, span, "bitwise operator")?;
-            self.require_integral(right, span, "bitwise operator")?;
+            self.require_integral(&left, span, "bitwise operator")?;
+            self.require_integral(&right, span, "bitwise operator")?;
         } else {
-            self.require_numeric(left, span, "arithmetic operator")?;
-            self.require_numeric(right, span, "arithmetic operator")?;
+            self.require_numeric(&left, span, "arithmetic operator")?;
+            self.require_numeric(&right, span, "arithmetic operator")?;
         }
         let result = binary_promote(left.primitive(), right.primitive());
-        Ok(result.into())
+        Ok((
+            result.into(),
+            BinaryExpressionFacts {
+                left: Conversion::new(left.primitive(), result),
+                right: Conversion::new(right.primitive(), result),
+                promoted_type: result,
+            },
+        ))
     }
 
     fn validate_compare(
         &self,
         op: CmpOp,
-        left: &Type,
-        right: &Type,
+        left: Type,
+        right: Type,
         span: Span,
-    ) -> CompileResult<()> {
+    ) -> CompileResult<BinaryExpressionFacts> {
         if matches!(op, CmpOp::Eq | CmpOp::Ne) {
             if left.is_string() && right.is_string() {
                 return Err(Diagnostic::unsupported_semantic(
@@ -276,14 +349,26 @@ impl MethodAnalyzer {
                     "reference comparison is unsupported",
                 ));
             }
-            if (is_numeric(left) && is_numeric(right)) || (left.is_boolean() && right.is_boolean())
-            {
-                return Ok(());
+            if left.is_boolean() && right.is_boolean() {
+                return Ok(BinaryExpressionFacts {
+                    left: Conversion::new(PrimitiveType::Boolean, PrimitiveType::Boolean),
+                    right: Conversion::new(PrimitiveType::Boolean, PrimitiveType::Boolean),
+                    promoted_type: PrimitiveType::Boolean,
+                });
             }
-            return Err(Diagnostic::semantic(span, "invalid equality operands"));
+            if !(is_numeric(&left) && is_numeric(&right)) {
+                return Err(Diagnostic::semantic(span, "invalid equality operands"));
+            }
+        } else {
+            self.require_numeric(&left, span, "relational operator")?;
+            self.require_numeric(&right, span, "relational operator")?;
         }
-        self.require_numeric(left, span, "relational operator")?;
-        self.require_numeric(right, span, "relational operator")
+        let promoted = binary_promote(left.primitive(), right.primitive());
+        Ok(BinaryExpressionFacts {
+            left: Conversion::new(left.primitive(), promoted),
+            right: Conversion::new(right.primitive(), promoted),
+            promoted_type: promoted,
+        })
     }
 
     pub(super) fn require_assignable(
@@ -293,7 +378,7 @@ impl MethodAnalyzer {
         expr: ExprId,
         span: Span,
         exprs: &ExprArena,
-    ) -> CompileResult<()> {
+    ) -> CompileResult<Conversion> {
         if target.as_primitive().is_none() {
             return Err(Diagnostic::semantic(
                 span,
@@ -303,7 +388,7 @@ impl MethodAnalyzer {
         if is_assignment_convertible(target, source)
             || is_implicit_constant_narrowing(target, source, expr, exprs)
         {
-            return Ok(());
+            return Ok(Conversion::new(source.primitive(), target.primitive()));
         }
         Err(Diagnostic::semantic(
             span,
@@ -317,7 +402,7 @@ impl MethodAnalyzer {
         target: &Type,
         source: &Type,
         span: Span,
-    ) -> CompileResult<()> {
+    ) -> CompileResult<CompoundAssignmentFacts> {
         let valid = if op.is_shift() {
             is_integral(target) && is_integral(source)
         } else if matches!(op, BinOp::And | BinOp::Or | BinOp::Xor) {
@@ -327,7 +412,24 @@ impl MethodAnalyzer {
             is_numeric(target) && is_numeric(source)
         };
         if valid {
-            Ok(())
+            let promoted = if op.is_shift() {
+                unary_promote(target.primitive())
+            } else if target.is_boolean() {
+                PrimitiveType::Boolean
+            } else {
+                binary_promote(target.primitive(), source.primitive())
+            };
+            let right_target = if op.is_shift() {
+                unary_promote(source.primitive())
+            } else {
+                promoted
+            };
+            Ok(CompoundAssignmentFacts {
+                left: Conversion::new(target.primitive(), promoted),
+                right: Conversion::new(source.primitive(), right_target),
+                result: Conversion::new(promoted, target.primitive()),
+                promoted_type: promoted,
+            })
         } else {
             Err(Diagnostic::semantic(
                 span,

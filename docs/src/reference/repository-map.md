@@ -144,9 +144,9 @@ flowchart LR
 | `crates/njavac-compiler/src/parser.rs` | Parser cursor, compilation unit, declarations, and `parse` |
 | `crates/njavac-compiler/src/parser/expression.rs` | Prefix, primary, and precedence-climbing expression parsing |
 | `crates/njavac-compiler/src/parser/statement.rs` | Statements, branches, assignments, and inc/dec desugaring |
-| `crates/njavac-compiler/src/sema.rs` | Semantic model, class-shape validation, promotion helpers, and `analyze` |
+| `crates/njavac-compiler/src/sema.rs` | Semantic facts, class-shape validation, conversions, resolved invocations, and `analyze` |
 | `crates/njavac-compiler/src/sema/analyzer.rs` | Method scopes, local IDs, slots, definite assignment, and frame-local snapshots |
-| `crates/njavac-compiler/src/sema/analyzer/attribution.rs` | Expression validation, types, assignment checks, and call resolution |
+| `crates/njavac-compiler/src/sema/analyzer/attribution.rs` | Expression validation, promoted operands, statement conversions, and call resolution |
 | `crates/njavac-compiler/src/sema/constants.rs` | Attribution-time constant predicates, numeric comparisons, and boolean outcome flow |
 
 See [Frontend](../architecture/frontend.md) and
@@ -158,7 +158,7 @@ See [Frontend](../architecture/frontend.md) and
 | --- | --- |
 | `crates/njavac-compiler/src/codegen.rs` | `ClassPlan`, preflight orchestration, method order, `plan`, and `generate` |
 | `crates/njavac-compiler/src/codegen/preflight.rs` | Backend capability validation before emission |
-| `crates/njavac-compiler/src/codegen/constant.rs` | Lowering constants, folding, conversions, and compound deltas |
+| `crates/njavac-compiler/src/codegen/constant.rs` | Fact-driven lowering constants, folding, conversions, and compound deltas |
 | `crates/njavac-compiler/src/codegen/condition.rs` | `CondItem` and boolean provenance state |
 | `crates/njavac-compiler/src/codegen/ops.rs` | Opcode-family and conversion decisions |
 | `crates/njavac-compiler/src/codegen/stack.rs` | Primitive Java type to JVM computational type projection |

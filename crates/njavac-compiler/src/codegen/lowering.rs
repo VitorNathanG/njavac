@@ -4,23 +4,31 @@ mod emit;
 
 use crate::ast::{ExprArena, Method};
 use crate::classfile::{CodeAttribute, ConstantPool, Method as CfMethod, VerificationType};
-use crate::sema::{FrameLocal, MethodInfo};
+use crate::sema::{FrameLocal, InvocationKind, MethodInfo, ResolvedInvocation};
 use crate::span::Span;
 
 use super::assembler::Emitter;
 use super::instruction::*;
 
 /// The implicit default constructor: `aload_0; invokespecial super.<init>; return`.
-pub(super) fn gen_init(cp: &mut ConstantPool, super_class: &str, class_line: u16) -> CfMethod {
+pub(super) fn gen_init(
+    cp: &mut ConstantPool,
+    invocation: &ResolvedInvocation,
+    class_line: u16,
+) -> CfMethod {
     let mut emitter = Emitter::new();
     emitter.set_pending_line(Some(class_line));
     emitter.emit(Instruction::Simple(ALOAD_0));
-    let init_ref = cp.methodref(super_class, "<init>", "()V");
+    let init_ref = cp.methodref(
+        invocation.owner(),
+        invocation.member(),
+        invocation.descriptor(),
+    );
     emitter.emit(Instruction::Invoke {
-        opcode: INVOKESPECIAL,
+        opcode: invocation_opcode(invocation.kind()),
         index: init_ref,
-        argument_words: 0,
-        return_words: 0,
+        argument_words: invocation_argument_words(invocation),
+        return_words: invocation_return_words(invocation),
     });
     emitter.emit(Instruction::Simple(RETURN));
     let assembled = emitter.finish();
@@ -38,6 +46,25 @@ pub(super) fn gen_init(cp: &mut ConstantPool, super_class: &str, class_line: u16
             assembled.stack_frames,
         ),
     )
+}
+
+fn invocation_opcode(kind: InvocationKind) -> u8 {
+    match kind {
+        InvocationKind::Virtual => INVOKEVIRTUAL,
+        InvocationKind::Special => INVOKESPECIAL,
+    }
+}
+
+fn invocation_argument_words(invocation: &ResolvedInvocation) -> u16 {
+    invocation.parameter_types().map(|ty| ty.width()).sum()
+}
+
+fn invocation_return_words(invocation: &ResolvedInvocation) -> u16 {
+    if invocation.return_type().is_void() {
+        0
+    } else {
+        invocation.return_type().width()
+    }
 }
 
 /// Emit one method body.

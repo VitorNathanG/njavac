@@ -60,7 +60,7 @@ writing; it is not a general compilation IR.
 | Source to lexer | UTF-8 Rust string and no source identity beyond the supplied text | Tokenize bytes, preserve token spans and starting lines, decode supported literals |
 | Lexer to parser | Flat `Vec<Token>` ending in one `Eof` | Build source-faithful statement/class structure and stable expression IDs |
 | Parser to sema | One `CompilationUnit`, an append-only `ExprArena`, declaration/name spans, statement lines | Validate the supported class shape, resolve locals and calls, assign result types and verifier-local snapshots |
-| Sema to lowering | `Analysis` tied to the exact expression arena, one `MethodInfo` per accepted method | Consume local slots, resolved calls, result types, and frame-local snapshots; choose physical lowering matching pinned output |
+| Sema to lowering | `Analysis` tied to the exact expression arena, one `MethodInfo` per accepted method | Consume local slots, attributed result and conversion facts, complete resolved invocations, and frame-local snapshots; choose physical lowering matching pinned output |
 | Lowering to assembler | Chosen instruction sequence and forms, label operations, source-line marks, and requested frame states | Store symbolic records, allocate stable anchors, account for stack words, consume pending lines, compact supported gotos, assign PCs once, resolve metadata, and encode instructions |
 | Assembler to class-file writer | Final code bytes, `max_stack`, lines, and full frame snapshots | Select attribute encodings, complete ordered constant interning, and serialize the class |
 
@@ -139,8 +139,9 @@ The current boundaries are useful but incomplete:
 
 - Most expression nodes have an `ExprId` but no expression span. Recursive
   semantic errors often use the enclosing statement span.
-- Sema records expression result types, but not complete promoted-operand or
-  conversion sequences. Lowering currently recomputes those facts.
+- Attribution does not yet retain strict Java constant values. Lowering evaluates
+  the constant subtrees needed by its javac-shaped physical policies while using
+  sema-selected types and conversions.
 - `Emitter` tracks only operand-stack depth in words, not typed stack values or
   full control-flow state.
 - The class-file model is intentionally closed over the four attributes and

@@ -75,7 +75,7 @@ fn preflight_value(
     info: &MethodInfo,
     exprs: &ExprArena,
 ) -> CompileResult<()> {
-    if matches!(&exprs[expr], ExprKind::StringLit(_)) || fold(exprs, expr).is_some() {
+    if matches!(&exprs[expr], ExprKind::StringLit(_)) || fold(info, exprs, expr).is_some() {
         return Ok(());
     }
     match &exprs[expr] {
@@ -129,7 +129,7 @@ fn preflight_cond(
     info: &MethodInfo,
     exprs: &ExprArena,
 ) -> CompileResult<()> {
-    if lowering_const(exprs, expr).is_some() {
+    if lowering_const(info, exprs, expr).is_some() {
         return Ok(());
     }
     match &exprs[expr] {
@@ -145,7 +145,7 @@ fn preflight_cond(
         }
         ExprKind::Logical { op, left, right } => {
             preflight_cond(*left, base_live, span, info, exprs)?;
-            let left_decides = fold(exprs, *left).is_some_and(|value| match op {
+            let left_decides = fold(info, exprs, *left).is_some_and(|value| match op {
                 LogOp::And => to_i32(value) == 0,
                 LogOp::Or => to_i32(value) != 0,
             });

@@ -289,6 +289,10 @@ impl ExprArena {
     pub(crate) fn identity(&self) -> (usize, usize) {
         (self.nodes.as_ptr() as usize, self.nodes.len())
     }
+
+    pub(crate) fn len(&self) -> usize {
+        self.nodes.len()
+    }
 }
 
 impl std::ops::Index<ExprId> for ExprArena {
@@ -409,8 +413,8 @@ pub enum BinOp {
 }
 
 impl BinOp {
-    /// Whether this is a shift operator. Shifts are special: the right operand is
-    /// always an `int` (never widened to the left operand's type).
+    /// Whether this is a shift operator. Shifts promote each operand independently;
+    /// lowering adapts a promoted `long` distance to the JVM's `int` stack input.
     pub fn is_shift(self) -> bool {
         matches!(self, BinOp::Shl | BinOp::Shr | BinOp::UShr)
     }

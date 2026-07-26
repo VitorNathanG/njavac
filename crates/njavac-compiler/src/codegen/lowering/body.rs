@@ -1,11 +1,11 @@
-use crate::ast::{BinOp, ExprId, ExprKind, Name, PrimitiveType, Stmt, StmtKind, Type};
-use crate::sema::{self, ResolvedCall};
+use crate::ast::{BinOp, ExprId, ExprKind, Name, PrimitiveType, Stmt, StmtKind};
+use crate::sema::{ArgumentConversion, Conversion};
 
 use super::super::constant::*;
 use super::super::instruction::*;
 use super::super::ops::*;
 use super::super::stack::StackTy;
-use super::Gen;
+use super::{Gen, invocation_argument_words, invocation_opcode, invocation_return_words};
 
 impl Gen<'_> {
     /// Emit one statement. Each statement starts with an empty operand stack; a
@@ -32,12 +32,12 @@ impl Gen<'_> {
             match &stmt.kind {
                 StmtKind::LocalDecl { name, init, .. } => {
                     if let Some(init) = init {
-                        self.store_to(name, *init);
+                        self.store_to(stmt.span, name, *init);
                     }
                 }
-                StmtKind::Assign { name, value } => self.store_to(name, *value),
+                StmtKind::Assign { name, value } => self.store_to(stmt.span, name, *value),
                 StmtKind::CompoundAssign { name, op, value } => {
-                    self.gen_compound(name, *op, *value)
+                    self.gen_compound(stmt.span, name, *op, *value)
                 }
                 StmtKind::Expr(expr) => self.gen_expr_stmt(*expr),
                 StmtKind::If { .. } => unreachable!("handled above"),
@@ -51,9 +51,9 @@ impl Gen<'_> {
     fn gen_expr_stmt(&mut self, expr: ExprId) {
         match &self.exprs[expr] {
             ExprKind::Call { args, .. } => {
-                let result = self.gen_call(expr, args);
+                self.gen_call(expr, args);
                 assert!(
-                    result.is_void(),
+                    self.info.call(expr).invocation().return_type().is_void(),
                     "value-returning expression statement is unsupported"
                 );
             }
@@ -61,78 +61,64 @@ impl Gen<'_> {
         }
     }
 
-    fn gen_call(&mut self, expr: ExprId, args: &crate::ast::CallArgs) -> Type {
-        let call = self.info.call(expr).clone();
-        match call {
-            ResolvedCall::Println { parameter_type } => {
-                let field = self
-                    .cp
-                    .fieldref("java/lang/System", "out", "Ljava/io/PrintStream;");
-                self.emitter.emit(Instruction::Field {
-                    opcode: GETSTATIC,
-                    index: field,
-                    push_words: 1,
-                });
-                assert_eq!(args.len(), 1, "resolved call arity changed");
-                for arg in args.iter() {
-                    self.gen_value(arg);
-                }
-                let descriptor = match parameter_type.as_primitive() {
-                    Some(PrimitiveType::Int) => "(I)V",
-                    Some(PrimitiveType::Long) => "(J)V",
-                    Some(PrimitiveType::Float) => "(F)V",
-                    Some(PrimitiveType::Double) => "(D)V",
-                    Some(PrimitiveType::Char) => "(C)V",
-                    Some(PrimitiveType::Boolean) => "(Z)V",
-                    Some(PrimitiveType::Byte | PrimitiveType::Short) => {
-                        unreachable!("sema did not select println(int)")
-                    }
-                    None if parameter_type.is_string() => "(Ljava/lang/String;)V",
-                    None => unreachable!("unsupported resolved println parameter"),
-                };
-                let method = self
-                    .cp
-                    .methodref("java/io/PrintStream", "println", descriptor);
-                self.emitter.emit(Instruction::Invoke {
-                    opcode: INVOKEVIRTUAL,
-                    index: method,
-                    argument_words: parameter_type.width(),
-                    return_words: 0,
-                });
-                Type::Void
+    fn gen_call(&mut self, expr: ExprId, args: &crate::ast::CallArgs) {
+        let receiver = self.info.call(expr).receiver();
+        let field = self
+            .cp
+            .fieldref(receiver.owner(), receiver.member(), receiver.descriptor());
+        self.emitter.emit(Instruction::Field {
+            opcode: GETSTATIC,
+            index: field,
+            push_words: receiver.ty().width(),
+        });
+        assert_eq!(args.len(), 1, "resolved call arity changed");
+        let argument = args.first.expect("resolved call lost its argument");
+        let conversion = self.info.call(expr).argument_conversion().clone();
+        match &conversion {
+            ArgumentConversion::Primitive(conversion) => {
+                self.gen_converted_operand(argument, *conversion);
             }
+            ArgumentConversion::IdentityReference => self.gen_value(argument),
         }
+        let invocation = self.info.call(expr).invocation();
+        let method = self.cp.methodref(
+            invocation.owner(),
+            invocation.member(),
+            invocation.descriptor(),
+        );
+        self.emitter.emit(Instruction::Invoke {
+            opcode: invocation_opcode(invocation.kind()),
+            index: method,
+            argument_words: invocation_argument_words(invocation),
+            return_words: invocation_return_words(invocation),
+        });
     }
 
     /// Assign `value` into local `name`, coercing to the local's declared type.
-    fn store_to(&mut self, name: &Name, value: ExprId) {
+    fn store_to(&mut self, span: crate::span::Span, name: &Name, value: ExprId) {
         let target = self.info.ty(name);
         let slot = self.info.slot(name);
-        self.gen_coerced(value, target);
+        let conversion = self.info.assignment_conversion(span);
+        assert_eq!(conversion.target(), target);
+        self.gen_assignment_value(value, conversion);
         self.emit_store(slot, target);
     }
 
     /// Compound assignment `name op= value` (also `++`/`--`, which arrive as
     /// `op ∈ {Add,Sub}` with `value == 1`).
-    fn gen_compound(&mut self, name: &Name, op: BinOp, value: ExprId) {
+    fn gen_compound(&mut self, span: crate::span::Span, name: &Name, op: BinOp, value: ExprId) {
         let target = self.info.ty(name);
         let slot = self.info.slot(name);
+        let facts = self.info.compound_assignment(span);
+        let p = facts.promoted_type();
 
         // iinc fast path: an `int` target, `+=`/`-=`, an int-family constant delta
         // that keeps the expression in `int`, and a slot/delta that fits.
         if target == PrimitiveType::Int
             && matches!(op, BinOp::Add | BinOp::Sub)
-            && matches!(
-                sema::type_of(value, self.info).as_primitive(),
-                Some(
-                    PrimitiveType::Int
-                        | PrimitiveType::Byte
-                        | PrimitiveType::Short
-                        | PrimitiveType::Char
-                )
-            )
+            && p == PrimitiveType::Int
         {
-            if let Some(c) = fold(self.exprs, value) {
+            if let Some(c) = fold(self.info, self.exprs, value) {
                 let k = to_i32(c);
                 let delta = if op == BinOp::Add {
                     k
@@ -169,17 +155,12 @@ impl Gen<'_> {
 
         // General form: name = (target)(name op value), computed in the promoted
         // type `p`, then narrowed back to `target`.
-        let p = if op.is_shift() {
-            sema::unary_promote(target)
-        } else {
-            sema::binary_promote(target, sema::type_of(value, self.info).primitive())
-        };
         self.emit_load(slot, target);
-        self.emit_convert(target, p);
+        self.emit_conversion(facts.left());
         if op.is_shift() {
-            self.gen_shift_distance(value);
+            self.gen_shift_distance(value, facts.right());
             self.emit_shift(p, op);
-        } else if let Some(delta) = int_additive_const_delta(self.exprs, op, p, value) {
+        } else if let Some(delta) = int_additive_const_delta(self.info, self.exprs, op, p, value) {
             // javac normalizes an additive *constant* on an int-family target to a
             // non-negative magnitude, choosing the operator by the delta's sign — so
             // `char v -= -100` is `bipush 100; iadd` (then i2c), never `bipush -100;
@@ -189,10 +170,10 @@ impl Gen<'_> {
             self.emit_int_const(mag);
             self.emit_op(if add { IADD } else { ISUB });
         } else {
-            self.gen_promoted_operand(value, p);
+            self.gen_converted_operand(value, facts.right());
             self.emit_binop(p, op);
         }
-        self.emit_convert(p, target);
+        self.emit_conversion(facts.result());
         self.emit_store(slot, target);
     }
 
@@ -201,87 +182,86 @@ impl Gen<'_> {
     /// Emit `value` coerced to `target` (assignment / initializer context): a
     /// constant is folded straight to a `target`-typed constant (no conversion
     /// opcode); a non-constant is emitted then widened.
-    fn gen_coerced(&mut self, value: ExprId, target: PrimitiveType) {
-        if target == PrimitiveType::Boolean && sema::type_of(value, self.info).is_boolean() {
+    fn gen_assignment_value(&mut self, value: ExprId, conversion: Conversion) {
+        let target = conversion.target();
+        if target == PrimitiveType::Boolean && conversion.source() == PrimitiveType::Boolean {
             self.gen_bool_value(value);
             return;
         }
-        if let Some(c) = fold(self.exprs, value) {
+        if let Some(c) = fold(self.info, self.exprs, value) {
             self.load_const(const_convert(c, target), target);
         } else {
-            let s = self.gen_nonconst(value);
-            self.emit_convert(s, target);
+            self.gen_nonconst(value);
+            self.emit_conversion(conversion);
         }
     }
 
-    /// Emit `expr` leaving its natural-typed value on the stack; returns the type.
-    pub(super) fn gen_value(&mut self, expr: ExprId) -> Type {
+    /// Emit `expr` leaving its attributed natural-typed value on the stack.
+    pub(super) fn gen_value(&mut self, expr: ExprId) {
         // Value-mode parentheses are transparent. Handle them before the
         // primitive-only path so a parenthesized String literal keeps its class
         // type instead of being projected to `PrimitiveType`.
         if let ExprKind::Paren(inner) = &self.exprs[expr] {
-            return self.gen_value(*inner);
+            self.gen_value(*inner);
+            return;
         }
         // A string literal is the one non-numeric value form (only ever a
         // `println` argument); it loads via `ldc` of a `String` constant.
         if let ExprKind::StringLit(s) = &self.exprs[expr] {
             let idx = self.cp.string(s);
             self.emit_ldc(idx);
-            return Type::string();
+            return;
         }
-        if let Some(c) = fold(self.exprs, expr) {
-            let t = sema::type_of(expr, self.info);
+        if let Some(c) = fold(self.info, self.exprs, expr) {
+            let t = self.info.expr_type(expr);
             let primitive = t.primitive();
             self.load_const(const_convert(c, primitive), primitive);
-            t.clone()
         } else {
-            self.gen_nonconst(expr).into()
+            self.gen_nonconst(expr);
         }
     }
 
-    /// Emit `expr` as an operand of a binary op whose promoted type is `p`,
-    /// widening to `p`. A constant is loaded already in `p`; a non-constant is
-    /// emitted in its own type then converted.
-    pub(super) fn gen_promoted_operand(&mut self, expr: ExprId, p: PrimitiveType) {
-        if let Some(c) = fold(self.exprs, expr) {
-            self.load_const(const_convert(c, p), p);
+    /// Emit an expression through the conversion selected by attribution. A
+    /// constant is loaded directly in the target type; runtime values retain the
+    /// lowering-owned JVM conversion sequence.
+    pub(super) fn gen_converted_operand(&mut self, expr: ExprId, conversion: Conversion) {
+        let target = conversion.target();
+        if let Some(c) = fold(self.info, self.exprs, expr) {
+            self.load_const(const_convert(c, target), target);
         } else {
-            let s = self.gen_nonconst(expr);
-            self.emit_convert(s, p);
+            self.gen_nonconst(expr);
+            self.emit_conversion(conversion);
         }
     }
 
-    /// Emit a non-constant expression, returning its static type.
-    fn gen_nonconst(&mut self, expr: ExprId) -> PrimitiveType {
+    /// Emit a non-constant expression in its attributed static type.
+    fn gen_nonconst(&mut self, expr: ExprId) {
         let exprs = self.exprs;
         match &exprs[expr] {
             ExprKind::Name(n) => {
                 let ty = self.info.ty(n);
                 self.emit_load(self.info.slot(n), ty);
-                ty
             }
             ExprKind::Neg(e) => {
-                self.gen_value(*e);
-                let p = sema::unary_promote(sema::type_of(*e, self.info).primitive());
+                let conversion = self.info.operand_conversion(expr);
+                self.gen_converted_operand(*e, conversion);
+                let p = conversion.target();
                 self.emit_op(neg_op(p.stack()));
-                p
             }
             ExprKind::BitNot(e) => {
-                self.gen_value(*e);
-                let p = sema::unary_promote(sema::type_of(*e, self.info).primitive());
+                let conversion = self.info.operand_conversion(expr);
+                self.gen_converted_operand(*e, conversion);
+                let p = conversion.target();
                 self.emit_bitnot(p);
-                p
             }
-            ExprKind::Paren(e) => self.gen_value(*e).primitive(),
-            ExprKind::Cast { ty, expr } => {
-                let s = self.gen_value(*expr).primitive();
-                let target = ty.primitive();
-                self.emit_convert(s, target);
-                target
+            ExprKind::Paren(e) => self.gen_value(*e),
+            ExprKind::Cast { expr: inner, .. } => {
+                let conversion = self.info.operand_conversion(expr);
+                self.gen_converted_operand(*inner, conversion);
             }
-            ExprKind::Binary { op, left, right } => self.gen_binary(*op, *left, *right),
+            ExprKind::Binary { op, left, right } => self.gen_binary(expr, *op, *left, *right),
             ExprKind::Compare { .. } | ExprKind::Not(_) | ExprKind::Logical { .. } => {
-                self.gen_bool_value(expr)
+                self.gen_bool_value(expr);
             }
             other => panic!("not a value expression: {other:?}"),
         }
@@ -291,44 +271,37 @@ impl Gen<'_> {
     /// consumes as an `int`. javac narrows a *constant* distance to an int constant at
     /// compile time (`x << 40L` → `bipush 40`, not `ldc2_w 40l; l2i`); only a
     /// non-constant `long` distance keeps the runtime `l2i`.
-    fn gen_shift_distance(&mut self, right: ExprId) {
-        if let Some(c) = fold(self.exprs, right) {
+    fn gen_shift_distance(&mut self, right: ExprId, conversion: Conversion) {
+        if let Some(c) = fold(self.info, self.exprs, right) {
             self.emit_int_const(to_i32(c)); // (int) narrowing of the constant
         } else {
-            let at = self.gen_value(right);
-            if at.primitive().stack() == StackTy::Long {
+            self.gen_converted_operand(right, conversion);
+            if conversion.target().stack() == StackTy::Long {
                 self.emit_op(L2I);
             }
         }
     }
 
-    fn gen_binary(&mut self, op: BinOp, left: ExprId, right: ExprId) -> PrimitiveType {
-        let lt = sema::type_of(left, self.info).primitive();
-        let rt = sema::type_of(right, self.info).primitive();
+    fn gen_binary(&mut self, expr: ExprId, op: BinOp, left: ExprId, right: ExprId) {
+        let facts = self.info.binary(expr);
+        let p = facts.promoted_type();
 
         // `&`/`|`/`^` on two booleans: int opcode, boolean result.
-        if matches!(op, BinOp::And | BinOp::Or | BinOp::Xor)
-            && lt == PrimitiveType::Boolean
-            && rt == PrimitiveType::Boolean
-        {
-            self.gen_value(left);
-            self.gen_value(right);
+        if matches!(op, BinOp::And | BinOp::Or | BinOp::Xor) && p == PrimitiveType::Boolean {
+            self.gen_converted_operand(left, facts.left());
+            self.gen_converted_operand(right, facts.right());
             self.emit_binop(PrimitiveType::Int, op);
-            return PrimitiveType::Boolean;
+            return;
         }
 
         if op.is_shift() {
-            let result = sema::unary_promote(lt);
-            self.gen_promoted_operand(left, result);
-            self.gen_shift_distance(right);
-            self.emit_shift(result, op);
-            result
+            self.gen_converted_operand(left, facts.left());
+            self.gen_shift_distance(right, facts.right());
+            self.emit_shift(p, op);
         } else {
-            let p = sema::binary_promote(lt, rt);
-            self.gen_promoted_operand(left, p);
-            self.gen_promoted_operand(right, p);
+            self.gen_converted_operand(left, facts.left());
+            self.gen_converted_operand(right, facts.right());
             self.emit_binop(p, op);
-            p
         }
     }
 }

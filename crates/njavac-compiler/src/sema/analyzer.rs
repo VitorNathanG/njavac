@@ -1,14 +1,17 @@
 mod attribution;
 
 use crate::ast::{
-    BranchBody, ExprArena, ExprId, ExprKind, Method, Name, PrimitiveType, Stmt, StmtKind, Type,
+    BranchBody, ExprArena, ExprKind, Method, Name, PrimitiveType, Stmt, StmtKind, Type,
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::span::Span;
 
 use super::constants::boolean_flow;
-use super::{FrameLocal, LocalId, LocalInfo, MethodInfo, ResolvedCall, StmtFrameLocals};
+use super::{
+    ExpressionAttribution, FrameLocal, LocalId, LocalInfo, MethodInfo, ResolvedCall,
+    StmtAttribution, StmtFrameLocals,
+};
 
 pub(super) fn analyze_method(method: &Method, exprs: &ExprArena) -> CompileResult<MethodInfo> {
     let mut frame_locals = Vec::with_capacity(method.body.len() + 2);
@@ -24,8 +27,9 @@ pub(super) fn analyze_method(method: &Method, exprs: &ExprArena) -> CompileResul
         assigned: FxHashSet::default(),
         reachable: true,
         frame_locals,
-        expr_type_base: None,
-        expr_types: Vec::new(),
+        expr_facts_base: None,
+        expr_types: Vec::with_capacity(exprs.len()),
+        expr_attributions: Vec::with_capacity(exprs.len()),
         calls: Vec::new(),
         current_frame_locals: 0,
         next_slot: 0,
@@ -49,8 +53,9 @@ pub(super) fn analyze_method(method: &Method, exprs: &ExprArena) -> CompileResul
         frame_locals: analyzer.frame_locals,
         entry_frame_locals,
         stmt_frame_locals: analyzer.stmt_frame_locals,
-        expr_type_base: analyzer.expr_type_base,
+        expr_facts_base: analyzer.expr_facts_base,
         expr_types: analyzer.expr_types,
+        expr_attributions: analyzer.expr_attributions,
         calls: analyzer.calls,
         max_locals: analyzer.max_locals,
     })
@@ -74,9 +79,10 @@ struct MethodAnalyzer {
     /// Arena of immutable snapshots, extended only when `assigned` changes.
     frame_locals: Vec<Vec<FrameLocal>>,
     current_frame_locals: usize,
-    expr_type_base: Option<usize>,
+    expr_facts_base: Option<usize>,
     expr_types: Vec<Option<Type>>,
-    calls: Vec<(ExprId, ResolvedCall)>,
+    expr_attributions: Vec<ExpressionAttribution>,
+    calls: Vec<(crate::ast::ExprId, ResolvedCall)>,
     next_slot: u16,
     max_locals: u16,
 }
@@ -271,7 +277,7 @@ impl MethodAnalyzer {
         exprs: &ExprArena,
     ) -> CompileResult<()> {
         let entry = self.current_frame_locals;
-        match &stmt.kind {
+        let attribution = match &stmt.kind {
             StmtKind::LocalDecl { ty, name, init } => {
                 if in_branch {
                     return Err(Diagnostic::unsupported_semantic(
@@ -283,22 +289,29 @@ impl MethodAnalyzer {
                 let id = self.declare(name, target.clone())?;
                 if let Some(init) = init {
                     let source = self.validate_expr(*init, stmt.span, exprs)?;
-                    self.require_assignable(&target, &source, *init, stmt.span, exprs)?;
+                    let conversion =
+                        self.require_assignable(&target, &source, *init, stmt.span, exprs)?;
                     self.mark_assigned(id);
+                    StmtAttribution::Assignment(conversion)
+                } else {
+                    StmtAttribution::None
                 }
             }
             StmtKind::Assign { name, value } => {
                 let id = self.resolve(name)?;
                 let target = self.local_type(id);
                 let source = self.validate_expr(*value, stmt.span, exprs)?;
-                self.require_assignable(&target, &source, *value, stmt.span, exprs)?;
+                let conversion =
+                    self.require_assignable(&target, &source, *value, stmt.span, exprs)?;
                 self.mark_assigned(id);
+                StmtAttribution::Assignment(conversion)
             }
             StmtKind::CompoundAssign { name, op, value } => {
                 let (id, target) = self.read_local(name)?;
                 let source = self.validate_expr(*value, stmt.span, exprs)?;
-                self.require_compound(*op, &target, &source, stmt.span)?;
+                let facts = self.require_compound(*op, &target, &source, stmt.span)?;
                 self.mark_assigned(id);
+                StmtAttribution::Compound(facts)
             }
             StmtKind::Expr(expr) => {
                 if !matches!(&exprs[*expr], ExprKind::Call { .. }) {
@@ -312,6 +325,7 @@ impl MethodAnalyzer {
                     ty.is_void(),
                     "supported expression statement returns a value"
                 );
+                StmtAttribution::None
             }
             StmtKind::If {
                 cond,
@@ -359,13 +373,15 @@ impl MethodAnalyzer {
                         }
                     }
                 }
+                StmtAttribution::None
             }
-        }
+        };
         let previous = self.stmt_frame_locals.insert(
             stmt.span,
             StmtFrameLocals {
                 entry,
                 exit: self.current_frame_locals,
+                attribution,
             },
         );
         assert!(
