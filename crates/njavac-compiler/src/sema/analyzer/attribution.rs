@@ -2,7 +2,7 @@ use crate::ast::{BinOp, CallArgs, CmpOp, ExprArena, ExprId, ExprKind, LogOp, Pri
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::span::Span;
 
-use super::super::constants::{boolean_flow, is_constant_expression};
+use super::super::constants::{NumericConst, boolean_flow, eval_numeric_constant};
 use super::super::{ResolvedCall, binary_promote, unary_promote};
 use super::MethodAnalyzer;
 
@@ -29,6 +29,41 @@ fn is_assignment_convertible(target: &Type, source: &Type) -> bool {
                 | (Long, Float | Double)
                 | (Float, Double)
         )
+}
+
+/// Accept Java's implicit constant narrowing only when attribution can evaluate
+/// an int-family constant and its value fits the target. Explicit casts and
+/// compound assignments use separate rules. The
+/// `implicit_constant_narrowing_checks_folded_range` regression and scheduled
+/// `implicit-narrowing-range` case pin the six target boundaries and folding.
+fn is_implicit_constant_narrowing(
+    target: &Type,
+    source: &Type,
+    expr: ExprId,
+    exprs: &ExprArena,
+) -> bool {
+    let Some(target) = target.as_primitive() else {
+        return false;
+    };
+    if !matches!(
+        source.as_primitive(),
+        Some(PrimitiveType::Int | PrimitiveType::Byte | PrimitiveType::Short | PrimitiveType::Char)
+    ) {
+        return false;
+    }
+    let Some(NumericConst::Int(value)) = eval_numeric_constant(exprs, expr) else {
+        return false;
+    };
+    match target {
+        PrimitiveType::Byte => i8::try_from(value).is_ok(),
+        PrimitiveType::Short => i16::try_from(value).is_ok(),
+        PrimitiveType::Char => u16::try_from(value).is_ok(),
+        PrimitiveType::Boolean
+        | PrimitiveType::Int
+        | PrimitiveType::Long
+        | PrimitiveType::Float
+        | PrimitiveType::Double => false,
+    }
 }
 
 impl MethodAnalyzer {
@@ -266,17 +301,7 @@ impl MethodAnalyzer {
             ));
         }
         if is_assignment_convertible(target, source)
-            || (is_integral(target)
-                && matches!(
-                    source.as_primitive(),
-                    Some(
-                        PrimitiveType::Int
-                            | PrimitiveType::Byte
-                            | PrimitiveType::Short
-                            | PrimitiveType::Char
-                    )
-                )
-                && is_constant_expression(exprs, expr))
+            || is_implicit_constant_narrowing(target, source, expr, exprs)
         {
             return Ok(());
         }

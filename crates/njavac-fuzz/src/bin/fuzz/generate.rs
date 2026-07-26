@@ -1,6 +1,7 @@
 mod expression;
 mod line_terminators;
 mod long_branch;
+mod narrowing;
 mod statement;
 mod zero_divisor;
 
@@ -10,6 +11,7 @@ pub(super) fn scheduled(index: u64) -> Option<Prog> {
     long_branch::scheduled(index)
         .or_else(|| line_terminators::scheduled(index))
         .or_else(|| zero_divisor::scheduled(index))
+        .or_else(|| narrowing::scheduled(index))
 }
 
 // SplitMix64 is deterministic, seeded, dependency-free, and rung-invariant.
@@ -97,13 +99,18 @@ mod tests {
         assert_eq!(scheduled(3).unwrap().kind, CaseKind::MixedLineTerminators);
         assert_eq!(scheduled(4).unwrap().kind, CaseKind::IntegralZeroLiteral);
         assert_eq!(scheduled(5).unwrap().kind, CaseKind::IntegralZeroLocal);
-        assert!(scheduled(6).is_none());
+        assert_eq!(scheduled(6).unwrap().kind, CaseKind::ImplicitNarrowingRange);
+        assert!(scheduled(7).is_none());
         for index in 0..6 {
             assert_eq!(
                 scheduled(index).unwrap().kind.expectation(),
                 CaseExpectation::Accepted
             );
         }
+        assert_eq!(
+            scheduled(6).unwrap().kind.expectation(),
+            CaseExpectation::RejectedWith(njavac::diagnostic::DiagnosticCode::SemanticError)
+        );
         assert_eq!(CaseKind::Random.expectation(), CaseExpectation::Accepted);
     }
 

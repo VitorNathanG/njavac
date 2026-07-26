@@ -192,14 +192,15 @@ pub(super) enum CaseKind {
     MixedLineTerminators,
     IntegralZeroLiteral,
     IntegralZeroLocal,
+    ImplicitNarrowingRange,
 }
 
 /// The result a generated case requires from the reference and candidate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CaseExpectation {
     Accepted,
-    /// No generated random or scheduled case currently uses this expectation;
-    /// the live javac-task isolation self-test does.
+    /// Scheduled rejection cases and the live javac-task isolation self-test use
+    /// this expectation.
     RejectedWith(DiagnosticCode),
 }
 
@@ -244,6 +245,7 @@ impl CaseKind {
             CaseKind::MixedLineTerminators => "mixed-line-terminators",
             CaseKind::IntegralZeroLiteral => "integral-zero-literal",
             CaseKind::IntegralZeroLocal => "integral-zero-local",
+            CaseKind::ImplicitNarrowingRange => "implicit-narrowing-range",
         }
     }
 
@@ -256,6 +258,9 @@ impl CaseKind {
             | CaseKind::MixedLineTerminators
             | CaseKind::IntegralZeroLiteral
             | CaseKind::IntegralZeroLocal => CaseExpectation::Accepted,
+            CaseKind::ImplicitNarrowingRange => {
+                CaseExpectation::RejectedWith(DiagnosticCode::SemanticError)
+            }
         }
     }
 }

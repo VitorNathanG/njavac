@@ -106,32 +106,6 @@ fn eval_boolean_constant(exprs: &ExprArena, expr: ExprId) -> Option<bool> {
     })
 }
 
-/// A syntax-only approximation used for assignment conversion. It recognizes the
-/// constant-expression shape but does not prove that a folded value fits a narrow
-/// assignment target; callers must not treat it as a complete JLS range check.
-pub(super) fn is_constant_expression(exprs: &ExprArena, expr: ExprId) -> bool {
-    match &exprs[expr] {
-        ExprKind::IntLit(_)
-        | ExprKind::LongLit(_)
-        | ExprKind::FloatLit(_)
-        | ExprKind::DoubleLit(_)
-        | ExprKind::BoolLit(_)
-        | ExprKind::CharLit(_)
-        | ExprKind::StringLit(_) => true,
-        ExprKind::Neg(inner)
-        | ExprKind::BitNot(inner)
-        | ExprKind::Not(inner)
-        | ExprKind::Paren(inner) => is_constant_expression(exprs, *inner),
-        ExprKind::Cast { expr, .. } => is_constant_expression(exprs, *expr),
-        ExprKind::Binary { left, right, .. }
-        | ExprKind::Compare { left, right, .. }
-        | ExprKind::Logical { left, right, .. } => {
-            is_constant_expression(exprs, *left) && is_constant_expression(exprs, *right)
-        }
-        ExprKind::Name(_) | ExprKind::Select { .. } | ExprKind::Call { .. } => false,
-    }
-}
-
 /// Numeric constant evaluation used by attribution-time constant comparisons and
 /// boolean outcome flow. Integral division or remainder by zero is unavailable
 /// rather than evaluated because it completes abruptly at runtime.

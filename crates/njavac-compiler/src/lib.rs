@@ -203,4 +203,31 @@ mod tests {
             DiagnosticCode::SemanticError,
         );
     }
+
+    #[test]
+    fn implicit_constant_narrowing_checks_folded_range() {
+        let accepted = "public class X { public static void main(String[] args) { byte byteLow = -128; byte byteHigh = 127; short shortLow = -32768; short shortHigh = 32767; char charLow = 0; char charHigh = 65535; byte folded = 64 + 63; char byteToChar = (byte) 1; byte shortToByte = (short) 1; byte charToByte = 'a'; short charToShort = 'a'; char shortToChar = (short) 1; byte explicit = (byte) 128; explicit += 1; } }";
+        assert!(compile(accepted, "X.java").is_ok());
+
+        for statement in [
+            "byte value = -129;",
+            "byte value = 128;",
+            "short value = -32769;",
+            "short value = 32768;",
+            "char value = -1;",
+            "char value = 65536;",
+            "byte value = 64 + 64;",
+            "byte value; value = 128;",
+            "byte value = (int) (1L >>> 1L);",
+        ] {
+            let source = format!(
+                "public class X {{ public static void main(String[] args) {{ {statement} }} }}"
+            );
+            assert_eq!(
+                compile(&source, "X.java").unwrap_err().code,
+                DiagnosticCode::SemanticError,
+                "accepted {statement}"
+            );
+        }
+    }
 }

@@ -40,13 +40,14 @@ flowchart TD
     Same -->|No| Behavior[Hard behavioral finding]
 ```
 
-Every case declares an acceptance or exact-diagnostic rejection expectation. All
-current random and scheduled cases declare acceptance; the rejection path is
-dormant until a named scheduled case uses it. For an acceptance-expected random
-case, javac rejection is generator-invalid telemetry. For an acceptance-expected
-scheduled case, rejection means guaranteed coverage failed and is hard. A
-rejection-expected case passes only when javac rejects and njavac returns the
-declared exact [`DiagnosticCode`](../reference/diagnostics.md#codes-and-classification).
+Every case declares an acceptance or exact-diagnostic rejection expectation.
+Random cases and the first six scheduled cases declare acceptance. The implicit
+narrowing range case declares exact `NJS0001` rejection. For an
+acceptance-expected random case, javac rejection is generator-invalid telemetry.
+For an acceptance-expected scheduled case, rejection means guaranteed coverage
+failed and is hard. A rejection-expected case passes only when javac rejects and
+njavac returns the declared exact
+[`DiagnosticCode`](../reference/diagnostics.md#codes-and-classification).
 Matching does not use the broad error kind, message, or span. Javac acceptance,
 njavac class bytes, another diagnostic code, or a panic is a hard expectation
 finding. No rejection-expected outcome enters byte diffing or observation.
@@ -122,9 +123,9 @@ compiler-finding bundle.
 `tools/FuzzJavac.java` is source-launched once by the configured Java runtime. It
 keeps one JVM hot, receives framed source strings over a pipe, and returns class
 bytes from an in-memory file manager. It writes neither source nor class files to
-disk. Each request is one model-selected javac task. Current generated random and
-scheduled cases all expect acceptance, so an ordinary outer batch remains one
-accepted task; the fixed self-test also exercises a singleton expected rejection.
+disk. Each request is one model-selected javac task. Generated random cases expect
+acceptance. The implicit narrowing range case and the fixed self-test each
+exercise a singleton expected rejection between accepted tasks.
 
 The class name, virtual `<Class>.java` filename, and njavac `source_file` argument
 come from one generator naming chokepoint. That invariant matters because the
@@ -222,8 +223,7 @@ reads confined to dead `&&`/`||` operands. These scenarios are appended after
 ordinary random statements and leave every new local assigned after its final
 observed read.
 
-The first six generated indices are a stable scheduled prefix. Every current case
-declares an acceptance expectation:
+The first seven generated indices are a stable scheduled prefix:
 
 | Index | Scenario | Exact fixture |
 | --- | --- | --- |
@@ -233,22 +233,24 @@ declares an acceptance expectation:
 | `3` | LF, bare CR, and CRLF source lines plus `//` termination | `fixtures/basics/MixedLineTerminators.java` |
 | `4` | Literal integral division by zero remains a runtime operation | `fixtures/operators/IntegralZeroLiteral.java` |
 | `5` | Local-left integral remainder by a folded zero remains a runtime operation | `fixtures/operators/IntegralZeroLocal.java` |
+| `6` | Folded implicit narrowing outside the `byte` range is rejected with exact `NJS0001` | Rejection regression `implicit_constant_narrowing_checks_folded_range` |
 
-All six cases use the typed model. The first three use the normal renderer and
+All seven cases use the typed model. The first three use the normal renderer and
 intentionally exceed the random generator's usual method size and local count;
 their source shape and byte-count arithmetic live in
 `crates/njavac-fuzz/src/bin/fuzz/generate/long_branch.rs`. The fourth uses the
 explicit source-layout renderer selected by
-`crates/njavac-fuzz/src/bin/fuzz/generate/line_terminators.rs`. The final two use
-the normal renderer and are defined in `generate/zero_divisor.rs`. `CaseKind` in
-`model.rs` carries guaranteed-coverage classification and the declared expectation
-through the run policy and worker verifier. The fixtures remain the exact
-regression authority, while the
-scheduled cases routinely exercise the corresponding compiler decisions. Unit
+`crates/njavac-fuzz/src/bin/fuzz/generate/line_terminators.rs`. The fifth and sixth
+use the normal renderer and are defined in `generate/zero_divisor.rs`. The seventh
+is the expected-rejection case in `generate/narrowing.rs`. `CaseKind` in `model.rs`
+carries guaranteed-coverage classification and the declared expectation through
+the run policy and worker verifier. Fixtures remain the exact regression authority
+for accepted output; the compiler rejection test pins every narrow target boundary.
+Scheduled cases routinely exercise the corresponding compiler decisions. Unit
 tests pin branch arithmetic, exact mixed-terminator rendering, and preservation of
-the later random stream. The fixed fuzz smoke compiles all scheduled cases through
-pinned javac and njavac, while `make correctness` enforces the corresponding exact
-fixture bytes.
+the later random stream. The fixed fuzz smoke exercises all scheduled cases through
+pinned javac and njavac, while `make correctness` enforces the accepted fixtures'
+exact bytes.
 
 This is a generator coverage boundary, not the authoritative language-support
 ledger. A feature is not proven merely because the fuzzer can generate it, and a

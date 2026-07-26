@@ -200,8 +200,9 @@ execution observer, oracle, finding, minimization, and verification modules unde
 facade and inspects divergences through the independent class reader. Stable
 compiler-peculiarity coverage belongs in typed scheduled generators such as
 `generate/long_branch.rs`, `generate/line_terminators.rs`, and
-`generate/zero_divisor.rs`. Source-layout cases outside the normal LF renderer use
-an explicit scheduled rendering path.
+`generate/zero_divisor.rs`; expected-rejection coverage lives beside them in
+`generate/narrowing.rs`. Source-layout cases outside the normal LF renderer use an
+explicit scheduled rendering path.
 `model.rs` owns case classification and the expectation-derived javac task
 partition consumed by the run policy and worker verifier. `javac_tasks.rs` remains
 expectation-neutral: it executes caller-supplied worker and CLI ranges, validates

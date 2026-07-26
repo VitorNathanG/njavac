@@ -119,16 +119,9 @@ used only to recognize `System.out.println` are inspected textually and can reta
 `sema::unary_promote` and `sema::binary_promote` are the shared current promotion
 functions. `sema::constants` contains the narrow constant queries attribution
 needs. That module is not the general javac-compatible folding authority. Its
-constant-expression test is currently a syntax-only approximation used for
-assignment conversion, its numeric evaluator supports constant comparisons, and
-its conservative boolean-flow query distinguishes impossible constant and
-short-circuit outcomes for definite assignment.
-
-One consequence prevents sema from serving as a complete Java-validity oracle:
-
-- Constant narrowing assignment is not range-checked at attribution time. The
-  syntax-only predicate can accept an out-of-range value that Java rejects, after
-  which lowering narrows it.
+numeric evaluator supplies folded values for implicit constant narrowing and
+constant comparisons. Its conservative boolean-flow query distinguishes
+impossible constant and short-circuit outcomes for definite assignment.
 
 These boundaries are reflected in
 [language support](../reference/language-support.md#expressions). The pinned

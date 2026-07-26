@@ -11,7 +11,6 @@ Acceptance by njavac alone does not establish support. In particular, these know
 accidental or overly broad acceptances are excluded:
 
 - A public class name that does not match the reference source filename.
-- An out-of-range implicit constant assignment to `byte`, `short`, or `char`.
 - A main-parameter `String` or `System.out.println` target whose leading simple
   name is shadowed and therefore does not denote the hard-coded library class.
 
@@ -208,10 +207,9 @@ a `long` distance. Assignment conversion supports primitive widening and Java's
 constant-expression narrowing into `byte`, `short`, and `char`. Compound
 assignment narrows the promoted result back to the target type.
 
-Implicit constant narrowing is supported only when the folded value is in the
-target type's Java range. Sema currently checks constant-expression shape but not
-that range, so njavac can accept and wrap an invalid out-of-range assignment. Such
-an accidental acceptance is excluded by the valid-reference precondition.
+Implicit constant narrowing is accepted only when attribution evaluates an
+int-family constant whose value is in the target type's Java range. Explicit casts
+and compound assignments retain their separate narrowing rules.
 
 Supported constant primitive subtrees are folded with wrapping integer arithmetic,
 IEEE-754 floating arithmetic, Java shift masking, comparisons, casts, and boolean
