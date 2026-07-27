@@ -139,9 +139,10 @@ The current boundaries are useful but incomplete:
 
 - Most expression nodes have an `ExprId` but no expression span. Recursive
   semantic errors often use the enclosing statement span.
-- Attribution does not yet retain strict Java constant values. Lowering evaluates
-  the constant subtrees needed by its javac-shaped physical policies while using
-  sema-selected types and conversions.
+- Attribution records pinned semantic primitive constants for its own decisions,
+  but `MethodInfo` does not yet retain them for lowering. Lowering
+  evaluates the constant subtrees needed by its javac-shaped physical policies
+  while using sema-selected types and conversions.
 - `Emitter` tracks typed stack values during linear symbolic emission, but it does
   not yet compute full verifier state by control-flow dataflow.
 - The class-file model is intentionally closed over the four attributes and

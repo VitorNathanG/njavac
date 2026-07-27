@@ -202,6 +202,12 @@ mod tests {
             compile(bitwise_condition, "X.java").unwrap_err().code,
             DiagnosticCode::SemanticError,
         );
+
+        let long_shift_condition = "public class X { public static void main(String[] args) { int x; if ((1L >>> 1L) == 0L) { x = 1; } System.out.println(x); } }";
+        assert_eq!(
+            compile(long_shift_condition, "X.java").unwrap_err().code,
+            DiagnosticCode::SemanticError,
+        );
     }
 
     #[test]

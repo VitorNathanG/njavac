@@ -216,8 +216,9 @@ IEEE-754 floating arithmetic, Java shift masking, comparisons, casts, and boolea
 logic. Integral `/` and `%` by constant zero are not folded; ordinary expression
 contexts emit the runtime operation and complete abruptly with `ArithmeticException`.
 Expressions involving locals normally emit runtime operations. Pinned black-box
-output establishes one retained exception: a constant `long >>> long` expression
-is not folded.
+output establishes one retained exception: `long >>> long` with constant operands
+is neither folded nor treated as constant for assignment narrowing or definite-
+assignment flow. The corresponding `long >>> int` forms remain constant.
 
 ## Printing
 

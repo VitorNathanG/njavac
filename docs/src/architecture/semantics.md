@@ -121,11 +121,12 @@ used only to recognize `System.out.println` are inspected textually and can reta
 - Supported call spelling, arity, argument checks, and parameter selection.
 
 The private `unary_promote` and `binary_promote` functions are used only while
-building attributed facts. `sema::constants` contains the narrow constant queries
-attribution needs. That module is not the general javac-compatible folding authority. Its
-numeric evaluator supplies folded values for implicit constant narrowing and
-constant comparisons. Its conservative boolean-flow query distinguishes
-impossible constant and short-circuit outcomes for definite assignment.
+building attributed facts. `sema::constants` evaluates primitive constants as the
+pinned compiler recognizes them into a dense per-method attribution table.
+Implicit constant narrowing and definite-assignment flow consume that table
+instead of reevaluating syntax. The module is not the javac-compatible physical-
+folding authority: its conservative boolean-flow query still distinguishes
+attributed constant outcomes from structural short-circuit outcomes.
 
 These boundaries are reflected in
 [language support](../reference/language-support.md#expressions). The pinned
@@ -161,8 +162,8 @@ mean it does not decide complete Java validity. It must not choose physical JVM
 instruction forms, constant-pool order, branch layout, folding policy, or frame
 encodings. Conversely, lowering does not resolve locals or call targets by source
 spelling and does not recompute Java promotion or conversion decisions. It still
-evaluates constant values needed by its physical folding policy; strict semantic
-constant facts remain a broader target.
+evaluates constant values needed by its physical folding policy; pinned semantic
+constant values do not yet cross the `MethodInfo` handoff to lowering.
 
 ## Target direction
 

@@ -7,7 +7,7 @@ use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::span::Span;
 
-use super::constants::boolean_flow;
+use super::constants::{ConstantFact, PrimitiveConstant, boolean_flow};
 use super::{
     ExpressionAttribution, FrameLocal, LocalId, LocalInfo, MethodInfo, ResolvedCall,
     StmtAttribution, StmtFrameLocals,
@@ -30,6 +30,7 @@ pub(super) fn analyze_method(method: &Method, exprs: &ExprArena) -> CompileResul
         expr_facts_base: None,
         expr_types: Vec::with_capacity(exprs.len()),
         expr_attributions: Vec::with_capacity(exprs.len()),
+        expr_constants: Vec::with_capacity(exprs.len()),
         calls: Vec::new(),
         current_frame_locals: 0,
         next_slot: 0,
@@ -82,6 +83,7 @@ struct MethodAnalyzer {
     expr_facts_base: Option<usize>,
     expr_types: Vec<Option<Type>>,
     expr_attributions: Vec<ExpressionAttribution>,
+    expr_constants: Vec<ConstantFact>,
     calls: Vec<(crate::ast::ExprId, ResolvedCall)>,
     next_slot: u16,
     max_locals: u16,
@@ -109,6 +111,23 @@ fn frame_local(ty: &Type) -> FrameLocal {
 }
 
 impl MethodAnalyzer {
+    fn attributed_constant(&self, expr: crate::ast::ExprId) -> Option<PrimitiveConstant> {
+        let base = self
+            .expr_facts_base
+            .expect("method has no attributed expression constants");
+        let index = expr
+            .index()
+            .checked_sub(base)
+            .expect("constant expression belongs to a different method");
+        match self.expr_constants.get(index) {
+            Some(ConstantFact::Value(value)) => Some(*value),
+            Some(ConstantFact::NonConstant) => None,
+            Some(ConstantFact::Missing) | None => {
+                panic!("constant fact requested before attribution for {expr:?}")
+            }
+        }
+    }
+
     fn flow_state(&self) -> FlowState {
         FlowState {
             assigned: self.assigned.clone(),
@@ -289,8 +308,7 @@ impl MethodAnalyzer {
                 let id = self.declare(name, target.clone())?;
                 if let Some(init) = init {
                     let source = self.validate_expr(*init, stmt.span, exprs)?;
-                    let conversion =
-                        self.require_assignable(&target, &source, *init, stmt.span, exprs)?;
+                    let conversion = self.require_assignable(&target, &source, *init, stmt.span)?;
                     self.mark_assigned(id);
                     StmtAttribution::Assignment(conversion)
                 } else {
@@ -301,8 +319,7 @@ impl MethodAnalyzer {
                 let id = self.resolve(name)?;
                 let target = self.local_type(id);
                 let source = self.validate_expr(*value, stmt.span, exprs)?;
-                let conversion =
-                    self.require_assignable(&target, &source, *value, stmt.span, exprs)?;
+                let conversion = self.require_assignable(&target, &source, *value, stmt.span)?;
                 self.mark_assigned(id);
                 StmtAttribution::Assignment(conversion)
             }
@@ -340,7 +357,7 @@ impl MethodAnalyzer {
                     ));
                 }
 
-                let outcomes = boolean_flow(exprs, *cond);
+                let outcomes = boolean_flow(exprs, *cond, &|expr| self.attributed_constant(expr));
                 let incoming = self.flow_state();
                 self.reachable = incoming.reachable && outcomes.when_true;
                 self.validate_branch(then_branch, exprs)?;

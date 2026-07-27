@@ -1,5 +1,44 @@
 use crate::ast::{BinOp, CmpOp, ExprArena, ExprId, ExprKind, LogOp, PrimitiveType};
 
+/// One primitive constant recognized by the pinned compiler's semantic behavior.
+/// Floating values use bits so NaN and signed zero remain stable, comparable facts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum PrimitiveConstant {
+    Int(i32),
+    Long(i64),
+    Float(u32),
+    Double(u64),
+    Boolean(bool),
+}
+
+impl PrimitiveConstant {
+    fn numeric(self) -> Option<NumericConst> {
+        Some(match self {
+            Self::Int(value) => NumericConst::Int(value),
+            Self::Long(value) => NumericConst::Long(value),
+            Self::Float(bits) => NumericConst::Float(f32::from_bits(bits)),
+            Self::Double(bits) => NumericConst::Double(f64::from_bits(bits)),
+            Self::Boolean(_) => return None,
+        })
+    }
+
+    fn from_numeric(value: NumericConst) -> Self {
+        match value {
+            NumericConst::Int(value) => Self::Int(value),
+            NumericConst::Long(value) => Self::Long(value),
+            NumericConst::Float(value) => Self::Float(value.to_bits()),
+            NumericConst::Double(value) => Self::Double(value.to_bits()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ConstantFact {
+    Missing,
+    NonConstant,
+    Value(PrimitiveConstant),
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct BooleanFlow {
     pub when_true: bool,
@@ -33,15 +72,21 @@ impl BooleanFlow {
 /// `DefiniteShortCircuitPaths.java` pins the short-circuit cells; the negative
 /// semantic controls pin that javac does not infer an impossible outcome from
 /// `false & runtime` or `true | runtime`.
-pub(super) fn boolean_flow(exprs: &ExprArena, expr: ExprId) -> BooleanFlow {
+pub(super) fn boolean_flow(
+    exprs: &ExprArena,
+    expr: ExprId,
+    constant: &impl Fn(ExprId) -> Option<PrimitiveConstant>,
+) -> BooleanFlow {
+    if let Some(PrimitiveConstant::Boolean(value)) = constant(expr) {
+        return BooleanFlow::exact(value);
+    }
     match &exprs[expr] {
-        ExprKind::BoolLit(value) => BooleanFlow::exact(*value),
-        ExprKind::Not(inner) => boolean_flow(exprs, *inner).negate(),
-        ExprKind::Paren(inner) => boolean_flow(exprs, *inner),
-        ExprKind::Cast { ty, expr } if ty.is_boolean() => boolean_flow(exprs, *expr),
+        ExprKind::Not(inner) => boolean_flow(exprs, *inner, constant).negate(),
+        ExprKind::Paren(inner) => boolean_flow(exprs, *inner, constant),
+        ExprKind::Cast { ty, expr } if ty.is_boolean() => boolean_flow(exprs, *expr, constant),
         ExprKind::Logical { op, left, right } => {
-            let left = boolean_flow(exprs, *left);
-            let right = boolean_flow(exprs, *right);
+            let left = boolean_flow(exprs, *left, constant);
+            let right = boolean_flow(exprs, *right, constant);
             match op {
                 LogOp::And => BooleanFlow {
                     when_true: left.when_true && right.when_true,
@@ -53,56 +98,107 @@ pub(super) fn boolean_flow(exprs: &ExprArena, expr: ExprId) -> BooleanFlow {
                 },
             }
         }
-        ExprKind::Binary { .. } | ExprKind::Compare { .. } => {
-            eval_boolean_constant(exprs, expr).map_or(BooleanFlow::BOTH, BooleanFlow::exact)
-        }
         _ => BooleanFlow::BOTH,
     }
 }
 
-fn eval_boolean_constant(exprs: &ExprArena, expr: ExprId) -> Option<bool> {
+/// Evaluate one expression from constants already attributed for its children.
+/// `validate_expr` records children before parents, so the full method remains a
+/// single linear pass rather than reevaluating each nested subtree.
+pub(super) fn eval_constant(
+    exprs: &ExprArena,
+    expr: ExprId,
+    constant: &impl Fn(ExprId) -> Option<PrimitiveConstant>,
+) -> Option<PrimitiveConstant> {
     Some(match &exprs[expr] {
-        ExprKind::BoolLit(value) => *value,
-        ExprKind::Not(inner) => !eval_boolean_constant(exprs, *inner)?,
-        ExprKind::Paren(inner) => eval_boolean_constant(exprs, *inner)?,
-        ExprKind::Cast { ty, expr } if ty.is_boolean() => eval_boolean_constant(exprs, *expr)?,
-        ExprKind::Binary { op, left, right }
-            if matches!(op, BinOp::And | BinOp::Or | BinOp::Xor) =>
-        {
-            let left = eval_boolean_constant(exprs, *left)?;
-            let right = eval_boolean_constant(exprs, *right)?;
-            match op {
-                BinOp::And => left & right,
-                BinOp::Or => left | right,
-                BinOp::Xor => left ^ right,
-                _ => unreachable!(),
+        ExprKind::IntLit(value) => PrimitiveConstant::Int(*value),
+        ExprKind::LongLit(value) => PrimitiveConstant::Long(*value),
+        ExprKind::FloatLit(value) => PrimitiveConstant::Float(value.to_bits()),
+        ExprKind::DoubleLit(value) => PrimitiveConstant::Double(value.to_bits()),
+        ExprKind::BoolLit(value) => PrimitiveConstant::Boolean(*value),
+        ExprKind::CharLit(value) => PrimitiveConstant::Int(*value as i32),
+        ExprKind::Neg(inner) => {
+            PrimitiveConstant::from_numeric(match constant(*inner)?.numeric()? {
+                NumericConst::Int(value) => NumericConst::Int(value.wrapping_neg()),
+                NumericConst::Long(value) => NumericConst::Long(value.wrapping_neg()),
+                NumericConst::Float(value) => NumericConst::Float(-value),
+                NumericConst::Double(value) => NumericConst::Double(-value),
+            })
+        }
+        ExprKind::BitNot(inner) => {
+            PrimitiveConstant::from_numeric(match constant(*inner)?.numeric()? {
+                NumericConst::Int(value) => NumericConst::Int(!value),
+                NumericConst::Long(value) => NumericConst::Long(!value),
+                NumericConst::Float(_) | NumericConst::Double(_) => return None,
+            })
+        }
+        ExprKind::Not(inner) => match constant(*inner)? {
+            PrimitiveConstant::Boolean(value) => PrimitiveConstant::Boolean(!value),
+            _ => return None,
+        },
+        ExprKind::Paren(inner) => constant(*inner)?,
+        ExprKind::Cast { ty, expr } if ty.is_boolean() => match constant(*expr)? {
+            PrimitiveConstant::Boolean(value) => PrimitiveConstant::Boolean(value),
+            _ => return None,
+        },
+        ExprKind::Cast { ty, expr } => {
+            PrimitiveConstant::from_numeric(constant(*expr)?.numeric()?.cast(ty.primitive())?)
+        }
+        ExprKind::Binary { op, left, right } => {
+            let left = constant(*left)?;
+            let right = constant(*right)?;
+            if let (PrimitiveConstant::Boolean(left), PrimitiveConstant::Boolean(right)) =
+                (left, right)
+            {
+                PrimitiveConstant::Boolean(match op {
+                    BinOp::And => left & right,
+                    BinOp::Or => left | right,
+                    BinOp::Xor => left ^ right,
+                    _ => return None,
+                })
+            } else {
+                PrimitiveConstant::from_numeric(eval_numeric_binary(
+                    *op,
+                    left.numeric()?,
+                    right.numeric()?,
+                )?)
             }
         }
         ExprKind::Compare { op, left, right } => {
-            if let (Some(left), Some(right)) = (
-                eval_numeric_constant(exprs, *left),
-                eval_numeric_constant(exprs, *right),
-            ) {
+            let left = constant(*left)?;
+            let right = constant(*right)?;
+            let value = if let (Some(left), Some(right)) = (left.numeric(), right.numeric()) {
                 compare_numeric(*op, left, right)
             } else {
-                let left = eval_boolean_constant(exprs, *left)?;
-                let right = eval_boolean_constant(exprs, *right)?;
-                match op {
-                    CmpOp::Eq => left == right,
-                    CmpOp::Ne => left != right,
+                match (left, right, op) {
+                    (PrimitiveConstant::Boolean(left), PrimitiveConstant::Boolean(right), op) => {
+                        match op {
+                            CmpOp::Eq => left == right,
+                            CmpOp::Ne => left != right,
+                            _ => return None,
+                        }
+                    }
                     _ => return None,
                 }
-            }
+            };
+            PrimitiveConstant::Boolean(value)
         }
         ExprKind::Logical { op, left, right } => {
-            let left = eval_boolean_constant(exprs, *left)?;
-            let right = eval_boolean_constant(exprs, *right)?;
-            match op {
+            let PrimitiveConstant::Boolean(left) = constant(*left)? else {
+                return None;
+            };
+            let PrimitiveConstant::Boolean(right) = constant(*right)? else {
+                return None;
+            };
+            PrimitiveConstant::Boolean(match op {
                 LogOp::And => left && right,
                 LogOp::Or => left || right,
-            }
+            })
         }
-        _ => return None,
+        ExprKind::StringLit(_)
+        | ExprKind::Name(_)
+        | ExprKind::Select { .. }
+        | ExprKind::Call { .. } => return None,
     })
 }
 
@@ -177,42 +273,6 @@ impl NumericConst {
     }
 }
 
-pub(super) fn eval_numeric_constant(exprs: &ExprArena, expr: ExprId) -> Option<NumericConst> {
-    Some(match &exprs[expr] {
-        ExprKind::IntLit(value) => NumericConst::Int(*value),
-        ExprKind::LongLit(value) => NumericConst::Long(*value),
-        ExprKind::FloatLit(value) => NumericConst::Float(*value),
-        ExprKind::DoubleLit(value) => NumericConst::Double(*value),
-        ExprKind::CharLit(value) => NumericConst::Int(*value as i32),
-        ExprKind::Neg(inner) => match eval_numeric_constant(exprs, *inner)? {
-            NumericConst::Int(value) => NumericConst::Int(value.wrapping_neg()),
-            NumericConst::Long(value) => NumericConst::Long(value.wrapping_neg()),
-            NumericConst::Float(value) => NumericConst::Float(-value),
-            NumericConst::Double(value) => NumericConst::Double(-value),
-        },
-        ExprKind::BitNot(inner) => match eval_numeric_constant(exprs, *inner)? {
-            NumericConst::Int(value) => NumericConst::Int(!value),
-            NumericConst::Long(value) => NumericConst::Long(!value),
-            NumericConst::Float(_) | NumericConst::Double(_) => return None,
-        },
-        ExprKind::Paren(inner) => eval_numeric_constant(exprs, *inner)?,
-        ExprKind::Cast { ty, expr } => eval_numeric_constant(exprs, *expr)?.cast(ty.primitive())?,
-        ExprKind::Binary { op, left, right } => {
-            let left = eval_numeric_constant(exprs, *left)?;
-            let right = eval_numeric_constant(exprs, *right)?;
-            eval_numeric_binary(*op, left, right)?
-        }
-        ExprKind::BoolLit(_)
-        | ExprKind::StringLit(_)
-        | ExprKind::Name(_)
-        | ExprKind::Select { .. }
-        | ExprKind::Not(_)
-        | ExprKind::Compare { .. }
-        | ExprKind::Logical { .. }
-        | ExprKind::Call { .. } => return None,
-    })
-}
-
 fn compare_numeric(op: CmpOp, left: NumericConst, right: NumericConst) -> bool {
     match left.rank().max(right.rank()) {
         0 => compare_values(op, left.to_i32(), right.to_i32()),
@@ -235,8 +295,9 @@ fn compare_values<T: PartialOrd>(op: CmpOp, left: T, right: T) -> bool {
 
 fn eval_numeric_binary(op: BinOp, left: NumericConst, right: NumericConst) -> Option<NumericConst> {
     if op.is_shift() {
-        // Codegen deliberately leaves this javac quirk unfolded, so it cannot
-        // expose an integer folding panic in an enclosing division either.
+        // Pinned javac neither folds this form nor treats it as constant for
+        // assignment narrowing or definite-assignment flow. The int-distance
+        // control remains constant. Compiler semantic regressions pin both.
         if op == BinOp::UShr
             && matches!(left, NumericConst::Long(_))
             && matches!(right, NumericConst::Long(_))
@@ -318,4 +379,42 @@ fn eval_numeric_binary(op: BinOp, left: NumericConst, right: NumericConst) -> Op
             })
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    #[test]
+    fn constant_evaluation_composes_immediate_child_facts() {
+        let mut exprs = ExprArena::default();
+        let one = exprs.alloc(ExprKind::IntLit(1));
+        let two = exprs.alloc(ExprKind::IntLit(2));
+        let sum = exprs.alloc(ExprKind::Binary {
+            op: BinOp::Add,
+            left: one,
+            right: two,
+        });
+        let three = exprs.alloc(ExprKind::IntLit(3));
+        let product = exprs.alloc(ExprKind::Binary {
+            op: BinOp::Mul,
+            left: sum,
+            right: three,
+        });
+        let queries = Cell::new(0);
+
+        let value = eval_constant(&exprs, product, &|expr| {
+            queries.set(queries.get() + 1);
+            match expr {
+                id if id == sum => Some(PrimitiveConstant::Int(3)),
+                id if id == three => Some(PrimitiveConstant::Int(3)),
+                _ => panic!("constant evaluation queried a non-child expression"),
+            }
+        });
+
+        assert_eq!(value, Some(PrimitiveConstant::Int(9)));
+        assert_eq!(queries.get(), 2);
+    }
 }

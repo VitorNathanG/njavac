@@ -2,7 +2,7 @@ use crate::ast::{BinOp, CallArgs, CmpOp, ExprArena, ExprId, ExprKind, LogOp, Pri
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::span::Span;
 
-use super::super::constants::{NumericConst, boolean_flow, eval_numeric_constant};
+use super::super::constants::{ConstantFact, PrimitiveConstant, boolean_flow, eval_constant};
 use super::super::{
     BinaryExpressionFacts, CompoundAssignmentFacts, Conversion, ExpressionAttribution,
     ResolvedCall, binary_promote, unary_promote,
@@ -42,8 +42,7 @@ fn is_assignment_convertible(target: &Type, source: &Type) -> bool {
 fn is_implicit_constant_narrowing(
     target: &Type,
     source: &Type,
-    expr: ExprId,
-    exprs: &ExprArena,
+    constant: Option<PrimitiveConstant>,
 ) -> bool {
     let Some(target) = target.as_primitive() else {
         return false;
@@ -54,7 +53,7 @@ fn is_implicit_constant_narrowing(
     ) {
         return false;
     }
-    let Some(NumericConst::Int(value)) = eval_numeric_constant(exprs, expr) else {
+    let Some(PrimitiveConstant::Int(value)) = constant else {
         return false;
     };
     match target {
@@ -173,7 +172,7 @@ impl MethodAnalyzer {
             }
             ExprKind::Logical { op, left, right } => {
                 let left_ty = self.validate_expr(*left, span, exprs)?;
-                let left_flow = boolean_flow(exprs, *left);
+                let left_flow = boolean_flow(exprs, *left, &|expr| self.attributed_constant(expr));
                 let incoming_reachable = self.reachable;
                 self.reachable = incoming_reachable
                     && match op {
@@ -210,6 +209,7 @@ impl MethodAnalyzer {
             self.expr_types.resize_with(index + 1, || None);
             self.expr_attributions
                 .resize(index + 1, ExpressionAttribution::Missing);
+            self.expr_constants.resize(index + 1, ConstantFact::Missing);
         }
         match &self.expr_types[index] {
             Some(previous) => assert_eq!(previous, &ty, "expression type changed between visits"),
@@ -220,6 +220,15 @@ impl MethodAnalyzer {
             previous => assert_eq!(
                 previous, attribution,
                 "expression attribution changed between visits"
+            ),
+        }
+        let constant = eval_constant(exprs, expr, &|expr| self.attributed_constant(expr))
+            .map_or(ConstantFact::NonConstant, ConstantFact::Value);
+        match self.expr_constants[index] {
+            ConstantFact::Missing => self.expr_constants[index] = constant,
+            previous => assert_eq!(
+                previous, constant,
+                "expression constant changed between visits"
             ),
         }
         if let Some(call) = resolved_call {
@@ -377,7 +386,6 @@ impl MethodAnalyzer {
         source: &Type,
         expr: ExprId,
         span: Span,
-        exprs: &ExprArena,
     ) -> CompileResult<Conversion> {
         if target.as_primitive().is_none() {
             return Err(Diagnostic::semantic(
@@ -386,7 +394,7 @@ impl MethodAnalyzer {
             ));
         }
         if is_assignment_convertible(target, source)
-            || is_implicit_constant_narrowing(target, source, expr, exprs)
+            || is_implicit_constant_narrowing(target, source, self.attributed_constant(expr))
         {
             return Ok(Conversion::new(source.primitive(), target.primitive()));
         }
