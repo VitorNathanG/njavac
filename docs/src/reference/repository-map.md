@@ -161,12 +161,12 @@ See [Frontend](../architecture/frontend.md) and
 | `crates/njavac-compiler/src/codegen/constant.rs` | Fact-driven lowering constants, folding, conversions, and compound deltas |
 | `crates/njavac-compiler/src/codegen/condition.rs` | `CondItem` and boolean provenance state |
 | `crates/njavac-compiler/src/codegen/ops.rs` | Opcode-family and conversion decisions |
-| `crates/njavac-compiler/src/codegen/stack.rs` | Primitive Java type to JVM computational type projection |
+| `crates/njavac-compiler/src/codegen/stack.rs` | Java type to JVM computational operand-stack value projection |
 | `crates/njavac-compiler/src/codegen/lowering.rs` | Method context, constructor, descriptors, and frame-local projection |
 | `crates/njavac-compiler/src/codegen/lowering/body.rs` | Statement, value, call, assignment, and compound lowering |
 | `crates/njavac-compiler/src/codegen/lowering/condition.rs` | Conditions, chains, `if`, and boolean materialization |
 | `crates/njavac-compiler/src/codegen/lowering/emit.rs` | Physical constant/load/store/conversion emission |
-| `crates/njavac-compiler/src/codegen/instruction.rs` | Current opcodes, exact instruction forms, and stack-word effects |
+| `crates/njavac-compiler/src/codegen/instruction.rs` | Current opcodes, exact instruction forms, and typed fixed-opcode stack effects |
 | `crates/njavac-compiler/src/codegen/assembler.rs` | Symbolic instructions, anchors, stack accounting, lines, labels, layout, metadata, and encoding |
 | `crates/njavac-compiler/src/classfile.rs` | Class-file module declarations and re-exports |
 | `crates/njavac-compiler/src/classfile/model.rs` | Ordered class, method, code, attribute, and verifier models |

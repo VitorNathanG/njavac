@@ -4,15 +4,15 @@ use crate::sema::{ArgumentConversion, Conversion};
 use super::super::constant::*;
 use super::super::instruction::*;
 use super::super::ops::*;
-use super::super::stack::StackTy;
-use super::{Gen, invocation_argument_words, invocation_opcode, invocation_return_words};
+use super::super::stack::{StackTy, StackValue};
+use super::{Gen, invocation_opcode, stack_value, stack_value_or_void};
 
 impl Gen<'_> {
     /// Emit one statement. Each statement starts with an empty operand stack; a
     /// leaf statement gets a LineNumberTable entry at its first instruction, while
     /// an `if` places its own entries (condition, then each nested statement).
     pub(super) fn gen_stmt(&mut self, stmt: &Stmt) {
-        self.emitter.reset_stack();
+        self.emitter.assert_stack_empty();
         self.install_stmt_entry(stmt.span);
         if let StmtKind::If {
             cond,
@@ -66,11 +66,11 @@ impl Gen<'_> {
         let field = self
             .cp
             .fieldref(receiver.owner(), receiver.member(), receiver.descriptor());
-        self.emitter.emit(Instruction::Field {
-            opcode: GETSTATIC,
-            index: field,
-            push_words: receiver.ty().width(),
-        });
+        self.emitter.emit(Emission::field(
+            GETSTATIC,
+            field,
+            stack_value(receiver.ty()),
+        ));
         assert_eq!(args.len(), 1, "resolved call arity changed");
         let argument = args.first.expect("resolved call lost its argument");
         let conversion = self.info.call(expr).argument_conversion().clone();
@@ -86,12 +86,13 @@ impl Gen<'_> {
             invocation.member(),
             invocation.descriptor(),
         );
-        self.emitter.emit(Instruction::Invoke {
-            opcode: invocation_opcode(invocation.kind()),
-            index: method,
-            argument_words: invocation_argument_words(invocation),
-            return_words: invocation_return_words(invocation),
-        });
+        self.emitter.emit(Emission::invoke(
+            invocation_opcode(invocation.kind()),
+            method,
+            stack_value(receiver.ty()),
+            invocation.parameter_types().next().map(stack_value),
+            stack_value_or_void(invocation.return_type()),
+        ));
     }
 
     /// Assign `value` into local `name`, coercing to the local's declared type.
@@ -209,7 +210,10 @@ impl Gen<'_> {
         // `println` argument); it loads via `ldc` of a `String` constant.
         if let ExprKind::StringLit(s) = &self.exprs[expr] {
             let idx = self.cp.string(s);
-            self.emit_ldc(idx);
+            self.emit_ldc(
+                idx,
+                StackValue::from_type(self.info.expr_type(expr)).unwrap(),
+            );
             return;
         }
         if let Some(c) = fold(self.info, self.exprs, expr) {

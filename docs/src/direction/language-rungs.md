@@ -1,6 +1,6 @@
 # Language Rungs
 
-Language work resumes only after the infrastructure sequence in
+Language work follows the infrastructure and defect queue in
 [Active Work](active-work.md). This page owns source-feature scope and order only.
 The [rung workflow](../contributing/implementing-a-rung.md) owns completion rules,
 and linked research pages preserve unverified physical-form leads as **[U]**

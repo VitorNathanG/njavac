@@ -247,7 +247,9 @@ stack. Grouping and boolean casts are preserved where they affect javac's
 observable branch, materialization, frame, and line-number shape.
 
 Materializing a branch-valued boolean while another value remains live on the
-operand stack is deliberately refused with `NJC1001`. Reachable examples include:
+operand stack remains deliberately refused with `NJC1001` while the source
+behavior is staged separately from its typed-stack infrastructure. Reachable
+examples include:
 
 ```java
 System.out.println(a < b);
@@ -255,8 +257,9 @@ System.out.println(a && b);
 boolean r = valueBoolean & (a < b);
 ```
 
-The receiver or left operand is already live in these forms. Supporting them
-requires typed operand-stack snapshots and non-empty-stack `full_frame` emission.
+The receiver or left operand is already live in these forms. The emitter can now
+snapshot and restore that typed stack, but lowering support and exact
+non-empty-stack `full_frame` shapes belong to the ordered language rung.
 Constant-folded or plain local/literal booleans that do not need a branch diamond
 remain printable.
 

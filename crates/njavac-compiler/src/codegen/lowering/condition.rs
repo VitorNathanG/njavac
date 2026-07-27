@@ -1,5 +1,4 @@
 use crate::ast::{CmpOp, ExprId, ExprKind, LogOp, Stmt};
-use crate::classfile::VerificationType;
 use crate::span::Span;
 
 use super::super::condition::*;
@@ -262,11 +261,6 @@ impl Gen<'_> {
             // A static-false verdict with a live true chain (`q || false`) needs an
             // unconditional jump for the false path.
             CondOp::DontGoto => {
-                debug_assert_eq!(
-                    self.emitter.stack_depth(),
-                    0,
-                    "jump_false goto with non-empty stack"
-                );
                 let g = self.branch_to_new(GOTO);
                 self.merge_chains(c.false_chain, Some(g))
             }
@@ -291,11 +285,6 @@ impl Gen<'_> {
                 self.merge_chains(c.true_chain, Some(t))
             }
             CondOp::Goto => {
-                debug_assert_eq!(
-                    self.emitter.stack_depth(),
-                    0,
-                    "jump_true goto with non-empty stack"
-                );
                 let g = self.branch_to_new(GOTO);
                 self.merge_chains(c.true_chain, Some(g))
             }
@@ -308,12 +297,13 @@ impl Gen<'_> {
     /// `gen_cond`'s pending branch; a bare value is already on the stack (no
     /// diamond); a statically-decided item with a residual branch resolves that
     /// branch then loads the constant `iconst_0`/`iconst_1`. Only supported with an
-    /// empty base operand stack (the non-empty case needs full_frames — a later
-    /// rung). Codegen preflight rejects that shape, leaving this assert as an
-    /// invariant guard.
+    /// empty base operand stack while the language boundary remains staged.
+    /// Codegen preflight rejects the non-empty shape, leaving this assert as an
+    /// invariant guard even though the emitter can now preserve that stack.
     pub(super) fn gen_bool_value(&mut self, cond: ExprId) {
+        let base_stack = self.emitter.stack_snapshot();
         assert!(
-            self.emitter.stack_depth() == 0,
+            self.emitter.stack_is_empty(),
             "materialized boolean with non-empty operand stack is unsupported"
         );
         let c = self.gen_cond(cond);
@@ -352,11 +342,11 @@ impl Gen<'_> {
             self.resolve_chain(true_chain); // true-entry (frame iff a branch lands)
             self.emit_op(ICONST_1);
             let lmerge = self.branch_to_new(GOTO);
+            self.emitter.restore_stack(base_stack);
             self.resolve_chain(fj);
-            self.emitter.reset_stack(); // the iconst_1 lives only on the fall-through path
             self.emit_op(ICONST_0);
             self.place_label(lmerge);
-            self.add_frame(vec![VerificationType::Integer]);
+            self.add_frame();
         }
     }
 
@@ -392,14 +382,9 @@ impl Gen<'_> {
     /// frame — but only when a branch actually targets it (a `Some` chain always
     /// has at least one live branch; `None` resolves to nothing, no frame).
     fn resolve_chain(&mut self, chain: Option<Label>) {
-        debug_assert_eq!(
-            self.emitter.stack_depth(),
-            0,
-            "chain resolved with non-empty operand stack"
-        );
         if let Some(l) = chain {
             self.place_label(l);
-            self.add_frame(Vec::new());
+            self.add_frame();
         }
     }
 }

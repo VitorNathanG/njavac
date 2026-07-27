@@ -7,10 +7,11 @@ use crate::span::Span;
 
 use super::constant::{fold, lowering_const, to_i32};
 
-/// Reject the one valid-Java value shape that needs verifier frames the emitter
-/// cannot yet represent: materializing a branch boolean over a live base stack.
-/// This runs before constant-pool interning or byte emission; the corresponding
-/// emitter assert remains a post-preflight invariant.
+/// Retain the staged language boundary for materializing a branch boolean over a
+/// live base stack. Typed assembly can preserve that stack, but lowering support
+/// remains a separate language rung. This runs before constant-pool interning or
+/// byte emission; the corresponding lowering assert remains a post-preflight
+/// invariant.
 pub(super) fn preflight_codegen(unit: &CompilationUnit, analysis: &Analysis) -> CompileResult<()> {
     for (method, info) in unit.class.methods.iter().zip(&analysis.methods) {
         for stmt in &method.body {

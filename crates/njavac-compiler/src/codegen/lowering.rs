@@ -2,13 +2,14 @@ mod body;
 mod condition;
 mod emit;
 
-use crate::ast::{ExprArena, Method};
+use crate::ast::{ExprArena, Method, Type};
 use crate::classfile::{CodeAttribute, ConstantPool, Method as CfMethod, VerificationType};
 use crate::sema::{FrameLocal, InvocationKind, MethodInfo, ResolvedInvocation};
 use crate::span::Span;
 
 use super::assembler::Emitter;
 use super::instruction::*;
+use super::stack::StackValue;
 
 /// The implicit default constructor: `aload_0; invokespecial super.<init>; return`.
 pub(super) fn gen_init(
@@ -18,18 +19,22 @@ pub(super) fn gen_init(
 ) -> CfMethod {
     let mut emitter = Emitter::new();
     emitter.set_pending_line(Some(class_line));
-    emitter.emit(Instruction::Simple(ALOAD_0));
+    emitter.emit(Emission::push(
+        Instruction::Simple(ALOAD_0),
+        StackValue::UninitializedThis,
+    ));
     let init_ref = cp.methodref(
         invocation.owner(),
         invocation.member(),
         invocation.descriptor(),
     );
-    emitter.emit(Instruction::Invoke {
-        opcode: invocation_opcode(invocation.kind()),
-        index: init_ref,
-        argument_words: invocation_argument_words(invocation),
-        return_words: invocation_return_words(invocation),
-    });
+    emitter.emit(Emission::invoke(
+        invocation_opcode(invocation.kind()),
+        init_ref,
+        StackValue::UninitializedThis,
+        invocation.parameter_types().next().map(stack_value),
+        stack_value_or_void(invocation.return_type()),
+    ));
     emitter.emit(Instruction::Simple(RETURN));
     let assembled = emitter.finish();
 
@@ -55,16 +60,12 @@ fn invocation_opcode(kind: InvocationKind) -> u8 {
     }
 }
 
-fn invocation_argument_words(invocation: &ResolvedInvocation) -> u16 {
-    invocation.parameter_types().map(|ty| ty.width()).sum()
+fn stack_value(ty: &Type) -> StackValue {
+    StackValue::from_type(ty).expect("void used as an operand-stack value")
 }
 
-fn invocation_return_words(invocation: &ResolvedInvocation) -> u16 {
-    if invocation.return_type().is_void() {
-        0
-    } else {
-        invocation.return_type().width()
-    }
+fn stack_value_or_void(ty: &Type) -> Option<StackValue> {
+    StackValue::from_type(ty)
 }
 
 /// Emit one method body.
@@ -119,8 +120,8 @@ fn descriptor_of(method: &Method) -> String {
     d
 }
 
-/// Per-method emission state, with a running operand-stack depth (`cur`) tracked
-/// in words so category-2 values count as two.
+/// Per-method lowering state. The emitter owns the ordered computational operand
+/// stack and its verifier projection; lowering only restores opaque path snapshots.
 struct Gen<'a> {
     cp: &'a mut ConstantPool,
     info: &'a MethodInfo,
@@ -161,11 +162,11 @@ impl<'a> Gen<'a> {
         self.emitter.emit_branch(opcode, label, fallthrough_locals);
     }
 
-    /// Request a stack-map frame at the current instruction boundary, capturing
-    /// the live-locals snapshot and the given operand-stack state.
-    fn add_frame(&mut self, stack: Vec<VerificationType>) {
+    /// Request a stack-map frame at the current instruction boundary. The emitter
+    /// snapshots its own operand stack while sema supplies authoritative locals.
+    fn add_frame(&mut self) {
         self.emitter
-            .request_frame(verification_locals(self.semantic_locals), stack);
+            .request_frame(verification_locals(self.semantic_locals));
     }
 
     fn install_stmt_entry(&mut self, span: Span) {

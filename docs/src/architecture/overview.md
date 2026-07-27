@@ -61,7 +61,7 @@ writing; it is not a general compilation IR.
 | Lexer to parser | Flat `Vec<Token>` ending in one `Eof` | Build source-faithful statement/class structure and stable expression IDs |
 | Parser to sema | One `CompilationUnit`, an append-only `ExprArena`, declaration/name spans, statement lines | Validate the supported class shape, resolve locals and calls, assign result types and verifier-local snapshots |
 | Sema to lowering | `Analysis` tied to the exact expression arena, one `MethodInfo` per accepted method | Consume local slots, attributed result and conversion facts, complete resolved invocations, and frame-local snapshots; choose physical lowering matching pinned output |
-| Lowering to assembler | Chosen instruction sequence and forms, label operations, source-line marks, and requested frame states | Store symbolic records, allocate stable anchors, account for stack words, consume pending lines, compact supported gotos, assign PCs once, resolve metadata, and encode instructions |
+| Lowering to assembler | Chosen instruction sequence and forms, projected field/invocation stack values, label operations, source-line marks, and frame-local requests | Store symbolic records, allocate stable anchors, update the typed operand stack and word-count high water, snapshot frame stacks, consume pending lines, compact supported gotos, assign PCs once, resolve metadata, and encode instructions |
 | Assembler to class-file writer | Final code bytes, `max_stack`, lines, and full frame snapshots | Select attribute encodings, complete ordered constant interning, and serialize the class |
 
 The expression-arena identity check in
@@ -118,8 +118,8 @@ Reliable exact-byte retention depends on a few cross-layer rules:
   bracing, survive parsing until lowering has consumed them.
 - Semantic local IDs and slots are reused downstream; lowering does not resolve
   a source name by text.
-- Every emitted instruction passes through `Emitter::emit`, which consumes a
-  pending line and updates stack word depth.
+- Every emitted instruction passes through an `Emitter` typed emission entry
+  point, which consumes a pending line and updates ordered stack state.
 - Branches, labels, frame requests, and line events remain symbolic until the
   assembler's final layout.
 - Constant-pool insertion order is append-only. Hash maps provide lookup and
@@ -142,8 +142,8 @@ The current boundaries are useful but incomplete:
 - Attribution does not yet retain strict Java constant values. Lowering evaluates
   the constant subtrees needed by its javac-shaped physical policies while using
   sema-selected types and conversions.
-- `Emitter` tracks only operand-stack depth in words, not typed stack values or
-  full control-flow state.
+- `Emitter` tracks typed stack values during linear symbolic emission, but it does
+  not yet compute full verifier state by control-flow dataflow.
 - The class-file model is intentionally closed over the four attributes and
   constant kinds needed today.
 - The compilation contract produces one byte vector and cannot represent

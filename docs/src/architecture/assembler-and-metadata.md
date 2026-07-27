@@ -5,8 +5,9 @@ recording, branch-mode selection, and final layout. Lowering chooses the
 instruction sequence, non-branch forms, and branch polarity, places labels, marks
 source lines, and requests frame states; the assembler records those decisions
 without performing Java lowering.
-`crates/njavac-compiler/src/codegen/instruction.rs` defines the currently reachable opcodes, exact
-physical instruction forms, and their stack-word effects.
+`crates/njavac-compiler/src/codegen/instruction.rs` defines the currently
+reachable opcodes, exact physical instruction forms, and their typed primitive
+stack effects.
 
 ## Symbolic instruction model
 
@@ -18,8 +19,8 @@ physical instruction forms, and their stack-word effects.
 | `U8`, `U16` | Opcode with a fixed one- or two-byte operand |
 | `WideLocal` | `wide` primitive load and store forms |
 | `Iinc`, `WideIinc` | Narrow and `wide iinc` forms |
-| `Field` | Constant-pool field operand plus explicit push words |
-| `Invoke` | Constant-pool method operand plus explicit argument/return words |
+| `Field` | Constant-pool field operand; typed emission receives the resolved field value |
+| `Invoke` | Constant-pool method operand; typed emission receives the resolved receiver, parameter, and result values |
 | `Branch` | Conditional or unconditional opcode with symbolic `Label` target; final layout chooses its physical form |
 
 There is no generic instruction-selection pass after recording. For example,
@@ -46,11 +47,12 @@ lowering. It performs four jobs atomically:
 - Consumes the pending source line into a line event, suppressing consecutive
   duplicate line values.
 - Clears the transient `at_control_entry` marker.
-- Applies the instruction's pop/push word counts and updates `max_stack`.
+- Applies the instruction's typed transfer and updates word-count `max_stack`.
 
-Underflow and word-count overflow are internal panics. Lowering manually calls
-`reset_stack` at statement and mutually exclusive control-flow boundaries. This
-is not verifier dataflow analysis.
+Underflow, type mismatch, word-count overflow, and a live value at a statement or
+method boundary are internal panics. Mutually exclusive boolean-materialization
+paths restore an opaque emitter snapshot before continuing. This is directed
+symbolic emission, not verifier dataflow analysis over a control-flow graph.
 
 ## Finalization
 
@@ -129,31 +131,36 @@ and resolves the resulting event.
 ## Stack-map requests
 
 A frame request contains a symbolic `CodePosition`, a full verifier-local vector,
-and a full verifier operand-stack vector. Current lowering supplies locals by
-projecting sema's selected `FrameLocal` snapshot. It supplies the stack vector
-manually, normally empty and once containing `Integer` at a boolean diamond merge.
+and the emitter's current operand stack projected to verifier types. Lowering
+supplies locals by projecting sema's selected `FrameLocal` snapshot; it cannot
+supply a separate stack vector. Fat conditional fallthrough requests snapshot the
+post-test fallthrough stack through the same projection.
 
 Finalization keeps a requested frame only if its final PC is a live branch target.
 Requests are sorted by PC. Duplicate requests at one PC must carry identical
-states; conflicting states trigger a debug assertion. The assembler returns full
-`StackFrame` snapshots, while the class-file writer chooses their compact encoded
-forms.
+states; conflicting states are unconditional invariant failures. The assembler
+returns full `StackFrame` snapshots, while the class-file writer chooses their
+compact encoded forms.
 
-## Current stack model
+## Typed stack model
 
-The emitter's running stack is `cur: u16`, a depth in JVM words. Category-2 values
-push or pop two words. The effect table is centralized in
-`Instruction::stack_effect`, with descriptor-dependent field and invocation
-effects stored explicitly in instruction variants.
+The emitter retains an ordered stack of `StackValue`s plus its current word count.
+Primitive values carry one of the four JVM computational types; references carry
+their verifier name. Category-2 `long` and `double` values are one stack entry
+with width two, so `max_stack` remains a word count while frame stack lengths
+remain value counts.
 
-The model does not know whether a one-word value is an integer, float, or
-reference; it does not retain value order; and it does not merge stack states at
-control-flow joins. A correct word count can therefore coexist with an invalid
-typed stack. Frame stacks are a parallel manual input rather than snapshots of
-emitter state.
+`Instruction::stack_effect` centralizes typed transfers for fixed primitive
+opcodes. Pool loads whose opcode does not identify their type, resolved fields,
+and resolved invocations use explicit typed emitter entry points. Invocation
+emission checks the receiver and parameter in JVM pop order and pushes its modeled
+result. The implicit constructor tracks `UninitializedThis` on its straight-line
+path; current frame forms deliberately do not serialize uninitialized values.
 
-This is the main infrastructure boundary blocking general non-empty-stack boolean
-materialization and future object/control-flow forms.
+The emitter does not yet perform whole-method verifier dataflow or infer merges
+from branch edges. Lowering restores opaque snapshots where its linear emission
+crosses mutually exclusive paths, and conflicting frame states at one final PC
+are unconditional invariant failures.
 
 ## Current encoding scope
 
@@ -163,12 +170,13 @@ variable ranges, and no uninitialized-object verification values.
 
 ## Target direction
 
-The target assembler tracks a typed symbolic operand stack, derives field and
-invocation effects from modeled descriptors, snapshots its own stack at frame
-sites, and performs javac-compatible branch-form selection during layout. Every
-PC-bearing structure remains symbolic until the final instruction layout,
-including future exception handlers, local ranges, type annotations, and
-uninitialized-object offsets.
+The current assembler tracks a typed symbolic operand stack, consumes field and
+invocation values projected from resolved types, snapshots its own stack at frame
+sites, and performs javac-compatible branch-form selection during layout. Future
+control-flow features must extend this state with whole-method merge and
+uninitialized-object handling. Every PC-bearing structure remains symbolic until
+the final instruction layout, including future exception handlers, local ranges,
+type annotations, and uninitialized-object offsets.
 
 The current single emission chokepoint, stable anchors, and ordered finalization
 are foundations for that target rather than temporary APIs to replace wholesale.

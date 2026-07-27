@@ -7,21 +7,9 @@ Language-feature ordering lives in [Language Rungs](language-rungs.md). Unordere
 non-active improvements live in [Deferred Work](deferred-work.md). Target
 boundaries live in [Architecture Direction](architecture.md).
 
-## 1. Model the typed operand stack
+## 1. Resume language rungs
 
-Replace word-depth-only tracking with typed symbolic operand-stack state. Derive
-field and invocation effects from modeled types or descriptors. Frame requests
-must snapshot the assembler's current stack instead of receiving a separately
-maintained manual vector.
-
-This is the byte-preserving prerequisite for non-empty-stack boolean
-materialization and the conditional-expression rung. Land it before changing the
-accepted language.
-
-## 2. Resume language rungs
-
-After the preceding defects and infrastructure items are green, continue with the
-ordered [language rungs](language-rungs.md). If a rung exposes another structural
-prerequisite, add the correct tidy-first infrastructure item here and land it
-separately from the feature. Do not preserve a flawed boundary to minimize the
-change.
+Continue with the ordered [language rungs](language-rungs.md). If a rung exposes
+another structural prerequisite, add the correct tidy-first infrastructure item
+here and land it separately from the feature. Do not preserve a flawed boundary
+to minimize the change.

@@ -15,7 +15,7 @@ implementation is split between reusable policy modules and
 | `crates/njavac-compiler/src/codegen/constant.rs` | Primitive folding queries and constant conversions reconstructed from pinned output |
 | `crates/njavac-compiler/src/codegen/condition.rs` | Pure `CondItem` state used by boolean lowering |
 | `crates/njavac-compiler/src/codegen/ops.rs` | Opcode-family and conversion selection helpers |
-| `crates/njavac-compiler/src/codegen/stack.rs` | Primitive Java type to JVM computational type projection |
+| `crates/njavac-compiler/src/codegen/stack.rs` | Java type to JVM computational operand-stack value projection |
 | `crates/njavac-compiler/src/codegen/lowering.rs` | Method context, implicit constructor, descriptors, frame-local projection |
 | `crates/njavac-compiler/src/codegen/lowering/body.rs` | Statements, values, calls, assignments, and compound forms |
 | `crates/njavac-compiler/src/codegen/lowering/condition.rs` | Conditions, short-circuit chains, `if`, and boolean materialization |
@@ -52,8 +52,10 @@ planning. Each constructor or source method is fully assembled by its own
 
 Preflight runs before constant interning or instruction recording. A returned
 `NJC1001` therefore cannot leave a partially observable plan. The one current
-preflight refusal is branch-valued boolean materialization while another operand
-stack value is live. Examples and the public boundary are documented in
+preflight refusal retains the staged language boundary for branch-valued boolean
+materialization while another operand-stack value is live; typed assembly is now
+capable of preserving that base stack, but enabling the source behavior belongs
+to its separate language rung. Examples and the public boundary are documented in
 [language support](../reference/language-support.md#conditions-and-boolean-values).
 
 ## Class and method shape
@@ -79,7 +81,9 @@ pair of `ClassFile` and the phase-1 `ConstantPool`, sufficient for one class.
 
 `Gen` holds the phase-1 constant pool, one `MethodInfo`, the expression arena, an
 `Emitter`, and the currently selected sema-owned verifier-local snapshot. Every
-physical instruction goes through the emitter.
+physical instruction goes through a typed emitter entry point. Lowering can hold
+an opaque stack snapshot while emitting mutually exclusive paths, but it cannot
+construct frame operand-stack vectors.
 
 Value lowering distinguishes:
 
@@ -183,8 +187,9 @@ Lowering selects exact instruction forms such as short local opcodes, `ldc`
 width, branch polarity, and `iinc` form, and it drives label placement, pending
 source-line updates, and frame requests. The assembler must not replace a chosen
 instruction or topology with an equivalent encoding. It owns symbolic storage and
-stable anchors, stack-word accounting, pending-line consumption, supported goto
-compaction, final layout, metadata resolution, and byte encoding. See
+stable anchors, pending-line consumption, typed stack transitions and
+frame-stack snapshots, supported goto compaction, final layout,
+metadata resolution, and byte encoding. See
 [assembler and metadata](assembler-and-metadata.md).
 
 Pool operands are interned while lowering encounters their instructions. That is

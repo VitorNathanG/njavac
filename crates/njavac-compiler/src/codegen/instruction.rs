@@ -124,16 +124,23 @@ pub(super) const INVOKEVIRTUAL: u8 = 0xb6;
 pub(super) const INVOKESPECIAL: u8 = 0xb7;
 pub(super) const RETURN: u8 = 0xb1;
 
-#[derive(Clone, Copy)]
-pub(super) struct StackEffect {
-    pub(super) pop: u16,
-    pub(super) push: u16,
-}
+use super::stack::{StackTy, StackValue};
 
-impl StackEffect {
-    const fn new(pop: u16, push: u16) -> Self {
-        StackEffect { pop, push }
-    }
+#[derive(Clone, Copy)]
+pub(super) enum StackEffect {
+    None,
+    Push(StackTy),
+    Pop(StackTy),
+    Unary {
+        input: StackTy,
+        output: StackTy,
+    },
+    Binary {
+        input: StackTy,
+        output: Option<StackTy>,
+    },
+    Shift(StackTy),
+    Return,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -151,72 +158,207 @@ pub(super) struct Label(pub(super) usize);
 #[derive(Clone, Copy)]
 pub(super) enum Instruction {
     Simple(u8),
-    U8 {
-        opcode: u8,
-        operand: u8,
-    },
-    U16 {
-        opcode: u8,
-        operand: u16,
-    },
-    Iinc {
-        slot: u8,
-        delta: i8,
-    },
-    WideLocal {
-        opcode: u8,
-        slot: u16,
-    },
-    WideIinc {
-        slot: u16,
-        delta: i16,
-    },
-    Field {
-        opcode: u8,
-        index: u16,
-        push_words: u16,
-    },
+    U8 { opcode: u8, operand: u8 },
+    U16 { opcode: u8, operand: u16 },
+    Iinc { slot: u8, delta: i8 },
+    WideLocal { opcode: u8, slot: u16 },
+    WideIinc { slot: u16, delta: i16 },
+    Field { opcode: u8, index: u16 },
+    Invoke { opcode: u8, index: u16 },
+    Branch { opcode: u8, target: Label },
+}
+
+/// One typed emission request. The physical `Instruction` remains compact in the
+/// assembler stream; values needed only for its stack transfer are consumed at
+/// the single emission chokepoint.
+pub(super) struct Emission {
+    instruction: Instruction,
+    transfer: EmissionTransfer,
+}
+
+pub(super) enum EmissionTransfer {
+    Fixed,
+    Push(StackValue),
     Invoke {
-        opcode: u8,
-        index: u16,
-        argument_words: u16,
-        return_words: u16,
-    },
-    Branch {
-        opcode: u8,
-        target: Label,
+        receiver: StackValue,
+        parameter: Option<StackValue>,
+        result: Option<StackValue>,
     },
 }
 
+impl Emission {
+    pub(super) fn push(instruction: Instruction, value: StackValue) -> Self {
+        instruction.assert_valid_form();
+        assert!(
+            instruction.accepts_explicit_push(&value),
+            "instruction and explicit stack type are incompatible"
+        );
+        Emission {
+            instruction,
+            transfer: EmissionTransfer::Push(value),
+        }
+    }
+
+    pub(super) fn field(opcode: u8, index: u16, value: StackValue) -> Self {
+        assert_eq!(opcode, GETSTATIC, "unsupported field opcode: {opcode:#x}");
+        assert!(
+            !matches!(&value, StackValue::UninitializedThis),
+            "field value cannot be uninitialized this"
+        );
+        Emission {
+            instruction: Instruction::Field { opcode, index },
+            transfer: EmissionTransfer::Push(value),
+        }
+    }
+
+    pub(super) fn invoke(
+        opcode: u8,
+        index: u16,
+        receiver: StackValue,
+        parameter: Option<StackValue>,
+        result: Option<StackValue>,
+    ) -> Self {
+        assert!(
+            matches!(opcode, INVOKEVIRTUAL | INVOKESPECIAL),
+            "unsupported invocation opcode: {opcode:#x}"
+        );
+        assert!(
+            matches!(
+                &receiver,
+                StackValue::Reference(_) | StackValue::UninitializedThis
+            ),
+            "invocation receiver must be a reference"
+        );
+        assert!(
+            parameter
+                .as_ref()
+                .is_none_or(|value| !matches!(value, StackValue::UninitializedThis)),
+            "invocation parameter cannot be uninitialized this"
+        );
+        assert!(
+            result
+                .as_ref()
+                .is_none_or(|value| !matches!(value, StackValue::UninitializedThis)),
+            "invocation result cannot be uninitialized this"
+        );
+        Emission {
+            instruction: Instruction::Invoke { opcode, index },
+            transfer: EmissionTransfer::Invoke {
+                receiver,
+                parameter,
+                result,
+            },
+        }
+    }
+
+    pub(super) fn into_parts(self) -> (Instruction, EmissionTransfer) {
+        (self.instruction, self.transfer)
+    }
+}
+
+impl From<Instruction> for Emission {
+    fn from(instruction: Instruction) -> Self {
+        instruction.assert_valid_form();
+        Emission {
+            instruction,
+            transfer: EmissionTransfer::Fixed,
+        }
+    }
+}
+
 impl Instruction {
-    pub(super) fn stack_effect(self) -> StackEffect {
+    fn assert_valid_form(self) {
+        let short = |base: u8, opcode: u8| (base..=base + 3).contains(&opcode);
+        let valid = match self {
+            Instruction::Simple(opcode) => {
+                (ICONST_M1..=DCONST_1).contains(&opcode)
+                    || short(ILOAD_0, opcode)
+                    || short(LLOAD_0, opcode)
+                    || short(FLOAD_0, opcode)
+                    || short(DLOAD_0, opcode)
+                    || opcode == ALOAD_0
+                    || short(ISTORE_0, opcode)
+                    || short(LSTORE_0, opcode)
+                    || short(FSTORE_0, opcode)
+                    || short(DSTORE_0, opcode)
+                    || (IADD..=LXOR).contains(&opcode)
+                    || (I2L..=I2S).contains(&opcode)
+                    || (LCMP..=DCMPG).contains(&opcode)
+                    || opcode == RETURN
+            }
+            Instruction::U8 { opcode, .. } => {
+                matches!(
+                    opcode,
+                    BIPUSH
+                        | LDC
+                        | ILOAD
+                        | LLOAD
+                        | FLOAD
+                        | DLOAD
+                        | ISTORE
+                        | LSTORE
+                        | FSTORE
+                        | DSTORE
+                )
+            }
+            Instruction::U16 { opcode, .. } => matches!(opcode, SIPUSH | LDC_W | LDC2_W),
+            Instruction::Iinc { .. } | Instruction::WideIinc { .. } => true,
+            Instruction::WideLocal { opcode, .. } => {
+                matches!(
+                    opcode,
+                    ILOAD | LLOAD | FLOAD | DLOAD | ISTORE | LSTORE | FSTORE | DSTORE
+                )
+            }
+            Instruction::Field { opcode, .. } => opcode == GETSTATIC,
+            Instruction::Invoke { opcode, .. } => {
+                matches!(opcode, INVOKEVIRTUAL | INVOKESPECIAL)
+            }
+            Instruction::Branch { opcode, .. } => opcode == GOTO || is_cond_branch_opcode(opcode),
+        };
+        assert!(valid, "opcode is incompatible with its instruction form");
+    }
+
+    /// Return the complete typed effect for an opcode whose operands determine
+    /// its computational types. Ambiguous pool loads, fields, invocations, and
+    /// `aload_0` use the emitter's explicit typed entry points instead.
+    pub(super) fn stack_effect(self) -> Option<StackEffect> {
         match self {
             Instruction::Simple(opcode)
             | Instruction::U8 { opcode, .. }
             | Instruction::U16 { opcode, .. }
             | Instruction::WideLocal { opcode, .. } => fixed_stack_effect(opcode),
-            Instruction::Iinc { .. } | Instruction::WideIinc { .. } => StackEffect::new(0, 0),
-            Instruction::Field {
-                opcode: GETSTATIC,
-                push_words,
-                ..
-            } => StackEffect::new(0, push_words),
-            Instruction::Field { opcode, .. } => panic!("unsupported field opcode: {opcode:#x}"),
-            Instruction::Invoke {
-                argument_words,
-                return_words,
-                ..
-            } => StackEffect::new(1 + argument_words, return_words),
+            Instruction::Iinc { .. } | Instruction::WideIinc { .. } => Some(StackEffect::None),
+            Instruction::Field { .. } | Instruction::Invoke { .. } => None,
             Instruction::Branch { opcode, .. } if (IF_ICMPEQ..=IF_ICMPLE).contains(&opcode) => {
-                StackEffect::new(2, 0)
+                Some(StackEffect::Binary {
+                    input: StackTy::Int,
+                    output: None,
+                })
             }
             Instruction::Branch { opcode, .. } if (IFEQ..=IFLE).contains(&opcode) => {
-                StackEffect::new(1, 0)
+                Some(StackEffect::Pop(StackTy::Int))
             }
-            Instruction::Branch { opcode: GOTO, .. } => StackEffect::new(0, 0),
+            Instruction::Branch { opcode: GOTO, .. } => Some(StackEffect::None),
             Instruction::Branch { opcode, .. } => {
                 panic!("unsupported branch opcode: {opcode:#x}")
             }
+        }
+    }
+
+    fn accepts_explicit_push(self, value: &StackValue) -> bool {
+        match self {
+            Instruction::Simple(ALOAD_0) => matches!(
+                value,
+                StackValue::Reference(_) | StackValue::UninitializedThis
+            ),
+            Instruction::U8 { opcode: LDC, .. } | Instruction::U16 { opcode: LDC_W, .. } => {
+                value.width() == 1 && !matches!(value, StackValue::UninitializedThis)
+            }
+            Instruction::U16 { opcode: LDC2_W, .. } => matches!(
+                value,
+                StackValue::Primitive(StackTy::Long | StackTy::Double)
+            ),
+            _ => false,
         }
     }
 
@@ -272,45 +414,72 @@ pub(super) fn negate_conditional(opcode: u8) -> u8 {
     }
 }
 
-/// Stack effect for every currently emitted fixed-effect opcode. Descriptor-
-/// dependent field/invoke instructions, branches, and `iinc` use typed variants
-/// instead and never enter this table.
-fn fixed_stack_effect(opcode: u8) -> StackEffect {
+/// Typed stack effect for every current opcode whose physical form determines
+/// its computational types. Ambiguous pool loads, fields, and invocations carry
+/// their modeled values in `Emission` instead.
+fn fixed_stack_effect(opcode: u8) -> Option<StackEffect> {
     let short = |base: u8| (base..=base + 3).contains(&opcode);
+    let push = |ty| Some(StackEffect::Push(ty));
+    let pop = |ty| Some(StackEffect::Pop(ty));
+    let unary = |input, output| Some(StackEffect::Unary { input, output });
+    let binary = |input, output| Some(StackEffect::Binary { input, output });
     match opcode {
-        ICONST_M1..=0x08 | FCONST_0..=FCONST_2 | BIPUSH | SIPUSH | LDC | LDC_W => {
-            StackEffect::new(0, 1)
+        ICONST_M1..=0x08 | BIPUSH | SIPUSH => push(StackTy::Int),
+        LCONST_0..=LCONST_1 => push(StackTy::Long),
+        FCONST_0..=FCONST_2 => push(StackTy::Float),
+        DCONST_0..=DCONST_1 => push(StackTy::Double),
+        LDC | LDC_W | LDC2_W | ALOAD_0 => None,
+        ILOAD => push(StackTy::Int),
+        LLOAD => push(StackTy::Long),
+        FLOAD => push(StackTy::Float),
+        DLOAD => push(StackTy::Double),
+        ISTORE => pop(StackTy::Int),
+        LSTORE => pop(StackTy::Long),
+        FSTORE => pop(StackTy::Float),
+        DSTORE => pop(StackTy::Double),
+
+        IADD | ISUB | IMUL | IDIV | IREM | IAND | IOR | IXOR => {
+            binary(StackTy::Int, Some(StackTy::Int))
         }
-        LCONST_0..=LCONST_1 | DCONST_0..=DCONST_1 | LDC2_W => StackEffect::new(0, 2),
-        ILOAD | FLOAD | ALOAD_0 => StackEffect::new(0, 1),
-        LLOAD | DLOAD => StackEffect::new(0, 2),
-        ISTORE | FSTORE => StackEffect::new(1, 0),
-        LSTORE | DSTORE => StackEffect::new(2, 0),
-
-        IADD | ISUB | IMUL | IDIV | IREM | IAND | IOR | IXOR | FADD | FSUB | FMUL | FDIV | FREM => {
-            StackEffect::new(2, 1)
+        LADD | LSUB | LMUL | LDIV | LREM | LAND | LOR | LXOR => {
+            binary(StackTy::Long, Some(StackTy::Long))
         }
-        LADD | LSUB | LMUL | LDIV | LREM | LAND | LOR | LXOR | DADD | DSUB | DMUL | DDIV | DREM => {
-            StackEffect::new(4, 2)
-        }
-        INEG | FNEG => StackEffect::new(1, 1),
-        LNEG | DNEG => StackEffect::new(2, 2),
-        ISHL | ISHR | IUSHR => StackEffect::new(2, 1),
-        LSHL | LSHR | LUSHR => StackEffect::new(3, 2),
+        FADD | FSUB | FMUL | FDIV | FREM => binary(StackTy::Float, Some(StackTy::Float)),
+        DADD | DSUB | DMUL | DDIV | DREM => binary(StackTy::Double, Some(StackTy::Double)),
+        INEG => unary(StackTy::Int, StackTy::Int),
+        LNEG => unary(StackTy::Long, StackTy::Long),
+        FNEG => unary(StackTy::Float, StackTy::Float),
+        DNEG => unary(StackTy::Double, StackTy::Double),
+        ISHL | ISHR | IUSHR => Some(StackEffect::Shift(StackTy::Int)),
+        LSHL | LSHR | LUSHR => Some(StackEffect::Shift(StackTy::Long)),
 
-        I2L | I2D | F2L | F2D => StackEffect::new(1, 2),
-        I2F | F2I | I2B | I2C | I2S => StackEffect::new(1, 1),
-        L2I | L2F | D2I | D2F => StackEffect::new(2, 1),
-        L2D | D2L => StackEffect::new(2, 2),
+        I2L => unary(StackTy::Int, StackTy::Long),
+        I2F => unary(StackTy::Int, StackTy::Float),
+        I2D => unary(StackTy::Int, StackTy::Double),
+        L2I => unary(StackTy::Long, StackTy::Int),
+        L2F => unary(StackTy::Long, StackTy::Float),
+        L2D => unary(StackTy::Long, StackTy::Double),
+        F2I => unary(StackTy::Float, StackTy::Int),
+        F2L => unary(StackTy::Float, StackTy::Long),
+        F2D => unary(StackTy::Float, StackTy::Double),
+        D2I => unary(StackTy::Double, StackTy::Int),
+        D2L => unary(StackTy::Double, StackTy::Long),
+        D2F => unary(StackTy::Double, StackTy::Float),
+        I2B | I2C | I2S => unary(StackTy::Int, StackTy::Int),
 
-        LCMP | DCMPL | DCMPG => StackEffect::new(4, 1),
-        FCMPL | FCMPG => StackEffect::new(2, 1),
-        RETURN => StackEffect::new(0, 0),
+        LCMP => binary(StackTy::Long, Some(StackTy::Int)),
+        FCMPL | FCMPG => binary(StackTy::Float, Some(StackTy::Int)),
+        DCMPL | DCMPG => binary(StackTy::Double, Some(StackTy::Int)),
+        RETURN => Some(StackEffect::Return),
 
-        _ if short(ILOAD_0) || short(FLOAD_0) => StackEffect::new(0, 1),
-        _ if short(LLOAD_0) || short(DLOAD_0) => StackEffect::new(0, 2),
-        _ if short(ISTORE_0) || short(FSTORE_0) => StackEffect::new(1, 0),
-        _ if short(LSTORE_0) || short(DSTORE_0) => StackEffect::new(2, 0),
+        _ if short(ILOAD_0) => push(StackTy::Int),
+        _ if short(LLOAD_0) => push(StackTy::Long),
+        _ if short(FLOAD_0) => push(StackTy::Float),
+        _ if short(DLOAD_0) => push(StackTy::Double),
+        _ if short(ISTORE_0) => pop(StackTy::Int),
+        _ if short(LSTORE_0) => pop(StackTy::Long),
+        _ if short(FSTORE_0) => pop(StackTy::Float),
+        _ if short(DSTORE_0) => pop(StackTy::Double),
         _ => panic!("opcode has no fixed stack effect: {opcode:#x}"),
     }
 }

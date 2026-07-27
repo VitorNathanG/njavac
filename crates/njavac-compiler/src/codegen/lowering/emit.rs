@@ -1,4 +1,4 @@
-use super::super::stack::StackTy;
+use super::super::stack::{StackTy, StackValue};
 use crate::ast::{BinOp, PrimitiveType};
 use crate::sema::Conversion;
 
@@ -39,7 +39,7 @@ impl Gen<'_> {
             }
             _ => {
                 let idx = self.cp.integer(v);
-                self.emit_ldc(idx);
+                self.emit_ldc(idx, StackValue::Primitive(StackTy::Int));
             }
         }
     }
@@ -50,10 +50,13 @@ impl Gen<'_> {
             1 => self.emit_op(LCONST_1),
             _ => {
                 let idx = self.cp.long(v);
-                self.emitter.emit(Instruction::U16 {
-                    opcode: LDC2_W,
-                    operand: idx,
-                });
+                self.emitter.emit(Emission::push(
+                    Instruction::U16 {
+                        opcode: LDC2_W,
+                        operand: idx,
+                    },
+                    StackValue::Primitive(StackTy::Long),
+                ));
             }
         }
     }
@@ -67,7 +70,7 @@ impl Gen<'_> {
             b if b == 2.0f32.to_bits() => self.emit_op(FCONST_2),
             _ => {
                 let idx = self.cp.float(v);
-                self.emit_ldc(idx);
+                self.emit_ldc(idx, StackValue::Primitive(StackTy::Float));
             }
         }
     }
@@ -78,26 +81,35 @@ impl Gen<'_> {
             b if b == 1.0f64.to_bits() => self.emit_op(DCONST_1),
             _ => {
                 let idx = self.cp.double(v);
-                self.emitter.emit(Instruction::U16 {
-                    opcode: LDC2_W,
-                    operand: idx,
-                });
+                self.emitter.emit(Emission::push(
+                    Instruction::U16 {
+                        opcode: LDC2_W,
+                        operand: idx,
+                    },
+                    StackValue::Primitive(StackTy::Double),
+                ));
             }
         }
     }
 
     /// `ldc`/`ldc_w` of a single-word pool entry (Integer/Float/String).
-    pub(super) fn emit_ldc(&mut self, idx: u16) {
+    pub(super) fn emit_ldc(&mut self, idx: u16, value: StackValue) {
         if idx <= 0xff {
-            self.emitter.emit(Instruction::U8 {
-                opcode: LDC,
-                operand: idx as u8,
-            });
+            self.emitter.emit(Emission::push(
+                Instruction::U8 {
+                    opcode: LDC,
+                    operand: idx as u8,
+                },
+                value,
+            ));
         } else {
-            self.emitter.emit(Instruction::U16 {
-                opcode: LDC_W,
-                operand: idx,
-            });
+            self.emitter.emit(Emission::push(
+                Instruction::U16 {
+                    opcode: LDC_W,
+                    operand: idx,
+                },
+                value,
+            ));
         }
     }
 
@@ -145,10 +157,13 @@ impl Gen<'_> {
         match p.stack() {
             StackTy::Long => {
                 let idx = self.cp.long(-1);
-                self.emitter.emit(Instruction::U16 {
-                    opcode: LDC2_W,
-                    operand: idx,
-                });
+                self.emitter.emit(Emission::push(
+                    Instruction::U16 {
+                        opcode: LDC2_W,
+                        operand: idx,
+                    },
+                    StackValue::Primitive(StackTy::Long),
+                ));
                 self.emit_op(LXOR);
             }
             _ => {
