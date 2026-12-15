@@ -236,4 +236,43 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn live_stack_code_free_shortcuts_are_accepted() {
+        for statement in [
+            "result = false ^ (true || value);",
+            "System.out.println(true || value);",
+            "result ^= true || value;",
+            "if (false == (true || value)) {}",
+            "System.out.println(false || (boolean) (true || value));",
+            "System.out.println(true && value);",
+            "System.out.println(false || ((true || value) ^ false));",
+        ] {
+            let source = format!(
+                "public class X {{ public static void main(String[] args) {{ boolean value = false; boolean result = false; {statement} }} }}"
+            );
+            compile(&source, "X.java").unwrap_or_else(|diagnostic| {
+                panic!("live-stack shortcut failed for {statement}: {diagnostic:?}")
+            });
+        }
+    }
+
+    #[test]
+    fn live_stack_branch_materialization_remains_unsupported() {
+        for statement in [
+            "result = false ^ (value || false);",
+            "System.out.println(value || false);",
+            "result ^= value || false;",
+            "if (false == (value || false)) {}",
+        ] {
+            let source = format!(
+                "public class X {{ public static void main(String[] args) {{ boolean value = false; boolean result = false; {statement} }} }}"
+            );
+            assert_eq!(
+                compile(&source, "X.java").unwrap_err().code,
+                DiagnosticCode::UnsupportedCodegen,
+                "branch materialization unexpectedly reached lowering for {statement}"
+            );
+        }
+    }
 }

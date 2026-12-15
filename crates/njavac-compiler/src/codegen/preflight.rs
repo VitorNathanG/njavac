@@ -5,7 +5,7 @@ use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::sema::{Analysis, MethodInfo};
 use crate::span::Span;
 
-use super::constant::{fold, lowering_const, to_i32};
+use super::constant::{branchless_bool_value, fold, lowering_const, to_i32};
 
 /// Retain the staged language boundary for materializing a branch boolean over a
 /// live base stack. Typed assembly can preserve that stack, but lowering support
@@ -38,7 +38,8 @@ fn preflight_stmt(stmt: &Stmt, info: &MethodInfo, exprs: &ExprArena) -> CompileR
         StmtKind::LocalDecl { init: None, .. } => {}
         StmtKind::CompoundAssign { value, .. } => {
             // The target value is loaded before the RHS except when folding makes
-            // the RHS code-free; `preflight_value` applies that same fold first.
+            // the RHS a complete lowering immediate; `preflight_value` applies
+            // that same query first.
             preflight_value(*value, true, stmt.span, info, exprs)?;
         }
         StmtKind::Expr(expr) => match &exprs[*expr] {
@@ -112,6 +113,11 @@ fn preflight_materialization(
     exprs: &ExprArena,
 ) -> CompileResult<()> {
     if base_live {
+        // A direct verdict or final reusable 0/1 can stay over the base stack. A
+        // branch, target, or frame still belongs to the staged language rung.
+        if branchless_bool_value(info, exprs, expr) {
+            return Ok(());
+        }
         return Err(Diagnostic::unsupported_codegen(
             span,
             "boolean value materialization with a live operand-stack value is unsupported",

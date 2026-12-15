@@ -33,6 +33,122 @@ pub(super) fn lowering_const(info: &MethodInfo, exprs: &ExprArena, expr: ExprId)
     fold_impl(info, exprs, expr, true)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CodeFreeOrigin {
+    Ordinary,
+    Shortcut,
+    NegatedShortcut,
+}
+
+#[derive(Clone, Copy)]
+struct CodeFreeCond {
+    value: bool,
+    origin: CodeFreeOrigin,
+    diamond_required: bool,
+}
+
+/// Return the static verdict state when condition lowering emits no instructions.
+/// Unlike `lowering_const`, a deciding logical left operand may hide an
+/// unavailable right operand. Unlike `fold`, an enclosing value operation does
+/// not disappear merely because one of its operands has a static verdict.
+fn code_free_cond(info: &MethodInfo, exprs: &ExprArena, expr: ExprId) -> Option<CodeFreeCond> {
+    if let Some(value) = lowering_const(info, exprs, expr) {
+        return Some(CodeFreeCond {
+            value: to_i32(value) != 0,
+            origin: CodeFreeOrigin::Ordinary,
+            diamond_required: false,
+        });
+    }
+    match &exprs[expr] {
+        ExprKind::Not(inner) => {
+            let mut state = code_free_cond(info, exprs, *inner)?;
+            state.value = !state.value;
+            if state.origin != CodeFreeOrigin::Ordinary {
+                state.origin = CodeFreeOrigin::NegatedShortcut;
+            }
+            Some(state)
+        }
+        ExprKind::Paren(inner) => {
+            let mut state = code_free_cond(info, exprs, *inner)?;
+            state.diamond_required |= state.origin == CodeFreeOrigin::NegatedShortcut;
+            Some(state)
+        }
+        ExprKind::Logical { op, left, right } => {
+            let mut left = code_free_cond(info, exprs, *left)?;
+            match op {
+                LogOp::And if !left.value => {
+                    left.origin = CodeFreeOrigin::Shortcut;
+                    Some(left)
+                }
+                LogOp::Or if left.value => {
+                    left.origin = CodeFreeOrigin::Shortcut;
+                    Some(left)
+                }
+                LogOp::And | LogOp::Or => {
+                    let mut right = code_free_cond(info, exprs, *right)?;
+                    right.diamond_required |= left.diamond_required;
+                    Some(right)
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether boolean value lowering can run over a live base stack without
+/// emitting a branch, target, or frame. This includes a code-free verdict and a
+/// final reusable linear 0/1 value reached through code-free logical prefixes.
+pub(super) fn branchless_bool_value(info: &MethodInfo, exprs: &ExprArena, expr: ExprId) -> bool {
+    if code_free_cond(info, exprs, expr).is_some() {
+        return true;
+    }
+    match &exprs[expr] {
+        ExprKind::Paren(inner) => branchless_bool_value(info, exprs, *inner),
+        ExprKind::Cast { ty, expr } if ty.is_boolean() => branchless_bool_value(info, exprs, *expr),
+        ExprKind::Logical { op, left, right } => {
+            let Some(left) = code_free_cond(info, exprs, *left) else {
+                return false;
+            };
+            let left_decides = match op {
+                LogOp::And => !left.value,
+                LogOp::Or => left.value,
+            };
+            left_decides
+                || code_free_cond(info, exprs, *right).is_some()
+                || (!left.diamond_required && branchless_bool_value(info, exprs, *right))
+        }
+        ExprKind::Compare { .. } | ExprKind::Not(_) => false,
+        _ => branchless_value(info, exprs, expr),
+    }
+}
+
+fn branchless_value(info: &MethodInfo, exprs: &ExprArena, expr: ExprId) -> bool {
+    if lowering_const(info, exprs, expr).is_some() {
+        return true;
+    }
+    match &exprs[expr] {
+        ExprKind::StringLit(_)
+        | ExprKind::Name(_)
+        | ExprKind::IntLit(_)
+        | ExprKind::LongLit(_)
+        | ExprKind::FloatLit(_)
+        | ExprKind::DoubleLit(_)
+        | ExprKind::BoolLit(_)
+        | ExprKind::CharLit(_) => true,
+        ExprKind::Neg(inner)
+        | ExprKind::BitNot(inner)
+        | ExprKind::Paren(inner)
+        | ExprKind::Cast { expr: inner, .. } => branchless_value(info, exprs, *inner),
+        ExprKind::Binary { left, right, .. } => {
+            branchless_value(info, exprs, *left) && branchless_value(info, exprs, *right)
+        }
+        ExprKind::Compare { .. } | ExprKind::Not(_) | ExprKind::Logical { .. } => {
+            branchless_bool_value(info, exprs, expr)
+        }
+        ExprKind::Select { .. } | ExprKind::Call { .. } => false,
+    }
+}
+
 fn fold_impl(
     info: &MethodInfo,
     exprs: &ExprArena,

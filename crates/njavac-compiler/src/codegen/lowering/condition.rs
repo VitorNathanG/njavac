@@ -297,13 +297,14 @@ impl Gen<'_> {
     /// `gen_cond`'s pending branch; a bare value is already on the stack (no
     /// diamond); a statically-decided item with a residual branch resolves that
     /// branch then loads the constant `iconst_0`/`iconst_1`. Only supported with an
-    /// empty base operand stack while the language boundary remains staged.
-    /// Codegen preflight rejects the non-empty shape, leaving this assert as an
-    /// invariant guard even though the emitter can now preserve that stack.
+    /// empty base operand stack while the language boundary remains staged, except
+    /// for branchless lowering that leaves one direct or reusable 0/1 value.
+    /// Codegen preflight rejects every other non-empty shape, leaving this assert
+    /// as an invariant guard even though the emitter can now preserve that stack.
     pub(super) fn gen_bool_value(&mut self, cond: ExprId) {
         let base_stack = self.emitter.stack_snapshot();
         assert!(
-            self.emitter.stack_is_empty(),
+            self.emitter.stack_is_empty() || branchless_bool_value(self.info, self.exprs, cond),
             "materialized boolean with non-empty operand stack is unsupported"
         );
         let c = self.gen_cond(cond);
