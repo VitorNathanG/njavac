@@ -8,18 +8,17 @@
 // leave over stdout. Source and output classes stay in memory; the standard file
 // manager can still read the platform class path.
 //
-// BYTE-IDENTITY IS THE WHOLE POINT, so this must produce the EXACT bytes the
-// `javac` CLI (`javac -d <dir> Name.java`) produces, or it is worthless as the
-// fuzzer's oracle. The fuzzer's `--verify-worker` mode checks a generated sample:
-// it compares worker acceptance and bytes with real configured CLI invocations and
-// must be rerun after every JDK or worker change. Two inputs are kept aligned:
+// ACCEPTANCE AND CLASS PRESENCE must match the `javac` CLI
+// (`javac -d <dir> Name.java`), because the CLI remains the differential
+// reference. The fuzzer's `--verify-worker` mode checks a generated sample:
+// it compares worker acceptance and emitted classes with real configured CLI
+// invocations and must be rerun after every JDK or worker change. Two inputs are
+// kept aligned:
 //   1. Compiler options. We pass no options, matching the CLI invocation used by
 //      the verification gate.
-//   2. Source-file name. The `.class` couples to the source name via the
-//      SourceFile attribute (and LineNumberTable). The in-memory source is named
-//      "<Class>.java" (URI string:///<Class>.java, getName() "<Class>.java"), so
-//      javac's simple-name derivation yields "<Class>.java" — identical to a real
-//      file the CLI would open.
+//   2. Source-file name. The in-memory source is named "<Class>.java"
+//      (URI string:///<Class>.java, getName() "<Class>.java"), so javac derives
+//      the same source identity as a real file the CLI would open.
 //
 // ISOLATION. A fresh compilation task is created per request. The JVM and
 // StandardJavaFileManager are reused for speed, so empirical CLI equivalence is a
@@ -157,8 +156,8 @@ public final class FuzzJavac {
                 : detail.substring(0, MAX_DETAIL_CHARS);
     }
 
-    /// An in-memory source unit named "<Class>.java" so javac derives the exact
-    /// SourceFile attribute a real file would (see the byte-identity note above).
+    /// An in-memory source unit named "<Class>.java" so javac derives the same
+    /// source identity a real file would (see the CLI alignment note above).
     private static final class MemSource extends SimpleJavaFileObject {
         private final String code;
         private final String fileName;

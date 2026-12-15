@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 njavac.workspace = true
-njavac-classdump.workspace = true
+njavac-observe.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

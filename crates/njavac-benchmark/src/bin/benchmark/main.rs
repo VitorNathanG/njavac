@@ -12,7 +12,7 @@ use std::ffi::{OsString, OsString as NativeString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use correctness::{correctness, record_goldens};
+use correctness::{correctness, record_snapshots};
 use model::ReportDocument;
 
 #[derive(Clone)]
@@ -22,7 +22,9 @@ struct Config {
     rounds: usize,
     allocation_rounds: usize,
     javac: String,
+    java: Option<String>,
     javap: String,
+    observer: String,
     njavac: String,
     alloc_helper: String,
     fixtures_dir: String,
@@ -31,7 +33,7 @@ struct Config {
     single: Option<PathBuf>,
     record: bool,
     offline: bool,
-    golden_dir: String,
+    snapshot_dir: String,
     no_performance: bool,
     verify_instrumentation: bool,
 }
@@ -57,13 +59,17 @@ impl Config {
                 .strip_suffix("javac")
                 .map_or_else(|| "javap".into(), |base| format!("{base}javap"))
         });
+        let observer =
+            std::env::var("FUZZ_OBSERVER").unwrap_or_else(|_| "tools/FuzzObserve.java".into());
         Self {
             samples: 5,
             warmup: 2,
             rounds: 100,
             allocation_rounds: 1,
             javac,
+            java: None,
             javap,
+            observer,
             njavac: "target/release/njavac".into(),
             alloc_helper: "target/release/benchmark_alloc".into(),
             fixtures_dir: "fixtures".into(),
@@ -72,7 +78,7 @@ impl Config {
             single: None,
             record: false,
             offline: false,
-            golden_dir: "target/benchmark-golden".into(),
+            snapshot_dir: "target/benchmark-snapshots".into(),
             no_performance: false,
             verify_instrumentation: false,
         }
@@ -102,7 +108,9 @@ impl Config {
                     explicit_performance_control = true;
                 }
                 "--javac" => config.javac = next_value(&mut args, &argument)?,
+                "--java" => config.java = Some(next_value(&mut args, &argument)?),
                 "--javap" => config.javap = next_value(&mut args, &argument)?,
+                "--observer" => config.observer = next_value(&mut args, &argument)?,
                 "--njavac" => config.njavac = next_value(&mut args, &argument)?,
                 "--alloc-helper" => config.alloc_helper = next_value(&mut args, &argument)?,
                 "--fixtures" => config.fixtures_dir = next_value(&mut args, &argument)?,
@@ -110,7 +118,7 @@ impl Config {
                 "--json" => {
                     config.json_path = Some(PathBuf::from(next_value(&mut args, &argument)?));
                 }
-                "--golden-dir" => config.golden_dir = next_value(&mut args, &argument)?,
+                "--snapshot-dir" => config.snapshot_dir = next_value(&mut args, &argument)?,
                 "--record" => config.record = true,
                 "--offline" => config.offline = true,
                 "--no-performance" => config.no_performance = true,
@@ -169,14 +177,23 @@ impl Config {
     }
 
     fn resolve_executables(&mut self) -> Result<(), String> {
-        if !self.record {
+        if !self.verify_instrumentation {
             self.njavac = resource::resolve_executable(&self.njavac)?;
         }
-        if !self.offline && !self.verify_instrumentation {
+        if !self.record && !self.offline && !self.verify_instrumentation {
             self.javac = resource::resolve_executable(&self.javac)?;
         }
-        if !self.record && !self.performance_enabled() && !self.verify_instrumentation {
-            self.javap = resource::resolve_executable(&self.javap)?;
+        let live_correctness = !self.record
+            && !self.offline
+            && !self.performance_enabled()
+            && !self.verify_instrumentation;
+        if live_correctness {
+            let java = match &self.java {
+                Some(java) => java.clone(),
+                None => derive_java(&self.javac),
+            };
+            self.java = Some(resource::resolve_executable(&java)?);
+            self.observer = resource::resolve_file(&self.observer)?;
         }
         if self.performance_enabled() || self.verify_instrumentation {
             self.alloc_helper = resource::resolve_executable(&self.alloc_helper)?;
@@ -203,6 +220,15 @@ fn nonnegative(value: &str, name: &str) -> Result<usize, AppError> {
     value
         .parse()
         .map_err(|_| AppError::Usage(format!("{name} must be a nonnegative integer")))
+}
+
+fn derive_java(javac: &str) -> String {
+    std::env::var("JAVA").unwrap_or_else(|_| {
+        javac
+            .strip_suffix("javac")
+            .map(|prefix| format!("{prefix}java"))
+            .unwrap_or_else(|| "java".to_string())
+    })
 }
 
 fn discover_fixtures(directory: &str) -> Result<Vec<PathBuf>, String> {
@@ -319,7 +345,7 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<(), AppError> {
     };
 
     if config.record {
-        return record_goldens(&config, &fixtures, Path::new(&config.golden_dir))
+        return record_snapshots(&config, &fixtures, Path::new(&config.snapshot_dir))
             .map_err(AppError::Runtime);
     }
 
@@ -351,14 +377,15 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<(), AppError> {
 
     let javac_dir = PathBuf::from(&config.out_dir).join("javac");
     let njavac_dir = PathBuf::from(&config.out_dir).join("njavac");
-    std::fs::create_dir_all(&javac_dir).map_err(|error| {
-        AppError::Runtime(format!("cannot create {}: {error}", javac_dir.display()))
-    })?;
-    std::fs::create_dir_all(&njavac_dir).map_err(|error| {
-        AppError::Runtime(format!("cannot create {}: {error}", njavac_dir.display()))
-    })?;
+    let repeat_dir = PathBuf::from(&config.out_dir).join("njavac-repeat");
+    for directory in [&javac_dir, &njavac_dir] {
+        std::fs::create_dir_all(directory).map_err(|error| {
+            AppError::Runtime(format!("cannot create {}: {error}", directory.display()))
+        })?;
+    }
     if !config.performance_enabled() {
-        correctness(&config, &fixtures, &javac_dir, &njavac_dir).map_err(AppError::Runtime)?;
+        correctness(&config, &fixtures, &javac_dir, &njavac_dir, &repeat_dir)
+            .map_err(AppError::Runtime)?;
         println!("correctness only; no report generated");
         return Ok(());
     }
@@ -390,9 +417,9 @@ fn print_help() {
     println!(
         "benchmark - controlled performance report and internal fixture harness\n\n\
          USAGE:\n  benchmark [OPTIONS] [FILE.java]\n\n\
-         MODES:\n  (default)         controlled performance/resource report; no correctness gate\n  FILE.java         focused correctness only; no report\n  --no-performance  complete live correctness only; no report\n  --offline         compare against --golden-dir without javac; no report\n  --record          record the complete fixture corpus; no positional FILE\n  --verify-instrumentation  deterministic observer/helper equivalence check\n\n\
+         MODES:\n  (default)         controlled performance/resource report; no correctness gate\n  FILE.java         focused behavioral correctness only; no report\n  --no-performance  complete live behavioral correctness only; no report\n  --offline         compare njavac determinism snapshots without javac; no report\n  --record          record njavac snapshots for the complete fixture corpus; no positional FILE\n  --verify-instrumentation  deterministic observer/helper equivalence check\n\n\
          PERFORMANCE CONTROLS (complete report mode only):\n  --samples N             measured samples (default: 5; positive)\n  --warmup N              untimed warm-ups (default: 2; may be zero)\n  --rounds N              hot and phase corpus rounds/sample (default: 100; positive)\n  --allocation-rounds N   allocation corpus rounds (default: 1; positive)\n  --json PATH             atomically publish a no-clobber JSON report\n\n\
-         PATHS:\n  --fixtures DIR          fixture root (default: fixtures)\n  --out-dir DIR           temporary class output root (default: /tmp/njavac-benchmark)\n  --golden-dir DIR        cache used by --record/--offline\n  --javac PATH            reference compiler\n  --javap PATH            mismatch disassembler\n  --njavac PATH           candidate compiler\n  --alloc-helper PATH     allocation helper\n\n\
+         PATHS:\n  --fixtures DIR          fixture root (default: fixtures)\n  --out-dir DIR           temporary class output root (default: /tmp/njavac-benchmark)\n  --snapshot-dir DIR      njavac snapshot cache used by --record/--offline\n  --javac PATH            reference compiler\n  --java PATH             reference JVM for the behavior observer (default: derived from javac or JAVA)\n  --observer PATH         behavior observer source (default: FUZZ_OBSERVER or tools/FuzzObserve.java)\n  --javap PATH            mismatch disassembler (invoked only on snapshot mismatch)\n  --njavac PATH           candidate compiler\n  --alloc-helper PATH     allocation helper\n\n\
          INTERACTIONS AND STATUS:\n  Non-performance modes are mutually exclusive.\n  --json and explicit performance controls require performance-report mode.\n  Usage errors exit 2; correctness, measurement, and publication failures exit 1."
     );
 }

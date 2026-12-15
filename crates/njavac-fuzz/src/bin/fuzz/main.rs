@@ -1,25 +1,21 @@
 //! njavac's differential fuzzer; see `docs/src/tooling/fuzzing.md`.
 //!
 //! Generates random **in-scope** Java (`main` bodies over the supported numeric +
-//! branch + short-circuit subset), compiles each program with BOTH the pinned
-//! `javac` and njavac (in-process), and byte-compares. Byte divergences pass through
-//! a second layer that executes both classes and compares their observable output
-//! and termination. Seed-reproducible (`fuzz <seed>`); generation and its PRNG use
-//! only `std`.
+//! branch + short-circuit subset), compiles each program with both the reference
+//! `javac` and njavac (in-process), and compares observed behavior. A persistent
+//! JVM observer loads both classes in fresh class loaders, invokes `main`, and
+//! compares stdout, stderr, termination, and exception detail. Seed-reproducible
+//! (`fuzz <seed>`); generation and its PRNG use only `std`.
 //!
-//! ## Two-layer oracle
+//! ## Behavioral oracle
 //!
-//! Exact bytes remain the first and cheapest comparison. When they differ, a
-//! persistent JVM observer loads each class in a fresh class loader, invokes
-//! `main`, and compares stdout, stderr, and normalized termination. For accepted
-//! classes, only an observation difference is a hard finding; byte-only differences
-//! are telemetry. Invalid njavac rejections and internal panics are also findings.
+//! For accepted classes, only an observation difference is a hard finding.
+//! Invalid njavac rejections and internal panics are also findings.
 //!
 //! | outcome                          | meaning                       | action              |
 //! | -------------------------------- | ----------------------------- | ------------------- |
-//! | both accept, bytes and observation differ | behavioral bug         | FINDING             |
-//! | both accept, bytes differ, observation equal | compatibility drift   | telemetry           |
-//! | both accept, bytes equal         | exact                         | pass                |
+//! | both accept, observations match | behavioral pass               | pass                |
+//! | both accept, observations differ | behavioral bug               | FINDING             |
 //! | `CurrentAcceptance`, javac rejects or njavac returns Unsupported | current contract failed | compiler finding |
 //! | `ExpectedUnsupported`, javac accepts and njavac returns the exact code | deliberate boundary retained | pass |
 //! | `ReferenceNegative`, javac rejects and njavac returns the exact code | negative boundary retained | pass |
@@ -28,7 +24,7 @@
 //! | javac accepts, njavac panics     | njavac invariant failure      | compiler finding    |
 //!
 //! Every case has one closed policy. Random cases use strict `CurrentAcceptance`.
-//! Exact-diagnostic policies never invoke byte comparison or the observer.
+//! Exact-diagnostic policies classify compiler results without observing classes.
 //!
 //! The observation layer deliberately provides empirical semantic confidence, not
 //! proof: unobserved state can hide a wrong compilation. The generator therefore
@@ -39,8 +35,8 @@
 //! njavac runs in-process. The reference compiler runs in a persistent in-memory
 //! worker (`tools/FuzzJavac.java`, driven by `JavacWorker`): one hot JVM for the
 //! entire run, with sources and class bytes transferred over a framed pipe. The
-//! worker's bytes are checked against the CLI by `--verify-worker`; the CLI remains
-//! the ground truth.
+//! worker's acceptance and emitted classes are checked against the CLI by
+//! `--verify-worker`; the CLI remains the ground truth.
 
 mod coverage;
 mod evidence;
@@ -52,8 +48,6 @@ mod legality;
 mod minimize;
 mod model;
 mod obligation;
-mod obligations;
-mod observe;
 mod oracle;
 mod render;
 mod run;
@@ -252,8 +246,8 @@ fn print_help() {
          \n  --keep-going     don't stop at the first finding; enumerate distinct ones\
          \n  --selftest       always run live javac-task isolation and synthetic\
          \n                   outcome/minimizer checks\
-         \n  --verify-worker  prove the in-memory javac worker == the javac CLI byte-for-byte\
-         \n                   over <count> generated programs (run after any JDK bump)\
+         \n  --verify-worker  prove the in-memory javac worker agrees with the javac CLI on\
+         \n                   acceptance and emitted classes over <count> generated programs\
          \n  --verify-observer exercise return, throw, invalid-class, difference, and timeout paths\
          \n  --verify-generator require the fixed random corpus and feature coverage\
          \n  --verify-semantic require both witnesses for every semantic interaction key\

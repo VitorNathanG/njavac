@@ -1,7 +1,5 @@
 // Regression: pending source positions are independent from grouping and value
-// materialization. A code-free false negated shortcut at the end of an outer then
-// arm attaches its line to the outer skip-else goto for ungrouped, grouped, and
-// name-free forms; a following statement overwrites the pending line.
+// materialization for code-free false negated shortcuts at the end of a then arm.
 public class BoolPositionItem {
     public static void main(String[] args) {
         int x = 0;

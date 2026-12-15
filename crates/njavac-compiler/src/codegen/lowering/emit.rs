@@ -123,9 +123,9 @@ impl Gen<'_> {
         self.emit_local_access(slot, short0, indexed);
     }
 
-    /// Select the pinned compiler's local form: short through slot 3, indexed
-    /// through 255, and `wide` from 256. `WideLocalBoundary.java` covers the
-    /// transition and every currently supported primitive opcode family.
+    /// Select the local access form: short through slot 3, indexed through 255,
+    /// and `wide` from 256. `WideLocalBoundary.java` covers the transition and
+    /// every currently supported primitive opcode family.
     fn emit_local_access(&mut self, slot: u16, short0: u8, indexed: u8) {
         match slot {
             0..=3 => self.emit_op(short0 + slot as u8),

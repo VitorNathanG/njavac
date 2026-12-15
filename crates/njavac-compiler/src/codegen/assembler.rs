@@ -515,7 +515,7 @@ impl Emitter {
         })
     }
 
-    /// Pinned javac retries the complete method in global fat-code mode when any
+    /// The assembler retries the complete method in global fat-code mode when any
     /// branch in the compacted narrow layout overflows. The retry restores the
     /// original stream, removes only unreachable goto chains, expands every
     /// conditional, and writes every retained goto as `goto_w`.

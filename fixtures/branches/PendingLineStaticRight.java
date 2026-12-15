@@ -1,7 +1,5 @@
-// Regression: a shortcut prefix followed by any code-free static right operand
-// keeps latent position provenance. A later `!` must preserve the nested `if` line
-// on the outer skip-else goto without changing value materialization.
-// Fuzzer-found Fuzz0638056.
+// Regression: a shortcut prefix followed by a code-free static right operand
+// preserves source-position provenance for a later `!`. Fuzzer-found Fuzz0638056.
 public class PendingLineStaticRight {
     public static void main(String[] args) {
         int x = 0;

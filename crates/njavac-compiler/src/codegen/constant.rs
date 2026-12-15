@@ -18,17 +18,17 @@ pub(super) enum Const {
 /// leaf is a local. Uses wrapping integer arithmetic and exact IEEE-754 float
 /// arithmetic with JLS shift masking, so a folded constant is bit-identical to
 /// what the unfolded bytecode would compute. Integral `/` and `%` by zero are
-/// deliberately unavailable: pinned javac emits a runtime operation for ordinary
+/// deliberately unavailable: lowering emits runtime operations for ordinary
 /// expressions instead of folding them. `IntegralZeroLiteral.java` and
-/// `IntegralZeroLocal.java` pin literal and non-literal left operands.
+/// `IntegralZeroLocal.java` cover literal and non-literal left operands.
 pub(super) fn fold(info: &MethodInfo, exprs: &ExprArena, expr: ExprId) -> Option<Const> {
     fold_impl(info, exprs, expr, false)
 }
 
 /// Return a value only when the complete subtree is available to current lowering
 /// as an immediate. Unlike `fold`, a deciding logical left operand does not hide
-/// an unavailable right operand. This keeps non-strict shortcuts structural while
-/// preserving the pinned output's observed `long >>> long` non-folding case.
+/// an unavailable right operand. This keeps non-strict shortcuts structural and
+/// preserves the current `long >>> long` non-folding behavior.
 pub(super) fn lowering_const(info: &MethodInfo, exprs: &ExprArena, expr: ExprId) -> Option<Const> {
     fold_impl(info, exprs, expr, true)
 }
@@ -182,10 +182,9 @@ fn fold_impl(
                 fold_impl(info, exprs, *right, strict_logical)?,
             );
             let facts = info.binary(expr);
-            // Pinned black-box output leaves constant `long >>> long` unfolded,
-            // while the probed sibling shift forms fold. Returning None forces the
-            // runtime `lushr`, with the distance narrowed by
-            // `gen_shift_distance`, to match those observations.
+            // Constant `long >>> long` stays unfolded while sibling shift forms
+            // fold. Returning None forces runtime `lushr`, with the distance
+            // narrowed by `gen_shift_distance`.
             if *op == BinOp::UShr
                 && facts.promoted_type() == PrimitiveType::Long
                 && facts.right().target() == PrimitiveType::Long

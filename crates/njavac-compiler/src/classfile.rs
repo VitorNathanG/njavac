@@ -1,11 +1,9 @@
 //! Class file model + serializer.
 //!
-//! The tricky part of matching `javac` byte-for-byte is the constant pool:
-//! entries must appear in the *exact* order javac emits them. Empirically
-//! Empirical fixture and probe output shows that javac interns each composite entry
-//! breadth-first: a Methodref takes its own slot, then its Class and
-//! NameAndType take slots, then *their* Utf8 children, and so on. We
-//! reproduce that with a FIFO queue per top-level intern call.
+//! Constant-pool entries are interned breadth-first through a FIFO queue per
+//! top-level intern call: a composite entry takes its own slot, then its child
+//! entries take slots, then their children, and so on. This makes pool layout
+//! deterministic independent of caller traversal details.
 
 mod buffer;
 mod model;

@@ -88,6 +88,7 @@ dependencies = [
  "njavac",
  "njavac-classdump",
  "njavac-compiler",
+ "njavac-observe",
  "serde",
  "serde_json",
 ]
@@ -105,9 +106,16 @@ name = "njavac-fuzz"
 version = "0.1.0"
 dependencies = [
  "njavac",
- "njavac-classdump",
+ "njavac-observe",
  "serde",
  "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "njavac-observe"
+version = "0.1.0"
+dependencies = [
  "sha2",
 ]
 

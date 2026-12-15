@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 /// One decoded field: where it starts in the file, its structural path, and its
-/// value rendered as text. Two byte-identical class files produce identical field
+/// value rendered as text. Two class files with equal bytes produce identical field
 /// lists; the first place the lists differ is the first structural divergence.
 pub struct Field {
     pub offset: usize,

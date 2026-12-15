@@ -174,10 +174,10 @@ pub(super) fn assert_negate_op_consistent() {
     }
 }
 
-/// The `i2b`/`i2s`/`i2c` observed from javac when converting an int-computational
-/// value of sub-int type `cur` to `to`. The pinned output emits the target opcode
-/// whenever the source and target sub-int types differ. Thus even widening
-/// `byte`->`short` emits `i2s`; `None` means only `cur == to`.
+/// The `i2b`/`i2s`/`i2c` conversion when narrowing an int-computational value of
+/// sub-int type `cur` to `to`. The target opcode is emitted whenever the source
+/// and target sub-int types differ. Thus even widening `byte`->`short` emits
+/// `i2s`; `None` means only `cur == to`.
 pub(super) fn subint_narrow_op(cur: PrimitiveType, to: PrimitiveType) -> Option<u8> {
     if cur == to {
         return None;

@@ -5,6 +5,7 @@ members = [
     "crates/njavac-classdump",
     "crates/njavac-compiler",
     "crates/njavac-fuzz",
+    "crates/njavac-observe",
 ]
 resolver = "3"
 
@@ -17,6 +18,7 @@ license = "MIT"
 njavac = { path = "crates/njavac" }
 njavac-classdump = { path = "crates/njavac-classdump" }
 njavac-compiler = { path = "crates/njavac-compiler" }
+njavac-observe = { path = "crates/njavac-observe" }
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.140"
 sha2 = "0.10.9"

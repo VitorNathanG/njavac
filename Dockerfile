@@ -2,9 +2,9 @@
 #
 # Deterministic build and execution environments for njavac.
 #
-# Shared stages isolate the pinned reference JDK from the Rust build. Final
-# targets then add only the capabilities needed by deterministic Rust tests,
-# reference probes, fixture acceptance, benchmarking, or fuzzing.
+# Shared stages isolate the reference JDK from the Rust build. Final targets
+# then add only the capabilities needed by deterministic Rust tests, fixture
+# acceptance, benchmarking, or fuzzing.
 #
 # Caching:
 #   * cargo registry + target/ -> cache mounts, so dependency and incremental
@@ -16,7 +16,7 @@
 # Timing repeatability (CPU pinning, memory caps) lives in the Makefile
 # `benchmark` target's `docker run` flags.
 
-# ---- Stage 1: fetch and verify the exact reference JDK ----------------------
+# ---- Stage 1: fetch and verify the reference JDK ----------------------------
 FROM debian:bookworm-slim@sha256:7b140f374b289a7c2befc338f42ebe6441b7ea838a042bbd5acbfca6ec875818 AS jdk-fetch
 ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
@@ -33,7 +33,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certifi
     && mkdir -p /opt/graalvm \
     && tar -xzf /tmp/graalvm.tar.gz --strip-components=1 -C /opt/graalvm
 
-# ---- Stage 2: runnable pinned reference environment -------------------------
+# ---- Stage 2: runnable reference environment --------------------------------
 FROM debian:bookworm-slim@sha256:7b140f374b289a7c2befc338f42ebe6441b7ea838a042bbd5acbfca6ec875818 AS reference
 COPY --from=jdk-fetch /opt/graalvm /opt/graalvm
 ENV JAVA_HOME=/opt/graalvm
@@ -75,11 +75,13 @@ WORKDIR /work
 # Marks this as the controlled harness so `benchmark` will produce timings.
 ENV NJAVAC_IN_CONTAINER=1
 COPY fixtures ./fixtures
+COPY tools/FuzzObserve.java /opt/njavac/tools/
+ENV FUZZ_OBSERVER=/opt/njavac/tools/FuzzObserve.java
 COPY --from=rust-build /out/njavac    /usr/local/bin/njavac
 COPY --from=rust-build /out/benchmark /usr/local/bin/benchmark
 COPY --from=rust-build /out/benchmark_alloc /usr/local/bin/benchmark_alloc
-# The structural class-file differ, reachable for debugging via `make diff`; it
-# also backs the diff `benchmark` prints on a mismatch.
+# Structural class-file diff, reachable for diagnostics via `make diff`; it also
+# backs the diff `benchmark` prints on a snapshot or behavior mismatch.
 COPY --from=rust-build /out/classdiff /usr/local/bin/classdiff
 ENTRYPOINT ["benchmark", "--njavac", "/usr/local/bin/njavac", "--alloc-helper", "/usr/local/bin/benchmark_alloc"]
 

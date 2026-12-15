@@ -740,7 +740,7 @@ fn metric_contract() -> Vec<MetricDefinition> {
         ("workload.source_bytes", Diagnostic, "bytes", "sum of UTF-8 source byte lengths"),
         ("workload.physical_lines", Diagnostic, "count", "newline-delimited physical source lines"),
         ("workload.nonblank_lines", Diagnostic, "count", "physical lines containing non-whitespace text"),
-        ("workload.output_class_bytes", Diagnostic, "bytes", "sum of exact expected class-file lengths"),
+        ("workload.output_class_bytes", Diagnostic, "bytes", "sum of baseline njavac class-file lengths"),
         ("workload.minimal_input_fixture", Diagnostic, "path", "fixture selected for the minimal-input process scenario"),
         ("workload.minimal_input_source_bytes", Diagnostic, "bytes", "minimal-input fixture UTF-8 byte length"),
         ("workload.minimal_input_physical_lines", Diagnostic, "count", "minimal-input fixture physical line count"),

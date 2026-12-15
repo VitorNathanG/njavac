@@ -15,7 +15,7 @@
 //! The short-circuit `||`/`&&` are the two loosest levels (below the bitwise `|`).
 //! Unary covers `-`, `~`, `!`, and primitive casts `(T) e`. Parentheses group.
 //! Each statement is tagged with the 1-based source line it begins on so codegen
-//! can rebuild the `LineNumberTable` byte-identically to javac.
+//! can build the `LineNumberTable` from source positions.
 //!
 mod expression;
 mod statement;

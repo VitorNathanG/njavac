@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crate::Config;
@@ -7,8 +7,7 @@ use crate::evidence::{
     CandidateSnapshot, CaseEvidence, PublishError, ReferenceSnapshot, publication_failure_exit_code,
 };
 use crate::finding::{
-    SigInfo, print_sig_breakdown, report_behavior_finding, report_byte_drift,
-    report_compiler_finding,
+    SigInfo, print_sig_breakdown, report_behavior_finding, report_compiler_finding,
 };
 use crate::generate::obligation::schedule as obligation_schedule;
 use crate::generate::{Gen, Rng};
@@ -18,14 +17,14 @@ use crate::model::{Prog, javac_task_ranges};
 use crate::obligation::{
     InteractionCategory, ObligationRequest, interaction_keys, schedule_fingerprint,
 };
-use crate::observe::{ObserveWorker, observer_src_path};
 use crate::oracle::{
-    ByteOutcome, ExpectedUnsupportedFailure, ExpectedUnsupportedOutcome, ReferenceNegativeFailure,
+    ExpectedUnsupportedFailure, ExpectedUnsupportedOutcome, Outcome, ReferenceNegativeFailure,
     ReferenceNegativeOutcome, classify, njavac_compile,
 };
 use crate::render::{java_line_count, render};
-use crate::signature::{behavior_signature, structural_signature};
+use crate::signature::behavior_signature;
 use crate::validate::validate;
+use njavac_observe::{ObserveWorker, observer_src_path};
 
 #[derive(Default)]
 struct Tally {
@@ -33,9 +32,7 @@ struct Tally {
     semantic_obligations: u64,
     scheduled_failures: u64,
     random_boundaries: [u64; 5],
-    exact: u64,
-    byte_divergent: u64,
-    behavior_match: u64,
+    behavior_pass: u64,
     current_reference_rejected: u64,
     current_unsupported: u64,
     njavac_syntax_error: u64,
@@ -56,8 +53,8 @@ struct Tally {
 
 impl Tally {
     fn processed(&self) -> u64 {
-        self.exact
-            + self.byte_divergent
+        self.behavior_pass
+            + self.findings
             + self.current_reference_rejected
             + self.current_unsupported
             + self.njavac_syntax_error
@@ -283,8 +280,6 @@ pub(super) fn run(cfg: &Config) -> ! {
         rng: Rng::new(cfg.seed),
     };
     let mut tally = Tally::default();
-    let mut byte_sigs: HashMap<String, SigInfo> = HashMap::new();
-    let mut byte_artifact_sigs: HashSet<String> = HashSet::new();
     let mut behavior_sigs: HashMap<String, SigInfo> = HashMap::new();
     let semantic_schedule = if cfg.verify_semantic {
         obligation_schedule()
@@ -402,15 +397,9 @@ pub(super) fn run(cfg: &Config) -> ! {
                 candidate: CandidateSnapshot::from_outcome(&got),
             };
             let outcome = classify(p.policy(), want.map(Vec::as_slice), got);
-            if let Some(request) = request {
-                tally.interactions.record_outcome(
-                    *request,
-                    want.is_some(),
-                    matches!(&outcome, ByteOutcome::Identical),
-                );
-            }
+            let mut interaction_recorded = false;
             match outcome {
-                ByteOutcome::CurrentReferenceRejected => {
+                Outcome::CurrentReferenceRejected => {
                     tally.current_reference_rejected += 1;
                     tally.scheduled_failures += u64::from(p.kind.is_scheduled());
                     let label = p
@@ -428,10 +417,10 @@ pub(super) fn run(cfg: &Config) -> ! {
                         "compiler finding",
                     );
                     if !cfg.keep_going {
-                        finish_and_exit(&tally, cfg, &byte_sigs, &behavior_sigs);
+                        finish_and_exit(&tally, cfg, &behavior_sigs);
                     }
                 }
-                ByteOutcome::CurrentUnsupported(diagnostic) => {
+                Outcome::CurrentUnsupported(diagnostic) => {
                     tally.current_unsupported += 1;
                     tally.scheduled_failures += u64::from(p.kind.is_scheduled());
                     let label = p
@@ -450,10 +439,10 @@ pub(super) fn run(cfg: &Config) -> ! {
                         "compiler finding",
                     );
                     if !cfg.keep_going {
-                        finish_and_exit(&tally, cfg, &byte_sigs, &behavior_sigs);
+                        finish_and_exit(&tally, cfg, &behavior_sigs);
                     }
                 }
-                ByteOutcome::NjavacSyntaxError(diagnostic) => {
+                Outcome::NjavacSyntaxError(diagnostic) => {
                     tally.njavac_syntax_error += 1;
                     publish_or_exit(
                         report_compiler_finding(
@@ -464,33 +453,23 @@ pub(super) fn run(cfg: &Config) -> ! {
                         "compiler finding",
                     );
                     if !cfg.keep_going {
-                        finish_and_exit(&tally, cfg, &byte_sigs, &behavior_sigs);
+                        finish_and_exit(&tally, cfg, &behavior_sigs);
                     }
                 }
-                ByteOutcome::NjavacInternalPanic(detail) => {
+                Outcome::NjavacInternalPanic(detail) => {
                     tally.njavac_internal_panic += 1;
                     publish_or_exit(
                         report_compiler_finding(&case, "internal-panic", &detail),
                         "compiler finding",
                     );
                     if !cfg.keep_going {
-                        finish_and_exit(&tally, cfg, &byte_sigs, &behavior_sigs);
+                        finish_and_exit(&tally, cfg, &behavior_sigs);
                     }
                 }
-                ByteOutcome::Identical => tally.exact += 1,
-                ByteOutcome::Divergent {
-                    javac: a,
-                    njavac: b,
+                Outcome::Accepted {
+                    reference: a,
+                    candidate: b,
                 } => {
-                    tally.byte_divergent += 1;
-                    let rep = njavac_classdump::diff_report(a, &b);
-                    let sig = structural_signature(rep.as_deref());
-                    let first_byte = !byte_sigs.contains_key(&sig);
-                    let info = byte_sigs.entry(sig.clone()).or_insert_with(|| SigInfo {
-                        count: 0,
-                        example: p.name.class.clone(),
-                    });
-                    info.count += 1;
                     if observer.is_none() {
                         observer = Some(ObserveWorker::spawn(&java, &observer_src).unwrap_or_else(
                             |error| {
@@ -510,28 +489,15 @@ pub(super) fn run(cfg: &Config) -> ! {
                         });
                     tally.observer_time += t_observer.elapsed();
                     let behavior_sig = behavior_signature(&observations);
-                    if observations.is_conclusive_match() {
-                        tally.behavior_match += 1;
-                        if first_byte {
-                            println!(
-                                "\nBYTE DIVERGENCE [{sig}] behavior matches: {} ({} vs {} bytes)",
-                                p.name.class,
-                                a.len(),
-                                b.len(),
-                            );
-                        }
-                        if byte_artifact_sigs.insert(sig) {
-                            publish_or_exit(
-                                report_byte_drift(
-                                    &case,
-                                    rep.as_deref(),
-                                    &observations,
-                                    &structural_signature(rep.as_deref()),
-                                    &behavior_sig,
-                                ),
-                                "byte-drift representative",
-                            );
-                        }
+                    let matched = observations.is_conclusive_match();
+                    if let Some(request) = request {
+                        tally
+                            .interactions
+                            .record_outcome(*request, want.is_some(), matched);
+                        interaction_recorded = true;
+                    }
+                    if matched {
+                        tally.behavior_pass += 1;
                         continue;
                     }
 
@@ -546,27 +512,21 @@ pub(super) fn run(cfg: &Config) -> ! {
                     info.count += 1;
                     if first_behavior {
                         println!(
-                            "\nNEW BEHAVIOR FINDING [{behavior_sig}; bytes={sig}]: {} ({} vs {} bytes)",
+                            "\nNEW BEHAVIOR FINDING [{behavior_sig}]: {} ({} vs {} bytes)",
                             p.name.class,
                             a.len(),
                             b.len(),
                         );
                     }
                     publish_or_exit(
-                        report_behavior_finding(
-                            &case,
-                            rep.as_deref(),
-                            &observations,
-                            &sig,
-                            &behavior_sig,
-                        ),
+                        report_behavior_finding(&case, &observations, &behavior_sig),
                         "behavioral finding",
                     );
                     if !cfg.keep_going {
-                        finish_and_exit(&tally, cfg, &byte_sigs, &behavior_sigs);
+                        finish_and_exit(&tally, cfg, &behavior_sigs);
                     }
                 }
-                ByteOutcome::ExpectedUnsupported(outcome) => {
+                Outcome::ExpectedUnsupported(outcome) => {
                     debug_assert!(p.kind.is_scheduled());
                     let mut effects = ProductionPolicyEffects { case: &case };
                     if handle_expected_unsupported(
@@ -576,24 +536,31 @@ pub(super) fn run(cfg: &Config) -> ! {
                         &mut effects,
                     ) == PolicyControl::Stop
                     {
-                        finish_and_exit(&tally, cfg, &byte_sigs, &behavior_sigs);
+                        finish_and_exit(&tally, cfg, &behavior_sigs);
                     }
                 }
-                ByteOutcome::ReferenceNegative(outcome) => {
+                Outcome::ReferenceNegative(outcome) => {
                     debug_assert!(p.kind.is_scheduled());
                     let mut effects = ProductionPolicyEffects { case: &case };
                     if handle_reference_negative(&outcome, cfg.keep_going, &mut tally, &mut effects)
                         == PolicyControl::Stop
                     {
-                        finish_and_exit(&tally, cfg, &byte_sigs, &behavior_sigs);
+                        finish_and_exit(&tally, cfg, &behavior_sigs);
                     }
                 }
+            }
+            if let Some(request) = request
+                && !interaction_recorded
+            {
+                tally
+                    .interactions
+                    .record_outcome(*request, want.is_some(), false);
             }
         }
 
         n += this;
         println!(
-            "  progress random-index-cases={}/{} semantic-witnesses={}/{} total-compiler-cases={n}/{total_cases} scheduled={} current-javac-rejected={} current-unsupported={} expected-unsupported-pass={} expected-unsupported-fail={} reference-negative-pass={} reference-negative-fail={} exact={} behavior-match={} byte-divergent={} njavac-syntax-error={} njavac-internal-panic={} behavioral-findings={} lines={}",
+            "  progress random-index-cases={}/{} semantic-witnesses={}/{} total-compiler-cases={n}/{total_cases} scheduled={} current-javac-rejected={} current-unsupported={} expected-unsupported-pass={} expected-unsupported-fail={} reference-negative-pass={} reference-negative-fail={} behavior-pass={} njavac-syntax-error={} njavac-internal-panic={} behavioral-findings={} lines={}",
             n.min(random_count),
             random_count,
             n.saturating_sub(random_count),
@@ -605,9 +572,7 @@ pub(super) fn run(cfg: &Config) -> ! {
             tally.expected_unsupported_failure,
             tally.reference_negative_pass,
             tally.reference_negative_failure,
-            tally.exact,
-            tally.behavior_match,
-            tally.byte_divergent,
+            tally.behavior_pass,
             tally.njavac_syntax_error,
             tally.njavac_internal_panic,
             tally.findings,
@@ -616,7 +581,6 @@ pub(super) fn run(cfg: &Config) -> ! {
     }
 
     summary(&tally, cfg);
-    print_sig_breakdown("byte-divergence", &byte_sigs);
     print_sig_breakdown("behavior-finding", &behavior_sigs);
     let gate_failures = verification_failures(cfg, &tally, &semantic_key_fingerprint);
     let gate_failed = !gate_failures.is_empty();
@@ -642,7 +606,6 @@ fn reference_task_ranges(progs: &[Prog], isolate_random: bool) -> Vec<std::ops::
 }
 
 fn summary(t: &Tally, cfg: &Config) {
-    debug_assert_eq!(t.byte_divergent, t.behavior_match + t.findings);
     let processed = t.processed();
     let random_processed = processed.saturating_sub(t.semantic_obligations);
     let semantic_expected = if cfg.verify_semantic {
@@ -653,7 +616,7 @@ fn summary(t: &Tally, cfg: &Config) {
     let random_expected = if cfg.verify_semantic { 0 } else { cfg.count };
     let total_expected = random_expected + semantic_expected;
     println!(
-        "\nfuzz done: random-index-cases={random_processed}/{} semantic-witnesses={}/{} total-compiler-cases={processed}/{total_expected} scheduled={} random-boundaries=[wide-local={}, ldc-width={}, modified-utf8={}, source-line={}, code-length={}] current-javac-rejected={} current-unsupported={} expected-unsupported-pass={} expected-unsupported-fail={} reference-negative-pass={} reference-negative-fail={} exact={} behavior-match={} byte-divergent={} njavac-syntax-error={} njavac-internal-panic={} behavioral-findings={}  ({} lines, {} chars compiled)",
+        "\nfuzz done: random-index-cases={random_processed}/{} semantic-witnesses={}/{} total-compiler-cases={processed}/{total_expected} scheduled={} random-boundaries=[wide-local={}, ldc-width={}, modified-utf8={}, source-line={}, code-length={}] current-javac-rejected={} current-unsupported={} expected-unsupported-pass={} expected-unsupported-fail={} reference-negative-pass={} reference-negative-fail={} behavior-pass={} njavac-syntax-error={} njavac-internal-panic={} behavioral-findings={}  ({} lines, {} chars compiled)",
         random_expected,
         t.semantic_obligations,
         semantic_expected,
@@ -669,9 +632,7 @@ fn summary(t: &Tally, cfg: &Config) {
         t.expected_unsupported_failure,
         t.reference_negative_pass,
         t.reference_negative_failure,
-        t.exact,
-        t.behavior_match,
-        t.byte_divergent,
+        t.behavior_pass,
         t.njavac_syntax_error,
         t.njavac_internal_panic,
         t.findings,
@@ -720,11 +681,12 @@ fn summary(t: &Tally, cfg: &Config) {
     if compiler_findings > 0 {
         println!("  -> {compiler_findings} compiler finding(s)");
     }
-    if t.byte_divergent > 0 {
+    let observed = t.behavior_pass + t.findings;
+    if observed > 0 {
         println!(
-            "  observer time: {:.3}s across {} byte-divergent program(s)",
+            "  observer time: {:.3}s across {} observed program pair(s)",
             t.observer_time.as_secs_f64(),
-            t.byte_divergent,
+            observed,
         );
     }
     if !cfg.verify_semantic {
@@ -743,7 +705,7 @@ fn verification_failures(cfg: &Config, tally: &Tally, actual_fingerprint: &str) 
         return if tally.features.missing_requirements().is_empty() {
             Vec::new()
         } else {
-            vec!["legacy random feature requirements are incomplete".to_string()]
+            vec!["random generator feature requirements are incomplete".to_string()]
         };
     }
     if !cfg.verify_semantic {
@@ -819,7 +781,7 @@ fn print_semantic_gate_result(tally: &Tally, semantic_fingerprint: &str, failure
 fn print_interaction_summary(coverage: &InteractionCoverage) {
     println!("\nsemantic interaction coverage (stable order):");
     println!(
-        "  category                 keys  passing  requested  modeled  javac-accepted  candidate-exact"
+        "  category                 keys  passing  requested  modeled  javac-accepted  behavior-match"
     );
     for category in InteractionCategory::ALL {
         let totals = coverage.totals(Some(category));
@@ -831,7 +793,7 @@ fn print_interaction_summary(coverage: &InteractionCoverage) {
             totals.requested,
             totals.modeled,
             totals.reference_accepted,
-            totals.candidate_exact,
+            totals.candidate_behavior,
         );
     }
     let totals = coverage.totals(None);
@@ -843,7 +805,7 @@ fn print_interaction_summary(coverage: &InteractionCoverage) {
         totals.requested,
         totals.modeled,
         totals.reference_accepted,
-        totals.candidate_exact,
+        totals.candidate_behavior,
     );
 }
 
@@ -868,14 +830,8 @@ fn publish_or_exit(result: Result<std::path::PathBuf, PublishError>, kind: &str)
     }
 }
 
-fn finish_and_exit(
-    tally: &Tally,
-    cfg: &Config,
-    byte_sigs: &HashMap<String, SigInfo>,
-    behavior_sigs: &HashMap<String, SigInfo>,
-) -> ! {
+fn finish_and_exit(tally: &Tally, cfg: &Config, behavior_sigs: &HashMap<String, SigInfo>) -> ! {
     summary(tally, cfg);
-    print_sig_breakdown("byte-divergence", byte_sigs);
     print_sig_breakdown("behavior-finding", behavior_sigs);
     std::process::exit(1);
 }
@@ -986,11 +942,11 @@ mod tests {
     fn every_terminal_counter_contributes_once() {
         let counters = [
             Tally {
-                exact: 1,
+                behavior_pass: 1,
                 ..Tally::default()
             },
             Tally {
-                byte_divergent: 1,
+                findings: 1,
                 ..Tally::default()
             },
             Tally {

@@ -2,13 +2,12 @@
 //!
 //! Produces a flat stream of tokens for the supported language subset. Every token
 //! carries its 1-based source line so the parser can attach lines to statements
-//! for a byte-identical `LineNumberTable`. Whitespace and `//` / `/* */` comments
-//! are skipped.
+//! for the `LineNumberTable`. Whitespace and `//` / `/* */` comments are skipped.
 //!
 //! Supported numeric literals are scanned here: decimal/hex/octal/binary integers
 //! (with `_` separators and an optional `L` suffix) and floating-point literals
-//! (fraction, exponent, `f`/`d` suffix). Each is resolved to its typed value —
-//! the source radix/form leaves no trace, exactly as javac keeps only the value.
+//! (fraction, exponent, `f`/`d` suffix). Each is resolved to its typed value;
+//! the source radix/form leaves no trace in the token stream.
 //! Character literals decode escapes (including octal and `\uXXXX`) to a UTF-16
 //! code unit. Source is assumed ASCII outside of literal escapes.
 

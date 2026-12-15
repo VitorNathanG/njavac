@@ -194,7 +194,7 @@ struct InteractionRow {
     requested: [u64; 2],
     modeled: [u64; 2],
     reference_accepted: [u64; 2],
-    candidate_exact: [u64; 2],
+    candidate_behavior: [u64; 2],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -209,7 +209,7 @@ pub(super) struct InteractionTotals {
     pub(super) requested: u64,
     pub(super) modeled: u64,
     pub(super) reference_accepted: u64,
-    pub(super) candidate_exact: u64,
+    pub(super) candidate_behavior: u64,
     pub(super) passing_rows: usize,
 }
 
@@ -254,14 +254,14 @@ impl InteractionCoverage {
         &mut self,
         request: ObligationRequest,
         reference_accepted: bool,
-        candidate_exact: bool,
+        candidate_behavior: bool,
     ) {
         let variant = variant_index(request.variant);
         let Some(row) = self.rows.get_mut(&request.key) else {
             return;
         };
         row.reference_accepted[variant] += u64::from(reference_accepted);
-        row.candidate_exact[variant] += u64::from(candidate_exact);
+        row.candidate_behavior[variant] += u64::from(candidate_behavior);
     }
 
     pub(super) fn totals(&self, category: Option<InteractionCategory>) -> InteractionTotals {
@@ -274,7 +274,7 @@ impl InteractionCoverage {
             totals.requested += row.requested.iter().sum::<u64>();
             totals.modeled += row.modeled.iter().sum::<u64>();
             totals.reference_accepted += row.reference_accepted.iter().sum::<u64>();
-            totals.candidate_exact += row.candidate_exact.iter().sum::<u64>();
+            totals.candidate_behavior += row.candidate_behavior.iter().sum::<u64>();
             totals.passing_rows += usize::from(row_passes(row));
         }
         totals
@@ -290,7 +290,7 @@ impl InteractionCoverage {
                     ("requested", row.requested[index]),
                     ("independently modeled", row.modeled[index]),
                     ("reference accepted", row.reference_accepted[index]),
-                    ("candidate exact", row.candidate_exact[index]),
+                    ("candidate behavior", row.candidate_behavior[index]),
                 ] {
                     if actual != 1 {
                         failures.push(format!("{id}: {layer} {actual}, expected 1"));
@@ -326,7 +326,7 @@ fn row_passes(row: &InteractionRow) -> bool {
     row.requested == [1, 1]
         && row.modeled == [1, 1]
         && row.reference_accepted == [1, 1]
-        && row.candidate_exact == [1, 1]
+        && row.candidate_behavior == [1, 1]
 }
 
 fn variant_index(variant: WitnessVariant) -> usize {

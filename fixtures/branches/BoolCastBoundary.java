@@ -1,7 +1,6 @@
 // Regression: a boolean cast consumes its operand as a value before an enclosing
-// logical/if consumer. A deciding shortcut therefore emits iconst_0/1 and a real
-// outer test; repeated casts reuse the first materialized value. njavac previously
-// folded through the cast and lost those branches, frames, and sometimes an arm.
+// logical or `if` consumer; deciding shortcuts and repeated casts must preserve
+// branches and values instead of folding through the cast.
 public class BoolCastBoundary {
     public static void main(String[] args) {
         int x = 1;
@@ -9,7 +8,7 @@ public class BoolCastBoundary {
         boolean q = x > 1;
 
         boolean d1 = (boolean) p;                              // bare
-        boolean d2 = (boolean) (true || p);                    // iconst_1
+        boolean d2 = (boolean) (true || p);                    // materialized shortcut
         boolean c1 = ((boolean) (true || p)) && q;             // cast value then outer test
         boolean c2 = ((boolean) (false && p)) || q;            // opposite verdict
         boolean c3 = ((boolean) (!(true || p))) || q;          // negated shortcut

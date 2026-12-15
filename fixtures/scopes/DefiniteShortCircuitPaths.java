@@ -19,6 +19,9 @@ public class DefiniteShortCircuitPaths {
         if ((runtime || true) || value) {
             System.out.println(5);
         }
+        // The reference compiler emits an unverifiable class when this runtime
+        // shape reads an uninitialized local, so assign it before this case.
+        value = false;
         if ((boolean) (runtime && false) && value) {
             System.out.println(6);
         }

@@ -41,7 +41,7 @@ fn wide_local_prefix() -> (Vec<Ty>, Vec<FStmt>, usize) {
 /// `x` begins at JVM slot 256. Each self-add is two wide loads, `iadd`, and a
 /// wide store: 13 code bytes. The count contributes 32,747 bytes, while the
 /// scenario tails select compacted branch offsets +32,767 and +32,768. The
-/// matching exact fixtures are `LongBranchBoundary`, `LongBranchFat`, and
+/// matching fixtures are `LongBranchBoundary`, `LongBranchFat`, and
 /// `LongGotoFat`.
 fn self_adds(x: usize) -> Vec<FStmt> {
     (0..SELF_ADDS)

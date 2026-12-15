@@ -1,8 +1,6 @@
-// Regression: grouping the complete negation of a non-strict shortcut preserves
-// javac's requirement to diamond-materialize a later boolean value. The same
-// expression without that grouping stays bare. njavac previously erased the
-// parentheses, over-materialized the ungrouped forms, and missed the name-free
-// long>>>long form because its fallback looked only for local names.
+// Regression: grouping a negated non-strict shortcut preserves boolean
+// materialization requirements for a later value. Ungrouped forms stay bare, and
+// name-free constant operands participate in the same rule.
 public class BoolGroupingProvenance {
     public static void main(String[] args) {
         int x = 1;

@@ -365,7 +365,7 @@ pub(super) fn java_line_count(source: &str) -> usize {
 }
 
 /// Render only grammar-required parentheses; `FExpr::Paren` is the sole source of
-/// deliberate grouping. This distinction is byte-visible for boolean lowering.
+/// deliberate grouping. This distinction affects the boolean lowering shape.
 fn render_expr_at(
     e: &FExpr,
     parent_prec: u8,

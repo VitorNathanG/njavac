@@ -1,10 +1,7 @@
-// Regression: NaN canonicalization in the constant pool.
-// A NaN produced by folding and then pushed through one more operation keeps a
-// sign-flipped bit pattern (`0xFFC00000` / `0xFFF80000...`), but javac writes float/
-// double constants through Float.floatToIntBits / Double.doubleToLongBits, which
-// collapse every NaN to the canonical `0x7FC00000` / `0x7FF8000000000000`. Each line
-// folds to a NaN whose raw bits differ from the canonical form; `-0.0` must stay a
-// distinct (non-NaN) entry. Fuzzer-found (signatures cp[N].float_bits / double_hi).
+// Regression: NaN canonicalization in emitted float/double constants.
+// Folding a NaN through negation or remainder preserves raw NaN payload bits, but
+// class-file constants must use canonical NaN bit patterns. Negative zero must
+// remain distinct from NaN.
 public class NanCanon {
     public static void main(String[] args) {
         float f0 = -(0.0f / 0.0f);   // -NaN via negation

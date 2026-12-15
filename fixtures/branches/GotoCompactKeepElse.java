@@ -1,9 +1,5 @@
-// Regression: goto-compaction must remove ONLY dead/redundant gotos, never a live one.
-// Same nested constant short-circuit as GotoCompactDead but with an `else`, so the
-// method has a REAL "skip the else" goto after the then-body. compact_gotos deletes
-// the two spurious gotos (dead + goto-to-next) while KEEPING the skip-else goto: it is
-// reachable (fall-through from the then) and its target is the merge, not the next
-// instruction. This is the discriminator that the pass is not just "delete every goto".
+// Regression: goto compaction removes only unreachable or fall-through gotos and
+// keeps the live skip-else branch.
 public class GotoCompactKeepElse {
     public static void main(String[] args) {
         int v1 = 5;

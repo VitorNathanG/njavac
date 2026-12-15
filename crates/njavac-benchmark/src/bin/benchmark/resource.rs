@@ -304,24 +304,7 @@ fn duration_ns(duration: std::time::Duration) -> u64 {
 }
 
 pub(super) fn resolve_executable(value: &str) -> Result<String, String> {
-    let path = Path::new(value);
-    let candidate = if path.components().count() > 1 {
-        path.to_path_buf()
-    } else {
-        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-            .map(|directory| directory.join(path))
-            .find(|candidate| candidate.is_file())
-            .ok_or_else(|| format!("cannot resolve executable {value:?} through PATH"))?
-    };
-    let canonical = candidate
-        .canonicalize()
-        .map_err(|error| format!("cannot resolve executable {}: {error}", candidate.display()))?;
-    if !canonical.is_file() {
-        return Err(format!(
-            "executable path is not a file: {}",
-            canonical.display()
-        ));
-    }
+    let canonical = resolve_candidate(value, "executable")?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -338,6 +321,33 @@ pub(super) fn resolve_executable(value: &str) -> Result<String, String> {
         }
     }
     Ok(canonical.to_string_lossy().into_owned())
+}
+
+pub(super) fn resolve_file(value: &str) -> Result<String, String> {
+    let canonical = resolve_candidate(value, "file")?;
+    Ok(canonical.to_string_lossy().into_owned())
+}
+
+fn resolve_candidate(value: &str, kind: &str) -> Result<std::path::PathBuf, String> {
+    let path = Path::new(value);
+    let candidate = if path.components().count() > 1 {
+        path.to_path_buf()
+    } else {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|directory| directory.join(path))
+            .find(|candidate| candidate.is_file())
+            .ok_or_else(|| format!("cannot resolve {kind} {value:?} through PATH"))?
+    };
+    let canonical = candidate
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve {kind} {}: {error}", candidate.display()))?;
+    if !canonical.is_file() {
+        return Err(format!(
+            "{kind} path is not a file: {}",
+            canonical.display()
+        ));
+    }
+    Ok(canonical)
 }
 
 #[cfg(test)]

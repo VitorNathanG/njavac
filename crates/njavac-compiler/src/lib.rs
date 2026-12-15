@@ -2,7 +2,7 @@
 //!
 //! Pipeline: source text -> lexer -> parser -> sema -> codegen -> class bytes.
 //! For the documented supported language, the complete pipeline must preserve
-//! the repository-pinned javac's behavior and retain its bytes when practical.
+//! Java behavior and emit deterministic, verifier-valid class files.
 
 pub mod ast;
 pub mod classfile;
@@ -208,6 +208,12 @@ mod tests {
             compile(long_shift_condition, "X.java").unwrap_err().code,
             DiagnosticCode::SemanticError,
         );
+    }
+
+    #[test]
+    fn casted_runtime_short_circuit_dead_read_is_accepted() {
+        let source = "public class X { public static void main(String[] args) { boolean runtime = true; boolean value; if ((boolean) (runtime && false) && value) { System.out.println(1); } } }";
+        assert!(compile(source, "X.java").is_ok());
     }
 
     #[test]

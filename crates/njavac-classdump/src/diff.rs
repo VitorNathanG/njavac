@@ -14,7 +14,7 @@ fn is_derived(path: &str) -> bool {
         || path.ends_with("number_of_stack_items")
 }
 
-/// Compare two class files structurally. Returns `None` if they are byte-identical,
+/// Compare two class files structurally. Returns `None` if their bytes are equal,
 /// or `Some(report)` describing the first divergence (structural when both parse,
 /// otherwise a raw byte window). The report always leads with the first differing
 /// byte offset — the ground truth that localizes even *within* a raw field.
@@ -24,7 +24,7 @@ pub fn diff_report(a: &[u8], b: &[u8]) -> Option<String> {
     }
     let mut out = String::new();
     out.push_str(&format!(
-        "class files differ: javac={} bytes, njavac={} bytes\n",
+        "class files differ: a={} bytes, b={} bytes\n",
         a.len(),
         b.len()
     ));
@@ -68,7 +68,7 @@ pub fn diff_report(a: &[u8], b: &[u8]) -> Option<String> {
                                 .get(d)
                                 .map_or("∅".to_string(), |f| clip(&f.value).to_string());
                             out.push_str(&format!(
-                                "derived {} differs (javac {da} / njavac {db}) — a \
+                                "derived {} differs (a {da} / b {db}) — a \
                                  consequence of the divergence below\n",
                                 path_at(d)
                             ));
@@ -79,12 +79,12 @@ pub fn diff_report(a: &[u8], b: &[u8]) -> Option<String> {
                         (Some(x), Some(y)) => {
                             out.push_str(&format!("  path   : {}\n", x.path));
                             out.push_str(&format!("  offset : {}\n", off(x.offset)));
-                            out.push_str(&format!("  javac  : {}\n", clip(&x.value)));
-                            out.push_str(&format!("  njavac : {}\n", clip(&y.value)));
+                            out.push_str(&format!("  a      : {}\n", clip(&x.value)));
+                            out.push_str(&format!("  b      : {}\n", clip(&y.value)));
                         }
                         (Some(x), None) => {
                             out.push_str(&format!(
-                                "  njavac ended early; javac still has:\n    {} @ {} = {}\n",
+                                "  b ended early; a still has:\n    {} @ {} = {}\n",
                                 x.path,
                                 off(x.offset),
                                 clip(&x.value)
@@ -92,7 +92,7 @@ pub fn diff_report(a: &[u8], b: &[u8]) -> Option<String> {
                         }
                         (None, Some(y)) => {
                             out.push_str(&format!(
-                                "  javac ended early; njavac still has:\n    {} @ {} = {}\n",
+                                "  a ended early; b still has:\n    {} @ {} = {}\n",
                                 y.path,
                                 off(y.offset),
                                 clip(&y.value)
@@ -122,15 +122,15 @@ pub fn diff_report(a: &[u8], b: &[u8]) -> Option<String> {
         }
         (da, db) => {
             if let Err(e) = &da {
-                out.push_str(&format!("\n(could not parse javac output: {e})\n"));
+                out.push_str(&format!("\n(could not parse a output: {e})\n"));
             }
             if let Err(e) = &db {
-                out.push_str(&format!("(could not parse njavac output: {e})\n"));
+                out.push_str(&format!("(could not parse b output: {e})\n"));
             }
             if let Some(i) = first_differing_byte(a, b) {
                 out.push_str(&format!("\nraw bytes around {}:\n", off(i)));
-                out.push_str(&format!("  javac : {}\n", window(a, i)));
-                out.push_str(&format!("  njavac: {}\n", window(b, i)));
+                out.push_str(&format!("  a : {}\n", window(a, i)));
+                out.push_str(&format!("  b : {}\n", window(b, i)));
             }
         }
     }

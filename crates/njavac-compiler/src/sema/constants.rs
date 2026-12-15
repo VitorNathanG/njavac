@@ -1,7 +1,7 @@
 use crate::ast::{BinOp, CmpOp, ExprArena, ExprId, ExprKind, LogOp, PrimitiveType};
 
-/// One primitive constant recognized by the pinned compiler's semantic behavior.
-/// Floating values use bits so NaN and signed zero remain stable, comparable facts.
+/// One primitive constant recognized during semantic analysis. Floating values
+/// use bits so NaN and signed zero remain stable, comparable facts.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum PrimitiveConstant {
     Int(i32),
@@ -295,9 +295,9 @@ fn compare_values<T: PartialOrd>(op: CmpOp, left: T, right: T) -> bool {
 
 fn eval_numeric_binary(op: BinOp, left: NumericConst, right: NumericConst) -> Option<NumericConst> {
     if op.is_shift() {
-        // Pinned javac neither folds this form nor treats it as constant for
+        // Current lowering neither folds this form nor treats it as constant for
         // assignment narrowing or definite-assignment flow. The int-distance
-        // control remains constant. Compiler semantic regressions pin both.
+        // control remains constant. Compiler semantic regressions cover both.
         if op == BinOp::UShr
             && matches!(left, NumericConst::Long(_))
             && matches!(right, NumericConst::Long(_))

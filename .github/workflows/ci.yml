@@ -3,9 +3,9 @@
 # campaign, while fixed-seed integration coverage belongs in `make test-full`.
 #
 # Reliability over speed for now: a cold `docker build` of the pinned GraalVM
-# image each run (no GHA layer cache yet). Only the content-pinned javac reproduces the
-# golden bytes, so the correctness portion builds and runs inside that image.
-# Add layer caching later only if the cold build's runtime hurts.
+# image each run (no GHA layer cache yet). Behavioral comparisons use the
+# reference javac and JVM pinned by the image, so the correctness portion builds and runs inside
+# that image. Add layer caching later only if the cold build's runtime hurts.
 name: deterministic-tests
 
 on:

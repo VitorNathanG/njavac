@@ -1,18 +1,15 @@
-// Regression: byte->short is a *widening* conversion, yet javac still emits `i2s`.
-// Pinned black-box output uses the target sub-int conversion whenever source and
-// target sub-int types differ. So byte->short — numerically a no-op,
-// since a byte already fits a short — nonetheless emits `i2s`, in an explicit cast
-// AND in an implicit assignment. njavac used to skip it (it treated byte as already
-// fitting short), emitting a Code attribute one `i2s` byte short. Fuzzer-found
-// (Fuzz0000004: `short v4 = (short)((byte) aDouble)`).
+// Regression: byte->short conversion lowering and observable values.
+// Java conversion semantics distinguish sub-int conversions even when numerically
+// widening (byte->short); explicit and implicit conversions must preserve values.
+// Fuzzer-found (Fuzz0000004: `short v4 = (short)((byte) aDouble)`).
 public class ByteToShort {
     public static void main(String[] args) {
         byte b = 1;
         double d = 5.0;
-        short s1 = b;                    // implicit byte->short widening: iload; i2s; istore
-        short s2 = (short) b;            // explicit byte->short cast:      iload; i2s; istore
-        short s3 = (short) ((byte) d);   // double->byte->short:            d2i; i2b; i2s; istore
-        byte b2 = b;                     // byte->byte: no conversion op (contrast: same typecode)
+        short s1 = b;                    // implicit byte->short widening
+        short s2 = (short) b;            // explicit byte->short cast
+        short s3 = (short) ((byte) d);   // double->byte->short conversion
+        byte b2 = b;                     // byte->byte identity
         System.out.println(s1);
         System.out.println(s2);
         System.out.println(s3);

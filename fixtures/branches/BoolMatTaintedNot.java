@@ -1,16 +1,6 @@
-// Regression: grouping a negated non-strict shortcut preserves a requirement to
-// materialize a later bare leaf through the true/false DIAMOND (with its
-// StackMapTable merge frame), not a bare `iload; istore`.
-//
-// `lowering_const` keeps `true || v1` structural because the complete subtree is
-// not an immediate. The resulting Shortcut becomes NegatedShortcut under `!`;
-// grouping upgrades its explicit materialization state before an outer logical
-// expression selects a final leaf. The old fix reconstructed that history from the
-// AST with has_tainted_not; CondItem now carries it directly.
-//
-// The three-way lone-leaf split remains the sharp core (a1 BARE / a2 DIAMOND / a3
-// RESIDUAL). BoolGroupingProvenance adds the decisive grouped/unparenthesized and
-// name-free controls that this older fixture did not distinguish.
+// Regression: grouping a negated non-strict shortcut requires a later bare leaf
+// to materialize through the true/false diamond with a StackMapTable merge frame.
+// The three-way lone-leaf split covers bare, diamond, and residual forms.
 public class BoolMatTaintedNot {
     public static void main(String[] args) {
         int x = 5;
@@ -31,7 +21,7 @@ public class BoolMatTaintedNot {
 
         boolean h1 = (false && (!(true || v1))) || v2; // BARE: tainting ! in a DROPPED branch — inert
 
-        if ((!(true || v1)) || v1) {                  // if-context: byte-identical (pins the LNT no-op)
+        if ((!(true || v1)) || v1) {                  // if-context: no line-table change
             System.out.println("t");
         }
     }

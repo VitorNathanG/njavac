@@ -3,10 +3,9 @@
 //!   classdiff <a.class>            # dump one file's structural fields
 //!   classdiff <a.class> <b.class>  # diff two files, localizing the first divergence
 //!
-//! The diff reports the first structurally-divergent field with its byte offset,
-//! which localizes to the *cause* even when `javap` output matches (see
-//! `njavac_classdump`). Exit status: 0 if identical (or on a plain dump), 1 if the
-//! two files differ.
+//! The diff reports the first structurally-divergent field with its byte offset
+//! as a diagnostic aid (see `njavac_classdump`). Exit status: 0 if identical (or
+//! on a plain dump), 1 if the two files differ.
 
 use std::process::ExitCode;
 

@@ -11,12 +11,12 @@ use serde::{Deserialize, Serialize};
 use crate::Config;
 use crate::javac::{derive_java, worker_src_path};
 use crate::model::{CasePolicy, Prog};
-use crate::observe::observer_src_path;
-use crate::observe::{Observation, ObservationPair, OutputEvidence};
 use crate::oracle::NjavacOutcome;
 use crate::signature::sha256_hex;
+use njavac_observe::observer_src_path;
+use njavac_observe::{Observation, ObservationPair, OutputEvidence};
 
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
 
 #[derive(Clone, Debug)]
 pub(super) struct ReferenceSnapshot {
@@ -63,32 +63,12 @@ pub(super) struct CaseEvidence<'a> {
     pub(super) candidate: CandidateSnapshot,
 }
 
-impl CaseEvidence<'_> {
-    pub(super) fn class_presence_signature(&self) -> String {
-        format!(
-            "class-presence:reference={},candidate={}",
-            if self.reference.class.is_some() {
-                "present"
-            } else {
-                "absent"
-            },
-            if matches!(self.candidate, CandidateSnapshot::Accepted(_)) {
-                "present"
-            } else {
-                "absent"
-            }
-        )
-    }
-}
-
 pub(super) struct BundleRequest<'a> {
     pub(super) case: &'a CaseEvidence<'a>,
     pub(super) kind: &'a str,
     pub(super) hard: bool,
     pub(super) detail: &'a str,
-    pub(super) structural_signature: &'a str,
     pub(super) behavioral_signature: &'a str,
-    pub(super) structural_report: Option<&'a str>,
     pub(super) observations: Option<&'a ObservationPair>,
 }
 
@@ -113,7 +93,6 @@ struct BundleManifest {
     reference: OutcomeRecord,
     candidate: OutcomeRecord,
     signatures: SignatureRecord,
-    structural_report: Option<ArtifactRecord>,
     observer_evidence: Option<ArtifactRecord>,
 }
 
@@ -196,7 +175,6 @@ impl From<&Diagnostic> for DiagnosticRecord {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct SignatureRecord {
-    structural: String,
     behavioral: String,
 }
 
@@ -246,9 +224,6 @@ impl PreparedBundle {
         let source = insert_artifact(&mut files, "source.java", request.case.source.as_bytes());
         let reference = reference_outcome(&mut files, &request.case.reference);
         let candidate = candidate_outcome(&mut files, &request.case.candidate);
-        let structural_report = request
-            .structural_report
-            .map(|report| insert_artifact(&mut files, "structural.diff", report.as_bytes()));
         let observer_evidence = request
             .observations
             .map(|pair| observer_artifact(&mut files, pair))
@@ -304,7 +279,6 @@ impl PreparedBundle {
             scenario_detail,
         };
         let signatures = SignatureRecord {
-            structural: request.structural_signature.to_string(),
             behavioral: request.behavioral_signature.to_string(),
         };
         let identity = serde_json::to_vec(&(
@@ -316,7 +290,6 @@ impl PreparedBundle {
             &reference,
             &candidate,
             &signatures,
-            &structural_report,
             &observer_evidence,
         ))
         .map_err(|error| PublishError::new(format!("serialize bundle identity: {error}")))?;
@@ -330,7 +303,6 @@ impl PreparedBundle {
             reference,
             candidate,
             signatures,
-            structural_report,
             observer_evidence,
         };
         let manifest = serde_json::to_vec_pretty(&manifest)
@@ -851,7 +823,7 @@ mod tests {
             b"manifest:second"
         );
 
-        let parent = root.join("findings/v1/test");
+        let parent = root.join("findings/v2/test");
         fs::write(parent.join("occupied"), b"do not replace").unwrap();
         let mut occupied = prepared("third");
         occupied.base_name = "occupied".to_string();
@@ -916,7 +888,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("injected write failure"));
-        let parent = root.join("findings/v1/test");
+        let parent = root.join("findings/v2/test");
         assert!(fs::read_dir(&parent).unwrap().next().is_none());
         fs::remove_dir_all(root).unwrap();
     }
@@ -973,9 +945,7 @@ mod tests {
                     kind: "test",
                     hard: true,
                     detail: "detail",
-                    structural_signature: "structure",
                     behavioral_signature: "behavior",
-                    structural_report: None,
                     observations: None,
                 })
                 .unwrap();

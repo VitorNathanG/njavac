@@ -1,7 +1,6 @@
-// Regression: active pending-line provenance becomes latent whenever it is used
-// as an ungrouped logical left operand, regardless of its verdict or whether it
-// came directly from a shortcut. Grouping after activation preserves it instead.
-// Fuzzer-found Fuzz0667664.
+// Regression: active pending-line provenance becomes latent when used as an
+// ungrouped logical left operand, regardless of verdict or origin; grouping after
+// activation preserves it. Fuzzer-found Fuzz0667664.
 public class PendingLinePositionState {
     public static void main(String[] args) {
         int x = 0;

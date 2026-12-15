@@ -1,10 +1,10 @@
 use crate::Config;
 use crate::javac::{JavacOutcome, JavacWorker, derive_java, worker_src_path};
-use crate::observe::{ObserveWorker, Termination, observer_src_path};
 use crate::signature::behavior_signature;
+use njavac_observe::{ObserveWorker, Termination, observer_src_path};
 
 /// Exercise the observer's semantic comparison and lifecycle boundaries with
-/// pinned-javac classes, including a timeout followed by a successful restart.
+/// reference-javac classes, including a timeout followed by a successful restart.
 pub(crate) fn verify_observer(cfg: &Config) -> i32 {
     match verify_observer_inner(cfg) {
         Ok(()) => 0,
@@ -34,6 +34,7 @@ fn verify_observer_inner(cfg: &Config) -> Result<(), String> {
         same.reference, same.candidate,
         "observer disagreed on identical classes"
     );
+    assert!(same.is_conclusive_match());
     assert_eq!(same.reference.termination, Termination::Returned);
     assert_eq!(same.reference.stdout.prefix, b"reference\n");
     assert_eq!(same.reference.stdout.total_length, 10);
@@ -46,6 +47,7 @@ fn verify_observer_inner(cfg: &Config) -> Result<(), String> {
         different.reference, different.candidate,
         "observer missed stdout divergence"
     );
+    assert!(!different.is_conclusive_match());
 
     let mut invalid = candidate.clone();
     invalid[0] ^= 0xff;
@@ -54,6 +56,7 @@ fn verify_observer_inner(cfg: &Config) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     assert_eq!(invalid_pair.reference.termination, Termination::Returned);
     assert_eq!(invalid_pair.candidate.termination, Termination::LoadFailed);
+    assert!(!invalid_pair.is_conclusive_match());
 
     let throwing = compile_probe(
         &mut javac,
@@ -65,6 +68,7 @@ fn verify_observer_inner(cfg: &Config) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     assert_eq!(throws.reference, throws.candidate);
     assert_eq!(throws.reference.termination, Termination::Threw);
+    assert!(throws.is_conclusive_match());
 
     let looping = compile_probe(&mut javac, NAME, "while (true) {}")?;
     let timeout = observer
@@ -72,6 +76,20 @@ fn verify_observer_inner(cfg: &Config) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     assert_eq!(timeout.reference.termination, Termination::TimedOut);
     assert_eq!(timeout.candidate.termination, Termination::TimedOut);
+    assert!(!timeout.is_conclusive_match());
+
+    let reference_timeout = observer
+        .observe_pair(NAME, &looping, &reference)
+        .map_err(|error| error.to_string())?;
+    assert_eq!(
+        reference_timeout.reference.termination,
+        Termination::TimedOut
+    );
+    assert_eq!(
+        reference_timeout.candidate.termination,
+        Termination::Returned
+    );
+    assert!(!reference_timeout.is_conclusive_match());
 
     let candidate_timeout = observer
         .observe_pair(NAME, &reference, &looping)
@@ -84,6 +102,7 @@ fn verify_observer_inner(cfg: &Config) -> Result<(), String> {
         candidate_timeout.candidate.termination,
         Termination::TimedOut
     );
+    assert!(!candidate_timeout.is_conclusive_match());
 
     let restarted = observer
         .observe_pair(NAME, &reference, &reference)
@@ -119,6 +138,7 @@ fn verify_observer_inner(cfg: &Config) -> Result<(), String> {
         truncated.candidate.stdout.sha256
     );
     assert_ne!(truncated.reference, truncated.candidate);
+    assert!(!truncated.is_conclusive_match());
     assert!(behavior_signature(&truncated).starts_with("stdout+truncation@sha256:"));
 
     println!(

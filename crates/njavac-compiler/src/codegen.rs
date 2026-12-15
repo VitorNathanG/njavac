@@ -1,16 +1,15 @@
 //! Code generation: typed AST -> class bytes, via the `classfile` backend.
 //!
-//! This stage contains byte-visible choices reconstructed from pinned black-box
-//! output: constant-load opcode selection per type, the two-slot `long`/`double`
-//! model, short-form load/store opcodes, `max_stack`/`max_locals`, line metadata,
-//! conversion placement, compound-assignment forms, and supported constant
-//! folding.
+//! This stage selects constant-load opcodes per type, models the two-slot
+//! `long`/`double` slots, chooses short-form load/store opcodes, computes
+//! `max_stack`/`max_locals`, emits line metadata, places conversions, lowers
+//! compound assignments, and folds supported constant expressions.
 //!
-//! For the documented supported forms, pinned output folds maximal eligible
-//! constant subtrees with wrapping integer, IEEE-754, and Java shift behavior.
-//! `fold` models those cases; other expressions are emitted structurally with a
-//! running operand-stack model that tracks category-2 (`long`/`double`) values as
-//! two words.
+//! For the documented supported forms, lowering folds maximal eligible constant
+//! subtrees with wrapping integer, IEEE-754, and Java shift behavior. `fold`
+//! models those cases; other expressions are emitted structurally with a running
+//! operand-stack model that tracks category-2 (`long`/`double`) values as two
+//! words.
 //!
 //! `if`/`else` and comparisons add the first control flow. A boolean expression
 //! lowers in one of two modes: as a *branch* (the condition of an `if`, emitting
@@ -19,8 +18,8 @@
 //! records the verifier state (locals + stack) at each branch target and hands
 //! them to the backend, which picks the minimal frame encoding. Constant
 //! conditions are folded away (dead branches dropped, no frame), and jumps to an
-//! unconditional `goto` are threaded through according to pinned output, so a
-//! method whose supported branches all fold matches its straight-line form.
+//! unconditional `goto` are threaded through, so a method whose supported
+//! branches all fold keeps its straight-line form.
 
 mod assembler;
 mod condition;

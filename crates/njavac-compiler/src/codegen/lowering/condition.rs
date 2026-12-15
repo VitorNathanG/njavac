@@ -11,11 +11,11 @@ use super::Gen;
 impl Gen<'_> {
     // -------- control flow / labels / frames --------
 
-    /// Lower an `if` using the control-flow shape reconstructed from pinned output. A code-free
-    /// static verdict emits only the taken arm and no frame; a static-false negated
-    /// shortcut leaves its source line pending only on straight-line entry. A live
-    /// branch target suppresses it. Otherwise `gen_cond` lowers the condition to a
-    /// `CondItem` and its chains are resolved to the then/else/end
+    /// Lower an `if`. A code-free static verdict emits only the taken arm and no
+    /// frame; a static-false negated shortcut leaves its source line pending only
+    /// on straight-line entry. A live branch target suppresses it. Otherwise
+    /// `gen_cond` lowers the condition to a `CondItem` and its chains resolve to
+    /// the then/else/end
     /// targets. When the condition is statically false only the *then* is dropped
     /// (the else still runs); the trailing `goto`+else block is emitted only when
     /// the else is actually reachable (no spurious `goto`, no dead else).
@@ -34,9 +34,8 @@ impl Gen<'_> {
         let c = self.gen_cond(cond);
 
         // A code-free verdict has no instruction to consume the condition line.
-        // Restore the previous pending position unless the lowered item carries
-        // the pinned output's preserving provenance for a static-false negated
-        // shortcut.
+        // Restore the previous pending position unless the lowered item preserves
+        // provenance for a static-false negated shortcut.
         if self.emitter.instruction_count() == code_before {
             let taken = if c.is_true() {
                 true
@@ -98,7 +97,7 @@ impl Gen<'_> {
             _ => {
                 // Preserve the unoptimized one-arm shape for final branch-mode
                 // selection. Narrow-mode goto compaction removes this jump to the
-                // next instruction; fat mode retains it as javac does.
+                // next instruction; fat mode retains it.
                 let end = (!is_false).then(|| self.branch_to_new(GOTO));
                 self.install_stmt_exit(stmt_span);
                 self.resolve_chain(else_chain);

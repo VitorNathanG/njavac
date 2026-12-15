@@ -152,9 +152,9 @@ pub(super) struct CodePosition(pub(super) usize);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Label(pub(super) usize);
 
-/// One symbolic JVM instruction. Lowering chooses exact non-branch forms and
-/// branch polarity/topology; final layout chooses the method-wide narrow or fat
-/// physical branch representation required by the pinned compiler.
+/// One symbolic JVM instruction. Lowering chooses non-branch forms and branch
+/// polarity/topology; final layout chooses the method-wide narrow or fat physical
+/// branch representation.
 #[derive(Clone, Copy)]
 pub(super) enum Instruction {
     Simple(u8),

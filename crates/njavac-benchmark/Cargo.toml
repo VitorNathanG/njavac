@@ -9,6 +9,7 @@ publish = false
 njavac.workspace = true
 njavac-classdump.workspace = true
 njavac-compiler.workspace = true
+njavac-observe.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

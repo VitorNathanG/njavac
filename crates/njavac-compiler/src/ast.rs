@@ -11,7 +11,7 @@
 //! Expressions live in a compilation-unit-owned arena and refer to children by
 //! stable `ExprId`. Every statement carries the 1-based source line it starts on
 //! (plus the class carries the line of its closing brace) so codegen can build
-//! the LineNumberTable byte-identically to javac.
+//! the LineNumberTable from source positions.
 
 use std::borrow::Cow;
 
@@ -333,8 +333,7 @@ pub enum ExprKind {
     /// Logical negation `!x` (boolean).
     Not(ExprId),
     /// A parenthesized expression. Grouping is semantically transparent, but the
-    /// syntax can affect the boolean lowering observed in pinned output and must
-    /// survive parsing.
+    /// syntax can affect the boolean lowering shape and must survive parsing.
     Paren(ExprId),
     /// An explicit primitive cast `(Type) expr`.
     Cast { ty: Type, expr: ExprId },
@@ -355,7 +354,7 @@ pub enum ExprKind {
     /// Short-circuit `&&` / `||`. Distinct from the bitwise `Binary { And | Or }`
     /// on booleans (those push both operands and emit `iand`/`ior`); these lower
     /// to a jump chain and never evaluate the right operand when the left already
-    /// decides the result, matching pinned black-box observations.
+    /// decides the result, preserving Java short-circuit semantics.
     Logical {
         op: LogOp,
         left: ExprId,

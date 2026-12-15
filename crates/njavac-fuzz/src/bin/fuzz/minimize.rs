@@ -2,11 +2,12 @@ use std::path::{Path, PathBuf};
 
 use crate::Config;
 use crate::generate::{Gen, Rng};
-use crate::javac::{JavacOutcome, reset_dir, run_javac_one};
+use crate::javac::{JavacOutcome, derive_java, reset_dir, run_javac_one};
 use crate::model::{FExpr, FExprKind, FStmt, Ident, IfArm, IfStmt, PrintArg, Prog};
 use crate::oracle::{njavac_compile, selftest_outcome_capture};
 use crate::render::render;
 use crate::validate::validate;
+use njavac_observe::{ObserveWorker, observer_src_path};
 
 pub(super) struct MinHarness {
     javac: String,
@@ -213,8 +214,8 @@ fn expr_paren_reductions(expr: &FExpr) -> Vec<FExpr> {
     out
 }
 
-/// Exercise the finding → minimize → diff_report → emit machinery without a real
-/// bug. This preserves the existing selftest predicate and artifact lifecycle.
+/// Exercise the finding -> minimize -> observe -> emit machinery without a real
+/// bug. The emitted artifacts describe the same minimized compilation.
 pub(super) fn selftest(cfg: &Config) -> i32 {
     println!("fuzz --selftest: exercising the finding/minimize/report pipeline");
     if let Err(detail) = selftest_outcome_capture() {
@@ -229,6 +230,13 @@ pub(super) fn selftest(cfg: &Config) -> i32 {
         Ok(inner) => inner,
         Err(detail) => {
             eprintln!("SELFTEST FAILED: minimizer infrastructure: {detail}");
+            return 2;
+        }
+    };
+    let mut observer = match ObserveWorker::spawn(&derive_java(&cfg.javac), &observer_src_path()) {
+        Ok(observer) => observer,
+        Err(detail) => {
+            eprintln!("SELFTEST FAILED: observer infrastructure: {detail}");
             return 2;
         }
     };
@@ -252,15 +260,13 @@ pub(super) fn selftest(cfg: &Config) -> i32 {
                         return 2;
                     }
                 };
-                if compiled.reference != compiled.candidate {
-                    continue;
-                }
-                if let Err(detail) = emit_selftest_artifacts(&cfg.out_dir, compiled) {
+                if let Err(detail) = emit_selftest_artifacts(&cfg.out_dir, compiled, &mut observer)
+                {
                     eprintln!("SELFTEST FAILED: incoherent minimized artifacts: {detail}");
                     return 1;
                 }
                 println!(
-                    "SELFTEST OK: minimized case + diff written to {}",
+                    "SELFTEST OK: minimized case + observations written to {}",
                     cfg.out_dir.display()
                 );
                 return 0;
@@ -272,21 +278,19 @@ pub(super) fn selftest(cfg: &Config) -> i32 {
             }
         }
     }
-    eprintln!("SELFTEST FAILED: no byte-identical compilable program in 200 tries");
+    eprintln!("SELFTEST FAILED: no compilable accepted program in 200 tries");
     1
 }
 
-fn synthetic_diff(reference: &[u8], candidate: &[u8]) -> Option<String> {
-    let mut divergent = candidate.to_vec();
-    *divergent.last_mut()? ^= 0xFF;
-    njavac_classdump::diff_report(reference, &divergent)
-}
-
-fn emit_selftest_artifacts(out_dir: &Path, compiled: AcceptedCompilation) -> Result<(), String> {
+fn emit_selftest_artifacts(
+    out_dir: &Path,
+    compiled: AcceptedCompilation,
+    observer: &mut ObserveWorker,
+) -> Result<(), String> {
     std::fs::create_dir_all(out_dir)
         .map_err(|error| format!("create {}: {error}", out_dir.display()))?;
     let java_path = out_dir.join(&compiled.name.java_file);
-    let diff_path = out_dir.join(format!("{}.diff", compiled.name.class));
+    let observation_path = out_dir.join(format!("{}.observe.txt", compiled.name.class));
     std::fs::write(&java_path, &compiled.source)
         .map_err(|error| format!("write {}: {error}", java_path.display()))?;
     let source = std::fs::read_to_string(&java_path)
@@ -301,15 +305,23 @@ fn emit_selftest_artifacts(out_dir: &Path, compiled: AcceptedCompilation) -> Res
         .accepted_bytes()
         .ok_or_else(|| format!("candidate rejected {}", java_path.display()))?;
     if candidate != compiled.candidate {
+        // This checks njavac determinism, not byte parity with the reference.
         return Err(format!(
             "recompiling {} did not reproduce candidate bytes",
             java_path.display()
         ));
     }
-    let report = synthetic_diff(&compiled.reference, &candidate)
-        .ok_or_else(|| "emitted candidate class was empty".to_string())?;
-    std::fs::write(&diff_path, report)
-        .map_err(|error| format!("write {}: {error}", diff_path.display()))
+    let observations = observer
+        .observe_pair(&compiled.name.class, &compiled.reference, &candidate)
+        .map_err(|error| format!("observe {}: {error}", java_path.display()))?;
+    if !observations.is_conclusive_match() {
+        return Err(format!(
+            "recompiling {} changed observed behavior",
+            java_path.display()
+        ));
+    }
+    std::fs::write(&observation_path, format!("{observations:#?}\n").as_bytes())
+        .map_err(|error| format!("write {}: {error}", observation_path.display()))
 }
 
 struct SelftestHarness {

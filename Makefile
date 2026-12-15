@@ -1,26 +1,25 @@
-# njavac — the single command surface. Exact-byte and behavioral reference checks
-# run through Docker: only the configured GraalVM javac in the built image is the
-# reference, and every compiler build or execution uses an explicit target from
-# that Dockerfile (see
-# `docs/src/tooling/command-surface.md`).
+# njavac — the single command surface. Behavioral and deterministic checks run
+# through Docker: the configured GraalVM javac and JVM in the built image are the
+# behavioral reference, and every compiler build or execution uses an explicit
+# target from that Dockerfile (see `docs/src/tooling/command-surface.md`).
 #
-#   make verify      [FILE=fixtures/x/F.java]  # fast gate: njavac vs cached goldens (may be stale)
-#   make correctness [FILE=..]                 # fresh authoritative exact fixture check, no timing
-#   make record      [FILE=..]                 # re-record goldens (after fixtures/JDK change), then verify
+#   make verify      [FILE=fixtures/x/F.java]  # fast gate: njavac vs cached njavac snapshots (may be stale)
+#   make correctness [FILE=..]                 # fresh behavioral check: javac oracle, JVM verifier, determinism
+#   make record      [FILE=..]                 # re-record njavac snapshots (after fixtures/njavac change), then verify
 #   make fmt                                    # format all Rust through the pinned Docker toolchain
 #   make fmt-check                              # verify Rust formatting without modifying the checkout
-#   make test                                  # usual fast validation tier (cached fixtures)
+#   make test                                  # usual fast validation tier (cached snapshots)
 #   make test-full                             # complete deterministic repository gate
 #   make benchmark                             # controlled performance/resource report only
 #   make benchmark-help                        # benchmark modes, controls, and binary help
-#   make probe       FILE=Probe.java           # disassemble a probe with the configured javac (javap -v -p)
-#   make src-diff    FILE=Probe.java           # diff BOTH compilers on one source (byte + classdiff + javap)
-#   make diff        A=a.class B=b.class       # structural class-file diff, in-container
-#   make fuzz        [SEED=n] [COUNT=n]        # differential fuzz; outer batches partition into javac tasks
+#   make probe       FILE=Probe.java           # disassemble a source with the reference javac (diagnostic javap)
+#   make src-diff    FILE=Probe.java           # behavioral comparison of BOTH compilers on one source
+#   make diff        A=a.class B=b.class       # structural class-file diff diagnostic, in-container
+#   make fuzz        [SEED=n] [COUNT=n]        # behavioral differential fuzz; outer batches partition into javac tasks
 #   make fuzz-generator-verify                   # fixed strict random validity/coverage gate
 #   make fuzz-semantic-verify                    # exhaustive accepted primitive interaction gate
-#   make fuzz-census                            # fixed multi-seed 100,000-case differential gate
-#   make fuzz-verify [COUNT=n]                 # compare partitioned worker and configured CLI tasks
+#   make fuzz-census                            # fixed multi-seed 100,000-case behavioral differential gate
+#   make fuzz-verify [COUNT=n]                 # compare partitioned worker and configured CLI acceptance/classes
 #   make fuzz-selftest                         # exercise task isolation and outcome/minimizer plumbing
 #   make fuzz-observe-verify                   # exercise the persistent execution observer
 #   make image                                 # build the fixture-acceptance image
@@ -32,8 +31,8 @@ IMAGE           ?= njavac-acceptance
 REFERENCE_IMAGE ?= njavac-reference
 FUZZ_IMAGE      ?= njavac-fuzz
 RUST_TOOLCHAIN_IMAGE ?= njavac-rust-toolchain
-VOLUME          ?= njavac-goldens
-GOLDENS         ?= /goldens
+VOLUME          ?= njavac-snapshots
+SNAPSHOTS       ?= /snapshots
 # Performance controls reduce same-host noise: pin one core, fix memory, no swap.
 BENCH_CPU ?= 2
 BENCH_MEM ?= 2g
@@ -138,32 +137,25 @@ probe: reference-image  ## disassemble a .java with the configured javac: make p
 	docker run --rm -v "$(CURDIR):/w" -w /w --entrypoint sh $(REFERENCE_IMAGE) -c \
 	  'd=$$(mktemp -d); "$$JAVA_HOME/bin/javac" -d "$$d" "$(FILE)" && "$$JAVA_HOME/bin/javap" -v -p "$$d"/*.class'
 
-src-diff: image  ## diff both compilers on ONE source: make src-diff FILE=Probe.java
+src-diff: image  ## compare both compilers' behavior on ONE source: make src-diff FILE=Probe.java
 	@test -n "$(FILE)" || { echo "usage: make src-diff FILE=path/to/Probe.java"; exit 2; }
-	@docker run --rm -v "$(CURDIR):/w" -w /w --entrypoint sh $(IMAGE) -c \
-	  'jd=$$(mktemp -d); nd=$$(mktemp -d); n=$$(basename "$(FILE)" .java); \
-	   "$$JAVA_HOME/bin/javac" -d "$$jd" "$(FILE)" || { echo "javac rejected"; exit 3; }; \
-	   njavac -d "$$nd" "$(FILE)" || { echo "njavac rejected"; exit 4; }; \
-	   if cmp -s "$$jd/$$n.class" "$$nd/$$n.class"; then echo "IDENTICAL: $$n"; else \
-	     echo ">> bytes differ"; classdiff "$$jd/$$n.class" "$$nd/$$n.class" || true; \
-	     "$$JAVA_HOME/bin/javap" -c -p "$$jd/$$n.class" > "$$jd/v"; \
-	     "$$JAVA_HOME/bin/javap" -c -p "$$nd/$$n.class" > "$$nd/v"; \
-	     echo "=== javap -c diff (< javac / > njavac) ==="; diff "$$jd/v" "$$nd/v" || true; \
-	   fi'
+	docker run --rm -v "$(CURDIR):/w" -w /w --entrypoint benchmark $(IMAGE) \
+	  --njavac /usr/local/bin/njavac --no-performance \
+	  --out-dir /tmp/njavac-src-diff "$(FILE)"
 
-verify: image  ## fast gate: njavac vs cached goldens (whole suite, or one FILE=path)
-	@docker run --rm -v $(VOLUME):$(GOLDENS) --entrypoint sh $(IMAGE) \
-	    -c 'ls $(GOLDENS)/*.class >/dev/null 2>&1' \
-	  || { echo ">> golden cache empty — recording from the configured javac"; \
-	       docker run --rm -v $(VOLUME):$(GOLDENS) $(IMAGE) --record --golden-dir $(GOLDENS); }
-	docker run --rm -v $(VOLUME):$(GOLDENS) $(IMAGE) --offline --golden-dir $(GOLDENS) $(FILE)
+verify: image  ## fast gate: njavac vs cached njavac snapshots (whole suite, or one FILE=path)
+	@docker run --rm -v $(VOLUME):$(SNAPSHOTS) --entrypoint sh $(IMAGE) \
+	    -c 'ls $(SNAPSHOTS)/*.class >/dev/null 2>&1' \
+	  || { echo ">> snapshot cache empty — recording njavac snapshots"; \
+	       docker run --rm -v $(VOLUME):$(SNAPSHOTS) $(IMAGE) --record --snapshot-dir $(SNAPSHOTS); }
+	docker run --rm -v $(VOLUME):$(SNAPSHOTS) $(IMAGE) --offline --snapshot-dir $(SNAPSHOTS) $(FILE)
 
-correctness: image  ## fresh authoritative exact-byte fixture check (no timing)
+correctness: image  ## fresh authoritative behavioral fixture check (no timing)
 	docker run --rm $(IMAGE) --no-performance $(FILE)
 
-record: image  ## re-record goldens from the configured javac, then verify
-	docker run --rm -v $(VOLUME):$(GOLDENS) $(IMAGE) --record --golden-dir $(GOLDENS)
-	docker run --rm -v $(VOLUME):$(GOLDENS) $(IMAGE) --offline --golden-dir $(GOLDENS) $(FILE)
+record: image  ## re-record njavac snapshots, then verify
+	docker run --rm -v $(VOLUME):$(SNAPSHOTS) $(IMAGE) --record --snapshot-dir $(SNAPSHOTS)
+	docker run --rm -v $(VOLUME):$(SNAPSHOTS) $(IMAGE) --offline --snapshot-dir $(SNAPSHOTS) $(FILE)
 
 benchmark: image  ## run the controlled performance/resource report (no correctness gate)
 	@test -z "$(FILE)" || { echo "benchmark does not accept FILE; use make correctness FILE=$(FILE)"; exit 2; }
@@ -183,7 +175,7 @@ benchmark: image  ## run the controlled performance/resource report (no correctn
 	    --allocation-rounds $(ALLOCATION_ROUNDS) --json /results/$(RESULT_FILE) && \
 	echo "host report: $(RESULTS)/$(RESULT_FILE)"
 
-diff: image  ## structural class-file diff in-container: make diff A=x.class B=y.class
+diff: image  ## structural class-file diff diagnostic in-container: make diff A=x.class B=y.class
 	@test -n "$(A)" && test -n "$(B)" || { echo "usage: make diff A=a.class B=b.class"; exit 2; }
 	docker run --rm -v "$(CURDIR):/w" -w /w --entrypoint classdiff $(IMAGE) $(A) $(B)
 
@@ -209,7 +201,7 @@ fuzz-semantic-verify: fuzz-image  ## require every accepted primitive semantic i
 	  -v "$(CURDIR)/fuzz-out:/work/fuzz-out" $(FUZZ_IMAGE) \
 	  --seed 0 --verify-semantic --out-dir /work/fuzz-out/semantic-verify
 
-fuzz-census: fuzz-image  ## run the permanent fixed multi-seed 100,000-case differential gate
+fuzz-census: fuzz-image  ## run the permanent fixed multi-seed 100,000-case behavioral differential gate
 	docker run --rm --user "$(FUZZ_UID):$(FUZZ_GID)" $(FUZZ_IMAGE) --count $(FUZZ_CENSUS_COUNT_PER_SEED) \
 	  --verify-seed-windows $(foreach seed,$(FUZZ_CENSUS_SEEDS),--census-seed $(seed))
 	@mkdir -p "$(CURDIR)/fuzz-out/census"
@@ -227,7 +219,7 @@ fuzz-census: fuzz-image  ## run the permanent fixed multi-seed 100,000-case diff
 	done; \
 	exit $$status
 
-fuzz-verify: fuzz-image  ## compare matching partitioned javac worker and CLI tasks: make fuzz-verify [COUNT=n]
+fuzz-verify: fuzz-image  ## compare partitioned javac worker and CLI acceptance/classes: make fuzz-verify [COUNT=n]
 	@mkdir -p "$(CURDIR)/fuzz-out"
 	docker run --rm --user "$(FUZZ_UID):$(FUZZ_GID)" -v "$(CURDIR)/fuzz-out:/work/fuzz-out" $(FUZZ_IMAGE) \
 	  $(if $(SEED),--seed $(SEED),) --count $(COUNT) $(if $(BATCH),--batch $(BATCH),) --verify-worker

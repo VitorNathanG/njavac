@@ -1,3 +1,9 @@
+//! Persistent JVM observer for comparing reference and candidate class behavior.
+//!
+//! The observer launches `tools/FuzzObserve.java` once and exchanges framed
+//! requests over stdin/stdout. Each request loads both classes in fresh class
+//! loaders and returns termination, bounded stdout/stderr evidence, and detail.
+
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -8,7 +14,7 @@ const READY: i32 = 0x4e4a4f42;
 const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Termination {
+pub enum Termination {
     Returned,
     Threw,
     LoadFailed,
@@ -17,41 +23,46 @@ pub(super) enum Termination {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Observation {
-    pub(super) termination: Termination,
-    pub(super) stdout: OutputEvidence,
-    pub(super) stderr: OutputEvidence,
-    pub(super) detail: String,
+pub struct Observation {
+    pub termination: Termination,
+    pub stdout: OutputEvidence,
+    pub stderr: OutputEvidence,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct OutputEvidence {
-    pub(super) prefix: Vec<u8>,
-    pub(super) total_length: u64,
-    pub(super) sha256: [u8; 32],
-    pub(super) truncated: bool,
+pub struct OutputEvidence {
+    pub prefix: Vec<u8>,
+    pub total_length: u64,
+    pub sha256: [u8; 32],
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ObservationPair {
-    pub(super) reference: Observation,
-    pub(super) candidate: Observation,
+pub struct ObservationPair {
+    pub reference: Observation,
+    pub candidate: Observation,
 }
 
 impl ObservationPair {
-    pub(super) fn has_truncated_output(&self) -> bool {
+    pub fn has_truncated_output(&self) -> bool {
         self.reference.stdout.truncated
             || self.reference.stderr.truncated
             || self.candidate.stdout.truncated
             || self.candidate.stderr.truncated
     }
 
-    pub(super) fn is_conclusive_match(&self) -> bool {
-        self.reference == self.candidate && !self.has_truncated_output()
+    pub fn is_conclusive_match(&self) -> bool {
+        let conclusive =
+            |termination| matches!(termination, Termination::Returned | Termination::Threw);
+        conclusive(self.reference.termination)
+            && conclusive(self.candidate.termination)
+            && self.reference == self.candidate
+            && !self.has_truncated_output()
     }
 }
 
-pub(super) struct ObserveWorker {
+pub struct ObserveWorker {
     child: Child,
     stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
@@ -60,7 +71,7 @@ pub(super) struct ObserveWorker {
 }
 
 impl ObserveWorker {
-    pub(super) fn spawn(java: &str, worker_src: &Path) -> std::io::Result<ObserveWorker> {
+    pub fn spawn(java: &str, worker_src: &Path) -> std::io::Result<ObserveWorker> {
         let (child, stdin, stdout) = spawn_process(java, worker_src)?;
         Ok(ObserveWorker {
             child,
@@ -71,7 +82,7 @@ impl ObserveWorker {
         })
     }
 
-    pub(super) fn observe_pair(
+    pub fn observe_pair(
         &mut self,
         name: &str,
         reference: &[u8],
@@ -331,7 +342,7 @@ fn validate_pair(pair: &ObservationPair) -> std::io::Result<()> {
     Ok(())
 }
 
-pub(super) fn observer_src_path() -> PathBuf {
+pub fn observer_src_path() -> PathBuf {
     std::env::var("FUZZ_OBSERVER")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("tools/FuzzObserve.java"))
@@ -377,5 +388,60 @@ mod tests {
         ] {
             assert!(read_output(&mut bytes.as_slice()).is_err());
         }
+    }
+
+    fn observation(termination: Termination, detail: &str) -> Observation {
+        Observation {
+            termination,
+            stdout: OutputEvidence {
+                prefix: Vec::new(),
+                total_length: 0,
+                sha256: Sha256::digest([]).into(),
+                truncated: false,
+            },
+            stderr: OutputEvidence {
+                prefix: Vec::new(),
+                total_length: 0,
+                sha256: Sha256::digest([]).into(),
+                truncated: false,
+            },
+            detail: detail.to_string(),
+        }
+    }
+
+    #[test]
+    fn conclusive_match_requires_return_or_throw_without_truncation() {
+        for (termination, detail) in [
+            (Termination::Returned, ""),
+            (Termination::Threw, "java.lang.Error: boom"),
+        ] {
+            let observation = observation(termination, detail);
+            let pair = ObservationPair {
+                reference: observation.clone(),
+                candidate: observation,
+            };
+            assert!(pair.is_conclusive_match());
+        }
+
+        for (termination, detail) in [
+            (Termination::LoadFailed, "java.lang.VerifyError"),
+            (Termination::TimedOut, ""),
+            (Termination::NotRun, ""),
+        ] {
+            let observation = observation(termination, detail);
+            let pair = ObservationPair {
+                reference: observation.clone(),
+                candidate: observation,
+            };
+            assert!(!pair.is_conclusive_match(), "{termination:?}");
+        }
+
+        let mut truncated = observation(Termination::Returned, "");
+        truncated.stdout.truncated = true;
+        let pair = ObservationPair {
+            reference: truncated.clone(),
+            candidate: truncated,
+        };
+        assert!(!pair.is_conclusive_match());
     }
 }

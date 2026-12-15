@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::evidence::{BundleRequest, CaseEvidence, PublishError, publish_bundle};
-use crate::observe::{Observation, ObservationPair, OutputEvidence};
+use njavac_observe::{Observation, ObservationPair, OutputEvidence};
 
 /// One distinct finding class: how many programs hit it, and one example.
 pub(super) struct SigInfo {
@@ -25,13 +25,10 @@ pub(super) fn print_sig_breakdown(kind: &str, sigs: &HashMap<String, SigInfo>) {
     }
 }
 
-/// Behavioral findings stay raw until the minimizer gains an observation-aware
-/// predicate. Every occurrence is published even when its signatures repeat.
+/// Every behavioral finding occurrence is published with the observer evidence.
 pub(super) fn report_behavior_finding(
     case: &CaseEvidence<'_>,
-    class_report: Option<&str>,
     observations: &ObservationPair,
-    structural_signature: &str,
     behavioral_signature: &str,
 ) -> Result<PathBuf, PublishError> {
     let detail = format!(
@@ -44,28 +41,7 @@ pub(super) fn report_behavior_finding(
         kind: "behavioral-finding",
         hard: true,
         detail: &detail,
-        structural_signature,
         behavioral_signature,
-        structural_report: class_report,
-        observations: Some(observations),
-    })
-}
-
-pub(super) fn report_byte_drift(
-    case: &CaseEvidence<'_>,
-    class_report: Option<&str>,
-    observations: &ObservationPair,
-    structural_signature: &str,
-    behavioral_signature: &str,
-) -> Result<PathBuf, PublishError> {
-    publish_bundle(&BundleRequest {
-        case,
-        kind: "byte-drift",
-        hard: false,
-        detail: "class bytes differ and the bounded observer comparison conclusively matches",
-        structural_signature,
-        behavioral_signature,
-        structural_report: class_report,
         observations: Some(observations),
     })
 }
@@ -84,15 +60,12 @@ pub(super) fn report_compiler_finding(
         "\n{heading} [{kind}]: {} ({})\n{detail}",
         case.prog.name.class, case.prog.name.source_arg,
     );
-    let structural_signature = case.class_presence_signature();
     publish_bundle(&BundleRequest {
         case,
         kind,
         hard: true,
         detail,
-        structural_signature: &structural_signature,
         behavioral_signature: "not-observed",
-        structural_report: None,
         observations: None,
     })
 }

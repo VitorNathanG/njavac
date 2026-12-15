@@ -1,13 +1,12 @@
 use super::instruction::{IFNE, Label};
 use super::ops::negate_op;
 
-/// njavac's empirically reconstructed conditional-item model for the supported
-/// side-effect-free boolean subset. Lowering (`gen_cond`) emits every operand load
-/// eagerly but leaves the *deciding branch* pending in `opcode`; the not-yet-
-/// resolved jump sites are collected in `true_chain`/`false_chain`. Consumers
-/// (`gen_if`, `gen_bool_value`) then resolve those chains to concrete pcs. This is
-/// the representation that matches observed constant short-circuit collapse such
-/// as `true || q` and `q && false`.
+/// njavac's conditional-item model for the supported side-effect-free boolean
+/// subset. Lowering (`gen_cond`) emits every operand load eagerly but leaves the
+/// *deciding branch* pending in `opcode`; the not-yet-resolved jump sites are
+/// collected in `true_chain`/`false_chain`. Consumers (`gen_if`, `gen_bool_value`)
+/// then resolve those chains to concrete pcs. This representation supports
+/// constant short-circuit collapse such as `true || q` and `q && false`.
 #[derive(Clone, Copy)]
 pub(super) struct CondItem {
     /// The pending deciding branch, or a static verdict.
@@ -25,7 +24,7 @@ pub(super) struct CondItem {
     /// whose surrounding grouping can affect later value materialization.
     pub(super) origin: CondOrigin,
     /// Whether a final reusable stack value may stay bare or must pass through
-    /// the true/false materialization diamond observed in pinned output.
+    /// the true/false materialization diamond.
     pub(super) materialization: Materialization,
     /// Independent pending-position effect for a code-free static-false `if`.
     pub(super) position: CodeFreePosition,
@@ -65,7 +64,7 @@ pub(super) enum CondOp {
 
 impl CondItem {
     /// Statically always true: an unconditional-jump sense with no pending false
-    /// jumps, matching the predicate established by pinned condition probes.
+    /// jumps.
     pub(super) fn is_true(&self) -> bool {
         matches!(self.opcode, CondOp::Goto) && self.false_chain.is_none()
     }
@@ -91,8 +90,8 @@ impl CondItem {
             // negation inverts the result, so the un-touched stack value is now the
             // *opposite* and must NOT be used as-is. Clearing this forces `!p` (and
             // `!!p`, which restores the `IFNE` opcode but stays cleared) through the
-            // materialization diamond in `gen_bool_value`; pinned probes show the
-            // supported negation forms use a diamond rather than the loaded value.
+            // materialization diamond in `gen_bool_value`; supported negation
+            // forms use a diamond rather than the loaded value.
             stack_reuse: false,
             origin,
             materialization: self.materialization,
@@ -111,8 +110,8 @@ impl CondItem {
     }
 
     /// Grouping is transparent except around a negated non-strict shortcut. In
-    /// that case pinned output keeps a value-materialization requirement for a
-    /// later logical result without code for the grouped operand itself.
+    /// that case it keeps a value-materialization requirement for a later logical
+    /// result without code for the grouped operand itself.
     pub(super) fn parenthesize(mut self) -> CondItem {
         if self.origin == CondOrigin::NegatedShortcut {
             self.materialization = Materialization::DiamondRequired;

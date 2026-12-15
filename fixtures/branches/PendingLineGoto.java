@@ -1,6 +1,5 @@
-// Regression: a static-false negated shortcut at the end of a then-arm emits no code,
-// but its pending source line must attach to the outer skip-else goto. njavac used
-// to omit that LineNumberTable entry because it recorded statement lines eagerly.
+// Regression: a static-false negated shortcut at the end of a then-arm emits no
+// code, but its source line still belongs on the outer skip-else goto.
 public class PendingLineGoto {
     public static void main(String[] args) {
         int x = 0;
