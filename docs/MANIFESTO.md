@@ -17,11 +17,10 @@ For every valid Java program inside [Language Support](LANGUAGE-SUPPORT.md) acce
 The workspace keeps an acyclic crate graph under `crates/`:
 
 - `njavac-compiler`: self-contained compiler library (`lexer -> parser -> ast -> sema -> codegen -> classfile`).
-- `njavac-observe`: persistent JVM execution observer protocol and worker driver (`tools/FuzzObserve.java`).
-- `njavac-classdump`: standalone class-file reader and structural diff tool.
+- `njavac-observe`: persistent JVM execution observer protocol and worker driver (`tools/FuzzObserve.java`), including JDK 25 `java.lang.classfile` structural verification on candidate classes.
 - `njavac`: stable library facade and CLI binary (`njavac-compiler`).
 - `njavac-fuzz`: differential fuzzer and semantic obligation runner (`njavac`, `njavac-observe`).
-- `njavac-benchmark`: fixture correctness runner and isolated performance/allocation harness (`njavac`, `njavac-compiler`, `njavac-classdump`, `njavac-observe`).
+- `njavac-benchmark`: fixture correctness runner and isolated performance/allocation harness (`njavac`, `njavac-compiler`, `njavac-observe`).
 
 Inside `njavac-compiler`, lowering is direct and predictable from typed AST to symbolic JVM instructions to class bytes, with no SSA or generic optimizing IR:
 
@@ -68,7 +67,8 @@ Diagnostics are rendered with byte-based column and caret positions. Internal co
 
 All authoritative verification runs in Docker through `Makefile` (`make help`):
 
-- `make fmt-check` and `make test`: pinned Rust formatting, cached fixture snapshot verification (`verify`), and workspace unit/integration tests.
-- `make correctness`: fresh behavioral check compiling every fixture with `javac` and twice with `njavac` (checking determinism), inspecting class structure, and executing both classes under JVM verification through the persistent observer.
+- `make fmt-check` and `make test`: pinned Rust formatting, workspace unit/integration tests, and fresh behavioral fixture correctness.
+- `make correctness`: fresh behavioral check compiling fixtures with `javac` and twice with `njavac` (checking determinism) and executing both classes under JDK 25 `java.lang.classfile` structural verification and JVM verification through the persistent observer (supports `FILE=...` for one source).
+- `make inspect FILE=...` and `make probe FILE=...`: disassemble one source compiled by `njavac` or reference `javac` via `javap -v -p`.
 - `make test-full`: full deterministic repository gate combining workspace tests, fresh fixture correctness, benchmark instrumentation check, generator validity/coverage gate, exhaustive primitive semantic obligation gate, fixed multi-seed differential census, observer self-check, worker parity check, and fuzzer self-test.
 - `make benchmark`: controlled single-core performance and allocation reporting kept separate from correctness gates.

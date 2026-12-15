@@ -2,10 +2,12 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use njavac_observe::{Observation, ObservationPair, ObserveWorker, Termination};
+use njavac_observe::{Observation, ObservationPair, ObserveWorker, OutputEvidence, Termination};
 
 use super::Config;
 use super::resource::format_command;
+
+const PREVIEW_LIMIT: usize = 200;
 
 pub(super) fn class_name(fixture: &Path) -> Result<&str, String> {
     fixture
@@ -23,110 +25,6 @@ pub(super) fn remove_if_exists(path: &Path) -> Result<(), String> {
 }
 
 pub(super) fn correctness(
-    cfg: &Config,
-    fixtures: &[PathBuf],
-    javac_dir: &Path,
-    njavac_dir: &Path,
-    repeat_dir: &Path,
-) -> Result<(), String> {
-    if cfg.offline {
-        offline_correctness(cfg, fixtures, njavac_dir)
-    } else {
-        live_correctness(cfg, fixtures, javac_dir, njavac_dir, repeat_dir)
-    }
-}
-
-fn offline_correctness(
-    cfg: &Config,
-    fixtures: &[PathBuf],
-    njavac_dir: &Path,
-) -> Result<(), String> {
-    println!(
-        "correctness ({} fixtures, vs njavac snapshots):",
-        fixtures.len()
-    );
-    clear_outputs(fixtures, &[njavac_dir])?;
-    compile_all(
-        &cfg.njavac,
-        njavac_dir,
-        fixtures,
-        "njavac snapshot preflight",
-    )?;
-
-    struct SnapshotFailure {
-        base: String,
-        snapshot_file: PathBuf,
-        candidate_file: PathBuf,
-        snapshot: Vec<u8>,
-        candidate: Vec<u8>,
-    }
-
-    let mut failures = Vec::new();
-    for fixture in fixtures {
-        let base = class_name(fixture)?;
-        let snapshot_file = Path::new(&cfg.snapshot_dir).join(format!("{base}.class"));
-        let candidate_file = njavac_dir.join(format!("{base}.class"));
-        let snapshot = std::fs::read(&snapshot_file).map_err(|error| {
-            format!(
-                "njavac snapshot missing at {}: {error}",
-                snapshot_file.display()
-            )
-        })?;
-        let candidate = std::fs::read(&candidate_file).map_err(|error| {
-            format!(
-                "njavac output missing at {}: {error}",
-                candidate_file.display()
-            )
-        })?;
-        if snapshot == candidate {
-            println!("  PASS  {base}  ({} bytes)", candidate.len());
-        } else {
-            println!("  FAIL  {base}");
-            failures.push(SnapshotFailure {
-                base: base.to_string(),
-                snapshot_file,
-                candidate_file,
-                snapshot,
-                candidate,
-            });
-        }
-    }
-    if failures.is_empty() {
-        println!("  -> all {} match njavac snapshots\n", fixtures.len());
-        return Ok(());
-    }
-
-    let failure = &failures[0];
-    println!(
-        "\n{}/{} failed. First mismatch: {}",
-        failures.len(),
-        fixtures.len(),
-        failure.base,
-    );
-    if fixtures.len() > 1 && failures.len() == fixtures.len() {
-        println!(
-            "(every fixture failed in --offline mode; rebuild the njavac snapshot cache at {})",
-            cfg.snapshot_dir,
-        );
-    }
-    if let Some(report) = njavac_classdump::diff_report(&failure.snapshot, &failure.candidate) {
-        println!("\nstructural divergence (classdiff; snapshot vs candidate):");
-        for line in report.lines() {
-            println!("  {line}");
-        }
-    }
-    println!("\njavap divergence (snapshot vs candidate):");
-    let snapshot_lines = javap_lines(cfg, &failure.snapshot_file)?;
-    let candidate_lines = javap_lines(cfg, &failure.candidate_file)?;
-    print_first_divergence(&snapshot_lines, &candidate_lines, "snapshot", "candidate");
-    Err(format!(
-        "{}/{} fixtures differed from njavac snapshots",
-        failures.len(),
-        fixtures.len()
-    ))
-}
-
-fn live_correctness(
     cfg: &Config,
     fixtures: &[PathBuf],
     javac_dir: &Path,
@@ -174,20 +72,14 @@ fn live_correctness(
             base: String,
             first_file: PathBuf,
             repeat_file: PathBuf,
-            first: Vec<u8>,
-            repeat: Vec<u8>,
-        },
-        InvalidClass {
-            base: String,
-            file: PathBuf,
-            detail: String,
+            first_len: usize,
+            repeat_len: usize,
+            first_diff_offset: usize,
         },
         Behavior {
             base: String,
             reference_file: PathBuf,
             candidate_file: PathBuf,
-            reference: Vec<u8>,
-            candidate: Vec<u8>,
             detail: String,
         },
     }
@@ -217,24 +109,15 @@ fn live_correctness(
             )
         })?;
 
-        if candidate != repeat {
+        if let Some(first_diff_offset) = first_byte_diff(&candidate, &repeat) {
             println!("  FAIL  {base}  (non-deterministic njavac output)");
             failures.push(LiveFailure::Determinism {
                 base: base.to_string(),
                 first_file: candidate_file,
                 repeat_file,
-                first: candidate,
-                repeat,
-            });
-            continue;
-        }
-        if let Err(error) = njavac_classdump::inspect(&candidate) {
-            let detail = format!("njavac emitted an invalid class file: {error}");
-            println!("  FAIL  {base}  ({detail})");
-            failures.push(LiveFailure::InvalidClass {
-                base: base.to_string(),
-                file: candidate_file,
-                detail,
+                first_len: candidate.len(),
+                repeat_len: repeat.len(),
+                first_diff_offset,
             });
             continue;
         }
@@ -255,8 +138,6 @@ fn live_correctness(
                 base: base.to_string(),
                 reference_file,
                 candidate_file,
-                reference,
-                candidate,
                 detail,
             });
         } else {
@@ -276,9 +157,7 @@ fn live_correctness(
     }
 
     let first_base = match &failures[0] {
-        LiveFailure::Determinism { base, .. }
-        | LiveFailure::InvalidClass { base, .. }
-        | LiveFailure::Behavior { base, .. } => base,
+        LiveFailure::Determinism { base, .. } | LiveFailure::Behavior { base, .. } => base,
     };
     println!(
         "\n{}/{} failed. First failure: {first_base}",
@@ -290,40 +169,26 @@ fn live_correctness(
             base,
             first_file,
             repeat_file,
-            first,
-            repeat,
+            first_len,
+            repeat_len,
+            first_diff_offset,
         } => {
-            println!("njavac output for {base} changed between identical compilations");
-            if let Some(report) = njavac_classdump::diff_report(first, repeat) {
-                println!("\nstructural divergence (classdiff; first vs repeat):");
-                for line in report.lines() {
-                    println!("  {line}");
-                }
-            }
+            println!(
+                "njavac output for {base} changed between identical compilations (first diff at byte {first_diff_offset}; lengths {first_len} vs {repeat_len})"
+            );
             println!(
                 "  first:  {}\n  repeat: {}",
                 first_file.display(),
                 repeat_file.display()
             );
         }
-        LiveFailure::InvalidClass { file, detail, .. } => {
-            println!("{detail}\n  class: {}", file.display());
-        }
         LiveFailure::Behavior {
             reference_file,
             candidate_file,
-            reference,
-            candidate,
             detail,
             ..
         } => {
             println!("{detail}");
-            if let Some(report) = njavac_classdump::diff_report(reference, candidate) {
-                println!("\nstructural divergence (classdiff; reference vs candidate):");
-                for line in report.lines() {
-                    println!("  {line}");
-                }
-            }
             println!(
                 "  reference: {}\n  candidate: {}",
                 reference_file.display(),
@@ -336,6 +201,13 @@ fn live_correctness(
         failures.len(),
         fixtures.len()
     ))
+}
+
+fn first_byte_diff(left: &[u8], right: &[u8]) -> Option<usize> {
+    let common = left.len().min(right.len());
+    (0..common)
+        .find(|&index| left[index] != right[index])
+        .or_else(|| (left.len() != right.len()).then_some(common))
 }
 
 fn clear_outputs(fixtures: &[PathBuf], directories: &[&Path]) -> Result<(), String> {
@@ -403,51 +275,29 @@ fn behavior_problem(pair: &ObservationPair) -> Option<String> {
 
 fn describe_observation(observation: &Observation) -> String {
     format!(
-        "termination={:?}, detail={:?}, stdout={} bytes (truncated={}), stderr={} bytes (truncated={})",
+        "termination={:?}, detail={:?}, stdout={}, stderr={}",
         observation.termination,
         observation.detail,
-        observation.stdout.total_length,
-        observation.stdout.truncated,
-        observation.stderr.total_length,
-        observation.stderr.truncated,
+        describe_stream(&observation.stdout),
+        describe_stream(&observation.stderr),
     )
 }
 
-pub(super) fn record_snapshots(
-    cfg: &Config,
-    fixtures: &[PathBuf],
-    snapshot_dir: &Path,
-) -> Result<(), String> {
-    std::fs::create_dir_all(snapshot_dir).map_err(|error| {
-        format!(
-            "cannot create snapshot directory {}: {error}",
-            snapshot_dir.display()
-        )
-    })?;
-    clear_outputs(fixtures, &[snapshot_dir])?;
-    println!(
-        "recording {} njavac snapshots into {} (one invocation):",
-        fixtures.len(),
-        snapshot_dir.display(),
-    );
-    compile_all(
-        &cfg.njavac,
-        snapshot_dir,
-        fixtures,
-        "njavac snapshot recording",
-    )?;
-    for fixture in fixtures {
-        let path = snapshot_dir.join(format!("{}.class", class_name(fixture)?));
-        if !path.is_file() {
-            return Err(format!("snapshot recording omitted {}", path.display()));
-        }
+fn describe_stream(stream: &OutputEvidence) -> String {
+    if stream.total_length == 0 {
+        return "0 bytes".to_string();
     }
-    println!(
-        "  -> recorded {}/{} njavac snapshots",
-        fixtures.len(),
-        fixtures.len()
-    );
-    Ok(())
+    let slice_len = stream.prefix.len().min(PREVIEW_LIMIT);
+    let preview = String::from_utf8_lossy(&stream.prefix[..slice_len]);
+    let clipped = if stream.truncated || stream.prefix.len() > PREVIEW_LIMIT {
+        ", preview-clipped"
+    } else {
+        ""
+    };
+    format!(
+        "{} bytes (truncated={}{clipped}, prefix={preview:?})",
+        stream.total_length, stream.truncated
+    )
 }
 
 fn run_checked(command: &[OsString], context: &str) -> Result<(), String> {
@@ -471,75 +321,9 @@ fn run_checked(command: &[OsString], context: &str) -> Result<(), String> {
     ))
 }
 
-fn javap_lines(cfg: &Config, class: &Path) -> Result<Vec<String>, String> {
-    let command = [
-        OsString::from(&cfg.javap),
-        OsString::from("-v"),
-        OsString::from("-p"),
-        class.as_os_str().into(),
-    ];
-    let output = Command::new(&command[0])
-        .args(&command[1..])
-        .output()
-        .map_err(|error| {
-            format!(
-                "cannot run javap on {}: {error}; command: {}",
-                class.display(),
-                format_command(&command),
-            )
-        })?;
-    if !output.status.success() {
-        return Err(format!(
-            "javap failed for {} with status {}; command: {}; stderr: {}",
-            class.display(),
-            output.status,
-            format_command(&command),
-            String::from_utf8_lossy(&output.stderr).trim(),
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter(|line| {
-            !line.starts_with("Classfile ")
-                && !line.starts_with("  Last modified")
-                && !line.starts_with("  SHA-256")
-        })
-        .map(str::to_string)
-        .collect())
-}
-
-fn print_first_divergence(
-    expected: &[String],
-    actual: &[String],
-    expected_label: &str,
-    actual_label: &str,
-) {
-    let length = expected.len().max(actual.len());
-    let Some(index) = (0..length).find(|&index| expected.get(index) != actual.get(index)) else {
-        println!("(bytes differ but javap output matches)");
-        return;
-    };
-    let start = index.saturating_sub(4);
-    println!(
-        "first divergence at javap line {} ('<' {expected_label}, '>' {actual_label}):",
-        index + 1
-    );
-    for line_index in start..=index {
-        if let Some(line) = expected.get(line_index) {
-            println!("  {} < {line}", if line_index == index { "*" } else { " " });
-        }
-    }
-    for line_index in start..=index {
-        if let Some(line) = actual.get(line_index) {
-            println!("  {} > {line}", if line_index == index { "*" } else { " " });
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{behavior_problem, javap_lines, remove_if_exists};
-    use crate::Config;
+    use super::{behavior_problem, first_byte_diff, remove_if_exists};
     use njavac_observe::{Observation, ObservationPair, OutputEvidence, Termination};
 
     fn output(bytes: &[u8]) -> OutputEvidence {
@@ -571,47 +355,68 @@ mod tests {
             .is_none()
         );
 
+        let threw = observation(Termination::Threw, b"", "java.lang.Error: x");
         assert!(
             behavior_problem(&ObservationPair {
-                reference: reference.clone(),
-                candidate: observation(Termination::Returned, b"different\n", ""),
+                reference: threw.clone(),
+                candidate: threw.clone(),
             })
-            .is_some()
+            .is_none()
         );
+
+        let mismatch = behavior_problem(&ObservationPair {
+            reference: reference.clone(),
+            candidate: observation(Termination::Returned, b"different\n", ""),
+        })
+        .unwrap();
+        assert!(mismatch.contains("ok\\n") && mismatch.contains("different\\n"));
 
         assert!(
             behavior_problem(&ObservationPair {
                 reference: reference.clone(),
-                candidate: observation(Termination::Threw, b"", "java.lang.Error: x"),
+                candidate: threw,
             })
-            .is_some()
+            .unwrap()
+            .contains("observed behavior differs")
         );
 
+        let load_failed = observation(Termination::LoadFailed, b"", "structural: bad major");
         assert!(
             behavior_problem(&ObservationPair {
-                reference: reference.clone(),
-                candidate: observation(Termination::LoadFailed, b"", "VerifyError"),
+                reference: load_failed.clone(),
+                candidate: load_failed,
             })
-            .is_some()
+            .unwrap()
+            .contains("failed verification or loading")
         );
 
+        let timed_out = observation(Termination::TimedOut, b"", "");
         assert!(
             behavior_problem(&ObservationPair {
-                reference: observation(Termination::TimedOut, b"", ""),
-                candidate: observation(Termination::NotRun, b"", ""),
+                reference: timed_out.clone(),
+                candidate: timed_out,
             })
-            .is_some()
+            .unwrap()
+            .contains("inconclusive")
         );
 
-        let mut truncated = reference.clone();
+        let mut truncated = reference;
         truncated.stdout.truncated = true;
         assert!(
             behavior_problem(&ObservationPair {
-                reference,
+                reference: truncated.clone(),
                 candidate: truncated,
             })
-            .is_some()
+            .unwrap()
+            .contains("truncated")
         );
+    }
+
+    #[test]
+    fn first_byte_diff_locates_value_and_length_divergences() {
+        assert_eq!(first_byte_diff(b"abc", b"abc"), None);
+        assert_eq!(first_byte_diff(b"abc", b"axc"), Some(1));
+        assert_eq!(first_byte_diff(b"abc", b"abcd"), Some(3));
     }
 
     #[test]
@@ -621,13 +426,6 @@ mod tests {
         assert!(remove_if_exists(&path).is_ok());
         std::fs::create_dir(&path).unwrap();
         assert!(remove_if_exists(&path).is_err());
-        std::fs::remove_dir(&path).unwrap();
-    }
-
-    #[test]
-    fn javap_failure_is_not_treated_as_a_diff() {
-        let mut config = Config::defaults();
-        config.javap = "/usr/bin/false".to_string();
-        assert!(javap_lines(&config, std::path::Path::new("missing.class")).is_err());
+        std::fs::remove_dir_all(&path).unwrap();
     }
 }

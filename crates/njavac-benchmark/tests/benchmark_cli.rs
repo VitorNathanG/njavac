@@ -1,9 +1,16 @@
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+const READY_BYTES: [u8; 4] = 0x4e4a_4f42_i32.to_be_bytes();
+const EMPTY_SHA256: [u8; 32] = [
+    0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9, 0x24,
+    0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55,
+];
 
 fn test_directory(name: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!(
@@ -18,50 +25,20 @@ fn test_directory(name: &str) -> PathBuf {
     path
 }
 
-fn prepare(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+fn prepare(name: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
     let directory = test_directory(name);
     let source = directory.join("Empty.java");
     let source_text = "public class Empty { public static void main(String[] args) {} }\n";
     std::fs::write(&source, source_text).unwrap();
-    let snapshot = directory.join("snapshot");
-    std::fs::create_dir(&snapshot).unwrap();
+    let class_file = directory.join("Empty.class");
     std::fs::write(
-        snapshot.join("Empty.class"),
+        &class_file,
         njavac::compile(source_text, "Empty.java").unwrap(),
     )
     .unwrap();
-    (directory, source, snapshot)
-}
-
-fn run_offline(directory: &Path, source: &Path, snapshot: &Path, compiler: &Path) -> Output {
-    run_offline_with_javap(
-        directory,
-        source,
-        snapshot,
-        compiler,
-        Path::new("/usr/bin/true"),
-    )
-}
-
-fn run_offline_with_javap(
-    directory: &Path,
-    source: &Path,
-    snapshot: &Path,
-    compiler: &Path,
-    javap: &Path,
-) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_benchmark"))
-        .args(["--offline", "--snapshot-dir"])
-        .arg(snapshot)
-        .args(["--njavac"])
-        .arg(compiler)
-        .arg("--javap")
-        .arg(javap)
-        .arg("--out-dir")
-        .arg(directory.join("out"))
-        .arg(source)
-        .output()
-        .unwrap()
+    let observer = directory.join("Observer.java");
+    std::fs::write(&observer, "// fake observer placeholder\n").unwrap();
+    (directory, source, class_file, observer)
 }
 
 fn script(directory: &Path, name: &str, body: &str) -> PathBuf {
@@ -73,24 +50,120 @@ fn script(directory: &Path, name: &str, body: &str) -> PathBuf {
     path
 }
 
-fn matching_compiler(directory: &Path, snapshot: &Path) -> PathBuf {
-    let class_path = snapshot.join("Empty.class");
-    let quoted = format!(
-        "'{}'",
-        class_path.display().to_string().replace('\'', "'\"'\"'")
-    );
+fn quote(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "'\"'\"'"))
+}
+
+fn copy_compiler(directory: &Path, name: &str, class_file: &Path) -> PathBuf {
     script(
         directory,
-        "matching",
-        &format!("out=$2; mkdir -p \"$out\"; cp {quoted} \"$out/Empty.class\""),
+        name,
+        &format!(
+            "out=$2; mkdir -p \"$out\"; cp {} \"$out/Empty.class\"",
+            quote(class_file)
+        ),
     )
 }
 
+fn encode_empty_stream(out: &mut Vec<u8>) {
+    out.extend_from_slice(&0i32.to_be_bytes());
+    out.extend_from_slice(&0u64.to_be_bytes());
+    out.extend_from_slice(&32i32.to_be_bytes());
+    out.extend_from_slice(&EMPTY_SHA256);
+    out.extend_from_slice(&0i32.to_be_bytes());
+}
+
+fn encode_observation(status: i32, detail: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&status.to_be_bytes());
+    encode_empty_stream(&mut out);
+    encode_empty_stream(&mut out);
+    out.extend_from_slice(&(detail.len() as i32).to_be_bytes());
+    out.extend_from_slice(detail.as_bytes());
+    out
+}
+
+fn printf_octal(bytes: &[u8]) -> String {
+    let mut escaped = String::with_capacity(bytes.len() * 4);
+    for &byte in bytes {
+        write!(&mut escaped, "\\{:03o}", byte).unwrap();
+    }
+    escaped
+}
+
+fn fake_java_observer(
+    directory: &Path,
+    name: &str,
+    expected_observer: &Path,
+    ref_obs: &[u8],
+    cand_obs: &[u8],
+) -> PathBuf {
+    let mut response = Vec::with_capacity(ref_obs.len() + cand_obs.len());
+    response.extend_from_slice(ref_obs);
+    response.extend_from_slice(cand_obs);
+    let ready = printf_octal(&READY_BYTES);
+    let pair = printf_octal(&response);
+    let canonical_observer = std::fs::canonicalize(expected_observer).unwrap();
+    script(
+        directory,
+        name,
+        &format!(
+            "if [ \"$1\" != \"-Xverify:all\" ] || [ \"$2\" != {} ]; then exit 99; fi\nprintf '{ready}'\ndd bs=1 count=1 >/dev/null 2>&1\nprintf '{pair}'\ncat >/dev/null",
+            quote(&canonical_observer)
+        ),
+    )
+}
+
+fn run_live(
+    source: &Path,
+    no_performance: bool,
+    javac: &Path,
+    njavac: &Path,
+    java: &Path,
+    observer: &Path,
+    out_dir: &Path,
+) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_benchmark"));
+    if no_performance {
+        command.arg("--no-performance");
+    }
+    command
+        .arg(source)
+        .arg("--javac")
+        .arg(javac)
+        .arg("--njavac")
+        .arg(njavac)
+        .arg("--java")
+        .arg(java)
+        .arg("--observer")
+        .arg(observer)
+        .arg("--out-dir")
+        .arg(out_dir)
+        .output()
+        .unwrap()
+}
+
 #[test]
-fn offline_correctness_produces_no_report() {
-    let (directory, source, snapshot) = prepare("focused");
-    let compiler = matching_compiler(&directory, &snapshot);
-    let output = run_offline(&directory, &source, &snapshot, &compiler);
+fn live_focused_correctness_produces_no_report() {
+    let (directory, source, class_file, observer) = prepare("focused-live");
+    let compiler = copy_compiler(&directory, "matching", &class_file);
+    let returned = encode_observation(0, "");
+    let java = fake_java_observer(
+        &directory,
+        "fake-java-pass",
+        &observer,
+        &returned,
+        &returned,
+    );
+    let output = run_live(
+        &source,
+        false,
+        &compiler,
+        &compiler,
+        &java,
+        &observer,
+        &directory.join("out"),
+    );
     assert!(
         output.status.success(),
         "{}",
@@ -127,139 +200,71 @@ fn usage_errors_exit_two_without_panicking() {
 }
 
 #[test]
-fn compiler_failure_missing_output_and_wrong_output_are_distinct_failures() {
-    let (directory, source, snapshot) = prepare("failures");
+fn live_behavioral_mode_reports_compile_missing_determinism_and_load_failures() {
+    let (directory, source, class_file, observer) = prepare("live-failures");
+    let javac = copy_compiler(&directory, "copy-javac", &class_file);
+    let returned = encode_observation(0, "");
+    let pass_java = fake_java_observer(&directory, "fake-java-ok", &observer, &returned, &returned);
 
-    let failing = script(&directory, "failing", "echo sentinel-error >&2; exit 7");
-    let output = run_offline(&directory, &source, &snapshot, &failing);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success());
-    assert!(
-        stderr.contains("status")
-            && stderr.contains("sentinel-error")
-            && stderr.contains("command:")
-    );
-
-    let stale_dir = directory.join("out/njavac");
-    std::fs::create_dir_all(&stale_dir).unwrap();
-    std::fs::copy(snapshot.join("Empty.class"), stale_dir.join("Empty.class")).unwrap();
-    let output = run_offline(&directory, &source, &snapshot, Path::new("/usr/bin/true"));
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("output missing"));
-
-    let wrong = script(
-        &directory,
-        "wrong",
-        "out=$2; mkdir -p \"$out\"; printf wrong > \"$out/Empty.class\"; exit 0",
-    );
-    let output = run_offline(&directory, &source, &snapshot, &wrong);
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("fixtures differed"));
-
-    let output = run_offline_with_javap(
-        &directory,
-        &source,
-        &snapshot,
-        &wrong,
-        Path::new("/usr/bin/false"),
-    );
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("javap failed"));
-
-    std::fs::remove_dir_all(directory).unwrap();
-}
-
-#[test]
-fn record_writes_njavac_snapshots_without_invoking_javac() {
-    let (directory, _source, _snapshot) = prepare("record");
-    let source_text = "public class Empty { public static void main(String[] args) {} }\n";
-    let fixtures = directory.join("fixtures");
-    std::fs::create_dir(&fixtures).unwrap();
-    std::fs::write(fixtures.join("Empty.java"), source_text).unwrap();
-    let bytes = njavac::compile(source_text, "Empty.java").unwrap();
-    let class_path = directory.join("snapshot.class");
-    std::fs::write(&class_path, &bytes).unwrap();
-    let quoted = format!(
-        "'{}'",
-        class_path.display().to_string().replace('\'', "'\"'\"'")
-    );
-    let compiler = script(
-        &directory,
-        "record-compiler",
-        &format!("out=$2; mkdir -p \"$out\"; cp {quoted} \"$out/Empty.class\""),
-    );
-    let recorded = directory.join("recorded");
-    let output = Command::new(env!("CARGO_BIN_EXE_benchmark"))
-        .args(["--record", "--fixtures"])
-        .arg(&fixtures)
-        .args(["--snapshot-dir"])
-        .arg(&recorded)
-        .args(["--njavac"])
-        .arg(&compiler)
-        .args(["--out-dir"])
-        .arg(directory.join("out"))
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("njavac snapshots"));
-    assert!(!stdout.contains("from the configured javac"));
-    assert_eq!(std::fs::read(recorded.join("Empty.class")).unwrap(), bytes);
-    std::fs::remove_dir_all(directory).unwrap();
-}
-
-#[test]
-fn live_behavioral_mode_reports_compilation_and_determinism_failures() {
-    let (directory, source, snapshot) = prepare("live-failures");
-    let observer = directory.join("Observer.java");
-    std::fs::write(&observer, "// observer placeholder\n").unwrap();
-
-    let compiler = matching_compiler(&directory, &snapshot);
     let failing_javac = script(
         &directory,
         "failing-javac",
         "echo javac-sentinel >&2; exit 7",
     );
-    let output = Command::new(env!("CARGO_BIN_EXE_benchmark"))
-        .args(["--no-performance"])
-        .arg(&source)
-        .args(["--javac"])
-        .arg(&failing_javac)
-        .args(["--njavac"])
-        .arg(&compiler)
-        .args(["--java", "/usr/bin/true", "--observer"])
-        .arg(&observer)
-        .args(["--out-dir"])
-        .arg(directory.join("out-compile"))
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
+    let output = run_live(
+        &source,
+        true,
+        &failing_javac,
+        &javac,
+        &pass_java,
+        &observer,
+        &directory.join("out-javac-fail"),
+    );
+    assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("javac correctness preflight"));
     assert!(stderr.contains("javac-sentinel"));
 
-    let valid = directory.join("valid.class");
+    let failing_njavac = script(
+        &directory,
+        "failing-njavac",
+        "echo njavac-sentinel >&2; exit 9",
+    );
+    let output = run_live(
+        &source,
+        true,
+        &javac,
+        &failing_njavac,
+        &pass_java,
+        &observer,
+        &directory.join("out-njavac-fail"),
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("njavac correctness preflight"));
+    assert!(stderr.contains("njavac-sentinel"));
+
+    let stale_out = directory.join("out-missing");
+    std::fs::create_dir_all(stale_out.join("njavac")).unwrap();
+    std::fs::copy(&class_file, stale_out.join("njavac/Empty.class")).unwrap();
+    let output = run_live(
+        &source,
+        true,
+        &javac,
+        Path::new("/usr/bin/true"),
+        &pass_java,
+        &observer,
+        &stale_out,
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("output missing"));
+
     let repeated = directory.join("repeated.class");
-    std::fs::copy(snapshot.join("Empty.class"), &valid).unwrap();
-    std::fs::copy(snapshot.join("Empty.class"), &repeated).unwrap();
-    let mut bytes = std::fs::read(&repeated).unwrap();
+    let mut bytes = std::fs::read(&class_file).unwrap();
     *bytes.last_mut().unwrap() ^= 0xff;
     std::fs::write(&repeated, bytes).unwrap();
-    let quote = |path: &Path| format!("'{}'", path.display().to_string().replace('\'', "'\"'\"'"));
-    let javac = script(
-        &directory,
-        "copy-javac",
-        &format!(
-            "out=$2; mkdir -p \"$out\"; cp {} \"$out/Empty.class\"",
-            quote(&valid)
-        ),
-    );
     let counter = directory.join("njavac-calls");
-    let compiler = script(
+    let nondet_compiler = script(
         &directory,
         "nondeterministic-njavac",
         &format!(
@@ -267,52 +272,55 @@ fn live_behavioral_mode_reports_compilation_and_determinism_failures() {
             quote(&counter),
             quote(&repeated),
             quote(&counter),
-            quote(&valid),
+            quote(&class_file),
         ),
     );
-    let output = Command::new(env!("CARGO_BIN_EXE_benchmark"))
-        .args(["--no-performance"])
-        .arg(&source)
-        .args(["--javac"])
-        .arg(&javac)
-        .args(["--njavac"])
-        .arg(&compiler)
-        .args(["--java", "/usr/bin/true", "--observer"])
-        .arg(&observer)
-        .args(["--out-dir"])
-        .arg(directory.join("out-determinism"))
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
+    let det_out = directory.join("out-determinism");
+    let output = run_live(
+        &source,
+        true,
+        &javac,
+        &nondet_compiler,
+        &pass_java,
+        &observer,
+        &det_out,
+    );
+    assert_eq!(output.status.code(), Some(1));
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stdout.contains("non-deterministic njavac output"),
         "{stdout}"
     );
+    assert!(stdout.contains("first diff at byte"), "{stdout}");
     assert!(stderr.contains("failed behavioral correctness"), "{stderr}");
+    assert!(det_out.join("njavac/Empty.class").is_file());
+    assert!(det_out.join("njavac-repeat/Empty.class").is_file());
 
-    let invalid_compiler = script(
+    let load_failed = encode_observation(2, "structural: expected major version 69, got 68");
+    let fail_java = fake_java_observer(
         &directory,
-        "invalid-class-njavac",
-        "out=$2; mkdir -p \"$out\"; printf not-a-class > \"$out/Empty.class\"",
+        "fake-java-load-fail",
+        &observer,
+        &returned,
+        &load_failed,
     );
-    let output = Command::new(env!("CARGO_BIN_EXE_benchmark"))
-        .args(["--no-performance"])
-        .arg(&source)
-        .args(["--javac"])
-        .arg(&javac)
-        .args(["--njavac"])
-        .arg(&invalid_compiler)
-        .args(["--java", "/usr/bin/true", "--observer"])
-        .arg(&observer)
-        .args(["--out-dir"])
-        .arg(directory.join("out-invalid"))
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
+    let output = run_live(
+        &source,
+        true,
+        &javac,
+        &javac,
+        &fail_java,
+        &observer,
+        &directory.join("out-load-fail"),
+    );
+    assert_eq!(output.status.code(), Some(1));
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("invalid class file"), "{stdout}");
+    assert!(
+        stdout.contains("candidate class failed verification or loading")
+            && stdout.contains("structural: expected major version 69, got 68"),
+        "{stdout}"
+    );
 
     std::fs::remove_dir_all(directory).unwrap();
 }
@@ -353,7 +361,7 @@ fn resource_child_and_allocation_helper_protocols_work_end_to_end() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let (directory, source, _snapshot) = prepare("allocation-preflight");
+    let (directory, source, _class_file, _observer) = prepare("allocation-preflight");
     let output = Command::new(env!("CARGO_BIN_EXE_benchmark_alloc"))
         .arg("--verify-only")
         .arg(&source)

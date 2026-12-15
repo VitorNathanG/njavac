@@ -1,4 +1,5 @@
 /target
+/out
 /fuzz-out
 /benchmark-results
 # Ad-hoc test programs live under the repo root so the Docker mount ($(pwd):/w)

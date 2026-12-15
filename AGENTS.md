@@ -4,7 +4,7 @@
 
 ## Boundaries
 - Behavioral equivalence and determinism: emitted classes must load, pass JVM verification, and match observable behavior under the Docker-pinned GraalVM CE `25.0.2-graalce` reference compiler and JVM (class-file major version 69). Matching `javac` class-file bytes is not a requirement.
-- Acyclic workspace DAG (`crates/`): `njavac-compiler`, `njavac-observe`, and `njavac-classdump` are leaf crates; `njavac` depends on `njavac-compiler`; `njavac-fuzz` depends on `njavac` and `njavac-observe`; `njavac-benchmark` depends on `njavac`, `njavac-compiler`, `njavac-classdump`, and `njavac-observe`. Inside `njavac-compiler`, enforce one-way layers: `lexer -> parser -> ast -> sema -> codegen -> classfile`.
+- Acyclic workspace DAG (`crates/`): `njavac-compiler` and `njavac-observe` are leaf crates; `njavac` depends on `njavac-compiler`; `njavac-fuzz` depends on `njavac` and `njavac-observe`; `njavac-benchmark` depends on `njavac`, `njavac-compiler`, and `njavac-observe`. Inside `njavac-compiler`, enforce one-way layers: `lexer -> parser -> ast -> sema -> codegen -> classfile`.
 - Compiler rules: when reading or editing anything under `crates/`, read `.agents/rules/compiler.md` first (applies in every agent runtime, including runtimes without glob-triggered rule loading).
 - Direct lowering: lower typed AST directly to symbolic JVM instructions and then class bytes, with no SSA or generic optimizing IR, and keep semantic decisions out of `classfile`.
 - Determinism: never let `HashMap` or `HashSet` iteration affect constant-pool order, instruction layout, branch offsets, attributes, stack-map frames, line tables, or emitted bytes.

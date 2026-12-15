@@ -1,8 +1,10 @@
 //! Persistent JVM observer for comparing reference and candidate class behavior.
 //!
-//! The observer launches `tools/FuzzObserve.java` once and exchanges framed
-//! requests over stdin/stdout. Each request loads both classes in fresh class
-//! loaders and returns termination, bounded stdout/stderr evidence, and detail.
+//! The observer launches `tools/FuzzObserve.java` once and exchanges opcode-tagged
+//! framed requests over stdin/stdout (`OP_OBSERVE_PAIR` for a reference/candidate
+//! pair, or `OP_OBSERVE_CANDIDATE` when retrying a candidate after a reference
+//! timeout). Candidate classes undergo structural and bytecode verification via
+//! `java.lang.classfile` before loading in fresh class loaders.
 
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -11,6 +13,8 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use sha2::{Digest, Sha256};
 
 const READY: i32 = 0x4e4a4f42;
+const OP_OBSERVE_PAIR: u8 = 0;
+const OP_OBSERVE_CANDIDATE: u8 = 1;
 const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,15 +95,13 @@ impl ObserveWorker {
         let pair = self.request_pair(name, reference, candidate)?;
         if pair.reference.termination == Termination::TimedOut {
             self.restart()?;
-            let reversed = self.request_pair(name, candidate, reference)?;
-            if reversed.reference.termination == Termination::TimedOut
-                || reversed.candidate.termination == Termination::TimedOut
-            {
+            let candidate_obs = self.request_candidate(name, candidate)?;
+            if candidate_obs.termination == Termination::TimedOut {
                 self.restart()?;
             }
             return Ok(ObservationPair {
                 reference: pair.reference,
-                candidate: reversed.reference,
+                candidate: candidate_obs,
             });
         }
         if pair.candidate.termination == Termination::TimedOut {
@@ -108,18 +110,23 @@ impl ObserveWorker {
         Ok(pair)
     }
 
+    fn stdin_mut(&mut self) -> std::io::Result<&mut ChildStdin> {
+        self.stdin.as_mut().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "observer stdin already closed",
+            )
+        })
+    }
+
     fn request_pair(
         &mut self,
         name: &str,
         reference: &[u8],
         candidate: &[u8],
     ) -> std::io::Result<ObservationPair> {
-        let stdin = self.stdin.as_mut().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "observer stdin already closed",
-            )
-        })?;
+        let stdin = self.stdin_mut()?;
+        stdin.write_all(&[OP_OBSERVE_PAIR])?;
         write_frame(stdin, name.as_bytes())?;
         write_frame(stdin, reference)?;
         write_frame(stdin, candidate)?;
@@ -131,6 +138,23 @@ impl ObserveWorker {
         };
         validate_pair(&pair)?;
         Ok(pair)
+    }
+
+    fn request_candidate(&mut self, name: &str, candidate: &[u8]) -> std::io::Result<Observation> {
+        let stdin = self.stdin_mut()?;
+        stdin.write_all(&[OP_OBSERVE_CANDIDATE])?;
+        write_frame(stdin, name.as_bytes())?;
+        write_frame(stdin, candidate)?;
+        stdin.flush()?;
+
+        let observation = read_observation(&mut self.stdout)?;
+        if observation.termination == Termination::NotRun {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "candidate-only observer request returned NotRun",
+            ));
+        }
+        Ok(observation)
     }
 
     fn restart(&mut self) -> std::io::Result<()> {

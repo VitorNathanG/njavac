@@ -9,8 +9,9 @@ It is a compiler research project, not a drop-in replacement for `javac`.
 All authoritative checks build and run through Docker so every comparison uses the pinned Rust toolchain and GraalVM 25 reference environment:
 
 ```bash
-make test          # workspace tests and fixture checks
-make correctness   # fresh behavioral verification against javac and JVM
+make test          # workspace tests and fresh behavioral fixture checks
+make correctness   # fresh behavioral verification against javac and JVM (supports FILE=...)
+make inspect       # compile one source with njavac and inspect via javap (FILE=...)
 make test-full     # full deterministic repository gate including differential fuzzing
 make help          # list all Docker-backed targets
 ```

@@ -16,7 +16,7 @@
 # Timing repeatability (CPU pinning, memory caps) lives in the Makefile
 # `benchmark` target's `docker run` flags.
 
-# ---- Stage 1: fetch and verify the reference JDK ----------------------------
+# ---- Fetch and verify the reference JDK -------------------------------------
 FROM debian:bookworm-slim@sha256:7b140f374b289a7c2befc338f42ebe6441b7ea838a042bbd5acbfca6ec875818 AS jdk-fetch
 ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
@@ -33,13 +33,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certifi
     && mkdir -p /opt/graalvm \
     && tar -xzf /tmp/graalvm.tar.gz --strip-components=1 -C /opt/graalvm
 
-# ---- Stage 2: runnable reference environment --------------------------------
+# ---- Runnable reference environment -----------------------------------------
 FROM debian:bookworm-slim@sha256:7b140f374b289a7c2befc338f42ebe6441b7ea838a042bbd5acbfca6ec875818 AS reference
 COPY --from=jdk-fetch /opt/graalvm /opt/graalvm
 ENV JAVA_HOME=/opt/graalvm
 ENV JAVAC=$JAVA_HOME/bin/javac
 
-# ---- Stage 3: pinned Rust toolchain and formatting policy --------------------
+# ---- Pinned Rust toolchain and formatting policy ----------------------------
 FROM rust:1.95-slim-bookworm@sha256:d7482085ff5b415f84dba5647ae71606650bdef00db7aeb69f4b3d170c3e4082 AS rust-toolchain
 RUN rustup component add --toolchain 1.95.0 rustfmt \
     && rustfmt --version
@@ -50,7 +50,7 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml rustfmt.toml ./
 COPY crates ./crates
 RUN cargo fmt --all -- --check
 
-# ---- Stage 4: build the Rust workspace with the pinned toolchain ------------
+# ---- Build the Rust workspace with the pinned toolchain ---------------------
 FROM rust-format-check AS rust-build
 # target/ is a cache mount (not in the layer), so copy the binaries out to a
 # real path for downstream capability targets.
@@ -59,8 +59,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked --workspace \
     && mkdir -p /out \
     && cp target/release/njavac target/release/benchmark \
-          target/release/benchmark_alloc target/release/classdiff \
-           target/release/fuzz /out/
+          target/release/benchmark_alloc target/release/fuzz /out/
 
 # ---- Deterministic workspace unit and integration tests ---------------------
 FROM rust-build AS test
@@ -80,9 +79,6 @@ ENV FUZZ_OBSERVER=/opt/njavac/tools/FuzzObserve.java
 COPY --from=rust-build /out/njavac    /usr/local/bin/njavac
 COPY --from=rust-build /out/benchmark /usr/local/bin/benchmark
 COPY --from=rust-build /out/benchmark_alloc /usr/local/bin/benchmark_alloc
-# Structural class-file diff, reachable for diagnostics via `make diff`; it also
-# backs the diff `benchmark` prints on a snapshot or behavior mismatch.
-COPY --from=rust-build /out/classdiff /usr/local/bin/classdiff
 ENTRYPOINT ["benchmark", "--njavac", "/usr/local/bin/njavac", "--alloc-helper", "/usr/local/bin/benchmark_alloc"]
 
 # ---- Self-contained differential fuzzing ------------------------------------

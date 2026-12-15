@@ -22,7 +22,7 @@ Inspect `crates/njavac-compiler/`:
 - Determinism and complexity: can `HashMap`/`HashSet` iteration influence emitted bytes, or can nested AST shapes cause stack overflow or quadratic memory/time blowup?
 
 ### Differential Oracle, Fixtures, and Mutation Strength
-Inspect `fixtures/`, `tools/`, `crates/njavac-observe/`, `crates/njavac-classdump/`, `crates/njavac-benchmark/`, and `crates/njavac-fuzz/`:
+Inspect `fixtures/`, `tools/`, `crates/njavac-observe/`, `crates/njavac-benchmark/`, and `crates/njavac-fuzz/`:
 - Observable coverage: do new or modified fixtures print observable outputs and exception paths rather than silently passing compilation, and would each test fail under plausible wrong-value or fail-open compiler mutations?
 - Oracle integrity: can partial classes, silent timeouts, batch rejection conflation, or skipped structural/verification checks hide a miscompilation?
 

@@ -86,16 +86,11 @@ name = "njavac-benchmark"
 version = "0.1.0"
 dependencies = [
  "njavac",
- "njavac-classdump",
  "njavac-compiler",
  "njavac-observe",
  "serde",
  "serde_json",
 ]
-
-[[package]]
-name = "njavac-classdump"
-version = "0.1.0"
 
 [[package]]
 name = "njavac-compiler"
