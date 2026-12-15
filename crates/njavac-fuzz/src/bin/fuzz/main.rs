@@ -1,4 +1,4 @@
-//! njavac's differential fuzzer; see `docs/src/tooling/fuzzing.md`.
+//! njavac's differential fuzzer.
 //!
 //! Generates random **in-scope** Java (`main` bodies over the supported numeric +
 //! branch + short-circuit subset), compiles each program with both the reference

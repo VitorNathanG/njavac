@@ -1,7 +1,7 @@
-# njavac — the single command surface. Behavioral and deterministic checks run
+# njavac - the single command surface. Behavioral and deterministic checks run
 # through Docker: the configured GraalVM javac and JVM in the built image are the
 # behavioral reference, and every compiler build or execution uses an explicit
-# target from that Dockerfile (see `docs/src/tooling/command-surface.md`).
+# target from Dockerfile.
 #
 #   make verify      [FILE=fixtures/x/F.java]  # fast gate: njavac vs cached njavac snapshots (may be stale)
 #   make correctness [FILE=..]                 # fresh behavioral check: javac oracle, JVM verifier, determinism
@@ -23,9 +23,6 @@
 #   make fuzz-selftest                         # exercise task isolation and outcome/minimizer plumbing
 #   make fuzz-observe-verify                   # exercise the persistent execution observer
 #   make image                                 # build the fixture-acceptance image
-#   make docs                                  # serve the maintainer guide at localhost:3000
-#   make docs-build                            # build the maintainer guide through Docker
-#   make docs-check                            # build and check internal links through Docker
 
 IMAGE           ?= njavac-acceptance
 REFERENCE_IMAGE ?= njavac-reference
@@ -69,14 +66,10 @@ override FUZZ_SEMANTIC_WITNESS_COUNT := 2496
 override FUZZ_SEMANTIC_FINGERPRINT := f6a9f50ac885845dada88b780abce54ae69cf71c64045681a8f142b55ff6fc94
 override FUZZ_CENSUS_SEEDS := 12826305803857784721 0 20260728 7640891576956012809
 override FUZZ_CENSUS_COUNT_PER_SEED := 25000
-DOCS_IMAGE ?= njavac-docs:mdbook-0.5.4
-DOCS_PORT  ?= 3000
-DOCS_UID   := $(shell id -u)
-DOCS_GID   := $(shell id -g)
 RUST_UID   := $(shell id -u)
 RUST_GID   := $(shell id -g)
 
-.PHONY: help test test-full image reference-image fuzz-image rust-toolchain-image fmt fmt-check benchmark-help probe src-diff verify correctness record benchmark diff fuzz fuzz-generator-verify fuzz-semantic-verify fuzz-census fuzz-verify fuzz-selftest fuzz-observe-verify docs-image docs docs-build docs-check
+.PHONY: help test test-full image reference-image fuzz-image rust-toolchain-image fmt fmt-check benchmark-help probe src-diff verify correctness record benchmark diff fuzz fuzz-generator-verify fuzz-semantic-verify fuzz-census fuzz-verify fuzz-selftest fuzz-observe-verify
 
 help:  ## show this help
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | sed -E 's/:.*## /\t/' | sort
@@ -107,7 +100,7 @@ fmt-check:  ## verify Rust formatting with the pinned Docker toolchain
 test: verify  ## run the usual fast validation tier with cached fixtures
 	docker build --target test .
 
-test-full: test fuzz-image fuzz-generator-verify fuzz-semantic-verify fuzz-census docs-check  ## run every deterministic pass/fail repository check
+test-full: test fuzz-image fuzz-generator-verify fuzz-semantic-verify fuzz-census  ## run every deterministic pass/fail repository check
 	docker run --rm $(IMAGE) --no-performance
 	docker run --rm $(IMAGE) --verify-instrumentation
 	docker run --rm --user "$(FUZZ_UID):$(FUZZ_GID)" $(FUZZ_IMAGE) --seed 0 --selftest --out-dir /tmp/fuzz-selftest
@@ -231,41 +224,3 @@ fuzz-selftest: fuzz-image  ## exercise javac task isolation and synthetic outcom
 fuzz-observe-verify: fuzz-image  ## exercise the persistent JVM observer and its timeout restart
 	@mkdir -p "$(CURDIR)/fuzz-out"
 	docker run --rm --user "$(FUZZ_UID):$(FUZZ_GID)" -v "$(CURDIR)/fuzz-out:/work/fuzz-out" $(FUZZ_IMAGE) --verify-observer
-
-docs-image:  ## build the pinned mdBook + Mermaid documentation image
-	docker build -f docs/Dockerfile -t $(DOCS_IMAGE) .
-
-docs: docs-image  ## serve the maintainer guide at http://localhost:3000 (override DOCS_PORT)
-	docker run --rm --init \
-	  --user "$(DOCS_UID):$(DOCS_GID)" \
-	  --mount type=bind,source="$(CURDIR)",target=/work \
-	  --workdir /work \
-	  --publish "127.0.0.1:$(DOCS_PORT):3000" \
-	  $(DOCS_IMAGE) \
-	  mdbook serve docs --hostname 0.0.0.0 --port 3000
-
-docs-build: docs-image  ## build the maintainer guide through Docker
-	docker run --rm \
-	  --user "$(DOCS_UID):$(DOCS_GID)" \
-	  --mount type=bind,source="$(CURDIR)",target=/work \
-	  --workdir /work \
-	  $(DOCS_IMAGE) \
-	  mdbook build docs
-
-docs-check: docs-build  ## validate documentation sources, code references, and rendered links
-	docker run --rm \
-	  --user "$(DOCS_UID):$(DOCS_GID)" \
-	  --mount type=bind,source="$(CURDIR)",target=/work,readonly \
-	  --workdir /work \
-	  $(DOCS_IMAGE) \
-	  sh docs/check-summary.sh
-	docker run --rm \
-	  --user "$(DOCS_UID):$(DOCS_GID)" \
-	  --mount type=bind,source="$(CURDIR)",target=/work,readonly \
-	  --workdir /work \
-	  $(DOCS_IMAGE) \
-	  sh docs/check-code-references.sh
-	docker run --rm \
-	  --mount type=bind,source="$(CURDIR)/docs/book",target=/input,readonly \
-	  lycheeverse/lychee:0.24.2@sha256:e2d19e57cf6ab037026f20b8e449a1f30d9d7f81eef4194763aab2eab20bd28d \
-	  --offline --no-progress --include-fragments=anchor-only --root-dir /input /input

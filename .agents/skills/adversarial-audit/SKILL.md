@@ -1,0 +1,39 @@
+---
+name: adversarial-audit
+description: Post-implementation adversarial audit for njavac (semantics/verification, differential oracle/mutation strength, and architecture/conciseness). Invoke in independent read-only subagents after compiler, verifier, observer, or fuzzer changes.
+---
+# Adversarial Compiler Audit (`adversarial-audit`)
+
+The coordinator assigns each track to a fresh independent read-only reviewer in parallel. Each reviewer saves the required verdict and all findings, then returns the report path and executive summary.
+
+Never audit in the context that authored the code. For non-trivial changes, launch all tracks together. After fixes, start a new round with fresh reviewers.
+
+Never label an audit "final", "last check", or "quick", never mention pass counts or urgency, and instruct each auditor to assume defects still exist.
+
+## Pre-Flight
+Before review, the implementer runs `repo-gate` checks (`make fmt-check`, `make test`, `make correctness`, and relevant fuzz/observer gates) and supplies the diff, exact commands, and measured results to the reviewers. Include `goalkeeper` and `critical-reviewer` in the same round.
+
+## Audit Tracks
+
+### Soundness, Semantics, and Verification
+Inspect `crates/njavac-compiler/`:
+- Semantic fidelity: can boundary values (`MIN_VALUE`, `NaN`, `-0.0`, sub-int narrowing, shift masks), short-circuit side effects, constant folding, or definite assignment diverge from JLS or the configured GraalVM 25 reference `javac` and JVM?
+- Verifier and metadata safety: can category-2 slot merges, non-empty stacks at join points, empty branch arms, wide locals, long branches, or oversized code/pool/UTF-8 payloads produce invalid bytecode, misaligned `LineNumberTable`/`StackMapTable` entries, or unchecked panics on user input?
+- Determinism and complexity: can `HashMap`/`HashSet` iteration influence emitted bytes, or can nested AST shapes cause stack overflow or quadratic memory/time blowup?
+
+### Differential Oracle, Fixtures, and Mutation Strength
+Inspect `fixtures/`, `tools/`, `crates/njavac-observe/`, `crates/njavac-classdump/`, `crates/njavac-benchmark/`, and `crates/njavac-fuzz/`:
+- Observable coverage: do new or modified fixtures print observable outputs and exception paths rather than silently passing compilation, and would each test fail under plausible wrong-value or fail-open compiler mutations?
+- Oracle integrity: can partial classes, silent timeouts, batch rejection conflation, or skipped structural/verification checks hide a miscompilation?
+
+### Architecture, Boundaries, and Conciseness
+- Layer DAG and boundaries: does any semantic decision leak into `classfile`, does any crate violate the workspace DAG, or does any unsupported language construct compile without returning a structured `Diagnostic`?
+- Cleanliness and doc truth: reject `javac` byte-parity leftovers, dead code, unnecessary abstractions, non-local comments, arbitrary numbering or invented labels, and drift across `AGENTS.md`, `.agents/`, `docs/`, and `README.md`.
+
+## Output
+Start with `VERDICT: PASS` or `VERDICT: REJECT`, and list every `REJECT` finding with `file:line`, concrete failure mechanism, and minimal fix.
+
+For every `REJECT` that bypassed `repo-gate` (or any failure seen two or more times), recommend an escalation:
+- a workspace or compiler lint,
+- a focused negative or mutation test or fuzzer semantic obligation, or
+- a skill/rule refinement (exact bullet to add plus redundant prose to prune).
