@@ -121,17 +121,17 @@ used only to recognize `System.out.println` are inspected textually and can reta
 - Supported call spelling, arity, argument checks, and parameter selection.
 
 The private `unary_promote` and `binary_promote` functions are used only while
-building attributed facts. `sema::constants` evaluates primitive constants as the
-pinned compiler recognizes them into a dense per-method attribution table.
-Implicit constant narrowing and definite-assignment flow consume that table
-instead of reevaluating syntax. The module is not the javac-compatible physical-
-folding authority: its conservative boolean-flow query still distinguishes
-attributed constant outcomes from structural short-circuit outcomes.
+building attributed facts. `sema::constants` evaluates primitive constants during semantic analysis into a
+dense per-method attribution table. Implicit constant narrowing and
+definite-assignment flow consume that table instead of reevaluating syntax. The
+module is not the lowering folding authority: its conservative boolean-flow query
+still distinguishes attributed constant outcomes from structural short-circuit
+outcomes.
 
 These boundaries are reflected in
-[language support](../reference/language-support.md#expressions). The pinned
-reference's acceptance, not a successful sema result, is the Java-validity
-precondition.
+[language support](../reference/language-support.md#expressions). The configured
+reference compiler's acceptance, not a successful sema result, is the
+Java-validity precondition.
 
 ## Library-call resolution
 
@@ -162,8 +162,8 @@ mean it does not decide complete Java validity. It must not choose physical JVM
 instruction forms, constant-pool order, branch layout, folding policy, or frame
 encodings. Conversely, lowering does not resolve locals or call targets by source
 spelling and does not recompute Java promotion or conversion decisions. It still
-evaluates constant values needed by its physical folding policy; pinned semantic
-constant values do not yet cross the `MethodInfo` handoff to lowering.
+evaluates constant values needed by its folding policy; semantic constant values
+do not yet cross the `MethodInfo` handoff to lowering.
 
 ## Target direction
 

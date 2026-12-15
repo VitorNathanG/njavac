@@ -42,7 +42,7 @@ plan.
 
 ## Two-phase constant-pool ordering
 
-Constant-pool indices are append-only and byte-visible. The backend preserves two
+Constant-pool indices are append-only and order-sensitive. The backend preserves two
 encounter phases:
 
 ```mermaid
@@ -126,9 +126,16 @@ the writer because current lowering cannot produce them.
 ## Independent class reader
 
 `crates/njavac-classdump/src/lib.rs` is operationally and dependency-wise
-separate from the writer. The correctness
-harness and `classdiff` binary use it to locate the first structural divergence
-and retain the first raw differing byte as ground truth.
+separate from the writer. The correctness harness uses
+`njavac_classdump::inspect` to validate candidate class structure before JVM
+verification, and the `classdiff` binary uses `dump`/`diff_report` to locate the
+first structural divergence and retain the first raw differing byte.
+
+`njavac_classdump::inspect` parses the class header, constant pool, fields,
+methods, `Code` instructions, line records, and stack-map frames into strict typed
+records and rejects unknown or truncated bytecode. It validates structural
+encoding, not full JVM semantic verification; the observer runs the candidate with
+`-Xverify:all`.
 
 `njavac_classdump::dump` parses the class header, all current standard
 constant-pool tag layouts, member tables, and attribute envelopes. Structural
@@ -143,11 +150,13 @@ attribute decoding is partial:
 Its `CONSTANT_Utf8` reader uses `String::from_utf8_lossy`, not a JVM modified
 UTF-8 decoder. Modified encodings such as NUL and surrogate sequences therefore
 do not round-trip to the logical Java text in structural hints. Raw bytes are
-still compared, so exact divergence detection remains valid, but rendered names
+still compared, so structural difference detection remains valid, but rendered names
 and attribute dispatch can be incomplete for such entries.
 
-`njavac-classdump` is not a general class-file validation library. Its purpose is
-robust localization for the repository's differential workflow.
+`njavac-classdump` is not a general class-file validation library or a JVM
+verifier replacement. Its purpose is strict structural inspection for the
+correctness gate plus robust localization for the repository's differential
+workflow.
 
 ## Target direction
 

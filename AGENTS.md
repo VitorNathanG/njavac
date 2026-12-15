@@ -11,8 +11,8 @@ Read the pages relevant to the task before editing:
 | Task | Required authority |
 | --- | --- |
 | Any compiler change | [Compatibility contract](docs/src/reference/compatibility-contract.md), [language support](docs/src/reference/language-support.md), and [current architecture](docs/src/architecture/overview.md) |
-| Language feature | [Implementing a rung](docs/src/contributing/implementing-a-rung.md), [research method](docs/src/contributing/research-method.md), and [active work](docs/src/direction/active-work.md) |
-| Byte divergence or bug | [Fixing a divergence](docs/src/contributing/fixing-a-divergence.md) and [differential debugging](docs/src/tooling/differential-debugging.md) |
+| Language feature | [Implementing a rung](docs/src/contributing/implementing-a-rung.md), [behavioral research method](docs/src/contributing/research-method.md), and [active work](docs/src/direction/active-work.md) |
+| Behavioral divergence or bug | [Fixing a divergence](docs/src/contributing/fixing-a-divergence.md) and [differential debugging](docs/src/tooling/differential-debugging.md) |
 | Tooling or tests | [Command surface](docs/src/tooling/command-surface.md) and the relevant page under `docs/src/tooling/` |
 | Architecture | [Current architecture](docs/src/architecture/overview.md) and [architecture direction](docs/src/direction/architecture.md) |
 | General code review | [Adversarial code review](docs/src/contributing/code-review.md), [current architecture](docs/src/architecture/overview.md), and [architecture direction](docs/src/direction/architecture.md) |
@@ -24,14 +24,15 @@ remain authoritative for machine behavior and exact flags.
 
 ## Non-Negotiable Rules
 
-- The product invariant is behavioral equivalence with the repository-pinned
-  javac. Retain exact class bytes whenever practical; a deliberate alternative is
-  allowed only when compiler optimization obscures the reference representation
-  or makes it impractical to reconstruct, with a sanctioned durable regression
-  oracle appropriate to the behavior it can affect.
-- Learn javac behavior only through black-box probes, raw class bytes,
-  repository tools, fixtures, and fuzzing. Never inspect or decompile javac or
-  OpenJDK implementation sources.
+- The product invariant is behavioral equivalence with Java and the configured
+  reference `javac` for the documented supported surface: emitted classes must
+  pass JVM verification and produce the same observable behavior. njavac output
+  must also be deterministic for the same source, compiler build, options, and
+  environment. Identical class-file bytes with `javac` are not required.
+- Use the JLS, JVMS, OpenJDK sources and documentation, the configured `javac`
+  CLI, class-file tools, tests, and differential observation as valid references.
+  The reference compiler is an oracle for acceptance and behavior, not a
+  restriction on allowed reference sources.
 - Run all compiler builds, executions, and acceptance tests through the sanctioned
   Docker-backed Make targets. Direct host toolchains are not correctness or
   performance evidence.
@@ -41,16 +42,20 @@ remain authoritative for machine behavior and exact flags.
   panics.
 - Keep semantic decisions out of JVM encoding layers. Respect the ownership and
   dependency rules in the architecture guide.
-- Treat constant-pool order, instruction order and physical form, members,
-  attributes, frames, line events, and generated artifacts as byte-visible
-  ordered data.
+- Keep lowering direct and predictable: typed AST to symbolic JVM instructions to
+  class bytes, with no SSA or generic optimizing IR. Prefer simple, fast compiler
+  code and straightforward, verifier-friendly bytecode; optimize only with
+  measured evidence.
+- Treat constant-pool order, instruction selection, branch layout, members,
+  attributes, frames, line events, and generated artifacts as deterministic
+  ordered data. Hash-map iteration must never determine emitted bytes.
 - Make the correct change at the authority that owns the invariant. Never preserve
   a flawed boundary merely to minimize a diff or trade future maintainability for
-  a feature or fix. Land byte-preserving structural preparation separately from
-  behavior that uses it.
+  a feature or fix. Keep structural preparation separate from behavior changes
+  when both are needed.
 - Work one bug signature or one language rung at a time. Reproduce, explain, fix,
-  add a documented regression test, and run the final regression-inclusive gates
-  before moving on.
+  add a durable behavioral regression test, and run the final regression-inclusive
+  gates before moving on.
 - Do not introduce backward-compatibility wrappers without a concrete shipped or
   persisted compatibility requirement.
 - Commit and push authorization is governed by the
@@ -81,7 +86,7 @@ Every code change must leave it truthful, navigable, and internally consistent.
 - Link to an authority instead of copying enough prose to drift.
 - Keep `README.md` a concise project entrance and this file an agent bootstrap.
 - Put repository-wide explanation in `docs/src/`; put one function's exact
-  invariant or empirical decision beside that function as a Rust or Java doc
+  invariant or local design reason beside that function as a Rust or Java doc
   comment.
 - Keep executable facts such as exact flags, configured versions, and numeric
   constants in code or configuration. Documentation explains their meaning and
@@ -94,10 +99,11 @@ Every code change must leave it truthful, navigable, and internally consistent.
 - Describe current behavior from the source and authoritative gates, not memory.
 - Clearly separate current support, current mechanics, target architecture,
   active work, deferred ideas, and unimplemented research.
-- Label future javac claims as observed, inferred, predicted, or unverified using
-  [Evidence and Confidence](docs/src/research/evidence.md).
-- Never say that behavior was "ported" from javac. Use language such as
-  "empirically reconstructed from pinned black-box output."
+- Label evidence as specification-backed, observed from the configured reference,
+  or tested behavior using [Evidence and Confidence](docs/src/research/evidence.md).
+- Describe compatibility as behavior and validity, not as byte reconstruction.
+  State verified behavior and remaining uncertainty instead of claiming broad
+  equivalence from one example.
 - Call known defects defects. Do not turn accidental behavior into a supported
   contract merely because the code currently does it.
 - Qualify broad claims. Prefer an exact supported list over words such as "all,"
@@ -171,9 +177,9 @@ Every code change must leave it truthful, navigable, and internally consistent.
   guide. Documentation-only prose does not require compiler correctness unless it
   changes or claims freshly verified compiler behavior.
 
-## Skill
+## Skills
 
-For language rungs and byte divergences, load
-`.claude/skills/byte-identity-rung/SKILL.md`. For general code reviews and audits,
-load `.claude/skills/adversarial-code-review/SKILL.md`. Skills are orchestration
+For language rungs and behavioral divergences, load
+`.agents/skills/behavioral-rung/SKILL.md`. For general code reviews and audits,
+load `.agents/skills/adversarial-code-review/SKILL.md`. Skills are orchestration
 entry points; the linked maintainer-guide pages remain authoritative.

@@ -151,7 +151,11 @@ while IFS= read -r source; do
     fi
 done < "$docs_sources"
 
-if ! find docs/src crates -type f \( -name '*.md' -o -name '*.rs' \) -print > "$term_sources"; then
+if ! {
+    find docs/src crates -type f \( -name '*.md' -o -name '*.rs' \) -print
+    printf '%s\n' AGENTS.md README.md
+    find .agents -type f -name '*.md' -print
+} > "$term_sources"; then
     printf '%s\n' 'cannot inventory terminology-check sources' >&2
     exit 1
 fi
@@ -250,7 +254,7 @@ while IFS="$(printf '\t')" read -r document line token; do
         ./*) path=${path#./} ;;
     esac
     case "$path" in
-        crates/*|docs/*|fixtures/*|tools/*|src/*|.github/*|.claude/*|Cargo.toml|Cargo.lock|Dockerfile|Makefile|README.md|CLAUDE.md)
+        crates/*|docs/*|fixtures/*|tools/*|src/*|.github/*|.agents/*|Cargo.toml|Cargo.lock|Dockerfile|Makefile|README.md|AGENTS.md)
             ;;
         *) continue ;;
     esac

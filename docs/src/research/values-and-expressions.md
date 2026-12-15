@@ -32,7 +32,7 @@ otherwise, entries are migrated **[U]** reports under the confidence rules in
   from ordinary string-literal escapes.
 
 Hexadecimal floating-point syntax remains unimplemented and has no retained
-future probe corpus. It must cover significand forms, binary exponent, suffix,
+future test corpus. It must cover significand forms, binary exponent, suffix,
 underflow/overflow, rounding boundaries, and source spelling that converges on the
 same pool value.
 

@@ -1,9 +1,9 @@
 # njavac Maintainer Guide
 
 This book is the authoritative human maintainer guide for njavac. The project
-compiles a deliberately limited Java 25 surface to behaviorally equivalent JVM
-class files and retains the repository-pinned reference `javac` bytes whenever
-practical.
+compiles a deliberately limited Java 25 surface to verified, deterministic JVM
+class files with behavior equivalent to Java under the configured reference
+`javac` and JVM. Identical class-file bytes with `javac` are not a goal.
 
 The root `README.md` is the repository entrance. This book owns durable human
 documentation. Code and executable configuration remain authoritative for
@@ -14,7 +14,7 @@ machine-enforced details, such as exact constants and command-line flags.
 - [Prerequisites](start/prerequisites.md) describes the required Docker-based
   environment and the boundary between local debugging and acceptance.
 - [Quickstart](start/quickstart.md) takes a new maintainer through the first
-  build, compile, and exact-byte fixture check.
+  build, compile, and behavioral fixture check.
 - [Workflow](contributing/workflow.md) defines how changes are researched,
   separated, verified, reflected on, and explicitly authorized for commit or push.
 
@@ -23,10 +23,10 @@ machine-enforced details, such as exact constants and command-line flags.
 | Question | Authoritative page |
 | --- | --- |
 | What Java compiles today? | [Language support](reference/language-support.md) |
-| What are the behavioral and byte-retention requirements? | [Compatibility contract](reference/compatibility-contract.md) |
+| What are the behavioral, validity, and determinism requirements? | [Compatibility contract](reference/compatibility-contract.md) |
 | How does the compiler work now? | [Architecture overview](architecture/overview.md) |
 | Which command should I run? | [Command surface](tooling/command-surface.md), with `make help` as the exact catalog |
-| How do fixtures and cached goldens work? | [Fixtures and goldens](tooling/fixtures-and-goldens.md) |
+| How do fixtures and snapshots work? | [Fixtures and snapshots](tooling/fixtures-and-snapshots.md) |
 | How do I investigate a mismatch? | [Differential debugging](tooling/differential-debugging.md) |
 | How does fuzzing classify results? | [Fuzzing](tooling/fuzzing.md) |
 | How do I review the codebase critically? | [Adversarial code review](contributing/code-review.md) |
@@ -42,18 +42,18 @@ flowchart TD
     Change -->|Language feature| Rung[Implementing a rung]
     Change -->|Observed divergence| Fix[Fixing a divergence]
     Change -->|Infrastructure| Flow[Maintainer workflow]
-    Change -->|Empirical javac rule| Research[Research method]
+    Change -->|Java or reference behavior| Research[Research method]
     Rung --> Gate[Docker acceptance gates]
     Fix --> Gate
     Flow --> Gate
-    Research --> Evidence[Durable probe evidence]
+    Research --> Evidence[Fixtures and tests]
     Evidence --> Rung
     Evidence --> Fix
 ```
 
 - [Implementing a rung](contributing/implementing-a-rung.md)
 - [Fixing a divergence](contributing/fixing-a-divergence.md)
-- [Black-box research method](contributing/research-method.md)
+- [Behavioral research method](contributing/research-method.md)
 - [Adversarial code review](contributing/code-review.md)
 - [Documentation policy](contributing/documentation-policy.md)
 

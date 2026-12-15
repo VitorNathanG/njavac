@@ -1,39 +1,29 @@
-# Black-Box Research Method
+# Behavioral Research Method
 
-The reference `javac` is a black box. njavac derives compatibility rules only
-from observable inputs and outputs produced by the repository-pinned compiler.
-
-## Prohibited authorities
-
-Do not inspect, copy, decompile, or base a design on javac or OpenJDK source code
-or internal implementation details. Specifications explain valid class files and
-Java semantics, but they do not establish which valid encoding the pinned compiler
-chooses.
-
-Names in njavac such as `CondItem` may describe an empirically inferred local
-abstraction. They are not permission to treat a similarly named javac component
-as design documentation. Avoid language such as "port" unless the statement is
-explicitly about njavac code derived from its own prior implementation.
+njavac derives compatibility rules from Java specifications, valid reference
+sources, and observable behavior of the configured `javac` and JVM. The JLS,
+JVMS, and OpenJDK sources and documentation are valid authorities; the configured
+reference compiler is the differential oracle for acceptance and behavior.
 
 ## Accepted evidence
 
 Compatibility claims may be based on:
 
-- Minimal source probes compiled by the pinned Docker image.
-- Raw class-file bytes and structural classdiff output.
-- Pinned `javap` output, recognizing that it can normalize byte differences.
-- Fixture comparisons against freshly invoked pinned `javac`.
+- JLS and JVMS rules for Java semantics and class-file validity.
+- OpenJDK sources and documentation for Java/JVM behavior.
+- Minimal source cases compiled by the configured Docker reference environment.
+- Fixture behavioral checks through the observer with JVM verification enabled.
 - Differential-fuzzer outputs and execution observations.
-- Predictions from an inferred model that are independently re-probed.
+- Structural inspection and `javap` diagnostics, recognizing that they describe
+  physical form rather than proving behavioral equivalence.
 
-A host compiler, a different JDK build, intuition from the JVMS, or one isolated
-example is not sufficient evidence for a javac-specific choice.
+A host compiler, a different JDK build, intuition, or one isolated example is not
+sufficient evidence for a reference-specific acceptance or behavior claim.
 
 ## Evidence labels
 
-[Evidence and Confidence](../research/evidence.md#confidence-labels) defines the
-four canonical labels and owns the registry, location, format, and replay
-convention for probe corpora. Apply those labels; do not redefine them here or
+[Evidence and Confidence](../research/evidence.md) defines the canonical labels
+and the registry convention. Apply those labels; do not redefine them here or
 write an inferred or predicted claim as an unconditional fact.
 
 ## Complete the table first
@@ -45,29 +35,29 @@ the complete decision table reachable from the construct:
 - Constant and non-constant operands.
 - Boundary values and encoded-width transitions.
 - Both branch polarities and repeated negation.
-- Grouped and ungrouped syntax where source shape can survive.
+- Grouped and ungrouped syntax where source shape can affect lowering.
 - Top-level and nested contexts.
 - Presence or absence of following arms, joins, and statements.
 - Empty and non-empty operand-stack contexts when verifier state can differ.
-- Attribute presence, absence, ordering, and constant-pool ordering.
+- Attribute presence, absence, ordering, and constant-pool requirements.
 
 The dimensions depend on the feature, but omission must be a reasoned conclusion,
-not an accident. Boundary cells become fixtures; broader model evidence remains in
-the probe corpus.
+not an accident. Boundary cells become fixtures; broader model evidence belongs in
+tests or retained reference observations.
 
 ## Research loop
 
 ```mermaid
 flowchart LR
-    Question[State byte-visible question] --> Matrix[Enumerate dimensions]
-    Matrix --> Probe[Run pinned probes]
-    Probe --> Record[Record observed outputs]
-    Record --> Model[Infer smallest model]
-    Model --> Predict[Write risky predictions]
-    Predict --> Reprobe[Probe predictions independently]
-    Reprobe --> Fit{All observations explained?}
+    Question[State the behavior or validity question] --> Matrix[Enumerate dimensions]
+    Matrix --> Reference[Check JLS/JVMS/OpenJDK and reference behavior]
+    Reference --> Record[Record acceptance and observations]
+    Record --> Model[Choose the smallest direct lowering rule]
+    Model --> Predict[Write risky predictions and tests]
+    Predict --> Verify[Run differential and verifier checks]
+    Verify --> Fit{All observations explained?}
     Fit -->|No| Matrix
-    Fit -->|Yes| Implement[Implement one model]
+    Fit -->|Yes| Implement[Implement one rule]
 ```
 
 Use repository targets rather than invoking `javac`, `javap`, or Docker manually:
@@ -75,26 +65,30 @@ Use repository targets rather than invoking `javac`, `javap`, or Docker manually
 ```sh
 make probe FILE=Probe.java
 make src-diff FILE=Probe.java
+make correctness FILE=fixtures/basics/Empty.java
 ```
 
-`make probe` inspects the pinned reference. `make src-diff` compares both
-compilers and localizes a divergence. See [Differential debugging](../tooling/differential-debugging.md)
-for output interpretation and `make help` for current syntax.
+`make probe` inspects the configured reference disassembly for diagnosis.
+`make src-diff` compares both compilers' behavior, verification, and njavac
+determinism on one source. See
+[Differential debugging](../tooling/differential-debugging.md) for output
+interpretation and `make help` for current syntax.
 
-## Hidden models
+## Complex lowering models
 
-Some choices are a bounded opcode table. Others expose a hidden model across many
-contexts, such as condition chains, line-position propagation, switch selection,
-string-concatenation recipes, generated member ordering, or verifier-frame
-placement.
+Some rules are bounded opcode or conversion tables. Others involve interacting
+state, such as condition chains, line-position propagation, verifier-frame
+placement, synthetic naming, or generated-member ordering.
 
-For a hidden model:
+For a complex model:
 
-1. Check in a named corpus rather than relying on terminal history.
+1. Check in a focused fixture or test corpus rather than relying on terminal
+   history.
 2. Include sibling contexts that the first failure does not exercise.
-3. Infer the smallest state model that explains every observation.
-4. Identify cases where competing models predict different bytes.
-5. Probe those cases before implementation.
+3. Choose the smallest direct lowering state model that satisfies Java semantics
+   and verifier validity.
+4. Identify cases where competing models produce different behavior or validity.
+5. Test those cases before implementation.
 6. Document the final local rule at the decision function and link it to evidence.
 
 If a new observation contradicts the model, stop the implementation cycle. Do not
@@ -102,14 +96,23 @@ add an exception until the complete corpus supports a revised model.
 
 ## Evidence durability
 
-Probe material follows the corpus convention in
-[Evidence and confidence](../research/evidence.md#future-probe-corpora). It should
-be minimal, named by the behavior it isolates, and safe to re-run against the
-pinned image. Record conclusions and relevant structural fields; avoid committing
-huge incidental disassemblies when a small source and precise observation are
-sufficient.
+Fixtures and tests are the durable evidence for supported behavior. A regression
+fixture should be minimal, named by the behavior it isolates, and safe to re-run
+against the configured image. Record conclusions and relevant observations; avoid
+committing huge incidental disassemblies when a small source and precise
+observation are sufficient.
 
-Fixtures and probe corpora have different jobs. A fixture guards an exact-output
-claim for supported behavior. A corpus preserves enough observations to justify
-the model. Important edge cases often belong in both, linked rather than explained
-twice.
+Fixtures and fuzzer scenarios have different jobs. A fixture guards a supported
+behavior or deterministic regression. A scheduled fuzzer case exercises the same
+compiler behavior routinely across the differential pipeline. Important edge cases
+often belong in both, linked rather than explained twice. Raw files under
+`fuzz-out/` are triage evidence, not durable tests.
+
+## Reference sources and behavior
+
+When JLS or JVMS rules determine behavior, implement the rule directly and cite the
+relevant specification concept in local documentation. When the reference
+compiler's acceptance or observable behavior is the deciding fact, retain a minimal
+source and command that reproduces it. OpenJDK implementation sources may clarify
+JVM or compiler behavior; they do not replace tests for njavac's own lowering and
+verifier output.

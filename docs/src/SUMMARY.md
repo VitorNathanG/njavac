@@ -29,7 +29,7 @@
 # Developer Tooling
 
 - [Command Surface](tooling/command-surface.md)
-- [Fixtures and Goldens](tooling/fixtures-and-goldens.md)
+- [Fixtures and Snapshots](tooling/fixtures-and-snapshots.md)
 - [Differential Debugging](tooling/differential-debugging.md)
 - [Fuzzing](tooling/fuzzing.md)
 - [Benchmarking and Profiling](tooling/profiling.md)
@@ -39,7 +39,7 @@
 # Contributing
 
 - [Maintainer Workflow](contributing/workflow.md)
-- [Black-Box Research](contributing/research-method.md)
+- [Behavioral Research Method](contributing/research-method.md)
 - [Implementing a Language Rung](contributing/implementing-a-rung.md)
 - [Fixing a Divergence](contributing/fixing-a-divergence.md)
 - [Adversarial Code Review](contributing/code-review.md)

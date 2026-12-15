@@ -3,7 +3,7 @@
 This page is a routing map for class-file subsystems likely to be forced by future
 language features. It does not mean a feature is fully researched. Confidence
 labels follow [Evidence and Confidence](evidence.md); migrated future claims are
-**[U]** until retained probes establish them.
+**[U]** until retained cases establish them.
 
 ## Impact tags
 
@@ -15,20 +15,20 @@ bare `throw`, or plain `instanceof` stored directly need not create a frame.
 Materialized comparisons, pattern `instanceof`, loops, switches, and exception
 handlers do.
 
-Frame encoding is a byte-identity decision, not just verifier validity. The exact
+Frame encoding is a class-file encoding decision, not just verifier validity. The exact
 placement and physical form for each future control-flow family remain **[U]** and
 require a retained matrix; legal forms or behavior seen in a different source
-shape do not establish the pinned compiler's choice.
+shape do not establish the reference compiler's choice.
 
 ### Invokedynamic and bootstraps
 
 **[U]** `[indy]` means an `invokedynamic` site plus a `BootstrapMethods` attribute.
 The migrated survey reports that each relevant javac indy family also introduces
-an `InnerClasses` row for `MethodHandles$Lookup`; this must be reprobed per family.
+an `InnerClasses` row for `MethodHandles$Lookup`; this must be recheckd per family.
 
 Reported consumers include runtime string concatenation, lambdas and method
 references, record object methods, and pattern switches. Their bootstrap owner,
-name, descriptor, ordered static arguments, and recipe payload are all byte-visible.
+name, descriptor, ordered static arguments, and recipe payload are all class-file-visible.
 
 ### Constant-pool kinds
 
@@ -58,15 +58,15 @@ An exception handler table is not a standalone attribute. It is a substructure o
 
 ## Cross-cutting byte hazards
 
-These leads must be included in future probe matrices:
+These leads must be included in future test matrices:
 
 - **[U] Future concat:** the reported concatenation recipe contains literal byte
   `0x01` for runtime arguments and `0x02` for folded constants. `javap` rendering
-  them as Unicode escapes is not raw-byte evidence.
+  them as Unicode escapes is not class-file byte evidence.
 - **[U] Future handles:** reported reference kinds include 6
   (`REF_invokeStatic`) for bootstrap/static lambda targets and 8
   (`REF_newInvokeSpecial`) for constructor references.
-- **[U] Future synthesis:** member order is deterministic and byte-visible;
+- **[U] Future synthesis:** member order is deterministic and class-file-visible;
   reported rules include `<clinit>` last, lambda and bridge methods after source
   methods, fixed enum/record generated-member order, and different orderings for
   `NestMembers` and `InnerClasses`.

@@ -34,11 +34,12 @@ The broader candidate surface and its current confidence are cataloged in the
 [research survey](../research/evidence.md).
 Instance methods, `this`, instance fields, object creation, and instance
 initialization remain later families whose internal order must be selected only
-after black-box research establishes their independently landable boundaries.
+after focused behavioral research establishes their independently landable
+boundaries.
 
 ## Opportunistic syntax
 
-Some syntax can become byte-invisible after its surrounding machinery exists:
+Some syntax can leave no dedicated class-file marker after its surrounding machinery exists:
 
 - `var` after local type inference is modeled.
 - Unnamed `_` variables and patterns after their declaration/pattern contexts

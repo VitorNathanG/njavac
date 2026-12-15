@@ -15,21 +15,20 @@ The mature compiler has six authorities connected by one-way flow:
 flowchart LR
     Source[Source management] --> Syntax[Syntax frontend]
     Syntax --> Semantic[Semantic attribution]
-    Semantic --> Lowering[javac-compatible lowering]
+    Semantic --> Lowering[Direct JVM lowering]
     Lowering --> Assembly[Symbolic JVM assembly]
     Assembly --> Writer[Class-file serialization]
 ```
 
 The central boundary separates Java meaning from JVM mechanics. Semantic
-attribution decides what source means. Lowering normally selects the observed
-javac physical shape and owns any deliberate behaviorally equivalent alternative
-permitted by the compatibility contract's optimization exception. The assembler
-owns code layout and verifier state. The writer serializes an already complete
-ordered class plan.
+attribution decides what source means. Lowering selects direct, verifier-friendly
+JVM instructions and metadata; it does not depend on reconstructing `javac`'s
+physical choices. The assembler owns code layout and verifier state. The writer
+serializes an already complete ordered class plan.
 
-njavac is deliberately not a generic compiler framework. javac-specific choices
-are first-class policy, not a compatibility rewrite applied after generic
-optimization.
+njavac prioritizes compile speed, a small direct pipeline, deterministic output,
+and straightforward bytecode that a JVM verifier and JIT can handle efficiently.
+It is deliberately not a generic optimizing compiler framework.
 
 ## Design rules
 
@@ -38,19 +37,20 @@ optimization.
    pipeline stages into separate crates merely to mirror conceptual phases.
 2. Keep ordinary Rust structs and enums for syntax; do not add an object hierarchy
    or visitor framework merely to organize files.
-3. Preserve source distinctions until attribution and byte-visible consumers have
+3. Preserve source distinctions until attribution and lowering consumers have
    finished. Prefix/postfix form, blocks, parentheses, operator positions, and
-   explicit type syntax must not disappear prematurely.
+   explicit type syntax must not disappear prematurely when they affect meaning or
+   lowering.
 4. Use stable IDs for semantic identity. Strings are spellings, not declarations.
 5. Keep source type syntax, semantic Java types, JVM computational stack kinds,
    descriptors, and verifier types distinct, with explicit projections.
 6. Do not add SSA or a generic optimization IR. Lower attributed syntax through a
-   javac-shaped value/condition model into exact symbolic JVM instructions.
-7. Treat every byte-visible sequence as ordered data: constants, instructions,
-   targets, frames, attributes, members, bootstrap methods, and generated classes.
+   small value/condition model into explicit symbolic JVM instructions.
+7. Treat emitted sequences as ordered data: constants, instructions, targets,
+   frames, attributes, members, bootstrap methods, and generated classes.
 8. Use hash maps only as lookup indexes. Map iteration must never determine bytes.
-9. Put each javac-specific choice in a named, documented decision function and
-   pin it with black-box evidence and fixtures.
+9. Put each non-obvious lowering choice in a named, documented decision function
+   and cover it with behavioral tests or fixtures.
 10. Introduce a module only when a concrete feature gives it one real
     responsibility.
 
@@ -70,11 +70,11 @@ current package realization of these rules.
 | Diagnostics | Codes, messages, severity, failure classification | Parsing or lowering decisions |
 | Syntax frontend | Tokens and source-faithful declarations, statements, expressions, and unresolved type syntax | Resolution, overload selection, bytecode |
 | Semantic attribution | Symbols, scopes, Java types, conversions, constants, overloads, definite assignment, local layout | JVM opcode and class encoding choices |
-| javac-compatible lowering | Java-to-JVM shape, condition chains, lvalues, synthetic-artifact requests, exact physical instruction forms | Textual name resolution and raw serialization |
+| Lowering | Java-to-JVM shape, condition chains, lvalues, synthetic-artifact requests, explicit instruction selection | Textual name resolution and raw serialization |
 | Symbolic JVM assembly | Instructions, labels, operand stack, control flow, PCs, lines, frames, symbolic ranges | Java semantic attribution |
 | Ordered pool/bootstrap planning | Encounter-ordered constants and bootstrap registration | Discovering synthetic Java artifacts |
 | Class-file writer | Exact serialization of complete ordered plans | Semantic analysis, lowering, or synthesis |
-| Independent class reader | Structural parsing and first-divergence reporting | Compiler emission |
+| Independent class reader | Structural parsing, inspection, and first-divergence reporting | Compiler emission |
 
 Allowed dependencies follow the pipeline. The independent reader may share low-
 level neutral utilities, but it must not depend on the writer's interpretation in
@@ -156,17 +156,17 @@ IDs. A resolved call carries owner, member, invocation kind, descriptor, paramet
 types, and return type. Lowering consumes these facts and does not resolve names,
 select overloads, infer descriptors, or recompute expression types.
 
-Strict JLS constants remain distinct from control-flow verdicts and javac-shaped
+Strict JLS constants remain distinct from control-flow verdicts and
 condition-lowering state. Attribution answers whether and what an expression
-means; lowering answers how the pinned javac evaluates and materializes it.
+means; lowering answers how njavac evaluates and materializes it.
 
 ## Local layout
 
 Semantic analysis is the single authority for local identity, lexical scope,
 definite assignment, physical slot assignment, and `max_locals`. The target layout
 models parameters, `this`, category-2 values, scope exit, sibling-scope reuse,
-hidden locals, catches, resources, and pattern variables according to probed javac
-behavior.
+hidden locals, catches, resources, and pattern variables according to Java rules
+and JVM constraints.
 
 Lowering and assembly consume that layout. They must not maintain a second
 declaration-order or verifier-local model.
@@ -184,24 +184,22 @@ or `<clinit>` while writing bytes.
 
 ## Java lowering
 
-Lowering remains javac-native. Condition chains, switch density, concatenation
-recipes, synthetic ordering, and bridge generation belong in named policies with
-complete probe corpora and regression fixtures. They are not generic
-optimizations.
+Lowering is direct and deterministic. Condition chains, switch density,
+concatenation recipes, synthetic ordering, and bridge generation belong in named
+lowering policies with focused behavioral tests and fixtures. They are not
+generic optimization passes.
 
 Feature-specific files should appear only when their logic becomes substantial.
-Current constant, opcode, condition, statement/value, and physical-emission
+Current constant, opcode, condition, statement/value, and emission
 responsibilities may continue to split incrementally; no speculative complete
 source tree is prescribed.
 
 ## Symbolic bytecode
 
 Every instruction passes through one typed emission chokepoint. Lowering selects
-the physical form, normally retaining the observed javac choice; the assembler
-does not replace it with an equivalent opcode. A deliberate alternate form is an
-explicit lowering policy only under the compatibility contract's optimization
-exception and requires behaviorally appropriate evidence. The emission path
-updates typed stack state and returns a stable instruction anchor.
+an explicit instruction form that is valid and straightforward for the JVM
+verifier; the assembler must not silently replace it with another form. The
+emission path updates typed stack state and returns a stable instruction anchor.
 
 All PC-bearing metadata remains symbolic until finalization:
 
@@ -211,16 +209,16 @@ All PC-bearing metadata remains symbolic until finalization:
 - Local-variable ranges and code type annotations.
 - Uninitialized-object verification values.
 
-Finalization owns javac-compatible reachability and goto handling, branch-form
-selection, switch alignment, PC assignment, verifier-state snapshots, metadata
-resolution, and encoding. The backend must not parse emitted bytes to rediscover
-instruction boundaries.
+Finalization owns reachability, goto handling, branch-form selection, switch
+alignment, PC assignment, verifier-state snapshots, metadata resolution, and
+encoding. The backend must not parse emitted bytes to rediscover instruction
+boundaries.
 
 ## Stack maps and lines
 
-Frame handling separates three decisions: where javac places a frame, which
-verifier state exists there, and which minimal frame encoding represents that
-state. One immutable frame plan is shared by pool collection and serialization.
+Frame handling separates three decisions: where a frame is required, which
+verifier state exists there, and which valid frame encoding represents that state.
+One immutable frame plan is shared by pool collection and serialization.
 
 Line handling follows a pending-position model. Marking source does not append a
 `(pc, line)` pair; the next surviving instruction consumes the mark, and a later
@@ -234,10 +232,9 @@ The encounter-ordered pool model remains fundamental:
 2. Ordered class/member/attribute plans register phase-two structural entries.
 3. Deduplication never reorders entries.
 4. Pool indices do not change after `ldc` versus `ldc_w` selection.
-5. Composite-child insertion order is explicit and probed per entry family.
+5. Composite-child insertion order is explicit and deterministic per entry family.
 6. `Long` and `Double` consume two indices.
-7. Float/double keys use javac-compatible NaN canonicalization and preserve signed
-   zero.
+7. Float/double keys use canonical NaN bit patterns and preserve signed zero.
 8. Class-file strings use modified UTF-8.
 
 `BootstrapMethods` has its own ordered registry. A bootstrap index addresses that
@@ -282,8 +279,9 @@ Create a structural responsibility only when its trigger is real:
 | Generics | Erasure, signature, and inference responsibilities |
 | Annotations | Owner-specific and code-target attribute plans |
 
-Every transition must preserve all existing bytes. The structural tidy lands
-separately from the language behavior that uses it.
+Every transition must preserve existing behavior, determinism, and verifier
+validity. The structural tidy lands separately from the language behavior that
+uses it.
 
 ## Completion tests
 
@@ -299,8 +297,8 @@ The target boundaries are established when:
 - The writer never synthesizes Java artifacts.
 - Constant-pool order remains explicit and encounter-driven.
 - The single-source API delegates to the compilation API.
-- Every supported program remains behaviorally equivalent to the pinned reference,
-  with exact bytes retained whenever practical.
+- Every supported program emits verifier-valid deterministic bytecode with
+  behavior equivalent to Java and the configured reference.
 
 ## Non-goals
 
@@ -310,9 +308,8 @@ The target boundaries are established when:
 - A visitor framework introduced only to move code between files.
 - SSA or generic optimization passes.
 - A spec-correct backend followed by a javac-quirk rewrite layer.
+- Reconstructing `javac`'s physical byte layout for its own sake.
 - Empty modules for distant features.
 - Hash-derived output ordering.
 - A whole-backend rewrite.
-- Checked-in golden `.class` files.
-- Control-flow optimization that departs from the observed javac form outside the
-  compatibility contract's optimization exception.
+- Checked-in snapshot `.class` files.

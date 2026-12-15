@@ -7,15 +7,15 @@ marked otherwise, entries are migrated **[U]** reports under
 
 ## Java 8 through Java 24
 
-| Feature | Reported byte-visible shape | Confidence |
+| Feature | Reported class-file-visible shape | Confidence |
 | --- | --- | --- |
 | Lambdas and method references (Java 8) | `LambdaMetafactory` indy, method handles/types, synthetic methods as needed | **[U]** |
-| `var` locals (Java 10) | Reported byte-identical to the inferred explicit type under default debug output, which has no `LocalVariableTable` here | **[U]** |
+| `var` locals (Java 10) | Reported equivalent in emitted bytecode to the inferred explicit type under default debug output, which has no `LocalVariableTable` here | **[U]** |
 | Switch expressions (Java 14) | Value-producing control flow and stack maps | **[U]** |
 | Text blocks (Java 15) | Compile-time normalization to one string constant | **[U]** |
 | Records (Java 16) | `Record`, generated members, `MethodParameters`, and `ObjectMethods` indy | **[U]** |
 | Pattern `instanceof` (Java 16) | Test, branch, cast, binding, scope, and stack maps | **[U]** |
-| Sealed classes (Java 17) | `PermittedSubclasses`; `non-sealed` reported byte-invisible | **[U]** |
+| Sealed classes (Java 17) | `PermittedSubclasses`; `non-sealed` reported without a dedicated class-file trace | **[U]** |
 | Pattern switch and record patterns (Java 21) | Switch bootstrap indy, stack maps, pool entries, generated default behavior | **[U]** |
 | Unnamed variables and patterns `_` (Java 22) | Reported to leave no `_` pool name; the storage is simply unnamed | **[U]** |
 
@@ -44,7 +44,7 @@ listed are unverified, not implicitly simple or unsupported forever.
 - **[U] Constructor:** reported synthesized default constructor has plain flags
   `0x0000`, not `ACC_SYNTHETIC`.
 - **[U] Attributes:** reported class carries only `SourceFile` at class level in
-  the minimal probe.
+  the minimal case.
 
 This requires source-derived type identity, instance methods, and a synthesized
 constructor shape.
@@ -86,7 +86,7 @@ design.
 `var`, unnamed variables, module imports, `non-sealed`, `strictfp`, and some
 constructor-body relaxation may leave no dedicated class-file marker after
 semantic analysis. They still require correct parsing, attribution, resolution,
-scope, diagnostics, and interaction with byte-visible surrounding constructs.
+scope, diagnostics, and interaction with class-file-visible surrounding constructs.
 
 Such features can be opportunistic only after their owning semantic and lowering
 subsystems exist, as described in [Language Rungs](../direction/language-rungs.md#opportunistic-syntax).

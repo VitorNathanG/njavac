@@ -1,7 +1,7 @@
 # Quickstart
 
 This path establishes the environment, builds the compiler, and runs a fresh
-exact-byte fixture check. Run commands from the repository root.
+behavioral fixture check. Run commands from the repository root.
 
 ## Inspect the command surface
 
@@ -21,8 +21,8 @@ make verify
 ```
 
 This builds the Docker image and compares njavac with cached class files produced
-by the configured in-image `javac`. An empty cache is populated automatically. A nonempty cache
-can be stale after a fixture or JDK change.
+by the same njavac build. An empty cache is populated automatically. A nonempty
+cache can be stale after a fixture or compiler change.
 
 After adding, renaming, moving, or changing a fixture, refresh first:
 
@@ -34,7 +34,7 @@ make record
 verification. Running `make verify` immediately afterward repeats that check.
 
 Do not diagnose compiler behavior from a cached mismatch until cache freshness is
-known. See [Fixtures and goldens](../tooling/fixtures-and-goldens.md).
+known. See [Fixtures and snapshots](../tooling/fixtures-and-snapshots.md).
 
 ## Run the usual validation tier
 
@@ -42,8 +42,8 @@ known. See [Fixtures and goldens](../tooling/fixtures-and-goldens.md).
 make test
 ```
 
-This runs formatting, workspace tests, and cached exact-fixture verification
-through Docker. It is designed for the usual development loop, but its golden
+This runs formatting, workspace tests, and cached njavac snapshot verification
+through Docker. It is designed for the usual development loop, but its snapshot
 cache can be stale.
 
 Before completing a change, run the full deterministic suite:
@@ -52,9 +52,10 @@ Before completing a change, run the full deterministic suite:
 make test-full
 ```
 
-The full tier adds fresh exact-byte fixtures, instrumentation equivalence, fuzzer
-infrastructure, strict generator and semantic verification, the fixed multi-seed
-census, and documentation validation. Use `make correctness` for a narrower fresh
+The full tier adds fresh behavioral fixtures with JVM verification and njavac
+determinism checks, instrumentation equivalence, fuzzer infrastructure, strict
+generator and semantic verification, the fixed multi-seed census, and
+documentation validation. Use `make correctness` for a narrower fresh behavioral
 fixture loop while developing.
 
 Use the controlled benchmark only when authoritative timing is also needed:
@@ -89,16 +90,15 @@ public class Hello {
 }
 ```
 
-Then compile it with both configured compilers and inspect any physical
-divergence:
+Then compare both compilers' behavior and verifier status:
 
 ```sh
 make src-diff FILE=scratch-fuzz/Hello.java
 ```
 
 The target uses disposable output directories in the acceptance image and
-persists only terminal diagnostics. The exact accepted language and refusal
-boundaries live in [Language support](../reference/language-support.md).
+persists only terminal diagnostics. The accepted language and refusal boundaries
+live in [Language support](../reference/language-support.md).
 
 ## Inspect one case
 
@@ -108,7 +108,7 @@ Use an existing fixture for a focused cached check:
 make verify FILE=fixtures/basics/Empty.java
 ```
 
-Use a fresh comparison when cache state should not be involved:
+Use a fresh behavioral comparison when cache state should not be involved:
 
 ```sh
 make correctness FILE=fixtures/basics/Empty.java
@@ -125,7 +125,7 @@ is documented in [Differential debugging](../tooling/differential-debugging.md).
 | --- | --- |
 | Understand current code | [Architecture overview](../architecture/overview.md) and [repository map](../reference/repository-map.md) |
 | Add a Java construct | [Implementing a rung](../contributing/implementing-a-rung.md) |
-| Repair a mismatch | [Fixing a divergence](../contributing/fixing-a-divergence.md) |
-| Infer javac behavior | [Research method](../contributing/research-method.md) |
+| Repair a behavioral divergence | [Fixing a divergence](../contributing/fixing-a-divergence.md) |
+| Research Java or reference behavior | [Research method](../contributing/research-method.md) |
 | Change infrastructure | [Maintainer workflow](../contributing/workflow.md) |
 | Update documentation | [Documentation policy](../contributing/documentation-policy.md) |

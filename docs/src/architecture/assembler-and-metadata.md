@@ -56,8 +56,8 @@ symbolic emission, not verifier dataflow analysis over a control-flow graph.
 
 ## Finalization
 
-`Emitter::finish` owns the narrow probe, optional global fat retry, and one final
-layout:
+`Emitter::finish` owns the narrow layout pass, optional global fat retry, and one
+final layout:
 
 ```mermaid
 flowchart TD
@@ -91,7 +91,7 @@ flowchart TD
 targets through unconditional gotos, and tombstones selected unconditional gotos
 to a fixpoint. Narrow mode removes both unreachable and goto-to-next instructions.
 Fat mode starts again from the saved original stream and removes only unreachable
-gotos, retaining redundant goto-to-next forms observed in pinned output.
+gotos, retaining redundant goto-to-next forms in fat mode.
 Tombstones preserve all original anchor and boundary indices.
 
 This is a narrow javac-compatibility transform, not a general optimizer. Exact
@@ -172,7 +172,7 @@ variable ranges, and no uninitialized-object verification values.
 
 The current assembler tracks a typed symbolic operand stack, consumes field and
 invocation values projected from resolved types, snapshots its own stack at frame
-sites, and performs javac-compatible branch-form selection during layout. Future
+sites, and performs deterministic branch-form selection during layout. Future
 control-flow features must extend this state with whole-method merge and
 uninitialized-object handling. Every PC-bearing structure remains symbolic until
 the final instruction layout, including future exception handlers, local ranges,

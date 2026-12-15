@@ -1,9 +1,9 @@
 # njavac
 
 njavac is an experimental Java 25 to JVM bytecode compiler written in Rust. It
-supports a deliberately small language surface under a strict behavioral
-compatibility contract and retains the repository-pinned `javac` class bytes
-whenever practical.
+supports a deliberately small language surface with verified, deterministic
+bytecode and behavioral equivalence to Java under the configured reference
+compiler. It does not require identical class-file bytes to `javac`.
 
 It is a compiler research project, not a replacement for javac.
 

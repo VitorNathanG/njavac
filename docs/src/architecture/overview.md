@@ -1,8 +1,9 @@
 # Architecture Overview
 
 njavac is a Cargo workspace whose fixed facade compiles one supported Java source
-to one Java 25 class file. Its defining contract is behavioral compatibility,
-with exact reference output retained whenever practical. See the
+to one Java 25 class file. Its defining contract is verified, deterministic
+bytecode with behavioral compatibility to Java and the configured reference
+compiler. See the
 [compatibility contract](../reference/compatibility-contract.md) for the promise
 and [language support](../reference/language-support.md) for its input boundary.
 
@@ -60,7 +61,7 @@ writing; it is not a general compilation IR.
 | Source to lexer | UTF-8 Rust string and no source identity beyond the supplied text | Tokenize bytes, preserve token spans and starting lines, decode supported literals |
 | Lexer to parser | Flat `Vec<Token>` ending in one `Eof` | Build source-faithful statement/class structure and stable expression IDs |
 | Parser to sema | One `CompilationUnit`, an append-only `ExprArena`, declaration/name spans, statement lines | Validate the supported class shape, resolve locals and calls, assign result types and verifier-local snapshots |
-| Sema to lowering | `Analysis` tied to the exact expression arena, one `MethodInfo` per accepted method | Consume local slots, attributed result and conversion facts, complete resolved invocations, and frame-local snapshots; choose physical lowering matching pinned output |
+| Sema to lowering | `Analysis` tied to the exact expression arena, one `MethodInfo` per accepted method | Consume local slots, attributed result and conversion facts, complete resolved invocations, and frame-local snapshots; choose direct deterministic lowering |
 | Lowering to assembler | Chosen instruction sequence and forms, projected field/invocation stack values, label operations, source-line marks, and frame-local requests | Store symbolic records, allocate stable anchors, update the typed operand stack and word-count high water, snapshot frame stacks, consume pending lines, compact supported gotos, assign PCs once, resolve metadata, and encode instructions |
 | Assembler to class-file writer | Final code bytes, `max_stack`, lines, and full frame snapshots | Select attribute encodings, complete ordered constant interning, and serialize the class |
 
@@ -75,7 +76,7 @@ counts are checked there as an internal invariant.
 | --- | --- | --- |
 | Tokens and source syntax | `crates/njavac-compiler/src/lexer.rs`, `crates/njavac-compiler/src/parser.rs`, and `crates/njavac-compiler/src/ast.rs` | [Frontend](frontend.md) |
 | Modeled subset checks, local identity, slots, and result types | `crates/njavac-compiler/src/sema.rs` and `crates/njavac-compiler/src/sema/` | [Semantics](semantics.md) |
-| Expression and control-flow choices reconstructed from pinned output | `crates/njavac-compiler/src/codegen/lowering/` and `crates/njavac-compiler/src/codegen/condition.rs` | [Lowering](lowering.md) |
+| Expression and control-flow lowering | `crates/njavac-compiler/src/codegen/lowering/` and `crates/njavac-compiler/src/codegen/condition.rs` | [Lowering](lowering.md) |
 | Instruction layout and PC-bearing metadata | `crates/njavac-compiler/src/codegen/assembler.rs` | [Assembler and metadata](assembler-and-metadata.md) |
 | Constant-pool order, attributes, and byte encoding | `crates/njavac-compiler/src/classfile.rs` and `crates/njavac-compiler/src/classfile/` | [Class file](classfile.md) |
 | Independent structural inspection | `crates/njavac-classdump/src/` | [Class file](classfile.md#independent-class-reader) |
@@ -110,12 +111,13 @@ The `source_file` library argument is metadata only. It supplies the
 `SourceFile` attribute and does not choose `this_class` or an output path. See
 the [library API](../reference/library-api.md).
 
-## Byte-retention invariants
+## Determinism and validity invariants
 
-Reliable exact-byte retention depends on a few cross-layer rules:
+Reliable deterministic output and verifier validity depend on a few cross-layer
+rules:
 
-- Syntax distinctions that affect javac output, especially parentheses and
-  bracing, survive parsing until lowering has consumed them.
+- Syntax distinctions that affect lowering, especially parentheses and bracing,
+  survive parsing until lowering has consumed them.
 - Semantic local IDs and slots are reused downstream; lowering does not resolve
   a source name by text.
 - Every emitted instruction passes through an `Emitter` typed emission entry
@@ -128,7 +130,7 @@ Reliable exact-byte retention depends on a few cross-layer rules:
 - Internal contradictions panic. Modeled source failures and deliberately
   unsupported input return one `Diagnostic`.
 
-Exact local decision tables belong in the doc comments on functions such as
+Local decision tables belong in the doc comments on functions such as
 `constant::fold`, `ops::subint_narrow_op`, `CondItem::carry_prefix`,
 `Emitter::compact_gotos`, and `writer::classify_frame`. They are intentionally
 not copied into this guide.
@@ -139,10 +141,10 @@ The current boundaries are useful but incomplete:
 
 - Most expression nodes have an `ExprId` but no expression span. Recursive
   semantic errors often use the enclosing statement span.
-- Attribution records pinned semantic primitive constants for its own decisions,
-  but `MethodInfo` does not yet retain them for lowering. Lowering
-  evaluates the constant subtrees needed by its javac-shaped physical policies
-  while using sema-selected types and conversions.
+- Attribution records semantic primitive constants for its own decisions, but
+  `MethodInfo` does not yet retain them for lowering. Lowering evaluates the
+  constant subtrees needed by its folding policy while using sema-selected types
+  and conversions.
 - `Emitter` tracks typed stack values during linear symbolic emission, but it does
   not yet compute full verifier state by control-flow dataflow.
 - The class-file model is intentionally closed over the four attributes and
@@ -164,7 +166,7 @@ flowchart LR
     Sources["source set + source map"]
     Frontend["source-faithful syntax"]
     Attribution["symbols + types + conversions + flow"]
-    JavaLower["javac-compatible Java lowering"]
+    JavaLower["direct deterministic Java lowering"]
     JVM["typed symbolic JVM assembly"]
     Plans["ordered class/artifact plans"]
     Serialize["class-file serialization"]

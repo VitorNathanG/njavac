@@ -18,8 +18,8 @@ Language coverage belongs in [Language Rungs](language-rungs.md), not here.
 - **Harden capability-image runtime boundaries.** Add read-only diagnostic mounts,
   disabled networking, dropped capabilities, `no-new-privileges`, explicit PID
   limits, and tmpfs scratch paths. Follow with non-root users and read-only root
-  filesystems only after golden-volume and fuzzer-output ownership are modeled and
-  regression-tested.
+  filesystems only after snapshot-volume and fuzzer-output ownership are modeled
+  and regression-tested.
 - **Harden Docker build inputs and caches.** Qualify architecture-dependent cache
   IDs, lock concurrent cache sharing, pin the Dockerfile frontend by digest, add
   Dockerfile-specific ignore files, and attach useful OCI source/toolchain labels.
@@ -33,9 +33,9 @@ Language coverage belongs in [Language Rungs](language-rungs.md), not here.
   can reduce cold diagnostic setup, and a minimal njavac image can support
   distribution. Do not add either until a measured workflow or product requirement
   justifies another capability target.
-- **Guard golden-cache freshness.** `make verify` currently records only when its
-  Docker volume is empty. Detect fixture or pinned-JDK changes and refresh the
-  cache instead of silently comparing against stale goldens.
+- **Guard snapshot-cache freshness.** `make verify` currently records only when
+  its Docker volume is empty. Detect fixture or compiler-build changes and refresh
+  the cache instead of silently comparing against stale snapshots.
 
 ## Structural diagnostics
 
@@ -54,8 +54,8 @@ Language coverage belongs in [Language Rungs](language-rungs.md), not here.
 - **Replay one generated case.** Support rerunning and minimizing a specific case
   from a seed without regenerating and compiling every preceding case.
 - **Aggregate census signatures across shards.** Report one stable union of
-  structural and observational signatures with one reproducer seed per signature;
-  the current multi-seed gate preserves per-shard reports and aggregate status.
+  observational signatures with one reproducer seed per signature; the current
+  multi-seed gate preserves per-shard reports and aggregate status.
 - **Strengthen execution isolation when the generator reaches JVM-global
   effects.** Before generated programs can read `System.in`, call `System.exit`,
   create threads, or mutate process-global state, replace the in-process

@@ -1,9 +1,8 @@
 # Lowering
 
-Lowering turns an attributed current-subset AST into exact physical JVM
-instruction choices and an ordered class-file model. It is deliberately
-driven by pinned black-box output rather than acting as a generic optimization
-layer.
+Lowering turns an attributed current-subset AST into explicit JVM instruction
+choices and an ordered class-file model. It is direct, deterministic, and
+verifier-oriented rather than a generic optimization layer.
 
 The facade `crates/njavac-compiler/src/codegen.rs` owns class planning. The
 implementation is split between reusable policy modules and
@@ -12,7 +11,7 @@ implementation is split between reusable policy modules and
 | Source | Responsibility |
 | --- | --- |
 | `crates/njavac-compiler/src/codegen/preflight.rs` | Reject attributed frontend shapes the backend cannot represent safely |
-| `crates/njavac-compiler/src/codegen/constant.rs` | Primitive folding queries and constant conversions reconstructed from pinned output |
+| `crates/njavac-compiler/src/codegen/constant.rs` | Primitive folding queries and constant conversions |
 | `crates/njavac-compiler/src/codegen/condition.rs` | Pure `CondItem` state used by boolean lowering |
 | `crates/njavac-compiler/src/codegen/ops.rs` | Opcode-family and conversion selection helpers |
 | `crates/njavac-compiler/src/codegen/stack.rs` | Java type to JVM computational operand-stack value projection |
@@ -97,7 +96,7 @@ Assignments consume the statement's attributed conversion, folding a constant
 directly to the selected target type or emitting its runtime physical form.
 Binary operations consume attributed operand conversions and promoted type, then
 emit the left operand and its widening before the right operand. This preserves
-the pinned output's instruction and pool encounter order. Shift distance lowering
+deterministic left-to-right instruction and pool encounter order. Shift distance lowering
 is separate because the JVM consumes an `int` distance even when attribution
 retains a `long` right operand.
 
@@ -133,8 +132,8 @@ Pool insertion later canonicalizes NaN payloads; folding itself keeps ordinary
 Rust floating values.
 
 The precise exceptional and boolean cases are documented beside `fold_impl`.
-They should be changed only with a complete black-box corpus, not summarized into
-a second algorithm here.
+They should be changed only with a complete behavioral and verifier case matrix,
+not summarized into a second algorithm here.
 
 ## Condition lowering
 
@@ -157,8 +156,8 @@ Comparisons evaluate promoted operands and leave a pending true-polarity branch
 test. `&&` and `||` resolve only the chain that must enter the right operand and
 merge the other chain. Dead right operands contribute no code or metadata.
 Parentheses, negation, and boolean casts transform explicit `CondItem` state where
-black-box comparisons show their history changes materialization or source
-positions.
+behavioral and verifier checks show their history changes materialization or
+source positions.
 
 `gen_if` consumes a condition item as control flow. A code-free static verdict
 emits only the live arm and generally restores the previous pending line.
@@ -184,10 +183,10 @@ Lowering consumes these semantic authorities:
   and return types, and argument conversions.
 - The implicit superclass-constructor invocation.
 
-Lowering maps semantic conversions to exact JVM instruction sequences and applies
-the pinned compiler's folding policy. It evaluates constant subtrees for that
-policy but does not select Java operand promotion, assignment conversion, or
-library signatures.
+Lowering maps semantic conversions to explicit JVM instruction sequences and
+applies its folding policy. It evaluates constant subtrees for that policy but
+does not select Java operand promotion, assignment conversion, or library
+signatures.
 
 ## Handoff to assembly and class writing
 

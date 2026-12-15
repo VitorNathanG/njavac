@@ -108,7 +108,7 @@ provides a private pointer-and-length identity used to prove that an `Analysis`
 belongs to the same arena before code generation.
 
 `ExprKind::Paren` is intentionally retained. Parentheses are semantically
-transparent in most Java typing, but current boolean lowering has byte-visible
+transparent in most Java typing, but current boolean lowering has
 syntax-sensitive behavior. `BranchBody::braced` similarly preserves whether an
 `if` arm had braces, because braces define semantic scopes even though
 branch-local declarations are currently refused.
@@ -166,7 +166,7 @@ limitations.
 
 The target frontend retains the plain-enum design but adds compilation-wide
 source identity, a source map, Java Unicode translation with mapping back to the
-original text, and spans on every syntax node and byte-visible token. Unresolved
+original text, and spans on every syntax node and source token. Unresolved
 source type syntax will remain distinct from attributed semantic types. Parser
 recovery and multiple diagnostics also belong to that future source/diagnostic
 infrastructure.

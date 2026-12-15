@@ -75,7 +75,7 @@ safe to infer from one enum arrangement.
   `SwitchBootstraps.typeSwitch`, or `enumSwitch` for some enum-pattern/`case null`
   shapes, plus stack maps, new pool entries, and bootstrap-related attributes.
 - **[U] Guards:** `case ... when ...` adds evaluation and restart behavior that
-  must be probed with pattern ordering.
+  must be tested with pattern ordering.
 - **[U] Exhaustiveness:** exhaustive enum/pattern switches reportedly receive a
   synthetic default that throws `MatchException`, even when source has no default.
 
@@ -124,12 +124,12 @@ and class/member ordering; they are not parser-only additions.
 - **[U] General blocks:** introduce lexical scope independent of `if` arms.
 - **[U] Slot reuse:** sibling scopes may reuse physical local slots while
   `max_locals` retains a high-water mark; exact javac choices require boundary
-  probes with category-2 locals and holes.
+  tests with category-2 locals and holes.
 - **[U] Frame transitions:** scope exit can produce `chop_frame`, while hidden
   locals and definite-assignment holes can force other encodings.
 - **[U] Declarations:** multiple declarators, `final`, and `var` require syntax and
   attribution work even when some modifiers or inferred spellings are
-  byte-invisible.
+  without a dedicated class-file trace.
 
 The current block boundary is owned by
 [Language Support](../reference/language-support.md#local-declarations-and-scope).

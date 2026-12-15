@@ -16,9 +16,9 @@ Different kinds of facts have different authorities:
 | `make help`, binary `--help`, and executable configuration | Displayed targets and flags; Makefile variables and defaults | Task selection and conceptual guidance |
 | Root `README.md` | Repository identity and routes into the guide | Coverage ledger, mechanics, plans, or command catalog |
 | This mdBook | Durable human reference, architecture, tooling guidance, contribution policy, research, and direction | Function-local implementation rationale |
-| Code doc comments | One decision function's invariant and javac-matching rule | Whole-system architecture or public coverage |
-| Probe corpora and fixtures | Observable evidence and regression protection | General prose duplicated from reference pages |
-| Root `CLAUDE.md` and skills | Agent bootstrap and agent-specific orchestration | Authoritative human engineering explanation |
+| Code doc comments | One decision function's invariant and lowering rationale | Whole-system architecture or public coverage |
+| Fixtures, tests, and fuzzer cases | Behavioral evidence and regression protection | General prose duplicated from reference pages |
+| Root `AGENTS.md` and skills | Agent bootstrap and agent-specific orchestration | Authoritative human engineering explanation |
 | Git history | Historical record of completed work | Current plans or current behavior |
 
 When prose and executable behavior disagree, investigate rather than silently
@@ -33,7 +33,7 @@ Use this map when a fact changes:
 | Fact | Authoritative home |
 | --- | --- |
 | Current accepted Java | [Language support](../reference/language-support.md) |
-| Behavioral compatibility, byte retention, and determinism boundary | [Compatibility contract](../reference/compatibility-contract.md) |
+| Behavioral compatibility, validity, and determinism boundary | [Compatibility contract](../reference/compatibility-contract.md) |
 | CLI behavior | [CLI reference](../reference/cli.md) |
 | Library contract | [Library API](../reference/library-api.md) |
 | Current repository structure | [Repository map](../reference/repository-map.md) |
@@ -41,9 +41,9 @@ Use this map when a fact changes:
 | Exact local lowering or encoding rule | Doc comment on the decision function |
 | Command catalog | `make help` or binary `--help` |
 | Command purpose and selection | [Command surface](../tooling/command-surface.md) |
-| Fixture and cache lifecycle | [Fixtures and goldens](../tooling/fixtures-and-goldens.md) |
-| Black-box observations for unimplemented features | Relevant page under `research/` |
-| Probe corpus registry | [Evidence and confidence](../research/evidence.md) |
+| Fixture and snapshot lifecycle | [Fixtures and Snapshots](../tooling/fixtures-and-snapshots.md) |
+| Research leads for unimplemented features | Relevant page under `research/` |
+| Evidence labels and registry | [Evidence and confidence](../research/evidence.md) |
 | Long-term structural boundaries | [Architecture direction](../direction/architecture.md) |
 | Ordered language sequence | [Language rungs](../direction/language-rungs.md) |
 | Ordered active infrastructure and open findings | [Active work](../direction/active-work.md) |
@@ -81,7 +81,7 @@ Do not mix these categories in one paragraph or checklist:
 
 - Current supported behavior.
 - Current implementation mechanics.
-- Empirical research for unimplemented behavior.
+- Research for unimplemented behavior.
 - Ordered active work.
 - Unordered deferred ideas.
 - Historical completion records.
@@ -89,14 +89,14 @@ Do not mix these categories in one paragraph or checklist:
 The same feature can appear in several places only when each page owns a different
 fact. For example, the support page may say that a construct is accepted, an
 architecture page may identify which component lowers it, and a code comment may
-state the exact opcode decision. None should copy the others' explanation.
+state the exact instruction decision. None should copy the others' explanation.
 
 ## Link stably
 
 Link to page paths and named concepts. Avoid numbered section references, phrases
-such as "the section below," or line numbers that break when prose moves. Prefer a page link to
-a copied command list, and a named function or corpus to an untraceable phrase such
-as "see the boolean tests."
+such as "the section below," or line numbers that break when prose moves. Prefer a
+page link to a copied command list, and a named function or corpus to an
+untraceable phrase such as "see the boolean tests."
 
 Code comments should use repository-relative paths or stable corpus identifiers.
 Book pages should use relative Markdown links that render in mdBook. Validate both
@@ -121,13 +121,15 @@ layouts.
 
 ## Document evidence honestly
 
-Research pages must distinguish observed, inferred, predicted, and unverified
-claims as defined by the [research method](research-method.md). Record the pinned
-evidence source without duplicating toolchain versions throughout prose. Exact
-versions remain owned by executable configuration.
+Research pages must distinguish specification-backed, observed-reference,
+tested-behavior, inferred, predicted, and unverified claims as defined by the
+[research method](research-method.md). Record the configured reference identity
+without duplicating toolchain versions throughout prose. Exact versions remain
+owned by executable configuration.
 
-Do not cite javac or OpenJDK internals as authority. A local abstraction named
-after an empirically reconstructed concept does not change the black-box policy.
+Cite JLS, JVMS, and OpenJDK sources when they establish behavior. Describe
+njavac's own lowering choices from code and tests; do not present physical
+similarity to `javac` as the goal.
 
 ## Delete stale material
 
@@ -152,7 +154,7 @@ Before landing documentation changes, verify:
 - Current and future behavior are not conflated.
 - Commands agree with `make help` and binary help.
 - Toolchain details agree with executable configuration.
-- Code comments and prose do not claim authority from javac internals.
+- Code comments and prose do not promise byte parity with `javac`.
 - Completed planning entries were deleted.
 - New page links use expected stable paths.
 - Inline repository paths and mapped Rust API references pass the documentation

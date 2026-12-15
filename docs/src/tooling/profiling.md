@@ -9,7 +9,7 @@ or class-file correctness.
 ## Test and benchmark separation
 
 `make test-full` is the repository-wide deterministic pass/fail gate. It owns Rust
-unit and integration tests, fresh exact-byte correctness, instrumentation
+unit and integration tests, fresh behavioral correctness, instrumentation
 equivalence, fixed generator verification, the multi-seed fuzz census, and
 documentation validation. Run it before retaining benchmark evidence.
 
@@ -42,7 +42,7 @@ failed write cannot appear at the final `.json` path. An existing final path is
 never overwritten.
 
 `make benchmark` does not accept `FILE`. Use
-`make correctness FILE=fixtures/.../Case.java` for focused exact-byte testing.
+`make correctness FILE=fixtures/.../Case.java` for focused behavioral testing.
 
 ## Work units and controls
 
@@ -56,7 +56,7 @@ flowchart LR
 ```
 
 The public Make target has one mode: complete performance/resource reporting.
-The in-image harness retains explicit correctness, golden-cache, and
+The in-image harness retains explicit behavioral correctness, njavac snapshot-cache, and
 instrumentation-verification modes for `make test-full`, `make correctness`,
 `make verify`, and `make record`; those modes do not publish performance reports.
 `--json`, `--samples`, `--warmup`, `--rounds`, and `--allocation-rounds` apply only
@@ -94,8 +94,8 @@ Process samples run through a fresh resource-helper process. Successful measured
 compiler output remains discarded. If a measured child fails, the parent replays
 the exact command outside the timed region and reports compiler identity, scenario,
 warm-up or sample number, argument-preserving command text, status, and stderr.
-Every measured process output is required to exist. Byte equivalence belongs to
-`make test-full`, not the timed command.
+Every measured process output is required to exist. Behavioral equivalence belongs
+to `make test-full`, not the timed command.
 
 Before measurement, executable resolution, binary fingerprints, javac version,
 report destination availability, source loading, and an untimed ordinary njavac

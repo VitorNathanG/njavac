@@ -107,8 +107,8 @@ textually, and resolves selected crate-qualified APIs through
 placeholder rather than a concrete path.
 Intentional non-repository examples require a reason in
 `docs/code-reference-exceptions.tsv`. Known obsolete terminology belongs in
-`docs/forbidden-terms.tsv`; the check covers guide Markdown and line-form Rust doc
-comments.
+`docs/forbidden-terms.tsv`; the check covers guide Markdown, `AGENTS.md`,
+`README.md`, agent skill Markdown, and line-form Rust doc comments.
 
 This is a deterministic stale-reference check, not a Rust name resolver. Prefer a
 repository-relative file path plus a named symbol when documenting implementation

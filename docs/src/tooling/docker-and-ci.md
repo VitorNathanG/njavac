@@ -1,8 +1,8 @@
 # Docker and CI
 
-Docker defines njavac's controlled build and execution environments. Exact bytes
-and behavioral comparisons are specific to the content-pinned reference `javac`
-shared by the reference-derived images, so host Java output is never a substitute.
+Docker defines njavac's controlled build and execution environments. Behavioral
+comparisons are specific to the content-pinned reference `javac` and JVM shared by
+the reference-derived images, so host Java output is never a substitute.
 
 ## Root image graph
 
@@ -20,6 +20,7 @@ flowchart LR
     Reference --> Acceptance
     Reference --> Fuzz
     Fixtures[fixtures] --> Acceptance
+    Observer[tools/FuzzObserve.java] --> Acceptance
     Workers[tools/Fuzz*.java] --> Fuzz
 ```
 
@@ -40,7 +41,7 @@ uses the earlier toolchain stage with a writable host-identity bind mount, while
 | `rust-toolchain` | `RUST_TOOLCHAIN_IMAGE` | Exact Rust release plus its matching rustfmt component; used only by the mutating `make fmt` command. |
 | `rust-format-check` | No runtime tag required | Complete Rust source snapshot checked against the committed rustfmt policy before any workspace build. |
 | `reference` | `REFERENCE_IMAGE` | Complete verified JDK and reference tools; used by `probe` and as the base for reference-dependent targets. |
-| `acceptance` | `IMAGE` | Reference JDK, `njavac`, the unified `benchmark` runner, its internal allocation helper, `classdiff`, and the fixture snapshot. It sets `NJAVAC_IN_CONTAINER` and defaults to the benchmark harness. |
+| `acceptance` | `IMAGE` | Reference JDK, `njavac`, the unified `benchmark` runner, its internal allocation helper, `classdiff`, the observer source, and the fixture corpus. It sets `NJAVAC_IN_CONTAINER` and `FUZZ_OBSERVER`, and defaults to the benchmark harness. |
 | `fuzz` | `FUZZ_IMAGE` | Reference JDK, `fuzz`, and the two source-launched Java workers copied from `tools/`. Absolute worker paths bind the image to one repository revision. |
 | `test` | No runtime tag required | Every workspace member's deterministic unit and CLI integration tests. It has no reference JDK and makes no timing assertions. The aggregate `make test-full` also runs reference, fuzzer, and documentation checks through their capability images. |
 
@@ -53,7 +54,7 @@ verification, so cache state cannot silently select different javac bytes.
 
 | Target family | Image | Host mount or volume | Resource controls |
 | --- | --- | --- | --- |
-| `verify`, `record` | Acceptance | Golden volume | No timing controls |
+| `verify`, `record` | Acceptance | Snapshot volume | No timing controls |
 | `correctness` | Acceptance | None | No timing controls |
 | `benchmark` | Acceptance | Host `RESULTS` directory for JSON; the default is ignored | One selected CPU, fixed CPU quota, memory and swap cap, PID limit |
 | Workspace Rust tests | Rust `test` build target | None | No timing controls; test results are deterministic assertions |
@@ -65,8 +66,8 @@ verification, so cache state cannot silently select different javac bytes.
 Every Docker-backed execution command depends on the capability image it requires,
 so Docker evaluates the relevant current build context before execution. Outputs
 under the benchmark's in-container `/tmp/njavac-benchmark` disappear with the
-`--rm` container. The golden volume, bind-mounted `fuzz-out/`, and benchmark JSON
-under the bind-mounted results directory are the intentional durable exceptions.
+`--rm` container. The snapshot volume, bind-mounted `fuzz-out/`, and benchmark JSON under the
+bind-mounted results directory are the intentional durable exceptions.
 
 `make benchmark` uses `BENCH_CPU` and `BENCH_MEM` to account for host topology and
 available resources. The selected CPU index must exist in Docker's visible CPU
@@ -98,7 +99,7 @@ read-only repository mount. See [Documentation Tooling](documentation.md).
 | `make image` | Yes | Acceptance-image build evidence only |
 | Direct host `javac` comparison | No | No; disallowed as reference evidence |
 | `make verify` | Yes | Cached inner-loop evidence; cache may be stale |
-| `make correctness` | Yes | Fresh exact-byte fixture evidence |
+| `make correctness` | Yes | Fresh behavioral fixture evidence with JVM verification and njavac determinism |
 | `make test` | Yes | Usual fast validation across Rust formatting/tests and cached fixtures |
 | `make test-full` | Yes | Complete deterministic pass/fail repository evidence across fresh fixtures, instrumentation, fuzzer infrastructure, strict generator and semantic verification, the multi-seed census, and documentation |
 | `make benchmark` | Yes | Controlled same-host performance and resource evidence only; no compatibility claim |
@@ -119,7 +120,7 @@ Make target. The runner and checkout action use mutable GitHub labels, but the
 reference JDK and compiler build images remain content-pinned by the repository
 Dockerfile.
 
-The workflow does not run the mutable golden cache, random-seed fuzz campaign, or
+The workflow does not run the mutable snapshot cache, random-seed fuzz campaign, or
 `make benchmark`. It has no declared Docker layer cache. A green GitHub status
 establishes the deterministic contracts aggregated by `make test-full`; it does not
 establish performance, random-fuzz coverage, or accepted alternate
@@ -128,7 +129,7 @@ representations beyond those deterministic checks.
 Changes to the workflow should continue to invoke existing Make targets rather
 than recreate their Docker commands. Add the relevant explicit jobs when their
 contract is required; do not infer them from the correctness job. Do not call a
-golden-volume `make verify` job authoritative unless the job refreshes the cache
+snapshot-volume `make verify` job authoritative unless the job refreshes the cache
 from the same image first.
 
 For Docker daemon, CPU-set, mount, and cache failures, see

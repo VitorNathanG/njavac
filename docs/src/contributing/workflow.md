@@ -1,11 +1,10 @@
 # Maintainer Workflow
 
-njavac requires equivalent behavior for every supported program and retains the
-reference class bytes whenever practical. Independently understandable changes
-are safer because a plausible local rule can hide a wrong model elsewhere in the
-corpus. A correct change may still require broad structural preparation; split it
-into verifiable steps instead of preserving the wrong boundary to keep a diff
-small.
+njavac requires valid, deterministic bytecode with equivalent behavior for every
+supported program. Independently understandable changes are safer because a
+plausible local rule can hide a wrong model elsewhere in the corpus. A correct
+change may still require broad structural preparation; split it into verifiable
+steps instead of preserving the wrong boundary to keep a diff small.
 
 ## Establish the boundary
 
@@ -43,33 +42,32 @@ lives in [Active work](../direction/active-work.md).
 
 ## One hypothesis per cycle
 
-Use the canonical [black-box research loop](research-method.md#research-loop) for
+Use the canonical [behavioral research loop](research-method.md#research-loop) for
 the evidence and model portion of a cycle. After the model survives its
-discriminating probes, make any prerequisite tidy separately, implement one
+discriminating cases, make any prerequisite tidy separately, implement one
 behavior change, run the required gates, update authorities, and reflect.
 
 Do not stack local patches onto a disproven model. Warning signs include a broad
-new divergence census, sibling cases that require unrelated exceptions, or probes
+new failure census, sibling cases that require unrelated exceptions, or cases
 that contradict the proposed abstraction. Return to the last verified boundary,
 expand the corpus, and redesign.
 
 ## No behavioral concessions
 
-A supported construct must preserve the pinned `javac` behavior for every
-reachable case, not only the easy or common cases. Retain exact bytes whenever
-practical. Complexity discovered during research is not a reason to narrow a rung
-or accept a physical divergence outside the compatibility contract's narrow
-optimization exception.
+A supported construct must preserve Java behavior and verifier validity for every
+reachable case, not only the easy or common cases. Complexity discovered during
+research is not a reason to narrow a rung or accept invalid or behaviorally
+divergent output. Identical class-file bytes with `javac` are not a requirement.
 
 Refuse an input only when it genuinely requires an unbuilt subsystem or falls
 outside the agreed language boundary. Such input must receive an `Unsupported`
 diagnostic before class-file emission; it must never compile to invalid or
-behaviorally incorrect output.
-Record the boundary in [Language support](../reference/language-support.md) and,
-when it blocks scheduled work, in the appropriate direction page.
+behaviorally incorrect output. Record the boundary in
+[Language support](../reference/language-support.md) and, when it blocks scheduled
+work, in the appropriate direction page.
 
 Internal invariant failures remain panics. Do not weaken an assertion or convert
-an invalid or behaviorally wrong path into apparent support merely to make a probe
+an invalid or behaviorally wrong path into apparent support merely to make a case
 compile.
 
 ## Format through the pinned toolchain
@@ -83,28 +81,29 @@ Before committing Rust changes, run `make fmt-check` and the applicable acceptan
 gates. Every Docker-backed njavac workspace build depends on the same non-mutating
 formatting stage, and both test tiers reach it through their required Docker build
 graphs, so CI rejects an unformatted workspace even when the focused command was
-skipped. Formatting is mechanical;
-review the resulting diff and do not combine unrelated normalization with behavior
-work.
+skipped. Formatting is mechanical; review the resulting diff and do not combine
+unrelated normalization with behavior work.
 
 ## Grow the fuzzer with the compiler
 
-Every compiler peculiarity established by a rung, divergence fix, or black-box
-probe must become a deterministic fuzzer scenario before the work is complete.
-A peculiarity is a distinct byte-visible or behavior-visible compiler decision,
-including boundary transitions, method-wide modes, physical instruction forms,
-synthetic control-flow artifacts, and accepted or rejected source shapes. Random
-generation is not evidence that the scenario will be reached routinely.
+Every compiler behavior or boundary established by a rung, bug fix, or research
+case should become a deterministic fuzzer scenario before the work is complete.
+A scenario is a distinct acceptance, rejection, validity, or behavioral decision,
+including boundary transitions, method-wide modes, instruction forms, control-flow
+artifacts, and accepted or rejected source shapes. Random generation is not
+evidence that the scenario will be reached routinely.
 
 Express the scenario through the typed generator model when possible. Reserve a
 stable scheduled case when random generation cannot reliably reach the required
 shape or scale, and continue consuming the normal random case so later generated
-programs retain their established seed mapping. Each scheduled case declares
-whether it expects acceptance or javac rejection plus one exact structured njavac
-diagnostic code. An acceptance-expected case fails on rejection or an njavac
-unsupported result. A rejection-expected case passes only when javac rejects and
-njavac returns that exact code; unexpected acceptance, another diagnostic, or a
-panic is a hard finding. [Fuzzing](../tooling/fuzzing.md) owns the detailed oracle.
+programs retain their established seed mapping. Each scheduled case declares one
+closed policy: `CurrentAcceptance` requires reference acceptance and a
+behaviorally matching njavac class; `ExpectedUnsupported { code }` requires
+reference acceptance and that exact njavac unsupported diagnostic; and
+`ReferenceNegative { code }` requires reference rejection and that exact njavac
+diagnostic. Any other outcome, including acceptance where a rejection was
+expected or another diagnostic, is a hard finding.
+[Fuzzing](../tooling/fuzzing.md) owns the detailed oracle.
 
 For a scenario that protects abrupt completion, make the target operation the
 first reachable abrupt operation in the generated program. Give independently
@@ -113,12 +112,11 @@ non-abrupt, and place an observable continuation after each target. An earlier
 exception can otherwise make the observer report equivalent behavior while
 hiding a later defect.
 
-For accepted output, the exact fixture remains the authoritative regression
-oracle. A scheduled case complements it by exercising the same compiler
-peculiarity routinely across the differential pipeline. A rejected source shape
-instead needs a focused compiler rejection test plus the scheduled exact-code
-oracle. Document the relationship in the generator and in the
-[fuzzing guide](../tooling/fuzzing.md).
+For accepted output, the behavioral fixture remains the authoritative regression
+oracle. A scheduled case complements it by exercising the same compiler behavior
+routinely across the differential pipeline. A rejected source shape instead needs
+a focused compiler rejection test plus the scheduled exact-code oracle. Document
+the relationship in the generator and in the [fuzzing guide](../tooling/fuzzing.md).
 
 ## Acceptance gates
 
@@ -130,8 +128,8 @@ exact target surface belongs to `make help`; gate purposes belong to
 At minimum:
 
 `make test` is the usual fast validation tier. It runs formatting, workspace tests,
-and cached exact-fixture verification, so use it continuously while editing. Its
-golden cache can be stale and is not completion evidence.
+and cached njavac snapshot verification, so use it continuously while editing. Its
+snapshot cache can be stale and is not completion evidence.
 
 `make test-full` is the aggregate deterministic pass/fail gate. The narrower rows
 below identify useful focused checks, but a completed repository change runs the
@@ -142,15 +140,15 @@ is separate performance evidence and must not contain or replace correctness tes
 | --- | --- |
 | Documentation-only | `make docs-check`; compiler gate if Docker/build context changes |
 | Behavior-preserving compiler tidy | `make correctness` |
-| Language behavior | Focused fresh comparison, refreshed fixture cache, `make correctness`, and in-scope fuzzing |
-| Bug fix | Exact fixture or sanctioned behavioral regression, `make correctness`, and proof that the behavioral fuzz signature is gone when applicable |
+| Language behavior | Focused fresh behavioral check, refreshed njavac snapshots, `make correctness`, and in-scope fuzzing |
+| Bug fix | Behavioral fixture, `make correctness`, and proof that the behavioral fuzz signature is gone when applicable |
 | JDK or javac-worker change | `make fuzz-verify` in addition to correctness |
 | Observer change | `make fuzz-observe-verify` |
 | Benchmark implementation or report contract | `make test-full` and a reduced `make benchmark` measurement smoke run |
 | Performance or profiling claim | The applicable uninstrumented or instrumented section of `make benchmark` |
 
 Use `make verify` for a fast cached loop, but refresh with `make record` after
-fixture or JDK changes. A cached pass is not the fresh pre-commit gate.
+fixture or compiler changes. A cached pass is not the fresh pre-commit gate.
 
 ## Commit and push authority
 
@@ -190,6 +188,7 @@ another cycle:
   next cycle?
 
 Present improvements as proposals to the project owner. Do not silently expand the
-completed task. Accepted active prerequisites belong in [Active work](../direction/active-work.md);
-accepted non-blocking ideas belong in [Deferred work](../direction/deferred-work.md).
-Durable working rules belong in this guide, not only in a conversation.
+completed task. Accepted active prerequisites belong in
+[Active work](../direction/active-work.md); accepted non-blocking ideas belong in
+[Deferred work](../direction/deferred-work.md). Durable working rules belong in
+this guide, not only in a conversation.

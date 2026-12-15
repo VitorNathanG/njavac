@@ -17,7 +17,7 @@ support. Unless marked otherwise, entries are migrated **[U]** reports under
 
 - **[U] Ordinary imports:** single-type and on-demand imports were reported to
   have no direct class-file trace; they affect compile-time resolution.
-- **[U] Static imports:** likewise reported byte-invisible after the selected
+- **[U] Static imports:** likewise reported without a dedicated class-file trace after the selected
   symbol and invocation/field facts are known.
 - **[U] Module imports:** Java 25 module import declarations are covered in
   [Modern Java](modern-java.md#java-25-headline-features).
@@ -48,7 +48,7 @@ one source set and compared across every emitted artifact.
   attribute used on a class.
 
 Retention variants, type annotations, package documentation without annotations,
-and module interactions remain to be probed.
+and module interactions remain to be tested.
 
 ## Local types
 

@@ -22,7 +22,7 @@ classpath through this API.
 `source_file` is the exact text stored in the class's `SourceFile` attribute. The
 function does not strip directories or validate a suffix, but the compatibility
 contract requires an exact bare filename such as `Example.java`, matching both the
-public class and the basename supplied to the pinned reference. A qualified path
+public class and the basename supplied to the configured reference. A qualified path
 such as `src/Example.java` is accepted as metadata but is outside that contract.
 The argument does not select the class name or an output location.
 

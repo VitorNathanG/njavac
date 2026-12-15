@@ -1,6 +1,6 @@
 # Repository Map
 
-njavac is a Cargo workspace with one stable compiler facade and four unpublished
+njavac is a Cargo workspace with one stable compiler facade and five unpublished
 implementation or tooling members. This page maps current paths to current
 responsibilities. Future compiler-stage boundaries live in
 [Architecture Direction](../direction/architecture.md).
@@ -13,8 +13,9 @@ flowchart LR
     Benchmark["njavac-benchmark"] --> Facade
     Benchmark --> Compiler
     Benchmark --> Dump["njavac-classdump"]
+    Benchmark --> Observe["njavac-observe"]
     Fuzz["njavac-fuzz"] --> Facade
-    Fuzz --> Dump
+    Fuzz --> Observe
 ```
 
 `njavac` is the fixed library boundary. Every current member sets
@@ -59,6 +60,7 @@ crates/
 |   `-- src/
 |       |-- lib.rs
 |       |-- reader.rs
+|       |-- inspect.rs
 |       |-- diff.rs
 |       `-- bin/classdiff.rs
 |-- njavac-benchmark/
@@ -73,6 +75,9 @@ crates/
 |   |   |-- benchmark/resource.rs
 |   |   `-- benchmark_alloc.rs
 |   `-- tests/benchmark_cli.rs
+|-- njavac-observe/
+|   |-- Cargo.toml
+|   `-- src/lib.rs
 `-- njavac-fuzz/
     |-- Cargo.toml
     `-- src/bin/fuzz/
@@ -83,7 +88,6 @@ crates/
         |-- render.rs
         |-- javac.rs
         |-- javac_tasks.rs
-        |-- observe.rs
         |-- oracle.rs
         |-- run.rs
         |-- finding.rs
@@ -183,21 +187,25 @@ See [Lowering](../architecture/lowering.md),
 
 | Package | Binary | Purpose |
 | --- | --- | --- |
-| `njavac-classdump` | `classdiff` | Independently dump or compare class-file structure |
-| `njavac-benchmark` | `benchmark` | Correctness harness modes plus controlled performance/resource reports |
+| `njavac-classdump` | `classdiff` | Independently inspect, dump, or compare class-file structure |
+| `njavac-benchmark` | `benchmark` | Behavioral correctness modes, njavac snapshot management, and controlled performance/resource reports |
 | `njavac-benchmark` | `benchmark_alloc` | Allocation-instrumented helper invoked by benchmark tooling |
-| `njavac-fuzz` | `fuzz` | Generate in-scope programs and run exact plus behavioral differential oracles |
+| `njavac-observe` | library | Persistent JVM observation worker protocol shared by benchmark and fuzzer |
+| `njavac-fuzz` | `fuzz` | Generate in-scope programs and run behavioral differential oracles |
 
-`njavac-classdump` owns `reader.rs` and `diff.rs` and has no dependency on compiler
-emission. The benchmark package owns strict fixture discovery, correctness modes,
-the serde report contract, phase sequencing, resource accounting, measurement,
-rendering, and publication. Its CLI integration tests use controlled compiler
-executables rather than reaching across package binary targets.
+`njavac-classdump` owns `reader.rs`, `inspect.rs`, and `diff.rs` and has no
+dependency on compiler emission. Its strict `inspect` API validates the candidate
+class structure used by the benchmark behavioral gate. The benchmark package owns
+strict fixture discovery, behavioral and snapshot correctness modes, the serde
+report contract, phase sequencing, resource accounting, measurement, rendering,
+and publication. Its CLI integration tests use controlled compiler executables
+rather than reaching across package binary targets. `njavac-observe` owns the
+persistent observer protocol used by both benchmark and fuzzer.
 
 The fuzzer keeps its typed source model, generation, rendering, reference worker,
-execution observer, oracle, finding, minimization, and verification modules under
+oracle, finding, minimization, and verification modules under
 `crates/njavac-fuzz/src/bin/fuzz/`. It compiles candidates through the stable
-facade and inspects divergences through the independent class reader. Stable
+facade and compares observed behavior through the shared observer. Stable
 compiler-peculiarity coverage belongs in typed scheduled generators such as
 `generate/long_branch.rs`, `generate/line_terminators.rs`, and
 `generate/zero_divisor.rs`; expected-rejection coverage lives beside them in
@@ -217,7 +225,7 @@ caller-partitioned task.
 | --- | --- |
 | `tools/FuzzJavac.java` | Persistent JavaCompiler worker using in-memory source and class bytes |
 | `tools/FuzzObserve.java` | Class loader/execution observer with bounded protocol output |
-| `fixtures/` | Recursively discovered exact-byte regression sources grouped by topic |
+| `fixtures/` | Recursively discovered behavioral regression sources grouped by topic |
 
 The Java helpers are fuzzer protocol peers, not compiler inputs. `fuzz-out/`,
 `benchmark-results/`, `docs/book/`, and `target/` are ignored generated output.
@@ -235,5 +243,5 @@ The Java helpers are fuzzer protocol peers, not compiler inputs. `fuzz-out/`,
 | `.github/` | Repository automation |
 | `docs/src/` | Maintainer guide and current reference authorities |
 
-All compiler builds, executions, exact-byte checks, behavioral checks, and
+All compiler builds, executions, behavioral checks, determinism snapshots, and
 performance measurements run through Docker-backed Make targets.

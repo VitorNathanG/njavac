@@ -17,7 +17,7 @@ leads. It is not current support. Unless marked otherwise, entries are migrated
   method; varargs call-site packing is separate.
 - **[U] Modifiers:** access, final, abstract, synchronized, native, transient, and
   volatile map to declaration-appropriate flags.
-- **[U] `strictfp`:** reported byte-invisible since Java 17.
+- **[U] `strictfp`:** reported without a dedicated class-file trace since Java 17.
 
 ## Inheritance, constructors, and initialization
 
@@ -41,7 +41,7 @@ leads. It is not current support. Unless marked otherwise, entries are migrated
   reported to carry `ConstantValue`.
 - **[U] Instance final constants:** the migrated survey reported both a
   `ConstantValue` attribute and runtime `putfield`; this unusual detail needs
-  careful reprobe before implementation.
+  careful recheck before implementation.
 - **[U] `<clinit>`:** reported to be emitted last, while ordinary fields and
   methods otherwise retain source order.
 - **[U] Generated members:** bridges, lambda bodies, enum helpers, record members,
@@ -87,7 +87,7 @@ Local type placement in source units is also covered in
   produces an anonymous subclass and corresponding `InnerClasses` rows.
 - **[U] User declarations:** enums may also have fields, private constructors, and
   implemented interfaces, interleaved with generated artifacts according to
-  javac-specific order.
+  deterministic generated-member order.
 
 Switching on enums has context-dependent synthetic behavior documented in
 [Control Flow](control-flow.md#enum-switch).
@@ -107,7 +107,7 @@ Switching on enums has context-dependent synthetic behavior documented in
 
 - **[U] `sealed` and `permits`:** reported to produce
   `PermittedSubclasses` with no dedicated sealed flag bit.
-- **[U] `non-sealed`:** reported byte-invisible.
+- **[U] `non-sealed`:** reported without a dedicated class-file trace.
 - **[U] Inference:** omitted permits lists and compilation-unit context may affect
   which subclasses are recorded and in what order.
 
@@ -116,7 +116,7 @@ Switching on enums has context-dependent synthetic behavior documented in
 - **[U] Surface:** generic classes, interfaces, methods, bounded variables,
   wildcards, and diamond inference require semantic type arenas, erasure,
   inference, and overload integration.
-- **[U] Diamond:** reported byte-identical to the equivalent explicit type
+- **[U] Diamond:** reported equivalent in emitted bytecode to the equivalent explicit type
   arguments after attribution.
 - **[U] `Signature`:** reported on classes, fields, and methods while ordinary
   descriptors remain erased.

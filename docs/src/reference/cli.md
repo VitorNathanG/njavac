@@ -9,7 +9,8 @@ njavac [-d <directory>] <file.java> [<file.java> ...]
 
 The binary's `--help` output owns its exact current syntax. Repository development
 invokes it through Docker-backed Make targets; use `make src-diff FILE=...` for an
-ad hoc source and `make correctness FILE=...` for an exact fixture result.
+ad hoc source and `make correctness FILE=...` for a fresh behavioral fixture
+result.
 
 ## Inputs and outputs
 
@@ -74,12 +75,14 @@ current language contract. Consult [Language Support](language-support.md#charac
 
 ## Debugging example
 
-Use the acceptance image through Make to compare the CLI with the pinned reference:
+Use the acceptance image through Make to compare the CLI behavior with the
+configured reference:
 
 ```bash
 make src-diff FILE=Example.java
 ```
 
-This is a diagnostic command and intentionally does not use mismatch as its final
-status. Add a fixture and run `make correctness` for an exact-byte fixture result.
-The distinction is explained in [Command Surface](../tooling/command-surface.md).
+The command exits nonzero on a compilation, determinism, verification, or
+behavioral mismatch. Add a fixture and run `make correctness` for the complete
+behavioral fixture result. The distinction is explained in
+[Command Surface](../tooling/command-surface.md).

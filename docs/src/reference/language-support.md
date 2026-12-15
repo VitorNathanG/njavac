@@ -1,7 +1,7 @@
 # Language Support
 
 njavac supports a deliberately small Java 25 subset. Support has two preconditions:
-the source must be valid Java accepted by the repository-pinned reference compiler
+the source must be valid Java accepted by the configured reference compiler
 under the same filename, options, and environment, and it must satisfy every
 structural, statement, expression, source-text, and size limit on this page. For
 supported programs, the compatibility promise is defined by the
@@ -145,7 +145,7 @@ Supported floating forms are decimal only:
 
 Hexadecimal floating-point literals such as `0x1.0p4` are not supported. Special
 values are reachable by folding ordinary arithmetic: infinities, NaNs, and signed
-zero retain javac-compatible value behavior; NaNs are canonicalized when entered
+zero retain Java-compatible value behavior; NaNs are canonicalized when entered
 in the constant pool while negative zero remains distinct from positive zero.
 
 ### Character and string literals
@@ -215,10 +215,10 @@ Supported constant primitive subtrees are folded with wrapping integer arithmeti
 IEEE-754 floating arithmetic, Java shift masking, comparisons, casts, and boolean
 logic. Integral `/` and `%` by constant zero are not folded; ordinary expression
 contexts emit the runtime operation and complete abruptly with `ArithmeticException`.
-Expressions involving locals normally emit runtime operations. Pinned black-box
-output establishes one retained exception: `long >>> long` with constant operands
-is neither folded nor treated as constant for assignment narrowing or definite-
-assignment flow. The corresponding `long >>> int` forms remain constant.
+Expressions involving locals normally emit runtime operations. A known compiler
+defect keeps `long >>> long` with constant operands unfolded and outside constant
+narrowing or definite-assignment flow; the corresponding `long >>> int` forms
+remain constant. See [Active Work](../direction/active-work.md).
 
 ## Printing
 
@@ -244,8 +244,8 @@ produce symbolic branches and the required minimal `StackMapTable` frames.
 
 A comparison or short-circuit expression may also be materialized into a
 `boolean` local or assigned to one when evaluation begins with an empty operand
-stack. Grouping and boolean casts are preserved where they affect javac's
-observable branch, materialization, frame, and line-number shape.
+stack. Grouping and boolean casts are preserved where they affect lowering branch,
+materialization, frame, and line-number shape.
 
 Materializing a branch-valued boolean while another value remains live on the
 operand stack remains deliberately refused with `NJC1001` while the source
@@ -259,8 +259,8 @@ boolean r = valueBoolean & (a < b);
 ```
 
 The receiver or left operand is already live in these forms. The emitter can now
-snapshot and restore that typed stack, but lowering support and exact
-non-empty-stack `full_frame` shapes belong to the ordered language rung.
+snapshot and restore that typed stack, but lowering support for non-empty-stack
+boolean materialization belongs to the ordered language rung.
 Constant-folded or plain local/literal booleans that do not need a branch diamond
 remain printable.
 
@@ -284,7 +284,7 @@ that JVM limit after final narrow-or-fat branch layout and panics when it is
 exceeded. Each modified UTF-8 payload and source line must also fit the `u16`
 limits documented above.
 These failures are not structured unsupported diagnostics; the valid-reference
-precondition still excludes source that the pinned compiler rejects for its own
+precondition still excludes source that the reference compiler rejects for its own
 class-file limits.
 
 ## Deliberate refusals

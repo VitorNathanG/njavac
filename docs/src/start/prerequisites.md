@@ -1,11 +1,10 @@
 # Prerequisites
 
-njavac's acceptance environment is Docker. Exact class bytes and behavioral
-comparisons are specific to the content-pinned reference `javac` in the
-reference-derived images. A host JDK, even another Java 25 distribution, is not an
-acceptance reference. The archive checksum and base
-image digests are owned by the root `Dockerfile`; see
-[Docker and CI](../tooling/docker-and-ci.md).
+njavac's acceptance environment is Docker. Behavioral and deterministic checks
+run against the configured reference `javac` and JVM in the reference-derived
+images. A host JDK, even another Java 25 distribution, is not an acceptance
+reference. The archive checksum and base image digests are owned by the root
+`Dockerfile`; see [Docker and CI](../tooling/docker-and-ci.md).
 
 ## Required
 
@@ -41,9 +40,9 @@ stages make later target builds incremental. The benchmark target also constrain
 CPU and memory to reduce same-host variance. If the default CPU index does not
 exist on the host, select an available one with `BENCH_CPU=<index>`.
 
-Timing results are meaningful only through `make benchmark`. Host
-scheduling, power mode, thermal state, and VM noise make ad hoc timing unsuitable
-for regression decisions. See
+Timing results are meaningful only through `make benchmark`. Host scheduling,
+power mode, thermal state, and VM noise make ad hoc timing unsuitable for
+regression decisions. See
 [Benchmarking and Profiling](../tooling/profiling.md) for its isolated
 uninstrumented, phase, and allocation passes.
 
@@ -58,9 +57,9 @@ complete pass/fail suite.
 | --- | --- | --- |
 | Run `make image` | Docker | Acceptance-image build only |
 | Compare against host `javac` | Unsanctioned | None |
-| Run `make verify` | Docker | Cached, suitable for the inner loop |
-| Run `make correctness` | Docker | Fresh exact-byte fixture evidence |
-| Run `make test` | Docker | Usual fast validation with cached fixture evidence |
+| Run `make verify` | Docker | Cached njavac snapshots, suitable for the inner loop |
+| Run `make correctness` | Docker | Fresh behavioral fixture evidence with JVM verification |
+| Run `make test` | Docker | Usual fast validation with cached snapshot evidence |
 | Run `make test-full` | Docker | Complete deterministic pass/fail repository evidence; no timing claim |
 | Run `make benchmark` | Docker | Controlled same-host performance and resource evidence only |
 | Run fuzzer and worker gates | Docker | Evidence for their documented contracts |
@@ -73,12 +72,14 @@ and [Maintainer workflow](../contributing/workflow.md).
 Confirm the constraints that shape the change before designing tooling:
 
 - Acceptance remains Docker-only.
-- The reference compiler remains a black box.
+- The configured reference compiler and JVM are behavioral oracles; JLS, JVMS,
+  and OpenJDK are valid references.
 - Reproducibility takes precedence over adding a host-only loop.
 - The Makefile remains the sanctioned command surface.
-- Checked-in golden `.class` files are not used.
+- Checked-in snapshot `.class` files are not used.
 
 Changes to Docker, the reference JDK, compiler workers, benchmark isolation, or
 fixture discovery can invalidate the test oracle. Treat them as compatibility
-work, not routine build cleanup, and follow the [research method](../contributing/research-method.md)
-and the relevant worker gates.
+work, not routine build cleanup, and follow the
+[research method](../contributing/research-method.md) and the relevant worker
+gates.

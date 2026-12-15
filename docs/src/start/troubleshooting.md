@@ -35,22 +35,22 @@ deterministic.
 
 The benchmark fails when a warm-up, measured compiler, profiled compilation,
 allocation invariant, or publication fails. Measured compiler failures already
-include compiler identity, scenario,
-warm-up or sample number, the exact command, original status, diagnostic replay
-status, and replay stderr. Use that diagnostic rather than reconstructing a hidden
-command. If a successful timing remains implausibly short, inspect the raw samples
-in the applicable exploratory JSON under `benchmark-results/`.
+include compiler identity, scenario, warm-up or sample number, the exact command,
+original status, diagnostic replay status, and replay stderr. Use that diagnostic
+rather than reconstructing a hidden command. If a successful timing remains
+implausibly short, inspect the raw samples in the applicable exploratory JSON
+under `benchmark-results/`.
 
 Run `make test-full` for deterministic report parsing, phase sequencing,
-allocation/resource protocols, CLI behavior, exact-byte correctness, fuzzer
-infrastructure, and documentation validation. Run
-`make benchmark-help` to inspect the effective modes and controls without relying
-on a host-built binary.
+allocation/resource protocols, CLI behavior, behavioral correctness, fuzzer
+infrastructure, and documentation validation. Run `make benchmark-help` to inspect
+the effective modes and controls without relying on a host-built binary.
 
 ## `make verify` fails unexpectedly
 
-The golden volume can be stale. `make verify` auto-records only when the volume has
-no class files; it does not detect fixture or JDK changes in a nonempty cache.
+The snapshot volume can be stale. `make verify` auto-records only when the volume
+has no class files; it does not detect fixture or compiler changes in a nonempty
+cache.
 
 Run:
 
@@ -59,16 +59,17 @@ make record
 make correctness
 ```
 
-`make record` refreshes the complete suite from the configured javac. `make correctness`
-then removes the cache from the diagnosis by comparing against a fresh invocation.
-If fresh correctness still fails, treat it as a real divergence and follow
-[Differential Debugging](../tooling/differential-debugging.md).
+`make record` refreshes the complete njavac snapshot suite. `make correctness`
+then removes the cache from the diagnosis by comparing against the configured
+`javac`, JVM verification, and repeated njavac compilation. If fresh correctness
+still fails, treat it as a real behavioral, validity, or determinism defect and
+follow [Differential Debugging](../tooling/differential-debugging.md).
 
 If every fixture fails only in offline mode, stale, incomplete, or incompatible
-goldens are especially likely. Never repair a golden by copying or editing a class
-file manually.
+snapshots are especially likely. Never repair a snapshot by copying or editing a
+class file manually.
 
-Recording rewrites entries for current fixtures but does not remove goldens for
+Recording rewrites entries for current fixtures but does not remove snapshots for
 renamed or deleted fixtures. Such an orphan is ignored by comparison, yet can keep
 the volume nonempty and suppress `make verify`'s automatic recording. Remove the
 whole Docker volume when a strictly clean cache is needed, then run `make record`.
@@ -76,10 +77,11 @@ whole Docker volume when a strictly clean cache is needed, then run `make record
 ## `record FILE=...` updates more than one case
 
 This is intentional. The `record` target does not pass `FILE` to its recording
-step, so the configured javac records the whole suite. `FILE` filters only the offline
-verification that follows. See [Fixtures and Goldens](../tooling/fixtures-and-goldens.md).
-That following verification is already part of `make record`; an immediate
-`make verify` is redundant.
+step, so njavac records the whole suite. `FILE` filters only the offline
+verification that follows. See
+[Fixtures and Snapshots](../tooling/fixtures-and-snapshots.md). That following
+verification is already part of `make record`; an immediate `make verify` is
+redundant.
 
 ## A focused fixture command cannot see an ad hoc source
 
@@ -89,37 +91,34 @@ that image. `benchmark` rejects `FILE`. Use `make src-diff FILE=...` for an ad h
 source under the repository; that target mounts the working tree.
 
 Each command rebuilds or re-evaluates its capability-image dependency first, so a
-newly added fixture should become visible to acceptance commands. If
-it does not, inspect the selected Dockerfile target, build context, and ignore
-rules before changing the harness.
+newly added fixture should become visible to acceptance commands. If it does not,
+inspect the selected Dockerfile target, build context, and ignore rules before
+changing the harness.
 
-## `src-diff` succeeded but printed a mismatch
+## `src-diff` fails or reports a behavioral difference
 
-This is expected behavior. `src-diff` is a diagnostic command: when both compilers
-accept, it ignores the nonzero statuses from `classdiff` and textual `diff` so all
-diagnostics print. It therefore returns success for byte divergence and can also
-hide a structural or text diagnostic-tool failure. Inspect all diagnostic output,
-not only the final status.
+`make src-diff FILE=...` runs the benchmark's live behavioral mode. It exits
+nonzero when either compiler fails, njavac output is non-deterministic, the
+candidate class fails strict inspection or JVM verification, observation is
+inconclusive, or observed behavior differs. Read the first reported cause before
+the structural `classdiff` diagnostic.
 
-Read `IDENTICAL` versus `bytes differ` in its output. Use
+A byte difference with equal conclusive observations passes. Use
 `make correctness FILE=fixtures/.../Case.java` or `make correctness` when the exit
-status must enforce byte identity.
+status must enforce the complete fixture suite.
 
-Reference and njavac rejection use distinct statuses inside the container shell,
-but GNU Make generally returns its own recipe-failure status. Use the printed
-`javac rejected` or `njavac rejected` label rather than scripting against those
-inner numeric values.
-
-`make diff` has a related ambiguity: zero means the two supplied classes are
+`make diff` is a structural diagnostic: zero means the two supplied classes are
 identical, while nonzero can mean either divergence or a read/parse/usage failure.
 Read the `classdiff` output before classifying the result.
 
 ## `javap` agrees but bytes differ
 
-`javap` is not a complete byte renderer. Trust the byte comparison and inspect the
-structural `classdiff` path and offset. Constant-pool ordering, attribute bytes, or
-other representational differences can remain invisible in disassembly. Use
-`make diff` for two retained classes or the report printed by the fixture harness.
+`javap` is not a complete byte renderer. For snapshot mismatch diagnostics, inspect
+the structural `classdiff` path and offset. Constant-pool ordering, attribute
+bytes, or other representational differences can remain invisible in disassembly.
+Use `make diff` for two retained classes or the report printed by the snapshot
+harness. For `javac` versus njavac, differing bytes with matching verified
+behavior are expected and not a defect.
 
 ## Fuzzer workers cannot start
 
@@ -136,29 +135,19 @@ The Make targets do not forward arbitrary host environment variables into the
 container. Host `JAVA`, `JAVAC`, `FUZZ_WORKER`, and `FUZZ_OBSERVER` values affect a
 direct host binary but not these recipes unless a recipe explicitly adds them.
 
-## `make fuzz` exits zero with byte divergences
+## `make fuzz` exits zero
 
-The fuzzer's operational hard-fail conditions include behavioral difference,
-invalid njavac rejection, panic, scheduled acceptance-coverage failure, and a
-scheduled expected-rejection mismatch. A byte divergence whose observer output
-matches is telemetry, so the process can exit zero.
-
-Matching observations satisfy the fuzzer's behavioral check for its current
-generated subset, while the physical difference remains byte-retention telemetry.
-Record the seed and structural signature and reduce the case. If the reference
-form is practical to retain, add an exact fixture after fixing it. Only the
-compatibility contract's optimization exception permits an alternate
-representation, and it requires a sanctioned durable behavioral regression oracle
-appropriate to the affected surface. Until that oracle exists, the drift remains
-a candidate rather than supported behavior. Normal byte-only telemetry does not
-write a finding bundle, so preserve the printed example before starting another
-run.
+A zero exit means every generated case passed its policy: accepted pairs had
+conclusive equal observations, expected-unsupported and reference-negative cases
+matched their declared diagnostic codes, and no hard compiler finding occurred.
+The fuzzer no longer tracks or reports byte-difference telemetry. If a reference and
+candidate class have different bytes but equal verified observations, that is a
+normal pass.
 
 ## Fuzzer output is missing
 
 Hard findings normally persist under ignored `fuzz-out/` because Make bind-mounts
-that directory into the fuzz image. Byte-only behavior matches print telemetry but
-do not write a normal artifact bundle. Expected-rejection mismatches use dedicated
+that directory into the fuzz image. Expected-rejection mismatches use dedicated
 compiler-finding directories whose paths and detail payloads are listed in the
 [fuzzer artifact map](../tooling/fuzzing.md#artifacts). Unsupported and worker
 mismatch dumps are capped, so the summary count may exceed the number of saved
@@ -168,8 +157,8 @@ With the default stop-on-finding mode, the run exits after its first hard findin
 Use the binary's documented keep-going mode through `FUZZFLAGS` only when a census
 is useful; always retain the printed seed.
 
-The fuzzer container runs as root, so persisted bind-mount output can be
-root-owned. Only repository-root `fuzz-out/` is mounted and ignored. Put a custom
+The fuzzer container runs as the host UID/GID, so persisted bind-mount output is
+host-owned. Only repository-root `fuzz-out/` is mounted and ignored. Put a custom
 `--out-dir` below `fuzz-out/`; another container path is ephemeral and disappears
 with `--rm`.
 
@@ -197,9 +186,9 @@ without redesigning the isolation boundary.
 
 Treat a `make fuzz-verify` failure as an invalid fuzzer oracle, not an njavac
 compiler finding. Inspect artifacts under `fuzz-out/worker-mismatch/` and compare
-CLI acceptance and bytes with worker output. Changes to the JDK, virtual source
-name, compiler options, batching, in-memory file manager, or worker protocol can
-all invalidate the worker.
+CLI acceptance and emitted classes with worker output. Changes to the JDK, virtual
+source name, compiler options, batching, in-memory file manager, or worker protocol
+can all invalidate the worker.
 
 Do not rely on normal fuzz results until the worker agrees with the configured CLI
 over the selected verification sample.
@@ -223,7 +212,7 @@ then isolate the relevant worker or direct binary mode.
 
 ## Image build or performance is green
 
-`make image` proves only that the pinned acceptance build completed. The
+`make image` proves only that the configured acceptance build completed. The
 performance sections of `make benchmark` measure speed and resources; they are not
 compatibility evidence. The benchmark has no compatibility section; run
 `make test-full` for deterministic correctness and infrastructure evidence.

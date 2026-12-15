@@ -64,7 +64,7 @@ Apply every relevant lens to each ownership area:
 
 | Lens | Questions |
 | --- | --- |
-| Correctness and compatibility | Can supported input be rejected, miscompiled, made nondeterministic, or emitted in the wrong byte-visible form? Are edge cases and internal invariants sound? |
+| Correctness and compatibility | Can supported input be rejected, miscompiled, made nondeterministic, or emitted as invalid class-file structure? Are edge cases and internal invariants sound? |
 | Domain and phase state | Can an internal API represent a state its phase claims to have ruled out? Are strings, indexes, booleans, and independent options standing in for domain concepts? |
 | Architecture and maintenance | Does each decision live with its authority? Would the next feature require duplicated policy, coordinated edits, or another exception? Is duplication real or preserving a meaningful distinction? |
 | API and failure boundaries | Is visibility or mutability broader than required? Can callers bypass construction rules? Are diagnostics, unsupported input, and internal panics classified correctly? |
@@ -92,7 +92,7 @@ Look for:
 - Repeated validation that signals a missing boundary type.
 - One type reused across phases even though most of its states are legal in only
   one phase.
-- Loss of source distinctions before byte-visible consumers finish with them.
+- Loss of source distinctions before lowering or encoding consumers finish with them.
 
 Prefer the simplest representation that removes the invalid state: a closed
 enum, newtype, private constructor, resolved ID, or phase-specific record. Do not
@@ -111,7 +111,7 @@ For measured hot data, record its cardinality, size, lifetime, ownership, mutati
 iteration order, and access pattern. Then examine contiguous traversal, locality,
 indirection, allocation, cloning, hashing, repeated decoding, and redundant
 passes. Consider arrays of structures, structures of arrays, stable IDs, arenas,
-or batching only when they fit those facts and preserve ordered byte-visible
+or batching only when they fit those facts and preserve ordered emitted
 behavior.
 
 A read-only review may diagnose measured current cost. Quantified claims about a
@@ -135,7 +135,7 @@ Before accepting a finding:
 
 Reject or downgrade a candidate when its impact is hypothetical, its evidence
 does not distinguish the proposed cause, or the alleged duplication preserves a
-required semantic or byte-visible difference. Mark unresolved performance and
+required semantic, validity, determinism, or observable difference. Mark unresolved performance and
 architecture questions as investigations instead of inflating their certainty.
 
 ## Review record

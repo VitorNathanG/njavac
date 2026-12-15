@@ -50,6 +50,6 @@ Then follow the review workflow end to end:
   scope, every reported finding has survived challenge, and limitations are
   explicit.
 
-Do not inspect javac/OpenJDK implementation sources, treat an unmeasured
-performance suspicion as a finding, equate repetition with semantic duplication,
-or trade future maintainability for a local feature or fix.
+Do not require identical class-file bytes to `javac`, treat an unmeasured performance
+suspicion as a finding, equate repetition with semantic duplication, or trade
+future maintainability for a local feature or fix.
