@@ -35,9 +35,9 @@ Then follow that workflow end to end:
 - Add a deterministic fuzzer scenario for every newly established compiler
   behavior or boundary. If random generation cannot reliably reach the required
   shape or scale, schedule a stable typed-model case, preserve the later RNG
-  stream, and declare whether it expects acceptance or a specific rejection
-  diagnostic. Link the case to its fixture; the fixture remains the authoritative
-  regression oracle.
+  stream, and declare one closed policy: `CurrentAcceptance`,
+  `ExpectedUnsupported { code }`, or `ReferenceNegative { code }`. Link the case
+  to its fixture; the fixture remains the authoritative regression oracle.
 - Use `make help` and the [command guide](../../../docs/src/tooling/command-surface.md) to select cached, fresh, fuzz, worker, observer, and timing gates correctly.
 - Update the authoritative support, architecture, research, and planning pages in
   the same change; delete completed planning entries.

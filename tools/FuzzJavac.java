@@ -25,10 +25,10 @@
 // required gate rather than an assumption about implementation internals.
 //
 // BATCHING. Each request is one caller-selected javac task. The Rust parent
-// partitions an outer generated batch into maximal acceptance-expected runs and
-// singleton rejection-expected tasks. The reply retains the task result and every
-// class produced before that result. A caught RuntimeException is infrastructure,
-// never rejection.
+// groups contiguous CurrentAcceptance and ExpectedUnsupported cases into maximal
+// runs and isolates ReferenceNegative cases (and cases that require singleton
+// isolation). The reply retains the task result and every class produced before
+// that result. A caught RuntimeException is infrastructure, never rejection.
 //
 // PROTOCOL (big-endian, DataInput/DataOutputStream on both ends; lock-step
 // request→response). Request:  int nUnits, then per unit { int nameLen, name utf8,
