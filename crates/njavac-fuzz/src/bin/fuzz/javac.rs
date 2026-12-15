@@ -1,36 +1,103 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::fmt;
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-pub(super) fn reset_dir(dir: &Path) {
-    let _ = std::fs::remove_dir_all(dir);
-    std::fs::create_dir_all(dir).expect("create dir");
+const MAX_UNITS: usize = 100_000;
+const MAX_CLASSES: usize = 100_000;
+const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const MAX_DETAIL_BYTES: usize = 4 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct InfrastructureFailure {
+    detail: String,
 }
 
-/// One `javac -d <out> @<argfile>` invocation. Returns whether it exited zero.
-pub(super) fn run_javac_batch(javac: &str, out: &Path, argfile: &Path) -> bool {
-    Command::new(javac)
-        .arg("-d")
-        .arg(out)
-        .arg(format!("@{}", argfile.display()))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+impl InfrastructureFailure {
+    pub(super) fn new(detail: impl Into<String>) -> Self {
+        Self {
+            detail: detail.into(),
+        }
+    }
+
+    pub(super) fn detail(&self) -> &str {
+        &self.detail
+    }
 }
 
-pub(super) fn run_javac_one(javac: &str, out: &Path, src: &Path) -> bool {
-    Command::new(javac)
-        .arg("-d")
-        .arg(out)
-        .arg(src)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+impl fmt::Display for InfrastructureFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.detail().fmt(f)
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum JavacOutcome<T> {
+    Accepted(T),
+    Rejected(T),
+    InfrastructureFailure {
+        error: InfrastructureFailure,
+        partial: T,
+    },
+}
+
+pub(super) fn reset_dir(dir: &Path) -> Result<(), InfrastructureFailure> {
+    match std::fs::remove_dir_all(dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(InfrastructureFailure::new(format!(
+                "cannot remove directory {}: {error}",
+                dir.display()
+            )));
+        }
+    }
+    std::fs::create_dir_all(dir).map_err(|error| {
+        InfrastructureFailure::new(format!(
+            "cannot create directory {}: {error}",
+            dir.display()
+        ))
+    })
+}
+
+/// One `javac -d <out> @<argfile>` invocation. An ordinary nonzero exit is a
+/// compiler rejection; failure to launch or obtain status is infrastructure.
+pub(super) fn run_javac_batch(javac: &str, out: &Path, argfile: &Path) -> JavacOutcome<()> {
+    run_javac_command(
+        Command::new(javac)
+            .arg("-d")
+            .arg(out)
+            .arg(format!("@{}", argfile.display()))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+        javac,
+    )
+}
+
+pub(super) fn run_javac_one(javac: &str, out: &Path, src: &Path) -> JavacOutcome<()> {
+    run_javac_command(
+        Command::new(javac)
+            .arg("-d")
+            .arg(out)
+            .arg(src)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+        javac,
+    )
+}
+
+fn run_javac_command(command: &mut Command, javac: &str) -> JavacOutcome<()> {
+    match command.status() {
+        Ok(status) if status.success() => JavacOutcome::Accepted(()),
+        Ok(_) => JavacOutcome::Rejected(()),
+        Err(error) => JavacOutcome::InfrastructureFailure {
+            error: InfrastructureFailure::new(format!(
+                "cannot execute javac `{javac}` or read its status: {error}"
+            )),
+            partial: (),
+        },
+    }
 }
 
 /// The `java` launcher next to a `.../bin/javac` (they share a `bin/`); falls back
@@ -55,56 +122,135 @@ pub(super) struct JavacWorker {
 }
 
 impl JavacWorker {
-    pub(super) fn spawn(java: &str, worker_src: &Path) -> JavacWorker {
+    pub(super) fn spawn(
+        java: &str,
+        worker_src: &Path,
+    ) -> Result<JavacWorker, InfrastructureFailure> {
         let mut child = Command::new(java)
             .arg(worker_src)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .unwrap_or_else(|e| {
-                panic!(
-                    "fuzz: cannot spawn javac worker `{java} {}`: {e}",
+            .map_err(|error| {
+                InfrastructureFailure::new(format!(
+                    "cannot spawn javac worker `{java} {}`: {error}",
                     worker_src.display()
-                )
-            });
-        let stdin = child.stdin.take().expect("worker stdin");
-        let stdout = BufReader::new(child.stdout.take().expect("worker stdout"));
-        JavacWorker {
+                ))
+            })?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| InfrastructureFailure::new("spawned javac worker has no stdin pipe"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| InfrastructureFailure::new("spawned javac worker has no stdout pipe"))?;
+        Ok(JavacWorker {
             child,
             stdin: Some(stdin),
-            stdout,
-        }
+            stdout: BufReader::new(stdout),
+        })
     }
 
-    /// Compile one caller-supplied request as one javac task. Missing expected
-    /// classes are rejects; unexpected classes are guarded separately and fatal.
-    pub(super) fn compile_batch(&mut self, units: &[(&str, &str)]) -> HashMap<String, Vec<u8>> {
-        self.request_batch(units)
-            .unwrap_or_else(|e| panic!("fuzz: javac worker protocol error ({e}) — worker crashed?"))
+    /// Compile one caller-supplied request as one javac task, retaining classes
+    /// emitted before a compiler exception or protocol failure.
+    pub(super) fn compile_batch(
+        &mut self,
+        units: &[(&str, &str)],
+    ) -> JavacOutcome<HashMap<String, Vec<u8>>> {
+        match self.request_batch(units) {
+            Ok(outcome) => outcome,
+            Err((error, partial)) => JavacOutcome::InfrastructureFailure {
+                error: self.protocol_failure(error),
+                partial,
+            },
+        }
     }
 
     fn request_batch(
         &mut self,
         units: &[(&str, &str)],
-    ) -> std::io::Result<HashMap<String, Vec<u8>>> {
-        let stdin = self.stdin.as_mut().expect("worker stdin already closed");
-        stdin.write_all(&(units.len() as u32).to_be_bytes())?;
+    ) -> Result<JavacOutcome<HashMap<String, Vec<u8>>>, (std::io::Error, HashMap<String, Vec<u8>>)>
+    {
+        let mut classes = HashMap::new();
+        if units.len() > MAX_UNITS {
+            return Err((
+                invalid_data("source-unit count exceeds protocol limit"),
+                classes,
+            ));
+        }
+        let stdin = self.stdin.as_mut().ok_or_else(|| {
+            (
+                invalid_data("worker stdin is already closed"),
+                HashMap::new(),
+            )
+        })?;
+        stdin
+            .write_all(&(units.len() as i32).to_be_bytes())
+            .map_err(|error| (error, HashMap::new()))?;
         for (name, src) in units {
-            write_frame(stdin, name.as_bytes())?;
-            write_frame(stdin, src.as_bytes())?;
+            write_frame(stdin, name.as_bytes()).map_err(|error| (error, HashMap::new()))?;
+            write_frame(stdin, src.as_bytes()).map_err(|error| (error, HashMap::new()))?;
         }
-        stdin.flush()?;
-        let n = read_i32(&mut self.stdout)?;
-        let mut classes = HashMap::with_capacity(n.max(0) as usize);
+        stdin.flush().map_err(|error| (error, HashMap::new()))?;
+
+        let status = read_i32(&mut self.stdout).map_err(|error| (error, HashMap::new()))?;
+        let runtime_detail = match status {
+            0 | 1 => None,
+            2 => Some(
+                String::from_utf8(
+                    read_frame(&mut self.stdout, MAX_DETAIL_BYTES)
+                        .map_err(|error| (error, HashMap::new()))?,
+                )
+                .map_err(|_| (invalid_data("non-utf8 worker error detail"), HashMap::new()))?,
+            ),
+            _ => {
+                return Err((
+                    invalid_data(format!("invalid worker status {status}")),
+                    classes,
+                ));
+            }
+        };
+        let n = read_count(&mut self.stdout, "class count", MAX_CLASSES)
+            .map_err(|error| (error, HashMap::new()))?;
+        classes.reserve(n);
         for _ in 0..n {
-            let name = String::from_utf8(read_frame(&mut self.stdout)?).map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "non-utf8 class name")
-            })?;
-            let bytes = read_frame(&mut self.stdout)?;
-            classes.insert(name, bytes);
+            let name = String::from_utf8(
+                read_frame(&mut self.stdout, MAX_FRAME_BYTES)
+                    .map_err(|error| (error, classes.clone()))?,
+            )
+            .map_err(|_| (invalid_data("non-utf8 class name"), classes.clone()))?;
+            let bytes = read_frame(&mut self.stdout, MAX_FRAME_BYTES)
+                .map_err(|error| (error, classes.clone()))?;
+            if classes.insert(name.clone(), bytes).is_some() {
+                return Err((
+                    invalid_data(format!("duplicate class {name} in worker response")),
+                    classes,
+                ));
+            }
         }
-        Ok(classes)
+        Ok(match status {
+            0 => JavacOutcome::Rejected(classes),
+            1 => JavacOutcome::Accepted(classes),
+            2 => JavacOutcome::InfrastructureFailure {
+                error: InfrastructureFailure::new(format!(
+                    "javac worker caught RuntimeException: {}",
+                    runtime_detail.unwrap_or_else(|| "no detail".to_string())
+                )),
+                partial: classes,
+            },
+            _ => unreachable!(),
+        })
+    }
+
+    fn protocol_failure(&mut self, error: std::io::Error) -> InfrastructureFailure {
+        let process = match self.child.try_wait() {
+            Ok(Some(status)) => format!("worker exited with status {status}"),
+            Ok(None) => "worker is still running".to_string(),
+            Err(status_error) => format!("cannot read worker process status: {status_error}"),
+        };
+        InfrastructureFailure::new(format!("javac worker protocol error: {error}; {process}"))
     }
 }
 
@@ -117,7 +263,13 @@ impl Drop for JavacWorker {
 }
 
 fn write_frame(w: &mut impl Write, bytes: &[u8]) -> std::io::Result<()> {
-    w.write_all(&(bytes.len() as u32).to_be_bytes())?;
+    if bytes.len() > MAX_FRAME_BYTES {
+        return Err(invalid_data(format!(
+            "outbound frame length {} exceeds {MAX_FRAME_BYTES}",
+            bytes.len()
+        )));
+    }
+    w.write_all(&(bytes.len() as i32).to_be_bytes())?;
     w.write_all(bytes)
 }
 
@@ -127,55 +279,26 @@ fn read_i32(r: &mut impl Read) -> std::io::Result<i32> {
     Ok(i32::from_be_bytes(b))
 }
 
-fn read_frame(r: &mut impl Read) -> std::io::Result<Vec<u8>> {
+fn read_count(r: &mut impl Read, label: &str, maximum: usize) -> std::io::Result<usize> {
+    let value = read_i32(r)?;
+    if value < 0 || value as usize > maximum {
+        return Err(invalid_data(format!("invalid {label} {value}")));
+    }
+    Ok(value as usize)
+}
+
+fn read_frame(r: &mut impl Read, maximum: usize) -> std::io::Result<Vec<u8>> {
     let len = read_i32(r)?;
-    if len < 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "negative frame length",
-        ));
+    if len < 0 || len as usize > maximum {
+        return Err(invalid_data(format!("invalid frame length {len}")));
     }
     let mut buf = vec![0u8; len as usize];
     r.read_exact(&mut buf)?;
     Ok(buf)
 }
 
-/// Every class javac emitted for the batch must belong to an expected unit.
-pub(super) fn assert_batch_classes<'a>(
-    classes: &HashMap<String, Vec<u8>>,
-    expected_names: impl IntoIterator<Item = &'a str>,
-) {
-    let expected: HashSet<&str> = expected_names.into_iter().collect();
-    for name in classes.keys() {
-        assert!(
-            expected.contains(name.as_str()),
-            "fuzz: javac worker emitted unexpected class {name} — generator over-reached into \
-             auxiliary classes (this would compare half a program)"
-        );
-    }
-}
-
-/// Reject unexpected direct `.class` entries in one output directory. This is
-/// intentionally nonrecursive so task collectors retain one scanning policy.
-pub(super) fn assert_no_unexpected_classes<'a>(
-    javac_out: &Path,
-    expected_names: impl IntoIterator<Item = &'a str>,
-) {
-    let expected: HashSet<String> = expected_names
-        .into_iter()
-        .map(|name| format!("{name}.class"))
-        .collect();
-    if let Ok(rd) = std::fs::read_dir(javac_out) {
-        for e in rd.flatten() {
-            let fname = e.file_name().to_string_lossy().into_owned();
-            if fname.ends_with(".class") && !expected.contains(&fname) {
-                panic!(
-                    "fuzz: unexpected class {fname} in javac output — the generator over-reached \
-                     into auxiliary classes (this would compare half a program)"
-                );
-            }
-        }
-    }
+fn invalid_data(detail: impl Into<String>) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, detail.into())
 }
 
 /// The worker's Java source. The sanctioned fuzz image sets `FUZZ_WORKER` to its
@@ -184,4 +307,23 @@ pub(super) fn worker_src_path() -> PathBuf {
     std::env::var("FUZZ_WORKER")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("tools/FuzzJavac.java"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_FRAME_BYTES, read_count, read_frame};
+
+    #[test]
+    fn protocol_rejects_negative_and_oversized_lengths_and_counts() {
+        assert!(read_frame(&mut (-1i32).to_be_bytes().as_slice(), MAX_FRAME_BYTES).is_err());
+        assert!(
+            read_frame(
+                &mut ((MAX_FRAME_BYTES + 1) as i32).to_be_bytes().as_slice(),
+                MAX_FRAME_BYTES
+            )
+            .is_err()
+        );
+        assert!(read_count(&mut (-1i32).to_be_bytes().as_slice(), "count", 3).is_err());
+        assert!(read_count(&mut 4i32.to_be_bytes().as_slice(), "count", 3).is_err());
+    }
 }

@@ -8,12 +8,12 @@ or class-file correctness.
 
 ## Test and benchmark separation
 
-`make test` is the repository-wide deterministic pass/fail gate. It owns Rust
+`make test-full` is the repository-wide deterministic pass/fail gate. It owns Rust
 unit and integration tests, fresh exact-byte correctness, instrumentation
-equivalence, fixed-seed fuzzer checks, and documentation validation. Run it before
-retaining benchmark evidence.
+equivalence, fixed generator verification, the multi-seed fuzz census, and
+documentation validation. Run it before retaining benchmark evidence.
 
-`make benchmark` is excluded from `make test`. A benchmark may fail when it cannot
+`make benchmark` is excluded from `make test-full`. A benchmark may fail when it cannot
 complete or validate a measurement, but it must not become another correctness
 gate. Its output contains performance and resource evidence only. A future
 performance pass/fail policy must compare compatible reports using an explicitly
@@ -57,7 +57,7 @@ flowchart LR
 
 The public Make target has one mode: complete performance/resource reporting.
 The in-image harness retains explicit correctness, golden-cache, and
-instrumentation-verification modes for `make test`, `make correctness`,
+instrumentation-verification modes for `make test-full`, `make correctness`,
 `make verify`, and `make record`; those modes do not publish performance reports.
 `--json`, `--samples`, `--warmup`, `--rounds`, and `--allocation-rounds` apply only
 to report mode. Malformed, missing, zero where positive is required, and
@@ -95,12 +95,12 @@ compiler output remains discarded. If a measured child fails, the parent replays
 the exact command outside the timed region and reports compiler identity, scenario,
 warm-up or sample number, argument-preserving command text, status, and stderr.
 Every measured process output is required to exist. Byte equivalence belongs to
-`make test`, not the timed command.
+`make test-full`, not the timed command.
 
 Before measurement, executable resolution, binary fingerprints, javac version,
 report destination availability, source loading, and an untimed ordinary njavac
 compile used only for output-size normalization are completed. Instrumentation
-equivalence is verified separately by `make test`.
+equivalence is verified separately by `make test-full`.
 
 Compiler-owned phase events must form this exact start/finish sequence for every
 successful compilation:
@@ -236,7 +236,7 @@ A future baseline requires all of these before designation:
 - Frozen schema, methodology, workload, and maintainer-selected acceptance policy.
 - Matching workload, architecture, image, CPU, memory, power, and configuration
   across the retained run series.
-- A passing `make test` result for the clean revision under evaluation.
+- A passing `make test-full` result for the clean revision under evaluation.
 - Complete measurement and allocation-integrity outcomes in every retained report.
 - Review of raw distributions under the accepted sampling methodology.
 
@@ -259,6 +259,6 @@ exploratory even when every operational check passes.
 | Allocation attribution | Counting-allocator deltas by named phase, without a timing claim |
 | Baseline | Explicitly accepted retained report series used for later regression comparison; none exists today |
 
-No benchmark report section is compatibility evidence. Use `make test` for the
+No benchmark report section is compatibility evidence. Use `make test-full` for the
 deterministic repository gate and [Docker and CI](docker-and-ci.md) for image and
 runtime mechanics.

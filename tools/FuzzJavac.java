@@ -27,16 +27,16 @@
 //
 // BATCHING. Each request is one caller-selected javac task. The Rust parent
 // partitions an outer generated batch into maximal acceptance-expected runs and
-// singleton rejection-expected tasks. The reply is the set of classes produced;
-// the parent maps each class back by name and treats an absent expected class as
-// that unit's javac rejection.
+// singleton rejection-expected tasks. The reply retains the task result and every
+// class produced before that result. A caught RuntimeException is infrastructure,
+// never rejection.
 //
 // PROTOCOL (big-endian, DataInput/DataOutputStream on both ends; lock-step
 // request→response). Request:  int nUnits, then per unit { int nameLen, name utf8,
-// int srcLen, src utf8 }. Response: int nClasses, then per class { int nameLen,
-// binary-class-name utf8, int len, class bytes }. The fuzzer rejects every returned
-// class name not expected for the batch. Missing expected names represent rejected
-// units and are not a protocol error.
+// int srcLen, src utf8 }. Response: int status (0 rejected, 1 accepted, 2 caught
+// RuntimeException), an error-detail string only for status 2, then int nClasses
+// and per class { int nameLen, binary-class-name utf8, int len, class bytes }.
+// Counts and frames are bounded on both sides.
 import java.io.*;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -44,6 +44,11 @@ import java.util.*;
 import javax.tools.*;
 
 public final class FuzzJavac {
+    private static final int MAX_UNITS = 100_000;
+    private static final int MAX_CLASSES = 100_000;
+    private static final int MAX_FRAME_BYTES = 16 * 1024 * 1024;
+    private static final int MAX_DETAIL_CHARS = 1_024;
+
     public static void main(String[] args) throws IOException {
         JavaCompiler comp = ToolProvider.getSystemJavaCompiler();
         if (comp == null) { System.err.println("FuzzJavac: no system java compiler"); System.exit(2); }
@@ -63,6 +68,9 @@ public final class FuzzJavac {
             } catch (EOFException eof) {
                 break; // parent closed stdin -> clean shutdown
             }
+            if (nUnits < 0 || nUnits > MAX_UNITS) {
+                throw new IOException("invalid source-unit count: " + nUnits);
+            }
             List<JavaFileObject> units = new ArrayList<>(nUnits);
             for (int i = 0; i < nUnits; i++) {
                 String name = readStr(in);
@@ -71,21 +79,46 @@ public final class FuzzJavac {
             }
 
             MemFileManager fm = new MemFileManager(std);
+            int status;
+            String detail = null;
             try {
                 // null Writer (compiler chatter), no-op diagnostic sink, NO options
                 // (match the CLI defaults), no extra classes. One protocol request
                 // is one caller-selected javac task; the response contains whatever
                 // classes that task emitted.
-                comp.getTask(null, fm, d -> {}, null, null, units).call();
+                Boolean success = comp.getTask(null, fm, d -> {}, null, null, units).call();
+                status = Boolean.TRUE.equals(success) ? 1 : 0;
             } catch (RuntimeException e) {
-                // A compiler blowup leaves whatever was already written. The protocol
-                // reports that partial set, so the parent may classify an infrastructure
-                // failure as rejection; worker verification is required after changes.
+                status = 2;
+                detail = boundedDetail(e);
             }
 
             Map<String, byte[]> classes = fm.outputs();
-            out.writeInt(classes.size());
-            for (Map.Entry<String, byte[]> e : classes.entrySet()) {
+            Map<String, byte[]> sendClasses = new LinkedHashMap<>();
+            for (Map.Entry<String, byte[]> entry : classes.entrySet()) {
+                if (sendClasses.size() == MAX_CLASSES) {
+                    status = 2;
+                    detail = "worker emitted too many classes: " + classes.size();
+                    break;
+                }
+                if (entry.getValue().length > MAX_FRAME_BYTES) {
+                    status = 2;
+                    detail = "worker emitted oversized class " + entry.getKey()
+                            + ": " + entry.getValue().length + " bytes";
+                    continue;
+                }
+                sendClasses.put(entry.getKey(), entry.getValue());
+            }
+            if (classes.size() > MAX_CLASSES) {
+                status = 2;
+                detail = "worker emitted too many classes: " + classes.size();
+            }
+            out.writeInt(status);
+            if (status == 2) {
+                writeStr(out, detail == null ? "caught RuntimeException" : detail);
+            }
+            out.writeInt(sendClasses.size());
+            for (Map.Entry<String, byte[]> e : sendClasses.entrySet()) {
                 writeStr(out, e.getKey());
                 out.writeInt(e.getValue().length);
                 out.write(e.getValue());
@@ -95,7 +128,10 @@ public final class FuzzJavac {
     }
 
     private static String readStr(DataInputStream in) throws IOException {
-        int len = in.readInt();               // throws EOFException at end of stream
+        int len = in.readInt();
+        if (len < 0 || len > MAX_FRAME_BYTES) {
+            throw new IOException("invalid frame length: " + len);
+        }
         byte[] b = new byte[len];
         in.readFully(b);
         return new String(b, StandardCharsets.UTF_8);
@@ -103,8 +139,22 @@ public final class FuzzJavac {
 
     private static void writeStr(DataOutputStream out, String s) throws IOException {
         byte[] b = s.getBytes(StandardCharsets.UTF_8);
+        if (b.length > MAX_FRAME_BYTES) {
+            throw new IOException("outbound frame too large: " + b.length);
+        }
         out.writeInt(b.length);
         out.write(b);
+    }
+
+    private static String boundedDetail(RuntimeException e) {
+        String detail = e.getClass().getName();
+        if (e.getMessage() != null && !e.getMessage().isEmpty()) {
+            detail += ": " + e.getMessage();
+        }
+        detail = detail.replace('\r', ' ').replace('\n', ' ');
+        return detail.length() <= MAX_DETAIL_CHARS
+                ? detail
+                : detail.substring(0, MAX_DETAIL_CHARS);
     }
 
     /// An in-memory source unit named "<Class>.java" so javac derives the exact

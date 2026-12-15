@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::Config;
 use crate::generate::{Gen, Rng};
 use crate::javac::{JavacWorker, derive_java, reset_dir, worker_src_path};
-use crate::javac_tasks::{execute_cli_tasks, execute_worker_tasks};
-use crate::model::{CaseExpectation, Prog, javac_task_ranges};
+use crate::javac_tasks::{JavacTaskStatus, execute_cli_tasks, execute_worker_tasks};
+use crate::model::{CasePolicy, JavacTaskCase, Prog, javac_task_ranges};
 use crate::render::render;
 
 static NEXT_ISOLATION_TEMP: AtomicU64 = AtomicU64::new(0);
@@ -14,51 +14,60 @@ static NEXT_ISOLATION_TEMP: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WorkerDecision {
     Agree,
-    AgreeReject,
-    AgreeExpectedReject,
+    AgreeReferenceNegative,
     Diverge(&'static str),
 }
 
 fn worker_decision(
-    expectation: CaseExpectation,
-    scheduled: bool,
-    cli_task_succeeded: bool,
+    policy: CasePolicy,
+    cli_status: &JavacTaskStatus,
+    worker_status: &JavacTaskStatus,
     cli: Option<&[u8]>,
     worker: Option<&[u8]>,
 ) -> WorkerDecision {
-    match expectation {
-        CaseExpectation::RejectedWith(_) => match (cli_task_succeeded, cli, worker) {
-            (false, None, None) => WorkerDecision::AgreeExpectedReject,
-            (true, None, None) => WorkerDecision::Diverge(
-                "expected rejection, CLI task succeeded without emitting a class",
+    if matches!(cli_status, JavacTaskStatus::InfrastructureFailure(_))
+        || matches!(worker_status, JavacTaskStatus::InfrastructureFailure(_))
+    {
+        return WorkerDecision::Diverge("infrastructure status reached worker comparison");
+    }
+    if cli_status != worker_status {
+        return WorkerDecision::Diverge("CLI and worker task statuses differ");
+    }
+    match policy {
+        CasePolicy::ReferenceNegative { .. } => match (cli_status, cli, worker) {
+            (JavacTaskStatus::Rejected, None, None) => WorkerDecision::AgreeReferenceNegative,
+            (JavacTaskStatus::Accepted, None, None) => WorkerDecision::Diverge(
+                "reference-negative CLI task succeeded without emitting a class",
             ),
             (_, Some(_), Some(_)) => {
-                WorkerDecision::Diverge("expected rejection, CLI and worker accepted")
+                WorkerDecision::Diverge("reference-negative CLI and worker accepted")
             }
             (_, Some(_), None) => WorkerDecision::Diverge("CLI accepted, worker rejected"),
             (_, None, Some(_)) => WorkerDecision::Diverge("CLI rejected, worker accepted"),
+            (JavacTaskStatus::InfrastructureFailure(_), _, _) => unreachable!(),
         },
-        CaseExpectation::Accepted => match (cli, worker) {
-            (None, None) if scheduled => {
-                WorkerDecision::Diverge("scheduled case rejected by CLI and worker")
+        CasePolicy::CurrentAcceptance | CasePolicy::ExpectedUnsupported { .. } => {
+            match (cli, worker) {
+                (None, None) => {
+                    WorkerDecision::Diverge("reference-accepted policy omitted both classes")
+                }
+                (Some(a), Some(b)) if a == b => WorkerDecision::Agree,
+                (Some(_), Some(_)) => WorkerDecision::Diverge("bytes differ"),
+                (Some(_), None) => WorkerDecision::Diverge("CLI accepted, worker rejected"),
+                (None, Some(_)) => WorkerDecision::Diverge("CLI rejected, worker accepted"),
             }
-            (None, None) => WorkerDecision::AgreeReject,
-            (Some(a), Some(b)) if a == b => WorkerDecision::Agree,
-            (Some(_), Some(_)) => WorkerDecision::Diverge("bytes differ"),
-            (Some(_), None) => WorkerDecision::Diverge("CLI accepted, worker rejected"),
-            (None, Some(_)) => WorkerDecision::Diverge("CLI rejected, worker accepted"),
-        },
+        }
     }
 }
 
 fn map_task_statuses_to_cases(
     tasks: &[Range<usize>],
-    statuses: &[bool],
+    statuses: &[JavacTaskStatus],
     case_count: usize,
-) -> Result<Vec<bool>, String> {
+) -> Result<Vec<JavacTaskStatus>, String> {
     if statuses.len() != tasks.len() {
         return Err(format!(
-            "{} task ranges but {} CLI statuses",
+            "{} task ranges but {} task statuses",
             tasks.len(),
             statuses.len()
         ));
@@ -82,7 +91,7 @@ fn map_task_statuses_to_cases(
                 task.end
             ));
         }
-        mapped.extend(std::iter::repeat_n(*status, task.end - task.start));
+        mapped.extend(std::iter::repeat_n(status.clone(), task.end - task.start));
         cursor = task.end;
     }
     if cursor != case_count {
@@ -145,22 +154,27 @@ pub(crate) fn verify_task_isolation(cfg: &Config) -> Result<(), String> {
             "FuzzTaskAcceptedA",
             "FuzzTaskAcceptedA.java",
             "public class FuzzTaskAcceptedA {}\n",
-            CaseExpectation::Accepted,
+            CasePolicy::CurrentAcceptance,
         ),
         (
             "FuzzTaskRejected",
             "FuzzTaskRejected.java",
             "public class FuzzTaskRejected { int value = true; }\n",
-            CaseExpectation::RejectedWith(njavac::diagnostic::DiagnosticCode::SemanticError),
+            CasePolicy::ReferenceNegative {
+                code: njavac::diagnostic::DiagnosticCode::SemanticError,
+            },
         ),
         (
             "FuzzTaskAcceptedB",
             "FuzzTaskAcceptedB.java",
             "public class FuzzTaskAcceptedB {}\n",
-            CaseExpectation::Accepted,
+            CasePolicy::CurrentAcceptance,
         ),
     ];
-    let tasks = javac_task_ranges(cases.iter().map(|case| case.3));
+    let tasks = javac_task_ranges(cases.iter().map(|case| JavacTaskCase {
+        policy: case.3,
+        isolate: false,
+    }));
     if tasks != [0..1, 1..2, 2..3] {
         return Err(format!("unexpected task-isolation ranges: {tasks:?}"));
     }
@@ -184,22 +198,37 @@ pub(crate) fn verify_task_isolation(cfg: &Config) -> Result<(), String> {
     let worker_units: Vec<(&str, &str)> = cases.iter().map(|case| (case.0, case.2)).collect();
 
     let cli_result = execute_cli_tasks(&cfg.javac, &cli_task_root, &cli_units, &tasks);
-    if cli_result.statuses != [true, false, true] {
+    if let Some(error) = cli_result.infrastructure_failure() {
+        return Err(format!("CLI infrastructure failure: {error}"));
+    }
+    let expected_statuses = [
+        JavacTaskStatus::Accepted,
+        JavacTaskStatus::Rejected,
+        JavacTaskStatus::Accepted,
+    ];
+    if cli_result.statuses != expected_statuses {
         return Err(format!(
             "unexpected task-isolation CLI statuses: {:?}",
             cli_result.statuses
         ));
     }
     let mapped_statuses = map_task_statuses_to_cases(&tasks, &cli_result.statuses, cases.len())?;
-    if mapped_statuses != [true, false, true] {
+    if mapped_statuses != expected_statuses {
         return Err(format!(
             "unexpected mapped task-isolation statuses: {mapped_statuses:?}"
         ));
     }
 
     let worker_src = worker_src_path();
-    let mut worker = JavacWorker::spawn(&derive_java(&cfg.javac), &worker_src);
-    let worker_classes = execute_worker_tasks(&mut worker, &worker_units, &tasks).classes;
+    let mut worker = JavacWorker::spawn(&derive_java(&cfg.javac), &worker_src)
+        .map_err(|error| error.to_string())?;
+    let worker_result = execute_worker_tasks(&mut worker, &worker_units, &tasks);
+    if let Some(error) = worker_result.infrastructure_failure() {
+        return Err(format!("worker infrastructure failure: {error}"));
+    }
+    let mapped_worker_statuses =
+        map_task_statuses_to_cases(&tasks, &worker_result.statuses, cases.len())?;
+    let worker_classes = worker_result.classes;
     drop(worker);
 
     for index in [0, 2] {
@@ -220,7 +249,7 @@ pub(crate) fn verify_task_isolation(cfg: &Config) -> Result<(), String> {
     let rejected = cases[1].0;
     if cli_result.classes.contains_key(rejected) || worker_classes.contains_key(rejected) {
         return Err(format!(
-            "rejection-expected task-isolation class {rejected} was emitted"
+            "reference-negative task-isolation class {rejected} was emitted"
         ));
     }
 
@@ -230,8 +259,8 @@ pub(crate) fn verify_task_isolation(cfg: &Config) -> Result<(), String> {
         .map(|(index, case)| {
             worker_decision(
                 case.3,
-                true,
-                mapped_statuses[index],
+                &mapped_statuses[index],
+                &mapped_worker_statuses[index],
                 cli_result.classes.get(case.0).map(Vec::as_slice),
                 worker_classes.get(case.0).map(Vec::as_slice),
             )
@@ -239,7 +268,7 @@ pub(crate) fn verify_task_isolation(cfg: &Config) -> Result<(), String> {
         .collect();
     let expected = [
         WorkerDecision::Agree,
-        WorkerDecision::AgreeExpectedReject,
+        WorkerDecision::AgreeReferenceNegative,
         WorkerDecision::Agree,
     ];
     if decisions != expected {
@@ -257,18 +286,32 @@ pub(crate) fn verify_worker(cfg: &Config) -> i32 {
     let scratch = std::env::temp_dir().join(format!("njavac-fuzz-verify-{}", cfg.seed));
     let src_dir = scratch.join("src");
     let cli_task_root = scratch.join("cli-tasks");
-    reset_dir(&scratch);
-    std::fs::create_dir_all(&src_dir).expect("create src dir");
+    if let Err(error) = reset_dir(&scratch) {
+        eprintln!("verify-worker: infrastructure failure: {error}");
+        return 2;
+    }
+    if let Err(error) = std::fs::create_dir_all(&src_dir) {
+        eprintln!(
+            "verify-worker: infrastructure failure creating {}: {error}",
+            src_dir.display()
+        );
+        return 2;
+    }
 
     let worker_src = worker_src_path();
-    let mut worker = JavacWorker::spawn(&derive_java(&cfg.javac), &worker_src);
+    let mut worker = match JavacWorker::spawn(&derive_java(&cfg.javac), &worker_src) {
+        Ok(worker) => worker,
+        Err(error) => {
+            eprintln!("verify-worker: infrastructure failure: {error}");
+            return 2;
+        }
+    };
     let mut g = Gen {
         rng: Rng::new(cfg.seed),
     };
 
     let mut agree = 0u64;
-    let mut agree_reject = 0u64;
-    let mut agree_expected_reject = 0u64;
+    let mut agree_reference_negative = 0u64;
     let mut diverge = 0u64;
     let mut dumped = 0u32;
 
@@ -289,7 +332,13 @@ pub(crate) fn verify_worker(cfg: &Config) -> i32 {
         let mut source_paths = Vec::with_capacity(progs.len());
         for (p, s) in progs.iter().zip(&sources) {
             let path = src_dir.join(&p.name.java_file);
-            std::fs::write(&path, s).expect("write source");
+            if let Err(error) = std::fs::write(&path, s) {
+                eprintln!(
+                    "verify-worker: infrastructure failure writing {}: {error}",
+                    path.display()
+                );
+                return 2;
+            }
             source_paths.push(path);
         }
 
@@ -303,29 +352,51 @@ pub(crate) fn verify_worker(cfg: &Config) -> i32 {
             .zip(&sources)
             .map(|(p, s)| (p.name.class.as_str(), s.as_str()))
             .collect();
-        let tasks = javac_task_ranges(progs.iter().map(|p| p.kind.expectation()));
+        let tasks = javac_task_ranges(progs.iter().map(Prog::javac_task_case));
         let cli_result = execute_cli_tasks(&cfg.javac, &cli_task_root, &cli_units, &tasks);
-        let mapped_statuses = map_task_statuses_to_cases(&tasks, &cli_result.statuses, progs.len())
-            .unwrap_or_else(|detail| {
-                panic!("fuzz: worker verification task-status mapping failed: {detail}")
-            });
+        if let Some(error) = cli_result.infrastructure_failure() {
+            eprintln!("verify-worker: CLI infrastructure failure: {error}");
+            return 2;
+        }
+        let mapped_statuses =
+            match map_task_statuses_to_cases(&tasks, &cli_result.statuses, progs.len()) {
+                Ok(statuses) => statuses,
+                Err(detail) => {
+                    eprintln!("verify-worker: infrastructure failure mapping CLI tasks: {detail}");
+                    return 2;
+                }
+            };
+        let worker_result = execute_worker_tasks(&mut worker, &worker_units, &tasks);
+        if let Some(error) = worker_result.infrastructure_failure() {
+            eprintln!("verify-worker: worker infrastructure failure: {error}");
+            return 2;
+        }
+        let mapped_worker_statuses =
+            match map_task_statuses_to_cases(&tasks, &worker_result.statuses, progs.len()) {
+                Ok(statuses) => statuses,
+                Err(detail) => {
+                    eprintln!(
+                        "verify-worker: infrastructure failure mapping worker tasks: {detail}"
+                    );
+                    return 2;
+                }
+            };
         let cli_classes = cli_result.classes;
-        let wclasses = execute_worker_tasks(&mut worker, &worker_units, &tasks).classes;
+        let wclasses = worker_result.classes;
 
         for (index, (p, s)) in progs.iter().zip(&sources).enumerate() {
             let cli = cli_classes.get(&p.name.class);
             let wrk = wclasses.get(&p.name.class);
             let decision = worker_decision(
-                p.kind.expectation(),
-                p.kind.is_scheduled(),
-                mapped_statuses[index],
+                p.policy(),
+                &mapped_statuses[index],
+                &mapped_worker_statuses[index],
                 cli.map(Vec::as_slice),
                 wrk.map(Vec::as_slice),
             );
             match decision {
                 WorkerDecision::Agree => agree += 1,
-                WorkerDecision::AgreeReject => agree_reject += 1,
-                WorkerDecision::AgreeExpectedReject => agree_expected_reject += 1,
+                WorkerDecision::AgreeReferenceNegative => agree_reference_negative += 1,
                 WorkerDecision::Diverge(kind) => {
                     diverge += 1;
                     if dumped < 20 {
@@ -350,13 +421,13 @@ pub(crate) fn verify_worker(cfg: &Config) -> i32 {
         }
         n += this;
         println!(
-            "  verify {n}/{}  agree={agree} agree-reject={agree_reject} agree-expected-reject={agree_expected_reject} diverge={diverge}",
+            "  verify {n}/{}  agree-reference-accepted={agree} agree-reference-negative={agree_reference_negative} diverge={diverge}",
             cfg.count
         );
     }
 
     println!(
-        "\nverify-worker done: {} programs  agree={agree} agree-reject={agree_reject} agree-expected-reject={agree_expected_reject} diverge={diverge}",
+        "\nverify-worker done: {} programs  agree-reference-accepted={agree} agree-reference-negative={agree_reference_negative} diverge={diverge}",
         cfg.count
     );
     if diverge == 0 {
@@ -377,9 +448,9 @@ mod tests {
 
     use njavac::diagnostic::DiagnosticCode;
 
-    use super::{
-        CaseExpectation, OwnedTempRoot, WorkerDecision, map_task_statuses_to_cases, worker_decision,
-    };
+    use super::{OwnedTempRoot, WorkerDecision, map_task_statuses_to_cases, worker_decision};
+    use crate::javac_tasks::JavacTaskStatus;
+    use crate::model::CasePolicy;
 
     const A: &[u8] = &[1, 2];
     const B: &[u8] = &[1, 3];
@@ -396,39 +467,42 @@ mod tests {
     }
 
     #[test]
-    fn random_worker_policy_preserves_rejection_telemetry() {
-        for status in [false, true] {
-            assert_eq!(
-                worker_decision(CaseExpectation::Accepted, false, status, None, None),
-                WorkerDecision::AgreeReject
-            );
-            assert_eq!(
-                worker_decision(CaseExpectation::Accepted, false, status, Some(A), Some(A)),
-                WorkerDecision::Agree
-            );
-            for (cli, worker) in [(Some(A), Some(B)), (Some(A), None), (None, Some(A))] {
-                assert!(matches!(
-                    worker_decision(CaseExpectation::Accepted, false, status, cli, worker),
-                    WorkerDecision::Diverge(_)
-                ));
-            }
-        }
-    }
-
-    #[test]
-    fn scheduled_accepted_worker_policy_requires_acceptance() {
-        for status in [false, true] {
+    fn reference_accepted_worker_policies_are_strict() {
+        for policy in [
+            CasePolicy::CurrentAcceptance,
+            CasePolicy::ExpectedUnsupported {
+                code: DiagnosticCode::UnsupportedSyntax,
+            },
+        ] {
             assert!(matches!(
-                worker_decision(CaseExpectation::Accepted, true, status, None, None),
+                worker_decision(
+                    policy,
+                    &JavacTaskStatus::Rejected,
+                    &JavacTaskStatus::Rejected,
+                    None,
+                    None
+                ),
                 WorkerDecision::Diverge(_)
             ));
             assert_eq!(
-                worker_decision(CaseExpectation::Accepted, true, status, Some(A), Some(A)),
+                worker_decision(
+                    policy,
+                    &JavacTaskStatus::Accepted,
+                    &JavacTaskStatus::Accepted,
+                    Some(A),
+                    Some(A)
+                ),
                 WorkerDecision::Agree
             );
             for (cli, worker) in [(Some(A), Some(B)), (Some(A), None), (None, Some(A))] {
                 assert!(matches!(
-                    worker_decision(CaseExpectation::Accepted, true, status, cli, worker),
+                    worker_decision(
+                        policy,
+                        &JavacTaskStatus::Accepted,
+                        &JavacTaskStatus::Accepted,
+                        cli,
+                        worker
+                    ),
                     WorkerDecision::Diverge(_)
                 ));
             }
@@ -436,18 +510,20 @@ mod tests {
     }
 
     #[test]
-    fn scheduled_rejection_worker_policy_rejects_any_class() {
-        let expectation = CaseExpectation::RejectedWith(DiagnosticCode::SemanticError);
-        for status in [false, true] {
+    fn reference_negative_worker_policy_rejects_any_class() {
+        let policy = CasePolicy::ReferenceNegative {
+            code: DiagnosticCode::SemanticError,
+        };
+        for status in [JavacTaskStatus::Rejected, JavacTaskStatus::Accepted] {
             for (cli, worker) in [
                 (None, None),
                 (Some(A), None),
                 (None, Some(A)),
                 (Some(A), Some(A)),
             ] {
-                let decision = worker_decision(expectation, true, status, cli, worker);
-                if !status && cli.is_none() && worker.is_none() {
-                    assert_eq!(decision, WorkerDecision::AgreeExpectedReject);
+                let decision = worker_decision(policy, &status, &status, cli, worker);
+                if status == JavacTaskStatus::Rejected && cli.is_none() && worker.is_none() {
+                    assert_eq!(decision, WorkerDecision::AgreeReferenceNegative);
                 } else {
                     assert!(matches!(decision, WorkerDecision::Diverge(_)));
                 }
@@ -459,37 +535,76 @@ mod tests {
     fn task_statuses_expand_over_ordered_ranges() {
         assert_eq!(map_task_statuses_to_cases(&[], &[], 0), Ok(vec![]));
         assert_eq!(
-            map_task_statuses_to_cases(&[0..3], &[true], 3),
-            Ok(vec![true, true, true])
+            map_task_statuses_to_cases(&[0..3], &[JavacTaskStatus::Accepted], 3),
+            Ok(vec![
+                JavacTaskStatus::Accepted,
+                JavacTaskStatus::Accepted,
+                JavacTaskStatus::Accepted
+            ])
         );
         assert_eq!(
-            map_task_statuses_to_cases(&[0..1, 1..2, 2..3], &[true, false, true], 3),
-            Ok(vec![true, false, true])
+            map_task_statuses_to_cases(
+                &[0..1, 1..2, 2..3],
+                &[
+                    JavacTaskStatus::Accepted,
+                    JavacTaskStatus::Rejected,
+                    JavacTaskStatus::Accepted
+                ],
+                3
+            ),
+            Ok(vec![
+                JavacTaskStatus::Accepted,
+                JavacTaskStatus::Rejected,
+                JavacTaskStatus::Accepted
+            ])
         );
         assert_eq!(
-            map_task_statuses_to_cases(&[0..2, 2..3], &[false, true], 3),
-            Ok(vec![false, false, true])
+            map_task_statuses_to_cases(
+                &[0..2, 2..3],
+                &[JavacTaskStatus::Rejected, JavacTaskStatus::Accepted],
+                3
+            ),
+            Ok(vec![
+                JavacTaskStatus::Rejected,
+                JavacTaskStatus::Rejected,
+                JavacTaskStatus::Accepted
+            ])
         );
     }
 
     #[test]
     fn malformed_task_status_mappings_are_rejected() {
-        let malformed: Vec<(Vec<Range<usize>>, Vec<bool>, usize)> = vec![
+        let a = JavacTaskStatus::Accepted;
+        let malformed: Vec<(Vec<Range<usize>>, Vec<JavacTaskStatus>, usize)> = vec![
             (vec![0..1], vec![], 1),
-            (vec![], vec![true], 0),
-            (vec![0..0], vec![true], 0),
-            (vec![1..0], vec![true], 1),
-            (vec![1..2], vec![true], 2),
-            (vec![0..1, 2..3], vec![true, true], 3),
-            (vec![0..2, 1..3], vec![true, true], 3),
-            (vec![0..2, 0..1], vec![true, true], 2),
-            (vec![0..4], vec![true], 3),
-            (vec![0..2], vec![true], 3),
+            (vec![], vec![a.clone()], 0),
+            (vec![0..0], vec![a.clone()], 0),
+            (vec![1..0], vec![a.clone()], 1),
+            (vec![1..2], vec![a.clone()], 2),
+            (vec![0..1, 2..3], vec![a.clone(), a.clone()], 3),
+            (vec![0..2, 1..3], vec![a.clone(), a.clone()], 3),
+            (vec![0..2, 0..1], vec![a.clone(), a.clone()], 2),
+            (vec![0..4], vec![a.clone()], 3),
+            (vec![0..2], vec![a.clone()], 3),
             (vec![], vec![], 1),
-            (vec![0..1], vec![true], 0),
+            (vec![0..1], vec![a], 0),
         ];
         for (tasks, statuses, count) in malformed {
             assert!(map_task_statuses_to_cases(&tasks, &statuses, count).is_err());
         }
+    }
+
+    #[test]
+    fn worker_policy_compares_typed_task_statuses() {
+        assert_eq!(
+            worker_decision(
+                CasePolicy::CurrentAcceptance,
+                &JavacTaskStatus::Accepted,
+                &JavacTaskStatus::Rejected,
+                Some(A),
+                Some(A)
+            ),
+            WorkerDecision::Diverge("CLI and worker task statuses differ")
+        );
     }
 }

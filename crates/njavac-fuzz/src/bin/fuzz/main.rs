@@ -20,19 +20,15 @@
 //! | both accept, bytes and observation differ | behavioral bug         | FINDING             |
 //! | both accept, bytes differ, observation equal | compatibility drift   | telemetry           |
 //! | both accept, bytes equal         | exact                         | pass                |
-//! | javac rejects an acceptance-expected random case | generator emitted bad Java | `generator-invalid` |
-//! | javac rejects an acceptance-expected scheduled case | guaranteed coverage failed | compiler finding |
-//! | javac rejects and njavac returns the scheduled exact code | expected rejection | pass |
-//! | either compiler violates a scheduled rejection expectation | expectation mismatch | compiler finding |
-//! | javac accepts an acceptance-expected random case, njavac returns Unsupported | valid but out of subset | `njavac-unsupported` telemetry |
-//! | javac accepts an acceptance-expected scheduled case, njavac returns Unsupported | guaranteed coverage failed | compiler finding |
+//! | `CurrentAcceptance`, javac rejects or njavac returns Unsupported | current contract failed | compiler finding |
+//! | `ExpectedUnsupported`, javac accepts and njavac returns the exact code | deliberate boundary retained | pass |
+//! | `ReferenceNegative`, javac rejects and njavac returns the exact code | negative boundary retained | pass |
+//! | either compiler violates an exact policy | policy mismatch | compiler finding |
 //! | javac accepts, njavac returns SyntaxError | invalid njavac rejection | compiler finding    |
 //! | javac accepts, njavac panics     | njavac invariant failure      | compiler finding    |
 //!
-//! Every current random and scheduled case expects acceptance. Rust tests cover
-//! exact-code rejection classification. The live self-test exercises a
-//! rejection-expected singleton between accepted javac tasks without adding a
-//! generated case; expected rejection never invokes byte comparison or the observer.
+//! Every case has one closed policy. Random cases use strict `CurrentAcceptance`.
+//! Exact-diagnostic policies never invoke byte comparison or the observer.
 //!
 //! The observation layer deliberately provides empirical semantic confidence, not
 //! proof: unobserved state can hide a wrong compilation. The generator therefore
@@ -46,16 +42,23 @@
 //! worker's bytes are checked against the CLI by `--verify-worker`; the CLI remains
 //! the ground truth.
 
+mod coverage;
+mod evidence;
 mod finding;
 mod generate;
 mod javac;
 mod javac_tasks;
+mod legality;
 mod minimize;
 mod model;
+mod obligation;
+mod obligations;
 mod observe;
 mod oracle;
 mod render;
 mod run;
+mod signature;
+mod validate;
 mod verify;
 
 use std::path::PathBuf;
@@ -76,10 +79,29 @@ pub(crate) struct Config {
     pub(crate) selftest: bool,
     pub(crate) verify_worker: bool,
     pub(crate) verify_observer: bool,
+    pub(crate) verify_generator: bool,
+    pub(crate) verify_semantic: bool,
+    pub(crate) verify_seed_windows: bool,
+    pub(crate) census_seeds: Vec<u64>,
 }
 
 impl Config {
     fn from_args() -> Config {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if args
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
+        {
+            print_help();
+            std::process::exit(0);
+        }
+        Self::from_iter(args).unwrap_or_else(|detail| {
+            eprintln!("fuzz: {detail}");
+            std::process::exit(2)
+        })
+    }
+
+    fn from_iter(args: impl IntoIterator<Item = String>) -> Result<Config, String> {
         let home = std::env::var("HOME").unwrap_or_default();
         let default_javac = format!("{home}/.sdkman/candidates/java/25.0.2-graalce/bin/javac");
         let mut cfg = Config {
@@ -94,85 +116,149 @@ impl Config {
             selftest: false,
             verify_worker: false,
             verify_observer: false,
+            verify_generator: false,
+            verify_semantic: false,
+            verify_seed_windows: false,
+            census_seeds: Vec::new(),
         };
         let mut positional = 0;
-        let mut args = std::env::args().skip(1);
+        let mut args = args.into_iter();
         while let Some(a) = args.next() {
             match a.as_str() {
                 "--seed" => {
                     cfg.seed = args
                         .next()
-                        .and_then(|v| v.parse().ok())
-                        .expect("--seed needs a u64");
+                        .ok_or_else(|| "--seed needs a u64".to_string())?
+                        .parse()
+                        .map_err(|_| "--seed needs a u64".to_string())?;
                     cfg.seed_set = true;
                 }
                 "--count" => {
                     cfg.count = args
                         .next()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(cfg.count)
+                        .ok_or_else(|| "--count needs a positive u64".to_string())?
+                        .parse()
+                        .map_err(|_| "--count needs a positive u64".to_string())?
                 }
                 "--batch" => {
                     cfg.batch = args
                         .next()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(cfg.batch)
+                        .ok_or_else(|| "--batch needs a positive u64".to_string())?
+                        .parse()
+                        .map_err(|_| "--batch needs a positive u64".to_string())?
                 }
                 "--out-dir" => {
-                    cfg.out_dir = PathBuf::from(args.next().expect("--out-dir needs a path"))
+                    cfg.out_dir = PathBuf::from(
+                        args.next()
+                            .ok_or_else(|| "--out-dir needs a path".to_string())?,
+                    )
                 }
-                "--javac" => cfg.javac = args.next().expect("--javac needs a path"),
+                "--javac" => {
+                    cfg.javac = args
+                        .next()
+                        .ok_or_else(|| "--javac needs a path".to_string())?
+                }
                 "--jobs" => {
-                    let j: u32 = args.next().and_then(|v| v.parse().ok()).unwrap_or(1);
-                    assert_eq!(
-                        j, 1,
-                        "--jobs > 1 is not implemented in v1 (single-threaded batched)"
-                    );
+                    let j: u32 = args
+                        .next()
+                        .ok_or_else(|| "--jobs needs 1".to_string())?
+                        .parse()
+                        .map_err(|_| "--jobs needs 1".to_string())?;
+                    if j != 1 {
+                        return Err(
+                            "--jobs > 1 is not implemented (single-threaded batched)".to_string()
+                        );
+                    }
                 }
                 "--keep-going" => cfg.keep_going = true,
                 "--dump-sources" => cfg.dump_sources = true,
                 "--selftest" => cfg.selftest = true,
                 "--verify-worker" => cfg.verify_worker = true,
                 "--verify-observer" => cfg.verify_observer = true,
-                "-h" | "--help" => {
-                    println!(
-                        "usage: fuzz [<seed>] [<count>] [--seed N] [--count N] [--batch N] \
-                         [--keep-going] [--out-dir DIR] [--jobs 1] [--dump-sources] \
-                         [--selftest] [--verify-worker] [--verify-observer] [--javac PATH]\n\
-                         \n  <seed> / --seed  pin the seed; OMIT for a fresh random seed each run\
-                         \n                   (printed so a finding reproduces with `make fuzz SEED=<n>`)\
-                         \n  --batch N        outer generated batch size; expectations partition each batch\
-                         \n                   into one or more javac tasks\
-                         \n  --keep-going     don't stop at the first finding; enumerate distinct ones\
-                         \n  --selftest       always run live javac-task isolation and synthetic\
-                         \n                   outcome/minimizer checks\
-                         \n  --verify-worker  prove the in-memory javac worker == the javac CLI byte-for-byte\
-                          \n                   over <count> generated programs (run after any JDK bump)\
-                          \n  --verify-observer exercise return, throw, invalid-class, difference, and timeout paths"
-                    );
-                    std::process::exit(0);
-                }
+                "--verify-generator" => cfg.verify_generator = true,
+                "--verify-semantic" => cfg.verify_semantic = true,
+                "--verify-seed-windows" => cfg.verify_seed_windows = true,
+                "--census-seed" => cfg.census_seeds.push(
+                    args.next()
+                        .ok_or_else(|| "--census-seed needs a u64".to_string())?
+                        .parse()
+                        .map_err(|_| "--census-seed needs a u64".to_string())?,
+                ),
                 s if s.starts_with('-') => {
-                    eprintln!("fuzz: unknown flag {s}");
-                    std::process::exit(2);
+                    return Err(format!("unknown flag {s}"));
                 }
                 s => {
-                    let v: u64 = s.parse().unwrap_or_else(|_| {
-                        eprintln!("fuzz: bad positional {s}");
-                        std::process::exit(2)
-                    });
+                    let v: u64 = s.parse().map_err(|_| format!("bad positional {s}"))?;
                     if positional == 0 {
                         cfg.seed = v;
                         cfg.seed_set = true;
                     } else if positional == 1 {
                         cfg.count = v;
+                    } else {
+                        return Err(format!("unexpected positional {s}"));
                     }
                     positional += 1;
                 }
             }
         }
-        cfg
+        if cfg.count == 0 {
+            return Err("count must be positive".to_string());
+        }
+        if cfg.batch == 0 {
+            return Err("batch must be positive".to_string());
+        }
+        let operation_modes = u8::from(cfg.dump_sources)
+            + u8::from(cfg.selftest)
+            + u8::from(cfg.verify_worker)
+            + u8::from(cfg.verify_observer)
+            + u8::from(cfg.verify_generator)
+            + u8::from(cfg.verify_semantic)
+            + u8::from(cfg.verify_seed_windows);
+        if operation_modes > 1 {
+            return Err("fuzzer operation modes are mutually exclusive".to_string());
+        }
+        if cfg.verify_generator || cfg.verify_semantic {
+            cfg.keep_going = true;
+        }
+        if cfg.verify_semantic {
+            cfg.seed = 0;
+            cfg.seed_set = true;
+            cfg.count = 0;
+        }
+        if cfg.verify_seed_windows && cfg.census_seeds.len() < 2 {
+            return Err(
+                "--verify-seed-windows needs at least two --census-seed values".to_string(),
+            );
+        }
+        if !cfg.verify_seed_windows && !cfg.census_seeds.is_empty() {
+            return Err("--census-seed requires --verify-seed-windows".to_string());
+        }
+        Ok(cfg)
     }
+}
+
+fn print_help() {
+    println!(
+        "usage: fuzz [<seed>] [<count>] [--seed N] [--count N] [--batch N] \
+         [--keep-going] [--out-dir DIR] [--jobs 1] [--dump-sources] \
+         [--selftest] [--verify-worker] [--verify-observer] [--verify-generator] \
+         [--verify-semantic] \
+         [--verify-seed-windows --census-seed N ...] \
+         [--javac PATH]\n\
+         \n  <seed> / --seed  pin the seed; OMIT for a fresh random seed each run\
+         \n                   (printed so a finding reproduces with `make fuzz SEED=<n>`)\
+         \n  --batch N        outer generated batch size; case policies partition each batch\
+         \n                   into one or more javac tasks\
+         \n  --keep-going     don't stop at the first finding; enumerate distinct ones\
+         \n  --selftest       always run live javac-task isolation and synthetic\
+         \n                   outcome/minimizer checks\
+         \n  --verify-worker  prove the in-memory javac worker == the javac CLI byte-for-byte\
+         \n                   over <count> generated programs (run after any JDK bump)\
+         \n  --verify-observer exercise return, throw, invalid-class, difference, and timeout paths\
+         \n  --verify-generator require the fixed random corpus and feature coverage\
+         \n  --verify-semantic require both witnesses for every semantic interaction key\
+         \n  --verify-seed-windows reject overlapping <count>-case census seed windows"
+    );
 }
 
 fn main() {
@@ -190,6 +276,22 @@ fn main() {
     }
     if cfg.verify_observer {
         std::process::exit(verify::verify_observer(&cfg));
+    }
+    if cfg.verify_seed_windows {
+        match generate::verify_seed_windows(&cfg.census_seeds, cfg.count) {
+            Ok(()) => {
+                println!(
+                    "census seed windows: {} seeds x {} cases are disjoint",
+                    cfg.census_seeds.len(),
+                    cfg.count
+                );
+                return;
+            }
+            Err(detail) => {
+                eprintln!("fuzz: census seed windows overlap: {detail}");
+                std::process::exit(1);
+            }
+        }
     }
 
     // Randomize only after deterministic dump/selftest modes have taken the fixed
@@ -261,6 +363,10 @@ fn dump_sources(cfg: &Config) {
     };
     for k in 0..cfg.count {
         let prog = g.gen_prog(k);
+        if let Err(error) = validate::validate(&prog) {
+            eprintln!("fuzz: generator model validation failure at case {k}: {error}");
+            std::process::exit(2);
+        }
         println!("// ===== {} =====", prog.name.class);
         print!("{}", render(&prog));
     }
@@ -270,7 +376,52 @@ fn dump_sources(cfg: &Config) {
 mod tests {
     use std::cell::Cell;
 
-    use super::run_selftests_with;
+    use super::{Config, run_selftests_with};
+
+    fn parse(args: &[&str]) -> Result<Config, String> {
+        Config::from_iter(args.iter().map(|arg| (*arg).to_string()))
+    }
+
+    #[test]
+    fn numeric_controls_are_positive_and_operation_modes_are_exclusive() {
+        assert!(parse(&["--count", "0"]).is_err());
+        assert!(parse(&["--batch", "0"]).is_err());
+        assert!(parse(&["--count", "bad"]).is_err());
+        assert!(parse(&["--batch", "bad"]).is_err());
+        assert!(parse(&["--count"]).is_err());
+        assert!(parse(&["--verify-worker", "--verify-generator"]).is_err());
+        assert!(parse(&["--verify-generator", "--verify-semantic"]).is_err());
+        assert!(parse(&["--verify-observer", "--verify-generator"]).is_err());
+        assert!(parse(&["--selftest", "--verify-generator"]).is_err());
+        assert!(parse(&["--verify-seed-windows"]).is_err());
+        assert!(parse(&["--census-seed", "1"]).is_err());
+        assert!(
+            parse(&[
+                "--verify-seed-windows",
+                "--census-seed",
+                "1",
+                "--census-seed",
+                "2",
+            ])
+            .is_ok()
+        );
+        let cfg = parse(&["--seed", "7", "--count", "11", "--batch", "3"]).unwrap();
+        assert_eq!((cfg.seed, cfg.count, cfg.batch), (7, 11, 3));
+    }
+
+    #[test]
+    fn generator_verification_always_visits_the_complete_corpus() {
+        let cfg = parse(&["--verify-generator"]).unwrap();
+        assert!(cfg.verify_generator);
+        assert!(!cfg.verify_semantic);
+        assert!(cfg.keep_going);
+
+        let cfg = parse(&["--verify-semantic"]).unwrap();
+        assert!(!cfg.verify_generator);
+        assert!(cfg.verify_semantic);
+        assert!(cfg.keep_going);
+        assert_eq!((cfg.seed, cfg.count), (0, 0));
+    }
 
     #[test]
     fn both_selftests_must_run_and_pass() {

@@ -51,7 +51,8 @@ uninstrumented, phase, and allocation passes.
 
 All deterministic tests run through the repository's Docker-backed Make targets.
 There is no sanctioned host acceptance run or direct host `cargo test`
-substitute; use `make test` for the complete pass/fail suite.
+substitute. Use `make test` for the usual loop and `make test-full` for the
+complete pass/fail suite.
 
 | Activity | Execution | Evidence |
 | --- | --- | --- |
@@ -59,7 +60,8 @@ substitute; use `make test` for the complete pass/fail suite.
 | Compare against host `javac` | Unsanctioned | None |
 | Run `make verify` | Docker | Cached, suitable for the inner loop |
 | Run `make correctness` | Docker | Fresh exact-byte fixture evidence |
-| Run `make test` | Docker | Complete deterministic pass/fail repository evidence; no timing claim |
+| Run `make test` | Docker | Usual fast validation with cached fixture evidence |
+| Run `make test-full` | Docker | Complete deterministic pass/fail repository evidence; no timing claim |
 | Run `make benchmark` | Docker | Controlled same-host performance and resource evidence only |
 | Run fuzzer and worker gates | Docker | Evidence for their documented contracts |
 

@@ -36,16 +36,26 @@ verification. Running `make verify` immediately afterward repeats that check.
 Do not diagnose compiler behavior from a cached mismatch until cache freshness is
 known. See [Fixtures and goldens](../tooling/fixtures-and-goldens.md).
 
-## Run the deterministic suite
+## Run the usual validation tier
 
 ```sh
 make test
 ```
 
-This runs every deterministic pass/fail check through Docker: Rust tests, fresh
-exact-byte fixtures, instrumentation equivalence, fuzzer infrastructure and
-fixed-seed smoke checks, and documentation validation. Use `make correctness` only
-for a narrower fresh fixture loop while developing.
+This runs formatting, workspace tests, and cached exact-fixture verification
+through Docker. It is designed for the usual development loop, but its golden
+cache can be stale.
+
+Before completing a change, run the full deterministic suite:
+
+```sh
+make test-full
+```
+
+The full tier adds fresh exact-byte fixtures, instrumentation equivalence, fuzzer
+infrastructure, strict generator and semantic verification, the fixed multi-seed
+census, and documentation validation. Use `make correctness` for a narrower fresh
+fixture loop while developing.
 
 Use the controlled benchmark only when authoritative timing is also needed:
 

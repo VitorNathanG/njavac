@@ -9,13 +9,17 @@
 #   make record      [FILE=..]                 # re-record goldens (after fixtures/JDK change), then verify
 #   make fmt                                    # format all Rust through the pinned Docker toolchain
 #   make fmt-check                              # verify Rust formatting without modifying the checkout
-#   make test                                  # every deterministic pass/fail repository check
+#   make test                                  # usual fast validation tier (cached fixtures)
+#   make test-full                             # complete deterministic repository gate
 #   make benchmark                             # controlled performance/resource report only
 #   make benchmark-help                        # benchmark modes, controls, and binary help
 #   make probe       FILE=Probe.java           # disassemble a probe with the configured javac (javap -v -p)
 #   make src-diff    FILE=Probe.java           # diff BOTH compilers on one source (byte + classdiff + javap)
 #   make diff        A=a.class B=b.class       # structural class-file diff, in-container
 #   make fuzz        [SEED=n] [COUNT=n]        # differential fuzz; outer batches partition into javac tasks
+#   make fuzz-generator-verify                   # fixed strict random validity/coverage gate
+#   make fuzz-semantic-verify                    # exhaustive accepted primitive interaction gate
+#   make fuzz-census                            # fixed multi-seed 100,000-case differential gate
 #   make fuzz-verify [COUNT=n]                 # compare partitioned worker and configured CLI tasks
 #   make fuzz-selftest                         # exercise task isolation and outcome/minimizer plumbing
 #   make fuzz-observe-verify                   # exercise the persistent execution observer
@@ -56,6 +60,16 @@ SEED      ?=
 COUNT     ?= 5000
 BATCH     ?=
 FUZZFLAGS ?=
+FUZZ_UID  := $(shell id -u)
+FUZZ_GID  := $(shell id -g)
+override FUZZ_GENERATOR_SEED := 9741
+override FUZZ_GENERATOR_COUNT := 25000
+override FUZZ_SEMANTIC_SCHEDULE := accepted-semantic-core
+override FUZZ_SEMANTIC_KEY_COUNT := 1248
+override FUZZ_SEMANTIC_WITNESS_COUNT := 2496
+override FUZZ_SEMANTIC_FINGERPRINT := f6a9f50ac885845dada88b780abce54ae69cf71c64045681a8f142b55ff6fc94
+override FUZZ_CENSUS_SEEDS := 12826305803857784721 0 20260728 7640891576956012809
+override FUZZ_CENSUS_COUNT_PER_SEED := 25000
 DOCS_IMAGE ?= njavac-docs:mdbook-0.5.4
 DOCS_PORT  ?= 3000
 DOCS_UID   := $(shell id -u)
@@ -63,7 +77,7 @@ DOCS_GID   := $(shell id -g)
 RUST_UID   := $(shell id -u)
 RUST_GID   := $(shell id -g)
 
-.PHONY: help test image reference-image fuzz-image rust-toolchain-image fmt fmt-check benchmark-help probe src-diff verify correctness record benchmark diff fuzz fuzz-verify fuzz-selftest fuzz-observe-verify docs-image docs docs-build docs-check
+.PHONY: help test test-full image reference-image fuzz-image rust-toolchain-image fmt fmt-check benchmark-help probe src-diff verify correctness record benchmark diff fuzz fuzz-generator-verify fuzz-semantic-verify fuzz-census fuzz-verify fuzz-selftest fuzz-observe-verify docs-image docs docs-build docs-check
 
 help:  ## show this help
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | sed -E 's/:.*## /\t/' | sort
@@ -91,20 +105,21 @@ fmt: rust-toolchain-image  ## format all Rust with the pinned Docker toolchain
 fmt-check:  ## verify Rust formatting with the pinned Docker toolchain
 	docker build --target rust-format-check .
 
-test: fmt-check image fuzz-image docs-check  ## run every deterministic pass/fail repository check
+test: verify  ## run the usual fast validation tier with cached fixtures
 	docker build --target test .
+
+test-full: test fuzz-image fuzz-generator-verify fuzz-semantic-verify fuzz-census docs-check  ## run every deterministic pass/fail repository check
 	docker run --rm $(IMAGE) --no-performance
 	docker run --rm $(IMAGE) --verify-instrumentation
-	docker run --rm $(FUZZ_IMAGE) --seed 0 --selftest --out-dir /tmp/fuzz-selftest
-	docker run --rm $(FUZZ_IMAGE) --verify-observer
-	docker run --rm $(FUZZ_IMAGE) --seed 1 --count 257 --batch 64 --verify-worker --out-dir /tmp/fuzz-worker
-	docker run --rm $(FUZZ_IMAGE) --seed 1 --count 257 --batch 64 --out-dir /tmp/fuzz-smoke
+	docker run --rm --user "$(FUZZ_UID):$(FUZZ_GID)" $(FUZZ_IMAGE) --seed 0 --selftest --out-dir /tmp/fuzz-selftest
+	docker run --rm --user "$(FUZZ_UID):$(FUZZ_GID)" $(FUZZ_IMAGE) --verify-observer
+	docker run --rm --user "$(FUZZ_UID):$(FUZZ_GID)" $(FUZZ_IMAGE) --seed 1 --count 257 --batch 64 --verify-worker --out-dir /tmp/fuzz-worker
 
 benchmark-help: image  ## show benchmark modes, Make controls, and in-image binary help
 	@printf '%s\n' \
 	  'make benchmark' \
 	  '  controlled performance/resource JSON report only' \
-	  '  use make test or make correctness for pass/fail correctness' \
+	  '  use make test-full or make correctness for pass/fail correctness' \
 	  '' \
 	  'Make controls (effective values):' \
 	  '  BENCH_CPU=$(BENCH_CPU)  BENCH_MEM=$(BENCH_MEM)' \
@@ -173,18 +188,57 @@ diff: image  ## structural class-file diff in-container: make diff A=x.class B=y
 	docker run --rm -v "$(CURDIR):/w" -w /w --entrypoint classdiff $(IMAGE) $(A) $(B)
 
 fuzz: fuzz-image  ## fuzz in outer batches partitioned into javac tasks: make fuzz [SEED=n] [COUNT=n] [BATCH=n]
-	docker run --rm -v "$(CURDIR)/fuzz-out:/work/fuzz-out" $(FUZZ_IMAGE) \
+	@mkdir -p "$(CURDIR)/fuzz-out"
+	docker run --rm --user "$(FUZZ_UID):$(FUZZ_GID)" -v "$(CURDIR)/fuzz-out:/work/fuzz-out" $(FUZZ_IMAGE) \
 	  $(if $(SEED),--seed $(SEED),) --count $(COUNT) $(if $(BATCH),--batch $(BATCH),) $(FUZZFLAGS)
 
+fuzz-generator-verify: fuzz-image  ## require fixed random generator validity and feature coverage
+	@mkdir -p "$(CURDIR)/fuzz-out"
+	docker run --rm --user "$(FUZZ_UID):$(FUZZ_GID)" \
+	  -v "$(CURDIR)/fuzz-out:/work/fuzz-out" $(FUZZ_IMAGE) \
+	  --seed $(FUZZ_GENERATOR_SEED) --count $(FUZZ_GENERATOR_COUNT) \
+	  --verify-generator --out-dir /work/fuzz-out/generator-verify
+
+fuzz-semantic-verify: fuzz-image  ## require every accepted primitive semantic interaction
+	@mkdir -p "$(CURDIR)/fuzz-out"
+	docker run --rm --user "$(FUZZ_UID):$(FUZZ_GID)" \
+	  --env FUZZ_SEMANTIC_SCHEDULE=$(FUZZ_SEMANTIC_SCHEDULE) \
+	  --env FUZZ_SEMANTIC_KEY_COUNT=$(FUZZ_SEMANTIC_KEY_COUNT) \
+	  --env FUZZ_SEMANTIC_WITNESS_COUNT=$(FUZZ_SEMANTIC_WITNESS_COUNT) \
+	  --env FUZZ_SEMANTIC_FINGERPRINT=$(FUZZ_SEMANTIC_FINGERPRINT) \
+	  -v "$(CURDIR)/fuzz-out:/work/fuzz-out" $(FUZZ_IMAGE) \
+	  --seed 0 --verify-semantic --out-dir /work/fuzz-out/semantic-verify
+
+fuzz-census: fuzz-image  ## run the permanent fixed multi-seed 100,000-case differential gate
+	docker run --rm --user "$(FUZZ_UID):$(FUZZ_GID)" $(FUZZ_IMAGE) --count $(FUZZ_CENSUS_COUNT_PER_SEED) \
+	  --verify-seed-windows $(foreach seed,$(FUZZ_CENSUS_SEEDS),--census-seed $(seed))
+	@mkdir -p "$(CURDIR)/fuzz-out/census"
+	@status=0; \
+	for seed in $(FUZZ_CENSUS_SEEDS); do \
+	  printf '\n=== fuzz census seed %s (%s cases) ===\n' "$$seed" "$(FUZZ_CENSUS_COUNT_PER_SEED)"; \
+	  rc=0; \
+	  docker run --rm --user "$(FUZZ_UID):$(FUZZ_GID)" \
+	    --mount type=bind,source="$(CURDIR)/fuzz-out/census",target=/work/fuzz-census \
+	    $(FUZZ_IMAGE) \
+	    --seed "$$seed" --count $(FUZZ_CENSUS_COUNT_PER_SEED) --keep-going \
+	    --out-dir "/work/fuzz-census/seed-$$seed" || rc=$$?; \
+	  if [ "$$rc" -eq 2 ]; then status=2; \
+	  elif [ "$$rc" -ne 0 ] && [ "$$status" -eq 0 ]; then status=1; fi; \
+	done; \
+	exit $$status
+
 fuzz-verify: fuzz-image  ## compare matching partitioned javac worker and CLI tasks: make fuzz-verify [COUNT=n]
-	docker run --rm -v "$(CURDIR)/fuzz-out:/work/fuzz-out" $(FUZZ_IMAGE) \
+	@mkdir -p "$(CURDIR)/fuzz-out"
+	docker run --rm --user "$(FUZZ_UID):$(FUZZ_GID)" -v "$(CURDIR)/fuzz-out:/work/fuzz-out" $(FUZZ_IMAGE) \
 	  $(if $(SEED),--seed $(SEED),) --count $(COUNT) $(if $(BATCH),--batch $(BATCH),) --verify-worker
 
 fuzz-selftest: fuzz-image  ## exercise javac task isolation and synthetic outcome/minimizer plumbing
-	docker run --rm -v "$(CURDIR)/fuzz-out:/work/fuzz-out" $(FUZZ_IMAGE) --selftest
+	@mkdir -p "$(CURDIR)/fuzz-out"
+	docker run --rm --user "$(FUZZ_UID):$(FUZZ_GID)" -v "$(CURDIR)/fuzz-out:/work/fuzz-out" $(FUZZ_IMAGE) --selftest
 
 fuzz-observe-verify: fuzz-image  ## exercise the persistent JVM observer and its timeout restart
-	docker run --rm -v "$(CURDIR)/fuzz-out:/work/fuzz-out" $(FUZZ_IMAGE) --verify-observer
+	@mkdir -p "$(CURDIR)/fuzz-out"
+	docker run --rm --user "$(FUZZ_UID):$(FUZZ_GID)" -v "$(CURDIR)/fuzz-out:/work/fuzz-out" $(FUZZ_IMAGE) --verify-observer
 
 docs-image:  ## build the pinned mdBook + Mermaid documentation image
 	docker build -f docs/Dockerfile -t $(DOCS_IMAGE) .

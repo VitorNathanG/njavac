@@ -3,7 +3,7 @@ use std::any::Any;
 use njavac::diagnostic::{CompileResult, Diagnostic, DiagnosticCode, ErrorKind};
 use njavac::span::Span;
 
-use crate::model::CaseExpectation;
+use crate::model::CasePolicy;
 
 /// The complete result of invoking njavac on one generated source.
 pub(super) enum NjavacOutcome {
@@ -61,22 +61,22 @@ pub(super) fn selftest_outcome_capture() -> Result<(), String> {
         ))
     });
     if !matches!(
-        classify(CaseExpectation::Accepted, Some(&[]), unsupported),
-        ByteOutcome::NjavacUnsupported(_)
+        classify(CasePolicy::CurrentAcceptance, Some(&[]), unsupported),
+        ByteOutcome::CurrentUnsupported(_)
     ) {
         return Err("unsupported diagnostic was misclassified".to_string());
     }
 
     let syntax = capture_outcome(|| Err(Diagnostic::parse(Span::empty(0), "selftest syntax")));
     if !matches!(
-        classify(CaseExpectation::Accepted, Some(&[]), syntax),
+        classify(CasePolicy::CurrentAcceptance, Some(&[]), syntax),
         ByteOutcome::NjavacSyntaxError(_)
     ) {
         return Err("syntax diagnostic was not classified as an invalid rejection".to_string());
     }
 
     let panic = capture_outcome(|| panic!("selftest injected invariant panic"));
-    match classify(CaseExpectation::Accepted, Some(&[]), panic) {
+    match classify(CasePolicy::CurrentAcceptance, Some(&[]), panic) {
         ByteOutcome::NjavacInternalPanic(detail)
             if detail == "selftest injected invariant panic" => {}
         ByteOutcome::NjavacInternalPanic(detail) => {
@@ -90,23 +90,49 @@ pub(super) fn selftest_outcome_capture() -> Result<(), String> {
 /// Exact-byte result after applying javac-first oracle precedence.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum ByteOutcome<'a> {
-    GeneratorInvalid,
-    NjavacUnsupported(Diagnostic),
+    CurrentReferenceRejected,
+    CurrentUnsupported(Diagnostic),
     NjavacSyntaxError(Diagnostic),
     NjavacInternalPanic(String),
     Identical,
     Divergent { javac: &'a [u8], njavac: Vec<u8> },
-    ExpectedRejection(ExpectedRejectionOutcome),
+    ExpectedUnsupported(ExpectedUnsupportedOutcome),
+    ReferenceNegative(ReferenceNegativeOutcome),
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum ExpectedRejectionOutcome {
+pub(super) enum ExpectedUnsupportedOutcome {
     Pass,
-    Failure(ExpectedRejectionFailure),
+    Failure(ExpectedUnsupportedFailure),
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum ExpectedRejectionFailure {
+pub(super) enum ExpectedUnsupportedFailure {
+    ReferenceRejected {
+        expected: DiagnosticCode,
+    },
+    NjavacAccepted {
+        expected: DiagnosticCode,
+        byte_len: usize,
+    },
+    DiagnosticMismatch {
+        expected: DiagnosticCode,
+        actual: Diagnostic,
+    },
+    InternalPanic {
+        expected: DiagnosticCode,
+        detail: String,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ReferenceNegativeOutcome {
+    Pass,
+    Failure(ReferenceNegativeFailure),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ReferenceNegativeFailure {
     JavacAccepted {
         expected: DiagnosticCode,
     },
@@ -124,58 +150,95 @@ pub(super) enum ExpectedRejectionFailure {
     },
 }
 
-/// Apply the case's declared reference/candidate expectation before any physical
-/// byte comparison. Accepted cases preserve javac-first invalid-input precedence;
-/// rejected cases require javac rejection plus one exact structured diagnostic.
+/// Apply the case's complete reference/candidate policy before any physical byte
+/// comparison. Class presence is the reference acceptance signal after task-level
+/// infrastructure failures have already been removed by the caller.
 pub(super) fn classify<'a>(
-    expectation: CaseExpectation,
+    policy: CasePolicy,
     javac: Option<&'a [u8]>,
     njavac: NjavacOutcome,
 ) -> ByteOutcome<'a> {
-    if let CaseExpectation::RejectedWith(expected) = expectation {
-        if javac.is_some() {
-            return ByteOutcome::ExpectedRejection(ExpectedRejectionOutcome::Failure(
-                ExpectedRejectionFailure::JavacAccepted { expected },
-            ));
+    match policy {
+        CasePolicy::CurrentAcceptance => {
+            let Some(javac) = javac else {
+                return ByteOutcome::CurrentReferenceRejected;
+            };
+            match njavac {
+                NjavacOutcome::Unsupported(diagnostic) => {
+                    ByteOutcome::CurrentUnsupported(diagnostic)
+                }
+                NjavacOutcome::SyntaxError(diagnostic) => {
+                    ByteOutcome::NjavacSyntaxError(diagnostic)
+                }
+                NjavacOutcome::InternalPanic(detail) => ByteOutcome::NjavacInternalPanic(detail),
+                NjavacOutcome::Accepted(bytes) if javac == bytes => ByteOutcome::Identical,
+                NjavacOutcome::Accepted(bytes) => ByteOutcome::Divergent {
+                    javac,
+                    njavac: bytes,
+                },
+            }
         }
-        return match njavac {
-            NjavacOutcome::Unsupported(diagnostic) | NjavacOutcome::SyntaxError(diagnostic)
-                if diagnostic.code == expected =>
-            {
-                ByteOutcome::ExpectedRejection(ExpectedRejectionOutcome::Pass)
+        CasePolicy::ExpectedUnsupported { code: expected } => {
+            debug_assert_eq!(expected.kind(), ErrorKind::Unsupported);
+            if javac.is_none() {
+                return ByteOutcome::ExpectedUnsupported(ExpectedUnsupportedOutcome::Failure(
+                    ExpectedUnsupportedFailure::ReferenceRejected { expected },
+                ));
             }
-            NjavacOutcome::Unsupported(actual) | NjavacOutcome::SyntaxError(actual) => {
-                ByteOutcome::ExpectedRejection(ExpectedRejectionOutcome::Failure(
-                    ExpectedRejectionFailure::DiagnosticMismatch { expected, actual },
-                ))
+            let outcome =
+                match njavac {
+                    NjavacOutcome::Unsupported(diagnostic) if diagnostic.code == expected => {
+                        ExpectedUnsupportedOutcome::Pass
+                    }
+                    NjavacOutcome::Unsupported(actual) | NjavacOutcome::SyntaxError(actual) => {
+                        ExpectedUnsupportedOutcome::Failure(
+                            ExpectedUnsupportedFailure::DiagnosticMismatch { expected, actual },
+                        )
+                    }
+                    NjavacOutcome::Accepted(bytes) => ExpectedUnsupportedOutcome::Failure(
+                        ExpectedUnsupportedFailure::NjavacAccepted {
+                            expected,
+                            byte_len: bytes.len(),
+                        },
+                    ),
+                    NjavacOutcome::InternalPanic(detail) => ExpectedUnsupportedOutcome::Failure(
+                        ExpectedUnsupportedFailure::InternalPanic { expected, detail },
+                    ),
+                };
+            ByteOutcome::ExpectedUnsupported(outcome)
+        }
+        CasePolicy::ReferenceNegative { code: expected } => {
+            if javac.is_some() {
+                return ByteOutcome::ReferenceNegative(ReferenceNegativeOutcome::Failure(
+                    ReferenceNegativeFailure::JavacAccepted { expected },
+                ));
             }
-            NjavacOutcome::Accepted(bytes) => ByteOutcome::ExpectedRejection(
-                ExpectedRejectionOutcome::Failure(ExpectedRejectionFailure::NjavacAccepted {
-                    expected,
-                    byte_len: bytes.len(),
-                }),
-            ),
-            NjavacOutcome::InternalPanic(detail) => {
-                ByteOutcome::ExpectedRejection(ExpectedRejectionOutcome::Failure(
-                    ExpectedRejectionFailure::InternalPanic { expected, detail },
-                ))
-            }
-        };
-    }
-
-    let Some(javac) = javac else {
-        return ByteOutcome::GeneratorInvalid;
-    };
-
-    match njavac {
-        NjavacOutcome::Unsupported(diagnostic) => ByteOutcome::NjavacUnsupported(diagnostic),
-        NjavacOutcome::SyntaxError(diagnostic) => ByteOutcome::NjavacSyntaxError(diagnostic),
-        NjavacOutcome::InternalPanic(detail) => ByteOutcome::NjavacInternalPanic(detail),
-        NjavacOutcome::Accepted(bytes) if javac == bytes => ByteOutcome::Identical,
-        NjavacOutcome::Accepted(bytes) => ByteOutcome::Divergent {
-            javac,
-            njavac: bytes,
-        },
+            let outcome = match njavac {
+                NjavacOutcome::Unsupported(diagnostic) | NjavacOutcome::SyntaxError(diagnostic)
+                    if diagnostic.code == expected =>
+                {
+                    ReferenceNegativeOutcome::Pass
+                }
+                NjavacOutcome::Unsupported(actual) | NjavacOutcome::SyntaxError(actual) => {
+                    ReferenceNegativeOutcome::Failure(
+                        ReferenceNegativeFailure::DiagnosticMismatch { expected, actual },
+                    )
+                }
+                NjavacOutcome::Accepted(bytes) => {
+                    ReferenceNegativeOutcome::Failure(ReferenceNegativeFailure::NjavacAccepted {
+                        expected,
+                        byte_len: bytes.len(),
+                    })
+                }
+                NjavacOutcome::InternalPanic(detail) => {
+                    ReferenceNegativeOutcome::Failure(ReferenceNegativeFailure::InternalPanic {
+                        expected,
+                        detail,
+                    })
+                }
+            };
+            ByteOutcome::ReferenceNegative(outcome)
+        }
     }
 }
 
@@ -188,18 +251,18 @@ mod tests {
     }
 
     #[test]
-    fn accepted_expectation_retains_javac_first_classification() {
+    fn current_acceptance_is_strict_and_preserves_byte_outcomes() {
         assert!(matches!(
             classify(
-                CaseExpectation::Accepted,
+                CasePolicy::CurrentAcceptance,
                 None,
                 NjavacOutcome::InternalPanic("ignored".to_string())
             ),
-            ByteOutcome::GeneratorInvalid
+            ByteOutcome::CurrentReferenceRejected
         ));
         assert!(matches!(
             classify(
-                CaseExpectation::Accepted,
+                CasePolicy::CurrentAcceptance,
                 Some(&[1, 2]),
                 NjavacOutcome::Accepted(vec![1, 2])
             ),
@@ -207,7 +270,7 @@ mod tests {
         ));
         assert!(matches!(
             classify(
-                CaseExpectation::Accepted,
+                CasePolicy::CurrentAcceptance,
                 Some(&[1, 2]),
                 NjavacOutcome::Accepted(vec![1, 3])
             ),
@@ -215,15 +278,15 @@ mod tests {
         ));
         assert!(matches!(
             classify(
-                CaseExpectation::Accepted,
+                CasePolicy::CurrentAcceptance,
                 Some(&[]),
                 NjavacOutcome::Unsupported(diagnostic(DiagnosticCode::UnsupportedSyntax))
             ),
-            ByteOutcome::NjavacUnsupported(_)
+            ByteOutcome::CurrentUnsupported(_)
         ));
         assert!(matches!(
             classify(
-                CaseExpectation::Accepted,
+                CasePolicy::CurrentAcceptance,
                 Some(&[]),
                 NjavacOutcome::SyntaxError(diagnostic(DiagnosticCode::SemanticError))
             ),
@@ -231,7 +294,7 @@ mod tests {
         ));
         assert!(matches!(
             classify(
-                CaseExpectation::Accepted,
+                CasePolicy::CurrentAcceptance,
                 Some(&[]),
                 NjavacOutcome::InternalPanic("boom".to_string())
             ),
@@ -240,8 +303,10 @@ mod tests {
     }
 
     #[test]
-    fn expected_rejection_uses_javac_acceptance_precedence() {
-        let expectation = CaseExpectation::RejectedWith(DiagnosticCode::SemanticError);
+    fn reference_negative_uses_javac_acceptance_precedence() {
+        let policy = CasePolicy::ReferenceNegative {
+            code: DiagnosticCode::SemanticError,
+        };
         let candidates = [
             NjavacOutcome::Accepted(Vec::new()),
             NjavacOutcome::SyntaxError(diagnostic(DiagnosticCode::SemanticError)),
@@ -250,9 +315,9 @@ mod tests {
         ];
         for candidate in candidates {
             assert_eq!(
-                classify(expectation, Some(&[]), candidate),
-                ByteOutcome::ExpectedRejection(ExpectedRejectionOutcome::Failure(
-                    ExpectedRejectionFailure::JavacAccepted {
+                classify(policy, Some(&[]), candidate),
+                ByteOutcome::ReferenceNegative(ReferenceNegativeOutcome::Failure(
+                    ReferenceNegativeFailure::JavacAccepted {
                         expected: DiagnosticCode::SemanticError,
                     }
                 ))
@@ -261,22 +326,26 @@ mod tests {
     }
 
     #[test]
-    fn expected_rejection_matches_exact_codes_across_diagnostic_kinds() {
+    fn policies_match_only_their_exact_diagnostic_codes() {
         assert!(matches!(
             classify(
-                CaseExpectation::RejectedWith(DiagnosticCode::SemanticError),
+                CasePolicy::ReferenceNegative {
+                    code: DiagnosticCode::SemanticError
+                },
                 None,
                 NjavacOutcome::SyntaxError(diagnostic(DiagnosticCode::SemanticError))
             ),
-            ByteOutcome::ExpectedRejection(ExpectedRejectionOutcome::Pass)
+            ByteOutcome::ReferenceNegative(ReferenceNegativeOutcome::Pass)
         ));
         assert!(matches!(
             classify(
-                CaseExpectation::RejectedWith(DiagnosticCode::UnsupportedSyntax),
-                None,
+                CasePolicy::ExpectedUnsupported {
+                    code: DiagnosticCode::UnsupportedSyntax
+                },
+                Some(&[]),
                 NjavacOutcome::Unsupported(diagnostic(DiagnosticCode::UnsupportedSyntax))
             ),
-            ByteOutcome::ExpectedRejection(ExpectedRejectionOutcome::Pass)
+            ByteOutcome::ExpectedUnsupported(ExpectedUnsupportedOutcome::Pass)
         ));
 
         for actual in [
@@ -292,44 +361,136 @@ mod tests {
             };
             assert!(matches!(
                 classify(
-                    CaseExpectation::RejectedWith(DiagnosticCode::SemanticError),
+                    CasePolicy::ReferenceNegative {
+                        code: DiagnosticCode::SemanticError
+                    },
                     None,
                     outcome
                 ),
-                ByteOutcome::ExpectedRejection(ExpectedRejectionOutcome::Failure(
-                    ExpectedRejectionFailure::DiagnosticMismatch { actual: diagnostic, .. }
+                ByteOutcome::ReferenceNegative(ReferenceNegativeOutcome::Failure(
+                    ReferenceNegativeFailure::DiagnosticMismatch { actual: diagnostic, .. }
                 )) if diagnostic.code == actual
             ));
         }
     }
 
     #[test]
-    fn expected_rejection_preserves_candidate_bytes_and_panics() {
+    fn expected_unsupported_preserves_candidate_bytes_and_panics() {
         assert_eq!(
             classify(
-                CaseExpectation::RejectedWith(DiagnosticCode::SemanticError),
-                None,
+                CasePolicy::ExpectedUnsupported {
+                    code: DiagnosticCode::UnsupportedSemantic
+                },
+                Some(&[]),
                 NjavacOutcome::Accepted(vec![1, 2, 3])
             ),
-            ByteOutcome::ExpectedRejection(ExpectedRejectionOutcome::Failure(
-                ExpectedRejectionFailure::NjavacAccepted {
-                    expected: DiagnosticCode::SemanticError,
+            ByteOutcome::ExpectedUnsupported(ExpectedUnsupportedOutcome::Failure(
+                ExpectedUnsupportedFailure::NjavacAccepted {
+                    expected: DiagnosticCode::UnsupportedSemantic,
                     byte_len: 3,
                 }
             ))
         );
         assert_eq!(
             classify(
-                CaseExpectation::RejectedWith(DiagnosticCode::SemanticError),
-                None,
+                CasePolicy::ExpectedUnsupported {
+                    code: DiagnosticCode::UnsupportedSemantic
+                },
+                Some(&[]),
                 NjavacOutcome::InternalPanic("boom".to_string())
             ),
-            ByteOutcome::ExpectedRejection(ExpectedRejectionOutcome::Failure(
-                ExpectedRejectionFailure::InternalPanic {
-                    expected: DiagnosticCode::SemanticError,
+            ByteOutcome::ExpectedUnsupported(ExpectedUnsupportedOutcome::Failure(
+                ExpectedUnsupportedFailure::InternalPanic {
+                    expected: DiagnosticCode::UnsupportedSemantic,
                     detail: "boom".to_string(),
                 }
             ))
         );
+    }
+
+    #[derive(Clone, Copy)]
+    enum CandidateKind {
+        Accepted,
+        Diagnostic,
+        Panic,
+    }
+
+    fn candidate(kind: CandidateKind, code: DiagnosticCode) -> NjavacOutcome {
+        match kind {
+            CandidateKind::Accepted => NjavacOutcome::Accepted(vec![1]),
+            CandidateKind::Diagnostic if code.kind() == ErrorKind::Unsupported => {
+                NjavacOutcome::Unsupported(diagnostic(code))
+            }
+            CandidateKind::Diagnostic => NjavacOutcome::SyntaxError(diagnostic(code)),
+            CandidateKind::Panic => NjavacOutcome::InternalPanic("boom".to_string()),
+        }
+    }
+
+    #[test]
+    fn policy_reference_candidate_matrix_is_exhaustive() {
+        let policies = [
+            (CasePolicy::CurrentAcceptance, DiagnosticCode::SemanticError),
+            (
+                CasePolicy::ExpectedUnsupported {
+                    code: DiagnosticCode::UnsupportedSemantic,
+                },
+                DiagnosticCode::UnsupportedSemantic,
+            ),
+            (
+                CasePolicy::ReferenceNegative {
+                    code: DiagnosticCode::SemanticError,
+                },
+                DiagnosticCode::SemanticError,
+            ),
+        ];
+        for (policy, code) in policies {
+            for reference_accepted in [false, true] {
+                for candidate_kind in [
+                    CandidateKind::Accepted,
+                    CandidateKind::Diagnostic,
+                    CandidateKind::Panic,
+                ] {
+                    let reference = reference_accepted.then_some(&[][..]);
+                    let outcome = classify(policy, reference, candidate(candidate_kind, code));
+                    let passes = matches!(
+                        (&outcome, policy, reference_accepted, candidate_kind),
+                        (
+                            ByteOutcome::Identical | ByteOutcome::Divergent { .. },
+                            CasePolicy::CurrentAcceptance,
+                            true,
+                            CandidateKind::Accepted
+                        ) | (
+                            ByteOutcome::ExpectedUnsupported(ExpectedUnsupportedOutcome::Pass),
+                            CasePolicy::ExpectedUnsupported { .. },
+                            true,
+                            CandidateKind::Diagnostic
+                        ) | (
+                            ByteOutcome::ReferenceNegative(ReferenceNegativeOutcome::Pass),
+                            CasePolicy::ReferenceNegative { .. },
+                            false,
+                            CandidateKind::Diagnostic
+                        )
+                    );
+                    assert_eq!(
+                        passes,
+                        matches!(
+                            (policy, reference_accepted, candidate_kind),
+                            (CasePolicy::CurrentAcceptance, true, CandidateKind::Accepted)
+                                | (
+                                    CasePolicy::ExpectedUnsupported { .. },
+                                    true,
+                                    CandidateKind::Diagnostic
+                                )
+                                | (
+                                    CasePolicy::ReferenceNegative { .. },
+                                    false,
+                                    CandidateKind::Diagnostic
+                                )
+                        ),
+                        "unexpected matrix result: {outcome:?}"
+                    );
+                }
+            }
+        }
     }
 }

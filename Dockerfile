@@ -64,6 +64,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 # ---- Deterministic workspace unit and integration tests ---------------------
 FROM rust-build AS test
+COPY fixtures ./fixtures
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo test --locked --workspace --lib --bins --tests

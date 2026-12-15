@@ -2,10 +2,11 @@ use std::path::{Path, PathBuf};
 
 use crate::Config;
 use crate::generate::{Gen, Rng};
-use crate::javac::{reset_dir, run_javac_one};
-use crate::model::{FExpr, FStmt, Ident, PrintArg, Prog};
+use crate::javac::{JavacOutcome, reset_dir, run_javac_one};
+use crate::model::{FExpr, FExprKind, FStmt, Ident, IfArm, IfStmt, PrintArg, Prog};
 use crate::oracle::{njavac_compile, selftest_outcome_capture};
 use crate::render::render;
+use crate::validate::validate;
 
 pub(super) struct MinHarness {
     javac: String,
@@ -22,34 +23,53 @@ struct AcceptedCompilation {
 }
 
 impl MinHarness {
-    pub(super) fn new(javac: &str, seed: u64) -> Self {
+    pub(super) fn new(javac: &str, seed: u64) -> Result<Self, String> {
         let dir = std::env::temp_dir().join(format!("njavac-fuzz-min-{seed}"));
-        reset_dir(&dir);
-        MinHarness {
+        reset_dir(&dir).map_err(|error| error.to_string())?;
+        Ok(MinHarness {
             javac: javac.to_string(),
             dir,
             spawns: 0,
             cap: 800,
-        }
+        })
     }
 
     /// Compile a program with both compilers under its own fixed name.
-    fn compile_accepted(&mut self, prog: &Prog) -> Option<AcceptedCompilation> {
+    fn compile_accepted(&mut self, prog: &Prog) -> Result<Option<AcceptedCompilation>, String> {
+        validate(prog).map_err(|error| format!("generator model validation failure: {error}"))?;
         let source = render(prog);
         let out = self.dir.join("out");
-        reset_dir(&out);
+        reset_dir(&out).map_err(|error| error.to_string())?;
         let srcfile = self.dir.join(&prog.name.java_file);
-        std::fs::write(&srcfile, &source).expect("write min source");
+        std::fs::write(&srcfile, &source).map_err(|error| {
+            format!(
+                "cannot write minimizer source {}: {error}",
+                srcfile.display()
+            )
+        })?;
         self.spawns += 1;
-        run_javac_one(&self.javac, &out, &srcfile);
-        let reference = std::fs::read(out.join(format!("{}.class", prog.name.class))).ok()?;
-        let candidate = njavac_compile(&source, &prog.name.source_arg).accepted_bytes()?;
-        Some(AcceptedCompilation {
+        match run_javac_one(&self.javac, &out, &srcfile) {
+            JavacOutcome::Accepted(()) => {}
+            JavacOutcome::Rejected(()) => return Ok(None),
+            JavacOutcome::InfrastructureFailure { error, .. } => return Err(error.to_string()),
+        }
+        let class_path = out.join(format!("{}.class", prog.name.class));
+        let reference = std::fs::read(&class_path).map_err(|error| {
+            format!(
+                "accepted minimizer javac task did not yield readable {}: {error}",
+                class_path.display()
+            )
+        })?;
+        let Some(candidate) = njavac_compile(&source, &prog.name.source_arg).accepted_bytes()
+        else {
+            return Ok(None);
+        };
+        Ok(Some(AcceptedCompilation {
             name: prog.name.clone(),
             source,
             reference,
             candidate,
-        })
+        }))
     }
 }
 
@@ -89,40 +109,28 @@ fn stmt_paren_reductions(stmt: &FStmt) -> Vec<FStmt> {
                 out.push(FStmt::Println(PrintArg::Expr(e)));
             }
         }
-        FStmt::If {
-            cond,
-            then_b,
-            else_b,
-        } => {
-            for e in expr_paren_reductions(cond) {
-                out.push(FStmt::If {
-                    cond: e,
-                    then_b: then_b.clone(),
-                    else_b: else_b.clone(),
-                });
+        FStmt::If(if_stmt) => {
+            for e in expr_paren_reductions(if_stmt.cond()) {
+                out.push(FStmt::If(IfStmt::new(
+                    e,
+                    if_stmt.then_arm().clone(),
+                    if_stmt.else_arm().cloned(),
+                )));
             }
-            for (i, child) in then_b.iter().enumerate() {
-                for reduced in stmt_paren_reductions(child) {
-                    let mut body = then_b.clone();
-                    body[i] = reduced;
-                    out.push(FStmt::If {
-                        cond: cond.clone(),
-                        then_b: body,
-                        else_b: else_b.clone(),
-                    });
-                }
+            for arm in arm_paren_reductions(if_stmt.then_arm()) {
+                out.push(FStmt::If(IfStmt::new(
+                    if_stmt.cond().clone(),
+                    arm,
+                    if_stmt.else_arm().cloned(),
+                )));
             }
-            if let Some(else_body) = else_b {
-                for (i, child) in else_body.iter().enumerate() {
-                    for reduced in stmt_paren_reductions(child) {
-                        let mut body = else_body.clone();
-                        body[i] = reduced;
-                        out.push(FStmt::If {
-                            cond: cond.clone(),
-                            then_b: then_b.clone(),
-                            else_b: Some(body),
-                        });
-                    }
+            if let Some(else_arm) = if_stmt.else_arm() {
+                for arm in arm_paren_reductions(else_arm) {
+                    out.push(FStmt::If(IfStmt::new(
+                        if_stmt.cond().clone(),
+                        if_stmt.then_arm().clone(),
+                        Some(arm),
+                    )));
                 }
             }
         }
@@ -131,36 +139,52 @@ fn stmt_paren_reductions(stmt: &FStmt) -> Vec<FStmt> {
     out
 }
 
+fn arm_paren_reductions(arm: &IfArm) -> Vec<IfArm> {
+    let mut out = Vec::new();
+    if let Some(body) = arm.block_body() {
+        for (i, child) in body.iter().enumerate() {
+            for reduced in stmt_paren_reductions(child) {
+                let mut reduced_body = body.to_vec();
+                reduced_body[i] = reduced;
+                out.push(IfArm::block(reduced_body));
+            }
+        }
+    } else if let Some(stmt) = arm.unbraced_stmt() {
+        out.extend(stmt_paren_reductions(stmt).into_iter().map(IfArm::unbraced));
+    }
+    out
+}
+
 fn expr_paren_reductions(expr: &FExpr) -> Vec<FExpr> {
     let mut out = Vec::new();
-    match expr {
-        FExpr::Paren(inner) => {
+    match expr.kind() {
+        FExprKind::Paren(inner) => {
             out.push((**inner).clone());
             for reduced in expr_paren_reductions(inner) {
                 out.push(FExpr::Paren(Box::new(reduced)));
             }
         }
-        FExpr::Neg(inner) => {
+        FExprKind::Neg(inner) => {
             for e in expr_paren_reductions(inner) {
                 out.push(FExpr::Neg(Box::new(e)));
             }
         }
-        FExpr::BitNot(inner) => {
+        FExprKind::BitNot(inner) => {
             for e in expr_paren_reductions(inner) {
                 out.push(FExpr::BitNot(Box::new(e)));
             }
         }
-        FExpr::Not(inner) => {
+        FExprKind::Not(inner) => {
             for e in expr_paren_reductions(inner) {
                 out.push(FExpr::Not(Box::new(e)));
             }
         }
-        FExpr::Cast(ty, inner) => {
+        FExprKind::Cast(ty, inner) => {
             for e in expr_paren_reductions(inner) {
                 out.push(FExpr::Cast(*ty, Box::new(e)));
             }
         }
-        FExpr::Bin(op, left, right) => {
+        FExprKind::Bin(op, left, right) => {
             for e in expr_paren_reductions(left) {
                 out.push(FExpr::Bin(*op, Box::new(e), right.clone()));
             }
@@ -168,7 +192,7 @@ fn expr_paren_reductions(expr: &FExpr) -> Vec<FExpr> {
                 out.push(FExpr::Bin(*op, left.clone(), Box::new(e)));
             }
         }
-        FExpr::Cmp(op, left, right) => {
+        FExprKind::Cmp(op, left, right) => {
             for e in expr_paren_reductions(left) {
                 out.push(FExpr::Cmp(*op, Box::new(e), right.clone()));
             }
@@ -176,7 +200,7 @@ fn expr_paren_reductions(expr: &FExpr) -> Vec<FExpr> {
                 out.push(FExpr::Cmp(*op, left.clone(), Box::new(e)));
             }
         }
-        FExpr::Logic(op, left, right) => {
+        FExprKind::Logic(op, left, right) => {
             for e in expr_paren_reductions(left) {
                 out.push(FExpr::Logic(*op, Box::new(e), right.clone()));
             }
@@ -184,7 +208,7 @@ fn expr_paren_reductions(expr: &FExpr) -> Vec<FExpr> {
                 out.push(FExpr::Logic(*op, left.clone(), Box::new(e)));
             }
         }
-        FExpr::Lit(_) | FExpr::Local(_) => {}
+        FExprKind::Lit(_) | FExprKind::Local(..) => {}
     }
     out
 }
@@ -201,28 +225,51 @@ pub(super) fn selftest(cfg: &Config) -> i32 {
     let mut g = Gen {
         rng: Rng::new(cfg.seed),
     };
-    let mut h = SelftestHarness {
-        inner: MinHarness::new(&cfg.javac, cfg.seed),
+    let inner = match MinHarness::new(&cfg.javac, cfg.seed) {
+        Ok(inner) => inner,
+        Err(detail) => {
+            eprintln!("SELFTEST FAILED: minimizer infrastructure: {detail}");
+            return 2;
+        }
     };
+    let mut h = SelftestHarness { inner };
     for k in 0..200 {
-        let prog = g.gen_random_prog(k);
-        if h.inner.compile_accepted(&prog).is_some() {
-            let minimized = minimize_selftest(&prog, &mut h);
-            let Some(compiled) = h.inner.compile_accepted(&minimized) else {
-                continue;
-            };
-            if compiled.reference != compiled.candidate {
-                continue;
+        let prog = g.gen_ordinary_prog(k);
+        match h.inner.compile_accepted(&prog) {
+            Ok(Some(_)) => {
+                let minimized = match minimize_selftest(&prog, &mut h) {
+                    Ok(minimized) => minimized,
+                    Err(detail) => {
+                        eprintln!("SELFTEST FAILED: minimizer infrastructure: {detail}");
+                        return 2;
+                    }
+                };
+                let compiled = match h.inner.compile_accepted(&minimized) {
+                    Ok(Some(compiled)) => compiled,
+                    Ok(None) => continue,
+                    Err(detail) => {
+                        eprintln!("SELFTEST FAILED: minimizer infrastructure: {detail}");
+                        return 2;
+                    }
+                };
+                if compiled.reference != compiled.candidate {
+                    continue;
+                }
+                if let Err(detail) = emit_selftest_artifacts(&cfg.out_dir, compiled) {
+                    eprintln!("SELFTEST FAILED: incoherent minimized artifacts: {detail}");
+                    return 1;
+                }
+                println!(
+                    "SELFTEST OK: minimized case + diff written to {}",
+                    cfg.out_dir.display()
+                );
+                return 0;
             }
-            if let Err(detail) = emit_selftest_artifacts(&cfg.out_dir, compiled) {
-                eprintln!("SELFTEST FAILED: incoherent minimized artifacts: {detail}");
-                return 1;
+            Ok(None) => {}
+            Err(detail) => {
+                eprintln!("SELFTEST FAILED: minimizer infrastructure: {detail}");
+                return 2;
             }
-            println!(
-                "SELFTEST OK: minimized case + diff written to {}",
-                cfg.out_dir.display()
-            );
-            return 0;
         }
     }
     eprintln!("SELFTEST FAILED: no byte-identical compilable program in 200 tries");
@@ -269,7 +316,7 @@ struct SelftestHarness {
     inner: MinHarness,
 }
 
-fn minimize_selftest(prog: &Prog, h: &mut SelftestHarness) -> Prog {
+fn minimize_selftest(prog: &Prog, h: &mut SelftestHarness) -> Result<Prog, String> {
     let mut cur = prog.clone();
     let mut improved = true;
     while improved {
@@ -280,7 +327,7 @@ fn minimize_selftest(prog: &Prog, h: &mut SelftestHarness) -> Prog {
             }
             let mut cand = cur.clone();
             cand.body.remove(i);
-            if h.inner.compile_accepted(&cand).is_some() && h.inner.spawns < h.inner.cap {
+            if h.inner.compile_accepted(&cand)?.is_some() && h.inner.spawns < h.inner.cap {
                 cur = cand;
                 improved = true;
                 break;
@@ -293,7 +340,7 @@ fn minimize_selftest(prog: &Prog, h: &mut SelftestHarness) -> Prog {
             for reduced in stmt_paren_reductions(&cur.body[i]) {
                 let mut cand = cur.clone();
                 cand.body[i] = reduced;
-                if h.inner.compile_accepted(&cand).is_some() && h.inner.spawns < h.inner.cap {
+                if h.inner.compile_accepted(&cand)?.is_some() && h.inner.spawns < h.inner.cap {
                     cur = cand;
                     improved = true;
                     break 'expressions;
@@ -301,5 +348,5 @@ fn minimize_selftest(prog: &Prog, h: &mut SelftestHarness) -> Prog {
             }
         }
     }
-    cur
+    Ok(cur)
 }

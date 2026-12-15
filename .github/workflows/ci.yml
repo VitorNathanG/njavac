@@ -1,6 +1,6 @@
 # Complete deterministic repository gate. Timing remains outside CI because host
 # noise is not performance evidence; random-seed discovery remains a separate
-# campaign, while fixed-seed integration coverage belongs in `make test`.
+# campaign, while fixed-seed integration coverage belongs in `make test-full`.
 #
 # Reliability over speed for now: a cold `docker build` of the pinned GraalVM
 # image each run (no GHA layer cache yet). Only the content-pinned javac reproduces the
@@ -20,4 +20,4 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: deterministic repository test suite (in Docker)
-        run: make test
+        run: make test-full

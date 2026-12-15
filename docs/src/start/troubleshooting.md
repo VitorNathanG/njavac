@@ -41,7 +41,7 @@ status, and replay stderr. Use that diagnostic rather than reconstructing a hidd
 command. If a successful timing remains implausibly short, inspect the raw samples
 in the applicable exploratory JSON under `benchmark-results/`.
 
-Run `make test` for deterministic report parsing, phase sequencing,
+Run `make test-full` for deterministic report parsing, phase sequencing,
 allocation/resource protocols, CLI behavior, exact-byte correctness, fuzzer
 infrastructure, and documentation validation. Run
 `make benchmark-help` to inspect the effective modes and controls without relying
@@ -173,12 +173,11 @@ root-owned. Only repository-root `fuzz-out/` is mounted and ignored. Put a custo
 `--out-dir` below `fuzz-out/`; another container path is ephemeral and disappears
 with `--rm`.
 
-## A fuzz run hangs, passes without cases, or ignores a value
+## A fuzz run rejects a control value
 
-Use positive decimal `COUNT` and `BATCH` values and verify the printed run header.
-`COUNT=0` can produce a vacuous success. `BATCH=0` with a positive count prevents
-progress. Some malformed named values silently retain a default or consume the
-next option, so parser acceptance does not prove the requested controls were used.
+Use positive decimal `COUNT` and `BATCH` values. Missing, malformed, and zero
+values are usage errors, as are conflicting operation modes and jobs other
+than one. Verify the printed run header before relying on a run.
 
 A seed alone is not a complete reproduction record. Keep the commit, image/JDK,
 worker and observer sources, count, batch, flags, stop mode, and printed header.
@@ -227,7 +226,7 @@ then isolate the relevant worker or direct binary mode.
 `make image` proves only that the pinned acceptance build completed. The
 performance sections of `make benchmark` measure speed and resources; they are not
 compatibility evidence. The benchmark has no compatibility section; run
-`make test` for deterministic correctness and infrastructure evidence.
+`make test-full` for deterministic correctness and infrastructure evidence.
 
 If benchmark numbers move sharply on macOS, verify that both runs used the same
 power mode and comparable thermal/background conditions. Low Power Mode and
@@ -250,7 +249,7 @@ the pinned build rather than suppressing it.
 
 ## CI is green but another gate was not run
 
-The hosted workflow runs `make test` on pushes and pull requests. It does not run
+The hosted workflow runs `make test-full` on pushes and pull requests. It does not run
 random-seed fuzz campaigns or live performance measurement. Run those explicitly
 when the change requires them. See
 [Docker and CI](../tooling/docker-and-ci.md) for the current automation boundary

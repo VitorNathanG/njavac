@@ -15,15 +15,23 @@
 //! Diffing two such lists in lock-step finds the *first structural divergence with
 //! a byte offset*, which localizes to the cause and works even when javap agrees.
 //!
-//! It recognizes the standard constant-pool tags needed by current javac output
-//! and structurally decodes `Code`, `LineNumberTable`, `StackMapTable`, and
-//! `SourceFile`. Other attribute bodies and the raw code array are captured as hex
-//! fields and bounded by their declared lengths, so an unfamiliar attribute does
-//! not derail the surrounding parse. Utf8 display is currently lossy standard
-//! UTF-8 rather than a complete modified-UTF-8 decoder.
+//! The legacy flat dump recognizes the standard constant-pool tags needed by
+//! current javac output and structurally decodes `Code`, `LineNumberTable`,
+//! `StackMapTable`, and `SourceFile`. Other attribute bodies and the code array are
+//! captured as bounded raw fields, preserving existing diff output. The separate
+//! [`inspect`] API provides strict typed pool, instruction, line, and stack-map
+//! records for boundary checks without using writer types. Utf8 display in the
+//! flat dump remains lossy standard UTF-8 rather than a complete modified-UTF-8
+//! decoder; inspection retains each raw payload.
 
 mod diff;
+mod inspect;
 mod reader;
 
 pub use diff::{diff_report, render_dump};
+pub use inspect::{
+    ClassInspection, CodeInspection, ConstantPoolEntry, ConstantPoolSlot, InspectionError,
+    InstructionOperands, InstructionRecord, LineRecord, MethodInspection, OperandWidth,
+    StackMapFrameKind, StackMapFrameRecord, Utf8Entry, VerificationType, inspect,
+};
 pub use reader::{Field, dump};

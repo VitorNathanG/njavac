@@ -123,13 +123,13 @@ Use focused comparisons while developing, then run the complete gates:
 
 ```sh
 make src-diff FILE=Probe.java
-make test
 make fuzz
+make test-full
 ```
 
 Run `make fuzz-verify` after a JDK or javac-worker change and whenever the rung
 reaches class-generation territory not previously exercised by that worker gate.
-The aggregate test already includes deterministic worker and observer checks; run
+The full aggregate already includes deterministic worker and observer checks; run
 their focused targets while debugging those surfaces. Use `make benchmark` only
 when the cycle includes an authoritative performance claim.
 

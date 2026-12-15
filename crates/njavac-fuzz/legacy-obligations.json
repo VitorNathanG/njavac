@@ -1,0 +1,450 @@
+{
+  "schema_version": 1,
+  "scheduled_cases": [
+    {
+      "id": "FZ-LEGACY-SCHEDULED-001",
+      "label": "long-conditional-32767",
+      "policy": "current-acceptance",
+      "diagnostic_code": null,
+      "evidence": [
+        { "kind": "fixture", "locator": "fixtures/branches/LongBranchBoundary.java" }
+      ]
+    },
+    {
+      "id": "FZ-LEGACY-SCHEDULED-002",
+      "label": "long-conditional-32768",
+      "policy": "current-acceptance",
+      "diagnostic_code": null,
+      "evidence": [
+        { "kind": "fixture", "locator": "fixtures/branches/LongBranchFat.java" }
+      ]
+    },
+    {
+      "id": "FZ-LEGACY-SCHEDULED-003",
+      "label": "long-goto-32768",
+      "policy": "current-acceptance",
+      "diagnostic_code": null,
+      "evidence": [
+        { "kind": "fixture", "locator": "fixtures/branches/LongGotoFat.java" }
+      ]
+    },
+    {
+      "id": "FZ-LEGACY-SCHEDULED-004",
+      "label": "mixed-line-terminators",
+      "policy": "current-acceptance",
+      "diagnostic_code": null,
+      "evidence": [
+        { "kind": "fixture", "locator": "fixtures/basics/MixedLineTerminators.java" }
+      ]
+    },
+    {
+      "id": "FZ-LEGACY-SCHEDULED-005",
+      "label": "integral-zero-literal",
+      "policy": "current-acceptance",
+      "diagnostic_code": null,
+      "evidence": [
+        { "kind": "fixture", "locator": "fixtures/operators/IntegralZeroLiteral.java" }
+      ]
+    },
+    {
+      "id": "FZ-LEGACY-SCHEDULED-006",
+      "label": "integral-zero-local",
+      "policy": "current-acceptance",
+      "diagnostic_code": null,
+      "evidence": [
+        { "kind": "fixture", "locator": "fixtures/operators/IntegralZeroLocal.java" }
+      ]
+    },
+    {
+      "id": "FZ-LEGACY-SCHEDULED-007",
+      "label": "implicit-narrowing-range",
+      "policy": "reference-negative",
+      "diagnostic_code": "NJS0001",
+      "evidence": [
+        {
+          "kind": "rust-test",
+          "locator": "crates/njavac-compiler/src/lib.rs::tests::implicit_constant_narrowing_checks_folded_range"
+        }
+      ]
+    },
+    {
+      "id": "FZ-LEGACY-SCHEDULED-008",
+      "label": "unsupported-while",
+      "policy": "expected-unsupported",
+      "diagnostic_code": "NJP1001",
+      "evidence": [
+        { "kind": "rust-generator", "locator": "crates/njavac-fuzz/src/bin/fuzz/generate/unsupported.rs" }
+      ]
+    },
+    {
+      "id": "FZ-LEGACY-SCHEDULED-009",
+      "label": "unsupported-branch-local-declaration",
+      "policy": "expected-unsupported",
+      "diagnostic_code": "NJS1001",
+      "evidence": [
+        { "kind": "rust-generator", "locator": "crates/njavac-fuzz/src/bin/fuzz/generate/unsupported.rs" }
+      ]
+    },
+    {
+      "id": "FZ-LEGACY-SCHEDULED-010",
+      "label": "unsupported-live-stack-boolean",
+      "policy": "expected-unsupported",
+      "diagnostic_code": "NJC1001",
+      "evidence": [
+        { "kind": "rust-generator", "locator": "crates/njavac-fuzz/src/bin/fuzz/generate/unsupported.rs" }
+      ]
+    }
+  ],
+  "features": [
+    { "id": "FZ-LEGACY-FEATURE-001", "label": "method.empty" },
+    { "id": "FZ-LEGACY-FEATURE-002", "label": "method.tiny" },
+    { "id": "FZ-LEGACY-FEATURE-003", "label": "method.regular" },
+    { "id": "FZ-LEGACY-FEATURE-004", "label": "arm.empty" },
+    { "id": "FZ-LEGACY-FEATURE-005", "label": "arm.unbraced" },
+    { "id": "FZ-LEGACY-FEATURE-006", "label": "arm.else-if" },
+    { "id": "FZ-LEGACY-FEATURE-007", "label": "da.runtime-both-arm-top-hole" },
+    { "id": "FZ-LEGACY-FEATURE-008", "label": "narrow.add" },
+    { "id": "FZ-LEGACY-FEATURE-009", "label": "narrow.sub" },
+    { "id": "FZ-LEGACY-FEATURE-010", "label": "narrow.mul" },
+    { "id": "FZ-LEGACY-FEATURE-011", "label": "narrow.div" },
+    { "id": "FZ-LEGACY-FEATURE-012", "label": "narrow.rem" },
+    { "id": "FZ-LEGACY-FEATURE-013", "label": "narrow.bit-and" },
+    { "id": "FZ-LEGACY-FEATURE-014", "label": "narrow.bit-or" },
+    { "id": "FZ-LEGACY-FEATURE-015", "label": "narrow.bit-xor" },
+    { "id": "FZ-LEGACY-FEATURE-016", "label": "narrow.shift-left" },
+    { "id": "FZ-LEGACY-FEATURE-017", "label": "narrow.shift-right" },
+    { "id": "FZ-LEGACY-FEATURE-018", "label": "narrow.unsigned-shift-right" },
+    { "id": "FZ-LEGACY-FEATURE-019", "label": "narrow.neg" },
+    { "id": "FZ-LEGACY-FEATURE-020", "label": "narrow.bit-not" },
+    { "id": "FZ-LEGACY-FEATURE-021", "label": "narrow.cast" },
+    { "id": "FZ-LEGACY-FEATURE-022", "label": "narrow.nested-cast" },
+    { "id": "FZ-LEGACY-FEATURE-023", "label": "literal.int.decimal" },
+    { "id": "FZ-LEGACY-FEATURE-024", "label": "literal.int.hex" },
+    { "id": "FZ-LEGACY-FEATURE-025", "label": "literal.int.octal" },
+    { "id": "FZ-LEGACY-FEATURE-026", "label": "literal.int.binary" },
+    { "id": "FZ-LEGACY-FEATURE-027", "label": "literal.int.underscore" },
+    { "id": "FZ-LEGACY-FEATURE-028", "label": "literal.int.upper-prefix" },
+    { "id": "FZ-LEGACY-FEATURE-029", "label": "literal.int.negative-bits" },
+    { "id": "FZ-LEGACY-FEATURE-030", "label": "literal.long.upper-suffix" },
+    { "id": "FZ-LEGACY-FEATURE-031", "label": "literal.long.lower-suffix" },
+    { "id": "FZ-LEGACY-FEATURE-032", "label": "literal.float.leading-dot" },
+    { "id": "FZ-LEGACY-FEATURE-033", "label": "literal.float.trailing-dot" },
+    { "id": "FZ-LEGACY-FEATURE-034", "label": "literal.float.lower-exponent" },
+    { "id": "FZ-LEGACY-FEATURE-035", "label": "literal.float.upper-exponent" },
+    { "id": "FZ-LEGACY-FEATURE-036", "label": "literal.float.underscore" },
+    { "id": "FZ-LEGACY-FEATURE-037", "label": "literal.float.canonical-special" },
+    { "id": "FZ-LEGACY-FEATURE-038", "label": "literal.char.simple-escape" },
+    { "id": "FZ-LEGACY-FEATURE-039", "label": "literal.char.octal-escape" },
+    { "id": "FZ-LEGACY-FEATURE-040", "label": "literal.char.unicode-escape" },
+    { "id": "FZ-LEGACY-FEATURE-041", "label": "literal.char.direct" },
+    { "id": "FZ-LEGACY-FEATURE-042", "label": "literal.boolean.true" },
+    { "id": "FZ-LEGACY-FEATURE-043", "label": "literal.boolean.false" },
+    { "id": "FZ-LEGACY-FEATURE-044", "label": "string.empty" },
+    { "id": "FZ-LEGACY-FEATURE-045", "label": "string.plain" },
+    { "id": "FZ-LEGACY-FEATURE-046", "label": "string.parenthesized" },
+    { "id": "FZ-LEGACY-FEATURE-047", "label": "string.escaped" },
+    { "id": "FZ-LEGACY-FEATURE-048", "label": "string.simple-escape" },
+    { "id": "FZ-LEGACY-FEATURE-049", "label": "string.octal-escape" },
+    { "id": "FZ-LEGACY-FEATURE-050", "label": "string.unicode-escape" },
+    { "id": "FZ-LEGACY-FEATURE-051", "label": "string.nul" },
+    { "id": "FZ-LEGACY-FEATURE-052", "label": "string.quote-escape" },
+    { "id": "FZ-LEGACY-FEATURE-053", "label": "string.backslash-escape" },
+    { "id": "FZ-LEGACY-FEATURE-054", "label": "identifier.class.canonical" },
+    { "id": "FZ-LEGACY-FEATURE-055", "label": "identifier.class.underscore" },
+    { "id": "FZ-LEGACY-FEATURE-056", "label": "identifier.class.dollar" },
+    { "id": "FZ-LEGACY-FEATURE-057", "label": "identifier.class.leading-underscore" },
+    { "id": "FZ-LEGACY-FEATURE-058", "label": "identifier.class.leading-dollar" },
+    { "id": "FZ-LEGACY-FEATURE-059", "label": "identifier.parameter.args" },
+    { "id": "FZ-LEGACY-FEATURE-060", "label": "identifier.parameter.argv-dollar" },
+    { "id": "FZ-LEGACY-FEATURE-061", "label": "identifier.parameter.input" },
+    { "id": "FZ-LEGACY-FEATURE-062", "label": "identifier.parameter.p" },
+    { "id": "FZ-LEGACY-FEATURE-063", "label": "identifier.parameter.values" },
+    { "id": "FZ-LEGACY-FEATURE-064", "label": "identifier.local.v" },
+    { "id": "FZ-LEGACY-FEATURE-065", "label": "identifier.local.underscore" },
+    { "id": "FZ-LEGACY-FEATURE-066", "label": "identifier.local.item" },
+    { "id": "FZ-LEGACY-FEATURE-067", "label": "identifier.local.dollar" },
+    { "id": "FZ-LEGACY-FEATURE-068", "label": "identifier.local.n" },
+    { "id": "FZ-LEGACY-FEATURE-069", "label": "layout.line-ending.lf" },
+    { "id": "FZ-LEGACY-FEATURE-070", "label": "layout.line-ending.cr" },
+    { "id": "FZ-LEGACY-FEATURE-071", "label": "layout.line-ending.crlf" },
+    { "id": "FZ-LEGACY-FEATURE-072", "label": "layout.indentation.four-spaces" },
+    { "id": "FZ-LEGACY-FEATURE-073", "label": "layout.indentation.two-spaces" },
+    { "id": "FZ-LEGACY-FEATURE-074", "label": "layout.indentation.tabs" },
+    { "id": "FZ-LEGACY-FEATURE-075", "label": "layout.brace.same-line" },
+    { "id": "FZ-LEGACY-FEATURE-076", "label": "layout.brace.next-line" },
+    { "id": "FZ-LEGACY-FEATURE-077", "label": "layout.trivia.none" },
+    { "id": "FZ-LEGACY-FEATURE-078", "label": "layout.trivia.space" },
+    { "id": "FZ-LEGACY-FEATURE-079", "label": "layout.trivia.block-comment" },
+    { "id": "FZ-LEGACY-FEATURE-080", "label": "layout.trivia.line-comment" },
+    { "id": "FZ-LEGACY-FEATURE-081", "label": "layout.separator.space" },
+    { "id": "FZ-LEGACY-FEATURE-082", "label": "layout.separator.block-comment" },
+    { "id": "FZ-LEGACY-FEATURE-083", "label": "layout.assignment.single-line" },
+    { "id": "FZ-LEGACY-FEATURE-084", "label": "layout.assignment.next-line" },
+    { "id": "FZ-LEGACY-FEATURE-085", "label": "layout.packing.one" },
+    { "id": "FZ-LEGACY-FEATURE-086", "label": "layout.packing.two" },
+    { "id": "FZ-LEGACY-FEATURE-087", "label": "layout.packing.four" },
+    { "id": "FZ-LEGACY-FEATURE-088", "label": "boundary.wide-local" },
+    { "id": "FZ-LEGACY-FEATURE-089", "label": "boundary.ldc-width" },
+    { "id": "FZ-LEGACY-FEATURE-090", "label": "boundary.modified-utf8" },
+    { "id": "FZ-LEGACY-FEATURE-091", "label": "boundary.source-line" },
+    { "id": "FZ-LEGACY-FEATURE-092", "label": "boundary.code-length" },
+    { "id": "FZ-LEGACY-FEATURE-093", "label": "boundary.wide-local.int" },
+    { "id": "FZ-LEGACY-FEATURE-094", "label": "boundary.wide-local.long" },
+    { "id": "FZ-LEGACY-FEATURE-095", "label": "boundary.wide-local.float" },
+    { "id": "FZ-LEGACY-FEATURE-096", "label": "boundary.wide-local.double" },
+    { "id": "FZ-LEGACY-FEATURE-097", "label": "boundary.wide-local.boolean" },
+    { "id": "FZ-LEGACY-FEATURE-098", "label": "boundary.wide-local.char" },
+    { "id": "FZ-LEGACY-FEATURE-099", "label": "boundary.wide-local.byte" },
+    { "id": "FZ-LEGACY-FEATURE-100", "label": "boundary.wide-local.short" }
+  ],
+  "fixture_families": [
+    { "id": "FZ-LEGACY-FIXTURE-001", "path": "fixtures/basics" },
+    { "id": "FZ-LEGACY-FIXTURE-002", "path": "fixtures/branches" },
+    { "id": "FZ-LEGACY-FIXTURE-003", "path": "fixtures/compound-assign" },
+    { "id": "FZ-LEGACY-FIXTURE-004", "path": "fixtures/conversions" },
+    { "id": "FZ-LEGACY-FIXTURE-005", "path": "fixtures/folding" },
+    { "id": "FZ-LEGACY-FIXTURE-006", "path": "fixtures/literals" },
+    { "id": "FZ-LEGACY-FIXTURE-007", "path": "fixtures/operators" },
+    { "id": "FZ-LEGACY-FIXTURE-008", "path": "fixtures/println" },
+    { "id": "FZ-LEGACY-FIXTURE-009", "path": "fixtures/scopes" },
+    { "id": "FZ-LEGACY-FIXTURE-010", "path": "fixtures/types" }
+  ],
+  "self_tests": [
+    {
+      "id": "FZ-LEGACY-SELFTEST-001",
+      "check": "task-isolation",
+      "evidence": [
+        {
+          "kind": "rust-check",
+          "locator": "crates/njavac-fuzz/src/bin/fuzz/verify/worker.rs::verify_task_isolation"
+        }
+      ]
+    },
+    {
+      "id": "FZ-LEGACY-SELFTEST-002",
+      "check": "outcome-minimizer",
+      "evidence": [
+        {
+          "kind": "rust-check",
+          "locator": "crates/njavac-fuzz/src/bin/fuzz/minimize.rs::selftest"
+        }
+      ]
+    }
+  ],
+  "observer_checks": [
+    {
+      "id": "FZ-LEGACY-OBSERVER-001",
+      "check": "return",
+      "evidence": [
+        { "kind": "rust-check", "locator": "crates/njavac-fuzz/src/bin/fuzz/verify/observer.rs::verify_observer" }
+      ]
+    },
+    {
+      "id": "FZ-LEGACY-OBSERVER-002",
+      "check": "difference",
+      "evidence": [
+        { "kind": "rust-check", "locator": "crates/njavac-fuzz/src/bin/fuzz/verify/observer.rs::verify_observer" }
+      ]
+    },
+    {
+      "id": "FZ-LEGACY-OBSERVER-003",
+      "check": "load-failure",
+      "evidence": [
+        { "kind": "rust-check", "locator": "crates/njavac-fuzz/src/bin/fuzz/verify/observer.rs::verify_observer" }
+      ]
+    },
+    {
+      "id": "FZ-LEGACY-OBSERVER-004",
+      "check": "throw",
+      "evidence": [
+        { "kind": "rust-check", "locator": "crates/njavac-fuzz/src/bin/fuzz/verify/observer.rs::verify_observer" }
+      ]
+    },
+    {
+      "id": "FZ-LEGACY-OBSERVER-005",
+      "check": "reference-timeout",
+      "evidence": [
+        { "kind": "rust-check", "locator": "crates/njavac-fuzz/src/bin/fuzz/verify/observer.rs::verify_observer" }
+      ]
+    },
+    {
+      "id": "FZ-LEGACY-OBSERVER-006",
+      "check": "candidate-timeout",
+      "evidence": [
+        { "kind": "rust-check", "locator": "crates/njavac-fuzz/src/bin/fuzz/verify/observer.rs::verify_observer" }
+      ]
+    },
+    {
+      "id": "FZ-LEGACY-OBSERVER-007",
+      "check": "restart",
+      "evidence": [
+        { "kind": "rust-check", "locator": "crates/njavac-fuzz/src/bin/fuzz/verify/observer.rs::verify_observer" }
+      ]
+    },
+    {
+      "id": "FZ-LEGACY-OBSERVER-008",
+      "check": "digest-truncation",
+      "evidence": [
+        { "kind": "rust-check", "locator": "crates/njavac-fuzz/src/bin/fuzz/verify/observer.rs::verify_observer" }
+      ]
+    }
+  ],
+  "worker_checks": [
+    {
+      "id": "FZ-LEGACY-WORKER-001",
+      "check": "cli-byte-equivalence",
+      "evidence": [
+        { "kind": "rust-check", "locator": "crates/njavac-fuzz/src/bin/fuzz/verify/worker.rs::verify_worker" }
+      ]
+    }
+  ],
+  "generator_gate_controls": [
+    {
+      "id": "FZ-LEGACY-GENERATOR-001",
+      "control": "fixed-seed",
+      "value": 9741,
+      "evidence": [
+        { "kind": "make-control", "locator": "Makefile::FUZZ_GENERATOR_SEED" }
+      ]
+    },
+    {
+      "id": "FZ-LEGACY-GENERATOR-002",
+      "control": "fixed-count",
+      "value": 25000,
+      "evidence": [
+        { "kind": "make-control", "locator": "Makefile::FUZZ_GENERATOR_COUNT" }
+      ]
+    },
+    {
+      "id": "FZ-LEGACY-GENERATOR-003",
+      "control": "singleton-task-isolation",
+      "value": true,
+      "evidence": [
+        { "kind": "rust-check", "locator": "crates/njavac-fuzz/src/bin/fuzz/run.rs::reference_task_ranges" }
+      ]
+    },
+    {
+      "id": "FZ-LEGACY-GENERATOR-004",
+      "control": "complete-corpus",
+      "value": true,
+      "evidence": [
+        { "kind": "rust-check", "locator": "crates/njavac-fuzz/src/bin/fuzz/main.rs::Config::from_iter" }
+      ]
+    },
+    {
+      "id": "FZ-LEGACY-GENERATOR-005",
+      "control": "maximum-current-acceptance-javac-rejections",
+      "value": 0,
+      "evidence": [
+        { "kind": "rust-check", "locator": "crates/njavac-fuzz/src/bin/fuzz/run.rs::has_hard_findings" }
+      ]
+    },
+    {
+      "id": "FZ-LEGACY-GENERATOR-006",
+      "control": "minimum-feature-occurrences",
+      "value": 2,
+      "evidence": [
+        { "kind": "rust-constant", "locator": "crates/njavac-fuzz/src/bin/fuzz/coverage.rs::REQUIRED_MINIMUM" }
+      ]
+    },
+    {
+      "id": "FZ-LEGACY-GENERATOR-007",
+      "control": "maximum-current-acceptance-unsupported",
+      "value": 0,
+      "evidence": [
+        { "kind": "rust-check", "locator": "crates/njavac-fuzz/src/bin/fuzz/run.rs::has_hard_findings" }
+      ]
+    }
+  ],
+  "semantic_gate_controls": [
+    {
+      "id": "FZ-SEMANTIC-GENERATOR-001",
+      "control": "semantic-schedule",
+      "value": "accepted-semantic-core",
+      "evidence": [
+        { "kind": "rust-generator", "locator": "crates/njavac-fuzz/src/bin/fuzz/generate/obligation.rs::schedule" },
+        { "kind": "make-control", "locator": "Makefile::FUZZ_SEMANTIC_SCHEDULE" }
+      ]
+    },
+    {
+      "id": "FZ-SEMANTIC-GENERATOR-002",
+      "control": "semantic-key-count",
+      "value": 1248,
+      "evidence": [
+        { "kind": "rust-check", "locator": "crates/njavac-fuzz/src/bin/fuzz/obligation.rs::interaction_keys" },
+        { "kind": "make-control", "locator": "Makefile::FUZZ_SEMANTIC_KEY_COUNT" }
+      ]
+    },
+    {
+      "id": "FZ-SEMANTIC-GENERATOR-003",
+      "control": "semantic-witness-count",
+      "value": 2496,
+      "evidence": [
+        { "kind": "rust-generator", "locator": "crates/njavac-fuzz/src/bin/fuzz/generate/obligation.rs::schedule" },
+        { "kind": "make-control", "locator": "Makefile::FUZZ_SEMANTIC_WITNESS_COUNT" }
+      ]
+    },
+    {
+      "id": "FZ-SEMANTIC-GENERATOR-004",
+      "control": "semantic-fingerprint",
+      "value": "f6a9f50ac885845dada88b780abce54ae69cf71c64045681a8f142b55ff6fc94",
+      "evidence": [
+        { "kind": "rust-constant", "locator": "crates/njavac-fuzz/src/bin/fuzz/obligation.rs::EXPECTED_SCHEDULE_FINGERPRINT" },
+        { "kind": "make-control", "locator": "Makefile::FUZZ_SEMANTIC_FINGERPRINT" }
+      ]
+    }
+  ],
+  "census": {
+    "shards": [
+      {
+        "id": "FZ-LEGACY-CENSUS-SHARD-001",
+        "seed": 12826305803857784721,
+        "case_count": 25000,
+        "evidence": [
+          { "kind": "make-control", "locator": "Makefile::FUZZ_CENSUS_SEEDS" }
+        ]
+      },
+      {
+        "id": "FZ-LEGACY-CENSUS-SHARD-002",
+        "seed": 0,
+        "case_count": 25000,
+        "evidence": [
+          { "kind": "make-control", "locator": "Makefile::FUZZ_CENSUS_SEEDS" }
+        ]
+      },
+      {
+        "id": "FZ-LEGACY-CENSUS-SHARD-003",
+        "seed": 20260728,
+        "case_count": 25000,
+        "evidence": [
+          { "kind": "make-control", "locator": "Makefile::FUZZ_CENSUS_SEEDS" }
+        ]
+      },
+      {
+        "id": "FZ-LEGACY-CENSUS-SHARD-004",
+        "seed": 7640891576956012809,
+        "case_count": 25000,
+        "evidence": [
+          { "kind": "make-control", "locator": "Makefile::FUZZ_CENSUS_SEEDS" }
+        ]
+      }
+    ],
+    "checks": [
+      {
+        "id": "FZ-LEGACY-CENSUS-001",
+        "check": "seed-window-disjointness",
+        "evidence": [
+          { "kind": "rust-check", "locator": "crates/njavac-fuzz/src/bin/fuzz/generate.rs::verify_seed_windows" }
+        ]
+      },
+      {
+        "id": "FZ-LEGACY-CENSUS-002",
+        "check": "durable-hard-findings",
+        "evidence": [
+          { "kind": "make-control", "locator": "Makefile::fuzz-census" },
+          { "kind": "rust-check", "locator": "crates/njavac-fuzz/src/bin/fuzz/evidence.rs::publish_bundle" }
+        ]
+      }
+    ]
+  }
+}

@@ -16,19 +16,19 @@ fn literal(index: u64) -> Prog {
         Box::new(FExpr::Lit(Val::I(1))),
         Box::new(FExpr::Lit(Val::I(0))),
     );
-    Prog {
-        name: ident(index),
-        kind: CaseKind::IntegralZeroLiteral,
-        locals: vec![Ty::Int],
-        body: vec![
+    Prog::new(
+        ident(index),
+        CaseKind::IntegralZeroLiteral,
+        vec![Ty::Int],
+        vec![
             FStmt::Decl {
                 ty: Ty::Int,
                 local: 0,
                 init: Some(quotient),
             },
-            FStmt::Println(PrintArg::Expr(FExpr::Local(0))),
+            FStmt::Println(PrintArg::Expr(FExpr::Local(0, Ty::Int))),
         ],
-    }
+    )
 }
 
 fn local(index: u64) -> Prog {
@@ -37,12 +37,16 @@ fn local(index: u64) -> Prog {
         Box::new(FExpr::Lit(Val::I(1))),
         Box::new(FExpr::Lit(Val::I(1))),
     );
-    let remainder = FExpr::Bin(BinOp::Rem, Box::new(FExpr::Local(0)), Box::new(zero));
-    Prog {
-        name: ident(index),
-        kind: CaseKind::IntegralZeroLocal,
-        locals: vec![Ty::Long, Ty::Long],
-        body: vec![
+    let remainder = FExpr::Bin(
+        BinOp::Rem,
+        Box::new(FExpr::Local(0, Ty::Long)),
+        Box::new(zero),
+    );
+    Prog::new(
+        ident(index),
+        CaseKind::IntegralZeroLocal,
+        vec![Ty::Long, Ty::Long],
+        vec![
             FStmt::Decl {
                 ty: Ty::Long,
                 local: 0,
@@ -53,7 +57,7 @@ fn local(index: u64) -> Prog {
                 local: 1,
                 init: Some(remainder),
             },
-            FStmt::Println(PrintArg::Expr(FExpr::Local(1))),
+            FStmt::Println(PrintArg::Expr(FExpr::Local(1, Ty::Long))),
         ],
-    }
+    )
 }

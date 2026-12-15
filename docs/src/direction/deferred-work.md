@@ -48,17 +48,14 @@ Language coverage belongs in [Language Rungs](language-rungs.md), not here.
 - **Add observation-aware minimization.** Recompile and re-observe each candidate,
   then shrink expressions through same-typed children, casts, and literals toward
   simple values so behavioral findings become fixture-ready.
-- **Add a generator-validity smoke gate.** Run a small deterministic corpus that
-  expects approximately zero `generator-invalid` cases, catching invalid Java
-  from new generator arms before it silently lowers fuzz yield.
 - **Generate grouped String arguments compositionally.** Represent string
   literals in the expression model so grouping and minimization exercise them
   instead of routing them through a separate print-only path.
 - **Replay one generated case.** Support rerunning and minimizing a specific case
   from a seed without regenerating and compiling every preceding case.
-- **Run a multi-seed census.** Add a command that runs several random seeds and
-  reports the union of structural and observational signatures with one
-  reproducer seed per signature.
+- **Aggregate census signatures across shards.** Report one stable union of
+  structural and observational signatures with one reproducer seed per signature;
+  the current multi-seed gate preserves per-shard reports and aggregate status.
 - **Strengthen execution isolation when the generator reaches JVM-global
   effects.** Before generated programs can read `System.in`, call `System.exit`,
   create threads, or mutate process-global state, replace the in-process

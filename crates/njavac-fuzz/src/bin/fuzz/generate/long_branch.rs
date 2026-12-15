@@ -1,3 +1,5 @@
+#[cfg(test)]
+use crate::model::FExprKind;
 use crate::model::{BinOp, CaseKind, CmpOp, FExpr, FStmt, LogOp, PrintArg, Prog, Ty, Val, ident};
 
 const CATEGORY_2_PADS: usize = 127;
@@ -46,7 +48,7 @@ fn self_adds(x: usize) -> Vec<FStmt> {
         .map(|_| FStmt::Compound {
             local: x,
             op: BinOp::Add,
-            value: FExpr::Local(x),
+            value: FExpr::Local(x, Ty::Int),
         })
         .collect()
 }
@@ -54,7 +56,7 @@ fn self_adds(x: usize) -> Vec<FStmt> {
 fn x_positive(x: usize) -> FExpr {
     FExpr::Cmp(
         CmpOp::Gt,
-        Box::new(FExpr::Local(x)),
+        Box::new(FExpr::Local(x, Ty::Int)),
         Box::new(FExpr::Lit(Val::I(0))),
     )
 }
@@ -62,17 +64,12 @@ fn x_positive(x: usize) -> FExpr {
 fn negate_x(x: usize) -> FStmt {
     FStmt::Assign {
         local: x,
-        value: FExpr::Neg(Box::new(FExpr::Local(x))),
+        value: FExpr::Neg(Box::new(FExpr::Local(x, Ty::Int))),
     }
 }
 
 fn finish(index: u64, kind: CaseKind, locals: Vec<Ty>, body: Vec<FStmt>) -> Prog {
-    Prog {
-        name: ident(index),
-        kind,
-        locals,
-        body,
-    }
+    Prog::new(ident(index), kind, locals, body)
 }
 
 fn conditional_boundary(index: u64) -> Prog {
@@ -80,15 +77,11 @@ fn conditional_boundary(index: u64) -> Prog {
     let mut then_b = self_adds(x);
     then_b.push(FStmt::Assign {
         local: x,
-        value: FExpr::Local(x),
+        value: FExpr::Local(x, Ty::Int),
     });
     then_b.push(negate_x(x));
-    body.push(FStmt::If {
-        cond: x_positive(x),
-        then_b,
-        else_b: None,
-    });
-    body.push(FStmt::Println(PrintArg::Expr(FExpr::Local(x))));
+    body.push(FStmt::braced_if(x_positive(x), then_b, None));
+    body.push(FStmt::Println(PrintArg::Expr(FExpr::Local(x, Ty::Int))));
     finish(index, CaseKind::LongConditionalBoundary, locals, body)
 }
 
@@ -99,21 +92,17 @@ fn conditional_fat(index: u64) -> Prog {
         &mut locals,
         &mut body,
         Ty::Int,
-        Some(FExpr::Cast(Ty::Byte, Box::new(FExpr::Local(v1)))),
+        Some(FExpr::Cast(Ty::Byte, Box::new(FExpr::Local(v1, Ty::Int)))),
     );
 
     let mut then_b = self_adds(x);
     then_b.push(negate_x(x));
     then_b.push(negate_x(x));
-    body.push(FStmt::If {
-        cond: x_positive(x),
-        then_b,
-        else_b: None,
-    });
+    body.push(FStmt::braced_if(x_positive(x), then_b, None));
 
     let comparison = FExpr::Paren(Box::new(FExpr::Cmp(
         CmpOp::Gt,
-        Box::new(FExpr::Local(vb)),
+        Box::new(FExpr::Local(vb, Ty::Int)),
         Box::new(FExpr::Lit(Val::I(32766))),
     )));
     let inner = FExpr::Paren(Box::new(FExpr::Logic(
@@ -126,22 +115,22 @@ fn conditional_fat(index: u64) -> Prog {
         Box::new(FExpr::Not(Box::new(inner))),
         Box::new(FExpr::Lit(Val::Bool(false))),
     );
-    body.push(FStmt::If {
+    body.push(FStmt::braced_if(
         cond,
-        then_b: vec![FStmt::IncDec {
+        vec![FStmt::IncDec {
             local: v1,
             prefix: false,
             inc: true,
         }],
-        else_b: None,
-    });
+        None,
+    ));
     body.push(FStmt::IncDec {
         local: v1,
         prefix: false,
         inc: true,
     });
-    body.push(FStmt::Println(PrintArg::Expr(FExpr::Local(x))));
-    body.push(FStmt::Println(PrintArg::Expr(FExpr::Local(v1))));
+    body.push(FStmt::Println(PrintArg::Expr(FExpr::Local(x, Ty::Int))));
+    body.push(FStmt::Println(PrintArg::Expr(FExpr::Local(v1, Ty::Int))));
     finish(index, CaseKind::LongConditionalFat, locals, body)
 }
 
@@ -155,12 +144,8 @@ fn goto_fat(index: u64) -> Prog {
     let mut else_b = self_adds(x);
     else_b.push(negate_x(x));
     else_b.push(negate_x(x));
-    body.push(FStmt::If {
-        cond: x_positive(x),
-        then_b,
-        else_b: Some(else_b),
-    });
-    body.push(FStmt::Println(PrintArg::Expr(FExpr::Local(x))));
+    body.push(FStmt::braced_if(x_positive(x), then_b, Some(else_b)));
+    body.push(FStmt::Println(PrintArg::Expr(FExpr::Local(x, Ty::Int))));
     finish(index, CaseKind::LongGotoFat, locals, body)
 }
 
@@ -177,24 +162,28 @@ mod tests {
 
     fn assert_self_adds(stmts: &[FStmt], x: usize) {
         assert_eq!(stmts.len(), SELF_ADDS);
-        assert!(stmts.iter().all(|stmt| matches!(
-            stmt,
-            FStmt::Compound {
+        assert!(stmts.iter().all(|stmt| {
+            let FStmt::Compound {
                 local,
                 op: BinOp::Add,
-                value: FExpr::Local(value),
-            } if *local == x && *value == x
-        )));
+                value,
+            } = stmt
+            else {
+                return false;
+            };
+            *local == x && matches!(value.kind(), FExprKind::Local(value, Ty::Int) if *value == x)
+        }));
     }
 
     fn assert_negate(stmt: &FStmt, x: usize) {
-        assert!(matches!(
-            stmt,
-            FStmt::Assign {
-                local,
-                value: FExpr::Neg(value),
-            } if *local == x && matches!(value.as_ref(), FExpr::Local(value) if *value == x)
-        ));
+        let FStmt::Assign { local, value } = stmt else {
+            panic!("expected assignment");
+        };
+        let FExprKind::Neg(value) = value.kind() else {
+            panic!("expected negation");
+        };
+        assert_eq!(*local, x);
+        assert!(matches!(value.kind(), FExprKind::Local(value, Ty::Int) if *value == x));
     }
 
     #[test]
@@ -211,35 +200,37 @@ mod tests {
         );
         assert_eq!(boundary.locals[CATEGORY_2_PADS..], [Ty::Int, Ty::Int]);
         assert_eq!(local_slot(&boundary.locals, x), 256);
-        let FStmt::If { then_b, .. } = &boundary.body[CATEGORY_2_PADS + 2] else {
+        let FStmt::If(if_stmt) = &boundary.body[CATEGORY_2_PADS + 2] else {
             panic!("long conditional boundary lost its padding branch");
         };
+        let then_b = if_stmt.then_arm().statements();
         assert_eq!(then_b.len(), SELF_ADDS + 2);
         assert_self_adds(&then_b[..SELF_ADDS], x);
-        assert!(matches!(
-            &then_b[SELF_ADDS],
-            FStmt::Assign { local, value: FExpr::Local(value) }
-                if *local == x && *value == x
-        ));
+        let FStmt::Assign { local, value } = &then_b[SELF_ADDS] else {
+            panic!("long conditional boundary lost its self assignment");
+        };
+        assert_eq!(*local, x);
+        assert!(matches!(value.kind(), FExprKind::Local(value, Ty::Int) if *value == x));
         assert_negate(&then_b[SELF_ADDS + 1], x);
 
         let conditional_fat = scheduled(1).unwrap();
-        let FStmt::If { then_b, .. } = &conditional_fat.body[CATEGORY_2_PADS + 4] else {
+        let FStmt::If(if_stmt) = &conditional_fat.body[CATEGORY_2_PADS + 4] else {
             panic!("long conditional fat case lost its padding branch");
         };
+        let then_b = if_stmt.then_arm().statements();
         assert_eq!(then_b.len(), SELF_ADDS + 2);
         assert_self_adds(&then_b[..SELF_ADDS], x);
         assert_negate(&then_b[SELF_ADDS], x);
         assert_negate(&then_b[SELF_ADDS + 1], x);
 
         let goto_fat = scheduled(2).unwrap();
-        let FStmt::If {
-            else_b: Some(else_b),
-            ..
-        } = &goto_fat.body[CATEGORY_2_PADS + 2]
-        else {
+        let FStmt::If(if_stmt) = &goto_fat.body[CATEGORY_2_PADS + 2] else {
             panic!("long goto fat case lost its padding branch");
         };
+        let Some(else_arm) = if_stmt.else_arm() else {
+            panic!("long goto fat case lost its else arm");
+        };
+        let else_b = else_arm.statements();
         assert_eq!(else_b.len(), SELF_ADDS + 2);
         assert_self_adds(&else_b[..SELF_ADDS], x);
         assert_negate(&else_b[SELF_ADDS], x);

@@ -42,7 +42,7 @@ uses the earlier toolchain stage with a writable host-identity bind mount, while
 | `reference` | `REFERENCE_IMAGE` | Complete verified JDK and reference tools; used by `probe` and as the base for reference-dependent targets. |
 | `acceptance` | `IMAGE` | Reference JDK, `njavac`, the unified `benchmark` runner, its internal allocation helper, `classdiff`, and the fixture snapshot. It sets `NJAVAC_IN_CONTAINER` and defaults to the benchmark harness. |
 | `fuzz` | `FUZZ_IMAGE` | Reference JDK, `fuzz`, and the two source-launched Java workers copied from `tools/`. Absolute worker paths bind the image to one repository revision. |
-| `test` | No runtime tag required | Every workspace member's deterministic unit and CLI integration tests. It has no reference JDK and makes no timing assertions. The aggregate `make test` also runs reference, fuzzer, and documentation checks through their capability images. |
+| `test` | No runtime tag required | Every workspace member's deterministic unit and CLI integration tests. It has no reference JDK and makes no timing assertions. The aggregate `make test-full` also runs reference, fuzzer, and documentation checks through their capability images. |
 
 Every image recipe using the root compiler Dockerfile names its target explicitly.
 Adding another stage cannot silently change a public compiler image tag merely by
@@ -99,18 +99,20 @@ read-only repository mount. See [Documentation Tooling](documentation.md).
 | Direct host `javac` comparison | No | No; disallowed as reference evidence |
 | `make verify` | Yes | Cached inner-loop evidence; cache may be stale |
 | `make correctness` | Yes | Fresh exact-byte fixture evidence |
-| `make test` | Yes | Complete deterministic pass/fail repository evidence across Rust formatting/tests, fixtures, instrumentation, fuzzer infrastructure, fixed-seed smoke, and documentation |
+| `make test` | Yes | Usual fast validation across Rust formatting/tests and cached fixtures |
+| `make test-full` | Yes | Complete deterministic pass/fail repository evidence across fresh fixtures, instrumentation, fuzzer infrastructure, strict generator and semantic verification, the multi-seed census, and documentation |
 | `make benchmark` | Yes | Controlled same-host performance and resource evidence only; no compatibility claim |
 | Fuzzer worker and observer gates | Yes | Evidence for their specific oracle contracts |
 | `make docs-check` | Yes | Documentation rendering and internal-link evidence |
 
 Direct host `cargo test` and `cargo fmt` are not sanctioned. `make test` is the
-Docker-backed aggregate test route, `make fmt` and `make fmt-check` own formatting,
-and focused debugging uses the narrower targets from the command surface.
+Docker-backed usual validation route, `make test-full` is the complete aggregate,
+`make fmt` and `make fmt-check` own formatting, and focused debugging uses the
+narrower targets from the command surface.
 
 ## Current CI state
 
-`.github/workflows/ci.yml` runs `make test` on GitHub Actions for every push and
+`.github/workflows/ci.yml` runs `make test-full` on GitHub Actions for every push and
 pull request. The job checks out the repository on `ubuntu-latest`, enables
 BuildKit, and executes every deterministic pass/fail surface through the aggregate
 Make target. The runner and checkout action use mutable GitHub labels, but the
@@ -119,7 +121,7 @@ Dockerfile.
 
 The workflow does not run the mutable golden cache, random-seed fuzz campaign, or
 `make benchmark`. It has no declared Docker layer cache. A green GitHub status
-establishes the deterministic contracts aggregated by `make test`; it does not
+establishes the deterministic contracts aggregated by `make test-full`; it does not
 establish performance, random-fuzz coverage, or accepted alternate
 representations beyond those deterministic checks.
 

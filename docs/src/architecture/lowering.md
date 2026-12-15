@@ -112,10 +112,18 @@ normalization rules live in the doc comments on
 There are two related lowering queries in
 `crates/njavac-compiler/src/codegen/constant.rs`:
 
-- `fold` evaluates a maximal primitive constant subtree for value generation and
-  short-circuit-aware decisions.
-- `lowering_const` is stricter for condition-item construction and requires the
-  complete logical subtree to be available as a lowering immediate.
+- `fold` evaluates a maximal primitive constant subtree for Java constant-value
+  and short-circuit-aware policy decisions.
+- `lowering_const` requires the complete logical subtree to be available as a
+  lowering immediate. Value generation, operand conversion, condition-item
+  construction, and codegen preflight use it when deciding whether an expression
+  can become one direct constant load.
+- `code_free_cond` recognizes a condition whose shortcut verdict requires no
+  instructions even though its dead operand prevents complete-subtree folding.
+  `branchless_bool_value` extends that decision through non-deciding logical
+  prefixes to final reusable linear values. Preflight and boolean value lowering
+  share it to allow a final `0`/`1` over a live stack without admitting a branch,
+  target, frame, or materialization diamond.
 
 Keeping these concepts separate preserves observable history for grouped,
 negated, or cast logical expressions even when runtime semantics are statically

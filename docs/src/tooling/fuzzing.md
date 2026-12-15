@@ -2,36 +2,31 @@
 
 The differential fuzzer generates random programs inside its modeled subset and
 runs stable scheduled programs for structural boundaries that random generation
-cannot reach routinely. It compiles each program with both compilers, compares
-exact class bytes, and invokes an execution observer only when those bytes differ.
-It complements fixtures by searching unanticipated combinations and exercising
-known compiler peculiarities on every sufficiently large run.
+cannot reach routinely. Generator verification also appends a deterministic
+semantic-interaction schedule after its fixed random corpus. The fuzzer compiles
+each program with both compilers, compares exact class bytes, and invokes an
+execution observer only when those bytes differ. It complements fixtures by
+searching unanticipated combinations and proving the accepted semantic cells that
+ordinary random selection cannot guarantee.
 
 ## Oracle
 
 ```mermaid
 flowchart TD
-    Program[Seeded generated program] --> Expect[Declared case expectation]
+    Program[Seeded typed program] --> Validate[Independent model validation]
+    Validate --> Policy[Closed CasePolicy]
     Program --> Javac[Persistent in-memory javac worker]
     Program --> Njavac[njavac in process]
-    Javac --> Accepted{Did javac emit a class?}
-    Accepted -->|No| RejectExpected{Rejection expected?}
-    Expect --> RejectExpected
-    RejectExpected -->|No, random| Invalid[generator-invalid telemetry]
-    RejectExpected -->|No, scheduled| Coverage[Hard scheduled coverage finding]
-    RejectExpected -->|Yes| ExactCode{Exact njavac code?}
-    ExactCode -->|Yes| ExpectedPass[Expected-rejection pass]
-    ExactCode -->|No| ExpectedFail[Hard expectation finding]
-    Accepted -->|Yes| AcceptExpected{Acceptance expected?}
-    Expect --> AcceptExpected
-    AcceptExpected -->|No| ExpectedFail
-    AcceptExpected -->|Yes| Candidate{njavac outcome}
-    Njavac --> ExactCode
+    Javac --> Accepted{Named class present?}
+    Accepted --> Decide{Apply policy}
+    Policy --> Decide
+    Njavac --> Decide
+    Decide -->|CurrentAcceptance mismatch| CurrentFail[Hard current-acceptance finding]
+    Decide -->|ExpectedUnsupported exact code| UnsupportedPass[Expected-unsupported pass]
+    Decide -->|ReferenceNegative exact code| NegativePass[Reference-negative pass]
+    Decide -->|Exact policy mismatch| PolicyFail[Hard policy finding]
+    Decide -->|CurrentAcceptance plus class bytes| Candidate{njavac outcome}
     Njavac --> Candidate
-    Candidate -->|Unsupported random| Unsupported[njavac-unsupported telemetry]
-    Candidate -->|Unsupported scheduled| Coverage
-    Candidate -->|Syntax diagnostic| Syntax[Hard compiler finding]
-    Candidate -->|Panic| Panic[Hard compiler finding]
     Candidate -->|Class bytes| Bytes{Bytes identical?}
     Bytes -->|Yes| Exact[Exact pass]
     Bytes -->|No| Observer[Persistent execution observer]
@@ -40,30 +35,32 @@ flowchart TD
     Same -->|No| Behavior[Hard behavioral finding]
 ```
 
-Every case declares an acceptance or exact-diagnostic rejection expectation.
-Random cases and the first six scheduled cases declare acceptance. The implicit
-narrowing range case declares exact `NJS0001` rejection. For an
-acceptance-expected random case, javac rejection is generator-invalid telemetry.
-For an acceptance-expected scheduled case, rejection means guaranteed coverage
-failed and is hard. A rejection-expected case passes only when javac rejects and
-njavac returns the declared exact
-[`DiagnosticCode`](../reference/diagnostics.md#codes-and-classification).
-Matching does not use the broad error kind, message, or span. Javac acceptance,
-njavac class bytes, another diagnostic code, or a panic is a hard expectation
-finding. No rejection-expected outcome enters byte diffing or observation.
+Every case owns one `CasePolicy`, derived unambiguously from its scenario:
 
-The complete expectation-aware outcomes are classified as follows:
+| Policy | Reference requirement | Candidate requirement |
+| --- | --- | --- |
+| `CurrentAcceptance` | Javac must emit the named class. | Njavac must emit a class. Identical bytes pass immediately; divergent bytes enter observation. |
+| `ExpectedUnsupported { code }` | Javac must emit the named class. | Njavac must return the exact unsupported `DiagnosticCode`. |
+| `ReferenceNegative { code }` | Javac must reject and omit the named class. | Njavac must return the exact `DiagnosticCode`. |
+
+There is no ordinary random telemetry exception. Every random case, rare random
+boundary, and the first six scheduled cases use strict `CurrentAcceptance` in normal,
+generator-verification, and census runs. Javac rejection, candidate `Unsupported`
+or `SyntaxError`, candidate panic, and a missing class are hard. Exact diagnostic
+matching does not use the message or span. Expected-unsupported and
+reference-negative outcomes never enter byte diffing or observation.
+
+The complete policy-aware outcomes are classified as follows:
 
 | Outcome | Operational treatment | Product meaning |
 | --- | --- | --- |
 | Both emit identical bytes | Exact pass | Exact fuzzer pass against the worker; worker verification separately checks sampled CLI equivalence. |
 | Bytes differ, observations match | Telemetry; normal `make fuzz` can exit zero | The current generated behavior check passes; the physical difference remains byte-retention telemetry. |
 | Bytes and observations differ | Hard finding and nonzero exit | Behavioral compiler bug. |
-| Javac rejects an acceptance-expected random case | `generator-invalid` telemetry | Generator escaped valid Java or the intended reference surface. |
-| Javac accepts a random case, njavac returns `Unsupported` | `njavac-unsupported` telemetry | Valid Java reached a deliberate compiler boundary. Review whether the generator exceeded current scope. |
-| Acceptance-expected scheduled case is rejected by javac or unsupported by njavac | Hard compiler finding and nonzero exit | Guaranteed accepted structural coverage failed. |
-| Rejection-expected scheduled case matches javac rejection and the exact njavac code | Dedicated expected-rejection pass | The declared rejection shape was retained. |
-| Rejection-expected scheduled case has any other outcome | Hard compiler finding and nonzero exit | Reference acceptance or candidate bytes, wrong code, or panic violated the declaration. |
+| A `CurrentAcceptance` case is rejected by javac or refused by njavac | Hard compiler finding and nonzero exit | The generated current-contract case violated its policy. |
+| An `ExpectedUnsupported` case has javac acceptance and the exact njavac code | Dedicated expected-unsupported pass | A deliberate javac-accepted support boundary was retained. |
+| A `ReferenceNegative` case has javac rejection and the exact njavac code | Dedicated reference-negative pass | The declared negative reference boundary was retained. |
+| Either exact-diagnostic policy has any other outcome | Hard policy finding and nonzero exit | Reference polarity, candidate bytes, wrong code, or panic violated the declaration. |
 | Javac accepts, njavac returns a syntax diagnostic | Hard compiler finding | Invalid rejection of reference-accepted input. |
 | Javac accepts, njavac panics | Hard compiler finding | Internal invariant failure. |
 
@@ -87,21 +84,128 @@ That image binds the fuzzer binary, reference JDK, worker, and observer sources 
 one build context.
 `COUNT` determines how much of the stream is visited. `BATCH` sets the outer
 generation and progress unit without changing generation order. Within each outer
-batch, the source model groups maximal acceptance-expected runs into javac tasks
-and gives every rejection-expected case a singleton task. Record the image
-identity, complete printed header, and invocation, not only `SEED`.
+batch, the source model groups `CurrentAcceptance` and `ExpectedUnsupported` cases
+into javac tasks. `ReferenceNegative` cases are singleton tasks so their required
+rejection cannot suppress accepted neighbors. Rare random boundaries retain their
+Stage 1 singleton isolation, and generator verification isolates every case.
+Record the image identity, complete printed header, and invocation, not only
+`SEED`.
 
-`COUNT` and `BATCH` must be positive decimal integers. The current parser does not
-validate that contract reliably: malformed named values can silently retain a
-default or consume the next option, `COUNT=0` can pass without testing a case, and
-`BATCH=0` with positive `COUNT` cannot advance. Confirm the printed values before
-trusting a run.
+`COUNT` and `BATCH` must be positive decimal integers. Missing, malformed, and
+zero values are usage errors. Fuzzer operation modes are mutually exclusive.
 
 The generator creates every program in a batch before either compiler runs, so a
 compiler failure cannot perturb the seed-determined generation order. Each
 scheduled index first consumes and discards the random program for that index.
 Adding stable scheduled coverage therefore does not perturb the random stream at
 later indices.
+
+Completed programs pass independent model validation before source rendering or
+compiler invocation. A validation failure is a fuzzer generator/infrastructure
+defect and exits 2; it is not published as a compiler finding. The pass re-infers
+expression types from the legality catalog, checks local and declaration identity,
+statement and conversion legality, policy-scoped exceptions, and reachable
+definite assignment through current `if`, `&&`, and `||` shapes. Type and name
+checks still visit unreachable arms and dead operands, while definite-assignment
+reads there are vacuous. The minimizer validates each candidate before compiling
+it.
+
+`make fuzz-census` is the permanent deterministic census included once by
+`make test-full`. The `Makefile` fixes four seeds at 25,000 cases each. A Make-level
+preflight rejects overlapping case-RNG windows. The coordinator then starts one
+disposable container per seed, preserves each shard's terminal output, and runs
+every later shard after an earlier nonzero result. Each fuzzer process uses
+keep-going within its shard. Hard-finding bundles persist in the host-mounted
+`fuzz-out/census/seed-<seed>/` shard directory even though the container is
+removed. The coordinator exits 2 if any shard reports infrastructure failure;
+otherwise it exits 1 after all shards when any shard reports a hard finding.
+
+## Generator validity and coverage
+
+`make fuzz-generator-verify` is the strict gate for random-generator quality. Its
+seed and count are fixed, non-overridable `Makefile` inputs. It still runs the
+normal njavac byte and observation policy, but it additionally:
+
+- Places every generated case in a singleton javac task, so one invalid source
+  cannot suppress another source's class.
+- Continues through the complete corpus.
+- Requires zero `CurrentAcceptance` javac rejections and zero candidate unsupported
+  outcomes, as every run does.
+- Requires every committed generated feature to occur at least twice.
+
+The ordered feature census counts final emitted model occurrences, not random menu
+possibilities. The first ten scheduled replacements contribute no random
+features even though their hidden random cases consume the normal master RNG draw.
+The committed requirements cover:
+
+| Group | Required distinctions |
+| --- | --- |
+| Method and control flow | Empty, tiny, and regular methods; empty and unbraced arms; `else if`; runtime both-arm definite assignment with an interior `Top` frame hole. |
+| Narrowing | Every binary integral operator, negation, complement, casts, and recursively nested casts inside valid implicit narrowing expressions. |
+| Literals and strings | Integral radix and separator forms, long suffixes, floating lexical forms and special values, character spelling families, booleans, empty/plain/grouped strings, and simple, octal, Unicode BMP, NUL, quote, and backslash escapes. String escape counts require the corresponding emitted token syntax. |
+| Names and layout | Every generated class, parameter, and local-prefix shape; line ending, indentation, brace, leading-trivia, token-separator, multiline-assignment, and statement-packing choices. |
+| Rare boundaries | All five random boundary families and every primitive type as the local beginning at JVM slot 256. |
+
+The terminal summary prints every feature in enum order with its actual occurrence
+count, followed by missing requirements and the strict result. The fixed sample
+was selected with headroom over the minimum; changing generation, the feature
+inventory, seed, or count requires rerunning the gate and reviewing the complete
+count table rather than lowering a requirement to admit an accidental gap.
+
+### Accepted semantic core
+
+`make fuzz-semantic-verify` is the separate deterministic gate for the complete
+accepted primitive interaction matrix. It runs no random-index cases. Separating
+it from `make fuzz-generator-verify` lets maintainers validate generator
+distribution changes without also paying for the semantic matrix, and vice versa.
+
+`crates/njavac-fuzz/src/bin/fuzz/obligation.rs::interaction_keys` projects the
+applicable cells from the typed legality catalogs into one stable order. It does
+not maintain a second legality table. The current projection is:
+
+| Interaction family | Keys |
+| --- | ---: |
+| Exact binary operator, left type, right type, and result type | 398 |
+| Comparison operator and operand types | 296 |
+| Short-circuit logical operator | 2 |
+| Unary operator and operand type | 13 |
+| Assignment conversion at declaration and assignment sites | 54 |
+| Primitive cast | 50 |
+| Compound assignment | 398 |
+| Prefix/postfix increment/decrement | 28 |
+| Primitive or string print source | 9 |
+| **Total** | **1,248** |
+
+Each key has a `minimal` and `noisy` witness, for 2,496 compiler cases.
+Both use the typed source model, pass the independent whole-program validator,
+observe the requested result, and use nonzero integral divisors. Comparison and
+logical roots materialize into a boolean local before printing so they do not
+enter the unsupported live-stack boolean shape. The noisy variant adds bounded
+declarations, mutation, control flow, and observations from a domain-separated
+per-key seed; the requested root is constructed directly and never depends on a
+random draw. Class names and semantic IDs are stable and unique by key ordinal and
+variant.
+
+`InteractionCoverage` keeps four separate facts for each key and variant:
+
+- Requested by the deterministic schedule.
+- Independently modeled by traversing the typed expression root or statement
+  site and reconstructing its key from the legality classifiers.
+- Accepted by the pinned javac worker with the named class present.
+- Emitted by njavac with bytes exactly equal to the reference class.
+
+The request metadata alone awards no modeled credit. A row passes only when each
+variant occurs once in every layer. Missing, duplicate, forbidden, or substituted
+keys fail focused set checks and the semantic gate. The stable ordered key
+fingerprint is
+`f6a9f50ac885845dada88b780abce54ae69cf71c64045681a8f142b55ff6fc94`;
+`legacy-obligations.json`, the Rust assertion, and fixed `Makefile` controls pin
+the schedule name, counts, and fingerprint without removing legacy requirements.
+
+`make fuzz-generator-verify` reports exactly 25,000 random-index cases.
+`make fuzz-semantic-verify` reports exactly 2,496 semantic witnesses. Normal
+`make fuzz`, worker verification, and the four census shards do not run the
+semantic schedule. Their random streams and case indices are unchanged.
 
 Use `FUZZFLAGS` for additional options such as continuing after findings, changing
 the output directory, or dumping generated sources without compiling. The binary
@@ -111,21 +215,27 @@ provided. Parallel jobs beyond one are not implemented; requesting them is
 rejected.
 
 With keep-going enabled, the summary groups byte divergences by normalized
-structural path and behavioral findings by which observation fields differ. This
-is useful for a census, but a broad unexpected census is evidence that the model
-or change boundary is wrong, not an invitation to patch signatures individually.
-Expected-rejection passes and failures have dedicated terminal counters; a
-failure also counts as one scheduled coverage failure and writes exactly one
-compiler-finding bundle.
+structural path. Only decimal indices inside path brackets normalize; semantic
+numeric names and values remain. Behavioral signatures retain the readable set of
+differing fields and hash both normalized observations, including termination,
+detail, output lengths, full-stream digests, and truncation. This is useful for a
+census, but a broad unexpected census is evidence that the model or change
+boundary is wrong, not an invitation to patch signatures individually.
+Expected-unsupported and reference-negative passes and failures have distinct
+terminal counters. A failure also counts as one scheduled coverage failure and
+writes exactly one compiler-finding bundle.
 
 ## Reference worker
 
 `tools/FuzzJavac.java` is source-launched once by the configured Java runtime. It
 keeps one JVM hot, receives framed source strings over a pipe, and returns class
 bytes from an in-memory file manager. It writes neither source nor class files to
-disk. Each request is one model-selected javac task. Generated random cases expect
-acceptance. The implicit narrowing range case and the fixed self-test each
-exercise a singleton expected rejection between accepted tasks.
+disk. Each request is one model-selected javac task. Rare random boundaries and
+reference-negative scheduled cases are isolated in normal fuzzing. Generator
+verification isolates every case. Expected-unsupported cases may batch with
+`CurrentAcceptance` because javac must accept both. The implicit narrowing range
+case and the fixed self-test each exercise a singleton reference-negative case
+between accepted tasks.
 
 The class name, virtual `<Class>.java` filename, and njavac `source_file` argument
 come from one generator naming chokepoint. That invariant matters because the
@@ -137,10 +247,10 @@ rejection for that program.
 The worker is an optimization, not an independent authority. `make fuzz-verify`
 generates `COUNT` programs from one seed, derives one ordered task partition, and
 passes the same ranges to the worker and configured `javac` CLI collectors. CLI
-task status is mapped to every case in that range. Accepted cases remain governed
-by class presence and bytes even when a multi-source task exits nonzero. A declared
-rejection agrees only when its singleton CLI task exits nonzero and neither path
-emits its class; a successful CLI task with no class is a divergence. A pass
+task status is mapped to every case in that range. Reference-accepted policies are
+governed by class presence and bytes. A reference-negative policy agrees only when
+its singleton CLI task exits nonzero and neither path emits its class; a successful
+CLI task with no class is a divergence. A pass
 supports equivalence only over that generated sample, not every input or task
 shape. Worker verification cannot check njavac's diagnostic code. Run it after any
 JDK bump or edit to the worker, naming, options, file manager, protocol, or task
@@ -168,15 +278,22 @@ kept alive. For each reference/candidate pair it:
 - Defines each class through a fresh class loader.
 - Invokes static `main` with an empty argument array.
 - Captures bounded stdout and stderr separately.
+- Computes each complete output stream's byte length and SHA-256 while retaining
+  its bounded prefix and whether that prefix was truncated.
 - Normalizes return, thrown exception, class-load failure, and timeout state plus
   exception detail.
 - Supplies an empty `System.in` stream.
 - Times out one class after two seconds and restarts the worker after a timeout.
 
-Each captured output stream is capped at one MiB, and the Rust protocol reader
-rejects response frames over 16 MiB. A reference timeout prevents the candidate
-from running in that process; the Rust driver restarts and reverses the request so
-both sides can still be observed.
+Each captured output prefix is capped at one MiB, and the Rust protocol reader
+rejects response frames over 16 MiB. Rust also rejects a digest of the wrong size,
+a total shorter than its prefix, inconsistent truncation metadata, or an
+untruncated stream whose digest does not match its prefix. Prefix equality is
+never sufficient: lengths and full-stream digests must also match. Any truncation
+is currently a hard inconclusive finding even when both observations otherwise
+match. A reference timeout prevents the candidate from running in that process;
+the Rust driver restarts and reverses the request so both sides can still be
+observed.
 
 This in-process isolation is valid only for the current generator, which cannot
 read input, call `System.exit`, create threads, or deliberately mutate persistent
@@ -185,7 +302,8 @@ strengthen or replace the execution boundary before enabling generation.
 
 `make fuzz-observe-verify` compiles controlled probes with the reference worker and
 checks return, stdout difference, invalid class loading, throws, reference and
-candidate timeouts, and successful post-timeout restart.
+candidate timeouts, successful post-timeout restart, and two truncated streams
+with identical prefixes but distinct complete digests.
 
 The Rust fuzzer installs a process-wide no-op panic hook so candidate compiler
 panics captured by `catch_unwind` do not print twice. The same hook also suppresses
@@ -195,11 +313,30 @@ worker, path, or filesystem failure rather than a classified compiler finding.
 
 ## Generator boundary
 
-The current model covers the eight primitive types, numeric and bitwise
-expressions, casts, comparisons, boolean operations, assignments, compound
-assignments, increment/decrement statements, printing, and `if`/`else` shapes.
-Declarations remain at method-body top level; branch-local declarations are
-disabled. Ternary expressions and loops are disabled.
+The current model has explicitly typed expression nodes for the eight primitive
+types. Closed constructors derive literal, local, unary, grouping, cast, binary,
+comparison, and logical result types from the fuzzer legality catalog. A local
+expression retains both its semantic local index and the declared primitive type;
+whole-program validation checks that type against `Prog.locals`. The model covers
+numeric and bitwise expressions, casts, comparisons, boolean operations,
+assignments, compound assignments, increment/decrement statements, printing, and
+`if`/`else` shapes.
+Plain assignment generation includes legal primitive widening and valid folded
+implicit narrowing. Numeric generation varies sub-int unary promotion, mixed
+operand direction, and constant versus local integral divisors. Ordinary random
+methods include empty, tiny, and regular profiles. Branches can use empty blocks,
+unbraced statements, and safe `else if` chains. Declarations remain at method-body
+top level; branch-local declarations are disabled. Ternary expressions and loops
+are disabled.
+
+Primitive literals retain random valid source spellings across integral radices,
+underscores, long suffixes, decimal floating forms, and direct or escaped
+characters. Print-only strings retain their source token and decoded value while
+varying grouping, simple and octal escapes, Unicode BMP escapes, NUL, quotes, and
+backslashes. Class, parameter, and local-prefix identifiers vary among closed safe
+ASCII forms. The ordinary renderer independently varies line endings,
+indentation, braces, comments and token separators, multiline assignment layout,
+and statement packing.
 
 Random program shape is tuned for interaction coverage rather than for small
 reproductions. Bodies nest `if` statements several levels deep, expression budgets
@@ -213,44 +350,71 @@ load-bearing: a constant arm width would make one top-level branch grow like
 authority for that shape, and a unit test there pins the resulting size and depth
 contract in both directions.
 
+Validation imposes hard expression ceilings of 4,096 nodes and depth 256. Both are
+above the observed fixed generator corpus and protect traversal from malformed or
+mutated models; they do not describe random generation budgets and do not replace
+the current probabilistic recursion.
+
 Boolean generation distinguishes branch booleans from value booleans so it does
-not manufacture unsupported nonempty-stack materialization. Deliberate grouping
-is represented explicitly because grouping can change javac's bytecode. Generated
-mutations and branch choices are printed to maximize the observer's visible trace.
+not manufacture unsupported nonempty-stack materialization. A branch-valued
+comparison or shortcut may be generated as the first operand of boolean bitwise or
+equality syntax, where evaluation begins with an empty stack; the later operand
+remains a plain value. Deliberate grouping is represented explicitly because
+grouping can change javac's bytecode. Generated mutations and branch choices are
+printed to maximize the observer's visible trace.
 The generator also creates bounded uninitialized-local scenarios: assignment on
 the sole reachable constant-condition arm, reads in impossible arms, and boolean
 reads confined to dead `&&`/`||` operands. These scenarios are appended after
 ordinary random statements and leave every new local assigned after its final
-observed read.
+observed read. One runtime-condition scenario assigns an uninitialized local in
+both arms while a later initialized local preserves an interior verifier `Top`.
 
-The first seven generated indices are a stable scheduled prefix:
+Rare random selection adds five strict `CurrentAcceptance` boundary families
+without perturbing later cases: a primitive local beginning at slot 256, `ldc`/`ldc_w`
+pool width, near-limit modified UTF-8 payloads, near-limit executable source lines,
+and near-limit method code lengths. Wide-local generation selects each of the
+eight primitive target types. Each boundary case has its own case-local RNG and is
+isolated as one javac task.
 
-| Index | Scenario | Exact fixture |
-| --- | --- | --- |
-| `0` | Largest compacted narrow conditional offset, `+32767` | `fixtures/branches/LongBranchBoundary.java` |
-| `1` | Conditional overflow at `+32768` and global fat-code behavior | `fixtures/branches/LongBranchFat.java` |
-| `2` | Unconditional overflow at `+32768` and global fat-code behavior | `fixtures/branches/LongGotoFat.java` |
-| `3` | LF, bare CR, and CRLF source lines plus `//` termination | `fixtures/basics/MixedLineTerminators.java` |
-| `4` | Literal integral division by zero remains a runtime operation | `fixtures/operators/IntegralZeroLiteral.java` |
-| `5` | Local-left integral remainder by a folded zero remains a runtime operation | `fixtures/operators/IntegralZeroLocal.java` |
-| `6` | Folded implicit narrowing outside the `byte` range is rejected with exact `NJS0001` | Rejection regression `implicit_constant_narrowing_checks_folded_range` |
+The first ten random indices are a stable scheduled prefix:
 
-All seven cases use the typed model. The first three use the normal renderer and
+| Index | Scenario | Policy | Durable authority |
+| --- | --- | --- | --- |
+| `0` | Largest compacted narrow conditional offset, `+32767` | `CurrentAcceptance` | `fixtures/branches/LongBranchBoundary.java` |
+| `1` | Conditional overflow at `+32768` and global fat-code behavior | `CurrentAcceptance` | `fixtures/branches/LongBranchFat.java` |
+| `2` | Unconditional overflow at `+32768` and global fat-code behavior | `CurrentAcceptance` | `fixtures/branches/LongGotoFat.java` |
+| `3` | LF, bare CR, and CRLF source lines plus `//` termination | `CurrentAcceptance` | `fixtures/basics/MixedLineTerminators.java` |
+| `4` | Literal integral division by zero remains a runtime operation | `CurrentAcceptance` | `fixtures/operators/IntegralZeroLiteral.java` |
+| `5` | Local-left integral remainder by a folded zero remains a runtime operation | `CurrentAcceptance` | `fixtures/operators/IntegralZeroLocal.java` |
+| `6` | Folded implicit narrowing outside the `byte` range | `ReferenceNegative { NJS0001 }` | Regression `implicit_constant_narrowing_checks_folded_range` |
+| `7` | Recognized `while` statement, rendered as `while (true) {}` | `ExpectedUnsupported { NJP1001 }` | Language support statement boundary |
+| `8` | Braced branch-local `int` declaration | `ExpectedUnsupported { NJS1001 }` | Language support declaration boundary |
+| `9` | Runtime `int` comparison printed with a live `println` receiver | `ExpectedUnsupported { NJC1001 }` | Language support live-stack boolean boundary |
+
+Nine cases use the typed expression model. The unsupported `while` case uses a handwritten
+renderer whose class, filename, source argument, empty locals, and empty body are
+still checked by validation against its exact policy shape. The reference-negative
+narrowing mutation and the branch-local declaration are permitted only for their
+exact scheduled policy shapes; the live-stack boolean case remains semantically
+valid and is checked normally before its expected code-generation refusal. The
+first three cases use the normal renderer and
 intentionally exceed the random generator's usual method size and local count;
 their source shape and byte-count arithmetic live in
 `crates/njavac-fuzz/src/bin/fuzz/generate/long_branch.rs`. The fourth uses the
 explicit source-layout renderer selected by
 `crates/njavac-fuzz/src/bin/fuzz/generate/line_terminators.rs`. The fifth and sixth
 use the normal renderer and are defined in `generate/zero_divisor.rs`. The seventh
-is the expected-rejection case in `generate/narrowing.rs`. `CaseKind` in `model.rs`
-carries guaranteed-coverage classification and the declared expectation through
-the run policy and worker verifier. Fixtures remain the exact regression authority
-for accepted output; the compiler rejection test pins every narrow target boundary.
+is the reference-negative case in `generate/narrowing.rs`. The three deliberate
+refusals live in `generate/unsupported.rs`. `CaseKind` in `model.rs` derives one
+closed `CasePolicy` through the run oracle and worker verifier. Fixtures remain the
+exact regression authority for accepted output; the compiler rejection test pins
+every narrow target boundary.
 Scheduled cases routinely exercise the corresponding compiler decisions. Unit
-tests pin branch arithmetic, exact mixed-terminator rendering, and preservation of
-the later random stream. The fixed fuzz smoke exercises all scheduled cases through
-pinned javac and njavac, while `make correctness` enforces the accepted fixtures'
-exact bytes.
+tests pin branch arithmetic, exact mixed-terminator rendering, source hashes for
+all ten scheduled cases and fixed random representatives, and preservation of the
+later random stream. The fixed fuzz census exercises all scheduled cases
+through pinned javac and njavac, while `make correctness` enforces the accepted
+fixtures' exact bytes.
 
 This is a generator coverage boundary, not the authoritative language-support
 ledger. A feature is not proven merely because the fuzzer can generate it, and a
@@ -258,28 +422,46 @@ feature absent from the generator is not necessarily unsupported by the compiler
 
 ## Artifacts
 
-The Make targets mount only repository-root `fuzz-out/` at `/work/fuzz-out`, so
-default artifacts persist on the host without exposing the rest of the checkout
-to the container. Fuzzer containers run as root rather than the host UID/GID, so
-created directories and files can be root-owned. This differs from documentation
-targets, which explicitly select the host identity.
+The fuzzer Make targets mount only the required repository-root artifact
+directory. Interactive targets use `fuzz-out/` at `/work/fuzz-out`; census shards
+use `fuzz-out/census/` at `/work/fuzz-census`. They run as the host UID/GID so
+persistent bundles remain host-owned without exposing the rest of the checkout to
+the container.
 
 | Outcome | Artifact |
 | --- | --- |
-| Behavioral finding | Raw `<Class>.java`, structural `<Class>.diff` when available, and `<Class>.observe` at the output root. |
-| Syntax rejection or panic | Source and details under `compiler-findings/syntax-error/` or `compiler-findings/internal-panic/`. |
-| Acceptance-expected scheduled rejection or unsupported result | Source and details under the corresponding `compiler-findings/scheduled-*/` directory. |
-| Expected-rejection mismatch | Source and expected/actual details under one of `compiler-findings/scheduled-expected-rejection-javac-accepted/`, `scheduled-expected-rejection-njavac-accepted/`, `scheduled-expected-rejection-diagnostic-mismatch/`, or `scheduled-expected-rejection-internal-panic/`. |
-| Unsupported case | Up to the first 20 sources and diagnostics under `unsupported/`. |
+| Behavioral finding | One complete immutable bundle for every occurrence under `findings/v1/behavioral-finding/`, even when signatures repeat. |
+| Syntax rejection or panic | One complete bundle under `findings/v1/syntax-error/` or `findings/v1/internal-panic/`. |
+| `CurrentAcceptance` javac rejection or candidate unsupported result | One complete bundle under the corresponding `findings/v1/current-acceptance-*/` directory. |
+| Expected-unsupported mismatch | One complete bundle under the corresponding `findings/v1/scheduled-expected-unsupported-*/` directory. |
+| Reference-negative mismatch | One complete bundle under the corresponding `findings/v1/scheduled-reference-negative-*/` directory. |
 | Worker/CLI mismatch | Up to the first 20 sources and available `.cli.class` and `.worker.class` files under `worker-mismatch/`. |
 | Self-test | The minimizer subcheck writes a synthetic minimized Java source and structural diff at the output root. The task-isolation subcheck leaves no artifact. |
-| Byte-only drift | Signature and example in terminal telemetry; no normal finding bundle is written. |
+| Byte-only drift | The first conclusive observation-equivalent example for each structural signature in the current run gets a complete bundle under `findings/v1/byte-drift/`; all counts remain in terminal telemetry. |
 
-Only `/work/fuzz-out` is bind-mounted by the Make targets. A custom `--out-dir`
+Each finding bundle contains `manifest.json` and `source.java`, plus
+`reference.class`, `candidate.class`, `structural.diff`, and observer files when
+those values exist. Schema version 1 records source identity; seed, count, batch,
+mode, invocation, and controls; case index, policy, expected diagnostic, and
+scenario; structured reference and candidate outcomes; source and class SHA-256
+values; structural and behavioral signatures; and complete observer metadata.
+Observer prefixes are separate binary files linked by `observer.json`, which also
+records complete lengths, full-stream SHA-256 values, truncation, termination, and
+detail.
+
+Publication writes and syncs a temporary sibling directory, then atomically
+renames it with no replacement. An exact existing bundle is reused only after all
+expected files match. A different collision gets the first available deterministic
+`-collision-NNN` suffix. Creation, writing, verification, hashing, syncing, or
+renaming failure is infrastructure failure and exits 2; a temporary directory
+created by the failed attempt is removed when possible.
+
+Only `/work/fuzz-out` is bind-mounted by the interactive Make targets. A custom `--out-dir`
 supplied through `FUZZFLAGS` must remain below `fuzz-out/` to persist on the host;
 another container path disappears with `--rm`. Repository-root `fuzz-out/` is
 ignored by Git. The self-test Make target does not forward `FUZZFLAGS`, `SEED`, or
-a custom output directory.
+a custom output directory. Bundles are immutable and accumulate until a maintainer
+removes the ignored output directory deliberately.
 
 Behavioral findings intentionally remain raw because the current minimizer does
 not have an observation-aware predicate. Byte-only reduction could preserve a
@@ -292,13 +474,16 @@ documented fixture described in [Fixtures and Goldens](fixtures-and-goldens.md).
 | Change | Gate |
 | --- | --- |
 | Compiler behavior or language rung | `make fuzz` with a recorded seed on failure |
+| Random generator, renderer, source model, or coverage accounting | `make fuzz-generator-verify` |
+| Primitive legality catalog, typed interaction keys, or semantic witnesses | `make fuzz-semantic-verify` |
+| Complete deterministic repository validation | `make fuzz-census` directly, or `make test-full` as the aggregate |
 | JDK, javac worker, worker protocol, or virtual source naming | `make fuzz-verify` |
 | Javac task isolation, finding capture, minimization, or report writing | `make fuzz-selftest` |
 | Observer, timeout, output capture, or execution isolation | `make fuzz-observe-verify` |
 
 `make fuzz-selftest` always runs two independent checks. The live check sends a
-fixed accepted/rejected/accepted sequence through the production task partition,
-CLI and worker collectors, status mapper, and worker decision policy; its owned
+fixed accepted/reference-negative/accepted sequence through the production task
+partition, CLI and worker collectors, status mapper, and worker decision policy; its owned
 temporary sources and classes are removed on exit. The existing synthetic check
 captures candidate outcomes, selects a compilable generated program, minimizes
 with an acceptance-only predicate, and writes a Java source plus structural diff.

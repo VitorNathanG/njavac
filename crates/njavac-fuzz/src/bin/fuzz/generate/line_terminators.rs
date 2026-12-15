@@ -11,16 +11,16 @@ pub(super) fn scheduled(index: u64) -> Option<Prog> {
         BinOp::Add,
         Box::new(FExpr::Bin(
             BinOp::Add,
-            Box::new(FExpr::Local(0)),
-            Box::new(FExpr::Local(1)),
+            Box::new(FExpr::Local(0, Ty::Int)),
+            Box::new(FExpr::Local(1, Ty::Int)),
         )),
-        Box::new(FExpr::Local(2)),
+        Box::new(FExpr::Local(2, Ty::Int)),
     );
-    Some(Prog {
-        name: ident(index),
-        kind: CaseKind::MixedLineTerminators,
-        locals: vec![Ty::Int; 3],
-        body: vec![
+    Some(Prog::new(
+        ident(index),
+        CaseKind::MixedLineTerminators,
+        vec![Ty::Int; 3],
+        vec![
             FStmt::Decl {
                 ty: Ty::Int,
                 local: 0,
@@ -38,5 +38,5 @@ pub(super) fn scheduled(index: u64) -> Option<Prog> {
             },
             FStmt::Println(PrintArg::Expr(sum)),
         ],
-    })
+    ))
 }

@@ -2,6 +2,8 @@ use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
+use sha2::{Digest, Sha256};
+
 const READY: i32 = 0x4e4a4f42;
 const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
 
@@ -17,15 +19,36 @@ pub(super) enum Termination {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Observation {
     pub(super) termination: Termination,
-    pub(super) stdout: Vec<u8>,
-    pub(super) stderr: Vec<u8>,
+    pub(super) stdout: OutputEvidence,
+    pub(super) stderr: OutputEvidence,
     pub(super) detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct OutputEvidence {
+    pub(super) prefix: Vec<u8>,
+    pub(super) total_length: u64,
+    pub(super) sha256: [u8; 32],
+    pub(super) truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ObservationPair {
     pub(super) reference: Observation,
     pub(super) candidate: Observation,
+}
+
+impl ObservationPair {
+    pub(super) fn has_truncated_output(&self) -> bool {
+        self.reference.stdout.truncated
+            || self.reference.stderr.truncated
+            || self.candidate.stdout.truncated
+            || self.candidate.stderr.truncated
+    }
+
+    pub(super) fn is_conclusive_match(&self) -> bool {
+        self.reference == self.candidate && !self.has_truncated_output()
+    }
 }
 
 pub(super) struct ObserveWorker {
@@ -37,15 +60,15 @@ pub(super) struct ObserveWorker {
 }
 
 impl ObserveWorker {
-    pub(super) fn spawn(java: &str, worker_src: &Path) -> ObserveWorker {
-        let (child, stdin, stdout) = spawn_process(java, worker_src);
-        ObserveWorker {
+    pub(super) fn spawn(java: &str, worker_src: &Path) -> std::io::Result<ObserveWorker> {
+        let (child, stdin, stdout) = spawn_process(java, worker_src)?;
+        Ok(ObserveWorker {
             child,
             stdin: Some(stdin),
             stdout,
             java: java.to_string(),
             worker_src: worker_src.to_path_buf(),
-        }
+        })
     }
 
     pub(super) fn observe_pair(
@@ -53,33 +76,25 @@ impl ObserveWorker {
         name: &str,
         reference: &[u8],
         candidate: &[u8],
-    ) -> ObservationPair {
-        let pair = self
-            .request_pair(name, reference, candidate)
-            .unwrap_or_else(|e| {
-                panic!("fuzz: observer worker protocol error ({e}) - worker crashed?")
-            });
+    ) -> std::io::Result<ObservationPair> {
+        let pair = self.request_pair(name, reference, candidate)?;
         if pair.reference.termination == Termination::TimedOut {
-            self.restart();
-            let reversed = self
-                .request_pair(name, candidate, reference)
-                .unwrap_or_else(|e| {
-                    panic!("fuzz: observer worker protocol error ({e}) - worker crashed?")
-                });
+            self.restart()?;
+            let reversed = self.request_pair(name, candidate, reference)?;
             if reversed.reference.termination == Termination::TimedOut
                 || reversed.candidate.termination == Termination::TimedOut
             {
-                self.restart();
+                self.restart()?;
             }
-            return ObservationPair {
+            return Ok(ObservationPair {
                 reference: pair.reference,
                 candidate: reversed.reference,
-            };
+            });
         }
         if pair.candidate.termination == Termination::TimedOut {
-            self.restart();
+            self.restart()?;
         }
-        pair
+        Ok(pair)
     }
 
     fn request_pair(
@@ -88,7 +103,12 @@ impl ObserveWorker {
         reference: &[u8],
         candidate: &[u8],
     ) -> std::io::Result<ObservationPair> {
-        let stdin = self.stdin.as_mut().expect("observer stdin already closed");
+        let stdin = self.stdin.as_mut().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "observer stdin already closed",
+            )
+        })?;
         write_frame(stdin, name.as_bytes())?;
         write_frame(stdin, reference)?;
         write_frame(stdin, candidate)?;
@@ -102,13 +122,14 @@ impl ObserveWorker {
         Ok(pair)
     }
 
-    fn restart(&mut self) {
+    fn restart(&mut self) -> std::io::Result<()> {
         self.stdin.take();
-        let _ = self.child.wait();
-        let (child, stdin, stdout) = spawn_process(&self.java, &self.worker_src);
+        self.child.wait()?;
+        let (child, stdin, stdout) = spawn_process(&self.java, &self.worker_src)?;
         self.child = child;
         self.stdin = Some(stdin);
         self.stdout = stdout;
+        Ok(())
     }
 }
 
@@ -119,7 +140,10 @@ impl Drop for ObserveWorker {
     }
 }
 
-fn spawn_process(java: &str, worker_src: &Path) -> (Child, ChildStdin, BufReader<ChildStdout>) {
+fn spawn_process(
+    java: &str,
+    worker_src: &Path,
+) -> std::io::Result<(Child, ChildStdin, BufReader<ChildStdout>)> {
     let mut child = Command::new(java)
         .arg("-Xverify:all")
         .arg(worker_src)
@@ -127,25 +151,43 @@ fn spawn_process(java: &str, worker_src: &Path) -> (Child, ChildStdin, BufReader
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .unwrap_or_else(|e| {
-            panic!(
-                "fuzz: cannot spawn observer worker `{java} -Xverify:all {}`: {e}",
-                worker_src.display()
+        .map_err(|error| {
+            std::io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot spawn observer worker `{java} -Xverify:all {}`: {error}",
+                    worker_src.display()
+                ),
             )
-        });
-    let stdin = child.stdin.take().expect("observer stdin");
-    let mut stdout = BufReader::new(child.stdout.take().expect("observer stdout"));
-    let ready = read_i32(&mut stdout).unwrap_or_else(|e| {
+        })?;
+    let stdin = child.stdin.take().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::BrokenPipe, "observer stdin unavailable")
+    })?;
+    let child_stdout = child.stdout.take().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "observer stdout unavailable",
+        )
+    })?;
+    let mut stdout = BufReader::new(child_stdout);
+    let ready = read_i32(&mut stdout).map_err(|error| {
         let _ = child.kill();
         let _ = child.wait();
-        panic!("fuzz: observer worker failed before READY ({e})")
+        std::io::Error::new(
+            error.kind(),
+            format!("observer worker failed before READY ({error})"),
+        )
     });
+    let ready = ready?;
     if ready != READY {
         let _ = child.kill();
         let _ = child.wait();
-        panic!("fuzz: observer worker sent invalid READY marker {ready:#x}");
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("observer worker sent invalid READY marker {ready:#x}"),
+        ));
     }
-    (child, stdin, stdout)
+    Ok((child, stdin, stdout))
 }
 
 fn write_frame(w: &mut impl Write, bytes: &[u8]) -> std::io::Result<()> {
@@ -159,6 +201,12 @@ fn read_i32(r: &mut impl Read) -> std::io::Result<i32> {
     let mut bytes = [0u8; 4];
     r.read_exact(&mut bytes)?;
     Ok(i32::from_be_bytes(bytes))
+}
+
+fn read_u64(r: &mut impl Read) -> std::io::Result<u64> {
+    let mut bytes = [0u8; 8];
+    r.read_exact(&mut bytes)?;
+    Ok(u64::from_be_bytes(bytes))
 }
 
 fn read_frame(r: &mut impl Read) -> std::io::Result<Vec<u8>> {
@@ -182,8 +230,8 @@ fn read_frame(r: &mut impl Read) -> std::io::Result<Vec<u8>> {
 
 fn read_observation(r: &mut impl Read) -> std::io::Result<Observation> {
     let status = read_i32(r)?;
-    let stdout = read_frame(r)?;
-    let stderr = read_frame(r)?;
+    let stdout = read_output(r)?;
+    let stderr = read_output(r)?;
     let detail = String::from_utf8(read_frame(r)?)
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "non-utf8 detail"))?;
     let termination = match status {
@@ -213,6 +261,58 @@ fn read_observation(r: &mut impl Read) -> std::io::Result<Observation> {
     })
 }
 
+fn read_output(r: &mut impl Read) -> std::io::Result<OutputEvidence> {
+    let prefix = read_frame(r)?;
+    let total_length = read_u64(r)?;
+    let digest = read_frame(r)?;
+    let sha256: [u8; 32] = digest.try_into().map_err(|digest: Vec<u8>| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "observer SHA-256 digest has {} bytes, expected 32",
+                digest.len()
+            ),
+        )
+    })?;
+    let truncated = match read_i32(r)? {
+        0 => false,
+        1 => true,
+        _ => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid observer truncation flag",
+            ));
+        }
+    };
+    let output = OutputEvidence {
+        prefix,
+        total_length,
+        sha256,
+        truncated,
+    };
+    validate_output(&output)?;
+    Ok(output)
+}
+
+fn validate_output(output: &OutputEvidence) -> std::io::Result<()> {
+    let prefix_length = output.prefix.len() as u64;
+    if output.total_length < prefix_length
+        || output.truncated != (output.total_length > prefix_length)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "inconsistent observer output length/truncation metadata",
+        ));
+    }
+    if !output.truncated && Sha256::digest(&output.prefix).as_slice() != output.sha256 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "observer full-stream digest does not match untruncated output",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_pair(pair: &ObservationPair) -> std::io::Result<()> {
     let valid = match pair.reference.termination {
         Termination::NotRun => false,
@@ -221,7 +321,7 @@ fn validate_pair(pair: &ObservationPair) -> std::io::Result<()> {
     };
     if !valid
         || (pair.candidate.termination == Termination::NotRun
-            && (!pair.candidate.stdout.is_empty() || !pair.candidate.stderr.is_empty()))
+            && (pair.candidate.stdout.total_length != 0 || pair.candidate.stderr.total_length != 0))
     {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -235,4 +335,47 @@ pub(super) fn observer_src_path() -> PathBuf {
     std::env::var("FUZZ_OBSERVER")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("tools/FuzzObserve.java"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(bytes: &[u8], out: &mut Vec<u8>) {
+        out.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
+        out.extend_from_slice(bytes);
+    }
+
+    fn encoded_output(prefix: &[u8], total: u64, digest: &[u8], truncated: i32) -> Vec<u8> {
+        let mut out = Vec::new();
+        frame(prefix, &mut out);
+        out.extend_from_slice(&total.to_be_bytes());
+        frame(digest, &mut out);
+        out.extend_from_slice(&truncated.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn output_protocol_preserves_digest_length_and_truncation() {
+        let digest: [u8; 32] = Sha256::digest(b"abcdef").into();
+        let bytes = encoded_output(b"abc", 6, &digest, 1);
+        let output = read_output(&mut bytes.as_slice()).unwrap();
+        assert_eq!(output.prefix, b"abc");
+        assert_eq!(output.total_length, 6);
+        assert_eq!(output.sha256, digest);
+        assert!(output.truncated);
+    }
+
+    #[test]
+    fn output_protocol_rejects_inconsistent_metadata() {
+        let digest: [u8; 32] = Sha256::digest(b"abc").into();
+        for bytes in [
+            encoded_output(b"abc", 2, &digest, 0),
+            encoded_output(b"abc", 3, &digest, 1),
+            encoded_output(b"abc", 3, &[0; 31], 0),
+            encoded_output(b"abc", 3, &[0; 32], 0),
+        ] {
+            assert!(read_output(&mut bytes.as_slice()).is_err());
+        }
+    }
 }

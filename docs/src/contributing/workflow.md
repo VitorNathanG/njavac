@@ -81,8 +81,9 @@ Docker toolchain and runs as the host UID/GID. Do not run a host `cargo fmt` or
 
 Before committing Rust changes, run `make fmt-check` and the applicable acceptance
 gates. Every Docker-backed njavac workspace build depends on the same non-mutating
-formatting check, and `make test` names it explicitly, so CI rejects an unformatted
-workspace even when the focused command was skipped. Formatting is mechanical;
+formatting stage, and both test tiers reach it through their required Docker build
+graphs, so CI rejects an unformatted workspace even when the focused command was
+skipped. Formatting is mechanical;
 review the resulting diff and do not combine unrelated normalization with behavior
 work.
 
@@ -128,10 +129,14 @@ exact target surface belongs to `make help`; gate purposes belong to
 
 At minimum:
 
-`make test` is the aggregate deterministic pass/fail gate. The narrower rows below
-identify useful focused checks, but a completed repository change runs the
-aggregate unless the maintainer explicitly narrows the scope. `make benchmark` is
-separate performance evidence and must not contain or replace correctness tests.
+`make test` is the usual fast validation tier. It runs formatting, workspace tests,
+and cached exact-fixture verification, so use it continuously while editing. Its
+golden cache can be stale and is not completion evidence.
+
+`make test-full` is the aggregate deterministic pass/fail gate. The narrower rows
+below identify useful focused checks, but a completed repository change runs the
+full aggregate unless the maintainer explicitly narrows the scope. `make benchmark`
+is separate performance evidence and must not contain or replace correctness tests.
 
 | Change | Required evidence |
 | --- | --- |
@@ -141,7 +146,7 @@ separate performance evidence and must not contain or replace correctness tests.
 | Bug fix | Exact fixture or sanctioned behavioral regression, `make correctness`, and proof that the behavioral fuzz signature is gone when applicable |
 | JDK or javac-worker change | `make fuzz-verify` in addition to correctness |
 | Observer change | `make fuzz-observe-verify` |
-| Benchmark implementation or report contract | `make test` and a reduced `make benchmark` measurement smoke run |
+| Benchmark implementation or report contract | `make test-full` and a reduced `make benchmark` measurement smoke run |
 | Performance or profiling claim | The applicable uninstrumented or instrumented section of `make benchmark` |
 
 Use `make verify` for a fast cached loop, but refresh with `make record` after

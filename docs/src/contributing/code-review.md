@@ -118,7 +118,7 @@ A read-only review may diagnose measured current cost. Quantified claims about a
 proposed improvement require complete correct implementations compared under
 compatible benchmark reports. Microbenchmarks and instrumented phase timing can
 explain a result but do not replace uninstrumented evidence. `make benchmark`
-supplies performance evidence; `make test` independently establishes correctness.
+supplies performance evidence; `make test-full` independently establishes correctness.
 
 ## Challenge each candidate
 

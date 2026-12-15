@@ -3,7 +3,9 @@
 // Protocol (big-endian int32 lengths): each request is a framed UTF-8 binary
 // class name, framed reference class bytes, and framed candidate class bytes.
 // Each response contains two observations, reference first. An observation is
-// int status followed by framed stdout, stderr, and UTF-8 detail bytes.
+// int status followed by stdout and stderr evidence, then framed UTF-8 detail.
+// Stream evidence is a framed bounded prefix, int64 total length, framed SHA-256
+// digest of the complete stream, and int truncation flag.
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
@@ -20,6 +22,8 @@ import java.io.PrintStream;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
@@ -166,37 +170,74 @@ public final class FuzzObserve {
 
     private record Outcome(int status, String detail) {}
 
-    private record Result(int status, byte[] stdout, byte[] stderr, String detail) {
+    private record Result(int status, StreamEvidence stdout, StreamEvidence stderr, String detail) {
         static Result notRun() {
-            return new Result(NOT_RUN, new byte[0], new byte[0], "");
+            return new Result(NOT_RUN, StreamEvidence.empty(), StreamEvidence.empty(), "");
         }
 
         void writeTo(DataOutputStream out) throws IOException {
             out.writeInt(status);
-            writeFrame(out, stdout);
-            writeFrame(out, stderr);
+            stdout.writeTo(out);
+            stderr.writeTo(out);
             writeFrame(out, detail.getBytes(StandardCharsets.UTF_8));
         }
     }
 
-    private static final class SyncBuffer extends ByteArrayOutputStream {
+    private record StreamEvidence(byte[] prefix, long totalLength, byte[] sha256, boolean truncated) {
+        static StreamEvidence empty() {
+            return new StreamEvidence(new byte[0], 0, newDigest().digest(), false);
+        }
+
+        void writeTo(DataOutputStream out) throws IOException {
+            writeFrame(out, prefix);
+            out.writeLong(totalLength);
+            writeFrame(out, sha256);
+            out.writeInt(truncated ? 1 : 0);
+        }
+    }
+
+    private static final class SyncBuffer extends OutputStream {
+        private final ByteArrayOutputStream prefix = new ByteArrayOutputStream();
+        private final MessageDigest digest = newDigest();
+        private long totalLength;
+
         @Override
         public synchronized void write(int value) {
-            if (count < MAX_OUTPUT_BYTES) {
-                super.write(value);
+            digest.update((byte) value);
+            totalLength = Math.addExact(totalLength, 1);
+            if (prefix.size() < MAX_OUTPUT_BYTES) {
+                prefix.write(value);
             }
         }
 
         @Override
         public synchronized void write(byte[] bytes, int offset, int length) {
-            int remaining = MAX_OUTPUT_BYTES - count;
+            if (offset < 0 || length < 0 || offset > bytes.length - length) {
+                throw new IndexOutOfBoundsException();
+            }
+            digest.update(bytes, offset, length);
+            totalLength = Math.addExact(totalLength, length);
+            int remaining = MAX_OUTPUT_BYTES - prefix.size();
             if (remaining > 0) {
-                super.write(bytes, offset, Math.min(length, remaining));
+                prefix.write(bytes, offset, Math.min(length, remaining));
             }
         }
 
-        synchronized byte[] snapshot() {
-            return toByteArray();
+        synchronized StreamEvidence snapshot() {
+            byte[] captured = prefix.toByteArray();
+            return new StreamEvidence(
+                    captured,
+                    totalLength,
+                    digest.digest(),
+                    totalLength > captured.length);
+        }
+    }
+
+    private static MessageDigest newDigest() {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            throw new ExceptionInInitializerError(e);
         }
     }
 }
