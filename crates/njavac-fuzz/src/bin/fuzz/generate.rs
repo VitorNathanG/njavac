@@ -62,26 +62,6 @@ enum BoolMode {
     Value,
 }
 
-/// Every boundary decision in the generator reads this, so the supported surface
-/// is one reviewable structure rather than scattered `if`s.
-struct ScopeCaps {
-    decls_in_branches: bool,
-    boolean_boundaries: bool,
-    definite_assignment_paths: bool,
-    #[allow(dead_code)]
-    has_ternary: bool,
-    #[allow(dead_code)]
-    has_loops: bool,
-}
-
-const CAPS: ScopeCaps = ScopeCaps {
-    decls_in_branches: false,
-    boolean_boundaries: true,
-    definite_assignment_paths: true,
-    has_ternary: false,
-    has_loops: false,
-};
-
 pub(super) struct Gen {
     pub(super) rng: Rng,
 }

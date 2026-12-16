@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::ffi::CString;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -16,7 +15,7 @@ use crate::signature::sha256_hex;
 use njavac_observe::observer_src_path;
 use njavac_observe::{Observation, ObservationPair, OutputEvidence};
 
-const SCHEMA_VERSION: u32 = 2;
+const SCHEMA_VERSION: u32 = 3;
 
 #[derive(Clone, Debug)]
 pub(super) struct ReferenceSnapshot {
@@ -66,7 +65,6 @@ pub(super) struct CaseEvidence<'a> {
 pub(super) struct BundleRequest<'a> {
     pub(super) case: &'a CaseEvidence<'a>,
     pub(super) kind: &'a str,
-    pub(super) hard: bool,
     pub(super) detail: &'a str,
     pub(super) behavioral_signature: &'a str,
     pub(super) observations: Option<&'a ObservationPair>,
@@ -100,7 +98,6 @@ struct BundleManifest {
 #[serde(deny_unknown_fields)]
 struct FindingRecord {
     kind: String,
-    hard: bool,
     detail: String,
 }
 
@@ -112,7 +109,6 @@ struct RunRecord {
     batch: u64,
     mode: String,
     keep_going: bool,
-    jobs: u32,
     javac: String,
     java: String,
     javac_worker_source: String,
@@ -215,18 +211,23 @@ struct OutputRecord {
 struct PreparedBundle {
     kind: String,
     base_name: String,
-    files: BTreeMap<PathBuf, Vec<u8>>,
+    artifacts: BTreeMap<PathBuf, Vec<u8>>,
+    manifest: Vec<u8>,
 }
 
 impl PreparedBundle {
     fn new(request: &BundleRequest<'_>) -> Result<Self, PublishError> {
-        let mut files = BTreeMap::new();
-        let source = insert_artifact(&mut files, "source.java", request.case.source.as_bytes());
-        let reference = reference_outcome(&mut files, &request.case.reference);
-        let candidate = candidate_outcome(&mut files, &request.case.candidate);
+        let mut artifacts = BTreeMap::new();
+        let source = insert_artifact(
+            &mut artifacts,
+            "source.java",
+            request.case.source.as_bytes(),
+        );
+        let reference = reference_outcome(&mut artifacts, &request.case.reference);
+        let candidate = candidate_outcome(&mut artifacts, &request.case.candidate);
         let observer_evidence = request
             .observations
-            .map(|pair| observer_artifact(&mut files, pair))
+            .map(|pair| observer_artifact(&mut artifacts, pair))
             .transpose()?;
         let (policy, expected_diagnostic_code) = policy_record(request.case.prog.policy());
         let scenario = request
@@ -244,7 +245,6 @@ impl PreparedBundle {
 
         let finding = FindingRecord {
             kind: request.kind.to_string(),
-            hard: request.hard,
             detail: request.detail.to_string(),
         };
         let run = RunRecord {
@@ -260,7 +260,6 @@ impl PreparedBundle {
             }
             .to_string(),
             keep_going: request.case.cfg.keep_going,
-            jobs: 1,
             javac: request.case.cfg.javac.clone(),
             java: derive_java(&request.case.cfg.javac),
             javac_worker_source: worker_src_path().display().to_string(),
@@ -307,7 +306,6 @@ impl PreparedBundle {
         };
         let manifest = serde_json::to_vec_pretty(&manifest)
             .map_err(|error| PublishError::new(format!("serialize bundle manifest: {error}")))?;
-        files.insert(PathBuf::from("manifest.json"), manifest);
 
         Ok(Self {
             kind: safe_component(request.kind),
@@ -316,7 +314,8 @@ impl PreparedBundle {
                 request.case.case_index,
                 &sha256_hex(request.case.source.as_bytes())[..16]
             ),
-            files,
+            artifacts,
+            manifest,
         })
     }
 }
@@ -499,10 +498,8 @@ trait ArtifactFs {
     fn create_dir_all(&self, path: &Path) -> io::Result<()>;
     fn create_dir(&self, path: &Path) -> io::Result<()>;
     fn write_file(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
-    fn read(&self, path: &Path) -> io::Result<Vec<u8>>;
-    fn exists(&self, path: &Path) -> io::Result<bool>;
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
     fn remove_dir_all(&self, path: &Path) -> io::Result<()>;
-    fn rename_no_replace(&self, from: &Path, to: &Path) -> io::Result<()>;
     fn sync_dir(&self, path: &Path) -> io::Result<()>;
 }
 
@@ -523,24 +520,12 @@ impl ArtifactFs for RealFs {
         file.sync_all()
     }
 
-    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
-        fs::read(path)
-    }
-
-    fn exists(&self, path: &Path) -> io::Result<bool> {
-        match fs::symlink_metadata(path) {
-            Ok(_) => Ok(true),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error),
-        }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        fs::rename(from, to)
     }
 
     fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
         fs::remove_dir_all(path)
-    }
-
-    fn rename_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
-        rename_no_replace(from, to)
     }
 
     fn sync_dir(&self, path: &Path) -> io::Result<()> {
@@ -548,6 +533,9 @@ impl ArtifactFs for RealFs {
     }
 }
 
+/// Reserve a unique destination directory atomically via `create_dir`, write and
+/// sync all non-manifest artifacts, then atomically publish `manifest.json` last
+/// via same-directory `rename`. A directory without `manifest.json` is incomplete.
 fn publish_prepared<F: ArtifactFs>(
     fs: &F,
     out_dir: &Path,
@@ -560,213 +548,108 @@ fn publish_prepared<F: ArtifactFs>(
     fs.create_dir_all(&parent)
         .map_err(|error| operation_error("create bundle parent", &parent, error))?;
 
+    let destination = claim_destination(fs, &parent, &bundle.base_name)?;
+    let manifest_tmp = destination.join(format!(".manifest.json.tmp.{}", std::process::id()));
+    let manifest_path = destination.join("manifest.json");
+
+    if let Err(error) = stage_bundle_contents(
+        fs,
+        &destination,
+        &bundle.artifacts,
+        &manifest_tmp,
+        &bundle.manifest,
+    ) {
+        return Err(cleanup_after_failure(fs, &destination, error));
+    }
+    if let Err(error) = fs.rename(&manifest_tmp, &manifest_path) {
+        let failure = operation_error("publish manifest", &manifest_path, error);
+        return Err(cleanup_after_failure(fs, &destination, failure));
+    }
+    // `manifest.json` is now visible; preserve the published bundle even if a
+    // trailing directory sync fails, and report indeterminate durability.
+    fs.sync_dir(&destination).map_err(|error| {
+        PublishError::new(format!(
+            "sync published bundle {} (manifest.json is already visible; durability indeterminate): {error}",
+            destination.display()
+        ))
+    })?;
+    fs.sync_dir(&parent).map_err(|error| {
+        PublishError::new(format!(
+            "sync bundle parent {} (manifest.json is already visible at {}; durability indeterminate): {error}",
+            parent.display(),
+            destination.display()
+        ))
+    })?;
+    Ok(destination)
+}
+
+fn claim_destination<F: ArtifactFs>(
+    fs: &F,
+    parent: &Path,
+    base_name: &str,
+) -> Result<PathBuf, PublishError> {
     let mut collision = 0u32;
     loop {
         let name = if collision == 0 {
-            bundle.base_name.clone()
+            base_name.to_string()
         } else {
-            format!("{}-collision-{collision:03}", bundle.base_name)
+            format!("{base_name}-collision-{collision:03}")
         };
         let destination = parent.join(&name);
-        if fs
-            .exists(&destination)
-            .map_err(|error| operation_error("inspect bundle destination", &destination, error))?
-        {
-            if bundle_matches(fs, &destination, &bundle.files)? {
-                return Ok(destination);
-            }
-            collision = collision
-                .checked_add(1)
-                .ok_or_else(|| PublishError::new("bundle collision counter overflow"))?;
-            continue;
-        }
-
-        let temporary = create_temporary(fs, &parent, &name)?;
-        let staged = stage_files(fs, &temporary, &bundle.files);
-        if let Err(error) = staged {
-            return Err(cleanup_after_failure(fs, &temporary, error));
-        }
-        match fs.rename_no_replace(&temporary, &destination) {
-            Ok(()) => {
-                fs.sync_dir(&parent)
-                    .map_err(|error| operation_error("sync bundle parent", &parent, error))?;
-                return Ok(destination);
-            }
+        match fs.create_dir(&destination) {
+            Ok(()) => return Ok(destination),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                fs.remove_dir_all(&temporary).map_err(|cleanup| {
-                    PublishError::new(format!(
-                        "bundle destination collision and cleanup failed for {}: {error}; cleanup: {cleanup}",
-                        temporary.display()
-                    ))
-                })?;
-                if bundle_matches(fs, &destination, &bundle.files)? {
-                    return Ok(destination);
-                }
                 collision = collision
                     .checked_add(1)
                     .ok_or_else(|| PublishError::new("bundle collision counter overflow"))?;
             }
             Err(error) => {
-                let failure = operation_error("publish bundle", &destination, error);
-                return Err(cleanup_after_failure(fs, &temporary, failure));
-            }
-        }
-    }
-}
-
-fn create_temporary<F: ArtifactFs>(
-    fs: &F,
-    parent: &Path,
-    name: &str,
-) -> Result<PathBuf, PublishError> {
-    for attempt in 0..1000u32 {
-        let temporary = parent.join(format!(".{name}.tmp.{}.{attempt:03}", std::process::id()));
-        match fs.create_dir(&temporary) {
-            Ok(()) => return Ok(temporary),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => {
                 return Err(operation_error(
-                    "create temporary bundle",
-                    &temporary,
+                    "claim bundle destination",
+                    &destination,
                     error,
                 ));
             }
         }
     }
-    Err(PublishError::new(format!(
-        "cannot allocate temporary bundle below {}",
-        parent.display()
-    )))
 }
 
-fn stage_files<F: ArtifactFs>(
+fn stage_bundle_contents<F: ArtifactFs>(
     fs: &F,
-    temporary: &Path,
-    files: &BTreeMap<PathBuf, Vec<u8>>,
+    destination: &Path,
+    artifacts: &BTreeMap<PathBuf, Vec<u8>>,
+    manifest_tmp: &Path,
+    manifest: &[u8],
 ) -> Result<(), PublishError> {
-    for (relative, bytes) in files {
-        let path = temporary.join(relative);
-        if let Some(parent) = path.parent() {
-            fs.create_dir_all(parent)
-                .map_err(|error| operation_error("create artifact directory", parent, error))?;
-        }
+    for (relative, bytes) in artifacts {
+        let path = destination.join(relative);
+        debug_assert_eq!(path.parent(), Some(destination));
         fs.write_file(&path, bytes)
             .map_err(|error| operation_error("write artifact", &path, error))?;
     }
-    fs.sync_dir(temporary)
-        .map_err(|error| operation_error("sync temporary bundle", temporary, error))
-}
-
-fn bundle_matches<F: ArtifactFs>(
-    fs: &F,
-    directory: &Path,
-    files: &BTreeMap<PathBuf, Vec<u8>>,
-) -> Result<bool, PublishError> {
-    for (relative, expected) in files {
-        let path = directory.join(relative);
-        match fs.read(&path) {
-            Ok(actual) if actual == *expected => {}
-            Ok(_) => return Ok(false),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                return Ok(false);
-            }
-            Err(error) => return Err(operation_error("verify existing bundle", &path, error)),
-        }
-    }
-    Ok(true)
+    fs.write_file(manifest_tmp, manifest)
+        .map_err(|error| operation_error("write temporary manifest", manifest_tmp, error))?;
+    fs.sync_dir(destination)
+        .map_err(|error| operation_error("sync staged bundle", destination, error))
 }
 
 fn cleanup_after_failure<F: ArtifactFs>(
     fs: &F,
-    temporary: &Path,
+    destination: &Path,
     failure: PublishError,
 ) -> PublishError {
-    match fs.remove_dir_all(temporary) {
+    match fs.remove_dir_all(destination) {
         Ok(()) => failure,
         Err(error) if error.kind() == io::ErrorKind::NotFound => failure,
         Err(error) => PublishError::new(format!(
-            "{failure}; cleanup temporary bundle {}: {error}",
-            temporary.display()
+            "{failure}; cleanup incomplete bundle {}: {error}",
+            destination.display()
         )),
     }
 }
 
 fn operation_error(operation: &str, path: &Path, error: io::Error) -> PublishError {
     PublishError::new(format!("{operation} {}: {error}", path.display()))
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-
-    const AT_FDCWD: i32 = -100;
-    const RENAME_NOREPLACE: u32 = 1;
-    unsafe extern "C" {
-        fn renameat2(
-            olddirfd: i32,
-            oldpath: *const std::ffi::c_char,
-            newdirfd: i32,
-            newpath: *const std::ffi::c_char,
-            flags: u32,
-        ) -> i32;
-    }
-    let from = CString::new(from.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "source path contains NUL"))?;
-    let to = CString::new(to.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "target path contains NUL"))?;
-    // SAFETY: both C strings remain alive for the call and point to NUL-terminated paths.
-    let status = unsafe {
-        renameat2(
-            AT_FDCWD,
-            from.as_ptr(),
-            AT_FDCWD,
-            to.as_ptr(),
-            RENAME_NOREPLACE,
-        )
-    };
-    if status == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-
-    const RENAME_EXCL: u32 = 0x0000_0004;
-    unsafe extern "C" {
-        fn renamex_np(
-            from: *const std::ffi::c_char,
-            to: *const std::ffi::c_char,
-            flags: u32,
-        ) -> i32;
-    }
-    let from = CString::new(from.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "source path contains NUL"))?;
-    let to = CString::new(to.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "target path contains NUL"))?;
-    // SAFETY: both C strings remain alive for the call and point to NUL-terminated paths.
-    let status = unsafe { renamex_np(from.as_ptr(), to.as_ptr(), RENAME_EXCL) };
-    if status == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-fn rename_no_replace(_from: &Path, _to: &Path) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "atomic no-replace directory rename is unsupported on this platform",
-    ))
 }
 
 #[cfg(test)]
@@ -788,17 +671,23 @@ mod tests {
     }
 
     fn prepared(detail: &str) -> PreparedBundle {
-        let mut files = BTreeMap::new();
-        files.insert(PathBuf::from("source.java"), b"source".to_vec());
-        files.insert(
-            PathBuf::from("manifest.json"),
-            format!("manifest:{detail}").into_bytes(),
-        );
+        let mut artifacts = BTreeMap::new();
+        artifacts.insert(PathBuf::from("source.java"), b"source".to_vec());
         PreparedBundle {
             kind: "test".to_string(),
             base_name: "case-0000000000-source".to_string(),
-            files,
+            artifacts,
+            manifest: format!("manifest:{detail}").into_bytes(),
         }
+    }
+
+    fn sorted_entries(directory: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
     }
 
     #[test]
@@ -806,14 +695,14 @@ mod tests {
         let root = temp_root("no-clobber");
         let _ = fs::remove_dir_all(&root);
         let first = publish_prepared(&RealFs, &root, &prepared("first")).unwrap();
-        let same = publish_prepared(&RealFs, &root, &prepared("first")).unwrap();
-        assert_eq!(same, first);
-
         let second = publish_prepared(&RealFs, &root, &prepared("second")).unwrap();
         assert_eq!(
             second.file_name().unwrap(),
             "case-0000000000-source-collision-001"
         );
+        assert_eq!(sorted_entries(&first), ["manifest.json", "source.java"]);
+        assert_eq!(sorted_entries(&second), ["manifest.json", "source.java"]);
+        assert_eq!(fs::read(first.join("source.java")).unwrap(), b"source");
         assert_eq!(
             fs::read(first.join("manifest.json")).unwrap(),
             b"manifest:first"
@@ -823,7 +712,7 @@ mod tests {
             b"manifest:second"
         );
 
-        let parent = root.join("findings/v2/test");
+        let parent = root.join("findings/v3/test");
         fs::write(parent.join("occupied"), b"do not replace").unwrap();
         let mut occupied = prepared("third");
         occupied.base_name = "occupied".to_string();
@@ -836,12 +725,17 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    struct FailingWriteFs {
+    struct FaultFs {
+        expected_parent: PathBuf,
+        expected_destination: PathBuf,
         writes: Cell<usize>,
-        fail_at: usize,
+        fail_write_at: Option<usize>,
+        fail_rename: bool,
+        syncs: Cell<usize>,
+        fail_sync_at: Option<usize>,
     }
 
-    impl ArtifactFs for FailingWriteFs {
+    impl ArtifactFs for FaultFs {
         fn create_dir_all(&self, path: &Path) -> io::Result<()> {
             RealFs.create_dir_all(path)
         }
@@ -849,25 +743,178 @@ mod tests {
             RealFs.create_dir(path)
         }
         fn write_file(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+            assert_ne!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some("manifest.json"),
+                "manifest.json must be published via rename, never written directly"
+            );
             let write = self.writes.get();
             self.writes.set(write + 1);
-            if write == self.fail_at {
+            if self.fail_write_at == Some(write) {
                 Err(io::Error::other("injected write failure"))
             } else {
                 RealFs.write_file(path, bytes)
             }
         }
-        fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
-            RealFs.read(path)
-        }
-        fn exists(&self, path: &Path) -> io::Result<bool> {
-            RealFs.exists(path)
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            if self.fail_rename {
+                Err(io::Error::other("injected rename failure"))
+            } else {
+                RealFs.rename(from, to)
+            }
         }
         fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
             RealFs.remove_dir_all(path)
         }
-        fn rename_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
-            RealFs.rename_no_replace(from, to)
+        fn sync_dir(&self, path: &Path) -> io::Result<()> {
+            let sync = self.syncs.get();
+            self.syncs.set(sync + 1);
+            match sync {
+                0 => {
+                    assert_eq!(path, self.expected_destination);
+                    assert_eq!(self.writes.get(), 2);
+                    assert!(
+                        !path.join("manifest.json").exists(),
+                        "manifest.json must not exist before pre-rename sync completes"
+                    );
+                }
+                1 => {
+                    assert_eq!(path, self.expected_destination);
+                    assert!(path.join("manifest.json").exists());
+                }
+                2 => {
+                    assert_eq!(path, self.expected_parent);
+                }
+                other => panic!(
+                    "unexpected extra sync_dir call {other} on {}",
+                    path.display()
+                ),
+            }
+            if self.fail_sync_at == Some(sync) {
+                Err(io::Error::other("injected sync failure"))
+            } else {
+                RealFs.sync_dir(path)
+            }
+        }
+    }
+
+    #[test]
+    fn injected_pre_publish_failure_leaves_no_partial_bundle() {
+        for (label, fail_write_at, fail_rename, fail_sync_at, expected) in [
+            (
+                "write-artifact",
+                Some(0),
+                false,
+                None,
+                "injected write failure",
+            ),
+            (
+                "write-manifest",
+                Some(1),
+                false,
+                None,
+                "injected write failure",
+            ),
+            ("sync-staged", None, false, Some(0), "injected sync failure"),
+            (
+                "rename-manifest",
+                None,
+                true,
+                None,
+                "injected rename failure",
+            ),
+        ] {
+            let root = temp_root(label);
+            let _ = fs::remove_dir_all(&root);
+            let parent = root.join("findings/v3/test");
+            let destination = parent.join("case-0000000000-source");
+            let error = publish_prepared(
+                &FaultFs {
+                    expected_parent: parent.clone(),
+                    expected_destination: destination,
+                    writes: Cell::new(0),
+                    fail_write_at,
+                    fail_rename,
+                    syncs: Cell::new(0),
+                    fail_sync_at,
+                },
+                &root,
+                &prepared("failure"),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains(expected), "{label}: {error}");
+            assert!(
+                fs::read_dir(&parent).unwrap().next().is_none(),
+                "{label} left entries behind"
+            );
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn injected_post_rename_sync_failure_preserves_published_manifest() {
+        for (label, fail_sync_at) in [("dest-sync", 1), ("parent-sync", 2)] {
+            let root = temp_root(label);
+            let _ = fs::remove_dir_all(&root);
+            let parent = root.join("findings/v3/test");
+            let destination = parent.join("case-0000000000-source");
+            let error = publish_prepared(
+                &FaultFs {
+                    expected_parent: parent,
+                    expected_destination: destination.clone(),
+                    writes: Cell::new(0),
+                    fail_write_at: None,
+                    fail_rename: false,
+                    syncs: Cell::new(0),
+                    fail_sync_at: Some(fail_sync_at),
+                },
+                &root,
+                &prepared("published"),
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("durability indeterminate"),
+                "{label}: {error}"
+            );
+            assert_eq!(
+                sorted_entries(&destination),
+                ["manifest.json", "source.java"]
+            );
+            assert_eq!(
+                fs::read(destination.join("source.java")).unwrap(),
+                b"source"
+            );
+            assert_eq!(
+                fs::read(destination.join("manifest.json")).unwrap(),
+                b"manifest:published"
+            );
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    struct BarrierCreateFs<'a> {
+        barrier: &'a std::sync::Barrier,
+        waited: Cell<bool>,
+    }
+
+    impl ArtifactFs for BarrierCreateFs<'_> {
+        fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+            RealFs.create_dir_all(path)
+        }
+        fn create_dir(&self, path: &Path) -> io::Result<()> {
+            if !self.waited.replace(true) {
+                self.barrier.wait();
+            }
+            RealFs.create_dir(path)
+        }
+        fn write_file(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+            RealFs.write_file(path, bytes)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            RealFs.rename(from, to)
+        }
+        fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+            RealFs.remove_dir_all(path)
         }
         fn sync_dir(&self, path: &Path) -> io::Result<()> {
             RealFs.sync_dir(path)
@@ -875,21 +922,34 @@ mod tests {
     }
 
     #[test]
-    fn injected_write_failure_leaves_no_partial_or_temporary_bundle() {
-        let root = temp_root("write-failure");
+    fn concurrent_publications_allocate_distinct_non_clobbered_bundles() {
+        let root = temp_root("concurrent");
         let _ = fs::remove_dir_all(&root);
-        let error = publish_prepared(
-            &FailingWriteFs {
-                writes: Cell::new(0),
-                fail_at: 1,
-            },
-            &root,
-            &prepared("failure"),
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("injected write failure"));
-        let parent = root.join("findings/v2/test");
-        assert!(fs::read_dir(&parent).unwrap().next().is_none());
+        let barrier = std::sync::Barrier::new(2);
+        let (first, second) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                let fs = BarrierCreateFs {
+                    barrier: &barrier,
+                    waited: Cell::new(false),
+                };
+                publish_prepared(&fs, &root, &prepared("a")).unwrap()
+            });
+            let b = scope.spawn(|| {
+                let fs = BarrierCreateFs {
+                    barrier: &barrier,
+                    waited: Cell::new(false),
+                };
+                publish_prepared(&fs, &root, &prepared("b")).unwrap()
+            });
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert_ne!(first, second);
+        let mut manifests = [
+            fs::read(first.join("manifest.json")).unwrap(),
+            fs::read(second.join("manifest.json")).unwrap(),
+        ];
+        manifests.sort();
+        assert_eq!(manifests, [b"manifest:a".to_vec(), b"manifest:b".to_vec()]);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -943,20 +1003,28 @@ mod tests {
                 let prepared = PreparedBundle::new(&BundleRequest {
                     case: &case,
                     kind: "test",
-                    hard: true,
                     detail: "detail",
                     behavioral_signature: "behavior",
                     observations: None,
                 })
                 .unwrap();
+                assert!(!prepared.artifacts.contains_key(Path::new("manifest.json")));
                 assert_eq!(
-                    prepared.files.contains_key(Path::new("reference.class")),
+                    prepared
+                        .artifacts
+                        .contains_key(Path::new("reference.class")),
                     reference_present
                 );
                 assert_eq!(
-                    prepared.files.contains_key(Path::new("candidate.class")),
+                    prepared
+                        .artifacts
+                        .contains_key(Path::new("candidate.class")),
                     candidate_present
                 );
+                let manifest: BundleManifest = serde_json::from_slice(&prepared.manifest).unwrap();
+                assert_eq!(manifest.schema_version, SCHEMA_VERSION);
+                assert_eq!(manifest.reference.class.is_some(), reference_present);
+                assert_eq!(manifest.candidate.class.is_some(), candidate_present);
             }
         }
     }

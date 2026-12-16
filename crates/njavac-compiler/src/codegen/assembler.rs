@@ -185,13 +185,13 @@ impl Emitter {
 
     fn record(&mut self, instruction: Instruction) -> InstructionAnchor {
         let anchor = InstructionAnchor(self.instructions.len());
-        if let Some(line) = self.pending_line.take() {
-            if self.line_events.last().map(|event| event.line) != Some(line) {
-                self.line_events.push(LineEvent {
-                    instruction: anchor,
-                    line,
-                });
-            }
+        if let Some(line) = self.pending_line.take()
+            && self.line_events.last().map(|event| event.line) != Some(line)
+        {
+            self.line_events.push(LineEvent {
+                instruction: anchor,
+                line,
+            });
         }
         self.at_control_entry = false;
         self.instructions.push(InstructionEntry {
@@ -308,10 +308,10 @@ impl Emitter {
 
     pub(super) fn retarget_branches(&mut self, from: Label, to: Label) {
         for entry in &mut self.instructions {
-            if let Instruction::Branch { target, .. } = &mut entry.instruction {
-                if *target == from {
-                    *target = to;
-                }
+            if let Instruction::Branch { target, .. } = &mut entry.instruction
+                && *target == from
+            {
+                *target = to;
             }
         }
     }

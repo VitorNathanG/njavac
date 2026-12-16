@@ -1,15 +1,13 @@
 use std::ops::Range;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 
+use super::OwnedTempRoot;
 use crate::Config;
 use crate::generate::{Gen, Rng};
 use crate::javac::{JavacWorker, derive_java, reset_dir, worker_src_path};
 use crate::javac_tasks::{JavacTaskStatus, execute_cli_tasks, execute_worker_tasks};
 use crate::model::{CasePolicy, JavacTaskCase, Prog, javac_task_ranges};
 use crate::render::render;
-
-static NEXT_ISOLATION_TEMP: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WorkerDecision {
@@ -101,46 +99,10 @@ fn map_task_statuses_to_cases(
     Ok(mapped)
 }
 
-struct OwnedTempRoot {
-    path: PathBuf,
-}
-
-impl OwnedTempRoot {
-    fn create() -> Result<OwnedTempRoot, String> {
-        const ATTEMPTS: usize = 64;
-        for _ in 0..ATTEMPTS {
-            let serial = NEXT_ISOLATION_TEMP.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "njavac-fuzz-task-isolation-{}-{serial}",
-                std::process::id()
-            ));
-            match std::fs::create_dir(&path) {
-                Ok(()) => return Ok(OwnedTempRoot { path }),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => {
-                    return Err(format!(
-                        "cannot create task-isolation temporary root {}: {error}",
-                        path.display()
-                    ));
-                }
-            }
-        }
-        Err(format!(
-            "cannot allocate task-isolation temporary root after {ATTEMPTS} attempts"
-        ))
-    }
-}
-
-impl Drop for OwnedTempRoot {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
 pub(crate) fn verify_task_isolation(cfg: &Config) -> Result<(), String> {
-    let temp = OwnedTempRoot::create()?;
-    let src_dir = temp.path.join("src");
-    let cli_task_root = temp.path.join("cli-tasks");
+    let temp = OwnedTempRoot::create("task-isolation")?;
+    let src_dir = temp.path().join("src");
+    let cli_task_root = temp.path().join("cli-tasks");
     std::fs::create_dir(&src_dir).map_err(|error| {
         format!(
             "cannot create task-isolation source directory {}: {error}",
@@ -448,23 +410,12 @@ mod tests {
 
     use njavac::diagnostic::DiagnosticCode;
 
-    use super::{OwnedTempRoot, WorkerDecision, map_task_statuses_to_cases, worker_decision};
+    use super::{WorkerDecision, map_task_statuses_to_cases, worker_decision};
     use crate::javac_tasks::JavacTaskStatus;
     use crate::model::CasePolicy;
 
     const A: &[u8] = &[1, 2];
     const B: &[u8] = &[1, 3];
-
-    #[test]
-    fn task_isolation_temp_root_allows_a_broad_artifact_ancestor() {
-        let artifact_root = std::env::temp_dir();
-        let path = {
-            let temp = OwnedTempRoot::create().expect("allocate task-isolation temporary root");
-            assert!(temp.path.starts_with(&artifact_root));
-            temp.path.clone()
-        };
-        assert!(!path.exists());
-    }
 
     #[test]
     fn reference_accepted_worker_policies_are_strict() {
@@ -537,7 +488,11 @@ mod tests {
     fn task_statuses_expand_over_ordered_ranges() {
         assert_eq!(map_task_statuses_to_cases(&[], &[], 0), Ok(vec![]));
         assert_eq!(
-            map_task_statuses_to_cases(&[0..3], &[JavacTaskStatus::Accepted], 3),
+            map_task_statuses_to_cases(
+                &[Range { start: 0, end: 3 }],
+                &[JavacTaskStatus::Accepted],
+                3
+            ),
             Ok(vec![
                 JavacTaskStatus::Accepted,
                 JavacTaskStatus::Accepted,
@@ -578,18 +533,18 @@ mod tests {
     fn malformed_task_status_mappings_are_rejected() {
         let a = JavacTaskStatus::Accepted;
         let malformed: Vec<(Vec<Range<usize>>, Vec<JavacTaskStatus>, usize)> = vec![
-            (vec![0..1], vec![], 1),
+            (vec![Range { start: 0, end: 1 }], vec![], 1),
             (vec![], vec![a.clone()], 0),
-            (vec![0..0], vec![a.clone()], 0),
-            (vec![1..0], vec![a.clone()], 1),
-            (vec![1..2], vec![a.clone()], 2),
+            (vec![Range { start: 0, end: 0 }], vec![a.clone()], 0),
+            (vec![Range { start: 1, end: 0 }], vec![a.clone()], 1),
+            (vec![Range { start: 1, end: 2 }], vec![a.clone()], 2),
             (vec![0..1, 2..3], vec![a.clone(), a.clone()], 3),
             (vec![0..2, 1..3], vec![a.clone(), a.clone()], 3),
             (vec![0..2, 0..1], vec![a.clone(), a.clone()], 2),
-            (vec![0..4], vec![a.clone()], 3),
-            (vec![0..2], vec![a.clone()], 3),
+            (vec![Range { start: 0, end: 4 }], vec![a.clone()], 3),
+            (vec![Range { start: 0, end: 2 }], vec![a.clone()], 3),
             (vec![], vec![], 1),
-            (vec![0..1], vec![a], 0),
+            (vec![Range { start: 0, end: 1 }], vec![a], 0),
         ];
         for (tasks, statuses, count) in malformed {
             assert!(map_task_statuses_to_cases(&tasks, &statuses, count).is_err());

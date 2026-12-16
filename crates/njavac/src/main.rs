@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! njavac CLI — compile Java sources to `.class` files, javac-style.
 //!
 //!   njavac [-d <dir>] <file.java> [<file.java> ...]
@@ -37,11 +39,11 @@ fn main() -> ExitCode {
     if inputs.is_empty() {
         usage("no source files");
     }
-    if let Some(dir) = &out_dir {
-        if let Err(e) = std::fs::create_dir_all(dir) {
-            eprintln!("njavac: cannot create {}: {e}", dir.display());
-            return ExitCode::FAILURE;
-        }
+    if let Some(dir) = &out_dir
+        && let Err(e) = std::fs::create_dir_all(dir)
+    {
+        eprintln!("njavac: cannot create {}: {e}", dir.display());
+        return ExitCode::FAILURE;
     }
 
     let mut failed = false;

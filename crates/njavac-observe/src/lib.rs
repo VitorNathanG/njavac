@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Persistent JVM observer for comparing reference and candidate class behavior.
 //!
 //! The observer launches `tools/FuzzObserve.java` once and exchanges opcode-tagged

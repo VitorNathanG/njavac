@@ -35,7 +35,7 @@ struct Config {
 }
 
 enum ParseOutcome {
-    Run(Config),
+    Run(Box<Config>),
     Help,
 }
 
@@ -140,7 +140,7 @@ impl Config {
                     .to_string(),
             ));
         }
-        Ok(ParseOutcome::Run(config))
+        Ok(ParseOutcome::Run(Box::new(config)))
     }
 
     fn performance_enabled(&self) -> bool {
@@ -291,7 +291,7 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<(), AppError> {
             print_help();
             return Ok(());
         }
-        ParseOutcome::Run(config) => config,
+        ParseOutcome::Run(config) => *config,
     };
     config.resolve_executables().map_err(AppError::Runtime)?;
 

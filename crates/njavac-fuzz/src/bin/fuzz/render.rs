@@ -466,9 +466,8 @@ fn render_val(v: &Val) -> String {
         Val::C(c) => char_str(*c),
         Val::SpelledI { token, .. }
         | Val::SpelledL { token, .. }
-        | Val::SpelledF { token, .. }
-        | Val::SpelledD { token, .. }
-        | Val::SpelledBool { token, .. }
+        | Val::SpelledF { token }
+        | Val::SpelledD { token }
         | Val::SpelledC { token, .. } => token.clone(),
     }
 }
@@ -569,15 +568,9 @@ mod tests {
                 }))),
                 FStmt::Println(PrintArg::Expr(FExpr::Lit(Val::SpelledF {
                     token: ".5F".to_string(),
-                    bits: 0.5f32.to_bits(),
                 }))),
                 FStmt::Println(PrintArg::Expr(FExpr::Lit(Val::SpelledD {
                     token: "1e+2D".to_string(),
-                    bits: 100.0f64.to_bits(),
-                }))),
-                FStmt::Println(PrintArg::Expr(FExpr::Lit(Val::SpelledBool {
-                    token: "true".to_string(),
-                    value: true,
                 }))),
                 FStmt::Println(PrintArg::Expr(FExpr::Lit(Val::SpelledC {
                     token: "'\\141'".to_string(),
@@ -587,7 +580,7 @@ mod tests {
         );
 
         let source = render(&prog);
-        for token in ["0x7f_ff", "0777l", ".5F", "1e+2D", "true", "'\\141'"] {
+        for token in ["0x7f_ff", "0777l", ".5F", "1e+2D", "'\\141'"] {
             assert!(source.contains(&format!("println({token});")));
         }
     }

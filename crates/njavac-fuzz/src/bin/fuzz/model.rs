@@ -78,7 +78,6 @@ impl Ty {
 /// A literal value; its Java type is implied by the variant. Float and double
 /// bits preserve generated values such as signed zero and distinct NaN payloads;
 /// class-file pooling separately canonicalizes NaNs.
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub(super) enum Val {
     I(i32),
@@ -89,9 +88,8 @@ pub(super) enum Val {
     C(u16),
     SpelledI { token: String, value: i32 },
     SpelledL { token: String, value: i64 },
-    SpelledF { token: String, bits: u32 },
-    SpelledD { token: String, bits: u64 },
-    SpelledBool { token: String, value: bool },
+    SpelledF { token: String },
+    SpelledD { token: String },
     SpelledC { token: String, value: u16 },
 }
 
@@ -216,12 +214,6 @@ pub(super) enum FExprKind {
     Logic(LogOp, Box<FExpr>, Box<FExpr>),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ExprBuildError {
-    pub(super) operation: &'static str,
-    pub(super) reason: IllegalReason,
-}
-
 impl FExpr {
     pub(super) fn ty(&self) -> Ty {
         self.ty
@@ -248,58 +240,36 @@ impl FExpr {
         }
     }
 
-    pub(super) fn try_neg(operand: FExpr) -> Result<Self, ExprBuildError> {
-        Self::try_unary(
-            "negation",
-            UnaryOp::NumericNegation,
-            FExprKind::Neg,
-            operand,
-        )
-    }
-
     #[allow(non_snake_case)]
     pub(super) fn Neg(operand: Box<FExpr>) -> Self {
-        Self::try_neg(*operand).expect("illegal fuzzer negation")
-    }
-
-    pub(super) fn try_bit_not(operand: FExpr) -> Result<Self, ExprBuildError> {
-        Self::try_unary(
-            "complement",
-            UnaryOp::IntegralComplement,
-            FExprKind::BitNot,
-            operand,
-        )
+        Self::try_unary(UnaryOp::NumericNegation, operand).expect("illegal fuzzer negation")
     }
 
     #[allow(non_snake_case)]
     pub(super) fn BitNot(operand: Box<FExpr>) -> Self {
-        Self::try_bit_not(*operand).expect("illegal fuzzer complement")
-    }
-
-    pub(super) fn try_not(operand: FExpr) -> Result<Self, ExprBuildError> {
-        Self::try_unary("not", UnaryOp::BooleanNot, FExprKind::Not, operand)
+        Self::try_unary(UnaryOp::IntegralComplement, operand).expect("illegal fuzzer complement")
     }
 
     #[allow(non_snake_case)]
     pub(super) fn Not(operand: Box<FExpr>) -> Self {
-        Self::try_not(*operand).expect("illegal fuzzer boolean not")
+        Self::try_unary(UnaryOp::BooleanNot, operand).expect("illegal fuzzer boolean not")
     }
 
-    fn try_unary(
-        operation: &'static str,
-        op: UnaryOp,
-        kind: fn(Box<FExpr>) -> FExprKind,
-        operand: FExpr,
-    ) -> Result<Self, ExprBuildError> {
+    fn try_unary(op: UnaryOp, operand: Box<FExpr>) -> Result<Self, IllegalReason> {
+        let kind: fn(Box<FExpr>) -> FExprKind = match op {
+            UnaryOp::NumericNegation => FExprKind::Neg,
+            UnaryOp::IntegralComplement => FExprKind::BitNot,
+            UnaryOp::BooleanNot => FExprKind::Not,
+        };
         match classify_unary(UnaryInput {
             op,
             operand: operand.ty(),
         }) {
-            CellStatus::Applicable(facts) => Ok(FExpr {
-                ty: facts.result,
-                kind: kind(Box::new(operand)),
+            CellStatus::Applicable(ty) => Ok(FExpr {
+                ty,
+                kind: kind(operand),
             }),
-            CellStatus::Forbidden(reason) => Err(ExprBuildError { operation, reason }),
+            CellStatus::Forbidden(reason) => Err(reason),
         }
     }
 
@@ -311,91 +281,79 @@ impl FExpr {
         }
     }
 
-    pub(super) fn try_cast(target: Ty, operand: FExpr) -> Result<Self, ExprBuildError> {
+    fn try_cast(target: Ty, operand: Box<FExpr>) -> Result<Self, IllegalReason> {
         match classify_cast(ConversionInput {
             source: operand.ty(),
             target,
         }) {
-            CellStatus::Applicable(facts) => Ok(FExpr {
-                ty: facts.result,
-                kind: FExprKind::Cast(target, Box::new(operand)),
+            CellStatus::Applicable(ty) => Ok(FExpr {
+                ty,
+                kind: FExprKind::Cast(target, operand),
             }),
-            CellStatus::Forbidden(reason) => Err(ExprBuildError {
-                operation: "cast",
-                reason,
-            }),
+            CellStatus::Forbidden(reason) => Err(reason),
         }
     }
 
     #[allow(non_snake_case)]
     pub(super) fn Cast(target: Ty, operand: Box<FExpr>) -> Self {
-        Self::try_cast(target, *operand).expect("illegal fuzzer cast")
+        Self::try_cast(target, operand).expect("illegal fuzzer cast")
     }
 
-    pub(super) fn try_bin(op: BinOp, left: FExpr, right: FExpr) -> Result<Self, ExprBuildError> {
+    fn try_bin(op: BinOp, left: Box<FExpr>, right: Box<FExpr>) -> Result<Self, IllegalReason> {
         match classify_binary(BinaryInput {
             op,
             left: left.ty(),
             right: right.ty(),
         }) {
-            CellStatus::Applicable(facts) => Ok(FExpr {
-                ty: facts.result,
-                kind: FExprKind::Bin(op, Box::new(left), Box::new(right)),
+            CellStatus::Applicable(ty) => Ok(FExpr {
+                ty,
+                kind: FExprKind::Bin(op, left, right),
             }),
-            CellStatus::Forbidden(reason) => Err(ExprBuildError {
-                operation: "binary",
-                reason,
-            }),
+            CellStatus::Forbidden(reason) => Err(reason),
         }
     }
 
     #[allow(non_snake_case)]
     pub(super) fn Bin(op: BinOp, left: Box<FExpr>, right: Box<FExpr>) -> Self {
-        Self::try_bin(op, *left, *right).expect("illegal fuzzer binary expression")
+        Self::try_bin(op, left, right).expect("illegal fuzzer binary expression")
     }
 
-    pub(super) fn try_cmp(op: CmpOp, left: FExpr, right: FExpr) -> Result<Self, ExprBuildError> {
+    fn try_cmp(op: CmpOp, left: Box<FExpr>, right: Box<FExpr>) -> Result<Self, IllegalReason> {
         match classify_comparison(ComparisonInput {
             op,
             left: left.ty(),
             right: right.ty(),
         }) {
-            CellStatus::Applicable(facts) => Ok(FExpr {
-                ty: facts.result,
-                kind: FExprKind::Cmp(op, Box::new(left), Box::new(right)),
+            CellStatus::Applicable(ty) => Ok(FExpr {
+                ty,
+                kind: FExprKind::Cmp(op, left, right),
             }),
-            CellStatus::Forbidden(reason) => Err(ExprBuildError {
-                operation: "comparison",
-                reason,
-            }),
+            CellStatus::Forbidden(reason) => Err(reason),
         }
     }
 
     #[allow(non_snake_case)]
     pub(super) fn Cmp(op: CmpOp, left: Box<FExpr>, right: Box<FExpr>) -> Self {
-        Self::try_cmp(op, *left, *right).expect("illegal fuzzer comparison")
+        Self::try_cmp(op, left, right).expect("illegal fuzzer comparison")
     }
 
-    pub(super) fn try_logic(op: LogOp, left: FExpr, right: FExpr) -> Result<Self, ExprBuildError> {
+    fn try_logic(op: LogOp, left: Box<FExpr>, right: Box<FExpr>) -> Result<Self, IllegalReason> {
         match classify_logical(LogicalInput {
             op,
             left: left.ty(),
             right: right.ty(),
         }) {
-            CellStatus::Applicable(facts) => Ok(FExpr {
-                ty: facts.result,
-                kind: FExprKind::Logic(op, Box::new(left), Box::new(right)),
+            CellStatus::Applicable(ty) => Ok(FExpr {
+                ty,
+                kind: FExprKind::Logic(op, left, right),
             }),
-            CellStatus::Forbidden(reason) => Err(ExprBuildError {
-                operation: "logical",
-                reason,
-            }),
+            CellStatus::Forbidden(reason) => Err(reason),
         }
     }
 
     #[allow(non_snake_case)]
     pub(super) fn Logic(op: LogOp, left: Box<FExpr>, right: Box<FExpr>) -> Self {
-        Self::try_logic(op, *left, *right).expect("illegal fuzzer logical expression")
+        Self::try_logic(op, left, right).expect("illegal fuzzer logical expression")
     }
 
     #[cfg(test)]
@@ -441,7 +399,6 @@ impl StringPrintArg {
         }
     }
 
-    #[allow(dead_code)]
     pub(super) fn spelled(
         token: impl Into<String>,
         decoded: impl Into<String>,
@@ -457,7 +414,6 @@ impl StringPrintArg {
 #[derive(Clone, Debug)]
 pub(super) struct JavaStringLiteral {
     token: String,
-    #[allow(dead_code)]
     decoded: String,
 }
 
@@ -477,7 +433,6 @@ impl JavaStringLiteral {
         &self.token
     }
 
-    #[allow(dead_code)]
     pub(super) fn decoded(&self) -> &str {
         &self.decoded
     }
@@ -635,7 +590,6 @@ impl IfArm {
         IfArm(IfArmKind::Unbraced(Box::new(stmt)))
     }
 
-    #[allow(dead_code)]
     pub(super) fn statements(&self) -> &[FStmt] {
         match &self.0 {
             IfArmKind::Block(body) => body,
@@ -931,9 +885,7 @@ impl StatementsPerLine {
     }
 }
 
-/// Reserved deterministic shapes for source-size boundary scenarios. Generation
-/// does not select these until their boundary families are added deliberately.
-#[allow(dead_code)]
+/// Deterministic source-size boundary shapes selected by boundary generators.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SpecialLayout {
     Ordinary,
@@ -979,10 +931,7 @@ pub(super) struct Prog {
     pub(super) parameter_name: JavaIdent,
     pub(super) local_prefix: JavaIdent,
     pub(super) layout: SourceLayout,
-    /// The flat local-type env in declaration/slot order. Not read after
-    /// construction today (render derives everything from `Decl`/`Local`), but the
-    /// scope-agnostic flat env is what makes block scope (loops) an env-only change.
-    #[allow(dead_code)]
+    /// The flat local-type env in declaration/slot order, validated against `Decl` and `Local`.
     pub(super) locals: Vec<Ty>,
     pub(super) body: Vec<FStmt>,
 }
@@ -1182,10 +1131,22 @@ mod tests {
     #[test]
     fn javac_tasks_partition_policies_in_order() {
         assert_eq!(javac_task_ranges([]), []);
-        assert_eq!(javac_task_ranges([A]), [0..1]);
-        assert_eq!(javac_task_ranges([N]), [0..1]);
-        assert_eq!(javac_task_ranges([A, A, A]), [0..3]);
-        assert_eq!(javac_task_ranges([A, U, A]), [0..3]);
+        assert_eq!(
+            javac_task_ranges([A]),
+            [std::ops::Range { start: 0, end: 1 }]
+        );
+        assert_eq!(
+            javac_task_ranges([N]),
+            [std::ops::Range { start: 0, end: 1 }]
+        );
+        assert_eq!(
+            javac_task_ranges([A, A, A]),
+            [std::ops::Range { start: 0, end: 3 }]
+        );
+        assert_eq!(
+            javac_task_ranges([A, U, A]),
+            [std::ops::Range { start: 0, end: 3 }]
+        );
         assert_eq!(javac_task_ranges([N, N, N]), [0..1, 1..2, 2..3]);
         assert_eq!(javac_task_ranges([A, N, A]), [0..1, 1..2, 2..3]);
         assert_eq!(
@@ -1217,24 +1178,15 @@ mod tests {
     #[test]
     fn typed_constructors_match_every_legality_catalog_cell() {
         for cell in unary_catalog().cells() {
-            let result = match cell.input.op {
-                crate::legality::UnaryOp::NumericNegation => {
-                    FExpr::try_neg(expression(cell.input.operand))
-                }
-                crate::legality::UnaryOp::IntegralComplement => {
-                    FExpr::try_bit_not(expression(cell.input.operand))
-                }
-                crate::legality::UnaryOp::BooleanNot => {
-                    FExpr::try_not(expression(cell.input.operand))
-                }
-            };
-            assert_constructor_cell(cell.status, result, |facts| facts.result);
+            assert_constructor_cell(
+                cell.status,
+                FExpr::try_unary(cell.input.op, Box::new(expression(cell.input.operand))),
+            );
         }
         for cell in cast_catalog().cells() {
             assert_constructor_cell(
                 cell.status,
-                FExpr::try_cast(cell.input.target, expression(cell.input.source)),
-                |facts| facts.result,
+                FExpr::try_cast(cell.input.target, Box::new(expression(cell.input.source))),
             );
         }
         for cell in binary_catalog().cells() {
@@ -1242,10 +1194,9 @@ mod tests {
                 cell.status,
                 FExpr::try_bin(
                     cell.input.op,
-                    expression(cell.input.left),
-                    expression(cell.input.right),
+                    Box::new(expression(cell.input.left)),
+                    Box::new(expression(cell.input.right)),
                 ),
-                |facts| facts.result,
             );
         }
         for cell in comparison_catalog().cells() {
@@ -1253,10 +1204,9 @@ mod tests {
                 cell.status,
                 FExpr::try_cmp(
                     cell.input.op,
-                    expression(cell.input.left),
-                    expression(cell.input.right),
+                    Box::new(expression(cell.input.left)),
+                    Box::new(expression(cell.input.right)),
                 ),
-                |facts| facts.result,
             );
         }
         for cell in logical_catalog().cells() {
@@ -1264,24 +1214,24 @@ mod tests {
                 cell.status,
                 FExpr::try_logic(
                     cell.input.op,
-                    expression(cell.input.left),
-                    expression(cell.input.right),
+                    Box::new(expression(cell.input.left)),
+                    Box::new(expression(cell.input.right)),
                 ),
-                |facts| facts.result,
             );
         }
     }
 
-    fn assert_constructor_cell<F: Copy + std::fmt::Debug>(
-        expected: CellStatus<F>,
-        actual: Result<FExpr, super::ExprBuildError>,
-        result_type: impl FnOnce(F) -> Ty,
+    fn assert_constructor_cell(
+        expected: CellStatus<Ty>,
+        actual: Result<FExpr, crate::legality::IllegalReason>,
     ) {
         match (expected, actual) {
-            (CellStatus::Applicable(facts), Ok(expr)) => {
-                assert_eq!(expr.ty(), result_type(facts));
+            (CellStatus::Applicable(expected_ty), Ok(expr)) => {
+                assert_eq!(expr.ty(), expected_ty);
             }
-            (CellStatus::Forbidden(reason), Err(error)) => assert_eq!(error.reason, reason),
+            (CellStatus::Forbidden(expected_reason), Err(actual_reason)) => {
+                assert_eq!(actual_reason, expected_reason);
+            }
             (expected, actual) => panic!("constructor/catalog mismatch: {expected:?} {actual:?}"),
         }
     }

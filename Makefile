@@ -6,7 +6,8 @@
 #   make correctness [FILE=fixtures/x/F.java]  # fresh behavioral check: javac oracle, JVM verifier, determinism
 #   make fmt                                    # format all Rust through the pinned Docker toolchain
 #   make fmt-check                              # verify Rust formatting without modifying the checkout
-#   make test                                  # workspace tests and fresh behavioral fixture check
+#   make clippy                                 # run workspace clippy lints through the pinned Docker toolchain
+#   make test                                   # workspace tests and fresh behavioral fixture check
 #   make test-full                             # complete deterministic repository gate
 #   make benchmark                             # controlled performance/resource report only
 #   make benchmark-help                        # benchmark modes, controls, and binary help
@@ -17,7 +18,7 @@
 #   make fuzz-semantic-verify                    # exhaustive accepted primitive interaction gate
 #   make fuzz-census                            # fixed multi-seed 100,000-case behavioral differential gate
 #   make fuzz-verify [COUNT=n]                 # compare partitioned worker and configured CLI acceptance/classes
-#   make fuzz-selftest                         # exercise task isolation and outcome/minimizer plumbing
+#   make fuzz-selftest                         # exercise outcome capture, round-trip, and task-isolation checks
 #   make fuzz-observe-verify                   # exercise the persistent execution observer
 #   make image                                 # build the fixture-acceptance image
 
@@ -65,7 +66,7 @@ override FUZZ_CENSUS_COUNT_PER_SEED := 25000
 RUST_UID   := $(shell id -u)
 RUST_GID   := $(shell id -g)
 
-.PHONY: help test test-full image reference-image fuzz-image rust-toolchain-image fmt fmt-check benchmark-help probe inspect correctness benchmark fuzz fuzz-generator-verify fuzz-semantic-verify fuzz-census fuzz-verify fuzz-selftest fuzz-observe-verify
+.PHONY: help test test-full image reference-image fuzz-image rust-toolchain-image fmt fmt-check clippy benchmark-help probe inspect correctness benchmark fuzz fuzz-generator-verify fuzz-semantic-verify fuzz-census fuzz-verify fuzz-selftest fuzz-observe-verify
 
 help:  ## show this help
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | sed -E 's/:.*## /\t/' | sort
@@ -93,13 +94,16 @@ fmt: rust-toolchain-image  ## format all Rust with the pinned Docker toolchain
 fmt-check:  ## verify Rust formatting with the pinned Docker toolchain
 	docker build --target rust-format-check .
 
+clippy:  ## run workspace clippy lints with the pinned Docker toolchain
+	docker build --target rust-clippy .
+
 test:  ## run workspace tests and fresh behavioral fixture checks
 	docker build --target test .
 	$(MAKE) correctness FILE=
 
 test-full: test fuzz-image fuzz-generator-verify fuzz-semantic-verify fuzz-census  ## run every deterministic pass/fail repository check
 	docker run --rm $(IMAGE) --verify-instrumentation
-	docker run --rm --user "$(FUZZ_UID):$(FUZZ_GID)" $(FUZZ_IMAGE) --seed 0 --selftest --out-dir /tmp/fuzz-selftest
+	docker run --rm --user "$(FUZZ_UID):$(FUZZ_GID)" $(FUZZ_IMAGE) --seed 0 --selftest
 	docker run --rm --user "$(FUZZ_UID):$(FUZZ_GID)" $(FUZZ_IMAGE) --verify-observer
 	docker run --rm --user "$(FUZZ_UID):$(FUZZ_GID)" $(FUZZ_IMAGE) --seed 1 --count 257 --batch 64 --verify-worker --out-dir /tmp/fuzz-worker
 
@@ -200,10 +204,8 @@ fuzz-verify: fuzz-image  ## compare partitioned javac worker and CLI acceptance/
 	docker run --rm --user "$(FUZZ_UID):$(FUZZ_GID)" -v "$(CURDIR)/fuzz-out:/work/fuzz-out" $(FUZZ_IMAGE) \
 	  $(if $(SEED),--seed $(SEED),) --count $(COUNT) $(if $(BATCH),--batch $(BATCH),) --verify-worker
 
-fuzz-selftest: fuzz-image  ## exercise javac task isolation and synthetic outcome/minimizer plumbing
-	@mkdir -p "$(CURDIR)/fuzz-out"
-	docker run --rm --user "$(FUZZ_UID):$(FUZZ_GID)" -v "$(CURDIR)/fuzz-out:/work/fuzz-out" $(FUZZ_IMAGE) --selftest
+fuzz-selftest: fuzz-image  ## exercise outcome capture, round-trip determinism, and javac task isolation
+	docker run --rm --user "$(FUZZ_UID):$(FUZZ_GID)" $(FUZZ_IMAGE) --selftest
 
 fuzz-observe-verify: fuzz-image  ## exercise the persistent JVM observer and its timeout restart
-	@mkdir -p "$(CURDIR)/fuzz-out"
-	docker run --rm --user "$(FUZZ_UID):$(FUZZ_GID)" -v "$(CURDIR)/fuzz-out:/work/fuzz-out" $(FUZZ_IMAGE) --verify-observer
+	docker run --rm --user "$(FUZZ_UID):$(FUZZ_GID)" $(FUZZ_IMAGE) --verify-observer

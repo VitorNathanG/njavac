@@ -121,6 +121,9 @@ pub(super) struct JavacWorker {
     stdout: BufReader<ChildStdout>,
 }
 
+type BatchClasses = HashMap<String, Vec<u8>>;
+type BatchRequestResult = Result<JavacOutcome<BatchClasses>, (std::io::Error, BatchClasses)>;
+
 impl JavacWorker {
     pub(super) fn spawn(
         java: &str,
@@ -168,11 +171,7 @@ impl JavacWorker {
         }
     }
 
-    fn request_batch(
-        &mut self,
-        units: &[(&str, &str)],
-    ) -> Result<JavacOutcome<HashMap<String, Vec<u8>>>, (std::io::Error, HashMap<String, Vec<u8>>)>
-    {
+    fn request_batch(&mut self, units: &[(&str, &str)]) -> BatchRequestResult {
         let mut classes = HashMap::new();
         if units.len() > MAX_UNITS {
             return Err((

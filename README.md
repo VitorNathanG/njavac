@@ -9,6 +9,7 @@ It is a compiler research project, not a drop-in replacement for `javac`.
 All authoritative checks build and run through Docker so every comparison uses the pinned Rust toolchain and GraalVM 25 reference environment:
 
 ```bash
+make clippy        # workspace clippy lints through the pinned Docker toolchain
 make test          # workspace tests and fresh behavioral fixture checks
 make correctness   # fresh behavioral verification against javac and JVM (supports FILE=...)
 make inspect       # compile one source with njavac and inspect via javap (FILE=...)

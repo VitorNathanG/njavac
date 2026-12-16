@@ -13,10 +13,7 @@ impl Parser {
     /// than the left (`a+b+c` becomes `(a+b)+c`).
     fn expression_bp(&mut self, min_bp: u8) -> CompileResult<ExprId> {
         let mut left = self.unary()?;
-        loop {
-            let Some((op, left_bp, right_bp)) = infix_binding_power(self.peek()) else {
-                break;
-            };
+        while let Some((op, left_bp, right_bp)) = infix_binding_power(self.peek()) {
             if left_bp < min_bp {
                 break;
             }

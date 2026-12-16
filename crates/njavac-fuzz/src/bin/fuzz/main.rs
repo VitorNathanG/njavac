@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! njavac's differential fuzzer.
 //!
 //! Generates random **in-scope** Java (`main` bodies over the supported numeric +
@@ -45,7 +47,6 @@ mod generate;
 mod javac;
 mod javac_tasks;
 mod legality;
-mod minimize;
 mod model;
 mod obligation;
 mod oracle;
@@ -96,14 +97,12 @@ impl Config {
     }
 
     fn from_iter(args: impl IntoIterator<Item = String>) -> Result<Config, String> {
-        let home = std::env::var("HOME").unwrap_or_default();
-        let default_javac = format!("{home}/.sdkman/candidates/java/25.0.2-graalce/bin/javac");
         let mut cfg = Config {
             seed: 0,
             seed_set: false,
             count: 5000,
             batch: 1000,
-            javac: std::env::var("JAVAC").unwrap_or(default_javac),
+            javac: std::env::var("JAVAC").unwrap_or_else(|_| "javac".to_string()),
             out_dir: PathBuf::from("fuzz-out"),
             keep_going: false,
             dump_sources: false,
@@ -151,18 +150,6 @@ impl Config {
                     cfg.javac = args
                         .next()
                         .ok_or_else(|| "--javac needs a path".to_string())?
-                }
-                "--jobs" => {
-                    let j: u32 = args
-                        .next()
-                        .ok_or_else(|| "--jobs needs 1".to_string())?
-                        .parse()
-                        .map_err(|_| "--jobs needs 1".to_string())?;
-                    if j != 1 {
-                        return Err(
-                            "--jobs > 1 is not implemented (single-threaded batched)".to_string()
-                        );
-                    }
                 }
                 "--keep-going" => cfg.keep_going = true,
                 "--dump-sources" => cfg.dump_sources = true,
@@ -234,7 +221,7 @@ impl Config {
 fn print_help() {
     println!(
         "usage: fuzz [<seed>] [<count>] [--seed N] [--count N] [--batch N] \
-         [--keep-going] [--out-dir DIR] [--jobs 1] [--dump-sources] \
+         [--keep-going] [--out-dir DIR] [--dump-sources] \
          [--selftest] [--verify-worker] [--verify-observer] [--verify-generator] \
          [--verify-semantic] \
          [--verify-seed-windows --census-seed N ...] \
@@ -244,8 +231,8 @@ fn print_help() {
          \n  --batch N        outer generated batch size; case policies partition each batch\
          \n                   into one or more javac tasks\
          \n  --keep-going     don't stop at the first finding; enumerate distinct ones\
-         \n  --selftest       always run live javac-task isolation and synthetic\
-         \n                   outcome/minimizer checks\
+         \n  --selftest       run outcome capture, round-trip determinism/observer,\
+         \n                   and javac task-isolation checks\
          \n  --verify-worker  prove the in-memory javac worker agrees with the javac CLI on\
          \n                   acceptance and emitted classes over <count> generated programs\
          \n  --verify-observer exercise return, throw, invalid-class, difference, and timeout paths\
@@ -289,7 +276,7 @@ fn main() {
     }
 
     // Randomize only after deterministic dump/selftest modes have taken the fixed
-    // default, and before worker verification exactly as in the monolith.
+    // default, and before worker verification.
     if !cfg.seed_set {
         cfg.seed = run::random_seed();
     }
@@ -303,14 +290,8 @@ fn main() {
 
 fn run_selftests(cfg: &Config) -> i32 {
     let (status, messages) = run_selftests_with(
-        || {
-            let status = minimize::selftest(cfg);
-            if status == 0 {
-                Ok(())
-            } else {
-                Err(format!("exited with status {status}"))
-            }
-        },
+        oracle::selftest_outcome_capture,
+        || verify::selftest_roundtrip(cfg),
         || verify::verify_task_isolation(cfg),
     );
     for message in messages {
@@ -320,13 +301,19 @@ fn run_selftests(cfg: &Config) -> i32 {
 }
 
 fn run_selftests_with(
-    minimize: impl FnOnce() -> Result<(), String>,
+    outcome_capture: impl FnOnce() -> Result<(), String>,
+    roundtrip: impl FnOnce() -> Result<(), String>,
     isolation: impl FnOnce() -> Result<(), String>,
 ) -> (i32, Vec<String>) {
-    let minimize = run_one_selftest("outcome/minimizer self-test", minimize);
+    let outcome = run_one_selftest("outcome-capture self-test", outcome_capture);
+    let roundtrip = run_one_selftest("round-trip self-test", roundtrip);
     let isolation = run_one_selftest("javac task-isolation self-test", isolation);
-    let status = if minimize.0 & isolation.0 { 0 } else { 1 };
-    (status, vec![minimize.1, isolation.1])
+    let status = if outcome.0 && roundtrip.0 && isolation.0 {
+        0
+    } else {
+        1
+    };
+    (status, vec![outcome.1, roundtrip.1, isolation.1])
 }
 
 fn run_one_selftest(name: &str, test: impl FnOnce() -> Result<(), String>) -> (bool, String) {
@@ -380,6 +367,7 @@ mod tests {
     fn numeric_controls_are_positive_and_operation_modes_are_exclusive() {
         assert!(parse(&["--count", "0"]).is_err());
         assert!(parse(&["--batch", "0"]).is_err());
+        assert!(parse(&["--jobs", "1"]).is_err());
         assert!(parse(&["--count", "bad"]).is_err());
         assert!(parse(&["--batch", "bad"]).is_err());
         assert!(parse(&["--count"]).is_err());
@@ -418,21 +406,45 @@ mod tests {
     }
 
     #[test]
-    fn both_selftests_must_run_and_pass() {
+    fn all_selftests_must_run_and_pass() {
+        let roundtrip_ran = Cell::new(false);
         let isolation_ran = Cell::new(false);
         let (status, _) = run_selftests_with(
             || Ok(()),
+            || {
+                roundtrip_ran.set(true);
+                Ok(())
+            },
             || {
                 isolation_ran.set(true);
                 Ok(())
             },
         );
         assert_eq!(status, 0);
+        assert!(roundtrip_ran.get());
+        assert!(isolation_ran.get());
+
+        let roundtrip_ran = Cell::new(false);
+        let isolation_ran = Cell::new(false);
+        let (status, _) = run_selftests_with(
+            || Err("outcome failed".to_string()),
+            || {
+                roundtrip_ran.set(true);
+                Ok(())
+            },
+            || {
+                isolation_ran.set(true);
+                Ok(())
+            },
+        );
+        assert_eq!(status, 1);
+        assert!(roundtrip_ran.get());
         assert!(isolation_ran.get());
 
         let isolation_ran = Cell::new(false);
         let (status, _) = run_selftests_with(
-            || Err("minimize failed".to_string()),
+            || Ok(()),
+            || Err("roundtrip failed".to_string()),
             || {
                 isolation_ran.set(true);
                 Ok(())
@@ -442,24 +454,35 @@ mod tests {
         assert!(isolation_ran.get());
 
         assert_eq!(
-            run_selftests_with(|| Ok(()), || Err("isolation failed".to_string())).0,
-            1
-        );
-        assert_eq!(
-            run_selftests_with(
-                || Err("minimize failed".to_string()),
-                || Err("isolation failed".to_string())
-            )
-            .0,
+            run_selftests_with(|| Ok(()), || Ok(()), || Err("isolation failed".to_string())).0,
             1
         );
     }
 
     #[test]
     fn selftest_panics_are_independent_and_preserve_payloads() {
+        let roundtrip_ran = Cell::new(false);
         let isolation_ran = Cell::new(false);
         let (status, messages) = run_selftests_with(
             || panic!("borrowed panic"),
+            || {
+                roundtrip_ran.set(true);
+                Ok(())
+            },
+            || {
+                isolation_ran.set(true);
+                Ok(())
+            },
+        );
+        assert_eq!(status, 1);
+        assert!(roundtrip_ran.get());
+        assert!(isolation_ran.get());
+        assert!(messages[0].contains("borrowed panic"));
+
+        let isolation_ran = Cell::new(false);
+        let (status, messages) = run_selftests_with(
+            || Ok(()),
+            || std::panic::panic_any(String::from("owned panic")),
             || {
                 isolation_ran.set(true);
                 Ok(())
@@ -467,21 +490,19 @@ mod tests {
         );
         assert_eq!(status, 1);
         assert!(isolation_ran.get());
-        assert!(messages[0].contains("borrowed panic"));
+        assert!(messages[1].contains("owned panic"));
 
-        let (_, messages) = run_selftests_with(
-            || std::panic::panic_any(String::from("owned panic")),
+        let (status, messages) = run_selftests_with(
             || Ok(()),
-        );
-        assert!(messages[0].contains("owned panic"));
-
-        let (_, messages) = run_selftests_with(
             || Ok(()),
             || std::panic::panic_any(String::from("isolation panic")),
         );
-        assert!(messages[1].contains("isolation panic"));
+        assert_eq!(status, 1);
+        assert!(messages[2].contains("isolation panic"));
 
-        let (_, messages) = run_selftests_with(|| std::panic::panic_any(7u32), || Ok(()));
+        let (status, messages) =
+            run_selftests_with(|| std::panic::panic_any(7u32), || Ok(()), || Ok(()));
+        assert_eq!(status, 1);
         assert!(messages[0].contains("non-string panic payload"));
     }
 }

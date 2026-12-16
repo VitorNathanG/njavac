@@ -1,4 +1,4 @@
-use super::{BoolMode, CAPS, Gen};
+use super::{BoolMode, Gen};
 use crate::model::{BinOp, CmpOp, FExpr, FExprKind, LogOp, Ty, Val};
 use Ty::*;
 
@@ -99,29 +99,29 @@ const SHORT_LIT: [i32; 12] = [
     -32768, -129, -128, -1, 0, 1, 127, 128, 255, 256, 32766, 32767,
 ];
 
-const SPELLED_FLOATS: [(&str, f32); 9] = [
-    ("0.0f", 0.0),
-    ("-0.0F", -0.0),
-    ("1.f", 1.0),
-    (".5F", 0.5),
-    ("1_2.5f", 12.5),
-    ("1.25e+2F", 125.0),
-    ("1_0.0E-1f", 1.0),
-    ("3.25e0F", 3.25),
-    ("6_4E+1f", 640.0),
+const SPELLED_FLOATS: [&str; 9] = [
+    "0.0f",
+    "-0.0F",
+    "1.f",
+    ".5F",
+    "1_2.5f",
+    "1.25e+2F",
+    "1_0.0E-1f",
+    "3.25e0F",
+    "6_4E+1f",
 ];
 
-const SPELLED_DOUBLES: [(&str, f64); 10] = [
-    ("0.0", 0.0),
-    ("-0.0D", -0.0),
-    ("1.", 1.0),
-    (".5d", 0.5),
-    ("1_2.5D", 12.5),
-    ("1.25e+2", 125.0),
-    ("1_0.0E-1d", 1.0),
-    ("3.25e0D", 3.25),
-    ("6_4E+1", 640.0),
-    ("2.5e-1d", 0.25),
+const SPELLED_DOUBLES: [&str; 10] = [
+    "0.0",
+    "-0.0D",
+    "1.",
+    ".5d",
+    "1_2.5D",
+    "1.25e+2",
+    "1_0.0E-1d",
+    "3.25e0D",
+    "6_4E+1",
+    "2.5e-1d",
 ];
 
 const SIMPLE_CHARS: [(&str, u16); 10] = [
@@ -423,10 +423,10 @@ impl Gen {
 
     fn bool_expr(&mut self, env: &[Ty], mode: BoolMode, budget: &mut i32) -> FExpr {
         let value_leaf = |g: &mut Gen| -> FExpr {
-            if let Some(idx) = g.local_of(env, |t| t == Boolean) {
-                if g.rng.boolean() {
-                    return FExpr::Local(idx, Boolean);
-                }
+            if let Some(idx) = g.local_of(env, |t| t == Boolean)
+                && g.rng.boolean()
+            {
+                return FExpr::Local(idx, Boolean);
             }
             FExpr::Lit(Val::Bool(g.rng.boolean()))
         };
@@ -442,7 +442,7 @@ impl Gen {
             }
             return value_leaf(self);
         }
-        match self.rng.below(if CAPS.boolean_boundaries { 8 } else { 6 }) {
+        match self.rng.below(8) {
             0 | 1 => self.cmp_expr(env, budget),
             2 => {
                 let op = *self.rng.pick(&[LogOp::And, LogOp::Or]);
@@ -462,13 +462,11 @@ impl Gen {
                 let b = self.bool_expr(env, BoolMode::Value, budget);
                 FExpr::Bin(op, Box::new(a), Box::new(b))
             }
-            5 if CAPS.boolean_boundaries => FExpr::Cast(
+            5 => FExpr::Cast(
                 Boolean,
                 Box::new(self.bool_expr(env, BoolMode::Branch, budget)),
             ),
-            6 if CAPS.boolean_boundaries => {
-                FExpr::Paren(Box::new(self.bool_expr(env, BoolMode::Branch, budget)))
-            }
+            6 => FExpr::Paren(Box::new(self.bool_expr(env, BoolMode::Branch, budget))),
             _ => value_leaf(self),
         }
     }
@@ -505,10 +503,10 @@ impl Gen {
     }
 
     fn leaf(&mut self, env: &[Ty], target: Ty) -> FExpr {
-        if let Some(idx) = self.local_of(env, |t| t == target) {
-            if self.rng.boolean() {
-                return FExpr::Local(idx, target);
-            }
+        if let Some(idx) = self.local_of(env, |t| t == target)
+            && self.rng.boolean()
+        {
+            return FExpr::Local(idx, target);
         }
         match target {
             Int => FExpr::Lit(self.int_literal()),
@@ -599,7 +597,7 @@ impl Gen {
         let group = 2 + self.rng.below(3);
         let mut out = String::with_capacity(digits.len() + digits.len() / group);
         for (index, ch) in digits.chars().enumerate() {
-            if index != 0 && (digits.len() - index) % group == 0 {
+            if index != 0 && (digits.len() - index).is_multiple_of(group) {
                 out.push('_');
             }
             out.push(ch);
@@ -609,10 +607,9 @@ impl Gen {
 
     fn float_literal(&mut self) -> Val {
         if self.rng.ratio(3, 4) {
-            let &(token, value) = self.rng.pick(&SPELLED_FLOATS);
+            let token = *self.rng.pick(&SPELLED_FLOATS);
             Val::SpelledF {
                 token: token.to_string(),
-                bits: value.to_bits(),
             }
         } else {
             Val::F(self.rng.pick(&FLOAT_POOL).to_bits())
@@ -621,10 +618,9 @@ impl Gen {
 
     fn double_literal(&mut self) -> Val {
         if self.rng.ratio(3, 4) {
-            let &(token, value) = self.rng.pick(&SPELLED_DOUBLES);
+            let token = *self.rng.pick(&SPELLED_DOUBLES);
             Val::SpelledD {
                 token: token.to_string(),
-                bits: value.to_bits(),
             }
         } else {
             Val::D(self.rng.pick(&DOUBLE_POOL).to_bits())
@@ -890,13 +886,8 @@ mod tests {
                 long_suffixes[usize::from(token.ends_with('l'))] = true;
             }
             match generator.float_literal() {
-                Val::SpelledF { token, bits } => {
-                    let expected = SPELLED_FLOATS
-                        .iter()
-                        .find(|(candidate, _)| *candidate == token)
-                        .unwrap()
-                        .1;
-                    assert_eq!(bits, expected.to_bits());
+                Val::SpelledF { token } => {
+                    assert!(SPELLED_FLOATS.contains(&token.as_str()));
                     mark_float_token(&token, &mut float_forms);
                 }
                 Val::F(bits) => {
@@ -904,13 +895,8 @@ mod tests {
                 }
                 _ => unreachable!(),
             }
-            if let Val::SpelledD { token, bits } = generator.double_literal() {
-                let expected = SPELLED_DOUBLES
-                    .iter()
-                    .find(|(candidate, _)| *candidate == token)
-                    .unwrap()
-                    .1;
-                assert_eq!(bits, expected.to_bits());
+            if let Val::SpelledD { token } = generator.double_literal() {
+                assert!(SPELLED_DOUBLES.contains(&token.as_str()));
                 mark_float_token(&token, &mut float_forms);
             }
             if let Val::SpelledC { token, value } = generator.char_literal() {

@@ -288,9 +288,9 @@ fn validate_worker_classes(
     Ok(())
 }
 
-fn collect_cli_classes<'a>(
+fn collect_cli_classes(
     out: &Path,
-    expected: &std::collections::HashSet<&'a str>,
+    expected: &std::collections::HashSet<&str>,
 ) -> JavacOutcome<HashMap<String, Vec<u8>>> {
     let mut classes = HashMap::new();
     let entries = match std::fs::read_dir(out) {
@@ -403,6 +403,7 @@ fn merge_classes(
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::ops::Range;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
@@ -515,7 +516,7 @@ mod tests {
     #[test]
     fn worker_tasks_preserve_partial_output_on_infrastructure_failure() {
         let units = [("A", "source-a"), ("B", "source-b")];
-        let output = execute_tasks_with(&units, &[0..2], |_| {
+        let output = execute_tasks_with(&units, &[Range { start: 0, end: 2 }], |_| {
             (
                 JavacOutcome::InfrastructureFailure {
                     error: InfrastructureFailure::new("worker exception"),
@@ -607,10 +608,15 @@ mod tests {
         }
         let units = [("A", paths[0].as_path()), ("B", paths[1].as_path())];
 
-        let output = execute_cli_tasks_with(&task_root, &units, &[0..2], |out, _| {
-            std::fs::create_dir(out.join("B.class")).expect("create unreadable class path");
-            JavacOutcome::Rejected(())
-        });
+        let output = execute_cli_tasks_with(
+            &task_root,
+            &units,
+            &[Range { start: 0, end: 2 }],
+            |out, _| {
+                std::fs::create_dir(out.join("B.class")).expect("create unreadable class path");
+                JavacOutcome::Rejected(())
+            },
+        );
 
         assert!(output.classes.is_empty());
         assert!(output.infrastructure_failure().is_some());
@@ -625,9 +631,10 @@ mod tests {
         std::fs::write(&source, b"source").expect("write source");
         let units = [("A", source.as_path())];
 
-        let output = execute_cli_tasks_with(&task_root, &units, &[0..1], |_, _| {
-            JavacOutcome::Accepted(())
-        });
+        let output =
+            execute_cli_tasks_with(&task_root, &units, &[Range { start: 0, end: 1 }], |_, _| {
+                JavacOutcome::Accepted(())
+            });
 
         assert!(output.infrastructure_failure().is_some());
         assert_eq!(std::fs::read(&source).expect("source survived"), b"source");
@@ -681,10 +688,12 @@ mod tests {
         let source = src.join("A.java");
         std::fs::write(&source, b"source").expect("write source");
 
-        let output =
-            execute_cli_tasks_with(&task_root, &[("A", source.as_path())], &[0..1], |_, _| {
-                JavacOutcome::Accepted(())
-            });
+        let output = execute_cli_tasks_with(
+            &task_root,
+            &[("A", source.as_path())],
+            &[Range { start: 0, end: 1 }],
+            |_, _| JavacOutcome::Accepted(()),
+        );
 
         assert_eq!(
             output.infrastructure_failure().map(|error| error.detail()),

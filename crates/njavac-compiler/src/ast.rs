@@ -378,6 +378,10 @@ impl CallArgs {
         usize::from(self.first.is_some()) + self.rest.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.first.is_none() && self.rest.is_empty()
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = ExprId> + '_ {
         self.first.iter().copied().chain(self.rest.iter().copied())
     }

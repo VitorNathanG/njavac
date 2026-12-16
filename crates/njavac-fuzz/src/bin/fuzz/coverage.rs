@@ -402,12 +402,12 @@ pub(super) fn scan_requested_interaction(
                 target,
                 right: value.ty(),
             };
-            let facts = require_applicable(classify_compound(input), "compound assignment")?;
+            let result = require_applicable(classify_compound(input), "compound assignment")?;
             Ok(InteractionKey::Compound {
                 op: input.op,
                 target: input.target,
                 right: input.right,
-                result: facts.result,
+                result,
             })
         }
         InteractionKey::IncDec { .. } => {
@@ -489,12 +489,12 @@ fn expression_root_key(expr: &FExpr) -> Result<InteractionKey, String> {
                 left: left.ty(),
                 right: right.ty(),
             };
-            let facts = require_applicable(classify_binary(input), "binary root")?;
+            let result = require_applicable(classify_binary(input), "binary root")?;
             Ok(InteractionKey::Binary {
                 op: input.op,
                 left: input.left,
                 right: input.right,
-                result: facts.result,
+                result,
             })
         }
         FExprKind::Cmp(op, left, right) => {
@@ -503,12 +503,12 @@ fn expression_root_key(expr: &FExpr) -> Result<InteractionKey, String> {
                 left: left.ty(),
                 right: right.ty(),
             };
-            let facts = require_applicable(classify_comparison(input), "comparison root")?;
+            let result = require_applicable(classify_comparison(input), "comparison root")?;
             Ok(InteractionKey::Comparison {
                 op: input.op,
                 left: input.left,
                 right: input.right,
-                result: facts.result,
+                result,
             })
         }
         FExprKind::Logic(op, left, right) => {
@@ -517,12 +517,12 @@ fn expression_root_key(expr: &FExpr) -> Result<InteractionKey, String> {
                 left: left.ty(),
                 right: right.ty(),
             };
-            let facts = require_applicable(classify_logical(input), "logical root")?;
+            let result = require_applicable(classify_logical(input), "logical root")?;
             Ok(InteractionKey::Logical {
                 op: input.op,
                 left: input.left,
                 right: input.right,
-                result: facts.result,
+                result,
             })
         }
         FExprKind::Neg(operand) | FExprKind::BitNot(operand) | FExprKind::Not(operand) => {
@@ -536,11 +536,11 @@ fn expression_root_key(expr: &FExpr) -> Result<InteractionKey, String> {
                 op,
                 operand: operand.ty(),
             };
-            let facts = require_applicable(classify_unary(input), "unary root")?;
+            let result = require_applicable(classify_unary(input), "unary root")?;
             Ok(InteractionKey::Unary {
                 op: input.op,
                 operand: input.operand,
-                result: facts.result,
+                result,
             })
         }
         FExprKind::Cast(target, operand) => {
@@ -932,7 +932,7 @@ fn scan_literal(value: &Val, counts: &mut FeatureCounts) {
             });
             scan_integral_token(&token[..token.len() - 1], *value < 0, counts);
         }
-        Val::SpelledF { token, .. } | Val::SpelledD { token, .. } => {
+        Val::SpelledF { token } | Val::SpelledD { token } => {
             let unsigned = token.strip_prefix('-').unwrap_or(token);
             if unsigned.starts_with('.') {
                 counts.record(Feature::LiteralFloatLeadingDot);
@@ -983,12 +983,8 @@ fn scan_literal(value: &Val, counts: &mut FeatureCounts) {
                 Feature::LiteralCharUnicodeEscape
             });
         }
-        Val::Bool(true) | Val::SpelledBool { value: true, .. } => {
-            counts.record(Feature::LiteralBooleanTrue)
-        }
-        Val::Bool(false) | Val::SpelledBool { value: false, .. } => {
-            counts.record(Feature::LiteralBooleanFalse)
-        }
+        Val::Bool(true) => counts.record(Feature::LiteralBooleanTrue),
+        Val::Bool(false) => counts.record(Feature::LiteralBooleanFalse),
         _ => {}
     }
 }

@@ -39,7 +39,6 @@ pub(super) fn report_behavior_finding(
     publish_bundle(&BundleRequest {
         case,
         kind: "behavioral-finding",
-        hard: true,
         detail: &detail,
         behavioral_signature,
         observations: Some(observations),
@@ -63,7 +62,6 @@ pub(super) fn report_compiler_finding(
     publish_bundle(&BundleRequest {
         case,
         kind,
-        hard: true,
         detail,
         behavioral_signature: "not-observed",
         observations: None,

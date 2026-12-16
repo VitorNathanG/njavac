@@ -6,7 +6,7 @@ description: Execute the Docker-backed njavac repository gates (formatting, work
 
 ## Procedure
 - Run Docker-backed gates from the repository root (direct host Rust or JDK runs are fast diagnostics only, never acceptance evidence):
-  - Fast verification loop: `make fmt-check` and `make test` (which runs workspace tests and fresh `make correctness`).
+  - Fast verification loop: `make fmt-check`, `make clippy`, and `make test` (which runs clippy, workspace tests, and fresh `make correctness`).
   - Full deterministic repository gate (required before landing language rungs, compiler rewrites, or oracle changes): `make test-full`, which runs `make test`, `--verify-instrumentation`, `fuzz-generator-verify`, `fuzz-semantic-verify`, `fuzz-census`, `--selftest`, `--verify-observer`, and `--verify-worker`.
 - Measure every shell command with `/usr/bin/time -p` and an explicit timeout.
 - Never weaken fixtures, fuzzer policies, or verifier checks to pass a gate.

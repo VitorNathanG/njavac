@@ -13,16 +13,6 @@ pub(super) enum NjavacOutcome {
     InternalPanic(String),
 }
 
-impl NjavacOutcome {
-    /// Consumers such as the minimizer only operate on accepted class bytes.
-    pub(super) fn accepted_bytes(self) -> Option<Vec<u8>> {
-        match self {
-            Self::Accepted(bytes) => Some(bytes),
-            Self::Unsupported(_) | Self::SyntaxError(_) | Self::InternalPanic(_) => None,
-        }
-    }
-}
-
 /// Compile `src` in-process and preserve every candidate outcome. The
 /// `source_arg` must match the class and filename token.
 pub(super) fn njavac_compile(src: &str, source_arg: &str) -> NjavacOutcome {

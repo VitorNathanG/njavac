@@ -1,5 +1,5 @@
 use super::expression::{INTEGRAL, NUMERIC};
-use super::{BoolMode, CAPS, Gen};
+use super::{BoolMode, Gen};
 #[cfg(test)]
 use crate::model::FExprKind;
 use crate::model::{
@@ -235,7 +235,6 @@ impl Gen {
     }
 
     fn branch_body(&mut self, env: &[Ty], depth: u32) -> Vec<FStmt> {
-        debug_assert!(!CAPS.decls_in_branches);
         let n = 1 + self.rng.below(branch_width(depth));
         let mut out = Vec::new();
         for _ in 0..n {
@@ -582,10 +581,7 @@ impl Gen {
             };
             Self::push_observed(&mut body, stmt, &env);
         }
-        if profile == RandomMethodProfile::Regular
-            && CAPS.definite_assignment_paths
-            && self.rng.ratio(1, 3)
-        {
+        if profile == RandomMethodProfile::Regular && self.rng.ratio(1, 3) {
             self.gen_definite_assignment_path(&mut env, &mut body);
         }
         let mut prog = Prog::new(self.random_ident(n), CaseKind::Random, env, body);

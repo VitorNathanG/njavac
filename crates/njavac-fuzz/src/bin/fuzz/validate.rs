@@ -147,18 +147,18 @@ fn validate_identity(prog: &Prog) -> Result<(), ValidationError> {
 
 fn validate_policy_shape(prog: &Prog) -> Result<(), ValidationError> {
     match prog.kind {
-        CaseKind::UnsupportedWhile => {
+        CaseKind::UnsupportedWhile
             if prog.policy()
                 != (CasePolicy::ExpectedUnsupported {
                     code: njavac::diagnostic::DiagnosticCode::UnsupportedSyntax,
                 })
                 || !prog.locals.is_empty()
                 || !prog.body.is_empty()
-                || prog.parameter_name.token() != "args"
-            {
-                return Err(policy_shape("unsupported while scenario is not exact"));
-            }
+                || prog.parameter_name.token() != "args" =>
+        {
+            return Err(policy_shape("unsupported while scenario is not exact"));
         }
+        CaseKind::UnsupportedWhile => {}
         CaseKind::UnsupportedBranchLocalDeclaration => {
             let exact = prog.locals == [Ty::Int]
                 && matches!(prog.body.as_slice(), [FStmt::If(if_stmt)]
@@ -511,7 +511,7 @@ impl Validator<'_> {
                     source,
                     target: *target,
                 }) {
-                    CellStatus::Applicable(facts) => facts.result,
+                    CellStatus::Applicable(ty) => ty,
                     CellStatus::Forbidden(reason) => {
                         return Err(illegal_expression(path, "cast", reason));
                     }
@@ -525,7 +525,7 @@ impl Validator<'_> {
                     left,
                     right,
                 }) {
-                    CellStatus::Applicable(facts) => facts.result,
+                    CellStatus::Applicable(ty) => ty,
                     CellStatus::Forbidden(reason) => {
                         return Err(illegal_expression(path, "binary", reason));
                     }
@@ -539,7 +539,7 @@ impl Validator<'_> {
                     left,
                     right,
                 }) {
-                    CellStatus::Applicable(facts) => facts.result,
+                    CellStatus::Applicable(ty) => ty,
                     CellStatus::Forbidden(reason) => {
                         return Err(illegal_expression(path, "comparison", reason));
                     }
@@ -553,7 +553,7 @@ impl Validator<'_> {
                     left,
                     right,
                 }) {
-                    CellStatus::Applicable(facts) => facts.result,
+                    CellStatus::Applicable(ty) => ty,
                     CellStatus::Forbidden(reason) => {
                         return Err(illegal_expression(path, "logical", reason));
                     }
@@ -665,7 +665,7 @@ impl Validator<'_> {
 
 fn unary_result(op: UnaryOp, operand: Ty, path: &str) -> Result<Ty, ValidationError> {
     match classify_unary(UnaryInput { op, operand }) {
-        CellStatus::Applicable(facts) => Ok(facts.result),
+        CellStatus::Applicable(ty) => Ok(ty),
         CellStatus::Forbidden(reason) => Err(illegal_expression(path, "unary", reason)),
     }
 }
@@ -713,7 +713,7 @@ impl Truth {
 
 fn truth(expr: &FExpr) -> Truth {
     match expr.kind() {
-        FExprKind::Lit(Val::Bool(value) | Val::SpelledBool { value, .. }) => Truth::exact(*value),
+        FExprKind::Lit(Val::Bool(value)) => Truth::exact(*value),
         FExprKind::Not(inner) => {
             let inner = truth(inner);
             Truth {

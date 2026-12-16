@@ -39,10 +39,11 @@ COPY --from=jdk-fetch /opt/graalvm /opt/graalvm
 ENV JAVA_HOME=/opt/graalvm
 ENV JAVAC=$JAVA_HOME/bin/javac
 
-# ---- Pinned Rust toolchain and formatting policy ----------------------------
+# ---- Pinned Rust toolchain, formatting, and lint policy ---------------------
 FROM rust:1.95-slim-bookworm@sha256:d7482085ff5b415f84dba5647ae71606650bdef00db7aeb69f4b3d170c3e4082 AS rust-toolchain
-RUN rustup component add --toolchain 1.95.0 rustfmt \
-    && rustfmt --version
+RUN rustup component add --toolchain 1.95.0 rustfmt clippy \
+    && rustfmt --version \
+    && cargo clippy --version
 WORKDIR /src
 
 FROM rust-toolchain AS rust-format-check
@@ -50,8 +51,13 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml rustfmt.toml ./
 COPY crates ./crates
 RUN cargo fmt --all -- --check
 
+FROM rust-format-check AS rust-clippy
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo clippy --workspace --all-targets --locked -- -D warnings
+
 # ---- Build the Rust workspace with the pinned toolchain ---------------------
-FROM rust-format-check AS rust-build
+FROM rust-clippy AS rust-build
 # target/ is a cache mount (not in the layer), so copy the binaries out to a
 # real path for downstream capability targets.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \

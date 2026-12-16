@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Internal implementation of the njavac Java 25 compiler.
 //!
 //! Pipeline: source text -> lexer -> parser -> sema -> codegen -> class bytes.

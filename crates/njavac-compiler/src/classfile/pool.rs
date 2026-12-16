@@ -80,6 +80,12 @@ pub struct ConstantPool {
     next_index: u16,
 }
 
+impl Default for ConstantPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ConstantPool {
     pub fn new() -> Self {
         // Presize for a typical class's pool (~15-40 entries) so interning does not

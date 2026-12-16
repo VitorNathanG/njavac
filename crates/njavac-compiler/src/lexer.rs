@@ -86,9 +86,9 @@ impl<'a> Lexer<'a> {
                 self.string_literal()?
             } else if b == b'\'' {
                 self.char_literal()?
-            } else if b.is_ascii_digit() {
-                self.number()?
-            } else if b == b'.' && self.peek2().is_some_and(|c| c.is_ascii_digit()) {
+            } else if b.is_ascii_digit()
+                || (b == b'.' && self.peek2().is_some_and(|c| c.is_ascii_digit()))
+            {
                 self.number()?
             } else if is_ident_start(b) {
                 self.ident_or_keyword()

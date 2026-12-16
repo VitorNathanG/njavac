@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Fixed facade boundary for the njavac Java 25 compiler.
 
 pub mod diagnostic {

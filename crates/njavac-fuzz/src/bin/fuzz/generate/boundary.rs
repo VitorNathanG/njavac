@@ -409,7 +409,7 @@ mod tests {
             for ch in ['A', '\0', '\u{0080}', '\u{0800}'] {
                 assert!(decoded.contains(ch));
             }
-            assert!(decoded.as_bytes().len() + 1 < OBSERVER_OUTPUT_LIMIT);
+            assert!(decoded.len() + 1 < OBSERVER_OUTPUT_LIMIT);
             assert!(render(&prog).is_ascii());
         }
     }

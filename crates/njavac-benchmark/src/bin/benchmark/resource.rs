@@ -263,12 +263,18 @@ fn child_usage() -> Result<ChildUsage, String> {
     const _: [(); 144] = [(); size_of::<ResourceUsage>()];
     const _: [(); 8] = [(); align_of::<ResourceUsage>()];
 
+    // SAFETY: GNU Linux x86_64/aarch64 glibc exports `getrusage(int, struct rusage *) -> int`
+    // with C ABI matching `ResourceUsage` verified by the layout assertions above.
+    #[allow(unsafe_code)]
     unsafe extern "C" {
         fn getrusage(who: c_int, usage: *mut ResourceUsage) -> c_int;
     }
 
     const RUSAGE_CHILDREN: c_int = -1;
     let mut usage = ResourceUsage::default();
+    // SAFETY: `ResourceUsage` matches Linux x86_64/aarch64 `struct rusage` (checked
+    // by the size and alignment assertions above) and `&mut usage` is valid and writable.
+    #[allow(unsafe_code)]
     let result = unsafe { getrusage(RUSAGE_CHILDREN, &mut usage) };
     if result != 0 {
         return Err(format!(

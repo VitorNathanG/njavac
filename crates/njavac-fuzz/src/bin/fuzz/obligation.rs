@@ -243,45 +243,45 @@ impl InteractionKey {
     }
 }
 
-/// The Stage 5 key order is a projection of the legality catalogs. No accepted
+/// The semantic interaction key order is a projection of the legality catalogs. No accepted
 /// interaction cell is maintained in a second table.
 pub(super) fn interaction_keys() -> Vec<InteractionKey> {
     let mut keys = Vec::new();
     keys.extend(
         binary_catalog()
             .applicable()
-            .map(|(input, facts)| InteractionKey::Binary {
+            .map(|(input, result)| InteractionKey::Binary {
                 op: input.op,
                 left: input.left,
                 right: input.right,
-                result: facts.result,
+                result,
             }),
     );
-    keys.extend(comparison_catalog().applicable().map(|(input, facts)| {
+    keys.extend(comparison_catalog().applicable().map(|(input, result)| {
         InteractionKey::Comparison {
             op: input.op,
             left: input.left,
             right: input.right,
-            result: facts.result,
+            result,
         }
     }));
     keys.extend(
         logical_catalog()
             .applicable()
-            .map(|(input, facts)| InteractionKey::Logical {
+            .map(|(input, result)| InteractionKey::Logical {
                 op: input.op,
                 left: input.left,
                 right: input.right,
-                result: facts.result,
+                result,
             }),
     );
     keys.extend(
         unary_catalog()
             .applicable()
-            .map(|(input, facts)| InteractionKey::Unary {
+            .map(|(input, result)| InteractionKey::Unary {
                 op: input.op,
                 operand: input.operand,
-                result: facts.result,
+                result,
             }),
     );
     for site in [AssignmentSite::Declaration, AssignmentSite::Assignment] {
@@ -304,11 +304,11 @@ pub(super) fn interaction_keys() -> Vec<InteractionKey> {
     keys.extend(
         compound_catalog()
             .applicable()
-            .map(|(input, facts)| InteractionKey::Compound {
+            .map(|(input, result)| InteractionKey::Compound {
                 op: input.op,
                 target: input.target,
                 right: input.right,
-                result: facts.result,
+                result,
             }),
     );
     keys.extend(
@@ -422,39 +422,37 @@ mod tests {
         assert_eq!(counts, [398, 296, 2, 13, 54, 50, 398, 28, 9]);
 
         let mut expected = Vec::new();
-        expected.extend(binary_catalog().applicable().map(|(input, facts)| {
+        expected.extend(binary_catalog().applicable().map(|(input, result)| {
             InteractionKey::Binary {
                 op: input.op,
                 left: input.left,
                 right: input.right,
-                result: facts.result,
+                result,
             }
         }));
-        expected.extend(comparison_catalog().applicable().map(|(input, facts)| {
+        expected.extend(comparison_catalog().applicable().map(|(input, result)| {
             InteractionKey::Comparison {
                 op: input.op,
                 left: input.left,
                 right: input.right,
-                result: facts.result,
+                result,
             }
         }));
-        expected.extend(logical_catalog().applicable().map(|(input, facts)| {
+        expected.extend(logical_catalog().applicable().map(|(input, result)| {
             InteractionKey::Logical {
                 op: input.op,
                 left: input.left,
                 right: input.right,
-                result: facts.result,
+                result,
             }
         }));
-        expected.extend(
-            unary_catalog()
-                .applicable()
-                .map(|(input, facts)| InteractionKey::Unary {
-                    op: input.op,
-                    operand: input.operand,
-                    result: facts.result,
-                }),
-        );
+        expected.extend(unary_catalog().applicable().map(|(input, result)| {
+            InteractionKey::Unary {
+                op: input.op,
+                operand: input.operand,
+                result,
+            }
+        }));
         for site in [AssignmentSite::Declaration, AssignmentSite::Assignment] {
             expected.extend(assignment_catalog().applicable().map(|(input, _)| {
                 InteractionKey::AssignmentConversion {
@@ -472,12 +470,12 @@ mod tests {
                     target: input.target,
                 }),
         );
-        expected.extend(compound_catalog().applicable().map(|(input, facts)| {
+        expected.extend(compound_catalog().applicable().map(|(input, result)| {
             InteractionKey::Compound {
                 op: input.op,
                 target: input.target,
                 right: input.right,
-                result: facts.result,
+                result,
             }
         }));
         expected.extend(

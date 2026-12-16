@@ -25,8 +25,13 @@ static ACCOUNTING_ERROR: AtomicBool = AtomicBool::new(false);
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
+// SAFETY: Every GlobalAlloc method delegates directly to `std::alloc::System`
+// with the caller-provided pointer and layout without modifying allocation
+// contracts, updating only lock-free atomic counters around each call.
+#[allow(unsafe_code)]
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: Delegates directly to `System::alloc` with the caller's layout.
         let pointer = unsafe { System.alloc(layout) };
         if !pointer.is_null() {
             record_allocation(layout.size() as u64);
@@ -35,6 +40,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: Delegates directly to `System::alloc_zeroed` with the caller's layout.
         let pointer = unsafe { System.alloc_zeroed(layout) };
         if !pointer.is_null() {
             record_allocation(layout.size() as u64);
@@ -44,10 +50,12 @@ unsafe impl GlobalAlloc for CountingAllocator {
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
         record_deallocation(layout.size() as u64);
+        // SAFETY: Caller upholds `GlobalAlloc::dealloc` preconditions for `System`.
         unsafe { System.dealloc(pointer, layout) };
     }
 
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: Caller upholds `GlobalAlloc::realloc` preconditions for `System`.
         let new_pointer = unsafe { System.realloc(pointer, layout, new_size) };
         if !new_pointer.is_null() {
             // A successful realloc is one requested allocation of the new size
@@ -207,11 +215,19 @@ fn accounting_selftest() -> Result<(), String> {
     let baseline = snapshot();
     PEAK_LIVE.store(baseline.live_bytes, Ordering::Relaxed);
 
-    let mut allocation = Vec::with_capacity(32);
-    allocation.resize(32, 0_u8);
+    let mut allocation = black_box(vec![1_u8; 32]);
     let allocated = snapshot();
     if allocated.live_bytes < baseline.live_bytes + 32 {
-        return Err("tracked allocation did not increase live bytes".to_string());
+        return Err("tracked non-zeroed allocation did not increase live bytes".to_string());
+    }
+
+    {
+        let zeroed = black_box(vec![0_u8; 32]);
+        let after_zeroed = snapshot();
+        if after_zeroed.live_bytes < allocated.live_bytes + 32 {
+            return Err("tracked zeroed allocation did not increase live bytes".to_string());
+        }
+        drop(zeroed);
     }
 
     let before_growth = snapshot();
@@ -226,11 +242,14 @@ fn accounting_selftest() -> Result<(), String> {
         );
     }
 
-    let retained = snapshot();
-    if retained.live_bytes == baseline.live_bytes {
-        return Err("retained allocation was not visible above the baseline".to_string());
+    if after_growth.live_bytes < baseline.live_bytes + 288 {
+        return Err("grown allocation live bytes did not reflect reserved capacity".to_string());
     }
     allocation.shrink_to_fit();
+    let after_shrink = snapshot();
+    if after_shrink.live_bytes >= after_growth.live_bytes {
+        return Err("shrink_to_fit did not reduce tracked live bytes".to_string());
+    }
     drop(allocation);
     let final_snapshot = snapshot();
     if final_snapshot.live_bytes != baseline.live_bytes {
@@ -238,6 +257,9 @@ fn accounting_selftest() -> Result<(), String> {
             "selftest ended with {} live bytes, baseline was {}",
             final_snapshot.live_bytes, baseline.live_bytes,
         ));
+    }
+    if PEAK_LIVE.load(Ordering::Relaxed) < after_growth.live_bytes {
+        return Err("peak live bytes did not preserve high-water mark after drop".to_string());
     }
     if checked_live_after_deallocation(1, 2).is_some() {
         return Err("accounting underflow was not rejected".to_string());

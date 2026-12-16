@@ -11,7 +11,7 @@ Never audit in the context that authored the code. For non-trivial changes, laun
 Never label an audit "final", "last check", or "quick", never mention pass counts or urgency, and instruct each auditor to assume defects still exist.
 
 ## Pre-Flight
-Before review, the implementer runs `repo-gate` checks (`make fmt-check`, `make test`, `make correctness`, and relevant fuzz/observer gates) and supplies the diff, exact commands, and measured results to the reviewers. Include `goalkeeper` and `critical-reviewer` in the same round.
+Before review, the implementer runs `repo-gate` checks (`make fmt-check`, `make clippy`, `make test`, `make correctness`, and relevant fuzz/observer gates) and supplies the diff, exact commands, and measured results to the reviewers. Include `goalkeeper` and `critical-reviewer` in the same round.
 
 ## Audit Tracks
 
@@ -27,7 +27,7 @@ Inspect `fixtures/`, `tools/`, `crates/njavac-observe/`, `crates/njavac-benchmar
 - Oracle integrity: can partial classes, silent timeouts, batch rejection conflation, or skipped structural/verification checks hide a miscompilation?
 
 ### Architecture, Boundaries, and Conciseness
-- Layer DAG and boundaries: does any semantic decision leak into `classfile`, does any crate violate the workspace DAG, or does any unsupported language construct compile without returning a structured `Diagnostic`?
+- Layer DAG and boundaries: does any semantic decision leak into `classfile`, does any crate violate the workspace DAG, does any pure crate violate `#![forbid(unsafe_code)]` or `njavac-benchmark` add an unauthorized `#[allow(unsafe_code)]`, or does any unsupported language construct compile without returning a structured `Diagnostic`?
 - Cleanliness and doc truth: reject `javac` byte-parity leftovers, dead code, unnecessary abstractions, non-local comments, arbitrary numbering or invented labels, and drift across `AGENTS.md`, `.agents/`, `docs/`, and `README.md`.
 
 ## Output

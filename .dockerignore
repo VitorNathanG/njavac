@@ -1,5 +1,6 @@
 target/
 out/
+fuzz-out/
 benchmark-results/
 .git/
 *.md

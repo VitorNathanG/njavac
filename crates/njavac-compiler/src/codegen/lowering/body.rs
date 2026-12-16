@@ -118,39 +118,38 @@ impl Gen<'_> {
         if target == PrimitiveType::Int
             && matches!(op, BinOp::Add | BinOp::Sub)
             && p == PrimitiveType::Int
+            && let Some(c) = fold(self.info, self.exprs, value)
         {
-            if let Some(c) = fold(self.info, self.exprs, value) {
-                let k = to_i32(c);
-                let delta = if op == BinOp::Add {
-                    k
-                } else {
-                    k.wrapping_neg()
-                };
-                if slot <= 0xff && (-128..=127).contains(&delta) {
-                    self.emitter.emit(Instruction::Iinc {
-                        slot: slot as u8,
-                        delta: delta as i8,
-                    });
-                    return;
-                } else if (-32768..=32767).contains(&delta) {
-                    self.emitter.emit(Instruction::WideIinc {
-                        slot,
-                        delta: delta as i16,
-                    });
-                    return;
-                } else {
-                    // Constant delta overflowing iinc_w: javac emits the POSITIVE
-                    // magnitude and chooses the operator by the delta's sign, so
-                    // `x -= -32768` becomes `iload; ldc 32768; iadd; istore` (not
-                    // `sipush -32768; isub`) and `x += -40000` becomes `… isub`.
-                    // (This also lets `+= n` and `-= -n` share one pool entry.)
-                    self.emit_load(slot, PrimitiveType::Int);
-                    let (mag, add) = int_delta_magnitude(delta);
-                    self.emit_int_const(mag);
-                    self.emit_op(if add { IADD } else { ISUB });
-                    self.emit_store(slot, PrimitiveType::Int);
-                    return;
-                }
+            let k = to_i32(c);
+            let delta = if op == BinOp::Add {
+                k
+            } else {
+                k.wrapping_neg()
+            };
+            if slot <= 0xff && (-128..=127).contains(&delta) {
+                self.emitter.emit(Instruction::Iinc {
+                    slot: slot as u8,
+                    delta: delta as i8,
+                });
+                return;
+            } else if (-32768..=32767).contains(&delta) {
+                self.emitter.emit(Instruction::WideIinc {
+                    slot,
+                    delta: delta as i16,
+                });
+                return;
+            } else {
+                // Constant delta overflowing iinc_w: javac emits the POSITIVE
+                // magnitude and chooses the operator by the delta's sign, so
+                // `x -= -32768` becomes `iload; ldc 32768; iadd; istore` (not
+                // `sipush -32768; isub`) and `x += -40000` becomes `… isub`.
+                // (This also lets `+= n` and `-= -n` share one pool entry.)
+                self.emit_load(slot, PrimitiveType::Int);
+                let (mag, add) = int_delta_magnitude(delta);
+                self.emit_int_const(mag);
+                self.emit_op(if add { IADD } else { ISUB });
+                self.emit_store(slot, PrimitiveType::Int);
+                return;
             }
         }
 
