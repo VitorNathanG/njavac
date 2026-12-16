@@ -1,9 +1,8 @@
-//! Class file model + serializer.
+//! Class file model and serializer.
 //!
-//! Constant-pool entries are interned breadth-first through a FIFO queue per
-//! top-level intern call: a composite entry takes its own slot, then its child
-//! entries take slots, then their children, and so on. This makes pool layout
-//! deterministic independent of caller traversal details.
+//! Constant-pool entries are interned directly in first-occurrence order:
+//! composite entries intern their child entries first and store resolved
+//! 1-based pool indices, keeping serialization deterministic and single-pass.
 
 mod buffer;
 mod model;

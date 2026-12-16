@@ -54,7 +54,6 @@ pub fn plan(
     let class = &unit.class;
 
     let mut methods = Vec::new();
-    // `<init>` first: its `Methodref` is interned before any of main's operands.
     methods.push(lowering::gen_init(
         &mut cp,
         analysis.default_constructor(),
