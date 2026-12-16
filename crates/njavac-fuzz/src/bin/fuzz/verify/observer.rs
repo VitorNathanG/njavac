@@ -302,6 +302,98 @@ fn assert_structural_rejection(
     Ok(())
 }
 
+struct MainCode<'a> {
+    cp_end: usize,
+    utf8s: Vec<Option<&'a [u8]>>,
+    code_attr_len_offset: usize,
+    code_attr_end: usize,
+    code_offset: usize,
+    code_len: usize,
+    after_code_offset: usize,
+}
+
+fn find_main_code(bytes: &[u8]) -> Result<MainCode<'_>, String> {
+    let mut pos = 8;
+    let cp_count = read_u16(bytes, &mut pos)?;
+    let mut utf8s: Vec<Option<&[u8]>> = vec![None; usize::from(cp_count)];
+    let mut index = 1usize;
+    while index < usize::from(cp_count) {
+        let tag = read_u8(bytes, &mut pos)?;
+        match tag {
+            1 => {
+                let len = usize::from(read_u16(bytes, &mut pos)?);
+                let payload = bytes
+                    .get(pos..pos + len)
+                    .ok_or("truncated Utf8 entry in probe")?;
+                utf8s[index] = Some(payload);
+                pos += len;
+            }
+            3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => pos += 4,
+            5 | 6 => {
+                pos += 8;
+                index += 1;
+            }
+            7 | 8 | 16 | 19 | 20 => pos += 2,
+            15 => pos += 3,
+            _ => return Err(format!("unknown constant pool tag {tag} in probe")),
+        }
+        index += 1;
+    }
+    if index != usize::from(cp_count) {
+        return Err("constant pool wide entry overflowed constant_pool_count".to_string());
+    }
+    let cp_end = pos;
+
+    pos += 6; // access_flags, this_class, super_class
+    let interfaces = usize::from(read_u16(bytes, &mut pos)?);
+    pos += interfaces * 2;
+    let fields = usize::from(read_u16(bytes, &mut pos)?);
+    for _ in 0..fields {
+        pos += 6;
+        skip_attrs(bytes, &mut pos)?;
+    }
+    let methods = usize::from(read_u16(bytes, &mut pos)?);
+    for _ in 0..methods {
+        pos += 2; // access_flags
+        let name_index = usize::from(read_u16(bytes, &mut pos)?);
+        let desc_index = usize::from(read_u16(bytes, &mut pos)?);
+        let is_main = utf8s.get(name_index).copied().flatten() == Some(b"main")
+            && utf8s.get(desc_index).copied().flatten() == Some(b"([Ljava/lang/String;)V");
+        let attrs = usize::from(read_u16(bytes, &mut pos)?);
+        for _ in 0..attrs {
+            let attr_name = usize::from(read_u16(bytes, &mut pos)?);
+            let attr_len_offset = pos;
+            let attr_len = read_u32(bytes, &mut pos)? as usize;
+            let attr_end = pos + attr_len;
+            if is_main && utf8s.get(attr_name).copied().flatten() == Some(b"Code") {
+                pos += 4; // max_stack, max_locals
+                let code_len = read_u32(bytes, &mut pos)? as usize;
+                let code_offset = pos;
+                let after_code_offset = pos + code_len;
+                if after_code_offset > attr_end || attr_end > bytes.len() {
+                    return Err("truncated Code attribute in probe".to_string());
+                }
+                return Ok(MainCode {
+                    cp_end,
+                    utf8s,
+                    code_attr_len_offset: attr_len_offset,
+                    code_attr_end: attr_end,
+                    code_offset,
+                    code_len,
+                    after_code_offset,
+                });
+            }
+            pos = attr_end;
+        }
+    }
+    Err("probe missing main Code attribute".to_string())
+}
+
+#[cfg(test)]
+pub(crate) fn main_code_len(bytes: &[u8]) -> Result<usize, String> {
+    Ok(find_main_code(bytes)?.code_len)
+}
+
 struct ClassLayout {
     cp_end: usize,
     lnt_name_index: u16,
@@ -318,108 +410,54 @@ struct ClassLayout {
 
 impl ClassLayout {
     fn parse(bytes: &[u8]) -> Result<Self, String> {
-        let mut pos = 8;
-        let cp_count = read_u16(bytes, &mut pos)?;
-        let mut utf8s: Vec<Option<&[u8]>> = vec![None; usize::from(cp_count)];
-        let mut index = 1usize;
-        while index < usize::from(cp_count) {
-            let tag = read_u8(bytes, &mut pos)?;
-            match tag {
-                1 => {
-                    let len = usize::from(read_u16(bytes, &mut pos)?);
-                    let payload = bytes
-                        .get(pos..pos + len)
-                        .ok_or("truncated Utf8 entry in probe")?;
-                    utf8s[index] = Some(payload);
-                    pos += len;
-                }
-                3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => pos += 4,
-                5 | 6 => {
-                    pos += 8;
-                    index += 1;
-                }
-                7 | 8 | 16 | 19 | 20 => pos += 2,
-                15 => pos += 3,
-                _ => return Err(format!("unknown constant pool tag {tag} in probe")),
-            }
-            index += 1;
-        }
-        let cp_end = pos;
-        let lnt_name_index = utf8s
+        let main = find_main_code(bytes)?;
+        let lnt_name_index = main
+            .utf8s
             .iter()
             .enumerate()
             .find_map(|(idx, payload)| (*payload == Some(b"LineNumberTable")).then_some(idx as u16))
             .ok_or("probe missing LineNumberTable Utf8")?;
 
-        pos += 6; // access_flags, this_class, super_class
-        let interfaces = usize::from(read_u16(bytes, &mut pos)?);
-        pos += interfaces * 2;
-        let fields = usize::from(read_u16(bytes, &mut pos)?);
-        for _ in 0..fields {
-            pos += 6;
-            skip_attrs(bytes, &mut pos)?;
-        }
-        let methods = usize::from(read_u16(bytes, &mut pos)?);
-        for _ in 0..methods {
-            pos += 2; // access_flags
-            let name_index = usize::from(read_u16(bytes, &mut pos)?);
-            pos += 2; // descriptor_index
-            let is_main = utf8s.get(name_index).copied().flatten() == Some(b"main");
-            let attrs = usize::from(read_u16(bytes, &mut pos)?);
-            for _ in 0..attrs {
-                let attr_name = usize::from(read_u16(bytes, &mut pos)?);
-                let attr_len_offset = pos;
-                let attr_len = read_u32(bytes, &mut pos)? as usize;
-                let attr_end = pos + attr_len;
-                if is_main && utf8s.get(attr_name).copied().flatten() == Some(b"Code") {
-                    pos += 4; // max_stack, max_locals
-                    let code_len = read_u32(bytes, &mut pos)? as usize;
-                    let code_offset = pos;
-                    pos += code_len;
-                    let ex_len = usize::from(read_u16(bytes, &mut pos)?);
-                    pos += ex_len * 8;
-                    let code_attrs_count_offset = pos;
-                    let code_attrs = usize::from(read_u16(bytes, &mut pos)?);
-                    let mut lnt_first_start_pc_offset = None;
-                    let mut smt = None;
-                    for _ in 0..code_attrs {
-                        let sub_name = usize::from(read_u16(bytes, &mut pos)?);
-                        let sub_len_offset = pos;
-                        let sub_len = read_u32(bytes, &mut pos)? as usize;
-                        let sub_start = pos;
-                        let sub_end = pos + sub_len;
-                        match utf8s.get(sub_name).copied().flatten() {
-                            Some(b"LineNumberTable") if lnt_first_start_pc_offset.is_none() => {
-                                lnt_first_start_pc_offset = Some(sub_start + 2);
-                            }
-                            Some(b"StackMapTable") if smt.is_none() => {
-                                smt = Some((sub_len_offset, sub_start, sub_end));
-                            }
-                            _ => {}
-                        }
-                        pos = sub_end;
-                    }
-                    let (smt_attr_len_offset, smt_payload_start, smt_payload_end) =
-                        smt.ok_or("probe main Code missing StackMapTable")?;
-                    return Ok(Self {
-                        cp_end,
-                        lnt_name_index,
-                        code_attr_len_offset: attr_len_offset,
-                        code_offset,
-                        code_len,
-                        code_attrs_count_offset,
-                        code_attrs_end: attr_end,
-                        lnt_first_start_pc_offset: lnt_first_start_pc_offset
-                            .ok_or("probe main Code missing LineNumberTable")?,
-                        smt_attr_len_offset,
-                        smt_payload_start,
-                        smt_payload_end,
-                    });
+        let mut pos = main.after_code_offset;
+        let ex_len = usize::from(read_u16(bytes, &mut pos)?);
+        pos += ex_len * 8;
+        let code_attrs_count_offset = pos;
+        let code_attrs = usize::from(read_u16(bytes, &mut pos)?);
+        let mut lnt_first_start_pc_offset = None;
+        let mut smt = None;
+        for _ in 0..code_attrs {
+            let sub_name = usize::from(read_u16(bytes, &mut pos)?);
+            let sub_len_offset = pos;
+            let sub_len = read_u32(bytes, &mut pos)? as usize;
+            let sub_start = pos;
+            let sub_end = pos + sub_len;
+            match main.utf8s.get(sub_name).copied().flatten() {
+                Some(b"LineNumberTable") if lnt_first_start_pc_offset.is_none() => {
+                    lnt_first_start_pc_offset = Some(sub_start + 2);
                 }
-                pos = attr_end;
+                Some(b"StackMapTable") if smt.is_none() => {
+                    smt = Some((sub_len_offset, sub_start, sub_end));
+                }
+                _ => {}
             }
+            pos = sub_end;
         }
-        Err("probe missing main Code attribute".to_string())
+        let (smt_attr_len_offset, smt_payload_start, smt_payload_end) =
+            smt.ok_or("probe main Code missing StackMapTable")?;
+        Ok(Self {
+            cp_end: main.cp_end,
+            lnt_name_index,
+            code_attr_len_offset: main.code_attr_len_offset,
+            code_offset: main.code_offset,
+            code_len: main.code_len,
+            code_attrs_count_offset,
+            code_attrs_end: main.code_attr_end,
+            lnt_first_start_pc_offset: lnt_first_start_pc_offset
+                .ok_or("probe main Code missing LineNumberTable")?,
+            smt_attr_len_offset,
+            smt_payload_start,
+            smt_payload_end,
+        })
     }
 
     fn first_cond_branch_pc(&self, bytes: &[u8]) -> Result<usize, String> {

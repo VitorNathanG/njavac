@@ -1,7 +1,6 @@
 use crate::model::{
     BinOp, BracePlacement, CaseKind, CmpOp, FExpr, FExprKind, FStmt, IfArm, IfStmt, LogOp,
-    MultilineAssignment, PrintArg, Prog, SourceLayout, SpecialLayout, StatementLeadingTrivia,
-    StatementsPerLine, Val,
+    PrintArg, Prog, SourceLayout, SpecialLayout, StatementLeadingTrivia, Val,
 };
 
 pub(super) fn render(prog: &Prog) -> String {
@@ -88,7 +87,6 @@ struct Renderer<'a> {
 impl<'a> Renderer<'a> {
     fn new(prog: &'a Prog, mut layout: SourceLayout) -> Self {
         if layout.special == SpecialLayout::PackedCode {
-            layout.statements_per_line = StatementsPerLine::Unlimited;
             layout.brace_placement = BracePlacement::SameLine;
         }
         Renderer {
@@ -127,35 +125,33 @@ impl<'a> Renderer<'a> {
     }
 
     fn render_stmt_list(&mut self, stmts: &[FStmt], indent: usize) {
-        let mut on_line = 0;
+        let packed = self.layout.special == SpecialLayout::PackedCode;
+        let mut on_line = false;
         for stmt in stmts {
             if let FStmt::If(if_stmt) = stmt {
-                if on_line != 0 {
+                if on_line {
                     self.newline();
-                    on_line = 0;
+                    on_line = false;
                 }
                 self.start_stmt(indent, false);
                 self.render_if(if_stmt, indent, false);
                 continue;
             }
 
-            let inline = on_line != 0;
-            self.start_stmt(indent, inline);
-            self.render_simple_stmt(stmt, indent);
-            on_line += 1;
-            if self.simple_stmt_is_multiline(stmt)
-                || on_line >= self.layout.statements_per_line.limit()
-            {
+            self.start_stmt(indent, on_line);
+            self.render_simple_stmt(stmt);
+            if packed {
+                on_line = true;
+            } else {
                 self.newline();
-                on_line = 0;
             }
         }
-        if on_line != 0 {
+        if on_line {
             self.newline();
         }
     }
 
-    fn render_simple_stmt(&mut self, stmt: &FStmt, indent: usize) {
+    fn render_simple_stmt(&mut self, stmt: &FStmt) {
         let sep = self.sep();
         match stmt {
             FStmt::Decl { ty, local, init } => {
@@ -165,7 +161,8 @@ impl<'a> Renderer<'a> {
                 if let Some(init) = init {
                     self.out.push_str(sep);
                     self.out.push('=');
-                    self.assignment_value(init, indent);
+                    self.out.push_str(sep);
+                    self.out.push_str(&self.expr(init));
                 }
                 self.out.push(';');
             }
@@ -173,7 +170,8 @@ impl<'a> Renderer<'a> {
                 self.local(*local);
                 self.out.push_str(sep);
                 self.out.push('=');
-                self.assignment_value(value, indent);
+                self.out.push_str(sep);
+                self.out.push_str(&self.expr(value));
                 self.out.push(';');
             }
             FStmt::Compound { local, op, value } => {
@@ -181,7 +179,8 @@ impl<'a> Renderer<'a> {
                 self.out.push_str(sep);
                 self.out.push_str(op.sym());
                 self.out.push('=');
-                self.assignment_value(value, indent);
+                self.out.push_str(sep);
+                self.out.push_str(&self.expr(value));
                 self.out.push(';');
             }
             FStmt::IncDec { local, prefix, inc } => {
@@ -260,24 +259,6 @@ impl<'a> Renderer<'a> {
             self.newline();
             self.render_stmt_list(std::slice::from_ref(stmt), indent + 1);
         }
-    }
-
-    fn simple_stmt_is_multiline(&self, stmt: &FStmt) -> bool {
-        self.layout.multiline_assignment == MultilineAssignment::ValueOnNextLine
-            && matches!(
-                stmt,
-                FStmt::Decl { init: Some(_), .. } | FStmt::Assign { .. } | FStmt::Compound { .. }
-            )
-    }
-
-    fn assignment_value(&mut self, value: &FExpr, indent: usize) {
-        if self.layout.multiline_assignment == MultilineAssignment::ValueOnNextLine {
-            self.newline();
-            self.indent(indent + 1);
-        } else {
-            self.out.push_str(self.sep());
-        }
-        self.out.push_str(&self.expr(value));
     }
 
     fn start_stmt(&mut self, indent: usize, inline: bool) {
@@ -365,7 +346,7 @@ pub(super) fn java_line_count(source: &str) -> usize {
 }
 
 /// Render only grammar-required parentheses; `FExpr::Paren` is the sole source of
-/// deliberate grouping. This distinction affects the boolean lowering shape.
+/// deliberate grouping.
 fn render_expr_at(
     e: &FExpr,
     parent_prec: u8,
@@ -540,8 +521,8 @@ mod tests {
     use crate::generate::{self, Gen, Rng};
     use crate::model::{
         BracePlacement, CaseKind, FExpr, FStmt, Ident, IfArm, IfStmt, Indentation, JavaIdent,
-        LineEnding, MultilineAssignment, PrintArg, Prog, SourceLayout, SpecialLayout,
-        StatementLeadingTrivia, StatementsPerLine, StringPrintArg, TokenSeparator, Ty, Val,
+        LineEnding, PrintArg, Prog, SourceLayout, SpecialLayout, StatementLeadingTrivia,
+        StringPrintArg, TokenSeparator, Ty, Val,
     };
 
     fn program(class: &str, body: Vec<FStmt>) -> Prog {
@@ -671,8 +652,6 @@ mod tests {
             brace_placement: BracePlacement::NextLine,
             statement_leading_trivia: StatementLeadingTrivia::BlockComment,
             token_separator: TokenSeparator::BlockComment,
-            multiline_assignment: MultilineAssignment::ValueOnNextLine,
-            statements_per_line: StatementsPerLine::Two,
             special: SpecialLayout::Ordinary,
         };
 
@@ -683,9 +662,9 @@ mod tests {
                 "{\r\n",
                 "\tpublic/**/static/**/void/**/main(String[]/**/argv)\r\n",
                 "\t{\r\n",
-                "\t\t/*stmt*/int/**/item0/**/=\r\n",
-                "\t\t\t0x2a;\r\n",
-                "\t\t/*stmt*/System.out.println(item0); /*stmt*/System.out.println(item0);\r\n",
+                "\t\t/*stmt*/int/**/item0/**/=/**/0x2a;\r\n",
+                "\t\t/*stmt*/System.out.println(item0);\r\n",
+                "\t\t/*stmt*/System.out.println(item0);\r\n",
                 "\t}\r\n",
                 "}\r\n",
             )
@@ -760,18 +739,18 @@ mod tests {
         let expected = [
             (
                 "Fuzz0000000",
-                68_037,
-                "e00737a9e7259805055d5b4432280e01e974c872630f9255ad31d62a4634f66e",
+                67_519,
+                "a1da820c26d0181d53216ec17052c87f52ef3a5259ceaf3a93c7cba625927e8d",
             ),
             (
                 "Fuzz0000001",
-                68_224,
-                "11ac84d057fad71ca6c025c9b0d02241cff85499c3275dafb840772345ab42f0",
+                70_267,
+                "02cc502bcb3c1db1a8724024ac174146dd8bbdaa7d77121bc215dceb47a168cd",
             ),
             (
                 "Fuzz0000002",
-                68_076,
-                "c18ab454a69b7b2deb9dfff062c9e5852b3926a51413ee0a11b56dcae62ac1ca",
+                70_155,
+                "00205f9088cfdce736d485e1b8b731d63c70fbeea828d3ac53b06488356a9a45",
             ),
             (
                 "Fuzz0000003",
@@ -810,45 +789,54 @@ mod tests {
             ),
             (
                 "Fuzz_0000010",
-                417,
-                "4b1c46240217f8c6bf7d06a89e6f00ab962e80cbcd7e7115905b982241e5e72c",
+                407,
+                "76eb28a7553186c44c7d3bb553a8286b26d4d675c99effad5e9409305bed2904",
             ),
             (
-                "$Fuzz_0000011",
-                3_573,
-                "587053c4d1b037ad4956062fdcf5b780f03ddff59b840f8673c1db15cbc9c1a8",
+                "Fuzz0000011",
+                4_617,
+                "63bc7b4fe10fcf3a13a3b64f9da0d2795b1b6910c4dad296d3b370e4358515cd",
             ),
             (
-                "_Fuzz0000012$",
-                6_989,
-                "62e9e2a470c43ef040759490fe6837e66dc3a9839599965a649ebf502d94069a",
+                "$Fuzz_0000012",
+                2_875,
+                "fc42fe6df71c6d03abd50f37713fbacc7a5ea7b305c77036d49114effba6c565",
             ),
             (
-                "$Fuzz_0000013",
-                5_535,
-                "65d364736d40291a9b80d8f8e0042c7ce4df857148b27ce5b8da98c02a7847c2",
+                "Fuzz0000013",
+                3_082,
+                "ce61ae398c44449332d8db593640d4ed9dbf3b485cd2b0c6b0d5d5f26ade9b33",
             ),
             (
                 "Fuzz_0000014",
-                299,
-                "fe291aadfa9eddf8692a845e6744f36f1dae0c1d9b85c575c22e65d002386d17",
+                293,
+                "a3cc6df3a5954c620bde9a2ae214c955de65562fec935459d02ba020285d966d",
             ),
             (
                 "_Fuzz0000015$",
-                10_605,
-                "8c8a15f07471ae72f68d50a0aa1a5164c20398320fa59723e95d3e9b416bbccd",
+                3_624,
+                "73591ae774e5902ca86dbb81f8dc4c0cee438810c3f1d0f3783c5eb44a9afa6b",
             ),
         ];
         let mut generator = Gen {
             rng: Rng::new(9741),
         };
-        for (index, (name, length, digest)) in expected.into_iter().enumerate() {
-            let prog = generator.gen_prog(index as u64);
-            crate::validate::validate(&prog).unwrap();
-            let source = render(&prog);
-            assert_eq!(prog.name.class, name);
-            assert_eq!(source.len(), length);
-            assert_eq!(crate::signature::sha256_hex(source.as_bytes()), digest);
-        }
+        let actual: Vec<(String, usize, String)> = (0..expected.len())
+            .map(|index| {
+                let prog = generator.gen_prog(index as u64);
+                crate::validate::validate(&prog).unwrap();
+                let source = render(&prog);
+                (
+                    prog.name.class,
+                    source.len(),
+                    crate::signature::sha256_hex(source.as_bytes()),
+                )
+            })
+            .collect();
+        let expected: Vec<(String, usize, String)> = expected
+            .into_iter()
+            .map(|(name, length, digest)| (name.to_string(), length, digest.to_string()))
+            .collect();
+        assert_eq!(actual, expected);
     }
 }

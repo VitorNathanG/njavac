@@ -7,9 +7,9 @@ use crate::legality::{
     classify_unary, print_catalog,
 };
 use crate::model::{
-    BinOp, BracePlacement, CaseKind, FExpr, FExprKind, FStmt, Indentation, LineEnding,
-    MultilineAssignment, PrintArg, Prog, RandomBoundaryFamily, RandomMethodProfile,
-    StatementLeadingTrivia, StatementsPerLine, TokenSeparator, Ty, Val,
+    BinOp, BracePlacement, CaseKind, FExpr, FExprKind, FStmt, Indentation, LineEnding, PrintArg,
+    Prog, RandomBoundaryFamily, RandomMethodProfile, StatementLeadingTrivia, TokenSeparator, Ty,
+    Val,
 };
 use crate::obligation::{
     AssignmentSite, InteractionCategory, InteractionKey, ObligationRequest, WitnessVariant,
@@ -126,11 +126,6 @@ features! {
     LayoutTriviaLineComment => "layout.trivia.line-comment",
     LayoutSeparatorSpace => "layout.separator.space",
     LayoutSeparatorBlockComment => "layout.separator.block-comment",
-    LayoutAssignmentSingleLine => "layout.assignment.single-line",
-    LayoutAssignmentNextLine => "layout.assignment.next-line",
-    LayoutPackingOne => "layout.packing.one",
-    LayoutPackingTwo => "layout.packing.two",
-    LayoutPackingFour => "layout.packing.four",
     BoundaryWideLocal => "boundary.wide-local",
     BoundaryLdcWidth => "boundary.ldc-width",
     BoundaryModifiedUtf8 => "boundary.modified-utf8",
@@ -642,68 +637,6 @@ fn scan_ordinary_metadata(prog: &Prog, counts: &mut FeatureCounts) {
         TokenSeparator::Space => Feature::LayoutSeparatorSpace,
         TokenSeparator::BlockComment => Feature::LayoutSeparatorBlockComment,
     });
-    if contains_assignment(&prog.body) {
-        counts.record(match prog.layout.multiline_assignment {
-            MultilineAssignment::SingleLine => Feature::LayoutAssignmentSingleLine,
-            MultilineAssignment::ValueOnNextLine => Feature::LayoutAssignmentNextLine,
-        });
-    }
-    let packing = match prog.layout.statements_per_line {
-        StatementsPerLine::One => Feature::LayoutPackingOne,
-        StatementsPerLine::Two => Feature::LayoutPackingTwo,
-        StatementsPerLine::Four => Feature::LayoutPackingFour,
-        StatementsPerLine::Unlimited => {
-            panic!("ordinary generation selected reserved unlimited packing")
-        }
-    };
-    if packing_manifests(&prog.body, prog.layout) {
-        counts.record(packing);
-    }
-}
-
-fn contains_assignment(statements: &[FStmt]) -> bool {
-    statements.iter().any(|statement| match statement {
-        FStmt::Decl { init: Some(_), .. } | FStmt::Assign { .. } | FStmt::Compound { .. } => true,
-        FStmt::If(if_stmt) => [Some(if_stmt.then_arm()), if_stmt.else_arm()]
-            .into_iter()
-            .flatten()
-            .any(|arm| contains_assignment(arm.statements())),
-        _ => false,
-    })
-}
-
-fn packing_manifests(statements: &[FStmt], layout: crate::model::SourceLayout) -> bool {
-    let limit = layout.statements_per_line.limit();
-    if limit > 1 && layout.statement_leading_trivia == StatementLeadingTrivia::LineComment {
-        return false;
-    }
-    let mut on_line = 0;
-    for statement in statements {
-        if let FStmt::If(if_stmt) = statement {
-            on_line = 0;
-            if [Some(if_stmt.then_arm()), if_stmt.else_arm()]
-                .into_iter()
-                .flatten()
-                .any(|arm| packing_manifests(arm.statements(), layout))
-            {
-                return true;
-            }
-            continue;
-        }
-        on_line += 1;
-        if on_line >= limit {
-            return true;
-        }
-        if layout.multiline_assignment == MultilineAssignment::ValueOnNextLine
-            && matches!(
-                statement,
-                FStmt::Decl { init: Some(_), .. } | FStmt::Assign { .. } | FStmt::Compound { .. }
-            )
-        {
-            on_line = 0;
-        }
-    }
-    false
 }
 
 fn scan_boundary(boundary: RandomBoundaryFamily, counts: &mut FeatureCounts) {
@@ -724,7 +657,7 @@ fn scan_boundary(boundary: RandomBoundaryFamily, counts: &mut FeatureCounts) {
         RandomBoundaryFamily::LdcWidth => counts.record(Feature::BoundaryLdcWidth),
         RandomBoundaryFamily::ModifiedUtf8 { .. } => counts.record(Feature::BoundaryModifiedUtf8),
         RandomBoundaryFamily::SourceLine { .. } => counts.record(Feature::BoundarySourceLine),
-        RandomBoundaryFamily::CodeLength { .. } => counts.record(Feature::BoundaryCodeLength),
+        RandomBoundaryFamily::CodeLength => counts.record(Feature::BoundaryCodeLength),
     }
 }
 
@@ -1105,15 +1038,8 @@ mod tests {
         );
         empty.random_profile = Some(RandomMethodProfile::Empty);
         empty.layout.statement_leading_trivia = StatementLeadingTrivia::BlockComment;
-        empty.layout.multiline_assignment = MultilineAssignment::ValueOnNextLine;
-        empty.layout.statements_per_line = StatementsPerLine::Four;
         let counts = scan(&empty);
-        for feature in [
-            Feature::LocalV,
-            Feature::LayoutTriviaBlockComment,
-            Feature::LayoutAssignmentNextLine,
-            Feature::LayoutPackingFour,
-        ] {
+        for feature in [Feature::LocalV, Feature::LayoutTriviaBlockComment] {
             assert_eq!(
                 counts.count(feature),
                 0,
@@ -1122,15 +1048,9 @@ mod tests {
             );
         }
 
-        empty.body = (0..4)
-            .map(|_| FStmt::Println(PrintArg::Expr(FExpr::Lit(Val::I(1)))))
-            .collect();
+        empty.body = vec![FStmt::Println(PrintArg::Expr(FExpr::Lit(Val::I(1))))];
         let counts = scan(&empty);
         assert_eq!(counts.count(Feature::LayoutTriviaBlockComment), 1);
-        assert_eq!(counts.count(Feature::LayoutPackingFour), 1);
-
-        empty.layout.statement_leading_trivia = StatementLeadingTrivia::LineComment;
-        assert_eq!(scan(&empty).count(Feature::LayoutPackingFour), 0);
     }
 
     #[test]

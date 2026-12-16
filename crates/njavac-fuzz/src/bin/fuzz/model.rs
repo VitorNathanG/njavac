@@ -653,7 +653,7 @@ impl IfStmt {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CaseKind {
     Random,
-    LongConditionalBoundary,
+    LongConditionalNarrow,
     LongConditionalFat,
     LongGotoFat,
     MixedLineTerminators,
@@ -680,7 +680,7 @@ pub(super) enum RandomBoundaryFamily {
     LdcWidth,
     ModifiedUtf8 { payload_len: u16 },
     SourceLine { executable_line: u16 },
-    CodeLength { predicted_len: u16 },
+    CodeLength,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -697,7 +697,7 @@ impl RandomBoundaryFamily {
             RandomBoundaryFamily::LdcWidth => "ldc-width",
             RandomBoundaryFamily::ModifiedUtf8 { .. } => "modified-utf8-limit",
             RandomBoundaryFamily::SourceLine { .. } => "source-line-limit",
-            RandomBoundaryFamily::CodeLength { .. } => "code-length-limit",
+            RandomBoundaryFamily::CodeLength => "code-length-limit",
         }
     }
 
@@ -707,7 +707,7 @@ impl RandomBoundaryFamily {
             RandomBoundaryFamily::LdcWidth => 1,
             RandomBoundaryFamily::ModifiedUtf8 { .. } => 2,
             RandomBoundaryFamily::SourceLine { .. } => 3,
-            RandomBoundaryFamily::CodeLength { .. } => 4,
+            RandomBoundaryFamily::CodeLength => 4,
         }
     }
 }
@@ -757,9 +757,9 @@ impl CaseKind {
     pub(super) fn label(self) -> &'static str {
         match self {
             CaseKind::Random => "random",
-            CaseKind::LongConditionalBoundary => "long-conditional-32767",
-            CaseKind::LongConditionalFat => "long-conditional-32768",
-            CaseKind::LongGotoFat => "long-goto-32768",
+            CaseKind::LongConditionalNarrow => "long-conditional-narrow",
+            CaseKind::LongConditionalFat => "long-conditional-fat",
+            CaseKind::LongGotoFat => "long-goto-fat",
             CaseKind::MixedLineTerminators => "mixed-line-terminators",
             CaseKind::IntegralZeroLiteral => "integral-zero-literal",
             CaseKind::IntegralZeroLocal => "integral-zero-local",
@@ -774,7 +774,7 @@ impl CaseKind {
     pub(super) fn policy(self) -> CasePolicy {
         match self {
             CaseKind::Random
-            | CaseKind::LongConditionalBoundary
+            | CaseKind::LongConditionalNarrow
             | CaseKind::LongConditionalFat
             | CaseKind::LongGotoFat
             | CaseKind::MixedLineTerminators
@@ -858,31 +858,6 @@ impl TokenSeparator {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum MultilineAssignment {
-    SingleLine,
-    ValueOnNextLine,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum StatementsPerLine {
-    One,
-    Two,
-    Four,
-    Unlimited,
-}
-
-impl StatementsPerLine {
-    pub(super) fn limit(self) -> usize {
-        match self {
-            StatementsPerLine::One => 1,
-            StatementsPerLine::Two => 2,
-            StatementsPerLine::Four => 4,
-            StatementsPerLine::Unlimited => usize::MAX,
-        }
-    }
-}
-
 /// Deterministic source-size boundary shapes selected by boundary generators.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SpecialLayout {
@@ -898,8 +873,6 @@ pub(super) struct SourceLayout {
     pub(super) brace_placement: BracePlacement,
     pub(super) statement_leading_trivia: StatementLeadingTrivia,
     pub(super) token_separator: TokenSeparator,
-    pub(super) multiline_assignment: MultilineAssignment,
-    pub(super) statements_per_line: StatementsPerLine,
     pub(super) special: SpecialLayout,
 }
 
@@ -911,8 +884,6 @@ impl Default for SourceLayout {
             brace_placement: BracePlacement::SameLine,
             statement_leading_trivia: StatementLeadingTrivia::None,
             token_separator: TokenSeparator::Space,
-            multiline_assignment: MultilineAssignment::SingleLine,
-            statements_per_line: StatementsPerLine::One,
             special: SpecialLayout::Ordinary,
         }
     }

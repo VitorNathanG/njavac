@@ -1,7 +1,7 @@
 use crate::model::{BinOp, CaseKind, FExpr, FStmt, PrintArg, Prog, Ty, Val, ident};
 
-/// Scheduled source-layout coverage for
-/// `fixtures/basics/MixedLineTerminators.java`.
+/// Scheduled source-layout coverage for mixed `LF`, bare `CR`, and `CRLF` line
+/// terminators across statements and single-line comments.
 pub(super) fn scheduled(index: u64) -> Option<Prog> {
     if index != 3 {
         return None;

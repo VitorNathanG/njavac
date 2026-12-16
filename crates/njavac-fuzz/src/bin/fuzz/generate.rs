@@ -57,13 +57,6 @@ impl Rng {
     }
 }
 
-/// The materialization mode a boolean expression is generated in.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BoolMode {
-    Branch,
-    Value,
-}
-
 pub(super) struct Gen {
     pub(super) rng: Rng,
 }
@@ -119,10 +112,7 @@ mod tests {
 
     #[test]
     fn schedules_the_complete_compiler_peculiarity_prefix() {
-        assert_eq!(
-            scheduled(0).unwrap().kind,
-            CaseKind::LongConditionalBoundary
-        );
+        assert_eq!(scheduled(0).unwrap().kind, CaseKind::LongConditionalNarrow);
         assert_eq!(scheduled(1).unwrap().kind, CaseKind::LongConditionalFat);
         assert_eq!(scheduled(2).unwrap().kind, CaseKind::LongGotoFat);
         assert_eq!(scheduled(3).unwrap().kind, CaseKind::MixedLineTerminators);

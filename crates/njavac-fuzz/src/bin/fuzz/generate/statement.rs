@@ -1,12 +1,11 @@
+use super::Gen;
 use super::expression::{INTEGRAL, NUMERIC};
-use super::{BoolMode, Gen};
 #[cfg(test)]
 use crate::model::FExprKind;
 use crate::model::{
     BinOp, BracePlacement, CaseKind, CmpOp, FExpr, FStmt, Ident, IfArm, IfStmt, Indentation,
-    JavaIdent, LineEnding, LogOp, MultilineAssignment, PrintArg, Prog, RandomMethodProfile,
-    SourceLayout, SpecialLayout, StatementLeadingTrivia, StatementsPerLine, StringPrintArg,
-    TokenSeparator, Ty, Val,
+    JavaIdent, LineEnding, LogOp, PrintArg, Prog, RandomMethodProfile, SourceLayout, SpecialLayout,
+    StatementLeadingTrivia, StringPrintArg, TokenSeparator, Ty, Val,
 };
 use Ty::*;
 
@@ -25,10 +24,9 @@ const STRINGS: [(&str, &str); 12] = [
     ("\"A\\0\\u03a9\\377\\\"\\\\z\"", "A\0\u{03a9}\u{00ff}\"\\z"),
 ];
 
-/// Deepest `if` nesting the random generator produces. Nesting is the coverage
-/// axis worth spending on: goto-compaction fixpoints, frame merges, and
-/// pending-line joins are decided by how many merge points interact, and each
-/// added level creates another join the shallower shapes never reach.
+/// Deepest `if` nesting the random generator produces. Deeper nesting exercises
+/// interacting control-flow joins and stack-map frame merges that shallower
+/// shapes do not reach.
 const MAX_IF_DEPTH: u32 = 4;
 
 /// Statements per branch arm, narrowing as nesting deepens. A constant width `w`
@@ -89,16 +87,11 @@ impl Gen {
             .rng
             .pick(&[Int, Long, Float, Double, Boolean, Char, Byte, Short]);
         let mut budget = self.fresh_budget();
-        let mode = if ty == Boolean {
-            BoolMode::Branch
-        } else {
-            BoolMode::Value
-        };
         let init = if let Some(value) = self.implicit_narrowing_expr(ty) {
             value
         } else {
             let source = self.assignment_source(ty);
-            self.expr(env, source, mode, &mut budget)
+            self.expr(env, source, &mut budget)
         };
         let local = env.len();
         env.push(ty);
@@ -113,16 +106,11 @@ impl Gen {
         let local = self.rng.below(env.len());
         let ty = env[local];
         let mut budget = self.fresh_budget();
-        let mode = if ty == Boolean {
-            BoolMode::Branch
-        } else {
-            BoolMode::Value
-        };
         let value = if let Some(value) = self.implicit_narrowing_expr(ty) {
             value
         } else {
             let source = self.assignment_source(ty);
-            self.expr(env, source, mode, &mut budget)
+            self.expr(env, source, &mut budget)
         };
         FStmt::Assign { local, value }
     }
@@ -133,13 +121,13 @@ impl Gen {
         let mut budget = self.fresh_budget();
         let (op, value) = if ty == Boolean {
             let op = *self.rng.pick(&[BinOp::BAnd, BinOp::BOr, BinOp::BXor]);
-            (op, self.expr(env, Boolean, BoolMode::Value, &mut budget))
+            (op, self.expr(env, Boolean, &mut budget))
         } else if ty == Float || ty == Double {
             let op = *self
                 .rng
                 .pick(&[BinOp::Add, BinOp::Sub, BinOp::Mul, BinOp::Div, BinOp::Rem]);
             let rhs = *self.rng.pick(&[Int, Long, Float, Double]);
-            (op, self.expr(env, rhs, BoolMode::Value, &mut budget))
+            (op, self.expr(env, rhs, &mut budget))
         } else {
             let op = *self.rng.pick(&[
                 BinOp::Add,
@@ -161,7 +149,7 @@ impl Gen {
             } else {
                 *self.rng.pick(&NUMERIC)
             };
-            (op, self.expr(env, rhs, BoolMode::Value, &mut budget))
+            (op, self.expr(env, rhs, &mut budget))
         };
         FStmt::Compound { local, op, value }
     }
@@ -182,10 +170,10 @@ impl Gen {
                 let &(token, decoded) = self.rng.pick(&STRINGS);
                 PrintArg::Str(StringPrintArg::spelled(token, decoded, self.rng.below(4)))
             }
-            1 => PrintArg::Expr(self.expr(env, Boolean, BoolMode::Value, &mut budget)),
+            1 => PrintArg::Expr(self.expr(env, Boolean, &mut budget)),
             _ => {
                 let ty = *self.rng.pick(&[Int, Long, Float, Double, Char]);
-                PrintArg::Expr(self.expr(env, ty, BoolMode::Value, &mut budget))
+                PrintArg::Expr(self.expr(env, ty, &mut budget))
             }
         };
         FStmt::Println(arg)
@@ -193,7 +181,7 @@ impl Gen {
 
     fn gen_if(&mut self, env: &[Ty], depth: u32) -> FStmt {
         let mut budget = self.fresh_budget();
-        let cond = self.expr(env, Boolean, BoolMode::Branch, &mut budget);
+        let cond = self.expr(env, Boolean, &mut budget);
         let then_arm = self.branch_arm(env, depth + 1, "then");
         let can_chain = depth + 1 < MAX_IF_DEPTH;
         let else_arm = match self.rng.below(if can_chain { 5 } else { 4 }) {
@@ -318,14 +306,9 @@ impl Gen {
                 let verdict = self.rng.boolean();
                 let cond = self.definite_condition(&prior_env, verdict);
                 let mut budget = self.fresh_budget();
-                let mode = if ty == Boolean {
-                    BoolMode::Branch
-                } else {
-                    BoolMode::Value
-                };
                 let assign = FStmt::Assign {
                     local,
-                    value: self.expr(&prior_env, ty, mode, &mut budget),
+                    value: self.expr(&prior_env, ty, &mut budget),
                 };
                 let dead_read = FStmt::Println(PrintArg::Expr(FExpr::Local(local, ty)));
                 let (then_b, else_b) = if verdict {
@@ -420,13 +403,7 @@ impl Gen {
             .pick(&[Int, Long, Float, Double, Boolean, Char, Byte, Short]);
         let trailing = env.len();
         let mut trailing_budget = self.fresh_budget();
-        let trailing_mode = if trailing_ty == Boolean {
-            BoolMode::Branch
-        } else {
-            BoolMode::Value
-        };
-        let trailing_value =
-            self.expr(&prior_env, trailing_ty, trailing_mode, &mut trailing_budget);
+        let trailing_value = self.expr(&prior_env, trailing_ty, &mut trailing_budget);
         env.push(trailing_ty);
         out.push(FStmt::Decl {
             ty: trailing_ty,
@@ -437,14 +414,9 @@ impl Gen {
         let cond = self.runtime_condition(&prior_env);
         let assignment = |generator: &mut Gen| {
             let mut budget = generator.fresh_budget();
-            let mode = if ty == Boolean {
-                BoolMode::Branch
-            } else {
-                BoolMode::Value
-            };
             FStmt::Assign {
                 local,
-                value: generator.expr(&prior_env, ty, mode, &mut budget),
+                value: generator.expr(&prior_env, ty, &mut budget),
             }
         };
         let then_assignment = assignment(self);
@@ -509,15 +481,6 @@ impl Gen {
             token_separator: *self
                 .rng
                 .pick(&[TokenSeparator::Space, TokenSeparator::BlockComment]),
-            multiline_assignment: *self.rng.pick(&[
-                MultilineAssignment::SingleLine,
-                MultilineAssignment::ValueOnNextLine,
-            ]),
-            statements_per_line: *self.rng.pick(&[
-                StatementsPerLine::One,
-                StatementsPerLine::Two,
-                StatementsPerLine::Four,
-            ]),
             special: SpecialLayout::Ordinary,
         }
     }
@@ -704,8 +667,6 @@ mod tests {
         let mut braces = HashSet::new();
         let mut trivia = HashSet::new();
         let mut separators = HashSet::new();
-        let mut multiline = HashSet::new();
-        let mut packing = HashSet::new();
         let mut classes = HashSet::new();
         let mut parameters = HashSet::new();
         let mut prefixes = HashSet::new();
@@ -723,8 +684,6 @@ mod tests {
             braces.insert(prog.layout.brace_placement);
             trivia.insert(prog.layout.statement_leading_trivia);
             separators.insert(prog.layout.token_separator);
-            multiline.insert(prog.layout.multiline_assignment);
-            packing.insert(prog.layout.statements_per_line);
             parameters.insert(prog.parameter_name.token().to_string());
             prefixes.insert(prog.local_prefix.token().to_string());
         }
@@ -734,8 +693,6 @@ mod tests {
         assert_eq!(braces.len(), 2);
         assert_eq!(trivia.len(), 4);
         assert_eq!(separators.len(), 2);
-        assert_eq!(multiline.len(), 2);
-        assert_eq!(packing.len(), 3);
         assert_eq!(parameters.len(), 5);
         assert_eq!(prefixes.len(), 5);
     }

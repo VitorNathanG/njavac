@@ -1,4 +1,4 @@
-use super::{BoolMode, Gen};
+use super::Gen;
 use crate::model::{BinOp, CmpOp, FExpr, FExprKind, LogOp, Ty, Val};
 use Ty::*;
 
@@ -277,17 +277,11 @@ impl Gen {
         }
     }
 
-    pub(super) fn expr(
-        &mut self,
-        env: &[Ty],
-        target: Ty,
-        mode: BoolMode,
-        budget: &mut i32,
-    ) -> FExpr {
-        *budget -= 1;
+    pub(super) fn expr(&mut self, env: &[Ty], target: Ty, budget: &mut i32) -> FExpr {
         if target == Boolean {
-            return self.bool_expr(env, mode, budget);
+            return self.bool_expr(env, budget);
         }
+        *budget -= 1;
         // Early-leaf probability, not the budget, is what bounds tree depth: a
         // per-node bail chance of `p` caps expected depth near `1/p` however large
         // the budget is. Keep it low enough that a large budget is actually spent
@@ -299,10 +293,7 @@ impl Gen {
         match target {
             Byte | Short | Char => {
                 let src = *self.rng.pick(&NUMERIC);
-                FExpr::Cast(
-                    target,
-                    Box::new(self.expr(env, src, BoolMode::Value, budget)),
-                )
+                FExpr::Cast(target, Box::new(self.expr(env, src, budget)))
             }
             Int | Long | Float | Double => self.numeric_compound(env, target, budget),
             Boolean => unreachable!(),
@@ -346,15 +337,9 @@ impl Gen {
                     (target, self.numeric_upto(target.prank()))
                 };
                 let (a, b) = if self.rng.boolean() {
-                    (
-                        self.expr(env, left, BoolMode::Value, budget),
-                        self.expr(env, right, BoolMode::Value, budget),
-                    )
+                    (self.expr(env, left, budget), self.expr(env, right, budget))
                 } else {
-                    (
-                        self.expr(env, right, BoolMode::Value, budget),
-                        self.expr(env, left, BoolMode::Value, budget),
-                    )
+                    (self.expr(env, right, budget), self.expr(env, left, budget))
                 };
                 FExpr::Bin(*op, Box::new(a), Box::new(b))
             }
@@ -364,12 +349,12 @@ impl Gen {
                 } else {
                     target
                 };
-                let a = self.expr(env, left, BoolMode::Value, budget);
+                let a = self.expr(env, left, budget);
                 let b = if integral {
                     self.divisor(env, target)
                 } else {
                     let other = self.numeric_upto(target.prank());
-                    self.expr(env, other, BoolMode::Value, budget)
+                    self.expr(env, other, budget)
                 };
                 FExpr::Bin(*op, Box::new(a), Box::new(b))
             }
@@ -379,9 +364,9 @@ impl Gen {
                 } else {
                     target
                 };
-                let a = self.expr(env, left, BoolMode::Value, budget);
+                let a = self.expr(env, left, budget);
                 let amt_ty = *self.rng.pick(&INTEGRAL);
-                let b = self.expr(env, amt_ty, BoolMode::Value, budget);
+                let b = self.expr(env, amt_ty, budget);
                 FExpr::Bin(*op, Box::new(a), Box::new(b))
             }
             Form::Neg => {
@@ -390,7 +375,7 @@ impl Gen {
                 } else {
                     target
                 };
-                FExpr::Neg(Box::new(self.expr(env, operand, BoolMode::Value, budget)))
+                FExpr::Neg(Box::new(self.expr(env, operand, budget)))
             }
             Form::BitNot => {
                 let operand = if target == Int {
@@ -398,14 +383,11 @@ impl Gen {
                 } else {
                     target
                 };
-                FExpr::BitNot(Box::new(self.expr(env, operand, BoolMode::Value, budget)))
+                FExpr::BitNot(Box::new(self.expr(env, operand, budget)))
             }
             Form::Cast => {
                 let src = *self.rng.pick(&NUMERIC);
-                FExpr::Cast(
-                    target,
-                    Box::new(self.expr(env, src, BoolMode::Value, budget)),
-                )
+                FExpr::Cast(target, Box::new(self.expr(env, src, budget)))
             }
         }
     }
@@ -421,7 +403,8 @@ impl Gen {
         FExpr::Lit(Val::I(*self.rng.pick(&nz)))
     }
 
-    fn bool_expr(&mut self, env: &[Ty], mode: BoolMode, budget: &mut i32) -> FExpr {
+    fn bool_expr(&mut self, env: &[Ty], budget: &mut i32) -> FExpr {
+        *budget -= 1;
         let value_leaf = |g: &mut Gen| -> FExpr {
             if let Some(idx) = g.local_of(env, |t| t == Boolean)
                 && g.rng.boolean()
@@ -433,40 +416,23 @@ impl Gen {
         if *budget <= 0 {
             return value_leaf(self);
         }
-        if mode == BoolMode::Value {
-            if self.rng.ratio(2, 5) {
-                let op = *self.rng.pick(&[BinOp::BAnd, BinOp::BOr, BinOp::BXor]);
-                let a = self.bool_expr(env, BoolMode::Value, budget);
-                let b = self.bool_expr(env, BoolMode::Value, budget);
-                return FExpr::Bin(op, Box::new(a), Box::new(b));
-            }
-            return value_leaf(self);
-        }
         match self.rng.below(8) {
             0 | 1 => self.cmp_expr(env, budget),
             2 => {
                 let op = *self.rng.pick(&[LogOp::And, LogOp::Or]);
-                let a = self.bool_expr(env, BoolMode::Branch, budget);
-                let b = self.bool_expr(env, BoolMode::Branch, budget);
+                let a = self.bool_expr(env, budget);
+                let b = self.bool_expr(env, budget);
                 FExpr::Logic(op, Box::new(a), Box::new(b))
             }
-            3 => FExpr::Not(Box::new(self.bool_expr(env, BoolMode::Branch, budget))),
+            3 => FExpr::Not(Box::new(self.bool_expr(env, budget))),
             4 => {
                 let op = *self.rng.pick(&[BinOp::BAnd, BinOp::BOr, BinOp::BXor]);
-                let left_mode = if self.rng.ratio(1, 3) {
-                    BoolMode::Branch
-                } else {
-                    BoolMode::Value
-                };
-                let a = self.bool_expr(env, left_mode, budget);
-                let b = self.bool_expr(env, BoolMode::Value, budget);
+                let a = self.bool_expr(env, budget);
+                let b = self.bool_expr(env, budget);
                 FExpr::Bin(op, Box::new(a), Box::new(b))
             }
-            5 => FExpr::Cast(
-                Boolean,
-                Box::new(self.bool_expr(env, BoolMode::Branch, budget)),
-            ),
-            6 => FExpr::Paren(Box::new(self.bool_expr(env, BoolMode::Branch, budget))),
+            5 => FExpr::Cast(Boolean, Box::new(self.bool_expr(env, budget))),
+            6 => FExpr::Paren(Box::new(self.bool_expr(env, budget))),
             _ => value_leaf(self),
         }
     }
@@ -481,13 +447,8 @@ impl Gen {
             CmpOp::Ne,
         ]);
         if !op.is_order() && self.rng.ratio(1, 3) {
-            let left_mode = if self.rng.ratio(1, 3) {
-                BoolMode::Branch
-            } else {
-                BoolMode::Value
-            };
-            let a = self.bool_expr(env, left_mode, budget);
-            let b = self.bool_expr(env, BoolMode::Value, budget);
+            let a = self.bool_expr(env, budget);
+            let b = self.bool_expr(env, budget);
             return FExpr::Cmp(op, Box::new(a), Box::new(b));
         }
         let ct = *self.rng.pick(&NUMERIC);
@@ -497,8 +458,8 @@ impl Gen {
         } else {
             (other, ct)
         };
-        let a = self.expr(env, left, BoolMode::Value, budget);
-        let b = self.expr(env, right, BoolMode::Value, budget);
+        let a = self.expr(env, left, budget);
+        let b = self.expr(env, right, budget);
         FExpr::Cmp(op, Box::new(a), Box::new(b))
     }
 
@@ -1011,8 +972,8 @@ mod tests {
 
     #[derive(Default)]
     struct MaterializationSites {
-        safe_first_operand: bool,
-        unsafe_live_stack: bool,
+        first_operand: bool,
+        live_stack_operand: bool,
     }
 
     fn inspect_operands(
@@ -1022,7 +983,7 @@ mod tests {
         sites: &mut MaterializationSites,
     ) {
         if !base_live && is_branch_value(left) {
-            sites.safe_first_operand = true;
+            sites.first_operand = true;
         }
         inspect_value(left, base_live, sites);
         inspect_value(right, true, sites);
@@ -1031,46 +992,45 @@ mod tests {
     fn inspect_value(expr: &FExpr, base_live: bool, sites: &mut MaterializationSites) {
         if is_branch_value(expr) {
             if base_live {
-                sites.unsafe_live_stack = true;
+                sites.live_stack_operand = true;
             } else {
-                inspect_branch(expr, false, sites);
+                inspect_branch(expr, sites);
             }
             return;
         }
         match expr.kind() {
-            FExprKind::Bin(_, left, right) | FExprKind::Cmp(_, left, right) => {
+            FExprKind::Bin(_, left, right) => {
                 inspect_operands(left, right, base_live, sites);
             }
             FExprKind::Neg(inner)
             | FExprKind::BitNot(inner)
             | FExprKind::Paren(inner)
             | FExprKind::Cast(_, inner) => inspect_value(inner, base_live, sites),
-            FExprKind::Not(_) | FExprKind::Logic(_, _, _) => {
+            FExprKind::Cmp(..) | FExprKind::Not(_) | FExprKind::Logic(_, _, _) => {
                 unreachable!("branch value handled before value traversal")
             }
             FExprKind::Lit(_) | FExprKind::Local(..) => {}
         }
     }
 
-    fn inspect_branch(expr: &FExpr, base_live: bool, sites: &mut MaterializationSites) {
+    fn inspect_branch(expr: &FExpr, sites: &mut MaterializationSites) {
         match expr.kind() {
-            FExprKind::Not(inner) | FExprKind::Paren(inner) => {
-                inspect_branch(inner, base_live, sites)
+            FExprKind::Not(inner) | FExprKind::Paren(inner) | FExprKind::Cast(Boolean, inner) => {
+                inspect_branch(inner, sites)
             }
-            FExprKind::Cast(Boolean, inner) => inspect_value(inner, base_live, sites),
             FExprKind::Cmp(_, left, right) => {
-                inspect_operands(left, right, base_live, sites);
+                inspect_operands(left, right, false, sites);
             }
             FExprKind::Logic(_, left, right) => {
-                inspect_branch(left, base_live, sites);
-                inspect_branch(right, base_live, sites);
+                inspect_branch(left, sites);
+                inspect_branch(right, sites);
             }
-            _ => inspect_value(expr, base_live, sites),
+            _ => inspect_value(expr, false, sites),
         }
     }
 
     #[test]
-    fn branch_mode_reaches_safe_first_operand_materialization() {
+    fn boolean_generation_reaches_nested_and_live_stack_materialization() {
         let mut generator = Gen {
             rng: Rng::new(0xA409_3822_299F_31D0),
         };
@@ -1078,32 +1038,16 @@ mod tests {
         let mut sites = MaterializationSites::default();
         for _ in 0..4096 {
             let mut budget = generator.fresh_budget();
-            let expr = generator.expr(&env, Boolean, BoolMode::Branch, &mut budget);
-            inspect_branch(&expr, false, &mut sites);
+            let expr = generator.expr(&env, Boolean, &mut budget);
+            inspect_branch(&expr, &mut sites);
         }
         assert!(
-            sites.safe_first_operand,
-            "sample lost safe nested boolean materialization"
+            sites.first_operand,
+            "sample lost nested first-operand boolean materialization"
         );
         assert!(
-            !sites.unsafe_live_stack,
-            "sample generated unsupported live-stack boolean materialization"
-        );
-
-        let unsafe_right = FExpr::Bin(
-            BinOp::BAnd,
-            Box::new(FExpr::Lit(Val::Bool(true))),
-            Box::new(FExpr::Cmp(
-                CmpOp::Eq,
-                Box::new(FExpr::Local(0, Int)),
-                Box::new(FExpr::Lit(Val::I(0))),
-            )),
-        );
-        let mut unsafe_sites = MaterializationSites::default();
-        inspect_branch(&unsafe_right, false, &mut unsafe_sites);
-        assert!(
-            unsafe_sites.unsafe_live_stack,
-            "test model missed a branch-valued right operand"
+            sites.live_stack_operand,
+            "sample lost live-stack second-operand boolean materialization"
         );
     }
 }

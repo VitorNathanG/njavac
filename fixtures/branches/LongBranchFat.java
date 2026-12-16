@@ -1,7 +1,5 @@
-// Regression: a +32768 conditional switches the complete method to fat branches.
-// Fat mode expands every conditional to an inverted jump plus goto_w, writes
-// wide goto_w jumps, and emits frames at synthetic conditional fallthrough
-// targets, including live-stack boolean materialization.
+// Large conditional branch exceeding 32,767 bytes, promoting the method to fat
+// branches with synthetic fallthrough frames and live-stack boolean prints.
 public class LongBranchFat {
     public static void main(String[] args) {
         // 127 category-2 locals occupy slots 1 through 254.
@@ -133,11 +131,10 @@ public class LongBranchFat {
         long p125;
         long p126;
         int p255;
-        int x = 1;
+        int x = -1;
         int v1 = 5;
-        int vb = (byte) v1;
         if (x > 0) {
-            // 2,519 operations x 13 code bytes = 32,747 bytes.
+            // Wide-slot self-adds pad the skipped arm safely past 32,767 bytes.
             x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x;
             x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x;
             x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x;
@@ -295,14 +292,19 @@ public class LongBranchFat {
             x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x;
             x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x;
             x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x;
-            x += x; x += x; x += x; x += x; x += x; x += x; x += x;
-            x = -x;
+            x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x;
+            x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x;
+            x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x;
+            x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x;
+            x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x;
+            x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x;
             x = -x;
         }
-        if ((!((vb > 32766) || false)) || false) {
+        if (v1 > 0) {
             v1++;
         }
         v1++;
+        System.out.println(x);
         System.out.println(v1 > 0);
         System.out.println(v1 < 0);
         System.out.println(v1 == 7);

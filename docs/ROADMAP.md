@@ -1,16 +1,10 @@
 # Roadmap
 
-This document tracks active cleanup work, queued compiler and tooling bugfixes, ordered language rungs, and non-active deferred improvements. Delete completed items instead of keeping historical checklists; git history is the record of completed work.
-
-## Active Cleanup Queue
-
-Remove `javac` byte-parity complexity and obsolete tooling before opening new bugfixes or language rungs:
-
-- Fixture and fuzzer decoupling: migrate distinct semantic combinations from `javac`-quirk fixtures and delete the pure byte-parity quirk fixtures; add observable `println` output to silent kept fixtures; decouple `njavac-fuzz` length-prediction and line-layout heuristics and lift `BoolMode::Value` restrictions so random fuzzing exercises live-stack boolean materialization.
+This document tracks queued compiler and tooling bugfixes, ordered language rungs, and non-active deferred improvements. Delete completed items instead of keeping historical checklists; git history is the record of completed work.
 
 ## Queued Compiler and Tooling Bugfixes
 
-Address these confirmed pre-existing defects one at a time after the active cleanup queue lands:
+Address these confirmed pre-existing defects one at a time before opening new language rungs:
 
 ### Compiler and Semantics
 
@@ -44,7 +38,7 @@ Address these confirmed pre-existing defects one at a time after the active clea
 
 ## Ordered Language Rungs
 
-Execute one rung per cycle after the cleanup queue and blocking defects are resolved:
+Execute one rung per cycle after blocking defects are resolved:
 
 - Conditional expression (`?:`) with boolean condition and primitive-valued arms in supported expression contexts.
 - `while` statement (ordinary pre-test form).

@@ -1,7 +1,7 @@
 use crate::model::{BinOp, CaseKind, FExpr, FStmt, Prog, Ty, Val, ident};
 
 /// Scheduled exact-diagnostic coverage for folded implicit narrowing beyond the
-/// `byte` range. Compiler tests pin the sibling `byte`, `short`, and `char` edges.
+/// `byte` range.
 pub(super) fn scheduled(index: u64) -> Option<Prog> {
     (index == 6).then(|| {
         Prog::new(

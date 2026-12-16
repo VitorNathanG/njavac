@@ -1,5 +1,5 @@
-// Regression: an overflowing skip-else goto switches the complete method to fat
-// branches, including expansion of the nearby conditional and its fallthrough frame.
+// Overflowing skip-else goto promoting the method to fat branches with a
+// fallthrough frame on the surrounding conditional.
 public class LongGotoFat {
     public static void main(String[] args) {
         // 127 category-2 locals occupy slots 1 through 254.
@@ -135,7 +135,7 @@ public class LongGotoFat {
         if (x > 0) {
             x++;
         } else {
-            // 2,519 operations x 13 code bytes = 32,747 bytes.
+            // Wide-slot self-adds pad the skipped else arm safely past 32,767 bytes.
             x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x;
             x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x;
             x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x;
@@ -293,9 +293,14 @@ public class LongGotoFat {
             x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x;
             x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x;
             x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x;
-            x += x; x += x; x += x; x += x; x += x; x += x; x += x;
-            x = -x;
+            x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x;
+            x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x;
+            x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x;
+            x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x;
+            x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x;
+            x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x;
             x = -x;
         }
+        System.out.println(x);
     }
 }

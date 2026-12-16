@@ -21,7 +21,7 @@ make help          # list all Docker-backed targets
 
 - [Manifesto and Architecture](docs/MANIFESTO.md): compatibility contract, compiler pipeline, workspace DAG, CLI/library entry points, diagnostics, and verification model.
 - [Language Support](docs/LANGUAGE-SUPPORT.md): exact supported Java 25 subset, limits, deliberate refusals, and excluded areas.
-- [Roadmap](docs/ROADMAP.md): active cleanup queue, queued compiler and tooling bugfixes, ordered language rungs, and deferred ideas.
+- [Roadmap](docs/ROADMAP.md): queued compiler and tooling bugfixes, ordered language rungs, and deferred ideas.
 
 ## License
 

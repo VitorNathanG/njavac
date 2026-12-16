@@ -5,6 +5,8 @@ mod worker;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(test)]
+pub(crate) use observer::main_code_len;
 pub(super) use observer::verify_observer;
 pub(super) use selftest::selftest_roundtrip;
 pub(super) use worker::{verify_task_isolation, verify_worker};

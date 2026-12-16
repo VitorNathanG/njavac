@@ -1,7 +1,7 @@
 use crate::model::{BinOp, CaseKind, FExpr, FStmt, PrintArg, Prog, Ty, Val, ident};
 
-/// Scheduled abrupt-runtime coverage for `IntegralZeroLiteral.java` and
-/// `IntegralZeroLocal.java`.
+/// Scheduled abrupt-runtime coverage for literal and local zero-divisor
+/// division and remainder throwing `ArithmeticException`.
 pub(super) fn scheduled(index: u64) -> Option<Prog> {
     match index {
         4 => Some(literal(index)),

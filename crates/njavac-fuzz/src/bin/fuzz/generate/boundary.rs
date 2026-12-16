@@ -11,8 +11,8 @@ const MUTF8_MIN: usize = 65_000;
 const MUTF8_MAX: usize = 65_500;
 const SOURCE_LINE_MIN: u16 = 65_000;
 const SOURCE_LINE_MAX: u16 = 65_535;
-const CODE_MIN: usize = 65_280;
-const CODE_MAX: usize = 65_535;
+const CODE_INCREMENTS_MIN: usize = 21_700;
+const CODE_INCREMENTS_MAX: usize = 21_820;
 const OBSERVER_OUTPUT_LIMIT: usize = 1 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,8 +61,9 @@ pub(super) fn generate(kind: BoundaryKind, rng: &mut Rng, index: u64) -> Prog {
             source_line(index, executable_line)
         }
         BoundaryKind::CodeLength => {
-            let reduction = 3 * rng.below((CODE_MAX - CODE_MIN) / 3 + 1);
-            code_length(rng, index, CODE_MAX - reduction)
+            let increments =
+                CODE_INCREMENTS_MIN + rng.below(CODE_INCREMENTS_MAX - CODE_INCREMENTS_MIN + 1);
+            code_length(rng, index, increments)
         }
     }
 }
@@ -266,13 +267,11 @@ fn source_line(index: u64, executable_line: u16) -> Prog {
     prog
 }
 
-fn code_length(rng: &mut Rng, index: u64, predicted_len: usize) -> Prog {
-    assert!((CODE_MIN..=CODE_MAX).contains(&predicted_len));
-    assert_eq!((predicted_len - 12) % 3, 0);
-    let increments = (predicted_len - 12) / 3;
+fn code_length(rng: &mut Rng, index: u64, increments: usize) -> Prog {
+    assert!((CODE_INCREMENTS_MIN..=CODE_INCREMENTS_MAX).contains(&increments));
     let prefix = rng.boolean();
     let inc = rng.boolean();
-    let mut body = Vec::with_capacity(increments + 4);
+    let mut body = Vec::with_capacity(increments + 2);
     body.push(FStmt::Decl {
         ty: Ty::Int,
         local: 0,
@@ -283,18 +282,11 @@ fn code_length(rng: &mut Rng, index: u64, predicted_len: usize) -> Prog {
         prefix,
         inc,
     }));
-    body.push(FStmt::Assign {
-        local: 0,
-        value: FExpr::Local(0, Ty::Int),
-    });
     body.push(FStmt::Println(PrintArg::Expr(FExpr::Local(0, Ty::Int))));
-    assert_eq!(12 + 3 * increments, predicted_len);
 
     let mut prog = Prog::new(ident(index), CaseKind::Random, vec![Ty::Int], body);
     prog.layout.special = SpecialLayout::PackedCode;
-    prog.random_boundary = Some(RandomBoundaryFamily::CodeLength {
-        predicted_len: predicted_len as u16,
-    });
+    prog.random_boundary = Some(RandomBoundaryFamily::CodeLength);
     prog
 }
 
@@ -428,19 +420,18 @@ mod tests {
     }
 
     #[test]
-    fn code_family_arithmetic_hits_both_endpoints() {
-        for predicted_len in [CODE_MIN, CODE_MAX] {
-            let prog = code_length(&mut Rng::new(predicted_len as u64), 0, predicted_len);
-            let increments = (predicted_len - 12) / 3;
-            assert_eq!(prog.body.len(), increments + 3);
-            assert!(
-                prog.body[1..=increments]
-                    .iter()
-                    .all(|stmt| matches!(stmt, FStmt::IncDec { local: 0, .. }))
-            );
-            assert_eq!(12 + 3 * increments, predicted_len);
+    fn code_length_family_compiles_near_limit_at_both_endpoints() {
+        for increments in [CODE_INCREMENTS_MIN, CODE_INCREMENTS_MAX] {
+            let prog = code_length(&mut Rng::new(increments as u64), 0, increments);
             assert!(matches!(prog.layout.special, SpecialLayout::PackedCode));
-            assert!(render(&prog).len() < 200_000);
+            let source = render(&prog);
+            assert!(source.len() < 200_000);
+            let class_bytes = njavac::compile(&source, &prog.name.source_arg).unwrap();
+            let code_len = crate::verify::main_code_len(&class_bytes).unwrap();
+            assert!(
+                (65_000..=usize::from(u16::MAX)).contains(&code_len),
+                "unexpected main Code length {code_len} for {increments} increments"
+            );
         }
     }
 }

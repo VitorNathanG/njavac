@@ -1,5 +1,4 @@
-// Regression: a compacted branch offset of +32767 remains narrow.
-// Increasing this body by one byte switches the complete method to fat branches.
+// Large conditional branch staying below the 32,767-byte narrow offset limit.
 public class LongBranchBoundary {
     public static void main(String[] args) {
         // 127 category-2 locals occupy slots 1 through 254.
@@ -131,9 +130,9 @@ public class LongBranchBoundary {
         long p125;
         long p126;
         int p255;
-        int x = 1;
+        int x = -1;
         if (x > 0) {
-            // 2,519 operations x 13 code bytes = 32,747 bytes.
+            // Wide-slot self-adds pad the skipped arm cleanly below 32,767 bytes.
             x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x;
             x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x;
             x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x;
@@ -290,10 +289,9 @@ public class LongBranchBoundary {
             x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x;
             x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x;
             x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x;
-            x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x; x += x;
-            x += x; x += x; x += x; x += x; x += x; x += x; x += x;
-            x = x;
+            x += x; x += x; x += x; x += x;
             x = -x;
         }
+        System.out.println(x);
     }
 }

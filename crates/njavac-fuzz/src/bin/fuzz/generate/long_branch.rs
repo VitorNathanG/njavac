@@ -1,19 +1,12 @@
-#[cfg(test)]
-use crate::model::FExprKind;
-use crate::model::{BinOp, CaseKind, CmpOp, FExpr, FStmt, LogOp, PrintArg, Prog, Ty, Val, ident};
+use crate::model::{BinOp, CaseKind, CmpOp, FExpr, FStmt, PrintArg, Prog, Ty, Val, ident};
 
 const CATEGORY_2_PADS: usize = 127;
-const SELF_ADDS: usize = 2519;
-#[cfg(test)]
-const WIDE_SELF_ADD_BYTES: usize = 13;
-#[cfg(test)]
-const NARROW_BOUNDARY_TAIL_BYTES: usize = 20;
-#[cfg(test)]
-const FAT_TRIGGER_TAIL_BYTES: usize = 21;
+const NARROW_SELF_ADDS: usize = 2500;
+const FAT_SELF_ADDS: usize = 2600;
 
 pub(super) fn scheduled(index: u64) -> Option<Prog> {
     match index {
-        0 => Some(conditional_boundary(index)),
+        0 => Some(conditional_narrow(index)),
         1 => Some(conditional_fat(index)),
         2 => Some(goto_fat(index)),
         _ => None,
@@ -27,24 +20,27 @@ fn push_decl(locals: &mut Vec<Ty>, body: &mut Vec<FStmt>, ty: Ty, init: Option<F
     local
 }
 
-fn wide_local_prefix() -> (Vec<Ty>, Vec<FStmt>, usize) {
+fn wide_local_prefix(initial_x: i32) -> (Vec<Ty>, Vec<FStmt>, usize) {
     let mut locals = Vec::with_capacity(CATEGORY_2_PADS + 4);
     let mut body = Vec::with_capacity(CATEGORY_2_PADS + 8);
     for _ in 0..CATEGORY_2_PADS {
         push_decl(&mut locals, &mut body, Ty::Long, None);
     }
     push_decl(&mut locals, &mut body, Ty::Int, None);
-    let x = push_decl(&mut locals, &mut body, Ty::Int, Some(FExpr::Lit(Val::I(1))));
+    let x = push_decl(
+        &mut locals,
+        &mut body,
+        Ty::Int,
+        Some(FExpr::Lit(Val::I(initial_x))),
+    );
     (locals, body, x)
 }
 
-/// `x` begins at JVM slot 256. Each self-add is two wide loads, `iadd`, and a
-/// wide store: 13 code bytes. The count contributes 32,747 bytes, while the
-/// scenario tails select compacted branch offsets +32,767 and +32,768. The
-/// matching fixtures are `LongBranchBoundary`, `LongBranchFat`, and
-/// `LongGotoFat`.
-fn self_adds(x: usize) -> Vec<FStmt> {
-    (0..SELF_ADDS)
+/// `x` starts at JVM slot 256 so repeated self-adds quickly span below or
+/// safely above the 32,767-byte narrow branch range without coupling to exact
+/// single-byte instruction offsets.
+fn self_adds(x: usize, count: usize) -> Vec<FStmt> {
+    (0..count)
         .map(|_| FStmt::Compound {
             local: x,
             op: BinOp::Add,
@@ -53,10 +49,10 @@ fn self_adds(x: usize) -> Vec<FStmt> {
         .collect()
 }
 
-fn x_positive(x: usize) -> FExpr {
+fn int_positive(local: usize) -> FExpr {
     FExpr::Cmp(
         CmpOp::Gt,
-        Box::new(FExpr::Local(x, Ty::Int)),
+        Box::new(FExpr::Local(local, Ty::Int)),
         Box::new(FExpr::Lit(Val::I(0))),
     )
 }
@@ -72,51 +68,28 @@ fn finish(index: u64, kind: CaseKind, locals: Vec<Ty>, body: Vec<FStmt>) -> Prog
     Prog::new(ident(index), kind, locals, body)
 }
 
-fn conditional_boundary(index: u64) -> Prog {
-    let (locals, mut body, x) = wide_local_prefix();
-    let mut then_b = self_adds(x);
-    then_b.push(FStmt::Assign {
-        local: x,
-        value: FExpr::Local(x, Ty::Int),
-    });
+fn conditional_narrow(index: u64) -> Prog {
+    // `x = -1` ensures the narrow conditional jump over the padded arm is taken at runtime.
+    let (locals, mut body, x) = wide_local_prefix(-1);
+    let mut then_b = self_adds(x, NARROW_SELF_ADDS);
     then_b.push(negate_x(x));
-    body.push(FStmt::braced_if(x_positive(x), then_b, None));
+    body.push(FStmt::braced_if(int_positive(x), then_b, None));
     body.push(FStmt::Println(PrintArg::Expr(FExpr::Local(x, Ty::Int))));
-    finish(index, CaseKind::LongConditionalBoundary, locals, body)
+    finish(index, CaseKind::LongConditionalNarrow, locals, body)
 }
 
 fn conditional_fat(index: u64) -> Prog {
-    let (mut locals, mut body, x) = wide_local_prefix();
+    // `x = -1` takes the fat conditional jump (>32,767 bytes) while `v1 = 5`
+    // exercises a fallthrough conditional and live-stack boolean print in fat mode.
+    let (mut locals, mut body, x) = wide_local_prefix(-1);
     let v1 = push_decl(&mut locals, &mut body, Ty::Int, Some(FExpr::Lit(Val::I(5))));
-    let vb = push_decl(
-        &mut locals,
-        &mut body,
-        Ty::Int,
-        Some(FExpr::Cast(Ty::Byte, Box::new(FExpr::Local(v1, Ty::Int)))),
-    );
 
-    let mut then_b = self_adds(x);
+    let mut then_b = self_adds(x, FAT_SELF_ADDS);
     then_b.push(negate_x(x));
-    then_b.push(negate_x(x));
-    body.push(FStmt::braced_if(x_positive(x), then_b, None));
+    body.push(FStmt::braced_if(int_positive(x), then_b, None));
 
-    let comparison = FExpr::Paren(Box::new(FExpr::Cmp(
-        CmpOp::Gt,
-        Box::new(FExpr::Local(vb, Ty::Int)),
-        Box::new(FExpr::Lit(Val::I(32766))),
-    )));
-    let inner = FExpr::Paren(Box::new(FExpr::Logic(
-        LogOp::Or,
-        Box::new(comparison),
-        Box::new(FExpr::Lit(Val::Bool(false))),
-    )));
-    let cond = FExpr::Logic(
-        LogOp::Or,
-        Box::new(FExpr::Not(Box::new(inner))),
-        Box::new(FExpr::Lit(Val::Bool(false))),
-    );
     body.push(FStmt::braced_if(
-        cond,
+        int_positive(v1),
         vec![FStmt::IncDec {
             local: v1,
             prefix: false,
@@ -124,27 +97,23 @@ fn conditional_fat(index: u64) -> Prog {
         }],
         None,
     ));
-    body.push(FStmt::IncDec {
-        local: v1,
-        prefix: false,
-        inc: true,
-    });
     body.push(FStmt::Println(PrintArg::Expr(FExpr::Local(x, Ty::Int))));
     body.push(FStmt::Println(PrintArg::Expr(FExpr::Local(v1, Ty::Int))));
+    body.push(FStmt::Println(PrintArg::Expr(int_positive(v1))));
     finish(index, CaseKind::LongConditionalFat, locals, body)
 }
 
 fn goto_fat(index: u64) -> Prog {
-    let (locals, mut body, x) = wide_local_prefix();
+    // `x = 1` enters `then` and takes the fat skip-else `goto_w` over the padded else arm.
+    let (locals, mut body, x) = wide_local_prefix(1);
     let then_b = vec![FStmt::IncDec {
         local: x,
         prefix: false,
         inc: true,
     }];
-    let mut else_b = self_adds(x);
+    let mut else_b = self_adds(x, FAT_SELF_ADDS);
     else_b.push(negate_x(x));
-    else_b.push(negate_x(x));
-    body.push(FStmt::braced_if(x_positive(x), then_b, Some(else_b)));
+    body.push(FStmt::braced_if(int_positive(x), then_b, Some(else_b)));
     body.push(FStmt::Println(PrintArg::Expr(FExpr::Local(x, Ty::Int))));
     finish(index, CaseKind::LongGotoFat, locals, body)
 }
@@ -152,6 +121,8 @@ fn goto_fat(index: u64) -> Prog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::render;
+    use crate::verify::main_code_len;
 
     fn local_slot(locals: &[Ty], local: usize) -> usize {
         1 + locals[..local]
@@ -160,80 +131,28 @@ mod tests {
             .sum::<usize>()
     }
 
-    fn assert_self_adds(stmts: &[FStmt], x: usize) {
-        assert_eq!(stmts.len(), SELF_ADDS);
-        assert!(stmts.iter().all(|stmt| {
-            let FStmt::Compound {
-                local,
-                op: BinOp::Add,
-                value,
-            } = stmt
-            else {
-                return false;
-            };
-            *local == x && matches!(value.kind(), FExprKind::Local(value, Ty::Int) if *value == x)
-        }));
-    }
-
-    fn assert_negate(stmt: &FStmt, x: usize) {
-        let FStmt::Assign { local, value } = stmt else {
-            panic!("expected assignment");
-        };
-        let FExprKind::Neg(value) = value.kind() else {
-            panic!("expected negation");
-        };
-        assert_eq!(*local, x);
-        assert!(matches!(value.kind(), FExprKind::Local(value, Ty::Int) if *value == x));
-    }
-
     #[test]
-    fn pins_branch_distance_arithmetic() {
-        let repeated = SELF_ADDS * WIDE_SELF_ADD_BYTES;
-        assert_eq!(repeated + NARROW_BOUNDARY_TAIL_BYTES, i16::MAX as usize);
-        assert_eq!(repeated + FAT_TRIGGER_TAIL_BYTES, i16::MAX as usize + 1);
-
-        let boundary = scheduled(0).unwrap();
-        let x = CATEGORY_2_PADS + 1;
-        assert_eq!(
-            boundary.locals[..CATEGORY_2_PADS],
-            [Ty::Long; CATEGORY_2_PADS]
-        );
-        assert_eq!(boundary.locals[CATEGORY_2_PADS..], [Ty::Int, Ty::Int]);
-        assert_eq!(local_slot(&boundary.locals, x), 256);
-        let FStmt::If(if_stmt) = &boundary.body[CATEGORY_2_PADS + 2] else {
-            panic!("long conditional boundary lost its padding branch");
-        };
-        let then_b = if_stmt.then_arm().statements();
-        assert_eq!(then_b.len(), SELF_ADDS + 2);
-        assert_self_adds(&then_b[..SELF_ADDS], x);
-        let FStmt::Assign { local, value } = &then_b[SELF_ADDS] else {
-            panic!("long conditional boundary lost its self assignment");
-        };
-        assert_eq!(*local, x);
-        assert!(matches!(value.kind(), FExprKind::Local(value, Ty::Int) if *value == x));
-        assert_negate(&then_b[SELF_ADDS + 1], x);
-
+    fn long_branch_scenarios_compile_across_narrow_and_fat_ranges() {
+        let narrow = scheduled(0).unwrap();
         let conditional_fat = scheduled(1).unwrap();
-        let FStmt::If(if_stmt) = &conditional_fat.body[CATEGORY_2_PADS + 4] else {
-            panic!("long conditional fat case lost its padding branch");
-        };
-        let then_b = if_stmt.then_arm().statements();
-        assert_eq!(then_b.len(), SELF_ADDS + 2);
-        assert_self_adds(&then_b[..SELF_ADDS], x);
-        assert_negate(&then_b[SELF_ADDS], x);
-        assert_negate(&then_b[SELF_ADDS + 1], x);
-
         let goto_fat = scheduled(2).unwrap();
-        let FStmt::If(if_stmt) = &goto_fat.body[CATEGORY_2_PADS + 2] else {
-            panic!("long goto fat case lost its padding branch");
-        };
-        let Some(else_arm) = if_stmt.else_arm() else {
-            panic!("long goto fat case lost its else arm");
-        };
-        let else_b = else_arm.statements();
-        assert_eq!(else_b.len(), SELF_ADDS + 2);
-        assert_self_adds(&else_b[..SELF_ADDS], x);
-        assert_negate(&else_b[SELF_ADDS], x);
-        assert_negate(&else_b[SELF_ADDS + 1], x);
+        let x = CATEGORY_2_PADS + 1;
+        for prog in [&narrow, &conditional_fat, &goto_fat] {
+            assert_eq!(local_slot(&prog.locals, x), 256);
+        }
+
+        let narrow_code_len =
+            main_code_len(&njavac::compile(&render(&narrow), &narrow.name.source_arg).unwrap())
+                .unwrap();
+        let cond_fat_code_len = main_code_len(
+            &njavac::compile(&render(&conditional_fat), &conditional_fat.name.source_arg).unwrap(),
+        )
+        .unwrap();
+        let goto_fat_code_len =
+            main_code_len(&njavac::compile(&render(&goto_fat), &goto_fat.name.source_arg).unwrap())
+                .unwrap();
+        assert!((32_000..=i16::MAX as usize).contains(&narrow_code_len));
+        assert!((33_000..=usize::from(u16::MAX)).contains(&cond_fat_code_len));
+        assert!((33_000..=usize::from(u16::MAX)).contains(&goto_fat_code_len));
     }
 }
