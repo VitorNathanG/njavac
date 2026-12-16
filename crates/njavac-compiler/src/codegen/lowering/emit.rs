@@ -1,8 +1,7 @@
 use super::super::stack::{StackTy, StackValue};
 use crate::ast::{BinOp, PrimitiveType};
-use crate::sema::Conversion;
+use crate::sema::{Conversion, PrimitiveConstant};
 
-use super::super::constant::*;
 use super::super::instruction::*;
 use super::super::ops::*;
 use super::Gen;
@@ -10,17 +9,18 @@ use super::Gen;
 impl Gen<'_> {
     // -------- emitters --------
 
-    /// Load a constant already in family `ty` onto the stack.
-    pub(super) fn load_const(&mut self, c: Const, ty: PrimitiveType) {
-        match ty.stack() {
-            StackTy::Int => self.emit_int_const(to_i32(c)),
-            StackTy::Long => self.emit_long_const(to_i64(c)),
-            StackTy::Float => self.emit_float_const(to_f32(c)),
-            StackTy::Double => self.emit_double_const(to_f64(c)),
+    /// Load an already-converted constant onto the stack.
+    pub(super) fn load_const(&mut self, c: PrimitiveConstant) {
+        match c {
+            PrimitiveConstant::Int(v) => self.emit_int_const(v),
+            PrimitiveConstant::Long(v) => self.emit_long_const(v),
+            PrimitiveConstant::Float(bits) => self.emit_float_const(f32::from_bits(bits)),
+            PrimitiveConstant::Double(bits) => self.emit_double_const(f64::from_bits(bits)),
+            PrimitiveConstant::Boolean(v) => self.emit_op(if v { ICONST_1 } else { ICONST_0 }),
         }
     }
 
-    /// Load an `int` constant with the tightest opcode javac would choose.
+    /// Load an `int` constant with the tightest JVM encoding.
     pub(super) fn emit_int_const(&mut self, v: i32) {
         match v {
             -1 => self.emit_op(ICONST_M1),
@@ -124,8 +124,7 @@ impl Gen<'_> {
     }
 
     /// Select the local access form: short through slot 3, indexed through 255,
-    /// and `wide` from 256. `WideLocalBoundary.java` covers the transition and
-    /// every currently supported primitive opcode family.
+    /// and `wide` from 256.
     fn emit_local_access(&mut self, slot: u16, short0: u8, indexed: u8) {
         match slot {
             0..=3 => self.emit_op(short0 + slot as u8),

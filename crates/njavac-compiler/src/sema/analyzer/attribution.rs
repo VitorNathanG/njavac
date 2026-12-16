@@ -2,7 +2,7 @@ use crate::ast::{BinOp, CallArgs, CmpOp, ExprArena, ExprId, ExprKind, LogOp, Pri
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::span::Span;
 
-use super::super::constants::{ConstantFact, PrimitiveConstant, boolean_flow, eval_constant};
+use super::super::constants::{ConstantFact, PrimitiveConstant, eval_boolean_flow, eval_constant};
 use super::super::{
     BinaryExpressionFacts, CompoundAssignmentFacts, Conversion, ExpressionAttribution,
     ResolvedCall, binary_promote, unary_promote,
@@ -36,9 +36,7 @@ fn is_assignment_convertible(target: &Type, source: &Type) -> bool {
 
 /// Accept Java's implicit constant narrowing only when attribution can evaluate
 /// an int-family constant and its value fits the target. Explicit casts and
-/// compound assignments use separate rules. The
-/// `implicit_constant_narrowing_checks_folded_range` regression and scheduled
-/// `implicit-narrowing-range` case pin the six target boundaries and folding.
+/// compound assignments use separate rules.
 fn is_implicit_constant_narrowing(
     target: &Type,
     source: &Type,
@@ -172,12 +170,12 @@ impl MethodAnalyzer {
             }
             ExprKind::Logical { op, left, right } => {
                 let left_ty = self.validate_expr(*left, span, exprs)?;
-                let left_flow = boolean_flow(exprs, *left, &|expr| self.attributed_constant(expr));
+                let left_flow = self.attributed_boolean_flow(*left);
                 let incoming_reachable = self.reachable;
                 self.reachable = incoming_reachable
                     && match op {
-                        LogOp::And => left_flow.when_true,
-                        LogOp::Or => left_flow.when_false,
+                        LogOp::And => left_flow.when_true(),
+                        LogOp::Or => left_flow.when_false(),
                     };
                 let right_ty = self.validate_expr(*right, span, exprs);
                 self.reachable = incoming_reachable;
@@ -210,6 +208,7 @@ impl MethodAnalyzer {
             self.expr_attributions
                 .resize(index + 1, ExpressionAttribution::Missing);
             self.expr_constants.resize(index + 1, ConstantFact::Missing);
+            self.expr_boolean_flows.resize(index + 1, None);
         }
         match &self.expr_types[index] {
             Some(previous) => assert_eq!(previous, &ty, "expression type changed between visits"),
@@ -222,13 +221,23 @@ impl MethodAnalyzer {
                 "expression attribution changed between visits"
             ),
         }
-        let constant = eval_constant(exprs, expr, &|expr| self.attributed_constant(expr))
-            .map_or(ConstantFact::NonConstant, ConstantFact::Value);
+        let constant_value = eval_constant(exprs, expr, &|expr| self.attributed_constant(expr));
+        let constant = constant_value.map_or(ConstantFact::NonConstant, ConstantFact::Value);
         match self.expr_constants[index] {
             ConstantFact::Missing => self.expr_constants[index] = constant,
             previous => assert_eq!(
                 previous, constant,
                 "expression constant changed between visits"
+            ),
+        }
+        let flow = eval_boolean_flow(exprs, expr, constant_value, &|child| {
+            self.attributed_boolean_flow(child)
+        });
+        match self.expr_boolean_flows[index] {
+            None => self.expr_boolean_flows[index] = Some(flow),
+            Some(previous) => assert_eq!(
+                previous, flow,
+                "expression boolean flow changed between visits"
             ),
         }
         if let Some(call) = resolved_call {

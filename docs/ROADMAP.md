@@ -6,8 +6,8 @@ This document tracks active cleanup work, queued compiler and tooling bugfixes, 
 
 Remove `javac` byte-parity complexity and obsolete tooling before opening new bugfixes or language rungs:
 
-- Compiler byte-parity removal: unify constant folding on `sema/constants.rs`, delete `preflight.rs`, `codegen/constant.rs`, `codegen/condition.rs`, `compact_gotos`/tombstones, `Class.close_line`, and dead helpers; enable live-stack boolean materialization (`NJC1001` removal); separate label-bound frame requests from fallthrough requests with deduplicated frame-local tables and physical category-2 slot meets; replace BFS `ConstantPool` with direct first-occurrence interning and unify `classfile/writer.rs` into single-pass emission preserving all five JVMS `StackMapTable` frame forms.
-- Fixture and fuzzer decoupling: migrate distinct semantic combinations from `javac`-quirk fixtures and delete the pure byte-parity quirk fixtures; add observable `println` output to silent kept fixtures; decouple `njavac-fuzz` length-prediction and line-layout heuristics.
+- Compiler byte-parity removal: replace BFS `ConstantPool` with direct first-occurrence interning and unify `classfile/writer.rs` into single-pass emission preserving all five JVMS `StackMapTable` frame forms.
+- Fixture and fuzzer decoupling: migrate distinct semantic combinations from `javac`-quirk fixtures and delete the pure byte-parity quirk fixtures; add observable `println` output to silent kept fixtures; decouple `njavac-fuzz` length-prediction and line-layout heuristics and lift `BoolMode::Value` restrictions so random fuzzing exercises live-stack boolean materialization.
 
 ## Queued Compiler and Tooling Bugfixes
 

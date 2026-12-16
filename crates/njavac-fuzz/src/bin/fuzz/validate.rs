@@ -175,22 +175,6 @@ fn validate_policy_shape(prog: &Prog) -> Result<(), ValidationError> {
                 ));
             }
         }
-        CaseKind::UnsupportedLiveStackBoolean => {
-            let exact = prog.locals == [Ty::Int, Ty::Int]
-                && matches!(prog.body.as_slice(), [
-                    FStmt::Decl { ty: Ty::Int, local: 0, init: Some(first) },
-                    FStmt::Decl { ty: Ty::Int, local: 1, init: Some(second) },
-                    FStmt::Println(PrintArg::Expr(comparison)),
-                ] if is_int_literal(first, 1)
-                    && is_int_literal(second, 2)
-                    && matches!(comparison.kind(), FExprKind::Cmp(CmpOp::Lt, left, right)
-                        if is_local(left, 0, Ty::Int) && is_local(right, 1, Ty::Int)));
-            if !exact {
-                return Err(policy_shape(
-                    "live-stack boolean exception is not the scheduled exact shape",
-                ));
-            }
-        }
         CaseKind::ImplicitNarrowingRange => {
             let exact = prog.locals == [Ty::Byte]
                 && matches!(prog.body.as_slice(), [FStmt::Decl {
@@ -220,10 +204,6 @@ fn is_int_literal(expr: &FExpr, expected: i32) -> bool {
 
 fn is_bool_literal(expr: &FExpr, expected: bool) -> bool {
     matches!(expr.kind(), FExprKind::Lit(Val::Bool(value)) if *value == expected)
-}
-
-fn is_local(expr: &FExpr, expected: usize, ty: Ty) -> bool {
-    matches!(expr.kind(), FExprKind::Local(local, declared) if *local == expected && *declared == ty)
 }
 
 impl Validator<'_> {

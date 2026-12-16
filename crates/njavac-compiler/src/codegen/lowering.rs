@@ -3,8 +3,8 @@ mod condition;
 mod emit;
 
 use crate::ast::{ExprArena, Method, Type};
-use crate::classfile::{CodeAttribute, ConstantPool, Method as CfMethod, VerificationType};
-use crate::sema::{FrameLocal, InvocationKind, MethodInfo, ResolvedInvocation};
+use crate::classfile::{CodeAttribute, ConstantPool, Method as CfMethod};
+use crate::sema::{FrameLocalsId, InvocationKind, MethodInfo, ResolvedInvocation};
 use crate::span::Span;
 
 use super::assembler::Emitter;
@@ -36,7 +36,7 @@ pub(super) fn gen_init(
         stack_value_or_void(invocation.return_type()),
     ));
     emitter.emit(Instruction::Simple(RETURN));
-    let assembled = emitter.finish();
+    let assembled = emitter.finish_straight_line();
 
     CfMethod::with_code(
         0x0001, // ACC_PUBLIC
@@ -47,8 +47,7 @@ pub(super) fn gen_init(
             1,
             assembled.code,
             assembled.line_numbers,
-            Vec::new(),
-            assembled.stack_frames,
+            assembled.stack_map,
         ),
     )
 }
@@ -75,14 +74,12 @@ pub(super) fn gen_method(
     info: &MethodInfo,
     exprs: &ExprArena,
 ) -> CfMethod {
-    let entry_locals = verification_locals(info.entry_frame_locals());
-
     let mut g = Gen {
         cp,
         info,
         exprs,
         emitter: Emitter::new(),
-        semantic_locals: info.entry_frame_locals(),
+        semantic_locals: info.entry_frame_locals_id(),
     };
 
     for stmt in &method.body {
@@ -92,7 +89,9 @@ pub(super) fn gen_method(
     // Every void method ends with an appended `return`, mapped to the closing brace.
     g.mark_line(method.close_line);
     g.emit_op(RETURN);
-    let assembled = g.emitter.finish();
+    let assembled = g
+        .emitter
+        .finish(info.frame_locals_table(), info.entry_frame_locals_id());
 
     CfMethod::with_code(
         0x0009, // ACC_PUBLIC | ACC_STATIC
@@ -103,8 +102,7 @@ pub(super) fn gen_method(
             info.max_locals,
             assembled.code,
             assembled.line_numbers,
-            entry_locals,
-            assembled.stack_frames,
+            assembled.stack_map,
         ),
     )
 }
@@ -127,15 +125,12 @@ struct Gen<'a> {
     info: &'a MethodInfo,
     exprs: &'a ExprArena,
     emitter: Emitter,
-    /// The current sema-owned verifier-local snapshot. Statement generation only
-    /// selects an entry or exit state; it never mutates local state independently.
-    semantic_locals: &'a [FrameLocal],
+    /// Current sema-owned verifier-local snapshot handle.
+    semantic_locals: FrameLocalsId,
 }
 
 impl<'a> Gen<'a> {
-    /// Replace the source line waiting to attach to the next real instruction.
-    /// This mirrors javac's pending-stat-position model: a code-free construct's
-    /// line survives only if no later source position is marked before emission.
+    /// Replace the source line waiting to attach to the next emitted instruction.
     fn mark_line(&mut self, line: u16) {
         self.emitter.set_pending_line(Some(line));
     }
@@ -150,44 +145,23 @@ impl<'a> Gen<'a> {
         self.emitter.new_label()
     }
 
-    /// Bind a label to the current symbolic instruction boundary.
-    fn place_label(&mut self, label: Label) {
-        self.emitter.place_label(label);
+    /// Bind a label at the current instruction boundary and record its frame.
+    fn place_label_with_frame(&mut self, label: Label) {
+        self.emitter
+            .place_label_with_frame(label, self.semantic_locals);
     }
 
     /// Emit a branch whose target remains symbolic until final layout.
     fn emit_branch_op(&mut self, opcode: u8, label: Label) {
-        let fallthrough_locals =
-            is_cond_branch_opcode(opcode).then(|| verification_locals(self.semantic_locals));
-        self.emitter.emit_branch(opcode, label, fallthrough_locals);
-    }
-
-    /// Request a stack-map frame at the current instruction boundary. The emitter
-    /// snapshots its own operand stack while sema supplies authoritative locals.
-    fn add_frame(&mut self) {
         self.emitter
-            .request_frame(verification_locals(self.semantic_locals));
+            .emit_branch(opcode, label, self.semantic_locals);
     }
 
     fn install_stmt_entry(&mut self, span: Span) {
-        self.semantic_locals = self.info.stmt_entry_frame_locals(span);
+        self.semantic_locals = self.info.stmt_entry_frame_locals_id(span);
     }
 
     fn install_stmt_exit(&mut self, span: Span) {
-        self.semantic_locals = self.info.stmt_exit_frame_locals(span);
+        self.semantic_locals = self.info.stmt_exit_frame_locals_id(span);
     }
-}
-
-fn verification_locals(locals: &[FrameLocal]) -> Vec<VerificationType> {
-    locals
-        .iter()
-        .map(|local| match local {
-            FrameLocal::Top => VerificationType::Top,
-            FrameLocal::Integer => VerificationType::Integer,
-            FrameLocal::Float => VerificationType::Float,
-            FrameLocal::Long => VerificationType::Long,
-            FrameLocal::Double => VerificationType::Double,
-            FrameLocal::Object(name) => VerificationType::Object(name.clone()),
-        })
-        .collect()
 }

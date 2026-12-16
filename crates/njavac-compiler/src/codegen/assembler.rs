@@ -1,4 +1,6 @@
-use crate::classfile::{StackFrame, VerificationType};
+use crate::classfile::{LocalsId, StackFrame, StackMapTable, VerificationType};
+use crate::fxhash::FxHashMap;
+use crate::sema::{FrameLocal, FrameLocalsId};
 
 use super::instruction::{
     CodePosition, Emission, EmissionTransfer, GOTO, GOTO_W, IINC, Instruction, InstructionAnchor,
@@ -13,12 +15,6 @@ enum BranchMode {
 }
 
 #[derive(Clone, Copy)]
-struct InstructionEntry {
-    instruction: Instruction,
-    live: bool,
-}
-
-#[derive(Clone, Copy)]
 struct LabelBinding {
     position: Option<CodePosition>,
 }
@@ -28,10 +24,16 @@ struct LineEvent {
     line: u16,
 }
 
-struct FrameReq {
+struct LabelFrameReq {
+    label: Label,
+    locals: FrameLocalsId,
+    stack: Option<StackSnapshot>,
+}
+
+struct FallthroughFrameReq {
     position: CodePosition,
-    locals: Vec<VerificationType>,
-    stack: Vec<VerificationType>,
+    locals: FrameLocalsId,
+    stack: Option<StackSnapshot>,
 }
 
 #[derive(Clone)]
@@ -149,21 +151,20 @@ impl OperandStack {
 pub(super) struct AssembledCode {
     pub(super) code: Vec<u8>,
     pub(super) line_numbers: Vec<(u16, u16)>,
-    pub(super) stack_frames: Vec<StackFrame>,
+    pub(super) stack_map: Option<StackMapTable>,
     pub(super) max_stack: u16,
 }
 
 /// Symbolic per-method bytecode state. This is the single path for instruction
-/// recording, pending-line consumption, and stack accounting; `finish` owns the
-/// narrow probe, branch-mode selection, final layout, and encoding pass.
+/// recording, pending-line consumption, and stack accounting; `finish` owns
+/// narrow/fat branch-mode selection, final layout, frame resolution, and encoding.
 pub(super) struct Emitter {
-    instructions: Vec<InstructionEntry>,
+    instructions: Vec<Instruction>,
     labels: Vec<LabelBinding>,
     line_events: Vec<LineEvent>,
-    frames: Vec<FrameReq>,
-    fat_fallthrough_frames: Vec<FrameReq>,
+    label_frames: Vec<LabelFrameReq>,
+    fat_fallthrough_frames: Vec<FallthroughFrameReq>,
     pending_line: Option<u16>,
-    at_control_entry: bool,
     max_stack: u16,
     stack: OperandStack,
 }
@@ -174,10 +175,9 @@ impl Emitter {
             instructions: Vec::with_capacity(32),
             labels: Vec::new(),
             line_events: Vec::with_capacity(16),
-            frames: Vec::new(),
+            label_frames: Vec::new(),
             fat_fallthrough_frames: Vec::new(),
             pending_line: None,
-            at_control_entry: false,
             max_stack: 0,
             stack: OperandStack::new(),
         }
@@ -193,11 +193,7 @@ impl Emitter {
                 line,
             });
         }
-        self.at_control_entry = false;
-        self.instructions.push(InstructionEntry {
-            instruction,
-            live: true,
-        });
+        self.instructions.push(instruction);
         anchor
     }
 
@@ -236,7 +232,7 @@ impl Emitter {
         anchor
     }
 
-    pub(super) fn position(&self) -> CodePosition {
+    fn position(&self) -> CodePosition {
         CodePosition(self.instructions.len())
     }
 
@@ -246,42 +242,41 @@ impl Emitter {
         label
     }
 
-    pub(super) fn place_label(&mut self, label: Label) {
+    /// Bind a label at the current instruction boundary and record its
+    /// label-bound verifier frame request. Unreferenced labels are dropped
+    /// before PC resolution during assembly.
+    pub(super) fn place_label_with_frame(&mut self, label: Label, locals: FrameLocalsId) {
         let position = self.position();
         let binding = &mut self.labels[label.0];
         debug_assert!(binding.position.is_none(), "branch label placed twice");
         binding.position = Some(position);
+        self.label_frames.push(LabelFrameReq {
+            label,
+            locals,
+            stack: self.optional_stack_snapshot(),
+        });
     }
 
     pub(super) fn emit_branch(
         &mut self,
         opcode: u8,
         target: Label,
-        fallthrough_locals: Option<Vec<VerificationType>>,
+        fallthrough_locals: FrameLocalsId,
     ) -> InstructionAnchor {
-        debug_assert_eq!(fallthrough_locals.is_some(), is_cond_branch_opcode(opcode));
         let anchor = self.emit(Instruction::Branch { opcode, target });
-        if let Some(locals) = fallthrough_locals {
-            self.fat_fallthrough_frames.push(FrameReq {
+        if is_cond_branch_opcode(opcode) {
+            self.fat_fallthrough_frames.push(FallthroughFrameReq {
                 position: CodePosition(anchor.0 + 1),
-                locals,
-                stack: verification_stack(&self.stack),
+                locals: fallthrough_locals,
+                stack: self.optional_stack_snapshot(),
             });
         }
         anchor
     }
 
-    pub(super) fn instruction_count(&self) -> usize {
-        self.instructions.len()
-    }
-
-    pub(super) fn stack_is_empty(&self) -> bool {
-        self.stack.is_empty()
-    }
-
     pub(super) fn assert_stack_empty(&self) {
         assert!(
-            self.stack_is_empty(),
+            self.stack.is_empty(),
             "statement boundary has a live operand-stack value"
         );
     }
@@ -294,177 +289,18 @@ impl Emitter {
         self.stack.restore(snapshot);
     }
 
-    pub(super) fn pending_line(&self) -> Option<u16> {
-        self.pending_line
-    }
-
     pub(super) fn set_pending_line(&mut self, line: Option<u16>) {
         self.pending_line = line;
     }
 
-    pub(super) fn at_control_entry(&self) -> bool {
-        self.at_control_entry
-    }
-
-    pub(super) fn retarget_branches(&mut self, from: Label, to: Label) {
-        for entry in &mut self.instructions {
-            if let Instruction::Branch { target, .. } = &mut entry.instruction
-                && *target == from
-            {
-                *target = to;
-            }
-        }
-    }
-
-    pub(super) fn request_frame(&mut self, locals: Vec<VerificationType>) {
-        self.at_control_entry = true;
-        self.frames.push(FrameReq {
-            position: self.position(),
-            locals,
-            stack: verification_stack(&self.stack),
-        });
+    fn optional_stack_snapshot(&self) -> Option<StackSnapshot> {
+        (!self.stack.is_empty()).then(|| self.stack.snapshot())
     }
 
     fn label_position(&self, label: Label) -> CodePosition {
         self.labels[label.0]
             .position
             .unwrap_or_else(|| panic!("unplaced branch label {}", label.0))
-    }
-
-    fn next_live_position(&self, position: CodePosition) -> CodePosition {
-        let mut index = position.0;
-        while index < self.instructions.len() && !self.instructions[index].live {
-            index += 1;
-        }
-        CodePosition(index)
-    }
-
-    /// Follow unconditional gotos from a symbolic boundary to the final live
-    /// non-goto boundary. The bound also guards malformed goto cycles.
-    fn thread_from_position(&self, start: CodePosition) -> CodePosition {
-        let mut position = self.next_live_position(start);
-        for _ in 0..=self.instructions.len() {
-            let Some(entry) = self.instructions.get(position.0).filter(|entry| entry.live) else {
-                break;
-            };
-            let Instruction::Branch {
-                opcode: GOTO,
-                target,
-            } = entry.instruction
-            else {
-                break;
-            };
-            let next = self.next_live_position(self.label_position(target));
-            if next == position {
-                break;
-            }
-            position = next;
-        }
-        position
-    }
-
-    fn thread_target(&self, label: Label) -> CodePosition {
-        self.thread_from_position(self.label_position(label))
-    }
-
-    /// Delete unreachable gotos and, in narrow mode, goto-to-next instructions,
-    /// preserving javac's observed fixpoint behavior. Fat mode retains redundant
-    /// gotos but still removes unreachable chains. Tombstones keep every symbolic
-    /// anchor stable.
-    fn compact_gotos(&mut self, remove_redundant: bool) {
-        if !self
-            .instructions
-            .iter()
-            .any(|entry| entry.live && entry.instruction.is_goto())
-        {
-            return;
-        }
-
-        #[cfg(debug_assertions)]
-        self.assert_compaction_preconditions();
-
-        loop {
-            let n = self.instructions.len();
-            let mut reachable = vec![false; n];
-            let mut work = vec![self.next_live_position(CodePosition(0))];
-            while let Some(position) = work.pop() {
-                let index = position.0;
-                if index >= n || reachable[index] || !self.instructions[index].live {
-                    continue;
-                }
-                reachable[index] = true;
-                let instruction = self.instructions[index].instruction;
-                match instruction {
-                    Instruction::Branch { target, .. } if instruction.is_goto() => {
-                        work.push(self.thread_target(target));
-                    }
-                    Instruction::Branch { target, .. } if instruction.is_cond_branch() => {
-                        work.push(self.thread_target(target));
-                        work.push(self.next_live_position(CodePosition(index + 1)));
-                    }
-                    _ if instruction.is_return() => {}
-                    _ => work.push(self.next_live_position(CodePosition(index + 1))),
-                }
-            }
-
-            let mut dead = Vec::new();
-            for (index, entry) in self.instructions.iter().enumerate() {
-                if !entry.live || !entry.instruction.is_goto() {
-                    continue;
-                }
-                let Instruction::Branch { target, .. } = entry.instruction else {
-                    unreachable!()
-                };
-                if !reachable[index]
-                    || (remove_redundant
-                        && self.thread_target(target)
-                            == self.next_live_position(CodePosition(index + 1)))
-                {
-                    dead.push(index);
-                }
-            }
-            if dead.is_empty() {
-                break;
-            }
-
-            let threaded_labels: Vec<Option<CodePosition>> = self
-                .labels
-                .iter()
-                .map(|binding| {
-                    binding
-                        .position
-                        .map(|position| self.thread_from_position(position))
-                })
-                .collect();
-
-            for &index in &dead {
-                debug_assert!(
-                    self.frames.iter().all(|frame| frame.position.0 != index),
-                    "frame at a deleted goto"
-                );
-                self.instructions[index].live = false;
-            }
-
-            let normalized_labels: Vec<Option<CodePosition>> = threaded_labels
-                .into_iter()
-                .map(|position| position.map(|position| self.next_live_position(position)))
-                .collect();
-            for (binding, position) in self.labels.iter_mut().zip(normalized_labels) {
-                binding.position = position;
-            }
-        }
-    }
-
-    #[cfg(debug_assertions)]
-    fn assert_compaction_preconditions(&self) {
-        for frame in &self.frames {
-            debug_assert!(
-                self.instructions
-                    .get(frame.position.0)
-                    .is_none_or(|entry| !entry.instruction.is_goto()),
-                "frame requested at a goto"
-            );
-        }
     }
 
     fn encoded_len(instruction: Instruction, mode: BranchMode) -> usize {
@@ -482,134 +318,162 @@ impl Emitter {
     fn layout(&self, mode: BranchMode) -> Vec<u32> {
         let mut pcs = Vec::with_capacity(self.instructions.len() + 1);
         let mut pc = 0u32;
-        for entry in &self.instructions {
+        for &instruction in &self.instructions {
             pcs.push(pc);
-            if entry.live {
-                pc = pc
-                    .checked_add(Self::encoded_len(entry.instruction, mode) as u32)
-                    .expect("method code length overflow");
-            }
+            pc = pc
+                .checked_add(Self::encoded_len(instruction, mode) as u32)
+                .expect("method code length overflow");
         }
         pcs.push(pc);
         pcs
     }
 
-    fn branch_target_position(&self, target: Label, mode: BranchMode) -> CodePosition {
-        match mode {
-            BranchMode::Narrow => self.thread_target(target),
-            BranchMode::Fat => self.label_position(target),
-        }
-    }
-
     fn narrow_branch_overflows(&self, pcs: &[u32]) -> bool {
-        self.instructions.iter().enumerate().any(|(index, entry)| {
-            let Instruction::Branch { target, .. } = entry.instruction else {
-                return false;
-            };
-            if !entry.live {
-                return false;
-            }
-            let target_pc = pcs[self.branch_target_position(target, BranchMode::Narrow).0] as i64;
-            let branch_pc = pcs[index] as i64;
-            i16::try_from(target_pc - branch_pc).is_err()
-        })
+        self.instructions
+            .iter()
+            .enumerate()
+            .any(|(index, &instruction)| {
+                let Instruction::Branch { target, .. } = instruction else {
+                    return false;
+                };
+                let target_pc = pcs[self.label_position(target).0] as i64;
+                let branch_pc = pcs[index] as i64;
+                i16::try_from(target_pc - branch_pc).is_err()
+            })
     }
 
-    /// The assembler retries the complete method in global fat-code mode when any
-    /// branch in the compacted narrow layout overflows. The retry restores the
-    /// original stream, removes only unreachable goto chains, expands every
-    /// conditional, and writes every retained goto as `goto_w`.
-    /// `LongBranchBoundary.java`, `LongBranchFat.java`, and `LongGotoFat.java`
-    /// cover the threshold and both retry triggers.
-    fn select_branch_mode(&mut self) -> (BranchMode, Vec<u32>) {
-        let original_instructions = self.instructions.clone();
-        let original_labels = self.labels.clone();
-
-        self.compact_gotos(true);
+    /// Select narrow 16-bit branch layout when every branch fits in `i16`;
+    /// otherwise emit the method in global fat mode (`goto_w` and inverted
+    /// conditional + `goto_w`).
+    fn select_branch_mode(&self) -> (BranchMode, Vec<u32>) {
         let narrow_pcs = self.layout(BranchMode::Narrow);
         if !self.narrow_branch_overflows(&narrow_pcs) {
             return (BranchMode::Narrow, narrow_pcs);
         }
-
-        self.instructions = original_instructions;
-        self.labels = original_labels;
-        self.compact_gotos(false);
         (BranchMode::Fat, self.layout(BranchMode::Fat))
     }
 
     fn resolve_lines(&self, pcs: &[u32]) -> Vec<(u16, u16)> {
-        let mut out = Vec::with_capacity(self.line_events.len());
-        for event in &self.line_events {
-            if !self.instructions[event.instruction.0].live {
-                continue;
-            }
-            if out.last().map(|&(_, line)| line) != Some(event.line) {
-                out.push((pcs[event.instruction.0] as u16, event.line));
-            }
-        }
-        out
-    }
-
-    fn live_target_pcs(&self, pcs: &[u32], mode: BranchMode) -> std::collections::HashSet<u32> {
-        let mut targets = std::collections::HashSet::new();
-        for (index, entry) in self.instructions.iter().enumerate() {
-            let Instruction::Branch { opcode, target } = entry.instruction else {
-                continue;
-            };
-            if !entry.live {
-                continue;
-            }
-            targets.insert(pcs[self.branch_target_position(target, mode).0]);
-            if mode == BranchMode::Fat && is_cond_branch_opcode(opcode) {
-                targets.insert(pcs[index + 1]);
-            }
-        }
-        targets
+        self.line_events
+            .iter()
+            .map(|event| (pcs[event.instruction.0] as u16, event.line))
+            .collect()
     }
 
     fn resolve_frames(
-        &mut self,
+        &self,
         pcs: &[u32],
-        live_targets: &std::collections::HashSet<u32>,
         mode: BranchMode,
-    ) -> Vec<StackFrame> {
-        if mode == BranchMode::Fat {
-            self.frames.append(&mut self.fat_fallthrough_frames);
+        sema_locals: &[Vec<FrameLocal>],
+        entry_locals_id: FrameLocalsId,
+    ) -> Option<StackMapTable> {
+        let mut referenced_labels = vec![false; self.labels.len()];
+        for &instruction in &self.instructions {
+            if let Instruction::Branch { target, .. } = instruction {
+                referenced_labels[target.0] = true;
+            }
         }
-        self.frames.sort_by_key(|frame| pcs[frame.position.0]);
-        let mut out: Vec<StackFrame> = Vec::new();
-        for frame in &self.frames {
-            let offset = pcs[frame.position.0];
-            if !live_targets.contains(&offset) {
-                continue;
+
+        struct ActiveFrame<'a> {
+            pc: u32,
+            locals: FrameLocalsId,
+            stack: Option<&'a StackSnapshot>,
+        }
+
+        let capacity = self.label_frames.len()
+            + if mode == BranchMode::Fat {
+                self.fat_fallthrough_frames.len()
+            } else {
+                0
+            };
+        let mut active = Vec::with_capacity(capacity);
+        for req in &self.label_frames {
+            if referenced_labels[req.label.0] {
+                active.push(ActiveFrame {
+                    pc: pcs[self.label_position(req.label).0],
+                    locals: req.locals,
+                    stack: req.stack.as_ref(),
+                });
             }
-            let offset = offset as u16;
-            if let Some(previous) = out.last().filter(|previous| previous.offset == offset) {
-                assert_eq!(
-                    (&previous.locals, &previous.stack),
-                    (&frame.locals, &frame.stack),
-                    "conflicting frame states requested at pc {offset}"
+        }
+        if mode == BranchMode::Fat {
+            for req in &self.fat_fallthrough_frames {
+                active.push(ActiveFrame {
+                    pc: pcs[req.position.0],
+                    locals: req.locals,
+                    stack: req.stack.as_ref(),
+                });
+            }
+        }
+        if active.is_empty() {
+            return None;
+        }
+
+        active.sort_by_key(|entry| entry.pc);
+
+        let mut locals_table = Vec::new();
+        let mut locals_map: FxHashMap<Vec<VerificationType>, LocalsId> = FxHashMap::default();
+        let entry_locals = intern_locals(
+            &mut locals_table,
+            &mut locals_map,
+            verification_locals(&sema_locals[entry_locals_id.index()]),
+        );
+        let mut sema_id_to_table = vec![None; sema_locals.len()];
+        sema_id_to_table[entry_locals_id.index()] = Some(entry_locals);
+
+        let mut frames: Vec<StackFrame> = Vec::new();
+        for entry in active {
+            let locals_idx = if let Some(idx) = sema_id_to_table[entry.locals.index()] {
+                idx
+            } else {
+                let idx = intern_locals(
+                    &mut locals_table,
+                    &mut locals_map,
+                    verification_locals(&sema_locals[entry.locals.index()]),
                 );
+                sema_id_to_table[entry.locals.index()] = Some(idx);
+                idx
+            };
+            let stack = entry
+                .stack
+                .map_or_else(Vec::new, |snapshot| verification_stack(&snapshot.stack));
+            let offset = u16::try_from(entry.pc).expect("stack-map offset exceeds u16");
+            if let Some(previous) = frames
+                .last_mut()
+                .filter(|previous| previous.offset == offset)
+            {
+                assert_eq!(
+                    previous.stack, stack,
+                    "conflicting operand stacks requested at pc {offset}"
+                );
+                if previous.locals != locals_idx {
+                    let merged = meet_locals(
+                        &locals_table[previous.locals.0],
+                        &locals_table[locals_idx.0],
+                    );
+                    previous.locals = intern_locals(&mut locals_table, &mut locals_map, merged);
+                }
                 continue;
             }
-            out.push(StackFrame {
+            frames.push(StackFrame {
                 offset,
-                locals: frame.locals.clone(),
-                stack: frame.stack.clone(),
+                locals: locals_idx,
+                stack,
             });
         }
-        out
+        Some(StackMapTable {
+            locals_table,
+            entry_locals,
+            frames,
+        })
     }
 
     fn encode(&self, pcs: &[u32], mode: BranchMode) -> Vec<u8> {
         let mut code = Vec::with_capacity(*pcs.last().unwrap() as usize);
-        for (index, entry) in self.instructions.iter().enumerate() {
-            if !entry.live {
-                continue;
-            }
+        for (index, &instruction) in self.instructions.iter().enumerate() {
             debug_assert_eq!(code.len(), pcs[index] as usize);
             let before = code.len();
-            match entry.instruction {
+            match instruction {
                 Instruction::Simple(opcode) => code.push(opcode),
                 Instruction::U8 { opcode, operand } => {
                     code.push(opcode);
@@ -646,7 +510,7 @@ impl Emitter {
                     push_u16(&mut code, delta as u16);
                 }
                 Instruction::Branch { opcode, target } => {
-                    let target_pc = pcs[self.branch_target_position(target, mode).0] as i64;
+                    let target_pc = pcs[self.label_position(target).0] as i64;
                     let branch_pc = pcs[index] as i64;
                     match mode {
                         BranchMode::Narrow => {
@@ -674,33 +538,130 @@ impl Emitter {
                     }
                 }
             }
-            debug_assert_eq!(
-                code.len() - before,
-                Self::encoded_len(entry.instruction, mode)
-            );
+            debug_assert_eq!(code.len() - before, Self::encoded_len(instruction, mode));
         }
         debug_assert_eq!(code.len(), *pcs.last().unwrap() as usize);
         code
     }
 
-    pub(super) fn finish(mut self) -> AssembledCode {
+    pub(super) fn finish_straight_line(self) -> AssembledCode {
+        assert!(
+            self.labels.is_empty()
+                && self.label_frames.is_empty()
+                && self.fat_fallthrough_frames.is_empty(),
+            "straight-line method emitted control-flow labels or branches"
+        );
+        self.finish_with_frames(None)
+    }
+
+    pub(super) fn finish(
+        self,
+        sema_locals: &[Vec<FrameLocal>],
+        entry_locals_id: FrameLocalsId,
+    ) -> AssembledCode {
+        self.finish_with_frames(Some((sema_locals, entry_locals_id)))
+    }
+
+    fn finish_with_frames(
+        self,
+        stack_map_locals: Option<(&[Vec<FrameLocal>], FrameLocalsId)>,
+    ) -> AssembledCode {
         self.assert_stack_empty();
+        debug_assert!(
+            self.labels.iter().all(|binding| binding.position.is_some()),
+            "allocated branch label was never placed"
+        );
         let (mode, pcs) = self.select_branch_mode();
         assert!(
             *pcs.last().unwrap() <= u16::MAX as u32,
             "method code exceeds JVM Code attribute limit"
         );
-        let live_targets = self.live_target_pcs(&pcs, mode);
         let line_numbers = self.resolve_lines(&pcs);
-        let stack_frames = self.resolve_frames(&pcs, &live_targets, mode);
+        let stack_map = stack_map_locals.and_then(|(sema_locals, entry_locals_id)| {
+            self.resolve_frames(&pcs, mode, sema_locals, entry_locals_id)
+        });
         let code = self.encode(&pcs, mode);
         AssembledCode {
             code,
             line_numbers,
-            stack_frames,
+            stack_map,
             max_stack: self.max_stack,
         }
     }
+}
+
+fn intern_locals(
+    table: &mut Vec<Vec<VerificationType>>,
+    map: &mut FxHashMap<Vec<VerificationType>, LocalsId>,
+    locals: Vec<VerificationType>,
+) -> LocalsId {
+    if let Some(&idx) = map.get(&locals) {
+        return idx;
+    }
+    let idx = LocalsId(table.len());
+    map.insert(locals.clone(), idx);
+    table.push(locals);
+    idx
+}
+
+fn expand_physical_slots(locals: &[VerificationType]) -> Vec<&VerificationType> {
+    let mut slots = Vec::with_capacity(locals.len());
+    for vt in locals {
+        slots.push(vt);
+        if matches!(vt, VerificationType::Long | VerificationType::Double) {
+            slots.push(&VerificationType::Top);
+        }
+    }
+    slots
+}
+
+/// Lattice meet of two verifier-local states aligned by physical JVM local slot.
+/// Category-2 `Long` and `Double` entries expand across two physical slots so a
+/// `[Top, Top]` versus `[Long]` join preserves higher-numbered local slots.
+fn meet_locals(a: &[VerificationType], b: &[VerificationType]) -> Vec<VerificationType> {
+    let phys_a = expand_physical_slots(a);
+    let phys_b = expand_physical_slots(b);
+    let shared = phys_a.len().min(phys_b.len());
+    let mut out = Vec::with_capacity(shared);
+    let mut i = 0;
+    while i < shared {
+        match (phys_a[i], phys_b[i]) {
+            (VerificationType::Long, VerificationType::Long) => {
+                out.push(VerificationType::Long);
+                i += 2;
+            }
+            (VerificationType::Double, VerificationType::Double) => {
+                out.push(VerificationType::Double);
+                i += 2;
+            }
+            (x, y) if x == y => {
+                out.push(x.clone());
+                i += 1;
+            }
+            _ => {
+                out.push(VerificationType::Top);
+                i += 1;
+            }
+        }
+    }
+    while matches!(out.last(), Some(VerificationType::Top)) {
+        out.pop();
+    }
+    out
+}
+
+fn verification_locals(locals: &[FrameLocal]) -> Vec<VerificationType> {
+    locals
+        .iter()
+        .map(|local| match local {
+            FrameLocal::Top => VerificationType::Top,
+            FrameLocal::Integer => VerificationType::Integer,
+            FrameLocal::Float => VerificationType::Float,
+            FrameLocal::Long => VerificationType::Long,
+            FrameLocal::Double => VerificationType::Double,
+            FrameLocal::Object(name) => VerificationType::Object(name.clone()),
+        })
+        .collect()
 }
 
 fn verification_stack(stack: &OperandStack) -> Vec<VerificationType> {
@@ -729,7 +690,8 @@ mod tests {
 
     use super::*;
     use crate::codegen::instruction::{
-        FCONST_0, GETSTATIC, ICONST_1, INVOKEVIRTUAL, ISTORE, LCONST_0, LSHL,
+        FCONST_0, GETSTATIC, ICONST_0, ICONST_1, IFEQ, INVOKEVIRTUAL, ISTORE, LCONST_0, LSHL,
+        RETURN,
     };
 
     #[test]
@@ -745,11 +707,13 @@ mod tests {
             Some(StackValue::Primitive(StackTy::Long)),
             Some(StackValue::Primitive(StackTy::Double)),
         ));
-        emitter.request_frame(Vec::new());
+        let target = emitter.new_label();
+        emitter.place_label_with_frame(target, FrameLocalsId::EMPTY);
 
         assert_eq!(emitter.stack.words, 2);
         assert_eq!(emitter.max_stack, 3);
-        assert_eq!(emitter.frames[0].stack, vec![VerificationType::Double]);
+        let stack = verification_stack(&emitter.label_frames[0].stack.as_ref().unwrap().stack);
+        assert_eq!(stack, vec![VerificationType::Double]);
     }
 
     #[test]
@@ -760,11 +724,142 @@ mod tests {
         let base = emitter.stack_snapshot();
         emitter.emit(Instruction::Simple(ICONST_1));
         emitter.restore_stack(base);
-        emitter.request_frame(Vec::new());
+        let target = emitter.new_label();
+        emitter.place_label_with_frame(target, FrameLocalsId::EMPTY);
+
+        let stack = verification_stack(&emitter.label_frames[0].stack.as_ref().unwrap().stack);
+        assert_eq!(
+            stack,
+            vec![VerificationType::Object("java/io/PrintStream".into())]
+        );
+    }
+
+    #[test]
+    fn meet_locals_preserves_matching_slots_and_aligns_category_two_joins() {
+        let long_int = [VerificationType::Long, VerificationType::Integer];
+        let top_top_int = [
+            VerificationType::Top,
+            VerificationType::Top,
+            VerificationType::Integer,
+        ];
+        assert_eq!(meet_locals(&long_int, &top_top_int), top_top_int);
+        assert_eq!(meet_locals(&top_top_int, &long_int), top_top_int);
 
         assert_eq!(
-            emitter.frames[0].stack,
-            vec![VerificationType::Object("java/io/PrintStream".into())]
+            meet_locals(
+                &[VerificationType::Long, VerificationType::Integer],
+                &[VerificationType::Double, VerificationType::Integer],
+            ),
+            top_top_int
+        );
+        assert_eq!(
+            meet_locals(
+                &[VerificationType::Long, VerificationType::Integer],
+                &[VerificationType::Integer, VerificationType::Long],
+            ),
+            Vec::<VerificationType>::new()
+        );
+        assert_eq!(
+            meet_locals(
+                &[
+                    VerificationType::Object("A".into()),
+                    VerificationType::Integer
+                ],
+                &[
+                    VerificationType::Object("B".into()),
+                    VerificationType::Integer
+                ],
+            ),
+            vec![VerificationType::Top, VerificationType::Integer]
+        );
+        assert_eq!(
+            meet_locals(
+                &[VerificationType::Integer, VerificationType::Long],
+                &[VerificationType::Integer],
+            ),
+            vec![VerificationType::Integer]
+        );
+        assert_eq!(
+            meet_locals(
+                &[VerificationType::Integer, VerificationType::Long],
+                &[VerificationType::Integer, VerificationType::Float],
+            ),
+            vec![VerificationType::Integer]
+        );
+        assert_eq!(
+            meet_locals(
+                &[
+                    VerificationType::Long,
+                    VerificationType::Top,
+                    VerificationType::Integer,
+                ],
+                &[
+                    VerificationType::Integer,
+                    VerificationType::Long,
+                    VerificationType::Integer,
+                ],
+            ),
+            vec![
+                VerificationType::Top,
+                VerificationType::Top,
+                VerificationType::Top,
+                VerificationType::Integer,
+            ]
+        );
+        assert_eq!(
+            meet_locals(
+                &[
+                    VerificationType::Object("A".into()),
+                    VerificationType::Long,
+                    VerificationType::Double,
+                    VerificationType::Float,
+                    VerificationType::Integer,
+                ],
+                &[
+                    VerificationType::Object("A".into()),
+                    VerificationType::Long,
+                    VerificationType::Double,
+                    VerificationType::Float,
+                    VerificationType::Top,
+                ],
+            ),
+            vec![
+                VerificationType::Object("A".into()),
+                VerificationType::Long,
+                VerificationType::Double,
+                VerificationType::Float,
+            ]
+        );
+    }
+
+    #[test]
+    fn unreferenced_label_at_same_pc_does_not_conflict_with_referenced_label() {
+        let sema_locals = vec![vec![], vec![FrameLocal::Integer]];
+        let int_locals = FrameLocalsId::for_test(1);
+        let mut emitter = Emitter::new();
+        let referenced = emitter.new_label();
+        let unreferenced = emitter.new_label();
+        emitter.emit(Instruction::Simple(ICONST_0));
+        emitter.emit_branch(IFEQ, referenced, int_locals);
+        // Place the unreferenced label with both fewer locals and a non-empty stack
+        // at the same PC as the referenced label; label-bound filtering must drop it.
+        emitter.place_label_with_frame(referenced, int_locals);
+        let after_ref = emitter.stack_snapshot();
+        emitter.stack.push(
+            StackValue::Primitive(StackTy::Int),
+            InstructionAnchor(emitter.instructions.len()),
+        );
+        emitter.place_label_with_frame(unreferenced, FrameLocalsId::EMPTY);
+        emitter.restore_stack(after_ref);
+        emitter.emit(Instruction::Simple(RETURN));
+
+        let assembled = emitter.finish(&sema_locals, FrameLocalsId::EMPTY);
+        let stack_map = assembled.stack_map.expect("expected stack map");
+        assert_eq!(stack_map.frames.len(), 1);
+        assert!(stack_map.frames[0].stack.is_empty());
+        assert_eq!(
+            stack_map.locals_table[stack_map.frames[0].locals.0],
+            vec![VerificationType::Integer]
         );
     }
 

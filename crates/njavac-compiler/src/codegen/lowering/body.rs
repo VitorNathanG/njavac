@@ -1,7 +1,6 @@
 use crate::ast::{BinOp, ExprId, ExprKind, Name, PrimitiveType, Stmt, StmtKind};
-use crate::sema::{ArgumentConversion, Conversion};
+use crate::sema::{ArgumentConversion, Conversion, PrimitiveConstant};
 
-use super::super::constant::*;
 use super::super::instruction::*;
 use super::super::ops::*;
 use super::super::stack::{StackTy, StackValue};
@@ -9,38 +8,46 @@ use super::{Gen, invocation_opcode, stack_value, stack_value_or_void};
 
 impl Gen<'_> {
     /// Emit one statement. Each statement starts with an empty operand stack; a
-    /// leaf statement gets a LineNumberTable entry at its first instruction, while
-    /// an `if` places its own entries (condition, then each nested statement).
+    /// leaf statement gets a LineNumberTable entry at its first instruction,
+    /// while an `if` marks its condition line only when runtime condition code is
+    /// emitted. Uninitialized local declarations emit no bytecode and no line.
     pub(super) fn gen_stmt(&mut self, stmt: &Stmt) {
         self.emitter.assert_stack_empty();
         self.install_stmt_entry(stmt.span);
-        if let StmtKind::If {
-            cond,
-            then_branch,
-            else_branch,
-        } = &stmt.kind
-        {
-            self.gen_if(
-                stmt.span,
-                stmt.line,
-                *cond,
-                &then_branch.stmts,
-                else_branch.as_ref().map(|body| body.stmts.as_slice()),
-            );
-        } else {
-            self.mark_line(stmt.line);
-            match &stmt.kind {
-                StmtKind::LocalDecl { name, init, .. } => {
-                    if let Some(init) = init {
-                        self.store_to(stmt.span, name, *init);
-                    }
-                }
-                StmtKind::Assign { name, value } => self.store_to(stmt.span, name, *value),
-                StmtKind::CompoundAssign { name, op, value } => {
-                    self.gen_compound(stmt.span, name, *op, *value)
-                }
-                StmtKind::Expr(expr) => self.gen_expr_stmt(*expr),
-                StmtKind::If { .. } => unreachable!("handled above"),
+        match &stmt.kind {
+            StmtKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                self.gen_if(
+                    stmt.span,
+                    stmt.line,
+                    *cond,
+                    &then_branch.stmts,
+                    else_branch.as_ref().map(|body| body.stmts.as_slice()),
+                );
+            }
+            StmtKind::LocalDecl { init: None, .. } => {}
+            StmtKind::LocalDecl {
+                name,
+                init: Some(init),
+                ..
+            } => {
+                self.mark_line(stmt.line);
+                self.store_to(stmt.span, name, *init);
+            }
+            StmtKind::Assign { name, value } => {
+                self.mark_line(stmt.line);
+                self.store_to(stmt.span, name, *value);
+            }
+            StmtKind::CompoundAssign { name, op, value } => {
+                self.mark_line(stmt.line);
+                self.gen_compound(stmt.span, name, *op, *value);
+            }
+            StmtKind::Expr(expr) => {
+                self.mark_line(stmt.line);
+                self.gen_expr_stmt(*expr);
             }
         }
         self.install_stmt_exit(stmt.span);
@@ -101,7 +108,7 @@ impl Gen<'_> {
         let slot = self.info.slot(name);
         let conversion = self.info.assignment_conversion(span);
         assert_eq!(conversion.target(), target);
-        self.gen_assignment_value(value, conversion);
+        self.gen_converted_operand(value, conversion);
         self.emit_store(slot, target);
     }
 
@@ -113,14 +120,13 @@ impl Gen<'_> {
         let facts = self.info.compound_assignment(span);
         let p = facts.promoted_type();
 
-        // iinc fast path: an `int` target, `+=`/`-=`, an int-family constant delta
-        // that keeps the expression in `int`, and a slot/delta that fits.
+        // `iinc` / `wide iinc` fast path for `int` additive constant deltas.
         if target == PrimitiveType::Int
             && matches!(op, BinOp::Add | BinOp::Sub)
             && p == PrimitiveType::Int
-            && let Some(c) = fold(self.info, self.exprs, value)
+            && let Some(c) = self.info.expr_constant(value)
         {
-            let k = to_i32(c);
+            let k = c.to_i32();
             let delta = if op == BinOp::Add {
                 k
             } else {
@@ -132,23 +138,12 @@ impl Gen<'_> {
                     delta: delta as i8,
                 });
                 return;
-            } else if (-32768..=32767).contains(&delta) {
+            }
+            if (-32768..=32767).contains(&delta) {
                 self.emitter.emit(Instruction::WideIinc {
                     slot,
                     delta: delta as i16,
                 });
-                return;
-            } else {
-                // Constant delta overflowing iinc_w: javac emits the POSITIVE
-                // magnitude and chooses the operator by the delta's sign, so
-                // `x -= -32768` becomes `iload; ldc 32768; iadd; istore` (not
-                // `sipush -32768; isub`) and `x += -40000` becomes `… isub`.
-                // (This also lets `+= n` and `-= -n` share one pool entry.)
-                self.emit_load(slot, PrimitiveType::Int);
-                let (mag, add) = int_delta_magnitude(delta);
-                self.emit_int_const(mag);
-                self.emit_op(if add { IADD } else { ISUB });
-                self.emit_store(slot, PrimitiveType::Int);
                 return;
             }
         }
@@ -160,15 +155,6 @@ impl Gen<'_> {
         if op.is_shift() {
             self.gen_shift_distance(value, facts.right());
             self.emit_shift(p, op);
-        } else if let Some(delta) = int_additive_const_delta(self.info, self.exprs, op, p, value) {
-            // javac normalizes an additive *constant* on an int-family target to a
-            // non-negative magnitude, choosing the operator by the delta's sign — so
-            // `char v -= -100` is `bipush 100; iadd` (then i2c), never `bipush -100;
-            // isub`. Same split as the iinc-overflow path above; int-family only
-            // (a `long`/`float`/`double` target keeps the raw `lsub`/`dsub`/`fsub`).
-            let (mag, add) = int_delta_magnitude(delta);
-            self.emit_int_const(mag);
-            self.emit_op(if add { IADD } else { ISUB });
         } else {
             self.gen_converted_operand(value, facts.right());
             self.emit_binop(p, op);
@@ -179,34 +165,12 @@ impl Gen<'_> {
 
     // -------- expression values --------
 
-    /// Emit `value` coerced to `target` (assignment / initializer context): a
-    /// constant is folded straight to a `target`-typed constant (no conversion
-    /// opcode); a non-constant is emitted then widened.
-    fn gen_assignment_value(&mut self, value: ExprId, conversion: Conversion) {
-        let target = conversion.target();
-        if target == PrimitiveType::Boolean && conversion.source() == PrimitiveType::Boolean {
-            self.gen_bool_value(value);
-            return;
-        }
-        if let Some(c) = fold(self.info, self.exprs, value) {
-            self.load_const(const_convert(c, target), target);
-        } else {
-            self.gen_nonconst(value);
-            self.emit_conversion(conversion);
-        }
-    }
-
     /// Emit `expr` leaving its attributed natural-typed value on the stack.
     pub(super) fn gen_value(&mut self, expr: ExprId) {
-        // Value-mode parentheses are transparent. Handle them before the
-        // primitive-only path so a parenthesized String literal keeps its class
-        // type instead of being projected to `PrimitiveType`.
         if let ExprKind::Paren(inner) = &self.exprs[expr] {
             self.gen_value(*inner);
             return;
         }
-        // A string literal is the one non-numeric value form (only ever a
-        // `println` argument); it loads via `ldc` of a `String` constant.
         if let ExprKind::StringLit(s) = &self.exprs[expr] {
             let idx = self.cp.string(s);
             self.emit_ldc(
@@ -215,25 +179,34 @@ impl Gen<'_> {
             );
             return;
         }
-        if let Some(c) = fold(self.info, self.exprs, expr) {
-            let t = self.info.expr_type(expr);
-            let primitive = t.primitive();
-            self.load_const(const_convert(c, primitive), primitive);
-        } else {
-            self.gen_nonconst(expr);
-        }
+        let primitive = self.info.expr_type(expr).primitive();
+        self.gen_primitive(expr, primitive, None);
     }
 
     /// Emit an expression through the conversion selected by attribution. A
-    /// constant is loaded directly in the target type; runtime values retain the
-    /// lowering-owned JVM conversion sequence.
+    /// constant or code-free boolean is loaded directly in the target type;
+    /// runtime values emit the lowering-owned JVM conversion sequence.
     pub(super) fn gen_converted_operand(&mut self, expr: ExprId, conversion: Conversion) {
-        let target = conversion.target();
-        if let Some(c) = fold(self.info, self.exprs, expr) {
-            self.load_const(const_convert(c, target), target);
+        self.gen_primitive(expr, conversion.target(), Some(conversion));
+    }
+
+    fn gen_primitive(
+        &mut self,
+        expr: ExprId,
+        target: PrimitiveType,
+        conversion: Option<Conversion>,
+    ) {
+        if let Some(c) = self.info.expr_constant(expr) {
+            self.load_const(c.convert(target));
+        } else if target == PrimitiveType::Boolean
+            && let Some(value) = self.info.boolean_flow(expr).code_free()
+        {
+            self.load_const(PrimitiveConstant::Boolean(value));
         } else {
             self.gen_nonconst(expr);
-            self.emit_conversion(conversion);
+            if let Some(conversion) = conversion {
+                self.emit_conversion(conversion);
+            }
         }
     }
 
@@ -270,13 +243,11 @@ impl Gen<'_> {
         }
     }
 
-    /// Emit a shift *distance* (a shift's right operand), which the JVM always
-    /// consumes as an `int`. javac narrows a *constant* distance to an int constant at
-    /// compile time (`x << 40L` → `bipush 40`, not `ldc2_w 40l; l2i`); only a
-    /// non-constant `long` distance keeps the runtime `l2i`.
+    /// Emit a shift distance (always consumed as `int` by the JVM). Constant
+    /// distances narrow at compile time; runtime `long` distances emit `l2i`.
     fn gen_shift_distance(&mut self, right: ExprId, conversion: Conversion) {
-        if let Some(c) = fold(self.info, self.exprs, right) {
-            self.emit_int_const(to_i32(c)); // (int) narrowing of the constant
+        if let Some(c) = self.info.expr_constant(right) {
+            self.emit_int_const(c.to_i32());
         } else {
             self.gen_converted_operand(right, conversion);
             if conversion.target().stack() == StackTy::Long {
@@ -288,14 +259,6 @@ impl Gen<'_> {
     fn gen_binary(&mut self, expr: ExprId, op: BinOp, left: ExprId, right: ExprId) {
         let facts = self.info.binary(expr);
         let p = facts.promoted_type();
-
-        // `&`/`|`/`^` on two booleans: int opcode, boolean result.
-        if matches!(op, BinOp::And | BinOp::Or | BinOp::Xor) && p == PrimitiveType::Boolean {
-            self.gen_converted_operand(left, facts.left());
-            self.gen_converted_operand(right, facts.right());
-            self.emit_binop(PrimitiveType::Int, op);
-            return;
-        }
 
         if op.is_shift() {
             self.gen_converted_operand(left, facts.left());

@@ -11,5 +11,8 @@ mod modified_utf8;
 mod pool;
 mod writer;
 
-pub use model::{Attribute, ClassFile, CodeAttribute, Method, StackFrame, VerificationType};
+pub use model::{
+    Attribute, ClassFile, CodeAttribute, LocalsId, Method, StackFrame, StackMapTable,
+    VerificationType,
+};
 pub use pool::ConstantPool;

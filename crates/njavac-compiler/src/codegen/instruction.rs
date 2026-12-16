@@ -375,18 +375,6 @@ impl Instruction {
             Instruction::WideIinc { .. } => 6,
         }
     }
-
-    pub(super) fn is_goto(self) -> bool {
-        matches!(self, Instruction::Branch { opcode: GOTO, .. })
-    }
-
-    pub(super) fn is_cond_branch(self) -> bool {
-        matches!(self, Instruction::Branch { opcode, .. } if is_cond_branch_opcode(opcode))
-    }
-
-    pub(super) fn is_return(self) -> bool {
-        matches!(self, Instruction::Simple(RETURN))
-    }
 }
 
 pub(super) fn is_cond_branch_opcode(opcode: u8) -> bool {
@@ -394,8 +382,7 @@ pub(super) fn is_cond_branch_opcode(opcode: u8) -> bool {
 }
 
 /// Invert one JVM conditional branch. Fat branch encoding uses the inverse to
-/// skip its following `goto_w`; lowering uses the same table for source-level
-/// condition polarity.
+/// skip its following `goto_w`.
 pub(super) fn negate_conditional(opcode: u8) -> u8 {
     match opcode {
         IFEQ => IFNE,

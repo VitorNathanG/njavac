@@ -3,7 +3,7 @@ use crate::ast::{BinOp, CmpOp, ExprArena, ExprId, ExprKind, LogOp, PrimitiveType
 /// One primitive constant recognized during semantic analysis. Floating values
 /// use bits so NaN and signed zero remain stable, comparable facts.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum PrimitiveConstant {
+pub(crate) enum PrimitiveConstant {
     Int(i32),
     Long(i64),
     Float(u32),
@@ -30,6 +30,25 @@ impl PrimitiveConstant {
             NumericConst::Double(value) => Self::Double(value.to_bits()),
         }
     }
+
+    pub(crate) fn to_i32(self) -> i32 {
+        self.numeric().expect("expected numeric constant").to_i32()
+    }
+
+    pub(crate) fn convert(self, ty: PrimitiveType) -> Self {
+        match (self, ty) {
+            (Self::Boolean(value), PrimitiveType::Boolean) => Self::Boolean(value),
+            (Self::Boolean(_), _) | (_, PrimitiveType::Boolean) => {
+                panic!("invalid constant conversion between boolean and numeric types")
+            }
+            _ => Self::from_numeric(
+                self.numeric()
+                    .expect("numeric constant checked above")
+                    .cast(ty)
+                    .expect("numeric target checked above"),
+            ),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -39,66 +58,77 @@ pub(super) enum ConstantFact {
     Value(PrimitiveConstant),
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct BooleanFlow {
-    pub when_true: bool,
-    pub when_false: bool,
+/// Static boolean outcome and code-free classification for one expression.
+/// `CodeFree(v)` guarantees the expression yields `v` with zero runtime
+/// instructions and zero exceptions; `Always(v)` guarantees outcome `v` after
+/// evaluating runtime subexpressions; `Dynamic` can yield either outcome.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum BooleanFlow {
+    Dynamic,
+    Always(bool),
+    CodeFree(bool),
 }
 
 impl BooleanFlow {
-    const BOTH: Self = Self {
-        when_true: true,
-        when_false: true,
-    };
+    pub(crate) fn when_true(self) -> bool {
+        !matches!(self, Self::Always(false) | Self::CodeFree(false))
+    }
 
-    fn exact(value: bool) -> Self {
-        Self {
-            when_true: value,
-            when_false: !value,
+    pub(crate) fn when_false(self) -> bool {
+        !matches!(self, Self::Always(true) | Self::CodeFree(true))
+    }
+
+    pub(crate) fn code_free(self) -> Option<bool> {
+        match self {
+            Self::CodeFree(value) => Some(value),
+            Self::Dynamic | Self::Always(_) => None,
         }
     }
 
     fn negate(self) -> Self {
-        Self {
-            when_true: self.when_false,
-            when_false: self.when_true,
+        match self {
+            Self::Dynamic => Self::Dynamic,
+            Self::Always(value) => Self::Always(!value),
+            Self::CodeFree(value) => Self::CodeFree(!value),
         }
     }
 }
 
-/// Compute the outcomes that semantic definite-assignment flow must consider.
-/// `&&` and `||` propagate impossible outcomes structurally, while ordinary
-/// boolean `&`/`|`/`^` affect flow only when the complete expression is constant.
-/// `DefiniteShortCircuitPaths.java` pins the short-circuit cells; the negative
-/// semantic controls pin that javac does not infer an impossible outcome from
-/// `false & runtime` or `true | runtime`.
-pub(super) fn boolean_flow(
+/// Compute boolean outcome reachability and code-free status from the
+/// expression's own constant fact and its immediate children's attributed flows.
+/// `&&` and `||` propagate impossible outcomes structurally while keeping
+/// runtime prefixes such as `(1 / 0 == 0) && false` non-code-free (`Always`).
+pub(super) fn eval_boolean_flow(
     exprs: &ExprArena,
     expr: ExprId,
-    constant: &impl Fn(ExprId) -> Option<PrimitiveConstant>,
+    constant: Option<PrimitiveConstant>,
+    child_flow: &impl Fn(ExprId) -> BooleanFlow,
 ) -> BooleanFlow {
-    if let Some(PrimitiveConstant::Boolean(value)) = constant(expr) {
-        return BooleanFlow::exact(value);
+    if let Some(PrimitiveConstant::Boolean(value)) = constant {
+        return BooleanFlow::CodeFree(value);
     }
     match &exprs[expr] {
-        ExprKind::Not(inner) => boolean_flow(exprs, *inner, constant).negate(),
-        ExprKind::Paren(inner) => boolean_flow(exprs, *inner, constant),
-        ExprKind::Cast { ty, expr } if ty.is_boolean() => boolean_flow(exprs, *expr, constant),
+        ExprKind::Not(inner) => child_flow(*inner).negate(),
+        ExprKind::Paren(inner) => child_flow(*inner),
+        ExprKind::Cast { ty, expr } if ty.is_boolean() => child_flow(*expr),
         ExprKind::Logical { op, left, right } => {
-            let left = boolean_flow(exprs, *left, constant);
-            let right = boolean_flow(exprs, *right, constant);
-            match op {
-                LogOp::And => BooleanFlow {
-                    when_true: left.when_true && right.when_true,
-                    when_false: left.when_false || (left.when_true && right.when_false),
-                },
-                LogOp::Or => BooleanFlow {
-                    when_true: left.when_true || (left.when_false && right.when_true),
-                    when_false: left.when_false && right.when_false,
-                },
+            let short = matches!(op, LogOp::Or);
+            match (child_flow(*left), child_flow(*right)) {
+                (BooleanFlow::CodeFree(v), _) if v == short => BooleanFlow::CodeFree(short),
+                (BooleanFlow::CodeFree(_), right) => right,
+                (BooleanFlow::Always(v), _) if v == short => BooleanFlow::Always(short),
+                (BooleanFlow::Always(_), BooleanFlow::CodeFree(v) | BooleanFlow::Always(v)) => {
+                    BooleanFlow::Always(v)
+                }
+                (BooleanFlow::Dynamic, BooleanFlow::CodeFree(v) | BooleanFlow::Always(v))
+                    if v == short =>
+                {
+                    BooleanFlow::Always(short)
+                }
+                (BooleanFlow::Always(_) | BooleanFlow::Dynamic, _) => BooleanFlow::Dynamic,
             }
         }
-        _ => BooleanFlow::BOTH,
+        _ => BooleanFlow::Dynamic,
     }
 }
 
@@ -202,11 +232,11 @@ pub(super) fn eval_constant(
     })
 }
 
-/// Numeric constant evaluation used by attribution-time constant comparisons and
-/// boolean outcome flow. Integral division or remainder by zero is unavailable
+/// Numeric constant evaluation shared by semantic attribution and codegen
+/// constant folding. Integral division or remainder by zero is unavailable
 /// rather than evaluated because it completes abruptly at runtime.
 #[derive(Clone, Copy)]
-pub(super) enum NumericConst {
+enum NumericConst {
     Int(i32),
     Long(i64),
     Float(f32),
@@ -295,9 +325,7 @@ fn compare_values<T: PartialOrd>(op: CmpOp, left: T, right: T) -> bool {
 
 fn eval_numeric_binary(op: BinOp, left: NumericConst, right: NumericConst) -> Option<NumericConst> {
     if op.is_shift() {
-        // Current lowering neither folds this form nor treats it as constant for
-        // assignment narrowing or definite-assignment flow. The int-distance
-        // control remains constant. Compiler semantic regressions cover both.
+        // Unsigned right shift of a `long` by a `long` distance stays non-constant.
         if op == BinOp::UShr
             && matches!(left, NumericConst::Long(_))
             && matches!(right, NumericConst::Long(_))
@@ -416,5 +444,119 @@ mod tests {
 
         assert_eq!(value, Some(PrimitiveConstant::Int(9)));
         assert_eq!(queries.get(), 2);
+    }
+
+    #[test]
+    fn boolean_flow_composes_code_free_always_and_dynamic_children() {
+        use crate::ast::Type;
+
+        let mut exprs = ExprArena::default();
+        let left = exprs.alloc(ExprKind::BoolLit(false));
+        let right = exprs.alloc(ExprKind::BoolLit(true));
+        let and_expr = exprs.alloc(ExprKind::Logical {
+            op: LogOp::And,
+            left,
+            right,
+        });
+        let or_expr = exprs.alloc(ExprKind::Logical {
+            op: LogOp::Or,
+            left,
+            right,
+        });
+        let not_expr = exprs.alloc(ExprKind::Not(left));
+        let paren_expr = exprs.alloc(ExprKind::Paren(left));
+        let bool_cast = exprs.alloc(ExprKind::Cast {
+            ty: Type::Primitive(PrimitiveType::Boolean),
+            expr: left,
+        });
+        let int_cast = exprs.alloc(ExprKind::Cast {
+            ty: Type::Primitive(PrimitiveType::Int),
+            expr: left,
+        });
+
+        let eval = |expr, l, r| {
+            eval_boolean_flow(&exprs, expr, None, &|child| {
+                if child == left {
+                    l
+                } else if child == right {
+                    r
+                } else {
+                    panic!("unexpected child query")
+                }
+            })
+        };
+
+        for constant in [false, true] {
+            assert_eq!(
+                eval_boolean_flow(
+                    &exprs,
+                    and_expr,
+                    Some(PrimitiveConstant::Boolean(constant)),
+                    &|_| panic!("constant should not query children")
+                ),
+                BooleanFlow::CodeFree(constant),
+            );
+        }
+        assert_eq!(
+            eval(int_cast, BooleanFlow::CodeFree(true), BooleanFlow::Dynamic),
+            BooleanFlow::Dynamic,
+        );
+
+        let all = [
+            BooleanFlow::CodeFree(false),
+            BooleanFlow::CodeFree(true),
+            BooleanFlow::Always(false),
+            BooleanFlow::Always(true),
+            BooleanFlow::Dynamic,
+        ];
+        let semantics = |flow: BooleanFlow| -> (bool, bool, bool) {
+            match flow {
+                BooleanFlow::CodeFree(false) => (true, false, true),
+                BooleanFlow::CodeFree(true) => (true, true, false),
+                BooleanFlow::Always(false) => (false, false, true),
+                BooleanFlow::Always(true) => (false, true, false),
+                BooleanFlow::Dynamic => (false, true, true),
+            }
+        };
+        let from_semantics =
+            |(code_free, can_true, can_false): (bool, bool, bool)| match (can_true, can_false) {
+                (true, true) => {
+                    assert!(!code_free);
+                    BooleanFlow::Dynamic
+                }
+                (true, false) if code_free => BooleanFlow::CodeFree(true),
+                (false, true) if code_free => BooleanFlow::CodeFree(false),
+                (true, false) => BooleanFlow::Always(true),
+                (false, true) => BooleanFlow::Always(false),
+                (false, false) => unreachable!("impossible boolean flow"),
+            };
+
+        for flow in all {
+            let (cf, ct, cfal) = semantics(flow);
+            let expected_code_free = cf.then_some(ct);
+            assert_eq!(flow.code_free(), expected_code_free);
+            assert_eq!(flow.when_true(), ct);
+            assert_eq!(flow.when_false(), cfal);
+            assert_eq!(
+                eval(not_expr, flow, BooleanFlow::Dynamic),
+                from_semantics((cf, cfal, ct))
+            );
+            assert_eq!(eval(paren_expr, flow, BooleanFlow::Dynamic), flow);
+            assert_eq!(eval(bool_cast, flow, BooleanFlow::Dynamic), flow);
+        }
+
+        for l in all {
+            let (l_cf, l_t, l_f) = semantics(l);
+            for r in all {
+                let (r_cf, r_t, r_f) = semantics(r);
+                let expected_and =
+                    from_semantics((l_cf && (!l_t || r_cf), l_t && r_t, l_f || (l_t && r_f)));
+                assert_eq!(eval(and_expr, l, r), expected_and, "And({l:?}, {r:?})");
+
+                let expected_or =
+                    from_semantics((l_cf && (!l_f || r_cf), l_t || (l_f && r_t), l_f && r_f));
+                assert_eq!(eval(or_expr, l, r), expected_or, "Or({l:?}, {r:?})");
+            }
+        }
     }
 }

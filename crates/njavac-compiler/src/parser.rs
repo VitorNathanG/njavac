@@ -144,7 +144,6 @@ impl Parser {
         while !matches!(self.peek(), TokenKind::RBrace) {
             methods.push(self.method()?);
         }
-        let close_line = self.line();
         self.expect(&TokenKind::RBrace)?;
 
         let span = start.join(self.previous_span());
@@ -154,7 +153,6 @@ impl Parser {
             name_span,
             super_class: JAVA_LANG_OBJECT.to_owned(),
             line,
-            close_line,
             methods,
         })
     }

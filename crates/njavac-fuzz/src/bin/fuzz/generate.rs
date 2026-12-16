@@ -1,6 +1,7 @@
 mod boundary;
 mod expression;
 mod line_terminators;
+mod live_stack;
 mod long_branch;
 mod narrowing;
 pub(super) mod obligation;
@@ -16,6 +17,7 @@ pub(super) fn scheduled(index: u64) -> Option<Prog> {
         .or_else(|| zero_divisor::scheduled(index))
         .or_else(|| narrowing::scheduled(index))
         .or_else(|| unsupported::scheduled(index))
+        .or_else(|| live_stack::scheduled(index))
 }
 
 // SplitMix64 is deterministic, seeded, dependency-free, and rung-invariant.
@@ -132,10 +134,7 @@ mod tests {
             scheduled(8).unwrap().kind,
             CaseKind::UnsupportedBranchLocalDeclaration
         );
-        assert_eq!(
-            scheduled(9).unwrap().kind,
-            CaseKind::UnsupportedLiveStackBoolean
-        );
+        assert_eq!(scheduled(9).unwrap().kind, CaseKind::LiveStackBoolean);
         assert!(scheduled(10).is_none());
         for index in 0..6 {
             assert_eq!(
@@ -163,9 +162,7 @@ mod tests {
         );
         assert_eq!(
             scheduled(9).unwrap().policy(),
-            CasePolicy::ExpectedUnsupported {
-                code: njavac::diagnostic::DiagnosticCode::UnsupportedCodegen
-            }
+            CasePolicy::CurrentAcceptance
         );
         assert_eq!(CaseKind::Random.policy(), CasePolicy::CurrentAcceptance);
     }

@@ -662,7 +662,7 @@ pub(super) enum CaseKind {
     ImplicitNarrowingRange,
     UnsupportedWhile,
     UnsupportedBranchLocalDeclaration,
-    UnsupportedLiveStackBoolean,
+    LiveStackBoolean,
     SemanticObligation,
 }
 
@@ -766,7 +766,7 @@ impl CaseKind {
             CaseKind::ImplicitNarrowingRange => "implicit-narrowing-range",
             CaseKind::UnsupportedWhile => "unsupported-while",
             CaseKind::UnsupportedBranchLocalDeclaration => "unsupported-branch-local-declaration",
-            CaseKind::UnsupportedLiveStackBoolean => "unsupported-live-stack-boolean",
+            CaseKind::LiveStackBoolean => "live-stack-boolean",
             CaseKind::SemanticObligation => "semantic-obligation",
         }
     }
@@ -780,6 +780,7 @@ impl CaseKind {
             | CaseKind::MixedLineTerminators
             | CaseKind::IntegralZeroLiteral
             | CaseKind::IntegralZeroLocal
+            | CaseKind::LiveStackBoolean
             | CaseKind::SemanticObligation => CasePolicy::CurrentAcceptance,
             CaseKind::ImplicitNarrowingRange => CasePolicy::ReferenceNegative {
                 code: DiagnosticCode::SemanticError,
@@ -789,9 +790,6 @@ impl CaseKind {
             },
             CaseKind::UnsupportedBranchLocalDeclaration => CasePolicy::ExpectedUnsupported {
                 code: DiagnosticCode::UnsupportedSemantic,
-            },
-            CaseKind::UnsupportedLiveStackBoolean => CasePolicy::ExpectedUnsupported {
-                code: DiagnosticCode::UnsupportedCodegen,
             },
         }
     }

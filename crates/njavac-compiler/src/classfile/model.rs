@@ -1,11 +1,10 @@
-/// A `verification_type_info` in a StackMapTable frame — the verifier's view of
-/// one local or stack slot. The four small integral types
-/// (`boolean`/`byte`/`char`/`short`/`int`) all map to `Integer`; `Top` preserves an
-/// interior physical slot for an uninitialized local. `Object` carries the
-/// referenced class's internal name, resolved to its constant-pool `Class` index
-/// when the frame is serialized. A `Long`/`Double` is a **single** entry even
-/// though it occupies two JVM slots.
-#[derive(Clone, PartialEq, Eq, Debug)]
+/// A `verification_type_info` in a StackMapTable frame: the verifier's view of
+/// one local or stack slot. The small integral types (`boolean`, `byte`, `char`,
+/// `short`, `int`) map to `Integer`; `Top` preserves an interior physical slot
+/// for an uninitialized local. `Object` carries the referenced class's internal
+/// name, resolved to its constant-pool `Class` index during serialization. A
+/// `Long` or `Double` is a single entry even though it occupies two JVM slots.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum VerificationType {
     Top,            // tag 0
     Integer,        // tag 1
@@ -15,26 +14,34 @@ pub enum VerificationType {
     Object(String), // tag 7 + u2 Class index
 }
 
-/// One stack-map point: the full verifier state (locals + operand stack) at a
-/// branch target, keyed by its absolute bytecode offset. Codegen produces these
-/// as complete snapshots in increasing-offset order; the serializer derives each
-/// frame's `offset_delta` (with javac's −1 inter-frame bias) and picks the
-/// smallest frame form relative to the previous frame's state.
+/// Typed index into a method's deduplicated `StackMapTable` locals table.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct LocalsId(pub usize);
+
+/// One stack-map point: the verifier state (deduplicated locals index plus
+/// operand stack) at a branch target, keyed by its absolute bytecode offset.
+/// Codegen produces these in strictly increasing offset order; serialization
+/// derives each JVMS `offset_delta` and selects the compact frame form relative
+/// to the previous frame's state.
 pub struct StackFrame {
     pub offset: u16,
-    pub locals: Vec<VerificationType>,
+    pub locals: LocalsId,
     pub stack: Vec<VerificationType>,
 }
 
-/// One owned class-file attribute. Vector order is serialization order and also
-/// drives phase-2 constant interning.
+/// Complete verifier stack-map metadata for one method with at least one live
+/// branch target.
+pub struct StackMapTable {
+    pub locals_table: Vec<Vec<VerificationType>>,
+    pub entry_locals: LocalsId,
+    pub frames: Vec<StackFrame>,
+}
+
+/// One owned class-file attribute. Vector order is serialization order.
 pub enum Attribute {
     Code(CodeAttribute),
     LineNumberTable(Vec<(u16, u16)>),
-    StackMapTable {
-        entry_locals: Vec<VerificationType>,
-        frames: Vec<StackFrame>,
-    },
+    StackMapTable(StackMapTable),
     SourceFile(String),
 }
 
@@ -54,15 +61,15 @@ impl CodeAttribute {
         max_locals: u16,
         code: Vec<u8>,
         line_numbers: Vec<(u16, u16)>,
-        entry_locals: Vec<VerificationType>,
-        stack_frames: Vec<StackFrame>,
+        stack_map: Option<StackMapTable>,
     ) -> Self {
         let mut attributes = vec![Attribute::LineNumberTable(line_numbers)];
-        if !stack_frames.is_empty() {
-            attributes.push(Attribute::StackMapTable {
-                entry_locals,
-                frames: stack_frames,
-            });
+        if let Some(stack_map) = stack_map {
+            assert!(
+                !stack_map.frames.is_empty(),
+                "StackMapTable must contain at least one frame"
+            );
+            attributes.push(Attribute::StackMapTable(stack_map));
         }
         CodeAttribute {
             max_stack,

@@ -10,8 +10,7 @@
 //!
 //! Expressions live in a compilation-unit-owned arena and refer to children by
 //! stable `ExprId`. Every statement carries the 1-based source line it starts on
-//! (plus the class carries the line of its closing brace) so codegen can build
-//! the LineNumberTable from source positions.
+//! so codegen can build the LineNumberTable from source positions.
 
 use std::borrow::Cow;
 
@@ -46,8 +45,6 @@ pub struct Class {
     pub super_class: String,
     /// Source line of the class declaration (used for the `<init>` line entry).
     pub line: u16,
-    /// Source line of the class's closing brace.
-    pub close_line: u16,
     pub methods: Vec<Method>,
 }
 
@@ -251,7 +248,8 @@ pub enum StmtKind {
     /// `if (cond) <then> [else <else>]`. Each branch is the block (or single
     /// statement) it guards. `else if` is just an `If` nested as the sole
     /// statement of `else_branch`. The enclosing `Stmt`'s line is the condition's
-    /// source position; codegen marks it pending for the next emitted instruction.
+    /// source position; codegen marks it pending only when the condition emits
+    /// runtime code.
     If {
         cond: ExprId,
         then_branch: BranchBody,
@@ -326,14 +324,13 @@ pub enum ExprKind {
     /// One dotted-name selection used structurally in a call target. Sema resolves
     /// the complete chain; this is not yet a general field-access value.
     Select { qualifier: ExprId, name: Name },
-    /// Unary minus, e.g. `-x`. A literal operand is constant-folded by codegen.
+    /// Unary minus, e.g. `-x`. Constant operands fold during semantic analysis.
     Neg(ExprId),
     /// Unary bitwise complement `~x` (int/long).
     BitNot(ExprId),
     /// Logical negation `!x` (boolean).
     Not(ExprId),
-    /// A parenthesized expression. Grouping is semantically transparent, but the
-    /// syntax can affect the boolean lowering shape and must survive parsing.
+    /// A parenthesized expression, preserved in the AST as parsed grouping.
     Paren(ExprId),
     /// An explicit primitive cast `(Type) expr`.
     Cast { ty: Type, expr: ExprId },

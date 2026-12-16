@@ -7,9 +7,9 @@ use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::span::Span;
 
-use super::constants::{ConstantFact, PrimitiveConstant, boolean_flow};
+use super::constants::{BooleanFlow, ConstantFact, PrimitiveConstant};
 use super::{
-    ExpressionAttribution, FrameLocal, LocalId, LocalInfo, MethodInfo, ResolvedCall,
+    ExpressionAttribution, FrameLocal, FrameLocalsId, LocalId, LocalInfo, MethodInfo, ResolvedCall,
     StmtAttribution, StmtFrameLocals,
 };
 
@@ -31,8 +31,9 @@ pub(super) fn analyze_method(method: &Method, exprs: &ExprArena) -> CompileResul
         expr_types: Vec::with_capacity(exprs.len()),
         expr_attributions: Vec::with_capacity(exprs.len()),
         expr_constants: Vec::with_capacity(exprs.len()),
+        expr_boolean_flows: Vec::with_capacity(exprs.len()),
         calls: Vec::new(),
-        current_frame_locals: 0,
+        current_frame_locals: FrameLocalsId::EMPTY,
         next_slot: 0,
         max_locals: 0,
     };
@@ -57,6 +58,8 @@ pub(super) fn analyze_method(method: &Method, exprs: &ExprArena) -> CompileResul
         expr_facts_base: analyzer.expr_facts_base,
         expr_types: analyzer.expr_types,
         expr_attributions: analyzer.expr_attributions,
+        expr_constants: analyzer.expr_constants,
+        expr_boolean_flows: analyzer.expr_boolean_flows,
         calls: analyzer.calls,
         max_locals: analyzer.max_locals,
     })
@@ -79,11 +82,12 @@ struct MethodAnalyzer {
     reachable: bool,
     /// Arena of immutable snapshots, extended only when `assigned` changes.
     frame_locals: Vec<Vec<FrameLocal>>,
-    current_frame_locals: usize,
+    current_frame_locals: FrameLocalsId,
     expr_facts_base: Option<usize>,
     expr_types: Vec<Option<Type>>,
     expr_attributions: Vec<ExpressionAttribution>,
     expr_constants: Vec<ConstantFact>,
+    expr_boolean_flows: Vec<Option<BooleanFlow>>,
     calls: Vec<(crate::ast::ExprId, ResolvedCall)>,
     next_slot: u16,
     max_locals: u16,
@@ -93,7 +97,7 @@ struct MethodAnalyzer {
 struct FlowState {
     assigned: FxHashSet<LocalId>,
     reachable: bool,
-    frame_locals: usize,
+    frame_locals: FrameLocalsId,
 }
 
 fn frame_local(ty: &Type) -> FrameLocal {
@@ -111,21 +115,31 @@ fn frame_local(ty: &Type) -> FrameLocal {
 }
 
 impl MethodAnalyzer {
-    fn attributed_constant(&self, expr: crate::ast::ExprId) -> Option<PrimitiveConstant> {
+    fn expr_fact_index(&self, expr: crate::ast::ExprId) -> usize {
         let base = self
             .expr_facts_base
-            .expect("method has no attributed expression constants");
-        let index = expr
-            .index()
+            .expect("method has no attributed expression facts");
+        expr.index()
             .checked_sub(base)
-            .expect("constant expression belongs to a different method");
-        match self.expr_constants.get(index) {
+            .expect("expression belongs to a different method")
+    }
+
+    fn attributed_constant(&self, expr: crate::ast::ExprId) -> Option<PrimitiveConstant> {
+        match self.expr_constants.get(self.expr_fact_index(expr)) {
             Some(ConstantFact::Value(value)) => Some(*value),
             Some(ConstantFact::NonConstant) => None,
             Some(ConstantFact::Missing) | None => {
                 panic!("constant fact requested before attribution for {expr:?}")
             }
         }
+    }
+
+    fn attributed_boolean_flow(&self, expr: crate::ast::ExprId) -> BooleanFlow {
+        self.expr_boolean_flows
+            .get(self.expr_fact_index(expr))
+            .copied()
+            .flatten()
+            .unwrap_or_else(|| panic!("boolean flow requested before attribution for {expr:?}"))
     }
 
     fn flow_state(&self) -> FlowState {
@@ -269,7 +283,7 @@ impl MethodAnalyzer {
 
     fn refresh_frame_locals(&mut self) {
         self.frame_locals.push(self.build_frame_locals());
-        self.current_frame_locals = self.frame_locals.len() - 1;
+        self.current_frame_locals = FrameLocalsId(self.frame_locals.len() - 1);
     }
 
     fn mark_assigned(&mut self, id: LocalId) {
@@ -357,14 +371,14 @@ impl MethodAnalyzer {
                     ));
                 }
 
-                let outcomes = boolean_flow(exprs, *cond, &|expr| self.attributed_constant(expr));
+                let outcomes = self.attributed_boolean_flow(*cond);
                 let incoming = self.flow_state();
-                self.reachable = incoming.reachable && outcomes.when_true;
+                self.reachable = incoming.reachable && outcomes.when_true();
                 self.validate_branch(then_branch, exprs)?;
                 let then_flow = self.flow_state();
 
                 self.restore_flow(&incoming);
-                self.reachable = incoming.reachable && outcomes.when_false;
+                self.reachable = incoming.reachable && outcomes.when_false();
                 if let Some(else_branch) = else_branch {
                     self.validate_branch(else_branch, exprs)?;
                 }

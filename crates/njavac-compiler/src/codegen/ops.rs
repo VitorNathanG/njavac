@@ -98,8 +98,7 @@ pub(super) fn cross_conv_op(from: StackTy, to: StackTy) -> u8 {
 }
 
 /// Two-operand int comparison branch (`if_icmp*`). With `jump_when == false` the
-/// opcode is the *negation* of `op` (branch away when the comparison is false, as
-/// javac emits an `if` condition); with `true` it is `op` itself.
+/// opcode is the negation of `op`; with `true` it is `op` itself.
 pub(super) fn int_icmp_branch(op: CmpOp, jump_when: bool) -> u8 {
     use CmpOp::*;
     match (op, jump_when) {
@@ -139,47 +138,12 @@ pub(super) fn int_zero_branch(op: CmpOp, jump_when: bool) -> u8 {
     }
 }
 
-/// Involution over the twelve conditional-branch opcodes: the branch taken when
-/// the *negated* condition holds. Kept consistent with `int_icmp_branch`/
-/// `int_zero_branch` by `assert_negate_op_consistent` — this is the highest-blast-
-/// radius helper (a drift here silently breaks every comparison fixture), so it is
-/// derived and debug-checked rather than trusted.
-pub(super) fn negate_op(op: u8) -> u8 {
-    negate_conditional(op)
-}
-
-/// Debug guard: `negate_op` must invert both branch-opcode tables and be an
-/// involution, so replacing a `(op, false)` call with `negate_op((op, true))` is
-/// byte-neutral. Run once per `generate()` under `debug_assertions`.
-#[cfg(debug_assertions)]
-pub(super) fn assert_negate_op_consistent() {
-    use CmpOp::*;
-    for op in [Lt, Le, Gt, Ge, Eq, Ne] {
-        debug_assert_eq!(
-            negate_op(int_icmp_branch(op, true)),
-            int_icmp_branch(op, false)
-        );
-        debug_assert_eq!(
-            negate_op(int_zero_branch(op, true)),
-            int_zero_branch(op, false)
-        );
-        debug_assert_eq!(
-            negate_op(negate_op(int_icmp_branch(op, true))),
-            int_icmp_branch(op, true)
-        );
-        debug_assert_eq!(
-            negate_op(negate_op(int_zero_branch(op, true))),
-            int_zero_branch(op, true)
-        );
-    }
-}
-
 /// The `i2b`/`i2s`/`i2c` conversion when narrowing an int-computational value of
-/// sub-int type `cur` to `to`. The target opcode is emitted whenever the source
-/// and target sub-int types differ. Thus even widening `byte`->`short` emits
-/// `i2s`; `None` means only `cur == to`.
+/// type `cur` to `to`. Identity conversions and widening `byte` -> `short` need
+/// no instruction because a `byte` on the stack is already sign-extended into a
+/// valid `short` range.
 pub(super) fn subint_narrow_op(cur: PrimitiveType, to: PrimitiveType) -> Option<u8> {
-    if cur == to {
+    if cur == to || matches!((cur, to), (PrimitiveType::Byte, PrimitiveType::Short)) {
         return None;
     }
     match to {
@@ -187,5 +151,33 @@ pub(super) fn subint_narrow_op(cur: PrimitiveType, to: PrimitiveType) -> Option<
         PrimitiveType::Short => Some(I2S),
         PrimitiveType::Char => Some(I2C),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conditional_negation_inverts_branch_tables_and_is_involutive() {
+        use CmpOp::*;
+        for op in [Lt, Le, Gt, Ge, Eq, Ne] {
+            assert_eq!(
+                negate_conditional(int_icmp_branch(op, true)),
+                int_icmp_branch(op, false)
+            );
+            assert_eq!(
+                negate_conditional(int_zero_branch(op, true)),
+                int_zero_branch(op, false)
+            );
+            assert_eq!(
+                negate_conditional(negate_conditional(int_icmp_branch(op, true))),
+                int_icmp_branch(op, true)
+            );
+            assert_eq!(
+                negate_conditional(negate_conditional(int_zero_branch(op, true))),
+                int_zero_branch(op, true)
+            );
+        }
     }
 }

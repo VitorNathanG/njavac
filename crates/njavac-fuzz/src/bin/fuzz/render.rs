@@ -753,18 +753,6 @@ mod tests {
                 "}\n",
             )
         );
-        assert_eq!(
-            render(&generate::scheduled(9).unwrap()),
-            concat!(
-                "public class Fuzz0000009 {\n",
-                "    public static void main(String[] args) {\n",
-                "        int v0 = 1;\n",
-                "        int v1 = 2;\n",
-                "        System.out.println(v0 < v1);\n",
-                "    }\n",
-                "}\n",
-            )
-        );
     }
 
     #[test]

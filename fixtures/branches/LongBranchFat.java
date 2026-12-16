@@ -1,6 +1,7 @@
 // Regression: a +32768 conditional switches the complete method to fat branches.
-// Fat mode expands every conditional, retains redundant gotos, removes unreachable
-// gotos, and adds frames at synthetic conditional fallthrough targets.
+// Fat mode expands every conditional to an inverted jump plus goto_w, writes
+// wide goto_w jumps, and emits frames at synthetic conditional fallthrough
+// targets, including live-stack boolean materialization.
 public class LongBranchFat {
     public static void main(String[] args) {
         // 127 category-2 locals occupy slots 1 through 254.
@@ -302,5 +303,8 @@ public class LongBranchFat {
             v1++;
         }
         v1++;
+        System.out.println(v1 > 0);
+        System.out.println(v1 < 0);
+        System.out.println(v1 == 7);
     }
 }

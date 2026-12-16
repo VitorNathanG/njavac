@@ -83,7 +83,7 @@ Constant primitive subtrees fold with wrapping integer arithmetic, IEEE-754 floa
 
 ## Conditions and Boolean Materialization
 
-Comparisons, `!`, `&&`, and `||` work directly as `if` conditions and can be materialized into a `boolean` local when evaluation starts with an empty operand stack. Materializing a branch-valued boolean while another value is live on the operand stack (for example `System.out.println(a < b)` or `b & (a < b)`) is currently refused with `NJC1001`; enabling live-stack boolean materialization is scheduled in the cleanup queue in [Roadmap](ROADMAP.md). Constant-folded and plain local/literal booleans remain printable.
+Comparisons, `!`, `&&`, and `||` work directly as `if` conditions and materialize into `boolean` values both on an empty operand stack (such as local assignments) and over a live operand stack (such as `System.out.println(a < b)` or `b & (a < b)`).
 
 ## Comments, Line Numbers, and Size Limits
 
@@ -91,6 +91,6 @@ Space, tab, `LF`, `CR`, `CRLF`, `//` comments, and non-nesting `/* ... */` comme
 
 ## Deliberate Refusals and Excluded Areas
 
-Deliberate subset refusals use `NJP1001` (unsupported statements and punctuators `?`, `:`, `@`), `NJS1001` (unsupported class shape, `String[]` reads, `String` concatenation or equality, call targets/arity/arguments, braced branch-local declarations, and local-slot overflow), and `NJC1001` (live-stack boolean materialization). Other out-of-subset inputs may fail earlier with `NJL0001`, `NJP0001`, or `NJS0001`.
+Deliberate subset refusals use `NJP1001` (unsupported statements and punctuators `?`, `:`, `@`) and `NJS1001` (unsupported class shape, `String[]` reads, `String` concatenation or equality, call targets/arity/arguments, braced branch-local declarations, and local-slot overflow); `NJC1001` is reserved for future backend limits. Other out-of-subset inputs may fail earlier with `NJL0001`, `NJP0001`, or `NJS0001`.
 
 Everything beyond the surface above is currently unsupported: loops, `switch`, `?:`, exceptions, `return`, synchronization, assertions, arrays, objects, fields, general methods, constructors, packages, imports, generics, annotations, lambdas, records, enums, interfaces, modules, and preview features.

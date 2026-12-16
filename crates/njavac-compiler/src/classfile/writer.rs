@@ -1,5 +1,5 @@
 use super::buffer::ByteBuf;
-use super::model::{Attribute, ClassFile, StackFrame, VerificationType};
+use super::model::{Attribute, ClassFile, LocalsId, StackMapTable, VerificationType};
 use super::pool::ConstantPool;
 
 impl ClassFile {
@@ -56,7 +56,7 @@ fn attribute_name(attribute: &Attribute) -> &'static str {
     match attribute {
         Attribute::Code(_) => "Code",
         Attribute::LineNumberTable(_) => "LineNumberTable",
-        Attribute::StackMapTable { .. } => "StackMapTable",
+        Attribute::StackMapTable(_) => "StackMapTable",
         Attribute::SourceFile(_) => "SourceFile",
     }
 }
@@ -69,13 +69,8 @@ fn intern_attributes(attributes: &[Attribute], cp: &mut ConstantPool) {
         match attribute {
             Attribute::Code(code) => intern_attributes(&code.attributes, cp),
             Attribute::LineNumberTable(_) => {}
-            Attribute::StackMapTable {
-                entry_locals,
-                frames,
-            } => {
-                // Only Object classes present in the selected serialized frame
-                // shapes enter the pool; full snapshots are not the write plan.
-                for name in frame_object_classes(frames, entry_locals) {
+            Attribute::StackMapTable(stack_map) => {
+                for name in frame_object_classes(stack_map) {
                     cp.class(&name);
                 }
             }
@@ -117,11 +112,8 @@ fn write_attribute_body(buf: &mut ByteBuf, attribute: &Attribute, cp: &ConstantP
                 buf.u16(line);
             }
         }
-        Attribute::StackMapTable {
-            entry_locals,
-            frames,
-        } => {
-            write_stack_map_body(buf, frames, entry_locals, cp);
+        Attribute::StackMapTable(stack_map) => {
+            write_stack_map_body(buf, stack_map, cp);
         }
         Attribute::SourceFile(source_file) => buf.u16(cp.utf8_index(source_file)),
     }
@@ -130,27 +122,22 @@ fn write_attribute_body(buf: &mut ByteBuf, attribute: &Attribute, cp: &ConstantP
 /// Write a method's StackMapTable attribute body (`number_of_entries` followed by
 /// the frames) into the caller's measured attribute-body buffer.
 ///
-/// For each frame the `offset_delta` uses javac's rule — the first frame's delta
-/// is its absolute offset; every later frame's is `offset − prevOffset − 1` (the
-/// −1 inter-frame bias) — and the smallest frame form that expresses the change
-/// from the previous frame's state is chosen (`same` / `same_locals_1_stack_item`
-/// / `append` / `chop`, falling back to `full_frame`), exactly as javac does.
-fn write_stack_map_body(
-    buf: &mut ByteBuf,
-    frames: &[StackFrame],
-    entry_locals: &[VerificationType],
-    cp: &ConstantPool,
-) {
-    buf.u16(frames.len() as u16);
+/// The first frame uses its absolute bytecode offset as `offset_delta`; every
+/// subsequent frame uses `offset - prev_offset - 1` per JVMS. The smallest JVMS
+/// frame form that represents the transition from the previous frame is chosen
+/// (`same`, `same_locals_1_stack_item`, `append`, `chop`, or `full_frame`).
+fn write_stack_map_body(buf: &mut ByteBuf, stack_map: &StackMapTable, cp: &ConstantPool) {
+    buf.u16(stack_map.frames.len() as u16);
 
     let mut prev_offset: Option<u16> = None;
-    let mut prev_locals: &[VerificationType] = entry_locals;
-    for f in frames {
+    let mut prev_locals = stack_map.entry_locals;
+    for f in &stack_map.frames {
         let delta = match prev_offset {
             None => f.offset,
             Some(p) => f.offset - p - 1,
         };
-        match classify_frame(&f.locals, &f.stack, prev_locals) {
+        let locals = &stack_map.locals_table[f.locals.0];
+        match classify_frame(&stack_map.locals_table, f.locals, &f.stack, prev_locals) {
             FrameShape::Same if delta <= 63 => buf.u8(delta as u8),
             FrameShape::Same => {
                 buf.u8(251); // same_frame_extended
@@ -179,8 +166,8 @@ fn write_stack_map_body(
             FrameShape::Full => {
                 buf.u8(255);
                 buf.u16(delta);
-                buf.u16(f.locals.len() as u16);
-                for vt in &f.locals {
+                buf.u16(locals.len() as u16);
+                for vt in locals {
                     write_verification_type(vt, buf, cp);
                 }
                 buf.u16(f.stack.len() as u16);
@@ -191,7 +178,7 @@ fn write_stack_map_body(
         }
 
         prev_offset = Some(f.offset);
-        prev_locals = &f.locals;
+        prev_locals = f.locals;
     }
 }
 
@@ -209,10 +196,9 @@ fn write_verification_type(vt: &VerificationType, buf: &mut ByteBuf, cp: &Consta
     }
 }
 
-/// The frame form javac would pick for the transition from `prev` locals to the
-/// current `locals`/`stack`, ignoring the `offset_delta` (which only selects
-/// between a form and its `_extended` variant). The serializer and the pool-
-/// interning pass share this so they always agree on which frames are full.
+/// The JVMS frame form for transitioning from `prev_idx` locals to `locals_idx`
+/// and `stack`, ignoring `offset_delta` (which only selects standard versus
+/// `_extended` variants).
 enum FrameShape<'a> {
     Same,
     SameLocals1(&'a VerificationType),
@@ -222,11 +208,14 @@ enum FrameShape<'a> {
 }
 
 fn classify_frame<'a>(
-    locals: &'a [VerificationType],
+    locals_table: &'a [Vec<VerificationType>],
+    locals_idx: LocalsId,
     stack: &'a [VerificationType],
-    prev: &[VerificationType],
+    prev_idx: LocalsId,
 ) -> FrameShape<'a> {
-    if locals == prev {
+    let locals = &locals_table[locals_idx.0];
+    let prev = &locals_table[prev_idx.0];
+    if locals_idx == prev_idx || locals == prev {
         match stack {
             [] => FrameShape::Same,
             [one] => FrameShape::SameLocals1(one),
@@ -241,30 +230,27 @@ fn classify_frame<'a>(
     }
 }
 
-/// The internal names of every `Class` a method's frames will reference, in
-/// serialization order — the `Object` verification types that survive into the
-/// chosen frame encodings. Codegen leaves these classes for `to_bytes` to intern
-/// at javac's pool position (right after `StackMapTable`), so an `Object` local
-/// (e.g. `args`) only enters the pool when a `full_frame` actually names it.
-fn frame_object_classes(frames: &[StackFrame], entry_locals: &[VerificationType]) -> Vec<String> {
+fn frame_object_classes(stack_map: &StackMapTable) -> Vec<String> {
     let mut names = Vec::new();
     let mut collect = |vt: &VerificationType| {
         if let VerificationType::Object(name) = vt {
             names.push(name.clone());
         }
     };
-    let mut prev: &[VerificationType] = entry_locals;
-    for f in frames {
-        match classify_frame(&f.locals, &f.stack, prev) {
+    let mut prev = stack_map.entry_locals;
+    for f in &stack_map.frames {
+        match classify_frame(&stack_map.locals_table, f.locals, &f.stack, prev) {
             FrameShape::Same | FrameShape::Chop(_) => {}
             FrameShape::SameLocals1(vt) => collect(vt),
             FrameShape::Append(new) => new.iter().for_each(&mut collect),
             FrameShape::Full => {
-                f.locals.iter().for_each(&mut collect);
+                stack_map.locals_table[f.locals.0]
+                    .iter()
+                    .for_each(&mut collect);
                 f.stack.iter().for_each(&mut collect);
             }
         }
-        prev = &f.locals;
+        prev = f.locals;
     }
     names
 }

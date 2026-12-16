@@ -15,6 +15,9 @@
 mod analyzer;
 mod constants;
 
+use constants::ConstantFact;
+pub(crate) use constants::{BooleanFlow, PrimitiveConstant};
+
 use std::borrow::Cow;
 
 use crate::ast::{CompilationUnit, ExprId, JAVA_LANG_OBJECT, Name, PrimitiveType, Type};
@@ -37,7 +40,7 @@ pub struct LocalInfo {
 /// Sema's classfile-independent view of one verifier-local entry. `Long` and
 /// `Double` each consume two physical local slots but occupy one entry here.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub enum FrameLocal {
+pub(crate) enum FrameLocal {
     Top,
     Integer,
     Float,
@@ -46,9 +49,26 @@ pub enum FrameLocal {
     Object(String),
 }
 
+/// Typed index into a method's verifier-local snapshot table.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct FrameLocalsId(usize);
+
+impl FrameLocalsId {
+    pub(crate) const EMPTY: Self = Self(0);
+
+    pub(crate) fn index(self) -> usize {
+        self.0
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn for_test(index: usize) -> Self {
+        Self(index)
+    }
+}
+
 struct StmtFrameLocals {
-    entry: usize,
-    exit: usize,
+    entry: FrameLocalsId,
+    exit: FrameLocalsId,
     attribution: StmtAttribution,
 }
 
@@ -140,11 +160,13 @@ pub struct MethodInfo {
     pub locals: Vec<LocalInfo>,
     resolutions: FxHashMap<Span, LocalId>,
     frame_locals: Vec<Vec<FrameLocal>>,
-    entry_frame_locals: usize,
+    entry_frame_locals: FrameLocalsId,
     stmt_frame_locals: FxHashMap<Span, StmtFrameLocals>,
     expr_facts_base: Option<usize>,
     expr_types: Vec<Option<Type>>,
     expr_attributions: Vec<ExpressionAttribution>,
+    expr_constants: Vec<ConstantFact>,
+    expr_boolean_flows: Vec<Option<BooleanFlow>>,
     calls: Vec<(ExprId, ResolvedCall)>,
     /// High-water local-slot count, counting `long`/`double` as two.
     pub max_locals: u16,
@@ -492,18 +514,38 @@ impl MethodInfo {
         }
     }
 
-    pub fn entry_frame_locals(&self) -> &[FrameLocal] {
-        &self.frame_locals[self.entry_frame_locals]
+    pub(crate) fn expr_constant(&self, expr: ExprId) -> Option<PrimitiveConstant> {
+        match self.expr_constants.get(self.expression_index(expr)) {
+            Some(ConstantFact::Value(value)) => Some(*value),
+            Some(ConstantFact::NonConstant) => None,
+            Some(ConstantFact::Missing) | None => {
+                panic!("sema did not record constant fact for {expr:?}")
+            }
+        }
     }
 
-    pub fn stmt_entry_frame_locals(&self, span: Span) -> &[FrameLocal] {
-        let state = self.stmt_facts(span).entry;
-        &self.frame_locals[state]
+    pub(crate) fn boolean_flow(&self, expr: ExprId) -> BooleanFlow {
+        self.expr_boolean_flows
+            .get(self.expression_index(expr))
+            .copied()
+            .flatten()
+            .unwrap_or_else(|| panic!("sema did not record boolean flow for {expr:?}"))
     }
 
-    pub fn stmt_exit_frame_locals(&self, span: Span) -> &[FrameLocal] {
-        let state = self.stmt_facts(span).exit;
-        &self.frame_locals[state]
+    pub(crate) fn entry_frame_locals_id(&self) -> FrameLocalsId {
+        self.entry_frame_locals
+    }
+
+    pub(crate) fn stmt_entry_frame_locals_id(&self, span: Span) -> FrameLocalsId {
+        self.stmt_facts(span).entry
+    }
+
+    pub(crate) fn stmt_exit_frame_locals_id(&self, span: Span) -> FrameLocalsId {
+        self.stmt_facts(span).exit
+    }
+
+    pub(crate) fn frame_locals_table(&self) -> &[Vec<FrameLocal>] {
+        &self.frame_locals
     }
 
     fn stmt_facts(&self, span: Span) -> &StmtFrameLocals {
