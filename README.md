@@ -1,8 +1,8 @@
 # njavac
 
-`njavac` is an experimental Java 25 to JVM bytecode compiler written in Rust. It compiles a deliberately small Java subset into verified, deterministic class files (major version 69) behaviorally equivalent to the Docker-pinned GraalVM CE `25.0.2-graalce` reference compiler and JVM. Matching `javac` class-file bytes is not a requirement.
+`njavac` is a Java 25 to JVM bytecode compiler written in Rust. Its goal is a complete, functional Java 25 compiler emitting verified, deterministic class files (major version 69), excluding JSR 269 annotation processing and preview features.
 
-It is a compiler research project, not a drop-in replacement for `javac`.
+JLS 25 and JVMS 25 are normative; the Docker-pinned GraalVM CE `25.0.2` compiler and JVM serve as the differential oracle, with confirmed reference `javac` bugs documented in [Known `javac` Bugs](docs/JAVAC-BUGS.md). Matching `javac` class-file bytes is not a requirement. The implementation is grown incrementally from the current subset in [Language Support](docs/LANGUAGE-SUPPORT.md) and is not yet a drop-in replacement for `javac`.
 
 ## Quickstart
 
@@ -20,8 +20,9 @@ make help          # list all Docker-backed targets
 ## Documentation
 
 - [Manifesto and Architecture](docs/MANIFESTO.md): compatibility contract, compiler pipeline, workspace DAG, CLI/library entry points, diagnostics, and verification model.
-- [Language Support](docs/LANGUAGE-SUPPORT.md): exact supported Java 25 subset, limits, deliberate refusals, and excluded areas.
-- [Roadmap](docs/ROADMAP.md): queued compiler and tooling bugfixes, ordered language rungs, and deferred ideas.
+- [Language Support](docs/LANGUAGE-SUPPORT.md): currently implemented Java 25 subset, limits, deliberate refusals, and permanent exclusions.
+- [Known `javac` Bugs](docs/JAVAC-BUGS.md): JLS-first divergence policy and confirmed GraalVM CE `25.0.2` reference `javac` bugs with reproducers.
+- [Roadmap](docs/ROADMAP.md): immediate foundational queue, ordered near-horizon language rungs, macro milestones to complete Java 25, and deferred ideas.
 
 ## License
 

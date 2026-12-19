@@ -1,9 +1,9 @@
 # AGENTS - njavac
 
-`njavac` is an experimental Java 25 to JVM bytecode compiler in Rust emitting verified, deterministic class files behaviorally equivalent to the configured reference `javac` and JVM. See `docs/MANIFESTO.md` for architecture, `docs/LANGUAGE-SUPPORT.md` for the supported subset, and `docs/ROADMAP.md` for planned work.
+`njavac` targets a complete Java 25 to JVM bytecode compiler in Rust (excluding JSR 269 annotation processing and `--enable-preview` preview features) emitting verified, deterministic class files. See `docs/MANIFESTO.md` for architecture, `docs/LANGUAGE-SUPPORT.md` for the currently implemented subset, `docs/JAVAC-BUGS.md` for confirmed reference `javac` bugs, and `docs/ROADMAP.md` for planned work.
 
 ## Boundaries
-- Behavioral equivalence and determinism: emitted classes must load, pass JVM verification, and match observable behavior under the Docker-pinned GraalVM CE `25.0.2-graalce` reference compiler and JVM (class-file major version 69). Matching `javac` class-file bytes is not a requirement.
+- Behavioral equivalence and determinism: JLS 25 and JVMS 25 are normative; emitted classes must load, pass JVM verification, and match observable behavior under the Docker-pinned GraalVM CE `25.0.2` reference compiler and JVM (class-file major version 69), except for confirmed reference `javac` bugs recorded in `docs/JAVAC-BUGS.md`. Matching `javac` class-file bytes is not a requirement.
 - Acyclic workspace DAG (`crates/`): `njavac-compiler` and `njavac-observe` are leaf crates; `njavac` depends on `njavac-compiler`; `njavac-fuzz` depends on `njavac` and `njavac-observe`; `njavac-benchmark` depends on `njavac`, `njavac-compiler`, and `njavac-observe`. Inside `njavac-compiler`, enforce one-way layers: `lexer -> parser -> ast -> sema -> codegen -> classfile`.
 - Compiler rules: when reading or editing anything under `crates/`, read `.agents/rules/compiler.md` first (applies in every agent runtime, including runtimes without glob-triggered rule loading).
 - Direct lowering: lower typed AST directly to symbolic JVM instructions and then class bytes, with no SSA or generic optimizing IR, and keep semantic decisions out of `classfile`.
