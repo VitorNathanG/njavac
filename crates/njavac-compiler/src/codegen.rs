@@ -96,7 +96,13 @@ pub fn plan(
         class.name_span,
     )?);
     for (m, info) in class.methods.iter().zip(&analysis.methods) {
-        methods.push(lowering::gen_method(&mut cp, m, info, &unit.exprs)?);
+        methods.push(lowering::gen_method(
+            &mut cp,
+            m,
+            analysis,
+            info,
+            &unit.exprs,
+        )?);
     }
 
     let class_file = ClassFile::new(
@@ -125,19 +131,13 @@ pub fn generate(
 #[cfg(test)]
 mod tests {
     use super::instruction::{
-        GOTO, GOTO_W, ICONST_0, ICONST_1, ICONST_M1, IDIV, IF_ICMPGE, IF_ICMPNE, IFEQ, IFNE,
-        ILOAD_0, ISTORE_0, RETURN, is_cond_branch_opcode,
+        GETSTATIC, GOTO, GOTO_W, ICONST_0, ICONST_1, ICONST_M1, IDIV, IF_ICMPGE, IF_ICMPNE, IFEQ,
+        IFNE, ILOAD_0, INVOKEVIRTUAL, ISTORE_0, RETURN, is_cond_branch_opcode,
     };
-    use super::plan;
+    use super::{ClassPlan, plan};
     use crate::classfile::{Attribute, CodeAttribute, StackMapTable};
 
-    fn plan_main(body: &str) -> CodeAttribute {
-        let source =
-            format!("public class X {{ public static void main(String[] args) {{ {body} }} }}");
-        let tokens = crate::lexer::lex(&source).unwrap();
-        let unit = crate::parser::parse(tokens).unwrap();
-        let analysis = crate::sema::analyze(&unit).unwrap();
-        let class_plan = plan(&unit, &analysis, "X.java").unwrap();
+    fn main_code(class_plan: ClassPlan) -> CodeAttribute {
         let main = class_plan
             .class_file
             .methods
@@ -151,6 +151,15 @@ mod tests {
                 _ => None,
             })
             .expect("main method has no Code attribute")
+    }
+
+    fn plan_main(body: &str) -> CodeAttribute {
+        let source =
+            format!("public class X {{ public static void main(String[] args) {{ {body} }} }}");
+        let tokens = crate::lexer::lex(&source).unwrap();
+        let unit = crate::parser::parse(tokens).unwrap();
+        let analysis = crate::sema::analyze(&unit).unwrap();
+        main_code(plan(&unit, &analysis, "X.java").unwrap())
     }
 
     fn stack_map(code: &CodeAttribute) -> Option<&StackMapTable> {
@@ -320,5 +329,216 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::SyntaxError);
         assert_eq!(err.span, unit.class.name_span);
         assert_eq!(err.message, "constant pool count exceeds 65535");
+    }
+
+    #[test]
+    fn lazy_frame_locals_emits_exact_stack_map_frames_for_value_branches_and_if_goto() {
+        use crate::classfile::VerificationType;
+
+        let args = VerificationType::Object("[Ljava/lang/String;".into());
+        let int = VerificationType::Integer;
+        let ps = VerificationType::Object("java/io/PrintStream".into());
+
+        let frame_pairs = |body: &str| -> Vec<(Vec<VerificationType>, Vec<VerificationType>)> {
+            let code = plan_main(body);
+            let map = stack_map(&code).expect("expected StackMapTable");
+            map.frames
+                .iter()
+                .map(|frame| {
+                    (
+                        map.locals_table[frame.locals.0].clone(),
+                        frame.stack.clone(),
+                    )
+                })
+                .collect()
+        };
+
+        let two_ints = vec![args.clone(), int.clone(), int.clone()];
+        let three_ints = vec![args.clone(), int.clone(), int.clone(), int.clone()];
+
+        // LocalDecl and first-assignment Assign both exclude the uninitialized LHS local.
+        for body in [
+            "int i0 = 1; int i1 = 2; boolean out = i0 < i1;",
+            "int i0 = 1; int i1 = 2; boolean out; out = i0 < i1;",
+            "int i0 = 1; int i1 = 2; boolean out = (boolean) (i0 < i1);",
+        ] {
+            assert_eq!(
+                frame_pairs(body),
+                vec![
+                    (two_ints.clone(), vec![]),
+                    (two_ints.clone(), vec![int.clone()]),
+                ],
+                "unexpected frames for `{body}`"
+            );
+        }
+
+        // CompoundAssign and asymmetric Binary preserve the live Int operand stack.
+        for body in [
+            "int i0 = 1; int i1 = 2; boolean flag = true; flag &= i0 < i1;",
+            "int i0 = 1; int i1 = 2; boolean p = true; boolean out = p & (i0 < i1);",
+        ] {
+            assert_eq!(
+                frame_pairs(body),
+                vec![
+                    (three_ints.clone(), vec![int.clone()]),
+                    (three_ints.clone(), vec![int.clone(), int.clone()]),
+                ],
+                "unexpected live-Int frames for `{body}`"
+            );
+        }
+
+        // Call argument preserves the live PrintStream receiver on the operand stack.
+        assert_eq!(
+            frame_pairs("int i0 = 1; int i1 = 2; System.out.println(i0 < i1);"),
+            vec![
+                (two_ints.clone(), vec![ps.clone()]),
+                (two_ints.clone(), vec![ps, int.clone()]),
+            ]
+        );
+
+        // Non-throwing Always in value position emits a single empty-stack fallthrough frame.
+        assert_eq!(
+            frame_pairs("int i0 = 1; int i1 = 2; boolean out = (i0 < i1) && false;"),
+            vec![(two_ints.clone(), vec![])]
+        );
+
+        // if/else with straight-line then arm exercises emit_goto after semantic_locals clears.
+        assert_eq!(
+            frame_pairs("int i0 = 1; int i1 = 2; int r; if (i0 < i1) { r = 10; } else { r = 20; }",),
+            vec![(two_ints, vec![]), (three_ints, vec![])]
+        );
+    }
+
+    #[test]
+    fn straight_line_500_locals_and_500_calls_emits_no_stack_map() {
+        use std::fmt::Write as _;
+
+        let mut body = String::new();
+        for i in 0..500usize {
+            match i % 4 {
+                0 => writeln!(body, "int v{i} = {i};").unwrap(),
+                1 => writeln!(body, "long v{i} = {i}L;").unwrap(),
+                2 => writeln!(body, "double v{i} = {i}.5;").unwrap(),
+                _ => writeln!(body, "float v{i} = {i}.25f;").unwrap(),
+            }
+        }
+        for i in 0..500usize {
+            writeln!(body, "System.out.println(v{i});").unwrap();
+        }
+        let code = plan_main(&body);
+        assert!(stack_map(&code).is_none());
+        assert_eq!(code.max_locals, 1 + 125 * (1 + 2 + 2 + 1));
+    }
+
+    #[test]
+    fn out_of_order_expr_ids_compile_without_stack_map() {
+        use crate::ast::{
+            CallArgs, Class, CompilationUnit, ExprArena, ExprKind, JAVA_LANG_OBJECT, Method, Name,
+            Param, PrimitiveType, Stmt, StmtKind, Type,
+        };
+        use crate::sema::PrimitiveConstant;
+        use crate::span::Span;
+
+        // Allocate statement 2's call expression before statement 1's initializer.
+        let mut exprs = ExprArena::default();
+        let arg = exprs.alloc(ExprKind::IntLit(0));
+        let sys = exprs.alloc(ExprKind::Name(Name {
+            text: "System".into(),
+            span: Span::new(10, 16),
+        }));
+        let out = exprs.alloc(ExprKind::Select {
+            qualifier: sys,
+            name: Name {
+                text: "out".into(),
+                span: Span::new(17, 20),
+            },
+        });
+        let prn = exprs.alloc(ExprKind::Select {
+            qualifier: out,
+            name: Name {
+                text: "println".into(),
+                span: Span::new(21, 28),
+            },
+        });
+        let call_expr = exprs.alloc(ExprKind::Call {
+            target: prn,
+            args: CallArgs {
+                first: Some(arg),
+                rest: Vec::new(),
+            },
+        });
+        let init_expr = exprs.alloc(ExprKind::IntLit(1));
+        assert!(call_expr.index() < init_expr.index());
+
+        let unit = CompilationUnit {
+            span: Span::new(0, 90),
+            class: Class {
+                span: Span::new(0, 90),
+                name: "OutOfOrder".into(),
+                name_span: Span::new(0, 10),
+                super_class: JAVA_LANG_OBJECT.into(),
+                line: 1,
+                methods: vec![Method {
+                    span: Span::new(0, 80),
+                    name: "main".into(),
+                    name_span: Span::new(1, 5),
+                    is_static: true,
+                    return_type: Type::Void,
+                    params: vec![Param {
+                        span: Span::new(6, 15),
+                        name: Name {
+                            text: "args".into(),
+                            span: Span::new(11, 15),
+                        },
+                        ty: Type::string_array(),
+                    }],
+                    body: vec![
+                        Stmt {
+                            span: Span::new(20, 30),
+                            line: 2,
+                            kind: StmtKind::LocalDecl {
+                                ty: PrimitiveType::Int.into(),
+                                name: Name {
+                                    text: "a".into(),
+                                    span: Span::new(24, 25),
+                                },
+                                init: Some(init_expr),
+                            },
+                        },
+                        Stmt {
+                            span: Span::new(31, 60),
+                            line: 3,
+                            kind: StmtKind::Expr(call_expr),
+                        },
+                    ],
+                    close_line: 4,
+                }],
+            },
+            exprs,
+        };
+
+        let analysis = crate::sema::analyze(&unit).unwrap();
+        assert_eq!(
+            analysis.expr_type(init_expr),
+            &Type::Primitive(PrimitiveType::Int)
+        );
+        assert_eq!(
+            analysis.expr_constant(init_expr),
+            Some(PrimitiveConstant::Int(1))
+        );
+        assert_eq!(analysis.call(call_expr).invocation().descriptor(), "(I)V");
+
+        let class_plan = plan(&unit, &analysis, "OutOfOrder.java").unwrap();
+        let code = main_code(class_plan);
+        assert!(stack_map(&code).is_none());
+        assert_eq!(code.max_locals, 2);
+        assert_eq!(code.max_stack, 2);
+        assert_eq!(code.code.len(), 10);
+        assert_eq!(code.code[0], ICONST_1);
+        assert_eq!(code.code[1], ISTORE_0 + 1);
+        assert_eq!(code.code[2], GETSTATIC);
+        assert_eq!(code.code[5], ICONST_0);
+        assert_eq!(code.code[6], INVOKEVIRTUAL);
+        assert_eq!(code.code[9], RETURN);
     }
 }

@@ -30,16 +30,7 @@ flowchart TD
 
 ## Immediate Foundation and Defect Queue
 
-Execute these items one at a time before opening new language rungs. Each item either fixes an active soundness or verifier bug, replaces unchecked panics/wraps in shared backend APIs, or resolves a structural trap that breaks the upcoming control-flow and multi-method rungs.
-
-### `sema` Scalability Fixes and `expr_facts_base` Trap Removal
-
-- Scope: fix quadratic memory/time blowups in `sema` and eliminate the expression-index ordering trap that would panic once loops analyze bodies before update clauses.
-- Compiler touchpoints:
-  - Move `expr_types`, `expr_attributions`, `expr_constants`, `expr_boolean_flows`, and `calls` from `MethodInfo` onto compilation-unit `Analysis`, allocated once to `unit.exprs.len()` and indexed directly by `ExprId`, deleting `expr_facts_base` and `O(M * E)` per-method pre-allocation.
-  - Replace linear scans on `Vec<(ExprId, ResolvedCall)>` with dense `Vec<ResolvedCall>` indexed by typed `CallId` stored in `ExpressionAttribution::Call(CallId)`.
-  - Replace eager per-assignment `build_frame_locals()` cloning with lazy `current_frame_locals: Option<FrameLocalsId>` materialized only at method entry and control-flow points (including `StmtKind::If` and straight-line statements containing value-position runtime boolean expressions lowered via `gen_bool_value`), and replace `assigned: FxHashSet<LocalId>` in both `MethodAnalyzer` and `FlowState` with a deterministic bitset (`Vec<u64>` indexed by `LocalId`).
-- Exit criteria: unit test confirms a straight-line method with 500 initialized locals allocates only the entry `frame_locals` snapshot and 500 `println` calls resolve in `O(1)` via `CallId`; all existing fixtures emit valid bytecode with reduced `semantic_analysis` allocations in `make benchmark`.
+Execute these items one at a time before opening new language rungs. Each item fixes an active single-file semantic, lexical, diagnostic-rendering, or benchmark-isolation defect before larger language work begins.
 
 ### Intra-Unit Filename Validation (JLS 7.6) and `System`/`String` Shadowing
 
@@ -121,7 +112,7 @@ Execute one focused rung per cycle in strict JLS/JVMS dependency order. Every ru
 
 - Scope and semantics: multiple `static` methods per class (`public`, `private`, `protected`, package-private), 0..N primitive parameters, `void` and primitive return types, `return;` and `return expr;` (with implicit constant narrowing), unqualified `m(...)` and same-class `ClassName.m(...)` calls, mutual recursion, discarded non-`void` calls as expression statements, JLS 8.4.2 duplicate-signature checks, JLS 14.22 missing-return and unreachable-after-`return` checks, JLS 15.12.2 strict-invocation overload resolution (exact match, primitive widening, unique most-specific selection, ambiguity errors), and the JVMS 4.3.3 255 parameter-slot limit.
 - Compiler impact: promote `return`, `private`, and `protected` to dedicated tokens; lift single-method `main`-only checks in `sema.rs`; implement two-pass intra-class analysis (collect headers first, then bodies); generalize `InvocationKind`, `ResolvedInvocation` (`Vec<Type>`), `ResolvedCall` (`receiver: Option<...>`), and `EmissionTransfer::Invoke` to arbitrary 0..N arguments; add `INVOKESTATIC`, `IRETURN`, `LRETURN`, `FRETURN`, `DRETURN`, and actual method `access_flags` emission in `codegen`.
-- Exit criteria: observable fixtures cover visibility modifiers, category-1/category-2 parameter combinations, recursion and mutual recursion, strict overload resolution across all primitive widenings, all 8 primitive return types + `void`, discarded `int` and `long`/`double` return statements (`POP`/`POP2`), early returns in branches/loops establishing DA on surviving paths, and nested live-stack calls `f(g(1), h(2L))`; negative tests reject duplicate signatures differing only in return type, ambiguous overloads, missing return, unreachable statements after `return`, `void` calls in value contexts, out-of-range constant narrowing on `return`, and >255 parameter slots (`NJS0001` / classfile limit diagnostic).
+- Exit criteria: observable fixtures cover visibility modifiers, category-1/category-2 parameter combinations, recursion and mutual recursion, strict overload resolution across all primitive widenings, all 8 primitive return types + `void`, discarded `int` and `long`/`double` return statements (`POP`/`POP2`), early returns in branches/loops establishing DA on surviving paths, and nested live-stack calls `f(g(1), h(2L))`; negative tests reject duplicate signatures differing only in return type, ambiguous overloads, missing return, unreachable statements after `return`, `void` calls in value contexts, out-of-range constant narrowing on `return`, and >255 parameter slots (`NJS0001` / `NJC0001`).
 
 ### Static Fields, `ConstantValue`, `<clinit>`, and `static { ... }` Blocks
 

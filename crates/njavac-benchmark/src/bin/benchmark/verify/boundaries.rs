@@ -140,6 +140,7 @@ fn boundary_cases() -> Vec<BoundaryCase> {
         all_over_65535_source_lines(),
         near_limit_code_length(),
         jls_first_const_folding(),
+        lazy_frame_locals_matrix(),
     ]
 }
 
@@ -443,6 +444,203 @@ public class JlsFirstConstFolding {
     }
 }
 
+/// Generated `JavacMatch` matrix covering lazy `frame_locals` materialization
+/// across all value-position branching forms, live operand stacks, `Always`
+/// taken-arm updates, strict intermediate `if` intersections with arm-local
+/// branches, and multi-word category-1/category-2 locals with interior `Top`
+/// holes read after branches.
+fn lazy_frame_locals_matrix() -> BoundaryCase {
+    let mut source = String::from(
+        "public class LazyFrameLocalsMatrix {
+    public static void main(String[] args) {
+        int i0 = 1;
+        int i1 = 2;
+        int i2 = 3;
+        int i3 = 4;
+        boolean flag = true;
+        boolean p = true;
+        boolean q = false;
+        boolean c0 = i0 < i1;
+        boolean c1;
+        c1 = i0 < i1;
+        flag &= i0 > i1;
+        System.out.println(c0);
+        System.out.println(c1);
+        System.out.println(flag);
+        boolean flag1 = true;
+        int fresh_flag1 = 6;
+        flag1 &= (i0 < i1) && false;
+        System.out.println(flag1);
+        System.out.println(fresh_flag1);
+        int fresh_call = 7;
+        System.out.println(i0 < i1);
+        System.out.println(fresh_call);
+        int fresh_b0 = 9;
+        boolean b0 = p & (i0 > i1);
+        boolean b1 = (i0 > i1) & p;
+        boolean b2 = (i0 < i1) ^ (i2 > i3);
+        boolean b3 = (boolean) (i0 < i1);
+        boolean b4 = !p;
+        boolean b5 = p && q;
+        boolean b6 = p || q;
+        boolean b7 = (i0 < i1) && false;
+        boolean b8 = (i0 < i1) || true;
+        boolean b9 = true && (i0 < i1);
+        boolean b10 = false || (i0 < i1);
+        System.out.println(fresh_b0);
+        System.out.println(b0);
+        System.out.println(b1);
+        System.out.println(b2);
+        System.out.println(b3);
+        System.out.println(b4);
+        System.out.println(b5);
+        System.out.println(b6);
+        System.out.println(b7);
+        System.out.println(b8);
+        System.out.println(b9);
+        System.out.println(b10);
+        System.out.println(i0 + i1 + i2 + i3);
+        int a0 = 10;
+        int at;
+        if ((i0 < i1) || true) {
+            at = a0 + 1;
+        }
+        System.out.println(i0 < i2);
+        System.out.println(at);
+        int a1 = 20;
+        int af;
+        if ((i0 < i1) && false) {
+        } else {
+            af = a1 + 2;
+        }
+        System.out.println(i0 < i2);
+        System.out.println(af);
+        int m0 = 5;
+        int my;
+        int mz;
+        int mw;
+        if (i0 < i1) {
+            mz = 100;
+            my = m0 + mz;
+            System.out.println(mz > m0);
+        } else {
+            mw = 200;
+            my = m0 + mw;
+            System.out.println(mw > m0);
+        }
+        System.out.println(my);
+        int rt;
+        if (i0 < i1) {
+            rt = 30;
+            System.out.println(rt > i0);
+        } else {
+            System.out.println(i0 < i2);
+        }
+",
+    );
+    // 50 additional locals push LocalId past 64 into word 1 with category-1/2
+    // types and interior unassigned Top holes in both word 0 and word 1.
+    let mut int_names = Vec::new();
+    let mut long_names = Vec::new();
+    let mut double_names = Vec::new();
+    let mut float_names = Vec::new();
+    let mut sum_i = 0i32;
+    let mut sum_l = 0i64;
+    let mut sum_d = 0.0f64;
+    let mut sum_f = 0.0f32;
+    for i in 0..50usize {
+        if i == 10 {
+            let _ = writeln!(source, "        int hole_i{i};");
+        } else if i == 40 {
+            let _ = writeln!(source, "        long hole_l{i};");
+        } else {
+            match i % 4 {
+                0 => {
+                    let v = (i + 1) as i32;
+                    let _ = writeln!(source, "        int w{i} = {v};");
+                    int_names.push(format!("w{i}"));
+                    sum_i += v;
+                }
+                1 => {
+                    let v = i as i64;
+                    let _ = writeln!(source, "        long w{i} = {v}L;");
+                    long_names.push(format!("w{i}"));
+                    sum_l += v;
+                }
+                2 => {
+                    let v = i as f64 + 0.5;
+                    let _ = writeln!(source, "        double w{i} = {i}.5;");
+                    double_names.push(format!("w{i}"));
+                    sum_d += v;
+                }
+                _ => {
+                    let v = i as f32 + 0.25;
+                    let _ = writeln!(source, "        float w{i} = {i}.25f;");
+                    float_names.push(format!("w{i}"));
+                    sum_f += v;
+                }
+            }
+        }
+    }
+    // Keep the arm-local branching println last in both arms (here and in the
+    // word-0 merge above) so both arm snapshots remain populated at merge time.
+    let _ = writeln!(source, "        int after;");
+    let _ = writeln!(source, "        int arm_t;");
+    let _ = writeln!(source, "        int arm_e;");
+    let _ = writeln!(source, "        if (w0 < w4) {{");
+    let _ = writeln!(source, "            arm_t = 10;");
+    let _ = writeln!(source, "            after = arm_t + 1;");
+    let _ = writeln!(source, "            System.out.println(arm_t > w0);");
+    let _ = writeln!(source, "        }} else {{");
+    let _ = writeln!(source, "            arm_e = 20;");
+    let _ = writeln!(source, "            after = arm_e + 2;");
+    let _ = writeln!(source, "            System.out.println(arm_e > w0);");
+    let _ = writeln!(source, "        }}");
+    let _ = writeln!(source, "        int sum_i = {};", int_names.join(" + "));
+    let _ = writeln!(source, "        long sum_l = {};", long_names.join(" + "));
+    let _ = writeln!(
+        source,
+        "        double sum_d = {};",
+        double_names.join(" + ")
+    );
+    let _ = writeln!(source, "        float sum_f = {};", float_names.join(" + "));
+    source.push_str(
+        "        System.out.println(sum_i);
+        System.out.println(sum_l);
+        System.out.println(sum_d);
+        System.out.println(sum_f);
+        System.out.println(after);
+    }
+}
+",
+    );
+    let expected_stdout = format!(
+        concat!(
+            "true\ntrue\nfalse\n",
+            "false\n6\ntrue\n7\n",
+            "9\nfalse\nfalse\ntrue\ntrue\nfalse\nfalse\ntrue\nfalse\ntrue\ntrue\ntrue\n10\n",
+            "true\n11\n",
+            "true\n22\n",
+            "true\n105\n",
+            "true\n",
+            "true\n",
+            "{sum_i}\n{sum_l}\n{sum_d:.1}\n{sum_f:.1}\n11\n",
+        ),
+        sum_i = sum_i,
+        sum_l = sum_l,
+        sum_d = sum_d,
+        sum_f = sum_f,
+    )
+    .into_bytes();
+    BoundaryCase {
+        class_name: "LazyFrameLocalsMatrix",
+        oracle: BoundaryOracle::JavacMatch,
+        source,
+        expected_code_len: None,
+        expected_stdout,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{BoundaryOracle, boundary_cases};
@@ -662,7 +860,7 @@ mod tests {
     #[test]
     fn boundary_cases_compile_deterministically_with_expected_bytecode_and_metadata() {
         let cases = boundary_cases();
-        assert_eq!(cases.len(), 12);
+        assert_eq!(cases.len(), 13);
         assert_eq!(cases[0].class_name, "$Probe$0");
         assert_eq!(cases[0].oracle, BoundaryOracle::JavacMatch);
 
@@ -914,6 +1112,44 @@ mod tests {
                         decoded.main_frames.is_empty(),
                         "JlsFirstConstFolding unexpectedly emitted StackMapTable frames: {:?}",
                         decoded.main_frames
+                    );
+                }
+                "LazyFrameLocalsMatrix" => {
+                    assert!(
+                        decoded.main_frames.iter().any(|f| f.stack.is_empty()),
+                        "LazyFrameLocalsMatrix missing empty-stack merge frame"
+                    );
+                    assert!(
+                        decoded
+                            .main_frames
+                            .iter()
+                            .any(|f| f.stack == vec![VType::Other(1)]),
+                        "LazyFrameLocalsMatrix missing single-Int stack frame"
+                    );
+                    assert!(
+                        decoded
+                            .main_frames
+                            .iter()
+                            .any(|f| f.stack == vec![VType::Other(1), VType::Other(1)]),
+                        "LazyFrameLocalsMatrix missing live two-Int merge frame"
+                    );
+                    assert!(
+                        decoded
+                            .main_frames
+                            .iter()
+                            .any(|f| f.stack
+                                == vec![VType::Object("java/io/PrintStream".to_string())]),
+                        "LazyFrameLocalsMatrix missing live PrintStream stack frame"
+                    );
+                    assert!(
+                        decoded.main_frames.iter().any(|f| {
+                            f.stack
+                                == vec![
+                                    VType::Object("java/io/PrintStream".to_string()),
+                                    VType::Other(1),
+                                ]
+                        }),
+                        "LazyFrameLocalsMatrix missing live PrintStream + Int merge frame"
                     );
                 }
                 other => panic!("unexpected boundary case {other}"),

@@ -332,20 +332,29 @@ impl Emitter {
         });
     }
 
-    pub(super) fn emit_branch(
+    pub(super) fn emit_goto(&mut self, target: Label) -> Result<InstructionAnchor, CodegenError> {
+        self.emit(Instruction::Branch {
+            opcode: GOTO,
+            target,
+        })
+    }
+
+    pub(super) fn emit_cond_branch(
         &mut self,
         opcode: u8,
         target: Label,
         fallthrough_locals: FrameLocalsId,
     ) -> Result<InstructionAnchor, CodegenError> {
+        assert!(
+            is_cond_branch_opcode(opcode),
+            "expected conditional branch opcode, got {opcode:#x}"
+        );
         let anchor = self.emit(Instruction::Branch { opcode, target })?;
-        if is_cond_branch_opcode(opcode) {
-            self.fallthrough_frames.push(FallthroughFrameReq {
-                branch: anchor,
-                locals: fallthrough_locals,
-                stack: self.optional_stack_snapshot(),
-            });
-        }
+        self.fallthrough_frames.push(FallthroughFrameReq {
+            branch: anchor,
+            locals: fallthrough_locals,
+            stack: self.optional_stack_snapshot(),
+        });
         Ok(anchor)
     }
 
@@ -791,6 +800,8 @@ mod tests {
         LCONST_0, LDC2_W, LNEG, LSHL, RETURN,
     };
 
+    const EMPTY_LOCALS: FrameLocalsId = FrameLocalsId::for_test(0);
+
     #[test]
     fn typed_stack_tracks_category_two_invocation_values() {
         let receiver = StackValue::Reference(Cow::Borrowed("java/io/PrintStream"));
@@ -809,7 +820,7 @@ mod tests {
             ))
             .unwrap();
         let target = emitter.new_label();
-        emitter.place_label_with_frame(target, FrameLocalsId::EMPTY);
+        emitter.place_label_with_frame(target, EMPTY_LOCALS);
 
         assert_eq!(emitter.stack.words, 2);
         assert_eq!(emitter.max_stack, 3);
@@ -828,7 +839,7 @@ mod tests {
         emitter.emit(Instruction::Simple(ICONST_1)).unwrap();
         emitter.restore_stack(base);
         let target = emitter.new_label();
-        emitter.place_label_with_frame(target, FrameLocalsId::EMPTY);
+        emitter.place_label_with_frame(target, EMPTY_LOCALS);
 
         let stack = verification_stack(&emitter.label_frames[0].stack.as_ref().unwrap().stack);
         assert_eq!(
@@ -943,7 +954,9 @@ mod tests {
         let referenced = emitter.new_label();
         let unreferenced = emitter.new_label();
         emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
-        emitter.emit_branch(IFEQ, referenced, int_locals).unwrap();
+        emitter
+            .emit_cond_branch(IFEQ, referenced, int_locals)
+            .unwrap();
         // Place the unreferenced label with both fewer locals and a non-empty stack
         // at the same PC as the referenced label; label-bound filtering must drop it.
         emitter.place_label_with_frame(referenced, int_locals);
@@ -952,11 +965,11 @@ mod tests {
             .stack
             .push(StackValue::Primitive(StackTy::Int))
             .unwrap();
-        emitter.place_label_with_frame(unreferenced, FrameLocalsId::EMPTY);
+        emitter.place_label_with_frame(unreferenced, EMPTY_LOCALS);
         emitter.restore_stack(after_ref);
         emitter.emit(Instruction::Simple(RETURN)).unwrap();
 
-        let assembled = emitter.finish(&sema_locals, FrameLocalsId::EMPTY).unwrap();
+        let assembled = emitter.finish(&sema_locals, EMPTY_LOCALS).unwrap();
         let stack_map = assembled.stack_map.expect("expected stack map");
         assert_eq!(stack_map.frames.len(), 1);
         assert!(stack_map.frames[0].stack.is_empty());
@@ -1295,15 +1308,15 @@ mod tests {
             emitter.set_pending_line(10);
             emitter.emit(Instruction::Simple(ICONST_0)).unwrap(); // pc 0 (1B)
             emitter
-                .emit_branch(IFEQ, target, FrameLocalsId::EMPTY)
+                .emit_cond_branch(IFEQ, target, EMPTY_LOCALS)
                 .unwrap(); // pc 1 (3B narrow -> target at 1 + 3 + pad_bytes)
             emitter.set_pending_line(15);
             emit_stack_neutral_bytes(&mut emitter, pad_bytes);
-            emitter.place_label_with_frame(target, FrameLocalsId::EMPTY);
+            emitter.place_label_with_frame(target, EMPTY_LOCALS);
             emitter.set_pending_line(20);
             emitter.emit(Instruction::Simple(RETURN)).unwrap();
 
-            let assembled = emitter.finish(&sema_locals, FrameLocalsId::EMPTY).unwrap();
+            let assembled = emitter.finish(&sema_locals, EMPTY_LOCALS).unwrap();
             let frames = assembled.stack_map.expect("expected stack map").frames;
             if expect_widened {
                 assert_eq!(assembled.code[1], IFNE);
@@ -1341,14 +1354,15 @@ mod tests {
         for (pad_bytes, expect_widened) in [(32_764usize, false), (32_765usize, true)] {
             let mut emitter = Emitter::new();
             let target = emitter.new_label();
-            emitter
-                .emit_branch(GOTO, target, FrameLocalsId::EMPTY)
-                .unwrap();
+            emitter.set_pending_line(10);
+            emitter.emit_goto(target).unwrap();
+            emitter.set_pending_line(15);
             emit_stack_neutral_bytes(&mut emitter, pad_bytes);
-            emitter.place_label_with_frame(target, FrameLocalsId::EMPTY);
+            emitter.place_label_with_frame(target, EMPTY_LOCALS);
+            emitter.set_pending_line(20);
             emitter.emit(Instruction::Simple(RETURN)).unwrap();
 
-            let assembled = emitter.finish(&sema_locals, FrameLocalsId::EMPTY).unwrap();
+            let assembled = emitter.finish(&sema_locals, EMPTY_LOCALS).unwrap();
             let frames = assembled.stack_map.expect("expected stack map").frames;
             assert_eq!(frames.len(), 1);
             if expect_widened {
@@ -1363,6 +1377,7 @@ mod tests {
                     32_770
                 );
                 assert_eq!(frames[0].offset, 32_770);
+                assert_eq!(assembled.line_numbers, vec![(0, 10), (5, 15), (32_770, 20)]);
             } else {
                 assert_eq!(assembled.code[0], GOTO);
                 assert_eq!(
@@ -1370,6 +1385,7 @@ mod tests {
                     32_767
                 );
                 assert_eq!(frames[0].offset, 32_767);
+                assert_eq!(assembled.line_numbers, vec![(0, 10), (3, 15), (32_767, 20)]);
             }
         }
 
@@ -1377,16 +1393,16 @@ mod tests {
         for (pad_bytes, expect_widened) in [(32_767usize, false), (32_768usize, true)] {
             let mut emitter = Emitter::new();
             let loop_head = emitter.new_label();
-            emitter.place_label_with_frame(loop_head, FrameLocalsId::EMPTY);
+            emitter.place_label_with_frame(loop_head, EMPTY_LOCALS);
             emit_stack_neutral_bytes(&mut emitter, pad_bytes);
             emitter.emit(Instruction::Simple(ICONST_0)).unwrap(); // 1B -> branch at pad_bytes + 1
             let branch_pc = pad_bytes + 1;
             emitter
-                .emit_branch(IFEQ, loop_head, FrameLocalsId::EMPTY)
+                .emit_cond_branch(IFEQ, loop_head, EMPTY_LOCALS)
                 .unwrap();
             emitter.emit(Instruction::Simple(RETURN)).unwrap();
 
-            let assembled = emitter.finish(&sema_locals, FrameLocalsId::EMPTY).unwrap();
+            let assembled = emitter.finish(&sema_locals, EMPTY_LOCALS).unwrap();
             let frames = assembled.stack_map.expect("expected stack map").frames;
             if expect_widened {
                 assert_eq!(assembled.code[branch_pc], IFNE);
@@ -1428,13 +1444,11 @@ mod tests {
         for (pad_bytes, expect_widened) in [(32_768usize, false), (32_769usize, true)] {
             let mut emitter = Emitter::new();
             let loop_head = emitter.new_label();
-            emitter.place_label_with_frame(loop_head, FrameLocalsId::EMPTY);
+            emitter.place_label_with_frame(loop_head, EMPTY_LOCALS);
             emit_stack_neutral_bytes(&mut emitter, pad_bytes);
-            emitter
-                .emit_branch(GOTO, loop_head, FrameLocalsId::EMPTY)
-                .unwrap();
+            emitter.emit_goto(loop_head).unwrap();
 
-            let assembled = emitter.finish(&sema_locals, FrameLocalsId::EMPTY).unwrap();
+            let assembled = emitter.finish(&sema_locals, EMPTY_LOCALS).unwrap();
             let frames = assembled.stack_map.expect("expected stack map").frames;
             assert_eq!(frames.len(), 1);
             assert_eq!(frames[0].offset, 0);
@@ -1473,18 +1487,16 @@ mod tests {
         let label_a = fwd.new_label();
         let label_b = fwd.new_label();
         fwd.emit(Instruction::Simple(ICONST_0)).unwrap(); // pc 0
-        fwd.emit_branch(IFEQ, label_a, FrameLocalsId::EMPTY)
-            .unwrap(); // pc 1
+        fwd.emit_cond_branch(IFEQ, label_a, EMPTY_LOCALS).unwrap(); // pc 1
         fwd.emit(Instruction::Simple(ICONST_0)).unwrap(); // pc 4
-        fwd.emit_branch(IFEQ, label_b, FrameLocalsId::EMPTY)
-            .unwrap(); // pc 5
+        fwd.emit_cond_branch(IFEQ, label_b, EMPTY_LOCALS).unwrap(); // pc 5
         emit_stack_neutral_bytes(&mut fwd, 32_760); // pc 8..32_768
-        fwd.place_label_with_frame(label_a, FrameLocalsId::EMPTY); // narrow 32_768
+        fwd.place_label_with_frame(label_a, EMPTY_LOCALS); // narrow 32_768
         emit_stack_neutral_bytes(&mut fwd, 5); // narrow 32_768..32_773
-        fwd.place_label_with_frame(label_b, FrameLocalsId::EMPTY); // narrow 32_773
+        fwd.place_label_with_frame(label_b, EMPTY_LOCALS); // narrow 32_773
         fwd.emit(Instruction::Simple(RETURN)).unwrap();
 
-        let assembled = fwd.finish(&sema_locals, FrameLocalsId::EMPTY).unwrap();
+        let assembled = fwd.finish(&sema_locals, EMPTY_LOCALS).unwrap();
         let code = &assembled.code;
         // A widened at pc 1 (IFNE +8; GOTO_W at pc 4 -> 32_778, offset +32_774).
         assert_eq!(code[1], IFNE);
@@ -1516,18 +1528,17 @@ mod tests {
         let mut bwd = Emitter::new();
         let label_head = bwd.new_label();
         let label_far = bwd.new_label();
-        bwd.place_label_with_frame(label_head, FrameLocalsId::EMPTY); // pc 0
+        bwd.place_label_with_frame(label_head, EMPTY_LOCALS); // pc 0
         bwd.emit(Instruction::Simple(ICONST_0)).unwrap(); // pc 0
-        bwd.emit_branch(IFEQ, label_far, FrameLocalsId::EMPTY)
-            .unwrap(); // pc 1
+        bwd.emit_cond_branch(IFEQ, label_far, EMPTY_LOCALS).unwrap(); // pc 1
         emit_stack_neutral_bytes(&mut bwd, 32_763); // pc 4..32_767
         bwd.emit(Instruction::Simple(ICONST_0)).unwrap(); // pc 32_767
-        bwd.emit_branch(IFEQ, label_head, FrameLocalsId::EMPTY)
+        bwd.emit_cond_branch(IFEQ, label_head, EMPTY_LOCALS)
             .unwrap(); // narrow pc 32_768 (delta_0 = -32_768)
-        bwd.place_label_with_frame(label_far, FrameLocalsId::EMPTY); // narrow pc 32_771 (delta_0(A) = +32_770)
+        bwd.place_label_with_frame(label_far, EMPTY_LOCALS); // narrow pc 32_771 (delta_0(A) = +32_770)
         bwd.emit(Instruction::Simple(RETURN)).unwrap();
 
-        let assembled = bwd.finish(&sema_locals, FrameLocalsId::EMPTY).unwrap();
+        let assembled = bwd.finish(&sema_locals, EMPTY_LOCALS).unwrap();
         let code = &assembled.code;
         // A widened at pc 1 (+5), B widened at pc 32_773 (+5): label_far moves to 32_781.
         // A's GOTO_W at pc 4 has offset 32_781 - 4 = +32_777.
@@ -1578,11 +1589,13 @@ mod tests {
         // Jump to colliding_ref so it is referenced.
         emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
         emitter
-            .emit_branch(IFEQ, colliding_ref, FrameLocalsId::EMPTY)
+            .emit_cond_branch(IFEQ, colliding_ref, EMPTY_LOCALS)
             .unwrap();
         // Widened conditional branch with [Long, Integer] fallthrough.
         emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
-        emitter.emit_branch(IFEQ, long_target, long_int).unwrap();
+        emitter
+            .emit_cond_branch(IFEQ, long_target, long_int)
+            .unwrap();
         // Immediately place colliding_ref ([Double, Integer]) AND colliding_unref (incompatible stack).
         emitter.place_label_with_frame(colliding_ref, double_int);
         let snap = emitter.stack_snapshot();
@@ -1590,21 +1603,21 @@ mod tests {
             .stack
             .push(StackValue::Primitive(StackTy::Float))
             .unwrap();
-        emitter.place_label_with_frame(colliding_unref, FrameLocalsId::EMPTY);
+        emitter.place_label_with_frame(colliding_unref, EMPTY_LOCALS);
         emitter.restore_stack(snap);
         emit_stack_neutral_bytes(&mut emitter, 32_770);
-        emitter.place_label_with_frame(long_target, FrameLocalsId::EMPTY);
+        emitter.place_label_with_frame(long_target, EMPTY_LOCALS);
         // Narrow sibling conditional after the long arm.
         emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
         emitter
-            .emit_branch(IFEQ, short_target, FrameLocalsId::EMPTY)
+            .emit_cond_branch(IFEQ, short_target, EMPTY_LOCALS)
             .unwrap();
         emit_stack_neutral_bytes(&mut emitter, 6);
-        emitter.place_label_with_frame(short_target, FrameLocalsId::EMPTY);
+        emitter.place_label_with_frame(short_target, EMPTY_LOCALS);
         emitter.emit(Instruction::Simple(RETURN)).unwrap();
-        emitter.place_label_with_frame(end_unref, FrameLocalsId::EMPTY);
+        emitter.place_label_with_frame(end_unref, EMPTY_LOCALS);
 
-        let assembled = emitter.finish(&sema_locals, FrameLocalsId::EMPTY).unwrap();
+        let assembled = emitter.finish(&sema_locals, EMPTY_LOCALS).unwrap();
         let smt = assembled.stack_map.expect("expected stack map");
         // Frames: colliding_ref/widened fallthrough (pc 13), long_target, short_target -> 3 frames total.
         // Zero fallthrough frame for the two narrow conditionals; end_unref dropped.
@@ -1654,14 +1667,12 @@ mod tests {
         let target_ok = ok_widened.new_label();
         ok_widened.emit(Instruction::Simple(ICONST_0)).unwrap(); // 1B
         ok_widened
-            .emit_branch(IFEQ, target_ok, FrameLocalsId::EMPTY)
+            .emit_cond_branch(IFEQ, target_ok, EMPTY_LOCALS)
             .unwrap(); // 3B -> 8B (+5)
         emit_stack_neutral_bytes(&mut ok_widened, 65_525); // 1 + 3 + 65_525 + 1 = 65_530 narrow
-        ok_widened.place_label_with_frame(target_ok, FrameLocalsId::EMPTY);
+        ok_widened.place_label_with_frame(target_ok, EMPTY_LOCALS);
         ok_widened.emit(Instruction::Simple(RETURN)).unwrap();
-        let assembled = ok_widened
-            .finish(&sema_locals, FrameLocalsId::EMPTY)
-            .unwrap();
+        let assembled = ok_widened.finish(&sema_locals, EMPTY_LOCALS).unwrap();
         assert_eq!(assembled.code.len(), 65_535);
         let ok_widened_pcs: Vec<u16> = assembled
             .stack_map
@@ -1677,15 +1688,13 @@ mod tests {
         let target_over = over_widened.new_label();
         over_widened.emit(Instruction::Simple(ICONST_0)).unwrap(); // 1B
         over_widened
-            .emit_branch(IFEQ, target_over, FrameLocalsId::EMPTY)
+            .emit_cond_branch(IFEQ, target_over, EMPTY_LOCALS)
             .unwrap(); // 3B -> 8B (+5)
         emit_stack_neutral_bytes(&mut over_widened, 65_526); // 1 + 3 + 65_526 + 1 = 65_531 narrow
-        over_widened.place_label_with_frame(target_over, FrameLocalsId::EMPTY);
+        over_widened.place_label_with_frame(target_over, EMPTY_LOCALS);
         over_widened.emit(Instruction::Simple(RETURN)).unwrap();
         assert_eq!(
-            over_widened
-                .finish(&sema_locals, FrameLocalsId::EMPTY)
-                .err(),
+            over_widened.finish(&sema_locals, EMPTY_LOCALS).err(),
             Some(ClassfileError::CodeTooLarge { len: 65_536 })
         );
     }
@@ -1702,12 +1711,12 @@ mod tests {
         let sema_locals = vec![vec![]];
         let mut emitter = Emitter::new();
         let target = emitter.new_label();
-        emitter.place_label_with_frame(target, FrameLocalsId::EMPTY);
+        emitter.place_label_with_frame(target, EMPTY_LOCALS);
         emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
         emitter
-            .emit_branch(IFEQ, target, FrameLocalsId::EMPTY)
+            .emit_cond_branch(IFEQ, target, EMPTY_LOCALS)
             .unwrap();
-        let _ = emitter.finish(&sema_locals, FrameLocalsId::EMPTY);
+        let _ = emitter.finish(&sema_locals, EMPTY_LOCALS);
     }
 
     #[test]
@@ -1716,12 +1725,18 @@ mod tests {
         let sema_locals = vec![vec![]];
         let mut emitter = Emitter::new();
         let end = emitter.new_label();
-        emitter
-            .emit_branch(GOTO, end, FrameLocalsId::EMPTY)
-            .unwrap();
+        emitter.emit_goto(end).unwrap();
         // Oversized body (> 65_535 bytes) proves upfront invariant panic takes precedence over CodeTooLarge.
         emit_stack_neutral_bytes(&mut emitter, 66_000);
-        emitter.place_label_with_frame(end, FrameLocalsId::EMPTY);
-        let _ = emitter.finish(&sema_locals, FrameLocalsId::EMPTY);
+        emitter.place_label_with_frame(end, EMPTY_LOCALS);
+        let _ = emitter.finish(&sema_locals, EMPTY_LOCALS);
+    }
+
+    #[test]
+    #[should_panic(expected = "expected conditional branch opcode")]
+    fn emit_cond_branch_rejects_goto() {
+        let mut emitter = Emitter::new();
+        let target = emitter.new_label();
+        let _ = emitter.emit_cond_branch(GOTO, target, EMPTY_LOCALS);
     }
 }

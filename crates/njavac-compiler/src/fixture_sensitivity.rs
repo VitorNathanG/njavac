@@ -362,6 +362,7 @@ struct FixtureEval<'a> {
     fixture: &'a str,
     forbid_char_println: bool,
     unit: &'a CompilationUnit,
+    analysis: &'a sema::Analysis,
     method: &'a sema::MethodInfo,
     values: BTreeMap<u16, PrimVal>,
     unread_stores: BTreeSet<u16>,
@@ -391,7 +392,7 @@ impl FixtureEval<'_> {
             }
             ExprKind::Paren(inner) => self.eval_expr(line, *inner),
             ExprKind::Neg(inner) => {
-                let conv = self.method.operand_conversion(expr);
+                let conv = self.analysis.operand_conversion(expr);
                 let Some(v) = self.eval_expr(line, *inner)? else {
                     return Ok(None);
                 };
@@ -405,7 +406,7 @@ impl FixtureEval<'_> {
                 }))
             }
             ExprKind::BitNot(inner) => {
-                let conv = self.method.operand_conversion(expr);
+                let conv = self.analysis.operand_conversion(expr);
                 let Some(v) = self.eval_expr(line, *inner)? else {
                     return Ok(None);
                 };
@@ -429,7 +430,7 @@ impl FixtureEval<'_> {
                 Ok(Some(v.cast(ty.primitive())?))
             }
             ExprKind::Binary { op, left, right } => {
-                let facts = self.method.binary(expr);
+                let facts = self.analysis.binary(expr);
                 let lhs = self
                     .eval_expr(line, *left)?
                     .ok_or_else(|| format!("{fixture}:{line}: missing binary lhs"))?
@@ -454,7 +455,7 @@ impl FixtureEval<'_> {
                 Ok(Some(res))
             }
             ExprKind::Compare { op, left, right } => {
-                let facts = self.method.binary(expr);
+                let facts = self.analysis.binary(expr);
                 let lhs = self
                     .eval_expr(line, *left)?
                     .ok_or_else(|| format!("{fixture}:{line}: missing compare lhs"))?
@@ -490,7 +491,7 @@ impl FixtureEval<'_> {
 
     fn record_branch_polarity(&mut self, cond: ExprId, outcome: bool) {
         if let ExprKind::Compare { op, .. } = &self.unit.exprs[cond] {
-            let promoted = self.method.binary(cond).promoted_type();
+            let promoted = self.analysis.binary(cond).promoted_type();
             let entry = self
                 .branch_polarities
                 .entry(PolarityKey::new(promoted, *op))
@@ -621,7 +622,7 @@ impl FixtureEval<'_> {
                 }
                 StmtKind::Expr(call_id) => {
                     if self.forbid_char_println
-                        && self.method.call(*call_id).invocation().descriptor() == "(C)V"
+                        && self.analysis.call(*call_id).invocation().descriptor() == "(C)V"
                     {
                         return Err(format!(
                             "{fixture}:{}: PrintStream.println(char) masks missing i2c narrowing",
@@ -643,7 +644,7 @@ impl FixtureEval<'_> {
                     then_branch,
                     else_branch,
                 } => {
-                    let take_then = match self.method.boolean_flow(*cond) {
+                    let take_then = match self.analysis.boolean_flow(*cond) {
                         sema::BooleanFlow::CodeFree(value) => value,
                         sema::BooleanFlow::Always(expected) => {
                             let Some(PrimVal::Bool(actual)) = self.eval_expr(stmt.line, *cond)?
@@ -697,6 +698,7 @@ fn validate_fixture(
         fixture,
         forbid_char_println,
         unit: &unit,
+        analysis: &analysis,
         method: &analysis.methods[0],
         values: BTreeMap::new(),
         unread_stores: BTreeSet::new(),

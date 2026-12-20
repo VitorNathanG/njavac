@@ -57,7 +57,7 @@ impl Gen<'_> {
                     .map_err(|err| err.into_diagnostic(stmt.span))?;
             }
         }
-        self.install_stmt_exit(stmt.span);
+        self.semantic_locals = None;
         Ok(())
     }
 
@@ -68,7 +68,11 @@ impl Gen<'_> {
             ExprKind::Call { args, .. } => {
                 self.gen_call(expr, args)?;
                 assert!(
-                    self.info.call(expr).invocation().return_type().is_void(),
+                    self.analysis
+                        .call(expr)
+                        .invocation()
+                        .return_type()
+                        .is_void(),
                     "value-returning expression statement is unsupported"
                 );
                 Ok(())
@@ -78,7 +82,8 @@ impl Gen<'_> {
     }
 
     fn gen_call(&mut self, expr: ExprId, args: &crate::ast::CallArgs) -> Result<(), CodegenError> {
-        let receiver = self.info.call(expr).receiver();
+        let call = self.analysis.call(expr);
+        let receiver = call.receiver();
         let field = self
             .cp
             .fieldref(receiver.owner(), receiver.member(), receiver.descriptor())?;
@@ -89,14 +94,13 @@ impl Gen<'_> {
         ))?;
         assert_eq!(args.len(), 1, "resolved call arity changed");
         let argument = args.first.expect("resolved call lost its argument");
-        let conversion = self.info.call(expr).argument_conversion().clone();
-        match &conversion {
+        match call.argument_conversion() {
             ArgumentConversion::Primitive(conversion) => {
                 self.gen_converted_operand(argument, *conversion)?;
             }
             ArgumentConversion::IdentityReference => self.gen_value(argument)?,
         }
-        let invocation = self.info.call(expr).invocation();
+        let invocation = call.invocation();
         let method = self.cp.methodref(
             invocation.owner(),
             invocation.member(),
@@ -145,7 +149,7 @@ impl Gen<'_> {
         if target == PrimitiveType::Int
             && matches!(op, BinOp::Add | BinOp::Sub)
             && p == PrimitiveType::Int
-            && let Some(c) = self.info.expr_constant(value)
+            && let Some(c) = self.analysis.expr_constant(value)
         {
             let k = c.to_i32();
             let delta = if op == BinOp::Add {
@@ -195,10 +199,10 @@ impl Gen<'_> {
             let idx = self.cp.string(s)?;
             return self.emit_ldc(
                 idx,
-                StackValue::from_type(self.info.expr_type(expr)).unwrap(),
+                StackValue::from_type(self.analysis.expr_type(expr)).unwrap(),
             );
         }
-        let primitive = self.info.expr_type(expr).primitive();
+        let primitive = self.analysis.expr_type(expr).primitive();
         self.gen_primitive(expr, primitive, None)
     }
 
@@ -219,10 +223,10 @@ impl Gen<'_> {
         target: PrimitiveType,
         conversion: Option<Conversion>,
     ) -> Result<(), CodegenError> {
-        if let Some(c) = self.info.expr_constant(expr) {
+        if let Some(c) = self.analysis.expr_constant(expr) {
             self.load_const(c.convert(target))
         } else if target == PrimitiveType::Boolean
-            && let Some(value) = self.info.boolean_flow(expr).code_free()
+            && let Some(value) = self.analysis.boolean_flow(expr).code_free()
         {
             self.load_const(PrimitiveConstant::Boolean(value))
         } else {
@@ -243,20 +247,20 @@ impl Gen<'_> {
                 self.emit_load(self.info.slot(n), ty)
             }
             ExprKind::Neg(e) => {
-                let conversion = self.info.operand_conversion(expr);
+                let conversion = self.analysis.operand_conversion(expr);
                 self.gen_converted_operand(*e, conversion)?;
                 let p = conversion.target();
                 self.emit_op(neg_op(p.stack()))
             }
             ExprKind::BitNot(e) => {
-                let conversion = self.info.operand_conversion(expr);
+                let conversion = self.analysis.operand_conversion(expr);
                 self.gen_converted_operand(*e, conversion)?;
                 let p = conversion.target();
                 self.emit_bitnot(p)
             }
             ExprKind::Paren(e) => self.gen_value(*e),
             ExprKind::Cast { expr: inner, .. } => {
-                let conversion = self.info.operand_conversion(expr);
+                let conversion = self.analysis.operand_conversion(expr);
                 self.gen_converted_operand(*inner, conversion)
             }
             ExprKind::Binary { op, left, right } => self.gen_binary(expr, *op, *left, *right),
@@ -274,7 +278,7 @@ impl Gen<'_> {
         right: ExprId,
         conversion: Conversion,
     ) -> Result<(), CodegenError> {
-        if let Some(c) = self.info.expr_constant(right) {
+        if let Some(c) = self.analysis.expr_constant(right) {
             self.emit_int_const(c.to_i32())
         } else {
             self.gen_converted_operand(right, conversion)?;
@@ -292,7 +296,7 @@ impl Gen<'_> {
         left: ExprId,
         right: ExprId,
     ) -> Result<(), CodegenError> {
-        let facts = self.info.binary(expr);
+        let facts = self.analysis.binary(expr);
         let p = facts.promoted_type();
 
         if op.is_shift() {

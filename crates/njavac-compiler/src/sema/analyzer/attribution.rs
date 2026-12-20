@@ -2,10 +2,12 @@ use crate::ast::{BinOp, CallArgs, CmpOp, ExprArena, ExprId, ExprKind, LogOp, Pri
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::span::Span;
 
-use super::super::constants::{PrimitiveConstant, eval_boolean_flow, eval_constant};
+use super::super::constants::{
+    BooleanFlow, ConstantFact, PrimitiveConstant, eval_boolean_flow, eval_constant,
+};
 use super::super::{
-    BinaryExpressionFacts, CompoundAssignmentFacts, Conversion, ExpressionAttribution,
-    ResolvedCall, binary_promote, unary_promote,
+    BinaryExpressionFacts, CompoundAssignmentFacts, Conversion, DirectAttribution, ResolvedCall,
+    binary_promote, unary_promote,
 };
 use super::MethodAnalyzer;
 
@@ -66,22 +68,29 @@ fn is_implicit_constant_narrowing(
     }
 }
 
-impl MethodAnalyzer {
+impl MethodAnalyzer<'_> {
+    fn eval_expr_facts(&self, exprs: &ExprArena, expr: ExprId) -> (ConstantFact, BooleanFlow) {
+        let constant = eval_constant(exprs, expr, &|child| self.expr_facts.constant_fact(child));
+        let flow = eval_boolean_flow(exprs, expr, constant.value(), &|child| {
+            self.expr_facts.boolean_flow(child)
+        });
+        (constant, flow)
+    }
+
     pub(super) fn validate_expr(
         &mut self,
         expr: ExprId,
         span: Span,
         exprs: &ExprArena,
     ) -> CompileResult<Type> {
-        let mut resolved_call = None;
         let (ty, attribution) = match &exprs[expr] {
-            ExprKind::IntLit(_) => (PrimitiveType::Int.into(), ExpressionAttribution::Leaf),
-            ExprKind::LongLit(_) => (PrimitiveType::Long.into(), ExpressionAttribution::Leaf),
-            ExprKind::FloatLit(_) => (PrimitiveType::Float.into(), ExpressionAttribution::Leaf),
-            ExprKind::DoubleLit(_) => (PrimitiveType::Double.into(), ExpressionAttribution::Leaf),
-            ExprKind::BoolLit(_) => (PrimitiveType::Boolean.into(), ExpressionAttribution::Leaf),
-            ExprKind::CharLit(_) => (PrimitiveType::Char.into(), ExpressionAttribution::Leaf),
-            ExprKind::StringLit(_) => (Type::string(), ExpressionAttribution::Leaf),
+            ExprKind::IntLit(_) => (PrimitiveType::Int.into(), DirectAttribution::Leaf),
+            ExprKind::LongLit(_) => (PrimitiveType::Long.into(), DirectAttribution::Leaf),
+            ExprKind::FloatLit(_) => (PrimitiveType::Float.into(), DirectAttribution::Leaf),
+            ExprKind::DoubleLit(_) => (PrimitiveType::Double.into(), DirectAttribution::Leaf),
+            ExprKind::BoolLit(_) => (PrimitiveType::Boolean.into(), DirectAttribution::Leaf),
+            ExprKind::CharLit(_) => (PrimitiveType::Char.into(), DirectAttribution::Leaf),
+            ExprKind::StringLit(_) => (Type::string(), DirectAttribution::Leaf),
             ExprKind::Name(name) => {
                 let (_, ty) = self.read_local(name)?;
                 if ty.as_primitive().is_none() {
@@ -90,7 +99,7 @@ impl MethodAnalyzer {
                         "using the String[] parameter as a value is unsupported",
                     ));
                 }
-                (ty, ExpressionAttribution::Leaf)
+                (ty, DirectAttribution::Leaf)
             }
             ExprKind::Select { .. } => {
                 return Err(Diagnostic::semantic(
@@ -104,7 +113,7 @@ impl MethodAnalyzer {
                 let promoted: Type = unary_promote(ty.primitive()).into();
                 (
                     promoted.clone(),
-                    ExpressionAttribution::Operand(Conversion::new(
+                    DirectAttribution::Operand(Conversion::new(
                         ty.primitive(),
                         promoted.primitive(),
                     )),
@@ -116,7 +125,7 @@ impl MethodAnalyzer {
                 let promoted: Type = unary_promote(ty.primitive()).into();
                 (
                     promoted.clone(),
-                    ExpressionAttribution::Operand(Conversion::new(
+                    DirectAttribution::Operand(Conversion::new(
                         ty.primitive(),
                         promoted.primitive(),
                     )),
@@ -127,7 +136,7 @@ impl MethodAnalyzer {
                 self.require_boolean(&ty, span, "unary `!`")?;
                 (
                     PrimitiveType::Boolean.into(),
-                    ExpressionAttribution::Operand(Conversion::new(
+                    DirectAttribution::Operand(Conversion::new(
                         PrimitiveType::Boolean,
                         PrimitiveType::Boolean,
                     )),
@@ -135,7 +144,7 @@ impl MethodAnalyzer {
             }
             ExprKind::Paren(inner) => {
                 let ty = self.validate_expr(*inner, span, exprs)?;
-                (ty, ExpressionAttribution::Leaf)
+                (ty, DirectAttribution::Leaf)
             }
             ExprKind::Cast { ty, expr } => {
                 let source = self.validate_expr(*expr, span, exprs)?;
@@ -147,7 +156,7 @@ impl MethodAnalyzer {
                 }
                 (
                     target.clone(),
-                    ExpressionAttribution::Operand(Conversion::new(
+                    DirectAttribution::Operand(Conversion::new(
                         source.primitive(),
                         target.primitive(),
                     )),
@@ -157,7 +166,7 @@ impl MethodAnalyzer {
                 let left_ty = self.validate_expr(*left, span, exprs)?;
                 let right_ty = self.validate_expr(*right, span, exprs)?;
                 let (ty, facts) = self.validate_binary(*op, left_ty, right_ty, span)?;
-                (ty, ExpressionAttribution::Binary(facts))
+                (ty, DirectAttribution::Binary(facts))
             }
             ExprKind::Compare { op, left, right } => {
                 let left_ty = self.validate_expr(*left, span, exprs)?;
@@ -165,12 +174,12 @@ impl MethodAnalyzer {
                 let facts = self.validate_compare(*op, left_ty, right_ty, span)?;
                 (
                     PrimitiveType::Boolean.into(),
-                    ExpressionAttribution::Binary(facts),
+                    DirectAttribution::Binary(facts),
                 )
             }
             ExprKind::Logical { op, left, right } => {
                 let left_ty = self.validate_expr(*left, span, exprs)?;
-                let left_flow = self.attributed_boolean_flow(*left);
+                let left_flow = self.expr_facts.boolean_flow(*left);
                 let incoming_reachable = self.reachable;
                 self.reachable = incoming_reachable
                     && match op {
@@ -184,7 +193,7 @@ impl MethodAnalyzer {
                 self.require_boolean(&right_ty, span, "logical operator")?;
                 (
                     PrimitiveType::Boolean.into(),
-                    ExpressionAttribution::Binary(BinaryExpressionFacts {
+                    DirectAttribution::Binary(BinaryExpressionFacts {
                         left: Conversion::new(PrimitiveType::Boolean, PrimitiveType::Boolean),
                         right: Conversion::new(PrimitiveType::Boolean, PrimitiveType::Boolean),
                         promoted_type: PrimitiveType::Boolean,
@@ -194,58 +203,15 @@ impl MethodAnalyzer {
             ExprKind::Call { target, args } => {
                 let call = self.resolve_call(*target, args, span, exprs)?;
                 let return_type = call.invocation().return_type().clone();
-                resolved_call = Some(call);
-                (return_type, ExpressionAttribution::Leaf)
+                let (constant, flow) = self.eval_expr_facts(exprs, expr);
+                self.expr_facts
+                    .record_call(expr, return_type.clone(), call, constant, flow);
+                return Ok(return_type);
             }
         };
-        let base = *self.expr_facts_base.get_or_insert(expr.index());
-        let index = expr
-            .index()
-            .checked_sub(base)
-            .expect("expression validation order crossed method boundaries");
-        if self.expr_types.len() <= index {
-            self.expr_types.resize_with(index + 1, || None);
-            self.expr_attributions
-                .resize(index + 1, ExpressionAttribution::Missing);
-            self.expr_constants.resize(index + 1, None);
-            self.expr_boolean_flows.resize(index + 1, None);
-        }
-        match &self.expr_types[index] {
-            Some(previous) => assert_eq!(previous, &ty, "expression type changed between visits"),
-            None => self.expr_types[index] = Some(ty.clone()),
-        }
-        match self.expr_attributions[index] {
-            ExpressionAttribution::Missing => self.expr_attributions[index] = attribution,
-            previous => assert_eq!(
-                previous, attribution,
-                "expression attribution changed between visits"
-            ),
-        }
-        let constant = eval_constant(exprs, expr, &|expr| self.attributed_constant_fact(expr));
-        match self.expr_constants[index] {
-            None => self.expr_constants[index] = Some(constant),
-            Some(previous) => assert_eq!(
-                previous, constant,
-                "expression constant changed between visits"
-            ),
-        }
-        let flow = eval_boolean_flow(exprs, expr, constant.value(), &|child| {
-            self.attributed_boolean_flow(child)
-        });
-        match self.expr_boolean_flows[index] {
-            None => self.expr_boolean_flows[index] = Some(flow),
-            Some(previous) => assert_eq!(
-                previous, flow,
-                "expression boolean flow changed between visits"
-            ),
-        }
-        if let Some(call) = resolved_call {
-            if let Some((_, previous)) = self.calls.iter().find(|(id, _)| *id == expr) {
-                assert_eq!(previous, &call, "call resolution changed between visits");
-            } else {
-                self.calls.push((expr, call));
-            }
-        }
+        let (constant, flow) = self.eval_expr_facts(exprs, expr);
+        self.expr_facts
+            .record_expr(expr, ty.clone(), attribution, constant, flow);
         Ok(ty)
     }
 
@@ -402,11 +368,7 @@ impl MethodAnalyzer {
             ));
         }
         if is_assignment_convertible(target, source)
-            || is_implicit_constant_narrowing(
-                target,
-                source,
-                self.attributed_constant_fact(expr).value(),
-            )
+            || is_implicit_constant_narrowing(target, source, self.expr_facts.expr_constant(expr))
         {
             return Ok(Conversion::new(source.primitive(), target.primitive()));
         }
