@@ -53,9 +53,18 @@ impl PrimitiveConstant {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum ConstantFact {
-    Missing,
     NonConstant,
+    AbruptConstant,
     Value(PrimitiveConstant),
+}
+
+impl ConstantFact {
+    pub(super) fn value(self) -> Option<PrimitiveConstant> {
+        match self {
+            Self::Value(value) => Some(value),
+            Self::NonConstant | Self::AbruptConstant => None,
+        }
+    }
 }
 
 /// Static boolean outcome and code-free classification for one expression.
@@ -110,7 +119,6 @@ pub(super) fn eval_boolean_flow(
     match &exprs[expr] {
         ExprKind::Not(inner) => child_flow(*inner).negate(),
         ExprKind::Paren(inner) => child_flow(*inner),
-        ExprKind::Cast { ty, expr } if ty.is_boolean() => child_flow(*expr),
         ExprKind::Logical { op, left, right } => {
             let short = matches!(op, LogOp::Or);
             match (child_flow(*left), child_flow(*right)) {
@@ -132,109 +140,152 @@ pub(super) fn eval_boolean_flow(
     }
 }
 
-/// Evaluate one expression from constants already attributed for its children.
-/// `validate_expr` records children before parents, so the full method remains a
-/// single linear pass rather than reevaluating each nested subtree.
+/// Evaluate one expression from constant facts already attributed for its
+/// immediate children. `validate_expr` records children before parents, so the
+/// full method remains a single linear pass rather than reevaluating subtrees.
 pub(super) fn eval_constant(
     exprs: &ExprArena,
     expr: ExprId,
-    constant: &impl Fn(ExprId) -> Option<PrimitiveConstant>,
-) -> Option<PrimitiveConstant> {
-    Some(match &exprs[expr] {
-        ExprKind::IntLit(value) => PrimitiveConstant::Int(*value),
-        ExprKind::LongLit(value) => PrimitiveConstant::Long(*value),
-        ExprKind::FloatLit(value) => PrimitiveConstant::Float(value.to_bits()),
-        ExprKind::DoubleLit(value) => PrimitiveConstant::Double(value.to_bits()),
-        ExprKind::BoolLit(value) => PrimitiveConstant::Boolean(*value),
-        ExprKind::CharLit(value) => PrimitiveConstant::Int(*value as i32),
-        ExprKind::Neg(inner) => {
-            PrimitiveConstant::from_numeric(match constant(*inner)?.numeric()? {
-                NumericConst::Int(value) => NumericConst::Int(value.wrapping_neg()),
-                NumericConst::Long(value) => NumericConst::Long(value.wrapping_neg()),
-                NumericConst::Float(value) => NumericConst::Float(-value),
-                NumericConst::Double(value) => NumericConst::Double(-value),
-            })
-        }
-        ExprKind::BitNot(inner) => {
-            PrimitiveConstant::from_numeric(match constant(*inner)?.numeric()? {
-                NumericConst::Int(value) => NumericConst::Int(!value),
-                NumericConst::Long(value) => NumericConst::Long(!value),
-                NumericConst::Float(_) | NumericConst::Double(_) => return None,
-            })
-        }
-        ExprKind::Not(inner) => match constant(*inner)? {
-            PrimitiveConstant::Boolean(value) => PrimitiveConstant::Boolean(!value),
-            _ => return None,
+    child_constant: &impl Fn(ExprId) -> ConstantFact,
+) -> ConstantFact {
+    use ConstantFact::{AbruptConstant, NonConstant, Value};
+
+    match &exprs[expr] {
+        ExprKind::IntLit(value) => Value(PrimitiveConstant::Int(*value)),
+        ExprKind::LongLit(value) => Value(PrimitiveConstant::Long(*value)),
+        ExprKind::FloatLit(value) => Value(PrimitiveConstant::Float(value.to_bits())),
+        ExprKind::DoubleLit(value) => Value(PrimitiveConstant::Double(value.to_bits())),
+        ExprKind::BoolLit(value) => Value(PrimitiveConstant::Boolean(*value)),
+        ExprKind::CharLit(value) => Value(PrimitiveConstant::Int(*value as i32)),
+        ExprKind::Neg(inner) => match child_constant(*inner) {
+            NonConstant => NonConstant,
+            AbruptConstant => AbruptConstant,
+            Value(v) => match v.numeric() {
+                Some(NumericConst::Int(n)) => Value(PrimitiveConstant::Int(n.wrapping_neg())),
+                Some(NumericConst::Long(n)) => Value(PrimitiveConstant::Long(n.wrapping_neg())),
+                Some(NumericConst::Float(n)) => Value(PrimitiveConstant::Float((-n).to_bits())),
+                Some(NumericConst::Double(n)) => Value(PrimitiveConstant::Double((-n).to_bits())),
+                None => NonConstant,
+            },
         },
-        ExprKind::Paren(inner) => constant(*inner)?,
-        ExprKind::Cast { ty, expr } if ty.is_boolean() => match constant(*expr)? {
-            PrimitiveConstant::Boolean(value) => PrimitiveConstant::Boolean(value),
-            _ => return None,
+        ExprKind::BitNot(inner) => match child_constant(*inner) {
+            NonConstant => NonConstant,
+            AbruptConstant => AbruptConstant,
+            Value(v) => match v.numeric() {
+                Some(NumericConst::Int(n)) => Value(PrimitiveConstant::Int(!n)),
+                Some(NumericConst::Long(n)) => Value(PrimitiveConstant::Long(!n)),
+                Some(NumericConst::Float(_) | NumericConst::Double(_)) | None => NonConstant,
+            },
+        },
+        ExprKind::Not(inner) => match child_constant(*inner) {
+            NonConstant => NonConstant,
+            AbruptConstant => AbruptConstant,
+            Value(PrimitiveConstant::Boolean(value)) => Value(PrimitiveConstant::Boolean(!value)),
+            Value(_) => NonConstant,
+        },
+        ExprKind::Paren(inner) => match child_constant(*inner) {
+            Value(value) => Value(value),
+            NonConstant | AbruptConstant => NonConstant,
         },
         ExprKind::Cast { ty, expr } => {
-            PrimitiveConstant::from_numeric(constant(*expr)?.numeric()?.cast(ty.primitive())?)
+            let Some(target) = ty.as_primitive() else {
+                return NonConstant;
+            };
+            match child_constant(*expr) {
+                NonConstant => NonConstant,
+                AbruptConstant => AbruptConstant,
+                Value(value) if target == PrimitiveType::Boolean => match value {
+                    PrimitiveConstant::Boolean(b) => Value(PrimitiveConstant::Boolean(b)),
+                    _ => NonConstant,
+                },
+                Value(value) => value
+                    .numeric()
+                    .and_then(|n| n.cast(target))
+                    .map_or(NonConstant, |n| Value(PrimitiveConstant::from_numeric(n))),
+            }
         }
         ExprKind::Binary { op, left, right } => {
-            let left = constant(*left)?;
-            let right = constant(*right)?;
-            if let (PrimitiveConstant::Boolean(left), PrimitiveConstant::Boolean(right)) =
-                (left, right)
-            {
-                PrimitiveConstant::Boolean(match op {
-                    BinOp::And => left & right,
-                    BinOp::Or => left | right,
-                    BinOp::Xor => left ^ right,
-                    _ => return None,
-                })
-            } else {
-                PrimitiveConstant::from_numeric(eval_numeric_binary(
-                    *op,
-                    left.numeric()?,
-                    right.numeric()?,
-                )?)
+            match (child_constant(*left), child_constant(*right)) {
+                (NonConstant, _) | (_, NonConstant) => NonConstant,
+                (AbruptConstant, _) | (_, AbruptConstant) => AbruptConstant,
+                (
+                    Value(PrimitiveConstant::Boolean(left)),
+                    Value(PrimitiveConstant::Boolean(right)),
+                ) => match op {
+                    BinOp::And => Value(PrimitiveConstant::Boolean(left & right)),
+                    BinOp::Or => Value(PrimitiveConstant::Boolean(left | right)),
+                    BinOp::Xor => Value(PrimitiveConstant::Boolean(left ^ right)),
+                    _ => NonConstant,
+                },
+                (Value(left), Value(right)) => {
+                    let (Some(left), Some(right)) = (left.numeric(), right.numeric()) else {
+                        return NonConstant;
+                    };
+                    eval_numeric_binary(*op, left, right)
+                }
             }
         }
         ExprKind::Compare { op, left, right } => {
-            let left = constant(*left)?;
-            let right = constant(*right)?;
-            let value = if let (Some(left), Some(right)) = (left.numeric(), right.numeric()) {
-                compare_numeric(*op, left, right)
-            } else {
-                match (left, right, op) {
-                    (PrimitiveConstant::Boolean(left), PrimitiveConstant::Boolean(right), op) => {
-                        match op {
-                            CmpOp::Eq => left == right,
-                            CmpOp::Ne => left != right,
-                            _ => return None,
+            match (child_constant(*left), child_constant(*right)) {
+                (NonConstant, _) | (_, NonConstant) => NonConstant,
+                (AbruptConstant, _) | (_, AbruptConstant) => AbruptConstant,
+                (Value(left), Value(right)) => {
+                    if let (Some(left), Some(right)) = (left.numeric(), right.numeric()) {
+                        Value(PrimitiveConstant::Boolean(compare_numeric(
+                            *op, left, right,
+                        )))
+                    } else {
+                        match (left, right, op) {
+                            (
+                                PrimitiveConstant::Boolean(left),
+                                PrimitiveConstant::Boolean(right),
+                                CmpOp::Eq,
+                            ) => Value(PrimitiveConstant::Boolean(left == right)),
+                            (
+                                PrimitiveConstant::Boolean(left),
+                                PrimitiveConstant::Boolean(right),
+                                CmpOp::Ne,
+                            ) => Value(PrimitiveConstant::Boolean(left != right)),
+                            _ => NonConstant,
                         }
                     }
-                    _ => return None,
                 }
-            };
-            PrimitiveConstant::Boolean(value)
+            }
         }
         ExprKind::Logical { op, left, right } => {
-            let PrimitiveConstant::Boolean(left) = constant(*left)? else {
-                return None;
-            };
-            let PrimitiveConstant::Boolean(right) = constant(*right)? else {
-                return None;
-            };
-            PrimitiveConstant::Boolean(match op {
-                LogOp::And => left && right,
-                LogOp::Or => left || right,
-            })
+            let short = matches!(op, LogOp::Or);
+            match (child_constant(*left), child_constant(*right)) {
+                (NonConstant, _) | (_, NonConstant) => NonConstant,
+                (AbruptConstant, Value(PrimitiveConstant::Boolean(_)) | AbruptConstant) => {
+                    AbruptConstant
+                }
+                (Value(PrimitiveConstant::Boolean(l)), AbruptConstant) => {
+                    if l == short {
+                        Value(PrimitiveConstant::Boolean(short))
+                    } else {
+                        AbruptConstant
+                    }
+                }
+                (
+                    Value(PrimitiveConstant::Boolean(left)),
+                    Value(PrimitiveConstant::Boolean(right)),
+                ) => Value(PrimitiveConstant::Boolean(match op {
+                    LogOp::And => left && right,
+                    LogOp::Or => left || right,
+                })),
+                _ => NonConstant,
+            }
         }
         ExprKind::StringLit(_)
         | ExprKind::Name(_)
         | ExprKind::Select { .. }
-        | ExprKind::Call { .. } => return None,
-    })
+        | ExprKind::Call { .. } => NonConstant,
+    }
 }
 
-/// Numeric constant evaluation shared by semantic attribution and codegen
-/// constant folding. Integral division or remainder by zero is unavailable
-/// rather than evaluated because it completes abruptly at runtime.
+/// Numeric constant evaluation for semantic constant folding. Integral division
+/// or remainder by zero produces `ConstantFact::AbruptConstant` rather than a
+/// folded value because it completes abruptly when evaluated.
 #[derive(Clone, Copy)]
 enum NumericConst {
     Int(i32),
@@ -323,90 +374,94 @@ fn compare_values<T: PartialOrd>(op: CmpOp, left: T, right: T) -> bool {
     }
 }
 
-fn eval_numeric_binary(op: BinOp, left: NumericConst, right: NumericConst) -> Option<NumericConst> {
+fn eval_numeric_binary(op: BinOp, left: NumericConst, right: NumericConst) -> ConstantFact {
+    use ConstantFact::{AbruptConstant, NonConstant, Value};
+
     if op.is_shift() {
-        // Unsigned right shift of a `long` by a `long` distance stays non-constant.
-        if op == BinOp::UShr
-            && matches!(left, NumericConst::Long(_))
-            && matches!(right, NumericConst::Long(_))
-        {
-            return None;
+        if !matches!(right, NumericConst::Int(_) | NumericConst::Long(_)) {
+            return NonConstant;
         }
-        return Some(match left {
+        return match left {
             NumericConst::Long(value) => {
                 let distance = (right.to_i32() & 63) as u32;
-                NumericConst::Long(match op {
+                let res = match op {
                     BinOp::Shl => value.wrapping_shl(distance),
                     BinOp::Shr => value.wrapping_shr(distance),
                     BinOp::UShr => ((value as u64).wrapping_shr(distance)) as i64,
                     _ => unreachable!(),
-                })
+                };
+                Value(PrimitiveConstant::Long(res))
             }
             NumericConst::Int(value) => {
                 let distance = (right.to_i32() & 31) as u32;
-                NumericConst::Int(match op {
+                let res = match op {
                     BinOp::Shl => value.wrapping_shl(distance),
                     BinOp::Shr => value.wrapping_shr(distance),
                     BinOp::UShr => ((value as u32).wrapping_shr(distance)) as i32,
                     _ => unreachable!(),
-                })
+                };
+                Value(PrimitiveConstant::Int(res))
             }
-            NumericConst::Float(_) | NumericConst::Double(_) => return None,
-        });
+            NumericConst::Float(_) | NumericConst::Double(_) => NonConstant,
+        };
     }
 
-    Some(match left.rank().max(right.rank()) {
+    match left.rank().max(right.rank()) {
         0 => {
             let (left, right) = (left.to_i32(), right.to_i32());
-            NumericConst::Int(match op {
-                BinOp::Add => left.wrapping_add(right),
-                BinOp::Sub => left.wrapping_sub(right),
-                BinOp::Mul => left.wrapping_mul(right),
-                BinOp::Div if right != 0 => left.wrapping_div(right),
-                BinOp::Rem if right != 0 => left.wrapping_rem(right),
-                BinOp::And => left & right,
-                BinOp::Or => left | right,
-                BinOp::Xor => left ^ right,
-                _ => return None,
-            })
+            match op {
+                BinOp::Add => Value(PrimitiveConstant::Int(left.wrapping_add(right))),
+                BinOp::Sub => Value(PrimitiveConstant::Int(left.wrapping_sub(right))),
+                BinOp::Mul => Value(PrimitiveConstant::Int(left.wrapping_mul(right))),
+                BinOp::Div if right == 0 => AbruptConstant,
+                BinOp::Div => Value(PrimitiveConstant::Int(left.wrapping_div(right))),
+                BinOp::Rem if right == 0 => AbruptConstant,
+                BinOp::Rem => Value(PrimitiveConstant::Int(left.wrapping_rem(right))),
+                BinOp::And => Value(PrimitiveConstant::Int(left & right)),
+                BinOp::Or => Value(PrimitiveConstant::Int(left | right)),
+                BinOp::Xor => Value(PrimitiveConstant::Int(left ^ right)),
+                BinOp::Shl | BinOp::Shr | BinOp::UShr => unreachable!(),
+            }
         }
         1 => {
             let (left, right) = (left.to_i64(), right.to_i64());
-            NumericConst::Long(match op {
-                BinOp::Add => left.wrapping_add(right),
-                BinOp::Sub => left.wrapping_sub(right),
-                BinOp::Mul => left.wrapping_mul(right),
-                BinOp::Div if right != 0 => left.wrapping_div(right),
-                BinOp::Rem if right != 0 => left.wrapping_rem(right),
-                BinOp::And => left & right,
-                BinOp::Or => left | right,
-                BinOp::Xor => left ^ right,
-                _ => return None,
-            })
+            match op {
+                BinOp::Add => Value(PrimitiveConstant::Long(left.wrapping_add(right))),
+                BinOp::Sub => Value(PrimitiveConstant::Long(left.wrapping_sub(right))),
+                BinOp::Mul => Value(PrimitiveConstant::Long(left.wrapping_mul(right))),
+                BinOp::Div if right == 0 => AbruptConstant,
+                BinOp::Div => Value(PrimitiveConstant::Long(left.wrapping_div(right))),
+                BinOp::Rem if right == 0 => AbruptConstant,
+                BinOp::Rem => Value(PrimitiveConstant::Long(left.wrapping_rem(right))),
+                BinOp::And => Value(PrimitiveConstant::Long(left & right)),
+                BinOp::Or => Value(PrimitiveConstant::Long(left | right)),
+                BinOp::Xor => Value(PrimitiveConstant::Long(left ^ right)),
+                BinOp::Shl | BinOp::Shr | BinOp::UShr => unreachable!(),
+            }
         }
         2 => {
             let (left, right) = (left.to_f32(), right.to_f32());
-            NumericConst::Float(match op {
-                BinOp::Add => left + right,
-                BinOp::Sub => left - right,
-                BinOp::Mul => left * right,
-                BinOp::Div => left / right,
-                BinOp::Rem => left % right,
-                _ => return None,
-            })
+            match op {
+                BinOp::Add => Value(PrimitiveConstant::Float((left + right).to_bits())),
+                BinOp::Sub => Value(PrimitiveConstant::Float((left - right).to_bits())),
+                BinOp::Mul => Value(PrimitiveConstant::Float((left * right).to_bits())),
+                BinOp::Div => Value(PrimitiveConstant::Float((left / right).to_bits())),
+                BinOp::Rem => Value(PrimitiveConstant::Float((left % right).to_bits())),
+                _ => NonConstant,
+            }
         }
         _ => {
             let (left, right) = (left.to_f64(), right.to_f64());
-            NumericConst::Double(match op {
-                BinOp::Add => left + right,
-                BinOp::Sub => left - right,
-                BinOp::Mul => left * right,
-                BinOp::Div => left / right,
-                BinOp::Rem => left % right,
-                _ => return None,
-            })
+            match op {
+                BinOp::Add => Value(PrimitiveConstant::Double((left + right).to_bits())),
+                BinOp::Sub => Value(PrimitiveConstant::Double((left - right).to_bits())),
+                BinOp::Mul => Value(PrimitiveConstant::Double((left * right).to_bits())),
+                BinOp::Div => Value(PrimitiveConstant::Double((left / right).to_bits())),
+                BinOp::Rem => Value(PrimitiveConstant::Double((left % right).to_bits())),
+                _ => NonConstant,
+            }
         }
-    })
+    }
 }
 
 #[cfg(test)]
@@ -436,14 +491,331 @@ mod tests {
         let value = eval_constant(&exprs, product, &|expr| {
             queries.set(queries.get() + 1);
             match expr {
-                id if id == sum => Some(PrimitiveConstant::Int(3)),
-                id if id == three => Some(PrimitiveConstant::Int(3)),
+                id if id == sum => ConstantFact::Value(PrimitiveConstant::Int(3)),
+                id if id == three => ConstantFact::Value(PrimitiveConstant::Int(3)),
                 _ => panic!("constant evaluation queried a non-child expression"),
             }
         });
 
-        assert_eq!(value, Some(PrimitiveConstant::Int(9)));
+        assert_eq!(value, ConstantFact::Value(PrimitiveConstant::Int(9)));
         assert_eq!(queries.get(), 2);
+    }
+
+    #[test]
+    fn constant_fact_lattice_and_long_ushr_rules() {
+        use crate::ast::Type;
+        use ConstantFact::{AbruptConstant, NonConstant, Value};
+
+        let mut exprs = ExprArena::default();
+        let l = exprs.alloc(ExprKind::IntLit(0));
+        let r = exprs.alloc(ExprKind::IntLit(0));
+        let paren = exprs.alloc(ExprKind::Paren(l));
+        let neg = exprs.alloc(ExprKind::Neg(l));
+        let bitnot = exprs.alloc(ExprKind::BitNot(l));
+        let not_expr = exprs.alloc(ExprKind::Not(l));
+        let cast_bool = exprs.alloc(ExprKind::Cast {
+            ty: Type::Primitive(PrimitiveType::Boolean),
+            expr: l,
+        });
+        let cast_int = exprs.alloc(ExprKind::Cast {
+            ty: Type::Primitive(PrimitiveType::Int),
+            expr: l,
+        });
+        let cast_string = exprs.alloc(ExprKind::Cast {
+            ty: Type::string(),
+            expr: l,
+        });
+        let add_expr = exprs.alloc(ExprKind::Binary {
+            op: BinOp::Add,
+            left: l,
+            right: r,
+        });
+        let div_expr = exprs.alloc(ExprKind::Binary {
+            op: BinOp::Div,
+            left: l,
+            right: r,
+        });
+        let rem_expr = exprs.alloc(ExprKind::Binary {
+            op: BinOp::Rem,
+            left: l,
+            right: r,
+        });
+        let ushr_expr = exprs.alloc(ExprKind::Binary {
+            op: BinOp::UShr,
+            left: l,
+            right: r,
+        });
+        let eq_expr = exprs.alloc(ExprKind::Compare {
+            op: CmpOp::Eq,
+            left: l,
+            right: r,
+        });
+        let and_expr = exprs.alloc(ExprKind::Logical {
+            op: LogOp::And,
+            left: l,
+            right: r,
+        });
+        let or_expr = exprs.alloc(ExprKind::Logical {
+            op: LogOp::Or,
+            left: l,
+            right: r,
+        });
+
+        let eval = |expr, lf, rf| {
+            eval_constant(&exprs, expr, &|child| {
+                if child == l {
+                    lf
+                } else if child == r {
+                    rf
+                } else {
+                    panic!("unexpected child query")
+                }
+            })
+        };
+
+        // Paren preserves Value and downgrades AbruptConstant to NonConstant.
+        assert_eq!(
+            eval(paren, Value(PrimitiveConstant::Int(7)), NonConstant),
+            Value(PrimitiveConstant::Int(7))
+        );
+        assert_eq!(eval(paren, AbruptConstant, NonConstant), NonConstant);
+        assert_eq!(eval(paren, NonConstant, NonConstant), NonConstant);
+
+        // Unary operators and primitive casts propagate NonConstant and AbruptConstant.
+        for unary in [neg, bitnot, not_expr, cast_bool, cast_int] {
+            assert_eq!(eval(unary, NonConstant, NonConstant), NonConstant);
+            assert_eq!(eval(unary, AbruptConstant, NonConstant), AbruptConstant);
+        }
+        // Non-primitive cast returns NonConstant without panicking.
+        for child in [
+            NonConstant,
+            AbruptConstant,
+            Value(PrimitiveConstant::Int(1)),
+        ] {
+            assert_eq!(eval(cast_string, child, NonConstant), NonConstant);
+        }
+
+        // NonConstant strictly dominates AbruptConstant in Binary and Compare on both sides.
+        for bin in [add_expr, eq_expr] {
+            assert_eq!(eval(bin, NonConstant, AbruptConstant), NonConstant);
+            assert_eq!(eval(bin, AbruptConstant, NonConstant), NonConstant);
+            assert_eq!(
+                eval(bin, AbruptConstant, Value(PrimitiveConstant::Int(1))),
+                AbruptConstant
+            );
+            assert_eq!(
+                eval(bin, Value(PrimitiveConstant::Int(1)), AbruptConstant),
+                AbruptConstant
+            );
+            assert_eq!(eval(bin, AbruptConstant, AbruptConstant), AbruptConstant);
+        }
+
+        // Integral / 0 and % 0 produce AbruptConstant; MIN_VALUE / -1 and % -1 fold normally.
+        assert_eq!(
+            eval(
+                div_expr,
+                Value(PrimitiveConstant::Int(1)),
+                Value(PrimitiveConstant::Int(0))
+            ),
+            AbruptConstant
+        );
+        assert_eq!(
+            eval(
+                rem_expr,
+                Value(PrimitiveConstant::Int(1)),
+                Value(PrimitiveConstant::Int(0))
+            ),
+            AbruptConstant
+        );
+        assert_eq!(
+            eval(
+                div_expr,
+                Value(PrimitiveConstant::Long(1)),
+                Value(PrimitiveConstant::Long(0))
+            ),
+            AbruptConstant
+        );
+        assert_eq!(
+            eval(
+                rem_expr,
+                Value(PrimitiveConstant::Long(1)),
+                Value(PrimitiveConstant::Long(0))
+            ),
+            AbruptConstant
+        );
+        assert_eq!(
+            eval(
+                div_expr,
+                Value(PrimitiveConstant::Int(i32::MIN)),
+                Value(PrimitiveConstant::Int(-1))
+            ),
+            Value(PrimitiveConstant::Int(i32::MIN))
+        );
+        assert_eq!(
+            eval(
+                rem_expr,
+                Value(PrimitiveConstant::Int(i32::MIN)),
+                Value(PrimitiveConstant::Int(-1))
+            ),
+            Value(PrimitiveConstant::Int(0))
+        );
+        assert_eq!(
+            eval(
+                div_expr,
+                Value(PrimitiveConstant::Long(i64::MIN)),
+                Value(PrimitiveConstant::Long(-1))
+            ),
+            Value(PrimitiveConstant::Long(i64::MIN))
+        );
+        assert_eq!(
+            eval(
+                rem_expr,
+                Value(PrimitiveConstant::Long(i64::MIN)),
+                Value(PrimitiveConstant::Long(-1))
+            ),
+            Value(PrimitiveConstant::Long(0))
+        );
+
+        // Floating-point / 0.0, / -0.0, and % 0.0 fold to Infinity/-Infinity/NaN.
+        assert_eq!(
+            eval(
+                div_expr,
+                Value(PrimitiveConstant::Float(1.0f32.to_bits())),
+                Value(PrimitiveConstant::Float(0.0f32.to_bits()))
+            ),
+            Value(PrimitiveConstant::Float(f32::INFINITY.to_bits()))
+        );
+        assert_eq!(
+            eval(
+                div_expr,
+                Value(PrimitiveConstant::Float(1.0f32.to_bits())),
+                Value(PrimitiveConstant::Float((-0.0f32).to_bits()))
+            ),
+            Value(PrimitiveConstant::Float(f32::NEG_INFINITY.to_bits()))
+        );
+        assert_eq!(
+            eval(
+                div_expr,
+                Value(PrimitiveConstant::Double(1.0f64.to_bits())),
+                Value(PrimitiveConstant::Double((-0.0f64).to_bits()))
+            ),
+            Value(PrimitiveConstant::Double(f64::NEG_INFINITY.to_bits()))
+        );
+        match eval(
+            div_expr,
+            Value(PrimitiveConstant::Float(0.0f32.to_bits())),
+            Value(PrimitiveConstant::Float(0.0f32.to_bits())),
+        ) {
+            Value(PrimitiveConstant::Float(bits)) => assert!(f32::from_bits(bits).is_nan()),
+            other => panic!("expected Float NaN, got {other:?}"),
+        }
+        match eval(
+            rem_expr,
+            Value(PrimitiveConstant::Float(1.0f32.to_bits())),
+            Value(PrimitiveConstant::Float(0.0f32.to_bits())),
+        ) {
+            Value(PrimitiveConstant::Float(bits)) => assert!(f32::from_bits(bits).is_nan()),
+            other => panic!("expected Float NaN, got {other:?}"),
+        }
+        match eval(
+            rem_expr,
+            Value(PrimitiveConstant::Double(1.0f64.to_bits())),
+            Value(PrimitiveConstant::Double(0.0f64.to_bits())),
+        ) {
+            Value(PrimitiveConstant::Double(bits)) => assert!(f64::from_bits(bits).is_nan()),
+            other => panic!("expected Double NaN, got {other:?}"),
+        }
+
+        // long >>> long constant folding and low-6-bit distance masking.
+        for (lhs, rhs, expected) in [
+            (1i64, 1i64, 0i64),
+            (-1, 1, i64::MAX),
+            (i64::MIN, 63, 1),
+            (-1, 57, 127),
+            (-1, 122, 63),
+            (-1, -5, 31),
+            (-1, -1, 1),
+            (1, 64, 1),
+            (-1, 4_294_967_356, 15),
+        ] {
+            assert_eq!(
+                eval(
+                    ushr_expr,
+                    Value(PrimitiveConstant::Long(lhs)),
+                    Value(PrimitiveConstant::Long(rhs)),
+                ),
+                Value(PrimitiveConstant::Long(expected)),
+                "{lhs}L >>> {rhs}L"
+            );
+        }
+        // Unreachable float shift distance returns NonConstant.
+        assert_eq!(
+            eval(
+                ushr_expr,
+                Value(PrimitiveConstant::Long(1)),
+                Value(PrimitiveConstant::Float(1.0f32.to_bits())),
+            ),
+            NonConstant
+        );
+
+        // Exhaustive 4x4 Logical matrix for both && and || (32 cells).
+        let states = [
+            NonConstant,
+            AbruptConstant,
+            Value(PrimitiveConstant::Boolean(false)),
+            Value(PrimitiveConstant::Boolean(true)),
+        ];
+        for lf in states {
+            for rf in states {
+                let expected_and = match (lf, rf) {
+                    (NonConstant, _) | (_, NonConstant) => NonConstant,
+                    (AbruptConstant, _) => AbruptConstant,
+                    (Value(PrimitiveConstant::Boolean(false)), AbruptConstant) => {
+                        Value(PrimitiveConstant::Boolean(false))
+                    }
+                    (Value(PrimitiveConstant::Boolean(true)), AbruptConstant) => AbruptConstant,
+                    (
+                        Value(PrimitiveConstant::Boolean(a)),
+                        Value(PrimitiveConstant::Boolean(b)),
+                    ) => Value(PrimitiveConstant::Boolean(a && b)),
+                    _ => unreachable!(),
+                };
+                assert_eq!(eval(and_expr, lf, rf), expected_and, "And({lf:?}, {rf:?})");
+
+                let expected_or = match (lf, rf) {
+                    (NonConstant, _) | (_, NonConstant) => NonConstant,
+                    (AbruptConstant, _) => AbruptConstant,
+                    (Value(PrimitiveConstant::Boolean(true)), AbruptConstant) => {
+                        Value(PrimitiveConstant::Boolean(true))
+                    }
+                    (Value(PrimitiveConstant::Boolean(false)), AbruptConstant) => AbruptConstant,
+                    (
+                        Value(PrimitiveConstant::Boolean(a)),
+                        Value(PrimitiveConstant::Boolean(b)),
+                    ) => Value(PrimitiveConstant::Boolean(a || b)),
+                    _ => unreachable!(),
+                };
+                assert_eq!(eval(or_expr, lf, rf), expected_or, "Or({lf:?}, {rf:?})");
+            }
+        }
+
+        // Unreachable non-boolean Value mismatch on either Logical operand returns NonConstant.
+        for op_expr in [and_expr, or_expr] {
+            for other in [
+                AbruptConstant,
+                Value(PrimitiveConstant::Boolean(true)),
+                Value(PrimitiveConstant::Boolean(false)),
+            ] {
+                assert_eq!(
+                    eval(op_expr, Value(PrimitiveConstant::Int(1)), other),
+                    NonConstant
+                );
+                assert_eq!(
+                    eval(op_expr, other, Value(PrimitiveConstant::Int(1))),
+                    NonConstant
+                );
+            }
+        }
     }
 
     #[test]
@@ -496,6 +868,15 @@ mod tests {
                 ),
                 BooleanFlow::CodeFree(constant),
             );
+            assert_eq!(
+                eval_boolean_flow(
+                    &exprs,
+                    bool_cast,
+                    Some(PrimitiveConstant::Boolean(constant)),
+                    &|_| panic!("constant cast should not query children")
+                ),
+                BooleanFlow::CodeFree(constant),
+            );
         }
         assert_eq!(
             eval(int_cast, BooleanFlow::CodeFree(true), BooleanFlow::Dynamic),
@@ -542,7 +923,10 @@ mod tests {
                 from_semantics((cf, cfal, ct))
             );
             assert_eq!(eval(paren_expr, flow, BooleanFlow::Dynamic), flow);
-            assert_eq!(eval(bool_cast, flow, BooleanFlow::Dynamic), flow);
+            assert_eq!(
+                eval(bool_cast, flow, BooleanFlow::Dynamic),
+                BooleanFlow::Dynamic
+            );
         }
 
         for l in all {

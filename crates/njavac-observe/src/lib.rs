@@ -1,12 +1,13 @@
 #![forbid(unsafe_code)]
 
-//! Persistent JVM observer for comparing reference and candidate class behavior.
+//! Persistent JVM observer for verifying and observing reference and candidate class behavior.
 //!
 //! The observer launches `tools/Observe.java` once and exchanges opcode-tagged
 //! framed requests over stdin/stdout (`OP_OBSERVE_PAIR` for a reference/candidate
-//! pair, or `OP_OBSERVE_CANDIDATE` when retrying a candidate after a reference
-//! timeout). Candidate classes undergo structural and bytecode verification via
-//! `java.lang.classfile` before loading in fresh class loaders.
+//! pair, or `OP_OBSERVE_CANDIDATE` for standalone candidate-only observation and
+//! candidate retries after a reference timeout). Candidate classes undergo
+//! structural and bytecode verification via `java.lang.classfile` before loading
+//! in fresh class loaders.
 
 use std::ffi::OsString;
 use std::io::{BufReader, Read, Write};
@@ -98,10 +99,7 @@ impl ObserveWorker {
         let pair = self.request_pair(name, reference, candidate)?;
         if pair.reference.termination == Termination::TimedOut {
             self.restart()?;
-            let candidate_obs = self.request_candidate(name, candidate)?;
-            if candidate_obs.termination == Termination::TimedOut {
-                self.restart()?;
-            }
+            let candidate_obs = self.observe_candidate(name, candidate)?;
             return Ok(ObservationPair {
                 reference: pair.reference,
                 candidate: candidate_obs,
@@ -111,6 +109,18 @@ impl ObserveWorker {
             self.restart()?;
         }
         Ok(pair)
+    }
+
+    pub fn observe_candidate(
+        &mut self,
+        name: &str,
+        candidate: &[u8],
+    ) -> std::io::Result<Observation> {
+        let observation = self.request_candidate(name, candidate)?;
+        if observation.termination == Termination::TimedOut {
+            self.restart()?;
+        }
+        Ok(observation)
     }
 
     fn stdin_mut(&mut self) -> std::io::Result<&mut ChildStdin> {

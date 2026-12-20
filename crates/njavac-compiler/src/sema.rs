@@ -165,7 +165,7 @@ pub struct MethodInfo {
     expr_facts_base: Option<usize>,
     expr_types: Vec<Option<Type>>,
     expr_attributions: Vec<ExpressionAttribution>,
-    expr_constants: Vec<ConstantFact>,
+    expr_constants: Vec<Option<ConstantFact>>,
     expr_boolean_flows: Vec<Option<BooleanFlow>>,
     calls: Vec<(ExprId, ResolvedCall)>,
     /// High-water local-slot count, counting `long`/`double` as two.
@@ -515,13 +515,12 @@ impl MethodInfo {
     }
 
     pub(crate) fn expr_constant(&self, expr: ExprId) -> Option<PrimitiveConstant> {
-        match self.expr_constants.get(self.expression_index(expr)) {
-            Some(ConstantFact::Value(value)) => Some(*value),
-            Some(ConstantFact::NonConstant) => None,
-            Some(ConstantFact::Missing) | None => {
-                panic!("sema did not record constant fact for {expr:?}")
-            }
-        }
+        self.expr_constants
+            .get(self.expression_index(expr))
+            .copied()
+            .flatten()
+            .unwrap_or_else(|| panic!("sema did not record constant fact for {expr:?}"))
+            .value()
     }
 
     pub(crate) fn boolean_flow(&self, expr: ExprId) -> BooleanFlow {

@@ -9,8 +9,9 @@ use super::{
 use crate::Config;
 use crate::correctness::LazyObserver;
 
-/// Exercise the observer's semantic comparison, structural verification, and
-/// lifecycle boundaries with reference-javac classes, including timeout retry.
+/// Exercise the observer's pair and standalone candidate-only comparison,
+/// structural verification, and lifecycle boundaries with reference-javac
+/// classes, including timeout restart.
 pub(crate) fn verify_observer(cfg: &Config) -> Result<(), String> {
     const NAME: &str = "ObserveProbe";
 
@@ -270,11 +271,74 @@ pub(crate) fn verify_observer(cfg: &Config) -> Result<(), String> {
         "truncated probes reported conclusive match".to_string()
     })?;
 
+    verify_candidate_mode(&mut observer, NAME, &reference, &looping)?;
     verify_structural_mutations(&cfg.javac, temp.path(), &mut observer, NAME, &looping)?;
 
     println!(
-        "verify-observer done: return/difference/load-failure/throw/timeout/restart/digest/truncation/structural all pass"
+        "verify-observer done: return/difference/load-failure/throw/timeout/restart/digest/truncation/candidate/structural all pass"
     );
+    Ok(())
+}
+
+fn assert_reference_candidate_returned(
+    observer: &mut LazyObserver<'_>,
+    name: &str,
+    reference: &[u8],
+    label: &str,
+) -> Result<(), String> {
+    let obs = observer.observe_candidate(name, reference)?;
+    require(obs.termination == Termination::Returned, || {
+        format!("{label}: expected Returned, got {obs:?}")
+    })?;
+    require(obs.stdout.prefix == b"reference\n", || {
+        format!("{label}: unexpected stdout prefix {:?}", obs.stdout.prefix)
+    })?;
+    require(obs.stdout.total_length == 10, || {
+        format!(
+            "{label}: unexpected stdout total_length {}",
+            obs.stdout.total_length
+        )
+    })?;
+    require(!obs.stdout.truncated, || {
+        format!("{label}: stdout unexpectedly marked truncated")
+    })?;
+    require(
+        obs.stderr.total_length == 0 && !obs.stderr.truncated,
+        || format!("{label}: unexpected stderr {:?}", obs.stderr),
+    )?;
+    require(obs.detail.is_empty(), || {
+        format!("{label}: unexpected detail {:?}", obs.detail)
+    })?;
+    Ok(())
+}
+
+fn verify_candidate_mode(
+    observer: &mut LazyObserver<'_>,
+    name: &str,
+    reference: &[u8],
+    looping: &[u8],
+) -> Result<(), String> {
+    assert_reference_candidate_returned(observer, name, reference, "candidate-valid")?;
+
+    let major_68 = mutate_major_version(reference, 68)?;
+    let structural = observer.observe_candidate(name, &major_68)?;
+    require(
+        structural.termination == Termination::LoadFailed
+            && structural
+                .detail
+                .starts_with("structural: expected major version 69, got 68"),
+        || {
+            format!(
+                "candidate-major-68: expected structural major-version failure, got {structural:?}"
+            )
+        },
+    )?;
+
+    let timed_out = observer.observe_candidate(name, looping)?;
+    require(timed_out.termination == Termination::TimedOut, || {
+        format!("candidate-timeout: expected TimedOut, got {timed_out:?}")
+    })?;
+    assert_reference_candidate_returned(observer, name, reference, "candidate-post-timeout")?;
     Ok(())
 }
 

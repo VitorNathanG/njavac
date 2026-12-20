@@ -2,7 +2,7 @@ use crate::ast::{BinOp, CallArgs, CmpOp, ExprArena, ExprId, ExprKind, LogOp, Pri
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::span::Span;
 
-use super::super::constants::{ConstantFact, PrimitiveConstant, eval_boolean_flow, eval_constant};
+use super::super::constants::{PrimitiveConstant, eval_boolean_flow, eval_constant};
 use super::super::{
     BinaryExpressionFacts, CompoundAssignmentFacts, Conversion, ExpressionAttribution,
     ResolvedCall, binary_promote, unary_promote,
@@ -207,7 +207,7 @@ impl MethodAnalyzer {
             self.expr_types.resize_with(index + 1, || None);
             self.expr_attributions
                 .resize(index + 1, ExpressionAttribution::Missing);
-            self.expr_constants.resize(index + 1, ConstantFact::Missing);
+            self.expr_constants.resize(index + 1, None);
             self.expr_boolean_flows.resize(index + 1, None);
         }
         match &self.expr_types[index] {
@@ -221,16 +221,15 @@ impl MethodAnalyzer {
                 "expression attribution changed between visits"
             ),
         }
-        let constant_value = eval_constant(exprs, expr, &|expr| self.attributed_constant(expr));
-        let constant = constant_value.map_or(ConstantFact::NonConstant, ConstantFact::Value);
+        let constant = eval_constant(exprs, expr, &|expr| self.attributed_constant_fact(expr));
         match self.expr_constants[index] {
-            ConstantFact::Missing => self.expr_constants[index] = constant,
-            previous => assert_eq!(
+            None => self.expr_constants[index] = Some(constant),
+            Some(previous) => assert_eq!(
                 previous, constant,
                 "expression constant changed between visits"
             ),
         }
-        let flow = eval_boolean_flow(exprs, expr, constant_value, &|child| {
+        let flow = eval_boolean_flow(exprs, expr, constant.value(), &|child| {
             self.attributed_boolean_flow(child)
         });
         match self.expr_boolean_flows[index] {
@@ -403,7 +402,11 @@ impl MethodAnalyzer {
             ));
         }
         if is_assignment_convertible(target, source)
-            || is_implicit_constant_narrowing(target, source, self.attributed_constant(expr))
+            || is_implicit_constant_narrowing(
+                target,
+                source,
+                self.attributed_constant_fact(expr).value(),
+            )
         {
             return Ok(Conversion::new(source.primitive(), target.primitive()));
         }

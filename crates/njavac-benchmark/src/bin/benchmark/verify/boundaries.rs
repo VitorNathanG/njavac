@@ -5,17 +5,25 @@ use njavac_observe::Termination;
 
 use super::{OwnedTempRoot, compile_javac_isolated, main_code_len};
 use crate::Config;
-use crate::correctness::{LazyObserver, behavior_problem, first_byte_diff};
+use crate::correctness::{LazyObserver, behavior_problem, first_byte_diff, observation_problem};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoundaryOracle {
+    JavacMatch,
+    CandidateOnly,
+}
 
 struct BoundaryCase {
     class_name: &'static str,
+    oracle: BoundaryOracle,
     source: String,
     expected_code_len: Option<RangeInclusive<usize>>,
     expected_stdout: Vec<u8>,
 }
 
-/// Compile and verify generated boundary programs against reference `javac`
-/// and the persistent JVM observer under `-Xverify:all`.
+/// Compile and verify generated boundary programs (both `javac`-matched and
+/// JLS-first candidate-only cases) under the persistent JVM observer with
+/// `-Xverify:all`.
 pub(crate) fn verify_boundaries(cfg: &Config) -> Result<(), String> {
     let java = cfg
         .java
@@ -25,10 +33,7 @@ pub(crate) fn verify_boundaries(cfg: &Config) -> Result<(), String> {
     let mut observer = LazyObserver::new(java, &cfg.observer);
     let cases = boundary_cases();
 
-    println!(
-        "boundary verification ({} generated cases, javac vs njavac):",
-        cases.len()
-    );
+    println!("boundary verification ({} generated cases):", cases.len());
     for (idx, case) in cases.iter().enumerate() {
         let source_file = format!("{}.java", case.class_name);
         let candidate = njavac::compile(&case.source, &source_file)
@@ -56,39 +61,54 @@ pub(crate) fn verify_boundaries(cfg: &Config) -> Result<(), String> {
             }
         }
 
-        let reference = compile_javac_isolated(
-            &cfg.javac,
-            temp.path(),
-            &format!("case-{idx}"),
-            case.class_name,
-            &case.source,
-        )?;
-        let pair = observer.observe_pair(case.class_name, &reference, &candidate)?;
-        if let Some(detail) = behavior_problem(&pair) {
-            return Err(format!("{}: {detail}", case.class_name));
-        }
-        if pair.candidate.termination != Termination::Returned {
+        let (obs, pass_label) = match case.oracle {
+            BoundaryOracle::JavacMatch => {
+                let reference = compile_javac_isolated(
+                    &cfg.javac,
+                    temp.path(),
+                    &format!("case-{idx}"),
+                    case.class_name,
+                    &case.source,
+                )?;
+                let pair = observer.observe_pair(case.class_name, &reference, &candidate)?;
+                if let Some(detail) = behavior_problem(&pair) {
+                    return Err(format!("{}: {detail}", case.class_name));
+                }
+                (pair.candidate, "verifier and behavior match")
+            }
+            BoundaryOracle::CandidateOnly => {
+                let obs = observer.observe_candidate(case.class_name, &candidate)?;
+                if let Some(detail) = observation_problem("candidate", &obs) {
+                    return Err(format!("{}: {detail}", case.class_name));
+                }
+                (obs, "JLS-first verifier and behavior match")
+            }
+        };
+        if obs.termination != Termination::Returned {
             return Err(format!(
-                "{}: expected normal return, got {:?}",
-                case.class_name, pair.candidate.termination
+                "{}: expected normal return, got {:?} (detail: {:?})",
+                case.class_name, obs.termination, obs.detail
             ));
         }
-        if pair.candidate.stderr.total_length != 0 {
+        if obs.stderr.total_length != 0 {
             return Err(format!(
                 "{}: expected empty stderr, got {} bytes",
-                case.class_name, pair.candidate.stderr.total_length
+                case.class_name, obs.stderr.total_length
             ));
         }
-        if pair.candidate.stdout.prefix != case.expected_stdout {
+        if obs.stdout.prefix != case.expected_stdout
+            || obs.stdout.total_length != case.expected_stdout.len() as u64
+        {
             return Err(format!(
-                "{}: stdout mismatch (expected {} bytes, got {} bytes)",
+                "{}: stdout mismatch (expected {} bytes, got {} prefix bytes / {} total bytes)",
                 case.class_name,
                 case.expected_stdout.len(),
-                pair.candidate.stdout.prefix.len()
+                obs.stdout.prefix.len(),
+                obs.stdout.total_length
             ));
         }
         println!(
-            "  PASS  {}  ({} bytes; verifier and behavior match)",
+            "  PASS  {}  ({} bytes; {pass_label})",
             case.class_name,
             candidate.len()
         );
@@ -99,11 +119,13 @@ pub(crate) fn verify_boundaries(cfg: &Config) -> Result<(), String> {
 }
 
 fn boundary_cases() -> Vec<BoundaryCase> {
-    // Keep `$Probe$0` first so `java.lang.classfile` initializes on a small class
-    // before the 32 KB..65 KB boundary cases run inside the per-class timeout.
+    // Keep `$Probe$0` first as `JavacMatch` so `java.lang.classfile` initializes
+    // on a small class before 32 KB..65 KB cases and failing-`javac` invocations
+    // abort before the observer spawns.
     vec![
         BoundaryCase {
             class_name: "$Probe$0",
+            oracle: BoundaryOracle::JavacMatch,
             source: "public class $Probe$0 {\n    public static void main(String[] args) {\n        System.out.println(42);\n    }\n}\n".to_string(),
             expected_code_len: None,
             expected_stdout: b"42\n".to_vec(),
@@ -114,6 +136,7 @@ fn boundary_cases() -> Vec<BoundaryCase> {
         near_limit_modified_utf8(),
         near_limit_source_line(),
         near_limit_code_length(),
+        jls_first_const_folding(),
     ]
 }
 
@@ -154,6 +177,7 @@ fn long_conditional_narrow() -> BoundaryCase {
     source.push_str("        System.out.println(x);\n    }\n}\n");
     BoundaryCase {
         class_name: "LongConditionalNarrow",
+        oracle: BoundaryOracle::JavacMatch,
         source,
         expected_code_len: Some(32_000..=32_767),
         expected_stdout: b"-1\n".to_vec(),
@@ -175,6 +199,7 @@ fn long_conditional_fat() -> BoundaryCase {
     source.push_str("    }\n}\n");
     BoundaryCase {
         class_name: "LongConditionalFat",
+        oracle: BoundaryOracle::JavacMatch,
         source,
         expected_code_len: Some(33_000..=65_535),
         expected_stdout: b"-1\n6\ntrue\nfalse\ntrue\n".to_vec(),
@@ -190,6 +215,7 @@ fn long_goto_fat() -> BoundaryCase {
     source.push_str("        System.out.println(x);\n    }\n}\n");
     BoundaryCase {
         class_name: "LongGotoFat",
+        oracle: BoundaryOracle::JavacMatch,
         source,
         expected_code_len: Some(33_000..=65_535),
         expected_stdout: b"2\n".to_vec(),
@@ -220,6 +246,7 @@ fn near_limit_modified_utf8() -> BoundaryCase {
     );
     BoundaryCase {
         class_name: "NearLimitModifiedUtf8",
+        oracle: BoundaryOracle::JavacMatch,
         source,
         expected_code_len: None,
         expected_stdout,
@@ -237,6 +264,7 @@ fn near_limit_source_line() -> BoundaryCase {
     source.push_str("        System.out.println(1); } }");
     BoundaryCase {
         class_name: "NearLimitSourceLine",
+        oracle: BoundaryOracle::JavacMatch,
         source,
         expected_code_len: None,
         expected_stdout: b"1\n".to_vec(),
@@ -253,15 +281,70 @@ fn near_limit_code_length() -> BoundaryCase {
     source.push_str("System.out.println(v0);\n    }\n}\n");
     BoundaryCase {
         class_name: "NearLimitCodeLength",
+        oracle: BoundaryOracle::JavacMatch,
         source,
         expected_code_len: Some(65_000..=65_535),
         expected_stdout: format!("{INCREMENTS}\n").into_bytes(),
     }
 }
 
+fn jls_first_const_folding() -> BoundaryCase {
+    let source = "\
+public class JlsFirstConstFolding {
+    public static void main(String[] args) {
+        System.out.println(-1L >>> 1L);
+        byte b0 = (int) (1L >>> 1L);
+        byte b1 = (int) (-9223372036854775808L >>> 63L);
+        byte b2 = (int) (-1L >>> 57L);
+        byte b3 = (int) (-1L >>> 122L);
+        byte b4 = (int) (-1L >>> -5L);
+        byte b5 = (int) (1L >>> 64L);
+        byte b6 = (int) (-1L >>> 4294967356L);
+        System.out.println(b0);
+        System.out.println(b1);
+        System.out.println(b2);
+        System.out.println(b3);
+        System.out.println(b4);
+        System.out.println(b5);
+        System.out.println(b6);
+        int d0;
+        if ((1L >>> 1L) == 0L) { d0 = 10; }
+        System.out.println(d0);
+        int d1;
+        if ((boolean) (true || 1 / 0 == 0)) { d1 = 11; }
+        System.out.println(d1);
+        int d2;
+        if ((true || 1 % 0 == 0) == true) { d2 = 12; }
+        System.out.println(d2);
+        int d3;
+        if ((false && 1L / 0L == 0L) == false) { d3 = 13; }
+        System.out.println(d3);
+        int d4;
+        if (!((boolean) (false && 1L % 0L == 0L))) { d4 = 14; }
+        System.out.println(d4);
+        System.out.println((true || 1 / 0 == 0) == true);
+        System.out.println((false && 1L % 0L == 0L) == false);
+        System.out.println((boolean) (true || 1 / 0 == 0));
+        System.out.println((boolean) (false && 1L % 0L == 0L));
+    }
+}
+"
+    .to_string();
+    let expected_stdout =
+        b"9223372036854775807\n0\n1\n127\n63\n31\n1\n15\n10\n11\n12\n13\n14\ntrue\ntrue\ntrue\nfalse\n"
+            .to_vec();
+    BoundaryCase {
+        class_name: "JlsFirstConstFolding",
+        oracle: BoundaryOracle::CandidateOnly,
+        source,
+        expected_code_len: None,
+        expected_stdout,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::boundary_cases;
+    use super::{BoundaryOracle, boundary_cases};
     use crate::verify::{find_main_code, parse_main_code_attrs, read_u8, read_u16, read_u32, skip};
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -470,10 +553,22 @@ mod tests {
     #[test]
     fn boundary_cases_compile_deterministically_with_expected_bytecode_and_metadata() {
         let cases = boundary_cases();
-        assert_eq!(cases.len(), 7);
+        assert_eq!(cases.len(), 8);
         assert_eq!(cases[0].class_name, "$Probe$0");
+        assert_eq!(cases[0].oracle, BoundaryOracle::JavacMatch);
 
         for case in &cases {
+            let expected_oracle = if case.class_name == "JlsFirstConstFolding" {
+                BoundaryOracle::CandidateOnly
+            } else {
+                BoundaryOracle::JavacMatch
+            };
+            assert_eq!(
+                case.oracle, expected_oracle,
+                "unexpected oracle for {}",
+                case.class_name
+            );
+
             let source_file = format!("{}.java", case.class_name);
             let first = njavac::compile(&case.source, &source_file).unwrap();
             let second = njavac::compile(&case.source, &source_file).unwrap();
@@ -593,6 +688,19 @@ mod tests {
                     );
                 }
                 "NearLimitCodeLength" => {}
+                "JlsFirstConstFolding" => {
+                    for forbidden in [0x6cu8, 0x6d, 0x70, 0x71, 0x7d] {
+                        assert!(
+                            insns.iter().all(|insn| insn.opcode != forbidden),
+                            "JlsFirstConstFolding unexpectedly emitted opcode 0x{forbidden:02x}"
+                        );
+                    }
+                    assert!(
+                        decoded.main_frames.is_empty(),
+                        "JlsFirstConstFolding unexpectedly emitted StackMapTable frames: {:?}",
+                        decoded.main_frames
+                    );
+                }
                 other => panic!("unexpected boundary case {other}"),
             }
         }

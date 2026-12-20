@@ -768,6 +768,7 @@ fn matrix_and_hardened_fixtures_are_mutation_sensitive_and_free_of_dead_stores()
         ("compound-assign/RtCmp15.java", true),
         ("operators/RtBit4.java", true),
         ("operators/RtBit10.java", true),
+        ("operators/FloatZeroConst.java", true),
         ("operators/IntBit.java", true),
         ("operators/LongBit.java", true),
         ("conversions/ByteArith.java", true),

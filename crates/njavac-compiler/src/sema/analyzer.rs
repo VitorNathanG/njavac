@@ -7,7 +7,7 @@ use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::span::Span;
 
-use super::constants::{BooleanFlow, ConstantFact, PrimitiveConstant};
+use super::constants::{BooleanFlow, ConstantFact};
 use super::{
     ExpressionAttribution, FrameLocal, FrameLocalsId, LocalId, LocalInfo, MethodInfo, ResolvedCall,
     StmtAttribution, StmtFrameLocals,
@@ -86,7 +86,7 @@ struct MethodAnalyzer {
     expr_facts_base: Option<usize>,
     expr_types: Vec<Option<Type>>,
     expr_attributions: Vec<ExpressionAttribution>,
-    expr_constants: Vec<ConstantFact>,
+    expr_constants: Vec<Option<ConstantFact>>,
     expr_boolean_flows: Vec<Option<BooleanFlow>>,
     calls: Vec<(crate::ast::ExprId, ResolvedCall)>,
     next_slot: u16,
@@ -124,14 +124,12 @@ impl MethodAnalyzer {
             .expect("expression belongs to a different method")
     }
 
-    fn attributed_constant(&self, expr: crate::ast::ExprId) -> Option<PrimitiveConstant> {
-        match self.expr_constants.get(self.expr_fact_index(expr)) {
-            Some(ConstantFact::Value(value)) => Some(*value),
-            Some(ConstantFact::NonConstant) => None,
-            Some(ConstantFact::Missing) | None => {
-                panic!("constant fact requested before attribution for {expr:?}")
-            }
-        }
+    fn attributed_constant_fact(&self, expr: crate::ast::ExprId) -> ConstantFact {
+        self.expr_constants
+            .get(self.expr_fact_index(expr))
+            .copied()
+            .flatten()
+            .unwrap_or_else(|| panic!("constant fact requested before attribution for {expr:?}"))
     }
 
     fn attributed_boolean_flow(&self, expr: crate::ast::ExprId) -> BooleanFlow {

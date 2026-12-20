@@ -24,22 +24,34 @@ impl<'a> LazyObserver<'a> {
         }
     }
 
-    pub(super) fn observe_pair(
-        &mut self,
-        name: &str,
-        reference: &[u8],
-        candidate: &[u8],
-    ) -> Result<ObservationPair, String> {
+    fn worker_mut(&mut self) -> Result<&mut ObserveWorker, String> {
         if self.worker.is_none() {
             self.worker = Some(
                 ObserveWorker::spawn(self.java, self.observer_src)
                     .map_err(|error| format!("cannot start behavior observer: {error}"))?,
             );
         }
-        self.worker
-            .as_mut()
-            .expect("observer initialized")
+        Ok(self.worker.as_mut().expect("observer initialized"))
+    }
+
+    pub(super) fn observe_pair(
+        &mut self,
+        name: &str,
+        reference: &[u8],
+        candidate: &[u8],
+    ) -> Result<ObservationPair, String> {
+        self.worker_mut()?
             .observe_pair(name, reference, candidate)
+            .map_err(|error| format!("behavior observer failed for {name}: {error}"))
+    }
+
+    pub(super) fn observe_candidate(
+        &mut self,
+        name: &str,
+        candidate: &[u8],
+    ) -> Result<Observation, String> {
+        self.worker_mut()?
+            .observe_candidate(name, candidate)
             .map_err(|error| format!("behavior observer failed for {name}: {error}"))
     }
 }
@@ -260,25 +272,45 @@ fn compile_all(
     run_checked(&command, context)
 }
 
+fn termination_problem(side: &str, observation: &Observation) -> Option<String> {
+    if observation.termination == Termination::LoadFailed {
+        return Some(format!(
+            "{side} class failed verification or loading: {}",
+            describe_observation(observation)
+        ));
+    }
+    if matches!(
+        observation.termination,
+        Termination::TimedOut | Termination::NotRun
+    ) {
+        return Some(format!(
+            "{side} observation was inconclusive: {}",
+            describe_observation(observation)
+        ));
+    }
+    None
+}
+
+pub(super) fn observation_problem(side: &str, observation: &Observation) -> Option<String> {
+    if let Some(problem) = termination_problem(side, observation) {
+        return Some(problem);
+    }
+    if observation.stdout.truncated || observation.stderr.truncated {
+        return Some(format!(
+            "{side} output was truncated: {}",
+            describe_observation(observation)
+        ));
+    }
+    None
+}
+
 pub(super) fn behavior_problem(pair: &ObservationPair) -> Option<String> {
     for (side, observation) in [
         ("reference", &pair.reference),
         ("candidate", &pair.candidate),
     ] {
-        if observation.termination == Termination::LoadFailed {
-            return Some(format!(
-                "{side} class failed verification or loading: {}",
-                describe_observation(observation)
-            ));
-        }
-        if matches!(
-            observation.termination,
-            Termination::TimedOut | Termination::NotRun
-        ) {
-            return Some(format!(
-                "{side} observation was inconclusive: {}",
-                describe_observation(observation)
-            ));
+        if let Some(problem) = termination_problem(side, observation) {
+            return Some(problem);
         }
     }
     if pair.has_truncated_output() {
@@ -348,7 +380,7 @@ fn run_checked(command: &[OsString], context: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{behavior_problem, first_byte_diff, remove_if_exists};
+    use super::{behavior_problem, first_byte_diff, observation_problem, remove_if_exists};
     use njavac_observe::{Observation, ObservationPair, OutputEvidence, Termination};
 
     fn output(bytes: &[u8]) -> OutputEvidence {
@@ -430,10 +462,84 @@ mod tests {
         assert!(
             behavior_problem(&ObservationPair {
                 reference: truncated.clone(),
-                candidate: truncated,
+                candidate: truncated.clone(),
             })
             .unwrap()
             .contains("truncated")
+        );
+
+        let candidate_load_failed =
+            observation(Termination::LoadFailed, b"", "structural: bad major");
+        let precedence = behavior_problem(&ObservationPair {
+            reference: truncated,
+            candidate: candidate_load_failed,
+        })
+        .unwrap();
+        assert!(
+            precedence.contains("candidate class failed verification or loading"),
+            "reference truncation masked candidate load failure: {precedence}"
+        );
+    }
+
+    #[test]
+    fn single_observation_validation_preserves_termination_precedence() {
+        let returned = observation(Termination::Returned, b"ok\n", "");
+        assert!(observation_problem("candidate", &returned).is_none());
+
+        let threw = observation(Termination::Threw, b"", "java.lang.ArithmeticException");
+        assert!(observation_problem("candidate", &threw).is_none());
+
+        let load_failed = observation(Termination::LoadFailed, b"", "structural: bad major");
+        assert!(
+            observation_problem("candidate", &load_failed)
+                .unwrap()
+                .contains("failed verification or loading")
+        );
+
+        let timed_out = observation(Termination::TimedOut, b"", "");
+        assert!(
+            observation_problem("candidate", &timed_out)
+                .unwrap()
+                .contains("inconclusive")
+        );
+
+        let not_run = observation(Termination::NotRun, b"", "");
+        assert!(
+            observation_problem("candidate", &not_run)
+                .unwrap()
+                .contains("inconclusive")
+        );
+
+        let mut stdout_truncated = returned.clone();
+        stdout_truncated.stdout.truncated = true;
+        assert!(
+            observation_problem("candidate", &stdout_truncated)
+                .unwrap()
+                .contains("truncated")
+        );
+
+        let mut stderr_truncated = returned;
+        stderr_truncated.stderr.truncated = true;
+        assert!(
+            observation_problem("candidate", &stderr_truncated)
+                .unwrap()
+                .contains("truncated")
+        );
+
+        let mut load_failed_truncated = load_failed;
+        load_failed_truncated.stdout.truncated = true;
+        assert!(
+            observation_problem("candidate", &load_failed_truncated)
+                .unwrap()
+                .contains("failed verification or loading")
+        );
+
+        let mut timed_out_truncated = timed_out;
+        timed_out_truncated.stdout.truncated = true;
+        assert!(
+            observation_problem("candidate", &timed_out_truncated)
+                .unwrap()
+                .contains("inconclusive")
         );
     }
 

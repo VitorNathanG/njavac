@@ -91,9 +91,6 @@ impl Gen<'_> {
         }
         match &self.exprs[expr] {
             ExprKind::Paren(inner) => self.gen_branch(*inner, target, jump_when),
-            ExprKind::Cast { ty, expr: inner } if ty.is_boolean() => {
-                self.gen_branch(*inner, target, jump_when);
-            }
             ExprKind::Not(inner) => self.gen_branch(*inner, target, !jump_when),
             ExprKind::Logical { op, left, right } => {
                 let left_flow = self.info.boolean_flow(*left);

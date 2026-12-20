@@ -196,23 +196,251 @@ mod tests {
             compile(bitwise_condition, "X.java").unwrap_err().code,
             DiagnosticCode::SemanticError,
         );
-
-        let long_shift_condition = "public class X { public static void main(String[] args) { int x; if ((1L >>> 1L) == 0L) { x = 1; } System.out.println(x); } }";
-        assert_eq!(
-            compile(long_shift_condition, "X.java").unwrap_err().code,
-            DiagnosticCode::SemanticError,
-        );
     }
 
     #[test]
-    fn casted_runtime_short_circuit_dead_read_is_accepted() {
-        let source = "public class X { public static void main(String[] args) { boolean runtime = true; boolean value; if ((boolean) (runtime && false) && value) { System.out.println(1); } } }";
-        assert!(compile(source, "X.java").is_ok());
+    fn non_constant_boolean_cast_collapses_definite_assignment() {
+        let wrap = |body: &str| {
+            format!("public class X {{ public static void main(String[] args) {{ {body} }} }}")
+        };
+
+        // Constant boolean casts continue to establish definite assignment per JLS 25 15.29 / 16.1.1.
+        for body in [
+            "int x; if ((boolean) true) { x = 1; } System.out.println(x);",
+            "int x; if ((boolean) false) {} else { x = 1; } System.out.println(x);",
+            "int x; if (!((boolean) false)) { x = 1; } System.out.println(x);",
+            "int x; if ((boolean) (1 < 2)) { x = 1; } System.out.println(x);",
+            "int x; if ((boolean) (true || 1 / 0 == 0)) { x = 1; } System.out.println(x);",
+            "int x; if (!((boolean) (false && 1L % 0L == 0L))) { x = 1; } System.out.println(x);",
+            // Dead outer short-circuit context stays dead even when inner non-constant cast is Dynamic.
+            "boolean r = true; boolean v; if (false && ((boolean) (r && false) && v)) { System.out.println(1); }",
+        ] {
+            assert!(
+                compile(&wrap(body), "X.java").is_ok(),
+                "rejected valid boolean cast DA case: {body}"
+            );
+        }
+
+        // Non-constant boolean casts collapse when-true/when-false DA per JLS 25 16.1.7 / 16.1.10.
+        for body in [
+            "boolean r = true; boolean v; if ((boolean) (r && false) && v) {}",
+            "boolean r = false; boolean v; if ((boolean) (r || true) || v) {}",
+            "boolean r = false; int x; if ((boolean) (r && false)) {} else { x = 1; } System.out.println(x);",
+            "boolean r = false; int x; if (!((boolean) (r && false))) { x = 1; } System.out.println(x);",
+            "boolean r = false; int x; if ((boolean) (r || true)) { x = 1; } System.out.println(x);",
+            "boolean r = false; int x; if ((boolean) (true || r)) { x = 1; } System.out.println(x);",
+            "boolean r = false; int x; if ((boolean) (false && r)) {} else { x = 1; } System.out.println(x);",
+            "boolean r = false; int x; if ((boolean) (boolean) (true || r)) { x = 1; } System.out.println(x);",
+            "int x; if ((boolean) (1 / 0 == 0 && false)) {} else { x = 1; } System.out.println(x);",
+        ] {
+            let err = compile(&wrap(body), "X.java").expect_err(&format!(
+                "accepted invalid non-constant cast DA case: {body}"
+            ));
+            assert_eq!(err.code, DiagnosticCode::SemanticError, "{body}");
+            assert!(
+                err.message.contains("might not have been initialized"),
+                "{body}: unexpected message {:?}",
+                err.message
+            );
+        }
+    }
+
+    #[test]
+    fn jls_constant_folding_handles_long_ushr_and_abrupt_short_circuits() {
+        let wrap = |body: &str| {
+            format!("public class X {{ public static void main(String[] args) {{ {body} }} }}")
+        };
+
+        // Accepted JLS 25 15.29 constant folding, implicit narrowing, and parenthesized CodeFree DA.
+        for body in [
+            "byte b0 = (int) (1L >>> 1L); byte b1 = (int) (-9223372036854775808L >>> 63L); byte b2 = (int) (-1L >>> 57L); byte b3 = (int) (-1L >>> 122L); byte b4 = (int) (-1L >>> -5L); byte b5 = (int) (1L >>> 64L); byte b6 = (int) (-1L >>> 4294967356L); short s = (int) (-1L >>> 56L); char c = (int) (-1L >>> 56L); System.out.println(b0 + b1 + b2 + b3 + b4 + b5 + b6 + s + c);",
+            "int x; if ((1L >>> 1L) == 0L) { x = 1; } System.out.println(x);",
+            "int x; if (true || (1 / 0 == 0)) { x = 1; } System.out.println(x);",
+            "int x; if (false && (1 / 0 == 0)) {} else { x = 1; } System.out.println(x);",
+            "int x; if ((true || 1 / 0 == 0) == true) { x = 1; } System.out.println(x);",
+            "int x; if ((boolean) (true || 1 / 0 == 0)) { x = 1; } System.out.println(x);",
+            "int x; if ((false && 1 / 0 == 0) == false) { x = 1; } System.out.println(x);",
+            "int x; if (!((boolean) (false && 1 / 0 == 0))) { x = 1; } System.out.println(x);",
+            "int x; if ((true || 1 % 0 == 0) == true) { x = 1; } System.out.println(x);",
+            "int x; if ((false && 1L / 0L == 0L) == false) { x = 1; } System.out.println(x);",
+            "int x; if ((true || 1L % 0L == 0L) == true) { x = 1; } System.out.println(x);",
+            "int x; if ((true || (1) / (0) == 0) == true) { x = 1; } System.out.println(x);",
+            "int x; if ((true || (false && 1 / 0 == 0)) == true) { x = 1; } System.out.println(x);",
+            "int x; if ((true || true && 1 / 0 == 0) == true) { x = 1; } System.out.println(x);",
+            "int x; if ((true || true | 1 / 0 == 0) == true) { x = 1; } System.out.println(x);",
+            "int x; if ((true || 1 / (int) (0.0 / 0.0) == 0) == true) { x = 1; } System.out.println(x);",
+            "byte bf = (int) (0.0f / 0.0f); byte bd = (int) (0.0 / 0.0); byte br = (int) (1.0f % 0.0f); byte dr = (int) (1.0 % 0.0); System.out.println(bf + bd + br + dr);",
+        ] {
+            assert!(
+                compile(&wrap(body), "X.java").is_ok(),
+                "rejected valid JLS 15.29 constant case: {body}"
+            );
+        }
+
+        // Rejected DA cases where Paren, runtime operands, or evaluated abrupt operands prevent folding.
+        for body in [
+            "int x; if ((true || (1 / 0 == 0)) == true) { x = 1; } System.out.println(x);",
+            "int x; if ((boolean) (true || (1 / 0 == 0))) { x = 1; } System.out.println(x);",
+            "int x; if ((true || (1 / 0) == 0) == true) { x = 1; } System.out.println(x);",
+            "int x; if ((false && (1 / 0 == 0)) == false) { x = 1; } System.out.println(x);",
+            "int x; if ((true || (1 % 0 == 0)) == true) { x = 1; } System.out.println(x);",
+            "int x; if ((false && (1L / 0L == 0L)) == false) { x = 1; } System.out.println(x);",
+            "int x; if ((true || (1L % 0L == 0L)) == true) { x = 1; } System.out.println(x);",
+            "int x; if ((true || (true && 1 / 0 == 0)) == true) { x = 1; } System.out.println(x);",
+            "int x; if ((true || (true | 1 / 0 == 0)) == true) { x = 1; } System.out.println(x);",
+            "boolean r = false; int x; if ((true || r) == true) { x = 1; } System.out.println(x);",
+            "boolean r = true; int x; if ((false && r) == false) { x = 1; } System.out.println(x);",
+            "boolean r = true; int x; if ((true || 1 / 0 == 0 && r) == true) { x = 1; } System.out.println(x);",
+            "boolean r = true; int x; if ((true || r && 1 / 0 == 0) == true) { x = 1; } System.out.println(x);",
+            "int r = 0; int x; if ((true || 1 / 0 == r) == true) { x = 1; } System.out.println(x);",
+            "int r = 0; int x; if ((true || r == 1 / 0) == true) { x = 1; } System.out.println(x);",
+            "int r = 0; int x; if ((true || 1 / 0 + r == 0) == true) { x = 1; } System.out.println(x);",
+            "int r = 0; int x; if ((true || r + 1 / 0 == 0) == true) { x = 1; } System.out.println(x);",
+            "int x; if ((1 / 0 == 0 && false) == false) { x = 1; } System.out.println(x);",
+            "int x; if ((1 / 0 == 0 || true) == true) { x = 1; } System.out.println(x);",
+            "int x; if (false || 1 / 0 == 0) {} else { x = 1; } System.out.println(x);",
+            "int x; if (false || 1 / 0 == 0) { x = 1; } System.out.println(x);",
+            "int x; if ((false || 1 / 0 == 0) == false) { x = 1; } System.out.println(x);",
+            "int x; if ((false || 1 / 0 == 0) == true) { x = 1; } System.out.println(x);",
+            "int x; if (true && 1 / 0 == 0) { x = 1; } System.out.println(x);",
+            "int x; if (true && 1 / 0 == 0) {} else { x = 1; } System.out.println(x);",
+            "int x; if ((true && 1 / 0 == 0) == true) { x = 1; } System.out.println(x);",
+            "int x; if ((true && 1 / 0 == 0) == false) { x = 1; } System.out.println(x);",
+            "int x; if ((true | 1 / 0 == 0) == true) { x = 1; } System.out.println(x);",
+            "int x; if ((false & 1 / 0 == 0) == false) { x = 1; } System.out.println(x);",
+        ] {
+            let err = compile(&wrap(body), "X.java")
+                .expect_err(&format!("accepted non-constant DA case: {body}"));
+            assert_eq!(err.code, DiagnosticCode::SemanticError, "{body}");
+            assert!(
+                err.message.contains("might not have been initialized"),
+                "{body}: unexpected message {:?}",
+                err.message
+            );
+        }
+
+        // Rejected narrowing cases for abrupt expressions and out-of-range constants.
+        for body in [
+            "byte b = 1 / 0;",
+            "byte b = 1 % 0;",
+            "byte b = (int) (1L / 0L);",
+            "byte b = (int) (1L % 0L);",
+            "byte b = 1 / (int) (0.0 / 0.0);",
+            "byte b = (int) (256L >>> 1L);",
+            "byte b = (int) (-1L >>> 56L);",
+            "byte b = (int) (1.0 / 0.0);",
+            "byte b = (int) (-1.0 / 0.0);",
+        ] {
+            let err = compile(&wrap(body), "X.java")
+                .expect_err(&format!("accepted invalid narrowing case: {body}"));
+            assert_eq!(err.code, DiagnosticCode::SemanticError, "{body}");
+            assert!(
+                err.message.contains("cannot assign"),
+                "{body}: unexpected message {:?}",
+                err.message
+            );
+        }
+    }
+
+    #[test]
+    fn constant_folding_and_runtime_abrupt_emit_expected_opcodes() {
+        let wrap = |body: &str| {
+            format!("public class X {{ public static void main(String[] args) {{ {body} }} }}")
+        };
+
+        // FloatZeroConst folds all float/double / 0.0 and % 0.0 without runtime fdiv/ddiv/frem/drem.
+        let float_zero_src = read_fixture("operators/FloatZeroConst.java");
+        let float_zero_bytes =
+            compile(&float_zero_src, "FloatZeroConst.java").expect("FloatZeroConst compiles");
+        let float_zero_insns = decode_instructions(&decode_class(&float_zero_bytes).main_code);
+        for forbidden in [0x6eu8, 0x6f, 0x72, 0x73] {
+            assert!(
+                !float_zero_insns.contains(&DecodedInsn::Other(forbidden)),
+                "FloatZeroConst unexpectedly emitted opcode 0x{forbidden:02x}"
+            );
+        }
+
+        // JLS-first constant folding emits zero lushr, idiv, ldiv, irem, or lrem.
+        let folded_body = "\
+            System.out.println(-1L >>> 1L);
+            byte b = (int) (1L >>> 1L); System.out.println(b);
+            int d0; if ((boolean) (true || 1 / 0 == 0)) { d0 = 1; } System.out.println(d0);
+            int d1; if ((true || 1 % 0 == 0) == true) { d1 = 2; } System.out.println(d1);
+            int d2; if ((false && 1L / 0L == 0L) == false) { d2 = 3; } System.out.println(d2);
+            int d3; if (!((boolean) (false && 1L % 0L == 0L))) { d3 = 4; } System.out.println(d3);";
+        let folded_bytes = compile(&wrap(folded_body), "X.java").expect("folded probe compiles");
+        let folded_insns = decode_instructions(&decode_class(&folded_bytes).main_code);
+        for forbidden in [0x6cu8, 0x6d, 0x70, 0x71, 0x7d] {
+            assert!(
+                !folded_insns.contains(&DecodedInsn::Other(forbidden)),
+                "folded probe unexpectedly emitted opcode 0x{forbidden:02x}"
+            );
+        }
+
+        // Runtime-abrupt expressions compiled in isolation must retain their division/remainder opcode.
+        for (body, expected_opcode) in [
+            (
+                "boolean b = true | 1 / 0 == 0; System.out.println(b);",
+                0x6cu8,
+            ),
+            (
+                "boolean b = false & 1 / 0 == 0; System.out.println(b);",
+                0x6c,
+            ),
+            (
+                "boolean b = 1 / 0 == 0 && false; System.out.println(b);",
+                0x6c,
+            ),
+            ("if (1 / 0 == 0 && false) { System.out.println(1); }", 0x6c),
+            (
+                "boolean b = 1 / 0 == 0 || true; System.out.println(b);",
+                0x6c,
+            ),
+            ("if (1 / 0 == 0 || true) { System.out.println(1); }", 0x6c),
+            (
+                "boolean b = false || 1 / 0 == 0; System.out.println(b);",
+                0x6c,
+            ),
+            ("if (false || 1 / 0 == 0) { System.out.println(1); }", 0x6c),
+            (
+                "boolean b = true && 1 / 0 == 0; System.out.println(b);",
+                0x6c,
+            ),
+            ("if (true && 1 / 0 == 0) { System.out.println(1); }", 0x6c),
+            (
+                "boolean b = (boolean) (1 / 0 == 0 && false); System.out.println(b);",
+                0x6c,
+            ),
+            (
+                "if ((boolean) (1 / 0 == 0 && false)) { System.out.println(1); }",
+                0x6c,
+            ),
+            (
+                "boolean b = true | 1 % 0 == 0; System.out.println(b);",
+                0x70,
+            ),
+            (
+                "boolean b = true | 1L / 0L == 0L; System.out.println(b);",
+                0x6d,
+            ),
+            (
+                "boolean b = true | 1L % 0L == 0L; System.out.println(b);",
+                0x71,
+            ),
+        ] {
+            let bytes = compile(&wrap(body), "X.java")
+                .unwrap_or_else(|err| panic!("failed to compile `{body}`: {err:?}"));
+            let insns = decode_instructions(&decode_class(&bytes).main_code);
+            assert!(
+                insns.contains(&DecodedInsn::Other(expected_opcode)),
+                "`{body}` failed to emit expected opcode 0x{expected_opcode:02x}"
+            );
+        }
     }
 
     #[test]
     fn implicit_constant_narrowing_checks_folded_range() {
-        let accepted = "public class X { public static void main(String[] args) { byte byteLow = -128; byte byteHigh = 127; short shortLow = -32768; short shortHigh = 32767; char charLow = 0; char charHigh = 65535; byte folded = 64 + 63; char byteToChar = (byte) 1; byte shortToByte = (short) 1; byte charToByte = 'a'; short charToShort = 'a'; char shortToChar = (short) 1; byte explicit = (byte) 128; explicit += 1; } }";
+        let accepted = "public class X { public static void main(String[] args) { byte byteLow = -128; byte byteHigh = 127; short shortLow = -32768; short shortHigh = 32767; char charLow = 0; char charHigh = 65535; byte folded = 64 + 63; byte shiftZero = (int) (1L >>> 1L); char byteToChar = (byte) 1; byte shortToByte = (short) 1; byte charToByte = 'a'; short charToShort = 'a'; char shortToChar = (short) 1; byte explicit = (byte) 128; explicit += 1; } }";
         assert!(compile(accepted, "X.java").is_ok());
 
         for statement in [
@@ -224,7 +452,8 @@ mod tests {
             "char value = 65536;",
             "byte value = 64 + 64;",
             "byte value; value = 128;",
-            "byte value = (int) (1L >>> 1L);",
+            "byte value = (int) (256L >>> 1L);",
+            "byte value = (int) (-1L >>> 56L);",
         ] {
             let source = format!(
                 "public class X {{ public static void main(String[] args) {{ {statement} }} }}"
