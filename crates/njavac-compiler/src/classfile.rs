@@ -5,11 +5,13 @@
 //! 1-based pool indices, keeping serialization deterministic and single-pass.
 
 mod buffer;
+mod error;
 mod model;
 mod modified_utf8;
 mod pool;
 mod writer;
 
+pub use error::{AttributeKind, ClassfileError, TableKind};
 pub use model::{
     Attribute, ClassFile, CodeAttribute, LocalsId, Method, StackFrame, StackMapTable,
     VerificationType,

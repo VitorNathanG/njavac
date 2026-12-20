@@ -3,6 +3,7 @@ use std::rc::Rc;
 use crate::fxhash::FxHashMap;
 
 use super::buffer::ByteBuf;
+use super::error::ClassfileError;
 use super::modified_utf8;
 
 /// A non-UTF8 constant-pool entry whose child references are already resolved
@@ -45,7 +46,7 @@ impl FixedEntry {
 }
 
 enum Entry {
-    Utf8(Rc<str>),
+    Utf8 { value: Rc<str>, encoded_len: u16 },
     Fixed(FixedEntry),
 }
 
@@ -83,51 +84,62 @@ impl ConstantPool {
         self.next_index
     }
 
-    fn intern_fixed(&mut self, entry: FixedEntry) -> u16 {
-        if let Some(&idx) = self.fixed_index.get(&entry) {
-            return idx;
-        }
+    fn reserve_slots(&mut self, width: u16) -> Result<u16, ClassfileError> {
         let idx = self.next_index;
-        self.next_index += entry.width();
-        self.entries.push(Entry::Fixed(entry));
-        self.fixed_index.insert(entry, idx);
-        idx
+        self.next_index = self
+            .next_index
+            .checked_add(width)
+            .ok_or(ClassfileError::ConstantPoolOverflow)?;
+        Ok(idx)
     }
 
-    fn name_and_type(&mut self, name: &str, desc: &str) -> u16 {
-        let name = self.utf8(name);
-        let desc = self.utf8(desc);
+    fn intern_fixed(&mut self, entry: FixedEntry) -> Result<u16, ClassfileError> {
+        if let Some(&idx) = self.fixed_index.get(&entry) {
+            return Ok(idx);
+        }
+        let idx = self.reserve_slots(entry.width())?;
+        self.entries.push(Entry::Fixed(entry));
+        self.fixed_index.insert(entry, idx);
+        Ok(idx)
+    }
+
+    fn name_and_type(&mut self, name: &str, desc: &str) -> Result<u16, ClassfileError> {
+        let name = self.utf8(name)?;
+        let desc = self.utf8(desc)?;
         self.intern_fixed(FixedEntry::NameAndType(name, desc))
     }
 
-    pub fn utf8(&mut self, s: &str) -> u16 {
+    pub fn utf8(&mut self, s: &str) -> Result<u16, ClassfileError> {
         if let Some(&idx) = self.utf8_index.get(s) {
-            return idx;
+            return Ok(idx);
         }
-        let idx = self.next_index;
-        self.next_index += 1;
+        let encoded_len = modified_utf8::encoded_len(s)?;
+        let idx = self.reserve_slots(1)?;
         let value: Rc<str> = Rc::from(s);
-        self.entries.push(Entry::Utf8(value.clone()));
+        self.entries.push(Entry::Utf8 {
+            value: value.clone(),
+            encoded_len,
+        });
         self.utf8_index.insert(value, idx);
-        idx
+        Ok(idx)
     }
 
-    pub fn integer(&mut self, v: i32) -> u16 {
+    pub fn integer(&mut self, v: i32) -> Result<u16, ClassfileError> {
         self.intern_fixed(FixedEntry::Integer(v))
     }
 
-    pub fn long(&mut self, v: i64) -> u16 {
+    pub fn long(&mut self, v: i64) -> Result<u16, ClassfileError> {
         self.intern_fixed(FixedEntry::Long(v))
     }
 
-    pub fn float(&mut self, v: f32) -> u16 {
+    pub fn float(&mut self, v: f32) -> Result<u16, ClassfileError> {
         // Canonicalize every NaN payload per `Float.floatToIntBits` while
         // keeping `-0.0f` and `+0.0f` distinct.
         let bits = if v.is_nan() { 0x7fc0_0000 } else { v.to_bits() };
         self.intern_fixed(FixedEntry::Float(bits))
     }
 
-    pub fn double(&mut self, v: f64) -> u16 {
+    pub fn double(&mut self, v: f64) -> Result<u16, ClassfileError> {
         // Canonicalize every NaN payload per `Double.doubleToLongBits` while
         // keeping `-0.0` and `+0.0` distinct.
         let bits = if v.is_nan() {
@@ -138,25 +150,30 @@ impl ConstantPool {
         self.intern_fixed(FixedEntry::Double(bits))
     }
 
-    pub fn class(&mut self, internal_name: &str) -> u16 {
-        let name = self.utf8(internal_name);
+    pub fn class(&mut self, internal_name: &str) -> Result<u16, ClassfileError> {
+        let name = self.utf8(internal_name)?;
         self.intern_fixed(FixedEntry::Class(name))
     }
 
-    pub fn string(&mut self, s: &str) -> u16 {
-        let value = self.utf8(s);
+    pub fn string(&mut self, s: &str) -> Result<u16, ClassfileError> {
+        let value = self.utf8(s)?;
         self.intern_fixed(FixedEntry::StringConst(value))
     }
 
-    pub fn fieldref(&mut self, owner: &str, name: &str, desc: &str) -> u16 {
-        let class = self.class(owner);
-        let nat = self.name_and_type(name, desc);
+    pub fn fieldref(&mut self, owner: &str, name: &str, desc: &str) -> Result<u16, ClassfileError> {
+        let class = self.class(owner)?;
+        let nat = self.name_and_type(name, desc)?;
         self.intern_fixed(FixedEntry::Fieldref(class, nat))
     }
 
-    pub fn methodref(&mut self, owner: &str, name: &str, desc: &str) -> u16 {
-        let class = self.class(owner);
-        let nat = self.name_and_type(name, desc);
+    pub fn methodref(
+        &mut self,
+        owner: &str,
+        name: &str,
+        desc: &str,
+    ) -> Result<u16, ClassfileError> {
+        let class = self.class(owner)?;
+        let nat = self.name_and_type(name, desc)?;
         self.intern_fixed(FixedEntry::Methodref(class, nat))
     }
 
@@ -164,9 +181,9 @@ impl ConstantPool {
         buf.u16(self.count());
         for entry in &self.entries {
             match entry {
-                Entry::Utf8(s) => {
+                Entry::Utf8 { value, encoded_len } => {
                     buf.u8(1);
-                    modified_utf8::write(s, buf);
+                    modified_utf8::write(value, *encoded_len, buf);
                 }
                 Entry::Fixed(FixedEntry::Integer(v)) => {
                     buf.u8(3);
@@ -247,13 +264,13 @@ mod tests {
         pub(crate) fn parse(c: &mut Cursor<'_>) -> Self {
             let count = c.u16();
             let mut entries = BTreeMap::new();
-            let mut idx = 1u16;
-            while idx < count {
+            let mut idx = 1u32;
+            while idx < u32::from(count) {
                 let tag = c.u8();
                 let (entry, width) = match tag {
                     1 => {
                         let len = usize::from(c.u16());
-                        (DecodedEntry::Utf8(c.take(len).to_vec()), 1)
+                        (DecodedEntry::Utf8(c.take(len).to_vec()), 1u32)
                     }
                     3 => (DecodedEntry::Integer(c.u32()), 1),
                     4 => (DecodedEntry::Float(c.u32()), 1),
@@ -274,11 +291,18 @@ mod tests {
                     12 => (DecodedEntry::NameAndType(c.u16(), c.u16()), 1),
                     other => panic!("unexpected constant-pool tag {other}"),
                 };
-                entries.insert(idx, entry);
+                entries.insert(u16::try_from(idx).expect("pool slot fits u16"), entry);
                 idx += width;
             }
-            assert_eq!(idx, count);
+            assert_eq!(idx, u32::from(count));
             Self { count, entries }
+        }
+
+        pub(crate) fn contains_utf8(&self, bytes: &[u8]) -> bool {
+            self.entries.values().any(|entry| match entry {
+                DecodedEntry::Utf8(raw) => raw.as_slice() == bytes,
+                _ => false,
+            })
         }
 
         pub(crate) fn get(&self, slot: u16) -> &DecodedEntry {
@@ -317,50 +341,59 @@ mod tests {
         let mut cp = ConstantPool::new();
         assert_eq!(cp.count(), 1);
 
-        let i1 = cp.integer(42);
+        let i1 = cp.integer(42).unwrap();
         assert_eq!(i1, 1);
-        assert_eq!(cp.integer(42), i1);
+        assert_eq!(cp.integer(42).unwrap(), i1);
 
-        let l1 = cp.long(0x0102_0304_0506_0708);
+        let l1 = cp.long(0x0102_0304_0506_0708).unwrap();
         assert_eq!(l1, 2);
-        assert_eq!(cp.long(0x0102_0304_0506_0708), l1);
+        assert_eq!(cp.long(0x0102_0304_0506_0708).unwrap(), l1);
         assert_eq!(cp.count(), 4);
 
         // Insert non-canonical negative and signaling NaNs before canonical NaN
         // so raw-bit storage cannot pass by accident.
-        let f_nan = cp.float(f32::from_bits(0xffc0_0001));
+        let f_nan = cp.float(f32::from_bits(0xffc0_0001)).unwrap();
         assert_eq!(f_nan, 4);
-        assert_eq!(cp.float(f32::from_bits(0x7f80_0001)), f_nan);
-        assert_eq!(cp.float(f32::NAN), f_nan);
+        assert_eq!(cp.float(f32::from_bits(0x7f80_0001)).unwrap(), f_nan);
+        assert_eq!(cp.float(f32::NAN).unwrap(), f_nan);
 
-        let f_pos_zero = cp.float(0.0f32);
-        let f_neg_zero = cp.float(-0.0f32);
+        let f_pos_zero = cp.float(0.0f32).unwrap();
+        let f_neg_zero = cp.float(-0.0f32).unwrap();
         assert_ne!(f_pos_zero, f_neg_zero);
-        assert_eq!(cp.float(-0.0f32), f_neg_zero);
+        assert_eq!(cp.float(-0.0f32).unwrap(), f_neg_zero);
 
-        let d_nan = cp.double(f64::from_bits(0xfff8_0000_0000_0001));
-        assert_eq!(cp.double(f64::from_bits(0x7ff0_0000_0000_0001)), d_nan);
-        assert_eq!(cp.double(f64::NAN), d_nan);
+        let d_nan = cp.double(f64::from_bits(0xfff8_0000_0000_0001)).unwrap();
+        assert_eq!(
+            cp.double(f64::from_bits(0x7ff0_0000_0000_0001)).unwrap(),
+            d_nan
+        );
+        assert_eq!(cp.double(f64::NAN).unwrap(), d_nan);
 
-        let d_pos_zero = cp.double(0.0f64);
-        let d_neg_zero = cp.double(-0.0f64);
-        let d_low_bits = cp.double(f64::from_bits(0x3ff0_0000_0000_0001));
+        let d_pos_zero = cp.double(0.0f64).unwrap();
+        let d_neg_zero = cp.double(-0.0f64).unwrap();
+        let d_low_bits = cp.double(f64::from_bits(0x3ff0_0000_0000_0001)).unwrap();
         assert_ne!(d_pos_zero, d_neg_zero);
         assert_eq!(d_neg_zero, d_pos_zero + 2);
         assert_eq!(d_low_bits, d_neg_zero + 2);
 
-        let field = cp.fieldref("java/lang/System", "out", "Ljava/io/PrintStream;");
-        let method = cp.methodref("java/lang/System", "gc", "()V");
-        let sys_class = cp.class("java/lang/System");
-        let special = cp.string("\0\u{1f600}");
+        let field = cp
+            .fieldref("java/lang/System", "out", "Ljava/io/PrintStream;")
+            .unwrap();
+        let method = cp.methodref("java/lang/System", "gc", "()V").unwrap();
+        let sys_class = cp.class("java/lang/System").unwrap();
+        let special = cp.string("\0\u{1f600}").unwrap();
         let count_before_dups = cp.count();
         assert_eq!(
-            cp.fieldref("java/lang/System", "out", "Ljava/io/PrintStream;"),
+            cp.fieldref("java/lang/System", "out", "Ljava/io/PrintStream;")
+                .unwrap(),
             field
         );
-        assert_eq!(cp.methodref("java/lang/System", "gc", "()V"), method);
-        assert_eq!(cp.class("java/lang/System"), sys_class);
-        assert_eq!(cp.string("\0\u{1f600}"), special);
+        assert_eq!(
+            cp.methodref("java/lang/System", "gc", "()V").unwrap(),
+            method
+        );
+        assert_eq!(cp.class("java/lang/System").unwrap(), sys_class);
+        assert_eq!(cp.string("\0\u{1f600}").unwrap(), special);
         assert_eq!(cp.count(), count_before_dups);
 
         let mut buf = ByteBuf::with_capacity(256);
@@ -432,5 +465,176 @@ mod tests {
             *pool.get(special_utf8),
             DecodedEntry::Utf8(vec![0xc0, 0x80, 0xed, 0xa0, 0xbd, 0xed, 0xb8, 0x80])
         );
+    }
+
+    #[test]
+    fn modified_utf8_range_endpoints_and_length_limits() {
+        let endpoints: &[(char, &[u8])] = &[
+            ('\0', &[0xc0, 0x80]),
+            ('\u{0001}', &[0x01]),
+            ('\u{007f}', &[0x7f]),
+            ('\u{0080}', &[0xc2, 0x80]),
+            ('\u{07ff}', &[0xdf, 0xbf]),
+            ('\u{0800}', &[0xe0, 0xa0, 0x80]),
+            ('\u{ffff}', &[0xef, 0xbf, 0xbf]),
+            ('\u{10000}', &[0xed, 0xa0, 0x80, 0xed, 0xb0, 0x80]),
+        ];
+        let mut cp = ConstantPool::new();
+        let mut slots = Vec::new();
+        for &(ch, expected) in endpoints {
+            let s = ch.to_string();
+            assert_eq!(
+                modified_utf8::encoded_len(&s),
+                Ok(u16::try_from(expected.len()).unwrap())
+            );
+            slots.push((cp.utf8(&s).unwrap(), expected));
+        }
+
+        let ascii_max = "a".repeat(65_535);
+        let nul_max = format!("{}{}", "\0".repeat(32_767), "a");
+        let bmp_max = "\u{0800}".repeat(21_845);
+        let supp_max = format!("{}{}", "\u{1f600}".repeat(10_922), "aaa");
+        let ascii_slot = cp.utf8(&ascii_max).unwrap();
+        let nul_slot = cp.utf8(&nul_max).unwrap();
+        let bmp_slot = cp.utf8(&bmp_max).unwrap();
+        let supp_slot = cp.utf8(&supp_max).unwrap();
+
+        let count_before_errors = cp.count();
+        for (oversized, expected_len) in [
+            ("a".repeat(65_536), 65_536usize),
+            ("\0".repeat(32_768), 65_536),
+            ("\u{0800}".repeat(21_846), 65_538),
+            ("\u{1f600}".repeat(10_923), 65_538),
+        ] {
+            assert_eq!(
+                cp.utf8(&oversized),
+                Err(ClassfileError::ModifiedUtf8TooLong { len: expected_len })
+            );
+            assert_eq!(
+                cp.string(&oversized),
+                Err(ClassfileError::ModifiedUtf8TooLong { len: expected_len })
+            );
+            assert_eq!(cp.count(), count_before_errors);
+        }
+
+        let mut buf = ByteBuf::with_capacity(280_000);
+        cp.serialize(&mut buf);
+        let mut cursor = Cursor::new(buf.as_slice());
+        let decoded = DecodedPool::parse(&mut cursor);
+        assert_eq!(cursor.pos, buf.len());
+        assert_eq!(decoded.count, cp.count());
+        for (slot, expected) in slots {
+            assert_eq!(*decoded.get(slot), DecodedEntry::Utf8(expected.to_vec()));
+        }
+        for slot in [ascii_slot, nul_slot, bmp_slot, supp_slot] {
+            let DecodedEntry::Utf8(raw) = decoded.get(slot) else {
+                panic!("expected Utf8 at slot {slot}");
+            };
+            assert_eq!(raw.len(), 65_535);
+        }
+    }
+
+    #[test]
+    fn constant_pool_enforces_exact_one_slot_and_two_slot_ceilings() {
+        // Fill pool to 65_535 with composite entries plus 1-slot integers.
+        let mut cp = ConstantPool::new();
+        let cls = cp.class("Sample").unwrap();
+        let str_idx = cp.string("hello").unwrap();
+        let field = cp
+            .fieldref("java/lang/System", "out", "Ljava/io/PrintStream;")
+            .unwrap();
+        let method = cp
+            .methodref("java/io/PrintStream", "println", "(I)V")
+            .unwrap();
+        let mut val = 0i32;
+        while cp.count() < u16::MAX {
+            cp.integer(val).unwrap();
+            val += 1;
+        }
+        assert_eq!(cp.count(), 65_535);
+
+        // Full-pool duplicate lookups (primitive and composite) must succeed.
+        assert_eq!(cp.class("Sample"), Ok(cls));
+        assert_eq!(cp.string("hello"), Ok(str_idx));
+        assert_eq!(
+            cp.fieldref("java/lang/System", "out", "Ljava/io/PrintStream;"),
+            Ok(field)
+        );
+        assert_eq!(
+            cp.methodref("java/io/PrintStream", "println", "(I)V"),
+            Ok(method)
+        );
+        assert!(cp.integer(0).is_ok());
+
+        // Any new entry fails cleanly without mutating count(); UTF-8 length check runs first.
+        assert_eq!(
+            cp.utf8(&"a".repeat(65_536)),
+            Err(ClassfileError::ModifiedUtf8TooLong { len: 65_536 })
+        );
+        assert_eq!(cp.integer(val), Err(ClassfileError::ConstantPoolOverflow));
+        assert_eq!(cp.utf8("new"), Err(ClassfileError::ConstantPoolOverflow));
+        assert_eq!(cp.float(1.5), Err(ClassfileError::ConstantPoolOverflow));
+        assert_eq!(cp.long(1), Err(ClassfileError::ConstantPoolOverflow));
+        assert_eq!(cp.double(1.0), Err(ClassfileError::ConstantPoolOverflow));
+        assert_eq!(cp.count(), 65_535);
+
+        // Round-trip full 1-slot pool.
+        let mut buf = ByteBuf::with_capacity(330_000);
+        cp.serialize(&mut buf);
+        let mut cursor = Cursor::new(buf.as_slice());
+        let decoded = DecodedPool::parse(&mut cursor);
+        assert_eq!(cursor.pos, buf.len());
+        assert_eq!(decoded.count, 65_535);
+        assert_eq!(
+            *decoded.get(65_534),
+            DecodedEntry::Integer((val - 1) as u32)
+        );
+
+        // 2-slot Long and Double ceilings at 65_533 (succeeds -> count 65_535) and
+        // 65_534 (rejects without mutating so a follow-up 1-slot integer succeeds).
+        for use_double in [false, true] {
+            let mut cp_exact = ConstantPool::new();
+            for i in 0..65_532i32 {
+                cp_exact.integer(i).unwrap();
+            }
+            assert_eq!(cp_exact.count(), 65_533);
+            let wide_slot = if use_double {
+                cp_exact.double(3.25).unwrap()
+            } else {
+                cp_exact.long(0x1122_3344_5566_7788).unwrap()
+            };
+            assert_eq!(wide_slot, 65_533);
+            assert_eq!(cp_exact.count(), 65_535);
+            assert_eq!(
+                cp_exact.integer(999_999),
+                Err(ClassfileError::ConstantPoolOverflow)
+            );
+            let mut wbuf = ByteBuf::with_capacity(330_000);
+            cp_exact.serialize(&mut wbuf);
+            let mut wcur = Cursor::new(wbuf.as_slice());
+            let wdec = DecodedPool::parse(&mut wcur);
+            assert_eq!(wcur.pos, wbuf.len());
+            assert_eq!(wdec.count, 65_535);
+            if use_double {
+                assert_eq!(*wdec.get(65_533), DecodedEntry::Double(3.25f64.to_bits()));
+            } else {
+                assert_eq!(*wdec.get(65_533), DecodedEntry::Long(0x1122_3344_5566_7788));
+            }
+
+            let mut cp_one_left = ConstantPool::new();
+            for i in 0..65_533i32 {
+                cp_one_left.integer(i).unwrap();
+            }
+            assert_eq!(cp_one_left.count(), 65_534);
+            let res = if use_double {
+                cp_one_left.double(1.25)
+            } else {
+                cp_one_left.long(42)
+            };
+            assert_eq!(res, Err(ClassfileError::ConstantPoolOverflow));
+            assert_eq!(cp_one_left.count(), 65_534);
+            assert_eq!(cp_one_left.integer(777_777), Ok(65_534));
+            assert_eq!(cp_one_left.count(), 65_535);
+        }
     }
 }

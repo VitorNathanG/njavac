@@ -1,18 +1,13 @@
-use crate::classfile::{LocalsId, StackFrame, StackMapTable, VerificationType};
+use crate::classfile::{ClassfileError, LocalsId, StackFrame, StackMapTable, VerificationType};
 use crate::fxhash::FxHashMap;
 use crate::sema::{FrameLocal, FrameLocalsId};
 
+use super::CodegenError;
 use super::instruction::{
     CodePosition, Emission, EmissionTransfer, GOTO, GOTO_W, IINC, Instruction, InstructionAnchor,
     Label, StackEffect, WIDE, is_cond_branch_opcode, negate_conditional,
 };
 use super::stack::{StackTy, StackValue};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BranchMode {
-    Narrow,
-    Fat,
-}
 
 #[derive(Clone, Copy)]
 struct LabelBinding {
@@ -31,7 +26,7 @@ struct LabelFrameReq {
 }
 
 struct FallthroughFrameReq {
-    position: CodePosition,
+    branch: InstructionAnchor,
     locals: FrameLocalsId,
     stack: Option<StackSnapshot>,
 }
@@ -59,11 +54,50 @@ impl OperandStack {
         }
     }
 
-    fn push(&mut self, value: StackValue, anchor: InstructionAnchor) {
-        self.words = self
+    fn len(&self) -> usize {
+        usize::from(self.first.is_some()) + usize::from(self.second.is_some()) + self.overflow.len()
+    }
+
+    fn get(&self, index: usize) -> Option<&StackValue> {
+        match index {
+            0 => self.first.as_ref(),
+            1 => self.second.as_ref(),
+            n => self.overflow.get(n - 2),
+        }
+    }
+
+    fn peek_from_top(&self, depth: usize) -> Option<&StackValue> {
+        self.len()
+            .checked_sub(1 + depth)
+            .and_then(|idx| self.get(idx))
+    }
+
+    fn check_pop(&self, depth: usize, expected: &StackValue, anchor: InstructionAnchor) {
+        let actual = self
+            .peek_from_top(depth)
+            .unwrap_or_else(|| panic!("operand-stack underflow at instruction {}", anchor.0));
+        assert_eq!(
+            actual, expected,
+            "operand-stack type mismatch at instruction {}",
+            anchor.0
+        );
+    }
+
+    fn check_depth(&self, pop_words: u16, push_words: u16) -> Result<(), CodegenError> {
+        self.words
+            .checked_sub(pop_words)
+            .expect("operand-stack word count underflow")
+            .checked_add(push_words)
+            .ok_or(CodegenError::MaxStackOverflow)?;
+        Ok(())
+    }
+
+    fn push(&mut self, value: StackValue) -> Result<(), CodegenError> {
+        let next = self
             .words
             .checked_add(value.width())
-            .unwrap_or_else(|| panic!("operand-stack overflow at instruction {}", anchor.0));
+            .ok_or(CodegenError::MaxStackOverflow)?;
+        self.words = next;
         if self.first.is_none() {
             self.first = Some(value);
         } else if self.second.is_none() {
@@ -71,6 +105,7 @@ impl OperandStack {
         } else {
             self.overflow.push(value);
         }
+        Ok(())
     }
 
     fn pop(&mut self, expected: &StackValue, anchor: InstructionAnchor) {
@@ -95,26 +130,38 @@ impl OperandStack {
         self.pop(&StackValue::Primitive(expected), anchor);
     }
 
-    fn apply(&mut self, effect: StackEffect, anchor: InstructionAnchor) {
+    fn apply(
+        &mut self,
+        effect: StackEffect,
+        anchor: InstructionAnchor,
+    ) -> Result<(), CodegenError> {
         match effect {
-            StackEffect::None => {}
-            StackEffect::Push(ty) => self.push(StackValue::Primitive(ty), anchor),
-            StackEffect::Pop(ty) => self.pop_primitive(ty, anchor),
+            StackEffect::None => Ok(()),
+            StackEffect::Push(ty) => self.push(StackValue::Primitive(ty)),
+            StackEffect::Pop(ty) => {
+                self.pop_primitive(ty, anchor);
+                Ok(())
+            }
             StackEffect::Unary { input, output } => {
-                self.pop_primitive(input, anchor);
-                self.push(StackValue::Primitive(output), anchor);
+                let input_value = StackValue::Primitive(input);
+                let output_value = StackValue::Primitive(output);
+                self.check_pop(0, &input_value, anchor);
+                self.check_depth(input_value.width(), output_value.width())?;
+                self.pop(&input_value, anchor);
+                self.push(output_value)
             }
             StackEffect::Binary { input, output } => {
                 self.pop_primitive(input, anchor);
                 self.pop_primitive(input, anchor);
                 if let Some(output) = output {
-                    self.push(StackValue::Primitive(output), anchor);
+                    self.push(StackValue::Primitive(output))?;
                 }
+                Ok(())
             }
             StackEffect::Shift(value) => {
                 self.pop_primitive(StackTy::Int, anchor);
                 self.pop_primitive(value, anchor);
-                self.push(StackValue::Primitive(value), anchor);
+                self.push(StackValue::Primitive(value))
             }
             StackEffect::Return => {
                 assert!(
@@ -122,8 +169,36 @@ impl OperandStack {
                     "return with non-empty operand stack at instruction {}",
                     anchor.0
                 );
+                Ok(())
             }
         }
+    }
+
+    fn apply_invoke(
+        &mut self,
+        receiver: &StackValue,
+        parameter: Option<&StackValue>,
+        result: Option<StackValue>,
+        anchor: InstructionAnchor,
+    ) -> Result<(), CodegenError> {
+        let pop_words = if let Some(parameter) = parameter {
+            self.check_pop(0, parameter, anchor);
+            self.check_pop(1, receiver, anchor);
+            parameter.width() + receiver.width()
+        } else {
+            self.check_pop(0, receiver, anchor);
+            receiver.width()
+        };
+        let push_words = result.as_ref().map_or(0, StackValue::width);
+        self.check_depth(pop_words, push_words)?;
+        if let Some(parameter) = parameter {
+            self.pop(parameter, anchor);
+        }
+        self.pop(receiver, anchor);
+        if let Some(result) = result {
+            self.push(result)?;
+        }
+        Ok(())
     }
 
     fn snapshot(&self) -> StackSnapshot {
@@ -157,13 +232,13 @@ pub(super) struct AssembledCode {
 
 /// Symbolic per-method bytecode state. This is the single path for instruction
 /// recording, pending-line consumption, and stack accounting; `finish` owns
-/// narrow/fat branch-mode selection, final layout, frame resolution, and encoding.
+/// per-branch relaxation, final layout, frame resolution, and encoding.
 pub(super) struct Emitter {
     instructions: Vec<Instruction>,
     labels: Vec<LabelBinding>,
     line_events: Vec<LineEvent>,
     label_frames: Vec<LabelFrameReq>,
-    fat_fallthrough_frames: Vec<FallthroughFrameReq>,
+    fallthrough_frames: Vec<FallthroughFrameReq>,
     pending_line: Option<u16>,
     max_stack: u16,
     stack: OperandStack,
@@ -176,7 +251,7 @@ impl Emitter {
             labels: Vec::new(),
             line_events: Vec::with_capacity(16),
             label_frames: Vec::new(),
-            fat_fallthrough_frames: Vec::new(),
+            fallthrough_frames: Vec::new(),
             pending_line: None,
             max_stack: 0,
             stack: OperandStack::new(),
@@ -201,35 +276,35 @@ impl Emitter {
         self.max_stack = self.max_stack.max(self.stack.words);
     }
 
-    pub(super) fn emit(&mut self, emission: impl Into<Emission>) -> InstructionAnchor {
+    pub(super) fn emit(
+        &mut self,
+        emission: impl Into<Emission>,
+    ) -> Result<InstructionAnchor, CodegenError> {
         let (instruction, transfer) = emission.into().into_parts();
-        let anchor = self.record(instruction);
+        let anchor = InstructionAnchor(self.instructions.len());
         match transfer {
             EmissionTransfer::Fixed => {
                 let effect = instruction
                     .stack_effect()
                     .expect("instruction requires explicit typed stack operands");
-                self.stack.apply(effect, anchor);
+                self.stack.apply(effect, anchor)?;
             }
             EmissionTransfer::Push(value) => {
-                self.stack.push(value, anchor);
+                self.stack.push(value)?;
             }
             EmissionTransfer::Invoke {
                 receiver,
                 parameter,
                 result,
             } => {
-                if let Some(parameter) = parameter {
-                    self.stack.pop(&parameter, anchor);
-                }
-                self.stack.pop(&receiver, anchor);
-                if let Some(result) = result {
-                    self.stack.push(result, anchor);
-                }
+                self.stack
+                    .apply_invoke(&receiver, parameter.as_ref(), result, anchor)?;
             }
         }
+        let recorded = self.record(instruction);
+        debug_assert_eq!(recorded, anchor);
         self.update_max_stack();
-        anchor
+        Ok(recorded)
     }
 
     fn position(&self) -> CodePosition {
@@ -262,16 +337,16 @@ impl Emitter {
         opcode: u8,
         target: Label,
         fallthrough_locals: FrameLocalsId,
-    ) -> InstructionAnchor {
-        let anchor = self.emit(Instruction::Branch { opcode, target });
+    ) -> Result<InstructionAnchor, CodegenError> {
+        let anchor = self.emit(Instruction::Branch { opcode, target })?;
         if is_cond_branch_opcode(opcode) {
-            self.fat_fallthrough_frames.push(FallthroughFrameReq {
-                position: CodePosition(anchor.0 + 1),
+            self.fallthrough_frames.push(FallthroughFrameReq {
+                branch: anchor,
                 locals: fallthrough_locals,
                 stack: self.optional_stack_snapshot(),
             });
         }
-        anchor
+        Ok(anchor)
     }
 
     pub(super) fn assert_stack_empty(&self) {
@@ -289,8 +364,8 @@ impl Emitter {
         self.stack.restore(snapshot);
     }
 
-    pub(super) fn set_pending_line(&mut self, line: Option<u16>) {
-        self.pending_line = line;
+    pub(super) fn set_pending_line(&mut self, line: u32) {
+        self.pending_line = u16::try_from(line).ok();
     }
 
     fn optional_stack_snapshot(&self) -> Option<StackSnapshot> {
@@ -303,67 +378,92 @@ impl Emitter {
             .unwrap_or_else(|| panic!("unplaced branch label {}", label.0))
     }
 
-    fn encoded_len(instruction: Instruction, mode: BranchMode) -> usize {
-        match (mode, instruction) {
-            (BranchMode::Fat, Instruction::Branch { opcode: GOTO, .. }) => 5,
-            (BranchMode::Fat, Instruction::Branch { opcode, .. })
-                if is_cond_branch_opcode(opcode) =>
-            {
-                8
+    fn encoded_len(instruction: Instruction, widened: bool) -> usize {
+        match (widened, instruction) {
+            (true, Instruction::Branch { opcode: GOTO, .. }) => 5,
+            (true, Instruction::Branch { opcode, .. }) if is_cond_branch_opcode(opcode) => 8,
+            (false, _) => instruction.narrow_encoded_len(),
+            (true, _) => unreachable!("non-branch instruction marked widened"),
+        }
+    }
+
+    fn layout(&self, widened: &[bool], pcs: &mut Vec<u16>) -> Result<(), ClassfileError> {
+        debug_assert!(widened.is_empty() || widened.len() == self.instructions.len());
+        pcs.clear();
+        let mut pc: usize = 0;
+        for (index, &instruction) in self.instructions.iter().enumerate() {
+            if pc <= usize::from(u16::MAX) {
+                pcs.push(pc as u16);
             }
-            _ => instruction.narrow_encoded_len(),
+            let is_widened = widened.get(index).copied().unwrap_or(false);
+            pc = pc.saturating_add(Self::encoded_len(instruction, is_widened));
         }
+        if pc > usize::from(u16::MAX) {
+            return Err(ClassfileError::CodeTooLarge { len: pc });
+        }
+        pcs.push(pc as u16);
+        Ok(())
     }
 
-    fn layout(&self, mode: BranchMode) -> Vec<u32> {
+    /// Monotonically widen individual branches whose signed offset exceeds
+    /// 16-bit signed range (`-32768..=32767`) until reaching the least fixed
+    /// point. Keeps `widened` unallocated when all branches stay narrow.
+    fn relax_branches(&self) -> Result<(Vec<bool>, Vec<u16>), ClassfileError> {
+        for (index, &instruction) in self.instructions.iter().enumerate() {
+            if let Instruction::Branch { opcode, target } = instruction {
+                assert!(
+                    self.label_position(target).0 < self.instructions.len(),
+                    "branch target cannot land at end of code"
+                );
+                if is_cond_branch_opcode(opcode) {
+                    assert!(
+                        index + 1 < self.instructions.len(),
+                        "conditional branch cannot be the final instruction"
+                    );
+                }
+            }
+        }
+
         let mut pcs = Vec::with_capacity(self.instructions.len() + 1);
-        let mut pc = 0u32;
-        for &instruction in &self.instructions {
-            pcs.push(pc);
-            pc = pc
-                .checked_add(Self::encoded_len(instruction, mode) as u32)
-                .expect("method code length overflow");
-        }
-        pcs.push(pc);
-        pcs
-    }
-
-    fn narrow_branch_overflows(&self, pcs: &[u32]) -> bool {
-        self.instructions
-            .iter()
-            .enumerate()
-            .any(|(index, &instruction)| {
+        self.layout(&[], &mut pcs)?;
+        let mut widened = Vec::new();
+        loop {
+            let mut changed = false;
+            for (index, &instruction) in self.instructions.iter().enumerate() {
                 let Instruction::Branch { target, .. } = instruction else {
-                    return false;
+                    continue;
                 };
-                let target_pc = pcs[self.label_position(target).0] as i64;
-                let branch_pc = pcs[index] as i64;
-                i16::try_from(target_pc - branch_pc).is_err()
-            })
-    }
-
-    /// Select narrow 16-bit branch layout when every branch fits in `i16`;
-    /// otherwise emit the method in global fat mode (`goto_w` and inverted
-    /// conditional + `goto_w`).
-    fn select_branch_mode(&self) -> (BranchMode, Vec<u32>) {
-        let narrow_pcs = self.layout(BranchMode::Narrow);
-        if !self.narrow_branch_overflows(&narrow_pcs) {
-            return (BranchMode::Narrow, narrow_pcs);
+                if widened.get(index).copied().unwrap_or(false) {
+                    continue;
+                }
+                let target_pc = i32::from(pcs[self.label_position(target).0]);
+                let branch_pc = i32::from(pcs[index]);
+                if i16::try_from(target_pc - branch_pc).is_err() {
+                    if widened.is_empty() {
+                        widened.resize(self.instructions.len(), false);
+                    }
+                    widened[index] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                return Ok((widened, pcs));
+            }
+            self.layout(&widened, &mut pcs)?;
         }
-        (BranchMode::Fat, self.layout(BranchMode::Fat))
     }
 
-    fn resolve_lines(&self, pcs: &[u32]) -> Vec<(u16, u16)> {
+    fn resolve_lines(&self, pcs: &[u16]) -> Vec<(u16, u16)> {
         self.line_events
             .iter()
-            .map(|event| (pcs[event.instruction.0] as u16, event.line))
+            .map(|event| (pcs[event.instruction.0], event.line))
             .collect()
     }
 
     fn resolve_frames(
         &self,
-        pcs: &[u32],
-        mode: BranchMode,
+        pcs: &[u16],
+        widened: &[bool],
         sema_locals: &[Vec<FrameLocal>],
         entry_locals_id: FrameLocalsId,
     ) -> Option<StackMapTable> {
@@ -375,18 +475,12 @@ impl Emitter {
         }
 
         struct ActiveFrame<'a> {
-            pc: u32,
+            pc: u16,
             locals: FrameLocalsId,
             stack: Option<&'a StackSnapshot>,
         }
 
-        let capacity = self.label_frames.len()
-            + if mode == BranchMode::Fat {
-                self.fat_fallthrough_frames.len()
-            } else {
-                0
-            };
-        let mut active = Vec::with_capacity(capacity);
+        let mut active = Vec::with_capacity(self.label_frames.len());
         for req in &self.label_frames {
             if referenced_labels[req.label.0] {
                 active.push(ActiveFrame {
@@ -396,13 +490,19 @@ impl Emitter {
                 });
             }
         }
-        if mode == BranchMode::Fat {
-            for req in &self.fat_fallthrough_frames {
-                active.push(ActiveFrame {
-                    pc: pcs[req.position.0],
-                    locals: req.locals,
-                    stack: req.stack.as_ref(),
-                });
+        if !widened.is_empty() {
+            for req in &self.fallthrough_frames {
+                if widened[req.branch.0] {
+                    assert!(
+                        req.branch.0 + 1 < self.instructions.len(),
+                        "conditional branch cannot be the final instruction"
+                    );
+                    active.push(ActiveFrame {
+                        pc: pcs[req.branch.0 + 1],
+                        locals: req.locals,
+                        stack: req.stack.as_ref(),
+                    });
+                }
             }
         }
         if active.is_empty() {
@@ -437,7 +537,7 @@ impl Emitter {
             let stack = entry
                 .stack
                 .map_or_else(Vec::new, |snapshot| verification_stack(&snapshot.stack));
-            let offset = u16::try_from(entry.pc).expect("stack-map offset exceeds u16");
+            let offset = entry.pc;
             if let Some(previous) = frames
                 .last_mut()
                 .filter(|previous| previous.offset == offset)
@@ -468,11 +568,12 @@ impl Emitter {
         })
     }
 
-    fn encode(&self, pcs: &[u32], mode: BranchMode) -> Vec<u8> {
-        let mut code = Vec::with_capacity(*pcs.last().unwrap() as usize);
+    fn encode(&self, pcs: &[u16], widened: &[bool]) -> Vec<u8> {
+        let mut code = Vec::with_capacity(usize::from(*pcs.last().unwrap()));
         for (index, &instruction) in self.instructions.iter().enumerate() {
-            debug_assert_eq!(code.len(), pcs[index] as usize);
+            debug_assert_eq!(code.len(), usize::from(pcs[index]));
             let before = code.len();
+            let is_widened = widened.get(index).copied().unwrap_or(false);
             match instruction {
                 Instruction::Simple(opcode) => code.push(opcode),
                 Instruction::U8 { opcode, operand } => {
@@ -510,45 +611,41 @@ impl Emitter {
                     push_u16(&mut code, delta as u16);
                 }
                 Instruction::Branch { opcode, target } => {
-                    let target_pc = pcs[self.label_position(target).0] as i64;
-                    let branch_pc = pcs[index] as i64;
-                    match mode {
-                        BranchMode::Narrow => {
-                            let offset = i16::try_from(target_pc - branch_pc)
-                                .expect("branch offset exceeds selected narrow form");
-                            code.push(opcode);
-                            code.extend_from_slice(&offset.to_be_bytes());
-                        }
-                        BranchMode::Fat if opcode == GOTO => {
-                            let offset = i32::try_from(target_pc - branch_pc)
-                                .expect("goto_w offset exceeds i32");
-                            code.push(GOTO_W);
-                            code.extend_from_slice(&offset.to_be_bytes());
-                        }
-                        BranchMode::Fat if is_cond_branch_opcode(opcode) => {
-                            code.push(negate_conditional(opcode));
-                            code.extend_from_slice(&8i16.to_be_bytes());
-                            let goto_pc = branch_pc + 3;
-                            let offset = i32::try_from(target_pc - goto_pc)
-                                .expect("conditional goto_w offset exceeds i32");
-                            code.push(GOTO_W);
-                            code.extend_from_slice(&offset.to_be_bytes());
-                        }
-                        BranchMode::Fat => panic!("unsupported branch opcode: {opcode:#x}"),
+                    let target_pc = i32::from(pcs[self.label_position(target).0]);
+                    let branch_pc = i32::from(pcs[index]);
+                    if !is_widened {
+                        let offset = i16::try_from(target_pc - branch_pc)
+                            .expect("branch offset exceeds selected narrow form");
+                        code.push(opcode);
+                        code.extend_from_slice(&offset.to_be_bytes());
+                    } else if opcode == GOTO {
+                        code.push(GOTO_W);
+                        code.extend_from_slice(&(target_pc - branch_pc).to_be_bytes());
+                    } else if is_cond_branch_opcode(opcode) {
+                        code.push(negate_conditional(opcode));
+                        code.extend_from_slice(&8i16.to_be_bytes());
+                        let goto_pc = branch_pc + 3;
+                        code.push(GOTO_W);
+                        code.extend_from_slice(&(target_pc - goto_pc).to_be_bytes());
+                    } else {
+                        panic!("unsupported branch opcode: {opcode:#x}");
                     }
                 }
             }
-            debug_assert_eq!(code.len() - before, Self::encoded_len(instruction, mode));
+            debug_assert_eq!(
+                code.len() - before,
+                Self::encoded_len(instruction, is_widened)
+            );
         }
-        debug_assert_eq!(code.len(), *pcs.last().unwrap() as usize);
+        debug_assert_eq!(code.len(), usize::from(*pcs.last().unwrap()));
         code
     }
 
-    pub(super) fn finish_straight_line(self) -> AssembledCode {
+    pub(super) fn finish_straight_line(self) -> Result<AssembledCode, ClassfileError> {
         assert!(
             self.labels.is_empty()
                 && self.label_frames.is_empty()
-                && self.fat_fallthrough_frames.is_empty(),
+                && self.fallthrough_frames.is_empty(),
             "straight-line method emitted control-flow labels or branches"
         );
         self.finish_with_frames(None)
@@ -558,35 +655,35 @@ impl Emitter {
         self,
         sema_locals: &[Vec<FrameLocal>],
         entry_locals_id: FrameLocalsId,
-    ) -> AssembledCode {
+    ) -> Result<AssembledCode, ClassfileError> {
         self.finish_with_frames(Some((sema_locals, entry_locals_id)))
     }
 
     fn finish_with_frames(
         self,
         stack_map_locals: Option<(&[Vec<FrameLocal>], FrameLocalsId)>,
-    ) -> AssembledCode {
+    ) -> Result<AssembledCode, ClassfileError> {
         self.assert_stack_empty();
+        assert!(
+            !self.instructions.is_empty(),
+            "assembled method must contain at least one instruction"
+        );
         debug_assert!(
             self.labels.iter().all(|binding| binding.position.is_some()),
             "allocated branch label was never placed"
         );
-        let (mode, pcs) = self.select_branch_mode();
-        assert!(
-            *pcs.last().unwrap() <= u16::MAX as u32,
-            "method code exceeds JVM Code attribute limit"
-        );
+        let (widened, pcs) = self.relax_branches()?;
         let line_numbers = self.resolve_lines(&pcs);
         let stack_map = stack_map_locals.and_then(|(sema_locals, entry_locals_id)| {
-            self.resolve_frames(&pcs, mode, sema_locals, entry_locals_id)
+            self.resolve_frames(&pcs, &widened, sema_locals, entry_locals_id)
         });
-        let code = self.encode(&pcs, mode);
-        AssembledCode {
+        let code = self.encode(&pcs, &widened);
+        Ok(AssembledCode {
             code,
             line_numbers,
             stack_map,
             max_stack: self.max_stack,
-        }
+        })
     }
 }
 
@@ -690,23 +787,27 @@ mod tests {
 
     use super::*;
     use crate::codegen::instruction::{
-        FCONST_0, GETSTATIC, ICONST_0, ICONST_1, IFEQ, INVOKEVIRTUAL, ISTORE, LCONST_0, LSHL,
-        RETURN,
+        FCONST_0, GETSTATIC, I2L, ICONST_0, ICONST_1, IFEQ, IFNE, INVOKEVIRTUAL, ISTORE, ISTORE_0,
+        LCONST_0, LDC2_W, LNEG, LSHL, RETURN,
     };
 
     #[test]
     fn typed_stack_tracks_category_two_invocation_values() {
         let receiver = StackValue::Reference(Cow::Borrowed("java/io/PrintStream"));
         let mut emitter = Emitter::new();
-        emitter.emit(Emission::field(GETSTATIC, 1, receiver.clone()));
-        emitter.emit(Instruction::Simple(LCONST_0));
-        emitter.emit(Emission::invoke(
-            INVOKEVIRTUAL,
-            2,
-            receiver,
-            Some(StackValue::Primitive(StackTy::Long)),
-            Some(StackValue::Primitive(StackTy::Double)),
-        ));
+        emitter
+            .emit(Emission::field(GETSTATIC, 1, receiver.clone()))
+            .unwrap();
+        emitter.emit(Instruction::Simple(LCONST_0)).unwrap();
+        emitter
+            .emit(Emission::invoke(
+                INVOKEVIRTUAL,
+                2,
+                receiver,
+                Some(StackValue::Primitive(StackTy::Long)),
+                Some(StackValue::Primitive(StackTy::Double)),
+            ))
+            .unwrap();
         let target = emitter.new_label();
         emitter.place_label_with_frame(target, FrameLocalsId::EMPTY);
 
@@ -720,9 +821,11 @@ mod tests {
     fn frame_requests_snapshot_restored_stack_state() {
         let receiver = StackValue::Reference(Cow::Borrowed("java/io/PrintStream"));
         let mut emitter = Emitter::new();
-        emitter.emit(Emission::field(GETSTATIC, 1, receiver));
+        emitter
+            .emit(Emission::field(GETSTATIC, 1, receiver))
+            .unwrap();
         let base = emitter.stack_snapshot();
-        emitter.emit(Instruction::Simple(ICONST_1));
+        emitter.emit(Instruction::Simple(ICONST_1)).unwrap();
         emitter.restore_stack(base);
         let target = emitter.new_label();
         emitter.place_label_with_frame(target, FrameLocalsId::EMPTY);
@@ -839,21 +942,21 @@ mod tests {
         let mut emitter = Emitter::new();
         let referenced = emitter.new_label();
         let unreferenced = emitter.new_label();
-        emitter.emit(Instruction::Simple(ICONST_0));
-        emitter.emit_branch(IFEQ, referenced, int_locals);
+        emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
+        emitter.emit_branch(IFEQ, referenced, int_locals).unwrap();
         // Place the unreferenced label with both fewer locals and a non-empty stack
         // at the same PC as the referenced label; label-bound filtering must drop it.
         emitter.place_label_with_frame(referenced, int_locals);
         let after_ref = emitter.stack_snapshot();
-        emitter.stack.push(
-            StackValue::Primitive(StackTy::Int),
-            InstructionAnchor(emitter.instructions.len()),
-        );
+        emitter
+            .stack
+            .push(StackValue::Primitive(StackTy::Int))
+            .unwrap();
         emitter.place_label_with_frame(unreferenced, FrameLocalsId::EMPTY);
         emitter.restore_stack(after_ref);
-        emitter.emit(Instruction::Simple(RETURN));
+        emitter.emit(Instruction::Simple(RETURN)).unwrap();
 
-        let assembled = emitter.finish(&sema_locals, FrameLocalsId::EMPTY);
+        let assembled = emitter.finish(&sema_locals, FrameLocalsId::EMPTY).unwrap();
         let stack_map = assembled.stack_map.expect("expected stack map");
         assert_eq!(stack_map.frames.len(), 1);
         assert!(stack_map.frames[0].stack.is_empty());
@@ -866,9 +969,9 @@ mod tests {
     #[test]
     fn long_shift_keeps_one_category_two_value() {
         let mut emitter = Emitter::new();
-        emitter.emit(Instruction::Simple(LCONST_0));
-        emitter.emit(Instruction::Simple(ICONST_1));
-        emitter.emit(Instruction::Simple(LSHL));
+        emitter.emit(Instruction::Simple(LCONST_0)).unwrap();
+        emitter.emit(Instruction::Simple(ICONST_1)).unwrap();
+        emitter.emit(Instruction::Simple(LSHL)).unwrap();
 
         assert_eq!(
             emitter.stack.iter().cloned().collect::<Vec<_>>(),
@@ -883,9 +986,9 @@ mod tests {
         let anchor = InstructionAnchor(0);
         let mut stack = OperandStack::new();
         let reference = StackValue::Reference(Cow::Borrowed("java/lang/String"));
-        stack.push(StackValue::Primitive(StackTy::Int), anchor);
-        stack.push(StackValue::Primitive(StackTy::Long), anchor);
-        stack.push(reference.clone(), anchor);
+        stack.push(StackValue::Primitive(StackTy::Int)).unwrap();
+        stack.push(StackValue::Primitive(StackTy::Long)).unwrap();
+        stack.push(reference.clone()).unwrap();
 
         assert_eq!(
             stack.iter().cloned().collect::<Vec<_>>(),
@@ -906,8 +1009,8 @@ mod tests {
     #[should_panic(expected = "operand-stack type mismatch")]
     fn typed_stack_rejects_wrong_store_family() {
         let mut emitter = Emitter::new();
-        emitter.emit(Instruction::Simple(FCONST_0));
-        emitter.emit(Instruction::U8 {
+        emitter.emit(Instruction::Simple(FCONST_0)).unwrap();
+        let _ = emitter.emit(Instruction::U8 {
             opcode: ISTORE,
             operand: 1,
         });
@@ -951,5 +1054,674 @@ mod tests {
             operand: 0,
         }
         .into();
+    }
+
+    fn emit_stack_neutral_bytes(emitter: &mut Emitter, byte_count: usize) {
+        assert_ne!(byte_count, 1, "cannot emit 1 stack-neutral byte");
+        let pairs = match byte_count % 3 {
+            0 => 0,
+            1 => 2,
+            2 => 1,
+            _ => unreachable!(),
+        };
+        for _ in 0..((byte_count - pairs * 2) / 3) {
+            emitter
+                .emit(Instruction::Iinc { slot: 0, delta: 1 })
+                .unwrap();
+        }
+        for _ in 0..pairs {
+            emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
+            emitter.emit(Instruction::Simple(ISTORE_0)).unwrap();
+        }
+    }
+
+    fn fill_emitter_words(words: u16) -> Emitter {
+        let mut emitter = Emitter::new();
+        for _ in 0..(words / 2) {
+            emitter.emit(Instruction::Simple(LCONST_0)).unwrap();
+        }
+        if words % 2 == 1 {
+            emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
+        }
+        assert_eq!(emitter.stack.words, words);
+        assert_eq!(emitter.max_stack, words);
+        emitter
+    }
+
+    #[test]
+    fn max_stack_overflow_is_atomic_across_all_transfer_forms() {
+        let receiver = StackValue::Reference(Cow::Borrowed("java/lang/Object"));
+
+        // Exact 65_535 succeeds; +1 Fixed push (ICONST_0) and +1 Explicit Push (GETSTATIC) fail atomically.
+        let mut at_max = fill_emitter_words(65_535);
+        at_max.set_pending_line(42);
+        let insn_count = at_max.instructions.len();
+        let line_count = at_max.line_events.len();
+        assert_eq!(
+            at_max.emit(Instruction::Simple(ICONST_0)),
+            Err(CodegenError::MaxStackOverflow)
+        );
+        assert_eq!(at_max.stack.words, 65_535);
+        assert_eq!(
+            at_max.stack.peek_from_top(0),
+            Some(&StackValue::Primitive(StackTy::Int))
+        );
+        assert_eq!(at_max.instructions.len(), insn_count);
+        assert_eq!(at_max.pending_line, Some(42));
+        assert_eq!(at_max.line_events.len(), line_count);
+        assert_eq!(at_max.max_stack, 65_535);
+
+        assert_eq!(
+            at_max.emit(Emission::field(GETSTATIC, 1, receiver.clone())),
+            Err(CodegenError::MaxStackOverflow)
+        );
+        assert_eq!(at_max.stack.words, 65_535);
+        assert_eq!(at_max.instructions.len(), insn_count);
+        assert_eq!(at_max.pending_line, Some(42));
+        assert_eq!(at_max.line_events.len(), line_count);
+
+        // Pop-then-push widening Unary (I2L: Int -> Long, net +1) at words == 65_535 leaves stack intact.
+        assert_eq!(
+            at_max.emit(Instruction::Simple(I2L)),
+            Err(CodegenError::MaxStackOverflow)
+        );
+        assert_eq!(at_max.stack.words, 65_535);
+        assert_eq!(
+            at_max.stack.peek_from_top(0),
+            Some(&StackValue::Primitive(StackTy::Int))
+        );
+        assert_eq!(at_max.instructions.len(), insn_count);
+        assert_eq!(at_max.pending_line, Some(42));
+        assert_eq!(at_max.line_events.len(), line_count);
+
+        // 2-word Fixed push (LCONST_0) and 2-word Explicit Push (LDC2_W) at words == 65_534 fail atomically.
+        let mut at_65534 = fill_emitter_words(65_534);
+        at_65534.set_pending_line(42);
+        let insn_count_65534 = at_65534.instructions.len();
+        assert_eq!(
+            at_65534.emit(Instruction::Simple(LCONST_0)),
+            Err(CodegenError::MaxStackOverflow)
+        );
+        assert_eq!(at_65534.stack.words, 65_534);
+        assert_eq!(at_65534.instructions.len(), insn_count_65534);
+        assert_eq!(at_65534.pending_line, Some(42));
+        assert_eq!(at_65534.line_events.len(), 0);
+        assert_eq!(at_65534.max_stack, 65_534);
+
+        assert_eq!(
+            at_65534.emit(Emission::push(
+                Instruction::U16 {
+                    opcode: LDC2_W,
+                    operand: 1,
+                },
+                StackValue::Primitive(StackTy::Long),
+            )),
+            Err(CodegenError::MaxStackOverflow)
+        );
+        assert_eq!(at_65534.stack.words, 65_534);
+        assert_eq!(at_65534.instructions.len(), insn_count_65534);
+        assert_eq!(at_65534.pending_line, Some(42));
+        assert_eq!(at_65534.line_events.len(), 0);
+
+        // Pop-then-push 0-arg Invoke returning Double at words == 65_535 (top = Reference) fails atomically.
+        at_65534
+            .emit(Emission::field(GETSTATIC, 1, receiver.clone()))
+            .unwrap();
+        assert_eq!(at_65534.stack.words, 65_535);
+        at_65534.set_pending_line(43);
+        let insn_count_inv = at_65534.instructions.len();
+        let line_count_inv = at_65534.line_events.len();
+        assert_eq!(
+            at_65534.emit(Emission::invoke(
+                INVOKEVIRTUAL,
+                2,
+                receiver.clone(),
+                None,
+                Some(StackValue::Primitive(StackTy::Double)),
+            )),
+            Err(CodegenError::MaxStackOverflow)
+        );
+        assert_eq!(at_65534.stack.words, 65_535);
+        assert_eq!(at_65534.stack.peek_from_top(0), Some(&receiver));
+        assert_eq!(at_65534.instructions.len(), insn_count_inv);
+        assert_eq!(at_65534.pending_line, Some(43));
+        assert_eq!(at_65534.line_events.len(), line_count_inv);
+        assert_eq!(at_65534.max_stack, 65_535);
+
+        // Pop-then-push ceiling transitions (65_534 -> 65_535 and 65_535 -> 65_535) succeed
+        // across category-1/2 Unary and 0/1-argument Invoke forms.
+        let mut unary_ok = fill_emitter_words(65_533);
+        unary_ok.emit(Instruction::Simple(ICONST_0)).unwrap();
+        assert_eq!(unary_ok.stack.words, 65_534);
+        unary_ok.emit(Instruction::Simple(I2L)).unwrap();
+        assert_eq!(unary_ok.stack.words, 65_535);
+        assert_eq!(unary_ok.max_stack, 65_535);
+        assert_eq!(
+            unary_ok.stack.peek_from_top(0),
+            Some(&StackValue::Primitive(StackTy::Long))
+        );
+        unary_ok.emit(Instruction::Simple(LNEG)).unwrap();
+        assert_eq!(unary_ok.stack.words, 65_535);
+        assert_eq!(unary_ok.max_stack, 65_535);
+        assert_eq!(
+            unary_ok.stack.peek_from_top(0),
+            Some(&StackValue::Primitive(StackTy::Long))
+        );
+
+        let mut invoke_ok = fill_emitter_words(65_533);
+        invoke_ok
+            .emit(Emission::field(GETSTATIC, 1, receiver.clone()))
+            .unwrap();
+        assert_eq!(invoke_ok.stack.words, 65_534);
+        invoke_ok
+            .emit(Emission::invoke(
+                INVOKEVIRTUAL,
+                2,
+                receiver.clone(),
+                None,
+                Some(StackValue::Primitive(StackTy::Double)),
+            ))
+            .unwrap();
+        assert_eq!(invoke_ok.stack.words, 65_535);
+        assert_eq!(invoke_ok.max_stack, 65_535);
+        assert_eq!(
+            invoke_ok.stack.peek_from_top(0),
+            Some(&StackValue::Primitive(StackTy::Double))
+        );
+
+        let mut invoke_param_ok = fill_emitter_words(65_533);
+        invoke_param_ok
+            .emit(Emission::field(GETSTATIC, 1, receiver.clone()))
+            .unwrap();
+        invoke_param_ok.emit(Instruction::Simple(ICONST_0)).unwrap();
+        assert_eq!(invoke_param_ok.stack.words, 65_535);
+        invoke_param_ok
+            .emit(Emission::invoke(
+                INVOKEVIRTUAL,
+                2,
+                receiver,
+                Some(StackValue::Primitive(StackTy::Int)),
+                Some(StackValue::Primitive(StackTy::Double)),
+            ))
+            .unwrap();
+        assert_eq!(invoke_param_ok.stack.words, 65_535);
+        assert_eq!(invoke_param_ok.max_stack, 65_535);
+        assert_eq!(
+            invoke_param_ok.stack.peek_from_top(0),
+            Some(&StackValue::Primitive(StackTy::Double))
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "operand-stack type mismatch")]
+    fn unary_type_mismatch_panics_before_max_stack_overflow() {
+        let mut emitter = fill_emitter_words(65_534);
+        emitter.emit(Instruction::Simple(FCONST_0)).unwrap();
+        assert_eq!(emitter.stack.words, 65_535);
+        let _ = emitter.emit(Instruction::Simple(I2L));
+    }
+
+    #[test]
+    #[should_panic(expected = "operand-stack type mismatch")]
+    fn invoke_type_mismatch_panics_before_max_stack_overflow() {
+        let mut emitter = fill_emitter_words(65_535); // top is Int
+        let _ = emitter.emit(Emission::invoke(
+            INVOKEVIRTUAL,
+            2,
+            StackValue::Reference(Cow::Borrowed("java/lang/Object")),
+            None,
+            Some(StackValue::Primitive(StackTy::Double)),
+        ));
+    }
+
+    #[test]
+    fn set_pending_line_over_65535_clears_earlier_pending_line() {
+        let mut emitter = Emitter::new();
+        emitter.set_pending_line(65_535);
+        emitter.set_pending_line(65_536);
+        emitter.emit(Instruction::Simple(RETURN)).unwrap();
+        let assembled = emitter.finish_straight_line().unwrap();
+        assert!(assembled.line_numbers.is_empty());
+    }
+
+    #[test]
+    fn relax_branches_handles_exact_forward_and_backward_signed_boundaries() {
+        let sema_locals = vec![vec![]];
+
+        // Forward conditional: +32_767 stays narrow (0 fallthrough frames); +32_768 widens (+32_770 GOTO_W, 1 fallthrough).
+        for (pad_bytes, expect_widened) in [(32_764usize, false), (32_765usize, true)] {
+            let mut emitter = Emitter::new();
+            let target = emitter.new_label();
+            emitter.set_pending_line(10);
+            emitter.emit(Instruction::Simple(ICONST_0)).unwrap(); // pc 0 (1B)
+            emitter
+                .emit_branch(IFEQ, target, FrameLocalsId::EMPTY)
+                .unwrap(); // pc 1 (3B narrow -> target at 1 + 3 + pad_bytes)
+            emitter.set_pending_line(15);
+            emit_stack_neutral_bytes(&mut emitter, pad_bytes);
+            emitter.place_label_with_frame(target, FrameLocalsId::EMPTY);
+            emitter.set_pending_line(20);
+            emitter.emit(Instruction::Simple(RETURN)).unwrap();
+
+            let assembled = emitter.finish(&sema_locals, FrameLocalsId::EMPTY).unwrap();
+            let frames = assembled.stack_map.expect("expected stack map").frames;
+            if expect_widened {
+                assert_eq!(assembled.code[1], IFNE);
+                assert_eq!(
+                    i16::from_be_bytes([assembled.code[2], assembled.code[3]]),
+                    8
+                );
+                assert_eq!(assembled.code[4], GOTO_W);
+                assert_eq!(
+                    i32::from_be_bytes([
+                        assembled.code[5],
+                        assembled.code[6],
+                        assembled.code[7],
+                        assembled.code[8],
+                    ]),
+                    32_770
+                );
+                assert_eq!(frames.len(), 2);
+                assert_eq!(frames[0].offset, 9);
+                assert_eq!(frames[1].offset, 32_774);
+                assert_eq!(assembled.line_numbers, vec![(0, 10), (9, 15), (32_774, 20)]);
+            } else {
+                assert_eq!(assembled.code[1], IFEQ);
+                assert_eq!(
+                    i16::from_be_bytes([assembled.code[2], assembled.code[3]]),
+                    32_767
+                );
+                assert_eq!(frames.len(), 1);
+                assert_eq!(frames[0].offset, 32_768);
+                assert_eq!(assembled.line_numbers, vec![(0, 10), (4, 15), (32_768, 20)]);
+            }
+        }
+
+        // Forward GOTO: +32_767 stays narrow; +32_768 widens to GOTO_W (+32_770) without fallthrough frames.
+        for (pad_bytes, expect_widened) in [(32_764usize, false), (32_765usize, true)] {
+            let mut emitter = Emitter::new();
+            let target = emitter.new_label();
+            emitter
+                .emit_branch(GOTO, target, FrameLocalsId::EMPTY)
+                .unwrap();
+            emit_stack_neutral_bytes(&mut emitter, pad_bytes);
+            emitter.place_label_with_frame(target, FrameLocalsId::EMPTY);
+            emitter.emit(Instruction::Simple(RETURN)).unwrap();
+
+            let assembled = emitter.finish(&sema_locals, FrameLocalsId::EMPTY).unwrap();
+            let frames = assembled.stack_map.expect("expected stack map").frames;
+            assert_eq!(frames.len(), 1);
+            if expect_widened {
+                assert_eq!(assembled.code[0], GOTO_W);
+                assert_eq!(
+                    i32::from_be_bytes([
+                        assembled.code[1],
+                        assembled.code[2],
+                        assembled.code[3],
+                        assembled.code[4],
+                    ]),
+                    32_770
+                );
+                assert_eq!(frames[0].offset, 32_770);
+            } else {
+                assert_eq!(assembled.code[0], GOTO);
+                assert_eq!(
+                    i16::from_be_bytes([assembled.code[1], assembled.code[2]]),
+                    32_767
+                );
+                assert_eq!(frames[0].offset, 32_767);
+            }
+        }
+
+        // Backward conditional: -32_768 stays narrow (0 fallthrough frames); -32_769 widens (-32_772 GOTO_W, 1 fallthrough).
+        for (pad_bytes, expect_widened) in [(32_767usize, false), (32_768usize, true)] {
+            let mut emitter = Emitter::new();
+            let loop_head = emitter.new_label();
+            emitter.place_label_with_frame(loop_head, FrameLocalsId::EMPTY);
+            emit_stack_neutral_bytes(&mut emitter, pad_bytes);
+            emitter.emit(Instruction::Simple(ICONST_0)).unwrap(); // 1B -> branch at pad_bytes + 1
+            let branch_pc = pad_bytes + 1;
+            emitter
+                .emit_branch(IFEQ, loop_head, FrameLocalsId::EMPTY)
+                .unwrap();
+            emitter.emit(Instruction::Simple(RETURN)).unwrap();
+
+            let assembled = emitter.finish(&sema_locals, FrameLocalsId::EMPTY).unwrap();
+            let frames = assembled.stack_map.expect("expected stack map").frames;
+            if expect_widened {
+                assert_eq!(assembled.code[branch_pc], IFNE);
+                assert_eq!(
+                    i16::from_be_bytes([
+                        assembled.code[branch_pc + 1],
+                        assembled.code[branch_pc + 2],
+                    ]),
+                    8
+                );
+                assert_eq!(assembled.code[branch_pc + 3], GOTO_W);
+                assert_eq!(
+                    i32::from_be_bytes([
+                        assembled.code[branch_pc + 4],
+                        assembled.code[branch_pc + 5],
+                        assembled.code[branch_pc + 6],
+                        assembled.code[branch_pc + 7],
+                    ]),
+                    -32_772
+                );
+                assert_eq!(frames.len(), 2);
+                assert_eq!(frames[0].offset, 0);
+                assert_eq!(frames[1].offset, (branch_pc + 8) as u16);
+            } else {
+                assert_eq!(assembled.code[branch_pc], IFEQ);
+                assert_eq!(
+                    i16::from_be_bytes([
+                        assembled.code[branch_pc + 1],
+                        assembled.code[branch_pc + 2],
+                    ]),
+                    -32_768
+                );
+                assert_eq!(frames.len(), 1);
+                assert_eq!(frames[0].offset, 0);
+            }
+        }
+
+        // Backward GOTO: -32_768 stays narrow; -32_769 widens to GOTO_W (-32_769).
+        for (pad_bytes, expect_widened) in [(32_768usize, false), (32_769usize, true)] {
+            let mut emitter = Emitter::new();
+            let loop_head = emitter.new_label();
+            emitter.place_label_with_frame(loop_head, FrameLocalsId::EMPTY);
+            emit_stack_neutral_bytes(&mut emitter, pad_bytes);
+            emitter
+                .emit_branch(GOTO, loop_head, FrameLocalsId::EMPTY)
+                .unwrap();
+
+            let assembled = emitter.finish(&sema_locals, FrameLocalsId::EMPTY).unwrap();
+            let frames = assembled.stack_map.expect("expected stack map").frames;
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].offset, 0);
+            if expect_widened {
+                assert_eq!(assembled.code[pad_bytes], GOTO_W);
+                assert_eq!(
+                    i32::from_be_bytes([
+                        assembled.code[pad_bytes + 1],
+                        assembled.code[pad_bytes + 2],
+                        assembled.code[pad_bytes + 3],
+                        assembled.code[pad_bytes + 4],
+                    ]),
+                    -32_769
+                );
+            } else {
+                assert_eq!(assembled.code[pad_bytes], GOTO);
+                assert_eq!(
+                    i16::from_be_bytes([
+                        assembled.code[pad_bytes + 1],
+                        assembled.code[pad_bytes + 2],
+                    ]),
+                    -32_768
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn relax_branches_converges_on_cascading_forward_and_backward_branches() {
+        let sema_locals = vec![vec![]];
+
+        // Cascading forward: A at pc 1 (+32_767 narrow), B at pc 5 (+32_768 narrow).
+        // The first relaxation pass widens B (+5), shifting label_a to +32_772;
+        // the next pass widens A (+5).
+        let mut fwd = Emitter::new();
+        let label_a = fwd.new_label();
+        let label_b = fwd.new_label();
+        fwd.emit(Instruction::Simple(ICONST_0)).unwrap(); // pc 0
+        fwd.emit_branch(IFEQ, label_a, FrameLocalsId::EMPTY)
+            .unwrap(); // pc 1
+        fwd.emit(Instruction::Simple(ICONST_0)).unwrap(); // pc 4
+        fwd.emit_branch(IFEQ, label_b, FrameLocalsId::EMPTY)
+            .unwrap(); // pc 5
+        emit_stack_neutral_bytes(&mut fwd, 32_760); // pc 8..32_768
+        fwd.place_label_with_frame(label_a, FrameLocalsId::EMPTY); // narrow 32_768
+        emit_stack_neutral_bytes(&mut fwd, 5); // narrow 32_768..32_773
+        fwd.place_label_with_frame(label_b, FrameLocalsId::EMPTY); // narrow 32_773
+        fwd.emit(Instruction::Simple(RETURN)).unwrap();
+
+        let assembled = fwd.finish(&sema_locals, FrameLocalsId::EMPTY).unwrap();
+        let code = &assembled.code;
+        // A widened at pc 1 (IFNE +8; GOTO_W at pc 4 -> 32_778, offset +32_774).
+        assert_eq!(code[1], IFNE);
+        assert_eq!(i16::from_be_bytes([code[2], code[3]]), 8);
+        assert_eq!(code[4], GOTO_W);
+        assert_eq!(
+            i32::from_be_bytes([code[5], code[6], code[7], code[8]]),
+            32_774
+        );
+        // B widened at pc 10 (IFNE +8; GOTO_W at pc 13 -> 32_783, offset +32_770).
+        assert_eq!(code[10], IFNE);
+        assert_eq!(i16::from_be_bytes([code[11], code[12]]), 8);
+        assert_eq!(code[13], GOTO_W);
+        assert_eq!(
+            i32::from_be_bytes([code[14], code[15], code[16], code[17]]),
+            32_770
+        );
+        let frame_pcs: Vec<u16> = assembled
+            .stack_map
+            .expect("expected stack map")
+            .frames
+            .iter()
+            .map(|f| f.offset)
+            .collect();
+        assert_eq!(frame_pcs, vec![9, 18, 32_778, 32_783]);
+
+        // Cascading backward: B starts at exact -32_768 (narrow), intervening forward A widens (+5),
+        // pushing B to -32_773 and forcing the next relaxation pass to widen B.
+        let mut bwd = Emitter::new();
+        let label_head = bwd.new_label();
+        let label_far = bwd.new_label();
+        bwd.place_label_with_frame(label_head, FrameLocalsId::EMPTY); // pc 0
+        bwd.emit(Instruction::Simple(ICONST_0)).unwrap(); // pc 0
+        bwd.emit_branch(IFEQ, label_far, FrameLocalsId::EMPTY)
+            .unwrap(); // pc 1
+        emit_stack_neutral_bytes(&mut bwd, 32_763); // pc 4..32_767
+        bwd.emit(Instruction::Simple(ICONST_0)).unwrap(); // pc 32_767
+        bwd.emit_branch(IFEQ, label_head, FrameLocalsId::EMPTY)
+            .unwrap(); // narrow pc 32_768 (delta_0 = -32_768)
+        bwd.place_label_with_frame(label_far, FrameLocalsId::EMPTY); // narrow pc 32_771 (delta_0(A) = +32_770)
+        bwd.emit(Instruction::Simple(RETURN)).unwrap();
+
+        let assembled = bwd.finish(&sema_locals, FrameLocalsId::EMPTY).unwrap();
+        let code = &assembled.code;
+        // A widened at pc 1 (+5), B widened at pc 32_773 (+5): label_far moves to 32_781.
+        // A's GOTO_W at pc 4 has offset 32_781 - 4 = +32_777.
+        assert_eq!(code[1], IFNE);
+        assert_eq!(code[4], GOTO_W);
+        assert_eq!(
+            i32::from_be_bytes([code[5], code[6], code[7], code[8]]),
+            32_777
+        );
+        // B widened at pc 32_773: GOTO_W at pc 32_776 has offset 0 - 32_776 = -32_776.
+        assert_eq!(code[32_773], IFNE);
+        assert_eq!(code[32_776], GOTO_W);
+        assert_eq!(
+            i32::from_be_bytes([code[32_777], code[32_778], code[32_779], code[32_780]]),
+            -32_776
+        );
+        let frame_pcs: Vec<u16> = assembled
+            .stack_map
+            .expect("expected stack map")
+            .frames
+            .iter()
+            .map(|f| f.offset)
+            .collect();
+        assert_eq!(frame_pcs, vec![0, 9, 32_781]);
+    }
+
+    #[test]
+    fn localized_widening_emits_fallthrough_only_for_widened_branches_and_merges_collisions() {
+        // Symmetric meet test: colliding [Long, Integer] fallthrough with [Double, Integer]
+        // referenced label produces [Top, Top, Integer] (distinct from both inputs), while
+        // narrow sibling conditionals emit zero fallthrough frames and an unreferenced label
+        // at the same PC or at end of code is dropped cleanly.
+        let sema_locals = vec![
+            vec![],
+            vec![FrameLocal::Long, FrameLocal::Integer],
+            vec![FrameLocal::Double, FrameLocal::Integer],
+        ];
+        let long_int = FrameLocalsId::for_test(1);
+        let double_int = FrameLocalsId::for_test(2);
+
+        let mut emitter = Emitter::new();
+        let long_target = emitter.new_label();
+        let colliding_ref = emitter.new_label();
+        let colliding_unref = emitter.new_label();
+        let end_unref = emitter.new_label();
+        let short_target = emitter.new_label();
+
+        // Jump to colliding_ref so it is referenced.
+        emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
+        emitter
+            .emit_branch(IFEQ, colliding_ref, FrameLocalsId::EMPTY)
+            .unwrap();
+        // Widened conditional branch with [Long, Integer] fallthrough.
+        emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
+        emitter.emit_branch(IFEQ, long_target, long_int).unwrap();
+        // Immediately place colliding_ref ([Double, Integer]) AND colliding_unref (incompatible stack).
+        emitter.place_label_with_frame(colliding_ref, double_int);
+        let snap = emitter.stack_snapshot();
+        emitter
+            .stack
+            .push(StackValue::Primitive(StackTy::Float))
+            .unwrap();
+        emitter.place_label_with_frame(colliding_unref, FrameLocalsId::EMPTY);
+        emitter.restore_stack(snap);
+        emit_stack_neutral_bytes(&mut emitter, 32_770);
+        emitter.place_label_with_frame(long_target, FrameLocalsId::EMPTY);
+        // Narrow sibling conditional after the long arm.
+        emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
+        emitter
+            .emit_branch(IFEQ, short_target, FrameLocalsId::EMPTY)
+            .unwrap();
+        emit_stack_neutral_bytes(&mut emitter, 6);
+        emitter.place_label_with_frame(short_target, FrameLocalsId::EMPTY);
+        emitter.emit(Instruction::Simple(RETURN)).unwrap();
+        emitter.place_label_with_frame(end_unref, FrameLocalsId::EMPTY);
+
+        let assembled = emitter.finish(&sema_locals, FrameLocalsId::EMPTY).unwrap();
+        let smt = assembled.stack_map.expect("expected stack map");
+        // Frames: colliding_ref/widened fallthrough (pc 13), long_target, short_target -> 3 frames total.
+        // Zero fallthrough frame for the two narrow conditionals; end_unref dropped.
+        assert_eq!(smt.frames.len(), 3);
+        assert_eq!(smt.frames[0].offset, 13);
+        assert!(smt.frames[0].stack.is_empty());
+        assert_eq!(
+            smt.locals_table[smt.frames[0].locals.0],
+            vec![
+                VerificationType::Top,
+                VerificationType::Top,
+                VerificationType::Integer,
+            ]
+        );
+    }
+
+    #[test]
+    fn relax_branches_enforces_exact_code_length_cliff_before_and_after_widening() {
+        let sema_locals = vec![vec![]];
+
+        // Straight-line exact 65_535 succeeds; 65_536 fails with exact len.
+        let mut ok_narrow = Emitter::new();
+        emit_stack_neutral_bytes(&mut ok_narrow, 65_534);
+        ok_narrow.emit(Instruction::Simple(RETURN)).unwrap();
+        let assembled = ok_narrow.finish_straight_line().unwrap();
+        assert_eq!(assembled.code.len(), 65_535);
+
+        let mut over_narrow = Emitter::new();
+        emit_stack_neutral_bytes(&mut over_narrow, 65_535);
+        over_narrow.emit(Instruction::Simple(RETURN)).unwrap();
+        assert_eq!(
+            over_narrow.finish_straight_line().err(),
+            Some(ClassfileError::CodeTooLarge { len: 65_536 })
+        );
+
+        // Multi-instruction overflow reports the full accumulated byte length, not an early loop stop.
+        let mut over_multi = Emitter::new();
+        emit_stack_neutral_bytes(&mut over_multi, 65_541);
+        over_multi.emit(Instruction::Simple(RETURN)).unwrap();
+        assert_eq!(
+            over_multi.finish_straight_line().err(),
+            Some(ClassfileError::CodeTooLarge { len: 65_542 })
+        );
+
+        // Post-widening exact 65_535 (narrow 65_530 + 5) succeeds.
+        let mut ok_widened = Emitter::new();
+        let target_ok = ok_widened.new_label();
+        ok_widened.emit(Instruction::Simple(ICONST_0)).unwrap(); // 1B
+        ok_widened
+            .emit_branch(IFEQ, target_ok, FrameLocalsId::EMPTY)
+            .unwrap(); // 3B -> 8B (+5)
+        emit_stack_neutral_bytes(&mut ok_widened, 65_525); // 1 + 3 + 65_525 + 1 = 65_530 narrow
+        ok_widened.place_label_with_frame(target_ok, FrameLocalsId::EMPTY);
+        ok_widened.emit(Instruction::Simple(RETURN)).unwrap();
+        let assembled = ok_widened
+            .finish(&sema_locals, FrameLocalsId::EMPTY)
+            .unwrap();
+        assert_eq!(assembled.code.len(), 65_535);
+        let ok_widened_pcs: Vec<u16> = assembled
+            .stack_map
+            .expect("expected stack map")
+            .frames
+            .iter()
+            .map(|f| f.offset)
+            .collect();
+        assert_eq!(ok_widened_pcs, vec![9, 65_534]);
+
+        // Post-widening exact 65_536 (narrow 65_531 + 5) fails with exact len 65_536.
+        let mut over_widened = Emitter::new();
+        let target_over = over_widened.new_label();
+        over_widened.emit(Instruction::Simple(ICONST_0)).unwrap(); // 1B
+        over_widened
+            .emit_branch(IFEQ, target_over, FrameLocalsId::EMPTY)
+            .unwrap(); // 3B -> 8B (+5)
+        emit_stack_neutral_bytes(&mut over_widened, 65_526); // 1 + 3 + 65_526 + 1 = 65_531 narrow
+        over_widened.place_label_with_frame(target_over, FrameLocalsId::EMPTY);
+        over_widened.emit(Instruction::Simple(RETURN)).unwrap();
+        assert_eq!(
+            over_widened
+                .finish(&sema_locals, FrameLocalsId::EMPTY)
+                .err(),
+            Some(ClassfileError::CodeTooLarge { len: 65_536 })
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "assembled method must contain at least one instruction")]
+    fn empty_emitter_finish_panics() {
+        let _ = Emitter::new().finish_straight_line();
+    }
+
+    #[test]
+    #[should_panic(expected = "conditional branch cannot be the final instruction")]
+    fn trailing_conditional_branch_panics() {
+        let sema_locals = vec![vec![]];
+        let mut emitter = Emitter::new();
+        let target = emitter.new_label();
+        emitter.place_label_with_frame(target, FrameLocalsId::EMPTY);
+        emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
+        emitter
+            .emit_branch(IFEQ, target, FrameLocalsId::EMPTY)
+            .unwrap();
+        let _ = emitter.finish(&sema_locals, FrameLocalsId::EMPTY);
+    }
+
+    #[test]
+    #[should_panic(expected = "branch target cannot land at end of code")]
+    fn referenced_end_label_panics_before_code_too_large() {
+        let sema_locals = vec![vec![]];
+        let mut emitter = Emitter::new();
+        let end = emitter.new_label();
+        emitter
+            .emit_branch(GOTO, end, FrameLocalsId::EMPTY)
+            .unwrap();
+        // Oversized body (> 65_535 bytes) proves upfront invariant panic takes precedence over CodeTooLarge.
+        emit_stack_neutral_bytes(&mut emitter, 66_000);
+        emitter.place_label_with_frame(end, FrameLocalsId::EMPTY);
+        let _ = emitter.finish(&sema_locals, FrameLocalsId::EMPTY);
     }
 }

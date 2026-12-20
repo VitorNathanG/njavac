@@ -241,7 +241,7 @@ struct BinOpEval {
     res: PrimVal,
 }
 
-fn check_binop_sensitivity(fixture: &str, line: u16, eval: BinOpEval) -> Result<(), String> {
+fn check_binop_sensitivity(fixture: &str, line: u32, eval: BinOpEval) -> Result<(), String> {
     use BinOp::*;
     let BinOpEval {
         op,
@@ -371,7 +371,7 @@ struct FixtureEval<'a> {
 }
 
 impl FixtureEval<'_> {
-    fn eval_expr(&mut self, line: u16, expr: ExprId) -> Result<Option<PrimVal>, String> {
+    fn eval_expr(&mut self, line: u32, expr: ExprId) -> Result<Option<PrimVal>, String> {
         let fixture = self.fixture;
         match &self.unit.exprs[expr] {
             ExprKind::IntLit(v) => Ok(Some(PrimVal::Int(*v))),

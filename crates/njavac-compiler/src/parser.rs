@@ -53,7 +53,7 @@ impl Parser {
     }
 
     /// The 1-based source line of the current token.
-    fn line(&self) -> u16 {
+    fn line(&self) -> u32 {
         self.tokens[self.pos].line
     }
 

@@ -1,10 +1,10 @@
 use super::buffer::ByteBuf;
+use super::error::ClassfileError;
 
-/// Write one `CONSTANT_Utf8` payload from Java's UTF-16 code units. Modified UTF-8
-/// encodes NUL as `c0 80` and encodes each surrogate separately, so a supplementary
-/// scalar occupies six bytes rather than standard UTF-8's four.
-pub(super) fn write(value: &str, buf: &mut ByteBuf) {
-    let encoded_len: usize = value
+/// Compute the JVM Modified UTF-8 encoded byte length of `value` over its UTF-16
+/// code units, failing if it exceeds 65,535 bytes.
+pub(super) fn encoded_len(value: &str) -> Result<u16, ClassfileError> {
+    let len: usize = value
         .encode_utf16()
         .map(|unit| match unit {
             0 => 2,
@@ -13,10 +13,16 @@ pub(super) fn write(value: &str, buf: &mut ByteBuf) {
             _ => 3,
         })
         .sum();
-    let encoded_len =
-        u16::try_from(encoded_len).expect("modified UTF-8 payload exceeds classfile limit");
-    buf.u16(encoded_len);
+    u16::try_from(len).map_err(|_| ClassfileError::ModifiedUtf8TooLong { len })
+}
 
+/// Write one `CONSTANT_Utf8` payload from Java's UTF-16 code units using its
+/// already-validated Modified UTF-8 byte length. Modified UTF-8 encodes NUL as
+/// `c0 80` and encodes each surrogate separately, so a supplementary scalar
+/// occupies six bytes rather than standard UTF-8's four.
+pub(super) fn write(value: &str, encoded_len: u16, buf: &mut ByteBuf) {
+    buf.u16(encoded_len);
+    let payload_start = buf.len();
     for unit in value.encode_utf16() {
         match unit {
             0 => {
@@ -35,4 +41,5 @@ pub(super) fn write(value: &str, buf: &mut ByteBuf) {
             }
         }
     }
+    debug_assert_eq!(buf.len() - payload_start, usize::from(encoded_len));
 }

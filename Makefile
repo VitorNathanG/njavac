@@ -5,7 +5,7 @@
 #
 #   make correctness [FILE=fixtures/x/F.java]  # fresh behavioral check: javac oracle, JVM verifier, determinism
 #   make observe-verify                         # verify persistent JVM observer protocol and structural checks
-#   make boundary-verify                        # verify generated compiler boundary programs (javac-matched and JLS-first)
+#   make boundary-verify                        # verify generated compiler boundary programs (javac-matched and candidate-only)
 #   make fmt                                    # format all Rust through the pinned Docker toolchain
 #   make fmt-check                              # verify Rust formatting without modifying the checkout
 #   make clippy                                 # run workspace clippy lints through the pinned Docker toolchain
@@ -118,7 +118,7 @@ correctness: image  ## fresh authoritative behavioral fixture check (whole suite
 observe-verify: image  ## verify persistent JVM observer protocol, timeout restart, and structural checks
 	docker run --rm --user "$(BENCH_UID):$(BENCH_GID)" $(IMAGE) --verify-observer
 
-boundary-verify: image  ## verify generated compiler boundary programs (javac-matched and JLS-first) under -Xverify:all
+boundary-verify: image  ## verify generated compiler boundary programs (javac-matched and candidate-only) under -Xverify:all
 	docker run --rm --user "$(BENCH_UID):$(BENCH_GID)" $(IMAGE) --verify-boundaries
 
 benchmark: image  ## run the controlled performance/resource report (no correctness gate)

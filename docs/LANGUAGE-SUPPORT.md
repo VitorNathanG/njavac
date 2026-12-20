@@ -19,7 +19,7 @@ public class Example {
 - One source file produces one class with no explicit `extends`, `implements`, type parameters, annotations, packages, imports, modules, fields, constructors, initializers, nested types, or extra modifiers.
 - The public class name must match the source filename without `.java`.
 - The sole method must be `public static void main(String[] name)`. The parameter name is arbitrary and may not be read or assigned; `String` must be spelled unqualified and denote `java.lang.String`.
-- `njavac` emits the implicit no-argument constructor, `SourceFile`, `LineNumberTable`, and `StackMapTable` for methods with reachable branch targets.
+- `njavac` emits the implicit no-argument constructor, `SourceFile`, `LineNumberTable` (for methods with at least one emitted instruction on source lines `1..=65,535`), and `StackMapTable` for methods with reachable branch targets.
 
 ## Local Declarations and Definite Assignment
 
@@ -87,11 +87,11 @@ Comparisons, `!`, `&&`, and `||` work directly as `if` conditions and materializ
 
 ## Comments, Line Numbers, and Size Limits
 
-Space, tab, `LF`, `CR`, `CRLF`, `//` comments, and non-nesting `/* ... */` comments are supported. Local slots (`max_locals`) are capped at 65,535 and refused with `NJS1001`. Line numbers use a 1-based `u16` counter (at most 65,534 line terminators); each method bytecode array (`code_length`), operand-stack depth (`max_stack`), and modified-UTF-8 constant-pool entry must fit in 65,535 bytes/words; and the constant pool holds at most 65,534 usable slots. Crossing these remaining line-number, bytecode, operand-stack, modified-UTF-8, constant-pool, table-count, or attribute-length limits currently panics, wraps, or truncates silently rather than returning a structured diagnostic.
+Space, tab, `LF`, `CR`, `CRLF`, `//` comments, and non-nesting `/* ... */` comments are supported. Source files may exceed 65,535 lines (`u32` line tracking with saturating increment): `LineNumberTable` entries are emitted for lines `1..=65,535`, entries above 65,535 are omitted, and the `LineNumberTable` attribute is omitted when empty. Permanent JVMS 25 class-file and codegen limits are enforced with structured `NJC0001` diagnostics: local slots (`max_locals`), operand-stack depth (`max_stack`), method bytecode length (`code_length`), Modified UTF-8 constant-pool payloads (accepting exact 65,535-byte ASCII constant string literals per JVMS 25 §4.4.7), and table counts are capped at 65,535; the constant pool holds at most 65,534 usable slots (`constant_pool_count <= 65,535`, max 2-slot entry at index 65,533); and serialized attribute body lengths fit in `u32`.
 
 ## Deliberate Refusals and Excluded Areas
 
-Deliberate subset refusals use `NJP1001` (unsupported statements and punctuators `?`, `:`, `@`) and `NJS1001` (unsupported class shape, `String[]` reads, `String` concatenation or equality, call targets/arity/arguments, braced branch-local declarations, and local-slot overflow); `NJC1001` is currently unused (reserved for unsupported backend shapes). Other out-of-subset inputs may fail earlier with `NJL0001`, `NJP0001`, or `NJS0001`.
+Deliberate subset refusals use `NJP1001` (unsupported statements and punctuators `?`, `:`, `@`) and `NJS1001` (unsupported class shape, `String[]` reads, `String` concatenation or equality, call targets/arity/arguments, and braced branch-local declarations); `NJC1001` is currently unused (reserved for unsupported backend shapes). Permanent JVMS hard limits return `NJC0001`, and other out-of-subset inputs may fail earlier with `NJL0001`, `NJP0001`, or `NJS0001`.
 
 Java 25 language features beyond the surface above are not yet implemented and are planned in [Roadmap](ROADMAP.md): blocks, loops, `switch`, `?:`, exceptions, `return`, synchronization, assertions, arrays, objects, fields, general methods, constructors, packages, imports, generics, annotation syntax and bytecode metadata, lambdas, records, enums, interfaces, sealed hierarchies, pattern matching, modules, and finalized Java 25 JEPs.
 

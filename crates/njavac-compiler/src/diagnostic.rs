@@ -30,6 +30,7 @@ pub enum DiagnosticCode {
     LexicalError,
     ParseError,
     SemanticError,
+    CodegenError,
     UnsupportedSyntax,
     UnsupportedSemantic,
     UnsupportedCodegen,
@@ -38,7 +39,9 @@ pub enum DiagnosticCode {
 impl DiagnosticCode {
     pub const fn kind(self) -> ErrorKind {
         match self {
-            Self::LexicalError | Self::ParseError | Self::SemanticError => ErrorKind::SyntaxError,
+            Self::LexicalError | Self::ParseError | Self::SemanticError | Self::CodegenError => {
+                ErrorKind::SyntaxError
+            }
             Self::UnsupportedSyntax | Self::UnsupportedSemantic | Self::UnsupportedCodegen => {
                 ErrorKind::Unsupported
             }
@@ -50,6 +53,7 @@ impl DiagnosticCode {
             Self::LexicalError => "NJL0001",
             Self::ParseError => "NJP0001",
             Self::SemanticError => "NJS0001",
+            Self::CodegenError => "NJC0001",
             Self::UnsupportedSyntax => "NJP1001",
             Self::UnsupportedSemantic => "NJS1001",
             Self::UnsupportedCodegen => "NJC1001",
@@ -93,6 +97,10 @@ impl Diagnostic {
         Self::error(DiagnosticCode::SemanticError, span, message)
     }
 
+    pub fn codegen(span: Span, message: impl Into<String>) -> Self {
+        Self::error(DiagnosticCode::CodegenError, span, message)
+    }
+
     pub fn unsupported_syntax(span: Span, message: impl Into<String>) -> Self {
         Self::error(DiagnosticCode::UnsupportedSyntax, span, message)
     }
@@ -134,5 +142,64 @@ impl Diagnostic {
             " ".repeat(column - 1),
             "^".repeat(underline_len),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostic_codes_pin_strings_and_error_kinds() {
+        let cases = [
+            (
+                DiagnosticCode::LexicalError,
+                "NJL0001",
+                ErrorKind::SyntaxError,
+            ),
+            (
+                DiagnosticCode::ParseError,
+                "NJP0001",
+                ErrorKind::SyntaxError,
+            ),
+            (
+                DiagnosticCode::SemanticError,
+                "NJS0001",
+                ErrorKind::SyntaxError,
+            ),
+            (
+                DiagnosticCode::CodegenError,
+                "NJC0001",
+                ErrorKind::SyntaxError,
+            ),
+            (
+                DiagnosticCode::UnsupportedSyntax,
+                "NJP1001",
+                ErrorKind::Unsupported,
+            ),
+            (
+                DiagnosticCode::UnsupportedSemantic,
+                "NJS1001",
+                ErrorKind::Unsupported,
+            ),
+            (
+                DiagnosticCode::UnsupportedCodegen,
+                "NJC1001",
+                ErrorKind::Unsupported,
+            ),
+        ];
+        for (code, expected_str, expected_kind) in cases {
+            assert_eq!(code.as_str(), expected_str);
+            assert_eq!(code.to_string(), expected_str);
+            assert_eq!(code.kind(), expected_kind);
+        }
+
+        let span = Span::new(4, 12);
+        let diag = Diagnostic::codegen(span, "method code length 65536 exceeds 65535 bytes");
+        assert_eq!(diag.span, span);
+        assert_eq!(diag.severity, Severity::Error);
+        assert_eq!(diag.code, DiagnosticCode::CodegenError);
+        assert_eq!(diag.kind(), ErrorKind::SyntaxError);
+        assert_eq!(diag.message, "method code length 65536 exceeds 65535 bytes");
     }
 }

@@ -1,3 +1,5 @@
+use super::error::AttributeKind;
+
 /// A `verification_type_info` in a StackMapTable frame: the verifier's view of
 /// one local or stack slot. The small integral types (`boolean`, `byte`, `char`,
 /// `short`, `int`) map to `Integer`; `Top` preserves an interior physical slot
@@ -45,6 +47,17 @@ pub enum Attribute {
     SourceFile(String),
 }
 
+impl Attribute {
+    pub fn kind(&self) -> AttributeKind {
+        match self {
+            Self::Code(_) => AttributeKind::Code,
+            Self::LineNumberTable(_) => AttributeKind::LineNumberTable,
+            Self::StackMapTable(_) => AttributeKind::StackMapTable,
+            Self::SourceFile(_) => AttributeKind::SourceFile,
+        }
+    }
+}
+
 /// The body of a `Code` attribute. Exception handlers are not supported yet, so
 /// `exception_table` records the only current state without modeling future rows.
 pub struct CodeAttribute {
@@ -63,7 +76,14 @@ impl CodeAttribute {
         line_numbers: Vec<(u16, u16)>,
         stack_map: Option<StackMapTable>,
     ) -> Self {
-        let mut attributes = vec![Attribute::LineNumberTable(line_numbers)];
+        assert!(
+            !code.is_empty(),
+            "Code attribute must contain at least one instruction"
+        );
+        let mut attributes = Vec::new();
+        if !line_numbers.is_empty() {
+            attributes.push(Attribute::LineNumberTable(line_numbers));
+        }
         if let Some(stack_map) = stack_map {
             assert!(
                 !stack_map.frames.is_empty(),

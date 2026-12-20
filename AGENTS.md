@@ -8,7 +8,7 @@
 - Compiler rules: when reading or editing anything under `crates/`, read `.agents/rules/compiler.md` first (applies in every agent runtime, including runtimes without glob-triggered rule loading).
 - Direct lowering: lower typed AST directly to symbolic JVM instructions and then class bytes, with no SSA or generic optimizing IR, and keep semantic decisions out of `classfile`.
 - Determinism: never let `HashMap` or `HashSet` iteration affect constant-pool order, instruction layout, branch offsets, attributes, stack-map frames, line tables, or emitted bytes.
-- Diagnostics versus panics: return structured `Diagnostic` values (`NJL0001`, `NJP0001`, `NJS0001`, `NJP1001`, `NJS1001`, `NJC1001`) for source errors and deliberate unsupported boundaries; reserve panics for internal compiler invariant failures.
+- Diagnostics versus panics: return structured `Diagnostic` values (`NJL0001`, `NJP0001`, `NJS0001`, `NJC0001`, `NJP1001`, `NJS1001`, `NJC1001`) for source errors, permanent JVMS class-file/codegen hard limits, and deliberate unsupported boundaries; reserve panics for internal compiler invariant failures.
 - Docker authority: run compiler acceptance, formatting, and differential checks through the Docker-backed `Makefile` targets (`make help`). Direct host JDK or Rust runs are not acceptance evidence.
 
 ## Workflow

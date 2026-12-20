@@ -87,6 +87,7 @@ pub fn compile_observed<O: CompileObserver>(
     observer.phase_started(CompilePhase::ClassfileEmit);
     let bytes = plan.to_bytes();
     observer.phase_finished(CompilePhase::ClassfileEmit);
+    let bytes = bytes?;
 
     observer.phase_started(CompilePhase::Cleanup);
     drop(analysis);
@@ -99,7 +100,7 @@ pub fn compile_observed<O: CompileObserver>(
 mod tests {
     use super::{CompileObserver, CompilePhase, compile, compile_observed};
     use crate::classfile;
-    use crate::diagnostic::DiagnosticCode;
+    use crate::diagnostic::{Diagnostic, DiagnosticCode, ErrorKind};
 
     #[derive(Default)]
     struct Recorder(Vec<(bool, CompilePhase)>);
@@ -114,9 +115,10 @@ mod tests {
         }
     }
 
-    fn observed(source: &str) -> Vec<CompilePhase> {
+    fn observed_err(source: &str, source_file: &str) -> (Diagnostic, Vec<CompilePhase>) {
         let mut recorder = Recorder::default();
-        assert!(compile_observed(source, "X.java", &mut recorder).is_err());
+        let err = compile_observed(source, source_file, &mut recorder)
+            .expect_err("expected observed compilation failure");
         assert_eq!(
             recorder.0.len() % 2,
             0,
@@ -126,12 +128,17 @@ mod tests {
             assert_eq!(events[0], (true, events[0].1));
             assert_eq!(events[1], (false, events[0].1));
         }
-        recorder
+        let phases = recorder
             .0
             .into_iter()
             .step_by(2)
             .map(|event| event.1)
-            .collect()
+            .collect();
+        (err, phases)
+    }
+
+    fn observed(source: &str) -> Vec<CompilePhase> {
+        observed_err(source, "X.java").1
     }
 
     #[test]
@@ -470,7 +477,9 @@ mod tests {
         pool: classfile::DecodedPool,
         this_class: String,
         main_code: Vec<u8>,
-        main_lines: Vec<(u16, u16)>,
+        main_max_locals: u16,
+        main_lines: Option<Vec<(u16, u16)>>,
+        init_lines: Option<Vec<(u16, u16)>>,
     }
 
     fn decode_class(bytes: &[u8]) -> DecodedClass {
@@ -496,39 +505,57 @@ mod tests {
         }
         let methods_count = c.u16();
         let mut main_code = None;
-        let mut main_lines = Vec::new();
+        let mut main_max_locals = 0u16;
+        let mut main_lines: Option<Vec<(u16, u16)>> = None;
+        let mut init_lines: Option<Vec<(u16, u16)>> = None;
         for _ in 0..methods_count {
             let _flags = c.u16();
             let name = pool.utf8(c.u16());
             let desc = pool.utf8(c.u16());
             let is_main = name == "main" && desc == "([Ljava/lang/String;)V";
+            let is_init = name == "<init>" && desc == "()V";
             let attrs = c.u16();
             for _ in 0..attrs {
                 let attr_name = pool.utf8(c.u16());
                 let attr_len = usize::try_from(c.u32()).expect("attribute length fits usize");
                 let attr_bytes = c.take(attr_len);
-                if is_main && attr_name == "Code" {
+                if (is_main || is_init) && attr_name == "Code" {
                     let mut cc = classfile::Cursor::new(attr_bytes);
                     let _max_stack = cc.u16();
-                    let _max_locals = cc.u16();
+                    let max_locals = cc.u16();
                     let code_len = usize::try_from(cc.u32()).expect("code length fits usize");
-                    main_code = Some(cc.take(code_len).to_vec());
+                    let code = cc.take(code_len).to_vec();
                     let ex_len = usize::from(cc.u16());
                     let _ = cc.take(ex_len * 8);
                     let sub_attrs = cc.u16();
+                    let mut lines: Option<Vec<(u16, u16)>> = None;
                     for _ in 0..sub_attrs {
                         let sub_name = pool.utf8(cc.u16());
                         let sub_len = usize::try_from(cc.u32()).expect("sub-attr length fits");
                         let sub_bytes = cc.take(sub_len);
                         if sub_name == "LineNumberTable" {
+                            assert!(
+                                lines.is_none(),
+                                "duplicate LineNumberTable attribute on {name}"
+                            );
                             let mut lc = classfile::Cursor::new(sub_bytes);
                             let count = lc.u16();
+                            let mut entries = Vec::with_capacity(usize::from(count));
                             for _ in 0..count {
                                 let start_pc = lc.u16();
                                 let line_no = lc.u16();
-                                main_lines.push((start_pc, line_no));
+                                entries.push((start_pc, line_no));
                             }
+                            assert_eq!(lc.pos, sub_bytes.len());
+                            lines = Some(entries);
                         }
+                    }
+                    if is_main {
+                        main_code = Some(code);
+                        main_max_locals = max_locals;
+                        main_lines = lines;
+                    } else if is_init {
+                        init_lines = lines;
                     }
                 }
             }
@@ -537,7 +564,9 @@ mod tests {
             pool,
             this_class,
             main_code: main_code.expect("missing main Code attribute"),
+            main_max_locals,
             main_lines,
+            init_lines,
         }
     }
 
@@ -687,7 +716,12 @@ mod tests {
         let bytes = compile(&source, "MixedLineTerminators.java")
             .expect("MixedLineTerminators fixture compiles");
         let decoded = decode_class(&bytes);
-        let lines: Vec<u16> = decoded.main_lines.iter().map(|&(_, line)| line).collect();
+        let lines: Vec<u16> = decoded
+            .main_lines
+            .expect("missing LineNumberTable")
+            .iter()
+            .map(|&(_, line)| line)
+            .collect();
         assert_eq!(lines, vec![4, 6, 8, 9, 10]);
     }
 
@@ -800,14 +834,9 @@ mod tests {
         ] {
             assert_code(&wrap_main(body), DiagnosticCode::UnsupportedSemantic);
         }
-        let mut too_many_locals =
-            String::from("public class Negative { public static void main(String[] args) {");
-        for i in 0..32_768usize {
-            use std::fmt::Write as _;
-            let _ = write!(too_many_locals, " long l{i};");
-        }
-        too_many_locals.push_str(" } }");
-        assert_code(&too_many_locals, DiagnosticCode::UnsupportedSemantic);
+        // NJC0001 (CodegenError)
+        let oversized_lit = format!("System.out.println(\"{}\");", "a".repeat(65_536));
+        assert_code(&wrap_main(&oversized_lit), DiagnosticCode::CodegenError);
 
         // NJS0001 (SemanticError): wrap expression probes in value, condition, or declaration contexts so statement-position rejection does not short-circuit expression type checking.
         for body in [
@@ -834,5 +863,290 @@ mod tests {
         ] {
             assert_code(&wrap_main(body), DiagnosticCode::SemanticError);
         }
+    }
+
+    #[test]
+    fn max_locals_enforces_exact_65535_limit_with_balanced_observer() {
+        use std::fmt::Write as _;
+
+        // args (slot 0) + 32_766 longs (slots 1..=65_532) -> next_slot == 65_533.
+        let mut prefix = String::with_capacity(420_000);
+        prefix.push_str("public class X { public static void main(String[] args) {");
+        for i in 0..32_766usize {
+            let _ = write!(prefix, " long l{i};");
+        }
+
+        // Exact 65_535 slots succeeds.
+        let ok_src = format!("{prefix} long last; }} }}");
+        let ok_bytes = compile(&ok_src, "X.java").expect("65_535 local slots should compile");
+        assert_eq!(decode_class(&ok_bytes).main_max_locals, 65_535);
+
+        // 65_535 + 1 int -> NJC0001 on overflowing local name.
+        let over_int_src = format!("{prefix} long last; int overflowInt; }} }}");
+        let int_start = over_int_src.find("overflowInt").unwrap();
+        let (err, phases) = observed_err(&over_int_src, "X.java");
+        assert_eq!(err.code, DiagnosticCode::CodegenError);
+        assert_eq!(err.kind(), ErrorKind::SyntaxError);
+        assert!(err.message.contains("local slots"), "{:?}", err.message);
+        assert_eq!(
+            err.span,
+            crate::span::Span::new(int_start, int_start + "overflowInt".len())
+        );
+        assert_eq!(
+            phases,
+            vec![CompilePhase::Lex, CompilePhase::Parse, CompilePhase::Sema]
+        );
+
+        // 65_534 + 2 long -> NJC0001 on overflowing local name.
+        let over_long_src = format!("{prefix} int pad; long overflowLong; }} }}");
+        let long_start = over_long_src.find("overflowLong").unwrap();
+        let (err, phases) = observed_err(&over_long_src, "X.java");
+        assert_eq!(err.code, DiagnosticCode::CodegenError);
+        assert_eq!(err.kind(), ErrorKind::SyntaxError);
+        assert!(err.message.contains("local slots"), "{:?}", err.message);
+        assert_eq!(
+            err.span,
+            crate::span::Span::new(long_start, long_start + "overflowLong".len())
+        );
+        assert_eq!(
+            phases,
+            vec![CompilePhase::Lex, CompilePhase::Parse, CompilePhase::Sema]
+        );
+    }
+
+    #[test]
+    fn code_length_enforces_exact_65535_limit_with_balanced_observer() {
+        let mut increments = String::with_capacity(21_844 * 6);
+        for _ in 0..21_844 {
+            increments.push_str("v0++; ");
+        }
+
+        // int v0 = 0 (2B) + 21_844 * Iinc (65_532B) + RETURN (1B) = exact 65_535 bytes.
+        let ok_src = format!(
+            "public class X {{ public static void main(String[] args) {{ int v0 = 0; {increments}}} }}"
+        );
+        let ok_bytes = compile(&ok_src, "X.java").expect("65_535-byte code should compile");
+        assert_eq!(decode_class(&ok_bytes).main_code.len(), 65_535);
+
+        // int v0 = 10 (3B via BIPUSH) + 21_844 * Iinc + RETURN = exact 65_536 bytes.
+        let over_src = format!(
+            "public class X {{ public static void main(String[] args) {{ int v0 = 10; {increments}}} }}"
+        );
+        let main_start = over_src.find("main").unwrap();
+        let (err, phases) = observed_err(&over_src, "X.java");
+        assert_eq!(err.code, DiagnosticCode::CodegenError);
+        assert_eq!(err.kind(), ErrorKind::SyntaxError);
+        assert!(
+            err.message.contains("code") && err.message.contains("65536"),
+            "{:?}",
+            err.message
+        );
+        assert_eq!(
+            err.span,
+            crate::span::Span::new(main_start, main_start + "main".len())
+        );
+        assert_eq!(
+            phases,
+            vec![
+                CompilePhase::Lex,
+                CompilePhase::Parse,
+                CompilePhase::Sema,
+                CompilePhase::CodegenPlan,
+            ]
+        );
+    }
+
+    #[test]
+    fn constant_pool_overflow_in_codegen_plan_reports_statement_span_and_balanced_observer() {
+        use std::fmt::Write as _;
+
+        // gen_init uses 6 pool slots (next_index = 7); 32_764 distinct longs fill slots
+        // 7..=65_534 (next_index = 65_535); the 32_765th assignment overflows during CodegenPlan.
+        let mut src = String::with_capacity(420_000);
+        src.push_str("public class X { public static void main(String[] args) { long x = 0L; ");
+        for i in 2i64..=32_765 {
+            let _ = write!(src, "x = {i}L; ");
+        }
+        let stmt_start = src.len();
+        let overflow_stmt = "x = 32766L;";
+        src.push_str(overflow_stmt);
+        let stmt_end = src.len();
+        src.push_str(" } }");
+
+        let main_start = src.find("main").unwrap();
+        let main_span = crate::span::Span::new(main_start, main_start + "main".len());
+        let (err, phases) = observed_err(&src, "X.java");
+        assert_eq!(err.code, DiagnosticCode::CodegenError);
+        assert_eq!(err.kind(), ErrorKind::SyntaxError);
+        assert!(err.message.contains("constant pool"), "{:?}", err.message);
+        assert_ne!(err.span, main_span);
+        assert_eq!(err.span, crate::span::Span::new(stmt_start, stmt_end));
+        assert_eq!(
+            phases,
+            vec![
+                CompilePhase::Lex,
+                CompilePhase::Parse,
+                CompilePhase::Sema,
+                CompilePhase::CodegenPlan,
+            ]
+        );
+    }
+
+    #[test]
+    fn modified_utf8_limits_and_classfile_emit_observer_balance() {
+        // Exact 65_535-byte ASCII literal succeeds (JLS-first divergence vs javac 25.0.2).
+        let ok_lit = "a".repeat(65_535);
+        let ok_src = wrap_main(&format!("System.out.println(\"{ok_lit}\");"));
+        let ok_bytes = compile(&ok_src, "Negative.java").expect("65_535-byte ASCII should compile");
+        assert!(
+            decode_class(&ok_bytes)
+                .pool
+                .contains_utf8(ok_lit.as_bytes())
+        );
+
+        // CodegenPlan Modified UTF-8 failures on string literals.
+        for (literal_body, expected_len) in [
+            ("a".repeat(65_536), "65536"),
+            ("\\0".repeat(32_768), "65536"),
+            ("\\u0800".repeat(21_846), "65538"),
+        ] {
+            let stmt = format!("System.out.println(\"{literal_body}\");");
+            let src = wrap_main(&stmt);
+            let stmt_start = src.find("System.out.println").unwrap();
+            let (err, phases) = observed_err(&src, "Negative.java");
+            assert_eq!(err.code, DiagnosticCode::CodegenError);
+            assert_eq!(err.kind(), ErrorKind::SyntaxError);
+            assert!(
+                err.message.contains("UTF-8") && err.message.contains(expected_len),
+                "{:?}",
+                err.message
+            );
+            assert_eq!(
+                err.span,
+                crate::span::Span::new(stmt_start, stmt_start + stmt.len())
+            );
+            assert_eq!(
+                phases,
+                vec![
+                    CompilePhase::Lex,
+                    CompilePhase::Parse,
+                    CompilePhase::Sema,
+                    CompilePhase::CodegenPlan,
+                ]
+            );
+        }
+
+        // Balanced CompilePhase::ClassfileEmit failures (class name matches source_file):
+        // 65_531-byte class name with 65_536-byte "<name>.java" fails on SourceFile.
+        let class_65531 = "C".repeat(65_531);
+        let src_file_65536 = format!("{class_65531}.java");
+        let src =
+            format!("public class {class_65531} {{ public static void main(String[] args) {{}} }}");
+        let name_start = "public class ".len();
+        let (err, phases) = observed_err(&src, &src_file_65536);
+        assert_eq!(err.code, DiagnosticCode::CodegenError);
+        assert_eq!(err.kind(), ErrorKind::SyntaxError);
+        assert!(
+            err.message.contains("UTF-8") && err.message.contains("65536"),
+            "{:?}",
+            err.message
+        );
+        assert_eq!(
+            err.span,
+            crate::span::Span::new(name_start, name_start + class_65531.len())
+        );
+        assert_eq!(
+            phases,
+            vec![
+                CompilePhase::Lex,
+                CompilePhase::Parse,
+                CompilePhase::Sema,
+                CompilePhase::CodegenPlan,
+                CompilePhase::ClassfileEmit,
+            ]
+        );
+
+        // 65_536-byte class name with 65_541-byte "<name>.java" fails on this_class first ("65536").
+        let class_65536 = "C".repeat(65_536);
+        let src_file_65541 = format!("{class_65536}.java");
+        let src =
+            format!("public class {class_65536} {{ public static void main(String[] args) {{}} }}");
+        let (err, phases) = observed_err(&src, &src_file_65541);
+        assert_eq!(err.code, DiagnosticCode::CodegenError);
+        assert_eq!(err.kind(), ErrorKind::SyntaxError);
+        assert!(
+            err.message.contains("UTF-8") && err.message.contains("65536"),
+            "{:?}",
+            err.message
+        );
+        assert_eq!(
+            err.span,
+            crate::span::Span::new(name_start, name_start + class_65536.len())
+        );
+        assert_eq!(
+            phases,
+            vec![
+                CompilePhase::Lex,
+                CompilePhase::Parse,
+                CompilePhase::Sema,
+                CompilePhase::CodegenPlan,
+                CompilePhase::ClassfileEmit,
+            ]
+        );
+    }
+
+    #[test]
+    fn source_lines_past_65535_omit_overflow_entries_and_empty_line_table() {
+        for nl in ["\n", "\r", "\r\n"] {
+            let mut src = String::with_capacity(66_000 * nl.len() + 256);
+            src.push_str("public class OverLines {");
+            src.push_str(nl);
+            src.push_str("    public static void main(String[] args) {");
+            src.push_str(nl);
+            src.push_str("        System.out.println(1);");
+            src.push_str(nl);
+            for _ in 0..65_531 {
+                src.push_str(nl);
+            }
+            src.push_str("        System.out.println(2);");
+            src.push_str(nl);
+            src.push_str("        System.out.println(3);");
+            src.push_str(nl);
+            src.push_str("        System.out.println(4);");
+            src.push_str(nl);
+            src.push_str("    }");
+            src.push_str(nl);
+            src.push('}');
+
+            let bytes = compile(&src, "OverLines.java").expect("over-65535 lines should compile");
+            let decoded = decode_class(&bytes);
+            let main_lines = decoded
+                .main_lines
+                .expect("expected LineNumberTable on main");
+            assert_eq!(main_lines, vec![(0, 3), (7, 65_535)]);
+            assert_eq!(decoded.init_lines, Some(vec![(0, 1)]));
+
+            let invoke_count = decode_instructions(&decoded.main_code)
+                .into_iter()
+                .filter(|insn| *insn == DecodedInsn::Other(0xb6))
+                .count();
+            assert_eq!(invoke_count, 4);
+        }
+
+        // Class starting at exact line 65_536 (65_535 leading newlines) omits LineNumberTable
+        // on both <init> and main and leaves "LineNumberTable" out of the constant pool.
+        let mut all_over = String::with_capacity(66_000);
+        for _ in 0..65_535 {
+            all_over.push('\n');
+        }
+        all_over.push_str(
+            "public class AllOver {\n    public static void main(String[] args) {\n        System.out.println(1);\n    }\n}\n",
+        );
+        let bytes =
+            compile(&all_over, "AllOver.java").expect("all-over-65535 lines should compile");
+        let decoded = decode_class(&bytes);
+        assert!(decoded.main_lines.is_none());
+        assert!(decoded.init_lines.is_none());
+        assert!(!decoded.pool.contains_utf8(b"LineNumberTable"));
     }
 }

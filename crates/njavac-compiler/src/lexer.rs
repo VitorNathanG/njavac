@@ -28,7 +28,7 @@ pub fn lex(source: &str) -> CompileResult<Vec<Token>> {
 struct Lexer<'a> {
     bytes: &'a [u8],
     pos: usize,
-    line: u16,
+    line: u32,
 }
 
 impl<'a> Lexer<'a> {
@@ -50,13 +50,12 @@ impl<'a> Lexer<'a> {
 
     /// Advance one byte, tracking Java line terminators. Bare CR and LF each
     /// advance one line, while the LF in CRLF does not advance a second time.
-    /// `fixtures/basics/MixedLineTerminators.java` pins the three forms.
     fn bump(&mut self) -> u8 {
         let preceded_by_cr = self.pos > 0 && self.bytes[self.pos - 1] == b'\r';
         let b = self.bytes[self.pos];
         self.pos += 1;
         if b == b'\r' || (b == b'\n' && !preceded_by_cr) {
-            self.line += 1;
+            self.line = self.line.saturating_add(1);
         }
         b
     }

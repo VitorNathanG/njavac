@@ -153,8 +153,8 @@ pub(super) struct CodePosition(pub(super) usize);
 pub(super) struct Label(pub(super) usize);
 
 /// One symbolic JVM instruction. Lowering chooses non-branch forms and branch
-/// polarity/topology; final layout chooses the method-wide narrow or fat physical
-/// branch representation.
+/// polarity/topology; final layout relaxes individual branches between narrow
+/// 16-bit and widened 32-bit encodings.
 #[derive(Clone, Copy)]
 pub(super) enum Instruction {
     Simple(u8),
@@ -381,8 +381,8 @@ pub(super) fn is_cond_branch_opcode(opcode: u8) -> bool {
     (IFEQ..=IF_ICMPLE).contains(&opcode)
 }
 
-/// Invert one JVM conditional branch. Fat branch encoding uses the inverse to
-/// skip its following `goto_w`.
+/// Invert one JVM conditional branch. Widened conditional encoding uses the
+/// inverse to skip its following `goto_w`.
 pub(super) fn negate_conditional(opcode: u8) -> u8 {
     match opcode {
         IFEQ => IFNE,

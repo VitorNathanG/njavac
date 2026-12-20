@@ -186,7 +186,7 @@ impl MethodAnalyzer {
             ));
         }
         let next = self.next_slot.checked_add(ty.width()).ok_or_else(|| {
-            Diagnostic::unsupported_semantic(name.span, "method requires too many local slots")
+            Diagnostic::codegen(name.span, "method requires too many local slots")
         })?;
         let id = LocalId(self.locals.len());
         self.locals.push(LocalInfo {

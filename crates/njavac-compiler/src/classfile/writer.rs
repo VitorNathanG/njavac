@@ -1,4 +1,5 @@
 use super::buffer::ByteBuf;
+use super::error::{AttributeKind, ClassfileError, TableKind};
 use super::model::{Attribute, ClassFile, LocalsId, StackMapTable, VerificationType};
 use super::pool::ConstantPool;
 
@@ -6,25 +7,35 @@ impl ClassFile {
     /// Serialize the class file in a single pass over the class body, interning
     /// structural names and stack-map object classes directly into `cp`, then
     /// prepending the class header and serialized constant pool.
-    pub fn to_bytes(&self, mut cp: ConstantPool) -> Vec<u8> {
+    pub fn to_bytes(&self, mut cp: ConstantPool) -> Result<Vec<u8>, ClassfileError> {
         let mut body = ByteBuf::with_capacity(512);
-        let this_idx = cp.class(&self.this_class);
-        let super_idx = cp.class(&self.super_class);
+        let this_idx = cp.class(&self.this_class)?;
+        let super_idx = cp.class(&self.super_class)?;
         body.u16(self.access_flags);
         body.u16(this_idx);
         body.u16(super_idx);
         body.u16(0); // interfaces_count
         body.u16(0); // fields_count
 
-        body.u16(self.methods.len() as u16);
+        body.u16(checked_u16_count(TableKind::Methods, self.methods.len())?);
         for m in &self.methods {
             body.u16(m.access_flags);
-            body.u16(cp.utf8(&m.name));
-            body.u16(cp.utf8(&m.descriptor));
-            write_attributes(&mut body, &m.attributes, &mut cp);
+            body.u16(cp.utf8(&m.name)?);
+            body.u16(cp.utf8(&m.descriptor)?);
+            write_attributes(
+                &mut body,
+                TableKind::MethodAttributes,
+                &m.attributes,
+                &mut cp,
+            )?;
         }
 
-        write_attributes(&mut body, &self.attributes, &mut cp);
+        write_attributes(
+            &mut body,
+            TableKind::ClassAttributes,
+            &self.attributes,
+            &mut cp,
+        )?;
 
         let mut buf = ByteBuf::with_capacity(body.len() + 512);
         buf.u32(0xCAFEBABE);
@@ -32,55 +43,78 @@ impl ClassFile {
         buf.u16(69); // major: Java 25
         cp.serialize(&mut buf);
         buf.bytes(body.as_slice());
-        buf.into_vec()
+        Ok(buf.into_vec())
     }
 }
 
-fn attribute_name(attribute: &Attribute) -> &'static str {
-    match attribute {
-        Attribute::Code(_) => "Code",
-        Attribute::LineNumberTable(_) => "LineNumberTable",
-        Attribute::StackMapTable(_) => "StackMapTable",
-        Attribute::SourceFile(_) => "SourceFile",
-    }
+fn checked_u16_count(kind: TableKind, len: usize) -> Result<u16, ClassfileError> {
+    u16::try_from(len).map_err(|_| ClassfileError::TableTooLarge { kind, len })
+}
+
+fn checked_u32_len(kind: AttributeKind, len: usize) -> Result<u32, ClassfileError> {
+    u32::try_from(len).map_err(|_| ClassfileError::AttributeTooLarge { kind, len })
 }
 
 /// Write an ordered attribute vector directly into the body buffer. Each body
 /// reserves its length field, writes recursively while interning any referenced
 /// constants on demand, then backpatches the measured byte count.
-fn write_attributes(buf: &mut ByteBuf, attributes: &[Attribute], cp: &mut ConstantPool) {
-    buf.u16(attributes.len() as u16);
+fn write_attributes(
+    buf: &mut ByteBuf,
+    table_kind: TableKind,
+    attributes: &[Attribute],
+    cp: &mut ConstantPool,
+) -> Result<(), ClassfileError> {
+    buf.u16(checked_u16_count(table_kind, attributes.len())?);
     for attribute in attributes {
-        buf.u16(cp.utf8(attribute_name(attribute)));
+        let kind = attribute.kind();
+        buf.u16(cp.utf8(kind.as_str())?);
         let length_at = buf.reserve_u32();
         let body_start = buf.len();
-        write_attribute_body(buf, attribute, cp);
-        buf.patch_u32(length_at, (buf.len() - body_start) as u32);
+        write_attribute_body(buf, attribute, cp)?;
+        let body_len = checked_u32_len(kind, buf.len() - body_start)?;
+        buf.patch_u32(length_at, body_len);
     }
+    Ok(())
 }
 
-fn write_attribute_body(buf: &mut ByteBuf, attribute: &Attribute, cp: &mut ConstantPool) {
+fn write_attribute_body(
+    buf: &mut ByteBuf,
+    attribute: &Attribute,
+    cp: &mut ConstantPool,
+) -> Result<(), ClassfileError> {
     match attribute {
         Attribute::Code(code) => {
+            assert!(
+                !code.code.is_empty(),
+                "Code attribute must contain at least one instruction"
+            );
+            let code_len =
+                u16::try_from(code.code.len()).map_err(|_| ClassfileError::CodeTooLarge {
+                    len: code.code.len(),
+                })?;
             buf.u16(code.max_stack);
             buf.u16(code.max_locals);
-            buf.u32(code.code.len() as u32);
+            buf.u32(u32::from(code_len));
             buf.bytes(&code.code);
             buf.u16(0); // exception_table_length
-            write_attributes(buf, &code.attributes, cp);
+            write_attributes(buf, TableKind::CodeAttributes, &code.attributes, cp)?;
         }
         Attribute::LineNumberTable(line_numbers) => {
-            buf.u16(line_numbers.len() as u16);
+            buf.u16(checked_u16_count(
+                TableKind::LineNumberTable,
+                line_numbers.len(),
+            )?);
             for &(pc, line) in line_numbers {
                 buf.u16(pc);
                 buf.u16(line);
             }
         }
         Attribute::StackMapTable(stack_map) => {
-            write_stack_map_body(buf, stack_map, cp);
+            write_stack_map_body(buf, stack_map, cp)?;
         }
-        Attribute::SourceFile(source_file) => buf.u16(cp.utf8(source_file)),
+        Attribute::SourceFile(source_file) => buf.u16(cp.utf8(source_file)?),
     }
+    Ok(())
 }
 
 /// Write a method's `StackMapTable` attribute body (`number_of_entries`
@@ -91,15 +125,32 @@ fn write_attribute_body(buf: &mut ByteBuf, attribute: &Attribute, cp: &mut Const
 /// smallest JVMS frame form that represents the transition from the previous
 /// frame is chosen (`same`, `same_locals_1_stack_item`, `append`, `chop`, or
 /// `full_frame`).
-fn write_stack_map_body(buf: &mut ByteBuf, stack_map: &StackMapTable, cp: &mut ConstantPool) {
-    buf.u16(stack_map.frames.len() as u16);
+fn write_stack_map_body(
+    buf: &mut ByteBuf,
+    stack_map: &StackMapTable,
+    cp: &mut ConstantPool,
+) -> Result<(), ClassfileError> {
+    assert!(
+        !stack_map.frames.is_empty(),
+        "StackMapTable must contain at least one frame"
+    );
+    buf.u16(checked_u16_count(
+        TableKind::StackMapFrames,
+        stack_map.frames.len(),
+    )?);
 
     let mut prev_offset: Option<u16> = None;
     let mut prev_locals = stack_map.entry_locals;
     for f in &stack_map.frames {
         let delta = match prev_offset {
             None => f.offset,
-            Some(p) => f.offset - p - 1,
+            Some(p) => {
+                assert!(
+                    f.offset > p,
+                    "StackMapTable frame offsets must be strictly increasing"
+                );
+                f.offset - p - 1
+            }
         };
         let locals = &stack_map.locals_table[f.locals.0];
         match classify_frame(&stack_map.locals_table, f.locals, &f.stack, prev_locals) {
@@ -110,18 +161,18 @@ fn write_stack_map_body(buf: &mut ByteBuf, stack_map: &StackMapTable, cp: &mut C
             }
             FrameShape::SameLocals1(vt) if delta <= 63 => {
                 buf.u8(64 + delta as u8); // same_locals_1_stack_item_frame
-                write_verification_type(vt, buf, cp);
+                write_verification_type(vt, buf, cp)?;
             }
             FrameShape::SameLocals1(vt) => {
                 buf.u8(247); // same_locals_1_stack_item_frame_extended
                 buf.u16(delta);
-                write_verification_type(vt, buf, cp);
+                write_verification_type(vt, buf, cp)?;
             }
             FrameShape::Append(new) => {
                 buf.u8(251 + new.len() as u8); // append_frame (k = 1..=3)
                 buf.u16(delta);
                 for vt in new {
-                    write_verification_type(vt, buf, cp);
+                    write_verification_type(vt, buf, cp)?;
                 }
             }
             FrameShape::Chop(k) => {
@@ -131,13 +182,13 @@ fn write_stack_map_body(buf: &mut ByteBuf, stack_map: &StackMapTable, cp: &mut C
             FrameShape::Full => {
                 buf.u8(255);
                 buf.u16(delta);
-                buf.u16(locals.len() as u16);
+                buf.u16(checked_u16_count(TableKind::StackMapLocals, locals.len())?);
                 for vt in locals {
-                    write_verification_type(vt, buf, cp);
+                    write_verification_type(vt, buf, cp)?;
                 }
-                buf.u16(f.stack.len() as u16);
+                buf.u16(checked_u16_count(TableKind::StackMapStack, f.stack.len())?);
                 for vt in &f.stack {
-                    write_verification_type(vt, buf, cp);
+                    write_verification_type(vt, buf, cp)?;
                 }
             }
         }
@@ -145,9 +196,14 @@ fn write_stack_map_body(buf: &mut ByteBuf, stack_map: &StackMapTable, cp: &mut C
         prev_offset = Some(f.offset);
         prev_locals = f.locals;
     }
+    Ok(())
 }
 
-fn write_verification_type(vt: &VerificationType, buf: &mut ByteBuf, cp: &mut ConstantPool) {
+fn write_verification_type(
+    vt: &VerificationType,
+    buf: &mut ByteBuf,
+    cp: &mut ConstantPool,
+) -> Result<(), ClassfileError> {
     match vt {
         VerificationType::Top => buf.u8(0),
         VerificationType::Integer => buf.u8(1),
@@ -156,9 +212,10 @@ fn write_verification_type(vt: &VerificationType, buf: &mut ByteBuf, cp: &mut Co
         VerificationType::Long => buf.u8(4),
         VerificationType::Object(name) => {
             buf.u8(7);
-            buf.u16(cp.class(name));
+            buf.u16(cp.class(name)?);
         }
     }
+    Ok(())
 }
 
 /// The JVMS frame form for transitioning from `prev_idx` locals to `locals_idx`
@@ -381,12 +438,14 @@ mod tests {
         // Pre-populate cp with a wide entry and a shared class/methodref to prove
         // single-pass serialization preserves caller slots and deduplicates against them.
         let mut cp = ConstantPool::new();
-        let long_slot = cp.long(0x0102_0304_0506_0708);
-        let println_slot = cp.methodref("java/io/PrintStream", "println", "(I)V");
-        let print_stream_class = cp.class("java/io/PrintStream");
-        let object_class = cp.class("java/lang/Object");
+        let long_slot = cp.long(0x0102_0304_0506_0708).unwrap();
+        let println_slot = cp
+            .methodref("java/io/PrintStream", "println", "(I)V")
+            .unwrap();
+        let print_stream_class = cp.class("java/io/PrintStream").unwrap();
+        let object_class = cp.class("java/lang/Object").unwrap();
 
-        let bytes = cf.to_bytes(cp);
+        let bytes = cf.to_bytes(cp).unwrap();
         let mut c = Cursor::new(&bytes);
         assert_eq!(c.u32(), 0xCAFEBABE);
         assert_eq!(c.u16(), 0);
@@ -478,5 +537,548 @@ mod tests {
         assert_eq!(c.u32(), 2);
         assert_eq!(pool.utf8(c.u16()), "Sample.java");
         assert_eq!(c.pos, bytes.len());
+    }
+
+    fn minimal_method(name: &str) -> Method {
+        Method::with_code(
+            0x0009,
+            name,
+            "()V",
+            CodeAttribute::new(0, 0, vec![0xb1], Vec::new(), None),
+        )
+    }
+
+    fn minimal_class(methods: Vec<Method>, source_file: &str) -> ClassFile {
+        ClassFile::new(0x0021, "Sample", "java/lang/Object", methods, source_file)
+    }
+
+    fn decode_single_method_code_sub_attrs(bytes: &[u8]) -> (DecodedPool, Vec<(String, Vec<u8>)>) {
+        let mut c = Cursor::new(bytes);
+        assert_eq!(c.u32(), 0xCAFEBABE);
+        let _minor = c.u16();
+        let _major = c.u16();
+        let pool = DecodedPool::parse(&mut c);
+        let _ = c.take(10); // access, this, super, interfaces, fields
+        assert_eq!(c.u16(), 1); // methods
+        let _ = c.take(6); // flags, name, desc
+        assert_eq!(c.u16(), 1); // method attrs
+        assert_eq!(pool.utf8(c.u16()), "Code");
+        let code_attr_len = c.u32() as usize;
+        let mut cc = Cursor::new(c.take(code_attr_len));
+        let _ = cc.take(4); // max_stack, max_locals
+        let code_len = cc.u32() as usize;
+        let _ = cc.take(code_len);
+        assert_eq!(cc.u16(), 0); // exception_table
+        let sub_attr_count = usize::from(cc.u16());
+        let mut sub_attrs = Vec::with_capacity(sub_attr_count);
+        for _ in 0..sub_attr_count {
+            let name = pool.utf8(cc.u16()).to_string();
+            let len = cc.u32() as usize;
+            let payload = cc.take(len).to_vec();
+            sub_attrs.push((name, payload));
+        }
+        assert_eq!(cc.pos, code_attr_len);
+        (pool, sub_attrs)
+    }
+
+    #[test]
+    fn empty_line_number_table_is_omitted_from_code_and_pool() {
+        let code = CodeAttribute::new(0, 0, vec![0xb1], Vec::new(), None);
+        assert!(code.attributes.is_empty());
+        let cf = ClassFile::new(
+            0x0021,
+            "Sample",
+            "java/lang/Object",
+            vec![Method::with_code(0x0009, "m", "()V", code)],
+            "Sample.java",
+        );
+        let bytes = cf.to_bytes(ConstantPool::new()).unwrap();
+        let (pool, sub_attrs) = decode_single_method_code_sub_attrs(&bytes);
+        assert!(!pool.contains_utf8(b"LineNumberTable"));
+        assert!(sub_attrs.is_empty());
+    }
+
+    #[test]
+    fn to_bytes_rejects_structural_constant_pool_and_utf8_overflows() {
+        // Shallow structural overflow during ClassFile::to_bytes.
+        let mut shallow_cp = ConstantPool::new();
+        for i in 0..65_534i32 {
+            shallow_cp.integer(i).unwrap();
+        }
+        assert_eq!(shallow_cp.count(), 65_535);
+        let cf = minimal_class(vec![minimal_method("m")], "Sample.java");
+        assert_eq!(
+            cf.to_bytes(shallow_cp),
+            Err(ClassfileError::ConstantPoolOverflow)
+        );
+
+        // Deepest nested overflow inside write_stack_map_body -> write_verification_type,
+        // paired with an Ok control on an identically full pool.
+        let build_full_structural_pool = || {
+            let mut cp = ConstantPool::new();
+            cp.class("Sample").unwrap();
+            cp.class("java/lang/Object").unwrap();
+            cp.utf8("m").unwrap();
+            cp.utf8("()V").unwrap();
+            cp.utf8("Code").unwrap();
+            cp.utf8("StackMapTable").unwrap();
+            cp.utf8("SourceFile").unwrap();
+            cp.utf8("Sample.java").unwrap();
+            let mut n = 0i32;
+            while cp.count() < u16::MAX {
+                cp.integer(n).unwrap();
+                n += 1;
+            }
+            assert_eq!(cp.count(), 65_535);
+            cp
+        };
+        let build_frame_class = |frame_class: &str| {
+            let smt = StackMapTable {
+                locals_table: vec![vec![]],
+                entry_locals: LocalsId(0),
+                frames: vec![StackFrame {
+                    offset: 0,
+                    locals: LocalsId(0),
+                    stack: vec![VerificationType::Object(frame_class.to_string())],
+                }],
+            };
+            let code = CodeAttribute::new(1, 0, vec![0xb1], Vec::new(), Some(smt));
+            minimal_class(
+                vec![Method::with_code(0x0009, "m", "()V", code)],
+                "Sample.java",
+            )
+        };
+        assert!(
+            build_frame_class("Sample")
+                .to_bytes(build_full_structural_pool())
+                .is_ok()
+        );
+        assert_eq!(
+            build_frame_class("FrameOnly").to_bytes(build_full_structural_pool()),
+            Err(ClassfileError::ConstantPoolOverflow)
+        );
+
+        // Modified UTF-8 overflow on this_class and SourceFile.
+        let oversized = "A".repeat(65_536);
+        let bad_this = ClassFile::new(
+            0x0021,
+            oversized.clone(),
+            "java/lang/Object",
+            vec![minimal_method("m")],
+            "Sample.java",
+        );
+        assert_eq!(
+            bad_this.to_bytes(ConstantPool::new()),
+            Err(ClassfileError::ModifiedUtf8TooLong { len: 65_536 })
+        );
+        let bad_source = minimal_class(vec![minimal_method("m")], &oversized);
+        assert_eq!(
+            bad_source.to_bytes(ConstantPool::new()),
+            Err(ClassfileError::ModifiedUtf8TooLong { len: 65_536 })
+        );
+    }
+
+    #[test]
+    fn to_bytes_enforces_code_length_table_counts_and_attribute_lengths() {
+        // Exact 65_535 code length passes; 65_536 fails.
+        let mut max_code = vec![0x00u8; 65_534];
+        max_code.push(0xb1);
+        let ok_cf = minimal_class(
+            vec![Method::with_code(
+                0x0009,
+                "m",
+                "()V",
+                CodeAttribute::new(0, 0, max_code, Vec::new(), None),
+            )],
+            "Sample.java",
+        );
+        assert!(ok_cf.to_bytes(ConstantPool::new()).is_ok());
+
+        let too_big_code = vec![0xb1u8; 65_536];
+        let err_cf = minimal_class(
+            vec![Method::with_code(
+                0x0009,
+                "m",
+                "()V",
+                CodeAttribute::new(0, 0, too_big_code, Vec::new(), None),
+            )],
+            "Sample.java",
+        );
+        assert_eq!(
+            err_cf.to_bytes(ConstantPool::new()),
+            Err(ClassfileError::CodeTooLarge { len: 65_536 })
+        );
+
+        // Exact 65_535 count passes in checked_u16_count and serialized LineNumberTable.
+        for kind in [
+            TableKind::Methods,
+            TableKind::ClassAttributes,
+            TableKind::MethodAttributes,
+            TableKind::CodeAttributes,
+            TableKind::LineNumberTable,
+            TableKind::StackMapFrames,
+            TableKind::StackMapLocals,
+            TableKind::StackMapStack,
+        ] {
+            assert_eq!(checked_u16_count(kind, 65_535), Ok(65_535));
+            assert_eq!(
+                checked_u16_count(kind, 65_536),
+                Err(ClassfileError::TableTooLarge { kind, len: 65_536 })
+            );
+        }
+        let max_lines: Vec<(u16, u16)> = (0..65_535u16).map(|i| (0, i.saturating_add(1))).collect();
+        let lnt_ok_cf = minimal_class(
+            vec![Method::with_code(
+                0x0009,
+                "m",
+                "()V",
+                CodeAttribute::new(0, 0, vec![0xb1], max_lines, None),
+            )],
+            "Sample.java",
+        );
+        let lnt_bytes = lnt_ok_cf.to_bytes(ConstantPool::new()).unwrap();
+        let (_, sub_attrs) = decode_single_method_code_sub_attrs(&lnt_bytes);
+        assert_eq!(sub_attrs.len(), 1);
+        assert_eq!(sub_attrs[0].0, "LineNumberTable");
+        let mut lnt = Cursor::new(&sub_attrs[0].1);
+        assert_eq!(lnt.u16(), 65_535);
+
+        // All 8 TableKind variants fail at 65_536 through ClassFile::to_bytes.
+        let many_methods = ClassFile {
+            access_flags: 0x0021,
+            this_class: "Sample".into(),
+            super_class: "java/lang/Object".into(),
+            methods: (0..65_536)
+                .map(|_| Method {
+                    access_flags: 0x0009,
+                    name: String::new(),
+                    descriptor: String::new(),
+                    attributes: Vec::new(),
+                })
+                .collect(),
+            attributes: Vec::new(),
+        };
+        assert_eq!(
+            many_methods.to_bytes(ConstantPool::new()),
+            Err(ClassfileError::TableTooLarge {
+                kind: TableKind::Methods,
+                len: 65_536,
+            })
+        );
+
+        let many_class_attrs = ClassFile {
+            access_flags: 0x0021,
+            this_class: "Sample".into(),
+            super_class: "java/lang/Object".into(),
+            methods: Vec::new(),
+            attributes: (0..65_536)
+                .map(|_| Attribute::LineNumberTable(Vec::new()))
+                .collect(),
+        };
+        assert_eq!(
+            many_class_attrs.to_bytes(ConstantPool::new()),
+            Err(ClassfileError::TableTooLarge {
+                kind: TableKind::ClassAttributes,
+                len: 65_536,
+            })
+        );
+
+        let many_method_attrs = minimal_class(
+            vec![Method {
+                access_flags: 0x0009,
+                name: "m".into(),
+                descriptor: "()V".into(),
+                attributes: (0..65_536)
+                    .map(|_| Attribute::LineNumberTable(Vec::new()))
+                    .collect(),
+            }],
+            "Sample.java",
+        );
+        assert_eq!(
+            many_method_attrs.to_bytes(ConstantPool::new()),
+            Err(ClassfileError::TableTooLarge {
+                kind: TableKind::MethodAttributes,
+                len: 65_536,
+            })
+        );
+
+        let many_code_attrs = minimal_class(
+            vec![Method::with_code(
+                0x0009,
+                "m",
+                "()V",
+                CodeAttribute {
+                    max_stack: 0,
+                    max_locals: 0,
+                    code: vec![0xb1],
+                    exception_table: (),
+                    attributes: (0..65_536)
+                        .map(|_| Attribute::LineNumberTable(Vec::new()))
+                        .collect(),
+                },
+            )],
+            "Sample.java",
+        );
+        assert_eq!(
+            many_code_attrs.to_bytes(ConstantPool::new()),
+            Err(ClassfileError::TableTooLarge {
+                kind: TableKind::CodeAttributes,
+                len: 65_536,
+            })
+        );
+
+        let many_lines = minimal_class(
+            vec![Method::with_code(
+                0x0009,
+                "m",
+                "()V",
+                CodeAttribute::new(0, 0, vec![0xb1], vec![(0, 1); 65_536], None),
+            )],
+            "Sample.java",
+        );
+        assert_eq!(
+            many_lines.to_bytes(ConstantPool::new()),
+            Err(ClassfileError::TableTooLarge {
+                kind: TableKind::LineNumberTable,
+                len: 65_536,
+            })
+        );
+
+        let many_frames = minimal_class(
+            vec![Method::with_code(
+                0x0009,
+                "m",
+                "()V",
+                CodeAttribute::new(
+                    0,
+                    0,
+                    vec![0xb1],
+                    Vec::new(),
+                    Some(StackMapTable {
+                        locals_table: vec![vec![]],
+                        entry_locals: LocalsId(0),
+                        frames: (0..=u16::MAX)
+                            .map(|offset| StackFrame {
+                                offset,
+                                locals: LocalsId(0),
+                                stack: Vec::new(),
+                            })
+                            .collect(),
+                    }),
+                ),
+            )],
+            "Sample.java",
+        );
+        assert_eq!(
+            many_frames.to_bytes(ConstantPool::new()),
+            Err(ClassfileError::TableTooLarge {
+                kind: TableKind::StackMapFrames,
+                len: 65_536,
+            })
+        );
+
+        // Distinct empty entry_locals (LocalsId(0)) vs 65_536-entry frame locals (LocalsId(1))
+        // forces FrameShape::Full.
+        let many_locals = minimal_class(
+            vec![Method::with_code(
+                0x0009,
+                "m",
+                "()V",
+                CodeAttribute::new(
+                    0,
+                    0,
+                    vec![0xb1],
+                    Vec::new(),
+                    Some(StackMapTable {
+                        locals_table: vec![vec![], vec![VerificationType::Integer; 65_536]],
+                        entry_locals: LocalsId(0),
+                        frames: vec![StackFrame {
+                            offset: 0,
+                            locals: LocalsId(1),
+                            stack: Vec::new(),
+                        }],
+                    }),
+                ),
+            )],
+            "Sample.java",
+        );
+        assert_eq!(
+            many_locals.to_bytes(ConstantPool::new()),
+            Err(ClassfileError::TableTooLarge {
+                kind: TableKind::StackMapLocals,
+                len: 65_536,
+            })
+        );
+
+        let many_stack = minimal_class(
+            vec![Method::with_code(
+                0x0009,
+                "m",
+                "()V",
+                CodeAttribute::new(
+                    0,
+                    0,
+                    vec![0xb1],
+                    Vec::new(),
+                    Some(StackMapTable {
+                        locals_table: vec![vec![]],
+                        entry_locals: LocalsId(0),
+                        frames: vec![StackFrame {
+                            offset: 0,
+                            locals: LocalsId(0),
+                            stack: vec![VerificationType::Integer; 65_536],
+                        }],
+                    }),
+                ),
+            )],
+            "Sample.java",
+        );
+        assert_eq!(
+            many_stack.to_bytes(ConstantPool::new()),
+            Err(ClassfileError::TableTooLarge {
+                kind: TableKind::StackMapStack,
+                len: 65_536,
+            })
+        );
+
+        // Portable attribute-length boundary checks across all AttributeKind variants.
+        for kind in [
+            AttributeKind::Code,
+            AttributeKind::LineNumberTable,
+            AttributeKind::StackMapTable,
+            AttributeKind::SourceFile,
+        ] {
+            assert_eq!(checked_u32_len(kind, u32::MAX as usize), Ok(u32::MAX));
+            if let Ok(over) = usize::try_from(u64::from(u32::MAX) + 1) {
+                assert_eq!(
+                    checked_u32_len(kind, over),
+                    Err(ClassfileError::AttributeTooLarge { kind, len: over })
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "Code attribute must contain at least one instruction")]
+    fn code_attribute_new_panics_on_empty_code() {
+        let _ = CodeAttribute::new(0, 0, Vec::new(), Vec::new(), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "Code attribute must contain at least one instruction")]
+    fn to_bytes_panics_on_directly_constructed_empty_code() {
+        let cf = minimal_class(
+            vec![Method::with_code(
+                0x0009,
+                "m",
+                "()V",
+                CodeAttribute {
+                    max_stack: 0,
+                    max_locals: 0,
+                    code: Vec::new(),
+                    exception_table: (),
+                    attributes: Vec::new(),
+                },
+            )],
+            "Sample.java",
+        );
+        let _ = cf.to_bytes(ConstantPool::new());
+    }
+
+    #[test]
+    #[should_panic(expected = "StackMapTable must contain at least one frame")]
+    fn to_bytes_panics_on_directly_constructed_empty_stack_map() {
+        let cf = minimal_class(
+            vec![Method::with_code(
+                0x0009,
+                "m",
+                "()V",
+                CodeAttribute {
+                    max_stack: 0,
+                    max_locals: 0,
+                    code: vec![0xb1],
+                    exception_table: (),
+                    attributes: vec![Attribute::StackMapTable(StackMapTable {
+                        locals_table: vec![vec![]],
+                        entry_locals: LocalsId(0),
+                        frames: Vec::new(),
+                    })],
+                },
+            )],
+            "Sample.java",
+        );
+        let _ = cf.to_bytes(ConstantPool::new());
+    }
+
+    #[test]
+    #[should_panic(expected = "StackMapTable frame offsets must be strictly increasing")]
+    fn to_bytes_panics_on_duplicate_stack_map_offset() {
+        let cf = minimal_class(
+            vec![Method::with_code(
+                0x0009,
+                "m",
+                "()V",
+                CodeAttribute::new(
+                    0,
+                    0,
+                    vec![0xb1],
+                    Vec::new(),
+                    Some(StackMapTable {
+                        locals_table: vec![vec![]],
+                        entry_locals: LocalsId(0),
+                        frames: vec![
+                            StackFrame {
+                                offset: 5,
+                                locals: LocalsId(0),
+                                stack: Vec::new(),
+                            },
+                            StackFrame {
+                                offset: 5,
+                                locals: LocalsId(0),
+                                stack: Vec::new(),
+                            },
+                        ],
+                    }),
+                ),
+            )],
+            "Sample.java",
+        );
+        let _ = cf.to_bytes(ConstantPool::new());
+    }
+
+    #[test]
+    #[should_panic(expected = "StackMapTable frame offsets must be strictly increasing")]
+    fn to_bytes_panics_on_decreasing_stack_map_offset() {
+        let cf = minimal_class(
+            vec![Method::with_code(
+                0x0009,
+                "m",
+                "()V",
+                CodeAttribute::new(
+                    0,
+                    0,
+                    vec![0xb1],
+                    Vec::new(),
+                    Some(StackMapTable {
+                        locals_table: vec![vec![]],
+                        entry_locals: LocalsId(0),
+                        frames: vec![
+                            StackFrame {
+                                offset: 10,
+                                locals: LocalsId(0),
+                                stack: Vec::new(),
+                            },
+                            StackFrame {
+                                offset: 4,
+                                locals: LocalsId(0),
+                                stack: Vec::new(),
+                            },
+                        ],
+                    }),
+                ),
+            )],
+            "Sample.java",
+        );
+        let _ = cf.to_bytes(ConstantPool::new());
     }
 }

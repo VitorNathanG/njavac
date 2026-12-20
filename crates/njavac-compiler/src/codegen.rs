@@ -16,21 +16,56 @@ mod lowering;
 mod ops;
 mod stack;
 
+use std::fmt;
+
 use crate::ast::CompilationUnit;
-use crate::classfile::{ClassFile, ConstantPool};
-use crate::diagnostic::CompileResult;
+use crate::classfile::{ClassFile, ClassfileError, ConstantPool};
+use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::sema::Analysis;
+use crate::span::Span;
+
+/// Internal codegen failure convertible into `DiagnosticCode::CodegenError` at
+/// statement, method, or class boundaries where the source `Span` is known.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CodegenError {
+    MaxStackOverflow,
+    Classfile(ClassfileError),
+}
+
+impl From<ClassfileError> for CodegenError {
+    fn from(err: ClassfileError) -> Self {
+        Self::Classfile(err)
+    }
+}
+
+impl fmt::Display for CodegenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MaxStackOverflow => write!(f, "operand stack depth exceeds 65535 words"),
+            Self::Classfile(err) => err.fmt(f),
+        }
+    }
+}
+
+impl CodegenError {
+    fn into_diagnostic(self, span: Span) -> Diagnostic {
+        Diagnostic::codegen(span, self.to_string())
+    }
+}
 
 /// A complete class-file plan plus the constant pool built while lowering
 /// bytecode. Serialization completes structural interning and class-file layout.
 pub struct ClassPlan {
+    class_span: Span,
     class_file: ClassFile,
     constant_pool: ConstantPool,
 }
 
 impl ClassPlan {
-    pub fn to_bytes(self) -> Vec<u8> {
-        self.class_file.to_bytes(self.constant_pool)
+    pub fn to_bytes(self) -> CompileResult<Vec<u8>> {
+        self.class_file
+            .to_bytes(self.constant_pool)
+            .map_err(|err| CodegenError::Classfile(err).into_diagnostic(self.class_span))
     }
 }
 
@@ -58,9 +93,10 @@ pub fn plan(
         &mut cp,
         analysis.default_constructor(),
         class.line,
-    ));
+        class.name_span,
+    )?);
     for (m, info) in class.methods.iter().zip(&analysis.methods) {
-        methods.push(lowering::gen_method(&mut cp, m, info, &unit.exprs));
+        methods.push(lowering::gen_method(&mut cp, m, info, &unit.exprs)?);
     }
 
     let class_file = ClassFile::new(
@@ -71,6 +107,7 @@ pub fn plan(
         source_file,
     );
     Ok(ClassPlan {
+        class_span: class.name_span,
         class_file,
         constant_pool: cp,
     })
@@ -82,7 +119,7 @@ pub fn generate(
     analysis: &Analysis,
     source_file: &str,
 ) -> CompileResult<Vec<u8>> {
-    Ok(plan(unit, analysis, source_file)?.to_bytes())
+    plan(unit, analysis, source_file)?.to_bytes()
 }
 
 #[cfg(test)]
@@ -251,5 +288,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn codegen_error_and_class_plan_map_limits_to_njc0001_with_exact_spans() {
+        use crate::diagnostic::{DiagnosticCode, ErrorKind};
+        use crate::span::Span;
+
+        let span = Span::new(10, 20);
+        let stack_diag = super::CodegenError::MaxStackOverflow.into_diagnostic(span);
+        assert_eq!(stack_diag.code, DiagnosticCode::CodegenError);
+        assert_eq!(stack_diag.kind(), ErrorKind::SyntaxError);
+        assert_eq!(stack_diag.span, span);
+        assert_eq!(
+            stack_diag.message,
+            "operand stack depth exceeds 65535 words"
+        );
+
+        let source = "public class Overflow { public static void main(String[] args) {} }";
+        let tokens = crate::lexer::lex(source).unwrap();
+        let unit = crate::parser::parse(tokens).unwrap();
+        let analysis = crate::sema::analyze(&unit).unwrap();
+        let mut class_plan = plan(&unit, &analysis, "Overflow.java").unwrap();
+        let mut val = 0i32;
+        while class_plan.constant_pool.count() < u16::MAX {
+            class_plan.constant_pool.integer(val).unwrap();
+            val += 1;
+        }
+        let err = class_plan.to_bytes().unwrap_err();
+        assert_eq!(err.code, DiagnosticCode::CodegenError);
+        assert_eq!(err.kind(), ErrorKind::SyntaxError);
+        assert_eq!(err.span, unit.class.name_span);
+        assert_eq!(err.message, "constant pool count exceeds 65535");
     }
 }

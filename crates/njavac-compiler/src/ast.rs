@@ -44,7 +44,7 @@ pub struct Class {
     /// `extends` clause inherit `java/lang/Object`.
     pub super_class: String,
     /// Source line of the class declaration (used for the `<init>` line entry).
-    pub line: u16,
+    pub line: u32,
     pub methods: Vec<Method>,
 }
 
@@ -59,7 +59,7 @@ pub struct Method {
     pub params: Vec<Param>,
     pub body: Vec<Stmt>,
     /// Source line of the method's closing brace (target of the trailing return).
-    pub close_line: u16,
+    pub close_line: u32,
 }
 
 /// One formal parameter: a name and its type.
@@ -215,7 +215,7 @@ impl From<PrimitiveType> for Type {
 #[derive(Debug)]
 pub struct Stmt {
     pub span: Span,
-    pub line: u16,
+    pub line: u32,
     pub kind: StmtKind,
 }
 

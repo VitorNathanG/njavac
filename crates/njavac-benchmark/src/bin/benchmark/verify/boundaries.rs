@@ -22,8 +22,7 @@ struct BoundaryCase {
 }
 
 /// Compile and verify generated boundary programs (both `javac`-matched and
-/// JLS-first candidate-only cases) under the persistent JVM observer with
-/// `-Xverify:all`.
+/// candidate-only cases) under the persistent JVM observer with `-Xverify:all`.
 pub(crate) fn verify_boundaries(cfg: &Config) -> Result<(), String> {
     let java = cfg
         .java
@@ -81,7 +80,7 @@ pub(crate) fn verify_boundaries(cfg: &Config) -> Result<(), String> {
                 if let Some(detail) = observation_problem("candidate", &obs) {
                     return Err(format!("{}: {detail}", case.class_name));
                 }
-                (obs, "JLS-first verifier and behavior match")
+                (obs, "candidate-only verifier and behavior match")
             }
         };
         if obs.termination != Termination::Returned {
@@ -133,8 +132,12 @@ fn boundary_cases() -> Vec<BoundaryCase> {
         long_conditional_narrow(),
         long_conditional_fat(),
         long_goto_fat(),
+        localized_relax_branches(),
+        live_stack_widened_conditional(),
         near_limit_modified_utf8(),
-        near_limit_source_line(),
+        ascii_string_65535(),
+        over_65535_source_lines(),
+        all_over_65535_source_lines(),
         near_limit_code_length(),
         jls_first_const_folding(),
     ]
@@ -222,6 +225,68 @@ fn long_goto_fat() -> BoundaryCase {
     }
 }
 
+fn localized_relax_branches() -> BoundaryCase {
+    // Declare `v1` in narrow slot 1 before the 127 wide-slot padding `long`s so
+    // each short `if` encodes in 7 bytes narrow (61,846 bytes total <= 65,535),
+    // whereas global fat expansion (as in `javac 25.0.2`) requires 81,846 bytes.
+    let mut source = String::with_capacity(140_000);
+    source.push_str(
+        "public class LocalizedRelaxBranches {\n    public static void main(String[] args) {\n        int v1 = 1;\n",
+    );
+    for idx in 0..127 {
+        let _ = writeln!(source, "        long p{idx:03};");
+    }
+    source.push_str("        int x = -1;\n        if (x > 0) {\n");
+    write_wide_adds(&mut source, 2_600);
+    source.push_str("        }\n");
+    for _ in 0..2_000 {
+        source.push_str("        if (v1 > 0) { v1++; }\n");
+    }
+    for _ in 0..2_000 {
+        source.push_str("        if (v1 < 0) { v1--; }\n");
+    }
+    source.push_str("        System.out.println(v1);\n        System.out.println(x);\n    }\n}\n");
+    BoundaryCase {
+        class_name: "LocalizedRelaxBranches",
+        oracle: BoundaryOracle::CandidateOnly,
+        source,
+        expected_code_len: Some(60_000..=65_535),
+        expected_stdout: b"2001\n-1\n".to_vec(),
+    }
+}
+
+fn write_balanced_and(out: &mut String, count: usize, start_idx: usize) {
+    if count == 1 {
+        if start_idx.is_multiple_of(2) {
+            out.push_str("x > 0");
+        } else {
+            out.push_str("x != 0");
+        }
+        return;
+    }
+    let left = count / 2;
+    out.push('(');
+    write_balanced_and(out, left, start_idx);
+    out.push_str(" && ");
+    write_balanced_and(out, count - left, start_idx + left);
+    out.push(')');
+}
+
+fn live_stack_widened_conditional() -> BoundaryCase {
+    let mut source = String::with_capacity(72_000);
+    write_wide_slot_preamble(&mut source, "LiveStackWidenedConditional", 1, None);
+    source.push_str("        System.out.println(");
+    write_balanced_and(&mut source, 4_700, 0);
+    source.push_str(");\n    }\n}\n");
+    BoundaryCase {
+        class_name: "LiveStackWidenedConditional",
+        oracle: BoundaryOracle::JavacMatch,
+        source,
+        expected_code_len: Some(32_900..=33_500),
+        expected_stdout: b"true\n".to_vec(),
+    }
+}
+
 fn near_limit_modified_utf8() -> BoundaryCase {
     const UNITS: usize = 8_191;
     const TAIL_A: usize = 7;
@@ -253,17 +318,53 @@ fn near_limit_modified_utf8() -> BoundaryCase {
     }
 }
 
-fn near_limit_source_line() -> BoundaryCase {
+fn ascii_string_65535() -> BoundaryCase {
+    let literal = "a".repeat(65_535);
+    let mut expected_stdout = Vec::with_capacity(65_536);
+    expected_stdout.extend_from_slice(literal.as_bytes());
+    expected_stdout.push(b'\n');
+    let source = format!(
+        "public class AsciiString65535 {{\n    public static void main(String[] args) {{\n        System.out.println(\"{literal}\");\n    }}\n}}\n"
+    );
+    BoundaryCase {
+        class_name: "AsciiString65535",
+        oracle: BoundaryOracle::CandidateOnly,
+        source,
+        expected_code_len: None,
+        expected_stdout,
+    }
+}
+
+fn over_65535_source_lines() -> BoundaryCase {
     let mut source = String::with_capacity(66_000);
     source.push_str(
-        "public class NearLimitSourceLine {\n    public static void main(String[] args) {\n",
+        "public class Over65535SourceLines {\n    public static void main(String[] args) {\n        System.out.println(1);\n",
     );
-    for _ in 0..65_532 {
+    for _ in 0..65_531 {
         source.push('\n');
     }
-    source.push_str("        System.out.println(1); } }");
+    source.push_str(
+        "        System.out.println(2);\n        System.out.println(3);\n        System.out.println(4);\n    }\n}\n",
+    );
     BoundaryCase {
-        class_name: "NearLimitSourceLine",
+        class_name: "Over65535SourceLines",
+        oracle: BoundaryOracle::JavacMatch,
+        source,
+        expected_code_len: None,
+        expected_stdout: b"1\n2\n3\n4\n".to_vec(),
+    }
+}
+
+fn all_over_65535_source_lines() -> BoundaryCase {
+    let mut source = String::with_capacity(66_000);
+    for _ in 0..65_535 {
+        source.push('\n');
+    }
+    source.push_str(
+        "public class AllOver65535SourceLines {\n    public static void main(String[] args) {\n        System.out.println(1);\n    }\n}\n",
+    );
+    BoundaryCase {
+        class_name: "AllOver65535SourceLines",
         oracle: BoundaryOracle::JavacMatch,
         source,
         expected_code_len: None,
@@ -372,7 +473,7 @@ mod tests {
         this_class: String,
         utf8s: Vec<Option<&'a [u8]>>,
         main_code: &'a [u8],
-        main_lines: Vec<(u16, u16)>,
+        main_lines: Option<Vec<(u16, u16)>>,
         main_frames: Vec<DecodedFrame>,
     }
 
@@ -395,25 +496,33 @@ mod tests {
         let main_code = &bytes[main.code_offset..main.after_code_offset];
 
         let attrs = parse_main_code_attrs(bytes, &main)?;
-        let mut main_lines = Vec::new();
-        let mut main_frames = Vec::new();
+        let mut main_lines: Option<Vec<(u16, u16)>> = None;
+        let mut main_frames: Option<Vec<DecodedFrame>> = None;
         for sub in attrs.sub_attrs {
             let sub_slice = &bytes[sub.payload_start..sub.payload_end];
             match sub.name {
                 Some(b"LineNumberTable") => {
+                    if main_lines.is_some() {
+                        return Err("duplicate LineNumberTable in main Code".to_string());
+                    }
                     let mut lpos = 0usize;
                     let count = usize::from(read_u16(sub_slice, &mut lpos)?);
+                    let mut entries = Vec::with_capacity(count);
                     for _ in 0..count {
                         let start_pc = read_u16(sub_slice, &mut lpos)?;
                         let line = read_u16(sub_slice, &mut lpos)?;
-                        main_lines.push((start_pc, line));
+                        entries.push((start_pc, line));
                     }
                     if lpos != sub_slice.len() {
                         return Err("trailing bytes in LineNumberTable".to_string());
                     }
+                    main_lines = Some(entries);
                 }
                 Some(b"StackMapTable") => {
-                    main_frames = decode_stack_map(sub_slice, &class_name_at)?;
+                    if main_frames.is_some() {
+                        return Err("duplicate StackMapTable in main Code".to_string());
+                    }
+                    main_frames = Some(decode_stack_map(sub_slice, &class_name_at)?);
                 }
                 _ => {}
             }
@@ -424,7 +533,7 @@ mod tests {
             utf8s: main.utf8s,
             main_code,
             main_lines,
-            main_frames,
+            main_frames: main_frames.unwrap_or_default(),
         })
     }
 
@@ -553,15 +662,16 @@ mod tests {
     #[test]
     fn boundary_cases_compile_deterministically_with_expected_bytecode_and_metadata() {
         let cases = boundary_cases();
-        assert_eq!(cases.len(), 8);
+        assert_eq!(cases.len(), 12);
         assert_eq!(cases[0].class_name, "$Probe$0");
         assert_eq!(cases[0].oracle, BoundaryOracle::JavacMatch);
 
         for case in &cases {
-            let expected_oracle = if case.class_name == "JlsFirstConstFolding" {
-                BoundaryOracle::CandidateOnly
-            } else {
-                BoundaryOracle::JavacMatch
+            let expected_oracle = match case.class_name {
+                "JlsFirstConstFolding" | "AsciiString65535" | "LocalizedRelaxBranches" => {
+                    BoundaryOracle::CandidateOnly
+                }
+                _ => BoundaryOracle::JavacMatch,
             };
             assert_eq!(
                 case.oracle, expected_oracle,
@@ -605,65 +715,150 @@ mod tests {
                     );
                 }
                 "LongConditionalFat" => {
-                    assert!(
-                        insns.iter().any(|insn| insn.opcode == 0xc8),
-                        "LongConditionalFat missing GOTO_W"
-                    );
-                    assert!(
-                        insns.iter().any(|insn| insn.opcode == 0x9f),
-                        "LongConditionalFat missing IF_ICMPEQ for fat v1 == 6 negation"
-                    );
-                    let mut live_stack_fat_prints = 0usize;
-                    for window in insns.windows(5) {
-                        let cond = &window[0];
-                        let goto_false = &window[1];
-                        let push_true = &window[2];
-                        let goto_end = &window[3];
-                        let push_false = &window[4];
-                        if (0x99..=0xa6).contains(&cond.opcode)
-                            && cond.branch_i16 == Some(8)
-                            && goto_false.opcode == 0xc8
-                            && push_true.pc == cond.pc + 8
-                            && push_true.opcode == 0x04
-                            && goto_end.opcode == 0xc8
-                            && push_false.pc == cond.pc + 14
-                            && push_false.opcode == 0x03
-                        {
-                            let expected_stack =
-                                vec![VType::Object("java/io/PrintStream".to_string())];
-                            let has_frame = decoded.main_frames.iter().any(|frame| {
-                                frame.pc == cond.pc + 8 && frame.stack == expected_stack
-                            });
-                            assert!(
-                                has_frame,
-                                "missing PrintStream fallthrough StackMapTable frame at pc {}",
-                                cond.pc + 8
-                            );
-                            live_stack_fat_prints += 1;
-                        }
-                    }
+                    let goto_ws: Vec<_> = insns
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, insn)| insn.opcode == 0xc8)
+                        .collect();
                     assert_eq!(
-                        live_stack_fat_prints, 3,
-                        "expected all three live-stack fat boolean prints"
+                        goto_ws.len(),
+                        1,
+                        "LongConditionalFat should widen only the single >32 KB if"
                     );
+                    let (goto_idx, goto_insn) = goto_ws[0];
+                    let cond = &insns[goto_idx - 1];
+                    assert_eq!(cond.opcode, 0x9d, "expected inverted IFGT before GOTO_W");
+                    assert_eq!(cond.branch_i16, Some(8));
+                    let target_pc =
+                        usize::try_from(goto_insn.pc as i32 + goto_insn.branch_i32.unwrap())
+                            .unwrap();
+                    assert!(
+                        decoded
+                            .main_frames
+                            .iter()
+                            .any(|f| f.pc == cond.pc + 8 && f.stack.is_empty()),
+                        "missing empty-stack fallthrough frame at {}",
+                        cond.pc + 8
+                    );
+                    assert!(
+                        decoded
+                            .main_frames
+                            .iter()
+                            .any(|f| f.pc == target_pc && f.stack.is_empty()),
+                        "missing long if end_label frame at {target_pc}"
+                    );
+                    assert!(
+                        insns.iter().any(|insn| insn.opcode == 0xa0),
+                        "LongConditionalFat missing narrow IF_ICMPNE for v1 == 6"
+                    );
+                    assert_eq!(decoded.main_frames.len(), 9);
                 }
                 "LongGotoFat" => {
-                    let has_unconditional_long_goto =
-                        insns.iter().enumerate().any(|(idx, insn)| {
-                            if insn.opcode != 0xc8
-                                || insn.branch_i32.is_none_or(|off| off <= 32_767)
-                            {
-                                return false;
-                            }
-                            let preceded_by_cond_plus_8 = idx > 0
-                                && (0x99..=0xa6).contains(&insns[idx - 1].opcode)
-                                && insns[idx - 1].branch_i16 == Some(8);
-                            !preceded_by_cond_plus_8
-                        });
-                    assert!(
-                        has_unconditional_long_goto,
-                        "LongGotoFat missing unconditional GOTO_W with offset > 32,767"
+                    let goto_ws: Vec<_> = insns
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, insn)| insn.opcode == 0xc8)
+                        .collect();
+                    assert_eq!(
+                        goto_ws.len(),
+                        1,
+                        "LongGotoFat should emit exactly one GOTO_W"
                     );
+                    let (idx, insn) = goto_ws[0];
+                    assert!(insn.branch_i32.is_some_and(|off| off > 32_767));
+                    let target_pc =
+                        usize::try_from(insn.pc as i32 + insn.branch_i32.unwrap()).unwrap();
+                    let preceded_by_cond_plus_8 = idx > 0
+                        && (0x99..=0xa6).contains(&insns[idx - 1].opcode)
+                        && insns[idx - 1].branch_i16 == Some(8);
+                    assert!(
+                        !preceded_by_cond_plus_8,
+                        "LongGotoFat GOTO_W should be unconditional"
+                    );
+                    assert!(
+                        decoded
+                            .main_frames
+                            .iter()
+                            .any(|f| f.pc == target_pc && f.stack.is_empty()),
+                        "LongGotoFat missing empty-stack frame at GOTO_W target {target_pc}"
+                    );
+                    assert_eq!(decoded.main_frames.len(), 2);
+                }
+                "LocalizedRelaxBranches" => {
+                    assert_eq!(decoded.main_code.len(), 61_846);
+                    let goto_ws: Vec<_> = insns
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, insn)| insn.opcode == 0xc8)
+                        .collect();
+                    assert_eq!(goto_ws.len(), 1);
+                    let (goto_idx, goto_insn) = goto_ws[0];
+                    let cond = &insns[goto_idx - 1];
+                    assert_eq!(cond.opcode, 0x9d);
+                    assert_eq!(cond.branch_i16, Some(8));
+                    let target_pc =
+                        usize::try_from(goto_insn.pc as i32 + goto_insn.branch_i32.unwrap())
+                            .unwrap();
+                    assert!(
+                        decoded
+                            .main_frames
+                            .iter()
+                            .any(|f| f.pc == cond.pc + 8 && f.stack.is_empty()),
+                        "missing empty-stack widened fallthrough frame"
+                    );
+                    assert!(
+                        decoded
+                            .main_frames
+                            .iter()
+                            .any(|f| f.pc == target_pc && f.stack.is_empty()),
+                        "missing empty-stack long if end_label frame"
+                    );
+                    assert_eq!(decoded.main_frames.len(), 4_002);
+                }
+                "LiveStackWidenedConditional" => {
+                    assert_eq!(decoded.main_code.len(), 33_012);
+                    let expected_stack = vec![VType::Object("java/io/PrintStream".to_string())];
+                    let false_label_pc = insns
+                        .iter()
+                        .find(|insn| insn.opcode == 0x03) // sole ICONST_0
+                        .expect("missing false_label ICONST_0")
+                        .pc;
+                    let goto_ws: Vec<_> = insns
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, insn)| insn.opcode == 0xc8)
+                        .collect();
+                    assert_eq!(goto_ws.len(), 19);
+                    for (idx, &(goto_idx, goto_insn)) in goto_ws.iter().enumerate() {
+                        let cond = &insns[goto_idx - 1];
+                        assert_eq!(cond.opcode, if idx.is_multiple_of(2) { 0x9d } else { 0x9a });
+                        assert_eq!(cond.branch_i16, Some(8));
+                        let target_pc =
+                            usize::try_from(goto_insn.pc as i32 + goto_insn.branch_i32.unwrap())
+                                .unwrap();
+                        assert_eq!(target_pc, false_label_pc);
+                        assert!(
+                            decoded
+                                .main_frames
+                                .iter()
+                                .any(|f| f.pc == cond.pc + 8 && f.stack == expected_stack),
+                            "missing PrintStream fallthrough frame at {}",
+                            cond.pc + 8
+                        );
+                    }
+                    let narrow_to_false: Vec<_> = insns
+                        .iter()
+                        .filter(|insn| {
+                            (0x99..=0xa6).contains(&insn.opcode)
+                                && insn.branch_i16.is_some_and(|off| {
+                                    usize::try_from(insn.pc as i32 + i32::from(off)).ok()
+                                        == Some(false_label_pc)
+                                })
+                        })
+                        .collect();
+                    assert_eq!(narrow_to_false.len(), 4_681);
+                    assert_eq!(narrow_to_false[0].branch_i16, Some(32_767));
+                    assert_eq!(decoded.main_frames.len(), 21);
                 }
                 "NearLimitModifiedUtf8" => {
                     let mut expected_mutf8 = Vec::with_capacity(65_535);
@@ -679,12 +874,32 @@ mod tests {
                     );
                     assert_eq!(case.expected_stdout.len(), 57_345);
                 }
-                "NearLimitSourceLine" => {
-                    assert_eq!(case.source.bytes().filter(|&b| b == b'\n').count(), 65_534);
-                    assert!(!case.source.ends_with('\n'));
+                "AsciiString65535" => {
+                    let expected_ascii = vec![b'a'; 65_535];
                     assert!(
-                        decoded.main_lines.iter().any(|&(_, line)| line == 65_535),
-                        "NearLimitSourceLine missing LineNumberTable entry at line 65,535"
+                        decoded.utf8s.contains(&Some(expected_ascii.as_slice())),
+                        "AsciiString65535 missing exact 65,535-byte ASCII CONSTANT_Utf8 entry"
+                    );
+                    assert_eq!(case.expected_stdout.len(), 65_536);
+                }
+                "Over65535SourceLines" => {
+                    let lines = decoded
+                        .main_lines
+                        .as_ref()
+                        .expect("Over65535SourceLines missing LineNumberTable");
+                    assert_eq!(lines.as_slice(), &[(0, 3), (7, 65_535)]);
+                    assert_eq!(case.source.bytes().filter(|&b| b == b'\n').count(), 65_539);
+                }
+                "AllOver65535SourceLines" => {
+                    assert!(case.source.starts_with(&"\n".repeat(65_535)));
+                    assert_eq!(case.source.as_bytes()[65_535], b'p');
+                    assert!(
+                        decoded.main_lines.is_none(),
+                        "AllOver65535SourceLines should omit LineNumberTable"
+                    );
+                    assert!(
+                        !decoded.utf8s.contains(&Some(b"LineNumberTable".as_slice())),
+                        "AllOver65535SourceLines should not intern LineNumberTable"
                     );
                 }
                 "NearLimitCodeLength" => {}

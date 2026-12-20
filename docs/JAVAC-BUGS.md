@@ -130,7 +130,7 @@ public class Ascii65534Plus1 {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: both fail with `error: constant string too long` (exit `1`), as does a 65,535-`a` text block. Controls with 65,534 ASCII `a` characters and 65,535-byte multi-byte Modified UTF-8 strings (21,845 U+4E00 chars or 32,767 `\u0000` plus `"a"`) compile, emit `CONSTANT_Utf8_info` with `length = 65535`, and run cleanly; 65,536-byte Modified UTF-8 fails with `error: UTF8 representation for string ... is too long for the constant pool`.
 - Required `njavac` behavior: enforce the exact 65,535 Modified UTF-8 byte boundary (accept 65,535-byte ASCII constant strings, concatenations, and text blocks; reject 65,536 bytes or more).
-- Current `njavac` status: affects Fallible Classfile Limits; `String` Concatenation; Lexical, Platform, Multi-Error Recovery, and `javac` CLI Completeness in [Roadmap](ROADMAP.md) (already framed in bytes in [Language Support](LANGUAGE-SUPPORT.md)).
+- Current `njavac` status: 65,535-byte ASCII constant string literals are implemented and verified in `njavac` (accepting 65,535 Modified UTF-8 bytes and rejecting 65,536+ bytes with `NJC0001`, verified by classfile/compiler unit tests and live `-Xverify:all` boundary checks); constant string concatenations and text blocks inherit `classfile`'s 65,535-byte Modified UTF-8 limit when `String` Concatenation and Lexical, Platform, Multi-Error Recovery, and `javac` CLI Completeness land in [Roadmap](ROADMAP.md).
 
 ### Constant Expressions and Conversions
 

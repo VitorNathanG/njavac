@@ -4,9 +4,11 @@ mod emit;
 
 use crate::ast::{ExprArena, Method, Type};
 use crate::classfile::{CodeAttribute, ConstantPool, Method as CfMethod};
+use crate::diagnostic::CompileResult;
 use crate::sema::{FrameLocalsId, InvocationKind, MethodInfo, ResolvedInvocation};
 use crate::span::Span;
 
+use super::CodegenError;
 use super::assembler::Emitter;
 use super::instruction::*;
 use super::stack::StackValue;
@@ -15,30 +17,39 @@ use super::stack::StackValue;
 pub(super) fn gen_init(
     cp: &mut ConstantPool,
     invocation: &ResolvedInvocation,
-    class_line: u16,
-) -> CfMethod {
+    class_line: u32,
+    class_span: Span,
+) -> CompileResult<CfMethod> {
+    gen_init_inner(cp, invocation, class_line).map_err(|err| err.into_diagnostic(class_span))
+}
+
+fn gen_init_inner(
+    cp: &mut ConstantPool,
+    invocation: &ResolvedInvocation,
+    class_line: u32,
+) -> Result<CfMethod, CodegenError> {
     let mut emitter = Emitter::new();
-    emitter.set_pending_line(Some(class_line));
+    emitter.set_pending_line(class_line);
     emitter.emit(Emission::push(
         Instruction::Simple(ALOAD_0),
         StackValue::UninitializedThis,
-    ));
+    ))?;
     let init_ref = cp.methodref(
         invocation.owner(),
         invocation.member(),
         invocation.descriptor(),
-    );
+    )?;
     emitter.emit(Emission::invoke(
         invocation_opcode(invocation.kind()),
         init_ref,
         StackValue::UninitializedThis,
         invocation.parameter_types().next().map(stack_value),
         stack_value_or_void(invocation.return_type()),
-    ));
-    emitter.emit(Instruction::Simple(RETURN));
-    let assembled = emitter.finish_straight_line();
+    ))?;
+    emitter.emit(Instruction::Simple(RETURN))?;
+    let assembled = emitter.finish_straight_line()?;
 
-    CfMethod::with_code(
+    Ok(CfMethod::with_code(
         0x0001, // ACC_PUBLIC
         "<init>",
         "()V",
@@ -49,7 +60,7 @@ pub(super) fn gen_init(
             assembled.line_numbers,
             assembled.stack_map,
         ),
-    )
+    ))
 }
 
 fn invocation_opcode(kind: InvocationKind) -> u8 {
@@ -73,7 +84,7 @@ pub(super) fn gen_method(
     method: &Method,
     info: &MethodInfo,
     exprs: &ExprArena,
-) -> CfMethod {
+) -> CompileResult<CfMethod> {
     let mut g = Gen {
         cp,
         info,
@@ -83,17 +94,19 @@ pub(super) fn gen_method(
     };
 
     for stmt in &method.body {
-        g.gen_stmt(stmt);
+        g.gen_stmt(stmt)?;
     }
 
     // Every void method ends with an appended `return`, mapped to the closing brace.
     g.mark_line(method.close_line);
-    g.emit_op(RETURN);
+    g.emit_op(RETURN)
+        .map_err(|err| err.into_diagnostic(method.name_span))?;
     let assembled = g
         .emitter
-        .finish(info.frame_locals_table(), info.entry_frame_locals_id());
+        .finish(info.frame_locals_table(), info.entry_frame_locals_id())
+        .map_err(|err| CodegenError::from(err).into_diagnostic(method.name_span))?;
 
-    CfMethod::with_code(
+    Ok(CfMethod::with_code(
         0x0009, // ACC_PUBLIC | ACC_STATIC
         method.name.clone(),
         descriptor_of(method),
@@ -104,7 +117,7 @@ pub(super) fn gen_method(
             assembled.line_numbers,
             assembled.stack_map,
         ),
-    )
+    ))
 }
 
 /// Build the JVM method descriptor from the parsed signature.
@@ -130,14 +143,16 @@ struct Gen<'a> {
 }
 
 impl<'a> Gen<'a> {
-    /// Replace the source line waiting to attach to the next emitted instruction.
-    fn mark_line(&mut self, line: u16) {
-        self.emitter.set_pending_line(Some(line));
+    /// Replace the pending `LineNumberTable` line for the next emitted
+    /// instruction; lines above 65,535 clear the pending line.
+    fn mark_line(&mut self, line: u32) {
+        self.emitter.set_pending_line(line);
     }
 
     /// Emit one fixed, operand-free instruction through the physical chokepoint.
-    fn emit_op(&mut self, opcode: u8) {
-        self.emitter.emit(Instruction::Simple(opcode));
+    fn emit_op(&mut self, opcode: u8) -> Result<(), CodegenError> {
+        self.emitter.emit(Instruction::Simple(opcode))?;
+        Ok(())
     }
 
     /// Reserve a fresh, not-yet-placed label.
@@ -152,9 +167,10 @@ impl<'a> Gen<'a> {
     }
 
     /// Emit a branch whose target remains symbolic until final layout.
-    fn emit_branch_op(&mut self, opcode: u8, label: Label) {
+    fn emit_branch_op(&mut self, opcode: u8, label: Label) -> Result<(), CodegenError> {
         self.emitter
-            .emit_branch(opcode, label, self.semantic_locals);
+            .emit_branch(opcode, label, self.semantic_locals)?;
+        Ok(())
     }
 
     fn install_stmt_entry(&mut self, span: Span) {

@@ -5,7 +5,7 @@ use crate::span::Span;
 pub struct Token {
     pub kind: TokenKind,
     /// 1-based source line where the token begins.
-    pub line: u16,
+    pub line: u32,
     /// Half-open byte range in the original source text.
     pub span: Span,
 }

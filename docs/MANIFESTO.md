@@ -57,11 +57,12 @@ Each input file is currently compiled independently with no cross-file resolutio
 | `NJL0001` | `LexicalError` | `SyntaxError` | Lexical, comment, escape, or literal error |
 | `NJP0001` | `ParseError` | `SyntaxError` | Grammar or token error |
 | `NJS0001` | `SemanticError` | `SyntaxError` | Invalid type, name, assignment, or definite-assignment use |
+| `NJC0001` | `CodegenError` | `SyntaxError` | Permanent JVMS class-file or code-generation hard limit exceeded |
 | `NJP1001` | `UnsupportedSyntax` | `Unsupported` | Recognized out-of-subset statement or syntax form |
 | `NJS1001` | `UnsupportedSemantic` | `Unsupported` | Parsed Java shape not modeled by semantic analysis |
 | `NJC1001` | `UnsupportedCodegen` | `Unsupported` | Attributed shape refused by the current backend |
 
-Diagnostics are rendered with byte-based column and caret positions. Internal contradictions and checked backend limits (`code_length`, `max_stack`, modified UTF-8) panic; unchecked `u16` counters (constant-pool slots and source lines) wrap in release builds or panic in debug builds, and unchecked `as u16`/`as u32` casts in the class-file writer silently truncate table counts and attribute lengths rather than returning a structured diagnostic.
+Diagnostics are rendered with byte-based column and caret positions. Crossing permanent JVMS hard limits (`code_length`, `constant_pool_count`, Modified UTF-8 length, `max_stack`, `max_locals`, table counts, and attribute lengths) returns a structured `NJC0001` diagnostic rather than panicking, wrapping, or truncating silently; internal compiler contradictions remain panics.
 
 ## Verification Model
 
