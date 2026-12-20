@@ -1,16 +1,19 @@
 public class RtCmp13 {
     public static void main(String[] args) {
-        char c = 'z';
+        char c = 65535;
         c++;
+        System.out.println((int) c);
         --c;
-        byte b = 5;
+        System.out.println((int) c);
+        byte b = 127;
         b++;
-        --b;
-        short s = 200;
-        s++;
-        --s;
-        System.out.println(c);
         System.out.println(b);
+        --b;
+        System.out.println(b);
+        short s = 32767;
+        s++;
+        System.out.println(s);
+        --s;
         System.out.println(s);
     }
 }

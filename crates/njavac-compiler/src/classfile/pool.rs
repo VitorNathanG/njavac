@@ -215,7 +215,7 @@ impl ConstantPool {
 }
 
 #[cfg(test)]
-pub(super) use tests::{DecodedEntry, DecodedPool};
+pub(crate) use tests::{DecodedEntry, DecodedPool};
 
 #[cfg(test)]
 mod tests {

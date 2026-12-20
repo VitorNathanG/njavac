@@ -2,12 +2,13 @@
 
 //! Persistent JVM observer for comparing reference and candidate class behavior.
 //!
-//! The observer launches `tools/FuzzObserve.java` once and exchanges opcode-tagged
+//! The observer launches `tools/Observe.java` once and exchanges opcode-tagged
 //! framed requests over stdin/stdout (`OP_OBSERVE_PAIR` for a reference/candidate
 //! pair, or `OP_OBSERVE_CANDIDATE` when retrying a candidate after a reference
 //! timeout). Candidate classes undergo structural and bytecode verification via
 //! `java.lang.classfile` before loading in fresh class loaders.
 
+use std::ffi::OsString;
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -369,9 +370,14 @@ fn validate_pair(pair: &ObservationPair) -> std::io::Result<()> {
 }
 
 pub fn observer_src_path() -> PathBuf {
-    std::env::var("FUZZ_OBSERVER")
+    resolve_observer_src_path(std::env::var_os("NJAVAC_OBSERVER"))
+}
+
+fn resolve_observer_src_path(override_path: Option<OsString>) -> PathBuf {
+    override_path
+        .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("tools/FuzzObserve.java"))
+        .unwrap_or_else(|| PathBuf::from("tools/Observe.java"))
 }
 
 #[cfg(test)]
@@ -469,5 +475,21 @@ mod tests {
             candidate: truncated,
         };
         assert!(!pair.is_conclusive_match());
+    }
+
+    #[test]
+    fn observer_src_path_honors_nonempty_override_and_defaults_to_observe_java() {
+        assert_eq!(
+            resolve_observer_src_path(None),
+            PathBuf::from("tools/Observe.java")
+        );
+        assert_eq!(
+            resolve_observer_src_path(Some(OsString::new())),
+            PathBuf::from("tools/Observe.java")
+        );
+        assert_eq!(
+            resolve_observer_src_path(Some(OsString::from("/opt/njavac/tools/Observe.java"))),
+            PathBuf::from("/opt/njavac/tools/Observe.java")
+        );
     }
 }

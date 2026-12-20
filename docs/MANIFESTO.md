@@ -18,10 +18,9 @@ For every valid Java 25 program inside [Language Support](LANGUAGE-SUPPORT.md), 
 The workspace keeps an acyclic crate graph under `crates/`:
 
 - `njavac-compiler`: self-contained compiler library (`lexer -> parser -> ast -> sema -> codegen -> classfile`).
-- `njavac-observe`: persistent JVM execution observer protocol and worker driver (`tools/FuzzObserve.java`), including JDK 25 `java.lang.classfile` structural verification on candidate classes.
+- `njavac-observe`: persistent JVM execution observer protocol and worker driver (`tools/Observe.java`), including JDK 25 `java.lang.classfile` structural verification on candidate classes.
 - `njavac`: stable library facade and CLI binary (`njavac-compiler`).
-- `njavac-fuzz`: differential fuzzer and semantic obligation runner (`njavac`, `njavac-observe`).
-- `njavac-benchmark`: fixture correctness runner and isolated performance/allocation harness (`njavac`, `njavac-compiler`, `njavac-observe`).
+- `njavac-benchmark`: fixture correctness runner, observer and boundary verification modes, and isolated performance/allocation harness (`njavac`, `njavac-compiler`, `njavac-observe`).
 
 Inside `njavac-compiler`, lowering is direct and predictable from typed AST to symbolic JVM instructions to class bytes, with no SSA or generic optimizing IR:
 
@@ -71,5 +70,5 @@ All authoritative verification runs in Docker through `Makefile` (`make help`):
 - `make fmt-check`, `make clippy`, and `make test`: pinned Rust formatting, workspace lints (`unsafe_code = "forbid"` on pure crates, `warnings = "deny"`, `clippy::all`, `todo`, `unimplemented`), workspace unit/integration tests, and fresh behavioral fixture correctness.
 - `make correctness`: fresh behavioral check compiling fixtures with `javac` and twice with `njavac` (checking determinism), verifying the candidate with JDK 25 `java.lang.classfile` structural checks, and executing both classes under JVM `-Xverify:all` verification through the persistent observer (supports `FILE=...` for one source).
 - `make inspect FILE=...` and `make probe FILE=...`: disassemble one source compiled by `njavac` or reference `javac` via `javap -v -p`.
-- `make test-full`: full deterministic repository gate combining workspace tests, fresh fixture correctness, benchmark instrumentation check, generator validity/coverage gate, exhaustive primitive semantic obligation gate, fixed multi-seed differential census, observer self-check, worker parity check, and fuzzer self-test.
+- `make test-full`: full deterministic repository gate combining workspace tests, fresh fixture correctness, persistent observer verification (`make observe-verify`), generated boundary-program verification (`make boundary-verify`), and benchmark instrumentation verification.
 - `make benchmark`: controlled single-core performance and allocation reporting kept separate from correctness gates.

@@ -46,30 +46,30 @@ impl ByteBuf {
 }
 
 #[cfg(test)]
-pub(super) struct Cursor<'a> {
+pub(crate) struct Cursor<'a> {
     bytes: &'a [u8],
-    pub(super) pos: usize,
+    pub(crate) pos: usize,
 }
 
 #[cfg(test)]
 impl<'a> Cursor<'a> {
-    pub(super) fn new(bytes: &'a [u8]) -> Self {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, pos: 0 }
     }
 
-    pub(super) fn u8(&mut self) -> u8 {
+    pub(crate) fn u8(&mut self) -> u8 {
         let v = self.bytes[self.pos];
         self.pos += 1;
         v
     }
 
-    pub(super) fn u16(&mut self) -> u16 {
+    pub(crate) fn u16(&mut self) -> u16 {
         let v = u16::from_be_bytes([self.bytes[self.pos], self.bytes[self.pos + 1]]);
         self.pos += 2;
         v
     }
 
-    pub(super) fn u32(&mut self) -> u32 {
+    pub(crate) fn u32(&mut self) -> u32 {
         let v = u32::from_be_bytes([
             self.bytes[self.pos],
             self.bytes[self.pos + 1],
@@ -80,7 +80,7 @@ impl<'a> Cursor<'a> {
         v
     }
 
-    pub(super) fn take(&mut self, len: usize) -> &'a [u8] {
+    pub(crate) fn take(&mut self, len: usize) -> &'a [u8] {
         let slice = &self.bytes[self.pos..self.pos + len];
         self.pos += len;
         slice

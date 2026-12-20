@@ -10,7 +10,7 @@ Never derive a specification by copying an implementation's branches. Draft cont
 - Specify exact JLS semantics for the scoped surface: grammar boundaries, name resolution, type promotion, conversions, constant folding, definite assignment, evaluation order, and abrupt completion.
 - Specify JVMS and determinism invariants: operand stack depth and types, category-2 widths (`long`, `double`), `StackMapTable` frame merges, branch offset limits, constant-pool and UTF-8 encoding limits, and deterministic ordering.
 - Specify explicit diagnostic boundaries: which inputs are accepted, which return `NJL0001`/`NJP0001`/`NJS0001`, which return deliberate unsupported codes (`NJP1001`/`NJS1001`/`NJC1001`), and why no unsupported input can silently emit invalid or wrong bytecode.
-- Plan independent verification before coding: observable behavioral fixtures (printing outputs and exception edges rather than silent compilation), negative diagnostic tests, structural/verifier boundary checks, fuzzer semantic obligations where applicable, and plausible miscompilations (fail-open and wrong-value mutants) each check must catch through the real entry point.
+- Plan independent verification before coding: observable behavioral fixtures (printing outputs and exception edges rather than silent compilation), negative diagnostic tests, structural/verifier boundary checks, and plausible miscompilations (fail-open and wrong-value mutants) each check must catch through the real entry point.
 
 ## Independent Multi-Focus Review Loop
 The coordinator assigns each track to a fresh independent read-only reviewer in parallel. Each reviewer saves the required verdict and all findings, then returns the report path and executive summary.

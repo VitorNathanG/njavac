@@ -3,7 +3,6 @@ members = [
     "crates/njavac",
     "crates/njavac-benchmark",
     "crates/njavac-compiler",
-    "crates/njavac-fuzz",
     "crates/njavac-observe",
 ]
 resolver = "3"

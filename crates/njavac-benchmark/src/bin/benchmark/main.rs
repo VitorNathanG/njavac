@@ -6,6 +6,7 @@ mod model;
 mod phase;
 mod report;
 mod resource;
+mod verify;
 
 use std::collections::HashMap;
 use std::ffi::{OsString, OsString as NativeString};
@@ -15,6 +16,15 @@ use std::process::Command;
 use correctness::correctness;
 use model::ReportDocument;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    PerformanceReport,
+    Correctness,
+    VerifyInstrumentation,
+    VerifyObserver,
+    VerifyBoundaries,
+}
+
 #[derive(Clone)]
 struct Config {
     samples: usize,
@@ -23,15 +33,14 @@ struct Config {
     allocation_rounds: usize,
     javac: String,
     java: Option<String>,
-    observer: String,
+    observer: PathBuf,
     njavac: String,
     alloc_helper: String,
     fixtures_dir: String,
     out_dir: String,
     json_path: Option<PathBuf>,
     single: Option<PathBuf>,
-    no_performance: bool,
-    verify_instrumentation: bool,
+    mode: Mode,
 }
 
 enum ParseOutcome {
@@ -48,8 +57,6 @@ enum AppError {
 impl Config {
     fn defaults() -> Self {
         let javac = std::env::var("JAVAC").unwrap_or_else(|_| "javac".into());
-        let observer =
-            std::env::var("FUZZ_OBSERVER").unwrap_or_else(|_| "tools/FuzzObserve.java".into());
         Self {
             samples: 5,
             warmup: 2,
@@ -57,15 +64,14 @@ impl Config {
             allocation_rounds: 1,
             javac,
             java: None,
-            observer,
+            observer: njavac_observe::observer_src_path(),
             njavac: "target/release/njavac".into(),
             alloc_helper: "target/release/benchmark_alloc".into(),
             fixtures_dir: "fixtures".into(),
             out_dir: "/tmp/njavac-benchmark".into(),
             json_path: None,
             single: None,
-            no_performance: false,
-            verify_instrumentation: false,
+            mode: Mode::PerformanceReport,
         }
     }
 
@@ -73,6 +79,7 @@ impl Config {
         let mut config = Self::defaults();
         let mut args = args.into_iter();
         let mut explicit_performance_control = false;
+        let mut explicit_mode: Option<Mode> = None;
         while let Some(argument) = args.next() {
             match argument.as_str() {
                 "--samples" => {
@@ -94,7 +101,7 @@ impl Config {
                 }
                 "--javac" => config.javac = next_value(&mut args, &argument)?,
                 "--java" => config.java = Some(next_value(&mut args, &argument)?),
-                "--observer" => config.observer = next_value(&mut args, &argument)?,
+                "--observer" => config.observer = PathBuf::from(next_value(&mut args, &argument)?),
                 "--njavac" => config.njavac = next_value(&mut args, &argument)?,
                 "--alloc-helper" => config.alloc_helper = next_value(&mut args, &argument)?,
                 "--fixtures" => config.fixtures_dir = next_value(&mut args, &argument)?,
@@ -102,8 +109,12 @@ impl Config {
                 "--json" => {
                     config.json_path = Some(PathBuf::from(next_value(&mut args, &argument)?));
                 }
-                "--no-performance" => config.no_performance = true,
-                "--verify-instrumentation" => config.verify_instrumentation = true,
+                "--no-performance" => select_mode(&mut explicit_mode, Mode::Correctness)?,
+                "--verify-instrumentation" => {
+                    select_mode(&mut explicit_mode, Mode::VerifyInstrumentation)?;
+                }
+                "--verify-observer" => select_mode(&mut explicit_mode, Mode::VerifyObserver)?,
+                "--verify-boundaries" => select_mode(&mut explicit_mode, Mode::VerifyBoundaries)?,
                 "--help" | "-h" => return Ok(ParseOutcome::Help),
                 path if !path.starts_with('-') && path.ends_with(".java") => {
                     if config.single.replace(PathBuf::from(path)).is_some() {
@@ -116,25 +127,22 @@ impl Config {
             }
         }
 
-        if config.no_performance && config.verify_instrumentation {
+        config.mode = match explicit_mode {
+            Some(mode) => mode,
+            None if config.single.is_some() => Mode::Correctness,
+            None => Mode::PerformanceReport,
+        };
+        if config.single.is_some() && config.mode != Mode::Correctness {
             return Err(AppError::Usage(
-                "--no-performance and --verify-instrumentation are mutually exclusive".to_string(),
+                "a positional .java fixture is accepted only in correctness mode".to_string(),
             ));
         }
-        if config.verify_instrumentation && config.single.is_some() {
-            return Err(AppError::Usage(
-                "--verify-instrumentation always verifies the complete corpus and does not accept a positional fixture"
-                    .to_string(),
-            ));
-        }
-        let produces_report =
-            !config.no_performance && !config.verify_instrumentation && config.single.is_none();
-        if config.json_path.is_some() && !produces_report {
+        if config.json_path.is_some() && config.mode != Mode::PerformanceReport {
             return Err(AppError::Usage(
                 "--json is valid only for a complete performance benchmark".to_string(),
             ));
         }
-        if explicit_performance_control && !produces_report {
+        if explicit_performance_control && config.mode != Mode::PerformanceReport {
             return Err(AppError::Usage(
                 "performance controls are invalid in correctness-only and verification modes"
                     .to_string(),
@@ -143,29 +151,49 @@ impl Config {
         Ok(ParseOutcome::Run(Box::new(config)))
     }
 
-    fn performance_enabled(&self) -> bool {
-        self.single.is_none() && !self.no_performance && !self.verify_instrumentation
-    }
-
     fn resolve_executables(&mut self) -> Result<(), String> {
-        if !self.verify_instrumentation {
-            self.njavac = resource::resolve_executable(&self.njavac)?;
-            self.javac = resource::resolve_executable(&self.javac)?;
-        }
-        let live_correctness = !self.performance_enabled() && !self.verify_instrumentation;
-        if live_correctness {
-            let java = match &self.java {
-                Some(java) => java.clone(),
-                None => derive_java(&self.javac),
-            };
-            self.java = Some(resource::resolve_executable(&java)?);
-            self.observer = resource::resolve_file(&self.observer)?;
-        }
-        if self.performance_enabled() || self.verify_instrumentation {
-            self.alloc_helper = resource::resolve_executable(&self.alloc_helper)?;
+        match self.mode {
+            Mode::PerformanceReport => {
+                self.njavac = resource::resolve_executable(&self.njavac)?;
+                self.javac = resource::resolve_executable(&self.javac)?;
+                self.alloc_helper = resource::resolve_executable(&self.alloc_helper)?;
+            }
+            Mode::Correctness => {
+                self.njavac = resource::resolve_executable(&self.njavac)?;
+                self.javac = resource::resolve_executable(&self.javac)?;
+                self.resolve_observer_tools()?;
+            }
+            Mode::VerifyInstrumentation => {
+                self.alloc_helper = resource::resolve_executable(&self.alloc_helper)?;
+            }
+            Mode::VerifyObserver | Mode::VerifyBoundaries => {
+                self.javac = resource::resolve_executable(&self.javac)?;
+                self.resolve_observer_tools()?;
+            }
         }
         Ok(())
     }
+
+    fn resolve_observer_tools(&mut self) -> Result<(), String> {
+        let java = match &self.java {
+            Some(java) => java.clone(),
+            None => derive_java(&self.javac),
+        };
+        self.java = Some(resource::resolve_executable(&java)?);
+        self.observer = resource::resolve_file(&self.observer)?;
+        Ok(())
+    }
+}
+
+fn select_mode(slot: &mut Option<Mode>, mode: Mode) -> Result<(), AppError> {
+    if slot.is_some_and(|existing| existing != mode) {
+        return Err(AppError::Usage(
+            "--no-performance, --verify-instrumentation, --verify-observer, and --verify-boundaries are mutually exclusive"
+                .to_string(),
+        ));
+    }
+    *slot = Some(mode);
+    Ok(())
 }
 
 fn next_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, AppError> {
@@ -295,6 +323,16 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<(), AppError> {
     };
     config.resolve_executables().map_err(AppError::Runtime)?;
 
+    match config.mode {
+        Mode::VerifyObserver => {
+            return verify::verify_observer(&config).map_err(AppError::Runtime);
+        }
+        Mode::VerifyBoundaries => {
+            return verify::verify_boundaries(&config).map_err(AppError::Runtime);
+        }
+        Mode::PerformanceReport | Mode::Correctness | Mode::VerifyInstrumentation => {}
+    }
+
     let fixtures = match &config.single {
         Some(fixture) => {
             if !fixture.is_file() {
@@ -310,7 +348,7 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<(), AppError> {
         None => discover_fixtures(&config.fixtures_dir).map_err(AppError::Runtime)?,
     };
 
-    if config.verify_instrumentation {
+    if config.mode == Mode::VerifyInstrumentation {
         let workload = measurement::load_workload(&fixtures).map_err(AppError::Runtime)?;
         measurement::instrumented_preflight(&workload).map_err(AppError::Runtime)?;
         let output = Command::new(&config.alloc_helper)
@@ -344,7 +382,7 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<(), AppError> {
             AppError::Runtime(format!("cannot create {}: {error}", directory.display()))
         })?;
     }
-    if !config.performance_enabled() {
+    if config.mode == Mode::Correctness {
         correctness(&config, &fixtures, &javac_dir, &njavac_dir, &repeat_dir)
             .map_err(AppError::Runtime)?;
         println!("correctness only; no report generated");
@@ -376,18 +414,18 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<(), AppError> {
 
 fn print_help() {
     println!(
-        "benchmark - controlled performance report and internal fixture harness\n\n\
+        "benchmark - controlled performance report and internal verification harness\n\n\
          USAGE:\n  benchmark [OPTIONS] [FILE.java]\n\n\
-         MODES:\n  (default)         controlled performance/resource report; no correctness gate\n  FILE.java         focused behavioral correctness only; no report\n  --no-performance  complete live behavioral correctness only; no report\n  --verify-instrumentation  deterministic observer/helper equivalence check\n\n\
+         MODES:\n  (default)                 controlled performance/resource report; no correctness gate\n  FILE.java                 focused behavioral correctness only; no report\n  --no-performance          complete live behavioral correctness only; no report\n  --verify-instrumentation  deterministic observer/helper equivalence check\n  --verify-observer         persistent JVM observer self-verification\n  --verify-boundaries       generated boundary-program verification against javac\n\n\
          PERFORMANCE CONTROLS (complete report mode only):\n  --samples N             measured samples (default: 5; positive)\n  --warmup N              untimed warm-ups (default: 2; may be zero)\n  --rounds N              hot and phase corpus rounds/sample (default: 100; positive)\n  --allocation-rounds N   allocation corpus rounds (default: 1; positive)\n  --json PATH             atomically publish a no-clobber JSON report\n\n\
-         PATHS:\n  --fixtures DIR          fixture root (default: fixtures)\n  --out-dir DIR           temporary class output root (default: /tmp/njavac-benchmark)\n  --javac PATH            reference compiler\n  --java PATH             reference JVM for the behavior observer (default: derived from javac or JAVA)\n  --observer PATH         behavior observer source (default: FUZZ_OBSERVER or tools/FuzzObserve.java)\n  --njavac PATH           candidate compiler\n  --alloc-helper PATH     allocation helper\n\n\
-         INTERACTIONS AND STATUS:\n  --no-performance and --verify-instrumentation are mutually exclusive.\n  FILE.java selects one fixture for live behavioral correctness (with or without --no-performance) and cannot be combined with --verify-instrumentation.\n  --json and explicit performance controls require performance-report mode.\n  Usage errors exit 2; correctness, measurement, and publication failures exit 1."
+         PATHS:\n  --fixtures DIR          fixture root (default: fixtures)\n  --out-dir DIR           temporary class output root (default: /tmp/njavac-benchmark)\n  --javac PATH            reference compiler\n  --java PATH             reference JVM for the behavior observer (default: derived from javac or JAVA)\n  --observer PATH         behavior observer source (default: NJAVAC_OBSERVER or tools/Observe.java)\n  --njavac PATH           candidate compiler\n  --alloc-helper PATH     allocation helper\n\n\
+         INTERACTIONS AND STATUS:\n  --no-performance, --verify-instrumentation, --verify-observer, and --verify-boundaries are mutually exclusive.\n  FILE.java selects one fixture for live behavioral correctness (with or without --no-performance) and cannot be combined with any --verify-* mode.\n  --json and explicit performance controls require performance-report mode.\n  Usage errors exit 2; correctness, verification, measurement, and publication failures exit 1."
     );
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{AppError, Config, ParseOutcome, reject_duplicate_class_names};
+    use super::{AppError, Config, Mode, ParseOutcome, reject_duplicate_class_names};
     use std::path::PathBuf;
 
     fn parse(arguments: &[&str]) -> Result<ParseOutcome, AppError> {
@@ -403,10 +441,21 @@ mod tests {
             vec!["--samples"],
             vec!["A.java", "B.java"],
             vec!["--no-performance", "--verify-instrumentation"],
+            vec!["--no-performance", "--verify-observer"],
+            vec!["--no-performance", "--verify-boundaries"],
+            vec!["--verify-instrumentation", "--verify-observer"],
+            vec!["--verify-instrumentation", "--verify-boundaries"],
+            vec!["--verify-observer", "--verify-boundaries"],
             vec!["--verify-instrumentation", "A.java"],
+            vec!["--verify-observer", "A.java"],
+            vec!["--verify-boundaries", "A.java"],
             vec!["--no-performance", "--json", "x.json"],
             vec!["--verify-instrumentation", "--json", "x.json"],
+            vec!["--verify-observer", "--json", "x.json"],
+            vec!["--verify-boundaries", "--json", "x.json"],
             vec!["A.java", "--samples", "1"],
+            vec!["--verify-observer", "--samples", "1"],
+            vec!["--verify-boundaries", "--warmup", "0"],
             vec!["--unknown-flag"],
         ] {
             assert!(
@@ -416,7 +465,15 @@ mod tests {
         }
         assert!(matches!(
             parse(&["--warmup", "0"]),
-            Ok(ParseOutcome::Run(_))
+            Ok(ParseOutcome::Run(cfg)) if cfg.mode == Mode::PerformanceReport
+        ));
+        assert!(matches!(
+            parse(&["--verify-observer", "--njavac", "/x", "--alloc-helper", "/y"]),
+            Ok(ParseOutcome::Run(cfg)) if cfg.mode == Mode::VerifyObserver
+        ));
+        assert!(matches!(
+            parse(&["--verify-boundaries", "--njavac", "/x", "--alloc-helper", "/y"]),
+            Ok(ParseOutcome::Run(cfg)) if cfg.mode == Mode::VerifyBoundaries
         ));
         assert!(matches!(parse(&["--help"]), Ok(ParseOutcome::Help)));
     }

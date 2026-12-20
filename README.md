@@ -13,7 +13,7 @@ make clippy        # workspace clippy lints through the pinned Docker toolchain
 make test          # workspace tests and fresh behavioral fixture checks
 make correctness   # fresh behavioral verification against javac and JVM (supports FILE=...)
 make inspect       # compile one source with njavac and inspect via javap (FILE=...)
-make test-full     # full deterministic repository gate including differential fuzzing
+make test-full     # full deterministic repository gate
 make help          # list all Docker-backed targets
 ```
 

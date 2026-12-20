@@ -97,17 +97,6 @@ name = "njavac-compiler"
 version = "0.1.0"
 
 [[package]]
-name = "njavac-fuzz"
-version = "0.1.0"
-dependencies = [
- "njavac",
- "njavac-observe",
- "serde",
- "serde_json",
- "sha2",
-]
-
-[[package]]
 name = "njavac-observe"
 version = "0.1.0"
 dependencies = [

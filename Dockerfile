@@ -4,7 +4,7 @@
 #
 # Shared stages isolate the reference JDK from the Rust build. Final targets
 # then add only the capabilities needed by deterministic Rust tests, fixture
-# acceptance, benchmarking, or fuzzing.
+# acceptance, verification, or benchmarking.
 #
 # Caching:
 #   * cargo registry + target/ -> cache mounts, so dependency and incremental
@@ -65,7 +65,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked --workspace \
     && mkdir -p /out \
     && cp target/release/njavac target/release/benchmark \
-          target/release/benchmark_alloc target/release/fuzz /out/
+          target/release/benchmark_alloc /out/
 
 # ---- Deterministic workspace unit and integration tests ---------------------
 FROM rust-build AS test
@@ -80,18 +80,9 @@ WORKDIR /work
 # Marks this as the controlled harness so `benchmark` will produce timings.
 ENV NJAVAC_IN_CONTAINER=1
 COPY fixtures ./fixtures
-COPY tools/FuzzObserve.java /opt/njavac/tools/
-ENV FUZZ_OBSERVER=/opt/njavac/tools/FuzzObserve.java
+COPY tools/Observe.java /opt/njavac/tools/
+ENV NJAVAC_OBSERVER=/opt/njavac/tools/Observe.java
 COPY --from=rust-build /out/njavac    /usr/local/bin/njavac
 COPY --from=rust-build /out/benchmark /usr/local/bin/benchmark
 COPY --from=rust-build /out/benchmark_alloc /usr/local/bin/benchmark_alloc
 ENTRYPOINT ["benchmark", "--njavac", "/usr/local/bin/njavac", "--alloc-helper", "/usr/local/bin/benchmark_alloc"]
-
-# ---- Self-contained differential fuzzing ------------------------------------
-FROM reference AS fuzz
-WORKDIR /work
-COPY --from=rust-build /out/fuzz /usr/local/bin/fuzz
-COPY tools/FuzzJavac.java tools/FuzzObserve.java /opt/njavac/tools/
-ENV FUZZ_WORKER=/opt/njavac/tools/FuzzJavac.java
-ENV FUZZ_OBSERVER=/opt/njavac/tools/FuzzObserve.java
-ENTRYPOINT ["fuzz"]

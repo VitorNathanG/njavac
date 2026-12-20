@@ -1,6 +1,6 @@
 ---
 name: adversarial-audit
-description: Post-implementation adversarial audit for njavac (semantics/verification, differential oracle/mutation strength, and architecture/conciseness). Invoke in independent read-only subagents after compiler, verifier, observer, or fuzzer changes.
+description: Post-implementation adversarial audit for njavac (semantics/verification, differential oracle/mutation strength, and architecture/conciseness). Invoke in independent read-only subagents after compiler, verifier, observer, or harness changes.
 ---
 # Adversarial Compiler Audit (`adversarial-audit`)
 
@@ -11,7 +11,7 @@ Never audit in the context that authored the code. For non-trivial changes, laun
 Never label an audit "final", "last check", or "quick", never mention pass counts or urgency, and instruct each auditor to assume defects still exist.
 
 ## Pre-Flight
-Before review, the implementer runs `repo-gate` checks (`make fmt-check`, `make clippy`, `make test`, `make correctness`, and relevant fuzz/observer gates) and supplies the diff, exact commands, and measured results to the reviewers. Include `goalkeeper` and `critical-reviewer` in the same round.
+Before review, the implementer runs `repo-gate` checks (`make fmt-check`, `make clippy`, `make test`, `make correctness`, and relevant observer/boundary gates) and supplies the diff, exact commands, and measured results to the reviewers. Include `goalkeeper` and `critical-reviewer` in the same round.
 
 ## Audit Tracks
 
@@ -22,8 +22,8 @@ Inspect `crates/njavac-compiler/`:
 - Determinism and complexity: can `HashMap`/`HashSet` iteration influence emitted bytes, or can nested AST shapes cause stack overflow or quadratic memory/time blowup?
 
 ### Differential Oracle, Fixtures, and Mutation Strength
-Inspect `fixtures/`, `tools/`, `crates/njavac-observe/`, `crates/njavac-benchmark/`, and `crates/njavac-fuzz/`:
-- Observable coverage: do new or modified fixtures print observable outputs and exception paths rather than silently passing compilation, and would each test fail under plausible wrong-value or fail-open compiler mutations?
+Inspect `fixtures/`, `tools/`, `crates/njavac-observe/`, and `crates/njavac-benchmark/`:
+- Observable coverage: do new or modified fixtures print observable outputs and exception paths rather than silently passing compilation, and would each test fail under plausible wrong-value or fail-open compiler mutations? Trace fixture arithmetic and print signatures directly: verify zero unread local initializers are overwritten before first read, every reassignment or compound mutation changes the target's prior value (including non-subset target-width bits on `|=`), `|dividend| > |divisor|` and non-zero results on `%`/`%=`, `|float| > ulp((float) long) / 2` on mixed `long`/`float` `+`/`-`, non-zero narrowed sub-int `<<=` and negative sign bits preserved into `>>`/`>>>`, and `(int) c` instead of `println(char)` on `char` narrowing checks.
 - Oracle integrity: can partial classes, silent timeouts, batch rejection conflation, or skipped structural/verification checks hide a miscompilation?
 
 ### Architecture, Boundaries, and Conciseness
@@ -35,5 +35,5 @@ Start with `VERDICT: PASS` or `VERDICT: REJECT`, and list every `REJECT` finding
 
 For every `REJECT` that bypassed `repo-gate` (or any failure seen two or more times), recommend an escalation:
 - a workspace or compiler lint,
-- a focused negative or mutation test or fuzzer semantic obligation, or
+- a focused negative, mutation, or boundary test, or
 - a skill/rule refinement (exact bullet to add plus redundant prose to prune).

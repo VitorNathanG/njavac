@@ -15,3 +15,8 @@ pub use model::{
     VerificationType,
 };
 pub use pool::ConstantPool;
+
+#[cfg(test)]
+pub(crate) use buffer::Cursor;
+#[cfg(test)]
+pub(crate) use pool::{DecodedEntry, DecodedPool};

@@ -378,3 +378,137 @@ fn resource_child_and_allocation_helper_protocols_work_end_to_end() {
     );
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn observer_path_honors_njavac_observer_env_and_single_component_cwd_file() {
+    let (directory, source, class_file, observer) = prepare("observer-env");
+    let compiler = copy_compiler(&directory, "matching", &class_file);
+    let returned = encode_observation(0, "");
+    let java = fake_java_observer(&directory, "fake-java-env", &observer, &returned, &returned);
+    let empty_cwd = directory.join("empty-cwd");
+    std::fs::create_dir_all(&empty_cwd).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_benchmark"))
+        .current_dir(&empty_cwd)
+        .env("NJAVAC_OBSERVER", &observer)
+        .arg("--no-performance")
+        .arg(&source)
+        .arg("--javac")
+        .arg(&compiler)
+        .arg("--njavac")
+        .arg(&compiler)
+        .arg("--java")
+        .arg(&java)
+        .arg("--out-dir")
+        .arg(directory.join("out-env"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("correctness only; no report generated")
+    );
+
+    let cwd_with_observer = directory.join("cwd-observer");
+    std::fs::create_dir_all(&cwd_with_observer).unwrap();
+    let local_observer = cwd_with_observer.join("Observe.java");
+    std::fs::write(&local_observer, "// local single-component observer\n").unwrap();
+    let local_java = fake_java_observer(
+        &directory,
+        "fake-java-local",
+        &local_observer,
+        &returned,
+        &returned,
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_benchmark"))
+        .current_dir(&cwd_with_observer)
+        .env_remove("NJAVAC_OBSERVER")
+        .arg("--no-performance")
+        .arg(&source)
+        .arg("--javac")
+        .arg(&compiler)
+        .arg("--njavac")
+        .arg(&compiler)
+        .arg("--java")
+        .arg(&local_java)
+        .arg("--observer")
+        .arg("Observe.java")
+        .arg("--out-dir")
+        .arg(directory.join("out-local"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("correctness only; no report generated")
+    );
+
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn verify_modes_enforce_mutual_exclusivity_cwd_independence_and_lazy_observer_spawn() {
+    for args in [
+        &["--verify-observer", "--no-performance"][..],
+        &["--verify-observer", "--verify-instrumentation"][..],
+        &["--verify-observer", "--verify-boundaries"][..],
+        &["--verify-boundaries", "--no-performance"][..],
+        &["--verify-boundaries", "--verify-instrumentation"][..],
+        &["--verify-observer", "Empty.java"][..],
+        &["--verify-boundaries", "Empty.java"][..],
+        &["--verify-observer", "--json", "out.json"][..],
+        &["--verify-boundaries", "--samples", "1"][..],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_benchmark"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("panicked"));
+    }
+
+    let directory = test_directory("verify-cwd-lazy");
+    let empty_cwd = directory.join("empty-cwd");
+    std::fs::create_dir_all(&empty_cwd).unwrap();
+    let observer = directory.join("Observe.java");
+    std::fs::write(&observer, "// placeholder observer\n").unwrap();
+
+    for (mode_flag, sentinel) in [
+        ("--verify-observer", "verify-observer-javac-sentinel"),
+        ("--verify-boundaries", "verify-boundaries-javac-sentinel"),
+    ] {
+        let failing_javac = script(
+            &directory,
+            &format!("fail-javac-{sentinel}"),
+            &format!("echo {sentinel} >&2; exit 1"),
+        );
+        let output = Command::new(env!("CARGO_BIN_EXE_benchmark"))
+            .current_dir(&empty_cwd)
+            .arg("--njavac")
+            .arg("/nonexistent/njavac")
+            .arg("--alloc-helper")
+            .arg("/nonexistent/benchmark_alloc")
+            .arg(mode_flag)
+            .arg("--javac")
+            .arg(&failing_javac)
+            .arg("--java")
+            .arg("/usr/bin/true")
+            .arg("--observer")
+            .arg(&observer)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{mode_flag}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(sentinel), "{mode_flag}: {stderr}");
+        assert!(!stderr.contains("panicked"), "{mode_flag}: {stderr}");
+        assert!(!stderr.contains("READY"), "{mode_flag}: {stderr}");
+    }
+
+    std::fs::remove_dir_all(directory).unwrap();
+}

@@ -1,0 +1,56 @@
+public class WideLocalAllTypes {
+    public static void main(String[] args) {
+        long p000; long p001; long p002; long p003; long p004; long p005; long p006; long p007;
+        long p008; long p009; long p010; long p011; long p012; long p013; long p014; long p015;
+        long p016; long p017; long p018; long p019; long p020; long p021; long p022; long p023;
+        long p024; long p025; long p026; long p027; long p028; long p029; long p030; long p031;
+        long p032; long p033; long p034; long p035; long p036; long p037; long p038; long p039;
+        long p040; long p041; long p042; long p043; long p044; long p045; long p046; long p047;
+        long p048; long p049; long p050; long p051; long p052; long p053; long p054; long p055;
+        long p056; long p057; long p058; long p059; long p060; long p061; long p062; long p063;
+        long p064; long p065; long p066; long p067; long p068; long p069; long p070; long p071;
+        long p072; long p073; long p074; long p075; long p076; long p077; long p078; long p079;
+        long p080; long p081; long p082; long p083; long p084; long p085; long p086; long p087;
+        long p088; long p089; long p090; long p091; long p092; long p093; long p094; long p095;
+        long p096; long p097; long p098; long p099; long p100; long p101; long p102; long p103;
+        long p104; long p105; long p106; long p107; long p108; long p109; long p110; long p111;
+        long p112; long p113; long p114; long p115; long p116; long p117; long p118; long p119;
+        long p120; long p121; long p122; long p123; long p124; long p125; long p126;
+        int c255 = 7;
+        int i256 = 10;
+        long l257 = -5000000000L;
+        float f259 = -3.25f;
+        double d260 = 12.75;
+        boolean z262 = true;
+        byte b263 = -42;
+        short s264 = -1234;
+        char ch265 = 'Z';
+        System.out.println(c255);
+        System.out.println(i256);
+        System.out.println(l257);
+        System.out.println(f259);
+        System.out.println(d260);
+        System.out.println(z262);
+        System.out.println(b263);
+        System.out.println(s264);
+        System.out.println(ch265);
+        i256++;
+        System.out.println(i256);
+        i256 += 5;
+        System.out.println(i256);
+        i256 -= 3;
+        System.out.println(i256);
+        i256 += 300;
+        System.out.println(i256);
+        i256 -= 170;
+        System.out.println(i256);
+        i256 += 32767;
+        System.out.println(i256);
+        i256 -= 32768;
+        System.out.println(i256);
+        i256 -= -32768;
+        System.out.println(i256);
+        i256 += 40000;
+        System.out.println(i256);
+    }
+}

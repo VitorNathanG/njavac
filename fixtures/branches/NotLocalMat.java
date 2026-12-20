@@ -1,7 +1,6 @@
 // Regression: materializing the negation of a boolean local. A bare local loaded
 // for a condition can reuse its pending `ifne`, but `!p` inverts the value while
 // the loaded bits remain `p`, so negation must materialize instead of reusing it.
-// Fuzzer-found (Fuzz0000356).
 public class NotLocalMat {
     public static void main(String[] args) {
         int x = 5;

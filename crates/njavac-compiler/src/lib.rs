@@ -10,6 +10,8 @@ pub mod ast;
 pub mod classfile;
 pub mod codegen;
 pub mod diagnostic;
+#[cfg(test)]
+mod fixture_sensitivity;
 mod fxhash;
 pub mod lexer;
 pub mod parser;
@@ -96,6 +98,7 @@ pub fn compile_observed<O: CompileObserver>(
 #[cfg(test)]
 mod tests {
     use super::{CompileObserver, CompilePhase, compile, compile_observed};
+    use crate::classfile;
     use crate::diagnostic::DiagnosticCode;
 
     #[derive(Default)]
@@ -231,6 +234,376 @@ mod tests {
                 DiagnosticCode::SemanticError,
                 "accepted {statement}"
             );
+        }
+    }
+
+    struct DecodedClass {
+        pool: classfile::DecodedPool,
+        this_class: String,
+        main_code: Vec<u8>,
+        main_lines: Vec<(u16, u16)>,
+    }
+
+    fn decode_class(bytes: &[u8]) -> DecodedClass {
+        let mut c = classfile::Cursor::new(bytes);
+        assert_eq!(c.u32(), 0xCAFE_BABE);
+        let _minor = c.u16();
+        assert_eq!(c.u16(), 69);
+        let pool = classfile::DecodedPool::parse(&mut c);
+        let _access = c.u16();
+        let this_class = pool.class_name(c.u16()).to_string();
+        let _super_class = c.u16();
+        let interfaces_count = usize::from(c.u16());
+        let _ = c.take(interfaces_count * 2);
+        let fields_count = c.u16();
+        for _ in 0..fields_count {
+            let _ = c.take(6);
+            let attrs = c.u16();
+            for _ in 0..attrs {
+                let _name = c.u16();
+                let len = usize::try_from(c.u32()).expect("attribute length fits usize");
+                let _ = c.take(len);
+            }
+        }
+        let methods_count = c.u16();
+        let mut main_code = None;
+        let mut main_lines = Vec::new();
+        for _ in 0..methods_count {
+            let _flags = c.u16();
+            let name = pool.utf8(c.u16());
+            let desc = pool.utf8(c.u16());
+            let is_main = name == "main" && desc == "([Ljava/lang/String;)V";
+            let attrs = c.u16();
+            for _ in 0..attrs {
+                let attr_name = pool.utf8(c.u16());
+                let attr_len = usize::try_from(c.u32()).expect("attribute length fits usize");
+                let attr_bytes = c.take(attr_len);
+                if is_main && attr_name == "Code" {
+                    let mut cc = classfile::Cursor::new(attr_bytes);
+                    let _max_stack = cc.u16();
+                    let _max_locals = cc.u16();
+                    let code_len = usize::try_from(cc.u32()).expect("code length fits usize");
+                    main_code = Some(cc.take(code_len).to_vec());
+                    let ex_len = usize::from(cc.u16());
+                    let _ = cc.take(ex_len * 8);
+                    let sub_attrs = cc.u16();
+                    for _ in 0..sub_attrs {
+                        let sub_name = pool.utf8(cc.u16());
+                        let sub_len = usize::try_from(cc.u32()).expect("sub-attr length fits");
+                        let sub_bytes = cc.take(sub_len);
+                        if sub_name == "LineNumberTable" {
+                            let mut lc = classfile::Cursor::new(sub_bytes);
+                            let count = lc.u16();
+                            for _ in 0..count {
+                                let start_pc = lc.u16();
+                                let line_no = lc.u16();
+                                main_lines.push((start_pc, line_no));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        DecodedClass {
+            pool,
+            this_class,
+            main_code: main_code.expect("missing main Code attribute"),
+            main_lines,
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum DecodedInsn {
+        Ldc(u8),
+        LdcW(u16),
+        Wide { op: u8, slot: u16 },
+        Other(u8),
+    }
+
+    fn decode_instructions(code: &[u8]) -> Vec<DecodedInsn> {
+        let mut out = Vec::new();
+        let mut pc = 0usize;
+        while pc < code.len() {
+            let op = code[pc];
+            let insn = match op {
+                0x12 => {
+                    let idx = code[pc + 1];
+                    pc += 2;
+                    DecodedInsn::Ldc(idx)
+                }
+                0x13 => {
+                    let idx = u16::from_be_bytes([code[pc + 1], code[pc + 2]]);
+                    pc += 3;
+                    DecodedInsn::LdcW(idx)
+                }
+                0xc4 => {
+                    let wide_op = code[pc + 1];
+                    let slot = u16::from_be_bytes([code[pc + 2], code[pc + 3]]);
+                    pc += match wide_op {
+                        0x84 => 6,
+                        0x15..=0x19 | 0x36..=0x3a => 4,
+                        other => panic!("unexpected wide sub-opcode 0x{other:02x} at pc {pc}"),
+                    };
+                    DecodedInsn::Wide { op: wide_op, slot }
+                }
+                // 2-byte instructions: bipush, narrow local loads/stores.
+                0x10 | 0x15..=0x19 | 0x36..=0x3a => {
+                    pc += 2;
+                    DecodedInsn::Other(op)
+                }
+                // 3-byte instructions: sipush, ldc2_w, iinc, branches, field/method refs.
+                0x11 | 0x14 | 0x84 | 0x99..=0xa7 | 0xb2..=0xb8 => {
+                    pc += 3;
+                    DecodedInsn::Other(op)
+                }
+                // 5-byte instructions: goto_w.
+                0xc8 => {
+                    pc += 5;
+                    DecodedInsn::Other(op)
+                }
+                // 1-byte instructions emitted by this compiler.
+                0x00..=0x0f
+                | 0x1a..=0x2d
+                | 0x3b..=0x4e
+                | 0x57..=0x5f
+                | 0x60..=0x83
+                | 0x85..=0x98
+                | 0xb1 => {
+                    pc += 1;
+                    DecodedInsn::Other(op)
+                }
+                other => panic!("unexpected opcode 0x{other:02x} at pc {pc}"),
+            };
+            out.push(insn);
+        }
+        assert_eq!(pc, code.len());
+        out
+    }
+
+    pub(crate) fn read_fixture(rel: &str) -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures")
+            .join(rel);
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("failed to read fixture {}: {err}", path.display()))
+    }
+
+    #[test]
+    fn fixture_ldc_width_emits_ldc_at_255_and_ldc_w_from_256() {
+        let source = read_fixture("literals/LdcWidth.java");
+        let bytes = compile(&source, "LdcWidth.java").expect("LdcWidth fixture compiles");
+        let decoded = decode_class(&bytes);
+        let insns = decode_instructions(&decoded.main_code);
+
+        assert!(
+            insns.contains(&DecodedInsn::Ldc(255)),
+            "expected LDC 255 in LdcWidth"
+        );
+        assert_eq!(
+            *decoded.pool.get(255),
+            classfile::DecodedEntry::Integer(100_000)
+        );
+        assert!(
+            insns.contains(&DecodedInsn::LdcW(256)),
+            "expected LDC_W 256 in LdcWidth"
+        );
+        assert_eq!(
+            *decoded.pool.get(256),
+            classfile::DecodedEntry::Float(3.5f32.to_bits())
+        );
+        assert!(
+            insns.contains(&DecodedInsn::LdcW(257)),
+            "expected LDC_W 257 in LdcWidth"
+        );
+        assert_eq!(
+            *decoded.pool.get(257),
+            classfile::DecodedEntry::Integer(200_000)
+        );
+        assert!(
+            insns.iter().any(|insn| match *insn {
+                DecodedInsn::LdcW(idx) if idx >= 258 => {
+                    matches!(
+                        decoded.pool.get(idx),
+                        classfile::DecodedEntry::StringConst(_)
+                    )
+                }
+                _ => false,
+            }),
+            "expected LDC_W for String constant at index >= 258"
+        );
+    }
+
+    #[test]
+    fn fixture_wide_local_all_types_emits_wide_for_all_families_and_iinc() {
+        let source = read_fixture("types/WideLocalAllTypes.java");
+        let bytes =
+            compile(&source, "WideLocalAllTypes.java").expect("WideLocalAllTypes fixture compiles");
+        let decoded = decode_class(&bytes);
+        let insns = decode_instructions(&decoded.main_code);
+
+        for expected_op in [0x15u8, 0x36, 0x16, 0x37, 0x17, 0x38, 0x18, 0x39, 0x84] {
+            assert!(
+                insns.iter().any(|insn| matches!(
+                    *insn,
+                    DecodedInsn::Wide { op, slot } if op == expected_op && slot >= 256
+                )),
+                "missing WIDE opcode 0x{expected_op:02x} at slot >= 256"
+            );
+        }
+    }
+
+    #[test]
+    fn fixture_mixed_line_terminators_records_exact_line_numbers() {
+        let source = read_fixture("basics/MixedLineTerminators.java");
+        let bytes = compile(&source, "MixedLineTerminators.java")
+            .expect("MixedLineTerminators fixture compiles");
+        let decoded = decode_class(&bytes);
+        let lines: Vec<u16> = decoded.main_lines.iter().map(|&(_, line)| line).collect();
+        assert_eq!(lines, vec![4, 6, 8, 9, 10]);
+    }
+
+    #[test]
+    fn dollar_and_underscore_class_identifiers_are_deterministic() {
+        for class_name in ["Probe$0", "_Probe0$", "Probe_0"] {
+            let source = format!(
+                "public class {class_name} {{ public static void main(String[] args) {{ System.out.println(7); }} }}"
+            );
+            let file = format!("{class_name}.java");
+            let first = compile(&source, &file).expect("class identifier compiles");
+            let second = compile(&source, &file).expect("repeat compile succeeds");
+            assert_eq!(first, second, "non-deterministic bytes for {class_name}");
+            let decoded = decode_class(&first);
+            assert_eq!(decoded.this_class, class_name);
+        }
+    }
+
+    fn assert_code(source: &str, expected: DiagnosticCode) {
+        let err = compile(source, "Negative.java")
+            .expect_err(&format!("expected {expected:?} for source: {source}"));
+        assert_eq!(
+            err.code, expected,
+            "wrong diagnostic code for source: {source} (got {:?}: {})",
+            err.code, err.message
+        );
+    }
+
+    fn wrap_main(body: &str) -> String {
+        format!("public class Negative {{ public static void main(String[] args) {{ {body} }} }}")
+    }
+
+    #[test]
+    fn negative_diagnostics_match_documented_codes() {
+        // NJL0001 (LexicalError)
+        for body in [
+            "System.out.println(\"unterminated);",
+            "System.out.println(\"raw\nnewline\");",
+            "char c = '';",
+            "char c = 'a;",
+            "char c = '\\u123g';",
+            "char c = '\\q';",
+            "/* unterminated block comment",
+            "int x = `1`;",
+            "int x = 4294967296;",
+            "int x = 0x1_0000_0000;",
+            "long x = 18446744073709551616L;",
+            "long x = 0x1_0000_0000_0000_0000L;",
+            "double d = 1.0e;",
+        ] {
+            assert_code(&wrap_main(body), DiagnosticCode::LexicalError);
+        }
+
+        // NJP0001 (ParseError)
+        assert_code("public", DiagnosticCode::ParseError);
+        assert_code(
+            "public class Negative { public void main(String[] args) {} }",
+            DiagnosticCode::ParseError,
+        );
+        for body in [
+            "int x = 1",
+            "if (true) int x = 1;",
+            "int x = 1 + ;",
+            "if (true {}",
+            "String s = \"a\";",
+        ] {
+            assert_code(&wrap_main(body), DiagnosticCode::ParseError);
+        }
+
+        // NJP1001 (UnsupportedSyntax): all 11 unsupported statement keywords free of :, ?, @ plus standalone @, ?, :
+        for body in [
+            "while (true) {}",
+            "for (;;) {}",
+            "do {} while (false);",
+            "switch (1) {}",
+            "return;",
+            "throw e;",
+            "try {}",
+            "synchronized (x) {}",
+            "assert true;",
+            "break;",
+            "continue;",
+            "@",
+            "?",
+            ":",
+        ] {
+            assert_code(&wrap_main(body), DiagnosticCode::UnsupportedSyntax);
+        }
+
+        // NJS1001 (UnsupportedSemantic)
+        for whole in [
+            "public class Negative {}",
+            "public class Negative { public static void main(String[] args) {} public static void other(String[] args) {} }",
+            "public class Negative { public static void foo(String[] args) {} }",
+            "public class Negative { public static void main() {} }",
+            "public class Negative { public static void main(int x) {} }",
+            "public class Negative { public static void main(String[] a, int b) {} }",
+        ] {
+            assert_code(whole, DiagnosticCode::UnsupportedSemantic);
+        }
+        for body in [
+            "if (true) { int v0 = 1; }",
+            "System.out.print(1);",
+            "System.out.println();",
+            "System.out.println(1, 2);",
+            "System.out.println(args);",
+            "System.out.println(\"a\" + \"b\");",
+            "System.out.println(\"a\" + 1);",
+            "System.out.println(\"a\" == \"b\");",
+        ] {
+            assert_code(&wrap_main(body), DiagnosticCode::UnsupportedSemantic);
+        }
+        let mut too_many_locals =
+            String::from("public class Negative { public static void main(String[] args) {");
+        for i in 0..32_768usize {
+            use std::fmt::Write as _;
+            let _ = write!(too_many_locals, " long l{i};");
+        }
+        too_many_locals.push_str(" } }");
+        assert_code(&too_many_locals, DiagnosticCode::UnsupportedSemantic);
+
+        // NJS0001 (SemanticError): wrap expression probes in value, condition, or declaration contexts so statement-position rejection does not short-circuit expression type checking.
+        for body in [
+            "int x = \"a\";",
+            "System.out.println(true + 1);",
+            "System.out.println(1.0f << 1);",
+            "System.out.println(true < false);",
+            "System.out.println((int) true);",
+            "System.out.println((boolean) 1);",
+            "System.out.println(~1.0);",
+            "System.out.println(-true);",
+            "System.out.println(!1);",
+            "System.out.println(true == 1);",
+            "System.out.println(1 && true);",
+            "boolean b = true; b++;",
+            "boolean b = true; b += true;",
+            "double d = 1.0; d &= 1;",
+            "int i = 1.0;",
+            "int x = 1; byte b = x;",
+            "short s = 1; byte b = s;",
+            "if (1) {}",
+            "int x = 1; int x = 2;",
+            "System.out.println(missing);",
+        ] {
+            assert_code(&wrap_main(body), DiagnosticCode::SemanticError);
         }
     }
 }

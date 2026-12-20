@@ -1,0 +1,768 @@
+use std::path::Path;
+
+use njavac_observe::Termination;
+
+use super::{
+    OwnedTempRoot, compile_javac_isolated, find_main_code, parse_main_code_attrs, read_u16,
+    read_u32,
+};
+use crate::Config;
+use crate::correctness::LazyObserver;
+
+/// Exercise the observer's semantic comparison, structural verification, and
+/// lifecycle boundaries with reference-javac classes, including timeout retry.
+pub(crate) fn verify_observer(cfg: &Config) -> Result<(), String> {
+    const NAME: &str = "ObserveProbe";
+
+    let java = cfg
+        .java
+        .as_deref()
+        .ok_or_else(|| "reference JVM path was not resolved".to_string())?;
+    let temp = OwnedTempRoot::new("observer")?;
+    let mut observer = LazyObserver::new(java, &cfg.observer);
+
+    let reference = compile_probe(
+        &cfg.javac,
+        temp.path(),
+        "probe-0",
+        NAME,
+        "System.out.println(\"reference\");",
+    )?;
+    let candidate = compile_probe(
+        &cfg.javac,
+        temp.path(),
+        "probe-1",
+        NAME,
+        "System.out.println(\"candidate\");",
+    )?;
+
+    let same = observer.observe_pair(NAME, &reference, &reference)?;
+    require(same.reference.termination == Termination::Returned, || {
+        format!("identical probe did not return: {:?}", same.reference)
+    })?;
+    require(same.reference == same.candidate, || {
+        format!(
+            "observer disagreed on identical classes: ref={:?}, cand={:?}",
+            same.reference, same.candidate
+        )
+    })?;
+    require(same.is_conclusive_match(), || {
+        format!("identical probe was not a conclusive match: {same:?}")
+    })?;
+    require(same.reference.stdout.prefix == b"reference\n", || {
+        format!(
+            "unexpected identical probe stdout prefix: {:?}",
+            same.reference.stdout.prefix
+        )
+    })?;
+    require(same.reference.stdout.total_length == 10, || {
+        format!(
+            "unexpected identical probe stdout length: {}",
+            same.reference.stdout.total_length
+        )
+    })?;
+    require(!same.reference.stdout.truncated, || {
+        "identical probe stdout unexpectedly truncated".to_string()
+    })?;
+
+    let different = observer.observe_pair(NAME, &reference, &candidate)?;
+    require(
+        different.reference.termination == Termination::Returned,
+        || {
+            format!(
+                "divergent probe reference did not return: {:?}",
+                different.reference
+            )
+        },
+    )?;
+    require(
+        different.candidate.termination == Termination::Returned,
+        || {
+            format!(
+                "divergent probe candidate did not return: {:?}",
+                different.candidate
+            )
+        },
+    )?;
+    require(different.reference != different.candidate, || {
+        "observer missed stdout divergence".to_string()
+    })?;
+    require(!different.is_conclusive_match(), || {
+        "divergent stdout probe reported conclusive match".to_string()
+    })?;
+
+    let mut invalid = candidate.clone();
+    *invalid
+        .first_mut()
+        .ok_or_else(|| "candidate probe classfile is empty".to_string())? ^= 0xff;
+    assert_structural_rejection(
+        &mut observer,
+        NAME,
+        &reference,
+        &invalid,
+        "bad-magic",
+        "bad class magic",
+    )?;
+
+    let throwing = compile_probe(
+        &cfg.javac,
+        temp.path(),
+        "probe-2",
+        NAME,
+        "throw new ArithmeticException(\"probe\");",
+    )?;
+    let throws = observer.observe_pair(NAME, &throwing, &throwing)?;
+    require(throws.reference == throws.candidate, || {
+        format!(
+            "throwing probe disagreed: ref={:?}, cand={:?}",
+            throws.reference, throws.candidate
+        )
+    })?;
+    require(throws.reference.termination == Termination::Threw, || {
+        format!("throwing probe did not throw: {:?}", throws.reference)
+    })?;
+    require(
+        throws.reference.detail.contains("ArithmeticException"),
+        || {
+            format!(
+                "throwing probe reported unexpected exception detail: {:?}",
+                throws.reference.detail
+            )
+        },
+    )?;
+    require(throws.is_conclusive_match(), || {
+        format!("throwing probe was not a conclusive match: {throws:?}")
+    })?;
+
+    let looping = compile_probe(&cfg.javac, temp.path(), "probe-3", NAME, "while (true) {}")?;
+    let timeout = observer.observe_pair(NAME, &looping, &looping)?;
+    require(
+        timeout.reference.termination == Termination::TimedOut
+            && timeout.candidate.termination == Termination::TimedOut,
+        || {
+            format!(
+                "dual timeout probe unexpected result: ref={:?}, cand={:?}",
+                timeout.reference, timeout.candidate
+            )
+        },
+    )?;
+    require(!timeout.is_conclusive_match(), || {
+        "dual timeout probe reported conclusive match".to_string()
+    })?;
+
+    let reference_timeout = observer.observe_pair(NAME, &looping, &reference)?;
+    require(
+        reference_timeout.reference.termination == Termination::TimedOut
+            && reference_timeout.candidate.termination == Termination::Returned,
+        || {
+            format!(
+                "reference-timeout probe unexpected result: ref={:?}, cand={:?}",
+                reference_timeout.reference, reference_timeout.candidate
+            )
+        },
+    )?;
+    require(!reference_timeout.is_conclusive_match(), || {
+        "reference-timeout probe reported conclusive match".to_string()
+    })?;
+
+    let candidate_timeout = observer.observe_pair(NAME, &reference, &looping)?;
+    require(
+        candidate_timeout.reference.termination == Termination::Returned
+            && candidate_timeout.candidate.termination == Termination::TimedOut,
+        || {
+            format!(
+                "candidate-timeout probe unexpected result: ref={:?}, cand={:?}",
+                candidate_timeout.reference, candidate_timeout.candidate
+            )
+        },
+    )?;
+    require(!candidate_timeout.is_conclusive_match(), || {
+        "candidate-timeout probe reported conclusive match".to_string()
+    })?;
+
+    let restarted = observer.observe_pair(NAME, &reference, &reference)?;
+    require(
+        restarted.reference.termination == Termination::Returned,
+        || {
+            format!(
+                "restarted observer reference did not return: {:?}",
+                restarted.reference
+            )
+        },
+    )?;
+    require(restarted.reference == restarted.candidate, || {
+        format!(
+            "observer failed after timeout restart: ref={:?}, cand={:?}",
+            restarted.reference, restarted.candidate
+        )
+    })?;
+    require(restarted.is_conclusive_match(), || {
+        format!("post-timeout restart was not a conclusive match: {restarted:?}")
+    })?;
+
+    let truncated_a = compile_probe(
+        &cfg.javac,
+        temp.path(),
+        "probe-4",
+        NAME,
+        "byte[] out = new byte[1048577]; out[1048576] = 1; System.out.write(out, 0, out.length);",
+    )?;
+    let truncated_b = compile_probe(
+        &cfg.javac,
+        temp.path(),
+        "probe-5",
+        NAME,
+        "byte[] out = new byte[1048577]; out[1048576] = 2; System.out.write(out, 0, out.length);",
+    )?;
+    let truncated = observer.observe_pair(NAME, &truncated_a, &truncated_b)?;
+    require(
+        truncated.reference.termination == Termination::Returned,
+        || {
+            format!(
+                "truncated probe reference did not return: {:?}",
+                truncated.reference
+            )
+        },
+    )?;
+    require(
+        truncated.candidate.termination == Termination::Returned,
+        || {
+            format!(
+                "truncated probe candidate did not return: {:?}",
+                truncated.candidate
+            )
+        },
+    )?;
+    require(truncated.reference.stdout.prefix.len() == (1 << 20), || {
+        format!(
+            "unexpected truncated prefix length: {}",
+            truncated.reference.stdout.prefix.len()
+        )
+    })?;
+    require(
+        truncated.reference.stdout.prefix == truncated.candidate.stdout.prefix,
+        || "truncated probes should share an identical 1 MiB prefix".to_string(),
+    )?;
+    require(truncated.reference.stdout.total_length == 1_048_577, || {
+        format!(
+            "unexpected reference truncated total_length: {}",
+            truncated.reference.stdout.total_length
+        )
+    })?;
+    require(truncated.candidate.stdout.total_length == 1_048_577, || {
+        format!(
+            "unexpected candidate truncated total_length: {}",
+            truncated.candidate.stdout.total_length
+        )
+    })?;
+    require(
+        truncated.reference.stdout.truncated && truncated.candidate.stdout.truncated,
+        || "truncated probes did not report truncation flags".to_string(),
+    )?;
+    require(
+        truncated.reference.stdout.sha256 != truncated.candidate.stdout.sha256,
+        || "truncated probes failed to distinguish full-stream SHA-256 digests".to_string(),
+    )?;
+    require(truncated.reference != truncated.candidate, || {
+        "truncated probes unexpectedly compared equal".to_string()
+    })?;
+    require(!truncated.is_conclusive_match(), || {
+        "truncated probes reported conclusive match".to_string()
+    })?;
+
+    verify_structural_mutations(&cfg.javac, temp.path(), &mut observer, NAME, &looping)?;
+
+    println!(
+        "verify-observer done: return/difference/load-failure/throw/timeout/restart/digest/truncation/structural all pass"
+    );
+    Ok(())
+}
+
+fn verify_structural_mutations(
+    javac: &str,
+    temp_root: &Path,
+    observer: &mut LazyObserver<'_>,
+    name: &str,
+    looping: &[u8],
+) -> Result<(), String> {
+    let base = compile_probe(
+        javac,
+        temp_root,
+        "probe-6",
+        name,
+        "int x = args.length; if (x > 0) { System.out.println(x); }",
+    )?;
+    let baseline = observer.observe_pair(name, &base, &base)?;
+    require(baseline.is_conclusive_match(), || {
+        format!("structural mutation baseline failed: {baseline:?}")
+    })?;
+
+    let layout = ClassLayout::parse(&base)?;
+    let branch_pc = layout.first_cond_branch_pc(&base)?;
+    let last_pc = layout
+        .code_len
+        .checked_sub(1)
+        .ok_or_else(|| "probe main Code is empty".to_string())?;
+    let mid_insn_pc = u16::try_from(
+        branch_pc
+            .checked_add(1)
+            .ok_or_else(|| "branch pc overflow".to_string())?,
+    )
+    .map_err(|_| "mid-instruction pc exceeds u16".to_string())?;
+    let return_pc = u16::try_from(last_pc).map_err(|_| "return pc exceeds u16".to_string())?;
+    let out_of_range_offset = i16::try_from(
+        layout
+            .code_len
+            .checked_add(5)
+            .ok_or_else(|| "out-of-range branch offset overflow".to_string())?,
+    )
+    .map_err(|_| "out-of-range branch offset exceeds i16".to_string())?;
+    let mid_frame_tag = u8::try_from(mid_insn_pc)
+        .ok()
+        .filter(|&value| value <= 63)
+        .ok_or_else(|| format!("mid_insn_pc {mid_insn_pc} exceeds same_frame tag range"))?;
+    let return_frame_tag = u8::try_from(return_pc)
+        .ok()
+        .filter(|&value| value <= 63)
+        .map(|value| 64 + value)
+        .ok_or_else(|| {
+            format!("return_pc {return_pc} exceeds same_locals_1_stack_item_frame tag range")
+        })?;
+
+    let major_68 = mutate_major_version(&base, 68)?;
+    assert_structural_rejection(
+        observer,
+        name,
+        &base,
+        &major_68,
+        "major-68",
+        "expected major version 69, got 68",
+    )?;
+    let retry_major_68 = observer.observe_pair(name, looping, &major_68)?;
+    if retry_major_68.reference.termination != Termination::TimedOut
+        || retry_major_68.candidate.termination != Termination::LoadFailed
+        || !retry_major_68
+            .candidate
+            .detail
+            .starts_with("structural: expected major version 69, got 68")
+    {
+        return Err(format!(
+            "timeout retry failed structural check: ref={:?}, cand={:?}",
+            retry_major_68.reference, retry_major_68.candidate
+        ));
+    }
+
+    let cases: [(&str, Vec<u8>, &str); 11] = [
+        (
+            "trailing-byte",
+            {
+                let mut bytes = base.clone();
+                bytes.push(0);
+                bytes
+            },
+            "trailing bytes at offset",
+        ),
+        (
+            "missing-phantom-long",
+            mutate_missing_phantom_long(&base, &layout)?,
+            "has no phantom slot",
+        ),
+        (
+            "misaligned-line-table",
+            mutate_first_line_start_pc(&base, &layout, mid_insn_pc)?,
+            "LineNumberTable start_pc",
+        ),
+        (
+            "second-misaligned-line-table",
+            mutate_append_line_table(&base, &layout, mid_insn_pc)?,
+            "LineNumberTable start_pc",
+        ),
+        (
+            "branch-into-operand",
+            mutate_branch_offset(&base, &layout, branch_pc, 1)?,
+            "branch target",
+        ),
+        (
+            "branch-out-of-range",
+            mutate_branch_offset(&base, &layout, branch_pc, out_of_range_offset)?,
+            "out of range",
+        ),
+        (
+            "unknown-opcode",
+            mutate_code_byte(&base, &layout, last_pc, 0xff)?,
+            "unknown instruction: 255",
+        ),
+        (
+            "truncated-wide",
+            mutate_code_byte(&base, &layout, last_pc, 0xc4)?,
+            "unknown wide instruction",
+        ),
+        (
+            "misaligned-stack-map",
+            mutate_replace_stack_map(&base, &layout, &[0, 1, mid_frame_tag])?,
+            "StackMapTable frame",
+        ),
+        (
+            "invalid-verification-type",
+            mutate_replace_stack_map(&base, &layout, &[0, 1, return_frame_tag, 9])?,
+            "verification type",
+        ),
+        (
+            "verify-type-mismatch",
+            mutate_code_byte(&base, &layout, 0, 0x03)?,
+            "java.lang.VerifyError",
+        ),
+    ];
+
+    for (label, mutated, expected_detail) in cases {
+        assert_structural_rejection(observer, name, &base, &mutated, label, expected_detail)?;
+    }
+    Ok(())
+}
+
+fn require(condition: bool, detail: impl FnOnce() -> String) -> Result<(), String> {
+    if condition { Ok(()) } else { Err(detail()) }
+}
+
+fn assert_structural_rejection(
+    observer: &mut LazyObserver<'_>,
+    name: &str,
+    reference: &[u8],
+    candidate: &[u8],
+    label: &str,
+    expected_detail: &str,
+) -> Result<(), String> {
+    let pair = observer.observe_pair(name, reference, candidate)?;
+    if pair.reference.termination != Termination::Returned {
+        return Err(format!("{label}: reference failed: {:?}", pair.reference));
+    }
+    if pair.candidate.termination != Termination::LoadFailed {
+        return Err(format!(
+            "{label}: candidate was not rejected: {:?}",
+            pair.candidate
+        ));
+    }
+    if !pair.candidate.detail.starts_with("structural: ")
+        || !pair.candidate.detail.contains(expected_detail)
+    {
+        return Err(format!(
+            "{label}: expected structural detail containing {expected_detail:?}, got {:?}",
+            pair.candidate.detail
+        ));
+    }
+    if pair.is_conclusive_match() {
+        return Err(format!("{label}: pair reported conclusive match"));
+    }
+    Ok(())
+}
+
+fn compile_probe(
+    javac: &str,
+    temp_root: &Path,
+    subdir: &str,
+    name: &str,
+    body: &str,
+) -> Result<Vec<u8>, String> {
+    let source =
+        format!("public class {name} {{ public static void main(String[] args) {{ {body} }} }}");
+    compile_javac_isolated(javac, temp_root, subdir, name, &source)
+}
+
+struct ClassLayout {
+    cp_end: usize,
+    lnt_name_index: u16,
+    code_attr_len_offset: usize,
+    code_offset: usize,
+    code_len: usize,
+    code_attrs_count_offset: usize,
+    code_attrs_end: usize,
+    lnt_first_start_pc_offset: usize,
+    smt_attr_len_offset: usize,
+    smt_payload_start: usize,
+    smt_payload_end: usize,
+}
+
+impl ClassLayout {
+    fn parse(bytes: &[u8]) -> Result<Self, String> {
+        let main = find_main_code(bytes)?;
+        let lnt_name_index = main
+            .utf8s
+            .iter()
+            .enumerate()
+            .find_map(|(idx, payload)| {
+                (*payload == Some(b"LineNumberTable"))
+                    .then(|| u16::try_from(idx).ok())
+                    .flatten()
+            })
+            .ok_or("probe missing LineNumberTable Utf8")?;
+
+        let attrs = parse_main_code_attrs(bytes, &main)?;
+        let mut lnt_first_start_pc_offset = None;
+        let mut smt = None;
+        for sub in attrs.sub_attrs {
+            match sub.name {
+                Some(b"LineNumberTable") if lnt_first_start_pc_offset.is_none() => {
+                    if sub.payload_end - sub.payload_start < 6 {
+                        return Err(
+                            "probe LineNumberTable is too short for a first entry".to_string()
+                        );
+                    }
+                    lnt_first_start_pc_offset = Some(sub.payload_start + 2);
+                }
+                Some(b"StackMapTable") if smt.is_none() => {
+                    smt = Some((sub.len_offset, sub.payload_start, sub.payload_end));
+                }
+                _ => {}
+            }
+        }
+        let (smt_attr_len_offset, smt_payload_start, smt_payload_end) =
+            smt.ok_or("probe main Code missing StackMapTable")?;
+        Ok(Self {
+            cp_end: main.cp_end,
+            lnt_name_index,
+            code_attr_len_offset: main.code_attr_len_offset,
+            code_offset: main.code_offset,
+            code_len: main.code_len,
+            code_attrs_count_offset: attrs.attrs_count_offset,
+            code_attrs_end: main.code_attr_end,
+            lnt_first_start_pc_offset: lnt_first_start_pc_offset
+                .ok_or("probe main Code missing LineNumberTable")?,
+            smt_attr_len_offset,
+            smt_payload_start,
+            smt_payload_end,
+        })
+    }
+
+    fn first_cond_branch_pc(&self, bytes: &[u8]) -> Result<usize, String> {
+        let code_end = self
+            .code_offset
+            .checked_add(self.code_len)
+            .ok_or_else(|| "probe code range overflow".to_string())?;
+        let code = bytes
+            .get(self.code_offset..code_end)
+            .ok_or_else(|| "truncated probe bytecode".to_string())?;
+        // Expected probe prefix: aload_0 (0x2a), arraylength (0xbe), istore_1 (0x3c),
+        // iload_1 (0x1b), ifle (0x9e). Verify the 1-byte prefix so offset 4 is guaranteed
+        // to be an instruction start rather than an operand byte.
+        if code.len() < 7
+            || code[0] != 0x2a
+            || code[1] != 0xbe
+            || code[2] != 0x3c
+            || code[3] != 0x1b
+            || !(0x99..=0xa6).contains(&code[4])
+        {
+            return Err(format!(
+                "unexpected probe bytecode prefix: {:02x?}",
+                &code[..code.len().min(8)]
+            ));
+        }
+        Ok(4)
+    }
+}
+
+fn read_u16_at(bytes: &[u8], mut offset: usize) -> Result<u16, String> {
+    read_u16(bytes, &mut offset)
+}
+
+fn read_u32_at(bytes: &[u8], mut offset: usize) -> Result<u32, String> {
+    read_u32(bytes, &mut offset)
+}
+
+fn write_u16(bytes: &mut [u8], offset: usize, value: u16) -> Result<(), String> {
+    let end = offset
+        .checked_add(2)
+        .ok_or_else(|| "u16 write offset overflow".to_string())?;
+    let slice = bytes
+        .get_mut(offset..end)
+        .ok_or_else(|| "u16 write out of bounds".to_string())?;
+    slice.copy_from_slice(&value.to_be_bytes());
+    Ok(())
+}
+
+fn write_u32(bytes: &mut [u8], offset: usize, value: u32) -> Result<(), String> {
+    let end = offset
+        .checked_add(4)
+        .ok_or_else(|| "u32 write offset overflow".to_string())?;
+    let slice = bytes
+        .get_mut(offset..end)
+        .ok_or_else(|| "u32 write out of bounds".to_string())?;
+    slice.copy_from_slice(&value.to_be_bytes());
+    Ok(())
+}
+
+fn mutate_major_version(base: &[u8], major: u16) -> Result<Vec<u8>, String> {
+    let mut out = base.to_vec();
+    write_u16(&mut out, 6, major)?;
+    Ok(out)
+}
+
+fn mutate_missing_phantom_long(base: &[u8], layout: &ClassLayout) -> Result<Vec<u8>, String> {
+    let mut out = base.to_vec();
+    let cp_count = read_u16_at(&out, 8)?;
+    let next_cp_count = cp_count
+        .checked_add(1)
+        .ok_or_else(|| "constant_pool_count overflow".to_string())?;
+    if layout.cp_end > out.len() {
+        return Err("constant pool end exceeds classfile length".to_string());
+    }
+    write_u16(&mut out, 8, next_cp_count)?;
+    let long_entry = [5u8, 0, 0, 0, 0, 0, 0, 0, 0];
+    out.splice(layout.cp_end..layout.cp_end, long_entry);
+    Ok(out)
+}
+
+fn mutate_first_line_start_pc(
+    base: &[u8],
+    layout: &ClassLayout,
+    start_pc: u16,
+) -> Result<Vec<u8>, String> {
+    let mut out = base.to_vec();
+    write_u16(&mut out, layout.lnt_first_start_pc_offset, start_pc)?;
+    Ok(out)
+}
+
+fn mutate_append_line_table(
+    base: &[u8],
+    layout: &ClassLayout,
+    start_pc: u16,
+) -> Result<Vec<u8>, String> {
+    let mut out = base.to_vec();
+    let mut extra = Vec::with_capacity(12);
+    extra.extend_from_slice(&layout.lnt_name_index.to_be_bytes());
+    extra.extend_from_slice(&6u32.to_be_bytes());
+    extra.extend_from_slice(&1u16.to_be_bytes());
+    extra.extend_from_slice(&start_pc.to_be_bytes());
+    extra.extend_from_slice(&1u16.to_be_bytes());
+
+    let extra_len = u32::try_from(extra.len())
+        .map_err(|_| "appended LineNumberTable length overflow".to_string())?;
+    let code_len = read_u32_at(&out, layout.code_attr_len_offset)?;
+    let new_code_len = code_len
+        .checked_add(extra_len)
+        .ok_or_else(|| "Code attribute length overflow".to_string())?;
+    let attrs_count = read_u16_at(&out, layout.code_attrs_count_offset)?;
+    let new_attrs_count = attrs_count
+        .checked_add(1)
+        .ok_or_else(|| "Code attributes_count overflow".to_string())?;
+    if layout.code_attrs_end > out.len() {
+        return Err("Code attribute end exceeds classfile length".to_string());
+    }
+    write_u32(&mut out, layout.code_attr_len_offset, new_code_len)?;
+    write_u16(&mut out, layout.code_attrs_count_offset, new_attrs_count)?;
+    out.splice(layout.code_attrs_end..layout.code_attrs_end, extra);
+    Ok(out)
+}
+
+fn mutate_branch_offset(
+    base: &[u8],
+    layout: &ClassLayout,
+    branch_pc: usize,
+    offset: i16,
+) -> Result<Vec<u8>, String> {
+    let mut out = base.to_vec();
+    let at = layout
+        .code_offset
+        .checked_add(branch_pc)
+        .and_then(|value| value.checked_add(1))
+        .ok_or_else(|| "branch offset position overflow".to_string())?;
+    let end = at
+        .checked_add(2)
+        .ok_or_else(|| "branch offset range overflow".to_string())?;
+    let slice = out
+        .get_mut(at..end)
+        .ok_or_else(|| "branch offset out of bounds".to_string())?;
+    slice.copy_from_slice(&offset.to_be_bytes());
+    Ok(out)
+}
+
+fn mutate_code_byte(
+    base: &[u8],
+    layout: &ClassLayout,
+    pc: usize,
+    byte: u8,
+) -> Result<Vec<u8>, String> {
+    let mut out = base.to_vec();
+    let at = layout
+        .code_offset
+        .checked_add(pc)
+        .ok_or_else(|| "code byte position overflow".to_string())?;
+    let slot = out
+        .get_mut(at)
+        .ok_or_else(|| "code byte offset out of bounds".to_string())?;
+    *slot = byte;
+    Ok(out)
+}
+
+fn mutate_replace_stack_map(
+    base: &[u8],
+    layout: &ClassLayout,
+    new_payload: &[u8],
+) -> Result<Vec<u8>, String> {
+    let mut out = base.to_vec();
+    if layout.smt_payload_start > layout.smt_payload_end || layout.smt_payload_end > out.len() {
+        return Err("StackMapTable splice bounds out of range".to_string());
+    }
+    let old_len = u32::try_from(layout.smt_payload_end - layout.smt_payload_start)
+        .map_err(|_| "existing StackMapTable length overflow".to_string())?;
+    let new_len = u32::try_from(new_payload.len())
+        .map_err(|_| "replacement StackMapTable length overflow".to_string())?;
+    let code_len = read_u32_at(&out, layout.code_attr_len_offset)?;
+    let adjusted = code_len
+        .checked_sub(old_len)
+        .and_then(|value| value.checked_add(new_len))
+        .ok_or_else(|| "Code attribute length underflow/overflow".to_string())?;
+    write_u32(&mut out, layout.code_attr_len_offset, adjusted)?;
+    write_u32(&mut out, layout.smt_attr_len_offset, new_len)?;
+    out.splice(
+        layout.smt_payload_start..layout.smt_payload_end,
+        new_payload.iter().copied(),
+    );
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ClassLayout, mutate_append_line_table, mutate_missing_phantom_long, write_u16, write_u32,
+    };
+
+    fn sample_class() -> Vec<u8> {
+        let source = "public class Probe { public static void main(String[] args) { int x = 1; if (x > 0) { System.out.println(x); } } }\n";
+        njavac::compile(source, "Probe.java").unwrap()
+    }
+
+    #[test]
+    fn parser_rejects_truncated_headers_short_code_and_oversized_stack_map_without_panicking() {
+        for truncated in [&[][..], &[0xca, 0xfe, 0xba, 0xbe][..], &[0u8; 8][..]] {
+            assert!(ClassLayout::parse(truncated).is_err());
+        }
+
+        let valid = sample_class();
+        let layout = ClassLayout::parse(&valid).unwrap();
+
+        let mut short_code = valid.clone();
+        write_u32(&mut short_code, layout.code_attr_len_offset, 4).unwrap();
+        assert!(ClassLayout::parse(&short_code).is_err());
+
+        let mut oversized_smt = valid.clone();
+        oversized_smt.extend_from_slice(&[0u8; 64]);
+        let smt_len_offset = layout.smt_attr_len_offset;
+        let overshoot = (layout.code_attrs_end - layout.smt_payload_start + 16) as u32;
+        write_u32(&mut oversized_smt, smt_len_offset, overshoot).unwrap();
+        assert!(ClassLayout::parse(&oversized_smt).is_err());
+    }
+
+    #[test]
+    fn mutators_reject_u16_counter_overflow_without_panicking() {
+        let valid = sample_class();
+        let layout = ClassLayout::parse(&valid).unwrap();
+
+        let mut max_cp = valid.clone();
+        write_u16(&mut max_cp, 8, u16::MAX).unwrap();
+        assert!(mutate_missing_phantom_long(&max_cp, &layout).is_err());
+
+        let mut max_attrs = valid;
+        write_u16(&mut max_attrs, layout.code_attrs_count_offset, u16::MAX).unwrap();
+        assert!(mutate_append_line_table(&max_attrs, &layout, 0).is_err());
+    }
+}

@@ -1,5 +1,5 @@
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
@@ -310,7 +310,16 @@ fn duration_ns(duration: std::time::Duration) -> u64 {
 }
 
 pub(super) fn resolve_executable(value: &str) -> Result<String, String> {
-    let canonical = resolve_candidate(value, "executable")?;
+    let path = Path::new(value);
+    let candidate = if path.components().count() > 1 {
+        path.to_path_buf()
+    } else {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|directory| directory.join(path))
+            .find(|candidate| candidate.is_file())
+            .ok_or_else(|| format!("cannot resolve executable {value:?} through PATH"))?
+    };
+    let canonical = canonical_regular_file(&candidate, "executable")?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -329,24 +338,14 @@ pub(super) fn resolve_executable(value: &str) -> Result<String, String> {
     Ok(canonical.to_string_lossy().into_owned())
 }
 
-pub(super) fn resolve_file(value: &str) -> Result<String, String> {
-    let canonical = resolve_candidate(value, "file")?;
-    Ok(canonical.to_string_lossy().into_owned())
+pub(super) fn resolve_file(path: &Path) -> Result<PathBuf, String> {
+    canonical_regular_file(path, "file")
 }
 
-fn resolve_candidate(value: &str, kind: &str) -> Result<std::path::PathBuf, String> {
-    let path = Path::new(value);
-    let candidate = if path.components().count() > 1 {
-        path.to_path_buf()
-    } else {
-        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-            .map(|directory| directory.join(path))
-            .find(|candidate| candidate.is_file())
-            .ok_or_else(|| format!("cannot resolve {kind} {value:?} through PATH"))?
-    };
-    let canonical = candidate
+fn canonical_regular_file(path: &Path, kind: &str) -> Result<PathBuf, String> {
+    let canonical = path
         .canonicalize()
-        .map_err(|error| format!("cannot resolve {kind} {}: {error}", candidate.display()))?;
+        .map_err(|error| format!("cannot resolve {kind} {}: {error}", path.display()))?;
     if !canonical.is_file() {
         return Err(format!(
             "{kind} path is not a file: {}",
@@ -358,7 +357,9 @@ fn resolve_candidate(value: &str, kind: &str) -> Result<std::path::PathBuf, Stri
 
 #[cfg(test)]
 mod tests {
-    use super::{ChildUsage, ResourceResponse, parse_response, resolve_executable, usage_delta};
+    use super::{
+        ChildUsage, ResourceResponse, parse_response, resolve_executable, resolve_file, usage_delta,
+    };
     use crate::model::ResourceSample;
 
     fn sample() -> ResourceSample {
@@ -413,5 +414,20 @@ mod tests {
         std::fs::write(&path, b"not executable").unwrap();
         assert!(resolve_executable(path.to_str().unwrap()).is_err());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn file_resolution_accepts_regular_file_and_rejects_directory() {
+        let dir = std::env::temp_dir().join(format!("njavac-resolve-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Observe.java");
+        std::fs::write(&file, b"// observe\n").unwrap();
+
+        let resolved = resolve_file(&file).unwrap();
+        assert_eq!(resolved, std::fs::canonicalize(&file).unwrap());
+        assert!(resolve_file(&dir).is_err());
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -1,6 +1,5 @@
 # Complete deterministic repository gate. Timing remains outside CI because host
-# noise is not performance evidence; random-seed discovery remains a separate
-# campaign, while fixed-seed integration coverage belongs in `make test-full`.
+# noise is not performance evidence.
 #
 # Reliability over speed for now: a cold `docker build` of the pinned GraalVM
 # image each run (no GHA layer cache yet). Behavioral comparisons use the

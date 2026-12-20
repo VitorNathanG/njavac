@@ -9,6 +9,41 @@ use super::resource::format_command;
 
 const PREVIEW_LIMIT: usize = 200;
 
+pub(super) struct LazyObserver<'a> {
+    java: &'a str,
+    observer_src: &'a Path,
+    worker: Option<ObserveWorker>,
+}
+
+impl<'a> LazyObserver<'a> {
+    pub(super) fn new(java: &'a str, observer_src: &'a Path) -> Self {
+        Self {
+            java,
+            observer_src,
+            worker: None,
+        }
+    }
+
+    pub(super) fn observe_pair(
+        &mut self,
+        name: &str,
+        reference: &[u8],
+        candidate: &[u8],
+    ) -> Result<ObservationPair, String> {
+        if self.worker.is_none() {
+            self.worker = Some(
+                ObserveWorker::spawn(self.java, self.observer_src)
+                    .map_err(|error| format!("cannot start behavior observer: {error}"))?,
+            );
+        }
+        self.worker
+            .as_mut()
+            .expect("observer initialized")
+            .observe_pair(name, reference, candidate)
+            .map_err(|error| format!("behavior observer failed for {name}: {error}"))
+    }
+}
+
 pub(super) fn class_name(fixture: &Path) -> Result<&str, String> {
     fixture
         .file_stem()
@@ -65,7 +100,7 @@ pub(super) fn correctness(
         .java
         .as_deref()
         .ok_or_else(|| "reference JVM path was not resolved".to_string())?;
-    let mut observer: Option<ObserveWorker> = None;
+    let mut observer = LazyObserver::new(java, &cfg.observer);
 
     enum LiveFailure {
         Determinism {
@@ -121,17 +156,7 @@ pub(super) fn correctness(
             });
             continue;
         }
-        if observer.is_none() {
-            observer = Some(
-                ObserveWorker::spawn(java, Path::new(&cfg.observer))
-                    .map_err(|error| format!("cannot start behavior observer: {error}"))?,
-            );
-        }
-        let pair = observer
-            .as_mut()
-            .expect("observer initialized")
-            .observe_pair(base, &reference, &candidate)
-            .map_err(|error| format!("behavior observer failed for {base}: {error}"))?;
+        let pair = observer.observe_pair(base, &reference, &candidate)?;
         if let Some(detail) = behavior_problem(&pair) {
             println!("  FAIL  {base}  ({detail})");
             failures.push(LiveFailure::Behavior {
@@ -203,7 +228,7 @@ pub(super) fn correctness(
     ))
 }
 
-fn first_byte_diff(left: &[u8], right: &[u8]) -> Option<usize> {
+pub(super) fn first_byte_diff(left: &[u8], right: &[u8]) -> Option<usize> {
     let common = left.len().min(right.len());
     (0..common)
         .find(|&index| left[index] != right[index])
@@ -235,7 +260,7 @@ fn compile_all(
     run_checked(&command, context)
 }
 
-fn behavior_problem(pair: &ObservationPair) -> Option<String> {
+pub(super) fn behavior_problem(pair: &ObservationPair) -> Option<String> {
     for (side, observation) in [
         ("reference", &pair.reference),
         ("candidate", &pair.candidate),
