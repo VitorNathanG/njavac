@@ -258,6 +258,9 @@ fn is_prefix(short: &[VerificationType], long: &[VerificationType]) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) use tests::{DecodedFrame, decode_stack_map};
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::classfile::buffer::Cursor;
@@ -265,7 +268,7 @@ mod tests {
     use crate::classfile::{CodeAttribute, Method, StackFrame};
 
     #[derive(Debug, PartialEq, Eq)]
-    enum DecodedFrame {
+    pub(crate) enum DecodedFrame {
         Same(u16),
         SameExtended(u16),
         SameLocals1(u16, VerificationType),
@@ -287,7 +290,7 @@ mod tests {
         }
     }
 
-    fn decode_stack_map(bytes: &[u8], pool: &DecodedPool) -> Vec<DecodedFrame> {
+    pub(crate) fn decode_stack_map(bytes: &[u8], pool: &DecodedPool) -> Vec<DecodedFrame> {
         let mut c = Cursor::new(bytes);
         let count = usize::from(c.u16());
         let mut frames = Vec::with_capacity(count);
@@ -579,6 +582,50 @@ mod tests {
         }
         assert_eq!(cc.pos, code_attr_len);
         (pool, sub_attrs)
+    }
+
+    #[test]
+    fn stack_map_table_encodes_pc_zero_with_zero_delta_and_subsequent_frame_delta() {
+        let entry = vec![VerificationType::Object("[Ljava/lang/String;".to_string())];
+        let stack_map = StackMapTable {
+            locals_table: vec![entry],
+            entry_locals: LocalsId(0),
+            frames: vec![
+                StackFrame {
+                    offset: 0,
+                    locals: LocalsId(0),
+                    stack: vec![],
+                },
+                StackFrame {
+                    offset: 5,
+                    locals: LocalsId(0),
+                    stack: vec![],
+                },
+            ],
+        };
+        let code = CodeAttribute::new(
+            0,
+            1,
+            vec![0xa7, 0x00, 0x00, 0x00, 0x00, 0xb1],
+            Vec::new(),
+            Some(stack_map),
+        );
+        let main = Method::with_code(0x0009, "main", "([Ljava/lang/String;)V", code);
+        let cf = ClassFile::new(
+            0x0021,
+            "Sample",
+            "java/lang/Object",
+            vec![main],
+            "Sample.java",
+        );
+        let bytes = cf.to_bytes(ConstantPool::new()).unwrap();
+        let (pool, sub_attrs) = decode_single_method_code_sub_attrs(&bytes);
+        assert_eq!(sub_attrs.len(), 1);
+        assert_eq!(sub_attrs[0].0, "StackMapTable");
+        // Raw bytes: u16 count = 2, tag 0x00 (Same(0) at pc 0), tag 0x04 (Same(4) -> pc 0 + 1 + 4 = 5).
+        assert_eq!(sub_attrs[0].1, vec![0x00, 0x02, 0x00, 0x04]);
+        let decoded = decode_stack_map(&sub_attrs[0].1, &pool);
+        assert_eq!(decoded, vec![DecodedFrame::Same(0), DecodedFrame::Same(4)]);
     }
 
     #[test]

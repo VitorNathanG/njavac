@@ -2,15 +2,18 @@
 //!
 //! The subset is one public class holding a single `main` method whose body is a
 //! sequence of blocks, empty statements, multi-declarator primitive local
-//! declarations (optionally `final`), `if`/`else` statements, and statement
-//! expressions (`System.out.println(...)`, assignments, compound assignments,
-//! and `++`/`--`). Expressions are typed (`int`/`long`/`float`/`double`/
-//! `boolean`/`char`/`byte`/`short`) with arithmetic, bitwise, shift, comparison,
-//! logical, conditional (`?:`), assignment, update, and conversion operators.
+//! declarations (optionally `final`), `if`/`else`, `while`, `do-while`, basic
+//! `for`, labeled statements, `break`/`continue`, classic integral `switch`,
+//! and statement expressions (`System.out.println(...)`, assignments, compound
+//! assignments, and `++`/`--`). Expressions are typed (`int`/`long`/`float`/
+//! `double`/`boolean`/`char`/`byte`/`short`) with arithmetic, bitwise, shift,
+//! comparison, logical, conditional (`?:`), assignment, update, and conversion
+//! operators.
 //!
 //! Expressions live in a compilation-unit-owned arena and refer to children by
-//! stable `ExprId`. Every statement and local declarator carries its 1-based
-//! source line so codegen can build the `LineNumberTable` from source positions.
+//! stable `ExprId`. Every statement, local declarator, and `for` clause carries
+//! its 1-based source line so codegen can build the `LineNumberTable` from
+//! source positions.
 
 use std::borrow::Cow;
 
@@ -230,6 +233,55 @@ pub struct LocalDeclarator {
     pub init: Option<ExprId>,
 }
 
+/// `[final] <ty> name [= init], ...;` shared by block local declarations and
+/// basic `for` headers.
+#[derive(Debug)]
+pub struct LocalDecl {
+    pub is_final: bool,
+    pub ty: Type,
+    pub declarators: Vec<LocalDeclarator>,
+}
+
+/// One expression inside a basic `for` header (`init`, `cond`, or `update`),
+/// carrying its source line and span for diagnostics and `LineNumberTable`.
+#[derive(Debug)]
+pub struct ForExpr {
+    pub expr: ExprId,
+    pub line: u32,
+    pub span: Span,
+}
+
+/// Initializer clause of a basic `for` statement.
+#[derive(Debug)]
+pub enum ForInit {
+    None,
+    LocalDecl(LocalDecl),
+    Exprs(Vec<ForExpr>),
+}
+
+/// Payload of a C-style basic `for (init; cond; update) body` statement.
+#[derive(Debug)]
+pub struct ForStmt {
+    pub init: ForInit,
+    pub cond: Option<ForExpr>,
+    pub update: Vec<ForExpr>,
+    pub body: Box<Stmt>,
+}
+
+/// One `case <const>:` or `default:` label inside a classic `switch` block.
+#[derive(Debug)]
+pub enum SwitchLabel {
+    Case { expr: ExprId, span: Span },
+    Default { span: Span },
+}
+
+/// Consecutive switch labels followed by zero or more block statements.
+#[derive(Debug)]
+pub struct SwitchGroup {
+    pub labels: Vec<SwitchLabel>,
+    pub stmts: Vec<Stmt>,
+}
+
 #[derive(Debug)]
 pub enum StmtKind {
     /// `;`
@@ -237,11 +289,7 @@ pub enum StmtKind {
     /// `{ stmt* }`
     Block(Vec<Stmt>),
     /// `[final] <ty> name [= init], ...;`
-    LocalDecl {
-        is_final: bool,
-        ty: Type,
-        declarators: Vec<LocalDeclarator>,
-    },
+    LocalDecl(LocalDecl),
     /// `if (cond) <then> [else <else>]`. `else if` is an `If` nested as `else_branch`.
     /// The enclosing `Stmt`'s line is the condition's source position; codegen
     /// marks it pending only when the condition emits runtime code.
@@ -250,8 +298,38 @@ pub enum StmtKind {
         then_branch: Box<Stmt>,
         else_branch: Option<Box<Stmt>>,
     },
+    /// `while (cond) <body>`
+    While { cond: ExprId, body: Box<Stmt> },
+    /// `do <body> while (cond);`
+    Do {
+        body: Box<Stmt>,
+        cond: ExprId,
+        cond_line: u32,
+    },
+    /// `for (init; cond; update) <body>`
+    For(Box<ForStmt>),
+    /// `label: <body>`
+    Labeled { label: Name, body: Box<Stmt> },
+    /// `break [label];`
+    Break { label: Option<Name> },
+    /// `continue [label];`
+    Continue { label: Option<Name> },
+    /// `switch (selector) { group* }`
+    Switch {
+        selector: ExprId,
+        groups: Vec<SwitchGroup>,
+    },
     /// A statement expression (`Call`, `Assign`, `CompoundAssign`, or `Update`).
     Expr(ExprId),
+}
+
+impl StmtKind {
+    pub fn is_loop(&self) -> bool {
+        matches!(
+            self,
+            StmtKind::While { .. } | StmtKind::Do { .. } | StmtKind::For(_)
+        )
+    }
 }
 
 /// Stable parser-assigned identity for one expression node.
@@ -470,8 +548,8 @@ impl BinOp {
     }
 }
 
-/// The relational / equality operators. Their operands undergo binary numeric
-/// promotion; the result is always `boolean`.
+/// Relational and equality operators. Numeric operands undergo binary numeric
+/// promotion (boolean `==`/`!=` bypass numeric promotion); the result is always `boolean`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CmpOp {
     Lt, // <

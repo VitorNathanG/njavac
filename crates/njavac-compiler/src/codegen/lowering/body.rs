@@ -1,20 +1,36 @@
 use crate::ast::{
-    BinOp, ExprId, ExprKind, PrimitiveType, Stmt, StmtKind, UnaryOp, UpdateForm, UpdateOp,
+    BinOp, ExprId, ExprKind, ForExpr, ForInit, LocalDecl, PrimitiveType, Stmt, StmtKind,
+    SwitchGroup, UnaryOp, UpdateForm, UpdateOp,
 };
 use crate::diagnostic::CompileResult;
 use crate::sema::{ArgumentConversion, BooleanFlow, Conversion, PrimitiveConstant};
+use crate::span::Span;
 
 use super::super::CodegenError;
 use super::super::instruction::*;
 use super::super::ops::*;
 use super::super::stack::{StackTy, StackValue};
-use super::{Gen, invocation_opcode, stack_value, stack_value_or_void};
+use super::{
+    ContinueTarget, ControlLabels, Gen, invocation_opcode, stack_value, stack_value_or_void,
+};
 
-impl Gen<'_> {
-    /// Emit one statement. Each statement starts with an empty operand stack.
-    /// Empty statements, blocks, uninitialized declarators, and code-free `if`
-    /// conditions emit no line entry of their own.
-    pub(super) fn gen_stmt(&mut self, stmt: &Stmt) -> CompileResult<()> {
+impl<'m> Gen<'_, 'm> {
+    /// Emit one statement. Each reachable statement starts with an empty operand
+    /// stack. Empty statements, blocks, uninitialized declarators, labeled empty
+    /// statements, code-free `if` conditions, and zero-code loops emit no line
+    /// entry of their own.
+    pub(super) fn gen_stmt(&mut self, stmt: &'m Stmt) -> CompileResult<()> {
+        self.gen_stmt_with_label(stmt, None)
+    }
+
+    fn gen_stmt_with_label(
+        &mut self,
+        stmt: &'m Stmt,
+        immediate_label: Option<&'m str>,
+    ) -> CompileResult<()> {
+        if !self.codegen_reachable {
+            return Ok(());
+        }
         self.emitter.assert_stack_empty();
         match &stmt.kind {
             StmtKind::Empty => Ok(()),
@@ -35,31 +51,413 @@ impl Gen<'_> {
                 then_branch,
                 else_branch.as_deref(),
             ),
-            StmtKind::LocalDecl { declarators, .. } => {
-                for decl in declarators {
-                    if let Some(init) = decl.init {
-                        self.mark_line(decl.line);
-                        let target = self.info.ty(&decl.name);
-                        let slot = self.info.slot(&decl.name);
-                        let conversion = self.info.init_conversion(&decl.name);
-                        assert_eq!(conversion.target(), target);
-                        self.gen_converted_operand(init, conversion)
-                            .and_then(|()| self.emit_store(slot, target))
-                            .map_err(|err| err.into_diagnostic(decl.span))?;
-                    }
-                }
-                Ok(())
-            }
+            StmtKind::LocalDecl(decl) => self.gen_local_decl(decl),
             StmtKind::Expr(expr) => {
                 self.mark_line(stmt.line);
                 self.gen_expr_stmt(*expr)
                     .map_err(|err| err.into_diagnostic(stmt.span))?;
                 Ok(())
             }
+            StmtKind::Labeled { label, body } => {
+                let name = label.text.as_str();
+                self.control_stack.push(ControlLabels::Labeled {
+                    name,
+                    break_label: None,
+                });
+                let child_label = body.kind.is_loop().then_some(name);
+                self.gen_stmt_with_label(body, child_label)?;
+                let ControlLabels::Labeled { break_label, .. } =
+                    self.control_stack.pop().expect("control_stack underflow")
+                else {
+                    unreachable!()
+                };
+                if let Some(bl) = break_label {
+                    self.place_label_with_frame(bl, self.info.exit_frame(stmt.span));
+                    self.codegen_reachable = true;
+                }
+                Ok(())
+            }
+            StmtKind::Break { label } => {
+                self.mark_line(stmt.line);
+                let target = self.resolve_break_label(label.as_ref().map(|n| n.text.as_str()));
+                self.emit_goto(target)
+                    .map_err(|err| err.into_diagnostic(stmt.span))?;
+                self.codegen_reachable = false;
+                Ok(())
+            }
+            StmtKind::Continue { label } => {
+                self.mark_line(stmt.line);
+                let target = self.resolve_continue_label(label.as_ref().map(|n| n.text.as_str()));
+                self.emit_goto(target)
+                    .map_err(|err| err.into_diagnostic(stmt.span))?;
+                self.codegen_reachable = false;
+                Ok(())
+            }
+            StmtKind::While { cond, body } => self.gen_pretest_loop(
+                stmt.span,
+                stmt.line,
+                Some((*cond, stmt.line, stmt.span)),
+                body,
+                &[],
+                immediate_label,
+            ),
+            StmtKind::For(for_stmt) => {
+                match &for_stmt.init {
+                    ForInit::None => {}
+                    ForInit::LocalDecl(decl) => self.gen_local_decl(decl)?,
+                    ForInit::Exprs(exprs) => {
+                        for item in exprs {
+                            self.mark_line(item.line);
+                            self.gen_expr_stmt(item.expr)
+                                .map_err(|err| err.into_diagnostic(item.span))?;
+                        }
+                    }
+                }
+                self.gen_pretest_loop(
+                    stmt.span,
+                    stmt.line,
+                    for_stmt.cond.as_ref().map(|c| (c.expr, c.line, c.span)),
+                    &for_stmt.body,
+                    &for_stmt.update,
+                    immediate_label,
+                )
+            }
+            StmtKind::Do {
+                body,
+                cond,
+                cond_line,
+            } => self.gen_do(stmt.span, body, *cond, *cond_line, immediate_label),
+            StmtKind::Switch { selector, groups } => {
+                self.gen_switch(stmt.span, stmt.line, *selector, groups)
+            }
         }
     }
 
-    // -------- statements --------
+    fn gen_local_decl(&mut self, decl: &LocalDecl) -> CompileResult<()> {
+        for item in &decl.declarators {
+            if let Some(init) = item.init {
+                self.mark_line(item.line);
+                let target = self.info.ty(&item.name);
+                let slot = self.info.slot(&item.name);
+                let conversion = self.info.init_conversion(&item.name);
+                assert_eq!(conversion.target(), target);
+                self.gen_converted_operand(init, conversion)
+                    .and_then(|()| self.emit_store(slot, target))
+                    .map_err(|err| err.into_diagnostic(item.span))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn gen_pretest_loop(
+        &mut self,
+        stmt_span: Span,
+        loop_line: u32,
+        cond: Option<(ExprId, u32, Span)>,
+        body: &'m Stmt,
+        update: &[ForExpr],
+        immediate_label: Option<&'m str>,
+    ) -> CompileResult<()> {
+        let loop_frames = self.info.loop_frames(stmt_span);
+        let cond_flow = cond.map_or(BooleanFlow::CodeFree(true), |(c, _, _)| {
+            self.analysis.boolean_flow(c)
+        });
+        match cond_flow {
+            BooleanFlow::CodeFree(false) => return Ok(()),
+            BooleanFlow::Always(false) => {
+                let (c, c_line, c_span) = cond.expect("Always(false) requires condition");
+                self.mark_line(c_line);
+                self.gen_branch(c, None, true)
+                    .map_err(|err| err.into_diagnostic(c_span))?;
+                return Ok(());
+            }
+            BooleanFlow::CodeFree(true) | BooleanFlow::Always(true) | BooleanFlow::Dynamic => {}
+        }
+
+        let loop_head = loop_frames.head.map(|hf| {
+            let l = self.new_label();
+            self.place_label_with_frame(l, hf);
+            l
+        });
+
+        let break_label = match cond_flow {
+            BooleanFlow::CodeFree(true) => None,
+            BooleanFlow::Always(true) => {
+                let (c, c_line, c_span) = cond.expect("Always(true) requires condition");
+                self.mark_line(c_line);
+                self.gen_branch(c, None, false)
+                    .map_err(|err| err.into_diagnostic(c_span))?;
+                None
+            }
+            BooleanFlow::Dynamic => {
+                let (c, c_line, c_span) = cond.expect("Dynamic requires condition");
+                let bl = self.new_label();
+                self.mark_line(c_line);
+                self.gen_branch(c, Some(bl), false)
+                    .map_err(|err| err.into_diagnostic(c_span))?;
+                Some(bl)
+            }
+            BooleanFlow::CodeFree(false) | BooleanFlow::Always(false) => unreachable!(),
+        };
+
+        let continue_target = match loop_head {
+            None => ContinueTarget::Unreachable,
+            Some(head) if update.is_empty() => ContinueTarget::Direct(head),
+            Some(_) => ContinueTarget::Lazy(None),
+        };
+        self.control_stack.push(ControlLabels::Loop {
+            immediate_label,
+            continue_target,
+            break_label,
+        });
+        let before_body_len = self.emitter.instruction_count();
+        self.gen_stmt(body)?;
+        let ControlLabels::Loop {
+            continue_target,
+            break_label,
+            ..
+        } = self.control_stack.pop().expect("control_stack underflow")
+        else {
+            unreachable!()
+        };
+        let lazy_cont = match continue_target {
+            ContinueTarget::Lazy(opt) => opt,
+            ContinueTarget::Direct(_) | ContinueTarget::Unreachable => None,
+        };
+
+        if self.codegen_reachable || lazy_cont.is_some() {
+            if let Some(cl) = lazy_cont {
+                self.place_label_with_frame(
+                    cl,
+                    loop_frames
+                        .cont
+                        .expect("referenced loop continue label lost its frame"),
+                );
+                self.codegen_reachable = true;
+            }
+            for item in update {
+                self.mark_line(item.line);
+                self.gen_expr_stmt(item.expr)
+                    .map_err(|err| err.into_diagnostic(item.span))?;
+            }
+            if cond_flow == BooleanFlow::CodeFree(true)
+                && self.emitter.instruction_count() == before_body_len
+            {
+                self.mark_line(loop_line);
+            }
+            self.emit_goto(loop_head.expect("live back-edge lost loop head label"))
+                .map_err(|err| err.into_diagnostic(stmt_span))?;
+            self.codegen_reachable = false;
+        }
+
+        if let Some(bl) = break_label {
+            self.place_label_with_frame(
+                bl,
+                loop_frames
+                    .exit
+                    .expect("referenced loop exit label lost its frame"),
+            );
+            self.codegen_reachable = true;
+        }
+        Ok(())
+    }
+
+    fn gen_do(
+        &mut self,
+        stmt_span: Span,
+        body: &'m Stmt,
+        cond: ExprId,
+        cond_line: u32,
+        immediate_label: Option<&'m str>,
+    ) -> CompileResult<()> {
+        let loop_frames = self.info.loop_frames(stmt_span);
+        let loop_head = loop_frames.head.map(|hf| {
+            let l = self.new_label();
+            self.place_label_with_frame(l, hf);
+            l
+        });
+
+        self.control_stack.push(ControlLabels::Loop {
+            immediate_label,
+            continue_target: ContinueTarget::Lazy(None),
+            break_label: None,
+        });
+        let before_body_len = self.emitter.instruction_count();
+        self.gen_stmt(body)?;
+        let ControlLabels::Loop {
+            continue_target,
+            break_label,
+            ..
+        } = self.control_stack.pop().expect("control_stack underflow")
+        else {
+            unreachable!()
+        };
+        let ContinueTarget::Lazy(lazy_cont) = continue_target else {
+            unreachable!()
+        };
+
+        if self.codegen_reachable || lazy_cont.is_some() {
+            if let Some(cl) = lazy_cont {
+                self.place_label_with_frame(
+                    cl,
+                    loop_frames
+                        .cont
+                        .expect("referenced do continue label lost its frame"),
+                );
+                self.codegen_reachable = true;
+            }
+            match self.analysis.boolean_flow(cond) {
+                BooleanFlow::CodeFree(false) => {}
+                BooleanFlow::CodeFree(true) => {
+                    if self.emitter.instruction_count() == before_body_len {
+                        self.mark_line(cond_line);
+                    }
+                    self.emit_goto(loop_head.expect("live do back-edge lost loop head label"))
+                        .map_err(|err| err.into_diagnostic(stmt_span))?;
+                    self.codegen_reachable = false;
+                }
+                BooleanFlow::Always(false) => {
+                    self.mark_line(cond_line);
+                    self.gen_branch(cond, None, true)
+                        .map_err(|err| err.into_diagnostic(stmt_span))?;
+                }
+                BooleanFlow::Always(true) => {
+                    self.mark_line(cond_line);
+                    self.gen_branch(cond, None, false)
+                        .map_err(|err| err.into_diagnostic(stmt_span))?;
+                    self.emit_goto(loop_head.expect("live do back-edge lost loop head label"))
+                        .map_err(|err| err.into_diagnostic(stmt_span))?;
+                    self.codegen_reachable = false;
+                }
+                BooleanFlow::Dynamic => {
+                    self.mark_line(cond_line);
+                    self.gen_branch(
+                        cond,
+                        Some(loop_head.expect("dynamic do loop lost loop head label")),
+                        true,
+                    )
+                    .map_err(|err| err.into_diagnostic(stmt_span))?;
+                }
+            }
+        }
+
+        if let Some(bl) = break_label {
+            self.place_label_with_frame(
+                bl,
+                loop_frames
+                    .exit
+                    .expect("referenced do exit label lost its frame"),
+            );
+            self.codegen_reachable = true;
+        }
+        Ok(())
+    }
+
+    fn gen_switch(
+        &mut self,
+        stmt_span: Span,
+        line: u32,
+        selector: ExprId,
+        groups: &'m [SwitchGroup],
+    ) -> CompileResult<()> {
+        let info = self.info;
+        let plan = info.switch_plan(stmt_span);
+
+        self.mark_line(line);
+        self.gen_value(selector)
+            .map_err(|err| err.into_diagnostic(stmt_span))?;
+
+        let end_label = (plan.default_group.is_none()
+            || groups.last().is_some_and(|g| g.stmts.is_empty()))
+        .then(|| self.new_label());
+
+        let mut group_labels = Vec::with_capacity(groups.len());
+        for (idx, group) in groups.iter().enumerate() {
+            if group.stmts.is_empty() {
+                assert_eq!(
+                    idx + 1,
+                    groups.len(),
+                    "only the final switch group may have empty statements"
+                );
+                group_labels
+                    .push(end_label.expect("trailing empty switch group requires end_label"));
+            } else {
+                group_labels.push(self.new_label());
+            }
+        }
+        let default_label = plan.default_group.map_or_else(
+            || end_label.expect("switch without default requires end_label"),
+            |idx| group_labels[idx],
+        );
+
+        let cases = &plan.cases;
+        if cases.is_empty() {
+            self.emitter
+                .emit_lookup_switch(default_label, Vec::new())
+                .map_err(|err| err.into_diagnostic(stmt_span))?;
+        } else {
+            let low = cases[0].0;
+            let high = cases.last().unwrap().0;
+            let span = i64::from(high) - i64::from(low) + 1;
+            let table_bytes = 12i64.saturating_add(span.saturating_mul(4));
+            let lookup_bytes = 8i64.saturating_add((cases.len() as i64).saturating_mul(8));
+            if table_bytes <= lookup_bytes {
+                let mut targets = vec![
+                    default_label;
+                    usize::try_from(span)
+                        .expect("selected tableswitch span fits usize")
+                ];
+                for &(key, group_idx) in cases {
+                    let offset = usize::try_from(i64::from(key) - i64::from(low))
+                        .expect("tableswitch offset fits usize");
+                    targets[offset] = group_labels[group_idx];
+                }
+                self.emitter
+                    .emit_table_switch(low, high, default_label, targets)
+                    .map_err(|err| err.into_diagnostic(stmt_span))?;
+            } else {
+                let entries = cases
+                    .iter()
+                    .map(|&(key, group_idx)| (key, group_labels[group_idx]))
+                    .collect();
+                self.emitter
+                    .emit_lookup_switch(default_label, entries)
+                    .map_err(|err| err.into_diagnostic(stmt_span))?;
+            }
+        }
+
+        self.control_stack.push(ControlLabels::Switch {
+            break_label: end_label,
+        });
+        for (idx, group) in groups.iter().enumerate() {
+            if group.stmts.is_empty() {
+                continue;
+            }
+            self.place_label_with_frame(group_labels[idx], plan.entry_frame);
+            self.codegen_reachable = true;
+            for inner in &group.stmts {
+                self.gen_stmt(inner)?;
+            }
+        }
+        let ControlLabels::Switch {
+            break_label: end_label,
+        } = self.control_stack.pop().expect("control_stack underflow")
+        else {
+            unreachable!()
+        };
+
+        if let Some(el) = end_label {
+            self.place_label_with_frame(
+                el,
+                plan.exit_frame
+                    .expect("referenced switch exit label lost its frame"),
+            );
+            self.codegen_reachable = true;
+        }
+        Ok(())
+    }
+
+    // -------- expression statements and mutations --------
 
     fn gen_expr_stmt(&mut self, expr: ExprId) -> Result<(), CodegenError> {
         match &self.exprs[expr] {

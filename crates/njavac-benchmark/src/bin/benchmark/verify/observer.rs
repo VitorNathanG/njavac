@@ -481,6 +481,190 @@ fn verify_structural_mutations(
     for (label, mutated, expected_detail) in cases {
         assert_structural_rejection(observer, name, &base, &mutated, label, expected_detail)?;
     }
+
+    verify_switch_structural_mutations(javac, temp_root, observer, name)?;
+    Ok(())
+}
+
+fn verify_switch_structural_mutations(
+    javac: &str,
+    temp_root: &Path,
+    observer: &mut LazyObserver<'_>,
+    name: &str,
+) -> Result<(), String> {
+    // Valid tableswitch ending at Integer.MAX_VALUE: must pass without hitting
+    // JDK 25's BoundTableSwitchInstruction.cases() int overflow, while failing
+    // closed on corrupted padding or mid-instruction jump offsets.
+    let table_base = compile_probe(
+        javac,
+        temp_root,
+        "probe-7",
+        name,
+        "int x = 2147483647; switch (x) { \
+         case 2147483640: System.out.println(0); break; \
+         case 2147483641: System.out.println(1); break; \
+         case 2147483642: System.out.println(2); break; \
+         case 2147483643: System.out.println(3); break; \
+         case 2147483644: System.out.println(4); break; \
+         case 2147483645: System.out.println(5); break; \
+         case 2147483646: System.out.println(6); break; \
+         case 2147483647: System.out.println(7); break; }",
+    )?;
+    let table_ok = observer.observe_pair(name, &table_base, &table_base)?;
+    require(table_ok.is_conclusive_match(), || {
+        format!("max-int tableswitch baseline failed: {table_ok:?}")
+    })?;
+    let table_layout = ClassLayout::parse(&table_base)?;
+    let table_code =
+        &table_base[table_layout.code_offset..table_layout.code_offset + table_layout.code_len];
+    if table_code.len() < 24
+        || table_code[0] != 0x12
+        || table_code[2] != 0x3c
+        || table_code[3] != 0x1b
+        || table_code[4] != 0xaa
+    {
+        return Err(format!(
+            "unexpected tableswitch probe prefix: {:02x?}",
+            &table_code[..table_code.len().min(8)]
+        ));
+    }
+    let bad_table_pad = mutate_code_byte(&table_base, &table_layout, 5, 1)?;
+    assert_structural_rejection(
+        observer,
+        name,
+        &table_base,
+        &bad_table_pad,
+        "tableswitch-nonzero-pad",
+        "non-zero tableswitch pad byte",
+    )?;
+    let target0_off = table_layout.code_offset + 20;
+    let orig_target0 = read_u32_at(&table_base, target0_off)?;
+    let mut bad_table_default = table_base.clone();
+    write_u32(
+        &mut bad_table_default,
+        table_layout.code_offset + 8,
+        orig_target0 + 1,
+    )?;
+    assert_structural_rejection(
+        observer,
+        name,
+        &table_base,
+        &bad_table_default,
+        "tableswitch-mid-default",
+        "tableswitch default",
+    )?;
+    for (label, entry_off) in [
+        ("tableswitch-mid-first-target", target0_off),
+        ("tableswitch-mid-last-target", table_layout.code_offset + 48),
+    ] {
+        let mut bad_table_target = table_base.clone();
+        let orig = read_u32_at(&bad_table_target, entry_off)?;
+        write_u32(&mut bad_table_target, entry_off, orig + 1)?;
+        assert_structural_rejection(
+            observer,
+            name,
+            &table_base,
+            &bad_table_target,
+            label,
+            "tableswitch case",
+        )?;
+    }
+
+    let lookup_base = compile_probe(
+        javac,
+        temp_root,
+        "probe-8",
+        name,
+        "int x = 1000; switch (x) { \
+         case 0: System.out.println(0); break; \
+         case 1000: System.out.println(1); break; }",
+    )?;
+    let lookup_ok = observer.observe_pair(name, &lookup_base, &lookup_base)?;
+    require(lookup_ok.is_conclusive_match(), || {
+        format!("lookupswitch baseline failed: {lookup_ok:?}")
+    })?;
+    let lookup_layout = ClassLayout::parse(&lookup_base)?;
+    let lookup_code =
+        &lookup_base[lookup_layout.code_offset..lookup_layout.code_offset + lookup_layout.code_len];
+    if lookup_code.len() < 32
+        || lookup_code[0] != 0x11
+        || lookup_code[3] != 0x3c
+        || lookup_code[4] != 0x1b
+        || lookup_code[5] != 0xab
+    {
+        return Err(format!(
+            "unexpected lookupswitch probe prefix: {:02x?}",
+            &lookup_code[..lookup_code.len().min(8)]
+        ));
+    }
+    let bad_lookup_pad = mutate_code_byte(&lookup_base, &lookup_layout, 7, 1)?;
+    assert_structural_rejection(
+        observer,
+        name,
+        &lookup_base,
+        &bad_lookup_pad,
+        "lookupswitch-nonzero-pad",
+        "non-zero lookupswitch pad byte",
+    )?;
+    let ltarget0_off = lookup_layout.code_offset + 20;
+    let orig_ltarget0 = read_u32_at(&lookup_base, ltarget0_off)?;
+    let mut bad_lookup_default = lookup_base.clone();
+    write_u32(
+        &mut bad_lookup_default,
+        lookup_layout.code_offset + 8,
+        orig_ltarget0 + 1,
+    )?;
+    assert_structural_rejection(
+        observer,
+        name,
+        &lookup_base,
+        &bad_lookup_default,
+        "lookupswitch-mid-default",
+        "lookupswitch default",
+    )?;
+    let mut bad_lookup_dup = lookup_base.clone();
+    write_u32(&mut bad_lookup_dup, lookup_layout.code_offset + 24, 0)?;
+    assert_structural_rejection(
+        observer,
+        name,
+        &lookup_base,
+        &bad_lookup_dup,
+        "lookupswitch-dup-key",
+        "lookupswitch keys not strictly ascending",
+    )?;
+    let mut bad_lookup_signed = lookup_base.clone();
+    write_u32(
+        &mut bad_lookup_signed,
+        lookup_layout.code_offset + 24,
+        (-1i32) as u32,
+    )?;
+    assert_structural_rejection(
+        observer,
+        name,
+        &lookup_base,
+        &bad_lookup_signed,
+        "lookupswitch-signed-desc-keys",
+        "lookupswitch keys not strictly ascending",
+    )?;
+    for (label, entry_off) in [
+        ("lookupswitch-mid-first-target", ltarget0_off),
+        (
+            "lookupswitch-mid-last-target",
+            lookup_layout.code_offset + 28,
+        ),
+    ] {
+        let mut bad_lookup_target = lookup_base.clone();
+        let orig = read_u32_at(&bad_lookup_target, entry_off)?;
+        write_u32(&mut bad_lookup_target, entry_off, orig + 1)?;
+        assert_structural_rejection(
+            observer,
+            name,
+            &lookup_base,
+            &bad_lookup_target,
+            label,
+            "lookupswitch case",
+        )?;
+    }
     Ok(())
 }
 
@@ -806,14 +990,16 @@ mod tests {
 
         let mut short_code = valid.clone();
         write_u32(&mut short_code, layout.code_attr_len_offset, 4).unwrap();
-        assert!(ClassLayout::parse(&short_code).is_err());
+        let err = ClassLayout::parse(&short_code).err().unwrap();
+        assert!(err.contains("unexpected EOF in classfile"), "got {err}");
 
         let mut oversized_smt = valid.clone();
         oversized_smt.extend_from_slice(&[0u8; 64]);
         let smt_len_offset = layout.smt_attr_len_offset;
         let overshoot = (layout.code_attrs_end - layout.smt_payload_start + 16) as u32;
         write_u32(&mut oversized_smt, smt_len_offset, overshoot).unwrap();
-        assert!(ClassLayout::parse(&oversized_smt).is_err());
+        let err = ClassLayout::parse(&oversized_smt).err().unwrap();
+        assert!(err.contains("unexpected EOF in classfile"), "got {err}");
     }
 
     #[test]
@@ -823,10 +1009,12 @@ mod tests {
 
         let mut max_cp = valid.clone();
         write_u16(&mut max_cp, 8, u16::MAX).unwrap();
-        assert!(mutate_missing_phantom_long(&max_cp, &layout).is_err());
+        let err = mutate_missing_phantom_long(&max_cp, &layout).unwrap_err();
+        assert!(err.contains("constant_pool_count overflow"), "got {err}");
 
         let mut max_attrs = valid;
         write_u16(&mut max_attrs, layout.code_attrs_count_offset, u16::MAX).unwrap();
-        assert!(mutate_append_line_table(&max_attrs, &layout, 0).is_err());
+        let err = mutate_append_line_table(&max_attrs, &layout, 0).unwrap_err();
+        assert!(err.contains("Code attributes_count overflow"), "got {err}");
     }
 }

@@ -174,6 +174,14 @@ impl<'a> Lexer<'a> {
             "if" => TokenKind::If,
             "else" => TokenKind::Else,
             "final" => TokenKind::Final,
+            "while" => TokenKind::While,
+            "for" => TokenKind::For,
+            "do" => TokenKind::Do,
+            "break" => TokenKind::Break,
+            "continue" => TokenKind::Continue,
+            "switch" => TokenKind::Switch,
+            "case" => TokenKind::Case,
+            "default" => TokenKind::Default,
             _ => TokenKind::Ident(text.to_string()),
         }
     }

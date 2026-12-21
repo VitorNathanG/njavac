@@ -1,10 +1,10 @@
 //! Semantic analysis: validation, name/slot resolution, DA/DU, and expression typing.
 //!
-//! Walks `main`'s statements, resolves every name occurrence to a stable local
-//! ID, enforces enclosing-scope no-shadowing, and assigns each declaration a JVM
-//! slot. Parameters occupy the low slots; lexical scopes reclaim their slots on
-//! exit while `max_locals` retains the high-water mark. `long`/`double` are two
-//! slots wide.
+//! Walks `main`'s statements, resolves every local-variable name occurrence to a
+//! stable local ID, enforces enclosing-scope no-shadowing, and assigns each
+//! declaration a JVM slot. Parameters occupy the low slots; lexical scopes reclaim
+//! their slots on exit while `max_locals` retains the high-water mark.
+//! `long`/`double` are two slots wide.
 //!
 //! Attribution records each expression's static type, selected operand
 //! conversions and promoted types, constant values, boolean flows, resolved
@@ -488,13 +488,57 @@ impl CompoundAssignmentFacts {
     }
 }
 
+/// Dense typed index into `MethodInfo::switch_plans`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct SwitchPlanId(u32);
+
+impl SwitchPlanId {
+    fn new(index: usize) -> Self {
+        Self(u32::try_from(index).expect("switch plan table index exceeds u32"))
+    }
+
+    fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Lazily materialized verifier-local frames for a single loop statement.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) struct LoopFrames {
+    pub(crate) head: Option<FrameLocalsId>,
+    pub(crate) cont: Option<FrameLocalsId>,
+    pub(crate) exit: Option<FrameLocalsId>,
+}
+
+/// Per-statement verifier-local metadata stored lazily in `MethodInfo::stmt_frames`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum StmtFrames {
+    Exit(FrameLocalsId),
+    Loop(LoopFrames),
+    Switch(SwitchPlanId),
+}
+
+/// Resolved switch dispatch table and verifier-local frames for one reachable `switch`.
+pub(crate) struct SwitchPlan {
+    /// Sorted unique `(key, group_index)` pairs in strictly ascending `i32` order.
+    pub(crate) cases: Vec<(i32, usize)>,
+    /// Index of the `SwitchGroup` carrying `default:`, if present.
+    pub(crate) default_group: Option<usize>,
+    /// Verifier locals at entry to any switch group (equals `after_selector` frame).
+    pub(crate) entry_frame: FrameLocalsId,
+    /// Verifier locals at `end_label` when a switch dispatch, trailing empty group,
+    /// or emitted `break` targets the end of the switch.
+    pub(crate) exit_frame: Option<FrameLocalsId>,
+}
+
 /// Analysis result for one method: ordered locals, occurrence resolution, and
 /// lazily materialized verifier-local snapshots.
 pub struct MethodInfo {
     /// Parameters followed by locals in declaration order.
     pub locals: Vec<LocalInfo>,
     resolutions: FxHashMap<Span, LocalId>,
-    if_exit_frames: FxHashMap<Span, FrameLocalsId>,
+    stmt_frames: FxHashMap<Span, StmtFrames>,
+    switch_plans: Vec<SwitchPlan>,
     frame_locals: Vec<Vec<FrameLocal>>,
     entry_frame_locals: FrameLocalsId,
     /// High-water local-slot count, counting `long`/`double` as two.
@@ -796,11 +840,26 @@ impl MethodInfo {
         self.entry_frame_locals
     }
 
-    pub(crate) fn if_exit_frame_locals(&self, span: Span) -> FrameLocalsId {
-        *self
-            .if_exit_frames
-            .get(&span)
-            .unwrap_or_else(|| panic!("sema did not record if exit frame locals at {span:?}"))
+    pub(crate) fn exit_frame(&self, span: Span) -> FrameLocalsId {
+        match self.stmt_frames.get(&span) {
+            Some(StmtFrames::Exit(id)) => *id,
+            other => panic!("sema did not record exit frame locals at {span:?}: {other:?}"),
+        }
+    }
+
+    pub(crate) fn loop_frames(&self, span: Span) -> LoopFrames {
+        match self.stmt_frames.get(&span) {
+            None => LoopFrames::default(),
+            Some(StmtFrames::Loop(frames)) => *frames,
+            Some(other) => panic!("expected loop frames at {span:?}, found {other:?}"),
+        }
+    }
+
+    pub(crate) fn switch_plan(&self, span: Span) -> &SwitchPlan {
+        match self.stmt_frames.get(&span) {
+            Some(StmtFrames::Switch(id)) => &self.switch_plans[id.index()],
+            other => panic!("sema did not record switch plan at {span:?}: {other:?}"),
+        }
     }
 
     pub(crate) fn frame_locals_table(&self) -> &[Vec<FrameLocal>] {
@@ -961,6 +1020,20 @@ fn validate_class_shape(unit: &CompilationUnit) -> CompileResult<()> {
     Ok(())
 }
 
+/// Whether an `int` constant fits a `byte`, `short`, `char`, or `int` target.
+fn fits_integral_target(target: PrimitiveType, value: i32) -> bool {
+    match target {
+        PrimitiveType::Byte => i8::try_from(value).is_ok(),
+        PrimitiveType::Short => i16::try_from(value).is_ok(),
+        PrimitiveType::Char => u16::try_from(value).is_ok(),
+        PrimitiveType::Int => true,
+        PrimitiveType::Boolean
+        | PrimitiveType::Long
+        | PrimitiveType::Float
+        | PrimitiveType::Double => false,
+    }
+}
+
 /// Unary numeric promotion: `byte`/`short`/`char` become `int`; wider numeric
 /// types are unchanged. `boolean` is preserved for boolean operators. Applied to
 /// the operand of a unary op and to the left operand of a shift.
@@ -1032,26 +1105,28 @@ mod tests {
         let info = &analysis.methods[0];
         let body = &unit.class.methods[0].body;
 
-        let StmtKind::LocalDecl { declarators, .. } = &body[0].kind else {
+        let StmtKind::LocalDecl(decl) = &body[0].kind else {
             panic!("expected byte local decl");
         };
         primitive_conversion(
-            info.init_conversion(&declarators[0].name),
+            info.init_conversion(&decl.declarators[0].name),
             PrimitiveType::Int,
             PrimitiveType::Byte,
         );
 
-        let StmtKind::LocalDecl { declarators, .. } = &body[2].kind else {
+        let StmtKind::LocalDecl(decl) = &body[2].kind else {
             panic!("expected double local decl");
         };
-        let sum = declarators[0].init.expect("expected initialized local");
+        let sum = decl.declarators[0]
+            .init
+            .expect("expected initialized local");
         assert!(matches!(unit.exprs[sum], ExprKind::Binary { .. }));
         let sum_facts = analysis.binary(sum);
         assert_eq!(sum_facts.promoted_type(), PrimitiveType::Long);
         primitive_conversion(sum_facts.left(), PrimitiveType::Byte, PrimitiveType::Long);
         primitive_conversion(sum_facts.right(), PrimitiveType::Long, PrimitiveType::Long);
         primitive_conversion(
-            info.init_conversion(&declarators[0].name),
+            info.init_conversion(&decl.declarators[0].name),
             PrimitiveType::Long,
             PrimitiveType::Double,
         );
@@ -1186,7 +1261,10 @@ mod tests {
         assert_eq!(info.frame_locals.len(), 1);
         assert_eq!(info.frame_locals.capacity(), 1);
         assert!(analysis.expr_facts.bool_frames.is_empty());
-        assert!(info.if_exit_frames.is_empty());
+        assert!(info.stmt_frames.is_empty());
+        assert_eq!(info.stmt_frames.capacity(), 0);
+        assert!(info.switch_plans.is_empty());
+        assert_eq!(info.switch_plans.capacity(), 0);
         assert_eq!(info.entry_frame_locals_id().index(), 0);
         assert_eq!(info.frame_locals[0], vec![args_frame()]);
         assert!(
@@ -1450,7 +1528,7 @@ mod tests {
                 Stmt {
                     span: Span::new(20, 30),
                     line: 2,
-                    kind: StmtKind::LocalDecl {
+                    kind: StmtKind::LocalDecl(crate::ast::LocalDecl {
                         is_final: false,
                         ty: t1.into(),
                         declarators: vec![LocalDeclarator {
@@ -1462,7 +1540,7 @@ mod tests {
                             },
                             init: Some(e1),
                         }],
-                    },
+                    }),
                 },
                 Stmt {
                     span: Span::new(31, 60),
@@ -1700,6 +1778,9 @@ mod tests {
             "flag &= p;",
             "System.out.println(\"text\");",
             "if (true) { i0 = 9; }",
+            "do { int z = 1; } while (false);",
+            "while (false && p) { if (i0 < i1) { break; } switch (i0) { case 1: break; } }",
+            "for (int z = 0; false && p; z++) { if (i0 < i1) { break; } switch (i0) { case 1: break; } }",
         ] {
             let body = format!("{preamble} {shape}");
             let (_, analysis) = analyze_main(&body);
@@ -1709,17 +1790,183 @@ mod tests {
                 1,
                 "non-branching `{shape}` allocated an extra snapshot"
             );
+            assert!(info.stmt_frames.is_empty());
+            assert!(info.switch_plans.is_empty());
             assert!(analysis.expr_facts.bool_frames.is_empty());
         }
 
-        // Unreachable statements and nested if allocate zero snapshots.
+        // Unreachable statements and every nested control-flow form allocate zero snapshots.
         let (_, analysis) = analyze_main(
-            "int i0 = 1; int i1 = 2; boolean flag = true; boolean out; if (false) { out = i0 < i1; flag &= i0 < i1; System.out.println(i0 < i1); if (i0 < i1) { out = true; } }",
+            "int i0 = 1; int i1 = 2; boolean flag = true; boolean out; if (false) { out = i0 < i1; flag &= i0 < i1; System.out.println(i0 < i1); if (i0 < i1) { out = true; } while (i0 < i1) { if (i0 < i1) { out = true; } } for (int j = 0; j < 2; j += (i0 < i1 ? 1 : 2)) { if (i0 < i1) { out = true; } } do { if (i0 < i1) { out = true; } } while (i0 < i1); L: { if (i0 < i1) { break L; } } switch (i0) { case 1: if (i0 < i1) { out = true; } break; } if (i0 < i1) { out = true; } }",
         );
         let info = &analysis.methods[0];
         assert_eq!(info.frame_locals_table().len(), 1);
-        assert!(info.if_exit_frames.is_empty());
+        assert!(info.stmt_frames.is_empty());
+        assert!(info.switch_plans.is_empty());
         assert!(analysis.expr_facts.bool_frames.is_empty());
+
+        // Code after any bytecode-diverging statement form allocates zero trailing snapshots
+        // or switch plans, and diverging switches allocate no exit snapshot.
+        let tail = "if (i0 < i1) { out = true; } switch (i0) { case 1: out = true; break; }";
+        for (div, expected_stmt_frames, expected_switch_plans) in [
+            ("if (true) { while (true) {} }", 1, 0),
+            ("if (false) {} else { while (true) {} }", 1, 0),
+            (
+                "if (i0 < i1) { if (false) {} else { while (true) {} } } else { while (true) {} }",
+                2,
+                0,
+            ),
+            ("L: { if (false) { break L; } while (true) {} }", 1, 0),
+            ("L: { if (true) { while (true) {} } }", 1, 0),
+            (
+                "L: { if (false) { while (i0 < i1) { break L; } } while (true) {} }",
+                1,
+                0,
+            ),
+            ("while (true) { if (false) { break; } }", 1, 0),
+            ("while (true || flag) {}", 1, 0),
+            ("for (;;) { if (false) { break; } }", 1, 0),
+            ("for (; true || flag; ) {}", 1, 0),
+            ("do {} while (true || flag);", 1, 0),
+            ("do { if (true) { while (true) {} } } while (false);", 1, 0),
+            ("do { if (false) { break; } } while (true);", 1, 0),
+            (
+                "do { if (false) { continue; } while (true) {} } while (false);",
+                1,
+                0,
+            ),
+            (
+                "switch (i0) { case 1: if (false) { break; } while (true) {} default: while (true) {} }",
+                3,
+                1,
+            ),
+            (
+                "switch (i0) { default: if (true) { while (true) {} } int deadInGroup = 1; }",
+                2,
+                1,
+            ),
+            (
+                "switch (i0) { default: i0 = 2; case 1: if (true) { while (true) {} } }",
+                2,
+                1,
+            ),
+        ] {
+            let prefix = "int i0 = 1; int i1 = 2; boolean flag = false; boolean out;";
+            let (_, base_analysis) = analyze_main(&format!("{prefix} {div}"));
+            let (_, analysis) = analyze_main(&format!("{prefix} {div} {tail}"));
+            let info = &analysis.methods[0];
+            assert_eq!(
+                info.stmt_frames.len(),
+                expected_stmt_frames,
+                "unexpected stmt_frames after diverging `{div}`"
+            );
+            assert_eq!(
+                info.switch_plans.len(),
+                expected_switch_plans,
+                "unexpected switch_plans after diverging `{div}`"
+            );
+            assert_eq!(
+                info.frame_locals_table().len(),
+                base_analysis.methods[0].frame_locals_table().len(),
+                "trailing snapshots allocated after diverging `{div}`"
+            );
+            if expected_switch_plans == 1 {
+                assert_eq!(info.switch_plans[0].exit_frame, None);
+                assert_eq!(
+                    info.frame_locals_table().len(),
+                    2,
+                    "diverging switch `{div}` materialized an unused exit snapshot"
+                );
+            }
+            assert!(
+                analysis.expr_facts.bool_frames.is_empty(),
+                "trailing bool_frames allocated after diverging `{div}`"
+            );
+        }
+
+        // Unreachable branching for-update and do-condition allocate zero extra snapshots.
+        let (_, base_for) = analyze_main("int u; for (int i = 0; i < 3; i++) { break; }");
+        let (_, dead_upd_for) =
+            analyze_main("int u; for (int i = 0; i < 3; u = 1, i += (u < 2 ? 1 : 2)) { break; }");
+        assert_eq!(
+            dead_upd_for.methods[0].frame_locals_table().len(),
+            base_for.methods[0].frame_locals_table().len()
+        );
+        let (_, base_do) = analyze_main("int u; boolean p = true; do { break; } while (false);");
+        let (_, dead_cond_do) =
+            analyze_main("int u; boolean p = true; do { break; } while (p && (u = 2) > 0);");
+        assert_eq!(
+            dead_cond_do.methods[0].frame_locals_table().len(),
+            base_do.methods[0].frame_locals_table().len()
+        );
+        assert!(dead_cond_do.expr_facts.bool_frames.is_empty());
+
+        // Always(false) while and for loops allocate no stmt_frames entry.
+        for body in [
+            "int i0 = 1; int i1 = 2; while ((i0 < i1) && false) {}",
+            "int i0 = 1; int i1 = 2; for (; (i0 < i1) && false; ) {}",
+        ] {
+            let (_, analysis) = analyze_main(body);
+            assert!(
+                analysis.methods[0].stmt_frames.is_empty(),
+                "Always(false) loop `{body}` allocated stmt_frames"
+            );
+        }
+
+        // Single-pass breaking loops omit head and cont snapshots (verified via both fields and
+        // table length starting from an uncached state); empty-update continuing for loops
+        // materialize head without cont; non-breaking dynamic do-while omits exit.
+        for (body, expect_head, expect_exit, expected_table_len) in [
+            (
+                "int a = 1; int b; while (true) { b = 2; break; }",
+                false,
+                true,
+                2,
+            ),
+            (
+                "int a = 1; int b; for (int i = 0; i < 3; i++) { b = 2; break; }",
+                false,
+                true,
+                3,
+            ),
+            (
+                "int a = 1; int b; boolean p = true; do { b = 2; break; } while (p);",
+                false,
+                true,
+                2,
+            ),
+            (
+                "for (int i = 0; i < 3; ) { if (i == 0) continue; break; }",
+                true,
+                true,
+                4,
+            ),
+            ("int d = 0; do { d++; } while (d < 3);", true, false, 3),
+        ] {
+            let (unit, analysis) = analyze_main(body);
+            let loop_stmt = unit.class.methods[0]
+                .body
+                .iter()
+                .find(|s| s.kind.is_loop())
+                .expect("expected loop statement");
+            let frames = analysis.methods[0].loop_frames(loop_stmt.span);
+            assert_eq!(
+                frames.head.is_some(),
+                expect_head,
+                "head frame for `{body}`"
+            );
+            assert!(frames.cont.is_none(), "unexpected cont frame for `{body}`");
+            assert_eq!(
+                frames.exit.is_some(),
+                expect_exit,
+                "exit frame for `{body}`"
+            );
+            assert_eq!(
+                analysis.methods[0].frame_locals_table().len(),
+                expected_table_len,
+                "unexpected snapshot count for `{body}`"
+            );
+        }
     }
 
     #[test]
@@ -1769,7 +2016,7 @@ mod tests {
             else {
                 unreachable!();
             };
-            let exit = info.if_exit_frame_locals(if_stmt.span);
+            let exit = info.exit_frame(if_stmt.span);
             IfSnapshots {
                 cond: analysis.expr_after(*cond),
                 exit,
@@ -1788,9 +2035,9 @@ mod tests {
         // CodeFree allocates zero extra snapshots.
         let (_, analysis) = analyze_main("int x = 1; int y; if (true) { y = 1; }");
         assert_eq!(analysis.methods[0].frame_locals_table().len(), 1);
-        assert!(analysis.methods[0].if_exit_frames.is_empty());
+        assert!(analysis.methods[0].stmt_frames.is_empty());
 
-        // Always(true) and Always(false) materialize cond, omit if_exit_frames, and propagate taken-arm locals.
+        // Always(true) and Always(false) materialize cond, omit stmt_frames, and propagate taken-arm locals.
         for body in [
             "int x = 1; int y; if ((x < 2) || true) { y = 1; } System.out.println(x < 3);",
             "int x = 1; int y; if ((x < 2) && false) {} else { y = 1; } System.out.println(x < 3);",
@@ -1809,7 +2056,7 @@ mod tests {
             let post_cmp = args.first.unwrap();
             let cond_id = analysis.expr_after(cond);
             assert_eq!(info.frame_locals_table()[cond_id.index()], locals_x);
-            assert!(info.if_exit_frames.is_empty());
+            assert!(info.stmt_frames.is_empty());
             let post_id = analysis.expr_after(post_cmp);
             assert_ne!(post_id, cond_id);
             assert_eq!(info.frame_locals_table()[post_id.index()], locals_xy);
@@ -1935,5 +2182,41 @@ mod tests {
         assert_eq!(analysis.expr_after(paren_cond), first_id);
         assert_eq!(analysis.methods[0].frame_locals_table().len(), 2);
         assert!(analysis.expr_facts.bool_frames.is_empty());
+
+        // Untargeted default switch fallthrough allocates no unused exit_frame (even when DA
+        // changes inside default) and leaves the unchanged-DA cache reusable by a later branch.
+        let (unit, analysis) =
+            analyze_main("int y = 1; int x; switch (y) { default: x = 1; } System.out.println(x);");
+        let info = &analysis.methods[0];
+        let switch_stmt = &unit.class.methods[0].body[2];
+        assert_eq!(info.switch_plan(switch_stmt.span).exit_frame, None);
+        assert_eq!(info.frame_locals_table().len(), 2);
+
+        let (unit, analysis) =
+            analyze_main("int x = 1; switch (x) { default: int tmp = 2; } if (x < 2) {}");
+        let info = &analysis.methods[0];
+        let switch_stmt = &unit.class.methods[0].body[1];
+        let if_stmt = &unit.class.methods[0].body[2];
+        let plan = info.switch_plan(switch_stmt.span);
+        assert_eq!(plan.exit_frame, None);
+        assert_eq!(info.exit_frame(if_stmt.span), plan.entry_frame);
+        assert_eq!(info.frame_locals_table().len(), 2);
+
+        // Missing default, trailing empty group, and emitted break all materialize switch exit_frame.
+        for body in [
+            "int x = 1; switch (x) { case 1: x = 2; }",
+            "int x = 1; switch (x) { case 1: x = 2; break; default: }",
+            "int x = 1; switch (x) { default: x = 2; break; }",
+        ] {
+            let (unit, analysis) = analyze_main(body);
+            let switch_stmt = &unit.class.methods[0].body[1];
+            assert!(
+                analysis.methods[0]
+                    .switch_plan(switch_stmt.span)
+                    .exit_frame
+                    .is_some(),
+                "expected switch exit_frame for `{body}`"
+            );
+        }
     }
 }

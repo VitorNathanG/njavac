@@ -140,8 +140,12 @@ fn boundary_cases() -> Vec<BoundaryCase> {
         all_over_65535_source_lines(),
         near_limit_code_length(),
         jls_first_const_folding(),
+        jls_first_switch_and_loop_folding(),
         lazy_frame_locals_matrix(),
         widened_mid_condition_assign(),
+        long_backward_while_goto(),
+        long_backward_do_cond(),
+        switch_padding_and_widening(),
     ]
 }
 
@@ -158,7 +162,7 @@ fn write_wide_slot_preamble(out: &mut String, class_name: &str, init_x: i32, ext
     }
 }
 
-fn write_wide_adds_for(out: &mut String, indent: &str, var: &str, count: usize) {
+fn write_wide_adds_by(out: &mut String, indent: &str, var: &str, addend: &str, count: usize) {
     for chunk_start in (0..count).step_by(16) {
         let chunk_len = (count - chunk_start).min(16);
         out.push_str(indent);
@@ -166,11 +170,15 @@ fn write_wide_adds_for(out: &mut String, indent: &str, var: &str, count: usize) 
             if i > 0 {
                 out.push(' ');
             }
-            let _ = write!(out, "{var} += {var};");
+            let _ = write!(out, "{var} += {addend};");
         }
         out.push('\n');
     }
     let _ = writeln!(out, "{indent}{var} = -{var};");
+}
+
+fn write_wide_adds_for(out: &mut String, indent: &str, var: &str, count: usize) {
+    write_wide_adds_by(out, indent, var, var, count);
 }
 
 fn write_wide_adds(out: &mut String, count: usize) {
@@ -443,12 +451,18 @@ public class JlsFirstConstFolding {
         System.out.println(c1);
         System.out.println(c2);
         System.out.println(c3);
+        final int d5;
+        do { d5 = 15; } while ((1L >>> 1L) != 0L);
+        System.out.println(d5);
+        final int d6;
+        do { d6 = 16; } while (false && 1 / 0 == 0);
+        System.out.println(d6);
     }
 }
 "
     .to_string();
     let expected_stdout =
-        b"9223372036854775807\n0\n1\n127\n63\n31\n1\n15\n10\n11\n12\n13\n14\ntrue\ntrue\ntrue\nfalse\n1\n3\n1\n127\n"
+        b"9223372036854775807\n0\n1\n127\n63\n31\n1\n15\n10\n11\n12\n13\n14\ntrue\ntrue\ntrue\nfalse\n1\n3\n1\n127\n15\n16\n"
             .to_vec();
     BoundaryCase {
         class_name: "JlsFirstConstFolding",
@@ -456,6 +470,61 @@ public class JlsFirstConstFolding {
         source,
         expected_code_len: None,
         expected_stdout,
+    }
+}
+
+fn jls_first_switch_and_loop_folding() -> BoundaryCase {
+    let source = "\
+public class JlsFirstSwitchAndLoopFolding {
+    public static void main(String[] args) {
+        OUT:
+        for (int s = 0; ; s++) {
+            switch (s) {
+                case (int) (1L >>> 1L):
+                    System.out.println(100);
+                    break;
+                case (true ? 1 : 1 / 0):
+                    System.out.println(201);
+                    break;
+                default:
+                    System.out.println(302);
+                    break OUT;
+            }
+        }
+        int w0;
+        while ((1L >>> 1L) == 0L) {
+            w0 = 1;
+            break;
+        }
+        int w1;
+        while (true || 1 / 0 == 0) {
+            w1 = 2;
+            break;
+        }
+        int f0;
+        for (; (1L >>> 1L) == 0L; ) {
+            f0 = 3;
+            break;
+        }
+        int f1;
+        for (; true || 1 / 0 == 0; ) {
+            f1 = 4;
+            break;
+        }
+        System.out.println(w0);
+        System.out.println(w1);
+        System.out.println(f0);
+        System.out.println(f1);
+    }
+}
+"
+    .to_string();
+    BoundaryCase {
+        class_name: "JlsFirstSwitchAndLoopFolding",
+        oracle: BoundaryOracle::CandidateOnly,
+        source,
+        expected_code_len: None,
+        expected_stdout: b"100\n201\n302\n1\n2\n3\n4\n".to_vec(),
     }
 }
 
@@ -683,9 +752,11 @@ fn widened_mid_condition_assign() -> BoundaryCase {
         let _ = writeln!(source, "                    long p{idx:03};");
     }
     source.push_str("                    int p = 1;\n");
-    write_wide_adds_for(&mut source, "                    ", "p", 2_600);
+    source.push_str("                    int step = 1;\n");
+    write_wide_adds_by(&mut source, "                    ", "p", "step", 2_600);
     source.push_str(
-        "                }
+        "                    System.out.println(p);
+                }
             }
             System.out.println(r1);
             System.out.println(b);
@@ -701,7 +772,117 @@ fn widened_mid_condition_assign() -> BoundaryCase {
         oracle: BoundaryOracle::JavacMatch,
         source,
         expected_code_len: Some(33_000..=65_535),
-        expected_stdout: b"2\ntrue\n1\n1\n".to_vec(),
+        expected_stdout: b"-2601\n2\ntrue\n1\n1\n".to_vec(),
+    }
+}
+
+fn long_backward_while_goto() -> BoundaryCase {
+    let mut source = String::with_capacity(26_000);
+    write_wide_slot_preamble(
+        &mut source,
+        "LongBackwardWhileGoto",
+        1,
+        Some("int i = 0;\n        int acc = 0;"),
+    );
+    source.push_str("        while (i < 3) {\n");
+    source.push_str("            acc = acc * 31 + i + 7;\n");
+    write_wide_adds_by(&mut source, "            ", "x", "acc", 2_600);
+    source.push_str("            i++;\n        }\n");
+    source.push_str("        System.out.println(acc);\n");
+    source.push_str("        System.out.println(i);\n");
+    source.push_str("        System.out.println(x);\n    }\n}\n");
+    BoundaryCase {
+        class_name: "LongBackwardWhileGoto",
+        oracle: BoundaryOracle::JavacMatch,
+        source,
+        expected_code_len: Some(33_000..=65_535),
+        expected_stdout: b"6984\n3\n-17591601\n".to_vec(),
+    }
+}
+
+fn long_backward_do_cond() -> BoundaryCase {
+    // Declare `t` at slot 1 before `i` and the wide-slot padding locals so
+    // the widened backward conditional exercises an interior `Top -> Integer` slot
+    // transition between `loop_head` and the fallthrough frame at `cond.pc + 8`.
+    let mut source = String::with_capacity(26_000);
+    source.push_str("public class LongBackwardDoCond {\n");
+    source.push_str("    public static void main(String[] args) {\n");
+    source.push_str("        int t;\n");
+    source.push_str("        int i = 0;\n");
+    for idx in 0..127 {
+        let _ = writeln!(source, "        long p{idx:03};");
+    }
+    source.push_str("        int x = 1;\n");
+    source.push_str("        int acc = 0;\n");
+    source.push_str("        do {\n");
+    source.push_str("            acc = acc * 31 + i + 7;\n");
+    write_wide_adds_by(&mut source, "            ", "x", "acc", 2_600);
+    source.push_str("            i++;\n");
+    source.push_str("        } while ((t = i) < 3);\n");
+    source.push_str("        System.out.println(acc);\n");
+    source.push_str("        System.out.println(t);\n");
+    source.push_str("        System.out.println(x);\n    }\n}\n");
+    BoundaryCase {
+        class_name: "LongBackwardDoCond",
+        oracle: BoundaryOracle::JavacMatch,
+        source,
+        expected_code_len: Some(33_000..=65_535),
+        expected_stdout: b"6984\n3\n-17591601\n".to_vec(),
+    }
+}
+
+fn switch_padding_and_widening() -> BoundaryCase {
+    // One >32 KB widened conditional (+5 bytes, never +2 GOTO_W) precedes a loop
+    // containing both a dense tableswitch and a sparse lookupswitch so relaxation
+    // shifts the first switch's alignment padding and relocates every downstream
+    // switch target and StackMapTable frame by +4 or +8 bytes.
+    let mut source = String::with_capacity(28_000);
+    write_wide_slot_preamble(&mut source, "SwitchPaddingAndWidening", -1, None);
+    source.push_str("        if (x > 0) {\n");
+    write_wide_adds(&mut source, 2_600);
+    source.push_str("        }\n");
+    source.push_str(
+        "        for (int k = 0; k <= 4; k++) {
+            switch (k) {
+                case 0:
+                    System.out.println(10);
+                    break;
+                case 1:
+                    System.out.println(11);
+                    break;
+                case 2:
+                    System.out.println(12);
+                    break;
+                default:
+                    System.out.println(19);
+                    break;
+            }
+            switch (k * 1000) {
+                case 0:
+                    System.out.println(20);
+                    break;
+                case 2000:
+                    System.out.println(22);
+                    break;
+                case 4000:
+                    System.out.println(24);
+                    break;
+                default:
+                    System.out.println(29);
+                    break;
+            }
+        }
+        System.out.println(x);
+    }
+}
+",
+    );
+    BoundaryCase {
+        class_name: "SwitchPaddingAndWidening",
+        oracle: BoundaryOracle::JavacMatch,
+        source,
+        expected_code_len: Some(33_000..=65_535),
+        expected_stdout: b"10\n20\n11\n29\n12\n22\n19\n29\n19\n24\n-1\n".to_vec(),
     }
 }
 
@@ -730,12 +911,19 @@ mod tests {
         stack: Vec<VType>,
     }
 
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct DecodedSwitch {
+        default: i32,
+        cases: Vec<(i32, i32)>,
+    }
+
     #[derive(Debug, Clone)]
     struct DecodedInsn {
         pc: usize,
         opcode: u8,
         branch_i16: Option<i16>,
         branch_i32: Option<i32>,
+        switch_info: Option<DecodedSwitch>,
     }
 
     struct DecodedClass<'a> {
@@ -904,6 +1092,22 @@ mod tests {
         Ok(frames)
     }
 
+    fn read_switch_header(
+        code: &[u8],
+        pos: &mut usize,
+        pc: usize,
+        kind: &str,
+    ) -> Result<i32, String> {
+        let pad = 3 - (pc & 3);
+        for _ in 0..pad {
+            if read_u8(code, pos)? != 0 {
+                return Err(format!("non-zero {kind} pad byte at pc {pc}"));
+            }
+        }
+        debug_assert!(pos.is_multiple_of(4));
+        Ok(read_u32(code, pos)? as i32)
+    }
+
     fn decode_instructions(code: &[u8]) -> Result<Vec<DecodedInsn>, String> {
         let mut pos = 0usize;
         let mut insns = Vec::new();
@@ -912,6 +1116,7 @@ mod tests {
             let opcode = read_u8(code, &mut pos)?;
             let mut branch_i16 = None;
             let mut branch_i32 = None;
+            let mut switch_info = None;
             match opcode {
                 0x00..=0x0f
                 | 0x1a..=0x35
@@ -929,6 +1134,69 @@ mod tests {
                 }
                 0x99..=0xa8 | 0xc6 | 0xc7 => {
                     branch_i16 = Some(read_u16(code, &mut pos)? as i16);
+                }
+                0xaa => {
+                    let default = read_switch_header(code, &mut pos, pc, "tableswitch")?;
+                    let low = read_u32(code, &mut pos)? as i32;
+                    let high = read_u32(code, &mut pos)? as i32;
+                    if low > high {
+                        return Err(format!(
+                            "tableswitch low ({low}) > high ({high}) at pc {pc}"
+                        ));
+                    }
+                    let count_i64 = i64::from(high) - i64::from(low) + 1;
+                    let byte_len = count_i64
+                        .checked_mul(4)
+                        .and_then(|n| usize::try_from(n).ok())
+                        .ok_or_else(|| {
+                            format!("tableswitch target count {count_i64} overflows at pc {pc}")
+                        })?;
+                    if byte_len > code.len() - pos {
+                        return Err(format!(
+                            "truncated tableswitch payload at pc {pc} (need {byte_len} bytes)"
+                        ));
+                    }
+                    let count = usize::try_from(count_i64).unwrap();
+                    let mut cases = Vec::with_capacity(count);
+                    for idx in 0..count {
+                        let key = i32::try_from(i64::from(low) + idx as i64).unwrap();
+                        let off = read_u32(code, &mut pos)? as i32;
+                        cases.push((key, off));
+                    }
+                    switch_info = Some(DecodedSwitch { default, cases });
+                }
+                0xab => {
+                    let default = read_switch_header(code, &mut pos, pc, "lookupswitch")?;
+                    let npairs = read_u32(code, &mut pos)? as i32;
+                    if npairs < 0 {
+                        return Err(format!("negative lookupswitch npairs {npairs} at pc {pc}"));
+                    }
+                    let byte_len = i64::from(npairs)
+                        .checked_mul(8)
+                        .and_then(|n| usize::try_from(n).ok())
+                        .ok_or_else(|| {
+                            format!("lookupswitch npairs {npairs} overflows at pc {pc}")
+                        })?;
+                    if byte_len > code.len() - pos {
+                        return Err(format!(
+                            "truncated lookupswitch payload at pc {pc} (need {byte_len} bytes)"
+                        ));
+                    }
+                    let count = usize::try_from(npairs).unwrap();
+                    let mut cases = Vec::with_capacity(count);
+                    let mut prev_key: Option<i32> = None;
+                    for _ in 0..count {
+                        let key = read_u32(code, &mut pos)? as i32;
+                        if prev_key.is_some_and(|prev| key <= prev) {
+                            return Err(format!(
+                                "lookupswitch keys not strictly ascending at pc {pc}"
+                            ));
+                        }
+                        prev_key = Some(key);
+                        let off = read_u32(code, &mut pos)? as i32;
+                        cases.push((key, off));
+                    }
+                    switch_info = Some(DecodedSwitch { default, cases });
                 }
                 0xc8 | 0xc9 => {
                     branch_i32 = Some(read_u32(code, &mut pos)? as i32);
@@ -948,6 +1216,7 @@ mod tests {
                 opcode,
                 branch_i16,
                 branch_i32,
+                switch_info,
             });
         }
         Ok(insns)
@@ -963,17 +1232,131 @@ mod tests {
     }
 
     #[test]
+    fn decode_instructions_validates_switch_encodings() {
+        // Valid 2-entry tableswitch at i32::MAX - 1 ..= i32::MAX (pc = 0 -> 3 zero pad bytes).
+        let mut max_range = vec![0xaa, 0, 0, 0];
+        max_range.extend_from_slice(&24i32.to_be_bytes());
+        max_range.extend_from_slice(&(i32::MAX - 1).to_be_bytes());
+        max_range.extend_from_slice(&i32::MAX.to_be_bytes());
+        max_range.extend_from_slice(&24i32.to_be_bytes());
+        max_range.extend_from_slice(&24i32.to_be_bytes());
+        let decoded = decode_instructions(&max_range).expect("max-range tableswitch decodes");
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(
+            decoded[0].switch_info,
+            Some(DecodedSwitch {
+                default: 24,
+                cases: vec![(2_147_483_646, 24), (2_147_483_647, 24)],
+            })
+        );
+
+        let mut valid_lookup = vec![0xab, 0, 0, 0];
+        valid_lookup.extend_from_slice(&28i32.to_be_bytes());
+        valid_lookup.extend_from_slice(&2i32.to_be_bytes());
+        valid_lookup.extend_from_slice(&i32::MIN.to_be_bytes());
+        valid_lookup.extend_from_slice(&32i32.to_be_bytes());
+        valid_lookup.extend_from_slice(&(-1i32).to_be_bytes());
+        valid_lookup.extend_from_slice(&36i32.to_be_bytes());
+        let decoded_lookup =
+            decode_instructions(&valid_lookup).expect("negative-key lookupswitch decodes");
+        assert_eq!(decoded_lookup.len(), 1);
+        assert_eq!(
+            decoded_lookup[0].switch_info,
+            Some(DecodedSwitch {
+                default: 28,
+                cases: vec![(i32::MIN, 32), (-1, 36)],
+            })
+        );
+
+        let mut non_zero_pad = vec![0xaa, 0, 1, 0];
+        non_zero_pad.extend_from_slice(&20i32.to_be_bytes());
+        non_zero_pad.extend_from_slice(&0i32.to_be_bytes());
+        non_zero_pad.extend_from_slice(&0i32.to_be_bytes());
+        non_zero_pad.extend_from_slice(&20i32.to_be_bytes());
+
+        let mut low_gt_high = vec![0xaa, 0, 0, 0];
+        low_gt_high.extend_from_slice(&16i32.to_be_bytes());
+        low_gt_high.extend_from_slice(&5i32.to_be_bytes());
+        low_gt_high.extend_from_slice(&4i32.to_be_bytes());
+
+        let mut full_i32_span = vec![0xaa, 0, 0, 0];
+        full_i32_span.extend_from_slice(&16i32.to_be_bytes());
+        full_i32_span.extend_from_slice(&i32::MIN.to_be_bytes());
+        full_i32_span.extend_from_slice(&i32::MAX.to_be_bytes());
+
+        let mut neg_npairs = vec![0xab, 0, 0, 0];
+        neg_npairs.extend_from_slice(&12i32.to_be_bytes());
+        neg_npairs.extend_from_slice(&(-1i32).to_be_bytes());
+
+        let mut max_npairs = vec![0xab, 0, 0, 0];
+        max_npairs.extend_from_slice(&12i32.to_be_bytes());
+        max_npairs.extend_from_slice(&i32::MAX.to_be_bytes());
+
+        let mut dup_key = vec![0xab, 0, 0, 0];
+        dup_key.extend_from_slice(&28i32.to_be_bytes());
+        dup_key.extend_from_slice(&2i32.to_be_bytes());
+        dup_key.extend_from_slice(&1i32.to_be_bytes());
+        dup_key.extend_from_slice(&28i32.to_be_bytes());
+        dup_key.extend_from_slice(&1i32.to_be_bytes());
+        dup_key.extend_from_slice(&28i32.to_be_bytes());
+
+        let mut desc_signed = vec![0xab, 0, 0, 0];
+        desc_signed.extend_from_slice(&28i32.to_be_bytes());
+        desc_signed.extend_from_slice(&2i32.to_be_bytes());
+        desc_signed.extend_from_slice(&0i32.to_be_bytes());
+        desc_signed.extend_from_slice(&28i32.to_be_bytes());
+        desc_signed.extend_from_slice(&(-1i32).to_be_bytes());
+        desc_signed.extend_from_slice(&28i32.to_be_bytes());
+
+        for (label, bytes, expected_err) in [
+            ("non-zero pad", non_zero_pad, "non-zero tableswitch pad"),
+            (
+                "truncated header",
+                vec![0xaa, 0, 0, 0, 0, 0, 0, 16],
+                "unexpected EOF",
+            ),
+            ("low > high", low_gt_high, "tableswitch low"),
+            (
+                "i32::MIN..=i32::MAX truncated",
+                full_i32_span,
+                "truncated tableswitch",
+            ),
+            ("npairs == -1", neg_npairs, "negative lookupswitch npairs"),
+            (
+                "npairs == i32::MAX truncated",
+                max_npairs,
+                "truncated lookupswitch",
+            ),
+            ("duplicate lookup key", dup_key, "not strictly ascending"),
+            (
+                "signed-descending lookup keys",
+                desc_signed,
+                "not strictly ascending",
+            ),
+        ] {
+            let err = decode_instructions(&bytes).expect_err(&format!(
+                "expected Err for malformed switch vector `{label}`"
+            ));
+            assert!(
+                err.contains(expected_err),
+                "malformed switch vector `{label}` returned unexpected error `{err}`"
+            );
+        }
+    }
+
+    #[test]
     fn boundary_cases_compile_deterministically_with_expected_bytecode_and_metadata() {
         let cases = boundary_cases();
-        assert_eq!(cases.len(), 14);
+        assert_eq!(cases.len(), 18);
         assert_eq!(cases[0].class_name, "$Probe$0");
         assert_eq!(cases[0].oracle, BoundaryOracle::JavacMatch);
 
         for case in &cases {
             let expected_oracle = match case.class_name {
-                "JlsFirstConstFolding" | "AsciiString65535" | "LocalizedRelaxBranches" => {
-                    BoundaryOracle::CandidateOnly
-                }
+                "JlsFirstConstFolding"
+                | "JlsFirstSwitchAndLoopFolding"
+                | "AsciiString65535"
+                | "LocalizedRelaxBranches" => BoundaryOracle::CandidateOnly,
                 _ => BoundaryOracle::JavacMatch,
             };
             assert_eq!(
@@ -1221,10 +1604,37 @@ mod tests {
                         );
                     }
                     assert!(
+                        insns.iter().all(
+                            |insn| !(0x99..=0xa7).contains(&insn.opcode) && insn.opcode != 0xc8
+                        ),
+                        "JlsFirstConstFolding unexpectedly emitted a branch opcode"
+                    );
+                    assert!(
                         decoded.main_frames.is_empty(),
                         "JlsFirstConstFolding unexpectedly emitted StackMapTable frames: {:?}",
                         decoded.main_frames
                     );
+                }
+                "JlsFirstSwitchAndLoopFolding" => {
+                    for forbidden in [0x6cu8, 0x6d, 0x70, 0x71, 0x7d] {
+                        assert!(
+                            insns.iter().all(|insn| insn.opcode != forbidden),
+                            "JlsFirstSwitchAndLoopFolding unexpectedly emitted opcode 0x{forbidden:02x}"
+                        );
+                    }
+                    assert!(
+                        insns
+                            .iter()
+                            .all(|insn| !(0x99..=0xa6).contains(&insn.opcode)),
+                        "JlsFirstSwitchAndLoopFolding unexpectedly emitted a conditional branch"
+                    );
+                    let switches: Vec<_> = insns
+                        .iter()
+                        .filter_map(|insn| insn.switch_info.as_ref())
+                        .collect();
+                    assert_eq!(switches.len(), 1);
+                    let keys: Vec<i32> = switches[0].cases.iter().map(|&(k, _)| k).collect();
+                    assert_eq!(keys, vec![0, 1]);
                 }
                 "LazyFrameLocalsMatrix" => {
                     assert!(
@@ -1355,6 +1765,181 @@ mod tests {
                         .expect("missing outer widened target frame");
                     assert_eq!(f_end1.locals, locals_2);
                     assert!(f_end1.stack.is_empty());
+                }
+                "LongBackwardWhileGoto" => {
+                    let goto_ws: Vec<_> = insns
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, insn)| insn.opcode == 0xc8)
+                        .collect();
+                    assert_eq!(
+                        goto_ws.len(),
+                        2,
+                        "LongBackwardWhileGoto should emit one forward widened cond and one backward GOTO_W"
+                    );
+                    let (fwd_idx, fwd_goto) = goto_ws[0];
+                    let cond = &insns[fwd_idx - 1];
+                    assert!(
+                        (0x99..=0xa6).contains(&cond.opcode) && cond.branch_i16 == Some(8),
+                        "expected inverted conditional +8 before forward GOTO_W"
+                    );
+                    let exit_pc =
+                        usize::try_from(fwd_goto.pc as i32 + fwd_goto.branch_i32.unwrap()).unwrap();
+                    assert!(
+                        decoded
+                            .main_frames
+                            .iter()
+                            .any(|f| f.pc == cond.pc + 8 && f.stack.is_empty()),
+                        "missing empty-stack fallthrough frame at {}",
+                        cond.pc + 8
+                    );
+                    assert!(
+                        decoded
+                            .main_frames
+                            .iter()
+                            .any(|f| f.pc == exit_pc && f.stack.is_empty()),
+                        "missing empty-stack while exit frame at {exit_pc}"
+                    );
+
+                    let (back_idx, back_goto) = goto_ws[1];
+                    let back_off = back_goto.branch_i32.unwrap();
+                    assert!(
+                        back_off < -32_768,
+                        "expected backward GOTO_W offset < -32768, got {back_off}"
+                    );
+                    let preceded_by_cond_plus_8 = back_idx > 0
+                        && (0x99..=0xa6).contains(&insns[back_idx - 1].opcode)
+                        && insns[back_idx - 1].branch_i16 == Some(8);
+                    assert!(
+                        !preceded_by_cond_plus_8,
+                        "LongBackwardWhileGoto back-edge GOTO_W should be unconditional"
+                    );
+                    let loop_head_pc = usize::try_from(back_goto.pc as i32 + back_off).unwrap();
+                    assert!(
+                        decoded
+                            .main_frames
+                            .iter()
+                            .any(|f| f.pc == loop_head_pc && f.stack.is_empty()),
+                        "missing loop_head frame at {loop_head_pc}"
+                    );
+                }
+                "LongBackwardDoCond" => {
+                    let goto_ws: Vec<_> = insns
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, insn)| insn.opcode == 0xc8)
+                        .collect();
+                    assert_eq!(
+                        goto_ws.len(),
+                        1,
+                        "LongBackwardDoCond should emit exactly one widened backward conditional"
+                    );
+                    let (goto_idx, goto_insn) = goto_ws[0];
+                    let cond = &insns[goto_idx - 1];
+                    assert_eq!(
+                        cond.opcode, 0xa2,
+                        "expected inverted IF_ICMPGE before GOTO_W"
+                    );
+                    assert_eq!(cond.branch_i16, Some(8));
+                    let back_off = goto_insn.branch_i32.unwrap();
+                    assert!(
+                        back_off < -32_768,
+                        "expected backward GOTO_W offset < -32768, got {back_off}"
+                    );
+                    let loop_head_pc = usize::try_from(goto_insn.pc as i32 + back_off).unwrap();
+                    let head_frame = decoded
+                        .main_frames
+                        .iter()
+                        .find(|f| f.pc == loop_head_pc && f.stack.is_empty())
+                        .expect("missing do loop_head frame");
+                    let fallthrough_frame = decoded
+                        .main_frames
+                        .iter()
+                        .find(|f| f.pc == cond.pc + 8 && f.stack.is_empty())
+                        .expect("missing widened do fallthrough frame");
+                    assert_eq!(
+                        head_frame.locals.get(1),
+                        Some(&VType::Top),
+                        "expected unassigned interior slot 1 (`t`) at loop_head"
+                    );
+                    assert_eq!(
+                        fallthrough_frame.locals.get(1),
+                        Some(&VType::Integer),
+                        "expected assigned slot 1 (`t`) at widened fallthrough frame"
+                    );
+                }
+                "SwitchPaddingAndWidening" => {
+                    let goto_ws: Vec<_> = insns
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, insn)| insn.opcode == 0xc8)
+                        .collect();
+                    assert_eq!(
+                        goto_ws.len(),
+                        1,
+                        "SwitchPaddingAndWidening should emit exactly one preceding widened conditional"
+                    );
+                    let (goto_idx, goto_insn) = goto_ws[0];
+                    let cond = &insns[goto_idx - 1];
+                    assert_eq!(cond.opcode, 0x9d, "expected inverted IFGT before GOTO_W");
+                    assert_eq!(cond.branch_i16, Some(8));
+
+                    let insn_pcs: std::collections::BTreeSet<usize> =
+                        insns.iter().map(|insn| insn.pc).collect();
+                    let frame_pcs: std::collections::BTreeSet<usize> =
+                        decoded.main_frames.iter().map(|f| f.pc).collect();
+
+                    let table_sw = insns
+                        .iter()
+                        .find(|insn| insn.opcode == 0xaa)
+                        .expect("missing TABLESWITCH after widening");
+                    let lookup_sw = insns
+                        .iter()
+                        .find(|insn| insn.opcode == 0xab)
+                        .expect("missing LOOKUPSWITCH after widening");
+                    assert!(table_sw.pc > goto_insn.pc);
+                    assert!(lookup_sw.pc > table_sw.pc);
+
+                    for (sw, expected_keys) in [
+                        (table_sw, vec![0i32, 1, 2]),
+                        (lookup_sw, vec![0i32, 2_000, 4_000]),
+                    ] {
+                        let info = sw
+                            .switch_info
+                            .as_ref()
+                            .expect("missing decoded switch_info");
+                        let keys: Vec<i32> = info.cases.iter().map(|&(k, _)| k).collect();
+                        assert_eq!(keys, expected_keys);
+
+                        let default_pc = usize::try_from(sw.pc as i32 + info.default).unwrap();
+                        assert!(
+                            insn_pcs.contains(&default_pc),
+                            "switch default target {default_pc} not on instruction boundary"
+                        );
+                        assert!(
+                            frame_pcs.contains(&default_pc),
+                            "switch default target {default_pc} missing StackMapTable frame"
+                        );
+                        let mut distinct_targets = std::collections::BTreeSet::new();
+                        distinct_targets.insert(default_pc);
+                        for &(_, off) in &info.cases {
+                            let target_pc = usize::try_from(sw.pc as i32 + off).unwrap();
+                            assert!(
+                                insn_pcs.contains(&target_pc),
+                                "switch case target {target_pc} not on instruction boundary"
+                            );
+                            assert!(
+                                frame_pcs.contains(&target_pc),
+                                "switch case target {target_pc} missing StackMapTable frame"
+                            );
+                            distinct_targets.insert(target_pc);
+                        }
+                        assert_eq!(
+                            distinct_targets.len(),
+                            expected_keys.len() + 1,
+                            "expected distinct group and default targets"
+                        );
+                    }
                 }
                 other => panic!("unexpected boundary case {other}"),
             }

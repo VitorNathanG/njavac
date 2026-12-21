@@ -24,6 +24,9 @@ use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::sema::Analysis;
 use crate::span::Span;
 
+#[cfg(test)]
+pub(crate) use test_decoder::{DecodedInsn, decode_instructions_with_pc};
+
 /// Internal codegen failure convertible into `DiagnosticCode::CodegenError` at
 /// statement, method, or class boundaries where the source `Span` is known.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,15 +132,246 @@ pub fn generate(
 }
 
 #[cfg(test)]
+mod test_decoder {
+    use super::instruction::{LOOKUPSWITCH, TABLESWITCH};
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) enum DecodedInsn {
+        Ldc(u8),
+        LdcW(u16),
+        Wide {
+            op: u8,
+            slot: u16,
+        },
+        Branch16 {
+            op: u8,
+            offset: i16,
+        },
+        Branch32 {
+            op: u8,
+            offset: i32,
+        },
+        TableSwitch {
+            pad: usize,
+            default: i32,
+            low: i32,
+            high: i32,
+            offsets: Vec<i32>,
+        },
+        LookupSwitch {
+            pad: usize,
+            default: i32,
+            entries: Vec<(i32, i32)>,
+        },
+        Other(u8),
+    }
+
+    impl DecodedInsn {
+        pub(crate) fn opcode(&self) -> u8 {
+            match *self {
+                Self::Ldc(_) => 0x12,
+                Self::LdcW(_) => 0x13,
+                Self::Wide { .. } => 0xc4,
+                Self::Branch16 { op, .. } | Self::Branch32 { op, .. } | Self::Other(op) => op,
+                Self::TableSwitch { .. } => TABLESWITCH,
+                Self::LookupSwitch { .. } => LOOKUPSWITCH,
+            }
+        }
+    }
+
+    fn take_bytes<'a>(code: &'a [u8], pc: &mut usize, count: usize) -> Result<&'a [u8], String> {
+        let end = pc
+            .checked_add(count)
+            .filter(|&end| end <= code.len())
+            .ok_or_else(|| format!("truncated bytecode at pc {} (need {count} bytes)", *pc))?;
+        let slice = &code[*pc..end];
+        *pc = end;
+        Ok(slice)
+    }
+
+    fn read_u8(code: &[u8], pc: &mut usize) -> Result<u8, String> {
+        Ok(take_bytes(code, pc, 1)?[0])
+    }
+
+    fn read_u16(code: &[u8], pc: &mut usize) -> Result<u16, String> {
+        let b = take_bytes(code, pc, 2)?;
+        Ok(u16::from_be_bytes([b[0], b[1]]))
+    }
+
+    fn read_i16(code: &[u8], pc: &mut usize) -> Result<i16, String> {
+        let b = take_bytes(code, pc, 2)?;
+        Ok(i16::from_be_bytes([b[0], b[1]]))
+    }
+
+    fn read_i32(code: &[u8], pc: &mut usize) -> Result<i32, String> {
+        let b = take_bytes(code, pc, 4)?;
+        Ok(i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_switch_header(
+        code: &[u8],
+        pc: &mut usize,
+        insn_pc: u16,
+        kind: &str,
+    ) -> Result<(usize, i32), String> {
+        let pad = 3 - (usize::from(insn_pc) & 3);
+        let pad_bytes = take_bytes(code, pc, pad)?;
+        if pad_bytes.iter().any(|&b| b != 0) {
+            return Err(format!("non-zero {kind} pad byte at pc {insn_pc}"));
+        }
+        debug_assert!(pc.is_multiple_of(4));
+        let default = read_i32(code, pc)?;
+        Ok((pad, default))
+    }
+
+    /// Fail-closed JVM bytecode instruction decoder for compiler tests.
+    pub(crate) fn decode_instructions_with_pc(
+        code: &[u8],
+    ) -> Result<Vec<(u16, DecodedInsn)>, String> {
+        let mut out = Vec::new();
+        let mut pc = 0usize;
+        while pc < code.len() {
+            let insn_pc =
+                u16::try_from(pc).map_err(|_| format!("instruction pc {pc} exceeds u16::MAX"))?;
+            let op = read_u8(code, &mut pc)?;
+            let insn = match op {
+                0x12 => DecodedInsn::Ldc(read_u8(code, &mut pc)?),
+                0x13 => DecodedInsn::LdcW(read_u16(code, &mut pc)?),
+                0xc4 => {
+                    let wide_op = read_u8(code, &mut pc)?;
+                    let slot = read_u16(code, &mut pc)?;
+                    match wide_op {
+                        0x84 => {
+                            let _ = take_bytes(code, &mut pc, 2)?;
+                        }
+                        0x15..=0x19 | 0x36..=0x3a => {}
+                        other => {
+                            return Err(format!(
+                                "unexpected wide sub-opcode 0x{other:02x} at pc {insn_pc}"
+                            ));
+                        }
+                    }
+                    DecodedInsn::Wide { op: wide_op, slot }
+                }
+                0x99..=0xa7 => DecodedInsn::Branch16 {
+                    op,
+                    offset: read_i16(code, &mut pc)?,
+                },
+                0xc8 => DecodedInsn::Branch32 {
+                    op,
+                    offset: read_i32(code, &mut pc)?,
+                },
+                TABLESWITCH => {
+                    let (pad, default) = read_switch_header(code, &mut pc, insn_pc, "tableswitch")?;
+                    let low = read_i32(code, &mut pc)?;
+                    let high = read_i32(code, &mut pc)?;
+                    if low > high {
+                        return Err(format!(
+                            "tableswitch low ({low}) > high ({high}) at pc {insn_pc}"
+                        ));
+                    }
+                    let count_i64 = i64::from(high) - i64::from(low) + 1;
+                    let byte_len = count_i64
+                        .checked_mul(4)
+                        .and_then(|n| usize::try_from(n).ok())
+                        .ok_or_else(|| {
+                            format!(
+                                "tableswitch target count {count_i64} overflows at pc {insn_pc}"
+                            )
+                        })?;
+                    if byte_len > code.len() - pc {
+                        return Err(format!(
+                            "truncated tableswitch payload at pc {insn_pc} (need {byte_len} bytes)"
+                        ));
+                    }
+                    let count = usize::try_from(count_i64).unwrap();
+                    let mut offsets = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        offsets.push(read_i32(code, &mut pc)?);
+                    }
+                    DecodedInsn::TableSwitch {
+                        pad,
+                        default,
+                        low,
+                        high,
+                        offsets,
+                    }
+                }
+                LOOKUPSWITCH => {
+                    let (pad, default) =
+                        read_switch_header(code, &mut pc, insn_pc, "lookupswitch")?;
+                    let npairs = read_i32(code, &mut pc)?;
+                    if npairs < 0 {
+                        return Err(format!(
+                            "negative lookupswitch npairs {npairs} at pc {insn_pc}"
+                        ));
+                    }
+                    let byte_len = i64::from(npairs)
+                        .checked_mul(8)
+                        .and_then(|n| usize::try_from(n).ok())
+                        .ok_or_else(|| {
+                            format!("lookupswitch npairs {npairs} overflows at pc {insn_pc}")
+                        })?;
+                    if byte_len > code.len() - pc {
+                        return Err(format!(
+                            "truncated lookupswitch payload at pc {insn_pc} (need {byte_len} bytes)"
+                        ));
+                    }
+                    let count = usize::try_from(npairs).unwrap();
+                    let mut entries = Vec::with_capacity(count);
+                    let mut prev_key: Option<i32> = None;
+                    for _ in 0..count {
+                        let key = read_i32(code, &mut pc)?;
+                        if prev_key.is_some_and(|prev| key <= prev) {
+                            return Err(format!(
+                                "lookupswitch keys not strictly ascending at pc {insn_pc}"
+                            ));
+                        }
+                        prev_key = Some(key);
+                        let offset = read_i32(code, &mut pc)?;
+                        entries.push((key, offset));
+                    }
+                    DecodedInsn::LookupSwitch {
+                        pad,
+                        default,
+                        entries,
+                    }
+                }
+                // 2-byte instructions: bipush, narrow local loads/stores.
+                0x10 | 0x15..=0x19 | 0x36..=0x3a => {
+                    let _ = take_bytes(code, &mut pc, 1)?;
+                    DecodedInsn::Other(op)
+                }
+                // 3-byte instructions: sipush, ldc2_w, iinc, field/method refs.
+                0x11 | 0x14 | 0x84 | 0xb2..=0xb8 => {
+                    let _ = take_bytes(code, &mut pc, 2)?;
+                    DecodedInsn::Other(op)
+                }
+                // 1-byte instructions emitted by this compiler.
+                0x00..=0x0f
+                | 0x1a..=0x2d
+                | 0x3b..=0x4e
+                | 0x57..=0x5f
+                | 0x60..=0x83
+                | 0x85..=0x98
+                | 0xb1 => DecodedInsn::Other(op),
+                other => return Err(format!("unexpected opcode 0x{other:02x} at pc {insn_pc}")),
+            };
+            out.push((insn_pc, insn));
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::instruction::{
-        BIPUSH, DADD, DCONST_1, DLOAD, DLOAD_0, DMUL, DSTORE, DSTORE_0, DUP, DUP2, GETSTATIC, GOTO,
-        GOTO_W, I2B, IADD, ICONST_0, ICONST_1, ICONST_M1, IDIV, IF_ICMPGE, IF_ICMPLT, IF_ICMPNE,
-        IFEQ, IFNE, IINC, ILOAD, ILOAD_0, IMUL, INVOKEVIRTUAL, ISTORE, ISTORE_0, LADD, LDC2_W,
-        LLOAD, LLOAD_0, LMUL, LSTORE, LSTORE_0, RETURN, is_cond_branch_opcode,
+        DUP, DUP2, GETSTATIC, GOTO, GOTO_W, ICONST_0, ICONST_1, ICONST_3, IDIV, IF_ICMPGE,
+        IF_ICMPLT, IF_ICMPNE, IFEQ, IFNE, IINC, INVOKEVIRTUAL, ISTORE, ISTORE_0, LOOKUPSWITCH,
+        RETURN, TABLESWITCH,
     };
-    use super::{ClassPlan, plan};
-    use crate::classfile::{Attribute, CodeAttribute, StackMapTable};
+    use super::{ClassPlan, DecodedInsn, decode_instructions_with_pc, plan};
+    use crate::classfile::{Attribute, CodeAttribute, StackMapTable, VerificationType};
 
     fn main_code(class_plan: ClassPlan) -> CodeAttribute {
         let main = class_plan
@@ -155,13 +389,17 @@ mod tests {
             .expect("main method has no Code attribute")
     }
 
-    fn plan_main(body: &str) -> CodeAttribute {
-        let source =
-            format!("public class X {{ public static void main(String[] args) {{ {body} }} }}");
-        let tokens = crate::lexer::lex(&source).unwrap();
+    fn plan_source(source: &str) -> CodeAttribute {
+        let tokens = crate::lexer::lex(source).unwrap();
         let unit = crate::parser::parse(tokens).unwrap();
         let analysis = crate::sema::analyze(&unit).unwrap();
         main_code(plan(&unit, &analysis, "X.java").unwrap())
+    }
+
+    fn plan_main(body: &str) -> CodeAttribute {
+        let source =
+            format!("public class X {{ public static void main(String[] args) {{ {body} }} }}");
+        plan_source(&source)
     }
 
     fn stack_map(code: &CodeAttribute) -> Option<&StackMapTable> {
@@ -173,44 +411,138 @@ mod tests {
             })
     }
 
-    /// Decode `(pc, opcode)` pairs for small test bodies containing known narrow
-    /// instructions and `goto_w`.
-    fn decode_narrow_opcodes(code: &[u8]) -> Vec<(u16, u8)> {
-        let mut out = Vec::new();
-        let mut pc = 0;
-        while pc < code.len() {
-            let op = code[pc];
-            out.push((pc as u16, op));
-            pc += match op {
-                GOTO | IINC | LDC2_W => 3,
-                GOTO_W => 5,
-                op if is_cond_branch_opcode(op) => 3,
-                BIPUSH | ILOAD | LLOAD | DLOAD | ISTORE | LSTORE | DSTORE => 2,
-                ICONST_M1..=DCONST_1
-                | DUP
-                | DUP2
-                | IADD
-                | LADD
-                | DADD
-                | IMUL
-                | LMUL
-                | DMUL
-                | IDIV
-                | I2B
-                | RETURN => 1,
-                op if (ILOAD_0..=ILOAD_0 + 3).contains(&op)
-                    || (LLOAD_0..=LLOAD_0 + 3).contains(&op)
-                    || (DLOAD_0..=DLOAD_0 + 3).contains(&op)
-                    || (ISTORE_0..=ISTORE_0 + 3).contains(&op)
-                    || (LSTORE_0..=LSTORE_0 + 3).contains(&op)
-                    || (DSTORE_0..=DSTORE_0 + 3).contains(&op) =>
-                {
-                    1
+    fn line_numbers(code: &CodeAttribute) -> &[(u16, u16)] {
+        code.attributes
+            .iter()
+            .find_map(|attribute| match attribute {
+                Attribute::LineNumberTable(entries) => Some(entries.as_slice()),
+                _ => None,
+            })
+            .unwrap_or(&[])
+    }
+
+    fn decode_opcodes(code: &[u8]) -> Vec<(u16, u8)> {
+        decode_instructions_with_pc(code)
+            .expect("valid generated bytecode")
+            .into_iter()
+            .map(|(pc, insn)| (pc, insn.opcode()))
+            .collect()
+    }
+
+    #[test]
+    fn switch_decoder_handles_max_range_and_rejects_malformed_encodings() {
+        // Valid 2-entry TABLESWITCH with low == i32::MAX - 1 and high == i32::MAX.
+        let mut valid_max = vec![TABLESWITCH, 0, 0, 0];
+        valid_max.extend_from_slice(&24i32.to_be_bytes());
+        valid_max.extend_from_slice(&(i32::MAX - 1).to_be_bytes());
+        valid_max.extend_from_slice(&i32::MAX.to_be_bytes());
+        valid_max.extend_from_slice(&24i32.to_be_bytes());
+        valid_max.extend_from_slice(&24i32.to_be_bytes());
+        valid_max.push(RETURN);
+        let decoded = decode_instructions_with_pc(&valid_max).expect("valid i32::MAX tableswitch");
+        assert_eq!(
+            decoded[0],
+            (
+                0,
+                DecodedInsn::TableSwitch {
+                    pad: 3,
+                    default: 24,
+                    low: i32::MAX - 1,
+                    high: i32::MAX,
+                    offsets: vec![24, 24],
                 }
-                other => panic!("unexpected multi-byte or unknown test opcode: {other:#x}"),
-            };
+            )
+        );
+
+        // Valid 2-entry LOOKUPSWITCH with negative and positive ascending keys.
+        let mut valid_lookup = vec![LOOKUPSWITCH, 0, 0, 0];
+        valid_lookup.extend_from_slice(&28i32.to_be_bytes());
+        valid_lookup.extend_from_slice(&2i32.to_be_bytes());
+        valid_lookup.extend_from_slice(&(-5i32).to_be_bytes());
+        valid_lookup.extend_from_slice(&28i32.to_be_bytes());
+        valid_lookup.extend_from_slice(&7i32.to_be_bytes());
+        valid_lookup.extend_from_slice(&28i32.to_be_bytes());
+        valid_lookup.push(RETURN);
+        let decoded_lookup =
+            decode_instructions_with_pc(&valid_lookup).expect("valid lookupswitch");
+        assert_eq!(
+            decoded_lookup[0],
+            (
+                0,
+                DecodedInsn::LookupSwitch {
+                    pad: 3,
+                    default: 28,
+                    entries: vec![(-5, 28), (7, 28)],
+                }
+            )
+        );
+
+        let mut non_zero_pad = vec![TABLESWITCH, 0, 1, 0];
+        non_zero_pad.extend_from_slice(&20i32.to_be_bytes());
+        non_zero_pad.extend_from_slice(&0i32.to_be_bytes());
+        non_zero_pad.extend_from_slice(&0i32.to_be_bytes());
+        non_zero_pad.extend_from_slice(&20i32.to_be_bytes());
+
+        let truncated_header = vec![TABLESWITCH, 0, 0, 0, 0, 0];
+
+        let mut low_gt_high = vec![TABLESWITCH, 0, 0, 0];
+        low_gt_high.extend_from_slice(&16i32.to_be_bytes());
+        low_gt_high.extend_from_slice(&5i32.to_be_bytes());
+        low_gt_high.extend_from_slice(&4i32.to_be_bytes());
+
+        let mut min_to_max = vec![TABLESWITCH, 0, 0, 0];
+        min_to_max.extend_from_slice(&16i32.to_be_bytes());
+        min_to_max.extend_from_slice(&i32::MIN.to_be_bytes());
+        min_to_max.extend_from_slice(&i32::MAX.to_be_bytes());
+
+        let mut neg_npairs = vec![LOOKUPSWITCH, 0, 0, 0];
+        neg_npairs.extend_from_slice(&12i32.to_be_bytes());
+        neg_npairs.extend_from_slice(&(-1i32).to_be_bytes());
+
+        let mut max_npairs = vec![LOOKUPSWITCH, 0, 0, 0];
+        max_npairs.extend_from_slice(&12i32.to_be_bytes());
+        max_npairs.extend_from_slice(&i32::MAX.to_be_bytes());
+
+        let mut dup_key = vec![LOOKUPSWITCH, 0, 0, 0];
+        dup_key.extend_from_slice(&28i32.to_be_bytes());
+        dup_key.extend_from_slice(&2i32.to_be_bytes());
+        dup_key.extend_from_slice(&1i32.to_be_bytes());
+        dup_key.extend_from_slice(&28i32.to_be_bytes());
+        dup_key.extend_from_slice(&1i32.to_be_bytes());
+        dup_key.extend_from_slice(&28i32.to_be_bytes());
+
+        let mut signed_desc = vec![LOOKUPSWITCH, 0, 0, 0];
+        signed_desc.extend_from_slice(&28i32.to_be_bytes());
+        signed_desc.extend_from_slice(&2i32.to_be_bytes());
+        signed_desc.extend_from_slice(&0i32.to_be_bytes());
+        signed_desc.extend_from_slice(&28i32.to_be_bytes());
+        signed_desc.extend_from_slice(&(-1i32).to_be_bytes());
+        signed_desc.extend_from_slice(&28i32.to_be_bytes());
+
+        let truncated_branch = vec![GOTO, 0];
+
+        for (label, bytes, expected_err) in [
+            ("non-zero pad", non_zero_pad, "non-zero tableswitch pad"),
+            ("truncated header", truncated_header, "truncated bytecode"),
+            ("low > high", low_gt_high, "tableswitch low"),
+            ("i32::MIN..=i32::MAX", min_to_max, "truncated tableswitch"),
+            ("npairs == -1", neg_npairs, "negative lookupswitch npairs"),
+            ("npairs == i32::MAX", max_npairs, "truncated lookupswitch"),
+            ("duplicate key (1, 1)", dup_key, "not strictly ascending"),
+            (
+                "signed-descending (0, -1)",
+                signed_desc,
+                "not strictly ascending",
+            ),
+            ("truncated branch", truncated_branch, "truncated bytecode"),
+        ] {
+            let err = decode_instructions_with_pc(&bytes)
+                .expect_err(&format!("expected Err for malformed bytecode `{label}`"));
+            assert!(
+                err.contains(expected_err),
+                "malformed bytecode `{label}` returned unexpected error `{err}`"
+            );
         }
-        out
     }
 
     #[test]
@@ -245,7 +577,7 @@ mod tests {
         let rhs_shortcut = plan_main("boolean b = true; if (b == (false && b)) {}");
         let rhs_literal = plan_main("boolean b = true; if (b == false) {}");
         assert_eq!(rhs_shortcut.code, rhs_literal.code);
-        let rhs_ops: Vec<u8> = decode_narrow_opcodes(&rhs_shortcut.code)
+        let rhs_ops: Vec<u8> = decode_opcodes(&rhs_shortcut.code)
             .into_iter()
             .map(|(_, op)| op)
             .collect();
@@ -255,7 +587,7 @@ mod tests {
         );
 
         let one_arm = plan_main("int a = 1; int b = 2; if (a < b) {}");
-        let one_arm_ops: Vec<u8> = decode_narrow_opcodes(&one_arm.code)
+        let one_arm_ops: Vec<u8> = decode_opcodes(&one_arm.code)
             .into_iter()
             .map(|(_, op)| op)
             .collect();
@@ -265,29 +597,37 @@ mod tests {
                 && !one_arm_ops.contains(&GOTO_W),
             "one-arm if should emit a single conditional jump without trailing goto"
         );
-        assert_eq!(
-            plan_main("int a = 1; int b = 2; if (a < b) {} else {}").code,
-            one_arm.code,
-        );
-        assert_eq!(
-            plan_main("int a = 1; int b = 2; if (a < b) {} else ;").code,
-            one_arm.code,
-        );
-        assert_eq!(
-            plan_main("int a = 1; int b = 2; if (a < b) {} else { int c; }").code,
-            one_arm.code,
-        );
-        assert_eq!(
-            plan_main("int a = 1; int b = 2; if (a < b) {} else { if (true) {} }").code,
-            one_arm.code,
-        );
-        assert_eq!(
-            plan_main("int a = 1; int b = 2; if (a < b) {} else { if (false) { a = 3; } }").code,
-            one_arm.code,
-        );
+        for dead_else in [
+            "int a = 1; int b = 2; if (a < b) {} else {}",
+            "int a = 1; int b = 2; if (a < b) {} else ;",
+            "int a = 1; int b = 2; if (a < b) {} else { int c; }",
+            "int a = 1; int b = 2; if (a < b) {} else { if (true) {} }",
+            "int a = 1; int b = 2; if (a < b) {} else { if (false) { a = 3; } }",
+            "int a = 1; int b = 2; if (a < b) {} else { do {} while (false); }",
+            "int a = 1; int b = 2; if (a < b) {} else { L: ; }",
+        ] {
+            assert_eq!(
+                plan_main(dead_else).code,
+                one_arm.code,
+                "dead else emitted extra code: {dead_else}"
+            );
+        }
+
+        let one_arm_with_r = plan_main("int a = 1; int b = 2; boolean r = false; if (a < b) {}");
+        for dead_else_r in [
+            "int a = 1; int b = 2; boolean r = false; if (a < b) {} else { while (false && r) {} }",
+            "int a = 1; int b = 2; boolean r = false; if (a < b) {} else { for (; false && r; ) {} }",
+            "int a = 1; int b = 2; boolean r = false; if (a < b) {} else { for (int i; false && r; i++) {} }",
+        ] {
+            assert_eq!(
+                plan_main(dead_else_r).code,
+                one_arm_with_r.code,
+                "dead loop else emitted extra code: {dead_else_r}"
+            );
+        }
 
         // Live else arms covering every positive branch of stmt_emits_code must emit
-        // a trailing GOTO plus the else body's side effect or exception path.
+        // a trailing GOTO plus the else body's side effect, branch, or switch opcode.
         for (body, expected_op) in [
             (
                 "int a = 1; int b = 2; if (a < b) {} else { int c, d = 3; }",
@@ -299,28 +639,389 @@ mod tests {
             ),
             (
                 "int a = 1; int b = 2; if (a < b) {} else { if (true) { a = 3; } }",
-                ISTORE_0 + 1,
+                ICONST_3,
             ),
             (
                 "int a = 1; int b = 2; if (a < b) {} else { if (false) {} else { a = 3; } }",
-                ISTORE_0 + 1,
+                ICONST_3,
             ),
             (
                 "int a = 1; int b = 2; if (a < b) {} else { if ((a = 3) > 0) {} }",
-                ISTORE_0 + 1,
+                ICONST_3,
             ),
             (
                 "int a = 1; int b = 2; if (a < b) {} else { if ((1 / 0 == 0) && false) {} }",
                 IDIV,
             ),
+            (
+                "int a = 1; int b = 2; boolean r = false; if (a < b) {} else { for (a = 3; false && r; ) {} }",
+                ICONST_3,
+            ),
+            (
+                "int a = 1; int b = 2; boolean r = false; if (a < b) {} else { for (int d = 3; false && r; ) {} }",
+                ISTORE,
+            ),
+            (
+                "int a = 1; int b = 2; if (a < b) {} else { for (; (a = 3) < 0 && false; ) {} }",
+                ICONST_3,
+            ),
+            (
+                "int a = 1; int b = 2; if (a < b) {} else { for (int i; ; ) { a = 3; break; } }",
+                ICONST_3,
+            ),
+            (
+                "int a = 1; int b = 2; if (a < b) {} else { do { a = 3; } while (false); }",
+                ICONST_3,
+            ),
+            (
+                "int a = 1; int b = 2; if (a < b) {} else { L: a = 3; }",
+                ICONST_3,
+            ),
+            (
+                "int a = 1; int b = 2; if (a < b) {} else { while ((a = 3) < 0 && false) {} }",
+                ICONST_3,
+            ),
+            (
+                "int a = 1; int b = 2; if (a < b) {} else { do {} while ((a = 3) < 0 && false); }",
+                ICONST_3,
+            ),
+            (
+                "int a = 1; int b = 2; if (a < b) {} else { switch (a) {} }",
+                LOOKUPSWITCH,
+            ),
         ] {
-            let ops: Vec<u8> = decode_narrow_opcodes(&plan_main(body).code)
+            let ops: Vec<u8> = decode_opcodes(&plan_main(body).code)
                 .into_iter()
                 .map(|(_, op)| op)
                 .collect();
             assert!(
                 ops.contains(&GOTO) && ops.contains(&expected_op),
                 "expected GOTO and 0x{expected_op:02x} for live else `{body}`, got {ops:x?}"
+            );
+        }
+
+        // Loop-wrapped Break and Continue live else checks: baseline do-while has 0 GOTOs,
+        // while live else { break; } and else { continue; } emit exactly 2 GOTOs with exact targets.
+        let do_baseline = decode_instructions_with_pc(
+            &plan_main("int a = 1; int b = 2; do { if (a < b) {} } while (a < b);").code,
+        )
+        .unwrap();
+        assert_eq!(
+            do_baseline
+                .iter()
+                .filter(|(_, i)| i.opcode() == GOTO)
+                .count(),
+            0
+        );
+        for (body, expect_return_target) in [
+            (
+                "int a = 1; int b = 2; do { if (a < b) {} else { break; } } while (a < b);",
+                true,
+            ),
+            (
+                "int a = 1; int b = 2; do { if (a < b) {} else { continue; } } while (a < b);",
+                false,
+            ),
+        ] {
+            let decoded = decode_instructions_with_pc(&plan_main(body).code).unwrap();
+            let gotos: Vec<(u16, i16)> = decoded
+                .iter()
+                .filter_map(|&(pc, ref insn)| match *insn {
+                    DecodedInsn::Branch16 { op: GOTO, offset } => Some((pc, offset)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(gotos.len(), 2, "expected 2 GOTOs for `{body}`");
+            let first_target = (i32::from(gotos[0].0) + i32::from(gotos[0].1)) as u16;
+            let second_target = (i32::from(gotos[1].0) + i32::from(gotos[1].1)) as u16;
+            let &(ret_pc, _) = decoded.last().unwrap();
+            assert_eq!(decoded.last().unwrap().1.opcode(), RETURN);
+            if expect_return_target {
+                assert_eq!(second_target, ret_pc, "break GOTO should target RETURN");
+                // Fallthrough from the live then arm must still reach the do-while condition.
+                assert!(
+                    first_target < ret_pc && first_target > gotos[1].0,
+                    "then GOTO should target do condition, got {first_target} (ret {ret_pc})"
+                );
+                assert!(
+                    decoded
+                        .iter()
+                        .any(|&(pc, ref insn)| pc >= first_target && insn.opcode() == IF_ICMPLT),
+                    "missing do-while back-edge IF_ICMPLT after one-sided diverging else"
+                );
+            } else {
+                // Continue targets the do-while condition (before the final RETURN, after else).
+                assert!(
+                    second_target < ret_pc && second_target > gotos[1].0,
+                    "continue GOTO should target do condition, got {second_target} (ret {ret_pc})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn switch_encoding_selects_tableswitch_or_lookupswitch_at_exact_byte_threshold() {
+        // npairs == 3 -> threshold span == 2 * 3 - 1 == 5 (keys 0, 1, 4 -> span 5 -> TABLESWITCH;
+        // keys 0, 1, 5 -> span 6 -> LOOKUPSWITCH). Verify every stacked case key targets the
+        // group body offset rather than default, while holes target default.
+        let table_code = plan_main("int k = 0; switch (k) { case 0: case 1: case 4: k = 1; }");
+        let table_decoded = decode_instructions_with_pc(&table_code.code).unwrap();
+        assert!(table_decoded.iter().any(|(_, insn)| matches!(
+            insn,
+            DecodedInsn::TableSwitch { default, low: 0, high: 4, offsets, .. }
+                if offsets.len() == 5
+                    && offsets[0] != *default
+                    && offsets[1] == offsets[0]
+                    && offsets[2] == *default
+                    && offsets[3] == *default
+                    && offsets[4] == offsets[0]
+        )));
+        assert!(
+            table_decoded
+                .iter()
+                .all(|(_, insn)| insn.opcode() != LOOKUPSWITCH)
+        );
+
+        let lookup_code = plan_main("int k = 0; switch (k) { case 0: case 1: case 5: k = 1; }");
+        let lookup_decoded = decode_instructions_with_pc(&lookup_code.code).unwrap();
+        assert!(lookup_decoded.iter().any(|(_, insn)| matches!(
+            insn,
+            DecodedInsn::LookupSwitch { default, entries, .. }
+                if entries.len() == 3
+                    && entries[0].0 == 0
+                    && entries[1].0 == 1
+                    && entries[2].0 == 5
+                    && entries[0].1 != *default
+                    && entries[1].1 == entries[0].1
+                    && entries[2].1 == entries[0].1
+        )));
+        assert!(
+            lookup_decoded
+                .iter()
+                .all(|(_, insn)| insn.opcode() != TABLESWITCH)
+        );
+
+        // 0-case switch emits 0-pair LOOKUPSWITCH.
+        let empty_code = plan_main("int k = 0; switch (k) {}");
+        let empty_decoded = decode_instructions_with_pc(&empty_code.code).unwrap();
+        assert!(empty_decoded.iter().any(|(_, insn)| matches!(
+            insn,
+            DecodedInsn::LookupSwitch { entries, .. } if entries.is_empty()
+        )));
+
+        // Full i32::MIN..=i32::MAX range selects LOOKUPSWITCH without overflow.
+        let extreme_code =
+            plan_main("int k = 0; switch (k) { case -2147483648: case 2147483647: k = 1; }");
+        let extreme_decoded = decode_instructions_with_pc(&extreme_code.code).unwrap();
+        assert!(extreme_decoded.iter().any(|(_, insn)| matches!(
+            insn,
+            DecodedInsn::LookupSwitch { default, entries, .. }
+                if entries.len() == 2
+                    && entries[0].0 == i32::MIN
+                    && entries[1].0 == i32::MAX
+                    && entries[0].1 != *default
+                    && entries[1].1 == entries[0].1
+        )));
+    }
+
+    #[test]
+    fn empty_infinite_loops_emit_goto_zero_with_pc_zero_frame_and_exact_line() {
+        for (source, expected_line) in [
+            (
+                "public class X {\npublic static void main(String[] args) {\nwhile (true)\n{\n}\n}\n}",
+                3u16,
+            ),
+            (
+                "public class X {\npublic static void main(String[] args) {\nfor (;;)\n{\n}\n}\n}",
+                3u16,
+            ),
+            (
+                "public class X {\npublic static void main(String[] args) {\ndo\n{\n}\nwhile (true);\n}\n}",
+                6u16,
+            ),
+        ] {
+            let code = plan_source(source);
+            assert_eq!(code.code, vec![GOTO, 0x00, 0x00]);
+            let map = stack_map(&code).expect("expected pc == 0 StackMapTable");
+            assert_eq!(map.frames.len(), 1);
+            assert_eq!(map.frames[0].offset, 0);
+            assert_eq!(line_numbers(&code), &[(0, expected_line)]);
+        }
+    }
+
+    #[test]
+    fn folded_diverging_methods_omit_dead_tails_and_trailing_return() {
+        for (without_tail, with_tail) in [
+            (
+                "if (true) { while (true) {} }",
+                "if (true) { while (true) {} } int dead = 999_999;",
+            ),
+            (
+                "if (false) {} else { while (true) {} }",
+                "if (false) {} else { while (true) {} } int dead = 999_999;",
+            ),
+            (
+                "boolean r = false; while (true || r) {}",
+                "boolean r = false; while (true || r) {} int dead = 999_999;",
+            ),
+            (
+                "while (true) { if (false) { break; } }",
+                "while (true) { if (false) { break; } } int dead = 999_999;",
+            ),
+            (
+                "boolean r = false; for (; true || r; ) {}",
+                "boolean r = false; for (; true || r; ) {} int dead = 999_999;",
+            ),
+            (
+                "for (;;) { if (false) { break; } }",
+                "for (;;) { if (false) { break; } } int dead = 999_999;",
+            ),
+            (
+                "boolean r = false; do {} while (true || r);",
+                "boolean r = false; do {} while (true || r); int dead = 999_999;",
+            ),
+            (
+                "do { if (true) { while (true) {} } } while (false);",
+                "do { if (true) { while (true) {} } } while (false); int dead = 999_999;",
+            ),
+            (
+                "do { if (false) { break; } } while (true);",
+                "do { if (false) { break; } } while (true); int dead = 999_999;",
+            ),
+            (
+                "L: { if (false) { break L; } while (true) {} }",
+                "L: { if (false) { break L; } while (true) {} } int dead = 999_999;",
+            ),
+            (
+                "L: { if (true) { while (true) {} } }",
+                "L: { if (true) { while (true) {} } } int dead = 999_999;",
+            ),
+            (
+                "do { if (false) { continue; } while (true) {} } while (false);",
+                "do { if (false) { continue; } while (true) {} } while (false); int dead = 999_999;",
+            ),
+            (
+                "int k = 1; switch (k) { case 1: if (false) { break; } while (true) {} default: while (true) {} }",
+                "int k = 1; switch (k) { case 1: if (false) { break; } while (true) {} default: while (true) {} } int dead = 999_999;",
+            ),
+            (
+                "int k = 1; switch (k) { default: if (true) { while (true) {} } }",
+                "int k = 1; switch (k) { default: if (true) { while (true) {} } int deadInGroup = 1; } int dead = 999_999;",
+            ),
+            (
+                "int k = 1; switch (k) { default: k = 2; case 1: if (true) { while (true) {} } }",
+                "int k = 1; switch (k) { default: k = 2; case 1: if (true) { while (true) {} } } int dead = 999_999;",
+            ),
+        ] {
+            let base_code = plan_main(without_tail);
+            let tail_code = plan_main(with_tail);
+            assert_eq!(
+                tail_code.code, base_code.code,
+                "dead tail emitted extra bytecode for `{with_tail}`"
+            );
+            let ops: Vec<u8> = decode_opcodes(&tail_code.code)
+                .into_iter()
+                .map(|(_, op)| op)
+                .collect();
+            assert!(
+                !ops.contains(&RETURN),
+                "unexpected RETURN for `{with_tail}`"
+            );
+        }
+
+        let both_arms =
+            plan_main("boolean c = true; if (c) { while (true) {} } else { for (;;) {} }");
+        let both_ops: Vec<u8> = decode_opcodes(&both_arms.code)
+            .into_iter()
+            .map(|(_, op)| op)
+            .collect();
+        assert!(!both_ops.contains(&RETURN));
+
+        // Always(true) do-while evaluates its condition before the trailing GOTO and omits RETURN.
+        let do_always = plan_main("int i = 0; do { i++; } while ((i < 5) || true);");
+        let do_ops: Vec<u8> = decode_opcodes(&do_always.code)
+            .into_iter()
+            .map(|(_, op)| op)
+            .collect();
+        assert!(!do_ops.contains(&RETURN));
+        assert!(do_ops.contains(&IF_ICMPLT));
+        assert_eq!(*do_ops.last().unwrap(), GOTO);
+    }
+
+    #[test]
+    fn unreachable_for_update_and_do_cond_are_omitted_from_bytecode() {
+        let for_code = plan_main("for (int i = 0; i < 10; i++) { break; }");
+        let for_ops: Vec<u8> = decode_opcodes(&for_code.code)
+            .into_iter()
+            .map(|(_, op)| op)
+            .collect();
+        assert!(
+            !for_ops.contains(&IINC),
+            "unreachable for update emitted IINC"
+        );
+        // Only the break GOTO exists (no back-edge GOTO).
+        assert_eq!(for_ops.iter().filter(|&&op| op == GOTO).count(), 1);
+
+        let do_code = plan_main("boolean cond = true; do { break; } while (cond);");
+        let do_ops: Vec<u8> = decode_opcodes(&do_code.code)
+            .into_iter()
+            .map(|(_, op)| op)
+            .collect();
+        assert!(!do_ops.contains(&IFNE) && !do_ops.contains(&IFEQ));
+        assert_eq!(do_ops.iter().filter(|&&op| op == GOTO).count(), 1);
+    }
+
+    #[test]
+    fn truncate_above_invalidates_cached_frame_locals_across_all_control_exits() {
+        let args = VerificationType::Object("[Ljava/lang/String;".into());
+        let int = VerificationType::Integer;
+
+        // Asymmetric dynamic `if (c)` wrapping loops, labeled break, and switch break:
+        // the `if` exit frame (final frame in each method) must exclude the inner local.
+        let expected_c = vec![args.clone(), int.clone()];
+        for body in [
+            "boolean c = true; if (c) { for (int i = 0; i < 3; i++) {} }",
+            "boolean c = true; if (c) { for (int i = 0; ; i++) { if (i > 0) {} break; } }",
+            "boolean c = true; if (c) { while (true) { int a = 1; if (a > 0) {} break; } }",
+            "boolean c = true; if (c) { do { int a = 1; if (a > 0) {} break; } while (c); }",
+            "boolean c = true; if (c) { L: { int a = 1; if (a > 0) {} break L; } }",
+        ] {
+            let code = plan_main(body);
+            let map = stack_map(&code).expect("expected StackMapTable");
+            let last = map.frames.last().unwrap();
+            assert_eq!(
+                map.locals_table[last.locals.0], expected_c,
+                "stale inner local leaked into if exit frame for `{body}`"
+            );
+        }
+
+        let switch_code = plan_main(
+            "boolean c = true; int k = 1; if (c) { switch (k) { case 1: int a = 1; if (a > 0) {} break; default: break; } }",
+        );
+        let switch_map = stack_map(&switch_code).expect("expected StackMapTable");
+        let switch_last = switch_map.frames.last().unwrap();
+        assert_eq!(
+            switch_map.locals_table[switch_last.locals.0],
+            vec![args.clone(), int.clone(), int.clone()],
+            "stale switch local leaked into if exit frame"
+        );
+
+        // `for` and `do` loops whose body terminates on every path via `continue` or `break`
+        // with a frame-caching `long` local block first: the `cont` frame must exclude `long`.
+        for body in [
+            "for (int i = 0; i < 3; i++) { if (i == 0) { long tmp = 1L; if (tmp > 0L) {} continue; } else { break; } }",
+            "int i = 0; do { if (i == 0) { long tmp = 1L; if (tmp > 0L) {} continue; } else { break; } } while (i < 3);",
+        ] {
+            let code = plan_main(body);
+            let map = stack_map(&code).expect("expected StackMapTable");
+            // Frames in order: loop_head, inner `if (tmp > 0L)` exit, `else { break; }`,
+            // `cont` target (just before update/condition), and loop `exit`.
+            assert_eq!(map.frames.len(), 5, "unexpected frame count for `{body}`");
+            let cont_frame = &map.frames[3];
+            assert_eq!(
+                map.locals_table[cont_frame.locals.0],
+                vec![args.clone(), int.clone()],
+                "stale long local leaked into continue frame for `{body}`"
             );
         }
     }
@@ -334,7 +1035,7 @@ mod tests {
             ("boolean x = (1 / 0 == 0) || true;", IFEQ, Some(ICONST_1)),
         ] {
             let lowered = plan_main(body);
-            let decoded = decode_narrow_opcodes(&lowered.code);
+            let decoded = decode_opcodes(&lowered.code);
             let ops: Vec<u8> = decoded.iter().map(|&(_, op)| op).collect();
             assert!(ops.contains(&IDIV), "missing runtime division for {body}");
             let (branch_pc, _) = decoded
@@ -401,8 +1102,6 @@ mod tests {
 
     #[test]
     fn lazy_frame_locals_emits_exact_stack_map_frames_for_value_branches_and_if_goto() {
-        use crate::classfile::VerificationType;
-
         let args = VerificationType::Object("[Ljava/lang/String;".into());
         let int = VerificationType::Integer;
         let ps = VerificationType::Object("java/io/PrintStream".into());
@@ -529,7 +1228,7 @@ mod tests {
     #[test]
     fn out_of_order_expr_ids_compile_without_stack_map() {
         use crate::ast::{
-            CallArgs, Class, CompilationUnit, ExprArena, ExprKind, JAVA_LANG_OBJECT,
+            CallArgs, Class, CompilationUnit, ExprArena, ExprKind, JAVA_LANG_OBJECT, LocalDecl,
             LocalDeclarator, Method, Name, Param, PrimitiveType, Stmt, StmtKind, Type,
         };
         use crate::sema::PrimitiveConstant;
@@ -593,7 +1292,7 @@ mod tests {
                         Stmt {
                             span: Span::new(20, 30),
                             line: 2,
-                            kind: StmtKind::LocalDecl {
+                            kind: StmtKind::LocalDecl(LocalDecl {
                                 is_final: false,
                                 ty: PrimitiveType::Int.into(),
                                 declarators: vec![LocalDeclarator {
@@ -605,7 +1304,7 @@ mod tests {
                                     },
                                     init: Some(init_expr),
                                 }],
-                            },
+                            }),
                         },
                         Stmt {
                             span: Span::new(31, 60),
@@ -652,7 +1351,7 @@ mod tests {
             long l = 1L; l = 2L; l += 3L; l *= 2L; l++; ++l;
             double d = 1.0; d = 2.0; d += 1.0; d *= 1.0; d++; ++d;";
         let stmt_code = plan_main(stmt_body);
-        let stmt_ops: Vec<u8> = decode_narrow_opcodes(&stmt_code.code)
+        let stmt_ops: Vec<u8> = decode_opcodes(&stmt_code.code)
             .into_iter()
             .map(|(_, op)| op)
             .collect();
@@ -662,7 +1361,7 @@ mod tests {
         );
 
         let postfix_long = plan_main("long l = 1L; long r = 1L + (l++);");
-        let postfix_ops: Vec<u8> = decode_narrow_opcodes(&postfix_long.code)
+        let postfix_ops: Vec<u8> = decode_opcodes(&postfix_long.code)
             .into_iter()
             .map(|(_, op)| op)
             .collect();
@@ -676,7 +1375,7 @@ mod tests {
     #[test]
     fn ternary_short_circuit_folding_and_then_can_fallthrough_emit_exact_bytecode() {
         let folded = plan_main("int x = true ? 1 : 1 / 0;");
-        let folded_ops: Vec<u8> = decode_narrow_opcodes(&folded.code)
+        let folded_ops: Vec<u8> = decode_opcodes(&folded.code)
             .into_iter()
             .map(|(_, op)| op)
             .collect();
@@ -685,7 +1384,7 @@ mod tests {
         assert!(stack_map(&folded).is_none());
 
         let abrupt = plan_main("int x = true ? 1 / 0 : 2;");
-        let abrupt_ops: Vec<u8> = decode_narrow_opcodes(&abrupt.code)
+        let abrupt_ops: Vec<u8> = decode_opcodes(&abrupt.code)
             .into_iter()
             .map(|(_, op)| op)
             .collect();
@@ -702,7 +1401,7 @@ mod tests {
             ),
         ] {
             let code = plan_main(body);
-            let decoded = decode_narrow_opcodes(&code.code);
+            let decoded = decode_opcodes(&code.code);
             let gotos: Vec<(u16, u8)> = decoded
                 .iter()
                 .copied()

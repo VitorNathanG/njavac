@@ -119,9 +119,13 @@ pub(super) const IF_ICMPGE: u8 = 0xa2;
 pub(super) const IF_ICMPGT: u8 = 0xa3;
 pub(super) const IF_ICMPLE: u8 = 0xa4;
 pub(super) const GOTO: u8 = 0xa7;
+pub(super) const TABLESWITCH: u8 = 0xaa;
+pub(super) const LOOKUPSWITCH: u8 = 0xab;
 pub(super) const GOTO_W: u8 = 0xc8;
 
 pub(super) const ICONST_1: u8 = 0x04;
+#[cfg(test)]
+pub(super) const ICONST_3: u8 = 0x06;
 
 pub(super) const GETSTATIC: u8 = 0xb2;
 pub(super) const INVOKEVIRTUAL: u8 = 0xb6;
@@ -158,9 +162,16 @@ pub(super) struct CodePosition(pub(super) usize);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Label(pub(super) usize);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct TableSwitchId(pub(super) u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct LookupSwitchId(pub(super) u32);
+
 /// One symbolic JVM instruction. Lowering chooses non-branch forms and branch
 /// polarity/topology; final layout relaxes individual branches between narrow
-/// 16-bit and widened 32-bit encodings.
+/// 16-bit and widened 32-bit encodings and computes dynamic 4-byte alignment
+/// padding for `tableswitch` and `lookupswitch`.
 #[derive(Clone, Copy)]
 pub(super) enum Instruction {
     Simple(u8),
@@ -172,6 +183,8 @@ pub(super) enum Instruction {
     Field { opcode: u8, index: u16 },
     Invoke { opcode: u8, index: u16 },
     Branch { opcode: u8, target: Label },
+    TableSwitch(TableSwitchId),
+    LookupSwitch(LookupSwitchId),
 }
 
 /// One typed emission request. The physical `Instruction` remains compact in the
@@ -322,13 +335,14 @@ impl Instruction {
                 matches!(opcode, INVOKEVIRTUAL | INVOKESPECIAL)
             }
             Instruction::Branch { opcode, .. } => opcode == GOTO || is_cond_branch_opcode(opcode),
+            Instruction::TableSwitch(_) | Instruction::LookupSwitch(_) => false,
         };
         assert!(valid, "opcode is incompatible with its instruction form");
     }
 
     /// Return the complete typed effect for an opcode whose operands determine
-    /// its computational types. Ambiguous pool loads, fields, invocations, and
-    /// `aload_0` use the emitter's explicit typed entry points instead.
+    /// its computational types. Ambiguous pool loads, fields, invocations,
+    /// switches, and `aload_0` use the emitter's explicit typed entry points instead.
     pub(super) fn stack_effect(self) -> Option<StackEffect> {
         match self {
             Instruction::Simple(opcode)
@@ -336,7 +350,10 @@ impl Instruction {
             | Instruction::U16 { opcode, .. }
             | Instruction::WideLocal { opcode, .. } => fixed_stack_effect(opcode),
             Instruction::Iinc { .. } | Instruction::WideIinc { .. } => Some(StackEffect::None),
-            Instruction::Field { .. } | Instruction::Invoke { .. } => None,
+            Instruction::Field { .. }
+            | Instruction::Invoke { .. }
+            | Instruction::TableSwitch(_)
+            | Instruction::LookupSwitch(_) => None,
             Instruction::Branch { opcode, .. } if (IF_ICMPEQ..=IF_ICMPLE).contains(&opcode) => {
                 Some(StackEffect::Binary {
                     input: StackTy::Int,
@@ -367,20 +384,6 @@ impl Instruction {
                 StackValue::Primitive(StackTy::Long | StackTy::Double)
             ),
             _ => false,
-        }
-    }
-
-    pub(super) fn narrow_encoded_len(self) -> usize {
-        match self {
-            Instruction::Simple(_) => 1,
-            Instruction::U8 { .. } => 2,
-            Instruction::U16 { .. }
-            | Instruction::Iinc { .. }
-            | Instruction::Field { .. }
-            | Instruction::Invoke { .. }
-            | Instruction::Branch { .. } => 3,
-            Instruction::WideLocal { .. } => 4,
-            Instruction::WideIinc { .. } => 6,
         }
     }
 }

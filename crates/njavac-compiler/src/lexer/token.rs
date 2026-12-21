@@ -35,9 +35,17 @@ pub enum TokenKind {
     If,
     Else,
     Final,
+    While,
+    For,
+    Do,
+    Break,
+    Continue,
+    Switch,
+    Case,
+    Default,
 
     // Literals and names.
-    /// An identifier (not a keyword).
+    /// A word token without a dedicated keyword variant (includes unpromoted reserved keywords).
     Ident(String),
     /// An integer literal, resolved to its 32-bit value (any radix/form).
     IntLit(i32),
@@ -68,6 +76,8 @@ pub enum TokenKind {
     Dot,        // .
     Question,   // ?
     Colon,      // :
+    ColonColon, // ::
+    Arrow,      // ->
     Assign,     // =
     Plus,       // +
     Minus,      // -

@@ -7,7 +7,7 @@ use super::super::instruction::*;
 use super::super::ops::*;
 use super::Gen;
 
-impl Gen<'_> {
+impl Gen<'_, '_> {
     // -------- emitters --------
 
     /// Load an already-converted constant onto the stack.
@@ -208,7 +208,6 @@ impl Gen<'_> {
                 StackTy::Double => self.emit_op(D2I)?,
                 StackTy::Int => {}
             }
-            // Narrow within int-family only when `from` is wider than `to`.
             let cur_ty = if fs == StackTy::Int {
                 from
             } else {

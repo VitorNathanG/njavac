@@ -2,12 +2,12 @@
 
 //! Persistent JVM observer for verifying and observing reference and candidate class behavior.
 //!
-//! The observer launches `tools/Observe.java` once and exchanges opcode-tagged
-//! framed requests over stdin/stdout (`OP_OBSERVE_PAIR` for a reference/candidate
-//! pair, or `OP_OBSERVE_CANDIDATE` for standalone candidate-only observation and
-//! candidate retries after a reference timeout). Candidate classes undergo
-//! structural and bytecode verification via `java.lang.classfile` before loading
-//! in fresh class loaders.
+//! The observer reuses a configured JVM worker across opcode-tagged framed
+//! requests (`OP_OBSERVE_PAIR` for a reference/candidate pair, or
+//! `OP_OBSERVE_CANDIDATE` for standalone candidate-only observation and
+//! candidate retries after a reference timeout) and replaces the worker after
+//! any timeout. Candidate classes undergo structural and bytecode verification
+//! via `java.lang.classfile` before loading in fresh class loaders.
 
 use std::ffi::OsString;
 use std::io::{BufReader, Read, Write};
@@ -422,13 +422,33 @@ mod tests {
     #[test]
     fn output_protocol_rejects_inconsistent_metadata() {
         let digest: [u8; 32] = Sha256::digest(b"abc").into();
-        for bytes in [
-            encoded_output(b"abc", 2, &digest, 0),
-            encoded_output(b"abc", 3, &digest, 1),
-            encoded_output(b"abc", 3, &[0; 31], 0),
-            encoded_output(b"abc", 3, &[0; 32], 0),
+        for (bytes, expected) in [
+            (
+                encoded_output(b"abc", 2, &digest, 0),
+                "inconsistent observer output length/truncation metadata",
+            ),
+            (
+                encoded_output(b"abc", 3, &digest, 1),
+                "inconsistent observer output length/truncation metadata",
+            ),
+            (
+                encoded_output(b"abc", 3, &[0; 31], 0),
+                "observer SHA-256 digest has 31 bytes, expected 32",
+            ),
+            (
+                encoded_output(b"abc", 3, &[0; 32], 0),
+                "observer full-stream digest does not match untruncated output",
+            ),
+            (
+                encoded_output(b"abc", 3, &digest, 2),
+                "invalid observer truncation flag",
+            ),
         ] {
-            assert!(read_output(&mut bytes.as_slice()).is_err());
+            let err = read_output(&mut bytes.as_slice()).unwrap_err().to_string();
+            assert!(
+                err.contains(expected),
+                "expected error containing {expected:?}, got {err:?}"
+            );
         }
     }
 

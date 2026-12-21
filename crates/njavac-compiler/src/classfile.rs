@@ -22,3 +22,5 @@ pub use pool::ConstantPool;
 pub(crate) use buffer::Cursor;
 #[cfg(test)]
 pub(crate) use pool::{DecodedEntry, DecodedPool};
+#[cfg(test)]
+pub(crate) use writer::{DecodedFrame, decode_stack_map};

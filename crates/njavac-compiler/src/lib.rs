@@ -99,7 +99,8 @@ pub fn compile_observed<O: CompileObserver>(
 #[cfg(test)]
 mod tests {
     use super::{CompileObserver, CompilePhase, compile, compile_observed};
-    use crate::classfile;
+    use crate::classfile::{self, DecodedFrame, decode_stack_map};
+    use crate::codegen::{DecodedInsn, decode_instructions_with_pc};
     use crate::diagnostic::{Diagnostic, DiagnosticCode, ErrorKind};
 
     #[derive(Default)]
@@ -307,6 +308,51 @@ mod tests {
                 "boolean r = true; final int x; x = 1; int y = (boolean) (r && false) ? (x = 2) : 0;",
                 "might already have been assigned",
             ),
+            (
+                "boolean r = true; int x; while (r && false) { System.out.println(x); }",
+                "boolean r = true; int x; while ((boolean) (r && false)) { System.out.println(x); }",
+                "might not have been initialized",
+            ),
+            (
+                "boolean r = false; int x; while (r || true) { x = 1; break; } System.out.println(x);",
+                "boolean r = false; int x; while ((boolean) (r || true)) { x = 1; break; } System.out.println(x);",
+                "might not have been initialized",
+            ),
+            (
+                "boolean r = true; final int x; x = 1; while (r && false) { x = 2; }",
+                "boolean r = true; final int x; x = 1; while ((boolean) (r && false)) { x = 2; }",
+                "might already have been assigned",
+            ),
+            (
+                "boolean r = true; int x; for (; r && false; ) { System.out.println(x); }",
+                "boolean r = true; int x; for (; (boolean) (r && false); ) { System.out.println(x); }",
+                "might not have been initialized",
+            ),
+            (
+                "boolean r = false; int x; for (; r || true; ) { x = 1; break; } System.out.println(x);",
+                "boolean r = false; int x; for (; (boolean) (r || true); ) { x = 1; break; } System.out.println(x);",
+                "might not have been initialized",
+            ),
+            (
+                "boolean r = true; final int x; x = 1; for (; r && false; ) { x = 2; }",
+                "boolean r = true; final int x; x = 1; for (; (boolean) (r && false); ) { x = 2; }",
+                "might already have been assigned",
+            ),
+            (
+                "boolean r = false; int x; do { if (r) { x = 1; break; } } while (r || true); System.out.println(x);",
+                "boolean r = false; int x; do { if (r) { x = 1; break; } } while ((boolean) (r || true)); System.out.println(x);",
+                "might not have been initialized",
+            ),
+            (
+                "boolean r = true; final int x; do { x = 1; } while (r && false);",
+                "boolean r = true; final int x; do { x = 1; } while ((boolean) (r && false));",
+                "might be assigned in loop",
+            ),
+            (
+                "boolean r = true; final int x; x = 1; do { if (r) break; } while ((r || true) || (x = 2) > 0);",
+                "boolean r = true; final int x; x = 1; do { if (r) break; } while (((boolean) (r || true)) || (x = 2) > 0);",
+                "might already have been assigned",
+            ),
         ] {
             assert!(
                 compile(&wrap(unwrapped_ok), "X.java").is_ok(),
@@ -419,7 +465,7 @@ mod tests {
             format!("public class X {{ public static void main(String[] args) {{ {body} }} }}")
         };
 
-        // FloatZeroConst folds all float/double / 0.0 and % 0.0 without runtime fdiv/ddiv/frem/drem.
+        // Constant float/double / 0.0 and % 0.0 fold without runtime fdiv/ddiv/frem/drem.
         let float_zero_src = read_fixture("operators/FloatZeroConst.java");
         let float_zero_bytes =
             compile(&float_zero_src, "FloatZeroConst.java").expect("FloatZeroConst compiles");
@@ -543,6 +589,7 @@ mod tests {
         main_code: Vec<u8>,
         main_max_locals: u16,
         main_lines: Option<Vec<(u16, u16)>>,
+        main_frames: Option<Vec<DecodedFrame>>,
         init_lines: Option<Vec<(u16, u16)>>,
     }
 
@@ -571,6 +618,7 @@ mod tests {
         let mut main_code = None;
         let mut main_max_locals = 0u16;
         let mut main_lines: Option<Vec<(u16, u16)>> = None;
+        let mut main_frames: Option<Vec<DecodedFrame>> = None;
         let mut init_lines: Option<Vec<(u16, u16)>> = None;
         for _ in 0..methods_count {
             let _flags = c.u16();
@@ -593,6 +641,7 @@ mod tests {
                     let _ = cc.take(ex_len * 8);
                     let sub_attrs = cc.u16();
                     let mut lines: Option<Vec<(u16, u16)>> = None;
+                    let mut frames: Option<Vec<DecodedFrame>> = None;
                     for _ in 0..sub_attrs {
                         let sub_name = pool.utf8(cc.u16());
                         let sub_len = usize::try_from(cc.u32()).expect("sub-attr length fits");
@@ -612,12 +661,19 @@ mod tests {
                             }
                             assert_eq!(lc.pos, sub_bytes.len());
                             lines = Some(entries);
+                        } else if sub_name == "StackMapTable" {
+                            assert!(
+                                frames.is_none(),
+                                "duplicate StackMapTable attribute on {name}"
+                            );
+                            frames = Some(decode_stack_map(sub_bytes, &pool));
                         }
                     }
                     if is_main {
                         main_code = Some(code);
                         main_max_locals = max_locals;
                         main_lines = lines;
+                        main_frames = frames;
                     } else if is_init {
                         init_lines = lines;
                     }
@@ -630,81 +686,14 @@ mod tests {
             main_code: main_code.expect("missing main Code attribute"),
             main_max_locals,
             main_lines,
+            main_frames,
             init_lines,
         }
     }
 
-    #[derive(Debug, PartialEq, Eq)]
-    enum DecodedInsn {
-        Ldc(u8),
-        LdcW(u16),
-        Wide { op: u8, slot: u16 },
-        Other(u8),
-    }
-
-    fn decode_instructions_with_pc(code: &[u8]) -> Vec<(u16, DecodedInsn)> {
-        let mut out = Vec::new();
-        let mut pc = 0usize;
-        while pc < code.len() {
-            let insn_pc = u16::try_from(pc).expect("test bytecode fits in u16");
-            let op = code[pc];
-            let insn = match op {
-                0x12 => {
-                    let idx = code[pc + 1];
-                    pc += 2;
-                    DecodedInsn::Ldc(idx)
-                }
-                0x13 => {
-                    let idx = u16::from_be_bytes([code[pc + 1], code[pc + 2]]);
-                    pc += 3;
-                    DecodedInsn::LdcW(idx)
-                }
-                0xc4 => {
-                    let wide_op = code[pc + 1];
-                    let slot = u16::from_be_bytes([code[pc + 2], code[pc + 3]]);
-                    pc += match wide_op {
-                        0x84 => 6,
-                        0x15..=0x19 | 0x36..=0x3a => 4,
-                        other => panic!("unexpected wide sub-opcode 0x{other:02x} at pc {pc}"),
-                    };
-                    DecodedInsn::Wide { op: wide_op, slot }
-                }
-                // 2-byte instructions: bipush, narrow local loads/stores.
-                0x10 | 0x15..=0x19 | 0x36..=0x3a => {
-                    pc += 2;
-                    DecodedInsn::Other(op)
-                }
-                // 3-byte instructions: sipush, ldc2_w, iinc, branches, field/method refs.
-                0x11 | 0x14 | 0x84 | 0x99..=0xa7 | 0xb2..=0xb8 => {
-                    pc += 3;
-                    DecodedInsn::Other(op)
-                }
-                // 5-byte instructions: goto_w.
-                0xc8 => {
-                    pc += 5;
-                    DecodedInsn::Other(op)
-                }
-                // 1-byte instructions emitted by this compiler.
-                0x00..=0x0f
-                | 0x1a..=0x2d
-                | 0x3b..=0x4e
-                | 0x57..=0x5f
-                | 0x60..=0x83
-                | 0x85..=0x98
-                | 0xb1 => {
-                    pc += 1;
-                    DecodedInsn::Other(op)
-                }
-                other => panic!("unexpected opcode 0x{other:02x} at pc {pc}"),
-            };
-            out.push((insn_pc, insn));
-        }
-        assert_eq!(pc, code.len());
-        out
-    }
-
     fn decode_instructions(code: &[u8]) -> Vec<DecodedInsn> {
         decode_instructions_with_pc(code)
+            .expect("emitted bytecode decodes cleanly")
             .into_iter()
             .map(|(_, insn)| insn)
             .collect()
@@ -865,22 +854,13 @@ mod tests {
             assert_code(&wrap_main(body), DiagnosticCode::ParseError);
         }
 
-        // NJP1001 (UnsupportedSyntax): unsupported statement keywords, labeled statements, and `@`.
+        // NJP1001 (UnsupportedSyntax): remaining unimplemented statements and `@`.
         for body in [
-            "while (true) {}",
-            "for (;;) {}",
-            "do {} while (false);",
-            "switch (1) {}",
             "return;",
             "throw e;",
             "try {}",
             "synchronized (x) {}",
             "assert true;",
-            "break;",
-            "continue;",
-            "label: ;",
-            "label: if (true) {}",
-            "if (true) label: ;",
             "@",
         ] {
             assert_code(&wrap_main(body), DiagnosticCode::UnsupportedSyntax);
@@ -909,6 +889,9 @@ mod tests {
             "boolean c = true; System.out.println(c ? \"a\" : 1);",
             "boolean c = true; System.out.println(c ? true : 1);",
             "args = args;",
+            "switch (\"a\") {}",
+            "switch (args) {}",
+            "switch (1) { case foo(1 + 2): break; }",
         ] {
             assert_code(&wrap_main(body), DiagnosticCode::UnsupportedSemantic);
         }
@@ -1438,14 +1421,15 @@ mod tests {
 
     #[test]
     fn line_number_table_tracks_declarators_and_omits_code_free_leaks_before_goto() {
-        // Each zero-code statement (`;`, `{}`, standalone `int r;`, trailing
-        // uninitialized declarator `q`, and folded empty `if`) sits immediately
-        // before `emit_goto(end_label)` at the end of a dynamic `if`/`else` `then`
-        // arm so any leaked `mark_line` attaches to `GOTO` instead of being clobbered.
+        // Each zero-code statement (`;`, `{}`, standalone `int r2;`, trailing
+        // uninitialized declarator `q`, folded empty `if`, zero-code loops, and `L: ;`)
+        // sits immediately before `emit_goto(end_label)` at the end of a dynamic
+        // `if`/`else` `then` arm so any leaked `mark_line` attaches to `GOTO`.
         let src = "\
 public class Lines {
     public static void main(String[] args) {
         boolean c = true;
+        boolean r = false;
         int x = 0;
         if (c) {
             x = 1;
@@ -1461,7 +1445,7 @@ public class Lines {
         }
         if (c) {
             x = 5;
-            int r;
+            int r2;
         } else {
             x = 6;
         }
@@ -1476,6 +1460,36 @@ public class Lines {
             if (true ? true : false) {}
         } else {
             x = 9;
+        }
+        if (c) {
+            x = 10;
+            while (false && r) {}
+        } else {
+            x = 11;
+        }
+        if (c) {
+            x = 12;
+            for (; false && r; ) {}
+        } else {
+            x = 13;
+        }
+        if (c) {
+            x = 14;
+            for (int i; false && r; ) {}
+        } else {
+            x = 15;
+        }
+        if (c) {
+            x = 16;
+            do {} while (false);
+        } else {
+            x = 17;
+        }
+        if (c) {
+            x = 18;
+            L: ;
+        } else {
+            x = 19;
         }
         int
             a = 1,
@@ -1492,26 +1506,1153 @@ public class Lines {
         let decoded = decode_class(&bytes);
         let lines = decoded.main_lines.expect("expected LineNumberTable");
         let recorded_lines: Vec<u16> = lines.iter().map(|&(_, line)| line).collect();
-        // Verify exact lines (no line 7 `;`, no line 13 `{}`, no line 19 `int r;`,
-        // no line 25 `q;`, no line 31 folded empty `if`, no line 35 `int` keyword,
-        // no line 37 `b,`, no line 40 folded `if` header; exact declarator lines 36 & 38).
         assert_eq!(
             recorded_lines,
             vec![
-                3, 4, 5, 6, 9, 11, 12, 15, 17, 18, 21, 23, 24, 27, 29, 30, 33, 36, 38, 39, 41, 43
+                3, 4, 5, 6, 7, 10, 12, 13, 16, 18, 19, 22, 24, 25, 28, 30, 31, 34, 36, 37, 40, 42,
+                43, 46, 48, 49, 52, 54, 55, 58, 60, 61, 64, 67, 69, 70, 72, 74
             ]
         );
         // Verify no LineNumberTable entry lands on any GOTO (0xa7) instruction.
         let goto_pcs: Vec<u16> = decode_instructions_with_pc(&decoded.main_code)
+            .expect("Lines bytecode decodes")
             .into_iter()
-            .filter_map(|(pc, insn)| matches!(insn, DecodedInsn::Other(0xa7)).then_some(pc))
+            .filter_map(|(pc, insn)| {
+                matches!(insn, DecodedInsn::Branch16 { op: 0xa7, .. }).then_some(pc)
+            })
             .collect();
-        assert_eq!(goto_pcs.len(), 5);
+        assert_eq!(goto_pcs.len(), 10);
         for &(start_pc, line) in &lines {
             assert!(
                 !goto_pcs.contains(&start_pc),
                 "spurious LineNumberTable entry at GOTO pc {start_pc} (line {line})"
             );
+        }
+
+        // Verify multi-line reachable loops, switch selector and explicit continue lines,
+        // non-empty CodeFree(true) back-edge GOTO non-leak, and omitted unreachable clauses.
+        let loop_src = "\
+public class LoopLines {
+    public static void main(String[] args) {
+        int acc = 0;
+        int i;
+        for (
+            i = 0;
+            i < 3;
+            i++
+        ) {
+            if (i == 1) {
+                continue;
+            }
+            acc += i;
+        }
+        switch (
+            acc
+        ) {
+            case 0:
+                acc += 2;
+                break;
+            default:
+                acc += 3;
+                break;
+        }
+        do {
+            acc++;
+        }
+        while (acc < 10);
+        while (true) {
+            acc++;
+            if (acc > 12) {
+                break;
+            }
+        }
+        do {
+            acc++;
+            if (acc > 15) {
+                break;
+            }
+        }
+        while (true);
+        for (
+            int u = 0;
+            u < 2;
+            u++
+        ) {
+            acc += u;
+            break;
+        }
+        do {
+            acc++;
+            break;
+        }
+        while (acc < 100);
+        for (
+            int e = 0;
+            e < 0;
+        ) {}
+    }
+}
+";
+        let loop_bytes = compile(loop_src, "LoopLines.java").expect("LoopLines compiles");
+        let loop_decoded = decode_class(&loop_bytes);
+        let loop_lines = loop_decoded
+            .main_lines
+            .expect("expected LineNumberTable on LoopLines");
+        let loop_recorded: Vec<u16> = loop_lines.iter().map(|&(_, line)| line).collect();
+        // Unreachable `u++` (line 45), unreachable `while (acc < 100);` (line 54), and empty-body
+        // dynamic `for` keyword (line 55) must be omitted, and `while (true)` / `while (true);`
+        // must not leak onto non-empty loop back-edges.
+        assert_eq!(
+            loop_recorded,
+            vec![
+                3, 6, 7, 10, 11, 13, 8, 15, 19, 20, 22, 23, 26, 28, 30, 31, 32, 36, 37, 38, 43, 44,
+                47, 48, 51, 52, 56, 57, 59
+            ]
+        );
+        let loop_insns =
+            decode_instructions_with_pc(&loop_decoded.main_code).expect("LoopLines decodes");
+        let cont_line_pc = loop_lines
+            .iter()
+            .find_map(|&(pc, line)| (line == 11).then_some(pc))
+            .expect("missing LineNumberTable entry for explicit continue");
+        assert!(
+            matches!(
+                loop_insns
+                    .iter()
+                    .find(|&&(pc, _)| pc == cont_line_pc)
+                    .map(|(_, insn)| insn),
+                Some(DecodedInsn::Branch16 { op: 0xa7, offset }) if *offset > 0
+            ),
+            "continue line 11 did not map to forward transfer GOTO at pc {cont_line_pc}"
+        );
+        let switch_line_pc = loop_lines
+            .iter()
+            .find_map(|&(pc, line)| (line == 15).then_some(pc))
+            .expect("missing LineNumberTable entry for switch selector");
+        let switch_idx = loop_insns
+            .iter()
+            .position(|&(pc, _)| pc == switch_line_pc)
+            .expect("switch line pc not on instruction boundary");
+        assert!(
+            matches!(
+                loop_insns.get(switch_idx + 1).map(|(_, insn)| insn),
+                Some(DecodedInsn::TableSwitch { .. } | DecodedInsn::LookupSwitch { .. })
+            ),
+            "switch line 15 did not precede switch instruction"
+        );
+        let back_goto_pcs: Vec<u16> = loop_insns
+            .into_iter()
+            .filter_map(|(pc, insn)| match insn {
+                DecodedInsn::Branch16 { op: 0xa7, offset } if offset < 0 => Some(pc),
+                _ => None,
+            })
+            .collect();
+        // Four backward GOTOs: reachable `for`, non-empty `while (true)`, non-empty `do ... while (true)`,
+        // and multi-line empty-body dynamic `for`.
+        assert_eq!(back_goto_pcs.len(), 4);
+        for &back_pc in &back_goto_pcs {
+            assert!(
+                !loop_lines.iter().any(|&(start_pc, _)| start_pc == back_pc),
+                "spurious LineNumberTable entry at back-edge GOTO pc {back_pc}"
+            );
+        }
+    }
+
+    #[test]
+    fn loops_labels_and_switch_syntax_and_unsupported_boundaries() {
+        // Promoted keywords, reserved keywords, null, _, and restricted TypeIdentifiers as class names.
+        for name in [
+            "while", "for", "do", "break", "continue", "switch", "case", "default", "goto",
+            "const", "null", "_", "var", "record", "sealed", "permits", "yield",
+        ] {
+            let src =
+                format!("public class {name} {{ public static void main(String[] args) {{}} }}");
+            assert_code(&src, DiagnosticCode::ParseError);
+        }
+
+        // Unpromoted reserved words rejected in declarations and formal parameter position,
+        // while contextual keywords remain valid variable names.
+        for kw in [
+            "abstract",
+            "assert",
+            "catch",
+            "const",
+            "enum",
+            "extends",
+            "finally",
+            "goto",
+            "implements",
+            "import",
+            "instanceof",
+            "interface",
+            "native",
+            "new",
+            "null",
+            "package",
+            "private",
+            "protected",
+            "return",
+            "strictfp",
+            "super",
+            "synchronized",
+            "this",
+            "throw",
+            "throws",
+            "transient",
+            "try",
+            "volatile",
+        ] {
+            assert_code(
+                &wrap_main(&format!("int {kw} = 1;")),
+                DiagnosticCode::ParseError,
+            );
+        }
+        assert_code(
+            "public class X { public static void main(String[] abstract) {} }",
+            DiagnosticCode::ParseError,
+        );
+        assert!(
+            compile(
+                &wrap_main("int var = 1; int yield = 2; int record = 3; int sealed = 4; int permits = 5; int when = 6; System.out.println(var + yield + record + sealed + permits + when);"),
+                "ContextualNames.java"
+            )
+            .is_ok()
+        );
+
+        // NJP0001 parse-error matrix across loops, labels, switch, unnamed locals, and reserved words.
+        for body in [
+            // Promoted keywords in identifier or expression positions.
+            "int while = 1;",
+            "int for = 1;",
+            "int do = 1;",
+            "int break = 1;",
+            "int continue = 1;",
+            "int switch = 1;",
+            "int case = 1;",
+            "int default = 1;",
+            "int x = switch;",
+            "int x = switch + 1;",
+            "int x = case;",
+            "int x = default;",
+            "int x = while;",
+            "int x = for;",
+            "int x = do;",
+            "int x = break;",
+            "int x = continue;",
+            "int x = ->;",
+            "int x = ::;",
+            "switch (1) { case switch: break; }",
+            // Unpromoted reserved keywords, null, and _ in identifier or label positions.
+            "for (int return = 0; ; ) {}",
+            "for (int null = 0; ; ) {}",
+            "return: ;",
+            "return::bar;",
+            "null: ;",
+            "_: ;",
+            "break return;",
+            "break _;",
+            "continue try;",
+            "continue null;",
+            "for (_(); ; ) {}",
+            "for (return(); ; ) {}",
+            "for (foo.return(1); ; ) {}",
+            // Unbraced local declarations and malformed loop/switch shapes.
+            "while (true) int x = 1;",
+            "for (;;) int x = 1;",
+            "do int x = 1; while (false);",
+            "L: int x = 1;",
+            "do {} while (false)",
+            "switch (1) { int x = 1; case 1: break; }",
+            "case 1: ;",
+            "default: ;",
+            "switch (1) { case default: break; }",
+            // Mixed colon and arrow switch labels inside the same switch block (same-group and cross-group).
+            "switch (1) { case 1: case 2 -> {} }",
+            "switch (1) { case 1: default -> {} }",
+            "switch (1) { case 1: case 2, 3 -> {} }",
+            "switch (1) { case 1: case null -> {} }",
+            "switch (1) { case 1: case null, default -> {} }",
+            "switch (1) { case 1: case String s -> {} }",
+            "switch (1) { case 1: break; case 2 -> {} }",
+            "switch (1) { case 1: break; default -> {} }",
+            "switch (1) { case 1: break; case 2, 3 -> {} }",
+            "switch (1) { case 1: break; case null -> {} }",
+            "switch (1) { case 1: break; case null, default -> {} }",
+            "switch (1) { case 1: break; case String s -> {} }",
+            // Unparenthesized assignments in case labels.
+            "int x = 0; switch (1) { case x = 1: break; }",
+            "switch (1) { case 1 = 2: break; }",
+            "switch (1) { case 1 = 2 -> {} }",
+            "int x = 0; switch (1) { case x += 1 -> {} }",
+            "switch (1) { case 1, 2 = 3: break; }",
+            "int x = 0; switch (1) { case 1, x += 2: break; }",
+            // Preview primitive patterns, top-level var, and restricted type identifiers.
+            "switch (1) { case int x: break; }",
+            "switch (1) { case final int x: break; }",
+            "switch (1) { case var x: break; }",
+            "switch (1) { case var _: break; }",
+            "switch (1) { case final var x: break; }",
+            "switch (1) { case record x: break; }",
+            "switch (1) { case yield x: break; }",
+            "switch (1) { case sealed x: break; }",
+            "switch (1) { case permits x: break; }",
+            "switch (1) { case Outer.record x: break; }",
+            "switch (1) { case Outer.var x: break; }",
+            "switch (1) { case Outer<A>.var.Inner x: break; }",
+            "switch (1) { case var<String>.Inner x: break; }",
+            "switch (1) { case Point(record x): break; }",
+            "for (record x : arr) {}",
+            "for (yield x : arr) {}",
+            "for (sealed x : arr) {}",
+            "for (permits x : arr) {}",
+            // Invalid unnamed local declarations.
+            "int _;",
+            "final int _;",
+            "int a = 1, _;",
+            "int _ = 1, _;",
+            "for (int _; ; ) {}",
+            "int _[];",
+            "int _[] = 0;",
+            "int _ foo;",
+            "int _ = ;",
+            "for (int _ = ; ; ) {}",
+            "for (int _ = 0 : arr) {}",
+            // Malformed enhanced-for and switch pattern/null/comma/guard/double-colon forms.
+            "for (var[] x : arr) {}",
+            "for (var x[] : arr) {}",
+            "for (int _[] : arr) {}",
+            "for (final int _[] : arr) {}",
+            "for (String _[] : arr) {}",
+            "for (List<var> x : arr) {}",
+            "for (List<yield> x : arr) {}",
+            "for (List<int> x : list) {}",
+            "for (List<int[> x : list) {}",
+            "for (List<> x : list) {}",
+            "switch (1) { case List<int> x: break; }",
+            "for (List<String[0]> x : list) {}",
+            "switch (1) { case List<String[0]> l: break; }",
+            "for (List<String[> x : list) {}",
+            "for (int[ x : arr) {}",
+            "for (int x[ : arr) {}",
+            "switch (1) { case Point(int[ x): break; }",
+            "switch (1) { case String[ s: break; }",
+            "for (List<? extends > x : list) {}",
+            "for (List<? super > x : list) {}",
+            "for (List<String x : list) {}",
+            "switch (1) { case List<String x: break; }",
+            "for (Map<String, > x : list) {}",
+            "switch (1) { case Map<String, > m: break; }",
+            "switch (1) { case Point(int x, ): break; }",
+            "switch (1) { case Point(int x: break; }",
+            "switch (1) { case Point(_ x): break; }",
+            "switch (1) { case Outer.(): break; }",
+            "for (Outer.[] x : arr) {}",
+            "for (List<String>> x : list) {}",
+            "for (List<List<String>>> x : list) {}",
+            "switch (1) { case List<String>> x when flag: break; }",
+            "switch (1) { case List<List<String>>> x when flag: break; }",
+            "for (null x : arr) {}",
+            "for (int null : arr) {}",
+            "for (var null : arr) {}",
+            "for (var return : arr) {}",
+            "for (var : arr) {}",
+            "for (int : arr) {}",
+            "for (String : arr) {}",
+            "for (return x : arr) {}",
+            "for (return.Inner x : arr) {}",
+            "for (int return : arr) {}",
+            "for (int new : arr) {}",
+            "for (int x :: y) {}",
+            "switch (1) { case final : break; }",
+            "switch (1) { case final 1: break; }",
+            "switch (1) { case final Point(int x): break; }",
+            "switch (1) { case Point(final _): break; }",
+            "switch (1) { case Outer(final Inner(int x)): break; }",
+            "switch (1) { case int[]: break; }",
+            "switch (1) { case int[0]: break; }",
+            "switch (1) { case int[] return: break; }",
+            "switch (1) { case Foo[](int x): break; }",
+            "switch (1) { case Point(var[] a): break; }",
+            "switch (1) { case Point(var null): break; }",
+            "switch (1) { case Point(var) when flag: break; }",
+            "switch (1) { case _ x: break; }",
+            "switch (1) { case _(): break; }",
+            "switch (1) { case _, String s: break; }",
+            "switch (1) { case _.Inner x: break; }",
+            "switch (1) { case null x: break; }",
+            "switch (1) { case null(): break; }",
+            "switch (1) { case String null: break; }",
+            "switch (1) { case Point(null a): break; }",
+            "switch (1) { case null, 1: break; }",
+            "switch (1) { case null :: break; }",
+            "switch (1) { case null, default :: break; }",
+            "switch (1) { case new x: break; }",
+            "switch (1) { case return x: break; }",
+            "switch (1) { case return.Inner x: break; }",
+            "switch (1) { case String return: break; }",
+            "switch (1) { case return(): break; }",
+            "switch (1) { case System.out.return(): break; }",
+            "switch (1) { case foo._(1): break; }",
+            "switch (1) { case 1, : break; }",
+            "switch (1) { case 1, ; break; }",
+            "switch (1) { case 1, default: break; }",
+            "switch (1) { case 1, null: break; }",
+            "switch (1) { case 1, String _: break; }",
+            "switch (1) { case 1, String s: break; }",
+            "switch (1) { case 1, 2 :: break; }",
+            "switch (1) { case 1, 2; break; }",
+            "switch (1) { case 1, 2 when true: break; }",
+            "switch (1) { case String s :: break; }",
+            "switch (1) { case String _, : break; }",
+            "switch (1) { case String _, 1: break; }",
+            "switch (1) { case String _, int x: break; }",
+            "switch (1) { case String s when: break; }",
+            "switch (1) { case String s when -> {} }",
+            "switch (1) { case String s when :: break; }",
+            "switch (1) { case String s when , break; }",
+            "switch (1) { case String s when ; break; }",
+            "switch (1) { case String s when } }",
+            "switch (1) { case String s when case 1: break; }",
+            "switch (1) { case String s when _: break; }",
+            "switch (1) { case String s when ): break; }",
+            "switch (1) { case String s when {: break; }",
+            "switch (1) { case String s when return: break; }",
+            "switch (1) { case String s when ==: break; }",
+            "switch (1) { case String s when 2147483648: break; }",
+            "switch (1) { case String s when 9223372036854775808L: break; }",
+        ] {
+            assert_code(&wrap_main(body), DiagnosticCode::ParseError);
+        }
+
+        // NJP1001 unsupported valid Java 25 syntax matrix.
+        for body in [
+            "int _ = 1;",
+            "final int _ = 1;",
+            "int a = 1, _ = 2;",
+            "for (int _ = 0; ; ) {}",
+            "for (int x : arr) {}",
+            "for (int var : arr) {}",
+            "for (int _ : arr) {}",
+            "for (int[] _ : arr) {}",
+            "for (final int x : arr) {}",
+            "for (int[] a : m) {}",
+            "for (int x[] : arr) {}",
+            "for (String s : args) {}",
+            "for (final String s : args) {}",
+            "for (var x : args) {}",
+            "for (var _ : arr) {}",
+            "for (final var x : args) {}",
+            "for (var.Inner x : arr) {}",
+            "for (Outer<A>.Inner<B> x : list) {}",
+            "for (List<String> x : list) {}",
+            "for (Map<String, Integer> x : list) {}",
+            "for (List<List<String>> x : list) {}",
+            "for (List<List<List<String>>> x : list) {}",
+            "for (List<int[]> x : list) {}",
+            "for (List<int[][]> x : list) {}",
+            "for (List<String[]> x : list) {}",
+            "for (List<?> x : list) {}",
+            "for (List<? extends Number> x : list) {}",
+            "for (List<? super Number> x : list) {}",
+            "switch (1) { case 1 -> {} }",
+            "switch (1) { default -> {} }",
+            "switch (1) { case 1, 2: break; }",
+            "switch (1) { case 1, 2, 3: break; }",
+            "switch (1) { case 1, 2 -> {} }",
+            "switch (1) { case null: break; }",
+            "switch (1) { case null, default: break; }",
+            "switch (1) { case null -> {} }",
+            "switch (1) { case null, default -> {} }",
+            "switch (1) { case String s: break; }",
+            "switch (1) { case String s -> {} }",
+            "switch (1) { case String _: break; }",
+            "switch (1) { case java.lang.String s: break; }",
+            "switch (1) { case var.Inner x: break; }",
+            "switch (1) { case a.var.Inner x: break; }",
+            "switch (1) { case final String s: break; }",
+            "switch (1) { case int[] a: break; }",
+            "switch (1) { case int[][] a: break; }",
+            "switch (1) { case final int[] a: break; }",
+            "switch (1) { case String[] a: break; }",
+            "switch (1) { case List<String> l: break; }",
+            "switch (1) { case Map<String, Integer> m: break; }",
+            "switch (1) { case List<List<String>> x: break; }",
+            "switch (1) { case List<List<List<String>>> x: break; }",
+            "switch (1) { case List<int[]> l: break; }",
+            "switch (1) { case List<String[]> l: break; }",
+            "switch (1) { case Outer<String>.Inner s: break; }",
+            "switch (1) { case Outer<String>.Inner(int x): break; }",
+            "switch (1) { case Point(): break; }",
+            "switch (1) { case Point(int x, int y): break; }",
+            "switch (1) { case Point(int[] a): break; }",
+            "switch (1) { case Outer(Inner(int x)): break; }",
+            "switch (1) { case Point(var a, _): break; }",
+            "switch (1) { case Point(_, var b): break; }",
+            "switch (1) { case Point(var _): break; }",
+            "switch (1) { case Point(final var _): break; }",
+            "switch (1) { case Point(var.Inner x): break; }",
+            "switch (1) { case String s when flag: break; }",
+            "switch (1) { case String s when !flag: break; }",
+            "switch (1) { case String s when true: break; }",
+            "switch (1) { case String s when false: break; }",
+            "switch (1) { case String s when 1 == 1: break; }",
+            "switch (1) { case String s when 1L == 1L: break; }",
+            "switch (1) { case String s when 1.0f > 0f: break; }",
+            "switch (1) { case String s when 1.0 > 0.0: break; }",
+            "switch (1) { case String s when 'a' == 'a': break; }",
+            "switch (1) { case String s when \"a\".isEmpty(): break; }",
+            "switch (1) { case String s when +x > 0: break; }",
+            "switch (1) { case String s when ~x != 0: break; }",
+            "switch (1) { case String s when ++x > 0: break; }",
+            "switch (1) { case String s when --x > 0: break; }",
+            "switch (1) { case String s when null == s: break; }",
+            "switch (1) { case String s when this != null: break; }",
+            "switch (1) { case String s when super.ok(): break; }",
+            "switch (1) { case String s when boolean.class != null: break; }",
+            "switch (1) { case String s when byte.class != null: break; }",
+            "switch (1) { case String s when short.class != null: break; }",
+            "switch (1) { case String s when char.class != null: break; }",
+            "switch (1) { case String s when int.class != null: break; }",
+            "switch (1) { case String s when long.class != null: break; }",
+            "switch (1) { case String s when float.class != null: break; }",
+            "switch (1) { case String s when double.class != null: break; }",
+            "switch (1) { case String s when void.class != null: break; }",
+            "switch (1) { case String s when switch (k) { default -> true; }: break; }",
+            "switch (1) { case String s when (flag): break; }",
+            "switch (1) { case String s when -2147483648 == 0: break; }",
+            "switch (1) { case Object o when new Foo<A, B>() {}::equals != null: break; }",
+            "switch (1) { case String _, Integer _: break; }",
+            "switch (1) { case int[] _, long[] _: break; }",
+            "switch (1) { case Box(String _), Box(Integer _) when flag -> {} }",
+            "int x = switch (1) { default -> 1; };",
+        ] {
+            assert_code(&wrap_main(body), DiagnosticCode::UnsupportedSyntax);
+        }
+    }
+
+    #[test]
+    fn loops_labels_and_switch_semantic_negatives() {
+        // JLS 25 14.22 reachability, including JLS-first constant-folded while/for/do.
+        for body in [
+            "while (false) {}",
+            "while (false) ;",
+            "final boolean F = false; while (F) {}",
+            "for (; false; ) ;",
+            "while (true) {} System.out.println(1);",
+            "while (true) {} int y;",
+            "for (;;) {} System.out.println(1);",
+            "do {} while (true); System.out.println(1);",
+            "do { while (true) {} } while (false); System.out.println(1);",
+            "L: while (true) {} System.out.println(1);",
+            "while (true) { break; System.out.println(1); }",
+            "while (true) { continue; int y; }",
+            "int k = 1; switch (k) { case 1: break; int y; }",
+            "int k = 1; switch (k) { case 1: while (true) {} default: while (true) {} } System.out.println(1);",
+            "int k = 1; switch (k) { default: int x = 1; case 1: while (true) {} } System.out.println(1);",
+            "boolean c = true; if (c) { while (true) {} } else { while (true) {} } System.out.println(1);",
+            "while ((1L >>> 1L) != 0L) {}",
+            "while (false && 1 / 0 == 0) {}",
+            "while ((1L >>> 1L) == 0L) {} System.out.println(1);",
+            "while (true || 1 / 0 == 0) {} System.out.println(1);",
+            "for (; (1L >>> 1L) != 0L; ) {}",
+            "for (; false && 1 / 0 == 0; ) {}",
+            "for (; (1L >>> 1L) == 0L; ) {} System.out.println(1);",
+            "for (; true || 1 / 0 == 0; ) {} System.out.println(1);",
+            "do {} while ((1L >>> 1L) == 0L); System.out.println(1);",
+            "do {} while (true || 1 / 0 == 0); System.out.println(1);",
+            "boolean c = true; L1: { L2: while (true) { while (true) { if (c) { continue L2; } break L1; } } System.out.println(1); }",
+            "boolean c = true; L1: { L2: while (true) { while (true) { if (c) { break L1; } continue L2; } } System.out.println(1); }",
+        ] {
+            assert_semantic_with_msg(&wrap_main(body), "unreachable statement");
+        }
+
+        // Non-statement expressions in for init/update, non-boolean conditions (including unreachable).
+        for body in [
+            "for (1 + 2; ; ) {}",
+            "int i = 0; for ((i = 0); i < 1; i++) {}",
+            "for (int i = 0; i < 10; 1 + 2) { break; }",
+            "int a = 1, b = 2; for (a < b >> 1; ; ) {}",
+            "int a = 1, b = 2, c = 3, y = 4; for (a < b ? c > y : false; ; ) {}",
+            "int a = 1, b = 2, c = 3, d = 4, e = 1, f = 5; for (a < b && c < d ? d >> e : f; ; ) {}",
+            "while (123) {}",
+            "for (; 123; ) {}",
+            "do {} while (123);",
+            "do { break; } while (123);",
+        ] {
+            assert_code(&wrap_main(body), DiagnosticCode::SemanticError);
+        }
+
+        // Symmetric switch, loop, labeled-exit, and direct multi-transfer DA/DU join failures.
+        for (body, needle) in [
+            (
+                "boolean c = true; int x; while (c) { x = 1; } System.out.println(x);",
+                "might not have been initialized",
+            ),
+            (
+                "int x; for (int i = 0; i < 3; i++) { x = 1; } System.out.println(x);",
+                "might not have been initialized",
+            ),
+            (
+                "boolean c = true; int x; L: { if (c) break L; x = 1; } System.out.println(x);",
+                "might not have been initialized",
+            ),
+            (
+                "boolean c = true; int x; L: { if (c) { x = 1; break L; } } System.out.println(x);",
+                "might not have been initialized",
+            ),
+            (
+                "boolean c = true; final int x; L: { if (c) break L; x = 1; } x = 2;",
+                "might already have been assigned",
+            ),
+            (
+                "boolean c = true; final int x; L: { if (c) { x = 1; break L; } } x = 2;",
+                "might already have been assigned",
+            ),
+            (
+                "boolean c = true; int x; while (true) { if (c) { x = 1; break; } break; } System.out.println(x);",
+                "might not have been initialized",
+            ),
+            (
+                "boolean c = true; int x; while (true) { if (c) break; x = 1; break; } System.out.println(x);",
+                "might not have been initialized",
+            ),
+            (
+                "boolean c = true; int x; while (c) { x = 1; break; } System.out.println(x);",
+                "might not have been initialized",
+            ),
+            (
+                "boolean c = true; int x; while (c || (x = 1) > 0) { if (c) break; } System.out.println(x);",
+                "might not have been initialized",
+            ),
+            (
+                "boolean c = true; final int x; while (c || (x = 1) > 0) { break; } x = 2;",
+                "might already have been assigned",
+            ),
+            (
+                "boolean c = true; final int x; for (; c || (x = 1) > 0; ) { break; } x = 2;",
+                "might already have been assigned",
+            ),
+            (
+                "boolean c = true; int x; do { if (c) break; x = 1; } while (false); System.out.println(x);",
+                "might not have been initialized",
+            ),
+            (
+                "boolean c = true; int x; do { if (c) { x = 1; break; } } while (false); System.out.println(x);",
+                "might not have been initialized",
+            ),
+            (
+                "boolean c = true; final int x; while (c) { if (c) continue; x = 1; }",
+                "might be assigned in loop",
+            ),
+            (
+                "boolean c = true; final int x; while (c) { if (c) { x = 1; continue; } continue; }",
+                "might be assigned in loop",
+            ),
+            (
+                "boolean c = true; final int x; while (c) { if (c) continue; x = 1; continue; }",
+                "might be assigned in loop",
+            ),
+            (
+                "int x; for (int i = 0; i < 3; i++, System.out.println(x)) { if (i == 0) continue; x = 1; }",
+                "might not have been initialized",
+            ),
+            (
+                "int x; for (int i = 0; i < 3; i++, System.out.println(x)) { if (i == 0) { x = 1; continue; } }",
+                "might not have been initialized",
+            ),
+            (
+                "boolean c = true; int x; do { if (c) continue; x = 1; } while (x > 0);",
+                "might not have been initialized",
+            ),
+            (
+                "boolean c = true; int x; do { if (c) { x = 1; continue; } } while (x > 0);",
+                "might not have been initialized",
+            ),
+            (
+                "boolean c = true; final int x; for (int i = 0; i < 3; i++) { if (c) { x = 1; continue; } break; }",
+                "might be assigned in loop",
+            ),
+            (
+                "boolean c = true; final int x; do { if (c) { x = 1; continue; } break; } while (c);",
+                "might be assigned in loop",
+            ),
+            (
+                "int k = 1; int x; switch (k) { case 1: x = 1; break; } System.out.println(x);",
+                "might not have been initialized",
+            ),
+            (
+                "int k = 1; int x; switch (k) { case 1: x = 1; break; default: break; } System.out.println(x);",
+                "might not have been initialized",
+            ),
+            (
+                "int k = 1; int x; switch (k) { case 1: break; default: x = 1; break; } System.out.println(x);",
+                "might not have been initialized",
+            ),
+            (
+                "int k = 1; int x; switch (k) { case 1: x = 1; break; default: } System.out.println(x);",
+                "might not have been initialized",
+            ),
+            (
+                "int k = 1; final int x; switch (k) { case 1: x = 1; break; default: break; } x = 2;",
+                "might already have been assigned",
+            ),
+            (
+                "int k = 1; final int x; switch (k) { case 1: break; default: x = 1; break; } x = 2;",
+                "might already have been assigned",
+            ),
+            (
+                "int k = 1; final int x; switch (k) { case 1: break; default: x = 1; } x = 2;",
+                "might already have been assigned",
+            ),
+            (
+                "int k = 1; final int x; switch (k) { case 1: x = 1; } x = 2;",
+                "might already have been assigned",
+            ),
+            (
+                "int k = 1; final int x; x = 1; switch (k) { case 0: break; case 1: x = 2; }",
+                "might already have been assigned",
+            ),
+            (
+                "int k = 1; switch (k) { case 0: final int x; x = 1; case 1: x = 2; }",
+                "might already have been assigned",
+            ),
+            (
+                "int k = 1; final int x; switch (k) { case 0: x = 1; case 1: x = 2; }",
+                "might already have been assigned",
+            ),
+            (
+                "int k = 1; switch (k) { case 0: int x = 1; case 1: System.out.println(x); }",
+                "might not have been initialized",
+            ),
+        ] {
+            assert_semantic_with_msg(&wrap_main(body), needle);
+        }
+
+        // All eight unmasked sibling-reuse DA truncation failures.
+        for body in [
+            "for (int i = 0; i < 3; i++) {} int u; System.out.println(u);",
+            "boolean r = false; for (int i = 0; false && r; ) {} int u; System.out.println(u);",
+            "for (int i = 0; ; i++) { break; } int u; System.out.println(u);",
+            "while (true) { int a = 1; break; } int u; System.out.println(u);",
+            "do { int a = 1; break; } while (true); int u; System.out.println(u);",
+            "L: for (int i = 0; ; i++) { break L; } int u; System.out.println(u);",
+            "L: { int a = 1; break L; } int u; System.out.println(u);",
+            "int k = 1; switch (k) { case 1: int a = 1; break; default: a = 2; break; } int u; System.out.println(u);",
+        ] {
+            assert_semantic_with_msg(&wrap_main(body), "might not have been initialized");
+        }
+
+        // Scoping, shadowing, and break/continue/label resolution errors.
+        for body in [
+            "for (int i = 0; i < 1; i++) {} System.out.println(i);",
+            "int i = 0; for (int i = 0; i < 1; i++) {}",
+            "for (int i = 0; i < 1; i++) { int i = 2; }",
+            "do { int x = 1; } while (x > 0);",
+            "break;",
+            "continue;",
+            "switch (1) { case 1: continue; }",
+            "break missing;",
+            "continue missing;",
+            "L: { L: ; }",
+        ] {
+            assert_code(&wrap_main(body), DiagnosticCode::SemanticError);
+        }
+        assert_semantic_with_msg(&wrap_main("L: { break; }"), "break outside switch or loop");
+        assert_semantic_with_msg(&wrap_main("L: { continue; }"), "continue outside of loop");
+        for body in ["L: { break missing; }", "L: { continue missing; }"] {
+            assert_semantic_with_msg(&wrap_main(body), "undefined label");
+        }
+        for body in [
+            "L1: L2: while (true) { continue L1; }",
+            "boolean c = true; L: if (c) while (c) { continue L; }",
+            "L: { continue L; }",
+            "L: switch (1) { case 1: continue L; }",
+        ] {
+            assert_semantic_with_msg(&wrap_main(body), "not a loop label");
+        }
+
+        // Switch selector, case-constant, range, cross-sub-int, duplicate, and scope errors.
+        for body in [
+            "switch (1L) {}",
+            "switch (1.0f) {}",
+            "switch (1.0) {}",
+            "switch (true) {}",
+            "switch (1) { case 1 / 0: break; }",
+            "int x = 0; switch (1) { case (x = 1): break; }",
+            "switch (1) { case System.out.println(1): break; }",
+            "int x = 1; switch (1) { case System.out.println(x): break; }",
+            "final int A = 1, B = 2, C = 3, D = 4; final boolean E = false; switch (1) { case A < B ? C > D : E: break; }",
+            "switch (1) { case List<String>> x: break; }",
+            "switch (1) { case List<List<String>>> x: break; }",
+            "final int A = 1, B = 8, C = 1; switch (1) { case A < B >> C: break; }",
+            "final int A = 1, B = 8, C = 1; switch (1) { case A < B >>> C: break; }",
+            "int var = 1, String = 2, x = 3; switch (1) { case var<String> x: break; }",
+            "int List = 1, var = 2, x = 3; switch (1) { case List<var> x: break; }",
+            "int List = 1, yield = 2, x = 3; switch (1) { case List<yield> x: break; }",
+            "int v = 1; switch (1) { case v: break; }",
+            "final int v; v = 1; switch (1) { case v: break; }",
+            "switch (1) { case 1: final int K = 2; break; case K: break; }",
+            "switch (1) { case 1L: break; }",
+            "switch (1) { case true: break; }",
+            "byte b = 0; switch (b) { case 128: break; }",
+            "byte b = 0; switch (b) { case -129: break; }",
+            "short s = 0; switch (s) { case 32768: break; }",
+            "short s = 0; switch (s) { case -32769: break; }",
+            "char ch = 0; switch (ch) { case -1: break; }",
+            "char ch = 0; switch (ch) { case 65536: break; }",
+            "char ch = 0; switch (ch) { case (byte) -1: break; }",
+            "short s = 0; switch (s) { case '\\u8000': break; }",
+            "byte b = 0; switch (b) { case '\\u0080': break; }",
+            "switch (1) { case 1: int a = 1; break; case 2: int a = 2; break; }",
+        ] {
+            assert_code(&wrap_main(body), DiagnosticCode::SemanticError);
+        }
+        for body in [
+            "switch (1) { case 1: case 1: break; }",
+            "switch (65) { case 'A': break; case 65: break; }",
+        ] {
+            assert_semantic_with_msg(&wrap_main(body), "duplicate case label");
+        }
+        for body in [
+            "switch (1) { default: default: break; }",
+            "switch (1) { default: break; case 1: break; default: break; }",
+        ] {
+            assert_semantic_with_msg(&wrap_main(body), "duplicate default label");
+        }
+
+        // Method call syntax `Point(var)` in a case label is not a record pattern (`NJP1001`).
+        assert_code(
+            &wrap_main("switch (1) { case Point(var): break; }"),
+            DiagnosticCode::UnsupportedSemantic,
+        );
+
+        // NJC0001 end-to-end check when a switch pushes method code_length past 65,535 bytes.
+        let mut big_switch = String::with_capacity(160_000);
+        big_switch.push_str("int sel = 0; switch (sel) {");
+        for i in 0..6_200usize {
+            use std::fmt::Write as _;
+            let _ = write!(big_switch, " case {}: break;", i * 10);
+        }
+        big_switch.push('}');
+        let err = compile(&wrap_main(&big_switch), "BigSwitch.java")
+            .expect_err("oversized switch must fail codegen");
+        assert_eq!(err.code, DiagnosticCode::CodegenError);
+        assert!(
+            err.message.contains("code"),
+            "expected code-length error, got `{}`",
+            err.message
+        );
+    }
+
+    #[test]
+    fn blank_final_loop_du_matches_jls_25() {
+        // Accepted blank-final loop DU cases (including vacuous back-edges, nested for-init
+        // locals excluded from parent-loop propagation, and vacuous pre-loop break closure).
+        for body in [
+            "boolean c1 = true, c2 = false; while (c1) { for (final int x; c2; ) { x = 1; break; } }",
+            "boolean c1 = true, c2 = false; L: while (c1) { for (final int x; c2; ) { x = 1; break L; } }",
+            "final int x; for (int i = 0; i < 2; i++, x = 1) { break; }",
+            "final int x; x = 1; for (int i = 0; i < 2; x = 2) { break; }",
+            "final int x; do { break; } while ((x = 1) > 0);",
+            "final int x; x = 1; do { break; } while ((x = 2) > 0);",
+            "boolean c = true; final int x; while ((x = 1) > 0 && false) {}",
+            "final int x; while (true) { if (false) { break; } if (false) { x = 1; } } x = 2;",
+            "boolean c = true; final int x; while (c) { if (false) { x = 1; } }",
+            "boolean c = true; final int x; for (; c; ) { if (false) { x = 1; } }",
+            "boolean c1 = true; final int x; L: while (c1) { while (true) { if (c1) { continue L; } } } x = 2;",
+            "boolean c = true; final int x; L: { if (c) { break L; } while (true) { if (false) { break L; } if (false) { x = 1; } } } x = 2;",
+            "boolean c = true; final int x; L: { while (true) { if (c) { break L; } } } x = 2;",
+            "boolean c2 = true; final int x; L: { while (true) { while (c2) { if (c2) { break L; } } } } x = 2;",
+            "boolean c2 = true; final int x; L: { while (true) { while (true) { if (c2) { break L; } } } } x = 2;",
+            "boolean c1 = true, c2 = true; final int x; while (c1) { while (c2) {} x = 2; break; }",
+            "boolean c1 = true, c2 = true; final int x; while (true) { while (c2) {} if (c1) { break; } } x = 2;",
+            "boolean c1 = true, c2 = true; final int x; while (c1) { if (false) { while (c2) { x = 1; break; } } }",
+            "int x; L: { while (true) { while (true) { x = 1; break L; } } } System.out.println(x);",
+            "boolean c = true; int x; L: { while (true) { if (c) { x = 1; break L; } x = 2; break L; } } System.out.println(x);",
+            "boolean c = true; int x; L: { while (true) { if (c) { x = 1; break L; } while (true) { x = 2; break L; } } } System.out.println(x);",
+            "boolean c = true; int x; L: { if (c) { x = 1; break L; } while (true) { x = 2; break L; } } System.out.println(x);",
+            "int x; L: for (int i = 0; i < 3; i++, System.out.println(x)) { if (i == 0) { x = 1; continue L; } while (true) { x = 2; continue L; } }",
+            "boolean c = true; int x; L: while (true) { while (true) { if (c) { continue L; } x = 1; break L; } } System.out.println(x);",
+            "boolean c = true; int x; L: while (true) { while (true) { if (c) { x = 1; break L; } continue L; } } System.out.println(x);",
+            "boolean c = true; int x; L: for (int i = 0; i < 3; i++, System.out.println(x)) { while (true) { if (c) { x = 1; continue L; } break L; } }",
+            "boolean c = true; int x; L: for (int i = 0; i < 3; i++, System.out.println(x)) { while (true) { if (c) { break L; } x = 1; continue L; } }",
+            "boolean c = true; L1: { L2: while (true) { while (true) { if (c) { continue L2; } break L1; } } } System.out.println(1);",
+            "boolean c = true; L1: { L2: while (true) { while (true) { if (c) { break L1; } continue L2; } } } System.out.println(1);",
+            "int x; for (int i = 0; i < 2; i++, System.out.println(x)) { for (int j = 0; j < 2; j++) { if (j == 0) { continue; } } x = 1; }",
+            "int x; while (true) { while (true) { break; } x = 1; break; } System.out.println(x);",
+            "boolean c = true; int x; A: { B: { while (true) { if (c) { x = 1; break B; } break A; } } System.out.println(x); }",
+            "boolean c = true; int x; A: { B: { while (true) { if (c) { break A; } x = 1; break B; } } System.out.println(x); }",
+            "boolean c = true; int x; L1: for (int i = 0; i < 2; i++, System.out.println(x)) { L2: for (int j = 0; j < 2; j++) { while (true) { if (c) { x = 1; continue L1; } continue L2; } } x = 2; }",
+            "boolean c = true; int x; L1: for (int i = 0; i < 2; i++, System.out.println(x)) { L2: for (int j = 0; j < 2; j++) { while (true) { if (c) { continue L2; } x = 1; continue L1; } } x = 2; }",
+        ] {
+            assert!(
+                compile(&wrap_main(body), "OkLoopDu.java").is_ok(),
+                "rejected valid JLS 25 blank-final loop DU case: {body}"
+            );
+        }
+
+        // Rejected blank-final loop DU and multi-transfer cases, checking exact semantic
+        // messages (including JLS-first rejection of if (false) inside while (c) / for (; c; )
+        // followed by x = 2, vacuous CompoundAssign/Update, merging multiple transfers to
+        // the same outer label, and forwarding transfers through nested loops).
+        for (body, needle) in [
+            (
+                "boolean c = true; final int x; while (c) { x = 1; }",
+                "might be assigned in loop",
+            ),
+            (
+                "boolean c = true; for (final int x; c; ) { x = 1; }",
+                "might be assigned in loop",
+            ),
+            (
+                "boolean c = true; for (final int x; c; x = 1) {}",
+                "might be assigned in loop",
+            ),
+            (
+                "final int x; for (int i = 0; i < 2; i++, x = 1) { break; } x = 2;",
+                "might already have been assigned",
+            ),
+            (
+                "final int x; do { break; } while ((x = 1) > 0); x = 2;",
+                "might already have been assigned",
+            ),
+            (
+                "boolean c = true; final int x; while ((x = 1) > 0 && c) {}",
+                "might be assigned in loop",
+            ),
+            (
+                "boolean c = true; final int x; for (; (x = 1) > 0 && c; ) {}",
+                "might be assigned in loop",
+            ),
+            (
+                "boolean c = true; final int x; do {} while ((x = 1) > 0 && c);",
+                "might be assigned in loop",
+            ),
+            (
+                "boolean c = true; final int x; while (c) { if (false) { x = 1; } } x = 2;",
+                "might already have been assigned",
+            ),
+            (
+                "boolean c = true; final int x; for (; c; ) { if (false) { x = 1; } } x = 2;",
+                "might already have been assigned",
+            ),
+            (
+                "boolean c = true; final int x; while (true) { if (c) { break; } if (false) { x = 1; } } x = 2;",
+                "might already have been assigned",
+            ),
+            (
+                "boolean c = true; final int x; if (false) { while (c) { x = 1; } }",
+                "might be assigned in loop",
+            ),
+            (
+                "boolean c = true; final int x; if (false) { while (c) { x += 1; } }",
+                "might be assigned in loop",
+            ),
+            (
+                "boolean c = true; final int x; if (false) { while (c) { x++; } }",
+                "might be assigned in loop",
+            ),
+            (
+                "boolean c = true; final int x; L: while (c) { x = 1; continue L; }",
+                "might be assigned in loop",
+            ),
+            (
+                "boolean c1 = true, c2 = true; final int x; L: while (c1) { while (c2) { x = 1; break; } }",
+                "might be assigned in loop",
+            ),
+            (
+                "boolean c1 = true, c2 = true; final int x; L: while (c1) { while (c2) { x = 1; continue L; } }",
+                "might be assigned in loop",
+            ),
+            (
+                "boolean c1 = true; final int x; L: while (c1) { while (true) { if (c1) { continue L; } if (false) { x = 1; } } } x = 2;",
+                "might already have been assigned",
+            ),
+            (
+                "boolean c = true; final int x; L: { while (true) { if (c) { break L; } if (false) { x = 1; } } } x = 2;",
+                "might already have been assigned",
+            ),
+            (
+                "boolean c = true; int x; L: { while (true) { if (c) { break L; } x = 1; break L; } } System.out.println(x);",
+                "might not have been initialized",
+            ),
+            (
+                "boolean c = true; int x; L: { while (true) { if (c) { x = 1; break L; } break L; } } System.out.println(x);",
+                "might not have been initialized",
+            ),
+            (
+                "boolean c = true; int x; L: { while (true) { if (c) { x = 1; break L; } while (true) { break L; } } } System.out.println(x);",
+                "might not have been initialized",
+            ),
+            (
+                "boolean c = true; int x; L: { while (true) { if (c) { break L; } while (true) { x = 1; break L; } } } System.out.println(x);",
+                "might not have been initialized",
+            ),
+            (
+                "boolean c = true; int x; L: { if (c) { x = 1; break L; } while (true) { break L; } } System.out.println(x);",
+                "might not have been initialized",
+            ),
+            (
+                "boolean c = true; int x; L: { if (c) { break L; } while (true) { x = 1; break L; } } System.out.println(x);",
+                "might not have been initialized",
+            ),
+            (
+                "int x; L: for (int i = 0; i < 3; i++, System.out.println(x)) { if (i == 0) { x = 1; continue L; } while (true) { continue L; } }",
+                "might not have been initialized",
+            ),
+            (
+                "int x; L: for (int i = 0; i < 3; i++, System.out.println(x)) { if (i == 0) { continue L; } while (true) { x = 1; continue L; } }",
+                "might not have been initialized",
+            ),
+            (
+                "boolean c = true; int x; L: while (true) { while (true) { if (c) { x = 1; continue L; } break L; } } System.out.println(x);",
+                "might not have been initialized",
+            ),
+            (
+                "boolean c = true; int x; L: while (true) { while (true) { if (c) { break L; } x = 1; continue L; } } System.out.println(x);",
+                "might not have been initialized",
+            ),
+            (
+                "boolean c = true; int x; L: for (int i = 0; i < 3; i++, System.out.println(x)) { while (true) { if (c) { x = 1; break L; } continue L; } }",
+                "might not have been initialized",
+            ),
+            (
+                "boolean c = true; int x; L: for (int i = 0; i < 3; i++, System.out.println(x)) { while (true) { if (c) { continue L; } x = 1; break L; } }",
+                "might not have been initialized",
+            ),
+            (
+                "for (int i = 0; i < 2; i++) { int x; for (int j = 0; j < 2; j++, System.out.println(x)) { if (j == 0) { continue; } x = 1; } }",
+                "might not have been initialized",
+            ),
+            (
+                "boolean c = true; int x; A: { B: { while (true) { if (c) { break B; } x = 1; break A; } } System.out.println(x); }",
+                "might not have been initialized",
+            ),
+            (
+                "boolean c = true; int x; A: { B: { while (true) { if (c) { x = 1; break A; } break B; } } System.out.println(x); }",
+                "might not have been initialized",
+            ),
+            (
+                "boolean c = true; int x; L1: for (int i = 0; i < 2; i++, System.out.println(x)) { L2: for (int j = 0; j < 2; j++) { while (true) { if (c) { continue L1; } x = 1; continue L2; } } x = 2; }",
+                "might not have been initialized",
+            ),
+            (
+                "boolean c = true; int x; L1: for (int i = 0; i < 2; i++, System.out.println(x)) { L2: for (int j = 0; j < 2; j++) { while (true) { if (c) { x = 1; continue L2; } continue L1; } } x = 2; }",
+                "might not have been initialized",
+            ),
+            (
+                "boolean c1 = true, c2 = true; final int x; L: { while (c1) { if (c2) { x = 1; break L; } break L; } } x = 2;",
+                "might already have been assigned",
+            ),
+            (
+                "boolean c1 = true, c2 = true; final int x; L: { while (c1) { if (c2) { break L; } x = 1; break L; } } x = 2;",
+                "might already have been assigned",
+            ),
+            (
+                "boolean c = true; final int x; while (c) { if (false) { break; } if (false) { x = 1; } } x = 2;",
+                "might already have been assigned",
+            ),
+            (
+                "boolean c = true; final int x; L: { while (true) { if (c) { break L; } if (false) { break L; } if (false) { x = 1; } } } x = 2;",
+                "might already have been assigned",
+            ),
+            (
+                "boolean c2 = true; final int x; L: { while (true) { while (true) { if (c2) { break L; } if (false) { x = 1; } } } } x = 2;",
+                "might already have been assigned",
+            ),
+            (
+                "boolean c2 = true; final int x; L: { while (true) { while (c2) { if (c2) { break L; } } if (false) { x = 1; } } } x = 2;",
+                "might already have been assigned",
+            ),
+            (
+                "boolean c1 = true, c2 = true; final int x; while (c1) { while (c2) { if (false) { x = 1; } } x = 2; break; }",
+                "might already have been assigned",
+            ),
+            (
+                "boolean c1 = true, c2 = true; final int x; while (true) { while (c2) {} if (c1) { break; } if (false) { x = 1; } } x = 2;",
+                "might already have been assigned",
+            ),
+            (
+                "boolean c1 = true, c2 = true; final int x; while (c1) { if (false) { while (c2) { x = 1; break; } } } x = 2;",
+                "might already have been assigned",
+            ),
+        ] {
+            assert_semantic_with_msg(&wrap_main(body), needle);
+        }
+    }
+
+    #[test]
+    fn fixture_while_at_pc_zero_emits_same_zero_frame_and_backward_goto_zero() {
+        let source = read_fixture("control-flow/WhileAtPcZero.java");
+        let bytes = compile(&source, "WhileAtPcZero.java").expect("WhileAtPcZero compiles");
+        let decoded = decode_class(&bytes);
+        let frames = decoded
+            .main_frames
+            .expect("WhileAtPcZero missing StackMapTable");
+        assert_eq!(frames.first(), Some(&DecodedFrame::Same(0)));
+        let insns = decode_instructions_with_pc(&decoded.main_code).expect("bytecode decodes");
+        assert!(
+            insns.iter().any(|&(pc, ref insn)| matches!(
+                *insn,
+                DecodedInsn::Branch16 { op: 0xa7, offset }
+                    if offset < 0 && i32::from(pc) + i32::from(offset) == 0
+            )),
+            "WhileAtPcZero missing backward GOTO targeting pc 0"
+        );
+    }
+
+    #[test]
+    fn fixture_switch_integral_emits_both_switch_forms_across_all_alignments() {
+        let source = read_fixture("control-flow/SwitchIntegral.java");
+        let bytes = compile(&source, "SwitchIntegral.java").expect("SwitchIntegral compiles");
+        let decoded = decode_class(&bytes);
+        let insns = decode_instructions_with_pc(&decoded.main_code).expect("bytecode decodes");
+        let mut saw_table = false;
+        let mut saw_lookup = false;
+        let mut residues = [false; 4];
+        for (pc, insn) in insns {
+            match insn {
+                DecodedInsn::TableSwitch { .. } => {
+                    saw_table = true;
+                    residues[usize::from(pc) & 3] = true;
+                }
+                DecodedInsn::LookupSwitch { .. } => {
+                    saw_lookup = true;
+                    residues[usize::from(pc) & 3] = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_table, "SwitchIntegral missing TABLESWITCH");
+        assert!(saw_lookup, "SwitchIntegral missing LOOKUPSWITCH");
+        assert_eq!(
+            residues,
+            [true, true, true, true],
+            "SwitchIntegral switches did not cover all four pc % 4 alignments: {residues:?}"
+        );
+    }
+
+    #[test]
+    fn fixture_diverging_control_forms_omit_dead_tails_and_return() {
+        for rel in [
+            "control-flow/DivergingWhileTrue.java",
+            "control-flow/DivergingControlForms.java",
+        ] {
+            let source = read_fixture(rel);
+            let file = rel.rsplit('/').next().unwrap();
+            let bytes = compile(&source, file).unwrap_or_else(|e| panic!("{rel} failed: {e:?}"));
+            let decoded = decode_class(&bytes);
+            let insns = decode_instructions(&decoded.main_code);
+            assert!(
+                insns.iter().all(|insn| insn.opcode() != 0xb1),
+                "{rel} unexpectedly emitted RETURN"
+            );
+            if rel.ends_with("DivergingControlForms.java") {
+                assert!(
+                    !decoded.pool.contains_integer(999_999),
+                    "DivergingControlForms leaked dead-tail sentinel 999_999 into constant pool"
+                );
+            }
         }
     }
 }

@@ -36,7 +36,6 @@ import java.lang.classfile.attribute.StackMapTableAttribute;
 import java.lang.classfile.instruction.BranchInstruction;
 import java.lang.classfile.instruction.ExceptionCatch;
 import java.lang.classfile.instruction.LookupSwitchInstruction;
-import java.lang.classfile.instruction.SwitchCase;
 import java.lang.classfile.instruction.TableSwitchInstruction;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -283,10 +282,14 @@ public final class Observe {
         if (codeLength <= 0 || codeLength >= 65536) {
             return "invalid code_length " + codeLength;
         }
+        byte[] codeBytes = code.codeArray();
         List<CodeElement> elements = code.elementList();
         boolean[] validPc = new boolean[codeLength];
+        int[] elementPc = new int[elements.size()];
         int pc = 0;
-        for (CodeElement element : elements) {
+        for (int i = 0; i < elements.size(); i++) {
+            CodeElement element = elements.get(i);
+            elementPc[i] = pc;
             if (element instanceof Instruction insn) {
                 if (pc < 0 || pc >= codeLength) {
                     return "instruction overflow past code_length " + codeLength;
@@ -299,21 +302,23 @@ public final class Observe {
             return "decoded instruction bytes " + pc + " != code_length " + codeLength;
         }
 
-        for (CodeElement element : elements) {
+        for (int i = 0; i < elements.size(); i++) {
+            CodeElement element = elements.get(i);
             if (element instanceof BranchInstruction branch) {
                 String error = checkTargetPc(code, branch.target(), validPc, "branch target");
                 if (error != null) {
                     return error;
                 }
             } else if (element instanceof TableSwitchInstruction sw) {
-                String error = checkSwitchTargets(
-                        code, sw.defaultTarget(), sw.cases(), validPc, "tableswitch");
+                // Validate raw tableswitch bytes directly: JDK 25's
+                // BoundTableSwitchInstruction.cases() overflows signed int when
+                // high == Integer.MAX_VALUE, and direct checks also enforce zero padding.
+                String error = checkTableSwitch(codeBytes, elementPc[i], sw.sizeInBytes(), validPc);
                 if (error != null) {
                     return error;
                 }
             } else if (element instanceof LookupSwitchInstruction sw) {
-                String error = checkSwitchTargets(
-                        code, sw.defaultTarget(), sw.cases(), validPc, "lookupswitch");
+                String error = checkLookupSwitch(codeBytes, elementPc[i], sw.sizeInBytes(), validPc);
                 if (error != null) {
                     return error;
                 }
@@ -357,21 +362,102 @@ public final class Observe {
         return null;
     }
 
-    private static String checkSwitchTargets(
-            CodeAttribute code,
-            Label defaultTarget,
-            List<SwitchCase> cases,
+    private static String checkSwitchHeader(
+            byte[] codeBytes,
+            int insnPc,
+            int sizeInBytes,
+            int expectedOpcode,
+            int fixedBytes,
             boolean[] validPc,
             String kind) {
-        String error = checkTargetPc(code, defaultTarget, validPc, kind + " default");
+        int endPc = insnPc + sizeInBytes;
+        if (insnPc < 0 || endPc > codeBytes.length || (codeBytes[insnPc] & 0xff) != expectedOpcode) {
+            return "invalid " + kind + " framing at pc " + insnPc;
+        }
+        int pad = 3 - (insnPc & 3);
+        int payload = insnPc + 1 + pad;
+        if (payload + fixedBytes > endPc) {
+            return "truncated " + kind + " header at pc " + insnPc;
+        }
+        for (int p = insnPc + 1; p < payload; p++) {
+            if (codeBytes[p] != 0) {
+                return "non-zero " + kind + " pad byte at pc " + insnPc;
+            }
+        }
+        int defaultOff = readIntBe(codeBytes, payload);
+        return checkRawTargetPc(insnPc, defaultOff, validPc, kind + " default");
+    }
+
+    private static String checkTableSwitch(
+            byte[] codeBytes, int insnPc, int sizeInBytes, boolean[] validPc) {
+        String error =
+                checkSwitchHeader(codeBytes, insnPc, sizeInBytes, 0xaa, 12, validPc, "tableswitch");
         if (error != null) {
             return error;
         }
-        for (SwitchCase sc : cases) {
-            error = checkTargetPc(code, sc.target(), validPc, kind + " case");
+        int endPc = insnPc + sizeInBytes;
+        int payload = insnPc + 1 + (3 - (insnPc & 3));
+        int low = readIntBe(codeBytes, payload + 4);
+        int high = readIntBe(codeBytes, payload + 8);
+        if (low > high) {
+            return "tableswitch low " + low + " > high " + high + " at pc " + insnPc;
+        }
+        long count = (long) high - (long) low + 1L;
+        if (payload + 12L + count * 4L != endPc) {
+            return "tableswitch length mismatch at pc " + insnPc;
+        }
+        for (long idx = 0; idx < count; idx++) {
+            int offset = readIntBe(codeBytes, payload + 12 + (int) (idx * 4L));
+            error = checkRawTargetPc(insnPc, offset, validPc, "tableswitch case");
             if (error != null) {
                 return error;
             }
+        }
+        return null;
+    }
+
+    private static String checkLookupSwitch(
+            byte[] codeBytes, int insnPc, int sizeInBytes, boolean[] validPc) {
+        String error =
+                checkSwitchHeader(codeBytes, insnPc, sizeInBytes, 0xab, 8, validPc, "lookupswitch");
+        if (error != null) {
+            return error;
+        }
+        int endPc = insnPc + sizeInBytes;
+        int payload = insnPc + 1 + (3 - (insnPc & 3));
+        int npairs = readIntBe(codeBytes, payload + 4);
+        if (npairs < 0 || payload + 8L + (long) npairs * 8L != endPc) {
+            return "lookupswitch length mismatch at pc " + insnPc;
+        }
+        int prevKey = 0;
+        for (int idx = 0; idx < npairs; idx++) {
+            int entryPos = payload + 8 + idx * 8;
+            int key = readIntBe(codeBytes, entryPos);
+            if (idx > 0 && key <= prevKey) {
+                return "lookupswitch keys not strictly ascending at pc " + insnPc;
+            }
+            prevKey = key;
+            int offset = readIntBe(codeBytes, entryPos + 4);
+            error = checkRawTargetPc(insnPc, offset, validPc, "lookupswitch case");
+            if (error != null) {
+                return error;
+            }
+        }
+        return null;
+    }
+
+    private static int readIntBe(byte[] bytes, int offset) {
+        return ((bytes[offset] & 0xff) << 24)
+                | ((bytes[offset + 1] & 0xff) << 16)
+                | ((bytes[offset + 2] & 0xff) << 8)
+                | (bytes[offset + 3] & 0xff);
+    }
+
+    private static String checkRawTargetPc(
+            int insnPc, int offset, boolean[] validPc, String kind) {
+        long bci = (long) insnPc + (long) offset;
+        if (bci < 0 || bci >= validPc.length || !validPc[(int) bci]) {
+            return kind + " " + bci + " is not an instruction boundary";
         }
         return null;
     }

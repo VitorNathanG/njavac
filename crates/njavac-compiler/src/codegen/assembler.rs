@@ -5,7 +5,8 @@ use crate::sema::{FrameLocal, FrameLocalsId};
 use super::CodegenError;
 use super::instruction::{
     CodePosition, Emission, EmissionTransfer, GOTO, GOTO_W, IINC, Instruction, InstructionAnchor,
-    Label, StackEffect, WIDE, is_cond_branch_opcode, negate_conditional,
+    LOOKUPSWITCH, Label, LookupSwitchId, StackEffect, TABLESWITCH, TableSwitchId, WIDE,
+    is_cond_branch_opcode, negate_conditional,
 };
 use super::stack::{StackTy, StackValue};
 
@@ -248,12 +249,26 @@ pub(super) struct AssembledCode {
     pub(super) max_stack: u16,
 }
 
+struct TableSwitchData {
+    low: i32,
+    high: i32,
+    default: Label,
+    targets: Vec<Label>,
+}
+
+struct LookupSwitchData {
+    default: Label,
+    entries: Vec<(i32, Label)>,
+}
+
 /// Symbolic per-method bytecode state. This is the single path for instruction
 /// recording, pending-line consumption, and stack accounting; `finish` owns
 /// per-branch relaxation, final layout, frame resolution, and encoding.
 pub(super) struct Emitter {
     instructions: Vec<Instruction>,
     labels: Vec<LabelBinding>,
+    table_switches: Vec<TableSwitchData>,
+    lookup_switches: Vec<LookupSwitchData>,
     line_events: Vec<LineEvent>,
     label_frames: Vec<LabelFrameReq>,
     fallthrough_frames: Vec<FallthroughFrameReq>,
@@ -267,6 +282,8 @@ impl Emitter {
         Emitter {
             instructions: Vec::with_capacity(32),
             labels: Vec::new(),
+            table_switches: Vec::new(),
+            lookup_switches: Vec::new(),
             line_events: Vec::with_capacity(16),
             label_frames: Vec::new(),
             fallthrough_frames: Vec::new(),
@@ -274,6 +291,10 @@ impl Emitter {
             max_stack: 0,
             stack: OperandStack::new(),
         }
+    }
+
+    pub(super) fn instruction_count(&self) -> usize {
+        self.instructions.len()
     }
 
     fn record(&mut self, instruction: Instruction) -> InstructionAnchor {
@@ -376,6 +397,59 @@ impl Emitter {
         Ok(anchor)
     }
 
+    pub(super) fn emit_table_switch(
+        &mut self,
+        low: i32,
+        high: i32,
+        default: Label,
+        targets: Vec<Label>,
+    ) -> Result<InstructionAnchor, CodegenError> {
+        assert!(low <= high, "tableswitch low ({low}) exceeds high ({high})");
+        let expected_span = i64::from(high) - i64::from(low) + 1;
+        assert_eq!(
+            i64::try_from(targets.len()),
+            Ok(expected_span),
+            "tableswitch target count does not match high - low + 1"
+        );
+        let anchor = InstructionAnchor(self.instructions.len());
+        self.stack.apply(StackEffect::Pop(StackTy::Int), anchor)?;
+        let id = TableSwitchId(
+            u32::try_from(self.table_switches.len()).expect("tableswitch side table exceeds u32"),
+        );
+        self.table_switches.push(TableSwitchData {
+            low,
+            high,
+            default,
+            targets,
+        });
+        let recorded = self.record(Instruction::TableSwitch(id));
+        debug_assert_eq!(recorded, anchor);
+        self.update_max_stack();
+        Ok(recorded)
+    }
+
+    pub(super) fn emit_lookup_switch(
+        &mut self,
+        default: Label,
+        entries: Vec<(i32, Label)>,
+    ) -> Result<InstructionAnchor, CodegenError> {
+        assert!(
+            entries.windows(2).all(|w| w[0].0 < w[1].0),
+            "lookupswitch keys must be strictly ascending signed i32"
+        );
+        let anchor = InstructionAnchor(self.instructions.len());
+        self.stack.apply(StackEffect::Pop(StackTy::Int), anchor)?;
+        let id = LookupSwitchId(
+            u32::try_from(self.lookup_switches.len()).expect("lookupswitch side table exceeds u32"),
+        );
+        self.lookup_switches
+            .push(LookupSwitchData { default, entries });
+        let recorded = self.record(Instruction::LookupSwitch(id));
+        debug_assert_eq!(recorded, anchor);
+        self.update_max_stack();
+        Ok(recorded)
+    }
+
     pub(super) fn assert_stack_empty(&self) {
         assert!(
             self.stack.is_empty(),
@@ -405,12 +479,39 @@ impl Emitter {
             .unwrap_or_else(|| panic!("unplaced branch label {}", label.0))
     }
 
-    fn encoded_len(instruction: Instruction, widened: bool) -> usize {
+    fn encoded_len(&self, instruction: Instruction, pc: usize, widened: bool) -> usize {
         match (widened, instruction) {
             (true, Instruction::Branch { opcode: GOTO, .. }) => 5,
             (true, Instruction::Branch { opcode, .. }) if is_cond_branch_opcode(opcode) => 8,
-            (false, _) => instruction.narrow_encoded_len(),
             (true, _) => unreachable!("non-branch instruction marked widened"),
+            (false, Instruction::Simple(_)) => 1,
+            (false, Instruction::U8 { .. }) => 2,
+            (
+                false,
+                Instruction::U16 { .. }
+                | Instruction::Iinc { .. }
+                | Instruction::Field { .. }
+                | Instruction::Invoke { .. }
+                | Instruction::Branch { .. },
+            ) => 3,
+            (false, Instruction::WideLocal { .. }) => 4,
+            (false, Instruction::WideIinc { .. }) => 6,
+            (false, Instruction::TableSwitch(id)) => {
+                let pad = 3 - (pc & 3);
+                let data = &self.table_switches[id.0 as usize];
+                1usize
+                    .saturating_add(pad)
+                    .saturating_add(12)
+                    .saturating_add(data.targets.len().saturating_mul(4))
+            }
+            (false, Instruction::LookupSwitch(id)) => {
+                let pad = 3 - (pc & 3);
+                let data = &self.lookup_switches[id.0 as usize];
+                1usize
+                    .saturating_add(pad)
+                    .saturating_add(8)
+                    .saturating_add(data.entries.len().saturating_mul(8))
+            }
         }
     }
 
@@ -423,7 +524,7 @@ impl Emitter {
                 pcs.push(pc as u16);
             }
             let is_widened = widened.get(index).copied().unwrap_or(false);
-            pc = pc.saturating_add(Self::encoded_len(instruction, is_widened));
+            pc = pc.saturating_add(self.encoded_len(instruction, pc, is_widened));
         }
         if pc > usize::from(u16::MAX) {
             return Err(ClassfileError::CodeTooLarge { len: pc });
@@ -432,22 +533,45 @@ impl Emitter {
         Ok(())
     }
 
+    fn for_each_target(&self, instruction: Instruction, mut f: impl FnMut(Label)) {
+        match instruction {
+            Instruction::Branch { target, .. } => f(target),
+            Instruction::TableSwitch(id) => {
+                let data = &self.table_switches[id.0 as usize];
+                f(data.default);
+                for &target in &data.targets {
+                    f(target);
+                }
+            }
+            Instruction::LookupSwitch(id) => {
+                let data = &self.lookup_switches[id.0 as usize];
+                f(data.default);
+                for &(_, target) in &data.entries {
+                    f(target);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Monotonically widen individual branches whose signed offset exceeds
-    /// 16-bit signed range (`-32768..=32767`) until reaching the least fixed
-    /// point. Keeps `widened` unallocated when all branches stay narrow.
+    /// 16-bit signed range (`-32768..=32767`) until reaching a fixed point.
+    /// Keeps `widened` unallocated when all branches stay narrow.
     fn relax_branches(&self) -> Result<(Vec<bool>, Vec<u16>), ClassfileError> {
         for (index, &instruction) in self.instructions.iter().enumerate() {
-            if let Instruction::Branch { opcode, target } = instruction {
+            self.for_each_target(instruction, |target| {
                 assert!(
                     self.label_position(target).0 < self.instructions.len(),
                     "branch target cannot land at end of code"
                 );
-                if is_cond_branch_opcode(opcode) {
-                    assert!(
-                        index + 1 < self.instructions.len(),
-                        "conditional branch cannot be the final instruction"
-                    );
-                }
+            });
+            if let Instruction::Branch { opcode, .. } = instruction
+                && is_cond_branch_opcode(opcode)
+            {
+                assert!(
+                    index + 1 < self.instructions.len(),
+                    "conditional branch cannot be the final instruction"
+                );
             }
         }
 
@@ -496,9 +620,9 @@ impl Emitter {
     ) -> Option<StackMapTable> {
         let mut referenced_labels = vec![false; self.labels.len()];
         for &instruction in &self.instructions {
-            if let Instruction::Branch { target, .. } = instruction {
+            self.for_each_target(instruction, |target| {
                 referenced_labels[target.0] = true;
-            }
+            });
         }
 
         struct ActiveFrame<'a> {
@@ -658,10 +782,44 @@ impl Emitter {
                         panic!("unsupported branch opcode: {opcode:#x}");
                     }
                 }
+                Instruction::TableSwitch(id) => {
+                    let data = &self.table_switches[id.0 as usize];
+                    let switch_pc = i32::from(pcs[index]);
+                    let pad = 3 - (before & 3);
+                    code.push(TABLESWITCH);
+                    code.resize(code.len() + pad, 0);
+                    debug_assert_eq!(code.len() % 4, 0);
+                    let default_pc = i32::from(pcs[self.label_position(data.default).0]);
+                    code.extend_from_slice(&(default_pc - switch_pc).to_be_bytes());
+                    code.extend_from_slice(&data.low.to_be_bytes());
+                    code.extend_from_slice(&data.high.to_be_bytes());
+                    for &target in &data.targets {
+                        let target_pc = i32::from(pcs[self.label_position(target).0]);
+                        code.extend_from_slice(&(target_pc - switch_pc).to_be_bytes());
+                    }
+                }
+                Instruction::LookupSwitch(id) => {
+                    let data = &self.lookup_switches[id.0 as usize];
+                    let switch_pc = i32::from(pcs[index]);
+                    let pad = 3 - (before & 3);
+                    code.push(LOOKUPSWITCH);
+                    code.resize(code.len() + pad, 0);
+                    debug_assert_eq!(code.len() % 4, 0);
+                    let default_pc = i32::from(pcs[self.label_position(data.default).0]);
+                    code.extend_from_slice(&(default_pc - switch_pc).to_be_bytes());
+                    let npairs =
+                        i32::try_from(data.entries.len()).expect("lookupswitch npairs exceeds i32");
+                    code.extend_from_slice(&npairs.to_be_bytes());
+                    for &(key, target) in &data.entries {
+                        let target_pc = i32::from(pcs[self.label_position(target).0]);
+                        code.extend_from_slice(&key.to_be_bytes());
+                        code.extend_from_slice(&(target_pc - switch_pc).to_be_bytes());
+                    }
+                }
             }
             debug_assert_eq!(
                 code.len() - before,
-                Self::encoded_len(instruction, is_widened)
+                self.encoded_len(instruction, before, is_widened)
             );
         }
         debug_assert_eq!(code.len(), usize::from(*pcs.last().unwrap()));
@@ -671,9 +829,11 @@ impl Emitter {
     pub(super) fn finish_straight_line(self) -> Result<AssembledCode, ClassfileError> {
         assert!(
             self.labels.is_empty()
+                && self.table_switches.is_empty()
+                && self.lookup_switches.is_empty()
                 && self.label_frames.is_empty()
                 && self.fallthrough_frames.is_empty(),
-            "straight-line method emitted control-flow labels or branches"
+            "straight-line method emitted control-flow labels, branches, or switches"
         );
         self.finish_with_frames(None)
     }
@@ -1861,5 +2021,231 @@ mod tests {
         let mut emitter = fill_emitter_words(65_534);
         emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
         let _ = emitter.emit(Instruction::Simple(DUP2));
+    }
+
+    #[test]
+    fn switch_instructions_align_across_all_four_pc_residues() {
+        let sema_locals = vec![vec![]];
+        // Prefixes of lengths 3, 0, 5, 2 before ICONST_0 (1B) place the switch at
+        // PCs 4, 1, 6, 3 covering all four pc % 4 residues (0, 1, 2, 3).
+        for (prefix_bytes, expected_res) in [(3usize, 0usize), (0, 1), (5, 2), (2, 3)] {
+            for is_table in [true, false] {
+                let mut emitter = Emitter::new();
+                if prefix_bytes > 0 {
+                    emit_stack_neutral_bytes(&mut emitter, prefix_bytes);
+                }
+                emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
+                let switch_pc = prefix_bytes + 1;
+                assert_eq!(switch_pc % 4, expected_res);
+                let l0 = emitter.new_label();
+                let l1 = emitter.new_label();
+                let def = emitter.new_label();
+                if is_table {
+                    emitter
+                        .emit_table_switch(-1, 1, def, vec![l0, def, l1])
+                        .unwrap();
+                } else {
+                    emitter
+                        .emit_lookup_switch(def, vec![(-10, l0), (10, l1)])
+                        .unwrap();
+                }
+                emitter.place_label_with_frame(l0, EMPTY_LOCALS);
+                emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
+                emitter.emit(Instruction::Simple(ISTORE_0)).unwrap();
+                emitter.place_label_with_frame(l1, EMPTY_LOCALS);
+                emitter.emit(Instruction::Simple(ICONST_1)).unwrap();
+                emitter.emit(Instruction::Simple(ISTORE_0)).unwrap();
+                emitter.place_label_with_frame(def, EMPTY_LOCALS);
+                emitter.emit(Instruction::Simple(RETURN)).unwrap();
+
+                let assembled = emitter.finish(&sema_locals, EMPTY_LOCALS).unwrap();
+                let code = &assembled.code;
+                let expected_op = if is_table { TABLESWITCH } else { LOOKUPSWITCH };
+                assert_eq!(code[switch_pc], expected_op);
+                let pad = 3 - (switch_pc & 3);
+                assert_eq!((switch_pc + 1 + pad) % 4, 0);
+                assert!(
+                    code[switch_pc + 1..switch_pc + 1 + pad]
+                        .iter()
+                        .all(|&b| b == 0),
+                    "non-zero switch pad byte for res {expected_res}"
+                );
+                let payload = switch_pc + 1 + pad;
+                let default_off = i32::from_be_bytes([
+                    code[payload],
+                    code[payload + 1],
+                    code[payload + 2],
+                    code[payload + 3],
+                ]);
+                let default_pc = (switch_pc as i32 + default_off) as usize;
+                assert_eq!(code[default_pc], RETURN);
+                let frame_pcs: Vec<u16> = assembled
+                    .stack_map
+                    .expect("expected stack map")
+                    .frames
+                    .iter()
+                    .map(|f| f.offset)
+                    .collect();
+                assert_eq!(frame_pcs.len(), 3);
+                assert_eq!(usize::from(frame_pcs[2]), default_pc);
+            }
+        }
+    }
+
+    #[test]
+    fn relax_branches_converges_across_switch_padding_shrinkage_and_growth() {
+        let sema_locals = vec![vec![]];
+
+        for is_table in [true, false] {
+            // Padding shrinkage (3 -> 0): preceding GOTO (+2) and conditional (+5) widen
+            // by +7 total, shifting the switch from narrow pc 12 (pad 3) to widened pc 19 (pad 0).
+            let mut shrink = Emitter::new();
+            let far1 = shrink.new_label();
+            let far2 = shrink.new_label();
+            let def = shrink.new_label();
+            let case0 = shrink.new_label();
+            shrink.emit_goto(far1).unwrap(); // narrow 0 (3B -> 5B)
+            shrink.emit(Instruction::Simple(ICONST_0)).unwrap(); // narrow 3
+            shrink.emit_cond_branch(IFEQ, far2, EMPTY_LOCALS).unwrap(); // narrow 4 (3B -> 8B)
+            emit_stack_neutral_bytes(&mut shrink, 4); // narrow 7..11
+            shrink.emit(Instruction::Simple(ICONST_0)).unwrap(); // narrow 11
+            // Switch at narrow pc 12 (12 % 4 == 0 -> pad 3), widened pc 19 (19 % 4 == 3 -> pad 0).
+            if is_table {
+                shrink.emit_table_switch(0, 0, def, vec![case0]).unwrap();
+            } else {
+                shrink.emit_lookup_switch(def, vec![(0, case0)]).unwrap();
+            }
+            emit_stack_neutral_bytes(&mut shrink, 32_760);
+            shrink.place_label_with_frame(case0, EMPTY_LOCALS);
+            shrink.emit(Instruction::Simple(ICONST_1)).unwrap();
+            shrink.emit(Instruction::Simple(ISTORE_0)).unwrap();
+            shrink.place_label_with_frame(far1, EMPTY_LOCALS);
+            shrink.place_label_with_frame(far2, EMPTY_LOCALS);
+            shrink.place_label_with_frame(def, EMPTY_LOCALS);
+            shrink.emit(Instruction::Simple(RETURN)).unwrap();
+
+            let assembled = shrink.finish(&sema_locals, EMPTY_LOCALS).unwrap();
+            let code = &assembled.code;
+            let expected_op = if is_table { TABLESWITCH } else { LOOKUPSWITCH };
+            assert_eq!(code[0], GOTO_W);
+            assert_eq!(code[19], expected_op);
+            // At pc 19 (pad 0), default offset sits at 20..24 and case0 offset sits at 32..36.
+            let def_off = i32::from_be_bytes([code[20], code[21], code[22], code[23]]);
+            let case_off = i32::from_be_bytes([code[32], code[33], code[34], code[35]]);
+            assert!(
+                case_off > i32::from(i16::MAX),
+                "expected 32-bit case displacement > i16::MAX, got {case_off}"
+            );
+            let case_pc = (19i32 + case_off) as usize;
+            let def_pc = (19i32 + def_off) as usize;
+            assert!(case_pc < def_pc);
+            assert_eq!(code[case_pc], ICONST_1);
+            assert_eq!(code[def_pc], RETURN);
+
+            // Forward padding growth (0 -> 3) cascading a spanning narrow GOTO at exact +32_767
+            // across 32_767 into GOTO_W.
+            let mut fwd_grow = Emitter::new();
+            let far = fwd_grow.new_label();
+            let outer_target = fwd_grow.new_label();
+            let def = fwd_grow.new_label();
+            let case0 = fwd_grow.new_label();
+            fwd_grow.emit(Instruction::Simple(ICONST_0)).unwrap(); // narrow 0
+            fwd_grow.emit_cond_branch(IFEQ, far, EMPTY_LOCALS).unwrap(); // narrow 1 (3B -> 8B, +5)
+            fwd_grow.emit_goto(outer_target).unwrap(); // narrow 4 (widens to pc 9 after far widens)
+            emit_stack_neutral_bytes(&mut fwd_grow, 3); // narrow 7..10
+            fwd_grow.emit(Instruction::Simple(ICONST_0)).unwrap(); // narrow 10
+            // Switch at narrow pc 11 (11 % 4 == 3 -> pad 0, len 17).
+            // After far widens (+5): outer at 9, switch at 16 (pad 3 -> len 20, +3 growth!),
+            // pushing outer's narrow distance from 32_767 to 32_770 (> i16::MAX), forcing outer to widen!
+            if is_table {
+                fwd_grow.emit_table_switch(0, 0, def, vec![case0]).unwrap();
+            } else {
+                fwd_grow.emit_lookup_switch(def, vec![(0, case0)]).unwrap();
+            }
+            fwd_grow.place_label_with_frame(case0, EMPTY_LOCALS);
+            // narrow outer at 4 -> narrow switch ends at 11 + 17 = 28.
+            // Want narrow outer_target at 4 + 32_767 = 32_771 -> pad 32_771 - 28 = 32_743 bytes.
+            emit_stack_neutral_bytes(&mut fwd_grow, 32_743);
+            fwd_grow.place_label_with_frame(outer_target, EMPTY_LOCALS);
+            emit_stack_neutral_bytes(&mut fwd_grow, 10);
+            fwd_grow.place_label_with_frame(far, EMPTY_LOCALS);
+            fwd_grow.place_label_with_frame(def, EMPTY_LOCALS);
+            fwd_grow.emit(Instruction::Simple(RETURN)).unwrap();
+
+            let assembled = fwd_grow.finish(&sema_locals, EMPTY_LOCALS).unwrap();
+            let code = &assembled.code;
+            // far widened at pc 1 (+5), so outer sits at pc 9 and MUST have cascaded to GOTO_W.
+            assert_eq!(code[1], IFNE);
+            assert_eq!(code[4], GOTO_W);
+            assert_eq!(code[9], GOTO_W);
+            let outer_off = i32::from_be_bytes([code[10], code[11], code[12], code[13]]);
+            let outer_dst = (9i32 + outer_off) as usize;
+            // After outer widens (+2), switch sits at 18 (pad 1, len 18): outer_dst = 18 + 18 + 32_743 = 32_779.
+            assert_eq!(code[18], expected_op);
+            assert_eq!(code[19], 0);
+            assert_eq!(outer_dst, 32_779);
+
+            // Backward padding growth (0 -> 3) cascading a spanning narrow backward GOTO at exact
+            // -32_768 across -32_768 into GOTO_W.
+            let mut bwd_grow = Emitter::new();
+            let far = bwd_grow.new_label();
+            let loop_head = bwd_grow.new_label();
+            let def = bwd_grow.new_label();
+            let case0 = bwd_grow.new_label();
+            bwd_grow.emit(Instruction::Simple(ICONST_0)).unwrap(); // narrow 0
+            bwd_grow.emit_cond_branch(IFEQ, far, EMPTY_LOCALS).unwrap(); // narrow 1 (3B -> 8B, +5)
+            bwd_grow.place_label_with_frame(loop_head, EMPTY_LOCALS); // narrow 4 (widens to 9)
+            emit_stack_neutral_bytes(&mut bwd_grow, 6); // narrow 4..10
+            bwd_grow.emit(Instruction::Simple(ICONST_0)).unwrap(); // narrow 10
+            // Switch at narrow pc 11 (pad 0, len 17) -> widened pc 16 (pad 3, len 20, +3 growth!).
+            if is_table {
+                bwd_grow.emit_table_switch(0, 0, def, vec![case0]).unwrap();
+            } else {
+                bwd_grow.emit_lookup_switch(def, vec![(0, case0)]).unwrap();
+            }
+            bwd_grow.place_label_with_frame(case0, EMPTY_LOCALS);
+            // Narrow loop_head at 4, switch ends at 28. Want narrow back GOTO at 4 + 32_768 = 32_772
+            // -> pad 32_772 - 28 = 32_744 bytes. After far widens (+5), switch grows +3 so back GOTO
+            // lands at 9 + 32_771 = 32_780 (offset -32_771 < -32_768), cascading to GOTO_W!
+            emit_stack_neutral_bytes(&mut bwd_grow, 32_744);
+            bwd_grow.emit_goto(loop_head).unwrap();
+            bwd_grow.place_label_with_frame(far, EMPTY_LOCALS);
+            bwd_grow.place_label_with_frame(def, EMPTY_LOCALS);
+            bwd_grow.emit(Instruction::Simple(RETURN)).unwrap();
+
+            let assembled = bwd_grow.finish(&sema_locals, EMPTY_LOCALS).unwrap();
+            let code = &assembled.code;
+            assert_eq!(code[1], IFNE);
+            assert_eq!(code[16], expected_op);
+            assert_eq!(&code[17..20], &[0, 0, 0]);
+            assert_eq!(code[32_780], GOTO_W);
+            let back_off =
+                i32::from_be_bytes([code[32_781], code[32_782], code[32_783], code[32_784]]);
+            assert_eq!(back_off, -32_771);
+        }
+    }
+
+    #[test]
+    fn switch_payload_exceeding_u16_max_returns_code_too_large() {
+        let sema_locals = vec![vec![]];
+        for is_table in [true, false] {
+            let mut emitter = Emitter::new();
+            let def = emitter.new_label();
+            let case0 = emitter.new_label();
+            emit_stack_neutral_bytes(&mut emitter, 65_519);
+            emitter.emit(Instruction::Simple(ICONST_0)).unwrap(); // pc 65_519 -> switch at 65_520 (pad 3, len 20 -> 65_540 > 65_535)
+            if is_table {
+                emitter.emit_table_switch(0, 0, def, vec![case0]).unwrap();
+            } else {
+                emitter.emit_lookup_switch(def, vec![(0, case0)]).unwrap();
+            }
+            emitter.place_label_with_frame(case0, EMPTY_LOCALS);
+            emitter.place_label_with_frame(def, EMPTY_LOCALS);
+            emitter.emit(Instruction::Simple(RETURN)).unwrap();
+            assert!(matches!(
+                emitter.finish(&sema_locals, EMPTY_LOCALS),
+                Err(ClassfileError::CodeTooLarge { len }) if len > 65_535
+            ));
+        }
     }
 }

@@ -1,14 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ast::{
-    BinOp, CmpOp, CompilationUnit, ExprId, ExprKind, LogOp, Name, PrimitiveType, Stmt, StmtKind,
-    UnaryOp, UpdateForm, UpdateOp,
+    BinOp, CmpOp, CompilationUnit, ExprId, ExprKind, ForInit, LocalDecl, LogOp, Name,
+    PrimitiveType, Stmt, StmtKind, SwitchLabel, UnaryOp, UpdateForm, UpdateOp,
 };
 use crate::sema::LocalId;
 use crate::{lexer, parser, sema};
 
-/// Five JVM computational primitive categories; `byte`, `short`, and `char`
-/// travel inside `Int` after narrowing, matching JVM local and stack storage.
+/// Five evaluator primitive variants (`byte`, `short`, and `char` travel inside
+/// `Int` after narrowing; `Bool` is kept distinct from `Int` for evaluator checks).
 #[derive(Clone, Copy, Debug)]
 enum PrimVal {
     Int(i32),
@@ -360,9 +360,23 @@ struct ValidationSummary {
     branch_polarities: BTreeMap<PolarityKey, BranchPolarity>,
 }
 
+const MAX_CONTROL_FLOW_STEPS: usize = 10_000;
+
+#[derive(Debug)]
+enum Flow<'a> {
+    Normal,
+    Break(Option<&'a str>),
+    Continue(Option<&'a str>),
+}
+
+fn matches_loop(target: Option<&str>, loop_label: Option<&str>) -> bool {
+    target.is_none() || target == loop_label
+}
+
 struct FixtureEval<'a> {
     fixture: &'a str,
     forbid_char_println: bool,
+    allow_compound_accumulators: bool,
     unit: &'a CompilationUnit,
     analysis: &'a sema::Analysis,
     method: &'a sema::MethodInfo,
@@ -371,6 +385,7 @@ struct FixtureEval<'a> {
     unprinted_compounds: BTreeSet<LocalId>,
     allowed_bool_or_noops: usize,
     branch_polarities: BTreeMap<PolarityKey, BranchPolarity>,
+    steps: usize,
 }
 
 struct CompoundMutation<'a> {
@@ -486,13 +501,13 @@ impl FixtureEval<'_> {
         }
         self.values.insert(id, stored);
         self.unread_stores.insert(id);
-        if discarded {
+        if discarded && !self.allow_compound_accumulators {
             self.unprinted_compounds.insert(id);
         }
         Ok((prev, stored))
     }
 
-    fn mark_code_free_names_read(&mut self, expr: ExprId) {
+    fn mark_names_read(&mut self, expr: ExprId) {
         match &self.unit.exprs[expr] {
             ExprKind::Name(name) => {
                 let id = self.method.local_id(name);
@@ -502,17 +517,17 @@ impl FixtureEval<'_> {
             ExprKind::Paren(inner)
             | ExprKind::Unary { expr: inner, .. }
             | ExprKind::Cast { expr: inner, .. } => {
-                self.mark_code_free_names_read(*inner);
+                self.mark_names_read(*inner);
             }
             ExprKind::Binary { left, right, .. } | ExprKind::Compare { left, right, .. } => {
-                self.mark_code_free_names_read(*left);
-                self.mark_code_free_names_read(*right);
+                self.mark_names_read(*left);
+                self.mark_names_read(*right);
             }
             ExprKind::Logical { op, left, right } => {
-                self.mark_code_free_names_read(*left);
+                self.mark_names_read(*left);
                 let short = matches!(op, LogOp::Or);
                 if self.analysis.boolean_flow(*left).code_free() != Some(short) {
-                    self.mark_code_free_names_read(*right);
+                    self.mark_names_read(*right);
                 }
             }
             ExprKind::Conditional {
@@ -520,10 +535,10 @@ impl FixtureEval<'_> {
                 then_expr,
                 else_expr,
             } => {
-                self.mark_code_free_names_read(*cond);
+                self.mark_names_read(*cond);
                 match self.analysis.boolean_flow(*cond).code_free() {
-                    Some(true) => self.mark_code_free_names_read(*then_expr),
-                    Some(false) => self.mark_code_free_names_read(*else_expr),
+                    Some(true) => self.mark_names_read(*then_expr),
+                    Some(false) => self.mark_names_read(*else_expr),
                     None => {}
                 }
             }
@@ -785,108 +800,282 @@ impl FixtureEval<'_> {
         }
     }
 
-    fn walk_stmt(&mut self, stmt: &Stmt) -> Result<(), String> {
+    fn tick(&mut self, line: u32) -> Result<(), String> {
+        self.steps += 1;
+        if self.steps > MAX_CONTROL_FLOW_STEPS {
+            return Err(format!(
+                "{}:{line}: control-flow step limit exceeded",
+                self.fixture
+            ));
+        }
+        Ok(())
+    }
+
+    fn eval_loop_cond(&mut self, line: u32, cond: ExprId) -> Result<bool, String> {
         let fixture = self.fixture;
-        match &stmt.kind {
-            StmtKind::Empty => Ok(()),
-            StmtKind::Block(stmts) => self.walk_stmts(stmts),
-            StmtKind::LocalDecl { declarators, .. } => {
-                for decl in declarators {
-                    if let Some(expr) = decl.init {
-                        let val = self
-                            .eval_expr(decl.line, expr, false)?
-                            .ok_or_else(|| {
-                                format!("{fixture}:{}: non-primitive local initializer", decl.line)
-                            })?
-                            .cast(self.method.ty(&decl.name))?;
-                        let id = self.method.local_id(&decl.name);
-                        self.values.insert(id, val);
-                        self.unread_stores.insert(id);
-                    }
+        let inner = self.unit.exprs.unwrap_parens(cond);
+        match (self.analysis.boolean_flow(cond), &self.unit.exprs[inner]) {
+            (sema::BooleanFlow::CodeFree(expected), ExprKind::Logical { op, left, right })
+                if matches!((expected, op), (false, LogOp::And) | (true, LogOp::Or))
+                    && self.analysis.boolean_flow(*left).code_free() == Some(expected) =>
+            {
+                if let ExprKind::Name(name) =
+                    &self.unit.exprs[self.unit.exprs.unwrap_parens(*right)]
+                    && matches!(
+                        self.values.get(&self.method.local_id(name)),
+                        Some(PrimVal::Bool(v)) if *v == expected
+                    )
+                {
+                    return Err(format!(
+                        "{fixture}:{line}: CodeFree({expected}) loop condition RHS `{}` already evaluated to {expected}",
+                        name.text
+                    ));
+                }
+            }
+            (sema::BooleanFlow::Always(expected), ExprKind::Logical { op, left, right })
+                if matches!((expected, op), (false, LogOp::And) | (true, LogOp::Or))
+                    && self.analysis.boolean_flow(*right).code_free() == Some(expected) =>
+            {
+                let Some(PrimVal::Bool(lhs)) = self.eval_expr(line, *left, false)? else {
+                    return Err(format!(
+                        "{fixture}:{line}: non-boolean Always loop condition LHS"
+                    ));
+                };
+                if lhs == expected {
+                    return Err(format!(
+                        "{fixture}:{line}: Always({expected}) loop condition LHS already evaluated to {lhs}"
+                    ));
+                }
+                self.mark_names_read(*right);
+                return Ok(expected);
+            }
+            _ => {}
+        }
+        self.eval_cond(line, cond)
+    }
+
+    fn eval_cond(&mut self, line: u32, cond: ExprId) -> Result<bool, String> {
+        let fixture = self.fixture;
+        match self.analysis.boolean_flow(cond) {
+            sema::BooleanFlow::CodeFree(value) => {
+                self.mark_names_read(cond);
+                Ok(value)
+            }
+            sema::BooleanFlow::Always(expected) => {
+                let Some(PrimVal::Bool(actual)) = self.eval_expr(line, cond, false)? else {
+                    return Err(format!("{fixture}:{line}: non-boolean Always condition"));
+                };
+                if actual != expected {
+                    return Err(format!(
+                        "{fixture}:{line}: Always({expected}) condition evaluated to {actual}"
+                    ));
+                }
+                Ok(expected)
+            }
+            sema::BooleanFlow::Dynamic => {
+                let Some(PrimVal::Bool(actual)) = self.eval_expr(line, cond, false)? else {
+                    return Err(format!("{fixture}:{line}: non-boolean condition"));
+                };
+                self.record_branch_polarity(cond, actual);
+                Ok(actual)
+            }
+        }
+    }
+
+    fn eval_stmt_expr(&mut self, line: u32, expr_id: ExprId) -> Result<(), String> {
+        let fixture = self.fixture;
+        match &self.unit.exprs[expr_id] {
+            ExprKind::Call { args, .. } => {
+                if self.forbid_char_println
+                    && self.analysis.call(expr_id).invocation().descriptor() == "(C)V"
+                {
+                    return Err(format!(
+                        "{fixture}:{line}: PrintStream.println(char) masks missing i2c narrowing"
+                    ));
+                }
+                for arg in args.iter() {
+                    let _ = self.eval_expr(line, arg, false)?;
                 }
                 Ok(())
             }
-            StmtKind::Expr(expr_id) => match &self.unit.exprs[*expr_id] {
-                ExprKind::Call { args, .. } => {
-                    if self.forbid_char_println
-                        && self.analysis.call(*expr_id).invocation().descriptor() == "(C)V"
-                    {
-                        return Err(format!(
-                            "{fixture}:{}: PrintStream.println(char) masks missing i2c narrowing",
-                            stmt.line
-                        ));
-                    }
-                    for arg in args.iter() {
-                        let _ = self.eval_expr(stmt.line, arg, false)?;
-                    }
-                    Ok(())
-                }
-                ExprKind::Assign { .. }
-                | ExprKind::CompoundAssign { .. }
-                | ExprKind::Update { .. } => {
-                    let _ = self.eval_expr(stmt.line, *expr_id, true)?;
-                    Ok(())
-                }
-                other => Err(format!(
-                    "{fixture}:{}: unexpected statement expression: {other:?}",
-                    stmt.line
-                )),
-            },
+            ExprKind::Assign { .. } | ExprKind::CompoundAssign { .. } | ExprKind::Update { .. } => {
+                let _ = self.eval_expr(line, expr_id, true)?;
+                Ok(())
+            }
+            other => Err(format!(
+                "{fixture}:{line}: unexpected statement expression: {other:?}"
+            )),
+        }
+    }
+
+    fn walk_local_decl(&mut self, decl: &LocalDecl) -> Result<(), String> {
+        let fixture = self.fixture;
+        for item in &decl.declarators {
+            let id = self.method.local_id(&item.name);
+            if self.unread_stores.contains(&id) || self.unprinted_compounds.contains(&id) {
+                return Err(format!(
+                    "{fixture}:{}: unread local `{}` overwritten by redeclaration",
+                    item.line, item.name.text
+                ));
+            }
+            if let Some(expr) = item.init {
+                let val = self
+                    .eval_expr(item.line, expr, false)?
+                    .ok_or_else(|| {
+                        format!("{fixture}:{}: non-primitive local initializer", item.line)
+                    })?
+                    .cast(self.method.ty(&item.name))?;
+                self.values.insert(id, val);
+                self.unread_stores.insert(id);
+            } else {
+                self.values.remove(&id);
+            }
+        }
+        Ok(())
+    }
+
+    fn walk_stmt<'a>(
+        &mut self,
+        stmt: &'a Stmt,
+        loop_label: Option<&'a str>,
+    ) -> Result<Flow<'a>, String> {
+        self.tick(stmt.line)?;
+        let fixture = self.fixture;
+        match &stmt.kind {
+            StmtKind::Empty => Ok(Flow::Normal),
+            StmtKind::Block(stmts) => self.walk_stmts(stmts),
+            StmtKind::LocalDecl(decl) => {
+                self.walk_local_decl(decl)?;
+                Ok(Flow::Normal)
+            }
+            StmtKind::Expr(expr_id) => {
+                self.eval_stmt_expr(stmt.line, *expr_id)?;
+                Ok(Flow::Normal)
+            }
             StmtKind::If {
                 cond,
                 then_branch,
                 else_branch,
             } => {
-                let take_then = match self.analysis.boolean_flow(*cond) {
-                    sema::BooleanFlow::CodeFree(value) => {
-                        self.mark_code_free_names_read(*cond);
-                        value
-                    }
-                    sema::BooleanFlow::Always(expected) => {
-                        let Some(PrimVal::Bool(actual)) =
-                            self.eval_expr(stmt.line, *cond, false)?
-                        else {
-                            return Err(format!(
-                                "{fixture}:{}: non-boolean Always condition",
-                                stmt.line
-                            ));
-                        };
-                        if actual != expected {
-                            return Err(format!(
-                                "{fixture}:{}: Always({expected}) condition evaluated to {actual}",
-                                stmt.line
-                            ));
-                        }
-                        expected
-                    }
-                    sema::BooleanFlow::Dynamic => {
-                        let Some(PrimVal::Bool(actual)) =
-                            self.eval_expr(stmt.line, *cond, false)?
-                        else {
-                            return Err(format!(
-                                "{fixture}:{}: non-boolean if condition",
-                                stmt.line
-                            ));
-                        };
-                        self.record_branch_polarity(*cond, actual);
-                        actual
-                    }
-                };
-                if take_then {
-                    self.walk_stmt(then_branch)?;
+                if self.eval_cond(stmt.line, *cond)? {
+                    self.walk_stmt(then_branch, None)
                 } else if let Some(arm) = else_branch {
-                    self.walk_stmt(arm)?;
+                    self.walk_stmt(arm, None)
+                } else {
+                    Ok(Flow::Normal)
                 }
-                Ok(())
+            }
+            StmtKind::While { cond, body } => loop {
+                self.tick(stmt.line)?;
+                if !self.eval_loop_cond(stmt.line, *cond)? {
+                    return Ok(Flow::Normal);
+                }
+                match self.walk_stmt(body, None)? {
+                    Flow::Normal => {}
+                    Flow::Continue(lbl) if matches_loop(lbl, loop_label) => {}
+                    Flow::Break(None) => return Ok(Flow::Normal),
+                    other => return Ok(other),
+                }
+            },
+            StmtKind::Do {
+                body,
+                cond,
+                cond_line,
+            } => loop {
+                self.tick(stmt.line)?;
+                match self.walk_stmt(body, None)? {
+                    Flow::Normal => {}
+                    Flow::Continue(lbl) if matches_loop(lbl, loop_label) => {}
+                    Flow::Break(None) => return Ok(Flow::Normal),
+                    other => return Ok(other),
+                }
+                if !self.eval_loop_cond(*cond_line, *cond)? {
+                    return Ok(Flow::Normal);
+                }
+            },
+            StmtKind::For(for_stmt) => {
+                match &for_stmt.init {
+                    ForInit::None => {}
+                    ForInit::LocalDecl(decl) => self.walk_local_decl(decl)?,
+                    ForInit::Exprs(exprs) => {
+                        for item in exprs {
+                            self.eval_stmt_expr(item.line, item.expr)?;
+                        }
+                    }
+                }
+                loop {
+                    self.tick(stmt.line)?;
+                    if let Some(cond) = &for_stmt.cond
+                        && !self.eval_loop_cond(cond.line, cond.expr)?
+                    {
+                        return Ok(Flow::Normal);
+                    }
+                    match self.walk_stmt(&for_stmt.body, None)? {
+                        Flow::Normal => {}
+                        Flow::Continue(lbl) if matches_loop(lbl, loop_label) => {}
+                        Flow::Break(None) => return Ok(Flow::Normal),
+                        other => return Ok(other),
+                    }
+                    for upd in &for_stmt.update {
+                        self.eval_stmt_expr(upd.line, upd.expr)?;
+                    }
+                }
+            }
+            StmtKind::Labeled { label, body } => {
+                let direct = body.kind.is_loop().then_some(label.text.as_str());
+                match self.walk_stmt(body, direct)? {
+                    Flow::Break(Some(target)) if target == label.text => Ok(Flow::Normal),
+                    other => Ok(other),
+                }
+            }
+            StmtKind::Break { label } => Ok(Flow::Break(label.as_ref().map(|n| n.text.as_str()))),
+            StmtKind::Continue { label } => {
+                Ok(Flow::Continue(label.as_ref().map(|n| n.text.as_str())))
+            }
+            StmtKind::Switch { selector, groups } => {
+                let Some(PrimVal::Int(sel)) = self.eval_expr(stmt.line, *selector, false)? else {
+                    return Err(format!(
+                        "{fixture}:{}: non-integral switch selector",
+                        stmt.line
+                    ));
+                };
+                for group in groups {
+                    for label in &group.labels {
+                        if let SwitchLabel::Case { expr, .. } = label {
+                            self.mark_names_read(*expr);
+                        }
+                    }
+                }
+                let plan = self.method.switch_plan(stmt.span);
+                let start = plan
+                    .cases
+                    .binary_search_by_key(&sel, |&(k, _)| k)
+                    .ok()
+                    .map(|idx| plan.cases[idx].1)
+                    .or(plan.default_group);
+                let Some(start) = start else {
+                    return Ok(Flow::Normal);
+                };
+                for group in &groups[start..] {
+                    match self.walk_stmts(&group.stmts)? {
+                        Flow::Normal => {}
+                        Flow::Break(None) => return Ok(Flow::Normal),
+                        other => return Ok(other),
+                    }
+                }
+                Ok(Flow::Normal)
             }
         }
     }
 
-    fn walk_stmts(&mut self, stmts: &[Stmt]) -> Result<(), String> {
+    fn walk_stmts<'a>(&mut self, stmts: &'a [Stmt]) -> Result<Flow<'a>, String> {
         for stmt in stmts {
-            self.walk_stmt(stmt)?;
+            match self.walk_stmt(stmt, None)? {
+                Flow::Normal => {}
+                other => return Ok(other),
+            }
         }
-        Ok(())
+        Ok(Flow::Normal)
     }
 }
 
@@ -894,6 +1083,7 @@ fn validate_fixture(
     fixture: &str,
     source: &str,
     forbid_char_println: bool,
+    allow_compound_accumulators: bool,
 ) -> Result<ValidationSummary, String> {
     let tokens = lexer::lex(source).map_err(|d| d.message)?;
     let unit = parser::parse(tokens).map_err(|d| d.message)?;
@@ -901,6 +1091,7 @@ fn validate_fixture(
     let mut eval = FixtureEval {
         fixture,
         forbid_char_println,
+        allow_compound_accumulators,
         unit: &unit,
         analysis: &analysis,
         method: &analysis.methods[0],
@@ -909,8 +1100,16 @@ fn validate_fixture(
         unprinted_compounds: BTreeSet::new(),
         allowed_bool_or_noops: 0,
         branch_polarities: BTreeMap::new(),
+        steps: 0,
     };
-    eval.walk_stmts(&unit.class.methods[0].body)?;
+    match eval.walk_stmts(&unit.class.methods[0].body)? {
+        Flow::Normal => {}
+        other => {
+            return Err(format!(
+                "{fixture}: uncaught control transfer at method exit ({other:?})"
+            ));
+        }
+    }
     if !eval.unread_stores.is_empty() || !eval.unprinted_compounds.is_empty() {
         return Err(format!(
             "{fixture}: unread local stores at method exit (stores={:?}, compounds={:?})",
@@ -950,60 +1149,71 @@ fn assert_dual_branch_polarities(
 fn matrix_and_hardened_fixtures_are_mutation_sensitive_and_free_of_dead_stores() {
     let fixtures = [
         // All 12 primitive interaction matrices
-        ("operators/UnaryLogicalMatrix.java", true),
-        ("compound-assign/IncDecMatrix.java", true),
-        ("conversions/AssignConvMatrix.java", false),
-        ("conversions/CastMatrix.java", true),
-        ("operators/BinaryAddSubMulMatrix.java", true),
-        ("operators/BinaryDivRemMatrix.java", true),
-        ("operators/BinaryBitShiftMatrix.java", true),
-        ("branches/CompareOrderMatrix.java", true),
-        ("branches/CompareEqMatrix.java", true),
-        ("compound-assign/CompoundAddSubMulMatrix.java", true),
-        ("compound-assign/CompoundDivRemMatrix.java", true),
-        ("compound-assign/CompoundBitShiftMatrix.java", true),
-        // Straight-line and branch fixtures (excluding MinDeltaCompound.java, which
-        // exercises `x - Integer.MIN_VALUE == x + Integer.MIN_VALUE` and `byte` 0 wrap-around).
-        ("compound-assign/RtCmp3.java", true),
-        ("compound-assign/RtCmp4.java", true),
-        ("compound-assign/RtCmp5.java", true),
-        ("compound-assign/RtCmp6.java", true),
-        ("compound-assign/RtCmp7.java", true),
-        ("compound-assign/RtCmp8.java", true),
-        ("compound-assign/RtCmp12.java", true),
-        ("compound-assign/RtCmp13.java", true),
-        ("compound-assign/RtCmp15.java", true),
-        ("operators/RtBit4.java", true),
-        ("operators/RtBit10.java", true),
-        ("operators/FloatZeroConst.java", true),
-        ("operators/IntBit.java", true),
-        ("operators/LongBit.java", true),
-        ("conversions/ByteArith.java", true),
-        ("conversions/ByteToShort.java", true),
-        ("conversions/ExplicitCasts.java", true),
-        ("conversions/ImplicitNarrowingOps.java", true),
-        ("types/WideLocalAllTypes.java", false),
-        ("scopes/DefiniteTopHoleBothArms.java", true),
-        ("scopes/DefiniteStaticRuntimeFlow.java", true),
-        ("branches/AndOrIf.java", true),
-        ("branches/CmpAllOps.java", true),
-        ("branches/DeadBranch.java", true),
-        ("branches/ElseIfChain.java", true),
-        ("branches/LogicalMatResidual.java", true),
-        ("branches/NestedThenElse.java", true),
-        ("branches/WideCompare.java", true),
-        ("branches/ZeroCompare.java", true),
-        ("scopes/BlockScopingAndSlots.java", true),
-        ("scopes/FinalLocalsAndConstants.java", false),
-        ("operators/ConditionalExpr.java", false),
-        ("operators/ExprAssignIncUnaryPlus.java", true),
+        ("operators/UnaryLogicalMatrix.java", true, false),
+        ("compound-assign/IncDecMatrix.java", true, false),
+        ("conversions/AssignConvMatrix.java", false, false),
+        ("conversions/CastMatrix.java", true, false),
+        ("operators/BinaryAddSubMulMatrix.java", true, false),
+        ("operators/BinaryDivRemMatrix.java", true, false),
+        ("operators/BinaryBitShiftMatrix.java", true, false),
+        ("branches/CompareOrderMatrix.java", true, false),
+        ("branches/CompareEqMatrix.java", true, false),
+        ("compound-assign/CompoundAddSubMulMatrix.java", true, false),
+        ("compound-assign/CompoundDivRemMatrix.java", true, false),
+        ("compound-assign/CompoundBitShiftMatrix.java", true, false),
+        // Straight-line and branch fixtures (excluding intentional wrap-around equivalences).
+        ("compound-assign/RtCmp3.java", true, false),
+        ("compound-assign/RtCmp4.java", true, false),
+        ("compound-assign/RtCmp5.java", true, false),
+        ("compound-assign/RtCmp6.java", true, false),
+        ("compound-assign/RtCmp7.java", true, false),
+        ("compound-assign/RtCmp8.java", true, false),
+        ("compound-assign/RtCmp12.java", true, false),
+        ("compound-assign/RtCmp13.java", true, false),
+        ("compound-assign/RtCmp15.java", true, false),
+        ("operators/RtBit4.java", true, false),
+        ("operators/RtBit10.java", true, false),
+        ("operators/FloatZeroConst.java", true, false),
+        ("operators/IntBit.java", true, false),
+        ("operators/LongBit.java", true, false),
+        ("conversions/ByteArith.java", true, false),
+        ("conversions/ByteToShort.java", true, false),
+        ("conversions/ExplicitCasts.java", true, false),
+        ("conversions/ImplicitNarrowingOps.java", true, false),
+        ("types/WideLocalAllTypes.java", false, false),
+        ("scopes/DefiniteTopHoleBothArms.java", true, false),
+        ("scopes/DefiniteStaticRuntimeFlow.java", true, false),
+        ("branches/AndOrIf.java", true, false),
+        ("branches/CmpAllOps.java", true, false),
+        ("branches/DeadBranch.java", true, false),
+        ("branches/ElseIfChain.java", true, false),
+        ("branches/LogicalMatResidual.java", true, false),
+        ("branches/NestedThenElse.java", true, false),
+        ("branches/WideCompare.java", true, false),
+        ("branches/ZeroCompare.java", true, false),
+        ("scopes/BlockScopingAndSlots.java", true, false),
+        ("scopes/FinalLocalsAndConstants.java", false, false),
+        ("operators/ConditionalExpr.java", false, false),
+        ("operators/ExprAssignIncUnaryPlus.java", true, false),
+        // Normally completing control-flow fixtures (diverging exception fixtures are verified directly).
+        ("control-flow/WhileLoops.java", true, true),
+        ("control-flow/WhileAtPcZero.java", true, true),
+        ("control-flow/ForLoops.java", true, true),
+        ("control-flow/DoWhileLoops.java", true, true),
+        ("control-flow/LabelsAndBreaks.java", true, true),
+        ("control-flow/SwitchIntegral.java", true, true),
     ];
 
     let mut allowed_bool_or_noops = 0usize;
-    for (fixture, forbid_char_println) in fixtures {
+    for (fixture, forbid_char_println, allow_compound_accumulators) in fixtures {
         let source = crate::tests::read_fixture(fixture);
-        let summary = validate_fixture(fixture, &source, forbid_char_println)
-            .unwrap_or_else(|err| panic!("{err}"));
+        let summary = validate_fixture(
+            fixture,
+            &source,
+            forbid_char_println,
+            allow_compound_accumulators,
+        )
+        .unwrap_or_else(|err| panic!("{err}"));
         allowed_bool_or_noops += summary.allowed_bool_or_noops;
 
         match fixture {
@@ -1033,129 +1243,276 @@ fn fixture_mutation_validator_rejects_degenerate_operands_and_dead_stores() {
     let wrap = |body: &str| {
         format!("public class Probe {{ public static void main(String[] args) {{ {body} }} }}")
     };
-    for (label, body, expected) in [
+    for (label, body, expected, allow_accumulators) in [
         (
             "lhs-ulp-absorption",
             "float f = 1.0f; long l = 3_000_000_007L; System.out.println(f + l);",
             "left-operand additive absorption",
+            false,
         ),
         (
             "unused-local-init",
             "int dead = 42;",
             "unread local stores at method exit",
+            false,
         ),
         (
             "unprinted-compound-assign",
             "int x = 1; x += 2; x = 3; System.out.println(x);",
             "unread store on `x` overwritten before first read",
+            false,
         ),
         (
             "canceling-compound-chain",
             "int x = 1; x++; x--; System.out.println(x);",
             "unprinted compound mutation on `x` overwritten by another compound op",
+            false,
         ),
         (
             "sub-unit-rem-truncates-to-zero",
             "int x = 10; float d = 0.3f; x %= d; System.out.println(x);",
             "collapsed `x` to 0",
+            false,
         ),
         (
             "zero-truncating-div",
             "byte b = 10; b /= 20; System.out.println(b);",
             "zero-truncating division",
+            false,
         ),
         (
             "sign-blind-byte-ushr",
             "byte b = -125; b >>>= 2; System.out.println(b);",
             "narrowed compound >>>= on `b` matches >>=",
+            false,
         ),
         (
             "sign-blind-positive-shr",
             "int x = 125; x >>= 4; System.out.println(x);",
             "sign-blind right shift",
+            false,
         ),
         (
             "always-condition-sensitivity",
             "int x = 10; int d = 20; if ((x / d == 0) || true) { System.out.println(1); }",
             "zero-truncating division",
+            false,
         ),
         (
             "compound-lhs-before-rhs-zero-div",
             "int x = 10; System.out.println(x); int r = (x /= (x = 20)); System.out.println(r + x);",
             "zero-truncating division",
+            false,
         ),
         (
             "compound-self-reading-chain",
             "int x = 1; x += 2; x += x; System.out.println(x);",
             "unprinted compound mutation",
+            false,
         ),
         (
             "statement-wide-update-chain",
             "int w = 50; w++; ++w; w--; --w; System.out.println(w);",
             "unprinted compound mutation",
+            false,
         ),
         (
             "idempotent-bool-and-assign",
             "boolean flag = true; int fx; if (flag &= (fx = 1) > 0) { System.out.println(fx); } System.out.println(flag);",
             "idempotent compound",
+            false,
         ),
         (
             "int-float-const-compound-truncation-insensitive",
             "int ix = 1; int rix = 10 + (ix += 2.5f); System.out.println(rix); System.out.println(ix);",
             "matches int-truncated rhs",
+            false,
         ),
         (
             "conditional-taken-arm-zero-div",
             "boolean c = true; int x = 10, d = 20; System.out.println(c ? x / d : 1);",
             "zero-truncating division",
+            false,
         ),
         (
             "value-postfix-zero-absorption",
             "int x = 0; System.out.println(10 + (x++)); System.out.println(x);",
             "right-operand additive absorption",
+            false,
         ),
         (
             "code-free-conditional-untaken-name-stays-unread",
             "final boolean D = true; int x; if (true ? true : D) { x = 7; } System.out.println(x);",
             "unread local stores at method exit",
+            false,
+        ),
+        (
+            "diverging-loop-hits-step-limit",
+            "while (true) {}",
+            "control-flow step limit exceeded",
+            true,
+        ),
+        (
+            "for-loop-first-iteration-zero-addition",
+            "int s = 0; for (int i = 0; i < 3; i++) { s += i; } System.out.println(s);",
+            "right-operand additive absorption",
+            true,
+        ),
+        (
+            "do-loop-first-iteration-zero-addition",
+            "int s = 0; int i = 0; do { s += i; i++; } while (i < 3); System.out.println(s);",
+            "right-operand additive absorption",
+            true,
+        ),
+        (
+            "loop-unread-local-redeclaration",
+            "for (int i = 0; i < 2; i++) { int dead = i + 1; }",
+            "unread local `dead` overwritten by redeclaration",
+            true,
+        ),
+        (
+            "switch-dead-store-at-exit",
+            "int k = 1; switch (k) { case 1: int dead = 2; break; }",
+            "unread local stores at method exit",
+            true,
+        ),
+        (
+            "always-false-loop-redundant-false-lhs",
+            "int hits = 0; while ((++hits) < 0 && false) { hits += 100; } System.out.println(hits);",
+            "Always(false) loop condition LHS already evaluated to false",
+            true,
+        ),
+        (
+            "always-true-loop-redundant-true-lhs",
+            "int hits = 0; while ((++hits) > 0 || true) { if (hits == 1) break; } System.out.println(hits);",
+            "Always(true) loop condition LHS already evaluated to true",
+            true,
+        ),
+        (
+            "code-free-false-loop-false-rhs",
+            "boolean flag = false; int x = 1; while (false && flag) { x = 2; } System.out.println(x); System.out.println(flag);",
+            "CodeFree(false) loop condition RHS `flag` already evaluated to false",
+            true,
+        ),
+        (
+            "code-free-true-loop-true-rhs",
+            "boolean flag = true; while (true || flag) { break; } System.out.println(flag);",
+            "CodeFree(true) loop condition RHS `flag` already evaluated to true",
+            true,
+        ),
+        (
+            "for-always-false-loop-redundant-false-lhs",
+            "int hits = 0; for (; (++hits) < 0 && false; ) { hits += 100; } System.out.println(hits);",
+            "Always(false) loop condition LHS already evaluated to false",
+            true,
+        ),
+        (
+            "do-always-false-loop-redundant-false-lhs",
+            "int hits = 0; do { hits++; } while ((++hits) < 0 && false); System.out.println(hits);",
+            "Always(false) loop condition LHS already evaluated to false",
+            true,
+        ),
+        (
+            "for-code-free-true-loop-true-rhs",
+            "boolean flag = true; for (; true || flag; ) { break; } System.out.println(flag);",
+            "CodeFree(true) loop condition RHS `flag` already evaluated to true",
+            true,
+        ),
+        (
+            "do-code-free-true-loop-true-rhs",
+            "boolean flag = true; int d = 0; do { d++; if (d == 2) break; } while (true || flag); System.out.println(d); System.out.println(flag);",
+            "CodeFree(true) loop condition RHS `flag` already evaluated to true",
+            true,
+        ),
+        (
+            "switch-untaken-case-constant-stays-unread",
+            "final int DEAD = 9; int k = 1; switch (k) { case true ? 1 : DEAD: System.out.println(1); break; }",
+            "unread local stores at method exit",
+            true,
+        ),
+        (
+            "switch-fallthrough-reaches-next-group",
+            "int v = 1; switch (v) { case 1: v++; default: v += 0; } System.out.println(v);",
+            "right-operand additive absorption",
+            true,
+        ),
+        (
+            "println-char-masks-narrowing",
+            "char c = 'A'; System.out.println(c);",
+            "masks missing i2c narrowing",
+            false,
+        ),
+        (
+            "plain-idempotent-assignment",
+            "int x = 1; System.out.println(x); x = 1; System.out.println(x);",
+            "idempotent assignment",
+            false,
         ),
     ] {
-        let err = validate_fixture(label, &wrap(body), true)
+        let err = validate_fixture(label, &wrap(body), true, allow_accumulators)
             .err()
             .unwrap_or_else(|| panic!("{label} unexpectedly passed"));
         assert!(err.contains(expected), "{label}: got {err}");
     }
 
-    // Positive validator checks: JLS 15.26.2 LHS-before-RHS evaluation order, value-position
-    // compound chains, sibling-scope LocalId reuse, CodeFree constant-variable reads,
-    // conditional untaken-arm skipping, and value-position prefix update.
-    for (label, body) in [
+    for (label, body, allow_accumulators) in [
         (
             "compound-lhs-before-rhs-valid",
             "byte b = 120; int r = (b += (b = 10)); System.out.println(r + b);",
+            false,
         ),
         (
             "value-position-compound-chain",
             "int x = 10; System.out.println(x += 5); System.out.println(x -= 2); System.out.println(x);",
+            false,
         ),
         (
-            "sibling-scope-local-id-reuse",
+            "sibling-scope-same-name-redeclaration",
             "{ int v = 1; System.out.println(+v); } { long v = 2L; System.out.println(v); }",
+            false,
         ),
         (
             "code-free-constant-if-read",
             "final boolean F = true; int x; if (F) { x = 7; } System.out.println(x);",
+            false,
         ),
         (
             "code-free-conditional-taken-names-read",
             "final boolean F = true, T = true; int x; if (F ? T : false) { x = 7; } System.out.println(x);",
+            false,
         ),
         (
             "conditional-untaken-div-zero-and-prefix-update",
             "boolean c = true; int x = 0; System.out.println(c ? 10 + (++x) : 1 / 0); System.out.println(x);",
+            false,
+        ),
+        (
+            "switch-continue-propagates-past-switch",
+            "for (int i = 0; i < 1; i++) { switch (i) { case 0: continue; } i += 0; }",
+            true,
+        ),
+        (
+            "switch-selected-case-constant-and-unmatched-and-default",
+            "final int K = 1; int acc = 0; for (int s = 0; s < 3; s++) { switch (s) { case true ? K : 9: acc += 1; break; case 2: acc += 2; break; } } switch (acc) { default: acc += 3; } System.out.println(acc);",
+            true,
+        ),
+        (
+            "for-init-forms-omitted-cond-and-uninit-reset",
+            "int acc = 0; int n = 0; for (; n < 3; n++) { if (n == 1) continue; acc += n + 1; } int m; for (m = 0; m < 2; m++) { if (m == 1) break; acc += m + 1; } for (int o = 0; ; o++) { acc += o + 1; if (o == 1) break; } for (int r = 0; r < 2; r++) { int u; u = 5; acc += u; } System.out.println(acc); System.out.println(m);",
+            true,
+        ),
+        (
+            "nested-labeled-transfers-skip-trapped-tails",
+            "int acc = 0; OUTER_B: { INNER_B: { if (acc == 0) break OUTER_B; } acc += 0; } PASS: { acc += 1; } WL: for (int wi = 0; wi < 3; wi++) { int wj = 0; while (true) { wj++; if (wj == 1) continue; if (wi == 0) break; if (wi == 1) continue WL; break WL; } if (wi != 0) acc += 0; acc += wi + 1; } DL: for (int di = 0; di < 2; di++) { int dj = 0; do { dj++; if (dj == 1) continue; if (di == 0) continue DL; break DL; } while (true); } int w = 0; W_LBL: while (w < 2) { w++; if (w == 1) { continue W_LBL; } acc += w; } int dv = 0; D_LBL: do { dv++; if (dv == 1) { continue D_LBL; } acc += dv; } while (dv < 2); System.out.println(acc);",
+            true,
+        ),
+        (
+            "always-polarity-while-and-do-valid",
+            "final boolean F = false; final boolean T = true; int acc = 0; while ((++acc) > 0 && F) {} int d = 0; do { d++; if (d == 2) break; } while ((++acc) < 0 || T); System.out.println(acc);",
+            true,
         ),
     ] {
-        validate_fixture(label, &wrap(body), true)
+        validate_fixture(label, &wrap(body), true, allow_accumulators)
             .unwrap_or_else(|err| panic!("{label} unexpectedly failed: {err}"));
     }
 }

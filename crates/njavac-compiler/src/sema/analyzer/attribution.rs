@@ -9,9 +9,9 @@ use super::super::constants::{
 };
 use super::super::{
     BinaryExpressionFacts, CompoundAssignmentFacts, ConditionalFacts, Conversion,
-    DirectAttribution, ResolvedCall, binary_promote, unary_promote,
+    DirectAttribution, ResolvedCall, binary_promote, fits_integral_target, unary_promote,
 };
-use super::{BoolFlowState, MethodAnalyzer, ResolvedLocal, intersect};
+use super::{BoolFlowState, DaDuState, MethodAnalyzer, ResolvedLocal, intersect};
 
 fn is_numeric(ty: &Type) -> bool {
     ty.as_primitive().is_some_and(PrimitiveType::is_numeric)
@@ -58,19 +58,13 @@ fn is_implicit_constant_narrowing(
     let Some(PrimitiveConstant::Int(value)) = constant else {
         return false;
     };
-    match target {
-        PrimitiveType::Byte => i8::try_from(value).is_ok(),
-        PrimitiveType::Short => i16::try_from(value).is_ok(),
-        PrimitiveType::Char => u16::try_from(value).is_ok(),
-        PrimitiveType::Boolean
-        | PrimitiveType::Int
-        | PrimitiveType::Long
-        | PrimitiveType::Float
-        | PrimitiveType::Double => false,
-    }
+    matches!(
+        target,
+        PrimitiveType::Byte | PrimitiveType::Short | PrimitiveType::Char
+    ) && fits_integral_target(target, value)
 }
 
-impl MethodAnalyzer<'_> {
+impl MethodAnalyzer<'_, '_> {
     fn eval_expr_facts(
         &self,
         exprs: &ExprArena,
@@ -328,10 +322,10 @@ impl MethodAnalyzer<'_> {
                 let (when_true, when_false) = match op {
                     LogOp::And => (
                         right_bool.when_true,
-                        intersect(short_state, &right_bool.when_false, &post_left),
+                        intersect(short_state, &right_bool.when_false, Some(&post_left)),
                     ),
                     LogOp::Or => (
-                        intersect(short_state, &right_bool.when_true, &post_left),
+                        intersect(short_state, &right_bool.when_true, Some(&post_left)),
                         right_bool.when_false,
                     ),
                 };
@@ -379,15 +373,18 @@ impl MethodAnalyzer<'_> {
                 let else_res = self.validate_expr(*else_expr, span, exprs, in_branch_ctx);
                 self.bytecode_reachable = incoming_reachable;
                 let (else_ty, else_bool) = else_res?;
-                let else_after = std::mem::take(&mut self.flow);
+                let else_after = std::mem::replace(&mut self.flow, DaDuState::entry());
 
                 if then_ty.is_boolean() && else_ty.is_boolean() {
                     let then_bool = then_bool.expect("boolean then arm must yield BoolFlowState");
                     let else_bool = else_bool.expect("boolean else arm must yield BoolFlowState");
                     let when_true =
-                        intersect(then_bool.when_true, &else_bool.when_true, &post_cond);
-                    let when_false =
-                        intersect(then_bool.when_false, &else_bool.when_false, &post_cond);
+                        intersect(then_bool.when_true, &else_bool.when_true, Some(&post_cond));
+                    let when_false = intersect(
+                        then_bool.when_false,
+                        &else_bool.when_false,
+                        Some(&post_cond),
+                    );
                     let ty: Type = PrimitiveType::Boolean.into();
                     let facts = ConditionalFacts {
                         then_conv: Conversion::new(PrimitiveType::Boolean, PrimitiveType::Boolean),
@@ -457,7 +454,7 @@ impl MethodAnalyzer<'_> {
                         then_conv: Conversion::new(t, result_prim),
                         else_conv: Conversion::new(e, result_prim),
                     };
-                    self.flow = intersect(then_after, &else_after, &post_cond);
+                    self.flow = intersect(then_after, &else_after, Some(&post_cond));
                     self.record_expr_facts(expr, exprs, &ty, DirectAttribution::Conditional(facts));
                     if self.bytecode_reachable && cond_flow == BooleanFlow::Dynamic {
                         let after_id = self.materialize_frame_locals();
@@ -478,6 +475,7 @@ impl MethodAnalyzer<'_> {
                 let source_ty = self.validate_expr_value(*value, span, exprs)?;
                 let conversion = self.require_assignable(&target_ty, &source_ty, *value, span)?;
                 self.require_blank_final_unassigned(local, span)?;
+                self.record_blank_final_assign(local, span);
                 self.mark_assigned(local);
                 let (constant, flow) = self.record_expr_facts(
                     expr,
@@ -501,6 +499,7 @@ impl MethodAnalyzer<'_> {
                 let source_ty = self.validate_expr_value(*value, span, exprs)?;
                 let facts = self.require_compound(*op, &target_ty, &source_ty, span)?;
                 self.require_blank_final_unassigned(local, span)?;
+                self.record_blank_final_assign(local, span);
                 self.mark_assigned(local);
                 let (constant, flow) = self.record_expr_facts(
                     expr,
@@ -519,6 +518,7 @@ impl MethodAnalyzer<'_> {
                 self.require_blank_final_unassigned(local, span)?;
                 let target_prim = target_ty.primitive();
                 let conversion = Conversion::new(unary_promote(target_prim), target_prim);
+                self.record_blank_final_assign(local, span);
                 self.mark_assigned(local);
                 self.record_expr_facts(
                     expr,
@@ -554,7 +554,7 @@ impl MethodAnalyzer<'_> {
             self.flow = intersect(
                 structural.when_true.clone(),
                 &structural.when_false,
-                &incoming,
+                Some(&incoming),
             );
             structural
         }

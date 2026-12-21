@@ -1,15 +1,22 @@
-use super::{Parser, is_primitive_type};
-use crate::ast::{LocalDeclarator, Stmt, StmtKind};
+use super::{
+    Parser, is_disallowed_ident, is_primitive_type, is_reserved_word, is_valid_type_ident,
+};
+use crate::ast::{
+    ForExpr, ForInit, ForStmt, LocalDecl, LocalDeclarator, Name, Stmt, StmtKind, SwitchGroup,
+    SwitchLabel,
+};
 use crate::diagnostic::{CompileResult, Diagnostic};
-use crate::lexer::TokenKind;
+use crate::lexer::{Token, TokenKind};
+use crate::span::Span;
 
 impl Parser {
-    /// A statement inside a method body or `{ ... }` block (allows local declarations).
+    /// A statement inside a method body, `{ ... }` block, or switch group (allows local declarations).
     pub(super) fn block_statement(&mut self) -> CompileResult<Stmt> {
         self.statement_inner(true)
     }
 
-    /// A single statement inside an unbraced `if`/`else` arm (forbids local declarations).
+    /// A single statement inside an unbraced `if`/`else`, loop, or labeled body
+    /// (forbids local declarations).
     fn sub_statement(&mut self) -> CompileResult<Stmt> {
         self.statement_inner(false)
     }
@@ -24,32 +31,50 @@ impl Parser {
             }
             TokenKind::LBrace => self.block()?,
             TokenKind::If => self.if_statement()?,
+            TokenKind::While => self.while_statement()?,
+            TokenKind::Do => self.do_statement()?,
+            TokenKind::For => self.for_statement()?,
+            TokenKind::Break => {
+                self.bump();
+                StmtKind::Break {
+                    label: self.optional_jump_label()?,
+                }
+            }
+            TokenKind::Continue => {
+                self.bump();
+                StmtKind::Continue {
+                    label: self.optional_jump_label()?,
+                }
+            }
+            TokenKind::Switch => self.switch_statement()?,
             kind if matches!(kind, TokenKind::Final) || is_primitive_type(kind) => {
                 if !allow_local_decl {
                     return Err(Diagnostic::parse(
                         self.span(),
-                        "a local declaration requires a braced if/else body",
+                        "a local declaration is not allowed here",
                     ));
                 }
-                self.local_decl()?
+                StmtKind::LocalDecl(self.local_decl_body()?)
+            }
+            TokenKind::Ident(name) if is_unsupported_statement_keyword(name) => {
+                if matches!(self.peek_kind(1), TokenKind::Colon | TokenKind::ColonColon) {
+                    return Err(Diagnostic::parse(
+                        self.span(),
+                        format!("`{name}` cannot be used as an identifier"),
+                    ));
+                }
+                return Err(Diagnostic::unsupported_syntax(
+                    self.span(),
+                    format!("unsupported Java statement: {name}"),
+                ));
+            }
+            TokenKind::Ident(_) if matches!(self.peek_kind(1), TokenKind::Colon) => {
+                let label = self.expect_name()?;
+                self.expect(&TokenKind::Colon)?;
+                let body = Box::new(self.sub_statement()?);
+                StmtKind::Labeled { label, body }
             }
             _ => {
-                if let TokenKind::Ident(name) = self.peek() {
-                    if is_unsupported_statement_keyword(name) {
-                        return Err(Diagnostic::unsupported_syntax(
-                            self.span(),
-                            format!("unsupported Java statement: {name}"),
-                        ));
-                    }
-                    if matches!(self.peek_kind(1), TokenKind::Colon)
-                        && !matches!(self.peek_kind(2), TokenKind::Colon)
-                    {
-                        return Err(Diagnostic::unsupported_syntax(
-                            self.span(),
-                            "unsupported Java statement: labeled statement",
-                        ));
-                    }
-                }
                 let expr = self.expression()?;
                 self.expect(&TokenKind::Semicolon)?;
                 StmtKind::Expr(expr)
@@ -89,8 +114,224 @@ impl Parser {
         })
     }
 
+    // `while (cond) <body>`
+    fn while_statement(&mut self) -> CompileResult<StmtKind> {
+        self.expect(&TokenKind::While)?;
+        self.expect(&TokenKind::LParen)?;
+        let cond = self.expression()?;
+        self.expect(&TokenKind::RParen)?;
+        let body = Box::new(self.sub_statement()?);
+        Ok(StmtKind::While { cond, body })
+    }
+
+    // `do <body> while (cond);`
+    fn do_statement(&mut self) -> CompileResult<StmtKind> {
+        self.expect(&TokenKind::Do)?;
+        let body = Box::new(self.sub_statement()?);
+        let cond_line = self.line();
+        self.expect(&TokenKind::While)?;
+        self.expect(&TokenKind::LParen)?;
+        let cond = self.expression()?;
+        self.expect(&TokenKind::RParen)?;
+        self.expect(&TokenKind::Semicolon)?;
+        Ok(StmtKind::Do {
+            body,
+            cond,
+            cond_line,
+        })
+    }
+
+    // `for (<for_init>; [<cond>]; [<update>]) <body>`
+    fn for_statement(&mut self) -> CompileResult<StmtKind> {
+        let for_span = self.span();
+        self.expect(&TokenKind::For)?;
+        self.expect(&TokenKind::LParen)?;
+        if self.is_enhanced_for_header() {
+            return Err(Diagnostic::unsupported_syntax(
+                for_span,
+                "enhanced for statement is unsupported",
+            ));
+        }
+
+        let init = match self.peek() {
+            TokenKind::Semicolon => {
+                self.bump();
+                ForInit::None
+            }
+            kind if matches!(kind, TokenKind::Final) || is_primitive_type(kind) => {
+                ForInit::LocalDecl(self.local_decl_body()?)
+            }
+            _ => {
+                let mut exprs = vec![self.for_expr()?];
+                while matches!(self.peek(), TokenKind::Comma) {
+                    self.bump();
+                    exprs.push(self.for_expr()?);
+                }
+                self.expect(&TokenKind::Semicolon)?;
+                ForInit::Exprs(exprs)
+            }
+        };
+
+        let cond = if matches!(self.peek(), TokenKind::Semicolon) {
+            self.bump();
+            None
+        } else {
+            let expr = self.for_expr()?;
+            self.expect(&TokenKind::Semicolon)?;
+            Some(expr)
+        };
+
+        let mut update = Vec::new();
+        if !matches!(self.peek(), TokenKind::RParen) {
+            update.push(self.for_expr()?);
+            while matches!(self.peek(), TokenKind::Comma) {
+                self.bump();
+                update.push(self.for_expr()?);
+            }
+        }
+        self.expect(&TokenKind::RParen)?;
+        let body = Box::new(self.sub_statement()?);
+        Ok(StmtKind::For(Box::new(ForStmt {
+            init,
+            cond,
+            update,
+            body,
+        })))
+    }
+
+    fn for_expr(&mut self) -> CompileResult<ForExpr> {
+        let line = self.line();
+        let start = self.span();
+        let expr = self.expression()?;
+        let span = start.join(self.previous_span());
+        Ok(ForExpr { expr, line, span })
+    }
+
+    // `[<label>];` after `break` or `continue`
+    fn optional_jump_label(&mut self) -> CompileResult<Option<Name>> {
+        let label = if matches!(self.peek(), TokenKind::Semicolon) {
+            None
+        } else {
+            Some(self.expect_name()?)
+        };
+        self.expect(&TokenKind::Semicolon)?;
+        Ok(label)
+    }
+
+    // `switch (selector) { <switch_group>* }`
+    fn switch_statement(&mut self) -> CompileResult<StmtKind> {
+        self.expect(&TokenKind::Switch)?;
+        self.expect(&TokenKind::LParen)?;
+        let selector = self.expression()?;
+        self.expect(&TokenKind::RParen)?;
+        self.expect(&TokenKind::LBrace)?;
+
+        let mut groups = Vec::new();
+        while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
+            let mut labels = Vec::new();
+            while matches!(self.peek(), TokenKind::Case | TokenKind::Default) {
+                let allow_arrow = groups.is_empty() && labels.is_empty();
+                let label_start = self.span();
+                if matches!(self.peek(), TokenKind::Case) {
+                    self.bump();
+                    if self.is_switch_pattern_label(allow_arrow) {
+                        return Err(Diagnostic::unsupported_syntax(
+                            label_start,
+                            "switch pattern label is unsupported",
+                        ));
+                    }
+                    if self.is_switch_null_label(allow_arrow) {
+                        return Err(Diagnostic::unsupported_syntax(
+                            label_start,
+                            "switch null label is unsupported",
+                        ));
+                    }
+                    let expr = self.conditional()?;
+                    match self.peek() {
+                        TokenKind::Colon => {
+                            self.bump();
+                            let span = label_start.join(self.previous_span());
+                            labels.push(SwitchLabel::Case { expr, span });
+                        }
+                        TokenKind::Arrow if allow_arrow => {
+                            return Err(Diagnostic::unsupported_syntax(
+                                self.span(),
+                                "switch arrow rule is unsupported",
+                            ));
+                        }
+                        TokenKind::Comma => {
+                            let comma_span = self.span();
+                            while matches!(self.peek(), TokenKind::Comma) {
+                                self.bump();
+                                let _ = self.conditional()?;
+                            }
+                            if matches!(self.peek(), TokenKind::Colon)
+                                || (allow_arrow && matches!(self.peek(), TokenKind::Arrow))
+                            {
+                                return Err(Diagnostic::unsupported_syntax(
+                                    comma_span,
+                                    "comma-separated switch case label is unsupported",
+                                ));
+                            }
+                            return Err(Diagnostic::parse(
+                                self.span(),
+                                format!("expected Colon, found {:?}", self.peek()),
+                            ));
+                        }
+                        other => {
+                            return Err(Diagnostic::parse(
+                                self.span(),
+                                format!("expected Colon, found {:?}", other),
+                            ));
+                        }
+                    }
+                } else {
+                    self.bump(); // default
+                    match self.peek() {
+                        TokenKind::Colon => {
+                            self.bump();
+                            let span = label_start.join(self.previous_span());
+                            labels.push(SwitchLabel::Default { span });
+                        }
+                        TokenKind::Arrow if allow_arrow => {
+                            return Err(Diagnostic::unsupported_syntax(
+                                self.span(),
+                                "switch arrow rule is unsupported",
+                            ));
+                        }
+                        other => {
+                            return Err(Diagnostic::parse(
+                                self.span(),
+                                format!("expected Colon, found {:?}", other),
+                            ));
+                        }
+                    }
+                }
+            }
+            if labels.is_empty() {
+                return Err(Diagnostic::parse(
+                    self.span(),
+                    format!(
+                        "expected 'case', 'default', or '}}', found {:?}",
+                        self.peek()
+                    ),
+                ));
+            }
+            let mut stmts = Vec::new();
+            while !matches!(
+                self.peek(),
+                TokenKind::Case | TokenKind::Default | TokenKind::RBrace | TokenKind::Eof
+            ) {
+                stmts.push(self.block_statement()?);
+            }
+            groups.push(SwitchGroup { labels, stmts });
+        }
+        self.expect(&TokenKind::RBrace)?;
+        Ok(StmtKind::Switch { selector, groups })
+    }
+
     // `[final] <ty> name [= init], ...;`
-    fn local_decl(&mut self) -> CompileResult<StmtKind> {
+    fn local_decl_body(&mut self) -> CompileResult<LocalDecl> {
         let is_final = if matches!(self.peek(), TokenKind::Final) {
             self.bump();
             true
@@ -99,26 +340,37 @@ impl Parser {
         };
         let ty = self.primitive_type()?;
         let mut declarators = Vec::new();
+        let mut unnamed_span: Option<Span> = None;
         loop {
-            let line = self.line();
-            let name = self.expect_name()?;
-            let init = if matches!(self.peek(), TokenKind::Assign) {
-                self.bump();
-                Some(self.expression()?)
+            if matches!(self.peek(), TokenKind::Ident(s) if s == "_")
+                && matches!(self.peek_kind(1), TokenKind::Assign)
+            {
+                let span = self.span();
+                unnamed_span.get_or_insert(span);
+                self.bump(); // _
+                self.bump(); // =
+                let _ = self.expression()?;
             } else {
-                None
-            };
-            let span = if init.is_some() {
-                name.span.join(self.previous_span())
-            } else {
-                name.span
-            };
-            declarators.push(LocalDeclarator {
-                span,
-                line,
-                name,
-                init,
-            });
+                let line = self.line();
+                let name = self.expect_name()?;
+                let init = if matches!(self.peek(), TokenKind::Assign) {
+                    self.bump();
+                    Some(self.expression()?)
+                } else {
+                    None
+                };
+                let span = if init.is_some() {
+                    name.span.join(self.previous_span())
+                } else {
+                    name.span
+                };
+                declarators.push(LocalDeclarator {
+                    span,
+                    line,
+                    name,
+                    init,
+                });
+            }
             if matches!(self.peek(), TokenKind::Comma) {
                 self.bump();
             } else {
@@ -126,27 +378,345 @@ impl Parser {
             }
         }
         self.expect(&TokenKind::Semicolon)?;
-        Ok(StmtKind::LocalDecl {
+        if let Some(span) = unnamed_span {
+            return Err(Diagnostic::unsupported_syntax(
+                span,
+                "unnamed local variable (_) is unsupported",
+            ));
+        }
+        Ok(LocalDecl {
             is_final,
             ty,
             declarators,
         })
     }
+
+    fn is_enhanced_for_header(&self) -> bool {
+        TypeLookahead::new(&self.tokens, self.pos).match_enhanced_for_header()
+    }
+
+    fn is_switch_pattern_label(&self, allow_arrow: bool) -> bool {
+        TypeLookahead::new(&self.tokens, self.pos).match_switch_pattern_label(allow_arrow)
+    }
+
+    fn is_switch_null_label(&self, allow_arrow: bool) -> bool {
+        if !matches!(self.peek(), TokenKind::Ident(s) if s == "null") {
+            return false;
+        }
+        match self.peek_kind(1) {
+            TokenKind::Colon => true,
+            TokenKind::Arrow => allow_arrow,
+            TokenKind::Comma => {
+                matches!(self.peek_kind(2), TokenKind::Default)
+                    && (matches!(self.peek_kind(3), TokenKind::Colon)
+                        || (allow_arrow && matches!(self.peek_kind(3), TokenKind::Arrow)))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Linear-time, zero-allocation single-pass lookahead cursor shared by enhanced `for`
+/// header detection and Java 25 `switch` pattern label detection.
+struct TypeLookahead<'a> {
+    tokens: &'a [Token],
+    pos: usize,
+    /// Remaining virtual `>` tokens split out of `>>` or `>>>` while closing
+    /// nested generic `TypeArguments`. While non-zero, `peek()` returns `None`
+    /// so over-closing shifts fail immediately when a non-`>` token is expected.
+    pending_gt: u8,
+}
+
+impl<'a> TypeLookahead<'a> {
+    fn new(tokens: &'a [Token], pos: usize) -> Self {
+        Self {
+            tokens,
+            pos,
+            pending_gt: 0,
+        }
+    }
+
+    fn peek(&self) -> Option<&'a TokenKind> {
+        if self.pending_gt > 0 {
+            return None;
+        }
+        self.tokens.get(self.pos).map(|t| &t.kind)
+    }
+
+    fn peek_next_raw(&self) -> Option<&'a TokenKind> {
+        debug_assert_eq!(self.pending_gt, 0);
+        self.tokens.get(self.pos + 1).map(|t| &t.kind)
+    }
+
+    fn bump(&mut self) {
+        debug_assert_eq!(self.pending_gt, 0);
+        if self.pos < self.tokens.len() && !matches!(self.tokens[self.pos].kind, TokenKind::Eof) {
+            self.pos += 1;
+        }
+    }
+
+    fn consume_gt(&mut self) -> bool {
+        if self.pending_gt > 0 {
+            self.pending_gt -= 1;
+            return true;
+        }
+        match self.tokens.get(self.pos).map(|t| &t.kind) {
+            Some(TokenKind::Gt) => {
+                self.pos += 1;
+                true
+            }
+            Some(TokenKind::Shr) => {
+                self.pos += 1;
+                self.pending_gt = 1;
+                true
+            }
+            Some(TokenKind::UShr) => {
+                self.pos += 1;
+                self.pending_gt = 2;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn match_array_dims(&mut self) -> Option<usize> {
+        let mut dims = 0;
+        while matches!(self.peek(), Some(TokenKind::LBracket)) {
+            self.bump();
+            if !matches!(self.peek(), Some(TokenKind::RBracket)) {
+                return None;
+            }
+            self.bump();
+            dims += 1;
+        }
+        Some(dims)
+    }
+
+    fn match_class_type(&mut self) -> bool {
+        let mut saw_type_args = false;
+        let mut last_seg_valid_type;
+        loop {
+            let Some(TokenKind::Ident(seg)) = self.peek() else {
+                return false;
+            };
+            let valid_type = is_valid_type_ident(seg);
+            if saw_type_args {
+                if !valid_type {
+                    return false;
+                }
+            } else if is_disallowed_ident(seg) {
+                return false;
+            }
+            self.bump();
+            if matches!(self.peek(), Some(TokenKind::Lt)) {
+                if !valid_type || !self.match_type_arguments() {
+                    return false;
+                }
+                saw_type_args = true;
+            }
+            last_seg_valid_type = valid_type;
+            if matches!(self.peek(), Some(TokenKind::Dot)) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        last_seg_valid_type
+    }
+
+    fn match_type_arguments(&mut self) -> bool {
+        debug_assert!(matches!(self.peek(), Some(TokenKind::Lt)));
+        self.bump();
+        if !self.match_type_argument() {
+            return false;
+        }
+        while matches!(self.peek(), Some(TokenKind::Comma)) {
+            self.bump();
+            if !self.match_type_argument() {
+                return false;
+            }
+        }
+        self.consume_gt()
+    }
+
+    fn match_type_argument(&mut self) -> bool {
+        if matches!(self.peek(), Some(TokenKind::Question)) {
+            self.bump();
+            if matches!(self.peek(), Some(TokenKind::Ident(s)) if s == "extends" || s == "super") {
+                self.bump();
+                return self.match_reference_type();
+            }
+            return true;
+        }
+        self.match_reference_type()
+    }
+
+    fn match_reference_type(&mut self) -> bool {
+        if self.peek().is_some_and(is_primitive_type) {
+            self.bump();
+            return self.match_array_dims().is_some_and(|dims| dims >= 1);
+        }
+        if !self.match_class_type() {
+            return false;
+        }
+        self.match_array_dims().is_some()
+    }
+
+    fn consume_var_ident(&mut self) -> Option<bool> {
+        let TokenKind::Ident(var) = self.peek()? else {
+            return None;
+        };
+        if is_reserved_word(var) {
+            return None;
+        }
+        let is_unnamed = var == "_";
+        self.bump();
+        Some(is_unnamed)
+    }
+
+    fn match_enhanced_for_header(&mut self) -> bool {
+        if matches!(self.peek(), Some(TokenKind::Final)) {
+            self.bump();
+        }
+        if matches!(self.peek(), Some(TokenKind::Ident(s)) if s == "var")
+            && !matches!(self.peek_next_raw(), Some(TokenKind::Dot))
+        {
+            self.bump();
+            return self.consume_var_ident().is_some()
+                && matches!(self.peek(), Some(TokenKind::Colon));
+        }
+        if self.peek().is_some_and(is_primitive_type) {
+            self.bump();
+        } else if !self.match_class_type() {
+            return false;
+        }
+        if self.match_array_dims().is_none() {
+            return false;
+        }
+        let Some(is_unnamed) = self.consume_var_ident() else {
+            return false;
+        };
+        let Some(trailing_dims) = self.match_array_dims() else {
+            return false;
+        };
+        if is_unnamed && trailing_dims > 0 {
+            return false;
+        }
+        matches!(self.peek(), Some(TokenKind::Colon))
+    }
+
+    fn match_switch_pattern_label(&mut self, allow_arrow: bool) -> bool {
+        if !self.match_pattern(PatternContext::Case) {
+            return false;
+        }
+        while matches!(self.peek(), Some(TokenKind::Comma)) {
+            self.bump();
+            if !self.match_pattern(PatternContext::Case) {
+                return false;
+            }
+        }
+        match self.peek() {
+            Some(TokenKind::Colon) => true,
+            Some(TokenKind::Arrow) => allow_arrow,
+            Some(TokenKind::Ident(s)) if s == "when" => {
+                self.bump();
+                self.peek().is_some_and(can_start_java_expr)
+            }
+            _ => false,
+        }
+    }
+
+    fn match_record_pattern_args(&mut self) -> bool {
+        debug_assert!(matches!(self.peek(), Some(TokenKind::LParen)));
+        self.bump();
+        if matches!(self.peek(), Some(TokenKind::RParen)) {
+            self.bump();
+            return true;
+        }
+        if !self.match_pattern(PatternContext::Component) {
+            return false;
+        }
+        while matches!(self.peek(), Some(TokenKind::Comma)) {
+            self.bump();
+            if !self.match_pattern(PatternContext::Component) {
+                return false;
+            }
+        }
+        if !matches!(self.peek(), Some(TokenKind::RParen)) {
+            return false;
+        }
+        self.bump();
+        true
+    }
+
+    fn match_pattern(&mut self, context: PatternContext) -> bool {
+        if context == PatternContext::Component
+            && matches!(self.peek(), Some(TokenKind::Ident(s)) if s == "_")
+        {
+            self.bump();
+            return true;
+        }
+        let has_final = if matches!(self.peek(), Some(TokenKind::Final)) {
+            self.bump();
+            true
+        } else {
+            false
+        };
+        if context == PatternContext::Component
+            && matches!(self.peek(), Some(TokenKind::Ident(s)) if s == "var")
+            && !matches!(self.peek_next_raw(), Some(TokenKind::Dot))
+        {
+            self.bump();
+            return self.consume_var_ident().is_some();
+        }
+        if self.peek().is_some_and(is_primitive_type) {
+            self.bump();
+            let min_dims = usize::from(context == PatternContext::Case);
+            return self.match_array_dims().is_some_and(|dims| dims >= min_dims)
+                && self.consume_var_ident().is_some();
+        }
+        if !self.match_class_type() {
+            return false;
+        }
+        if !has_final && matches!(self.peek(), Some(TokenKind::LParen)) {
+            return self.match_record_pattern_args();
+        }
+        self.match_array_dims().is_some() && self.consume_var_ident().is_some()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PatternContext {
+    Case,
+    Component,
+}
+
+/// Closed JLS 25 expression first-set used to confirm a guarded `when` prefix
+/// starts a plausible expression rather than an empty or malformed terminator.
+fn can_start_java_expr(tok: &TokenKind) -> bool {
+    matches!(
+        tok,
+        TokenKind::True
+            | TokenKind::False
+            | TokenKind::IntLit(_)
+            | TokenKind::LongLit(_)
+            | TokenKind::FloatLit(_)
+            | TokenKind::DoubleLit(_)
+            | TokenKind::CharLit(_)
+            | TokenKind::StringLit(_)
+            | TokenKind::LParen
+            | TokenKind::Plus
+            | TokenKind::Minus
+            | TokenKind::Tilde
+            | TokenKind::Bang
+            | TokenKind::PlusPlus
+            | TokenKind::MinusMinus
+            | TokenKind::Switch
+            | TokenKind::Void
+    ) || is_primitive_type(tok)
+        || matches!(tok, TokenKind::Ident(s) if !is_disallowed_ident(s) || matches!(s.as_str(), "new" | "this" | "super" | "null"))
 }
 
 fn is_unsupported_statement_keyword(name: &str) -> bool {
-    matches!(
-        name,
-        "while"
-            | "for"
-            | "do"
-            | "switch"
-            | "return"
-            | "throw"
-            | "try"
-            | "synchronized"
-            | "assert"
-            | "break"
-            | "continue"
-    )
+    matches!(name, "return" | "throw" | "try" | "synchronized" | "assert")
 }

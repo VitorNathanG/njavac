@@ -17,7 +17,14 @@ impl Lexer<'_> {
             b',' => TokenKind::Comma,
             b'.' => TokenKind::Dot,
             b'?' => TokenKind::Question,
-            b':' => TokenKind::Colon,
+            b':' => {
+                if self.peek() == Some(b':') {
+                    self.bump();
+                    TokenKind::ColonColon
+                } else {
+                    TokenKind::Colon
+                }
+            }
             b'~' => TokenKind::Tilde,
             b'!' => self.if_eq(TokenKind::NotEq, TokenKind::Bang),
             b'=' => self.if_eq(TokenKind::EqEq, TokenKind::Assign),
@@ -27,12 +34,21 @@ impl Lexer<'_> {
                 TokenKind::PlusEq,
                 TokenKind::Plus,
             ),
-            b'-' => self.if_eq2(
-                b'-',
-                TokenKind::MinusMinus,
-                TokenKind::MinusEq,
-                TokenKind::Minus,
-            ),
+            b'-' => match self.peek() {
+                Some(b'-') => {
+                    self.bump();
+                    TokenKind::MinusMinus
+                }
+                Some(b'=') => {
+                    self.bump();
+                    TokenKind::MinusEq
+                }
+                Some(b'>') => {
+                    self.bump();
+                    TokenKind::Arrow
+                }
+                _ => TokenKind::Minus,
+            },
             b'*' => self.if_eq(TokenKind::StarEq, TokenKind::Star),
             b'/' => self.if_eq(TokenKind::SlashEq, TokenKind::Slash),
             b'%' => self.if_eq(TokenKind::PercentEq, TokenKind::Percent),
@@ -72,7 +88,7 @@ impl Lexer<'_> {
         }
     }
 
-    /// For `+`/`-`/`&`/`|`: the doubled form (`++`/`--`/`&&`/`||`), the `op=`
+    /// For `+`/`&`/`|`: the doubled form (`++`/`&&`/`||`), the `op=`
     /// compound form, else the single operator. Longest-match: doubled first.
     fn if_eq2(
         &mut self,

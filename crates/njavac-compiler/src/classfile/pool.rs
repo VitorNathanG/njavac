@@ -305,6 +305,13 @@ mod tests {
             })
         }
 
+        pub(crate) fn contains_integer(&self, value: i32) -> bool {
+            let bits = value as u32;
+            self.entries
+                .values()
+                .any(|entry| matches!(entry, DecodedEntry::Integer(v) if *v == bits))
+        }
+
         pub(crate) fn get(&self, slot: u16) -> &DecodedEntry {
             self.entries
                 .get(&slot)

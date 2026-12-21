@@ -1,4 +1,4 @@
-use crate::ast::{CmpOp, ExprId, ExprKind, LogOp, Stmt, StmtKind, UnaryOp};
+use crate::ast::{CmpOp, ExprId, ExprKind, ForInit, LogOp, Stmt, StmtKind, UnaryOp};
 use crate::diagnostic::CompileResult;
 use crate::sema::{Analysis, BooleanFlow, PrimitiveConstant};
 use crate::span::Span;
@@ -9,7 +9,7 @@ use super::super::ops::*;
 use super::super::stack::StackTy;
 use super::Gen;
 
-impl Gen<'_> {
+impl<'m> Gen<'_, 'm> {
     /// Lower an `if` statement directly to conditional branches and target
     /// labels. A code-free condition emits only the taken arm with no condition
     /// line and no branch. A statically decided runtime condition (such as
@@ -21,8 +21,8 @@ impl Gen<'_> {
         stmt_span: Span,
         line: u32,
         cond: ExprId,
-        then_stmt: &Stmt,
-        else_stmt: Option<&Stmt>,
+        then_stmt: &'m Stmt,
+        else_stmt: Option<&'m Stmt>,
     ) -> CompileResult<()> {
         let flow = self.analysis.boolean_flow(cond);
         if let Some(taken) = flow.code_free() {
@@ -50,27 +50,30 @@ impl Gen<'_> {
             BooleanFlow::Dynamic => {
                 if let Some(els) = else_stmt.filter(|arm| stmt_emits_code(arm, self.analysis)) {
                     let else_label = self.new_label();
-                    let end_label = self.new_label();
                     self.gen_branch(cond, Some(else_label), false)
                         .map_err(|err| err.into_diagnostic(stmt_span))?;
                     self.gen_stmt(then_stmt)?;
-                    self.emit_goto(end_label)
-                        .map_err(|err| err.into_diagnostic(stmt_span))?;
+                    let then_end = self.codegen_reachable;
+                    let end_label = then_end.then(|| self.new_label());
+                    if let Some(el) = end_label {
+                        self.emit_goto(el)
+                            .map_err(|err| err.into_diagnostic(stmt_span))?;
+                    }
+                    self.codegen_reachable = true;
                     self.place_label_with_frame(else_label, self.analysis.expr_when_false(cond));
                     self.gen_stmt(els)?;
-                    self.place_label_with_frame(
-                        end_label,
-                        self.info.if_exit_frame_locals(stmt_span),
-                    );
+                    let else_end = self.codegen_reachable;
+                    if let Some(el) = end_label {
+                        self.place_label_with_frame(el, self.info.exit_frame(stmt_span));
+                    }
+                    self.codegen_reachable = then_end || else_end;
                 } else {
                     let end_label = self.new_label();
                     self.gen_branch(cond, Some(end_label), false)
                         .map_err(|err| err.into_diagnostic(stmt_span))?;
                     self.gen_stmt(then_stmt)?;
-                    self.place_label_with_frame(
-                        end_label,
-                        self.info.if_exit_frame_locals(stmt_span),
-                    );
+                    self.place_label_with_frame(end_label, self.info.exit_frame(stmt_span));
+                    self.codegen_reachable = true;
                 }
             }
             BooleanFlow::CodeFree(_) => unreachable!("handled above"),
@@ -290,6 +293,14 @@ impl Gen<'_> {
     }
 }
 
+fn for_init_emits_code(init: &ForInit) -> bool {
+    match init {
+        ForInit::None => false,
+        ForInit::LocalDecl(decl) => decl.declarators.iter().any(|item| item.init.is_some()),
+        ForInit::Exprs(exprs) => !exprs.is_empty(),
+    }
+}
+
 /// Whether lowering `stmt` emits at least one bytecode instruction. Used to
 /// omit trailing `goto` jumps around empty or dead `else` arms while keeping
 /// runtime side-effecting conditions such as `else { if ((1 / 0 == 0) && false) {} }`.
@@ -297,9 +308,7 @@ fn stmt_emits_code(stmt: &Stmt, analysis: &Analysis) -> bool {
     match &stmt.kind {
         StmtKind::Empty => false,
         StmtKind::Block(stmts) => stmts.iter().any(|inner| stmt_emits_code(inner, analysis)),
-        StmtKind::LocalDecl { declarators, .. } => {
-            declarators.iter().any(|decl| decl.init.is_some())
-        }
+        StmtKind::LocalDecl(decl) => decl.declarators.iter().any(|item| item.init.is_some()),
         StmtKind::If {
             cond,
             then_branch,
@@ -311,6 +320,22 @@ fn stmt_emits_code(stmt: &Stmt, analysis: &Analysis) -> bool {
                 .is_some_and(|arm| stmt_emits_code(arm, analysis)),
             None => true,
         },
-        StmtKind::Expr(_) => true,
+        StmtKind::Expr(_)
+        | StmtKind::Break { .. }
+        | StmtKind::Continue { .. }
+        | StmtKind::Switch { .. } => true,
+        StmtKind::Labeled { body, .. } => stmt_emits_code(body, analysis),
+        StmtKind::While { cond, .. } => analysis.boolean_flow(*cond).code_free() != Some(false),
+        StmtKind::Do { body, cond, .. } => {
+            analysis.boolean_flow(*cond).code_free() != Some(false)
+                || stmt_emits_code(body, analysis)
+        }
+        StmtKind::For(for_stmt) => {
+            for_init_emits_code(&for_stmt.init)
+                || for_stmt
+                    .cond
+                    .as_ref()
+                    .is_none_or(|c| analysis.boolean_flow(c.expr).code_free() != Some(false))
+        }
     }
 }

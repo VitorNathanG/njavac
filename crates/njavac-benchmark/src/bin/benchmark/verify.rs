@@ -374,7 +374,11 @@ mod tests {
         let scripts = root.path().join("bin");
         std::fs::create_dir_all(&scripts).unwrap();
 
-        let failing = fake_javac(&scripts, "fail-javac", "echo sentinel-err >&2; exit 3");
+        let failing = fake_javac(
+            &scripts,
+            "fail-javac",
+            "printf 'a' > \"$2/Probe.class\"; echo sentinel-err >&2; exit 3",
+        );
         let err = compile_javac_isolated(
             failing.to_str().unwrap(),
             root.path(),

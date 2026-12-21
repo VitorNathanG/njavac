@@ -1,4 +1,4 @@
-use super::{Parser, is_primitive_type};
+use super::{Parser, is_disallowed_ident, is_primitive_type};
 use crate::ast::{
     BinOp, CallArgs, CmpOp, ExprId, ExprKind, LogOp, Name, UnaryOp, UpdateForm, UpdateOp,
 };
@@ -27,7 +27,7 @@ impl Parser {
     }
 
     // conditional -> expression_bp(0) ( '?' expression ':' conditional )?
-    fn conditional(&mut self) -> CompileResult<ExprId> {
+    pub(super) fn conditional(&mut self) -> CompileResult<ExprId> {
         let cond = self.expression_bp(0)?;
         if matches!(self.peek(), TokenKind::Question) {
             self.bump();
@@ -190,10 +190,24 @@ impl Parser {
                 self.expect(&TokenKind::RParen)?;
                 self.expr(ExprKind::Paren(inner))
             }
-            TokenKind::Ident(name) => self.name_or_call(Name {
-                text: name,
-                span: token.span,
-            })?,
+            TokenKind::Switch if matches!(self.peek(), TokenKind::LParen) => {
+                return Err(Diagnostic::unsupported_syntax(
+                    token.span,
+                    "switch expression is unsupported",
+                ));
+            }
+            TokenKind::Ident(name) => {
+                if is_disallowed_ident(&name) {
+                    return Err(Diagnostic::parse(
+                        token.span,
+                        format!("unexpected keyword in expression: `{name}`"),
+                    ));
+                }
+                self.name_or_call(Name {
+                    text: name,
+                    span: token.span,
+                })?
+            }
             other => {
                 return Err(Diagnostic::parse(
                     token.span,

@@ -92,16 +92,22 @@ pub(super) fn gen_method(
         info,
         exprs,
         emitter: Emitter::new(),
+        control_stack: Vec::new(),
+        codegen_reachable: true,
     };
 
     for stmt in &method.body {
         g.gen_stmt(stmt)?;
     }
+    debug_assert!(g.control_stack.is_empty());
 
-    // Every void method ends with an appended `return`, mapped to the closing brace.
-    g.mark_line(method.close_line);
-    g.emit_op(RETURN)
-        .map_err(|err| err.into_diagnostic(method.name_span))?;
+    // Emit the trailing `return` mapped to the closing brace only when method
+    // fallthrough is bytecode-reachable; diverging bodies omit unreachable tails.
+    if g.codegen_reachable {
+        g.mark_line(method.close_line);
+        g.emit_op(RETURN)
+            .map_err(|err| err.into_diagnostic(method.name_span))?;
+    }
     let assembled = g
         .emitter
         .finish(info.frame_locals_table(), info.entry_frame_locals_id())
@@ -132,18 +138,41 @@ fn descriptor_of(method: &Method) -> String {
     d
 }
 
+enum ContinueTarget {
+    Unreachable,
+    Direct(Label),
+    Lazy(Option<Label>),
+}
+
+enum ControlLabels<'m> {
+    Labeled {
+        name: &'m str,
+        break_label: Option<Label>,
+    },
+    Loop {
+        immediate_label: Option<&'m str>,
+        continue_target: ContinueTarget,
+        break_label: Option<Label>,
+    },
+    Switch {
+        break_label: Option<Label>,
+    },
+}
+
 /// Per-method lowering state. The emitter owns the ordered computational operand
 /// stack and its verifier projection; lowering passes explicit per-target
 /// `FrameLocalsId` snapshots from `Analysis` and `MethodInfo`.
-struct Gen<'a> {
+struct Gen<'a, 'm> {
     cp: &'a mut ConstantPool,
     analysis: &'a Analysis,
     info: &'a MethodInfo,
     exprs: &'a ExprArena,
     emitter: Emitter,
+    control_stack: Vec<ControlLabels<'m>>,
+    codegen_reachable: bool,
 }
 
-impl<'a> Gen<'a> {
+impl<'m> Gen<'_, 'm> {
     /// Replace the pending `LineNumberTable` line for the next emitted
     /// instruction; lines above 65,535 clear the pending line.
     fn mark_line(&mut self, line: u32) {
@@ -181,5 +210,72 @@ impl<'a> Gen<'a> {
     ) -> Result<(), CodegenError> {
         self.emitter.emit_cond_branch(opcode, label, locals)?;
         Ok(())
+    }
+
+    fn resolve_break_label(&mut self, label: Option<&str>) -> Label {
+        let target_idx = match label {
+            None => self
+                .control_stack
+                .iter()
+                .rposition(|entry| {
+                    matches!(
+                        entry,
+                        ControlLabels::Loop { .. } | ControlLabels::Switch { .. }
+                    )
+                })
+                .expect("validated unlabeled break lost its enclosing loop or switch"),
+            Some(target_name) => self
+                .control_stack
+                .iter()
+                .rposition(|entry| {
+                    matches!(entry, ControlLabels::Labeled { name, .. } if *name == target_name)
+                })
+                .expect("validated labeled break lost its enclosing label"),
+        };
+        match &mut self.control_stack[target_idx] {
+            ControlLabels::Labeled { break_label, .. }
+            | ControlLabels::Loop { break_label, .. }
+            | ControlLabels::Switch { break_label } => {
+                *break_label.get_or_insert_with(|| self.emitter.new_label())
+            }
+        }
+    }
+
+    fn resolve_continue_label(&mut self, label: Option<&str>) -> Label {
+        let target_idx = match label {
+            None => self
+                .control_stack
+                .iter()
+                .rposition(|entry| matches!(entry, ControlLabels::Loop { .. }))
+                .expect("validated unlabeled continue lost its enclosing loop"),
+            Some(target_name) => self
+                .control_stack
+                .iter()
+                .rposition(|entry| {
+                    matches!(
+                        entry,
+                        ControlLabels::Loop {
+                            immediate_label: Some(name),
+                            ..
+                        } if *name == target_name
+                    )
+                })
+                .expect("validated labeled continue lost its enclosing loop"),
+        };
+        match &mut self.control_stack[target_idx] {
+            ControlLabels::Loop {
+                continue_target: ContinueTarget::Direct(lbl),
+                ..
+            } => *lbl,
+            ControlLabels::Loop {
+                continue_target: ContinueTarget::Lazy(slot),
+                ..
+            } => *slot.get_or_insert_with(|| self.emitter.new_label()),
+            ControlLabels::Loop {
+                continue_target: ContinueTarget::Unreachable,
+                ..
+            } => panic!("reachable continue targeted an unreachable loop header"),
+            _ => unreachable!(),
+        }
     }
 }

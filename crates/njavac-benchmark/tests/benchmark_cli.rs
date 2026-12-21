@@ -91,12 +91,13 @@ fn printf_octal(bytes: &[u8]) -> String {
     escaped
 }
 
-fn fake_java_observer(
+fn fake_java_observer_capturing(
     directory: &Path,
     name: &str,
     expected_observer: &Path,
     ref_obs: &[u8],
     cand_obs: &[u8],
+    capture: Option<&Path>,
 ) -> PathBuf {
     let mut response = Vec::with_capacity(ref_obs.len() + cand_obs.len());
     response.extend_from_slice(ref_obs);
@@ -104,14 +105,36 @@ fn fake_java_observer(
     let ready = printf_octal(&READY_BYTES);
     let pair = printf_octal(&response);
     let canonical_observer = std::fs::canonicalize(expected_observer).unwrap();
+    let io_body = match capture {
+        Some(path) => {
+            let quoted = quote(path);
+            format!("dd bs=1 count=1 of={quoted} 2>/dev/null\nprintf '{pair}'\ncat >> {quoted}")
+        }
+        None => format!("dd bs=1 count=1 >/dev/null 2>&1\nprintf '{pair}'\ncat >/dev/null"),
+    };
     script(
         directory,
         name,
         &format!(
-            "if [ \"$1\" != \"-Xverify:all\" ] || [ \"$2\" != {} ]; then exit 99; fi\nprintf '{ready}'\ndd bs=1 count=1 >/dev/null 2>&1\nprintf '{pair}'\ncat >/dev/null",
+            "if [ \"$1\" != \"-Xverify:all\" ] || [ \"$2\" != {} ]; then exit 99; fi\nprintf '{ready}'\n{io_body}",
             quote(&canonical_observer)
         ),
     )
+}
+
+fn fake_java_observer(
+    directory: &Path,
+    name: &str,
+    expected_observer: &Path,
+    ref_obs: &[u8],
+    cand_obs: &[u8],
+) -> PathBuf {
+    fake_java_observer_capturing(directory, name, expected_observer, ref_obs, cand_obs, None)
+}
+
+fn encode_frame(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
+    out.extend_from_slice(bytes);
 }
 
 fn run_live(
@@ -146,20 +169,32 @@ fn run_live(
 #[test]
 fn live_focused_correctness_produces_no_report() {
     let (directory, source, class_file, observer) = prepare("focused-live");
-    let compiler = copy_compiler(&directory, "matching", &class_file);
+    let ref_bytes = std::fs::read(&class_file).unwrap();
+    let cand_bytes = njavac::compile(
+        "public class Empty { public static void main(String[] args) { int k = 1; } }\n",
+        "Empty.java",
+    )
+    .unwrap();
+    assert_ne!(ref_bytes, cand_bytes);
+    let cand_file = directory.join("EmptyCand.class");
+    std::fs::write(&cand_file, &cand_bytes).unwrap();
+    let javac = copy_compiler(&directory, "ref-compiler", &class_file);
+    let njavac = copy_compiler(&directory, "cand-compiler", &cand_file);
+    let capture = directory.join("observer-request.bin");
     let returned = encode_observation(0, "");
-    let java = fake_java_observer(
+    let java = fake_java_observer_capturing(
         &directory,
         "fake-java-pass",
         &observer,
         &returned,
         &returned,
+        Some(&capture),
     );
     let output = run_live(
         &source,
         false,
-        &compiler,
-        &compiler,
+        &javac,
+        &njavac,
         &java,
         &observer,
         &directory.join("out"),
@@ -169,6 +204,11 @@ fn live_focused_correctness_produces_no_report() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let mut expected_req = vec![0u8];
+    encode_frame(&mut expected_req, b"Empty");
+    encode_frame(&mut expected_req, &ref_bytes);
+    encode_frame(&mut expected_req, &cand_bytes);
+    assert_eq!(std::fs::read(&capture).unwrap(), expected_req);
     assert!(
         String::from_utf8_lossy(&output.stdout).contains("correctness only; no report generated")
     );

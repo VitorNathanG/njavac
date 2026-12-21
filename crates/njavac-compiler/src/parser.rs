@@ -3,8 +3,10 @@
 //! Parses the supported subset: one `public class` holding a single
 //! `public static void main([final] String[] args)` method whose body contains
 //! blocks, empty statements, multi-declarator primitive local declarations
-//! (optionally `final`), `if`/`else` statements, and statement expressions
-//! (`System.out.println(...)`, assignments, compound assignments, and `++`/`--`).
+//! (optionally `final`), `if`/`else`, `while`, `do-while`, basic `for`, labeled
+//! statements, `break`/`continue`, classic integral `switch`, and statement
+//! expressions (`System.out.println(...)`, assignments, compound assignments,
+//! and `++`/`--`).
 //!
 //! Expression precedence (loosest to tightest):
 //!
@@ -12,8 +14,8 @@
 //!   < `== !=` < `< <= > >=` < `<< >> >>>` < `+ -` < `* / %`
 //!   < unary (`+`, `-`, `~`, `!`, prefix `++`/`--`, cast) < postfix (`++`/`--`)
 //!
-//! Each statement and local declarator carries its 1-based source line so
-//! codegen can build the `LineNumberTable` from source positions.
+//! Each statement, local declarator, and `for` clause carries its 1-based source
+//! line so codegen can build the `LineNumberTable` from source positions.
 mod expression;
 mod statement;
 
@@ -97,7 +99,13 @@ impl Parser {
 
     /// Consume an identifier, returning its name and source span.
     fn expect_ident_spanned(&mut self) -> CompileResult<(String, Span)> {
-        if matches!(self.peek(), TokenKind::Ident(_)) {
+        if let TokenKind::Ident(name) = self.peek() {
+            if is_disallowed_ident(name) {
+                return Err(Diagnostic::parse(
+                    self.span(),
+                    format!("`{name}` cannot be used as an identifier"),
+                ));
+            }
             let token = self.bump();
             let TokenKind::Ident(name) = token.kind else {
                 unreachable!()
@@ -135,6 +143,12 @@ impl Parser {
         self.expect(&TokenKind::Public)?;
         self.expect(&TokenKind::Class)?;
         let (name, name_span) = self.expect_ident_spanned()?;
+        if !is_valid_type_ident(&name) {
+            return Err(Diagnostic::parse(
+                name_span,
+                format!("`{name}` cannot be used as a class name"),
+            ));
+        }
         self.expect(&TokenKind::LBrace)?;
 
         let mut methods = Vec::new();
@@ -272,4 +286,50 @@ fn is_primitive_type(k: &TokenKind) -> bool {
             | TokenKind::Byte
             | TokenKind::Short
     )
+}
+
+/// Unpromoted JLS 25 reserved keywords plus `null`.
+fn is_reserved_word(name: &str) -> bool {
+    matches!(
+        name,
+        "abstract"
+            | "assert"
+            | "catch"
+            | "const"
+            | "enum"
+            | "extends"
+            | "finally"
+            | "goto"
+            | "implements"
+            | "import"
+            | "instanceof"
+            | "interface"
+            | "native"
+            | "new"
+            | "null"
+            | "package"
+            | "private"
+            | "protected"
+            | "return"
+            | "strictfp"
+            | "super"
+            | "synchronized"
+            | "this"
+            | "throw"
+            | "throws"
+            | "transient"
+            | "try"
+            | "volatile"
+    )
+}
+
+/// Identifiers forbidden in general identifier positions (reserved words, `null`, and `_`).
+fn is_disallowed_ident(name: &str) -> bool {
+    is_reserved_word(name) || name == "_"
+}
+
+/// JLS 25 `TypeIdentifier`: excludes disallowed identifiers and contextual
+/// type-restricted keywords.
+fn is_valid_type_ident(name: &str) -> bool {
+    !is_disallowed_ident(name) && !matches!(name, "permits" | "record" | "sealed" | "var" | "yield")
 }

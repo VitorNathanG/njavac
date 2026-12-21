@@ -1,16 +1,24 @@
 mod attribution;
 
-use crate::ast::{ExprArena, ExprId, ExprKind, Method, Name, PrimitiveType, Stmt, StmtKind, Type};
+use std::collections::BTreeMap;
+
+use crate::ast::{
+    ExprArena, ExprId, ExprKind, ForInit, LocalDecl, Method, Name, PrimitiveType, Stmt, StmtKind,
+    SwitchLabel, Type,
+};
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::fxhash::FxHashMap;
 use crate::span::Span;
 
-use super::constants::BooleanFlow;
-use super::{ExprFacts, Finality, FrameLocal, FrameLocalsId, LocalId, LocalInfo, MethodInfo};
+use super::constants::{BooleanFlow, PrimitiveConstant};
+use super::{
+    ExprFacts, Finality, FrameLocal, FrameLocalsId, LocalId, LocalInfo, LoopFrames, MethodInfo,
+    StmtFrames, SwitchPlan, SwitchPlanId, fits_integral_target,
+};
 
 /// Dense active-scope index for a currently in-scope local variable. Bounded by
 /// active JVM local slots so sequential sibling blocks never inflate `LocalBitSet`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 struct ActiveLocal(usize);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -132,13 +140,37 @@ impl LocalBitSet {
 }
 
 /// JLS 16 definite-assignment and definite-unassignment state paired with its
-/// optional cached verifier-local snapshot. Whenever `frame_locals` is `Some(id)`,
-/// `frame_locals[id]` equals `build_frame_locals_for(&da)`.
-#[derive(Default, Clone, Debug)]
+/// loop-back-edge DU dependency depth (`dep_from`) and optional cached
+/// verifier-local snapshot. Whenever `frame_locals` is `Some(id)`,
+/// `frame_locals[id]` equals `build_frame_locals_for(&da)`. `dep_from` is
+/// `usize::MAX` when DU is independent of enclosing loop back-edges, or the
+/// 1-based depth `k` of the outermost active loop whose back-edge DU closes
+/// over this state.
+#[derive(Clone, Debug)]
 struct DaDuState {
     da: LocalBitSet,
     du: LocalBitSet,
+    dep_from: usize,
     frame_locals: Option<FrameLocalsId>,
+}
+
+impl DaDuState {
+    fn entry() -> Self {
+        Self {
+            da: LocalBitSet::default(),
+            du: LocalBitSet::default(),
+            dep_from: usize::MAX,
+            frame_locals: None,
+        }
+    }
+
+    fn truncate_above(&mut self, active_base: usize) {
+        let da_changed = self.da.truncate_above(active_base);
+        self.du.truncate_above(active_base);
+        if da_changed {
+            self.frame_locals = None;
+        }
+    }
 }
 
 struct BoolFlowState {
@@ -146,8 +178,9 @@ struct BoolFlowState {
     when_false: DaDuState,
 }
 
-fn intersect(mut a: DaDuState, b: &DaDuState, incoming_hint: &DaDuState) -> DaDuState {
+fn intersect(mut a: DaDuState, b: &DaDuState, incoming_hint: Option<&DaDuState>) -> DaDuState {
     a.du.intersect_with(&b.du);
+    let dep_from = a.dep_from.min(b.dep_from);
     let a_sub_b = a.da.is_subset_of(&b.da);
     let b_sub_a = b.da.is_subset_of(&a.da);
     let (da, mut frame_locals) = match (a_sub_b, b_sub_a) {
@@ -159,14 +192,100 @@ fn intersect(mut a: DaDuState, b: &DaDuState, incoming_hint: &DaDuState) -> DaDu
             (a.da, None)
         }
     };
-    if frame_locals.is_none() && da == incoming_hint.da {
-        frame_locals = incoming_hint.frame_locals;
+    if frame_locals.is_none()
+        && let Some(hint) = incoming_hint
+        && da == hint.da
+    {
+        frame_locals = hint.frame_locals;
     }
     DaDuState {
         da,
         du: a.du,
+        dep_from,
         frame_locals,
     }
+}
+
+fn merge_opt(acc: &mut Option<DaDuState>, incoming: DaDuState) {
+    match acc.take() {
+        None => *acc = Some(incoming),
+        Some(prev) => *acc = Some(intersect(prev, &incoming, None)),
+    }
+}
+
+fn merge_with_opt(
+    base: DaDuState,
+    opt: Option<DaDuState>,
+    incoming_hint: Option<&DaDuState>,
+) -> DaDuState {
+    match opt {
+        None => base,
+        Some(other) => intersect(base, &other, incoming_hint),
+    }
+}
+
+fn merge_outer_transfer(
+    transfers: &mut Vec<(usize, DaDuState)>,
+    target_idx: usize,
+    state: DaDuState,
+) {
+    if let Some((_, existing)) = transfers.iter_mut().find(|(idx, _)| *idx == target_idx) {
+        let prev = std::mem::replace(existing, DaDuState::entry());
+        *existing = intersect(prev, &state, None);
+    } else {
+        transfers.push((target_idx, state));
+    }
+}
+
+struct LoopState<'m> {
+    /// Label attached directly to this loop (`L: while (...)`), never a chained outer label.
+    immediate_label: Option<&'m str>,
+    /// Active locals at the loop header (before `while`/`do`, or after `for` `init`).
+    continue_active_base: usize,
+    /// Single `dep_from` value shared by every non-vacuous state inside this loop.
+    entry_dep: usize,
+    continue_state: Option<DaDuState>,
+    has_bytecode_continue: bool,
+    /// First recorded assignment span per active outer blank-`final` local (`< continue_active_base`).
+    blank_final_assigns: BTreeMap<ActiveLocal, Span>,
+    /// Transfers (`break L` targeting `Labeled`, `continue L` targeting outer `Loop`) with
+    /// `target_idx < loop_control_idx`. Target index sets are disjoint between `Labeled` and `Loop`.
+    outer_transfers: Vec<(usize, DaDuState)>,
+}
+
+impl LoopState<'_> {
+    fn record_blank_final_assign(&mut self, active: ActiveLocal, span: Span) {
+        if active.0 >= self.continue_active_base {
+            return;
+        }
+        self.blank_final_assigns.entry(active).or_insert(span);
+    }
+}
+
+struct LoopClose {
+    stmt_span: Span,
+    entry_state: DaDuState,
+    cond_when_false: DaDuState,
+    du_back_edge: LocalBitSet,
+    head_needed: bool,
+    cont_frame: Option<FrameLocalsId>,
+    exit_needed: bool,
+    exit_bytecode_reachable: bool,
+    has_for_scope: bool,
+}
+
+enum ControlTargetKind<'m> {
+    Labeled { name: &'m str },
+    Loop(Box<LoopState<'m>>),
+    Switch,
+}
+
+struct ControlTarget<'m> {
+    kind: ControlTargetKind<'m>,
+    /// Active locals before this statement (`For` captures this before `enter_scope()`).
+    break_active_base: usize,
+    break_state: Option<DaDuState>,
+    has_bytecode_break: bool,
 }
 
 pub(super) fn analyze_method(
@@ -192,14 +311,18 @@ pub(super) fn analyze_method(
         analyzer.mark_assigned(local);
     }
     let entry_frame_locals = analyzer.materialize_frame_locals();
+    let mut jls_reachable = true;
     for stmt in &method.body {
-        analyzer.validate_stmt(stmt, exprs)?;
+        jls_reachable = analyzer.validate_stmt(stmt, exprs, jls_reachable)?;
     }
+    debug_assert!(analyzer.control_stack.is_empty());
+    debug_assert!(analyzer.active_loops.is_empty());
 
     Ok(MethodInfo {
         locals: analyzer.locals,
         resolutions: analyzer.resolutions,
-        if_exit_frames: analyzer.if_exit_frames,
+        stmt_frames: analyzer.stmt_frames,
+        switch_plans: analyzer.switch_plans,
         frame_locals: analyzer.frame_locals,
         entry_frame_locals,
         max_locals: analyzer.max_locals,
@@ -212,15 +335,20 @@ struct Scope {
     active_base: usize,
 }
 
-struct MethodAnalyzer<'a> {
+struct MethodAnalyzer<'a, 'm> {
     locals: Vec<LocalInfo>,
     resolutions: FxHashMap<Span, LocalId>,
-    if_exit_frames: FxHashMap<Span, FrameLocalsId>,
+    stmt_frames: FxHashMap<Span, StmtFrames>,
+    switch_plans: Vec<SwitchPlan>,
     scopes: Vec<Scope>,
     active_locals: Vec<LocalId>,
+    control_stack: Vec<ControlTarget<'m>>,
+    active_loops: Vec<usize>,
     flow: DaDuState,
-    /// Tracks whether bytecode lowering emits instructions here, solely to avoid
-    /// materializing `FrameLocalsId` snapshots on dead paths. Never bypasses JLS 16 checks.
+    /// Tracks whether bytecode lowering emits instructions here in lockstep with
+    /// codegen: drives lazy `FrameLocalsId`/`LoopFrames`/`SwitchPlan` creation,
+    /// `has_bytecode_break`/`has_bytecode_continue`, and dead-tail or trailing-`RETURN`
+    /// suppression. Never bypasses JLS 14.22 or JLS 16 checks.
     bytecode_reachable: bool,
     /// Arena of immutable verifier-local snapshots materialized lazily at method
     /// entry and reachable control-flow boundaries.
@@ -244,19 +372,22 @@ fn frame_local(ty: &Type) -> FrameLocal {
     }
 }
 
-impl<'a> MethodAnalyzer<'a> {
+impl<'a, 'm> MethodAnalyzer<'a, 'm> {
     fn new(expr_facts: &'a mut ExprFacts) -> Self {
         Self {
             locals: Vec::new(),
             resolutions: FxHashMap::default(),
-            if_exit_frames: FxHashMap::default(),
+            stmt_frames: FxHashMap::default(),
+            switch_plans: Vec::new(),
             scopes: vec![Scope {
                 symbols: FxHashMap::default(),
                 allocator_base: 0,
                 active_base: 0,
             }],
             active_locals: Vec::new(),
-            flow: DaDuState::default(),
+            control_stack: Vec::new(),
+            active_loops: Vec::new(),
+            flow: DaDuState::entry(),
             bytecode_reachable: true,
             frame_locals: Vec::with_capacity(1),
             expr_facts,
@@ -270,6 +401,7 @@ impl<'a> MethodAnalyzer<'a> {
         DaDuState {
             da: all.clone(),
             du: all,
+            dep_from: usize::MAX,
             frame_locals: None,
         }
     }
@@ -286,12 +418,8 @@ impl<'a> MethodAnalyzer<'a> {
         let scope = self.scopes.pop().expect("scope stack underflow");
         assert!(!self.scopes.is_empty(), "cannot exit the method scope");
         self.active_locals.truncate(scope.active_base);
-        let da_changed = self.flow.da.truncate_above(scope.active_base);
-        self.flow.du.truncate_above(scope.active_base);
+        self.flow.truncate_above(scope.active_base);
         self.next_slot = scope.allocator_base;
-        if da_changed {
-            self.flow.frame_locals = None;
-        }
     }
 
     fn declare(
@@ -315,6 +443,10 @@ impl<'a> MethodAnalyzer<'a> {
         })?;
         let id = LocalId(self.locals.len());
         let active = ActiveLocal(self.active_locals.len());
+        debug_assert!(
+            !self.flow.da.contains(active) && !self.flow.du.contains(active),
+            "stale DA/DU bit at reused active local {active:?}"
+        );
         let resolved = ResolvedLocal { id, active };
         self.locals.push(LocalInfo {
             name: name.text.clone(),
@@ -356,6 +488,14 @@ impl<'a> MethodAnalyzer<'a> {
         assert!(
             previous.is_none(),
             "name occurrence resolved more than once"
+        );
+    }
+
+    fn record_stmt_frames(&mut self, span: Span, frames: StmtFrames) {
+        let previous = self.stmt_frames.insert(span, frames);
+        assert!(
+            previous.is_none(),
+            "duplicate statement frame entry at {span:?}"
         );
     }
 
@@ -414,7 +554,7 @@ impl<'a> MethodAnalyzer<'a> {
         if let Some(id) = self.flow.frame_locals {
             return id;
         }
-        let mut flow = std::mem::take(&mut self.flow);
+        let mut flow = std::mem::replace(&mut self.flow, DaDuState::entry());
         let id = self.materialize_state(&mut flow);
         self.flow = flow;
         id
@@ -484,6 +624,25 @@ impl<'a> MethodAnalyzer<'a> {
         self.flow.du.remove(local.active);
     }
 
+    fn record_blank_final_assign(&mut self, local: ResolvedLocal, span: Span) {
+        if self.locals[local.id.0].finality != Finality::BlankFinal {
+            return;
+        }
+        let Some(&loop_idx) = self.active_loops.last() else {
+            return;
+        };
+        let d = self.active_loops.len();
+        let dep = self.flow.dep_from;
+        if dep > d {
+            return;
+        }
+        let ControlTargetKind::Loop(loop_state) = &mut self.control_stack[loop_idx].kind else {
+            unreachable!()
+        };
+        debug_assert_eq!(dep, loop_state.entry_dep);
+        loop_state.record_blank_final_assign(local.active, span);
+    }
+
     fn require_not_nonblank_final(&self, local: ResolvedLocal, span: Span) -> CompileResult<()> {
         if self.locals[local.id.0].finality == Finality::NonBlankFinal {
             return Err(Diagnostic::semantic(
@@ -535,64 +694,280 @@ impl<'a> MethodAnalyzer<'a> {
         Ok((local, self.local_type(local.id)))
     }
 
-    fn validate_stmt(&mut self, stmt: &Stmt, exprs: &ExprArena) -> CompileResult<()> {
+    fn validate_local_decl(&mut self, decl: &LocalDecl, exprs: &ExprArena) -> CompileResult<()> {
+        for item in &decl.declarators {
+            let finality = match (decl.is_final, item.init.is_some()) {
+                (true, true) => Finality::NonBlankFinal,
+                (true, false) => Finality::BlankFinal,
+                (false, _) => Finality::Mutable,
+            };
+            let target = decl.ty.clone();
+            let local = self.declare(&item.name, target.clone(), finality)?;
+            if let Some(init) = item.init {
+                let source = self.validate_expr_value(init, item.span, exprs)?;
+                let conversion = self.require_assignable(&target, &source, init, item.span)?;
+                let constant = if decl.is_final {
+                    self.expr_facts
+                        .expr_constant(init)
+                        .map(|val| val.convert(target.primitive()))
+                } else {
+                    None
+                };
+                self.locals[local.id.0].init_conversion = Some(conversion);
+                self.locals[local.id.0].constant = constant;
+                self.mark_assigned(local);
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_stmt_expr(
+        &mut self,
+        expr: ExprId,
+        span: Span,
+        exprs: &ExprArena,
+    ) -> CompileResult<()> {
+        match &exprs[expr] {
+            ExprKind::Call { target, args } => {
+                let _ = self.validate_call(expr, *target, args, span, exprs)?;
+                Ok(())
+            }
+            ExprKind::Assign { .. } | ExprKind::CompoundAssign { .. } | ExprKind::Update { .. } => {
+                let _ = self.validate_expr_value(expr, span, exprs)?;
+                Ok(())
+            }
+            _ => Err(Diagnostic::semantic(span, "not a statement expression")),
+        }
+    }
+
+    fn push_loop(
+        &mut self,
+        immediate_label: Option<&'m str>,
+        break_active_base: usize,
+        continue_active_base: usize,
+    ) -> DaDuState {
+        let loop_idx = self.control_stack.len();
+        let d = self.active_loops.len() + 1;
+        let entry_dep = self.flow.dep_from.min(d);
+        self.flow.dep_from = entry_dep;
+        self.control_stack.push(ControlTarget {
+            kind: ControlTargetKind::Loop(Box::new(LoopState {
+                immediate_label,
+                continue_active_base,
+                entry_dep,
+                continue_state: None,
+                has_bytecode_continue: false,
+                blank_final_assigns: BTreeMap::new(),
+                outer_transfers: Vec::new(),
+            })),
+            break_active_base,
+            break_state: None,
+            has_bytecode_break: false,
+        });
+        self.active_loops.push(loop_idx);
+        self.flow.clone()
+    }
+
+    fn take_top_loop_continue(&mut self) -> (Option<DaDuState>, bool) {
+        let &loop_idx = self.active_loops.last().expect("no active loop");
+        let ControlTargetKind::Loop(loop_state) = &mut self.control_stack[loop_idx].kind else {
+            unreachable!()
+        };
+        (
+            loop_state.continue_state.take(),
+            loop_state.has_bytecode_continue,
+        )
+    }
+
+    fn top_loop_has_bytecode_break(&self) -> bool {
+        let &loop_idx = self.active_loops.last().expect("no active loop");
+        self.control_stack[loop_idx].has_bytecode_break
+    }
+
+    fn record_control_transfer(
+        &mut self,
+        target_idx: usize,
+        target_active_base: usize,
+        is_continue: bool,
+    ) {
+        if self.bytecode_reachable {
+            if is_continue {
+                let ControlTargetKind::Loop(target_loop) = &mut self.control_stack[target_idx].kind
+                else {
+                    unreachable!()
+                };
+                target_loop.has_bytecode_continue = true;
+            } else {
+                self.control_stack[target_idx].has_bytecode_break = true;
+            }
+        }
+        let mut state = self.flow.clone();
+        state.truncate_above(target_active_base);
+        if let Some(&inner_loop_idx) = self.active_loops.last()
+            && target_idx < inner_loop_idx
+        {
+            let ControlTargetKind::Loop(inner_loop) = &mut self.control_stack[inner_loop_idx].kind
+            else {
+                unreachable!()
+            };
+            merge_outer_transfer(&mut inner_loop.outer_transfers, target_idx, state);
+        } else if is_continue {
+            let ControlTargetKind::Loop(target_loop) = &mut self.control_stack[target_idx].kind
+            else {
+                unreachable!()
+            };
+            merge_opt(&mut target_loop.continue_state, state);
+        } else {
+            merge_opt(&mut self.control_stack[target_idx].break_state, state);
+        }
+        self.flow = self.vacuous();
+        self.bytecode_reachable = false;
+    }
+
+    fn finalize_loop(&mut self, mut close: LoopClose) -> CompileResult<bool> {
+        let d = self.active_loops.len();
+        let popped_loop_idx = self.active_loops.pop().expect("active_loops underflow");
+        let target = self.control_stack.pop().expect("control_stack underflow");
+        debug_assert_eq!(popped_loop_idx, self.control_stack.len());
+        let ControlTargetKind::Loop(loop_state) = target.kind else {
+            unreachable!()
+        };
+
+        let propagate_to_parent = loop_state.entry_dep < d;
+        for (active, span) in loop_state.blank_final_assigns {
+            if !close.du_back_edge.contains(active) {
+                let local_id = self.active_locals[active.0];
+                return Err(Diagnostic::semantic(
+                    span,
+                    format!(
+                        "variable `{}` might be assigned in loop",
+                        self.locals[local_id.0].name
+                    ),
+                ));
+            }
+            if propagate_to_parent && let Some(&parent_idx) = self.active_loops.last() {
+                let ControlTargetKind::Loop(parent_loop) = &mut self.control_stack[parent_idx].kind
+                else {
+                    unreachable!()
+                };
+                parent_loop.record_blank_final_assign(active, span);
+            }
+        }
+
+        let head = close
+            .head_needed
+            .then(|| self.materialize_state(&mut close.entry_state));
+        if close.has_for_scope {
+            self.exit_scope();
+            close
+                .cond_when_false
+                .truncate_above(target.break_active_base);
+        }
+
+        let has_jls_break = target.break_state.is_some();
+        let mut exit_state = merge_with_opt(close.cond_when_false, target.break_state, None);
+        if exit_state.dep_from <= d {
+            exit_state.du.intersect_with(&close.du_back_edge);
+        }
+        if exit_state.dep_from == d {
+            exit_state.dep_from = usize::MAX;
+        }
+        self.flow = exit_state;
+        self.bytecode_reachable = close.exit_bytecode_reachable;
+        let exit = close.exit_needed.then(|| self.materialize_frame_locals());
+        if head.is_some() || close.cont_frame.is_some() || exit.is_some() {
+            self.record_stmt_frames(
+                close.stmt_span,
+                StmtFrames::Loop(LoopFrames {
+                    head,
+                    cont: close.cont_frame,
+                    exit,
+                }),
+            );
+        }
+
+        for (target_idx, mut state) in loop_state.outer_transfers {
+            if state.dep_from <= d {
+                state.du.intersect_with(&close.du_back_edge);
+            }
+            if state.dep_from == d {
+                state.dep_from = usize::MAX;
+            }
+            if let Some(&parent_idx) = self.active_loops.last()
+                && target_idx < parent_idx
+            {
+                let ControlTargetKind::Loop(parent_loop) = &mut self.control_stack[parent_idx].kind
+                else {
+                    unreachable!()
+                };
+                merge_outer_transfer(&mut parent_loop.outer_transfers, target_idx, state);
+            } else {
+                match &mut self.control_stack[target_idx] {
+                    ControlTarget {
+                        kind: ControlTargetKind::Labeled { .. },
+                        break_state,
+                        ..
+                    } => merge_opt(break_state, state),
+                    ControlTarget {
+                        kind: ControlTargetKind::Loop(outer_loop),
+                        ..
+                    } => merge_opt(&mut outer_loop.continue_state, state),
+                    ControlTarget {
+                        kind: ControlTargetKind::Switch,
+                        ..
+                    } => unreachable!("outer transfer cannot target Switch"),
+                }
+            }
+        }
+
+        Ok(has_jls_break)
+    }
+
+    fn const_bool_value(&self, expr: ExprId) -> Option<bool> {
+        match self.expr_facts.expr_constant(expr) {
+            Some(PrimitiveConstant::Boolean(b)) => Some(b),
+            _ => None,
+        }
+    }
+
+    fn validate_stmt(
+        &mut self,
+        stmt: &'m Stmt,
+        exprs: &ExprArena,
+        jls_reachable: bool,
+    ) -> CompileResult<bool> {
+        self.validate_stmt_with_label(stmt, exprs, jls_reachable, None)
+    }
+
+    fn validate_stmt_with_label(
+        &mut self,
+        stmt: &'m Stmt,
+        exprs: &ExprArena,
+        jls_reachable: bool,
+        immediate_label: Option<&'m str>,
+    ) -> CompileResult<bool> {
+        if !jls_reachable {
+            return Err(Diagnostic::semantic(stmt.span, "unreachable statement"));
+        }
         match &stmt.kind {
-            StmtKind::Empty => Ok(()),
+            StmtKind::Empty => Ok(true),
             StmtKind::Block(stmts) => {
                 self.enter_scope();
+                let mut reachable = true;
                 for inner in stmts {
-                    self.validate_stmt(inner, exprs)?;
+                    reachable = self.validate_stmt(inner, exprs, reachable)?;
                 }
                 self.exit_scope();
-                Ok(())
+                Ok(reachable)
             }
-            StmtKind::LocalDecl {
-                is_final,
-                ty,
-                declarators,
-            } => {
-                for decl in declarators {
-                    let finality = match (*is_final, decl.init.is_some()) {
-                        (true, true) => Finality::NonBlankFinal,
-                        (true, false) => Finality::BlankFinal,
-                        (false, _) => Finality::Mutable,
-                    };
-                    let target = ty.clone();
-                    let local = self.declare(&decl.name, target.clone(), finality)?;
-                    if let Some(init) = decl.init {
-                        let source = self.validate_expr_value(init, decl.span, exprs)?;
-                        let conversion =
-                            self.require_assignable(&target, &source, init, decl.span)?;
-                        let constant = if *is_final {
-                            self.expr_facts
-                                .expr_constant(init)
-                                .map(|val| val.convert(target.primitive()))
-                        } else {
-                            None
-                        };
-                        self.locals[local.id.0].init_conversion = Some(conversion);
-                        self.locals[local.id.0].constant = constant;
-                        self.mark_assigned(local);
-                    }
-                }
-                Ok(())
+            StmtKind::LocalDecl(decl) => {
+                self.validate_local_decl(decl, exprs)?;
+                Ok(true)
             }
-            StmtKind::Expr(expr) => match &exprs[*expr] {
-                ExprKind::Call { target, args } => {
-                    let _ = self.validate_call(*expr, *target, args, stmt.span, exprs)?;
-                    Ok(())
-                }
-                ExprKind::Assign { .. }
-                | ExprKind::CompoundAssign { .. }
-                | ExprKind::Update { .. } => {
-                    let _ = self.validate_expr_value(*expr, stmt.span, exprs)?;
-                    Ok(())
-                }
-                _ => Err(Diagnostic::semantic(
-                    stmt.span,
-                    "not a statement expression",
-                )),
-            },
+            StmtKind::Expr(expr) => {
+                self.validate_stmt_expr(*expr, stmt.span, exprs)?;
+                Ok(true)
+            }
             StmtKind::If {
                 cond,
                 then_branch,
@@ -607,27 +982,486 @@ impl<'a> MethodAnalyzer<'a> {
 
                 self.flow = cond_bool.when_true;
                 self.bytecode_reachable = incoming_reachable && cond_flow.when_true();
-                self.validate_stmt(then_branch, exprs)?;
+                let then_completes = self.validate_stmt(then_branch, exprs, true)?;
+                let then_end_reachable = self.bytecode_reachable;
                 let then_after = std::mem::replace(&mut self.flow, cond_bool.when_false);
 
                 self.bytecode_reachable = incoming_reachable && cond_flow.when_false();
-                if let Some(else_branch) = else_branch {
-                    self.validate_stmt(else_branch, exprs)?;
-                }
-                let else_after = std::mem::take(&mut self.flow);
+                let else_completes = if let Some(else_branch) = else_branch {
+                    self.validate_stmt(else_branch, exprs, true)?
+                } else {
+                    true
+                };
+                let else_end_reachable = self.bytecode_reachable;
+                let else_after = std::mem::replace(&mut self.flow, DaDuState::entry());
 
-                self.bytecode_reachable = incoming_reachable;
-                self.flow = intersect(then_after, &else_after, &post_cond);
-                if incoming_reachable && cond_flow == BooleanFlow::Dynamic {
+                let exit_bytecode_reachable = then_end_reachable || else_end_reachable;
+                self.bytecode_reachable = exit_bytecode_reachable;
+                self.flow = intersect(then_after, &else_after, Some(&post_cond));
+                if incoming_reachable
+                    && cond_flow == BooleanFlow::Dynamic
+                    && exit_bytecode_reachable
+                {
                     let exit_id = self.materialize_frame_locals();
-                    let previous = self.if_exit_frames.insert(stmt.span, exit_id);
-                    assert!(
-                        previous.is_none(),
-                        "duplicate if span recorded at {:?}",
-                        stmt.span
-                    );
+                    self.record_stmt_frames(stmt.span, StmtFrames::Exit(exit_id));
                 }
-                Ok(())
+                Ok(then_completes || else_completes)
+            }
+            StmtKind::Labeled { label, body } => {
+                if self.control_stack.iter().any(|target| {
+                    matches!(target.kind, ControlTargetKind::Labeled { name } if name == label.text.as_str())
+                }) {
+                    return Err(Diagnostic::semantic(
+                        label.span,
+                        format!("duplicate label `{}`", label.text),
+                    ));
+                }
+                let incoming_reachable = self.bytecode_reachable;
+                let pre_label = self.flow.clone();
+                let active_base = self.active_locals.len();
+                self.control_stack.push(ControlTarget {
+                    kind: ControlTargetKind::Labeled {
+                        name: label.text.as_str(),
+                    },
+                    break_active_base: active_base,
+                    break_state: None,
+                    has_bytecode_break: false,
+                });
+                let child_label = body.kind.is_loop().then_some(label.text.as_str());
+                let body_completes =
+                    self.validate_stmt_with_label(body, exprs, true, child_label)?;
+                let body_end_reachable = self.bytecode_reachable;
+                let target = self.control_stack.pop().expect("control_stack underflow");
+                let has_jls_break = target.break_state.is_some();
+                let body_after = std::mem::replace(&mut self.flow, DaDuState::entry());
+                self.flow = merge_with_opt(body_after, target.break_state, Some(&pre_label));
+                self.bytecode_reachable = body_end_reachable || target.has_bytecode_break;
+                if incoming_reachable && target.has_bytecode_break {
+                    let exit_id = self.materialize_frame_locals();
+                    self.record_stmt_frames(stmt.span, StmtFrames::Exit(exit_id));
+                }
+                Ok(body_completes || has_jls_break)
+            }
+            StmtKind::Break { label } => {
+                let (target_idx, active_base) = match label {
+                    None => self
+                        .control_stack
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find_map(|(idx, target)| {
+                            matches!(
+                                target.kind,
+                                ControlTargetKind::Loop(_) | ControlTargetKind::Switch
+                            )
+                            .then_some((idx, target.break_active_base))
+                        })
+                        .ok_or_else(|| {
+                            Diagnostic::semantic(stmt.span, "break outside switch or loop")
+                        })?,
+                    Some(name) => self
+                        .control_stack
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find_map(|(idx, target)| match target.kind {
+                            ControlTargetKind::Labeled { name: target_name }
+                                if target_name == name.text.as_str() =>
+                            {
+                                Some((idx, target.break_active_base))
+                            }
+                            _ => None,
+                        })
+                        .ok_or_else(|| {
+                            Diagnostic::semantic(
+                                name.span,
+                                format!("undefined label `{}`", name.text),
+                            )
+                        })?,
+                };
+                self.record_control_transfer(target_idx, active_base, false);
+                Ok(false)
+            }
+            StmtKind::Continue { label } => {
+                let (target_idx, active_base) = match label {
+                    None => self
+                        .control_stack
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find_map(|(idx, target)| match &target.kind {
+                            ControlTargetKind::Loop(loop_state) => {
+                                Some((idx, loop_state.continue_active_base))
+                            }
+                            _ => None,
+                        })
+                        .ok_or_else(|| {
+                            Diagnostic::semantic(stmt.span, "continue outside of loop")
+                        })?,
+                    Some(name) => {
+                        if let Some(found) =
+                            self.control_stack.iter().enumerate().rev().find_map(
+                                |(idx, target)| match &target.kind {
+                                    ControlTargetKind::Loop(loop_state)
+                                        if loop_state.immediate_label == Some(name.text.as_str()) =>
+                                    {
+                                        Some((idx, loop_state.continue_active_base))
+                                    }
+                                    _ => None,
+                                },
+                            )
+                        {
+                            found
+                        } else if self.control_stack.iter().any(|target| {
+                            matches!(target.kind, ControlTargetKind::Labeled { name: target_name } if target_name == name.text.as_str())
+                        }) {
+                            return Err(Diagnostic::semantic(
+                                name.span,
+                                format!("not a loop label: `{}`", name.text),
+                            ));
+                        } else {
+                            return Err(Diagnostic::semantic(
+                                name.span,
+                                format!("undefined label `{}`", name.text),
+                            ));
+                        }
+                    }
+                };
+                self.record_control_transfer(target_idx, active_base, true);
+                Ok(false)
+            }
+            StmtKind::While { cond, body } => {
+                let incoming_reachable = self.bytecode_reachable;
+                let active_base = self.active_locals.len();
+                let entry_state = self.push_loop(immediate_label, active_base, active_base);
+
+                let (cond_ty, cond_bool) = self.validate_expr(*cond, stmt.span, exprs, true)?;
+                self.require_boolean(&cond_ty, stmt.span, "while condition")?;
+                let cond_bool = cond_bool.expect("boolean condition must yield BoolFlowState");
+                let cond_flow = self.expr_facts.boolean_flow(*cond);
+                let const_bool = self.const_bool_value(*cond);
+
+                self.flow = cond_bool.when_true;
+                self.bytecode_reachable = incoming_reachable && cond_flow.when_true();
+                let _ = self.validate_stmt(body, exprs, const_bool != Some(false))?;
+                let body_end_reachable = self.bytecode_reachable;
+                let after_body = std::mem::replace(&mut self.flow, DaDuState::entry());
+
+                let (cont_state, has_bytecode_continue) = self.take_top_loop_continue();
+                let mut back_state = merge_with_opt(after_body, cont_state, None);
+                back_state.truncate_above(active_base);
+                let du_back_edge = back_state.du;
+
+                let has_bytecode_break = self.top_loop_has_bytecode_break();
+                let exit_bytecode_reachable =
+                    incoming_reachable && (cond_flow.when_false() || has_bytecode_break);
+                let head_needed = incoming_reachable
+                    && cond_flow.when_true()
+                    && (body_end_reachable || has_bytecode_continue);
+                let exit_needed = exit_bytecode_reachable
+                    && (cond_flow == BooleanFlow::Dynamic || has_bytecode_break);
+
+                let has_jls_break = self.finalize_loop(LoopClose {
+                    stmt_span: stmt.span,
+                    entry_state,
+                    cond_when_false: cond_bool.when_false,
+                    du_back_edge,
+                    head_needed,
+                    cont_frame: None,
+                    exit_needed,
+                    exit_bytecode_reachable,
+                    has_for_scope: false,
+                })?;
+                Ok(const_bool != Some(true) || has_jls_break)
+            }
+            StmtKind::For(for_stmt) => {
+                let incoming_reachable = self.bytecode_reachable;
+                let break_active_base = self.active_locals.len();
+                self.enter_scope();
+                match &for_stmt.init {
+                    ForInit::None => {}
+                    ForInit::LocalDecl(decl) => self.validate_local_decl(decl, exprs)?,
+                    ForInit::Exprs(init_exprs) => {
+                        for item in init_exprs {
+                            self.validate_stmt_expr(item.expr, item.span, exprs)?;
+                        }
+                    }
+                }
+                let continue_active_base = self.active_locals.len();
+                let entry_state =
+                    self.push_loop(immediate_label, break_active_base, continue_active_base);
+
+                let (cond_when_true, cond_when_false, cond_flow, const_bool) = if let Some(cond) =
+                    &for_stmt.cond
+                {
+                    let (cond_ty, cond_bool) =
+                        self.validate_expr(cond.expr, cond.span, exprs, true)?;
+                    self.require_boolean(&cond_ty, cond.span, "for condition")?;
+                    let cond_bool = cond_bool.expect("boolean condition must yield BoolFlowState");
+                    let cond_flow = self.expr_facts.boolean_flow(cond.expr);
+                    let const_bool = self.const_bool_value(cond.expr);
+                    (
+                        cond_bool.when_true,
+                        cond_bool.when_false,
+                        cond_flow,
+                        const_bool,
+                    )
+                } else {
+                    (
+                        self.flow.clone(),
+                        self.vacuous(),
+                        BooleanFlow::CodeFree(true),
+                        Some(true),
+                    )
+                };
+
+                self.flow = cond_when_true;
+                self.bytecode_reachable = incoming_reachable && cond_flow.when_true();
+                let _ = self.validate_stmt(&for_stmt.body, exprs, const_bool != Some(false))?;
+                let body_end_reachable = self.bytecode_reachable;
+                let after_body = std::mem::replace(&mut self.flow, DaDuState::entry());
+
+                let (cont_state, has_bytecode_continue) = self.take_top_loop_continue();
+                let mut after_body_and_cont = merge_with_opt(after_body, cont_state, None);
+                after_body_and_cont.truncate_above(continue_active_base);
+                let cont_frame =
+                    (incoming_reachable && !for_stmt.update.is_empty() && has_bytecode_continue)
+                        .then(|| self.materialize_state(&mut after_body_and_cont));
+
+                self.flow = after_body_and_cont;
+                self.bytecode_reachable =
+                    incoming_reachable && (body_end_reachable || has_bytecode_continue);
+                for item in &for_stmt.update {
+                    self.validate_stmt_expr(item.expr, item.span, exprs)?;
+                }
+                self.flow.truncate_above(continue_active_base);
+                let du_back_edge = self.flow.du.clone();
+
+                let has_bytecode_break = self.top_loop_has_bytecode_break();
+                let exit_bytecode_reachable =
+                    incoming_reachable && (cond_flow.when_false() || has_bytecode_break);
+                let head_needed = incoming_reachable
+                    && cond_flow.when_true()
+                    && (body_end_reachable || has_bytecode_continue);
+                let exit_needed = exit_bytecode_reachable
+                    && (cond_flow == BooleanFlow::Dynamic || has_bytecode_break);
+
+                let has_jls_break = self.finalize_loop(LoopClose {
+                    stmt_span: stmt.span,
+                    entry_state,
+                    cond_when_false,
+                    du_back_edge,
+                    head_needed,
+                    cont_frame,
+                    exit_needed,
+                    exit_bytecode_reachable,
+                    has_for_scope: true,
+                })?;
+                Ok(const_bool != Some(true) || has_jls_break)
+            }
+            StmtKind::Do { body, cond, .. } => {
+                let incoming_reachable = self.bytecode_reachable;
+                let active_base = self.active_locals.len();
+                let entry_state = self.push_loop(immediate_label, active_base, active_base);
+
+                let body_completes = self.validate_stmt(body, exprs, true)?;
+                let body_end_reachable = self.bytecode_reachable;
+                let after_body = std::mem::replace(&mut self.flow, DaDuState::entry());
+
+                let (cont_state, has_bytecode_continue) = self.take_top_loop_continue();
+                let has_jls_continue = cont_state.is_some();
+                let mut before_cond = merge_with_opt(after_body, cont_state, None);
+                before_cond.truncate_above(active_base);
+                let cont_frame = (incoming_reachable && has_bytecode_continue)
+                    .then(|| self.materialize_state(&mut before_cond));
+
+                let cond_reachable =
+                    incoming_reachable && (body_end_reachable || has_bytecode_continue);
+                self.flow = before_cond;
+                self.bytecode_reachable = cond_reachable;
+                let (cond_ty, cond_bool) = self.validate_expr(*cond, stmt.span, exprs, true)?;
+                self.require_boolean(&cond_ty, stmt.span, "do-while condition")?;
+                let cond_bool = cond_bool.expect("boolean condition must yield BoolFlowState");
+                let cond_flow = self.expr_facts.boolean_flow(*cond);
+                let const_bool = self.const_bool_value(*cond);
+                let du_back_edge = cond_bool.when_true.du;
+
+                let has_bytecode_break = self.top_loop_has_bytecode_break();
+                let exit_bytecode_reachable =
+                    (cond_reachable && cond_flow.when_false()) || has_bytecode_break;
+                let head_needed = cond_reachable && cond_flow.when_true();
+                let exit_needed = has_bytecode_break;
+
+                let has_jls_break = self.finalize_loop(LoopClose {
+                    stmt_span: stmt.span,
+                    entry_state,
+                    cond_when_false: cond_bool.when_false,
+                    du_back_edge,
+                    head_needed,
+                    cont_frame,
+                    exit_needed,
+                    exit_bytecode_reachable,
+                    has_for_scope: false,
+                })?;
+                Ok(
+                    ((body_completes || has_jls_continue) && const_bool != Some(true))
+                        || has_jls_break,
+                )
+            }
+            StmtKind::Switch { selector, groups } => {
+                let incoming_reachable = self.bytecode_reachable;
+                let selector_ty = self.validate_expr_value(*selector, stmt.span, exprs)?;
+                if selector_ty.is_string() {
+                    return Err(Diagnostic::unsupported_semantic(
+                        stmt.span,
+                        "String switch is unsupported",
+                    ));
+                }
+                let Some(selector_prim) = selector_ty.as_primitive().filter(|p| {
+                    matches!(
+                        p,
+                        PrimitiveType::Byte
+                            | PrimitiveType::Short
+                            | PrimitiveType::Char
+                            | PrimitiveType::Int
+                    )
+                }) else {
+                    return Err(Diagnostic::semantic(
+                        stmt.span,
+                        "switch selector must have type byte, short, char, or int",
+                    ));
+                };
+
+                let entry_frame = incoming_reachable.then(|| self.materialize_frame_locals());
+                let after_selector = self.flow.clone();
+                let before_switch_active_base = self.active_locals.len();
+
+                self.enter_scope();
+                self.control_stack.push(ControlTarget {
+                    kind: ControlTargetKind::Switch,
+                    break_active_base: before_switch_active_base,
+                    break_state: None,
+                    has_bytecode_break: false,
+                });
+
+                let mut seen_cases: BTreeMap<i32, usize> = BTreeMap::new();
+                let mut default_group: Option<usize> = None;
+                let mut fallthrough = self.vacuous();
+                let mut direct_entry = after_selector.clone();
+                let mut direct_entry_du_end = before_switch_active_base;
+                let mut last_group_completes = true;
+                let mut last_group_bytecode_reachable = incoming_reachable;
+
+                for (group_idx, group) in groups.iter().enumerate() {
+                    for label in &group.labels {
+                        match label {
+                            SwitchLabel::Case { expr, span } => {
+                                self.flow = after_selector.clone();
+                                self.bytecode_reachable = false;
+                                let case_ty = self.validate_expr_value(*expr, *span, exprs)?;
+                                if !matches!(
+                                    case_ty.as_primitive(),
+                                    Some(
+                                        PrimitiveType::Byte
+                                            | PrimitiveType::Short
+                                            | PrimitiveType::Char
+                                            | PrimitiveType::Int
+                                    )
+                                ) {
+                                    return Err(Diagnostic::semantic(
+                                        *span,
+                                        "switch case label must be an integral constant expression",
+                                    ));
+                                }
+                                let Some(PrimitiveConstant::Int(val)) =
+                                    self.expr_facts.expr_constant(*expr)
+                                else {
+                                    return Err(Diagnostic::semantic(
+                                        *span,
+                                        "switch case label must be a constant expression",
+                                    ));
+                                };
+                                if !fits_integral_target(selector_prim, val) {
+                                    return Err(Diagnostic::semantic(
+                                        *span,
+                                        "switch case constant is out of range for selector type",
+                                    ));
+                                }
+                                if seen_cases.insert(val, group_idx).is_some() {
+                                    return Err(Diagnostic::semantic(
+                                        *span,
+                                        format!("duplicate case label `{val}`"),
+                                    ));
+                                }
+                            }
+                            SwitchLabel::Default { span } => {
+                                if default_group.is_some() {
+                                    return Err(Diagnostic::semantic(
+                                        *span,
+                                        "duplicate default label",
+                                    ));
+                                }
+                                default_group = Some(group_idx);
+                            }
+                        }
+                    }
+
+                    debug_assert!(self.active_locals.len() >= direct_entry_du_end);
+                    for i in direct_entry_du_end..self.active_locals.len() {
+                        direct_entry.du.insert(ActiveLocal(i));
+                    }
+                    direct_entry_du_end = self.active_locals.len();
+                    self.flow = intersect(fallthrough, &direct_entry, Some(&after_selector));
+                    self.bytecode_reachable = incoming_reachable;
+
+                    let mut group_jls_reachable = true;
+                    for inner in &group.stmts {
+                        group_jls_reachable =
+                            self.validate_stmt(inner, exprs, group_jls_reachable)?;
+                    }
+                    fallthrough = self.flow.clone();
+                    last_group_completes = group_jls_reachable;
+                    last_group_bytecode_reachable = self.bytecode_reachable;
+                }
+
+                let target = self.control_stack.pop().expect("control_stack underflow");
+                let has_jls_break = target.break_state.is_some();
+                self.exit_scope();
+
+                let mut exit = self.flow.clone();
+                if default_group.is_none() {
+                    exit = intersect(exit, &after_selector, Some(&after_selector));
+                }
+                if let Some(b_state) = target.break_state {
+                    exit = intersect(exit, &b_state, Some(&after_selector));
+                }
+                if exit.frame_locals.is_none() && exit.da == after_selector.da {
+                    exit.frame_locals = after_selector.frame_locals;
+                }
+                self.flow = exit;
+
+                let exit_bytecode_reachable = incoming_reachable
+                    && (default_group.is_none()
+                        || last_group_bytecode_reachable
+                        || target.has_bytecode_break);
+                self.bytecode_reachable = exit_bytecode_reachable;
+
+                if let Some(entry_frame) = entry_frame {
+                    let exit_target_needed = default_group.is_none()
+                        || groups.last().is_some_and(|g| g.stmts.is_empty())
+                        || target.has_bytecode_break;
+                    let exit_frame = exit_target_needed.then(|| self.materialize_frame_locals());
+                    let plan_id = SwitchPlanId::new(self.switch_plans.len());
+                    self.switch_plans.push(SwitchPlan {
+                        cases: seen_cases.into_iter().collect(),
+                        default_group,
+                        entry_frame,
+                        exit_frame,
+                    });
+                    self.record_stmt_frames(stmt.span, StmtFrames::Switch(plan_id));
+                }
+
+                Ok(default_group.is_none() || last_group_completes || has_jls_break)
             }
         }
     }
