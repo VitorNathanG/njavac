@@ -1,7 +1,5 @@
 use super::{Parser, is_disallowed_ident, is_primitive_type};
-use crate::ast::{
-    BinOp, CallArgs, CmpOp, ExprId, ExprKind, LogOp, Name, UnaryOp, UpdateForm, UpdateOp,
-};
+use crate::ast::{BinOp, CmpOp, ExprId, ExprKind, LogOp, Name, UnaryOp, UpdateForm, UpdateOp};
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::lexer::TokenKind;
 
@@ -167,7 +165,7 @@ impl Parser {
         is_primitive_type(self.peek_kind(1)) && matches!(self.peek_kind(2), TokenKind::RParen)
     }
 
-    // primary -> literal | '(' expression ')' | qualified-call | name
+    // primary -> literal | '(' expression ')' | name-or-call
     fn primary(&mut self) -> CompileResult<ExprId> {
         let token = self.bump();
         let expr = match token.kind {
@@ -218,11 +216,11 @@ impl Parser {
         Ok(expr)
     }
 
-    /// Parse a local name or a dotted method invocation without resolving any
-    /// component. Sema owns the supported-target and overload decisions.
+    /// Parse a local or field name, dotted selection, or method invocation
+    /// without resolving any component. Sema owns name, target, and overload
+    /// resolution.
     fn name_or_call(&mut self, first: Name) -> CompileResult<ExprId> {
         let mut target = self.expr(ExprKind::Name(first));
-        let mut qualified = false;
         while matches!(self.peek(), TokenKind::Dot) {
             self.bump();
             let name = self.expect_name()?;
@@ -230,33 +228,22 @@ impl Parser {
                 qualifier: target,
                 name,
             });
-            qualified = true;
         }
         if !matches!(self.peek(), TokenKind::LParen) {
-            if !qualified {
-                return Ok(target);
-            }
-            return Err(Diagnostic::parse(
-                self.previous_span(),
-                "a qualified name is only supported as a method-call target",
-            ));
+            return Ok(target);
         }
 
         self.bump();
-        let mut first = None;
-        let mut rest = Vec::new();
+        let mut args = Vec::new();
         if !matches!(self.peek(), TokenKind::RParen) {
-            first = Some(self.expression()?);
+            args.push(self.expression()?);
             while matches!(self.peek(), TokenKind::Comma) {
                 self.bump();
-                rest.push(self.expression()?);
+                args.push(self.expression()?);
             }
         }
         self.expect(&TokenKind::RParen)?;
-        Ok(self.expr(ExprKind::Call {
-            target,
-            args: CallArgs { first, rest },
-        }))
+        Ok(self.expr(ExprKind::Call { target, args }))
     }
 }
 

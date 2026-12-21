@@ -49,8 +49,9 @@ impl CompileObserver for NoopObserver {
 
 /// Compile Java source text to `.class` bytes.
 ///
-/// `source_file` is the basename used for the `SourceFile` attribute
-/// (e.g. "Foo.java"); the class name itself comes from the parsed source.
+/// `source_file` is validated against the public class name per JLS 25 §7.6
+/// (stripping any leading `/` or `\` path prefix) and its basename is recorded
+/// in the emitted `SourceFile` attribute.
 pub fn compile(source: &str, source_file: &str) -> diagnostic::CompileResult<Vec<u8>> {
     compile_observed(source, source_file, &mut NoopObserver)
 }
@@ -73,12 +74,12 @@ pub fn compile_observed<O: CompileObserver>(
     let unit = unit?;
 
     observer.phase_started(CompilePhase::Sema);
-    let analysis = sema::analyze(&unit);
+    let analysis = sema::analyze(&unit, source_file);
     observer.phase_finished(CompilePhase::Sema);
     let analysis = analysis?;
 
     observer.phase_started(CompilePhase::CodegenPlan);
-    let plan = codegen::plan(&unit, &analysis, source_file);
+    let plan = codegen::plan(&unit, &analysis);
     observer.phase_finished(CompilePhase::CodegenPlan);
     let plan = plan?;
 
@@ -356,7 +357,14 @@ mod tests {
                 compile(&wrap(unwrapped_ok), "X.java").is_ok(),
                 "unwrapped control failed to compile: {unwrapped_ok}"
             );
-            assert_semantic_with_msg(&wrap(wrapped_err), expected_msg);
+            let err = compile(&wrap(wrapped_err), "X.java")
+                .expect_err(&format!("expected NJS0001 for: {wrapped_err}"));
+            assert_eq!(err.code, DiagnosticCode::SemanticError, "{wrapped_err}");
+            assert!(
+                err.message.contains(expected_msg),
+                "expected message containing {expected_msg:?} for {wrapped_err}, got {:?}",
+                err.message
+            );
         }
     }
 
@@ -581,6 +589,31 @@ mod tests {
         }
     }
 
+    struct DecodedField {
+        access_flags: u16,
+        name: String,
+        descriptor: String,
+        constant_value: Option<u16>,
+    }
+
+    struct DecodedMethod {
+        access_flags: u16,
+        name: String,
+        descriptor: String,
+        code: Vec<u8>,
+        max_locals: u16,
+        lines: Option<Vec<(u16, u16)>>,
+        frames: Option<Vec<DecodedFrame>>,
+    }
+
+    struct DecodedFullClass {
+        pool: classfile::DecodedPool,
+        this_class: String,
+        fields: Vec<DecodedField>,
+        methods: Vec<DecodedMethod>,
+        source_file: Option<String>,
+    }
+
     struct DecodedClass {
         pool: classfile::DecodedPool,
         this_class: String,
@@ -591,7 +624,7 @@ mod tests {
         init_lines: Option<Vec<(u16, u16)>>,
     }
 
-    fn decode_class(bytes: &[u8]) -> DecodedClass {
+    fn decode_full_class(bytes: &[u8]) -> DecodedFullClass {
         let mut c = classfile::Cursor::new(bytes);
         assert_eq!(c.u32(), 0xCAFE_BABE);
         let _minor = c.u16();
@@ -602,47 +635,65 @@ mod tests {
         let _super_class = c.u16();
         let interfaces_count = usize::from(c.u16());
         let _ = c.take(interfaces_count * 2);
-        let fields_count = c.u16();
+
+        let fields_count = usize::from(c.u16());
+        let mut fields = Vec::with_capacity(fields_count);
         for _ in 0..fields_count {
-            let _ = c.take(6);
-            let attrs = c.u16();
-            for _ in 0..attrs {
-                let _name = c.u16();
-                let len = usize::try_from(c.u32()).expect("attribute length fits usize");
-                let _ = c.take(len);
-            }
-        }
-        let methods_count = c.u16();
-        let mut main_code = None;
-        let mut main_max_locals = 0u16;
-        let mut main_lines: Option<Vec<(u16, u16)>> = None;
-        let mut main_frames: Option<Vec<DecodedFrame>> = None;
-        let mut init_lines: Option<Vec<(u16, u16)>> = None;
-        for _ in 0..methods_count {
-            let _flags = c.u16();
-            let name = pool.utf8(c.u16());
-            let desc = pool.utf8(c.u16());
-            let is_main = name == "main" && desc == "([Ljava/lang/String;)V";
-            let is_init = name == "<init>" && desc == "()V";
-            let attrs = c.u16();
+            let access_flags = c.u16();
+            let name = pool.utf8(c.u16()).to_string();
+            let descriptor = pool.utf8(c.u16()).to_string();
+            let attrs = usize::from(c.u16());
+            let mut constant_value = None;
             for _ in 0..attrs {
                 let attr_name = pool.utf8(c.u16());
-                let attr_len = usize::try_from(c.u32()).expect("attribute length fits usize");
+                let attr_len = usize::try_from(c.u32()).expect("field attr len");
                 let attr_bytes = c.take(attr_len);
-                if (is_main || is_init) && attr_name == "Code" {
+                if attr_name == "ConstantValue" {
+                    assert!(
+                        constant_value.is_none(),
+                        "duplicate ConstantValue attribute on {name}"
+                    );
+                    assert_eq!(attr_len, 2);
+                    let idx = u16::from_be_bytes([attr_bytes[0], attr_bytes[1]]);
+                    constant_value = Some(idx);
+                }
+            }
+            fields.push(DecodedField {
+                access_flags,
+                name,
+                descriptor,
+                constant_value,
+            });
+        }
+
+        let methods_count = usize::from(c.u16());
+        let mut methods = Vec::with_capacity(methods_count);
+        for _ in 0..methods_count {
+            let access_flags = c.u16();
+            let name = pool.utf8(c.u16()).to_string();
+            let descriptor = pool.utf8(c.u16()).to_string();
+            let attrs = usize::from(c.u16());
+            let mut code = None;
+            let mut max_locals = 0u16;
+            let mut lines = None;
+            let mut frames = None;
+            for _ in 0..attrs {
+                let attr_name = pool.utf8(c.u16());
+                let attr_len = usize::try_from(c.u32()).expect("method attr len");
+                let attr_bytes = c.take(attr_len);
+                if attr_name == "Code" {
+                    assert!(code.is_none(), "duplicate Code attribute on {name}");
                     let mut cc = classfile::Cursor::new(attr_bytes);
                     let _max_stack = cc.u16();
-                    let max_locals = cc.u16();
-                    let code_len = usize::try_from(cc.u32()).expect("code length fits usize");
-                    let code = cc.take(code_len).to_vec();
+                    max_locals = cc.u16();
+                    let code_len = usize::try_from(cc.u32()).expect("code len");
+                    code = Some(cc.take(code_len).to_vec());
                     let ex_len = usize::from(cc.u16());
                     let _ = cc.take(ex_len * 8);
-                    let sub_attrs = cc.u16();
-                    let mut lines: Option<Vec<(u16, u16)>> = None;
-                    let mut frames: Option<Vec<DecodedFrame>> = None;
+                    let sub_attrs = usize::from(cc.u16());
                     for _ in 0..sub_attrs {
                         let sub_name = pool.utf8(cc.u16());
-                        let sub_len = usize::try_from(cc.u32()).expect("sub-attr length fits");
+                        let sub_len = usize::try_from(cc.u32()).expect("sub attr len");
                         let sub_bytes = cc.take(sub_len);
                         if sub_name == "LineNumberTable" {
                             assert!(
@@ -650,12 +701,10 @@ mod tests {
                                 "duplicate LineNumberTable attribute on {name}"
                             );
                             let mut lc = classfile::Cursor::new(sub_bytes);
-                            let count = lc.u16();
-                            let mut entries = Vec::with_capacity(usize::from(count));
+                            let count = usize::from(lc.u16());
+                            let mut entries = Vec::with_capacity(count);
                             for _ in 0..count {
-                                let start_pc = lc.u16();
-                                let line_no = lc.u16();
-                                entries.push((start_pc, line_no));
+                                entries.push((lc.u16(), lc.u16()));
                             }
                             assert_eq!(lc.pos, sub_bytes.len());
                             lines = Some(entries);
@@ -667,24 +716,62 @@ mod tests {
                             frames = Some(decode_stack_map(sub_bytes, &pool));
                         }
                     }
-                    if is_main {
-                        main_code = Some(code);
-                        main_max_locals = max_locals;
-                        main_lines = lines;
-                        main_frames = frames;
-                    } else if is_init {
-                        init_lines = lines;
-                    }
+                    assert_eq!(cc.pos, attr_bytes.len());
                 }
             }
+            methods.push(DecodedMethod {
+                access_flags,
+                name,
+                descriptor,
+                code: code.unwrap_or_default(),
+                max_locals,
+                lines,
+                frames,
+            });
         }
-        DecodedClass {
+
+        let class_attrs = usize::from(c.u16());
+        let mut source_file = None;
+        for _ in 0..class_attrs {
+            let attr_name = pool.utf8(c.u16());
+            let attr_len = usize::try_from(c.u32()).expect("class attr len");
+            let attr_bytes = c.take(attr_len);
+            if attr_name == "SourceFile" {
+                assert!(source_file.is_none(), "duplicate SourceFile attribute");
+                assert_eq!(attr_len, 2);
+                let idx = u16::from_be_bytes([attr_bytes[0], attr_bytes[1]]);
+                source_file = Some(pool.utf8(idx).to_string());
+            }
+        }
+        assert_eq!(c.pos, bytes.len());
+        DecodedFullClass {
             pool,
             this_class,
-            main_code: main_code.expect("missing main Code attribute"),
-            main_max_locals,
-            main_lines,
-            main_frames,
+            fields,
+            methods,
+            source_file,
+        }
+    }
+
+    fn decode_class(bytes: &[u8]) -> DecodedClass {
+        let full = decode_full_class(bytes);
+        let mut main = None;
+        let mut init_lines = None;
+        for m in full.methods {
+            if m.name == "main" && m.descriptor == "([Ljava/lang/String;)V" {
+                main = Some(m);
+            } else if m.name == "<init>" && m.descriptor == "()V" {
+                init_lines = m.lines;
+            }
+        }
+        let main = main.expect("missing main Code attribute");
+        DecodedClass {
+            pool: full.pool,
+            this_class: full.this_class,
+            main_code: main.code,
+            main_max_locals: main.max_locals,
+            main_lines: main.lines,
+            main_frames: main.frames,
             init_lines,
         }
     }
@@ -837,7 +924,7 @@ mod tests {
         // NJP0001 (ParseError)
         assert_code("public", DiagnosticCode::ParseError);
         assert_code(
-            "public class Negative { public void main(String[] args) {} }",
+            "public class Negative { public static static void main(String[] args) {} }",
             DiagnosticCode::ParseError,
         );
         for body in [
@@ -854,7 +941,6 @@ mod tests {
 
         // NJP1001 (UnsupportedSyntax): remaining unimplemented statements and `@`.
         for body in [
-            "return;",
             "throw e;",
             "try {}",
             "synchronized (x) {}",
@@ -866,11 +952,9 @@ mod tests {
 
         // NJS1001 (UnsupportedSemantic)
         for whole in [
-            "public class Negative {}",
+            "public class Negative { public void main(String[] args) {} }",
             "public class Negative { public static void main(String[] args) {} public static void other(String[] args) {} }",
             "public class Negative { public static void foo(String[] args) {} }",
-            "public class Negative { public static void main() {} }",
-            "public class Negative { public static void main(int x) {} }",
             "public class Negative { public static void main(String[] a, int b) {} }",
         ] {
             assert_code(whole, DiagnosticCode::UnsupportedSemantic);
@@ -878,7 +962,6 @@ mod tests {
         for body in [
             "System.out.print(1);",
             "System.out.println();",
-            "System.out.println(1, 2);",
             "System.out.println(args);",
             "System.out.println(\"a\" + \"b\");",
             "System.out.println(\"a\" + 1);",
@@ -888,8 +971,7 @@ mod tests {
             "boolean c = true; System.out.println(c ? true : 1);",
             "args = args;",
             "switch (\"a\") {}",
-            "switch (args) {}",
-            "switch (1) { case foo(1 + 2): break; }",
+            "switch (args) { default: break; }",
         ] {
             assert_code(&wrap_main(body), DiagnosticCode::UnsupportedSemantic);
         }
@@ -899,6 +981,9 @@ mod tests {
 
         // NJS0001 (SemanticError): wrap expression probes in value, condition, or declaration contexts so statement-position rejection does not short-circuit expression type checking.
         for body in [
+            "System.out.println(1, 2);",
+            "switch (args) {}",
+            "switch (1) { case foo(1 + 2): break; }",
             "int x = \"a\";",
             "System.out.println(true + 1);",
             "System.out.println(1.0f << 1);",
@@ -1265,9 +1350,8 @@ mod tests {
     fn blocks_scoping_and_final_syntax_boundaries_return_expected_codes() {
         for whole in [
             "public class final { public static void main(String[] args) {} }",
-            "public final class X { public static void main(String[] args) {} }",
-            "public class X { public static final void main(String[] args) {} }",
-            "public class X { public static void main(final final String[] args) {} }",
+            "public final class Negative { public static void main(String[] args) {} }",
+            "public class Negative { public static void main(final final String[] args) {} }",
         ] {
             assert_code(whole, DiagnosticCode::ParseError);
         }
@@ -1668,7 +1752,7 @@ public class LoopLines {
             assert_code(&src, DiagnosticCode::ParseError);
         }
 
-        // Unpromoted reserved words rejected in declarations and formal parameter position,
+        // Reserved words rejected in declarations and formal parameter position,
         // while contextual keywords remain valid variable names.
         for kw in [
             "abstract",
@@ -1712,7 +1796,7 @@ public class LoopLines {
         assert!(
             compile(
                 &wrap_main("int var = 1; int yield = 2; int record = 3; int sealed = 4; int permits = 5; int when = 6; System.out.println(var + yield + record + sealed + permits + when);"),
-                "ContextualNames.java"
+                "Negative.java"
             )
             .is_ok()
         );
@@ -1740,7 +1824,7 @@ public class LoopLines {
             "int x = ->;",
             "int x = ::;",
             "switch (1) { case switch: break; }",
-            // Unpromoted reserved keywords, null, and _ in identifier or label positions.
+            // Reserved keywords, null, and _ in identifier or label positions.
             "for (int return = 0; ; ) {}",
             "for (int null = 0; ; ) {}",
             "return: ;",
@@ -2318,10 +2402,11 @@ public class LoopLines {
             assert_semantic_with_msg(&wrap_main(body), "duplicate default label");
         }
 
-        // Method call syntax `Point(var)` in a case label is not a record pattern (`NJP1001`).
+        // Method call syntax `Point(var)` in a case label is not a record pattern (`NJP1001`);
+        // sema rejects the undeclared method `Point` as `NJS0001`.
         assert_code(
             &wrap_main("switch (1) { case Point(var): break; }"),
-            DiagnosticCode::UnsupportedSemantic,
+            DiagnosticCode::SemanticError,
         );
 
         // NJC0001 end-to-end check when a switch pushes method code_length past 65,535 bytes.
@@ -2332,7 +2417,7 @@ public class LoopLines {
             let _ = write!(big_switch, " case {}: break;", i * 10);
         }
         big_switch.push('}');
-        let err = compile(&wrap_main(&big_switch), "BigSwitch.java")
+        let err = compile(&wrap_main(&big_switch), "Negative.java")
             .expect_err("oversized switch must fail codegen");
         assert_eq!(err.code, DiagnosticCode::CodegenError);
         assert!(
@@ -2384,7 +2469,7 @@ public class LoopLines {
             "boolean c = true; int x; L1: for (int i = 0; i < 2; i++, System.out.println(x)) { L2: for (int j = 0; j < 2; j++) { while (true) { if (c) { continue L2; } x = 1; continue L1; } } x = 2; }",
         ] {
             assert!(
-                compile(&wrap_main(body), "OkLoopDu.java").is_ok(),
+                compile(&wrap_main(body), "Negative.java").is_ok(),
                 "rejected valid JLS 25 blank-final loop DU case: {body}"
             );
         }
@@ -2652,5 +2737,812 @@ public class LoopLines {
                 );
             }
         }
+    }
+
+    #[test]
+    fn static_fields_constant_value_and_clinit_classfile_metadata() {
+        // ConstantValue-only class omits <clinit> and encodes all primitive ConstantValue forms.
+        let const_src = "\
+public class ConstOnly {
+    public static final boolean B = true || 1 / 0 == 0;
+    private static final byte BY = 100 + 27;
+    protected static final short SH = -32768;
+    static final char CH = 65535;
+    static final int I = true ? 1 : 1 / 0;
+    static final long L = 8L >>> 1L;
+    static final float NZ_F = -0.0f;
+    static final float NAN_F = 0.0f / 0.0f;
+    static final double NZ_D = -0.0;
+    static final double COND_D = (true ? 1 : 2.0) / 2;
+}
+";
+        let bytes = compile(const_src, "ConstOnly.java").expect("ConstOnly compiles");
+        let full = decode_full_class(&bytes);
+        assert!(full.methods.iter().all(|m| m.name != "<clinit>"));
+        assert_eq!(full.fields.len(), 10);
+        assert_eq!(full.fields[0].access_flags, 0x0019); // public static final
+        assert_eq!(full.fields[1].access_flags, 0x001a); // private static final
+        assert_eq!(full.fields[2].access_flags, 0x001c); // protected static final
+        assert_eq!(full.fields[3].access_flags, 0x0018); // static final
+        assert_eq!(full.fields[0].descriptor, "Z");
+        assert_eq!(full.fields[1].descriptor, "B");
+        assert_eq!(full.fields[2].descriptor, "S");
+        assert_eq!(full.fields[3].descriptor, "C");
+        assert_eq!(full.fields[4].descriptor, "I");
+        assert_eq!(full.fields[5].descriptor, "J");
+        assert_eq!(full.fields[6].descriptor, "F");
+        assert_eq!(full.fields[8].descriptor, "D");
+        let field_const = |idx: usize| full.pool.get(full.fields[idx].constant_value.unwrap());
+        assert_eq!(*field_const(0), classfile::DecodedEntry::Integer(1));
+        assert_eq!(*field_const(1), classfile::DecodedEntry::Integer(127));
+        assert_eq!(
+            *field_const(2),
+            classfile::DecodedEntry::Integer((-32768i32) as u32)
+        );
+        assert_eq!(*field_const(3), classfile::DecodedEntry::Integer(65535));
+        assert_eq!(*field_const(4), classfile::DecodedEntry::Integer(1));
+        assert_eq!(*field_const(5), classfile::DecodedEntry::Long(4));
+        assert_eq!(
+            *field_const(6),
+            classfile::DecodedEntry::Float((-0.0f32).to_bits())
+        );
+        assert_eq!(*field_const(7), classfile::DecodedEntry::Float(0x7fc0_0000));
+        assert_eq!(
+            *field_const(8),
+            classfile::DecodedEntry::Double((-0.0f64).to_bits())
+        );
+        assert_eq!(
+            *field_const(9),
+            classfile::DecodedEntry::Double(0.5f64.to_bits())
+        );
+
+        // Non-constant finals (parenthesized abrupt arms, Z = 1/0, W = true ? 1 : Z, cyclic)
+        // omit ConstantValue and emit <clinit> with PUTSTATIC.
+        let runtime_src = "\
+public class RuntimeFinals {
+    static final int P = true ? 1 : (1 / 0);
+    static final boolean Q = true || (1 / 0 == 0);
+    static final int Z = 1 / 0;
+    static final int W = true ? 1 : RuntimeFinals.Z;
+    static final int A = RuntimeFinals.B + 1;
+    static final int B = RuntimeFinals.A + 1;
+}
+";
+        let runtime_bytes = compile(runtime_src, "RuntimeFinals.java").unwrap();
+        let runtime_full = decode_full_class(&runtime_bytes);
+        for f in &runtime_full.fields {
+            assert!(
+                f.constant_value.is_none(),
+                "field {} unexpectedly emitted ConstantValue",
+                f.name
+            );
+        }
+        let clinit = runtime_full
+            .methods
+            .iter()
+            .find(|m| m.name == "<clinit>")
+            .expect("RuntimeFinals missing <clinit>");
+        assert_eq!(clinit.access_flags, 0x0008);
+        assert_eq!(clinit.descriptor, "()V");
+        let clinit_ops: Vec<u8> = decode_instructions(&clinit.code)
+            .into_iter()
+            .map(|i| i.opcode())
+            .collect();
+        assert_eq!(clinit_ops.iter().filter(|&&op| op == 0xb3).count(), 6);
+
+        // Empty classes, bare `;`, uninitialized fields, empty `static {}`, and main-less utilities omit <clinit>.
+        for (name, src) in [
+            ("Empty", "public class Empty {}"),
+            ("BareSemi", "public class BareSemi { ; ; }"),
+            (
+                "Uninit",
+                "public class Uninit { static int a; static long b; }",
+            ),
+            (
+                "EmptyStatic",
+                "public class EmptyStatic { static {} static { ; } }",
+            ),
+            (
+                "Util",
+                "public class Util { static int inc(int x) { return x + 1; } }",
+            ),
+        ] {
+            let b = compile(src, &format!("{name}.java")).unwrap();
+            let f = decode_full_class(&b);
+            assert!(
+                f.methods.iter().all(|m| m.name != "<clinit>"),
+                "{name} unexpectedly emitted <clinit>"
+            );
+        }
+
+        // Vacuous blank-final in diverging <clinit> compiles cleanly and omits trailing RETURN.
+        let vacuous = compile(
+            "public class VacuousBlankFinal { static final int X; static { if (true) while (true) {} } }",
+            "VacuousBlankFinal.java",
+        )
+        .unwrap();
+        let vac_full = decode_full_class(&vacuous);
+        let vac_clinit = vac_full
+            .methods
+            .iter()
+            .find(|m| m.name == "<clinit>")
+            .expect("VacuousBlankFinal missing <clinit>");
+        assert!(
+            decode_instructions(&vac_clinit.code)
+                .into_iter()
+                .all(|i| i.opcode() != 0xb1)
+        );
+
+        // DeadClinitTail omits trailing RETURN and never interns unreachable constants.
+        let dead_tail = compile(
+            "public class DeadClinitTail { static int flag = 1; static { System.out.println(10); if (true) { if (flag == 1) { int boom = 1 / 0; } while (true) {} } } static int dead = 999999; static { System.out.println(888888); } public static void main(String[] args) {} }",
+            "DeadClinitTail.java",
+        )
+        .unwrap();
+        let dead_full = decode_full_class(&dead_tail);
+        let dead_clinit = dead_full
+            .methods
+            .iter()
+            .find(|m| m.name == "<clinit>")
+            .expect("DeadClinitTail missing <clinit>");
+        assert!(
+            decode_instructions(&dead_clinit.code)
+                .into_iter()
+                .all(|i| i.opcode() != 0xb1)
+        );
+        assert!(!dead_full.pool.contains_integer(999_999));
+        assert!(!dead_full.pool.contains_integer(888_888));
+
+        // Blank static final fields take zero local slots, sibling static {} blocks reclaim
+        // slots, and every StackMapTable frame carries only the active long local.
+        let sibling_clinit = compile(
+            "public class SiblingClinit { static final int A; static final long B; static { long x = 1L; if (x > 0L) { A = 1; } else { A = 2; } } static { long y = 2L; if (y > 0L) { B = 3L; } else { B = 4L; } } }",
+            "SiblingClinit.java",
+        )
+        .unwrap();
+        let sib_full = decode_full_class(&sibling_clinit);
+        let sib_clinit = sib_full
+            .methods
+            .iter()
+            .find(|m| m.name == "<clinit>")
+            .expect("SiblingClinit missing <clinit>");
+        assert_eq!(sib_clinit.max_locals, 2);
+        let frames = sib_clinit
+            .frames
+            .as_ref()
+            .expect("SiblingClinit missing StackMapTable");
+        assert_eq!(frames.len(), 4);
+        let mut running_locals: Vec<classfile::VerificationType> = Vec::new();
+        for frame in frames {
+            match frame {
+                DecodedFrame::Same(_)
+                | DecodedFrame::SameExtended(_)
+                | DecodedFrame::SameLocals1(_, _)
+                | DecodedFrame::SameLocals1Extended(_, _) => {}
+                DecodedFrame::Chop(_, k) => {
+                    let keep = running_locals.len().saturating_sub(usize::from(*k));
+                    running_locals.truncate(keep);
+                }
+                DecodedFrame::Append(_, added) => running_locals.extend(added.iter().cloned()),
+                DecodedFrame::Full(_, locals, _) => running_locals = locals.clone(),
+            }
+            assert_eq!(
+                running_locals,
+                vec![classfile::VerificationType::Long],
+                "blank static final leaked into <clinit> frame: {frame:?}"
+            );
+        }
+
+        // <clinit> LineNumberTable maps contributing members accurately and maps trailing
+        // RETURN to the last contributing line, ignoring trailing ConstantValue fields and
+        // empty static {} blocks.
+        let clinit_lines_src = "\
+public class ClinitLines {
+    static int a = 10;
+    static {
+        a = 20;
+    }
+    static final int CONST_AFTER = 99;
+    static {}
+}
+";
+        let clinit_lines_full =
+            decode_full_class(&compile(clinit_lines_src, "ClinitLines.java").unwrap());
+        let clinit_lines_m = clinit_lines_full
+            .methods
+            .iter()
+            .find(|m| m.name == "<clinit>")
+            .expect("ClinitLines missing <clinit>");
+        let lines = clinit_lines_m
+            .lines
+            .as_ref()
+            .expect("ClinitLines missing LineNumberTable");
+        let last_pc = u16::try_from(clinit_lines_m.code.len() - 1).unwrap();
+        assert_eq!(clinit_lines_m.code[usize::from(last_pc)], 0xb1);
+        assert_eq!(lines[0], (0, 2));
+        assert!(lines.iter().any(|&(_, line)| line == 4));
+        assert_eq!(lines.last(), Some(&(last_pc, 5)));
+        assert!(lines.iter().all(|&(_, line)| line < 6));
+
+        // Canonical `public static final void main(final String[] args)` compiles with 0x0019.
+        let final_main = compile(
+            "public class X { public static final void main(final String[] args) {} }",
+            "X.java",
+        )
+        .expect("public static final void main compiles");
+        let final_main_full = decode_full_class(&final_main);
+        let main_m = final_main_full
+            .methods
+            .iter()
+            .find(|m| m.name == "main" && m.descriptor == "([Ljava/lang/String;)V")
+            .expect("missing main");
+        assert_eq!(main_m.access_flags, 0x0019);
+
+        // Method access flags, POP/POP2, INVOKESTATIC, and IRETURN..DRETURN opcodes.
+        let ops_src = "\
+public class MethodOps {
+    public static int ri() { return 1; }
+    private static final long rl() { return 2L; }
+    protected static float rf() { return 3.0f; }
+    static double rd() { return 4.0; }
+    public static void main(String[] args) {
+        ri();
+        rl();
+        rf();
+        rd();
+    }
+}
+";
+        let ops_full = decode_full_class(&compile(ops_src, "MethodOps.java").unwrap());
+        let find_m = |name: &str| ops_full.methods.iter().find(|m| m.name == name).unwrap();
+        assert_eq!(find_m("ri").access_flags, 0x0009);
+        assert_eq!(find_m("rl").access_flags, 0x001a);
+        assert_eq!(find_m("rf").access_flags, 0x000c);
+        assert_eq!(find_m("rd").access_flags, 0x0008);
+        assert!(decode_instructions(&find_m("ri").code).contains(&DecodedInsn::Other(0xac)));
+        assert!(decode_instructions(&find_m("rl").code).contains(&DecodedInsn::Other(0xad)));
+        assert!(decode_instructions(&find_m("rf").code).contains(&DecodedInsn::Other(0xae)));
+        assert!(decode_instructions(&find_m("rd").code).contains(&DecodedInsn::Other(0xaf)));
+        let main_ops: Vec<u8> = decode_instructions(&find_m("main").code)
+            .into_iter()
+            .map(|i| i.opcode())
+            .collect();
+        assert_eq!(main_ops.iter().filter(|&&op| op == 0xb8).count(), 4);
+        assert_eq!(main_ops.iter().filter(|&&op| op == 0x57).count(), 2);
+        assert_eq!(main_ops.iter().filter(|&&op| op == 0x58).count(), 2);
+
+        // Source lines > 65,535 omit overflow entries cleanly in both <clinit> and static methods.
+        let mut over = String::with_capacity(66_000);
+        for _ in 0..65_535 {
+            over.push('\n');
+        }
+        over.push_str(
+            "public class OverMembers { static int x = 1; static int f() { return x; } }",
+        );
+        let over_full = decode_full_class(&compile(&over, "OverMembers.java").unwrap());
+        for m in &over_full.methods {
+            assert!(m.lines.is_none(), "method {} leaked >65535 lines", m.name);
+        }
+    }
+
+    #[test]
+    fn jls_7_6_filename_matching_and_source_file_basename() {
+        let src = "public class Foo { static int x = 1; }";
+        for path in ["Foo.java", "a/b/Foo.java", "a\\b\\Foo.java"] {
+            let bytes = compile(src, path).unwrap_or_else(|e| panic!("{path} failed: {e:?}"));
+            assert_eq!(
+                decode_full_class(&bytes).source_file.as_deref(),
+                Some("Foo.java")
+            );
+        }
+        for bad in ["Bar.java", "Foo.txt", "", "dir/", "dir\\"] {
+            let err = compile(src, bad).expect_err(&format!("expected NJS0001 for {bad:?}"));
+            assert_eq!(err.code, DiagnosticCode::SemanticError, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn string_system_and_enclosing_class_shadowing_boundaries() {
+        // String shadowing and unsupported reference/array signatures -> NJS1001.
+        for (file, src) in [
+            (
+                "String.java",
+                "public class String { public static void main(String[] args) {} }",
+            ),
+            (
+                "Object.java",
+                "public class Object { static boolean equals(Object o) { return false; } }",
+            ),
+            (
+                "Negative.java",
+                "public class Negative { static void f(String[] a) {} }",
+            ),
+            (
+                "Negative.java",
+                "public class Negative { static String[] f(String[] a) { return a; } }",
+            ),
+            (
+                "Negative.java",
+                "public class Negative { static String s; }",
+            ),
+            ("Negative.java", "public class Negative { static int[] a; }"),
+            (
+                "Negative.java",
+                "public class Negative { static int[] f() { while (true) {} } }",
+            ),
+            (
+                "Negative.java",
+                "public class Negative { static void f(int[] a) {} }",
+            ),
+        ] {
+            let err = compile(src, file).expect_err(src);
+            assert_eq!(err.code, DiagnosticCode::UnsupportedSemantic, "{src}");
+        }
+
+        // System shadowing -> NJS0001; label and static method named System do not shadow.
+        for (file, src) in [
+            (
+                "Negative.java",
+                "public class Negative { public static void main(String[] args) { int System = 1; System.out.println(1); } }",
+            ),
+            (
+                "Negative.java",
+                "public class Negative { static void f(int System) { System.out.println(1); } }",
+            ),
+            (
+                "Negative.java",
+                "public class Negative { public static void main(String[] System) { System.out.println(1); } }",
+            ),
+            (
+                "Negative.java",
+                "public class Negative { static int System = 1; public static void main(String[] args) { System.out.println(1); } }",
+            ),
+            (
+                "Negative.java",
+                "public class Negative { public static void main(String[] args) { int System = 1; System.out.println(); } }",
+            ),
+            (
+                "Negative.java",
+                "public class Negative { public static void main(String[] args) { int System = 1; System.out.println(args); } }",
+            ),
+            (
+                "System.java",
+                "public class System { public static void main(String[] args) { System.out.println(1); } }",
+            ),
+            (
+                "System.java",
+                "public class System { static void f() { System.out.print(1); } }",
+            ),
+        ] {
+            let err = compile(src, file).expect_err(src);
+            assert_eq!(err.code, DiagnosticCode::SemanticError, "{src}");
+        }
+        assert!(
+            compile(
+                "public class OkSystem { static void System() {} public static void main(String[] args) { System: { System.out.println(1); } } }",
+                "OkSystem.java"
+            )
+            .is_ok()
+        );
+
+        // Enclosing-class shadowing, String[] receivers, value-context void, and final writes -> NJS0001.
+        for src in [
+            "public class Negative { static int x = 1; static void m() { int Negative = 0; int y = Negative.x; } }",
+            "public class Negative { static int Negative = 0; static int x = 1; static void m() { int y = Negative.x; } }",
+            "public class Negative { static int Negative = 0; static void g() {} static void m() { Negative.g(); } }",
+            "public class Negative { static void g() {} static void m() { int Negative = 0; Negative.g(); } }",
+            "public class Negative { public static void main(String[] args) { int System = 1; System.out.print(1); } }",
+            "public class Negative { static int x = 1; static void m() { int y = Negative.x.y; } }",
+            "public class Negative { static int x = 1; static void m() { Negative.x.y(); } }",
+            "public class Negative { public static void main(String[] args) { int y = args.x; } }",
+            "public class Negative { public static void main(String[] args) { args.helper(args.length); } }",
+            "public class Negative { public static void main(String[] args) { int y = args.length.x; } }",
+            "public class Negative { public static void main(String[] args) { args.toString(args.length); } }",
+            "public class Negative { public static void main(String[] args) { args.equals(); } }",
+            "public class Negative { public static void main(String[] args) { args.equals(args.length, 1); } }",
+            "public class Negative { public static void main(String[] args) { args.wait(); } }",
+            "public class Negative { public static void main(String[] args) { args.wait(args.length); } }",
+            "public class Negative { public static void main(String[] args) { args.wait(1, 0); } }",
+            "public class Negative { static void voidCall() {} public static void main(String[] args) { args.equals(voidCall()); } }",
+            "public class Negative { public static void main(String[] args) { args.length = 1; } }",
+            "public class Negative { public static void main(String[] args) { args.length++; } }",
+            "public class Negative { public static void main(String[] args) { System.out = 1; } }",
+            "public class Negative { public static void main(String[] args) { System.in = 1; } }",
+            "public class Negative { public static void main(String[] args) { System.err = 1; } }",
+            "public class Negative { public static void main(String[] args) { int x = main(args); } }",
+            "public class Negative { public static void main(String[] args) { int x = main(args = args); } }",
+            "public class Negative { static int main(int x) { return x; } public static void main(String[] args) { int y = main(args); } }",
+            "public class Negative { static int main(int x) { return x; } public static void main(String[] args) { int y = Negative.main(args); } }",
+            "public class Negative { public static void main(String[] args) { int x = args.notify(); } }",
+            "public class Negative { public static void main(String[] args) { int x = args.notifyAll(); } }",
+            "public class Negative { public static void main(String[] args) { int x = 1; x += main(args); } }",
+            "public class Negative { public static void main(String[] args) { switch (main(args)) {} } }",
+            "public class Negative { public static void main(String[] args) { while (args.notify()) {} } }",
+            "public class Negative { public static void main(String[] args) { for (; args.notifyAll(); ) {} } }",
+            "public class Negative { public static void main(String[] args) { do {} while (main(args)); } }",
+            "public class Negative { public static void main(String[] args) { int x = (int) main(args); } }",
+            "public class Negative { public static void main(String[] args) { boolean c = true; int x = c ? 1 : main(args); } }",
+            "public class Negative { public static void main(String[] args) { int x = System.out.println(); } }",
+            "public class Negative { public static void main(String[] args) { int x = System.out.println(args); } }",
+            "public class Negative { public static void main(String[] args) { int x = System.out.println(args.length); } }",
+            "public class Negative { static void helper() {} public static void main(String[] args) { helper(args.length); } }",
+            "public class Negative { static void voidHelper(int x) {} public static void main(String[] args) { int x = voidHelper(args.length); } }",
+            "public class Negative { public static void main(String[] args) { main(1, args.length); } }",
+            "public class Negative { static void helper(int x) {} public static void main(String[] args) { helper(args); } }",
+            "public class Negative { static void helper(int x) {} public static void main(String[] args) { helper(\"hello\"); } }",
+            "public class Negative { public static void main(String[] args) { main(\"hello\"); } }",
+            "public class Negative { static int f; public static void main(String[] args) { f = args; } }",
+            "public class Negative { public static void main(String[] args) { int x = args; } }",
+            "public class Negative { public static void main(String[] args) { args = \"a\"; } }",
+            "public class Negative { public static void main(String[] args) { boolean b = args == \"a\"; } }",
+            "public class Negative { public static void main(String[] args) { boolean b = \"a\" == args; } }",
+            "public class Negative { public static void main(String[] args) { switch (args) { case 1: break; default: break; } } }",
+            "public class Negative { public static void main(String[] args) { switch (args) { default: break; default: break; } } }",
+            "public class Negative { static final int K = 1; static void m(int K) { byte b = K; } }",
+        ] {
+            assert_code(src, DiagnosticCode::SemanticError);
+        }
+
+        // Valid unsupported reference / external boundaries -> NJS1001.
+        for body in [
+            "int n = args.length;",
+            "args.clone();",
+            "args.getClass();",
+            "args.hashCode();",
+            "args.toString();",
+            "args.notify();",
+            "args.notifyAll();",
+            "args.equals(1);",
+            "boolean b = args == args;",
+            "System.out.println(args + \"a\");",
+            "main(args);",
+            "main((args));",
+            "OtherClass.x = 1;",
+            "pkg.OtherClass.x = 1;",
+            "OtherClass.a.b = 1;",
+        ] {
+            assert_code(&wrap_main(body), DiagnosticCode::UnsupportedSemantic);
+        }
+        assert_code(
+            "public class Negative { static int main(int x) { return x; } public static void main(String[] args) { main(args); } }",
+            DiagnosticCode::UnsupportedSemantic,
+        );
+
+        // Positive controls for unshadowed enclosing class, overloaded main(1), and Foo.K under param K.
+        assert!(
+            compile(
+                "public class OkShadow { static final int K = 1; static int x = 2; static void OkShadow() {} static int main(int v) { return v; } static void m(int K) { byte b = OkShadow.K; int y = OkShadow.x + main(1); OkShadow.OkShadow(); } public static void main(String[] args) {} }",
+                "OkShadow.java"
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn static_member_modifiers_overloads_object_rules_and_return_negatives() {
+        // Member modifier and syntax errors -> NJP0001.
+        for member in [
+            "public private void f() { assert true; }",
+            "static static {}",
+            "public static {}",
+            "static ;",
+            "static strictfp int x = 1;",
+            "static abstract int x;",
+            "static abstract int x[];",
+            "static final volatile int x = switch (1) { default -> 1; };",
+            "static native int x;",
+            "static synchronized int x;",
+            "static volatile void f() {}",
+            "static transient void f() {}",
+            "abstract void f();",
+            "abstract void f() {}",
+            "static abstract void f();",
+            "static native void f() { try {} }",
+            "static native strictfp void f();",
+            "static void f();",
+            "static void[] f() {}",
+            "static void f()[] {}",
+            "static var x = 1;",
+            "static record x;",
+            "static yield f() {}",
+            "static sealed x;",
+            "public private record.Inner x;",
+            "public private <T> void f() {}",
+            "static static <T> void f() {}",
+            "static Negative() {}",
+            "final Negative() {}",
+            "public private Negative() {}",
+        ] {
+            assert_code(
+                &format!("public class Negative {{ {member} }}"),
+                DiagnosticCode::ParseError,
+            );
+        }
+
+        // Unsupported valid member syntax -> NJP1001.
+        for member in [
+            "Negative() {}",
+            "public Negative() {}",
+            "{}",
+            "static class Inner {}",
+            "static interface I {}",
+            "static enum E {}",
+            "static record R(int x) {}",
+            "static record.Inner x;",
+            "static var.Inner x;",
+            "static java.lang.String x;",
+            "static List<String> x;",
+            "static <T> void f() {}",
+            "static void f() throws Exception {}",
+            "static void f(int... x) {}",
+            "static int x[];",
+            "static void f(int a[]) {}",
+            "static int f()[] { while (true) {} }",
+        ] {
+            assert_code(
+                &format!("public class Negative {{ {member} }}"),
+                DiagnosticCode::UnsupportedSyntax,
+            );
+        }
+
+        // Unsupported valid member semantics -> NJS1001.
+        for member in [
+            "int x;",
+            "void f() {}",
+            "native void f();",
+            "static volatile int x;",
+            "static transient int x;",
+            "static synchronized void f() {}",
+            "static strictfp void f() {}",
+            "static native void f();",
+            "public int hashCode() { return 0; }",
+            "public String toString() { return \"\"; }",
+            "public boolean equals(Object o) { return false; }",
+            "public Object clone() { return \"\"; }",
+            "protected void finalize() {}",
+        ] {
+            assert_code(
+                &format!("public class Negative {{ {member} }}"),
+                DiagnosticCode::UnsupportedSemantic,
+            );
+        }
+
+        // All 11 java.lang.Object static-hiding rules + invalid instance overrides -> NJS0001.
+        for member in [
+            "public static String toString() { return \"\"; }",
+            "private static int hashCode() { return 0; }",
+            "static boolean equals(Object o) { return false; }",
+            "public static Object clone() { return \"\"; }",
+            "static void finalize() {}",
+            "static int getClass() { return 0; }",
+            "static void notify() {}",
+            "static void notifyAll() {}",
+            "static void wait() {}",
+            "static void wait(long t) {}",
+            "static void wait(long t, int n) {}",
+            "void getClass() {}",
+            "void notify() {}",
+            "void notifyAll() {}",
+            "void wait() {}",
+            "void wait(long t) {}",
+            "void wait(long t, int n) {}",
+            "private int hashCode() { return 0; }",
+            "public void hashCode() {}",
+            "String toString() { return \"\"; }",
+            "public int toString() { return 0; }",
+            "boolean equals(Object o) { return false; }",
+            "public int equals(Object o) { return 0; }",
+            "private void finalize() {}",
+            "public int finalize() { return 0; }",
+            "Object clone() { return \"\"; }",
+            "public void clone() {}",
+            "public int clone() { return 0; }",
+        ] {
+            assert_code(
+                &format!("public class Negative {{ {member} }}"),
+                DiagnosticCode::SemanticError,
+            );
+        }
+        for src in [
+            "public class String { public String toString() { return \"\"; } }",
+            "public class String { public int toString() { return 0; } }",
+        ] {
+            assert_eq!(
+                compile(src, "String.java").unwrap_err().code,
+                DiagnosticCode::SemanticError,
+                "{src}"
+            );
+        }
+        // Valid non-Object overloads compile cleanly.
+        assert!(
+            compile(
+                "public class OkObjOverloads { static int hashCode(int x) { return x; } static void wait(int x) {} static void wait(long a, long b) {} static boolean equals(int x) { return x == 0; } static void registerNatives() {} }",
+                "OkObjOverloads.java"
+            )
+            .is_ok()
+        );
+
+        // Duplicate signatures, overload failures, and return negatives -> NJS0001.
+        for src in [
+            "public class Negative { static void f(int a) {} static int f(int b) { return b; } }",
+            "public class Negative { static void f(int a) {} static String f(int b) { return \"\"; } }",
+            "public class Negative { public static void f(int a) {} private static void f(final int b) {} }",
+            "public class Negative { static void f(String a) {} static void f(String b) {} }",
+            "public class Negative { void f() {} static void f() {} }",
+            "public class Negative { public static void main(String[] a) {} private static int main(String[] b) { return 0; } }",
+            "public class Negative { static void f(String a, String a) {} }",
+            "public class Negative { public static void main(String[] args) { noSuchMethod(args); } }",
+            "public class Negative { static void f(int a, long b) {} static void f(long a, int b) {} static void m() { f(1, 2); } }",
+            "public class Negative { static void f(byte b) {} static void m() { f(1); } }",
+            "public class Negative { static void f(char c) {} static void m() { f((byte) 1); } }",
+            "public class Negative { static void f(short s) {} static void m() { f('a'); } }",
+            "public class Negative { static int f() { if (true) return 1; } }",
+            "public class Negative { static int f(int k) { switch (k) { case 1: return 1; } } }",
+            "public class Negative { static int f() { return 1; int x = 2; } }",
+            "public class Negative { static int f() { return; } }",
+            "public class Negative { static void f() { return 1; } }",
+            "public class Negative { public static void main(String[] args) { return args; } }",
+            "public class Negative { public static void main(String[] args) { return args.length; } }",
+            "public class Negative { static void g() {} static void f() { return g(); } }",
+            "public class Negative { static void g() {} static int f() { return g(); } }",
+            "public class Negative { static void g() {} static int x = g(); }",
+            "public class Negative { static void g() {} static void f() { int x = g(); } }",
+            "public class Negative { static void g() {} static void f() { int x = 1; x = g(); } }",
+            "public class Negative { static void g() {} static void f() { int x = 1; x += g(); } }",
+            "public class Negative { static void g() {} static void f() { int x = g() + 1; } }",
+            "public class Negative { static void g() {} static void f() { int x = -g(); } }",
+            "public class Negative { static void g() {} static void f() { int x = (int) g(); } }",
+            "public class Negative { static void g() {} static void f() { if (g()) {} } }",
+            "public class Negative { static void g() {} static void f() { while (g()) {} } }",
+            "public class Negative { static void g() {} static void f() { for (; g(); ) {} } }",
+            "public class Negative { static void g() {} static void f() { do {} while (g()); } }",
+            "public class Negative { static void g() {} static void f() { switch (g()) {} } }",
+            "public class Negative { static void g() {} static void h(int x) {} static void f() { h(g()); } }",
+            "public class Negative { static void g() {} static void f(boolean c) { int x = c ? g() : 1; } }",
+            "public class Negative { static void g() {} static void f(boolean c) { int x = c ? 1 : g(); } }",
+            "public class Negative { static byte f() { return 128; } }",
+            "public class Negative { static byte f(int x) { return x; } }",
+        ] {
+            assert_code(src, DiagnosticCode::SemanticError);
+        }
+
+        // JVMS 25 §4.3.3 >255 parameter slots -> NJC0001 (including instance method ahead of NJS1001).
+        let make_params = |ty: &str, count: usize| -> String {
+            (0..count)
+                .map(|i| format!("{ty} p{i}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        for sig in [
+            format!("static void f({}) {{}}", make_params("int", 256)),
+            format!("static void f({}) {{}}", make_params("long", 128)),
+            format!("static void f({}, double d) {{}}", make_params("long", 127)),
+            format!("void inst({}) {{}}", make_params("int", 255)),
+        ] {
+            assert_code(
+                &format!("public class Negative {{ {sig} }}"),
+                DiagnosticCode::CodegenError,
+            );
+        }
+    }
+
+    #[test]
+    fn static_fields_clinit_and_limits_negatives() {
+        for src in [
+            "public class Negative { static int x; static int x; }",
+            "public class Negative { static int x; static String x; }",
+            "public class Negative { static String x; static int x; }",
+            "public class Negative { static int a = b; static int b = 1; }",
+            "public class Negative { static int a = a; }",
+            "public class Negative { static int a = C; static final int C = 1; }",
+            "public class Negative { static { int x = b; } static int b = 1; }",
+            "public class Negative { static { switch (1) { case C: break; } } static final int C = 1; }",
+            "public class Negative { static int a = (b = 1) + b; static int b; }",
+            "public class Negative { static int a = (b = b); static int b; }",
+            "public class Negative { static int a = b, b = 1; }",
+            "public class Negative { static { X = 1; int y = X; } static final int X; }",
+            "public class Negative { static int a = (b += 1); static int b; }",
+            "public class Negative { static int a = ++b; static int b; }",
+            "public class Negative { static final int F = 1; static { F = 2; } }",
+            "public class Negative { static final int F = 1; static { F += 1; } }",
+            "public class Negative { static final int F = 1; static { F++; } }",
+            "public class Negative { static { F = 2; } static final int F = 1; }",
+            "public class Negative { static final int F = 1; static void m() { F = 2; } }",
+            "public class Negative { static final int F = 1; static void m() { F += 1; } }",
+            "public class Negative { static final int F = 1; static void m() { F++; } }",
+            "public class Negative { static final int F = 1; static void m() { Negative.F += 1; } }",
+            "public class Negative { static final int F = 1; static void m() { ++(Negative.F); } }",
+            "public class Negative { static final int X; static { X = 1; X += 1; } }",
+            "public class Negative { static final int X; static { X = 1; X++; } }",
+            "public class Negative { static final int X; static { Negative.X += 1; X = 1; } }",
+            "public class Negative { static final int X; static { ++Negative.X; X = 1; } }",
+            "public class Negative { static final int X; static { X = 1; } static void m() { X += 1; } }",
+            "public class Negative { static final int X; static { X = 1; } static void m() { X++; } }",
+            "public class Negative { static final byte B = true ? 1 : 2L; }",
+            "public class Negative { static final int X; }",
+            "public class Negative { static final int X; static { if (false) { X = 1; } } }",
+            "public class Negative { static final int X; static { boolean f = true; if (f) while (true) {} } }",
+            "public class Negative { static final int X; static { X = 1; } static { X = 2; } }",
+            "public class Negative { static final int X; static { int y = X; X = 1; } }",
+            "public class Negative { static final int X; static { X = 1; } static void m() { X = 2; } }",
+            "public class Negative { static final int X; static { if (false) { X = 1; } X = 2; } }",
+            "public class Negative { static final int BF; static { BF = 1; } static void m() { byte b = BF; } }",
+            "public class Negative { static final int A = Negative.B + 1; static final int B = Negative.A + 1; static void m() { byte b = A; } }",
+            "public class Negative { static final boolean A = true || Negative.A; static void m() { int x; if (A) { x = 1; } System.out.println(x); } }",
+            "public class Negative { static final boolean B = false && Negative.B; static void m() { int x; if (!B) { x = 1; } System.out.println(x); } }",
+            "public class Negative { static final int C = true ? 1 : Negative.C; static void m() { byte b = C; } }",
+            "public class Negative { static { return; } }",
+            "public class Negative { static { return 1; } }",
+            "public class Negative { static { return System.out; } }",
+            "public class Negative { static { while (true) {} } }",
+        ] {
+            assert_code(src, DiagnosticCode::SemanticError);
+        }
+
+        // Unmasked blank static final loop reassignment and qualified write diagnostics.
+        for (src, needle, before_token) in [
+            (
+                "public class Negative { static final int X; static { boolean c = true; do { X = 1; } while (c); } }",
+                "might be assigned in loop",
+                None,
+            ),
+            (
+                "public class Negative { static final int X; static { Negative.X = 1; X = 2; } }",
+                "cannot assign a value to final variable",
+                Some("X = 2"),
+            ),
+            (
+                "public class Negative { static final int X; static { (Negative.X) = 1; X = 2; } }",
+                "cannot assign a value to final variable",
+                Some("X = 2"),
+            ),
+        ] {
+            let err = compile(src, "Negative.java").expect_err(src);
+            assert_eq!(err.code, DiagnosticCode::SemanticError, "{src}");
+            assert!(
+                err.message.contains(needle),
+                "expected `{needle}` for `{src}`, got: {}",
+                err.message
+            );
+            if let Some(later) = before_token {
+                let later_pos = src.find(later).unwrap();
+                assert!(
+                    err.span.start < later_pos,
+                    "expected diagnostic before `{later}` (at {later_pos}), got {:?}",
+                    err.span
+                );
+            }
+        }
+
+        // Deterministic end-of-<clinit> blank-final diagnostic order follows textual FieldId order.
+        let err = compile(
+            "public class Negative { static final int FIRST; static final int SECOND; }",
+            "Negative.java",
+        )
+        .unwrap_err();
+        assert_eq!(err.code, DiagnosticCode::SemanticError);
+        assert!(err.message.contains("FIRST"), "got: {}", err.message);
+
+        // End-to-end <clinit> max_locals (>65,535) and code_length (>65,535) -> NJC0001.
+        use std::fmt::Write as _;
+        let mut locals_src = String::with_capacity(420_000);
+        locals_src.push_str("public class OverClinitLocals { static {");
+        for i in 0..32_768usize {
+            let _ = write!(locals_src, " long l{i};");
+        }
+        locals_src.push_str(" } }");
+        let err = compile(&locals_src, "OverClinitLocals.java").unwrap_err();
+        assert_eq!(err.code, DiagnosticCode::CodegenError);
+        assert!(err.message.contains("local slots"), "got: {}", err.message);
+
+        let mut code_src = String::with_capacity(140_000);
+        code_src.push_str("public class OverClinitCode { static { int v = 0; ");
+        for _ in 0..21_845 {
+            code_src.push_str("v++; ");
+        }
+        code_src.push_str("} }");
+        let err = compile(&code_src, "OverClinitCode.java").unwrap_err();
+        assert_eq!(err.code, DiagnosticCode::CodegenError);
+        assert!(err.message.contains("code"), "got: {}", err.message);
     }
 }

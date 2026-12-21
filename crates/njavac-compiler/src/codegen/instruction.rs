@@ -36,6 +36,8 @@ pub(super) const FSTORE_0: u8 = 0x43;
 pub(super) const DSTORE_0: u8 = 0x47;
 
 // Stack manipulation.
+pub(super) const POP: u8 = 0x57;
+pub(super) const POP2: u8 = 0x58;
 pub(super) const DUP: u8 = 0x59;
 pub(super) const DUP2: u8 = 0x5c;
 
@@ -128,8 +130,14 @@ pub(super) const ICONST_1: u8 = 0x04;
 pub(super) const ICONST_3: u8 = 0x06;
 
 pub(super) const GETSTATIC: u8 = 0xb2;
+pub(super) const PUTSTATIC: u8 = 0xb3;
 pub(super) const INVOKEVIRTUAL: u8 = 0xb6;
 pub(super) const INVOKESPECIAL: u8 = 0xb7;
+pub(super) const INVOKESTATIC: u8 = 0xb8;
+pub(super) const IRETURN: u8 = 0xac;
+pub(super) const LRETURN: u8 = 0xad;
+pub(super) const FRETURN: u8 = 0xae;
+pub(super) const DRETURN: u8 = 0xaf;
 pub(super) const RETURN: u8 = 0xb1;
 
 use super::stack::{StackTy, StackValue};
@@ -139,6 +147,8 @@ pub(super) enum StackEffect {
     None,
     Push(StackTy),
     Pop(StackTy),
+    Pop1,
+    Pop2,
     Dup,
     Dup2,
     Unary {
@@ -150,6 +160,7 @@ pub(super) enum StackEffect {
         output: Option<StackTy>,
     },
     Shift(StackTy),
+    ReturnValue(StackTy),
     Return,
 }
 
@@ -198,9 +209,10 @@ pub(super) struct Emission {
 pub(super) enum EmissionTransfer {
     Fixed,
     Push(StackValue),
+    Pop(StackValue),
     Invoke {
-        receiver: StackValue,
-        parameter: Option<StackValue>,
+        receiver: Option<StackValue>,
+        parameters: Vec<StackValue>,
         result: Option<StackValue>,
     },
 }
@@ -230,28 +242,52 @@ impl Emission {
         }
     }
 
+    pub(super) fn put_static(index: u16, expected: StackValue) -> Self {
+        assert!(
+            !matches!(&expected, StackValue::UninitializedThis),
+            "field value cannot be uninitialized this"
+        );
+        Emission {
+            instruction: Instruction::Field {
+                opcode: PUTSTATIC,
+                index,
+            },
+            transfer: EmissionTransfer::Pop(expected),
+        }
+    }
+
     pub(super) fn invoke(
         opcode: u8,
         index: u16,
-        receiver: StackValue,
-        parameter: Option<StackValue>,
+        receiver: Option<StackValue>,
+        parameters: Vec<StackValue>,
         result: Option<StackValue>,
     ) -> Self {
+        match opcode {
+            INVOKESTATIC => {
+                assert!(receiver.is_none(), "invokestatic must not have a receiver");
+            }
+            INVOKEVIRTUAL => {
+                assert!(
+                    matches!(&receiver, Some(StackValue::Reference(_))),
+                    "invokevirtual receiver must be a reference"
+                );
+            }
+            INVOKESPECIAL => {
+                assert!(
+                    matches!(
+                        &receiver,
+                        Some(StackValue::Reference(_) | StackValue::UninitializedThis)
+                    ),
+                    "invokespecial receiver must be a reference or uninitialized this"
+                );
+            }
+            other => panic!("unsupported invocation opcode: {other:#x}"),
+        }
         assert!(
-            matches!(opcode, INVOKEVIRTUAL | INVOKESPECIAL),
-            "unsupported invocation opcode: {opcode:#x}"
-        );
-        assert!(
-            matches!(
-                &receiver,
-                StackValue::Reference(_) | StackValue::UninitializedThis
-            ),
-            "invocation receiver must be a reference"
-        );
-        assert!(
-            parameter
-                .as_ref()
-                .is_none_or(|value| !matches!(value, StackValue::UninitializedThis)),
+            parameters
+                .iter()
+                .all(|value| !matches!(value, StackValue::UninitializedThis)),
             "invocation parameter cannot be uninitialized this"
         );
         assert!(
@@ -264,7 +300,7 @@ impl Emission {
             instruction: Instruction::Invoke { opcode, index },
             transfer: EmissionTransfer::Invoke {
                 receiver,
-                parameter,
+                parameters,
                 result,
             },
         }
@@ -300,11 +336,14 @@ impl Instruction {
                     || short(LSTORE_0, opcode)
                     || short(FSTORE_0, opcode)
                     || short(DSTORE_0, opcode)
+                    || opcode == POP
+                    || opcode == POP2
                     || opcode == DUP
                     || opcode == DUP2
                     || (IADD..=LXOR).contains(&opcode)
                     || (I2L..=I2S).contains(&opcode)
                     || (LCMP..=DCMPG).contains(&opcode)
+                    || (IRETURN..=DRETURN).contains(&opcode)
                     || opcode == RETURN
             }
             Instruction::U8 { opcode, .. } => {
@@ -330,9 +369,9 @@ impl Instruction {
                     ILOAD | LLOAD | FLOAD | DLOAD | ISTORE | LSTORE | FSTORE | DSTORE
                 )
             }
-            Instruction::Field { opcode, .. } => opcode == GETSTATIC,
+            Instruction::Field { opcode, .. } => matches!(opcode, GETSTATIC | PUTSTATIC),
             Instruction::Invoke { opcode, .. } => {
-                matches!(opcode, INVOKEVIRTUAL | INVOKESPECIAL)
+                matches!(opcode, INVOKEVIRTUAL | INVOKESPECIAL | INVOKESTATIC)
             }
             Instruction::Branch { opcode, .. } => opcode == GOTO || is_cond_branch_opcode(opcode),
             Instruction::TableSwitch(_) | Instruction::LookupSwitch(_) => false,
@@ -435,6 +474,8 @@ fn fixed_stack_effect(opcode: u8) -> Option<StackEffect> {
         LSTORE => pop(StackTy::Long),
         FSTORE => pop(StackTy::Float),
         DSTORE => pop(StackTy::Double),
+        POP => Some(StackEffect::Pop1),
+        POP2 => Some(StackEffect::Pop2),
         DUP => Some(StackEffect::Dup),
         DUP2 => Some(StackEffect::Dup2),
 
@@ -470,6 +511,10 @@ fn fixed_stack_effect(opcode: u8) -> Option<StackEffect> {
         LCMP => binary(StackTy::Long, Some(StackTy::Int)),
         FCMPL | FCMPG => binary(StackTy::Float, Some(StackTy::Int)),
         DCMPL | DCMPG => binary(StackTy::Double, Some(StackTy::Int)),
+        IRETURN => Some(StackEffect::ReturnValue(StackTy::Int)),
+        LRETURN => Some(StackEffect::ReturnValue(StackTy::Long)),
+        FRETURN => Some(StackEffect::ReturnValue(StackTy::Float)),
+        DRETURN => Some(StackEffect::ReturnValue(StackTy::Double)),
         RETURN => Some(StackEffect::Return),
 
         _ if short(ILOAD_0) => push(StackTy::Int),

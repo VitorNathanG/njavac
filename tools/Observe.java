@@ -60,6 +60,14 @@ public final class Observe {
     private static final int READY = 0x4e4a4f42;
     private static final int MAX_OUTPUT_BYTES = 1 << 20;
     private static final int EXPECTED_MAJOR_VERSION = 69;
+    private static final int MAX_THROWABLE_DEPTH = 8;
+
+    private static final int ACC_PUBLIC = 0x0001;
+    private static final int ACC_STATIC = 0x0008;
+    private static final int ACC_VARARGS = 0x0080;
+    private static final int ACC_NATIVE = 0x0100;
+    private static final int ACC_INTERFACE = 0x0200;
+    private static final int ACC_ABSTRACT = 0x0400;
 
     private static final PrintStream NULL_STREAM =
             new PrintStream(OutputStream.nullOutputStream(), true, StandardCharsets.UTF_8);
@@ -190,6 +198,8 @@ public final class Observe {
             } catch (InvocationTargetException e) {
                 Throwable cause = e.getCause() == null ? e : e.getCause();
                 return new Outcome(THREW, throwableDetail(cause));
+            } catch (ExceptionInInitializerError | StackOverflowError e) {
+                return new Outcome(THREW, throwableDetail(e));
             }
         } catch (Throwable t) {
             return new Outcome(LOAD_FAILED, throwableDetail(t));
@@ -220,6 +230,10 @@ public final class Observe {
                     }
                 }
             }
+            String shapeError = validateClassShape(model);
+            if (shapeError != null) {
+                return shapeError;
+            }
             List<VerifyError> verifyErrors = classFile.verify(model);
             if (!verifyErrors.isEmpty()) {
                 return throwableDetail(verifyErrors.getFirst());
@@ -228,6 +242,79 @@ public final class Observe {
         } catch (Throwable t) {
             return throwableDetail(t);
         }
+    }
+
+    private static String validateClassShape(ClassModel model) {
+        int classFlags = model.flags().flagsMask();
+        if ((classFlags & ACC_PUBLIC) == 0
+                || (classFlags & (ACC_INTERFACE | ACC_ABSTRACT)) != 0) {
+            return String.format(
+                    "class must be public and concrete (flags=0x%04x)", classFlags);
+        }
+
+        int initCount = 0;
+        int mainCount = 0;
+        int clinitCount = 0;
+
+        for (MethodModel method : model.methods()) {
+            String methodName = method.methodName().stringValue();
+            String desc = method.methodType().stringValue();
+            int flags = method.flags().flagsMask();
+            boolean hasCode = method.code().isPresent();
+
+            if ("main".equals(methodName)
+                    && desc.startsWith("([Ljava/lang/String;)")
+                    && !"([Ljava/lang/String;)V".equals(desc)) {
+                return "non-void main method descriptor: " + desc;
+            }
+
+            if ("<init>".equals(methodName) && "()V".equals(desc)) {
+                initCount++;
+                if (initCount > 1) {
+                    return "duplicate <init>()V constructor";
+                }
+                if ((flags & ACC_PUBLIC) == 0
+                        || (flags & (ACC_STATIC | ACC_ABSTRACT | ACC_NATIVE)) != 0
+                        || !hasCode) {
+                    return String.format(
+                            "invalid <init>()V constructor shape (flags=0x%04x, hasCode=%b)",
+                            flags, hasCode);
+                }
+            } else if ("main".equals(methodName) && "([Ljava/lang/String;)V".equals(desc)) {
+                mainCount++;
+                if (mainCount > 1) {
+                    return "duplicate main([Ljava/lang/String;)V method";
+                }
+                if ((flags & (ACC_PUBLIC | ACC_STATIC)) != (ACC_PUBLIC | ACC_STATIC)
+                        || (flags & (ACC_ABSTRACT | ACC_NATIVE | ACC_VARARGS)) != 0
+                        || !hasCode) {
+                    return String.format(
+                            "invalid main([Ljava/lang/String;)V method shape (flags=0x%04x, hasCode=%b)",
+                            flags, hasCode);
+                }
+            } else if ("<clinit>".equals(methodName)) {
+                clinitCount++;
+                if (clinitCount > 1) {
+                    return "duplicate <clinit> method";
+                }
+                if (!"()V".equals(desc)
+                        || (flags & ACC_STATIC) == 0
+                        || (flags & (ACC_ABSTRACT | ACC_NATIVE)) != 0
+                        || !hasCode) {
+                    return String.format(
+                            "invalid <clinit> method shape (desc=%s, flags=0x%04x, hasCode=%b)",
+                            desc, flags, hasCode);
+                }
+            }
+        }
+
+        if (initCount == 0) {
+            return "missing public <init>()V constructor";
+        }
+        if (mainCount == 0) {
+            return "missing public static void main(String[]) method";
+        }
+        return null;
     }
 
     private static String validateRawClassFraming(byte[] bytes) {
@@ -544,8 +631,18 @@ public final class Observe {
     }
 
     private static String throwableDetail(Throwable t) {
+        return throwableDetail(t, 0);
+    }
+
+    private static String throwableDetail(Throwable t, int depth) {
         if (t == null) {
             return "java.lang.Throwable";
+        }
+        if (t instanceof ExceptionInInitializerError && depth < MAX_THROWABLE_DEPTH) {
+            Throwable cause = t.getCause();
+            if (cause != null) {
+                return t.getClass().getName() + ": " + throwableDetail(cause, depth + 1);
+            }
         }
         String message = t.getMessage();
         return message == null || message.isEmpty()

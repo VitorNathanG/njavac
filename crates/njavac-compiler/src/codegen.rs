@@ -18,10 +18,10 @@ mod stack;
 
 use std::fmt;
 
-use crate::ast::CompilationUnit;
-use crate::classfile::{ClassFile, ClassfileError, ConstantPool};
+use crate::ast::{ClassMember, CompilationUnit};
+use crate::classfile::{ClassFile, ClassfileError, ConstantPool, ConstantValueEntry, Field};
 use crate::diagnostic::{CompileResult, Diagnostic};
-use crate::sema::Analysis;
+use crate::sema::{Analysis, PrimitiveConstant};
 use crate::span::Span;
 
 #[cfg(test)]
@@ -73,47 +73,79 @@ impl ClassPlan {
 }
 
 /// Build the typed bytecode and class-file model without serializing it.
-pub fn plan(
-    unit: &CompilationUnit,
-    analysis: &Analysis,
-    source_file: &str,
-) -> CompileResult<ClassPlan> {
+pub fn plan(unit: &CompilationUnit, analysis: &Analysis) -> CompileResult<ClassPlan> {
     assert_eq!(
         unit.exprs.identity(),
         analysis.arena_identity(),
         "analysis belongs to a different expression arena"
     );
-    assert_eq!(
-        unit.class.methods.len(),
-        analysis.methods.len(),
-        "analysis method count does not match the compilation unit"
-    );
     let mut cp = ConstantPool::new();
     let class = &unit.class;
 
-    let mut methods = Vec::new();
+    let mut fields = Vec::with_capacity(analysis.fields.len());
+    for field in &analysis.fields {
+        let access_flags = lowering::visibility_flags(field.visibility)
+            | 0x0008 // ACC_STATIC
+            | if field.is_final() { 0x0010 } else { 0 };
+        let descriptor = field.ty.descriptor_str().to_owned();
+        let cf_field = if let Some(constant) = field.constant_value() {
+            let entry = match constant {
+                PrimitiveConstant::Int(v) => ConstantValueEntry::Integer(v),
+                PrimitiveConstant::Boolean(v) => ConstantValueEntry::Integer(i32::from(v)),
+                PrimitiveConstant::Long(v) => ConstantValueEntry::Long(v),
+                PrimitiveConstant::Float(bits) => ConstantValueEntry::Float(bits),
+                PrimitiveConstant::Double(bits) => ConstantValueEntry::Double(bits),
+            };
+            Field::with_constant_value(access_flags, field.name.clone(), descriptor, entry)
+        } else {
+            Field::new(access_flags, field.name.clone(), descriptor)
+        };
+        fields.push(cf_field);
+    }
+
+    let mut methods = Vec::with_capacity(analysis.methods.len() + 2);
     methods.push(lowering::gen_init(
         &mut cp,
         analysis.default_constructor(),
         class.line,
         class.name_span,
     )?);
-    for (m, info) in class.methods.iter().zip(&analysis.methods) {
-        methods.push(lowering::gen_method(
-            &mut cp,
-            m,
-            analysis,
-            info,
-            &unit.exprs,
-        )?);
+    let mut method_idx = 0usize;
+    for member in &class.members {
+        if let ClassMember::Method(m) = member {
+            let header = &analysis.method_headers[method_idx];
+            let info = &analysis.methods[method_idx];
+            method_idx += 1;
+            methods.push(lowering::gen_method(
+                &mut cp,
+                &class.name,
+                m,
+                header,
+                analysis,
+                info,
+                &unit.exprs,
+            )?);
+        }
+    }
+    assert_eq!(
+        method_idx,
+        analysis.methods.len(),
+        "analysis method count does not match the compilation unit"
+    );
+
+    if let Some(clinit_info) = &analysis.clinit
+        && let Some(clinit) = lowering::gen_clinit(&mut cp, unit, analysis, clinit_info)?
+    {
+        methods.push(clinit);
     }
 
     let class_file = ClassFile::new(
         0x0021, // ACC_PUBLIC | ACC_SUPER
         class.name.clone(),
         class.super_class.clone(),
+        fields,
         methods,
-        source_file,
+        analysis.source_file(),
     );
     Ok(ClassPlan {
         class_span: class.name_span,
@@ -123,12 +155,8 @@ pub fn plan(
 }
 
 /// Compile one parsed+analyzed class into `.class` bytes.
-pub fn generate(
-    unit: &CompilationUnit,
-    analysis: &Analysis,
-    source_file: &str,
-) -> CompileResult<Vec<u8>> {
-    plan(unit, analysis, source_file)?.to_bytes()
+pub fn generate(unit: &CompilationUnit, analysis: &Analysis) -> CompileResult<Vec<u8>> {
+    plan(unit, analysis)?.to_bytes()
 }
 
 #[cfg(test)]
@@ -354,6 +382,7 @@ mod test_decoder {
                 | 0x57..=0x5f
                 | 0x60..=0x83
                 | 0x85..=0x98
+                | 0xac..=0xaf
                 | 0xb1 => DecodedInsn::Other(op),
                 other => return Err(format!("unexpected opcode 0x{other:02x} at pc {insn_pc}")),
             };
@@ -392,8 +421,8 @@ mod tests {
     fn plan_source(source: &str) -> CodeAttribute {
         let tokens = crate::lexer::lex(source).unwrap();
         let unit = crate::parser::parse(tokens).unwrap();
-        let analysis = crate::sema::analyze(&unit).unwrap();
-        main_code(plan(&unit, &analysis, "X.java").unwrap())
+        let analysis = crate::sema::analyze(&unit, "X.java").unwrap();
+        main_code(plan(&unit, &analysis).unwrap())
     }
 
     fn plan_main(body: &str) -> CodeAttribute {
@@ -689,6 +718,7 @@ mod tests {
                 "int a = 1; int b = 2; if (a < b) {} else { switch (a) {} }",
                 LOOKUPSWITCH,
             ),
+            ("int a = 1; int b = 2; if (a < b) {} else return;", RETURN),
         ] {
             let ops: Vec<u8> = decode_opcodes(&plan_main(body).code)
                 .into_iter()
@@ -1086,8 +1116,8 @@ mod tests {
         let source = "public class Overflow { public static void main(String[] args) {} }";
         let tokens = crate::lexer::lex(source).unwrap();
         let unit = crate::parser::parse(tokens).unwrap();
-        let analysis = crate::sema::analyze(&unit).unwrap();
-        let mut class_plan = plan(&unit, &analysis, "Overflow.java").unwrap();
+        let analysis = crate::sema::analyze(&unit, "Overflow.java").unwrap();
+        let mut class_plan = plan(&unit, &analysis).unwrap();
         let mut val = 0i32;
         while class_plan.constant_pool.count() < u16::MAX {
             class_plan.constant_pool.integer(val).unwrap();
@@ -1228,8 +1258,9 @@ mod tests {
     #[test]
     fn out_of_order_expr_ids_compile_without_stack_map() {
         use crate::ast::{
-            CallArgs, Class, CompilationUnit, ExprArena, ExprKind, JAVA_LANG_OBJECT, LocalDecl,
-            LocalDeclarator, Method, Name, Param, PrimitiveType, Stmt, StmtKind, Type,
+            Class, ClassMember, CompilationUnit, ExprArena, ExprKind, JAVA_LANG_OBJECT, LocalDecl,
+            LocalDeclarator, MethodBody, MethodDecl, MethodModifiers, Name, Param, PrimitiveType,
+            ReturnTypeSyntax, Stmt, StmtKind, Type, TypeBase, TypeSyntax,
         };
         use crate::sema::PrimitiveConstant;
         use crate::span::Span;
@@ -1257,10 +1288,7 @@ mod tests {
         });
         let call_expr = exprs.alloc(ExprKind::Call {
             target: prn,
-            args: CallArgs {
-                first: Some(arg),
-                rest: Vec::new(),
-            },
+            args: vec![arg],
         });
         let init_expr = exprs.alloc(ExprKind::IntLit(1));
         assert!(call_expr.index() < init_expr.index());
@@ -1273,12 +1301,14 @@ mod tests {
                 name_span: Span::new(0, 10),
                 super_class: JAVA_LANG_OBJECT.into(),
                 line: 1,
-                methods: vec![Method {
+                members: vec![ClassMember::Method(MethodDecl {
                     span: Span::new(0, 80),
-                    name: "main".into(),
-                    name_span: Span::new(1, 5),
-                    is_static: true,
-                    return_type: Type::Void,
+                    modifiers: MethodModifiers::public_static(),
+                    name: Name {
+                        text: "main".into(),
+                        span: Span::new(1, 5),
+                    },
+                    return_type: ReturnTypeSyntax::Void(Span::new(0, 1)),
                     params: vec![Param {
                         span: Span::new(6, 15),
                         is_final: false,
@@ -1286,39 +1316,49 @@ mod tests {
                             text: "args".into(),
                             span: Span::new(11, 15),
                         },
-                        ty: Type::string_array(),
-                    }],
-                    body: vec![
-                        Stmt {
-                            span: Span::new(20, 30),
-                            line: 2,
-                            kind: StmtKind::LocalDecl(LocalDecl {
-                                is_final: false,
-                                ty: PrimitiveType::Int.into(),
-                                declarators: vec![LocalDeclarator {
-                                    span: Span::new(24, 30),
-                                    line: 2,
-                                    name: Name {
-                                        text: "a".into(),
-                                        span: Span::new(24, 25),
-                                    },
-                                    init: Some(init_expr),
-                                }],
+                        ty: TypeSyntax {
+                            base: TypeBase::Named(Name {
+                                text: "String".into(),
+                                span: Span::new(6, 12),
                             }),
+                            dims: 1,
+                            span: Span::new(6, 14),
                         },
-                        Stmt {
-                            span: Span::new(31, 60),
-                            line: 3,
-                            kind: StmtKind::Expr(call_expr),
-                        },
-                    ],
-                    close_line: 4,
-                }],
+                    }],
+                    body: MethodBody::Block {
+                        is_strictfp: false,
+                        stmts: vec![
+                            Stmt {
+                                span: Span::new(20, 30),
+                                line: 2,
+                                kind: StmtKind::LocalDecl(LocalDecl {
+                                    is_final: false,
+                                    ty: PrimitiveType::Int.into(),
+                                    declarators: vec![LocalDeclarator {
+                                        span: Span::new(24, 30),
+                                        line: 2,
+                                        name: Name {
+                                            text: "a".into(),
+                                            span: Span::new(24, 25),
+                                        },
+                                        init: Some(init_expr),
+                                    }],
+                                }),
+                            },
+                            Stmt {
+                                span: Span::new(31, 60),
+                                line: 3,
+                                kind: StmtKind::Expr(call_expr),
+                            },
+                        ],
+                        close_line: 4,
+                    },
+                })],
             },
             exprs,
         };
 
-        let analysis = crate::sema::analyze(&unit).unwrap();
+        let analysis = crate::sema::analyze(&unit, "OutOfOrder.java").unwrap();
         assert_eq!(
             analysis.expr_type(init_expr),
             &Type::Primitive(PrimitiveType::Int)
@@ -1329,7 +1369,7 @@ mod tests {
         );
         assert_eq!(analysis.call(call_expr).invocation().descriptor(), "(I)V");
 
-        let class_plan = plan(&unit, &analysis, "OutOfOrder.java").unwrap();
+        let class_plan = plan(&unit, &analysis).unwrap();
         let code = main_code(class_plan);
         assert!(stack_map(&code).is_none());
         assert_eq!(code.max_locals, 2);

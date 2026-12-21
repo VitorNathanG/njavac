@@ -158,6 +158,8 @@ impl<'a> Lexer<'a> {
         let text = std::str::from_utf8(&self.bytes[start..self.pos]).unwrap();
         match text {
             "public" => TokenKind::Public,
+            "private" => TokenKind::Private,
+            "protected" => TokenKind::Protected,
             "class" => TokenKind::Class,
             "static" => TokenKind::Static,
             "void" => TokenKind::Void,
@@ -182,6 +184,7 @@ impl<'a> Lexer<'a> {
             "switch" => TokenKind::Switch,
             "case" => TokenKind::Case,
             "default" => TokenKind::Default,
+            "return" => TokenKind::Return,
             _ => TokenKind::Ident(text.to_string()),
         }
     }

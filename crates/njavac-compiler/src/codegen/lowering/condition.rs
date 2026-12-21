@@ -321,6 +321,7 @@ fn stmt_emits_code(stmt: &Stmt, analysis: &Analysis) -> bool {
             None => true,
         },
         StmtKind::Expr(_)
+        | StmtKind::Return { .. }
         | StmtKind::Break { .. }
         | StmtKind::Continue { .. }
         | StmtKind::Switch { .. } => true,

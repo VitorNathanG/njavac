@@ -4,7 +4,8 @@ use std::process::Command;
 use njavac_observe::Termination;
 
 use super::{
-    OwnedTempRoot, compile_javac_batch, find_main_code, parse_main_code_attrs, read_u16, read_u32,
+    OwnedTempRoot, compile_javac_batch, find_main_code, parse_constant_pool, parse_main_code_attrs,
+    read_u16, read_u32, skip_attrs, skip_to_methods,
 };
 use crate::Config;
 use crate::correctness::{LazyObserver, run_chunked};
@@ -17,6 +18,19 @@ const TRUNC_NAME: &str = "ObserveTrunc";
 const STRUCT_NAME: &str = "ObserveStruct";
 const TABLE_NAME: &str = "ObserveTable";
 const LOOKUP_NAME: &str = "ObserveLookup";
+const MAIN_NON_VOID_NAME: &str = "ObserveMainNonVoid";
+const MAIN_MISSING_NAME: &str = "ObserveMainMissing";
+const MAIN_PKG_NAME: &str = "ObserveMainPkg";
+const MAIN_INST_NAME: &str = "ObserveMainInst";
+const MAIN_VARARGS_NAME: &str = "ObserveMainVarargs";
+const CLINIT_SHAPE_NAME: &str = "ObserveClinitShape";
+const OVERLOAD_MAIN_NAME: &str = "ObserveOverloadMain";
+const DIRECT_EIIE_NAME: &str = "ObserveDirectEiie";
+const CLINIT_MISMATCH_NAME: &str = "ObserveClinitMismatch";
+const CLINIT_VS_MAIN_NAME: &str = "ObserveClinitVsMain";
+const CLINIT_VS_RETURN_NAME: &str = "ObserveClinitVsReturn";
+const CLINIT_SOF_NAME: &str = "ObserveClinitSof";
+const CLINIT_LINKAGE_NAME: &str = "ObserveClinitLinkage";
 
 #[derive(Clone, Copy)]
 enum ObserverTrack {
@@ -75,6 +89,52 @@ pub(crate) fn verify_observer(
          case 0: System.out.println(0); break; \
          case 1000: System.out.println(1); break; }",
     );
+    let main_non_void_src = format!(
+        "public class {MAIN_NON_VOID_NAME} {{ public static int main(String[] args) {{ return 0; }} }}"
+    );
+    let main_missing_src =
+        format!("public class {MAIN_MISSING_NAME} {{ public static void main(int x) {{}} }}");
+    let main_pkg_src =
+        format!("public class {MAIN_PKG_NAME} {{ static void main(String[] args) {{}} }}");
+    let main_inst_src =
+        format!("public class {MAIN_INST_NAME} {{ public void main(String[] args) {{}} }}");
+    let main_varargs_src = format!(
+        "public class {MAIN_VARARGS_NAME} {{ public static void main(String... args) {{}} }}"
+    );
+    let clinit_shape_src = format!(
+        "public class {CLINIT_SHAPE_NAME} {{ static int x = 1; public static void main(String[] args) {{ System.out.println(x); }} }}"
+    );
+    let overload_main_src = format!(
+        "public class {OVERLOAD_MAIN_NAME} {{ static void main(int x) {{}} public static final void main(String[] args) {{ System.out.println(1); }} }}"
+    );
+    let direct_eiie_src = probe_source(
+        DIRECT_EIIE_NAME,
+        "throw new ExceptionInInitializerError(\"direct\");",
+    );
+    let clinit_mismatch_a_src = format!(
+        "public class {CLINIT_MISMATCH_NAME} {{ static {{ int x = 1 / 0; }} public static void main(String[] args) {{}} }}"
+    );
+    let clinit_mismatch_b_src = format!(
+        "public class {CLINIT_MISMATCH_NAME} {{ static {{ if (true) throw new NullPointerException(\"probe\"); }} public static void main(String[] args) {{}} }}"
+    );
+    let clinit_vs_main_a_src = format!(
+        "public class {CLINIT_VS_MAIN_NAME} {{ static {{ int x = 1 / 0; }} public static void main(String[] args) {{}} }}"
+    );
+    let clinit_vs_main_b_src = format!(
+        "public class {CLINIT_VS_MAIN_NAME} {{ public static void main(String[] args) {{ int x = 1 / 0; }} }}"
+    );
+    let clinit_vs_return_a_src = format!(
+        "public class {CLINIT_VS_RETURN_NAME} {{ static {{ int x = 1 / 0; }} public static void main(String[] args) {{}} }}"
+    );
+    let clinit_vs_return_b_src = format!(
+        "public class {CLINIT_VS_RETURN_NAME} {{ public static void main(String[] args) {{}} }}"
+    );
+    let clinit_sof_src = format!(
+        "public class {CLINIT_SOF_NAME} {{ static int f() {{ return f(); }} static int x = f(); public static void main(String[] args) {{}} }}"
+    );
+    let clinit_linkage_src = format!(
+        "public class {CLINIT_LINKAGE_NAME} {{ static {{ if (true) throw new NoClassDefFoundError(\"missing\"); }} public static void main(String[] args) {{}} }}"
+    );
 
     let (batch_a, batch_b) = std::thread::scope(|scope| {
         let a = scope.spawn(|| {
@@ -90,6 +150,19 @@ pub(crate) fn verify_observer(
                     (STRUCT_NAME, struct_src.as_str()),
                     (TABLE_NAME, table_src.as_str()),
                     (LOOKUP_NAME, lookup_src.as_str()),
+                    (MAIN_NON_VOID_NAME, main_non_void_src.as_str()),
+                    (MAIN_MISSING_NAME, main_missing_src.as_str()),
+                    (MAIN_PKG_NAME, main_pkg_src.as_str()),
+                    (MAIN_INST_NAME, main_inst_src.as_str()),
+                    (MAIN_VARARGS_NAME, main_varargs_src.as_str()),
+                    (CLINIT_SHAPE_NAME, clinit_shape_src.as_str()),
+                    (OVERLOAD_MAIN_NAME, overload_main_src.as_str()),
+                    (DIRECT_EIIE_NAME, direct_eiie_src.as_str()),
+                    (CLINIT_MISMATCH_NAME, clinit_mismatch_a_src.as_str()),
+                    (CLINIT_VS_MAIN_NAME, clinit_vs_main_a_src.as_str()),
+                    (CLINIT_VS_RETURN_NAME, clinit_vs_return_a_src.as_str()),
+                    (CLINIT_SOF_NAME, clinit_sof_src.as_str()),
+                    (CLINIT_LINKAGE_NAME, clinit_linkage_src.as_str()),
                 ],
             )
         });
@@ -102,6 +175,9 @@ pub(crate) fn verify_observer(
                     (REF_NAME, cand_src.as_str()),
                     (LOOP_NAME, loop_return_src.as_str()),
                     (TRUNC_NAME, trunc_b_src.as_str()),
+                    (CLINIT_MISMATCH_NAME, clinit_mismatch_b_src.as_str()),
+                    (CLINIT_VS_MAIN_NAME, clinit_vs_main_b_src.as_str()),
+                    (CLINIT_VS_RETURN_NAME, clinit_vs_return_b_src.as_str()),
                 ],
             )
         });
@@ -122,6 +198,22 @@ pub(crate) fn verify_observer(
         struct_base: &batch_a[STRUCT_NAME],
         table_base: &batch_a[TABLE_NAME],
         lookup_base: &batch_a[LOOKUP_NAME],
+        main_non_void: &batch_a[MAIN_NON_VOID_NAME],
+        main_missing: &batch_a[MAIN_MISSING_NAME],
+        main_pkg: &batch_a[MAIN_PKG_NAME],
+        main_inst: &batch_a[MAIN_INST_NAME],
+        main_varargs: &batch_a[MAIN_VARARGS_NAME],
+        clinit_shape: &batch_a[CLINIT_SHAPE_NAME],
+        overload_main: &batch_a[OVERLOAD_MAIN_NAME],
+        direct_eiie: &batch_a[DIRECT_EIIE_NAME],
+        clinit_mismatch_a: &batch_a[CLINIT_MISMATCH_NAME],
+        clinit_mismatch_b: &batch_b[CLINIT_MISMATCH_NAME],
+        clinit_vs_main_a: &batch_a[CLINIT_VS_MAIN_NAME],
+        clinit_vs_main_b: &batch_b[CLINIT_VS_MAIN_NAME],
+        clinit_vs_return_a: &batch_a[CLINIT_VS_RETURN_NAME],
+        clinit_vs_return_b: &batch_b[CLINIT_VS_RETURN_NAME],
+        clinit_sof: &batch_a[CLINIT_SOF_NAME],
+        clinit_linkage: &batch_a[CLINIT_LINKAGE_NAME],
     };
     let looping = &batch_a[LOOP_NAME];
     let loop_return = &batch_b[LOOP_NAME];
@@ -285,6 +377,22 @@ struct CoreProbes<'a> {
     struct_base: &'a [u8],
     table_base: &'a [u8],
     lookup_base: &'a [u8],
+    main_non_void: &'a [u8],
+    main_missing: &'a [u8],
+    main_pkg: &'a [u8],
+    main_inst: &'a [u8],
+    main_varargs: &'a [u8],
+    clinit_shape: &'a [u8],
+    overload_main: &'a [u8],
+    direct_eiie: &'a [u8],
+    clinit_mismatch_a: &'a [u8],
+    clinit_mismatch_b: &'a [u8],
+    clinit_vs_main_a: &'a [u8],
+    clinit_vs_main_b: &'a [u8],
+    clinit_vs_return_a: &'a [u8],
+    clinit_vs_return_b: &'a [u8],
+    clinit_sof: &'a [u8],
+    clinit_linkage: &'a [u8],
 }
 
 fn verify_core_and_structural(
@@ -300,6 +408,7 @@ fn verify_core_and_structural(
         struct_base,
         table_base,
         lookup_base,
+        ..
     } = *probes;
     let same = observer.observe_pair(REF_NAME, reference, reference)?;
     require(same.reference.termination == Termination::Returned, || {
@@ -463,7 +572,208 @@ fn verify_core_and_structural(
         },
     )?;
 
-    verify_structural_mutations(observer, struct_base, table_base, lookup_base)
+    verify_structural_mutations(observer, struct_base, table_base, lookup_base)?;
+    verify_class_shape_and_clinit_probes(observer, probes)
+}
+
+fn assert_candidate_structural_rejection(
+    observer: &mut LazyObserver<'_>,
+    name: &str,
+    candidate: &[u8],
+    label: &str,
+    expected_detail: &str,
+) -> Result<(), String> {
+    let obs = observer.observe_candidate(name, candidate)?;
+    if obs.termination != Termination::LoadFailed {
+        return Err(format!("{label}: candidate was not rejected: {obs:?}"));
+    }
+    if !obs.detail.starts_with("structural: ") || !obs.detail.contains(expected_detail) {
+        return Err(format!(
+            "{label}: expected structural detail containing {expected_detail:?}, got {:?}",
+            obs.detail
+        ));
+    }
+    Ok(())
+}
+
+fn verify_class_shape_and_clinit_probes(
+    observer: &mut LazyObserver<'_>,
+    probes: &CoreProbes<'_>,
+) -> Result<(), String> {
+    assert_candidate_structural_rejection(
+        observer,
+        MAIN_NON_VOID_NAME,
+        probes.main_non_void,
+        "main-non-void",
+        "non-void main method descriptor",
+    )?;
+    assert_candidate_structural_rejection(
+        observer,
+        MAIN_MISSING_NAME,
+        probes.main_missing,
+        "main-missing",
+        "missing public static void main",
+    )?;
+    for (name, bytes, label) in [
+        (MAIN_PKG_NAME, probes.main_pkg, "main-package-private"),
+        (MAIN_INST_NAME, probes.main_inst, "main-non-static"),
+        (MAIN_VARARGS_NAME, probes.main_varargs, "main-varargs"),
+    ] {
+        assert_candidate_structural_rejection(
+            observer,
+            name,
+            bytes,
+            label,
+            "invalid main([Ljava/lang/String;)V method shape",
+        )?;
+    }
+
+    let non_public_init =
+        mutate_method_access_flags(probes.reference, "<init>", "()V", |flags| flags & !0x0001)?;
+    assert_structural_rejection(
+        observer,
+        REF_NAME,
+        probes.reference,
+        &non_public_init,
+        "init-non-public",
+        "invalid <init>()V constructor shape",
+    )?;
+
+    let non_public_class = mutate_class_access_flags(probes.reference, |flags| flags & !0x0001)?;
+    assert_structural_rejection(
+        observer,
+        REF_NAME,
+        probes.reference,
+        &non_public_class,
+        "class-non-public",
+        "class must be public and concrete",
+    )?;
+
+    let abstract_class = mutate_class_access_flags(probes.reference, |flags| flags | 0x0400)?;
+    assert_structural_rejection(
+        observer,
+        REF_NAME,
+        probes.reference,
+        &abstract_class,
+        "class-abstract",
+        "class must be public and concrete",
+    )?;
+
+    let clinit_ok =
+        observer.observe_pair(CLINIT_SHAPE_NAME, probes.clinit_shape, probes.clinit_shape)?;
+    require(
+        clinit_ok.reference.termination == Termination::Returned
+            && clinit_ok.reference.stdout.prefix == b"1\n"
+            && clinit_ok.is_conclusive_match(),
+        || format!("clinit positive shape control failed: {clinit_ok:?}"),
+    )?;
+
+    let non_static_clinit =
+        mutate_method_access_flags(probes.clinit_shape, "<clinit>", "()V", |flags| {
+            flags & !0x0008
+        })?;
+    assert_structural_rejection(
+        observer,
+        CLINIT_SHAPE_NAME,
+        probes.clinit_shape,
+        &non_static_clinit,
+        "clinit-non-static",
+        "invalid <clinit> method shape",
+    )?;
+
+    let overload_ok = observer.observe_pair(
+        OVERLOAD_MAIN_NAME,
+        probes.overload_main,
+        probes.overload_main,
+    )?;
+    require(
+        overload_ok.reference.termination == Termination::Returned
+            && overload_ok.reference.stdout.prefix == b"1\n"
+            && overload_ok.is_conclusive_match(),
+        || format!("overloaded final main probe failed: {overload_ok:?}"),
+    )?;
+
+    let clinit_div_detail =
+        "java.lang.ExceptionInInitializerError: java.lang.ArithmeticException: / by zero";
+    let div_pair = observer.observe_pair(
+        CLINIT_MISMATCH_NAME,
+        probes.clinit_mismatch_a,
+        probes.clinit_mismatch_a,
+    )?;
+    require(
+        div_pair.reference.termination == Termination::Threw
+            && div_pair.reference.detail == clinit_div_detail
+            && div_pair.is_conclusive_match(),
+        || format!("clinit ArithmeticException match failed: {div_pair:?}"),
+    )?;
+
+    let eiie_pair =
+        observer.observe_pair(DIRECT_EIIE_NAME, probes.direct_eiie, probes.direct_eiie)?;
+    require(
+        eiie_pair.reference.termination == Termination::Threw
+            && eiie_pair.reference.detail == "java.lang.ExceptionInInitializerError: direct"
+            && eiie_pair.is_conclusive_match(),
+        || format!("direct ExceptionInInitializerError probe failed: {eiie_pair:?}"),
+    )?;
+
+    let mismatch_pair = observer.observe_pair(
+        CLINIT_MISMATCH_NAME,
+        probes.clinit_mismatch_a,
+        probes.clinit_mismatch_b,
+    )?;
+    require(
+        mismatch_pair.reference.termination == Termination::Threw
+            && mismatch_pair.reference.detail == clinit_div_detail
+            && mismatch_pair.candidate.termination == Termination::Threw
+            && mismatch_pair.candidate.detail
+                == "java.lang.ExceptionInInitializerError: java.lang.NullPointerException: probe"
+            && !mismatch_pair.is_conclusive_match(),
+        || format!("clinit cause mismatch probe failed: {mismatch_pair:?}"),
+    )?;
+
+    let vs_main_pair = observer.observe_pair(
+        CLINIT_VS_MAIN_NAME,
+        probes.clinit_vs_main_a,
+        probes.clinit_vs_main_b,
+    )?;
+    require(
+        vs_main_pair.reference.termination == Termination::Threw
+            && vs_main_pair.reference.detail == clinit_div_detail
+            && vs_main_pair.candidate.termination == Termination::Threw
+            && vs_main_pair.candidate.detail == "java.lang.ArithmeticException: / by zero"
+            && !vs_main_pair.is_conclusive_match(),
+        || format!("clinit vs main ArithmeticException probe failed: {vs_main_pair:?}"),
+    )?;
+
+    let vs_return_pair = observer.observe_pair(
+        CLINIT_VS_RETURN_NAME,
+        probes.clinit_vs_return_a,
+        probes.clinit_vs_return_b,
+    )?;
+    require(
+        vs_return_pair.reference.termination == Termination::Threw
+            && vs_return_pair.reference.detail == clinit_div_detail
+            && vs_return_pair.candidate.termination == Termination::Returned
+            && !vs_return_pair.is_conclusive_match(),
+        || format!("clinit throw vs return probe failed: {vs_return_pair:?}"),
+    )?;
+
+    let sof_pair = observer.observe_pair(CLINIT_SOF_NAME, probes.clinit_sof, probes.clinit_sof)?;
+    require(
+        sof_pair.reference.termination == Termination::Threw
+            && sof_pair.reference.detail == "java.lang.StackOverflowError"
+            && sof_pair.is_conclusive_match(),
+        || format!("clinit StackOverflowError probe failed: {sof_pair:?}"),
+    )?;
+
+    let linkage = observer.observe_candidate(CLINIT_LINKAGE_NAME, probes.clinit_linkage)?;
+    require(
+        linkage.termination == Termination::LoadFailed
+            && linkage.detail == "java.lang.NoClassDefFoundError: missing",
+        || format!("clinit NoClassDefFoundError should remain LoadFailed, got {linkage:?}"),
+    )?;
+
+    Ok(())
 }
 
 fn assert_reference_candidate_returned(
@@ -950,6 +1260,44 @@ fn mutate_major_version(base: &[u8], major: u16) -> Result<Vec<u8>, String> {
     let mut out = base.to_vec();
     write_u16(&mut out, 6, major)?;
     Ok(out)
+}
+
+fn mutate_class_access_flags(
+    base: &[u8],
+    transform: impl FnOnce(u16) -> u16,
+) -> Result<Vec<u8>, String> {
+    let cp = parse_constant_pool(base)?;
+    let flags = read_u16_at(base, cp.cp_end)?;
+    let mut out = base.to_vec();
+    write_u16(&mut out, cp.cp_end, transform(flags))?;
+    Ok(out)
+}
+
+fn mutate_method_access_flags(
+    base: &[u8],
+    method_name: &str,
+    method_desc: &str,
+    transform: impl FnOnce(u16) -> u16,
+) -> Result<Vec<u8>, String> {
+    let cp = parse_constant_pool(base)?;
+    let (mut pos, _, methods) = skip_to_methods(base, cp.cp_end)?;
+    for _ in 0..methods {
+        let flags_offset = pos;
+        let flags = read_u16(base, &mut pos)?;
+        let name_idx = usize::from(read_u16(base, &mut pos)?);
+        let desc_idx = usize::from(read_u16(base, &mut pos)?);
+        if cp.utf8s.get(name_idx).copied().flatten() == Some(method_name.as_bytes())
+            && cp.utf8s.get(desc_idx).copied().flatten() == Some(method_desc.as_bytes())
+        {
+            let mut out = base.to_vec();
+            write_u16(&mut out, flags_offset, transform(flags))?;
+            return Ok(out);
+        }
+        skip_attrs(base, &mut pos)?;
+    }
+    Err(format!(
+        "classfile missing method {method_name}{method_desc}"
+    ))
 }
 
 fn mutate_missing_phantom_long(base: &[u8], layout: &ClassLayout) -> Result<Vec<u8>, String> {

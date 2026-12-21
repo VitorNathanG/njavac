@@ -14,7 +14,7 @@ Mitigation: ordinary ASCII literals and BMP non-backslash `\uXXXX` escapes compi
 
 ## Unbounded native recursion depth across compiler stages
 
-Affected scope and observable limit: recursive descent in `parser` (including `TypeLookahead` generic arguments and record patterns), `sema`, `codegen`, and boxed AST drop (`ast`) relies on the host thread stack without an explicit nesting cap. Valid or invalid inputs nested thousands of levels deep (such as deeply nested `do ... while (false);`, long flat additive chains in `case` expressions, or nested generic/record lookahead prefixes) can abort the compiler process with a Rust stack overflow instead of returning a structured `Diagnostic`.
+Affected scope and observable limit: recursive descent in `parser` (including `TypeLookahead` generic arguments and record patterns), `sema` (including reverse-ordered `static final` `ConstantValue` chains), `codegen`, and boxed AST drop (`ast`) relies on the host thread stack without an explicit nesting cap. Valid or invalid inputs nested thousands of levels deep (such as deeply nested `do ... while (false);`, long flat additive chains in `case` expressions, long reverse-ordered `static final` chains, or nested generic/record lookahead prefixes) can abort the compiler process with a Rust stack overflow instead of returning a structured `Diagnostic`.
 
 Evidence: static inspection across `crates/njavac-compiler/src/{ast.rs,parser/,sema/,codegen/}`. Impact 9: compiler process aborts instead of emitting a diagnostic or compiling valid deep source. Frequency 1 (estimate over supported compilations): reachable today only on synthetically extreme nesting depths.
 
@@ -54,14 +54,6 @@ Evidence: static layout derivations on `relax_branches` in `crates/njavac-compil
 
 Mitigation: deterministic refusal via `NJC0001`; all accepted layouts remain strictly valid and verified. Revisit after language completeness when refining branch relaxation. Remove when borderline switch-spanning displacements are re-evaluated after forced preceding widenings and both exact-limit witnesses pass Docker boundary verification.
 
-## Local variables shadowing `System` in `System.out.println` calls
-
-Affected scope and observable limit: `sema/analyzer/attribution.rs` matches `System.out.println` by qualifier spelling without checking whether an in-scope local variable or parameter named `System` shadows the `java.lang.System` type name (for example `for (int System = 0; System < 1; System++) System.out.println(System);` compiles as a call to `java.lang.System.out.println` instead of failing with a semantic error).
-
-Evidence: static inspection of `validate_call` in `crates/njavac-compiler/src/sema/analyzer/attribution.rs` and `docs/LANGUAGE-SUPPORT.md`. Impact 5: invalid negative input shadowing `System` compiles instead of returning `NJS0001`. Frequency 1 (estimate over supported compilations): affects only negative programs declaring a local or parameter named `System` alongside `System.out.println`.
-
-Mitigation: documented boundary in `docs/LANGUAGE-SUPPORT.md`; real classes and name resolution are planned in `docs/ROADMAP.md`. Revisit when implementing general type and expression name resolution. Remove when in-scope locals and parameters shadow `System` per JLS 25 §6.5 and negative tests reject `System.out.println` under a local `System` while allowing a label named `System`.
-
 ## Bare-CR line and column displacement in rendered diagnostics
 
 Affected scope and observable limit: `lexer.rs` tracks CR, LF, and CRLF line terminators for `LineNumberTable`, whereas diagnostic rendering in `crates/njavac-compiler/src/diagnostic.rs` splits and counts source lines only on LF. Source files using standalone CR (`\r`) report diagnostic line numbers on an earlier line with inflated byte columns. Emitted bytecode and `LineNumberTable` are unaffected.
@@ -70,21 +62,16 @@ Evidence: static inspection of `crates/njavac-compiler/src/lexer.rs` versus `cra
 
 Mitigation: LF and CRLF files render accurate positions; `LineNumberTable` already handles CR, LF, and CRLF uniformly. Revisit after language completeness when unifying source line-map utilities. Remove when diagnostic rendering handles CR, LF, and CRLF identically and a bare-CR negative test verifies exact line and column output.
 
-## Observer candidate shape check does not enforce public constructor or `main` return type
-
-Affected scope and observable limit: `tools/Observe.java` validates class-file framing, raw bytecode and switch structure, `ClassFile::verify`, `-Xverify:all`, and reflective invocation of `main(String[])`, but reflection resolves `main` without checking its `void` return descriptor or verifying the presence and `public` access flag of the implicit no-argument constructor. Currently emitted `njavac` classes satisfy both invariants; only a future codegen regression altering constructor visibility or `main`'s return type could slip past observation.
-
-Evidence: static inspection of `tools/Observe.java`, `crates/njavac-compiler/src/codegen/lowering.rs`, and `crates/njavac-compiler/src/lib.rs`. Impact 6: future regression in emitted class shape could pass differential execution undetected. Frequency 0 (over current verification runs): requires a future codegen change breaking constructor visibility or `main` descriptor.
-
-Mitigation: `crates/njavac-compiler/src/lib.rs` unit tests decode `main` descriptors and constructor metadata (though not constructor access flags). Revisit when extending `njavac` to multiple methods, constructors, or class-shape checks in `Observe.java`. Remove when candidate shape verification asserts the public no-argument constructor and `public static void main(String[])` descriptor with negative probes in `--verify-observer`.
-
 ## Deferred mutation and harness guards (Frequency 0 today)
 
-Affected scope and observable limit: three targeted test and harness guards are deferred until post-completeness hardening because the current compiler and harness implementations behave correctly today and only a future regression could trigger them:
+Affected scope and observable limit: the following targeted test and harness guards are deferred until post-completeness hardening because the current compiler and harness implementations behave correctly today and only a future regression could trigger them:
 - Mixed fallthrough-plus-continue branching `for` update reachability in `fixtures/control-flow/ForLoops.java` (Impact 7, Frequency 0).
 - Mixed-block guarded-pattern precedence (`case 1: break; case String s when flag -> {}`), non-`when` identifier rejection (`case String s where flag:`), and prefix-stop (`case String s when !:`) probes in `crates/njavac-compiler/src/lib.rs` (Impact 4, Frequency 0).
 - Stale-candidate deletion check in `crates/njavac-benchmark/tests/benchmark_cli.rs` (Impact 6, Frequency 0).
+- Qualified assignment target shadowing guards (`int Negative = 0; Negative.x = 2;` and `static int Negative = 0; Negative.x = 2;` covering `resolve_target` ordering and static-field lookup in `crates/njavac-compiler/src/sema/analyzer/attribution.rs`) in `crates/njavac-compiler/src/lib.rs` (Impact 6, Frequency 0).
+- Taken-jump `else` branch on bare qualified `StaticFieldsAndClinit.boolField` (exercising `gen_if`'s `expr_when_false` lookup on `Select`) in `fixtures/static-members/StaticFieldsAndClinit.java` (Impact 3, Frequency 0).
+- Additional negative and offline boundary guards: missing qualified field reads/writes (`Negative.missing`, `Negative.x.y = 1;`), non-class-named primitive-variable member accesses/calls (`int a = 0; a.g();`, `a.x = 1;`), `static void x;`, standalone `...` expression, and `<clinit>`/`f` presence assertions on `OverMembers` in `crates/njavac-compiler/src/lib.rs`, plus offline `WIDE` (`0xc4`) inspection on `MaxParamSlots` in `crates/njavac-benchmark/src/bin/benchmark/verify/boundaries.rs` (Impact 2 to 3, Frequency 0).
 
-Evidence: static mutation audit across compiler and benchmark test suites. Impact 4 to 7 depending on the future regression class. Frequency 0 (over current verification runs): all three production paths currently pass and match their contracts.
+Evidence: static mutation audit across compiler, fixture, and benchmark test suites. Impact 2 to 7 depending on the future regression class. Frequency 0 (over current verification runs): all corresponding production paths currently pass and match their contracts.
 
-Mitigation: all three production implementations were independently verified sound by static audit and Docker gates (`make ci`). Revisit during post-completeness hardening or whenever touching the corresponding `for` reachability, switch lookahead, or benchmark harness code. Remove each item once its focused mutation test is added and verified to fail against the corresponding mutant.
+Mitigation: all corresponding production implementations were independently verified sound by static audit and Docker gates (`make ci`). Revisit during post-completeness hardening or whenever touching the corresponding `for` reachability, switch lookahead, qualified-member attribution, static-field branch lowering, boundary decoder, or benchmark harness code. Remove each item once its focused mutation test is added and verified to fail against the corresponding mutant.

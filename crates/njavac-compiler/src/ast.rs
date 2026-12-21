@@ -1,19 +1,20 @@
 //! Abstract syntax tree for the supported Java subset.
 //!
-//! The subset is one public class holding a single `main` method whose body is a
-//! sequence of blocks, empty statements, multi-declarator primitive local
-//! declarations (optionally `final`), `if`/`else`, `while`, `do-while`, basic
-//! `for`, labeled statements, `break`/`continue`, classic integral `switch`,
-//! and statement expressions (`System.out.println(...)`, assignments, compound
-//! assignments, and `++`/`--`). Expressions are typed (`int`/`long`/`float`/
-//! `double`/`boolean`/`char`/`byte`/`short`) with arithmetic, bitwise, shift,
-//! comparison, logical, conditional (`?:`), assignment, update, and conversion
-//! operators.
+//! The subset is one public class holding static methods, static fields, and
+//! `static {}` initializer blocks in textual declaration order. Bodies hold
+//! blocks, empty statements, multi-declarator primitive local declarations
+//! (optionally `final`), `if`/`else`, `while`, `do-while`, basic `for`, labeled
+//! statements, `break`/`continue`, `return`, classic integral `switch`, and
+//! statement expressions (static calls, `System.out.println(...)`, assignments,
+//! compound assignments, and `++`/`--`). Expressions are typed (`int`/`long`/
+//! `float`/`double`/`boolean`/`char`/`byte`/`short`) with arithmetic, bitwise,
+//! shift, comparison, logical, conditional (`?:`), assignment, update, call,
+//! qualified-name, and conversion operators.
 //!
 //! Expressions live in a compilation-unit-owned arena and refer to children by
-//! stable `ExprId`. Every statement, local declarator, and `for` clause carries
-//! its 1-based source line so codegen can build the `LineNumberTable` from
-//! source positions.
+//! stable `ExprId`. Every statement, declarator, and `for` clause carries its
+//! 1-based source line so codegen can build the `LineNumberTable` from source
+//! positions.
 
 use std::borrow::Cow;
 
@@ -37,6 +38,359 @@ pub struct CompilationUnit {
     pub exprs: ExprArena,
 }
 
+/// Source-level access visibility of a class member.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Visibility {
+    Public,
+    Protected,
+    PackagePrivate,
+    Private,
+}
+
+/// One parsed JLS member modifier keyword.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ModifierKind {
+    Public,
+    Private,
+    Protected,
+    Static,
+    Final,
+    Abstract,
+    Native,
+    Synchronized,
+    Strictfp,
+    Transient,
+    Volatile,
+}
+
+impl ModifierKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::Private => "private",
+            Self::Protected => "protected",
+            Self::Static => "static",
+            Self::Final => "final",
+            Self::Abstract => "abstract",
+            Self::Native => "native",
+            Self::Synchronized => "synchronized",
+            Self::Strictfp => "strictfp",
+            Self::Transient => "transient",
+            Self::Volatile => "volatile",
+        }
+    }
+
+    fn bit(self) -> u16 {
+        match self {
+            Self::Public => 1 << 0,
+            Self::Private => 1 << 1,
+            Self::Protected => 1 << 2,
+            Self::Static => 1 << 3,
+            Self::Final => 1 << 4,
+            Self::Abstract => 1 << 5,
+            Self::Native => 1 << 6,
+            Self::Synchronized => 1 << 7,
+            Self::Strictfp => 1 << 8,
+            Self::Transient => 1 << 9,
+            Self::Volatile => 1 << 10,
+        }
+    }
+}
+
+/// One member modifier occurrence with its source span.
+#[derive(Clone, Copy, Debug)]
+pub struct Modifier {
+    pub kind: ModifierKind,
+    pub span: Span,
+}
+
+/// Validated modifiers for a class field declaration (`final` and `volatile` are
+/// mutually exclusive; illegal field modifiers cannot be represented).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FieldModifiers {
+    visibility: Visibility,
+    is_static: bool,
+    is_final: bool,
+    is_transient: bool,
+    is_volatile: bool,
+}
+
+impl FieldModifiers {
+    pub fn validate(modifiers: &[Modifier]) -> Result<Self, (Span, String)> {
+        let mut visibility = None;
+        let mut is_static = false;
+        let mut is_final = false;
+        let mut is_transient = false;
+        let mut is_volatile = false;
+
+        for &m in modifiers {
+            match m.kind {
+                ModifierKind::Public => set_visibility(&mut visibility, Visibility::Public, m)?,
+                ModifierKind::Private => set_visibility(&mut visibility, Visibility::Private, m)?,
+                ModifierKind::Protected => {
+                    set_visibility(&mut visibility, Visibility::Protected, m)?
+                }
+                ModifierKind::Static => set_flag(&mut is_static, m)?,
+                ModifierKind::Final => set_flag(&mut is_final, m)?,
+                ModifierKind::Transient => set_flag(&mut is_transient, m)?,
+                ModifierKind::Volatile => set_flag(&mut is_volatile, m)?,
+                ModifierKind::Abstract
+                | ModifierKind::Native
+                | ModifierKind::Synchronized
+                | ModifierKind::Strictfp => {
+                    return Err((
+                        m.span,
+                        format!("modifier `{}` not allowed on field", m.kind.as_str()),
+                    ));
+                }
+            }
+        }
+        if is_final && is_volatile {
+            let span = modifiers
+                .iter()
+                .find(|m| m.kind == ModifierKind::Volatile)
+                .map_or(modifiers[0].span, |m| m.span);
+            return Err((
+                span,
+                "illegal combination of modifiers: `final` and `volatile`".to_string(),
+            ));
+        }
+
+        Ok(Self {
+            visibility: visibility.unwrap_or(Visibility::PackagePrivate),
+            is_static,
+            is_final,
+            is_transient,
+            is_volatile,
+        })
+    }
+
+    pub fn visibility(self) -> Visibility {
+        self.visibility
+    }
+
+    pub fn is_static(self) -> bool {
+        self.is_static
+    }
+
+    pub fn is_final(self) -> bool {
+        self.is_final
+    }
+
+    pub fn is_transient(self) -> bool {
+        self.is_transient
+    }
+
+    pub fn is_volatile(self) -> bool {
+        self.is_volatile
+    }
+}
+
+/// Validated modifiers for a method declared in a concrete class (`native` and
+/// `strictfp` are modeled by `MethodBody` so illegal concrete-class pairings
+/// are unrepresentable).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct MethodModifiers {
+    visibility: Visibility,
+    is_static: bool,
+    is_final: bool,
+    is_synchronized: bool,
+}
+
+impl MethodModifiers {
+    /// Validate concrete-class method modifiers against body presence, returning
+    /// `(MethodModifiers, is_strictfp)` where `is_strictfp` is guaranteed `false`
+    /// when `has_body` is `false` (`native`).
+    pub fn validate(
+        modifiers: &[Modifier],
+        has_body: bool,
+        fallback_span: Span,
+    ) -> Result<(Self, bool), (Span, String)> {
+        let mut visibility = None;
+        let mut is_static = false;
+        let mut is_final = false;
+        let mut is_native = false;
+        let mut is_synchronized = false;
+        let mut is_strictfp = false;
+
+        for &m in modifiers {
+            match m.kind {
+                ModifierKind::Public => set_visibility(&mut visibility, Visibility::Public, m)?,
+                ModifierKind::Private => set_visibility(&mut visibility, Visibility::Private, m)?,
+                ModifierKind::Protected => {
+                    set_visibility(&mut visibility, Visibility::Protected, m)?
+                }
+                ModifierKind::Static => set_flag(&mut is_static, m)?,
+                ModifierKind::Final => set_flag(&mut is_final, m)?,
+                ModifierKind::Native => set_flag(&mut is_native, m)?,
+                ModifierKind::Synchronized => set_flag(&mut is_synchronized, m)?,
+                ModifierKind::Strictfp => set_flag(&mut is_strictfp, m)?,
+                ModifierKind::Abstract => {
+                    return Err((
+                        m.span,
+                        "abstract method is not allowed in a non-abstract class".to_string(),
+                    ));
+                }
+                ModifierKind::Transient | ModifierKind::Volatile => {
+                    return Err((
+                        m.span,
+                        format!("modifier `{}` not allowed on method", m.kind.as_str()),
+                    ));
+                }
+            }
+        }
+
+        if is_native && is_strictfp {
+            let span = modifiers
+                .iter()
+                .find(|m| m.kind == ModifierKind::Strictfp)
+                .map_or(fallback_span, |m| m.span);
+            return Err((
+                span,
+                "illegal combination of modifiers: `native` and `strictfp`".to_string(),
+            ));
+        }
+        if has_body && is_native {
+            let span = modifiers
+                .iter()
+                .find(|m| m.kind == ModifierKind::Native)
+                .map_or(fallback_span, |m| m.span);
+            return Err((span, "native methods cannot have a body".to_string()));
+        }
+        if !has_body && !is_native {
+            return Err((
+                fallback_span,
+                "missing method body, or declare native".to_string(),
+            ));
+        }
+
+        Ok((
+            Self {
+                visibility: visibility.unwrap_or(Visibility::PackagePrivate),
+                is_static,
+                is_final,
+                is_synchronized,
+            },
+            is_strictfp,
+        ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn public_static() -> Self {
+        Self {
+            visibility: Visibility::Public,
+            is_static: true,
+            is_final: false,
+            is_synchronized: false,
+        }
+    }
+
+    pub fn visibility(self) -> Visibility {
+        self.visibility
+    }
+
+    pub fn is_static(self) -> bool {
+        self.is_static
+    }
+
+    pub fn is_final(self) -> bool {
+        self.is_final
+    }
+
+    pub fn is_synchronized(self) -> bool {
+        self.is_synchronized
+    }
+}
+
+/// Validate constructor modifiers (at most one access modifier, JLS 25 §8.8.3).
+pub fn validate_constructor_modifiers(modifiers: &[Modifier]) -> Result<(), (Span, String)> {
+    let mut visibility = None;
+    for &m in modifiers {
+        match m.kind {
+            ModifierKind::Public => set_visibility(&mut visibility, Visibility::Public, m)?,
+            ModifierKind::Private => set_visibility(&mut visibility, Visibility::Private, m)?,
+            ModifierKind::Protected => set_visibility(&mut visibility, Visibility::Protected, m)?,
+            other => {
+                return Err((
+                    m.span,
+                    format!("modifier `{}` not allowed on constructor", other.as_str()),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reject duplicate or conflicting access modifiers on a member header.
+pub fn validate_no_duplicate_or_conflicting_access(
+    modifiers: &[Modifier],
+) -> Result<(), (Span, String)> {
+    let mut visibility = None;
+    let mut seen = 0u16;
+    for &m in modifiers {
+        match m.kind {
+            ModifierKind::Public => set_visibility(&mut visibility, Visibility::Public, m)?,
+            ModifierKind::Private => set_visibility(&mut visibility, Visibility::Private, m)?,
+            ModifierKind::Protected => set_visibility(&mut visibility, Visibility::Protected, m)?,
+            other => {
+                let bit = other.bit();
+                if seen & bit != 0 {
+                    return Err((m.span, format!("repeated modifier `{}`", other.as_str())));
+                }
+                seen |= bit;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn set_visibility(
+    slot: &mut Option<Visibility>,
+    next: Visibility,
+    m: Modifier,
+) -> Result<(), (Span, String)> {
+    if let Some(prev) = *slot {
+        let msg = if prev == next {
+            format!("repeated modifier `{}`", m.kind.as_str())
+        } else {
+            format!("conflicting access modifier `{}`", m.kind.as_str())
+        };
+        return Err((m.span, msg));
+    }
+    *slot = Some(next);
+    Ok(())
+}
+
+fn set_flag(flag: &mut bool, m: Modifier) -> Result<(), (Span, String)> {
+    if *flag {
+        return Err((m.span, format!("repeated modifier `{}`", m.kind.as_str())));
+    }
+    *flag = true;
+    Ok(())
+}
+
+/// Unresolved base type parsed in a class-member declaration.
+#[derive(Debug)]
+pub enum TypeBase {
+    Primitive(PrimitiveType),
+    Named(Name),
+}
+
+/// Unresolved syntactic type with array dimension count (`dims == 0` for non-arrays).
+#[derive(Debug)]
+pub struct TypeSyntax {
+    pub base: TypeBase,
+    pub dims: usize,
+    pub span: Span,
+}
+
+/// Unresolved return type of a method declaration.
+#[derive(Debug)]
+pub enum ReturnTypeSyntax {
+    Void(Span),
+    Type(TypeSyntax),
+}
+
 /// `public class Name { ... }`.
 #[derive(Debug)]
 pub struct Class {
@@ -48,35 +402,80 @@ pub struct Class {
     pub super_class: String,
     /// Source line of the class declaration (used for the `<init>` line entry).
     pub line: u32,
-    pub methods: Vec<Method>,
+    /// Declared fields, methods, and `static {}` blocks in exact textual order.
+    pub members: Vec<ClassMember>,
 }
 
-/// A method declaration, e.g. `public static void main(String[] args)`.
+/// One member inside a class body, stored in exact textual order.
 #[derive(Debug)]
-pub struct Method {
-    pub span: Span,
-    pub name: String,
-    pub name_span: Span,
-    pub is_static: bool,
-    pub return_type: Type,
-    pub params: Vec<Param>,
-    pub body: Vec<Stmt>,
-    /// Source line of the method's closing brace (target of the trailing return).
-    pub close_line: u32,
+pub enum ClassMember {
+    Field(FieldDecl),
+    Method(MethodDecl),
+    StaticInit(StaticInitBlock),
 }
 
-/// One formal parameter: optional `final`, its name, and its type.
+/// One declarator inside a `FieldDecl` (`name [= init]`).
+#[derive(Debug)]
+pub struct FieldDeclarator {
+    pub span: Span,
+    /// 1-based source line of `name`, used for `<clinit>` `LineNumberTable` entries.
+    pub line: u32,
+    pub name: Name,
+    pub init: Option<ExprId>,
+}
+
+/// A class field declaration (`<modifiers> <ty> name [= init], ...;`).
+#[derive(Debug)]
+pub struct FieldDecl {
+    pub span: Span,
+    pub modifiers: FieldModifiers,
+    pub ty: TypeSyntax,
+    pub declarators: Vec<FieldDeclarator>,
+}
+
+/// Concrete-class method body (`Block` or bodyless `Native`).
+#[derive(Debug)]
+pub enum MethodBody {
+    Block {
+        is_strictfp: bool,
+        stmts: Vec<Stmt>,
+        /// Source line of the method's closing brace (target of trailing `return`).
+        close_line: u32,
+    },
+    Native,
+}
+
+/// A method declaration inside a class body.
+#[derive(Debug)]
+pub struct MethodDecl {
+    pub span: Span,
+    pub modifiers: MethodModifiers,
+    pub return_type: ReturnTypeSyntax,
+    pub name: Name,
+    pub params: Vec<Param>,
+    pub body: MethodBody,
+}
+
+/// A `static { stmt* }` class initializer block.
+#[derive(Debug)]
+pub struct StaticInitBlock {
+    pub span: Span,
+    pub close_line: u32,
+    pub body: Vec<Stmt>,
+}
+
+/// One formal parameter: optional `final`, syntactic type, and name.
 #[derive(Debug)]
 pub struct Param {
     pub span: Span,
     pub is_final: bool,
     pub name: Name,
-    pub ty: Type,
+    pub ty: TypeSyntax,
 }
 
 /// A primitive Java type. This copyable leaf keeps numeric promotion and opcode
 /// selection cheap without creating a second semantic type universe.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum PrimitiveType {
     Int,
     Long,
@@ -111,16 +510,16 @@ impl PrimitiveType {
         )
     }
 
-    fn descriptor(self) -> char {
+    pub(crate) fn descriptor_str(self) -> &'static str {
         match self {
-            PrimitiveType::Int => 'I',
-            PrimitiveType::Long => 'J',
-            PrimitiveType::Float => 'F',
-            PrimitiveType::Double => 'D',
-            PrimitiveType::Boolean => 'Z',
-            PrimitiveType::Char => 'C',
-            PrimitiveType::Byte => 'B',
-            PrimitiveType::Short => 'S',
+            PrimitiveType::Int => "I",
+            PrimitiveType::Long => "J",
+            PrimitiveType::Float => "F",
+            PrimitiveType::Double => "D",
+            PrimitiveType::Boolean => "Z",
+            PrimitiveType::Char => "C",
+            PrimitiveType::Byte => "B",
+            PrimitiveType::Short => "S",
         }
     }
 }
@@ -183,7 +582,7 @@ impl Type {
     pub fn write_descriptor(&self, out: &mut String) {
         match self {
             Type::Void => out.push('V'),
-            Type::Primitive(ty) => out.push(ty.descriptor()),
+            Type::Primitive(ty) => out.push_str(ty.descriptor_str()),
             Type::Class(name) => {
                 out.push('L');
                 out.push_str(name);
@@ -314,6 +713,8 @@ pub enum StmtKind {
     Break { label: Option<Name> },
     /// `continue [label];`
     Continue { label: Option<Name> },
+    /// `return [expr];`
+    Return { expr: Option<ExprId> },
     /// `switch (selector) { group* }`
     Switch {
         selector: ExprId,
@@ -372,15 +773,6 @@ impl ExprArena {
         }
         expr
     }
-
-    /// Strip surrounding `ExprKind::Paren` wrappers and return the underlying
-    /// variable name if the expression designates a simple name.
-    pub(crate) fn unwrap_name(&self, expr: ExprId) -> Option<&Name> {
-        match &self[self.unwrap_parens(expr)] {
-            ExprKind::Name(name) => Some(name),
-            _ => None,
-        }
-    }
 }
 
 impl std::ops::Index<ExprId> for ExprArena {
@@ -432,10 +824,9 @@ pub enum ExprKind {
     CharLit(u16),
     /// A string literal with escapes already decoded to real characters.
     StringLit(String),
-    /// A reference to a local variable by name.
+    /// A reference to a local variable, parameter, or static field by name.
     Name(Name),
-    /// One dotted-name selection used structurally in a call target. Sema resolves
-    /// the complete chain; this is not yet a general field-access value.
+    /// A dotted-name selection (`ClassName.field`, `ClassName.method`, `System.out.println`).
     Select { qualifier: ExprId, name: Name },
     /// Unary prefix operator (`+x`, `-x`, `~x`, `!x`).
     Unary { op: UnaryOp, expr: ExprId },
@@ -486,31 +877,9 @@ pub enum ExprKind {
         form: UpdateForm,
         target: ExprId,
     },
-    /// A method invocation. The parser preserves the dotted target as source names;
-    /// semantic analysis resolves its receiver, owner, signature, and return type.
-    Call { target: ExprId, args: CallArgs },
-}
-
-/// Call arguments optimized for the current one-argument surface while retaining
-/// a direct growth path for later overloads without changing `ExprKind::Call`.
-#[derive(Debug)]
-pub struct CallArgs {
-    pub first: Option<ExprId>,
-    pub rest: Vec<ExprId>,
-}
-
-impl CallArgs {
-    pub fn len(&self) -> usize {
-        usize::from(self.first.is_some()) + self.rest.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.first.is_none() && self.rest.is_empty()
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = ExprId> + '_ {
-        self.first.iter().copied().chain(self.rest.iter().copied())
-    }
+    /// A method invocation. The parser preserves the target as source names;
+    /// semantic analysis resolves its receiver, owner, overload, and return type.
+    Call { target: ExprId, args: Vec<ExprId> },
 }
 
 /// The two short-circuit logical operators. Their operands are `boolean`; the

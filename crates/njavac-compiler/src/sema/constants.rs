@@ -1,6 +1,5 @@
-use crate::ast::{
-    BinOp, CmpOp, ExprArena, ExprId, ExprKind, LogOp, Name, PrimitiveType, Type, UnaryOp,
-};
+use crate::ast::{BinOp, CmpOp, ExprArena, ExprId, ExprKind, LogOp, PrimitiveType, Type, UnaryOp};
+use crate::span::Span;
 
 /// One primitive constant recognized during semantic analysis. Floating values
 /// use bits so NaN and signed zero remain stable, comparable facts.
@@ -178,9 +177,9 @@ pub(super) fn eval_constant(
     expr: ExprId,
     result_prim: Option<PrimitiveType>,
     child_constant: &impl Fn(ExprId) -> ConstantFact,
-    local_constant: &impl Fn(&Name) -> Option<PrimitiveConstant>,
+    var_constant: &impl Fn(Span) -> Option<PrimitiveConstant>,
 ) -> ConstantFact {
-    use ConstantFact::{AbruptConstant, NonConstant, Value};
+    use ConstantFact::{NonConstant, Value};
 
     match &exprs[expr] {
         ExprKind::IntLit(value) => Value(PrimitiveConstant::Int(*value)),
@@ -189,172 +188,202 @@ pub(super) fn eval_constant(
         ExprKind::DoubleLit(value) => Value(PrimitiveConstant::Double(value.to_bits())),
         ExprKind::BoolLit(value) => Value(PrimitiveConstant::Boolean(*value)),
         ExprKind::CharLit(value) => Value(PrimitiveConstant::Int(*value as i32)),
-        ExprKind::Name(name) => local_constant(name).map_or(NonConstant, Value),
-        ExprKind::Unary { op, expr: inner } => match child_constant(*inner) {
-            NonConstant => NonConstant,
-            AbruptConstant => AbruptConstant,
-            Value(v) => match op {
-                UnaryOp::Plus => {
-                    if v.numeric().is_some() {
-                        Value(v)
-                    } else {
-                        NonConstant
-                    }
-                }
-                UnaryOp::Neg => match v.numeric() {
-                    Some(NumericConst::Int(n)) => Value(PrimitiveConstant::Int(n.wrapping_neg())),
-                    Some(NumericConst::Long(n)) => Value(PrimitiveConstant::Long(n.wrapping_neg())),
-                    Some(NumericConst::Float(n)) => Value(PrimitiveConstant::Float((-n).to_bits())),
-                    Some(NumericConst::Double(n)) => {
-                        Value(PrimitiveConstant::Double((-n).to_bits()))
-                    }
-                    None => NonConstant,
-                },
-                UnaryOp::BitNot => match v.numeric() {
-                    Some(NumericConst::Int(n)) => Value(PrimitiveConstant::Int(!n)),
-                    Some(NumericConst::Long(n)) => Value(PrimitiveConstant::Long(!n)),
-                    Some(NumericConst::Float(_) | NumericConst::Double(_)) | None => NonConstant,
-                },
-                UnaryOp::Not => match v {
-                    PrimitiveConstant::Boolean(value) => Value(PrimitiveConstant::Boolean(!value)),
-                    _ => NonConstant,
-                },
-            },
-        },
-        ExprKind::Paren(inner) => match child_constant(*inner) {
-            Value(value) => Value(value),
-            NonConstant | AbruptConstant => NonConstant,
-        },
-        ExprKind::Cast { ty, expr } => {
-            let Some(target) = ty.as_primitive() else {
-                return NonConstant;
-            };
-            match child_constant(*expr) {
-                NonConstant => NonConstant,
-                AbruptConstant => AbruptConstant,
-                Value(value) if target == PrimitiveType::Boolean => match value {
-                    PrimitiveConstant::Boolean(b) => Value(PrimitiveConstant::Boolean(b)),
-                    _ => NonConstant,
-                },
-                Value(value) => value
-                    .numeric()
-                    .and_then(|n| n.cast(target))
-                    .map_or(NonConstant, |n| Value(PrimitiveConstant::from_numeric(n))),
-            }
+        ExprKind::Name(name) | ExprKind::Select { name, .. } => {
+            var_constant(name.span).map_or(NonConstant, Value)
         }
+        ExprKind::Unary { op, expr: inner } => fold_unary(*op, child_constant(*inner)),
+        ExprKind::Paren(inner) => fold_paren(child_constant(*inner)),
+        ExprKind::Cast { ty, expr } => fold_cast(ty.as_primitive(), child_constant(*expr)),
         ExprKind::Binary { op, left, right } => {
-            match (child_constant(*left), child_constant(*right)) {
-                (NonConstant, _) | (_, NonConstant) => NonConstant,
-                (AbruptConstant, _) | (_, AbruptConstant) => AbruptConstant,
-                (
-                    Value(PrimitiveConstant::Boolean(left)),
-                    Value(PrimitiveConstant::Boolean(right)),
-                ) => match op {
-                    BinOp::And => Value(PrimitiveConstant::Boolean(left & right)),
-                    BinOp::Or => Value(PrimitiveConstant::Boolean(left | right)),
-                    BinOp::Xor => Value(PrimitiveConstant::Boolean(left ^ right)),
-                    _ => NonConstant,
-                },
-                (Value(left), Value(right)) => {
-                    let (Some(left), Some(right)) = (left.numeric(), right.numeric()) else {
-                        return NonConstant;
-                    };
-                    eval_numeric_binary(*op, left, right)
-                }
-            }
+            fold_binary(*op, child_constant(*left), child_constant(*right))
         }
         ExprKind::Compare { op, left, right } => {
-            match (child_constant(*left), child_constant(*right)) {
-                (NonConstant, _) | (_, NonConstant) => NonConstant,
-                (AbruptConstant, _) | (_, AbruptConstant) => AbruptConstant,
-                (Value(left), Value(right)) => {
-                    if let (Some(left), Some(right)) = (left.numeric(), right.numeric()) {
-                        Value(PrimitiveConstant::Boolean(compare_numeric(
-                            *op, left, right,
-                        )))
-                    } else {
-                        match (left, right, op) {
-                            (
-                                PrimitiveConstant::Boolean(left),
-                                PrimitiveConstant::Boolean(right),
-                                CmpOp::Eq,
-                            ) => Value(PrimitiveConstant::Boolean(left == right)),
-                            (
-                                PrimitiveConstant::Boolean(left),
-                                PrimitiveConstant::Boolean(right),
-                                CmpOp::Ne,
-                            ) => Value(PrimitiveConstant::Boolean(left != right)),
-                            _ => NonConstant,
-                        }
-                    }
-                }
-            }
+            fold_compare(*op, child_constant(*left), child_constant(*right))
         }
         ExprKind::Logical { op, left, right } => {
-            let short = matches!(op, LogOp::Or);
-            match (child_constant(*left), child_constant(*right)) {
-                (NonConstant, _) | (_, NonConstant) => NonConstant,
-                (AbruptConstant, Value(PrimitiveConstant::Boolean(_)) | AbruptConstant) => {
-                    AbruptConstant
-                }
-                (Value(PrimitiveConstant::Boolean(l)), AbruptConstant) => {
-                    if l == short {
-                        Value(PrimitiveConstant::Boolean(short))
-                    } else {
-                        AbruptConstant
-                    }
-                }
-                (
-                    Value(PrimitiveConstant::Boolean(left)),
-                    Value(PrimitiveConstant::Boolean(right)),
-                ) => Value(PrimitiveConstant::Boolean(match op {
-                    LogOp::And => left && right,
-                    LogOp::Or => left || right,
-                })),
-                _ => NonConstant,
-            }
+            fold_logical(*op, child_constant(*left), child_constant(*right))
         }
         ExprKind::Conditional {
             cond,
             then_expr,
             else_expr,
-        } => {
-            let cond_fact = child_constant(*cond);
-            let then_fact = child_constant(*then_expr);
-            let else_fact = child_constant(*else_expr);
-            if matches!(cond_fact, NonConstant)
-                || matches!(then_fact, NonConstant)
-                || matches!(else_fact, NonConstant)
-            {
-                return NonConstant;
-            }
-            match cond_fact {
-                AbruptConstant => AbruptConstant,
-                Value(PrimitiveConstant::Boolean(b)) => {
-                    let selected = if b { then_fact } else { else_fact };
-                    match selected {
-                        AbruptConstant => AbruptConstant,
-                        NonConstant => unreachable!("filtered above"),
-                        Value(value) => match result_prim {
-                            Some(target)
-                                if matches!(value, PrimitiveConstant::Boolean(_))
-                                    == (target == PrimitiveType::Boolean) =>
-                            {
-                                Value(value.convert(target))
-                            }
-                            _ => NonConstant,
-                        },
-                    }
-                }
-                _ => NonConstant,
-            }
-        }
+        } => fold_conditional(
+            result_prim,
+            child_constant(*cond),
+            child_constant(*then_expr),
+            child_constant(*else_expr),
+        ),
         ExprKind::StringLit(_)
-        | ExprKind::Select { .. }
         | ExprKind::Assign { .. }
         | ExprKind::CompoundAssign { .. }
         | ExprKind::Update { .. }
         | ExprKind::Call { .. } => NonConstant,
+    }
+}
+
+pub(super) fn fold_paren(inner: ConstantFact) -> ConstantFact {
+    match inner {
+        ConstantFact::Value(value) => ConstantFact::Value(value),
+        ConstantFact::NonConstant | ConstantFact::AbruptConstant => ConstantFact::NonConstant,
+    }
+}
+
+pub(super) fn fold_unary(op: UnaryOp, inner: ConstantFact) -> ConstantFact {
+    use ConstantFact::{AbruptConstant, NonConstant, Value};
+    match inner {
+        NonConstant => NonConstant,
+        AbruptConstant => AbruptConstant,
+        Value(v) => match op {
+            UnaryOp::Plus => {
+                if v.numeric().is_some() {
+                    Value(v)
+                } else {
+                    NonConstant
+                }
+            }
+            UnaryOp::Neg => match v.numeric() {
+                Some(NumericConst::Int(n)) => Value(PrimitiveConstant::Int(n.wrapping_neg())),
+                Some(NumericConst::Long(n)) => Value(PrimitiveConstant::Long(n.wrapping_neg())),
+                Some(NumericConst::Float(n)) => Value(PrimitiveConstant::Float((-n).to_bits())),
+                Some(NumericConst::Double(n)) => Value(PrimitiveConstant::Double((-n).to_bits())),
+                None => NonConstant,
+            },
+            UnaryOp::BitNot => match v.numeric() {
+                Some(NumericConst::Int(n)) => Value(PrimitiveConstant::Int(!n)),
+                Some(NumericConst::Long(n)) => Value(PrimitiveConstant::Long(!n)),
+                Some(NumericConst::Float(_) | NumericConst::Double(_)) | None => NonConstant,
+            },
+            UnaryOp::Not => match v {
+                PrimitiveConstant::Boolean(value) => Value(PrimitiveConstant::Boolean(!value)),
+                _ => NonConstant,
+            },
+        },
+    }
+}
+
+pub(super) fn fold_cast(target: Option<PrimitiveType>, inner: ConstantFact) -> ConstantFact {
+    use ConstantFact::{AbruptConstant, NonConstant, Value};
+    let Some(target) = target else {
+        return NonConstant;
+    };
+    match inner {
+        NonConstant => NonConstant,
+        AbruptConstant => AbruptConstant,
+        Value(value) if target == PrimitiveType::Boolean => match value {
+            PrimitiveConstant::Boolean(b) => Value(PrimitiveConstant::Boolean(b)),
+            _ => NonConstant,
+        },
+        Value(value) => value
+            .numeric()
+            .and_then(|n| n.cast(target))
+            .map_or(NonConstant, |n| Value(PrimitiveConstant::from_numeric(n))),
+    }
+}
+
+pub(super) fn fold_binary(op: BinOp, left: ConstantFact, right: ConstantFact) -> ConstantFact {
+    use ConstantFact::{AbruptConstant, NonConstant, Value};
+    match (left, right) {
+        (NonConstant, _) | (_, NonConstant) => NonConstant,
+        (AbruptConstant, _) | (_, AbruptConstant) => AbruptConstant,
+        (Value(PrimitiveConstant::Boolean(left)), Value(PrimitiveConstant::Boolean(right))) => {
+            match op {
+                BinOp::And => Value(PrimitiveConstant::Boolean(left & right)),
+                BinOp::Or => Value(PrimitiveConstant::Boolean(left | right)),
+                BinOp::Xor => Value(PrimitiveConstant::Boolean(left ^ right)),
+                _ => NonConstant,
+            }
+        }
+        (Value(left), Value(right)) => {
+            let (Some(left), Some(right)) = (left.numeric(), right.numeric()) else {
+                return NonConstant;
+            };
+            eval_numeric_binary(op, left, right)
+        }
+    }
+}
+
+pub(super) fn fold_compare(op: CmpOp, left: ConstantFact, right: ConstantFact) -> ConstantFact {
+    use ConstantFact::{AbruptConstant, NonConstant, Value};
+    match (left, right) {
+        (NonConstant, _) | (_, NonConstant) => NonConstant,
+        (AbruptConstant, _) | (_, AbruptConstant) => AbruptConstant,
+        (Value(left), Value(right)) => {
+            if let (Some(left), Some(right)) = (left.numeric(), right.numeric()) {
+                Value(PrimitiveConstant::Boolean(compare_numeric(op, left, right)))
+            } else {
+                match (left, right, op) {
+                    (
+                        PrimitiveConstant::Boolean(left),
+                        PrimitiveConstant::Boolean(right),
+                        CmpOp::Eq,
+                    ) => Value(PrimitiveConstant::Boolean(left == right)),
+                    (
+                        PrimitiveConstant::Boolean(left),
+                        PrimitiveConstant::Boolean(right),
+                        CmpOp::Ne,
+                    ) => Value(PrimitiveConstant::Boolean(left != right)),
+                    _ => NonConstant,
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn fold_logical(op: LogOp, left: ConstantFact, right: ConstantFact) -> ConstantFact {
+    use ConstantFact::{AbruptConstant, NonConstant, Value};
+    let short = matches!(op, LogOp::Or);
+    match (left, right) {
+        (NonConstant, _) | (_, NonConstant) => NonConstant,
+        (AbruptConstant, Value(PrimitiveConstant::Boolean(_)) | AbruptConstant) => AbruptConstant,
+        (Value(PrimitiveConstant::Boolean(l)), AbruptConstant) => {
+            if l == short {
+                Value(PrimitiveConstant::Boolean(short))
+            } else {
+                AbruptConstant
+            }
+        }
+        (Value(PrimitiveConstant::Boolean(left)), Value(PrimitiveConstant::Boolean(right))) => {
+            Value(PrimitiveConstant::Boolean(match op {
+                LogOp::And => left && right,
+                LogOp::Or => left || right,
+            }))
+        }
+        _ => NonConstant,
+    }
+}
+
+pub(super) fn fold_conditional(
+    result_prim: Option<PrimitiveType>,
+    cond_fact: ConstantFact,
+    then_fact: ConstantFact,
+    else_fact: ConstantFact,
+) -> ConstantFact {
+    use ConstantFact::{AbruptConstant, NonConstant, Value};
+    if matches!(cond_fact, NonConstant)
+        || matches!(then_fact, NonConstant)
+        || matches!(else_fact, NonConstant)
+    {
+        return NonConstant;
+    }
+    match cond_fact {
+        AbruptConstant => AbruptConstant,
+        Value(PrimitiveConstant::Boolean(b)) => {
+            let selected = if b { then_fact } else { else_fact };
+            match selected {
+                AbruptConstant => AbruptConstant,
+                NonConstant => unreachable!("filtered above"),
+                Value(value) => match result_prim {
+                    Some(target)
+                        if matches!(value, PrimitiveConstant::Boolean(_))
+                            == (target == PrimitiveType::Boolean) =>
+                    {
+                        Value(value.convert(target))
+                    }
+                    _ => NonConstant,
+                },
+            }
+        }
+        _ => NonConstant,
     }
 }
 
@@ -544,6 +573,7 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+    use crate::ast::Name;
     use crate::span::Span;
 
     #[test]
@@ -683,7 +713,7 @@ mod tests {
                         panic!("unexpected child query")
                     }
                 },
-                &|name| (name.text == "C").then_some(PrimitiveConstant::Long(42)),
+                &|span| (span == Span::new(0, 1)).then_some(PrimitiveConstant::Long(42)),
             )
         };
 

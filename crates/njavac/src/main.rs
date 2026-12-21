@@ -72,12 +72,15 @@ fn compile_one(input: &str, out_dir: Option<&Path>) -> Result<(), String> {
         .to_string_lossy()
         .into_owned();
 
-    // The CLI names output from the source basename. The supported-language
-    // contract requires it to match the public class, but compile() does not
-    // currently enforce that relationship.
-    let class_name = source_file
+    // Output is named from the validated source basename (stripping any `/` or
+    // `\` prefix just as compile() does for JLS 25 §7.6 and `SourceFile`).
+    let basename = source_file
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(&source_file);
+    let class_name = basename
         .strip_suffix(".java")
-        .unwrap_or(&source_file)
+        .unwrap_or(basename)
         .to_owned();
 
     let bytes = njavac::compile(&source, &source_file)

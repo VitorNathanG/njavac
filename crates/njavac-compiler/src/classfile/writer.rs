@@ -1,6 +1,8 @@
 use super::buffer::ByteBuf;
 use super::error::{AttributeKind, ClassfileError, TableKind};
-use super::model::{Attribute, ClassFile, LocalsId, StackMapTable, VerificationType};
+use super::model::{
+    Attribute, ClassFile, ConstantValueEntry, LocalsId, StackMapTable, VerificationType,
+};
 use super::pool::ConstantPool;
 
 impl ClassFile {
@@ -15,7 +17,16 @@ impl ClassFile {
         body.u16(this_idx);
         body.u16(super_idx);
         body.u16(0); // interfaces_count
-        body.u16(0); // fields_count
+
+        body.u16(checked_u16_count(TableKind::Fields, self.fields.len())?);
+        for field in &self.fields {
+            body.u16(field.access_flags);
+            body.u16(cp.utf8(&field.name)?);
+            body.u16(cp.utf8(&field.descriptor)?);
+            let attr_count = checked_u16_count(TableKind::FieldAttributes, field.attributes.len())?;
+            field.validate_attributes();
+            write_attributes_with_count(&mut body, attr_count, &field.attributes, &mut cp)?;
+        }
 
         body.u16(checked_u16_count(TableKind::Methods, self.methods.len())?);
         for m in &self.methods {
@@ -64,7 +75,17 @@ fn write_attributes(
     attributes: &[Attribute],
     cp: &mut ConstantPool,
 ) -> Result<(), ClassfileError> {
-    buf.u16(checked_u16_count(table_kind, attributes.len())?);
+    let count = checked_u16_count(table_kind, attributes.len())?;
+    write_attributes_with_count(buf, count, attributes, cp)
+}
+
+fn write_attributes_with_count(
+    buf: &mut ByteBuf,
+    count: u16,
+    attributes: &[Attribute],
+    cp: &mut ConstantPool,
+) -> Result<(), ClassfileError> {
+    buf.u16(count);
     for attribute in attributes {
         let kind = attribute.kind();
         buf.u16(cp.utf8(kind.as_str())?);
@@ -83,6 +104,15 @@ fn write_attribute_body(
     cp: &mut ConstantPool,
 ) -> Result<(), ClassfileError> {
     match attribute {
+        Attribute::ConstantValue(entry) => {
+            let idx = match *entry {
+                ConstantValueEntry::Integer(v) => cp.integer(v)?,
+                ConstantValueEntry::Long(v) => cp.long(v)?,
+                ConstantValueEntry::Float(bits) => cp.float(f32::from_bits(bits))?,
+                ConstantValueEntry::Double(bits) => cp.double(f64::from_bits(bits))?,
+            };
+            buf.u16(idx);
+        }
         Attribute::Code(code) => {
             assert!(
                 !code.code.is_empty(),
@@ -265,7 +295,7 @@ mod tests {
     use super::*;
     use crate::classfile::buffer::Cursor;
     use crate::classfile::pool::{DecodedEntry, DecodedPool};
-    use crate::classfile::{CodeAttribute, Method, StackFrame};
+    use crate::classfile::{CodeAttribute, ConstantValueEntry, Field, Method, StackFrame};
 
     #[derive(Debug, PartialEq, Eq)]
     pub(crate) enum DecodedFrame {
@@ -434,6 +464,7 @@ mod tests {
             0x0021,
             "Sample",
             "java/lang/Object",
+            Vec::new(),
             vec![main],
             "Sample.java",
         );
@@ -552,7 +583,14 @@ mod tests {
     }
 
     fn minimal_class(methods: Vec<Method>, source_file: &str) -> ClassFile {
-        ClassFile::new(0x0021, "Sample", "java/lang/Object", methods, source_file)
+        ClassFile::new(
+            0x0021,
+            "Sample",
+            "java/lang/Object",
+            Vec::new(),
+            methods,
+            source_file,
+        )
     }
 
     fn decode_single_method_code_sub_attrs(bytes: &[u8]) -> (DecodedPool, Vec<(String, Vec<u8>)>) {
@@ -615,6 +653,7 @@ mod tests {
             0x0021,
             "Sample",
             "java/lang/Object",
+            Vec::new(),
             vec![main],
             "Sample.java",
         );
@@ -636,6 +675,7 @@ mod tests {
             0x0021,
             "Sample",
             "java/lang/Object",
+            Vec::new(),
             vec![Method::with_code(0x0009, "m", "()V", code)],
             "Sample.java",
         );
@@ -711,6 +751,7 @@ mod tests {
             0x0021,
             oversized.clone(),
             "java/lang/Object",
+            Vec::new(),
             vec![minimal_method("m")],
             "Sample.java",
         );
@@ -758,8 +799,10 @@ mod tests {
 
         // Exact 65_535 count passes in checked_u16_count and serialized LineNumberTable.
         for kind in [
+            TableKind::Fields,
             TableKind::Methods,
             TableKind::ClassAttributes,
+            TableKind::FieldAttributes,
             TableKind::MethodAttributes,
             TableKind::CodeAttributes,
             TableKind::LineNumberTable,
@@ -790,11 +833,61 @@ mod tests {
         let mut lnt = Cursor::new(&sub_attrs[0].1);
         assert_eq!(lnt.u16(), 65_535);
 
-        // All 8 TableKind variants fail at 65_536 through ClassFile::to_bytes.
+        let many_fields = ClassFile {
+            access_flags: 0x0021,
+            this_class: "Sample".into(),
+            super_class: "java/lang/Object".into(),
+            fields: (0..65_536).map(|_| Field::new(0x0008, "", "I")).collect(),
+            methods: Vec::new(),
+            attributes: Vec::new(),
+        };
+        assert_eq!(
+            many_fields.to_bytes(ConstantPool::new()),
+            Err(ClassfileError::TableTooLarge {
+                kind: TableKind::Fields,
+                len: 65_536,
+            })
+        );
+
+        let many_field_attrs = ClassFile {
+            access_flags: 0x0021,
+            this_class: "Sample".into(),
+            super_class: "java/lang/Object".into(),
+            fields: vec![Field {
+                access_flags: 0x0018,
+                name: "x".into(),
+                descriptor: "I".into(),
+                attributes: (0..65_536)
+                    .map(|_| Attribute::ConstantValue(ConstantValueEntry::Integer(0)))
+                    .collect(),
+            }],
+            methods: Vec::new(),
+            attributes: Vec::new(),
+        };
+        assert_eq!(
+            many_field_attrs.to_bytes(ConstantPool::new()),
+            Err(ClassfileError::TableTooLarge {
+                kind: TableKind::FieldAttributes,
+                len: 65_536,
+            })
+        );
+
+        // Exact 65_535 fields pass checked_u16_count and serialize cleanly.
+        let max_fields = ClassFile {
+            access_flags: 0x0021,
+            this_class: "Sample".into(),
+            super_class: "java/lang/Object".into(),
+            fields: (0..65_535).map(|_| Field::new(0x0008, "f", "I")).collect(),
+            methods: Vec::new(),
+            attributes: Vec::new(),
+        };
+        assert!(max_fields.to_bytes(ConstantPool::new()).is_ok());
+
         let many_methods = ClassFile {
             access_flags: 0x0021,
             this_class: "Sample".into(),
             super_class: "java/lang/Object".into(),
+            fields: Vec::new(),
             methods: (0..65_536)
                 .map(|_| Method {
                     access_flags: 0x0009,
@@ -817,6 +910,7 @@ mod tests {
             access_flags: 0x0021,
             this_class: "Sample".into(),
             super_class: "java/lang/Object".into(),
+            fields: Vec::new(),
             methods: Vec::new(),
             attributes: (0..65_536)
                 .map(|_| Attribute::LineNumberTable(Vec::new()))
@@ -990,6 +1084,7 @@ mod tests {
 
         // Portable attribute-length boundary checks across all AttributeKind variants.
         for kind in [
+            AttributeKind::ConstantValue,
             AttributeKind::Code,
             AttributeKind::LineNumberTable,
             AttributeKind::StackMapTable,
@@ -1126,6 +1221,307 @@ mod tests {
             )],
             "Sample.java",
         );
+        let _ = cf.to_bytes(ConstantPool::new());
+    }
+
+    #[test]
+    fn fields_and_constant_value_serialize_preserving_signed_zero_and_canonical_nan() {
+        let fields = vec![
+            Field::new(0x0008, "mutInt", "I"),
+            Field::with_constant_value(0x0019, "B_FALSE", "Z", ConstantValueEntry::Integer(0)),
+            Field::with_constant_value(0x0019, "B_TRUE", "Z", ConstantValueEntry::Integer(1)),
+            Field::with_constant_value(0x001a, "BYTE_MIN", "B", ConstantValueEntry::Integer(-128)),
+            Field::with_constant_value(0x001a, "BYTE_MAX", "B", ConstantValueEntry::Integer(127)),
+            Field::with_constant_value(
+                0x001c,
+                "SHORT_MIN",
+                "S",
+                ConstantValueEntry::Integer(-32_768),
+            ),
+            Field::with_constant_value(
+                0x001c,
+                "SHORT_MAX",
+                "S",
+                ConstantValueEntry::Integer(32_767),
+            ),
+            Field::with_constant_value(0x0018, "CHAR_MIN", "C", ConstantValueEntry::Integer(0)),
+            Field::with_constant_value(
+                0x0018,
+                "CHAR_MAX",
+                "C",
+                ConstantValueEntry::Integer(65_535),
+            ),
+            Field::with_constant_value(0x0018, "LONG_V", "J", ConstantValueEntry::Long(99)),
+            Field::with_constant_value(
+                0x0018,
+                "NEG_ZERO_F",
+                "F",
+                ConstantValueEntry::Float((-0.0f32).to_bits()),
+            ),
+            Field::with_constant_value(
+                0x0018,
+                "NAN_F",
+                "F",
+                ConstantValueEntry::Float(0x7fc0_0001),
+            ),
+            Field::with_constant_value(
+                0x0018,
+                "NEG_ZERO_D",
+                "D",
+                ConstantValueEntry::Double((-0.0f64).to_bits()),
+            ),
+            Field::with_constant_value(
+                0x0018,
+                "NAN_D",
+                "D",
+                ConstantValueEntry::Double(0x7ff8_0000_0000_0001),
+            ),
+        ];
+        let cf = ClassFile::new(
+            0x0021,
+            "Sample",
+            "java/lang/Object",
+            fields,
+            Vec::new(),
+            "Sample.java",
+        );
+        let bytes = cf.to_bytes(ConstantPool::new()).unwrap();
+        let mut c = Cursor::new(&bytes);
+        assert_eq!(c.u32(), 0xCAFEBABE);
+        let _ = c.take(4); // minor, major
+        let pool = DecodedPool::parse(&mut c);
+        let _ = c.take(8); // access, this, super, interfaces
+        assert_eq!(c.u16(), 14); // fields_count
+
+        // First field has no attributes.
+        assert_eq!(c.u16(), 0x0008);
+        assert_eq!(pool.utf8(c.u16()), "mutInt");
+        assert_eq!(pool.utf8(c.u16()), "I");
+        assert_eq!(c.u16(), 0);
+
+        let expected = [
+            (0x0019, "B_FALSE", "Z", DecodedEntry::Integer(0)),
+            (0x0019, "B_TRUE", "Z", DecodedEntry::Integer(1)),
+            (
+                0x001a,
+                "BYTE_MIN",
+                "B",
+                DecodedEntry::Integer((-128i32) as u32),
+            ),
+            (0x001a, "BYTE_MAX", "B", DecodedEntry::Integer(127)),
+            (
+                0x001c,
+                "SHORT_MIN",
+                "S",
+                DecodedEntry::Integer((-32_768i32) as u32),
+            ),
+            (0x001c, "SHORT_MAX", "S", DecodedEntry::Integer(32_767)),
+            (0x0018, "CHAR_MIN", "C", DecodedEntry::Integer(0)),
+            (0x0018, "CHAR_MAX", "C", DecodedEntry::Integer(65_535)),
+            (0x0018, "LONG_V", "J", DecodedEntry::Long(99)),
+            (
+                0x0018,
+                "NEG_ZERO_F",
+                "F",
+                DecodedEntry::Float((-0.0f32).to_bits()),
+            ),
+            (0x0018, "NAN_F", "F", DecodedEntry::Float(0x7fc0_0000)),
+            (
+                0x0018,
+                "NEG_ZERO_D",
+                "D",
+                DecodedEntry::Double((-0.0f64).to_bits()),
+            ),
+            (
+                0x0018,
+                "NAN_D",
+                "D",
+                DecodedEntry::Double(0x7ff8_0000_0000_0000),
+            ),
+        ];
+        for (flags, name, desc, entry) in expected {
+            assert_eq!(c.u16(), flags);
+            assert_eq!(pool.utf8(c.u16()), name);
+            assert_eq!(pool.utf8(c.u16()), desc);
+            assert_eq!(c.u16(), 1);
+            assert_eq!(pool.utf8(c.u16()), "ConstantValue");
+            assert_eq!(c.u32(), 2);
+            let idx = c.u16();
+            assert_eq!(*pool.get(idx), entry);
+        }
+    }
+
+    #[test]
+    fn constant_value_constant_pool_overflow_handles_one_and_two_slot_entries() {
+        let build_pool_at = |target_count: u16, desc: &str| {
+            let mut cp = ConstantPool::new();
+            cp.class("Sample").unwrap();
+            cp.class("java/lang/Object").unwrap();
+            cp.utf8("K").unwrap();
+            cp.utf8(desc).unwrap();
+            cp.utf8("ConstantValue").unwrap();
+            cp.utf8("SourceFile").unwrap();
+            cp.utf8("Sample.java").unwrap();
+            let mut n = 0i32;
+            while cp.count() < target_count {
+                cp.integer(n).unwrap();
+                n += 1;
+            }
+            assert_eq!(cp.count(), target_count);
+            cp
+        };
+
+        // At 65_534, a 1-slot Integer fits at slot 65_534 while 2-slot Long/Double overflow.
+        let int_cf = ClassFile::new(
+            0x0021,
+            "Sample",
+            "java/lang/Object",
+            vec![Field::with_constant_value(
+                0x0018,
+                "K",
+                "I",
+                ConstantValueEntry::Integer(999_999),
+            )],
+            Vec::new(),
+            "Sample.java",
+        );
+        assert!(int_cf.to_bytes(build_pool_at(65_534, "I")).is_ok());
+        assert_eq!(
+            int_cf.to_bytes(build_pool_at(65_535, "I")),
+            Err(ClassfileError::ConstantPoolOverflow)
+        );
+
+        let long_cf = ClassFile::new(
+            0x0021,
+            "Sample",
+            "java/lang/Object",
+            vec![Field::with_constant_value(
+                0x0018,
+                "K",
+                "J",
+                ConstantValueEntry::Long(999_999),
+            )],
+            Vec::new(),
+            "Sample.java",
+        );
+        assert!(long_cf.to_bytes(build_pool_at(65_533, "J")).is_ok());
+        assert_eq!(
+            long_cf.to_bytes(build_pool_at(65_534, "J")),
+            Err(ClassfileError::ConstantPoolOverflow)
+        );
+
+        let double_cf = ClassFile::new(
+            0x0021,
+            "Sample",
+            "java/lang/Object",
+            vec![Field::with_constant_value(
+                0x0018,
+                "K",
+                "D",
+                ConstantValueEntry::Double(1.5f64.to_bits()),
+            )],
+            Vec::new(),
+            "Sample.java",
+        );
+        assert!(double_cf.to_bytes(build_pool_at(65_533, "D")).is_ok());
+        assert_eq!(
+            double_cf.to_bytes(build_pool_at(65_534, "D")),
+            Err(ClassfileError::ConstantPoolOverflow)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "incompatible with field descriptor")]
+    fn field_with_constant_value_panics_on_mismatched_descriptor() {
+        let _ = Field::with_constant_value(0x0018, "x", "I", ConstantValueEntry::Long(1));
+    }
+
+    #[test]
+    #[should_panic(expected = "boolean ConstantValue 2 out of range 0..=1")]
+    fn field_with_constant_value_panics_on_boolean_above_range() {
+        let _ = Field::with_constant_value(0x0018, "b", "Z", ConstantValueEntry::Integer(2));
+    }
+
+    #[test]
+    #[should_panic(expected = "boolean ConstantValue -1 out of range 0..=1")]
+    fn field_with_constant_value_panics_on_boolean_below_range() {
+        let _ = Field::with_constant_value(0x0018, "b", "Z", ConstantValueEntry::Integer(-1));
+    }
+
+    #[test]
+    #[should_panic(expected = "byte ConstantValue 128 out of range")]
+    fn field_with_constant_value_panics_on_byte_above_range() {
+        let _ = Field::with_constant_value(0x0018, "b", "B", ConstantValueEntry::Integer(128));
+    }
+
+    #[test]
+    #[should_panic(expected = "byte ConstantValue -129 out of range")]
+    fn field_with_constant_value_panics_on_byte_below_range() {
+        let _ = Field::with_constant_value(0x0018, "b", "B", ConstantValueEntry::Integer(-129));
+    }
+
+    #[test]
+    #[should_panic(expected = "short ConstantValue -32769 out of range")]
+    fn field_with_constant_value_panics_on_short_below_range() {
+        let _ = Field::with_constant_value(0x0018, "s", "S", ConstantValueEntry::Integer(-32_769));
+    }
+
+    #[test]
+    #[should_panic(expected = "short ConstantValue 32768 out of range")]
+    fn field_with_constant_value_panics_on_short_above_range() {
+        let _ = Field::with_constant_value(0x0018, "s", "S", ConstantValueEntry::Integer(32_768));
+    }
+
+    #[test]
+    #[should_panic(expected = "char ConstantValue -1 out of range")]
+    fn field_with_constant_value_panics_on_char_below_range() {
+        let _ = Field::with_constant_value(0x0018, "c", "C", ConstantValueEntry::Integer(-1));
+    }
+
+    #[test]
+    #[should_panic(expected = "char ConstantValue 65536 out of range")]
+    fn field_with_constant_value_panics_on_char_above_range() {
+        let _ = Field::with_constant_value(0x0018, "c", "C", ConstantValueEntry::Integer(65_536));
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate ConstantValue attributes")]
+    fn to_bytes_panics_on_duplicate_constant_value_attributes() {
+        let cf = ClassFile {
+            access_flags: 0x0021,
+            this_class: "Sample".into(),
+            super_class: "java/lang/Object".into(),
+            fields: vec![Field {
+                access_flags: 0x0018,
+                name: "x".into(),
+                descriptor: "I".into(),
+                attributes: vec![
+                    Attribute::ConstantValue(ConstantValueEntry::Integer(1)),
+                    Attribute::ConstantValue(ConstantValueEntry::Integer(2)),
+                ],
+            }],
+            methods: Vec::new(),
+            attributes: Vec::new(),
+        };
+        let _ = cf.to_bytes(ConstantPool::new());
+    }
+
+    #[test]
+    #[should_panic(expected = "incompatible with field descriptor")]
+    fn to_bytes_panics_on_directly_constructed_invalid_constant_value() {
+        let cf = ClassFile {
+            access_flags: 0x0021,
+            this_class: "Sample".into(),
+            super_class: "java/lang/Object".into(),
+            fields: vec![Field {
+                access_flags: 0x0018,
+                name: "x".into(),
+                descriptor: "J".into(),
+                attributes: vec![Attribute::ConstantValue(ConstantValueEntry::Integer(1))],
+            }],
+            methods: Vec::new(),
+            attributes: Vec::new(),
+        };
         let _ = cf.to_bytes(ConstantPool::new());
     }
 }

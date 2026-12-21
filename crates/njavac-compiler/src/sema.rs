@@ -1,10 +1,13 @@
-//! Semantic analysis: validation, name/slot resolution, DA/DU, and expression typing.
+//! Semantic analysis: validation, name/slot resolution, DA/DU, constant
+//! pre-resolution, overload selection, and expression typing.
 //!
-//! Walks `main`'s statements, resolves every local-variable name occurrence to a
-//! stable local ID, enforces enclosing-scope no-shadowing, and assigns each
-//! declaration a JVM slot. Parameters occupy the low slots; lexical scopes reclaim
-//! their slots on exit while `max_locals` retains the high-water mark.
-//! `long`/`double` are two slots wide.
+//! Enforces JLS 25 §7.6 public-class filename matching, collects class field
+//! and method headers in textual order (validating duplicate members, `Object`
+//! hiding/override rules, and the JVMS 25 §4.3.3 255 parameter-slot limit),
+//! pre-resolves acyclic `static final` `ConstantValue` expressions, validates
+//! `<clinit>` initialization (JLS 25 §8.3.3 forward references and §16.8 blank
+//! `static final` DA/DU isolated from physical local slots), and analyzes each
+//! static method body.
 //!
 //! Attribution records each expression's static type, selected operand
 //! conversions and promoted types, constant values, boolean flows, resolved
@@ -14,25 +17,107 @@
 mod analyzer;
 mod constants;
 
-use constants::ConstantFact;
 pub(crate) use constants::{BooleanFlow, PrimitiveConstant};
+use constants::{
+    ConstantFact, fold_binary, fold_cast, fold_compare, fold_conditional, fold_logical, fold_paren,
+    fold_unary,
+};
 
 use std::borrow::Cow;
 
-use crate::ast::{CompilationUnit, ExprId, JAVA_LANG_OBJECT, Name, PrimitiveType, Type};
+use crate::ast::{
+    BinOp, ClassMember, CmpOp, CompilationUnit, ExprArena, ExprId, ExprKind, JAVA_LANG_OBJECT,
+    MethodBody, MethodDecl, Name, PrimitiveType, ReturnTypeSyntax, Type, TypeBase, TypeSyntax,
+    UnaryOp, Visibility,
+};
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::span::Span;
 
-/// Stable identity of one local declaration within a method.
+/// Stable identity of one local declaration within a method or `<clinit>`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LocalId(usize);
+
+/// Stable identity of one static field declared in the class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FieldId(usize);
+
+impl FieldId {
+    pub(crate) fn index(self) -> usize {
+        self.0
+    }
+}
+
+/// Stable identity of one declared static method in the class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MethodId(usize);
+
+impl MethodId {
+    pub(crate) fn index(self) -> usize {
+        self.0
+    }
+}
+
+/// Monotonic textual declaration order shared across static field declarators
+/// and `static {}` blocks for JLS 25 §8.3.3 forward-reference validation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct MemberOrder(usize);
+
+/// Resolved variable binding recorded for one source name or qualified field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResolvedVar {
+    Local(LocalId),
+    StaticField(FieldId),
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Finality {
     Mutable,
     BlankFinal,
     NonBlankFinal,
+}
+
+/// Semantic information recorded for one static field declaration.
+pub struct FieldInfo {
+    pub(crate) id: FieldId,
+    pub(crate) name: String,
+    pub(crate) declaration: Span,
+    pub(crate) visibility: Visibility,
+    pub(crate) finality: Finality,
+    pub(crate) ty: PrimitiveType,
+    pub(crate) member_order: MemberOrder,
+    pub(crate) init: Option<ExprId>,
+    pub(crate) constant_value: Option<PrimitiveConstant>,
+    pub(crate) init_conversion: Option<Conversion>,
+}
+
+impl FieldInfo {
+    pub fn is_final(&self) -> bool {
+        self.finality != Finality::Mutable
+    }
+
+    pub(crate) fn constant_value(&self) -> Option<PrimitiveConstant> {
+        self.constant_value
+    }
+
+    pub(crate) fn init_conversion(&self) -> Conversion {
+        self.init_conversion.unwrap_or_else(|| {
+            panic!(
+                "static field `{}` has no recorded initializer conversion",
+                self.name
+            )
+        })
+    }
+}
+
+/// Resolved header for one declared static method.
+pub struct MethodHeader {
+    pub(crate) name: String,
+    pub(crate) visibility: Visibility,
+    pub(crate) is_final: bool,
+    pub(crate) params: Vec<Type>,
+    pub(crate) return_type: Type,
+    pub(crate) descriptor: String,
 }
 
 /// Semantic information recorded for one parameter or local declaration.
@@ -531,12 +616,13 @@ pub(crate) struct SwitchPlan {
     pub(crate) exit_frame: Option<FrameLocalsId>,
 }
 
-/// Analysis result for one method: ordered locals, occurrence resolution, and
-/// lazily materialized verifier-local snapshots.
+/// Analysis result for one method or `<clinit>`: ordered locals, variable
+/// resolutions, return conversions, and lazily materialized verifier snapshots.
 pub struct MethodInfo {
     /// Parameters followed by locals in declaration order.
     pub locals: Vec<LocalInfo>,
-    resolutions: FxHashMap<Span, LocalId>,
+    resolutions: FxHashMap<Span, ResolvedVar>,
+    return_conversions: FxHashMap<Span, Conversion>,
     stmt_frames: FxHashMap<Span, StmtFrames>,
     switch_plans: Vec<SwitchPlan>,
     frame_locals: Vec<Vec<FrameLocal>>,
@@ -549,6 +635,7 @@ pub struct MethodInfo {
 pub(crate) enum InvocationKind {
     Virtual,
     Special,
+    Static,
 }
 
 #[derive(PartialEq, Eq, Debug)]
@@ -599,7 +686,7 @@ pub(crate) struct ResolvedInvocation {
     member: Cow<'static, str>,
     kind: InvocationKind,
     descriptor: Cow<'static, str>,
-    parameter_type: Option<Type>,
+    parameter_types: Vec<Type>,
     return_type: Type,
 }
 
@@ -609,13 +696,13 @@ impl ResolvedInvocation {
         member: impl Into<Cow<'static, str>>,
         kind: InvocationKind,
         descriptor: impl Into<Cow<'static, str>>,
-        parameter_type: Option<Type>,
+        parameter_types: Vec<Type>,
         return_type: Type,
     ) -> Self {
         let descriptor = descriptor.into();
         assert!(method_descriptor_matches(
             &descriptor,
-            parameter_type.as_ref(),
+            &parameter_types,
             &return_type
         ));
         Self {
@@ -623,7 +710,7 @@ impl ResolvedInvocation {
             member: member.into(),
             kind,
             descriptor,
-            parameter_type,
+            parameter_types,
             return_type,
         }
     }
@@ -644,8 +731,8 @@ impl ResolvedInvocation {
         &self.descriptor
     }
 
-    pub(crate) fn parameter_types(&self) -> std::option::Iter<'_, Type> {
-        self.parameter_type.iter()
+    pub(crate) fn parameter_types(&self) -> &[Type] {
+        &self.parameter_types
     }
 
     pub(crate) fn return_type(&self) -> &Type {
@@ -654,13 +741,13 @@ impl ResolvedInvocation {
 }
 
 /// Complete classfile-independent selection for one source invocation. The
-/// receiver field and method facts are resolved once; source spelling never
-/// reaches lowering.
+/// optional receiver field and method facts are resolved once; source spelling
+/// never reaches lowering.
 #[derive(PartialEq, Eq, Debug)]
 pub(crate) struct ResolvedCall {
-    receiver: ResolvedStaticField,
+    receiver: Option<ResolvedStaticField>,
     invocation: ResolvedInvocation,
-    argument_conversion: ArgumentConversion,
+    argument_conversions: Vec<ArgumentConversion>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -683,34 +770,54 @@ impl ResolvedCall {
                 _ => panic!("unsupported primitive/reference println conversion"),
             };
         Self {
-            receiver: ResolvedStaticField::new(
+            receiver: Some(ResolvedStaticField::new(
                 "java/lang/System",
                 "out",
                 "Ljava/io/PrintStream;",
                 Type::Class("java/io/PrintStream".into()),
-            ),
+            )),
             invocation: ResolvedInvocation::new(
                 "java/io/PrintStream",
                 "println",
                 InvocationKind::Virtual,
                 println_descriptor(&parameter_type),
-                Some(parameter_type),
+                vec![parameter_type],
                 Type::Void,
             ),
-            argument_conversion,
+            argument_conversions: vec![argument_conversion],
         }
     }
 
-    pub(crate) fn receiver(&self) -> &ResolvedStaticField {
-        &self.receiver
+    fn static_method(
+        owner: &str,
+        header: &MethodHeader,
+        argument_conversions: Vec<ArgumentConversion>,
+    ) -> Self {
+        assert_eq!(header.params.len(), argument_conversions.len());
+        Self {
+            receiver: None,
+            invocation: ResolvedInvocation::new(
+                Cow::Owned(owner.to_owned()),
+                Cow::Owned(header.name.clone()),
+                InvocationKind::Static,
+                Cow::Owned(header.descriptor.clone()),
+                header.params.clone(),
+                header.return_type.clone(),
+            ),
+            argument_conversions,
+        }
+    }
+
+    pub(crate) fn receiver(&self) -> Option<&ResolvedStaticField> {
+        self.receiver.as_ref()
     }
 
     pub(crate) fn invocation(&self) -> &ResolvedInvocation {
         &self.invocation
     }
 
-    pub(crate) fn argument_conversion(&self) -> &ArgumentConversion {
-        &self.argument_conversion
+    pub(crate) fn argument_conversions(&self) -> &[ArgumentConversion] {
+        &self.argument_conversions
     }
 }
 
@@ -732,7 +839,7 @@ fn println_descriptor(parameter_type: &Type) -> &'static str {
 
 fn method_descriptor_matches(
     descriptor: &str,
-    parameter_type: Option<&Type>,
+    parameter_types: &[Type],
     return_type: &Type,
 ) -> bool {
     let bytes = descriptor.as_bytes();
@@ -741,10 +848,10 @@ fn method_descriptor_matches(
         return false;
     }
     offset += 1;
-    if let Some(parameter) = parameter_type
-        && !consume_type_descriptor(bytes, &mut offset, parameter)
-    {
-        return false;
+    for parameter in parameter_types {
+        if !consume_type_descriptor(bytes, &mut offset, parameter) {
+            return false;
+        }
     }
     if bytes.get(offset) != Some(&b')') {
         return false;
@@ -802,17 +909,31 @@ fn consume_descriptor_byte(bytes: &[u8], offset: &mut usize, expected: u8) -> bo
 }
 
 impl MethodInfo {
+    pub(crate) fn var_resolution(&self, span: Span) -> ResolvedVar {
+        *self
+            .resolutions
+            .get(&span)
+            .unwrap_or_else(|| panic!("sema did not resolve variable occurrence at {span:?}"))
+    }
+
     pub fn local_id(&self, name: &Name) -> LocalId {
-        *self.resolutions.get(&name.span).unwrap_or_else(|| {
-            panic!(
-                "sema did not resolve local occurrence `{}` at {:?}",
-                name.text, name.span
-            )
-        })
+        match self.var_resolution(name.span) {
+            ResolvedVar::Local(id) => id,
+            ResolvedVar::StaticField(_) => {
+                panic!(
+                    "occurrence `{}` at {:?} resolved to a static field, not a local",
+                    name.text, name.span
+                )
+            }
+        }
     }
 
     pub fn local(&self, name: &Name) -> &LocalInfo {
         &self.locals[self.local_id(name).0]
+    }
+
+    pub(crate) fn local_by_id(&self, id: LocalId) -> &LocalInfo {
+        &self.locals[id.0]
     }
 
     pub fn slot(&self, name: &Name) -> u16 {
@@ -834,6 +955,13 @@ impl MethodInfo {
                 name.text, name.span
             )
         })
+    }
+
+    pub(crate) fn return_conversion(&self, stmt_span: Span) -> Conversion {
+        *self
+            .return_conversions
+            .get(&stmt_span)
+            .unwrap_or_else(|| panic!("sema did not record return conversion at {stmt_span:?}"))
     }
 
     pub(crate) fn entry_frame_locals_id(&self) -> FrameLocalsId {
@@ -867,22 +995,111 @@ impl MethodInfo {
     }
 }
 
-/// Whole-program analysis result: compilation-unit expression facts and one
-/// `MethodInfo` per method, in method order.
+/// Whole-program analysis result: validated source basename, compilation-unit
+/// expression facts, static field metadata, method headers, per-method analysis,
+/// and optional `<clinit>` analysis.
 pub struct Analysis {
     arena_identity: (usize, usize),
+    source_file: String,
     default_constructor: ResolvedInvocation,
     expr_facts: ExprFacts,
+    pub fields: Vec<FieldInfo>,
+    pub method_headers: Vec<MethodHeader>,
     pub(crate) methods: Vec<MethodInfo>,
+    pub(crate) clinit: Option<MethodInfo>,
 }
 
-/// Analyze a parsed compilation unit, assigning local slots for each method.
-pub fn analyze(unit: &CompilationUnit) -> CompileResult<Analysis> {
-    validate_class_shape(unit)?;
+/// Extract the filename component after the last `/` or `\` separator.
+fn source_basename(source_file: &str) -> &str {
+    match source_file.rfind(['/', '\\']) {
+        Some(idx) => &source_file[idx + 1..],
+        None => source_file,
+    }
+}
+
+/// Analyze a parsed compilation unit, validating JLS 25 §7.6 filename matching,
+/// class members, `ConstantValue` pre-resolution, `<clinit>`, and static methods.
+pub fn analyze(unit: &CompilationUnit, source_file: &str) -> CompileResult<Analysis> {
+    let basename = source_basename(source_file);
+    if basename.strip_suffix(".java") != Some(unit.class.name.as_str()) {
+        return Err(Diagnostic::semantic(
+            unit.class.name_span,
+            format!(
+                "class `{}` is public, should be declared in a file named `{}.java`",
+                unit.class.name, unit.class.name
+            ),
+        ));
+    }
+
+    let CollectedClass {
+        mut fields,
+        field_by_name,
+        method_headers,
+        methods_by_name,
+        static_init_orders,
+    } = collect_class_headers(unit)?;
+
+    // Pre-resolve acyclic ConstantValue expressions on NonBlankFinal static fields.
+    resolve_constant_values(unit, &mut fields, &field_by_name);
+
     let mut expr_facts = ExprFacts::new(unit.exprs.len());
-    let main = analyzer::analyze_method(&unit.class.methods[0], &unit.exprs, &mut expr_facts)?;
+    let mut field_init_conversions = vec![None; fields.len()];
+
+    let clinit = {
+        let class_ctx = ClassContext {
+            class_name: &unit.class.name,
+            fields: &fields,
+            field_by_name: &field_by_name,
+            method_headers: &method_headers,
+            methods_by_name: &methods_by_name,
+        };
+        let needs_clinit_analysis = fields
+            .iter()
+            .any(|f| f.init.is_some() || f.finality == Finality::BlankFinal)
+            || !static_init_orders.is_empty();
+        if needs_clinit_analysis {
+            Some(analyzer::analyze_clinit(
+                unit,
+                &class_ctx,
+                &static_init_orders,
+                &mut expr_facts,
+                &mut field_init_conversions,
+            )?)
+        } else {
+            None
+        }
+    };
+    for (field, conv) in fields.iter_mut().zip(field_init_conversions) {
+        field.init_conversion = conv;
+    }
+
+    let class_ctx = ClassContext {
+        class_name: &unit.class.name,
+        fields: &fields,
+        field_by_name: &field_by_name,
+        method_headers: &method_headers,
+        methods_by_name: &methods_by_name,
+    };
+
+    let mut methods = Vec::with_capacity(method_headers.len());
+    let mut method_idx = 0usize;
+    for member in &unit.class.members {
+        if let ClassMember::Method(method) = member {
+            let header = &method_headers[method_idx];
+            method_idx += 1;
+            methods.push(analyzer::analyze_method(
+                method,
+                header,
+                &class_ctx,
+                &unit.exprs,
+                &mut expr_facts,
+            )?);
+        }
+    }
+
     Ok(Analysis {
         arena_identity: unit.exprs.identity(),
+        source_file: basename.to_owned(),
         default_constructor: ResolvedInvocation::new(
             if unit.class.super_class == JAVA_LANG_OBJECT {
                 Cow::Borrowed(JAVA_LANG_OBJECT)
@@ -892,17 +1109,726 @@ pub fn analyze(unit: &CompilationUnit) -> CompileResult<Analysis> {
             "<init>",
             InvocationKind::Special,
             "()V",
-            None,
+            Vec::new(),
             Type::Void,
         ),
         expr_facts,
-        methods: vec![main],
+        fields,
+        method_headers,
+        methods,
+        clinit,
     })
+}
+
+pub(super) struct ClassContext<'a> {
+    pub(super) class_name: &'a str,
+    pub(super) fields: &'a [FieldInfo],
+    pub(super) field_by_name: &'a FxHashMap<&'a str, FieldId>,
+    pub(super) method_headers: &'a [MethodHeader],
+    pub(super) methods_by_name: &'a FxHashMap<&'a str, Vec<MethodId>>,
+}
+
+struct CollectedClass<'a> {
+    fields: Vec<FieldInfo>,
+    field_by_name: FxHashMap<&'a str, FieldId>,
+    method_headers: Vec<MethodHeader>,
+    methods_by_name: FxHashMap<&'a str, Vec<MethodId>>,
+    static_init_orders: Vec<MemberOrder>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum ParamSigBase<'a> {
+    Primitive(PrimitiveType),
+    Named(&'a str),
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ParamSigKey<'a> {
+    base: ParamSigBase<'a>,
+    dims: usize,
+}
+
+fn param_sig_key(ty: &TypeSyntax) -> ParamSigKey<'_> {
+    let base = match &ty.base {
+        TypeBase::Primitive(p) => ParamSigBase::Primitive(*p),
+        TypeBase::Named(name) => ParamSigBase::Named(name.text.as_str()),
+    };
+    ParamSigKey {
+        base,
+        dims: ty.dims,
+    }
+}
+
+fn collect_class_headers(unit: &CompilationUnit) -> CompileResult<CollectedClass<'_>> {
+    let class_name = unit.class.name.as_str();
+
+    // Whole-class semantic header checks (NJS0001): duplicate fields, duplicate
+    // parameters, java.lang.Object hiding/override rules, duplicate signatures.
+    let mut seen_fields: FxHashSet<&str> = FxHashSet::default();
+    let mut seen_signatures: FxHashSet<(&str, Vec<ParamSigKey<'_>>)> = FxHashSet::default();
+
+    for member in &unit.class.members {
+        match member {
+            ClassMember::Field(field) => {
+                for decl in &field.declarators {
+                    if !seen_fields.insert(decl.name.text.as_str()) {
+                        return Err(Diagnostic::semantic(
+                            decl.name.span,
+                            format!("duplicate field `{}`", decl.name.text),
+                        ));
+                    }
+                }
+            }
+            ClassMember::Method(method) => {
+                let mut seen_params: FxHashSet<&str> = FxHashSet::default();
+                for param in &method.params {
+                    if !seen_params.insert(param.name.text.as_str()) {
+                        return Err(Diagnostic::semantic(
+                            param.name.span,
+                            format!("duplicate parameter `{}`", param.name.text),
+                        ));
+                    }
+                }
+                validate_object_method_rules(method, class_name)?;
+
+                let sig_key = (
+                    method.name.text.as_str(),
+                    method.params.iter().map(|p| param_sig_key(&p.ty)).collect(),
+                );
+                if !seen_signatures.insert(sig_key) {
+                    return Err(Diagnostic::semantic(
+                        method.name.span,
+                        format!("duplicate method signature `{}`", method.name.text),
+                    ));
+                }
+            }
+            ClassMember::StaticInit(_) => {}
+        }
+    }
+
+    // Parameter-slot hard-limit check (JVMS 25 §4.3.3, NJC0001) before unsupported-feature checks.
+    for member in &unit.class.members {
+        if let ClassMember::Method(method) = member {
+            let mut slots: usize = usize::from(!method.modifiers.is_static());
+            for param in &method.params {
+                slots = slots.saturating_add(match (&param.ty.base, param.ty.dims) {
+                    (TypeBase::Primitive(PrimitiveType::Long | PrimitiveType::Double), 0) => 2,
+                    _ => 1,
+                });
+            }
+            if slots > 255 {
+                return Err(Diagnostic::codegen(
+                    method.name.span,
+                    "method requires more than 255 parameter slots",
+                ));
+            }
+        }
+    }
+
+    // Unsupported-feature checks (NJS1001), type resolution, and member collection.
+    let mut fields = Vec::new();
+    let mut field_by_name: FxHashMap<&str, FieldId> = FxHashMap::default();
+    let mut method_headers = Vec::new();
+    let mut methods_by_name: FxHashMap<&str, Vec<MethodId>> = FxHashMap::default();
+    let mut static_init_orders = Vec::new();
+    let mut next_order = 0usize;
+
+    for member in &unit.class.members {
+        match member {
+            ClassMember::Field(field) => {
+                if !field.modifiers.is_static() {
+                    return Err(Diagnostic::unsupported_semantic(
+                        field.span,
+                        "instance fields are unsupported",
+                    ));
+                }
+                if field.modifiers.is_transient() || field.modifiers.is_volatile() {
+                    return Err(Diagnostic::unsupported_semantic(
+                        field.span,
+                        "transient and volatile field modifiers are unsupported",
+                    ));
+                }
+                let ty = resolve_primitive_type(&field.ty)?;
+                for decl in &field.declarators {
+                    let id = FieldId(fields.len());
+                    let member_order = MemberOrder(next_order);
+                    next_order += 1;
+                    let finality = match (field.modifiers.is_final(), decl.init.is_some()) {
+                        (true, true) => Finality::NonBlankFinal,
+                        (true, false) => Finality::BlankFinal,
+                        (false, _) => Finality::Mutable,
+                    };
+                    fields.push(FieldInfo {
+                        id,
+                        name: decl.name.text.clone(),
+                        declaration: decl.name.span,
+                        visibility: field.modifiers.visibility(),
+                        finality,
+                        ty,
+                        member_order,
+                        init: decl.init,
+                        constant_value: None,
+                        init_conversion: None,
+                    });
+                    field_by_name.insert(decl.name.text.as_str(), id);
+                }
+            }
+            ClassMember::Method(method) => {
+                if !method.modifiers.is_static() {
+                    return Err(Diagnostic::unsupported_semantic(
+                        method.span,
+                        "instance methods are unsupported",
+                    ));
+                }
+                if method.modifiers.is_synchronized() {
+                    return Err(Diagnostic::unsupported_semantic(
+                        method.span,
+                        "synchronized methods are unsupported",
+                    ));
+                }
+                match &method.body {
+                    MethodBody::Native => {
+                        return Err(Diagnostic::unsupported_semantic(
+                            method.span,
+                            "native methods are unsupported",
+                        ));
+                    }
+                    MethodBody::Block {
+                        is_strictfp: true, ..
+                    } => {
+                        return Err(Diagnostic::unsupported_semantic(
+                            method.span,
+                            "strictfp methods are unsupported",
+                        ));
+                    }
+                    MethodBody::Block {
+                        is_strictfp: false, ..
+                    } => {}
+                }
+
+                let return_type = match &method.return_type {
+                    ReturnTypeSyntax::Void(_) => Type::Void,
+                    ReturnTypeSyntax::Type(ty) => Type::Primitive(resolve_primitive_type(ty)?),
+                };
+
+                let is_canonical_main = method.modifiers.visibility() == Visibility::Public
+                    && method.modifiers.is_static()
+                    && return_type.is_void()
+                    && method.name.text == "main"
+                    && method.params.len() == 1
+                    && class_name != "String"
+                    && matches!(
+                        &method.params[0].ty,
+                        TypeSyntax {
+                            base: TypeBase::Named(n),
+                            dims: 1,
+                            ..
+                        } if n.text == "String"
+                    );
+
+                let params = if is_canonical_main {
+                    vec![Type::string_array()]
+                } else {
+                    let mut resolved = Vec::with_capacity(method.params.len());
+                    for param in &method.params {
+                        resolved.push(Type::Primitive(resolve_primitive_type(&param.ty)?));
+                    }
+                    resolved
+                };
+
+                let mut descriptor = String::from("(");
+                for p in &params {
+                    p.write_descriptor(&mut descriptor);
+                }
+                descriptor.push(')');
+                return_type.write_descriptor(&mut descriptor);
+
+                let id = MethodId(method_headers.len());
+                method_headers.push(MethodHeader {
+                    name: method.name.text.clone(),
+                    visibility: method.modifiers.visibility(),
+                    is_final: method.modifiers.is_final(),
+                    params,
+                    return_type,
+                    descriptor,
+                });
+                methods_by_name
+                    .entry(method.name.text.as_str())
+                    .or_default()
+                    .push(id);
+            }
+            ClassMember::StaticInit(_) => {
+                static_init_orders.push(MemberOrder(next_order));
+                next_order += 1;
+            }
+        }
+    }
+
+    Ok(CollectedClass {
+        fields,
+        field_by_name,
+        method_headers,
+        methods_by_name,
+        static_init_orders,
+    })
+}
+
+fn resolve_primitive_type(ty: &TypeSyntax) -> CompileResult<PrimitiveType> {
+    match (&ty.base, ty.dims) {
+        (TypeBase::Primitive(p), 0) => Ok(*p),
+        (TypeBase::Primitive(_), _) => Err(Diagnostic::unsupported_semantic(
+            ty.span,
+            "array types are unsupported here",
+        )),
+        (TypeBase::Named(name), _) => Err(Diagnostic::unsupported_semantic(
+            ty.span,
+            format!("reference type `{}` is unsupported here", name.text),
+        )),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ObjectMethodKind {
+    FinalMethod,
+    ToString,
+    HashCode,
+    Equals,
+    Clone,
+    Finalize,
+}
+
+fn match_object_method(method: &MethodDecl, class_name: &str) -> Option<ObjectMethodKind> {
+    let is_prim = |ty: &TypeSyntax, p: PrimitiveType| {
+        ty.dims == 0 && matches!(ty.base, TypeBase::Primitive(actual) if actual == p)
+    };
+    match (method.name.text.as_str(), method.params.as_slice()) {
+        ("toString", []) => Some(ObjectMethodKind::ToString),
+        ("hashCode", []) => Some(ObjectMethodKind::HashCode),
+        ("clone", []) => Some(ObjectMethodKind::Clone),
+        ("finalize", []) => Some(ObjectMethodKind::Finalize),
+        ("getClass", []) | ("notify", []) | ("notifyAll", []) | ("wait", []) => {
+            Some(ObjectMethodKind::FinalMethod)
+        }
+        ("wait", [p0]) if is_prim(&p0.ty, PrimitiveType::Long) => {
+            Some(ObjectMethodKind::FinalMethod)
+        }
+        ("wait", [p0, p1])
+            if is_prim(&p0.ty, PrimitiveType::Long) && is_prim(&p1.ty, PrimitiveType::Int) =>
+        {
+            Some(ObjectMethodKind::FinalMethod)
+        }
+        ("equals", [p0])
+            if class_name != "Object"
+                && p0.ty.dims == 0
+                && matches!(&p0.ty.base, TypeBase::Named(n) if n.text == "Object") =>
+        {
+            Some(ObjectMethodKind::Equals)
+        }
+        _ => None,
+    }
+}
+
+fn validate_object_method_rules(method: &MethodDecl, class_name: &str) -> CompileResult<()> {
+    let Some(kind) = match_object_method(method, class_name) else {
+        return Ok(());
+    };
+    if method.modifiers.is_static() {
+        return Err(Diagnostic::semantic(
+            method.name.span,
+            format!(
+                "static method `{}` cannot hide instance method in java.lang.Object",
+                method.name.text
+            ),
+        ));
+    }
+
+    let vis = method.modifiers.visibility();
+    match kind {
+        ObjectMethodKind::FinalMethod => Err(Diagnostic::semantic(
+            method.name.span,
+            format!(
+                "cannot override final method `{}` in java.lang.Object",
+                method.name.text
+            ),
+        )),
+        ObjectMethodKind::ToString => {
+            if vis != Visibility::Public {
+                return Err(Diagnostic::semantic(
+                    method.name.span,
+                    "attempting to assign weaker access privileges for `toString`",
+                ));
+            }
+            let valid_return = class_name != "String"
+                && matches!(
+                    &method.return_type,
+                    ReturnTypeSyntax::Type(TypeSyntax {
+                        base: TypeBase::Named(n),
+                        dims: 0,
+                        ..
+                    }) if n.text == "String"
+                );
+            if !valid_return {
+                return Err(Diagnostic::semantic(
+                    method.name.span,
+                    "return type is not compatible with `java.lang.Object.toString()`",
+                ));
+            }
+            Ok(())
+        }
+        ObjectMethodKind::HashCode => {
+            if vis != Visibility::Public {
+                return Err(Diagnostic::semantic(
+                    method.name.span,
+                    "attempting to assign weaker access privileges for `hashCode`",
+                ));
+            }
+            let valid_return = matches!(
+                &method.return_type,
+                ReturnTypeSyntax::Type(TypeSyntax {
+                    base: TypeBase::Primitive(PrimitiveType::Int),
+                    dims: 0,
+                    ..
+                })
+            );
+            if !valid_return {
+                return Err(Diagnostic::semantic(
+                    method.name.span,
+                    "return type is not compatible with `java.lang.Object.hashCode()`",
+                ));
+            }
+            Ok(())
+        }
+        ObjectMethodKind::Equals => {
+            if vis != Visibility::Public {
+                return Err(Diagnostic::semantic(
+                    method.name.span,
+                    "attempting to assign weaker access privileges for `equals`",
+                ));
+            }
+            let valid_return = matches!(
+                &method.return_type,
+                ReturnTypeSyntax::Type(TypeSyntax {
+                    base: TypeBase::Primitive(PrimitiveType::Boolean),
+                    dims: 0,
+                    ..
+                })
+            );
+            if !valid_return {
+                return Err(Diagnostic::semantic(
+                    method.name.span,
+                    "return type is not compatible with `java.lang.Object.equals(Object)`",
+                ));
+            }
+            Ok(())
+        }
+        ObjectMethodKind::Finalize => {
+            if !matches!(vis, Visibility::Public | Visibility::Protected) {
+                return Err(Diagnostic::semantic(
+                    method.name.span,
+                    "attempting to assign weaker access privileges for `finalize`",
+                ));
+            }
+            if !matches!(&method.return_type, ReturnTypeSyntax::Void(_)) {
+                return Err(Diagnostic::semantic(
+                    method.name.span,
+                    "return type is not compatible with `java.lang.Object.finalize()`",
+                ));
+            }
+            Ok(())
+        }
+        ObjectMethodKind::Clone => {
+            if !matches!(vis, Visibility::Public | Visibility::Protected) {
+                return Err(Diagnostic::semantic(
+                    method.name.span,
+                    "attempting to assign weaker access privileges for `clone`",
+                ));
+            }
+            let invalid_return = matches!(
+                &method.return_type,
+                ReturnTypeSyntax::Void(_)
+                    | ReturnTypeSyntax::Type(TypeSyntax {
+                        base: TypeBase::Primitive(_),
+                        dims: 0,
+                        ..
+                    })
+            );
+            if invalid_return {
+                return Err(Diagnostic::semantic(
+                    method.name.span,
+                    "return type is not compatible with `java.lang.Object.clone()`",
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ConstResolveState {
+    Unresolved,
+    Evaluating,
+    Resolved(Option<PrimitiveConstant>),
+}
+
+/// Typed, acyclic three-state `ConstantValue` pre-resolver for
+/// `NonBlankFinal` static fields (JLS 25 §4.12.4, §15.29). Never mutates
+/// `ExprFacts` and defers all error diagnostics to `<clinit>` and method body
+/// analysis.
+fn resolve_constant_values(
+    unit: &CompilationUnit,
+    fields: &mut [FieldInfo],
+    field_by_name: &FxHashMap<&str, FieldId>,
+) {
+    struct Resolver<'a> {
+        class_name: &'a str,
+        class_name_shadowed: bool,
+        exprs: &'a ExprArena,
+        fields: &'a [FieldInfo],
+        field_by_name: &'a FxHashMap<&'a str, FieldId>,
+        states: Vec<ConstResolveState>,
+    }
+
+    impl Resolver<'_> {
+        fn resolve_field(&mut self, id: FieldId) -> Option<PrimitiveConstant> {
+            match self.states[id.0] {
+                ConstResolveState::Resolved(val) => return val,
+                ConstResolveState::Evaluating => return None,
+                ConstResolveState::Unresolved => {}
+            }
+            let field = &self.fields[id.0];
+            if field.finality != Finality::NonBlankFinal {
+                self.states[id.0] = ConstResolveState::Resolved(None);
+                return None;
+            }
+            let Some(init) = field.init else {
+                self.states[id.0] = ConstResolveState::Resolved(None);
+                return None;
+            };
+            self.states[id.0] = ConstResolveState::Evaluating;
+            let resolved = match self.eval_expr(init, field.member_order) {
+                Some((expr_prim, ConstantFact::Value(c))) => {
+                    let target_ty: Type = field.ty.into();
+                    let source_ty: Type = expr_prim.into();
+                    if is_assignment_convertible(&target_ty, &source_ty)
+                        || is_implicit_constant_narrowing(&target_ty, &source_ty, Some(c))
+                    {
+                        Some(c.convert(field.ty))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            self.states[id.0] = ConstResolveState::Resolved(resolved);
+            resolved
+        }
+
+        fn eval_expr(
+            &mut self,
+            expr: ExprId,
+            current_order: MemberOrder,
+        ) -> Option<(PrimitiveType, ConstantFact)> {
+            use ConstantFact::{NonConstant, Value};
+            match &self.exprs[expr] {
+                ExprKind::IntLit(v) => {
+                    Some((PrimitiveType::Int, Value(PrimitiveConstant::Int(*v))))
+                }
+                ExprKind::LongLit(v) => {
+                    Some((PrimitiveType::Long, Value(PrimitiveConstant::Long(*v))))
+                }
+                ExprKind::FloatLit(v) => Some((
+                    PrimitiveType::Float,
+                    Value(PrimitiveConstant::Float(v.to_bits())),
+                )),
+                ExprKind::DoubleLit(v) => Some((
+                    PrimitiveType::Double,
+                    Value(PrimitiveConstant::Double(v.to_bits())),
+                )),
+                ExprKind::BoolLit(v) => Some((
+                    PrimitiveType::Boolean,
+                    Value(PrimitiveConstant::Boolean(*v)),
+                )),
+                ExprKind::CharLit(v) => Some((
+                    PrimitiveType::Char,
+                    Value(PrimitiveConstant::Int(*v as i32)),
+                )),
+                ExprKind::Name(name) => {
+                    let &fid = self.field_by_name.get(name.text.as_str())?;
+                    let target = &self.fields[fid.0];
+                    if target.member_order >= current_order {
+                        return Some((target.ty, NonConstant));
+                    }
+                    let fact = self.resolve_field(fid).map_or(NonConstant, Value);
+                    Some((target.ty, fact))
+                }
+                ExprKind::Select { qualifier, name } => {
+                    if self.class_name_shadowed {
+                        return None;
+                    }
+                    let ExprKind::Name(cls) = &self.exprs[*qualifier] else {
+                        return None;
+                    };
+                    if cls.text != self.class_name {
+                        return None;
+                    }
+                    let &fid = self.field_by_name.get(name.text.as_str())?;
+                    let ty = self.fields[fid.0].ty;
+                    let fact = self.resolve_field(fid).map_or(NonConstant, Value);
+                    Some((ty, fact))
+                }
+                ExprKind::Paren(inner) => {
+                    let (ty, fact) = self.eval_expr(*inner, current_order)?;
+                    Some((ty, fold_paren(fact)))
+                }
+                ExprKind::Unary { op, expr: inner } => {
+                    let (inner_prim, inner_fact) = self.eval_expr(*inner, current_order)?;
+                    let out_prim = match op {
+                        UnaryOp::Not => {
+                            if inner_prim != PrimitiveType::Boolean {
+                                return None;
+                            }
+                            PrimitiveType::Boolean
+                        }
+                        UnaryOp::Plus | UnaryOp::Neg => {
+                            if !inner_prim.is_numeric() {
+                                return None;
+                            }
+                            unary_promote(inner_prim)
+                        }
+                        UnaryOp::BitNot => {
+                            if !inner_prim.is_integral() {
+                                return None;
+                            }
+                            unary_promote(inner_prim)
+                        }
+                    };
+                    Some((out_prim, fold_unary(*op, inner_fact)))
+                }
+                ExprKind::Cast { ty, expr: inner } => {
+                    let target = ty.as_primitive()?;
+                    let (source, inner_fact) = self.eval_expr(*inner, current_order)?;
+                    let valid = (source.is_numeric() && target.is_numeric())
+                        || (source == PrimitiveType::Boolean && target == PrimitiveType::Boolean);
+                    if !valid {
+                        return None;
+                    }
+                    Some((target, fold_cast(Some(target), inner_fact)))
+                }
+                ExprKind::Binary { op, left, right } => {
+                    let (lt, lf) = self.eval_expr(*left, current_order)?;
+                    let (rt, rf) = self.eval_expr(*right, current_order)?;
+                    let out_prim = if matches!(op, BinOp::And | BinOp::Or | BinOp::Xor)
+                        && lt == PrimitiveType::Boolean
+                        && rt == PrimitiveType::Boolean
+                    {
+                        PrimitiveType::Boolean
+                    } else if op.is_shift() {
+                        if !lt.is_integral() || !rt.is_integral() {
+                            return None;
+                        }
+                        unary_promote(lt)
+                    } else if matches!(op, BinOp::And | BinOp::Or | BinOp::Xor) {
+                        if !lt.is_integral() || !rt.is_integral() {
+                            return None;
+                        }
+                        binary_promote(lt, rt)
+                    } else {
+                        if !lt.is_numeric() || !rt.is_numeric() {
+                            return None;
+                        }
+                        binary_promote(lt, rt)
+                    };
+                    Some((out_prim, fold_binary(*op, lf, rf)))
+                }
+                ExprKind::Compare { op, left, right } => {
+                    let (lt, lf) = self.eval_expr(*left, current_order)?;
+                    let (rt, rf) = self.eval_expr(*right, current_order)?;
+                    let valid = if matches!(op, CmpOp::Eq | CmpOp::Ne) {
+                        (lt == PrimitiveType::Boolean && rt == PrimitiveType::Boolean)
+                            || (lt.is_numeric() && rt.is_numeric())
+                    } else {
+                        lt.is_numeric() && rt.is_numeric()
+                    };
+                    if !valid {
+                        return None;
+                    }
+                    Some((PrimitiveType::Boolean, fold_compare(*op, lf, rf)))
+                }
+                ExprKind::Logical { op, left, right } => {
+                    // Traverse both operands unconditionally so cycles in
+                    // unevaluated arms still poison to NonConstant.
+                    let (lt, lf) = self.eval_expr(*left, current_order)?;
+                    let (rt, rf) = self.eval_expr(*right, current_order)?;
+                    if lt != PrimitiveType::Boolean || rt != PrimitiveType::Boolean {
+                        return None;
+                    }
+                    Some((PrimitiveType::Boolean, fold_logical(*op, lf, rf)))
+                }
+                ExprKind::Conditional {
+                    cond,
+                    then_expr,
+                    else_expr,
+                } => {
+                    // Traverse all three subexpressions unconditionally so cycles
+                    // in unevaluated arms poison to NonConstant.
+                    let (ct, cf) = self.eval_expr(*cond, current_order)?;
+                    let (tt, tf) = self.eval_expr(*then_expr, current_order)?;
+                    let (et, ef) = self.eval_expr(*else_expr, current_order)?;
+                    if ct != PrimitiveType::Boolean {
+                        return None;
+                    }
+                    let result_prim =
+                        if tt == PrimitiveType::Boolean && et == PrimitiveType::Boolean {
+                            PrimitiveType::Boolean
+                        } else if tt.is_numeric() && et.is_numeric() {
+                            conditional_numeric_type(tt, et, tf.value(), ef.value())
+                        } else {
+                            return None;
+                        };
+                    Some((result_prim, fold_conditional(Some(result_prim), cf, tf, ef)))
+                }
+                ExprKind::StringLit(_)
+                | ExprKind::Assign { .. }
+                | ExprKind::CompoundAssign { .. }
+                | ExprKind::Update { .. }
+                | ExprKind::Call { .. } => None,
+            }
+        }
+    }
+
+    let mut resolver = Resolver {
+        class_name: &unit.class.name,
+        class_name_shadowed: field_by_name.contains_key(unit.class.name.as_str()),
+        exprs: &unit.exprs,
+        fields,
+        field_by_name,
+        states: vec![ConstResolveState::Unresolved; fields.len()],
+    };
+
+    for (idx, field) in fields.iter().enumerate() {
+        if field.finality == Finality::NonBlankFinal {
+            let _ = resolver.resolve_field(FieldId(idx));
+        }
+    }
+    let states = resolver.states;
+    for (field, state) in fields.iter_mut().zip(states) {
+        if let ConstResolveState::Resolved(val) = state {
+            field.constant_value = val;
+        }
+    }
 }
 
 impl Analysis {
     pub(crate) fn arena_identity(&self) -> (usize, usize) {
         self.arena_identity
+    }
+
+    pub fn source_file(&self) -> &str {
+        &self.source_file
+    }
+
+    pub fn field(&self, id: FieldId) -> &FieldInfo {
+        &self.fields[id.0]
     }
 
     pub(crate) fn default_constructor(&self) -> &ResolvedInvocation {
@@ -954,70 +1880,92 @@ impl Analysis {
     }
 }
 
-fn validate_class_shape(unit: &CompilationUnit) -> CompileResult<()> {
-    let methods = &unit.class.methods;
-    if methods.is_empty() {
-        return Err(Diagnostic::unsupported_semantic(
-            unit.class.name_span,
-            "the supported class must declare main(String[])",
-        ));
-    }
+/// Whether `source` widens to or equals `target` under JLS 25 §5.1.1 / §5.1.2.
+fn primitive_widens_to(source: PrimitiveType, target: PrimitiveType) -> bool {
+    use PrimitiveType::*;
+    source == target
+        || matches!(
+            (source, target),
+            (Byte, Short | Int | Long | Float | Double)
+                | (Short, Int | Long | Float | Double)
+                | (Char, Int | Long | Float | Double)
+                | (Int, Long | Float | Double)
+                | (Long, Float | Double)
+                | (Float, Double)
+        )
+}
 
-    for method in methods {
-        let mut names = FxHashSet::default();
-        for param in &method.params {
-            if !names.insert(param.name.text.as_str()) {
-                return Err(Diagnostic::semantic(
-                    param.name.span,
-                    format!("duplicate parameter `{}`", param.name.text),
-                ));
-            }
-        }
-    }
+fn is_numeric(ty: &Type) -> bool {
+    ty.as_primitive().is_some_and(PrimitiveType::is_numeric)
+}
 
-    if methods.len() != 1 {
-        return Err(Diagnostic::unsupported_semantic(
-            methods[1].span,
-            "the supported class must contain exactly one method",
-        ));
-    }
+fn is_integral(ty: &Type) -> bool {
+    ty.as_primitive().is_some_and(PrimitiveType::is_integral)
+}
 
-    let method = &methods[0];
-    if method.name != "main" {
-        return Err(Diagnostic::unsupported_semantic(
-            method.name_span,
-            "the supported method must be named `main`",
-        ));
+fn is_assignment_convertible(target: &Type, source: &Type) -> bool {
+    let (Some(target), Some(source)) = (target.as_primitive(), source.as_primitive()) else {
+        return target == source;
+    };
+    primitive_widens_to(source, target)
+}
+
+/// Accept Java's implicit constant narrowing only when attribution can evaluate
+/// an int-family constant and its value fits the target.
+fn is_implicit_constant_narrowing(
+    target: &Type,
+    source: &Type,
+    constant: Option<PrimitiveConstant>,
+) -> bool {
+    let Some(target) = target.as_primitive() else {
+        return false;
+    };
+    if !matches!(
+        source.as_primitive(),
+        Some(PrimitiveType::Int | PrimitiveType::Byte | PrimitiveType::Short | PrimitiveType::Char)
+    ) {
+        return false;
     }
-    if !method.is_static {
-        return Err(Diagnostic::unsupported_semantic(
-            method.span,
-            "the supported `main` method must be static",
-        ));
+    let Some(PrimitiveConstant::Int(value)) = constant else {
+        return false;
+    };
+    matches!(
+        target,
+        PrimitiveType::Byte | PrimitiveType::Short | PrimitiveType::Char
+    ) && fits_integral_target(target, value)
+}
+
+/// JLS 25 §15.25.2 numeric conditional result type.
+fn conditional_numeric_type(
+    t: PrimitiveType,
+    e: PrimitiveType,
+    then_const: Option<PrimitiveConstant>,
+    else_const: Option<PrimitiveConstant>,
+) -> PrimitiveType {
+    if t == e {
+        t
+    } else if matches!(
+        (t, e),
+        (PrimitiveType::Byte, PrimitiveType::Short) | (PrimitiveType::Short, PrimitiveType::Byte)
+    ) {
+        PrimitiveType::Short
+    } else if matches!(
+        t,
+        PrimitiveType::Byte | PrimitiveType::Short | PrimitiveType::Char
+    ) && e == PrimitiveType::Int
+        && is_implicit_constant_narrowing(&t.into(), &e.into(), else_const)
+    {
+        t
+    } else if matches!(
+        e,
+        PrimitiveType::Byte | PrimitiveType::Short | PrimitiveType::Char
+    ) && t == PrimitiveType::Int
+        && is_implicit_constant_narrowing(&e.into(), &t.into(), then_const)
+    {
+        e
+    } else {
+        binary_promote(t, e)
     }
-    if !method.return_type.is_void() {
-        return Err(Diagnostic::unsupported_semantic(
-            method.name_span,
-            "the supported `main` method must return void",
-        ));
-    }
-    if method.params.len() != 1 {
-        let span = method
-            .params
-            .get(1)
-            .map_or(method.name_span, |param| param.span);
-        return Err(Diagnostic::unsupported_semantic(
-            span,
-            "the supported `main` method must have one String[] parameter",
-        ));
-    }
-    if !method.params[0].ty.is_string_array() {
-        return Err(Diagnostic::unsupported_semantic(
-            method.params[0].span,
-            "the supported `main` parameter must have type String[]",
-        ));
-    }
-    Ok(())
 }
 
 /// Whether an `int` constant fits a `byte`, `short`, `char`, or `int` target.
@@ -1064,16 +2012,35 @@ fn binary_promote(a: PrimitiveType, b: PrimitiveType) -> PrimitiveType {
 
 #[cfg(test)]
 mod tests {
-    use crate::ast::{ExprKind, LocalDeclarator, PrimitiveType, StmtKind, Type};
+    use crate::ast::{
+        ClassMember, ExprKind, LocalDeclarator, MethodBody, MethodDecl, MethodModifiers,
+        PrimitiveType, ReturnTypeSyntax, Stmt, StmtKind, Type,
+    };
 
     use super::{
-        BoolFrames, Conversion, ExprFrames, ExpressionAttribution, FrameLocal, FrameLocalsId,
-        InvocationKind, analyze,
+        BoolFrames, CollectedClass, Conversion, ExprFrames, ExpressionAttribution, FrameLocal,
+        FrameLocalsId, InvocationKind, MethodHeader, PrimitiveConstant, analyze,
+        collect_class_headers, resolve_constant_values,
     };
+    use crate::{lexer, parser};
 
     fn primitive_conversion(conversion: Conversion, source: PrimitiveType, target: PrimitiveType) {
         assert_eq!(conversion.source(), source);
         assert_eq!(conversion.target(), target);
+    }
+
+    fn main_body(unit: &crate::ast::CompilationUnit) -> &[Stmt] {
+        unit.class
+            .members
+            .iter()
+            .find_map(|m| match m {
+                ClassMember::Method(MethodDecl {
+                    body: MethodBody::Block { stmts, .. },
+                    ..
+                }) => Some(stmts.as_slice()),
+                _ => None,
+            })
+            .expect("expected method with block body")
     }
 
     fn analyze_main(body: &str) -> (crate::ast::CompilationUnit, super::Analysis) {
@@ -1081,7 +2048,7 @@ mod tests {
             format!("public class X {{ public static void main(String[] args) {{ {body} }} }}");
         let tokens = crate::lexer::lex(&source).unwrap();
         let unit = crate::parser::parse(tokens).unwrap();
-        let analysis = analyze(&unit).unwrap();
+        let analysis = analyze(&unit, "X.java").unwrap();
         (unit, analysis)
     }
 
@@ -1101,9 +2068,9 @@ mod tests {
         let source = "public class X { public static void main(String[] args) { byte b = 1; long l = 2L; double d = b + l; b += l; l <<= l; if (b < d) {} System.out.println(b); System.out.println(\"text\"); } }";
         let tokens = crate::lexer::lex(source).unwrap();
         let unit = crate::parser::parse(tokens).unwrap();
-        let analysis = analyze(&unit).unwrap();
+        let analysis = analyze(&unit, "X.java").unwrap();
         let info = &analysis.methods[0];
-        let body = &unit.class.methods[0].body;
+        let body = main_body(&unit);
 
         let StmtKind::LocalDecl(decl) = &body[0].kind else {
             panic!("expected byte local decl");
@@ -1169,21 +2136,22 @@ mod tests {
             panic!("expected call statement");
         };
         let call = analysis.call(*call_expr);
-        assert_eq!(call.receiver().owner(), "java/lang/System");
-        assert_eq!(call.receiver().member(), "out");
-        assert_eq!(call.receiver().descriptor(), "Ljava/io/PrintStream;");
+        let receiver = call.receiver().expect("println has receiver");
+        assert_eq!(receiver.owner(), "java/lang/System");
+        assert_eq!(receiver.member(), "out");
+        assert_eq!(receiver.descriptor(), "Ljava/io/PrintStream;");
         let invocation = call.invocation();
         assert_eq!(invocation.owner(), "java/io/PrintStream");
         assert_eq!(invocation.member(), "println");
         assert_eq!(invocation.kind(), InvocationKind::Virtual);
         assert_eq!(invocation.descriptor(), "(I)V");
         assert_eq!(
-            invocation.parameter_types().next(),
-            Some(&Type::Primitive(PrimitiveType::Int))
+            invocation.parameter_types(),
+            &[Type::Primitive(PrimitiveType::Int)]
         );
         assert_eq!(invocation.return_type(), &Type::Void);
         primitive_conversion(
-            match call.argument_conversion() {
+            match &call.argument_conversions()[0] {
                 super::ArgumentConversion::Primitive(conversion) => *conversion,
                 super::ArgumentConversion::IdentityReference => {
                     panic!("byte argument recorded as a reference identity")
@@ -1202,8 +2170,8 @@ mod tests {
             "(Ljava/lang/String;)V"
         );
         assert_eq!(
-            string_call.argument_conversion(),
-            &super::ArgumentConversion::IdentityReference
+            string_call.argument_conversions(),
+            &[super::ArgumentConversion::IdentityReference]
         );
 
         let default_constructor = analysis.default_constructor();
@@ -1211,7 +2179,7 @@ mod tests {
         assert_eq!(default_constructor.member(), "<init>");
         assert_eq!(default_constructor.kind(), InvocationKind::Special);
         assert_eq!(default_constructor.descriptor(), "()V");
-        assert!(default_constructor.parameter_types().next().is_none());
+        assert!(default_constructor.parameter_types().is_empty());
         assert_eq!(default_constructor.return_type(), &Type::Void);
     }
 
@@ -1256,7 +2224,7 @@ mod tests {
 
         let (unit, analysis) = analyze_main(&body);
         let info = &analysis.methods[0];
-        let stmts = &unit.class.methods[0].body;
+        let stmts = main_body(&unit);
         assert_eq!(stmts.len(), 1_002);
         assert_eq!(info.frame_locals.len(), 1);
         assert_eq!(info.frame_locals.capacity(), 1);
@@ -1321,7 +2289,7 @@ mod tests {
     #[should_panic(expected = "queried expr_when_false on unreachable false side")]
     fn expr_when_false_panics_on_always_true() {
         let (unit, analysis) = analyze_main("int x = 1, y = 2; if ((x < y) || true) {}");
-        let StmtKind::If { cond, .. } = unit.class.methods[0].body[1].kind else {
+        let StmtKind::If { cond, .. } = main_body(&unit)[1].kind else {
             panic!("expected if");
         };
         assert_eq!(
@@ -1335,7 +2303,7 @@ mod tests {
     #[should_panic(expected = "queried expr_when_true on unreachable true side")]
     fn expr_when_true_panics_on_always_false() {
         let (unit, analysis) = analyze_main("int x = 1, y = 2; if ((x < y) && false) {}");
-        let StmtKind::If { cond, .. } = unit.class.methods[0].body[1].kind else {
+        let StmtKind::If { cond, .. } = main_body(&unit)[1].kind else {
             panic!("expected if");
         };
         assert_eq!(
@@ -1349,7 +2317,7 @@ mod tests {
     fn record_bool_frames_canonicalizes_always_equal_da_asymmetric_and_three_way_splits() {
         // Always(true) compresses to ExprFrames::Same with zero BoolFrames entries.
         let (unit, analysis) = analyze_main("int x = 1, y = 2; if ((x < y) || true) {}");
-        let StmtKind::If { cond, .. } = unit.class.methods[0].body[1].kind else {
+        let StmtKind::If { cond, .. } = main_body(&unit)[1].kind else {
             panic!("expected if");
         };
         assert!(matches!(
@@ -1361,7 +2329,7 @@ mod tests {
 
         // Cached equal-da Dynamic (`c && d`) compresses to ExprFrames::Same with zero duplicates.
         let (unit, analysis) = analyze_main("boolean c = true, d = false; if (c && d) {}");
-        let StmtKind::If { cond, .. } = unit.class.methods[0].body[1].kind else {
+        let StmtKind::If { cond, .. } = main_body(&unit)[1].kind else {
             panic!("expected if");
         };
         assert!(matches!(
@@ -1378,7 +2346,7 @@ mod tests {
         let (unit, analysis) = analyze_main(
             "boolean c = true; int x, y, z; if (c ? (((x = 1) + (y = 2)) == 3) : (((x = 3) + (z = 4)) == 7)) {}",
         );
-        let StmtKind::If { cond, .. } = unit.class.methods[0].body[2].kind else {
+        let StmtKind::If { cond, .. } = main_body(&unit)[2].kind else {
             panic!("expected if");
         };
         assert!(matches!(
@@ -1402,7 +2370,7 @@ mod tests {
 
         // Asymmetric Dynamic allocates one Split entry where when_false == after != when_true.
         let (unit, analysis) = analyze_main("boolean c = true; int x; if (c && (x = 1) > 0) {}");
-        let StmtKind::If { cond, .. } = unit.class.methods[0].body[2].kind else {
+        let StmtKind::If { cond, .. } = main_body(&unit)[2].kind else {
             panic!("expected if");
         };
         assert!(matches!(
@@ -1418,7 +2386,7 @@ mod tests {
         let (unit, analysis) = analyze_main(
             "boolean c = true; int x, y; if (c ? ((x = 1) > 0 || true) : ((y = 2) > 0 && false)) {}",
         );
-        let StmtKind::If { cond, .. } = unit.class.methods[0].body[2].kind else {
+        let StmtKind::If { cond, .. } = main_body(&unit)[2].kind else {
             panic!("expected if");
         };
         let ExprKind::Conditional { cond: c_expr, .. } = unit.exprs[cond] else {
@@ -1477,7 +2445,7 @@ mod tests {
 
         let (unit, analysis) = analyze_main(&body);
         let info = &analysis.methods[0];
-        let StmtKind::If { cond, .. } = unit.class.methods[0].body.last().unwrap().kind else {
+        let StmtKind::If { cond, .. } = main_body(&unit).last().unwrap().kind else {
             panic!("expected if");
         };
         let cond_id = analysis.expr_after(cond);
@@ -1486,7 +2454,8 @@ mod tests {
 
     #[test]
     fn shared_multi_method_expr_facts_handles_out_of_order_and_interleaved_expr_ids() {
-        use crate::ast::{CallArgs, ExprArena, Method, Name, Stmt};
+        use crate::ast::{ExprArena, Name, Visibility};
+        use crate::fxhash::FxHashMap;
         use crate::span::Span;
 
         let alloc_println = |arena: &mut ExprArena, arg: crate::ast::ExprId, base: usize| {
@@ -1510,45 +2479,58 @@ mod tests {
             });
             arena.alloc(ExprKind::Call {
                 target: prn,
-                args: CallArgs {
-                    first: Some(arg),
-                    rest: Vec::new(),
-                },
+                args: vec![arg],
             })
         };
 
-        let mk_method = |name: &str, e1, t1: PrimitiveType, call_expr| Method {
-            span: Span::new(0, 80),
-            name: name.into(),
-            name_span: Span::new(1, 5),
-            is_static: true,
-            return_type: Type::Void,
-            params: Vec::new(),
-            body: vec![
-                Stmt {
-                    span: Span::new(20, 30),
-                    line: 2,
-                    kind: StmtKind::LocalDecl(crate::ast::LocalDecl {
-                        is_final: false,
-                        ty: t1.into(),
-                        declarators: vec![LocalDeclarator {
-                            span: Span::new(24, 30),
+        let mk_method = |name: &str, e1, t1: PrimitiveType, call_expr| {
+            let decl = MethodDecl {
+                span: Span::new(0, 80),
+                modifiers: MethodModifiers::public_static(),
+                return_type: ReturnTypeSyntax::Void(Span::new(0, 4)),
+                name: Name {
+                    text: name.into(),
+                    span: Span::new(1, 5),
+                },
+                params: Vec::new(),
+                body: MethodBody::Block {
+                    is_strictfp: false,
+                    stmts: vec![
+                        Stmt {
+                            span: Span::new(20, 30),
                             line: 2,
-                            name: Name {
-                                text: "a".into(),
-                                span: Span::new(24, 25),
-                            },
-                            init: Some(e1),
-                        }],
-                    }),
+                            kind: StmtKind::LocalDecl(crate::ast::LocalDecl {
+                                is_final: false,
+                                ty: t1.into(),
+                                declarators: vec![LocalDeclarator {
+                                    span: Span::new(24, 30),
+                                    line: 2,
+                                    name: Name {
+                                        text: "a".into(),
+                                        span: Span::new(24, 25),
+                                    },
+                                    init: Some(e1),
+                                }],
+                            }),
+                        },
+                        Stmt {
+                            span: Span::new(31, 60),
+                            line: 3,
+                            kind: StmtKind::Expr(call_expr),
+                        },
+                    ],
+                    close_line: 4,
                 },
-                Stmt {
-                    span: Span::new(31, 60),
-                    line: 3,
-                    kind: StmtKind::Expr(call_expr),
-                },
-            ],
-            close_line: 4,
+            };
+            let header = MethodHeader {
+                name: name.into(),
+                visibility: Visibility::Public,
+                is_final: false,
+                params: Vec::new(),
+                return_type: Type::Void,
+                descriptor: "()V".into(),
+            };
+            (decl, header)
         };
 
         let mut shared_exprs = ExprArena::default();
@@ -1561,14 +2543,36 @@ mod tests {
         assert!(m1_call.index() < m1_first.index());
         assert!(m2_first.index() < m1_first.index());
 
-        let method_one = mk_method("m1", m1_first, PrimitiveType::Long, m1_call);
-        let method_two = mk_method("m2", m2_first, PrimitiveType::Int, m2_call);
+        let (method_one, header_one) = mk_method("m1", m1_first, PrimitiveType::Long, m1_call);
+        let (method_two, header_two) = mk_method("m2", m2_first, PrimitiveType::Int, m2_call);
+        let headers = vec![header_one, header_two];
+        let empty_fields = FxHashMap::default();
+        let empty_methods = FxHashMap::default();
+        let class_ctx = super::ClassContext {
+            class_name: "X",
+            fields: &[],
+            field_by_name: &empty_fields,
+            method_headers: &headers,
+            methods_by_name: &empty_methods,
+        };
 
         let mut shared_facts = super::ExprFacts::new(shared_exprs.len());
-        let _ =
-            super::analyzer::analyze_method(&method_one, &shared_exprs, &mut shared_facts).unwrap();
-        let _ =
-            super::analyzer::analyze_method(&method_two, &shared_exprs, &mut shared_facts).unwrap();
+        let _ = super::analyzer::analyze_method(
+            &method_one,
+            &headers[0],
+            &class_ctx,
+            &shared_exprs,
+            &mut shared_facts,
+        )
+        .unwrap();
+        let _ = super::analyzer::analyze_method(
+            &method_two,
+            &headers[1],
+            &class_ctx,
+            &shared_exprs,
+            &mut shared_facts,
+        )
+        .unwrap();
         assert_eq!(
             shared_facts.expr_type(m1_first),
             &Type::Primitive(PrimitiveType::Long)
@@ -1944,8 +2948,7 @@ mod tests {
             ("int d = 0; do { d++; } while (d < 3);", true, false, 3),
         ] {
             let (unit, analysis) = analyze_main(body);
-            let loop_stmt = unit.class.methods[0]
-                .body
+            let loop_stmt = main_body(&unit)
                 .iter()
                 .find(|s| s.kind.is_loop())
                 .expect("expected loop statement");
@@ -1988,7 +2991,7 @@ mod tests {
             let ExprKind::Call { args, .. } = &exprs[call_expr] else {
                 return None;
             };
-            args.first.map(|arg| analysis.expr_after(arg))
+            args.first().copied().map(|arg| analysis.expr_after(arg))
         }
 
         struct IfSnapshots {
@@ -2003,8 +3006,7 @@ mod tests {
         let inspect_if = |body: &str| -> IfSnapshots {
             let (unit, analysis) = analyze_main(body);
             let info = &analysis.methods[0];
-            let if_stmt = unit.class.methods[0]
-                .body
+            let if_stmt = main_body(&unit)
                 .iter()
                 .find(|stmt| matches!(stmt.kind, StmtKind::If { .. }))
                 .expect("expected if statement");
@@ -2044,16 +3046,17 @@ mod tests {
         ] {
             let (unit, analysis) = analyze_main(body);
             let info = &analysis.methods[0];
-            let StmtKind::If { cond, .. } = unit.class.methods[0].body[2].kind else {
+            let stmts = main_body(&unit);
+            let StmtKind::If { cond, .. } = stmts[2].kind else {
                 panic!("expected if");
             };
-            let StmtKind::Expr(call_expr) = unit.class.methods[0].body[3].kind else {
+            let StmtKind::Expr(call_expr) = stmts[3].kind else {
                 panic!("expected call");
             };
             let ExprKind::Call { args, .. } = &unit.exprs[call_expr] else {
                 panic!("expected call");
             };
-            let post_cmp = args.first.unwrap();
+            let post_cmp = args[0];
             let cond_id = analysis.expr_after(cond);
             assert_eq!(info.frame_locals_table()[cond_id.index()], locals_x);
             assert!(info.stmt_frames.is_empty());
@@ -2161,16 +3164,17 @@ mod tests {
         let (unit, analysis) = analyze_main(
             "int x = 1; System.out.println(x < 2); x = 2; x += 1; x++; if ((x < 5)) {}",
         );
-        let StmtKind::Expr(first_call) = unit.class.methods[0].body[1].kind else {
+        let stmts = main_body(&unit);
+        let StmtKind::Expr(first_call) = stmts[1].kind else {
             panic!("expected first println");
         };
         let ExprKind::Call { args, .. } = &unit.exprs[first_call] else {
             panic!("expected call");
         };
-        let first_cmp = args.first.unwrap();
+        let first_cmp = args[0];
         let StmtKind::If {
             cond: paren_cond, ..
-        } = unit.class.methods[0].body[5].kind
+        } = stmts[5].kind
         else {
             panic!("expected if");
         };
@@ -2188,15 +3192,16 @@ mod tests {
         let (unit, analysis) =
             analyze_main("int y = 1; int x; switch (y) { default: x = 1; } System.out.println(x);");
         let info = &analysis.methods[0];
-        let switch_stmt = &unit.class.methods[0].body[2];
+        let switch_stmt = &main_body(&unit)[2];
         assert_eq!(info.switch_plan(switch_stmt.span).exit_frame, None);
         assert_eq!(info.frame_locals_table().len(), 2);
 
         let (unit, analysis) =
             analyze_main("int x = 1; switch (x) { default: int tmp = 2; } if (x < 2) {}");
         let info = &analysis.methods[0];
-        let switch_stmt = &unit.class.methods[0].body[1];
-        let if_stmt = &unit.class.methods[0].body[2];
+        let stmts = main_body(&unit);
+        let switch_stmt = &stmts[1];
+        let if_stmt = &stmts[2];
         let plan = info.switch_plan(switch_stmt.span);
         assert_eq!(plan.exit_frame, None);
         assert_eq!(info.exit_frame(if_stmt.span), plan.entry_frame);
@@ -2209,7 +3214,7 @@ mod tests {
             "int x = 1; switch (x) { default: x = 2; break; }",
         ] {
             let (unit, analysis) = analyze_main(body);
-            let switch_stmt = &unit.class.methods[0].body[1];
+            let switch_stmt = &main_body(&unit)[1];
             assert!(
                 analysis.methods[0]
                     .switch_plan(switch_stmt.span)
@@ -2218,5 +3223,24 @@ mod tests {
                 "expected switch exit_frame for `{body}`"
             );
         }
+    }
+
+    #[test]
+    fn constant_value_pre_resolver_skips_qualified_reads_when_field_shadows_enclosing_class() {
+        let tokens = lexer::lex(
+            "public class Shadow { static final int A = Shadow.B; static final int B = 1; static int Shadow = 0; }",
+        )
+        .unwrap();
+        let unit = parser::parse(tokens).unwrap();
+        let CollectedClass {
+            mut fields,
+            field_by_name,
+            ..
+        } = collect_class_headers(&unit).unwrap();
+        resolve_constant_values(&unit, &mut fields, &field_by_name);
+        assert_eq!(fields[0].name, "A");
+        assert_eq!(fields[0].constant_value(), None);
+        assert_eq!(fields[1].name, "B");
+        assert_eq!(fields[1].constant_value(), Some(PrimitiveConstant::Int(1)));
     }
 }

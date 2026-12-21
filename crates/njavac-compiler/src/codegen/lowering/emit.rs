@@ -1,7 +1,7 @@
 use super::super::CodegenError;
 use super::super::stack::{StackTy, StackValue};
 use crate::ast::{BinOp, PrimitiveType};
-use crate::sema::{Conversion, PrimitiveConstant};
+use crate::sema::{Conversion, FieldId, PrimitiveConstant};
 
 use super::super::instruction::*;
 use super::super::ops::*;
@@ -127,6 +127,31 @@ impl Gen<'_, '_> {
     pub(super) fn emit_store(&mut self, slot: u16, ty: PrimitiveType) -> Result<(), CodegenError> {
         let (short0, indexed) = store_ops(ty);
         self.emit_local_access(slot, short0, indexed)
+    }
+
+    fn static_fieldref(&mut self, id: FieldId) -> Result<(u16, PrimitiveType), CodegenError> {
+        let field = self.analysis.field(id);
+        let idx = self
+            .cp
+            .fieldref(self.class_name, &field.name, field.ty.descriptor_str())?;
+        Ok((idx, field.ty))
+    }
+
+    pub(super) fn emit_get_static(&mut self, id: FieldId) -> Result<(), CodegenError> {
+        let (idx, ty) = self.static_fieldref(id)?;
+        self.emitter.emit(Emission::field(
+            GETSTATIC,
+            idx,
+            StackValue::Primitive(ty.stack()),
+        ))?;
+        Ok(())
+    }
+
+    pub(super) fn emit_put_static(&mut self, id: FieldId) -> Result<(), CodegenError> {
+        let (idx, ty) = self.static_fieldref(id)?;
+        self.emitter
+            .emit(Emission::put_static(idx, StackValue::Primitive(ty.stack())))?;
+        Ok(())
     }
 
     /// Select the local access form: short through slot 3, indexed through 255,

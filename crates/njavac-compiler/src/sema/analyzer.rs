@@ -3,8 +3,8 @@ mod attribution;
 use std::collections::BTreeMap;
 
 use crate::ast::{
-    ExprArena, ExprId, ExprKind, ForInit, LocalDecl, Method, Name, PrimitiveType, Stmt, StmtKind,
-    SwitchLabel, Type,
+    ClassMember, CompilationUnit, ExprArena, ExprId, ExprKind, ForInit, LocalDecl, MethodBody,
+    MethodDecl, Name, PrimitiveType, Stmt, StmtKind, SwitchLabel, Type,
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::fxhash::FxHashMap;
@@ -12,22 +12,41 @@ use crate::span::Span;
 
 use super::constants::{BooleanFlow, PrimitiveConstant};
 use super::{
-    ExprFacts, Finality, FrameLocal, FrameLocalsId, LocalId, LocalInfo, LoopFrames, MethodInfo,
-    StmtFrames, SwitchPlan, SwitchPlanId, fits_integral_target,
+    ClassContext, Conversion, ExprFacts, FieldId, Finality, FrameLocal, FrameLocalsId, LocalId,
+    LocalInfo, LoopFrames, MemberOrder, MethodHeader, MethodInfo, ResolvedVar, StmtFrames,
+    SwitchPlan, SwitchPlanId, fits_integral_target,
 };
 
-/// Dense active-scope index for a currently in-scope local variable. Bounded by
-/// active JVM local slots so sequential sibling blocks never inflate `LocalBitSet`.
+/// Dense active-scope index for DA/DU tracking. Indices `0..blank_final_count`
+/// hold blank `static final` fields during `<clinit>` analysis (zero physical
+/// JVM local slots); indices `blank_final_count..` hold active physical locals.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-struct ActiveLocal(usize);
+struct ActiveIndex(usize);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ActiveVar {
+    BlankStaticField(FieldId),
+    Local(LocalId),
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct ResolvedLocal {
     id: LocalId,
-    active: ActiveLocal,
+    active: ActiveIndex,
 }
 
-/// Deterministic set of `ActiveLocal`s backed by canonical `u64` words with no
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ActiveTarget {
+    Local(ResolvedLocal),
+    StaticField { id: FieldId, qualified: bool },
+}
+
+enum AnalyzerMode {
+    Method { return_type: Type },
+    Clinit { current_order: MemberOrder },
+}
+
+/// Deterministic set of `ActiveIndex`es backed by canonical `u64` words with no
 /// trailing zero words (`words.last() != Some(&0)`).
 #[derive(Default, Clone, PartialEq, Eq, Debug)]
 struct LocalBitSet {
@@ -45,9 +64,9 @@ impl LocalBitSet {
         Self { words }
     }
 
-    fn insert(&mut self, local: ActiveLocal) -> bool {
-        let word = local.0 / 64;
-        let mask = 1u64 << (local.0 % 64);
+    fn insert(&mut self, index: ActiveIndex) -> bool {
+        let word = index.0 / 64;
+        let mask = 1u64 << (index.0 % 64);
         if word >= self.words.len() {
             self.words.resize(word + 1, 0);
         }
@@ -57,12 +76,12 @@ impl LocalBitSet {
         !was_set
     }
 
-    fn remove(&mut self, local: ActiveLocal) -> bool {
-        let word = local.0 / 64;
+    fn remove(&mut self, index: ActiveIndex) -> bool {
+        let word = index.0 / 64;
         let Some(bits) = self.words.get_mut(word) else {
             return false;
         };
-        let mask = 1u64 << (local.0 % 64);
+        let mask = 1u64 << (index.0 % 64);
         let was_set = (*bits & mask) != 0;
         *bits &= !mask;
         if was_set {
@@ -93,9 +112,9 @@ impl LocalBitSet {
         changed
     }
 
-    fn contains(&self, local: ActiveLocal) -> bool {
-        let word = local.0 / 64;
-        let mask = 1u64 << (local.0 % 64);
+    fn contains(&self, index: ActiveIndex) -> bool {
+        let word = index.0 / 64;
+        let mask = 1u64 << (index.0 % 64);
         self.words.get(word).is_some_and(|bits| (*bits & mask) != 0)
     }
 
@@ -124,7 +143,7 @@ impl LocalBitSet {
         }
     }
 
-    fn iter(&self) -> impl Iterator<Item = ActiveLocal> + '_ {
+    fn iter(&self) -> impl Iterator<Item = ActiveIndex> + '_ {
         self.words.iter().enumerate().flat_map(|(word_idx, &word)| {
             let mut bits = word;
             std::iter::from_fn(move || {
@@ -133,7 +152,7 @@ impl LocalBitSet {
                 }
                 let tz = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
-                Some(ActiveLocal(word_idx * 64 + tz))
+                Some(ActiveIndex(word_idx * 64 + tz))
             })
         })
     }
@@ -240,21 +259,21 @@ fn merge_outer_transfer(
 struct LoopState<'m> {
     /// Label attached directly to this loop (`L: while (...)`), never a chained outer label.
     immediate_label: Option<&'m str>,
-    /// Active locals at the loop header (before `while`/`do`, or after `for` `init`).
+    /// Active vars at the loop header (before `while`/`do`, or after `for` `init`).
     continue_active_base: usize,
     /// Single `dep_from` value shared by every non-vacuous state inside this loop.
     entry_dep: usize,
     continue_state: Option<DaDuState>,
     has_bytecode_continue: bool,
-    /// First recorded assignment span per active outer blank-`final` local (`< continue_active_base`).
-    blank_final_assigns: BTreeMap<ActiveLocal, Span>,
+    /// First recorded assignment span per active outer blank-`final` variable (`< continue_active_base`).
+    blank_final_assigns: BTreeMap<ActiveIndex, Span>,
     /// Transfers (`break L` targeting `Labeled`, `continue L` targeting outer `Loop`) with
     /// `target_idx < loop_control_idx`. Target index sets are disjoint between `Labeled` and `Loop`.
     outer_transfers: Vec<(usize, DaDuState)>,
 }
 
 impl LoopState<'_> {
-    fn record_blank_final_assign(&mut self, active: ActiveLocal, span: Span) {
+    fn record_blank_final_assign(&mut self, active: ActiveIndex, span: Span) {
         if active.0 >= self.continue_active_base {
             return;
         }
@@ -282,14 +301,112 @@ enum ControlTargetKind<'m> {
 
 struct ControlTarget<'m> {
     kind: ControlTargetKind<'m>,
-    /// Active locals before this statement (`For` captures this before `enter_scope()`).
+    /// Active vars before this statement (`For` captures this before `enter_scope()`).
     break_active_base: usize,
     break_state: Option<DaDuState>,
     has_bytecode_break: bool,
 }
 
+pub(super) fn analyze_clinit(
+    unit: &CompilationUnit,
+    class: &ClassContext<'_>,
+    static_init_orders: &[MemberOrder],
+    expr_facts: &mut ExprFacts,
+    field_init_conversions: &mut [Option<Conversion>],
+) -> CompileResult<MethodInfo> {
+    assert_eq!(
+        expr_facts.len(),
+        unit.exprs.len(),
+        "expression fact table length does not match expression arena"
+    );
+    assert_eq!(field_init_conversions.len(), class.fields.len());
+
+    let mut analyzer = MethodAnalyzer::new_clinit(class, expr_facts);
+    let entry_frame_locals = analyzer.materialize_frame_locals();
+
+    let mut field_idx = 0usize;
+    let mut static_init_idx = 0usize;
+    for member in &unit.class.members {
+        match member {
+            ClassMember::Field(field_decl) => {
+                for decl in &field_decl.declarators {
+                    let field_info = &class.fields[field_idx];
+                    field_idx += 1;
+                    analyzer.mode = AnalyzerMode::Clinit {
+                        current_order: field_info.member_order,
+                    };
+                    if let Some(init) = decl.init {
+                        let is_const_value = field_info.finality == Finality::NonBlankFinal
+                            && field_info.constant_value.is_some();
+                        let prev_reachable = analyzer.bytecode_reachable;
+                        if is_const_value {
+                            analyzer.bytecode_reachable = false;
+                        }
+                        let source_res = analyzer.validate_expr_value(init, decl.span, &unit.exprs);
+                        if is_const_value {
+                            analyzer.bytecode_reachable = prev_reachable;
+                        }
+                        let source = source_res?;
+                        let target: Type = field_info.ty.into();
+                        let conv =
+                            analyzer.require_assignable(&target, &source, init, decl.span)?;
+                        field_init_conversions[field_info.id.index()] = Some(conv);
+                    }
+                }
+            }
+            ClassMember::StaticInit(block) => {
+                let order = static_init_orders[static_init_idx];
+                static_init_idx += 1;
+                analyzer.mode = AnalyzerMode::Clinit {
+                    current_order: order,
+                };
+                analyzer.enter_scope();
+                let mut jls_reachable = true;
+                for stmt in &block.body {
+                    jls_reachable = analyzer.validate_stmt(stmt, &unit.exprs, jls_reachable)?;
+                }
+                analyzer.exit_scope();
+                if !jls_reachable {
+                    return Err(Diagnostic::semantic(
+                        block.span,
+                        "initializer must be able to complete normally",
+                    ));
+                }
+            }
+            ClassMember::Method(_) => {}
+        }
+    }
+
+    for field in class.fields {
+        if let Some(active) = analyzer.blank_final_active[field.id.index()]
+            && !analyzer.flow.da.contains(active)
+        {
+            return Err(Diagnostic::semantic(
+                field.declaration,
+                format!("variable `{}` might not have been initialized", field.name),
+            ));
+        }
+    }
+
+    debug_assert!(analyzer.control_stack.is_empty());
+    debug_assert!(analyzer.active_loops.is_empty());
+
+    Ok(MethodInfo {
+        locals: analyzer.locals,
+        resolutions: analyzer.resolutions,
+        return_conversions: analyzer.return_conversions,
+        stmt_frames: analyzer.stmt_frames,
+        switch_plans: analyzer.switch_plans,
+        frame_locals: analyzer.frame_locals,
+        entry_frame_locals,
+        max_locals: analyzer.max_locals,
+    })
+}
+
 pub(super) fn analyze_method(
-    method: &Method,
+    method: &MethodDecl,
+    header: &MethodHeader,
+    class: &ClassContext<'_>,
     exprs: &ExprArena,
     expr_facts: &mut ExprFacts,
 ) -> CompileResult<MethodInfo> {
@@ -298,22 +415,31 @@ pub(super) fn analyze_method(
         exprs.len(),
         "expression fact table length does not match expression arena"
     );
-    let mut analyzer = MethodAnalyzer::new(expr_facts);
+    let MethodBody::Block { stmts, .. } = &method.body else {
+        unreachable!("non-block method reached analyzer");
+    };
+    let mut analyzer = MethodAnalyzer::new_method(class, header.return_type.clone(), expr_facts);
 
     // Parameters take the low slots and enter DA (and not DU) at method entry.
-    for param in &method.params {
+    for (param, ty) in method.params.iter().zip(&header.params) {
         let finality = if param.is_final {
             Finality::NonBlankFinal
         } else {
             Finality::Mutable
         };
-        let local = analyzer.declare(&param.name, param.ty.clone(), finality)?;
-        analyzer.mark_assigned(local);
+        let local = analyzer.declare(&param.name, ty.clone(), finality)?;
+        analyzer.mark_local_assigned(local);
     }
     let entry_frame_locals = analyzer.materialize_frame_locals();
     let mut jls_reachable = true;
-    for stmt in &method.body {
+    for stmt in stmts {
         jls_reachable = analyzer.validate_stmt(stmt, exprs, jls_reachable)?;
+    }
+    if !header.return_type.is_void() && jls_reachable {
+        return Err(Diagnostic::semantic(
+            method.span,
+            "missing return statement",
+        ));
     }
     debug_assert!(analyzer.control_stack.is_empty());
     debug_assert!(analyzer.active_loops.is_empty());
@@ -321,6 +447,7 @@ pub(super) fn analyze_method(
     Ok(MethodInfo {
         locals: analyzer.locals,
         resolutions: analyzer.resolutions,
+        return_conversions: analyzer.return_conversions,
         stmt_frames: analyzer.stmt_frames,
         switch_plans: analyzer.switch_plans,
         frame_locals: analyzer.frame_locals,
@@ -335,13 +462,18 @@ struct Scope {
     active_base: usize,
 }
 
-struct MethodAnalyzer<'a, 'm> {
+struct MethodAnalyzer<'a, 'c, 'm> {
+    class: &'c ClassContext<'c>,
+    mode: AnalyzerMode,
     locals: Vec<LocalInfo>,
-    resolutions: FxHashMap<Span, LocalId>,
+    resolutions: FxHashMap<Span, ResolvedVar>,
+    return_conversions: FxHashMap<Span, Conversion>,
     stmt_frames: FxHashMap<Span, StmtFrames>,
     switch_plans: Vec<SwitchPlan>,
     scopes: Vec<Scope>,
-    active_locals: Vec<LocalId>,
+    active_vars: Vec<ActiveVar>,
+    blank_final_count: usize,
+    blank_final_active: Vec<Option<ActiveIndex>>,
     control_stack: Vec<ControlTarget<'m>>,
     active_loops: Vec<usize>,
     flow: DaDuState,
@@ -372,11 +504,18 @@ fn frame_local(ty: &Type) -> FrameLocal {
     }
 }
 
-impl<'a, 'm> MethodAnalyzer<'a, 'm> {
-    fn new(expr_facts: &'a mut ExprFacts) -> Self {
+impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
+    fn new_method(
+        class: &'c ClassContext<'c>,
+        return_type: Type,
+        expr_facts: &'a mut ExprFacts,
+    ) -> Self {
         Self {
+            class,
+            mode: AnalyzerMode::Method { return_type },
             locals: Vec::new(),
             resolutions: FxHashMap::default(),
+            return_conversions: FxHashMap::default(),
             stmt_frames: FxHashMap::default(),
             switch_plans: Vec::new(),
             scopes: vec![Scope {
@@ -384,7 +523,9 @@ impl<'a, 'm> MethodAnalyzer<'a, 'm> {
                 allocator_base: 0,
                 active_base: 0,
             }],
-            active_locals: Vec::new(),
+            active_vars: Vec::new(),
+            blank_final_count: 0,
+            blank_final_active: vec![None; class.fields.len()],
             control_stack: Vec::new(),
             active_loops: Vec::new(),
             flow: DaDuState::entry(),
@@ -396,8 +537,50 @@ impl<'a, 'm> MethodAnalyzer<'a, 'm> {
         }
     }
 
+    fn new_clinit(class: &'c ClassContext<'c>, expr_facts: &'a mut ExprFacts) -> Self {
+        let mut active_vars = Vec::new();
+        let mut blank_final_active = vec![None; class.fields.len()];
+        let mut flow = DaDuState::entry();
+        for field in class.fields {
+            if field.finality == Finality::BlankFinal {
+                let active = ActiveIndex(active_vars.len());
+                active_vars.push(ActiveVar::BlankStaticField(field.id));
+                blank_final_active[field.id.index()] = Some(active);
+                flow.du.insert(active);
+            }
+        }
+        let blank_final_count = active_vars.len();
+        Self {
+            class,
+            mode: AnalyzerMode::Clinit {
+                current_order: MemberOrder(0),
+            },
+            locals: Vec::new(),
+            resolutions: FxHashMap::default(),
+            return_conversions: FxHashMap::default(),
+            stmt_frames: FxHashMap::default(),
+            switch_plans: Vec::new(),
+            scopes: vec![Scope {
+                symbols: FxHashMap::default(),
+                allocator_base: 0,
+                active_base: blank_final_count,
+            }],
+            active_vars,
+            blank_final_count,
+            blank_final_active,
+            control_stack: Vec::new(),
+            active_loops: Vec::new(),
+            flow,
+            bytecode_reachable: true,
+            frame_locals: Vec::with_capacity(1),
+            expr_facts,
+            next_slot: 0,
+            max_locals: 0,
+        }
+    }
+
     fn vacuous(&self) -> DaDuState {
-        let all = LocalBitSet::full(self.active_locals.len());
+        let all = LocalBitSet::full(self.active_vars.len());
         DaDuState {
             da: all.clone(),
             du: all,
@@ -410,14 +593,15 @@ impl<'a, 'm> MethodAnalyzer<'a, 'm> {
         self.scopes.push(Scope {
             symbols: FxHashMap::default(),
             allocator_base: self.next_slot,
-            active_base: self.active_locals.len(),
+            active_base: self.active_vars.len(),
         });
     }
 
     fn exit_scope(&mut self) {
         let scope = self.scopes.pop().expect("scope stack underflow");
-        assert!(!self.scopes.is_empty(), "cannot exit the method scope");
-        self.active_locals.truncate(scope.active_base);
+        assert!(!self.scopes.is_empty(), "cannot exit the root scope");
+        debug_assert!(scope.active_base >= self.blank_final_count);
+        self.active_vars.truncate(scope.active_base);
         self.flow.truncate_above(scope.active_base);
         self.next_slot = scope.allocator_base;
     }
@@ -442,10 +626,10 @@ impl<'a, 'm> MethodAnalyzer<'a, 'm> {
             Diagnostic::codegen(name.span, "method requires too many local slots")
         })?;
         let id = LocalId(self.locals.len());
-        let active = ActiveLocal(self.active_locals.len());
+        let active = ActiveIndex(self.active_vars.len());
         debug_assert!(
             !self.flow.da.contains(active) && !self.flow.du.contains(active),
-            "stale DA/DU bit at reused active local {active:?}"
+            "stale DA/DU bit at reused active index {active:?}"
         );
         let resolved = ResolvedLocal { id, active };
         self.locals.push(LocalInfo {
@@ -457,38 +641,90 @@ impl<'a, 'm> MethodAnalyzer<'a, 'm> {
             constant: None,
             init_conversion: None,
         });
-        self.active_locals.push(id);
+        self.active_vars.push(ActiveVar::Local(id));
         self.scopes
             .last_mut()
-            .expect("method scope is missing")
+            .expect("root scope is missing")
             .symbols
             .insert(name.text.clone(), resolved);
-        self.record_resolution(name, id);
+        self.record_var_resolution(name.span, ResolvedVar::Local(id));
         self.flow.du.insert(active);
         self.next_slot = next;
         self.max_locals = self.max_locals.max(next);
         Ok(resolved)
     }
 
-    fn resolve(&mut self, name: &Name) -> CompileResult<ResolvedLocal> {
-        let resolved = self
-            .scopes
+    fn lookup_local(&self, text: &str) -> Option<ResolvedLocal> {
+        self.scopes
             .iter()
             .rev()
-            .find_map(|scope| scope.symbols.get(&name.text).copied())
-            .ok_or_else(|| {
-                Diagnostic::semantic(name.span, format!("undeclared local `{}`", name.text))
-            })?;
-        self.record_resolution(name, resolved.id);
-        Ok(resolved)
+            .find_map(|scope| scope.symbols.get(text).copied())
     }
 
-    fn record_resolution(&mut self, name: &Name, id: LocalId) {
-        let previous = self.resolutions.insert(name.span, id);
+    fn lookup_static_field(&self, text: &str) -> Option<FieldId> {
+        self.class.field_by_name.get(text).copied()
+    }
+
+    fn is_variable_in_scope(&self, text: &str) -> bool {
+        self.lookup_local(text).is_some() || self.lookup_static_field(text).is_some()
+    }
+
+    fn record_var_resolution(&mut self, span: Span, var: ResolvedVar) {
+        let previous = self.resolutions.insert(span, var);
         assert!(
             previous.is_none(),
-            "name occurrence resolved more than once"
+            "name occurrence resolved more than once at {span:?}"
         );
+    }
+
+    fn check_unqualified_field_order(&self, id: FieldId, span: Span) -> CompileResult<()> {
+        if let AnalyzerMode::Clinit { current_order } = self.mode
+            && self.class.fields[id.index()].member_order >= current_order
+        {
+            return Err(Diagnostic::semantic(
+                span,
+                format!(
+                    "illegal forward reference to static field `{}`",
+                    self.class.fields[id.index()].name
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn read_name(&mut self, name: &Name) -> CompileResult<Type> {
+        if let Some(local) = self.lookup_local(&name.text) {
+            self.record_var_resolution(name.span, ResolvedVar::Local(local.id));
+            self.require_local_assigned(local, name.span)?;
+            return Ok(self.local_type(local.id));
+        }
+        if let Some(fid) = self.lookup_static_field(&name.text) {
+            self.check_unqualified_field_order(fid, name.span)?;
+            if let Some(active) = self.blank_final_active[fid.index()]
+                && !self.flow.da.contains(active)
+            {
+                return Err(Diagnostic::semantic(
+                    name.span,
+                    format!(
+                        "variable `{}` might not have been initialized",
+                        self.class.fields[fid.index()].name
+                    ),
+                ));
+            }
+            self.record_var_resolution(name.span, ResolvedVar::StaticField(fid));
+            return Ok(self.class.fields[fid.index()].ty.into());
+        }
+        Err(Diagnostic::semantic(
+            name.span,
+            format!("cannot find symbol `{}`", name.text),
+        ))
+    }
+
+    fn target_type(&self, target: ActiveTarget) -> Type {
+        match target {
+            ActiveTarget::Local(local) => self.local_type(local.id),
+            ActiveTarget::StaticField { id, .. } => self.class.fields[id.index()].ty.into(),
+        }
     }
 
     fn record_stmt_frames(&mut self, span: Span, frames: StmtFrames) {
@@ -503,21 +739,28 @@ impl<'a, 'm> MethodAnalyzer<'a, 'm> {
         self.locals[id.0].ty.clone()
     }
 
-    /// Build verifier locals from definite assignment and physical slot positions.
-    /// Unassigned interior slots become `Top`; trailing `Top` entries are omitted.
-    /// A category-2 local advances two slots but contributes one verifier entry.
+    /// Build verifier locals from definite assignment and physical slot positions,
+    /// ignoring `BlankStaticField` bits. Unassigned interior slots become `Top`;
+    /// trailing `Top` entries are omitted. A category-2 local advances two slots
+    /// but contributes one verifier entry.
     fn build_frame_locals_for(&self, da: &LocalBitSet) -> Vec<FrameLocal> {
         let last_assigned_slot = da
             .iter()
-            .map(|active| {
-                let local = &self.locals[self.active_locals[active.0].0];
-                usize::from(local.slot) + usize::from(local.ty.width())
+            .filter_map(|active| match self.active_vars[active.0] {
+                ActiveVar::BlankStaticField(_) => None,
+                ActiveVar::Local(id) => {
+                    let local = &self.locals[id.0];
+                    Some(usize::from(local.slot) + usize::from(local.ty.width()))
+                }
             })
             .max()
             .unwrap_or(0);
         let mut starts: Vec<Option<FrameLocal>> = vec![None; last_assigned_slot];
         for active in da.iter() {
-            let local = &self.locals[self.active_locals[active.0].0];
+            let ActiveVar::Local(id) = self.active_vars[active.0] else {
+                continue;
+            };
+            let local = &self.locals[id.0];
             let previous = starts[usize::from(local.slot)].replace(frame_local(&local.ty));
             assert!(
                 previous.is_none(),
@@ -617,17 +860,57 @@ impl<'a, 'm> MethodAnalyzer<'a, 'm> {
         }
     }
 
-    fn mark_assigned(&mut self, local: ResolvedLocal) {
+    fn mark_local_assigned(&mut self, local: ResolvedLocal) {
         if self.flow.da.insert(local.active) {
             self.flow.frame_locals = None;
         }
         self.flow.du.remove(local.active);
     }
 
-    fn record_blank_final_assign(&mut self, local: ResolvedLocal, span: Span) {
-        if self.locals[local.id.0].finality != Finality::BlankFinal {
-            return;
+    fn mark_blank_field_assigned(&mut self, active: ActiveIndex) {
+        debug_assert!(active.0 < self.blank_final_count);
+        self.flow.da.insert(active);
+        self.flow.du.remove(active);
+    }
+
+    fn mark_target_assigned(&mut self, target: ActiveTarget) {
+        match target {
+            ActiveTarget::Local(local) => self.mark_local_assigned(local),
+            ActiveTarget::StaticField {
+                id,
+                qualified: false,
+            } => {
+                if let Some(active) = self.blank_final_active[id.index()] {
+                    self.mark_blank_field_assigned(active);
+                }
+            }
+            ActiveTarget::StaticField {
+                qualified: true, ..
+            } => {}
         }
+    }
+
+    fn record_blank_final_assign(&mut self, target: ActiveTarget, span: Span) {
+        let active = match target {
+            ActiveTarget::Local(local) => {
+                if self.locals[local.id.0].finality != Finality::BlankFinal {
+                    return;
+                }
+                local.active
+            }
+            ActiveTarget::StaticField {
+                id,
+                qualified: false,
+            } => {
+                let Some(active) = self.blank_final_active[id.index()] else {
+                    return;
+                };
+                active
+            }
+            ActiveTarget::StaticField {
+                qualified: true, ..
+            } => return,
+        };
         let Some(&loop_idx) = self.active_loops.last() else {
             return;
         };
@@ -640,23 +923,44 @@ impl<'a, 'm> MethodAnalyzer<'a, 'm> {
             unreachable!()
         };
         debug_assert_eq!(dep, loop_state.entry_dep);
-        loop_state.record_blank_final_assign(local.active, span);
+        loop_state.record_blank_final_assign(active, span);
     }
 
-    fn require_not_nonblank_final(&self, local: ResolvedLocal, span: Span) -> CompileResult<()> {
-        if self.locals[local.id.0].finality == Finality::NonBlankFinal {
-            return Err(Diagnostic::semantic(
-                span,
-                format!(
-                    "cannot assign a value to final variable `{}`",
-                    self.locals[local.id.0].name
-                ),
-            ));
+    fn require_target_writable(&self, target: ActiveTarget, span: Span) -> CompileResult<()> {
+        match target {
+            ActiveTarget::Local(local) => {
+                if self.locals[local.id.0].finality == Finality::NonBlankFinal {
+                    return Err(Diagnostic::semantic(
+                        span,
+                        format!(
+                            "cannot assign a value to final variable `{}`",
+                            self.locals[local.id.0].name
+                        ),
+                    ));
+                }
+                Ok(())
+            }
+            ActiveTarget::StaticField { id, qualified } => {
+                let field = &self.class.fields[id.index()];
+                let forbidden = match field.finality {
+                    Finality::Mutable => false,
+                    Finality::NonBlankFinal => true,
+                    Finality::BlankFinal => {
+                        qualified || matches!(self.mode, AnalyzerMode::Method { .. })
+                    }
+                };
+                if forbidden {
+                    return Err(Diagnostic::semantic(
+                        span,
+                        format!("cannot assign a value to final variable `{}`", field.name),
+                    ));
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
 
-    fn require_assigned(&self, local: ResolvedLocal, span: Span) -> CompileResult<()> {
+    fn require_local_assigned(&self, local: ResolvedLocal, span: Span) -> CompileResult<()> {
         if !self.flow.da.contains(local.active) {
             return Err(Diagnostic::semantic(
                 span,
@@ -669,29 +973,73 @@ impl<'a, 'm> MethodAnalyzer<'a, 'm> {
         Ok(())
     }
 
-    fn require_blank_final_unassigned(
-        &self,
-        local: ResolvedLocal,
-        span: Span,
-    ) -> CompileResult<()> {
-        if self.locals[local.id.0].finality == Finality::BlankFinal
-            && !self.flow.du.contains(local.active)
-        {
-            return Err(Diagnostic::semantic(
-                span,
-                format!(
-                    "variable `{}` might already have been assigned",
-                    self.locals[local.id.0].name
-                ),
-            ));
+    fn require_target_assigned(&self, target: ActiveTarget, span: Span) -> CompileResult<()> {
+        match target {
+            ActiveTarget::Local(local) => self.require_local_assigned(local, span),
+            ActiveTarget::StaticField {
+                id,
+                qualified: false,
+            } => {
+                if let Some(active) = self.blank_final_active[id.index()]
+                    && !self.flow.da.contains(active)
+                {
+                    return Err(Diagnostic::semantic(
+                        span,
+                        format!(
+                            "variable `{}` might not have been initialized",
+                            self.class.fields[id.index()].name
+                        ),
+                    ));
+                }
+                Ok(())
+            }
+            ActiveTarget::StaticField {
+                qualified: true, ..
+            } => Ok(()),
         }
-        Ok(())
     }
 
-    fn read_local(&mut self, name: &Name) -> CompileResult<(ResolvedLocal, Type)> {
-        let local = self.resolve(name)?;
-        self.require_assigned(local, name.span)?;
-        Ok((local, self.local_type(local.id)))
+    fn require_target_blank_final_unassigned(
+        &self,
+        target: ActiveTarget,
+        span: Span,
+    ) -> CompileResult<()> {
+        match target {
+            ActiveTarget::Local(local) => {
+                if self.locals[local.id.0].finality == Finality::BlankFinal
+                    && !self.flow.du.contains(local.active)
+                {
+                    return Err(Diagnostic::semantic(
+                        span,
+                        format!(
+                            "variable `{}` might already have been assigned",
+                            self.locals[local.id.0].name
+                        ),
+                    ));
+                }
+                Ok(())
+            }
+            ActiveTarget::StaticField {
+                id,
+                qualified: false,
+            } => {
+                if let Some(active) = self.blank_final_active[id.index()]
+                    && !self.flow.du.contains(active)
+                {
+                    return Err(Diagnostic::semantic(
+                        span,
+                        format!(
+                            "variable `{}` might already have been assigned",
+                            self.class.fields[id.index()].name
+                        ),
+                    ));
+                }
+                Ok(())
+            }
+            ActiveTarget::StaticField {
+                qualified: true, ..
+            } => Ok(()),
+        }
     }
 
     fn validate_local_decl(&mut self, decl: &LocalDecl, exprs: &ExprArena) -> CompileResult<()> {
@@ -715,7 +1063,7 @@ impl<'a, 'm> MethodAnalyzer<'a, 'm> {
                 };
                 self.locals[local.id.0].init_conversion = Some(conversion);
                 self.locals[local.id.0].constant = constant;
-                self.mark_assigned(local);
+                self.mark_local_assigned(local);
             }
         }
         Ok(())
@@ -729,7 +1077,7 @@ impl<'a, 'm> MethodAnalyzer<'a, 'm> {
     ) -> CompileResult<()> {
         match &exprs[expr] {
             ExprKind::Call { target, args } => {
-                let _ = self.validate_call(expr, *target, args, span, exprs)?;
+                let _ = self.validate_call(expr, *target, args, span, exprs, false)?;
                 Ok(())
             }
             ExprKind::Assign { .. } | ExprKind::CompoundAssign { .. } | ExprKind::Update { .. } => {
@@ -836,13 +1184,13 @@ impl<'a, 'm> MethodAnalyzer<'a, 'm> {
         let propagate_to_parent = loop_state.entry_dep < d;
         for (active, span) in loop_state.blank_final_assigns {
             if !close.du_back_edge.contains(active) {
-                let local_id = self.active_locals[active.0];
+                let var_name = match self.active_vars[active.0] {
+                    ActiveVar::BlankStaticField(fid) => &self.class.fields[fid.index()].name,
+                    ActiveVar::Local(local_id) => &self.locals[local_id.0].name,
+                };
                 return Err(Diagnostic::semantic(
                     span,
-                    format!(
-                        "variable `{}` might be assigned in loop",
-                        self.locals[local_id.0].name
-                    ),
+                    format!("variable `{var_name}` might be assigned in loop"),
                 ));
             }
             if propagate_to_parent && let Some(&parent_idx) = self.active_loops.last() {
@@ -968,6 +1316,50 @@ impl<'a, 'm> MethodAnalyzer<'a, 'm> {
                 self.validate_stmt_expr(*expr, stmt.span, exprs)?;
                 Ok(true)
             }
+            StmtKind::Return { expr } => {
+                match &self.mode {
+                    AnalyzerMode::Clinit { .. } => {
+                        return Err(Diagnostic::semantic(stmt.span, "return outside method"));
+                    }
+                    AnalyzerMode::Method { return_type } => {
+                        let return_type = return_type.clone();
+                        match (return_type.is_void(), expr) {
+                            (true, None) => {}
+                            (true, Some(_)) => {
+                                return Err(Diagnostic::semantic(
+                                    stmt.span,
+                                    "cannot return a value from a void method",
+                                ));
+                            }
+                            (false, None) => {
+                                return Err(Diagnostic::semantic(
+                                    stmt.span,
+                                    "missing return value",
+                                ));
+                            }
+                            (false, Some(expr_id)) => {
+                                let source =
+                                    self.validate_expr_value(*expr_id, stmt.span, exprs)?;
+                                let conv = self.require_assignable(
+                                    &return_type,
+                                    &source,
+                                    *expr_id,
+                                    stmt.span,
+                                )?;
+                                let previous = self.return_conversions.insert(stmt.span, conv);
+                                assert!(
+                                    previous.is_none(),
+                                    "duplicate return conversion at {:?}",
+                                    stmt.span
+                                );
+                            }
+                        }
+                    }
+                }
+                self.flow = self.vacuous();
+                self.bytecode_reachable = false;
+                Ok(false)
+            }
             StmtKind::If {
                 cond,
                 then_branch,
@@ -1018,7 +1410,7 @@ impl<'a, 'm> MethodAnalyzer<'a, 'm> {
                 }
                 let incoming_reachable = self.bytecode_reachable;
                 let pre_label = self.flow.clone();
-                let active_base = self.active_locals.len();
+                let active_base = self.active_vars.len();
                 self.control_stack.push(ControlTarget {
                     kind: ControlTargetKind::Labeled {
                         name: label.text.as_str(),
@@ -1132,7 +1524,7 @@ impl<'a, 'm> MethodAnalyzer<'a, 'm> {
             }
             StmtKind::While { cond, body } => {
                 let incoming_reachable = self.bytecode_reachable;
-                let active_base = self.active_locals.len();
+                let active_base = self.active_vars.len();
                 let entry_state = self.push_loop(immediate_label, active_base, active_base);
 
                 let (cond_ty, cond_bool) = self.validate_expr(*cond, stmt.span, exprs, true)?;
@@ -1176,7 +1568,7 @@ impl<'a, 'm> MethodAnalyzer<'a, 'm> {
             }
             StmtKind::For(for_stmt) => {
                 let incoming_reachable = self.bytecode_reachable;
-                let break_active_base = self.active_locals.len();
+                let break_active_base = self.active_vars.len();
                 self.enter_scope();
                 match &for_stmt.init {
                     ForInit::None => {}
@@ -1187,7 +1579,7 @@ impl<'a, 'm> MethodAnalyzer<'a, 'm> {
                         }
                     }
                 }
-                let continue_active_base = self.active_locals.len();
+                let continue_active_base = self.active_vars.len();
                 let entry_state =
                     self.push_loop(immediate_label, break_active_base, continue_active_base);
 
@@ -1261,7 +1653,7 @@ impl<'a, 'm> MethodAnalyzer<'a, 'm> {
             }
             StmtKind::Do { body, cond, .. } => {
                 let incoming_reachable = self.bytecode_reachable;
-                let active_base = self.active_locals.len();
+                let active_base = self.active_vars.len();
                 let entry_state = self.push_loop(immediate_label, active_base, active_base);
 
                 let body_completes = self.validate_stmt(body, exprs, true)?;
@@ -1317,6 +1709,40 @@ impl<'a, 'm> MethodAnalyzer<'a, 'm> {
                         "String switch is unsupported",
                     ));
                 }
+                if selector_ty.is_string_array() {
+                    let mut default_count = 0usize;
+                    for group in groups {
+                        for label in &group.labels {
+                            match label {
+                                SwitchLabel::Case { span, .. } => {
+                                    return Err(Diagnostic::semantic(
+                                        *span,
+                                        "incompatible switch case label for String[] selector",
+                                    ));
+                                }
+                                SwitchLabel::Default { span } => {
+                                    default_count += 1;
+                                    if default_count > 1 {
+                                        return Err(Diagnostic::semantic(
+                                            *span,
+                                            "duplicate default label",
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if default_count == 0 {
+                        return Err(Diagnostic::semantic(
+                            stmt.span,
+                            "the switch statement does not cover all possible input values",
+                        ));
+                    }
+                    return Err(Diagnostic::unsupported_semantic(
+                        stmt.span,
+                        "reference-type switch is unsupported",
+                    ));
+                }
                 let Some(selector_prim) = selector_ty.as_primitive().filter(|p| {
                     matches!(
                         p,
@@ -1334,7 +1760,7 @@ impl<'a, 'm> MethodAnalyzer<'a, 'm> {
 
                 let entry_frame = incoming_reachable.then(|| self.materialize_frame_locals());
                 let after_selector = self.flow.clone();
-                let before_switch_active_base = self.active_locals.len();
+                let before_switch_active_base = self.active_vars.len();
 
                 self.enter_scope();
                 self.control_stack.push(ControlTarget {
@@ -1406,11 +1832,11 @@ impl<'a, 'm> MethodAnalyzer<'a, 'm> {
                         }
                     }
 
-                    debug_assert!(self.active_locals.len() >= direct_entry_du_end);
-                    for i in direct_entry_du_end..self.active_locals.len() {
-                        direct_entry.du.insert(ActiveLocal(i));
+                    debug_assert!(self.active_vars.len() >= direct_entry_du_end);
+                    for i in direct_entry_du_end..self.active_vars.len() {
+                        direct_entry.du.insert(ActiveIndex(i));
                     }
-                    direct_entry_du_end = self.active_locals.len();
+                    direct_entry_du_end = self.active_vars.len();
                     self.flow = intersect(fallthrough, &direct_entry, Some(&after_selector));
                     self.bytecode_reachable = incoming_reachable;
 
@@ -1469,15 +1895,29 @@ impl<'a, 'm> MethodAnalyzer<'a, 'm> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ActiveLocal, LocalBitSet, MethodAnalyzer};
+    use super::{ActiveIndex, LocalBitSet, MethodAnalyzer};
     use crate::ast::{Name, PrimitiveType, Type};
-    use crate::sema::{ExprFacts, Finality, FrameLocal};
+    use crate::fxhash::FxHashMap;
+    use crate::sema::{ClassContext, ExprFacts, Finality, FrameLocal};
     use crate::span::Span;
+
+    fn empty_class_ctx<'a>(
+        field_by_name: &'a FxHashMap<&'a str, super::FieldId>,
+        methods_by_name: &'a FxHashMap<&'a str, Vec<crate::sema::MethodId>>,
+    ) -> ClassContext<'a> {
+        ClassContext {
+            class_name: "Test",
+            fields: &[],
+            field_by_name,
+            method_headers: &[],
+            methods_by_name,
+        }
+    }
 
     fn bitset(ids: &[usize]) -> LocalBitSet {
         let mut set = LocalBitSet::default();
         for &id in ids {
-            set.insert(ActiveLocal(id));
+            set.insert(ActiveIndex(id));
         }
         set
     }
@@ -1485,30 +1925,30 @@ mod tests {
     #[test]
     fn local_bitset_tracks_multi_word_trimming_truncation_and_subsets() {
         let mut set = LocalBitSet::default();
-        assert!(!set.contains(ActiveLocal(0)));
-        assert!(!set.remove(ActiveLocal(500)));
+        assert!(!set.contains(ActiveIndex(0)));
+        assert!(!set.remove(ActiveIndex(500)));
 
         let ordered = [0usize, 63, 64, 65, 127, 128, 500];
         for &id in ordered.iter().rev() {
-            assert!(set.insert(ActiveLocal(id)));
-            assert!(!set.insert(ActiveLocal(id)));
-            assert!(set.contains(ActiveLocal(id)));
+            assert!(set.insert(ActiveIndex(id)));
+            assert!(!set.insert(ActiveIndex(id)));
+            assert!(set.contains(ActiveIndex(id)));
         }
-        assert!(!set.contains(ActiveLocal(1)));
-        assert!(!set.contains(ActiveLocal(62)));
-        assert!(!set.contains(ActiveLocal(499)));
-        assert!(!set.contains(ActiveLocal(501)));
+        assert!(!set.contains(ActiveIndex(1)));
+        assert!(!set.contains(ActiveIndex(62)));
+        assert!(!set.contains(ActiveIndex(499)));
+        assert!(!set.contains(ActiveIndex(501)));
         let collected: Vec<usize> = set.iter().map(|id| id.0).collect();
         assert_eq!(collected, ordered);
 
         let mut high = bitset(&[0, 500]);
         assert_eq!(high.words.len(), 8);
-        assert!(!high.remove(ActiveLocal(501)));
-        assert!(high.remove(ActiveLocal(500)));
-        assert!(!high.remove(ActiveLocal(500)));
+        assert!(!high.remove(ActiveIndex(501)));
+        assert!(high.remove(ActiveIndex(500)));
+        assert!(!high.remove(ActiveIndex(500)));
         assert_eq!(high.words.len(), 1);
         assert_eq!(high, bitset(&[0]));
-        assert!(!high.remove(ActiveLocal(500)));
+        assert!(!high.remove(ActiveIndex(500)));
 
         let mut trimmed = bitset(&[0, 500]);
         trimmed.intersect_with(&bitset(&[0, 499]));
@@ -1516,17 +1956,16 @@ mod tests {
         assert_eq!(trimmed, bitset(&[0]));
 
         let mut keep_high = bitset(&[0, 500, 501]);
-        assert!(keep_high.remove(ActiveLocal(500)));
-        assert!(!keep_high.contains(ActiveLocal(500)));
-        assert!(keep_high.contains(ActiveLocal(501)));
+        assert!(keep_high.remove(ActiveIndex(500)));
+        assert!(!keep_high.contains(ActiveIndex(500)));
+        assert!(keep_high.contains(ActiveIndex(501)));
         assert_eq!(keep_high.words.len(), 8);
 
         let mut single_high = bitset(&[64]);
-        assert!(single_high.remove(ActiveLocal(64)));
+        assert!(single_high.remove(ActiveIndex(64)));
         assert!(single_high.words.is_empty());
         assert_eq!(single_high, LocalBitSet::default());
 
-        // `full` and `truncate_above` handle empty, exact word boundaries, and interior bits.
         assert!(LocalBitSet::full(0).words.is_empty());
         assert_eq!(LocalBitSet::full(1), bitset(&[0]));
         assert_eq!(LocalBitSet::full(64).words, vec![u64::MAX]);
@@ -1544,8 +1983,6 @@ mod tests {
         assert!(trunc.truncate_above(0));
         assert!(trunc.words.is_empty());
 
-        // Multi-word interior-boundary truncation clears bits in higher words even when the
-        // boundary word itself has no bits above `len`.
         let mut upper = bitset(&[0, 64]);
         assert!(upper.truncate_above(1));
         assert_eq!(upper, bitset(&[0]));
@@ -1584,8 +2021,11 @@ mod tests {
 
     #[test]
     fn exit_scope_invalidates_cached_frame_locals_only_when_assigned_locals_leave() {
+        let fields = FxHashMap::default();
+        let methods = FxHashMap::default();
+        let ctx = empty_class_ctx(&fields, &methods);
         let mut expr_facts = ExprFacts::new(0);
-        let mut analyzer = MethodAnalyzer::new(&mut expr_facts);
+        let mut analyzer = MethodAnalyzer::new_method(&ctx, Type::Void, &mut expr_facts);
         let name = |text: &str, start: usize| Name {
             text: text.into(),
             span: Span::new(start, start + text.len()),
@@ -1594,11 +2034,9 @@ mod tests {
         let args_local = analyzer
             .declare(&name("args", 0), Type::string_array(), Finality::Mutable)
             .unwrap();
-        analyzer.mark_assigned(args_local);
+        analyzer.mark_local_assigned(args_local);
         let entry_id = analyzer.materialize_frame_locals();
 
-        // Exiting a scope with only an unassigned local keeps flow.frame_locals cached
-        // while truncating active_locals and flow.du.
         analyzer.enter_scope();
         let u = analyzer
             .declare(
@@ -1607,17 +2045,15 @@ mod tests {
                 Finality::BlankFinal,
             )
             .unwrap();
-        assert_eq!(analyzer.active_locals.len(), 2);
+        assert_eq!(analyzer.active_vars.len(), 2);
         assert!(analyzer.flow.du.contains(u.active));
         assert!(!analyzer.flow.da.contains(u.active));
         analyzer.exit_scope();
-        assert_eq!(analyzer.active_locals.len(), 1);
+        assert_eq!(analyzer.active_vars.len(), 1);
         assert!(!analyzer.flow.da.contains(u.active));
         assert!(!analyzer.flow.du.contains(u.active));
         assert_eq!(analyzer.flow.frame_locals, Some(entry_id));
 
-        // Exiting a scope with mixed assigned and unassigned locals clears every active bit
-        // across active_locals, flow.da, and flow.du and invalidates the cache.
         analyzer.enter_scope();
         let v1 = analyzer
             .declare(&name("v1", 7), PrimitiveType::Int.into(), Finality::Mutable)
@@ -1636,8 +2072,8 @@ mod tests {
                 Finality::BlankFinal,
             )
             .unwrap();
-        analyzer.mark_assigned(v1);
-        analyzer.mark_assigned(v3);
+        analyzer.mark_local_assigned(v1);
+        analyzer.mark_local_assigned(v3);
         let with_inner = analyzer.materialize_frame_locals();
         assert_eq!(
             analyzer.frame_locals[with_inner.index()],
@@ -1649,7 +2085,7 @@ mod tests {
             ]
         );
         analyzer.exit_scope();
-        assert_eq!(analyzer.active_locals.len(), 1);
+        assert_eq!(analyzer.active_vars.len(), 1);
         for local in [v1, v2, v3] {
             assert!(!analyzer.flow.da.contains(local.active));
             assert!(!analyzer.flow.du.contains(local.active));
@@ -1661,8 +2097,6 @@ mod tests {
             vec![FrameLocal::Object("[Ljava/lang/String;".into())]
         );
 
-        // Exiting a multi-word scope whose only assigned local sits in a higher word
-        // (active index 64 with active_base == 1) still invalidates flow.frame_locals.
         analyzer.enter_scope();
         for i in 0..63usize {
             let text = format!("u{i}");
@@ -1685,20 +2119,23 @@ mod tests {
                 Finality::Mutable,
             )
             .unwrap();
-        assert_eq!(high.active, ActiveLocal(64));
-        analyzer.mark_assigned(high);
+        assert_eq!(high.active, ActiveIndex(64));
+        analyzer.mark_local_assigned(high);
         let _ = analyzer.materialize_frame_locals();
         assert!(analyzer.flow.frame_locals.is_some());
         analyzer.exit_scope();
         assert!(analyzer.flow.frame_locals.is_none());
-        assert_eq!(analyzer.active_locals.len(), 1);
+        assert_eq!(analyzer.active_vars.len(), 1);
         assert!(!analyzer.flow.da.contains(high.active));
     }
 
     #[test]
     fn sequential_sibling_scopes_keep_local_bitsets_bounded_to_active_depth() {
+        let fields = FxHashMap::default();
+        let methods = FxHashMap::default();
+        let ctx = empty_class_ctx(&fields, &methods);
         let mut expr_facts = ExprFacts::new(0);
-        let mut analyzer = MethodAnalyzer::new(&mut expr_facts);
+        let mut analyzer = MethodAnalyzer::new_method(&ctx, Type::Void, &mut expr_facts);
         let args = analyzer
             .declare(
                 &Name {
@@ -1709,7 +2146,7 @@ mod tests {
                 Finality::Mutable,
             )
             .unwrap();
-        analyzer.mark_assigned(args);
+        analyzer.mark_local_assigned(args);
 
         for i in 0..1_000usize {
             analyzer.enter_scope();
@@ -1724,19 +2161,19 @@ mod tests {
                     Finality::Mutable,
                 )
                 .unwrap();
-            assert_eq!(local.active, ActiveLocal(1));
-            assert_eq!(analyzer.active_locals.len(), 2);
+            assert_eq!(local.active, ActiveIndex(1));
+            assert_eq!(analyzer.active_vars.len(), 2);
             assert!(analyzer.flow.da.words.len() <= 1);
             assert!(analyzer.flow.du.words.len() <= 1);
             if i % 2 == 0 {
-                analyzer.mark_assigned(local);
+                analyzer.mark_local_assigned(local);
                 assert!(analyzer.flow.da.words.len() <= 1);
             }
             let vac = analyzer.vacuous();
             assert_eq!(vac.da.words.len(), 1);
             assert_eq!(vac.du.words.len(), 1);
             analyzer.exit_scope();
-            assert_eq!(analyzer.active_locals.len(), 1);
+            assert_eq!(analyzer.active_vars.len(), 1);
             assert!(analyzer.flow.da.words.len() <= 1);
             assert!(analyzer.flow.du.words.len() <= 1);
         }

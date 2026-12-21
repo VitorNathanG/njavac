@@ -13,8 +13,8 @@ mod writer;
 
 pub use error::{AttributeKind, ClassfileError, TableKind};
 pub use model::{
-    Attribute, ClassFile, CodeAttribute, LocalsId, Method, StackFrame, StackMapTable,
-    VerificationType,
+    Attribute, ClassFile, CodeAttribute, ConstantValueEntry, Field, LocalsId, Method, StackFrame,
+    StackMapTable, VerificationType,
 };
 pub use pool::ConstantPool;
 

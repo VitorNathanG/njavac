@@ -2,16 +2,29 @@ mod body;
 mod condition;
 mod emit;
 
-use crate::ast::{ExprArena, Method, Type};
+use crate::ast::{
+    ClassMember, CompilationUnit, ExprArena, MethodBody, MethodDecl, Type, Visibility,
+};
 use crate::classfile::{CodeAttribute, ConstantPool, Method as CfMethod};
 use crate::diagnostic::CompileResult;
-use crate::sema::{Analysis, FrameLocalsId, InvocationKind, MethodInfo, ResolvedInvocation};
+use crate::sema::{
+    Analysis, FrameLocalsId, InvocationKind, MethodHeader, MethodInfo, ResolvedInvocation,
+};
 use crate::span::Span;
 
 use super::CodegenError;
 use super::assembler::Emitter;
 use super::instruction::*;
 use super::stack::StackValue;
+
+pub(super) fn visibility_flags(visibility: Visibility) -> u16 {
+    match visibility {
+        Visibility::Public => 0x0001,
+        Visibility::Private => 0x0002,
+        Visibility::Protected => 0x0004,
+        Visibility::PackagePrivate => 0x0000,
+    }
+}
 
 /// The implicit default constructor: `aload_0; invokespecial super.<init>; return`.
 pub(super) fn gen_init(
@@ -39,11 +52,16 @@ fn gen_init_inner(
         invocation.member(),
         invocation.descriptor(),
     )?;
+    let params = invocation
+        .parameter_types()
+        .iter()
+        .map(stack_value)
+        .collect();
     emitter.emit(Emission::invoke(
         invocation_opcode(invocation.kind()),
         init_ref,
-        StackValue::UninitializedThis,
-        invocation.parameter_types().next().map(stack_value),
+        Some(StackValue::UninitializedThis),
+        params,
         stack_value_or_void(invocation.return_type()),
     ))?;
     emitter.emit(Instruction::Simple(RETURN))?;
@@ -67,6 +85,7 @@ fn invocation_opcode(kind: InvocationKind) -> u8 {
     match kind {
         InvocationKind::Virtual => INVOKEVIRTUAL,
         InvocationKind::Special => INVOKESPECIAL,
+        InvocationKind::Static => INVOKESTATIC,
     }
 }
 
@@ -78,16 +97,25 @@ fn stack_value_or_void(ty: &Type) -> Option<StackValue> {
     StackValue::from_type(ty)
 }
 
-/// Emit one method body.
+/// Emit one static method body.
 pub(super) fn gen_method(
     cp: &mut ConstantPool,
-    method: &Method,
+    class_name: &str,
+    method: &MethodDecl,
+    header: &MethodHeader,
     analysis: &Analysis,
     info: &MethodInfo,
     exprs: &ExprArena,
 ) -> CompileResult<CfMethod> {
+    let MethodBody::Block {
+        stmts, close_line, ..
+    } = &method.body
+    else {
+        unreachable!("non-block method reached codegen");
+    };
     let mut g = Gen {
         cp,
+        class_name,
         analysis,
         info,
         exprs,
@@ -96,27 +124,40 @@ pub(super) fn gen_method(
         codegen_reachable: true,
     };
 
-    for stmt in &method.body {
+    for stmt in stmts {
         g.gen_stmt(stmt)?;
     }
     debug_assert!(g.control_stack.is_empty());
 
-    // Emit the trailing `return` mapped to the closing brace only when method
-    // fallthrough is bytecode-reachable; diverging bodies omit unreachable tails.
-    if g.codegen_reachable {
-        g.mark_line(method.close_line);
-        g.emit_op(RETURN)
-            .map_err(|err| err.into_diagnostic(method.name_span))?;
+    if header.return_type.is_void() {
+        // Emit the trailing `return` mapped to the closing brace only when method
+        // fallthrough is bytecode-reachable; diverging bodies omit unreachable tails.
+        if g.codegen_reachable {
+            g.mark_line(*close_line);
+            g.emit_op(RETURN)
+                .map_err(|err| err.into_diagnostic(method.name.span))?;
+        }
+    } else {
+        assert!(
+            !g.codegen_reachable,
+            "non-void method `{}` reached end of bytecode without returning",
+            header.name
+        );
     }
+
     let assembled = g
         .emitter
         .finish(info.frame_locals_table(), info.entry_frame_locals_id())
-        .map_err(|err| CodegenError::from(err).into_diagnostic(method.name_span))?;
+        .map_err(|err| CodegenError::from(err).into_diagnostic(method.name.span))?;
+
+    let access_flags = visibility_flags(header.visibility)
+        | 0x0008 // ACC_STATIC
+        | if header.is_final { 0x0010 } else { 0 };
 
     Ok(CfMethod::with_code(
-        0x0009, // ACC_PUBLIC | ACC_STATIC
-        method.name.clone(),
-        descriptor_of(method),
+        access_flags,
+        header.name.clone(),
+        header.descriptor.clone(),
         CodeAttribute::new(
             assembled.max_stack,
             info.max_locals,
@@ -127,15 +168,94 @@ pub(super) fn gen_method(
     ))
 }
 
-/// Build the JVM method descriptor from the parsed signature.
-fn descriptor_of(method: &Method) -> String {
-    let mut d = String::from("(");
-    for parameter in &method.params {
-        parameter.ty.write_descriptor(&mut d);
+/// Synthesize `<clinit>()V` in exact textual member order, omitting `<clinit>`
+/// completely if no runtime initializer or `static {}` block emits instructions.
+pub(super) fn gen_clinit(
+    cp: &mut ConstantPool,
+    unit: &CompilationUnit,
+    analysis: &Analysis,
+    info: &MethodInfo,
+) -> CompileResult<Option<CfMethod>> {
+    let mut g = Gen {
+        cp,
+        class_name: &unit.class.name,
+        analysis,
+        info,
+        exprs: &unit.exprs,
+        emitter: Emitter::new(),
+        control_stack: Vec::new(),
+        codegen_reachable: true,
+    };
+
+    let mut field_idx = 0usize;
+    let mut last_contributing_line: Option<u32> = None;
+
+    for member in &unit.class.members {
+        match member {
+            ClassMember::Field(field_decl) => {
+                for decl in &field_decl.declarators {
+                    let field_info = &analysis.fields[field_idx];
+                    field_idx += 1;
+                    if let Some(init) = decl.init
+                        && field_info.constant_value().is_none()
+                        && g.codegen_reachable
+                    {
+                        g.emitter.assert_stack_empty();
+                        let before = g.emitter.instruction_count();
+                        g.mark_line(decl.line);
+                        let conv = field_info.init_conversion();
+                        assert_eq!(conv.target(), field_info.ty);
+                        g.gen_converted_operand(init, conv)
+                            .and_then(|()| g.emit_put_static(field_info.id))
+                            .map_err(|err| err.into_diagnostic(decl.span))?;
+                        if g.emitter.instruction_count() > before {
+                            last_contributing_line = Some(decl.line);
+                        }
+                    }
+                }
+            }
+            ClassMember::StaticInit(block) => {
+                let before = g.emitter.instruction_count();
+                for stmt in &block.body {
+                    g.gen_stmt(stmt)?;
+                }
+                if g.emitter.instruction_count() > before {
+                    last_contributing_line = Some(block.close_line);
+                }
+            }
+            ClassMember::Method(_) => {}
+        }
     }
-    d.push(')');
-    method.return_type.write_descriptor(&mut d);
-    d
+    assert_eq!(field_idx, analysis.fields.len());
+    debug_assert!(g.control_stack.is_empty());
+
+    if g.emitter.instruction_count() == 0 {
+        return Ok(None);
+    }
+
+    if g.codegen_reachable {
+        g.mark_line(last_contributing_line.expect("non-empty clinit has no contributing line"));
+        g.emit_op(RETURN)
+            .map_err(|err| err.into_diagnostic(unit.class.name_span))?;
+    }
+
+    let assembled = g
+        .emitter
+        .finish(info.frame_locals_table(), info.entry_frame_locals_id())
+        .map_err(|err| CodegenError::from(err).into_diagnostic(unit.class.name_span))?;
+
+    Ok(Some(CfMethod::with_code(
+        0x0008, // ACC_STATIC
+        "<clinit>",
+        "()V",
+        CodeAttribute::new(
+            assembled.max_stack,
+            info.max_locals,
+            assembled.code,
+            assembled.line_numbers,
+            assembled.stack_map,
+        ),
+    )))
 }
 
 enum ContinueTarget {
@@ -164,6 +284,7 @@ enum ControlLabels<'m> {
 /// `FrameLocalsId` snapshots from `Analysis` and `MethodInfo`.
 struct Gen<'a, 'm> {
     cp: &'a mut ConstantPool,
+    class_name: &'a str,
     analysis: &'a Analysis,
     info: &'a MethodInfo,
     exprs: &'a ExprArena,

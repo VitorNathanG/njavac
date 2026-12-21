@@ -4,11 +4,13 @@ description: Post-implementation adversarial audit for njavac (semantics/verific
 ---
 # Adversarial Compiler Audit (`adversarial-audit`)
 
-The coordinator assigns each track to a fresh independent read-only reviewer in parallel. Each reviewer saves the required verdict and all findings, then returns the report path and executive summary.
+The coordinator assigns each track to a fresh independent read-only reviewer in parallel, supplying the exact diff, touched file list, and verification output so each auditor inspects only its bounded slice instead of re-reading unrelated subsystems. Each reviewer saves the required verdict and all findings, then returns the report path and executive summary.
 
-Never audit in the context that authored the code. For non-trivial changes, launch all tracks together. After fixes, start a new round with fresh reviewers.
+Never audit in the context that authored the code. For non-trivial changes, launch all tracks together. After targeted fixes, re-run fresh reviewers only for the tracks whose owned files or cross-cutting invariants changed (preserving prior `PASS` verdicts on untouched tracks; re-run `goalkeeper` and `critical-reviewer` whenever production code or tests change materially).
 
 Never label an audit "final", "last check", or "quick", never mention pass counts or urgency, and instruct each auditor to assume defects still exist.
+
+For out-of-subset future Java 25 syntax or semantics, verify fail-closed refusal via any deterministic structured `Diagnostic`; do not reject solely to introduce speculative mini-parsers splitting `NJP0001`/`NJS0001` from `NJP1001`/`NJS1001` unless an explicitly contracted refusal or an in-scope valid program is mishandled.
 
 ## Pre-Flight
 Before review, the implementer runs `repo-gate` checks (`make test` and `make ci`) and supplies the diff, exact commands, and measured results to the reviewers. Include `goalkeeper` and `critical-reviewer` in the same round.
@@ -23,7 +25,8 @@ Inspect `crates/njavac-compiler/`:
 
 ### Differential Oracle, Fixtures, and Mutation Strength
 Inspect `fixtures/`, `tools/`, `crates/njavac-observe/`, `crates/njavac-benchmark/`, and compiler test suites under `crates/njavac-compiler/`:
-- Observable coverage: verify new or modified fixtures and generated `JavacMatch` boundary programs print observable outputs and exception paths rather than silently passing compilation, and would fail under plausible wrong-value or fail-open compiler mutations (audit fixtures and generated `boundaries.rs` programs directly for unread initializers, no-op mutations, degenerate arithmetic, `println(char)` narrowing masks, and redundant loop-condition polarities).
+- Observable coverage: verify new or modified fixtures and generated `JavacMatch` boundary programs print observable outputs and exception paths rather than silently passing compilation, and would fail under plausible wrong-value or fail-open compiler mutations (audit directly for unread initializers or counter resets, masking or net-zero mutations, `char` wraparound masking at `0x10000` instead of `0 -> 65535`, float/double offsets below ULP at the tested magnitude, `println(char)` narrowing masks, redundant loop-condition polarities, early-`return` blank-`final` DU masked by trailing unconditional assignments or `break`, and branch-context execution of every leaf expression routed through `finish_leaf_expr` including qualified non-constant `boolean` field reads).
+- Decoded frame and overload checks: never assert `StackMapTable` invariants inside a single `DecodedFrame` variant filter (such as `if let DecodedFrame::Full`) without proving that variant is emitted; reconstruct running locals or assert the exact frame sequence. For overload-resolution fixtures, separate exact-match tables from widening chains so every primitive widening edge and JVM argument-conversion opcode (`I2F`, `L2F`, `L2D`, `F2D`) executes at runtime.
 - Switch and decoder checks: verify every non-diverging case label in multi-case `switch` fixtures (including boundary, constant-expression, and stacked-label switches) is dispatched at runtime, and verify non-truncation binary decoder negative tests use complete frames and match error substrings instead of bare `is_err()`.
 - Flow, reachability, and parser mutation strength:
   - Flow and transfer joins: mutate both argument orders (drop-left, drop-right) on every DA/DU join, keep-first and keep-last independently on every direct and forwarded multi-transfer merge (paired with assigned-on-all-paths controls), target-keyed multi-target transfers from one inner loop to two distinct enclosing targets with asymmetric DA and reachability in both orders, unlabeled `break;` and `continue;` target-kind exclusion and nested-loop innermost-target selection in both semantic analysis and runtime fixtures, nested identically-shaped labeled targets (and undefined labels inside enclosing labels), and inner-versus-outer blank-final closure boundaries inside diverging loops.

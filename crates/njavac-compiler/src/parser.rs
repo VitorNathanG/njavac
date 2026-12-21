@@ -1,12 +1,12 @@
 //! Recursive-descent parser: tokens -> AST.
 //!
-//! Parses the supported subset: one `public class` holding a single
-//! `public static void main([final] String[] args)` method whose body contains
-//! blocks, empty statements, multi-declarator primitive local declarations
-//! (optionally `final`), `if`/`else`, `while`, `do-while`, basic `for`, labeled
-//! statements, `break`/`continue`, classic integral `switch`, and statement
-//! expressions (`System.out.println(...)`, assignments, compound assignments,
-//! and `++`/`--`).
+//! Parses the supported subset: one `public class` holding static methods,
+//! static fields, `static {}` initializer blocks, and empty `;` class-body
+//! declarations. Method and initializer bodies contain blocks, empty statements,
+//! multi-declarator primitive local declarations (optionally `final`),
+//! `if`/`else`, `while`, `do-while`, basic `for`, labeled statements,
+//! `break`/`continue`, `return`, classic integral `switch`, and statement
+//! expressions (method calls, assignments, compound assignments, and `++`/`--`).
 //!
 //! Expression precedence (loosest to tightest):
 //!
@@ -14,14 +14,16 @@
 //!   < `== !=` < `< <= > >=` < `<< >> >>>` < `+ -` < `* / %`
 //!   < unary (`+`, `-`, `~`, `!`, prefix `++`/`--`, cast) < postfix (`++`/`--`)
 //!
-//! Each statement, local declarator, and `for` clause carries its 1-based source
-//! line so codegen can build the `LineNumberTable` from source positions.
+//! Each statement, declarator, and `for` clause carries its 1-based source line
+//! so codegen can build the `LineNumberTable` from source positions.
 mod expression;
 mod statement;
 
 use crate::ast::{
-    Class, CompilationUnit, ExprArena, ExprId, ExprKind, JAVA_LANG_OBJECT, Method, Name, Param,
-    PrimitiveType, Type,
+    Class, ClassMember, CompilationUnit, ExprArena, ExprId, ExprKind, FieldDecl, FieldDeclarator,
+    FieldModifiers, JAVA_LANG_OBJECT, MethodBody, MethodDecl, MethodModifiers, Modifier,
+    ModifierKind, Name, Param, PrimitiveType, ReturnTypeSyntax, StaticInitBlock, Type, TypeBase,
+    TypeSyntax, validate_constructor_modifiers, validate_no_duplicate_or_conflicting_access,
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::lexer::{Token, TokenKind};
@@ -136,7 +138,7 @@ impl Parser {
         })
     }
 
-    // `public class Name { <methods> }`
+    // `public class Name { <members> }`
     fn class(&mut self) -> CompileResult<Class> {
         let line = self.line();
         let start = self.span();
@@ -151,9 +153,13 @@ impl Parser {
         }
         self.expect(&TokenKind::LBrace)?;
 
-        let mut methods = Vec::new();
+        let mut members = Vec::new();
         while !matches!(self.peek(), TokenKind::RBrace) {
-            methods.push(self.method()?);
+            if matches!(self.peek(), TokenKind::Semicolon) {
+                self.bump();
+                continue;
+            }
+            members.push(self.class_member(&name)?);
         }
         self.expect(&TokenKind::RBrace)?;
 
@@ -164,45 +170,280 @@ impl Parser {
             name_span,
             super_class: JAVA_LANG_OBJECT.to_owned(),
             line,
-            methods,
+            members,
         })
     }
 
-    // `public static void main([final] String[] args) { <stmts> }`
-    fn method(&mut self) -> CompileResult<Method> {
+    fn scan_member_modifiers(&mut self) -> Vec<Modifier> {
+        let mut modifiers = Vec::new();
+        while let Some(kind) = member_modifier_kind(self.peek()) {
+            let span = self.span();
+            self.bump();
+            modifiers.push(Modifier { kind, span });
+        }
+        modifiers
+    }
+
+    fn class_member(&mut self, class_name: &str) -> CompileResult<ClassMember> {
         let start = self.span();
-        self.expect(&TokenKind::Public)?;
-        self.expect(&TokenKind::Static)?;
-        self.expect(&TokenKind::Void)?;
-        let return_type = Type::Void;
-        let (name, name_span) = self.expect_ident_spanned()?;
+        let modifiers = self.scan_member_modifiers();
+        validate_no_duplicate_or_conflicting_access(&modifiers)
+            .map_err(|(s, m)| Diagnostic::parse(s, m))?;
 
-        self.expect(&TokenKind::LParen)?;
-        let params = self.params()?;
-        self.expect(&TokenKind::RParen)?;
+        match self.peek() {
+            TokenKind::LBrace => {
+                if modifiers.is_empty() {
+                    return Err(Diagnostic::unsupported_syntax(
+                        self.span(),
+                        "instance initializer block is unsupported",
+                    ));
+                }
+                if modifiers.len() != 1 || modifiers[0].kind != ModifierKind::Static {
+                    return Err(Diagnostic::parse(
+                        modifiers[0].span,
+                        "invalid modifiers on initializer block",
+                    ));
+                }
+                let (body, close_line) = self.parse_braced_body()?;
+                let span = start.join(self.previous_span());
+                return Ok(ClassMember::StaticInit(StaticInitBlock {
+                    span,
+                    close_line,
+                    body,
+                }));
+            }
+            TokenKind::Class => {
+                return Err(Diagnostic::unsupported_syntax(
+                    self.span(),
+                    "nested class declaration is unsupported",
+                ));
+            }
+            TokenKind::Ident(kw) if matches!(kw.as_str(), "interface" | "enum") => {
+                let kind = kw.clone();
+                return Err(Diagnostic::unsupported_syntax(
+                    self.span(),
+                    format!("nested {kind} declaration is unsupported"),
+                ));
+            }
+            TokenKind::Ident(kw)
+                if kw == "record" && !matches!(self.peek_kind(1), TokenKind::Dot) =>
+            {
+                if matches!(self.peek_kind(1), TokenKind::Ident(n) if is_valid_type_ident(n))
+                    && matches!(self.peek_kind(2), TokenKind::LParen | TokenKind::Lt)
+                {
+                    return Err(Diagnostic::unsupported_syntax(
+                        self.span(),
+                        "nested record declaration is unsupported",
+                    ));
+                }
+                return Err(Diagnostic::parse(
+                    self.span(),
+                    "`record` cannot be used as a type name",
+                ));
+            }
+            TokenKind::Lt => {
+                return Err(Diagnostic::unsupported_syntax(
+                    self.span(),
+                    "generic member declaration is unsupported",
+                ));
+            }
+            TokenKind::Ident(ident)
+                if ident == class_name && matches!(self.peek_kind(1), TokenKind::LParen) =>
+            {
+                validate_constructor_modifiers(&modifiers)
+                    .map_err(|(s, m)| Diagnostic::parse(s, m))?;
+                return Err(Diagnostic::unsupported_syntax(
+                    self.span(),
+                    "constructor declaration is unsupported",
+                ));
+            }
+            _ => {}
+        }
 
+        let return_type = self.parse_return_type_syntax()?;
+        let name = self.expect_name()?;
+
+        if matches!(self.peek(), TokenKind::LParen) {
+            self.bump();
+            let params = self.params()?;
+            self.expect(&TokenKind::RParen)?;
+
+            if matches!(self.peek(), TokenKind::LBracket) {
+                if matches!(return_type, ReturnTypeSyntax::Void(_)) {
+                    return Err(Diagnostic::parse(
+                        self.span(),
+                        "void method cannot have array return brackets",
+                    ));
+                }
+                return Err(Diagnostic::unsupported_syntax(
+                    self.span(),
+                    "C-style array brackets on method return type are unsupported",
+                ));
+            }
+            if matches!(self.peek(), TokenKind::Ident(s) if s == "throws") {
+                return Err(Diagnostic::unsupported_syntax(
+                    self.span(),
+                    "throws clause is unsupported",
+                ));
+            }
+
+            let has_body = match self.peek() {
+                TokenKind::LBrace => true,
+                TokenKind::Semicolon => false,
+                other => {
+                    return Err(Diagnostic::parse(
+                        self.span(),
+                        format!("expected '{{' or ';', found {other:?}"),
+                    ));
+                }
+            };
+            let (method_mods, is_strictfp) =
+                MethodModifiers::validate(&modifiers, has_body, name.span)
+                    .map_err(|(s, m)| Diagnostic::parse(s, m))?;
+
+            let body = if has_body {
+                let (stmts, close_line) = self.parse_braced_body()?;
+                MethodBody::Block {
+                    is_strictfp,
+                    stmts,
+                    close_line,
+                }
+            } else {
+                self.bump();
+                MethodBody::Native
+            };
+            let span = start.join(self.previous_span());
+            return Ok(ClassMember::Method(MethodDecl {
+                span,
+                modifiers: method_mods,
+                return_type,
+                name,
+                params,
+                body,
+            }));
+        }
+
+        let ty = match return_type {
+            ReturnTypeSyntax::Void(span) => {
+                return Err(Diagnostic::parse(span, "field cannot have type `void`"));
+            }
+            ReturnTypeSyntax::Type(ty) => ty,
+        };
+        let field_mods =
+            FieldModifiers::validate(&modifiers).map_err(|(s, m)| Diagnostic::parse(s, m))?;
+        let mut declarators = Vec::new();
+        let mut cur_name = name;
+        let mut cur_line = self.tokens[self.pos - 1].line;
+        loop {
+            if matches!(self.peek(), TokenKind::LBracket) {
+                return Err(Diagnostic::unsupported_syntax(
+                    self.span(),
+                    "C-style array brackets on field declarator are unsupported",
+                ));
+            }
+            let init = if matches!(self.peek(), TokenKind::Assign) {
+                self.bump();
+                Some(self.expression()?)
+            } else {
+                None
+            };
+            let decl_span = if init.is_some() {
+                cur_name.span.join(self.previous_span())
+            } else {
+                cur_name.span
+            };
+            declarators.push(FieldDeclarator {
+                span: decl_span,
+                line: cur_line,
+                name: cur_name,
+                init,
+            });
+            if matches!(self.peek(), TokenKind::Comma) {
+                self.bump();
+                cur_line = self.line();
+                cur_name = self.expect_name()?;
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::Semicolon)?;
+        let span = start.join(self.previous_span());
+        Ok(ClassMember::Field(FieldDecl {
+            span,
+            modifiers: field_mods,
+            ty,
+            declarators,
+        }))
+    }
+
+    fn parse_braced_body(&mut self) -> CompileResult<(Vec<crate::ast::Stmt>, u32)> {
         self.expect(&TokenKind::LBrace)?;
-        let mut body = Vec::new();
+        let mut stmts = Vec::new();
         while !matches!(self.peek(), TokenKind::RBrace) {
-            body.push(self.block_statement()?);
+            stmts.push(self.block_statement()?);
         }
         let close_line = self.line();
         self.expect(&TokenKind::RBrace)?;
-
-        let span = start.join(self.previous_span());
-        Ok(Method {
-            span,
-            name,
-            name_span,
-            is_static: true,
-            return_type,
-            params,
-            body,
-            close_line,
-        })
+        Ok((stmts, close_line))
     }
 
-    // Formal parameter list. The subset only ever has `[final] String[] args`.
+    fn parse_return_type_syntax(&mut self) -> CompileResult<ReturnTypeSyntax> {
+        if matches!(self.peek(), TokenKind::Void) {
+            let span = self.span();
+            self.bump();
+            if matches!(self.peek(), TokenKind::LBracket) {
+                return Err(Diagnostic::parse(
+                    self.span(),
+                    "`void` cannot be an array element type",
+                ));
+            }
+            return Ok(ReturnTypeSyntax::Void(span));
+        }
+        Ok(ReturnTypeSyntax::Type(self.parse_type_syntax()?))
+    }
+
+    fn parse_type_syntax(&mut self) -> CompileResult<TypeSyntax> {
+        let start = self.span();
+        let base = if is_primitive_type(self.peek()) {
+            TypeBase::Primitive(self.primitive_type()?.primitive())
+        } else if matches!(self.peek(), TokenKind::Ident(_)) {
+            let name = self.expect_name()?;
+            if matches!(self.peek(), TokenKind::Dot) {
+                return Err(Diagnostic::unsupported_syntax(
+                    start.join(self.span()),
+                    "qualified or parameterized type is unsupported",
+                ));
+            }
+            if !is_valid_type_ident(&name.text) {
+                return Err(Diagnostic::parse(
+                    name.span,
+                    format!("`{}` cannot be used as a type name", name.text),
+                ));
+            }
+            if matches!(self.peek(), TokenKind::Lt) {
+                return Err(Diagnostic::unsupported_syntax(
+                    start.join(self.span()),
+                    "qualified or parameterized type is unsupported",
+                ));
+            }
+            TypeBase::Named(name)
+        } else {
+            return Err(Diagnostic::parse(
+                self.span(),
+                format!("expected a type, found {:?}", self.peek()),
+            ));
+        };
+
+        let mut dims = 0usize;
+        while matches!(self.peek(), TokenKind::LBracket) {
+            self.bump();
+            self.expect(&TokenKind::RBracket)?;
+            dims += 1;
+        }
+        let span = start.join(self.previous_span());
+        Ok(TypeSyntax { base, dims, span })
+    }
+
     fn params(&mut self) -> CompileResult<Vec<Param>> {
         let mut params = Vec::new();
         if matches!(self.peek(), TokenKind::RParen) {
@@ -216,8 +457,23 @@ impl Parser {
             } else {
                 false
             };
-            let ty = self.param_type()?;
+            let ty = self.parse_type_syntax()?;
+            if matches!(self.peek(), TokenKind::Dot)
+                && matches!(self.peek_kind(1), TokenKind::Dot)
+                && matches!(self.peek_kind(2), TokenKind::Dot)
+            {
+                return Err(Diagnostic::unsupported_syntax(
+                    self.span(),
+                    "variable-arity parameter is unsupported",
+                ));
+            }
             let name = self.expect_name()?;
+            if matches!(self.peek(), TokenKind::LBracket) {
+                return Err(Diagnostic::unsupported_syntax(
+                    self.span(),
+                    "C-style array brackets on parameter are unsupported",
+                ));
+            }
             let span = start.join(name.span);
             params.push(Param {
                 span,
@@ -232,17 +488,6 @@ impl Parser {
             }
         }
         Ok(params)
-    }
-
-    // A parameter type: a primitive or `String[]`.
-    fn param_type(&mut self) -> CompileResult<Type> {
-        if matches!(self.peek(), TokenKind::Ident(name) if name == "String") {
-            self.bump();
-            self.expect(&TokenKind::LBracket)?;
-            self.expect(&TokenKind::RBracket)?;
-            return Ok(Type::string_array());
-        }
-        self.primitive_type()
     }
 
     /// Consume a primitive type keyword.
@@ -288,6 +533,26 @@ fn is_primitive_type(k: &TokenKind) -> bool {
     )
 }
 
+fn member_modifier_kind(k: &TokenKind) -> Option<ModifierKind> {
+    match k {
+        TokenKind::Public => Some(ModifierKind::Public),
+        TokenKind::Private => Some(ModifierKind::Private),
+        TokenKind::Protected => Some(ModifierKind::Protected),
+        TokenKind::Static => Some(ModifierKind::Static),
+        TokenKind::Final => Some(ModifierKind::Final),
+        TokenKind::Ident(s) => match s.as_str() {
+            "abstract" => Some(ModifierKind::Abstract),
+            "native" => Some(ModifierKind::Native),
+            "synchronized" => Some(ModifierKind::Synchronized),
+            "strictfp" => Some(ModifierKind::Strictfp),
+            "transient" => Some(ModifierKind::Transient),
+            "volatile" => Some(ModifierKind::Volatile),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Unpromoted JLS 25 reserved keywords plus `null`.
 fn is_reserved_word(name: &str) -> bool {
     matches!(
@@ -308,9 +573,6 @@ fn is_reserved_word(name: &str) -> bool {
             | "new"
             | "null"
             | "package"
-            | "private"
-            | "protected"
-            | "return"
             | "strictfp"
             | "super"
             | "synchronized"

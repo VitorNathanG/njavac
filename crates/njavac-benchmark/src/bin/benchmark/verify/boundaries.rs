@@ -16,12 +16,38 @@ enum BoundaryOracle {
     CandidateOnly,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExpectedTermination {
+    Returned,
+    Threw(&'static str),
+}
+
 struct BoundaryCase {
     class_name: &'static str,
     oracle: BoundaryOracle,
+    expected_termination: ExpectedTermination,
     source: String,
     expected_code_len: Option<RangeInclusive<usize>>,
     expected_stdout: Vec<u8>,
+}
+
+impl BoundaryCase {
+    fn returned(
+        class_name: &'static str,
+        oracle: BoundaryOracle,
+        source: String,
+        expected_code_len: Option<RangeInclusive<usize>>,
+        expected_stdout: Vec<u8>,
+    ) -> Self {
+        Self {
+            class_name,
+            oracle,
+            expected_termination: ExpectedTermination::Returned,
+            source,
+            expected_code_len,
+            expected_stdout,
+        }
+    }
 }
 
 /// Compile and verify generated boundary programs (both `javac`-matched and
@@ -160,11 +186,23 @@ fn observe_boundary_case(
             (obs, "candidate-only verifier and behavior match")
         }
     };
-    if obs.termination != Termination::Returned {
-        return Err(format!(
-            "{}: expected normal return, got {:?} (detail: {:?})",
-            case.class_name, obs.termination, obs.detail
-        ));
+    match case.expected_termination {
+        ExpectedTermination::Returned => {
+            if obs.termination != Termination::Returned {
+                return Err(format!(
+                    "{}: expected normal return, got {:?} (detail: {:?})",
+                    case.class_name, obs.termination, obs.detail
+                ));
+            }
+        }
+        ExpectedTermination::Threw(expected_detail) => {
+            if obs.termination != Termination::Threw || obs.detail != expected_detail {
+                return Err(format!(
+                    "{}: expected Threw({expected_detail:?}), got {:?} (detail: {:?})",
+                    case.class_name, obs.termination, obs.detail
+                ));
+            }
+        }
     }
     if obs.stderr.total_length != 0 {
         return Err(format!(
@@ -188,13 +226,13 @@ fn observe_boundary_case(
 
 fn boundary_cases() -> Vec<BoundaryCase> {
     vec![
-        BoundaryCase {
-            class_name: "$Probe$0",
-            oracle: BoundaryOracle::JavacMatch,
-            source: "public class $Probe$0 {\n    public static void main(String[] args) {\n        System.out.println(42);\n    }\n}\n".to_string(),
-            expected_code_len: None,
-            expected_stdout: b"42\n".to_vec(),
-        },
+        BoundaryCase::returned(
+            "$Probe$0",
+            BoundaryOracle::JavacMatch,
+            "public class $Probe$0 {\n    public static void main(String[] args) {\n        System.out.println(42);\n    }\n}\n".to_string(),
+            None,
+            b"42\n".to_vec(),
+        ),
         long_conditional_narrow(),
         long_conditional_fat(),
         long_goto_fat(),
@@ -212,6 +250,10 @@ fn boundary_cases() -> Vec<BoundaryCase> {
         long_backward_while_goto(),
         long_backward_do_cond(),
         switch_padding_and_widening(),
+        max_param_slots(),
+        dead_clinit_tail(),
+        jls_first_static_constant_value(),
+        class_named_system(),
     ]
 }
 
@@ -258,13 +300,13 @@ fn long_conditional_narrow() -> BoundaryCase {
     write_wide_adds(&mut source, 2_500);
     source.push_str("        }\n");
     source.push_str("        System.out.println(x);\n    }\n}\n");
-    BoundaryCase {
-        class_name: "LongConditionalNarrow",
-        oracle: BoundaryOracle::JavacMatch,
+    BoundaryCase::returned(
+        "LongConditionalNarrow",
+        BoundaryOracle::JavacMatch,
         source,
-        expected_code_len: Some(32_000..=32_767),
-        expected_stdout: b"-1\n".to_vec(),
-    }
+        Some(32_000..=32_767),
+        b"-1\n".to_vec(),
+    )
 }
 
 fn long_conditional_fat() -> BoundaryCase {
@@ -280,13 +322,13 @@ fn long_conditional_fat() -> BoundaryCase {
     source.push_str("        System.out.println(v1 < 0);\n");
     source.push_str("        System.out.println(v1 == 6);\n");
     source.push_str("    }\n}\n");
-    BoundaryCase {
-        class_name: "LongConditionalFat",
-        oracle: BoundaryOracle::JavacMatch,
+    BoundaryCase::returned(
+        "LongConditionalFat",
+        BoundaryOracle::JavacMatch,
         source,
-        expected_code_len: Some(33_000..=65_535),
-        expected_stdout: b"-1\n6\ntrue\nfalse\ntrue\n".to_vec(),
-    }
+        Some(33_000..=65_535),
+        b"-1\n6\ntrue\nfalse\ntrue\n".to_vec(),
+    )
 }
 
 fn long_goto_fat() -> BoundaryCase {
@@ -296,13 +338,13 @@ fn long_goto_fat() -> BoundaryCase {
     write_wide_adds(&mut source, 2_600);
     source.push_str("        }\n");
     source.push_str("        System.out.println(x);\n    }\n}\n");
-    BoundaryCase {
-        class_name: "LongGotoFat",
-        oracle: BoundaryOracle::JavacMatch,
+    BoundaryCase::returned(
+        "LongGotoFat",
+        BoundaryOracle::JavacMatch,
         source,
-        expected_code_len: Some(33_000..=65_535),
-        expected_stdout: b"2\n".to_vec(),
-    }
+        Some(33_000..=65_535),
+        b"2\n".to_vec(),
+    )
 }
 
 fn localized_relax_branches() -> BoundaryCase {
@@ -326,13 +368,13 @@ fn localized_relax_branches() -> BoundaryCase {
         source.push_str("        if (v1 < 0) { v1--; }\n");
     }
     source.push_str("        System.out.println(v1);\n        System.out.println(x);\n    }\n}\n");
-    BoundaryCase {
-        class_name: "LocalizedRelaxBranches",
-        oracle: BoundaryOracle::CandidateOnly,
+    BoundaryCase::returned(
+        "LocalizedRelaxBranches",
+        BoundaryOracle::CandidateOnly,
         source,
-        expected_code_len: Some(60_000..=65_535),
-        expected_stdout: b"2001\n-1\n".to_vec(),
-    }
+        Some(60_000..=65_535),
+        b"2001\n-1\n".to_vec(),
+    )
 }
 
 fn write_balanced_and(out: &mut String, count: usize, start_idx: usize) {
@@ -358,13 +400,13 @@ fn live_stack_widened_conditional() -> BoundaryCase {
     source.push_str("        System.out.println(");
     write_balanced_and(&mut source, 4_700, 0);
     source.push_str(");\n    }\n}\n");
-    BoundaryCase {
-        class_name: "LiveStackWidenedConditional",
-        oracle: BoundaryOracle::JavacMatch,
+    BoundaryCase::returned(
+        "LiveStackWidenedConditional",
+        BoundaryOracle::JavacMatch,
         source,
-        expected_code_len: Some(32_900..=33_500),
-        expected_stdout: b"true\n".to_vec(),
-    }
+        Some(32_900..=33_500),
+        b"true\n".to_vec(),
+    )
 }
 
 fn near_limit_modified_utf8() -> BoundaryCase {
@@ -389,13 +431,13 @@ fn near_limit_modified_utf8() -> BoundaryCase {
     let source = format!(
         "public class NearLimitModifiedUtf8 {{\n    public static void main(String[] args) {{\n        System.out.println(\"{literal}\");\n    }}\n}}\n"
     );
-    BoundaryCase {
-        class_name: "NearLimitModifiedUtf8",
-        oracle: BoundaryOracle::JavacMatch,
+    BoundaryCase::returned(
+        "NearLimitModifiedUtf8",
+        BoundaryOracle::JavacMatch,
         source,
-        expected_code_len: None,
+        None,
         expected_stdout,
-    }
+    )
 }
 
 fn ascii_string_65535() -> BoundaryCase {
@@ -406,13 +448,13 @@ fn ascii_string_65535() -> BoundaryCase {
     let source = format!(
         "public class AsciiString65535 {{\n    public static void main(String[] args) {{\n        System.out.println(\"{literal}\");\n    }}\n}}\n"
     );
-    BoundaryCase {
-        class_name: "AsciiString65535",
-        oracle: BoundaryOracle::CandidateOnly,
+    BoundaryCase::returned(
+        "AsciiString65535",
+        BoundaryOracle::CandidateOnly,
         source,
-        expected_code_len: None,
+        None,
         expected_stdout,
-    }
+    )
 }
 
 fn over_65535_source_lines() -> BoundaryCase {
@@ -426,13 +468,13 @@ fn over_65535_source_lines() -> BoundaryCase {
     source.push_str(
         "        System.out.println(2);\n        System.out.println(3);\n        System.out.println(4);\n    }\n}\n",
     );
-    BoundaryCase {
-        class_name: "Over65535SourceLines",
-        oracle: BoundaryOracle::JavacMatch,
+    BoundaryCase::returned(
+        "Over65535SourceLines",
+        BoundaryOracle::JavacMatch,
         source,
-        expected_code_len: None,
-        expected_stdout: b"1\n2\n3\n4\n".to_vec(),
-    }
+        None,
+        b"1\n2\n3\n4\n".to_vec(),
+    )
 }
 
 fn all_over_65535_source_lines() -> BoundaryCase {
@@ -443,13 +485,13 @@ fn all_over_65535_source_lines() -> BoundaryCase {
     source.push_str(
         "public class AllOver65535SourceLines {\n    public static void main(String[] args) {\n        System.out.println(1);\n    }\n}\n",
     );
-    BoundaryCase {
-        class_name: "AllOver65535SourceLines",
-        oracle: BoundaryOracle::JavacMatch,
+    BoundaryCase::returned(
+        "AllOver65535SourceLines",
+        BoundaryOracle::JavacMatch,
         source,
-        expected_code_len: None,
-        expected_stdout: b"1\n".to_vec(),
-    }
+        None,
+        b"1\n".to_vec(),
+    )
 }
 
 fn near_limit_code_length() -> BoundaryCase {
@@ -460,13 +502,13 @@ fn near_limit_code_length() -> BoundaryCase {
         source.push_str("v0++; ");
     }
     source.push_str("System.out.println(v0);\n    }\n}\n");
-    BoundaryCase {
-        class_name: "NearLimitCodeLength",
-        oracle: BoundaryOracle::JavacMatch,
+    BoundaryCase::returned(
+        "NearLimitCodeLength",
+        BoundaryOracle::JavacMatch,
         source,
-        expected_code_len: Some(65_000..=65_535),
-        expected_stdout: format!("{INCREMENTS}\n").into_bytes(),
-    }
+        Some(65_000..=65_535),
+        format!("{INCREMENTS}\n").into_bytes(),
+    )
 }
 
 fn jls_first_const_folding() -> BoundaryCase {
@@ -530,13 +572,13 @@ public class JlsFirstConstFolding {
     let expected_stdout =
         b"9223372036854775807\n0\n1\n127\n63\n31\n1\n15\n10\n11\n12\n13\n14\ntrue\ntrue\ntrue\nfalse\n1\n3\n1\n127\n15\n16\n"
             .to_vec();
-    BoundaryCase {
-        class_name: "JlsFirstConstFolding",
-        oracle: BoundaryOracle::CandidateOnly,
+    BoundaryCase::returned(
+        "JlsFirstConstFolding",
+        BoundaryOracle::CandidateOnly,
         source,
-        expected_code_len: None,
+        None,
         expected_stdout,
-    }
+    )
 }
 
 fn jls_first_switch_and_loop_folding() -> BoundaryCase {
@@ -585,13 +627,13 @@ public class JlsFirstSwitchAndLoopFolding {
 }
 "
     .to_string();
-    BoundaryCase {
-        class_name: "JlsFirstSwitchAndLoopFolding",
-        oracle: BoundaryOracle::CandidateOnly,
+    BoundaryCase::returned(
+        "JlsFirstSwitchAndLoopFolding",
+        BoundaryOracle::CandidateOnly,
         source,
-        expected_code_len: None,
-        expected_stdout: b"100\n201\n302\n1\n2\n3\n4\n".to_vec(),
-    }
+        None,
+        b"100\n201\n302\n1\n2\n3\n4\n".to_vec(),
+    )
 }
 
 /// Generated `JavacMatch` matrix covering lazy `frame_locals` materialization
@@ -782,13 +824,13 @@ fn lazy_frame_locals_matrix() -> BoundaryCase {
         sum_f = sum_f,
     )
     .into_bytes();
-    BoundaryCase {
-        class_name: "LazyFrameLocalsMatrix",
-        oracle: BoundaryOracle::JavacMatch,
+    BoundaryCase::returned(
+        "LazyFrameLocalsMatrix",
+        BoundaryOracle::JavacMatch,
         source,
-        expected_code_len: None,
+        None,
         expected_stdout,
-    }
+    )
 }
 
 /// Generated `JavacMatch` boundary case nesting both a widened `Compare`
@@ -833,13 +875,13 @@ fn widened_mid_condition_assign() -> BoundaryCase {
 }
 ",
     );
-    BoundaryCase {
-        class_name: "WidenedMidConditionAssign",
-        oracle: BoundaryOracle::JavacMatch,
+    BoundaryCase::returned(
+        "WidenedMidConditionAssign",
+        BoundaryOracle::JavacMatch,
         source,
-        expected_code_len: Some(33_000..=65_535),
-        expected_stdout: b"-2601\n2\ntrue\n1\n1\n".to_vec(),
-    }
+        Some(33_000..=65_535),
+        b"-2601\n2\ntrue\n1\n1\n".to_vec(),
+    )
 }
 
 fn long_backward_while_goto() -> BoundaryCase {
@@ -857,13 +899,13 @@ fn long_backward_while_goto() -> BoundaryCase {
     source.push_str("        System.out.println(acc);\n");
     source.push_str("        System.out.println(i);\n");
     source.push_str("        System.out.println(x);\n    }\n}\n");
-    BoundaryCase {
-        class_name: "LongBackwardWhileGoto",
-        oracle: BoundaryOracle::JavacMatch,
+    BoundaryCase::returned(
+        "LongBackwardWhileGoto",
+        BoundaryOracle::JavacMatch,
         source,
-        expected_code_len: Some(33_000..=65_535),
-        expected_stdout: b"6984\n3\n-17591601\n".to_vec(),
-    }
+        Some(33_000..=65_535),
+        b"6984\n3\n-17591601\n".to_vec(),
+    )
 }
 
 fn long_backward_do_cond() -> BoundaryCase {
@@ -888,13 +930,13 @@ fn long_backward_do_cond() -> BoundaryCase {
     source.push_str("        System.out.println(acc);\n");
     source.push_str("        System.out.println(t);\n");
     source.push_str("        System.out.println(x);\n    }\n}\n");
-    BoundaryCase {
-        class_name: "LongBackwardDoCond",
-        oracle: BoundaryOracle::JavacMatch,
+    BoundaryCase::returned(
+        "LongBackwardDoCond",
+        BoundaryOracle::JavacMatch,
         source,
-        expected_code_len: Some(33_000..=65_535),
-        expected_stdout: b"6984\n3\n-17591601\n".to_vec(),
-    }
+        Some(33_000..=65_535),
+        b"6984\n3\n-17591601\n".to_vec(),
+    )
 }
 
 fn switch_padding_and_widening() -> BoundaryCase {
@@ -943,13 +985,160 @@ fn switch_padding_and_widening() -> BoundaryCase {
 }
 ",
     );
-    BoundaryCase {
-        class_name: "SwitchPaddingAndWidening",
-        oracle: BoundaryOracle::JavacMatch,
+    BoundaryCase::returned(
+        "SwitchPaddingAndWidening",
+        BoundaryOracle::JavacMatch,
         source,
-        expected_code_len: Some(33_000..=65_535),
-        expected_stdout: b"10\n20\n11\n29\n12\n22\n19\n29\n19\n24\n-1\n".to_vec(),
+        Some(33_000..=65_535),
+        b"10\n20\n11\n29\n12\n22\n19\n29\n19\n24\n-1\n".to_vec(),
+    )
+}
+
+fn max_param_slots() -> BoundaryCase {
+    let mut source = String::with_capacity(16_000);
+    source.push_str("public class MaxParamSlots {\n");
+
+    // 127 longs + 1 int = 255 parameter slots (0..=254); locals occupy slots 255 and 256.
+    source.push_str("    static long sumWide(long p0");
+    for i in 1..127 {
+        let _ = write!(source, ", long p{i}");
     }
+    source.push_str(", int tail) {\n");
+    source.push_str("        int s255 = tail + 1;\n");
+    source.push_str("        int s256;\n");
+    source.push_str("        if (s255 > 0) {\n            s256 = s255 + 10;\n        } else {\n            s256 = -1;\n        }\n");
+    source.push_str("        long acc = s255 + s256;\n");
+    for i in 0..127 {
+        let _ = writeln!(source, "        acc += p{i};");
+    }
+    source.push_str("        return acc;\n    }\n");
+
+    // 255 ints = 255 parameter slots (0..=254); locals occupy slots 255 and 256.
+    source.push_str("    static int sumInts(int p0");
+    for i in 1..255 {
+        let _ = write!(source, ", int p{i}");
+    }
+    source.push_str(") {\n");
+    source.push_str("        int s255 = p254 + 2;\n");
+    source.push_str("        int s256;\n");
+    source.push_str("        if (s255 > 0) {\n            s256 = s255 * 2;\n        } else {\n            s256 = 0;\n        }\n");
+    source.push_str("        int acc = s255 + s256;\n");
+    for i in 0..255 {
+        let _ = writeln!(source, "        acc += p{i};");
+    }
+    source.push_str("        return acc;\n    }\n");
+
+    source.push_str("    public static void main(String[] args) {\n");
+    source.push_str("        System.out.println(sumWide(1L");
+    let mut sum_wide: i64 = 1;
+    for i in 1..127i64 {
+        let v = i + 1;
+        let _ = write!(source, ", {v}L");
+        sum_wide += v;
+    }
+    source.push_str(", 5));\n");
+    // s255 = 6, s256 = 16 -> +22
+    sum_wide += 22;
+
+    source.push_str("        System.out.println(sumInts(1");
+    let mut sum_ints: i32 = 1;
+    for i in 1..255i32 {
+        let v = i + 1;
+        let _ = write!(source, ", {v}");
+        sum_ints += v;
+    }
+    source.push_str("));\n    }\n}\n");
+    // p254 = 255 -> s255 = 257, s256 = 514 -> +771
+    sum_ints += 771;
+
+    BoundaryCase::returned(
+        "MaxParamSlots",
+        BoundaryOracle::JavacMatch,
+        source,
+        None,
+        format!("{sum_wide}\n{sum_ints}\n").into_bytes(),
+    )
+}
+
+fn dead_clinit_tail() -> BoundaryCase {
+    let source = "\
+public class DeadClinitTail {
+    static int flag = 1;
+    static {
+        System.out.println(10);
+        if (true) {
+            if (flag == 1) {
+                int boom = 1 / 0;
+            }
+            while (true) {}
+        }
+    }
+    static int dead = 999999;
+    static {
+        System.out.println(888888);
+    }
+    public static void main(String[] args) {}
+}
+"
+    .to_string();
+    BoundaryCase {
+        class_name: "DeadClinitTail",
+        oracle: BoundaryOracle::JavacMatch,
+        expected_termination: ExpectedTermination::Threw(
+            "java.lang.ExceptionInInitializerError: java.lang.ArithmeticException: / by zero",
+        ),
+        source,
+        expected_code_len: None,
+        expected_stdout: b"10\n".to_vec(),
+    }
+}
+
+fn jls_first_static_constant_value() -> BoundaryCase {
+    let source = "\
+public class JlsFirstStaticConstantValue {
+    static {
+        System.out.println(JlsFirstStaticConstantValue.L);
+        System.out.println(JlsFirstStaticConstantValue.X);
+        System.out.println(JlsFirstStaticConstantValue.B);
+    }
+    static final long L = 8L >>> 1L;
+    static final int X = true ? 1 : 1 / 0;
+    static final boolean B = true || 1 / 0 == 0;
+    public static void main(String[] args) {}
+}
+"
+    .to_string();
+    BoundaryCase::returned(
+        "JlsFirstStaticConstantValue",
+        BoundaryOracle::CandidateOnly,
+        source,
+        None,
+        b"4\n1\ntrue\n".to_vec(),
+    )
+}
+
+fn class_named_system() -> BoundaryCase {
+    let source = "\
+public class System {
+    static final int V = 30;
+    static int helper() {
+        return 12;
+    }
+    public static void main(String[] args) {
+        if (System.helper() + System.V != 42) {
+            int x = 1 / 0;
+        }
+    }
+}
+"
+    .to_string();
+    BoundaryCase::returned(
+        "System",
+        BoundaryOracle::CandidateOnly,
+        source,
+        None,
+        Vec::new(),
+    )
 }
 
 #[cfg(test)]
@@ -1413,7 +1602,7 @@ mod tests {
     #[test]
     fn boundary_cases_compile_deterministically_with_expected_bytecode_and_metadata() {
         let cases = boundary_cases();
-        assert_eq!(cases.len(), 18);
+        assert_eq!(cases.len(), 22);
         let unique_names: std::collections::BTreeSet<&str> =
             cases.iter().map(|case| case.class_name).collect();
         assert_eq!(
@@ -1426,6 +1615,8 @@ mod tests {
             let expected_oracle = match case.class_name {
                 "JlsFirstConstFolding"
                 | "JlsFirstSwitchAndLoopFolding"
+                | "JlsFirstStaticConstantValue"
+                | "System"
                 | "AsciiString65535"
                 | "LocalizedRelaxBranches" => BoundaryOracle::CandidateOnly,
                 _ => BoundaryOracle::JavacMatch,
@@ -2011,6 +2202,24 @@ mod tests {
                             "expected distinct group and default targets"
                         );
                     }
+                }
+                "MaxParamSlots" => {
+                    assert!(insns.iter().any(|insn| insn.opcode == 0xb8));
+                }
+                "DeadClinitTail" => {
+                    assert_eq!(
+                        case.expected_termination,
+                        super::ExpectedTermination::Threw(
+                            "java.lang.ExceptionInInitializerError: java.lang.ArithmeticException: / by zero"
+                        )
+                    );
+                    assert_eq!(decoded.main_code, &[0xb1]);
+                }
+                "JlsFirstStaticConstantValue" => {
+                    assert_eq!(decoded.main_code, &[0xb1]);
+                }
+                "System" => {
+                    assert!(insns.iter().any(|insn| insn.opcode == 0xb8));
                 }
                 other => panic!("unexpected boundary case {other}"),
             }

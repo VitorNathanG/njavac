@@ -39,8 +39,20 @@ pub struct StackMapTable {
     pub frames: Vec<StackFrame>,
 }
 
+/// Constant-pool entry payload for a JVMS 25 §4.7.2 `ConstantValue` attribute.
+/// Floating entries store raw IEEE-754 bit patterns so `-0.0f`/`-0.0` survive
+/// round-trips and `NaN` canonicalizes during pool interning.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ConstantValueEntry {
+    Integer(i32),
+    Long(i64),
+    Float(u32),
+    Double(u64),
+}
+
 /// One owned class-file attribute. Vector order is serialization order.
 pub enum Attribute {
+    ConstantValue(ConstantValueEntry),
     Code(CodeAttribute),
     LineNumberTable(Vec<(u16, u16)>),
     StackMapTable(StackMapTable),
@@ -50,11 +62,98 @@ pub enum Attribute {
 impl Attribute {
     pub fn kind(&self) -> AttributeKind {
         match self {
+            Self::ConstantValue(_) => AttributeKind::ConstantValue,
             Self::Code(_) => AttributeKind::Code,
             Self::LineNumberTable(_) => AttributeKind::LineNumberTable,
             Self::StackMapTable(_) => AttributeKind::StackMapTable,
             Self::SourceFile(_) => AttributeKind::SourceFile,
         }
+    }
+}
+
+/// One field with its attributes in class-file order.
+pub struct Field {
+    pub access_flags: u16,
+    pub name: String,
+    pub descriptor: String,
+    pub attributes: Vec<Attribute>,
+}
+
+impl Field {
+    pub fn new(access_flags: u16, name: impl Into<String>, descriptor: impl Into<String>) -> Self {
+        Field {
+            access_flags,
+            name: name.into(),
+            descriptor: descriptor.into(),
+            attributes: Vec::new(),
+        }
+    }
+
+    pub fn with_constant_value(
+        access_flags: u16,
+        name: impl Into<String>,
+        descriptor: impl Into<String>,
+        value: ConstantValueEntry,
+    ) -> Self {
+        let descriptor = descriptor.into();
+        validate_constant_value(&descriptor, value);
+        Field {
+            access_flags,
+            name: name.into(),
+            descriptor,
+            attributes: vec![Attribute::ConstantValue(value)],
+        }
+    }
+
+    pub(super) fn validate_attributes(&self) {
+        let mut seen_constant_value = false;
+        for attr in &self.attributes {
+            if let Attribute::ConstantValue(value) = *attr {
+                assert!(
+                    !seen_constant_value,
+                    "field `{}` has duplicate ConstantValue attributes",
+                    self.name
+                );
+                seen_constant_value = true;
+                validate_constant_value(&self.descriptor, value);
+            }
+        }
+    }
+}
+
+fn validate_constant_value(descriptor: &str, value: ConstantValueEntry) {
+    match (descriptor, value) {
+        ("Z", ConstantValueEntry::Integer(v)) => {
+            assert!(
+                matches!(v, 0 | 1),
+                "boolean ConstantValue {v} out of range 0..=1"
+            );
+        }
+        ("B", ConstantValueEntry::Integer(v)) => {
+            assert!(
+                i8::try_from(v).is_ok(),
+                "byte ConstantValue {v} out of range"
+            );
+        }
+        ("S", ConstantValueEntry::Integer(v)) => {
+            assert!(
+                i16::try_from(v).is_ok(),
+                "short ConstantValue {v} out of range"
+            );
+        }
+        ("C", ConstantValueEntry::Integer(v)) => {
+            assert!(
+                u16::try_from(v).is_ok(),
+                "char ConstantValue {v} out of range"
+            );
+        }
+        ("I", ConstantValueEntry::Integer(_))
+        | ("J", ConstantValueEntry::Long(_))
+        | ("F", ConstantValueEntry::Float(_))
+        | ("D", ConstantValueEntry::Double(_)) => {}
+        _ => panic!(
+            "ConstantValue entry {value:?} is incompatible with field descriptor `{descriptor}`"
+        ),
     }
 }
 
@@ -129,6 +228,7 @@ pub struct ClassFile {
     pub access_flags: u16,
     pub this_class: String,
     pub super_class: String,
+    pub fields: Vec<Field>,
     pub methods: Vec<Method>,
     pub attributes: Vec<Attribute>,
 }
@@ -138,6 +238,7 @@ impl ClassFile {
         access_flags: u16,
         this_class: impl Into<String>,
         super_class: impl Into<String>,
+        fields: Vec<Field>,
         methods: Vec<Method>,
         source_file: impl Into<String>,
     ) -> Self {
@@ -145,6 +246,7 @@ impl ClassFile {
             access_flags,
             this_class: this_class.into(),
             super_class: super_class.into(),
+            fields,
             methods,
             attributes: vec![Attribute::SourceFile(source_file.into())],
         }

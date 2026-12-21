@@ -24,6 +24,15 @@ pub(super) fn store_ops(ty: PrimitiveType) -> (u8, u8) {
     }
 }
 
+pub(super) fn return_op(ty: PrimitiveType) -> u8 {
+    match ty.stack() {
+        StackTy::Int => IRETURN,
+        StackTy::Long => LRETURN,
+        StackTy::Float => FRETURN,
+        StackTy::Double => DRETURN,
+    }
+}
+
 pub(super) fn binop_op(p: StackTy, op: BinOp) -> u8 {
     match (p, op) {
         (StackTy::Int, BinOp::Add) => IADD,

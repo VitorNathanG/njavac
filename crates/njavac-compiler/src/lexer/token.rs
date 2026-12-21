@@ -19,6 +19,8 @@ pub struct Token {
 pub enum TokenKind {
     // Keywords.
     Public,
+    Private,
+    Protected,
     Class,
     Static,
     Void,
@@ -43,6 +45,7 @@ pub enum TokenKind {
     Switch,
     Case,
     Default,
+    Return,
 
     // Literals and names.
     /// A word token without a dedicated keyword variant (includes unpromoted reserved keywords).

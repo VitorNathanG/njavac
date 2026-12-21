@@ -194,7 +194,14 @@ struct MainCode<'a> {
     after_code_offset: usize,
 }
 
-fn find_main_code(bytes: &[u8]) -> Result<MainCode<'_>, String> {
+struct ParsedConstantPool<'a> {
+    cp_end: usize,
+    utf8s: Vec<Option<&'a [u8]>>,
+    #[cfg(test)]
+    class_name_indices: Vec<Option<u16>>,
+}
+
+fn parse_constant_pool(bytes: &[u8]) -> Result<ParsedConstantPool<'_>, String> {
     if bytes.len() < 8 {
         return Err("truncated classfile header".to_string());
     }
@@ -237,11 +244,18 @@ fn find_main_code(bytes: &[u8]) -> Result<MainCode<'_>, String> {
     if index != cp_count {
         return Err("constant pool wide entry overflowed constant_pool_count".to_string());
     }
-    let cp_end = pos;
+    Ok(ParsedConstantPool {
+        cp_end: pos,
+        utf8s,
+        #[cfg(test)]
+        class_name_indices,
+    })
+}
 
+fn skip_to_methods(bytes: &[u8], cp_end: usize) -> Result<(usize, u16, usize), String> {
+    let mut pos = cp_end;
     skip(bytes, &mut pos, 2)?; // access_flags
     let this_class_index = read_u16(bytes, &mut pos)?;
-    let _ = this_class_index;
     skip(bytes, &mut pos, 2)?; // super_class
     let interfaces = usize::from(read_u16(bytes, &mut pos)?);
     let interfaces_bytes = interfaces
@@ -254,6 +268,18 @@ fn find_main_code(bytes: &[u8]) -> Result<MainCode<'_>, String> {
         skip_attrs(bytes, &mut pos)?;
     }
     let methods = usize::from(read_u16(bytes, &mut pos)?);
+    Ok((pos, this_class_index, methods))
+}
+
+fn find_main_code(bytes: &[u8]) -> Result<MainCode<'_>, String> {
+    let ParsedConstantPool {
+        cp_end,
+        utf8s,
+        #[cfg(test)]
+        class_name_indices,
+    } = parse_constant_pool(bytes)?;
+    let (mut pos, this_class_index, methods) = skip_to_methods(bytes, cp_end)?;
+    let _ = this_class_index;
     for _ in 0..methods {
         skip(bytes, &mut pos, 2)?; // access_flags
         let name_index = usize::from(read_u16(bytes, &mut pos)?);

@@ -26,8 +26,8 @@ Inside `njavac-compiler`, lowering is direct and predictable from typed AST to s
 
 - `lexer`: tokenizes supported source text, tracks byte spans and 1-based line numbers, and decodes supported literals.
 - `parser`: builds one `CompilationUnit` and an append-only `ExprArena` preserving syntax needed downstream.
-- `sema`: validates the supported class shape, resolves locals and `System.out.println` overloads, assigns types and local slots, folds compile-time constants, tracks definite assignment, and records verifier-local snapshots.
-- `codegen`: lowers attributed methods to symbolic instructions, resolves labels and branch widths, tracks typed operand stacks and high water, assembles `LineNumberTable` and `StackMapTable` metadata, and plans the `ClassFile` (`CompilePhase::CodegenPlan`).
+- `sema`: enforces JLS 25 §7.6 public-class filename matching, collects class field and method headers, pre-resolves acyclic `static final` `ConstantValue` expressions, validates `<clinit>` initialization (JLS 25 §8.3.3 forward references and §16.8 blank `static final` DA/DU), resolves locals, static fields, same-class static method overloads, and `System.out.println` overloads (with JLS 25 §6.5.2 shadowing), assigns types and local slots, folds compile-time constants, tracks definite assignment, and records verifier-local snapshots.
+- `codegen`: lowers attributed fields, `<init>()V`, static methods, and optional `<clinit>()V` to symbolic instructions, resolves labels and branch widths, tracks typed operand stacks and high water, assembles `LineNumberTable` and `StackMapTable` metadata, and plans the `ClassFile` (`CompilePhase::CodegenPlan`).
 - `classfile`: manages deterministic constant-pool interning and serializes class bytes (`CompilePhase::ClassfileEmit`) without making Java semantic decisions.
 
 ## Library and CLI Entry Points
@@ -38,7 +38,7 @@ The facade entry point in `crates/njavac/src/lib.rs` is:
 pub fn compile(source: &str, source_file: &str) -> diagnostic::CompileResult<Vec<u8>>
 ```
 
-`source_file` supplies `SourceFile` attribute metadata only; `this_class` comes from the parsed `public class` declaration.
+`source_file` is validated against the parsed `public class` name per JLS 25 §7.6 (stripping any leading `/` or `\` path prefix, returning `NJS0001` on mismatch), and its validated basename populates the emitted `SourceFile` attribute; `this_class` comes from the parsed `public class` declaration.
 
 The CLI binary accepts:
 

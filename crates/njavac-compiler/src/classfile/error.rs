@@ -3,8 +3,10 @@ use std::fmt;
 /// Class-file tables whose serialized count is a 16-bit unsigned integer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TableKind {
+    Fields,
     Methods,
     ClassAttributes,
+    FieldAttributes,
     MethodAttributes,
     CodeAttributes,
     LineNumberTable,
@@ -16,8 +18,10 @@ pub enum TableKind {
 impl TableKind {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Fields => "fields",
             Self::Methods => "methods",
             Self::ClassAttributes => "class attributes",
+            Self::FieldAttributes => "field attributes",
             Self::MethodAttributes => "method attributes",
             Self::CodeAttributes => "Code attributes",
             Self::LineNumberTable => "LineNumberTable",
@@ -31,6 +35,7 @@ impl TableKind {
 /// Class-file attributes whose serialized body length is a 32-bit unsigned integer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttributeKind {
+    ConstantValue,
     Code,
     LineNumberTable,
     StackMapTable,
@@ -40,6 +45,7 @@ pub enum AttributeKind {
 impl AttributeKind {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::ConstantValue => "ConstantValue",
             Self::Code => "Code",
             Self::LineNumberTable => "LineNumberTable",
             Self::StackMapTable => "StackMapTable",
@@ -106,10 +112,15 @@ mod tests {
         );
 
         let table_cases = [
+            (TableKind::Fields, "fields count 65536 exceeds 65535"),
             (TableKind::Methods, "methods count 65536 exceeds 65535"),
             (
                 TableKind::ClassAttributes,
                 "class attributes count 65536 exceeds 65535",
+            ),
+            (
+                TableKind::FieldAttributes,
+                "field attributes count 65536 exceeds 65535",
             ),
             (
                 TableKind::MethodAttributes,
@@ -144,6 +155,11 @@ mod tests {
         }
 
         let attr_cases = [
+            (
+                AttributeKind::ConstantValue,
+                "ConstantValue",
+                "ConstantValue attribute length 4294967296 exceeds 4294967295 bytes",
+            ),
             (
                 AttributeKind::Code,
                 "Code",

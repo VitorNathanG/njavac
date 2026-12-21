@@ -46,6 +46,16 @@ impl Parser {
                     label: self.optional_jump_label()?,
                 }
             }
+            TokenKind::Return => {
+                self.bump();
+                let expr = if matches!(self.peek(), TokenKind::Semicolon) {
+                    None
+                } else {
+                    Some(self.expression()?)
+                };
+                self.expect(&TokenKind::Semicolon)?;
+                StmtKind::Return { expr }
+            }
             TokenKind::Switch => self.switch_statement()?,
             kind if matches!(kind, TokenKind::Final) || is_primitive_type(kind) => {
                 if !allow_local_decl {
@@ -718,5 +728,5 @@ fn can_start_java_expr(tok: &TokenKind) -> bool {
 }
 
 fn is_unsupported_statement_keyword(name: &str) -> bool {
-    matches!(name, "return" | "throw" | "try" | "synchronized" | "assert")
+    matches!(name, "throw" | "try" | "synchronized" | "assert")
 }

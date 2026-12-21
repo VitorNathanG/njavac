@@ -143,6 +143,32 @@ impl OperandStack {
                 self.pop_primitive(ty, anchor);
                 Ok(())
             }
+            StackEffect::Pop1 | StackEffect::Pop2 => {
+                let (expected_width, op_name) = match effect {
+                    StackEffect::Pop1 => (1, "pop"),
+                    StackEffect::Pop2 => (2, "pop2"),
+                    _ => unreachable!(),
+                };
+                let actual = self
+                    .overflow
+                    .pop()
+                    .or_else(|| self.second.take())
+                    .or_else(|| self.first.take())
+                    .unwrap_or_else(|| {
+                        panic!("operand-stack underflow at instruction {}", anchor.0)
+                    });
+                assert_eq!(
+                    actual.width(),
+                    expected_width,
+                    "{op_name} requires a category-{expected_width} value at instruction {}",
+                    anchor.0
+                );
+                self.words = self
+                    .words
+                    .checked_sub(actual.width())
+                    .expect("operand-stack word count underflow");
+                Ok(())
+            }
             StackEffect::Dup | StackEffect::Dup2 => {
                 let (expected_width, op_name) = match effect {
                     StackEffect::Dup => (1, "dup"),
@@ -182,6 +208,15 @@ impl OperandStack {
                 self.pop_primitive(value, anchor);
                 self.push(StackValue::Primitive(value))
             }
+            StackEffect::ReturnValue(ty) => {
+                self.pop_primitive(ty, anchor);
+                assert!(
+                    self.is_empty(),
+                    "value return with non-empty operand stack at instruction {}",
+                    anchor.0
+                );
+                Ok(())
+            }
             StackEffect::Return => {
                 assert!(
                     self.is_empty(),
@@ -195,25 +230,32 @@ impl OperandStack {
 
     fn apply_invoke(
         &mut self,
-        receiver: &StackValue,
-        parameter: Option<&StackValue>,
+        receiver: Option<&StackValue>,
+        parameters: &[StackValue],
         result: Option<StackValue>,
         anchor: InstructionAnchor,
     ) -> Result<(), CodegenError> {
-        let pop_words = if let Some(parameter) = parameter {
-            self.check_pop(0, parameter, anchor);
-            self.check_pop(1, receiver, anchor);
-            parameter.width() + receiver.width()
-        } else {
-            self.check_pop(0, receiver, anchor);
-            receiver.width()
-        };
+        let mut pop_words = 0u16;
+        for (depth, param) in parameters.iter().rev().enumerate() {
+            self.check_pop(depth, param, anchor);
+            pop_words = pop_words
+                .checked_add(param.width())
+                .expect("invocation popped words overflow");
+        }
+        if let Some(receiver) = receiver {
+            self.check_pop(parameters.len(), receiver, anchor);
+            pop_words = pop_words
+                .checked_add(receiver.width())
+                .expect("invocation popped words overflow");
+        }
         let push_words = result.as_ref().map_or(0, StackValue::width);
         self.check_depth(pop_words, push_words)?;
-        if let Some(parameter) = parameter {
-            self.pop(parameter, anchor);
+        for param in parameters.iter().rev() {
+            self.pop(param, anchor);
         }
-        self.pop(receiver, anchor);
+        if let Some(receiver) = receiver {
+            self.pop(receiver, anchor);
+        }
         if let Some(result) = result {
             self.push(result)?;
         }
@@ -331,13 +373,16 @@ impl Emitter {
             EmissionTransfer::Push(value) => {
                 self.stack.push(value)?;
             }
+            EmissionTransfer::Pop(expected) => {
+                self.stack.pop(&expected, anchor);
+            }
             EmissionTransfer::Invoke {
                 receiver,
-                parameter,
+                parameters,
                 result,
             } => {
                 self.stack
-                    .apply_invoke(&receiver, parameter.as_ref(), result, anchor)?;
+                    .apply_invoke(receiver.as_ref(), &parameters, result, anchor)?;
             }
         }
         let recorded = self.record(instruction);
@@ -974,8 +1019,9 @@ mod tests {
 
     use super::*;
     use crate::codegen::instruction::{
-        DCONST_0, DUP, DUP2, FCONST_0, GETSTATIC, I2L, ICONST_0, ICONST_1, IFEQ, IFNE,
-        INVOKEVIRTUAL, ISTORE, ISTORE_0, LCONST_0, LDC2_W, LNEG, LSHL, RETURN,
+        DCONST_0, DRETURN, DUP, DUP2, FCONST_0, FRETURN, GETSTATIC, I2L, ICONST_0, ICONST_1, IFEQ,
+        IFNE, INVOKESPECIAL, INVOKESTATIC, INVOKEVIRTUAL, IRETURN, ISTORE, ISTORE_0, LCONST_0,
+        LDC2_W, LNEG, LRETURN, LSHL, POP, POP2, RETURN,
     };
 
     const EMPTY_LOCALS: FrameLocalsId = FrameLocalsId::for_test(0);
@@ -992,8 +1038,8 @@ mod tests {
             .emit(Emission::invoke(
                 INVOKEVIRTUAL,
                 2,
-                receiver,
-                Some(StackValue::Primitive(StackTy::Long)),
+                Some(receiver),
+                vec![StackValue::Primitive(StackTy::Long)],
                 Some(StackValue::Primitive(StackTy::Double)),
             ))
             .unwrap();
@@ -1220,15 +1266,45 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "invocation receiver must be a reference")]
+    #[should_panic(expected = "invokevirtual receiver must be a reference")]
     fn typed_emission_rejects_primitive_invocation_receiver() {
         Emission::invoke(
             INVOKEVIRTUAL,
             1,
-            StackValue::Primitive(StackTy::Int),
-            None,
+            Some(StackValue::Primitive(StackTy::Int)),
+            Vec::new(),
             None,
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "invokestatic must not have a receiver")]
+    fn typed_emission_rejects_receiver_on_invokestatic() {
+        Emission::invoke(
+            INVOKESTATIC,
+            1,
+            Some(StackValue::Reference(Cow::Borrowed("Foo"))),
+            Vec::new(),
+            None,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "invokevirtual receiver must be a reference")]
+    fn typed_emission_rejects_uninitialized_this_on_invokevirtual() {
+        Emission::invoke(
+            INVOKEVIRTUAL,
+            1,
+            Some(StackValue::UninitializedThis),
+            Vec::new(),
+            None,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "invokespecial receiver must be a reference or uninitialized this")]
+    fn typed_emission_rejects_missing_receiver_on_invokespecial() {
+        Emission::invoke(INVOKESPECIAL, 1, None, Vec::new(), None);
     }
 
     #[test]
@@ -1366,8 +1442,8 @@ mod tests {
             at_65534.emit(Emission::invoke(
                 INVOKEVIRTUAL,
                 2,
-                receiver.clone(),
-                None,
+                Some(receiver.clone()),
+                Vec::new(),
                 Some(StackValue::Primitive(StackTy::Double)),
             )),
             Err(CodegenError::MaxStackOverflow)
@@ -1408,8 +1484,8 @@ mod tests {
             .emit(Emission::invoke(
                 INVOKEVIRTUAL,
                 2,
-                receiver.clone(),
-                None,
+                Some(receiver.clone()),
+                Vec::new(),
                 Some(StackValue::Primitive(StackTy::Double)),
             ))
             .unwrap();
@@ -1430,8 +1506,8 @@ mod tests {
             .emit(Emission::invoke(
                 INVOKEVIRTUAL,
                 2,
-                receiver,
-                Some(StackValue::Primitive(StackTy::Int)),
+                Some(receiver),
+                vec![StackValue::Primitive(StackTy::Int)],
                 Some(StackValue::Primitive(StackTy::Double)),
             ))
             .unwrap();
@@ -1441,6 +1517,116 @@ mod tests {
             invoke_param_ok.stack.peek_from_top(0),
             Some(&StackValue::Primitive(StackTy::Double))
         );
+
+        // 0-arg INVOKESTATIC returning Double at 65_534, 0-arg returning Int at 65_535, and
+        // 1-arg Int -> Double at 65_535 all fail atomically without mutating stack, lines, or max_stack.
+        let mut static_overflow = fill_emitter_words(65_534);
+        static_overflow.set_pending_line(50);
+        let before = static_overflow.instructions.len();
+        let before_lines = static_overflow.line_events.len();
+        assert_eq!(
+            static_overflow.emit(Emission::invoke(
+                INVOKESTATIC,
+                3,
+                None,
+                Vec::new(),
+                Some(StackValue::Primitive(StackTy::Double)),
+            )),
+            Err(CodegenError::MaxStackOverflow)
+        );
+        assert_eq!(static_overflow.stack.words, 65_534);
+        assert_eq!(static_overflow.max_stack, 65_534);
+        assert_eq!(static_overflow.instructions.len(), before);
+        assert_eq!(static_overflow.line_events.len(), before_lines);
+        assert_eq!(static_overflow.pending_line, Some(50));
+
+        static_overflow.emit(Instruction::Simple(ICONST_0)).unwrap();
+        static_overflow.set_pending_line(51);
+        let before_at_max = static_overflow.instructions.len();
+        let before_lines_at_max = static_overflow.line_events.len();
+        assert_eq!(
+            static_overflow.emit(Emission::invoke(
+                INVOKESTATIC,
+                4,
+                None,
+                Vec::new(),
+                Some(StackValue::Primitive(StackTy::Int)),
+            )),
+            Err(CodegenError::MaxStackOverflow)
+        );
+        assert_eq!(static_overflow.stack.words, 65_535);
+        assert_eq!(static_overflow.max_stack, 65_535);
+        assert_eq!(static_overflow.instructions.len(), before_at_max);
+        assert_eq!(static_overflow.line_events.len(), before_lines_at_max);
+        assert_eq!(static_overflow.pending_line, Some(51));
+
+        assert_eq!(
+            static_overflow.emit(Emission::invoke(
+                INVOKESTATIC,
+                4,
+                None,
+                vec![StackValue::Primitive(StackTy::Int)],
+                Some(StackValue::Primitive(StackTy::Double)),
+            )),
+            Err(CodegenError::MaxStackOverflow)
+        );
+        assert_eq!(static_overflow.stack.words, 65_535);
+        assert_eq!(static_overflow.max_stack, 65_535);
+        assert_eq!(
+            static_overflow.stack.peek_from_top(0),
+            Some(&StackValue::Primitive(StackTy::Int))
+        );
+        assert_eq!(static_overflow.instructions.len(), before_at_max);
+        assert_eq!(static_overflow.line_events.len(), before_lines_at_max);
+        assert_eq!(static_overflow.pending_line, Some(51));
+
+        // Multi-arg INVOKESTATIC pops in reverse order and checks stack atomically.
+        let mut multi = Emitter::new();
+        multi.emit(Instruction::Simple(ICONST_0)).unwrap();
+        multi.emit(Instruction::Simple(LCONST_0)).unwrap();
+        multi.emit(Instruction::Simple(FCONST_0)).unwrap();
+        multi
+            .emit(Emission::invoke(
+                INVOKESTATIC,
+                5,
+                None,
+                vec![
+                    StackValue::Primitive(StackTy::Int),
+                    StackValue::Primitive(StackTy::Long),
+                    StackValue::Primitive(StackTy::Float),
+                ],
+                Some(StackValue::Primitive(StackTy::Double)),
+            ))
+            .unwrap();
+        assert_eq!(multi.stack.words, 2);
+        assert_eq!(multi.max_stack, 4);
+        multi.emit(Instruction::Simple(POP2)).unwrap();
+        assert!(multi.stack.is_empty());
+
+        multi.emit(Instruction::Simple(ICONST_1)).unwrap();
+        multi.emit(Instruction::Simple(POP)).unwrap();
+        assert!(multi.stack.is_empty());
+
+        multi.emit(Instruction::Simple(LCONST_0)).unwrap();
+        multi
+            .emit(Emission::put_static(
+                6,
+                StackValue::Primitive(StackTy::Long),
+            ))
+            .unwrap();
+        assert!(multi.stack.is_empty());
+
+        for (push_op, ret_op) in [
+            (ICONST_0, IRETURN),
+            (LCONST_0, LRETURN),
+            (FCONST_0, FRETURN),
+            (DCONST_0, DRETURN),
+        ] {
+            let mut em = Emitter::new();
+            em.emit(Instruction::Simple(push_op)).unwrap();
+            em.emit(Instruction::Simple(ret_op)).unwrap();
+            assert!(em.stack.is_empty());
+        }
     }
 
     #[test]
@@ -1459,10 +1645,35 @@ mod tests {
         let _ = emitter.emit(Emission::invoke(
             INVOKEVIRTUAL,
             2,
-            StackValue::Reference(Cow::Borrowed("java/lang/Object")),
-            None,
+            Some(StackValue::Reference(Cow::Borrowed("java/lang/Object"))),
+            Vec::new(),
             Some(StackValue::Primitive(StackTy::Double)),
         ));
+    }
+
+    #[test]
+    #[should_panic(expected = "value return with non-empty operand stack")]
+    fn value_return_panics_with_non_empty_operand_stack() {
+        let mut emitter = Emitter::new();
+        emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
+        emitter.emit(Instruction::Simple(ICONST_1)).unwrap();
+        let _ = emitter.emit(Instruction::Simple(IRETURN));
+    }
+
+    #[test]
+    #[should_panic(expected = "pop requires a category-1 value")]
+    fn pop_panics_on_category_two_value() {
+        let mut emitter = Emitter::new();
+        emitter.emit(Instruction::Simple(LCONST_0)).unwrap();
+        let _ = emitter.emit(Instruction::Simple(POP));
+    }
+
+    #[test]
+    #[should_panic(expected = "pop2 requires a category-2 value")]
+    fn pop2_panics_on_category_one_value() {
+        let mut emitter = Emitter::new();
+        emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
+        let _ = emitter.emit(Instruction::Simple(POP2));
     }
 
     #[test]

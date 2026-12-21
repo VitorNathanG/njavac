@@ -3,7 +3,7 @@ use crate::ast::{
     SwitchGroup, UnaryOp, UpdateForm, UpdateOp,
 };
 use crate::diagnostic::CompileResult;
-use crate::sema::{ArgumentConversion, BooleanFlow, Conversion, PrimitiveConstant};
+use crate::sema::{ArgumentConversion, BooleanFlow, Conversion, PrimitiveConstant, ResolvedVar};
 use crate::span::Span;
 
 use super::super::CodegenError;
@@ -56,6 +56,24 @@ impl<'m> Gen<'_, 'm> {
                 self.mark_line(stmt.line);
                 self.gen_expr_stmt(*expr)
                     .map_err(|err| err.into_diagnostic(stmt.span))?;
+                Ok(())
+            }
+            StmtKind::Return { expr } => {
+                self.mark_line(stmt.line);
+                match expr {
+                    None => {
+                        self.emit_op(RETURN)
+                            .map_err(|err| err.into_diagnostic(stmt.span))?;
+                    }
+                    Some(expr_id) => {
+                        let conversion = self.info.return_conversion(stmt.span);
+                        let op = return_op(conversion.target());
+                        self.gen_converted_operand(*expr_id, conversion)
+                            .and_then(|()| self.emit_op(op))
+                            .map_err(|err| err.into_diagnostic(stmt.span))?;
+                    }
+                }
+                self.codegen_reachable = false;
                 Ok(())
             }
             StmtKind::Labeled { label, body } => {
@@ -463,14 +481,10 @@ impl<'m> Gen<'_, 'm> {
         match &self.exprs[expr] {
             ExprKind::Call { args, .. } => {
                 self.gen_call(expr, args)?;
-                assert!(
-                    self.analysis
-                        .call(expr)
-                        .invocation()
-                        .return_type()
-                        .is_void(),
-                    "value-returning expression statement is unsupported"
-                );
+                let ret = self.analysis.call(expr).invocation().return_type();
+                if !ret.is_void() {
+                    self.emit_op(if ret.width() == 2 { POP2 } else { POP })?;
+                }
                 Ok(())
             }
             ExprKind::Assign { target, value } => self.gen_assign(expr, *target, *value, false),
@@ -484,24 +498,31 @@ impl<'m> Gen<'_, 'm> {
         }
     }
 
-    fn gen_call(&mut self, expr: ExprId, args: &crate::ast::CallArgs) -> Result<(), CodegenError> {
+    fn gen_call(&mut self, expr: ExprId, args: &[ExprId]) -> Result<(), CodegenError> {
         let call = self.analysis.call(expr);
-        let receiver = call.receiver();
-        let field = self
-            .cp
-            .fieldref(receiver.owner(), receiver.member(), receiver.descriptor())?;
-        self.emitter.emit(Emission::field(
-            GETSTATIC,
-            field,
-            stack_value(receiver.ty()),
-        ))?;
-        assert_eq!(args.len(), 1, "resolved call arity changed");
-        let argument = args.first.expect("resolved call lost its argument");
-        match call.argument_conversion() {
-            ArgumentConversion::Primitive(conversion) => {
-                self.gen_converted_operand(argument, *conversion)?;
+        let receiver_stack = if let Some(receiver) = call.receiver() {
+            let field =
+                self.cp
+                    .fieldref(receiver.owner(), receiver.member(), receiver.descriptor())?;
+            let sv = stack_value(receiver.ty());
+            self.emitter
+                .emit(Emission::field(GETSTATIC, field, sv.clone()))?;
+            Some(sv)
+        } else {
+            None
+        };
+        assert_eq!(
+            args.len(),
+            call.argument_conversions().len(),
+            "resolved call arity changed"
+        );
+        for (&argument, arg_conv) in args.iter().zip(call.argument_conversions()) {
+            match arg_conv {
+                ArgumentConversion::Primitive(conversion) => {
+                    self.gen_converted_operand(argument, *conversion)?;
+                }
+                ArgumentConversion::IdentityReference => self.gen_value(argument)?,
             }
-            ArgumentConversion::IdentityReference => self.gen_value(argument)?,
         }
         let invocation = call.invocation();
         let method = self.cp.methodref(
@@ -509,14 +530,28 @@ impl<'m> Gen<'_, 'm> {
             invocation.member(),
             invocation.descriptor(),
         )?;
+        let params = invocation
+            .parameter_types()
+            .iter()
+            .map(stack_value)
+            .collect();
         self.emitter.emit(Emission::invoke(
             invocation_opcode(invocation.kind()),
             method,
-            stack_value(receiver.ty()),
-            invocation.parameter_types().next().map(stack_value),
+            receiver_stack,
+            params,
             stack_value_or_void(invocation.return_type()),
         ))?;
         Ok(())
+    }
+
+    fn resolve_mutation_target(&self, target: ExprId) -> ResolvedVar {
+        let inner = self.exprs.unwrap_parens(target);
+        let span = match &self.exprs[inner] {
+            ExprKind::Name(name) | ExprKind::Select { name, .. } => name.span,
+            other => panic!("validated mutation target must be a variable: {other:?}"),
+        };
+        self.info.var_resolution(span)
     }
 
     fn emit_dup(&mut self, ty: PrimitiveType) -> Result<(), CodegenError> {
@@ -541,6 +576,33 @@ impl<'m> Gen<'_, 'm> {
         Ok(false)
     }
 
+    fn var_type(&self, var: ResolvedVar) -> PrimitiveType {
+        match var {
+            ResolvedVar::Local(id) => self.info.local_by_id(id).ty.primitive(),
+            ResolvedVar::StaticField(fid) => self.analysis.field(fid).ty,
+        }
+    }
+
+    fn emit_load_var(&mut self, var: ResolvedVar) -> Result<(), CodegenError> {
+        match var {
+            ResolvedVar::Local(id) => {
+                let local = self.info.local_by_id(id);
+                self.emit_load(local.slot, local.ty.primitive())
+            }
+            ResolvedVar::StaticField(fid) => self.emit_get_static(fid),
+        }
+    }
+
+    fn emit_store_var(&mut self, var: ResolvedVar) -> Result<(), CodegenError> {
+        match var {
+            ResolvedVar::Local(id) => {
+                let local = self.info.local_by_id(id);
+                self.emit_store(local.slot, local.ty.primitive())
+            }
+            ResolvedVar::StaticField(fid) => self.emit_put_static(fid),
+        }
+    }
+
     fn gen_assign(
         &mut self,
         expr: ExprId,
@@ -548,19 +610,15 @@ impl<'m> Gen<'_, 'm> {
         value: ExprId,
         keep_value: bool,
     ) -> Result<(), CodegenError> {
-        let name = self
-            .exprs
-            .unwrap_name(target)
-            .expect("validated assignment target must be a variable");
-        let target_ty = self.info.ty(name);
-        let slot = self.info.slot(name);
+        let var = self.resolve_mutation_target(target);
+        let target_ty = self.var_type(var);
         let conversion = self.analysis.operand_conversion(expr);
         assert_eq!(conversion.target(), target_ty);
         self.gen_converted_operand(value, conversion)?;
         if keep_value {
             self.emit_dup(target_ty)?;
         }
-        self.emit_store(slot, target_ty)
+        self.emit_store_var(var)
     }
 
     fn gen_compound(
@@ -571,21 +629,19 @@ impl<'m> Gen<'_, 'm> {
         value: ExprId,
         keep_value: bool,
     ) -> Result<(), CodegenError> {
-        let name = self
-            .exprs
-            .unwrap_name(target)
-            .expect("validated compound assignment target must be a variable");
-        let target_ty = self.info.ty(name);
-        let slot = self.info.slot(name);
+        let var = self.resolve_mutation_target(target);
+        let target_ty = self.var_type(var);
         let facts = self.analysis.compound(expr);
         let p = facts.promoted_type();
 
-        // `iinc` / `wide iinc` fast path for `int` additive constant deltas.
-        if target_ty == PrimitiveType::Int
+        // `iinc` / `wide iinc` fast path applies only to `int` local variables.
+        if let ResolvedVar::Local(id) = var
+            && target_ty == PrimitiveType::Int
             && matches!(op, BinOp::Add | BinOp::Sub)
             && p == PrimitiveType::Int
             && let Some(c) = self.analysis.expr_constant(value)
         {
+            let slot = self.info.local_by_id(id).slot;
             let k = c.to_i32();
             let delta = if op == BinOp::Add {
                 Some(k)
@@ -604,7 +660,7 @@ impl<'m> Gen<'_, 'm> {
 
         // General form: load target before RHS, compute in promoted type `p`,
         // narrow back to `target_ty`, duplicate if value-producing, then store.
-        self.emit_load(slot, target_ty)?;
+        self.emit_load_var(var)?;
         self.emit_conversion(facts.left())?;
         if op.is_shift() {
             self.gen_shift_distance(value, facts.right())?;
@@ -617,7 +673,7 @@ impl<'m> Gen<'_, 'm> {
         if keep_value {
             self.emit_dup(target_ty)?;
         }
-        self.emit_store(slot, target_ty)
+        self.emit_store_var(var)
     }
 
     fn gen_update(
@@ -628,17 +684,16 @@ impl<'m> Gen<'_, 'm> {
         target: ExprId,
         keep_value: bool,
     ) -> Result<(), CodegenError> {
-        let name = self
-            .exprs
-            .unwrap_name(target)
-            .expect("validated update target must be a variable");
-        let target_ty = self.info.ty(name);
-        let slot = self.info.slot(name);
-        let delta = match op {
-            UpdateOp::Inc => 1i32,
-            UpdateOp::Dec => -1i32,
-        };
-        if target_ty == PrimitiveType::Int {
+        let var = self.resolve_mutation_target(target);
+        let target_ty = self.var_type(var);
+        if let ResolvedVar::Local(id) = var
+            && target_ty == PrimitiveType::Int
+        {
+            let slot = self.info.local_by_id(id).slot;
+            let delta = match op {
+                UpdateOp::Inc => 1i32,
+                UpdateOp::Dec => -1i32,
+            };
             match (keep_value, form) {
                 (false, _) => {
                     let emitted = self.emit_iinc(slot, delta)?;
@@ -666,7 +721,7 @@ impl<'m> Gen<'_, 'm> {
             UpdateOp::Dec => BinOp::Sub,
         };
         let one = PrimitiveConstant::Int(1).convert(promoted);
-        self.emit_load(slot, target_ty)?;
+        self.emit_load_var(var)?;
         if keep_value && form == UpdateForm::Postfix {
             self.emit_dup(target_ty)?;
         }
@@ -676,7 +731,7 @@ impl<'m> Gen<'_, 'm> {
         if keep_value && form == UpdateForm::Prefix {
             self.emit_dup(target_ty)?;
         }
-        self.emit_store(slot, target_ty)
+        self.emit_store_var(var)
     }
 
     // -------- expression values --------
@@ -733,10 +788,11 @@ impl<'m> Gen<'_, 'm> {
     fn gen_nonconst(&mut self, expr: ExprId) -> Result<(), CodegenError> {
         let exprs = self.exprs;
         match &exprs[expr] {
-            ExprKind::Name(n) => {
-                let ty = self.info.ty(n);
-                self.emit_load(self.info.slot(n), ty)
+            ExprKind::Name(n) | ExprKind::Select { name: n, .. } => {
+                let var = self.info.var_resolution(n.span);
+                self.emit_load_var(var)
             }
+            ExprKind::Call { args, .. } => self.gen_call(expr, args),
             ExprKind::Unary { op, expr: inner } => match op {
                 UnaryOp::Plus => {
                     let conversion = self.analysis.operand_conversion(expr);
