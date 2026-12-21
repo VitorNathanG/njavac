@@ -1,3 +1,4 @@
+use crate::ast::JAVA_LANG_OBJECT;
 use crate::classfile::{ClassfileError, LocalsId, StackFrame, StackMapTable, VerificationType};
 use crate::fxhash::FxHashMap;
 use crate::sema::{FrameLocal, FrameLocalsId};
@@ -77,9 +78,9 @@ impl OperandStack {
         let actual = self
             .peek_from_top(depth)
             .unwrap_or_else(|| panic!("operand-stack underflow at instruction {}", anchor.0));
-        assert_eq!(
-            actual, expected,
-            "operand-stack type mismatch at instruction {}",
+        assert!(
+            actual.is_assignable_to(expected),
+            "operand-stack type mismatch at instruction {}: expected {expected:?}, got {actual:?}",
             anchor.0
         );
     }
@@ -109,26 +110,54 @@ impl OperandStack {
         Ok(())
     }
 
-    fn pop(&mut self, expected: &StackValue, anchor: InstructionAnchor) {
+    fn pop_raw(&mut self, anchor: InstructionAnchor) -> StackValue {
         let actual = self
             .overflow
             .pop()
             .or_else(|| self.second.take())
             .or_else(|| self.first.take())
             .unwrap_or_else(|| panic!("operand-stack underflow at instruction {}", anchor.0));
-        assert_eq!(
-            &actual, expected,
-            "operand-stack type mismatch at instruction {}",
-            anchor.0
-        );
         self.words = self
             .words
             .checked_sub(actual.width())
             .expect("operand-stack word count underflow");
+        actual
+    }
+
+    fn pop(&mut self, expected: &StackValue, anchor: InstructionAnchor) {
+        let actual = self.pop_raw(anchor);
+        assert!(
+            actual.is_assignable_to(expected),
+            "operand-stack type mismatch at instruction {}: expected {expected:?}, got {actual:?}",
+            anchor.0
+        );
     }
 
     fn pop_primitive(&mut self, expected: StackTy, anchor: InstructionAnchor) {
         self.pop(&StackValue::Primitive(expected), anchor);
+    }
+
+    fn pop_ref(&mut self, anchor: InstructionAnchor) {
+        let actual = self.pop_raw(anchor);
+        assert!(
+            matches!(actual, StackValue::Reference(_) | StackValue::Null),
+            "operand-stack type mismatch at instruction {}: expected reference or null, got {actual:?}",
+            anchor.0
+        );
+    }
+
+    fn widen_top(&mut self, target: StackValue) {
+        let top = self
+            .overflow
+            .last_mut()
+            .or(self.second.as_mut())
+            .or(self.first.as_mut())
+            .expect("operand-stack underflow when widening stack top");
+        assert!(
+            top.is_assignable_to(&target) && top.width() == target.width(),
+            "cannot widen operand-stack top {top:?} to {target:?}"
+        );
+        *top = target;
     }
 
     fn apply(
@@ -139,8 +168,18 @@ impl OperandStack {
         match effect {
             StackEffect::None => Ok(()),
             StackEffect::Push(ty) => self.push(StackValue::Primitive(ty)),
+            StackEffect::PushNull => self.push(StackValue::Null),
             StackEffect::Pop(ty) => {
                 self.pop_primitive(ty, anchor);
+                Ok(())
+            }
+            StackEffect::PopRef => {
+                self.pop_ref(anchor);
+                Ok(())
+            }
+            StackEffect::PopTwoRefs => {
+                self.pop_ref(anchor);
+                self.pop_ref(anchor);
                 Ok(())
             }
             StackEffect::Pop1 | StackEffect::Pop2 => {
@@ -149,24 +188,13 @@ impl OperandStack {
                     StackEffect::Pop2 => (2, "pop2"),
                     _ => unreachable!(),
                 };
-                let actual = self
-                    .overflow
-                    .pop()
-                    .or_else(|| self.second.take())
-                    .or_else(|| self.first.take())
-                    .unwrap_or_else(|| {
-                        panic!("operand-stack underflow at instruction {}", anchor.0)
-                    });
+                let actual = self.pop_raw(anchor);
                 assert_eq!(
                     actual.width(),
                     expected_width,
                     "{op_name} requires a category-{expected_width} value at instruction {}",
                     anchor.0
                 );
-                self.words = self
-                    .words
-                    .checked_sub(actual.width())
-                    .expect("operand-stack word count underflow");
                 Ok(())
             }
             StackEffect::Dup | StackEffect::Dup2 => {
@@ -376,6 +404,14 @@ impl Emitter {
             EmissionTransfer::Pop(expected) => {
                 self.stack.pop(&expected, anchor);
             }
+            EmissionTransfer::Return(expected) => {
+                self.stack.pop(&expected, anchor);
+                assert!(
+                    self.stack.is_empty(),
+                    "value return with non-empty operand stack at instruction {}",
+                    anchor.0
+                );
+            }
             EmissionTransfer::Invoke {
                 receiver,
                 parameters,
@@ -508,6 +544,10 @@ impl Emitter {
 
     pub(super) fn restore_stack(&mut self, snapshot: StackSnapshot) {
         self.stack.restore(snapshot);
+    }
+
+    pub(super) fn widen_stack_top(&mut self, target: StackValue) {
+        self.stack.widen_top(target);
     }
 
     pub(super) fn set_pending_line(&mut self, line: u32) {
@@ -738,10 +778,9 @@ impl Emitter {
                 .last_mut()
                 .filter(|previous| previous.offset == offset)
             {
-                assert_eq!(
-                    previous.stack, stack,
-                    "conflicting operand stacks requested at pc {offset}"
-                );
+                if previous.stack != stack {
+                    previous.stack = meet_stack(&previous.stack, &stack, offset);
+                }
                 if previous.locals != locals_idx {
                     let merged = meet_locals(
                         &locals_table[previous.locals.0],
@@ -944,6 +983,42 @@ fn expand_physical_slots(locals: &[VerificationType]) -> Vec<&VerificationType> 
     slots
 }
 
+fn meet_verification_type(a: &VerificationType, b: &VerificationType) -> Option<VerificationType> {
+    if a == b {
+        return Some(a.clone());
+    }
+    match (a, b) {
+        (VerificationType::Null, VerificationType::Object(t))
+        | (VerificationType::Object(t), VerificationType::Null) => {
+            Some(VerificationType::Object(t.clone()))
+        }
+        (VerificationType::Object(_), VerificationType::Object(_)) => {
+            Some(VerificationType::Object(JAVA_LANG_OBJECT.to_owned()))
+        }
+        _ => None,
+    }
+}
+
+fn meet_stack(
+    a: &[VerificationType],
+    b: &[VerificationType],
+    offset: u16,
+) -> Vec<VerificationType> {
+    assert_eq!(
+        a.len(),
+        b.len(),
+        "conflicting operand-stack depths requested at pc {offset}: {a:?} vs {b:?}"
+    );
+    a.iter()
+        .zip(b.iter())
+        .map(|(x, y)| {
+            meet_verification_type(x, y).unwrap_or_else(|| {
+                panic!("conflicting operand stacks requested at pc {offset}: {a:?} vs {b:?}")
+            })
+        })
+        .collect()
+}
+
 /// Lattice meet of two verifier-local states aligned by physical JVM local slot.
 /// Category-2 `Long` and `Double` entries expand across two physical slots so a
 /// `[Top, Top]` versus `[Long]` join preserves higher-numbered local slots.
@@ -963,12 +1038,8 @@ fn meet_locals(a: &[VerificationType], b: &[VerificationType]) -> Vec<Verificati
                 out.push(VerificationType::Double);
                 i += 2;
             }
-            (x, y) if x == y => {
-                out.push(x.clone());
-                i += 1;
-            }
-            _ => {
-                out.push(VerificationType::Top);
+            (x, y) => {
+                out.push(meet_verification_type(x, y).unwrap_or(VerificationType::Top));
                 i += 1;
             }
         }
@@ -1002,6 +1073,7 @@ fn verification_stack(stack: &OperandStack) -> Vec<VerificationType> {
             StackValue::Primitive(StackTy::Long) => VerificationType::Long,
             StackValue::Primitive(StackTy::Double) => VerificationType::Double,
             StackValue::Reference(name) => VerificationType::Object(name.to_string()),
+            StackValue::Null => VerificationType::Null,
             StackValue::UninitializedThis => {
                 panic!("uninitialized this cannot enter a current frame")
             }
@@ -1108,7 +1180,10 @@ mod tests {
                     VerificationType::Integer
                 ],
             ),
-            vec![VerificationType::Top, VerificationType::Integer]
+            vec![
+                VerificationType::Object(JAVA_LANG_OBJECT.into()),
+                VerificationType::Integer
+            ]
         );
         assert_eq!(
             meet_locals(
@@ -2458,5 +2533,76 @@ mod tests {
                 Err(ClassfileError::CodeTooLarge { len }) if len > 65_535
             ));
         }
+    }
+
+    #[test]
+    fn reference_lattice_meets_and_null_stack_assignability() {
+        let str_vt = VerificationType::Object("java/lang/String".into());
+        let arr_vt = VerificationType::Object("[Ljava/lang/String;".into());
+        let obj_vt = VerificationType::Object(JAVA_LANG_OBJECT.into());
+
+        assert_eq!(
+            meet_stack(
+                &[
+                    VerificationType::Null,
+                    str_vt.clone(),
+                    str_vt.clone(),
+                    VerificationType::Null
+                ],
+                &[
+                    str_vt.clone(),
+                    VerificationType::Null,
+                    arr_vt.clone(),
+                    VerificationType::Null
+                ],
+                0,
+            ),
+            vec![str_vt.clone(), str_vt, obj_vt, VerificationType::Null]
+        );
+
+        let str_sv = StackValue::Reference(Cow::Borrowed("java/lang/String"));
+        let obj_sv = StackValue::Reference(Cow::Borrowed(JAVA_LANG_OBJECT));
+        assert!(StackValue::Null.is_assignable_to(&str_sv));
+        assert!(StackValue::Null.is_assignable_to(&obj_sv));
+        assert!(StackValue::Null.is_assignable_to(&StackValue::Null));
+        assert!(str_sv.is_assignable_to(&obj_sv));
+        assert!(!obj_sv.is_assignable_to(&str_sv));
+        assert!(!str_sv.is_assignable_to(&StackValue::Null));
+        assert!(!StackValue::UninitializedThis.is_assignable_to(&obj_sv));
+        assert!(StackValue::UninitializedThis.is_assignable_to(&StackValue::UninitializedThis));
+
+        let mut emitter = Emitter::new();
+        emitter
+            .emit(Instruction::Simple(
+                crate::codegen::instruction::ACONST_NULL,
+            ))
+            .unwrap();
+        emitter.widen_stack_top(str_sv.clone());
+        assert_eq!(emitter.stack.peek_from_top(0), Some(&str_sv));
+        emitter.widen_stack_top(obj_sv.clone());
+        assert_eq!(emitter.stack.peek_from_top(0), Some(&obj_sv));
+    }
+
+    #[test]
+    #[should_panic(expected = "conflicting operand stacks requested")]
+    fn meet_stack_panics_on_incompatible_primitive_and_reference() {
+        let _ = meet_stack(
+            &[VerificationType::Integer],
+            &[VerificationType::Object("java/lang/String".into())],
+            12,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot widen operand-stack top")]
+    fn widen_stack_top_panics_on_narrowing_reference() {
+        let mut emitter = Emitter::new();
+        emitter
+            .emit(Emission::push(
+                Instruction::Simple(crate::codegen::instruction::ALOAD_0),
+                StackValue::Reference(Cow::Borrowed(JAVA_LANG_OBJECT)),
+            ))
+            .unwrap();
+        emitter.widen_stack_top(StackValue::Reference(Cow::Borrowed("java/lang/String")));
     }
 }

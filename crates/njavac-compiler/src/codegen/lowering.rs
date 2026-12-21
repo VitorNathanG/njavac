@@ -116,6 +116,7 @@ pub(super) fn gen_method(
     let mut g = Gen {
         cp,
         class_name,
+        return_type: &header.return_type,
         analysis,
         info,
         exprs,
@@ -179,6 +180,7 @@ pub(super) fn gen_clinit(
     let mut g = Gen {
         cp,
         class_name: &unit.class.name,
+        return_type: &Type::Void,
         analysis,
         info,
         exprs: &unit.exprs,
@@ -204,8 +206,7 @@ pub(super) fn gen_clinit(
                         let before = g.emitter.instruction_count();
                         g.mark_line(decl.line);
                         let conv = field_info.init_conversion();
-                        assert_eq!(conv.target(), field_info.ty);
-                        g.gen_converted_operand(init, conv)
+                        g.gen_converted_value(init, conv, &field_info.ty)
                             .and_then(|()| g.emit_put_static(field_info.id))
                             .map_err(|err| err.into_diagnostic(decl.span))?;
                         if g.emitter.instruction_count() > before {
@@ -285,6 +286,7 @@ enum ControlLabels<'m> {
 struct Gen<'a, 'm> {
     cp: &'a mut ConstantPool,
     class_name: &'a str,
+    return_type: &'a Type,
     analysis: &'a Analysis,
     info: &'a MethodInfo,
     exprs: &'a ExprArena,

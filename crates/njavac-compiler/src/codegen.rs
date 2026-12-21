@@ -21,7 +21,7 @@ use std::fmt;
 use crate::ast::{ClassMember, CompilationUnit};
 use crate::classfile::{ClassFile, ClassfileError, ConstantPool, ConstantValueEntry, Field};
 use crate::diagnostic::{CompileResult, Diagnostic};
-use crate::sema::{Analysis, PrimitiveConstant};
+use crate::sema::{Analysis, CompileConstant, PrimitiveConstant};
 use crate::span::Span;
 
 #[cfg(test)]
@@ -87,14 +87,26 @@ pub fn plan(unit: &CompilationUnit, analysis: &Analysis) -> CompileResult<ClassP
         let access_flags = lowering::visibility_flags(field.visibility)
             | 0x0008 // ACC_STATIC
             | if field.is_final() { 0x0010 } else { 0 };
-        let descriptor = field.ty.descriptor_str().to_owned();
+        let mut descriptor = String::new();
+        field.ty.write_descriptor(&mut descriptor);
         let cf_field = if let Some(constant) = field.constant_value() {
             let entry = match constant {
-                PrimitiveConstant::Int(v) => ConstantValueEntry::Integer(v),
-                PrimitiveConstant::Boolean(v) => ConstantValueEntry::Integer(i32::from(v)),
-                PrimitiveConstant::Long(v) => ConstantValueEntry::Long(v),
-                PrimitiveConstant::Float(bits) => ConstantValueEntry::Float(bits),
-                PrimitiveConstant::Double(bits) => ConstantValueEntry::Double(bits),
+                CompileConstant::Primitive(PrimitiveConstant::Int(v)) => {
+                    ConstantValueEntry::Integer(*v)
+                }
+                CompileConstant::Primitive(PrimitiveConstant::Boolean(v)) => {
+                    ConstantValueEntry::Integer(i32::from(*v))
+                }
+                CompileConstant::Primitive(PrimitiveConstant::Long(v)) => {
+                    ConstantValueEntry::Long(*v)
+                }
+                CompileConstant::Primitive(PrimitiveConstant::Float(bits)) => {
+                    ConstantValueEntry::Float(*bits)
+                }
+                CompileConstant::Primitive(PrimitiveConstant::Double(bits)) => {
+                    ConstantValueEntry::Double(*bits)
+                }
+                CompileConstant::String(s) => ConstantValueEntry::String(s.clone()),
             };
             Field::with_constant_value(access_flags, field.name.clone(), descriptor, entry)
         } else {
@@ -281,7 +293,7 @@ mod test_decoder {
                     }
                     DecodedInsn::Wide { op: wide_op, slot }
                 }
-                0x99..=0xa7 => DecodedInsn::Branch16 {
+                0x99..=0xa7 | 0xc6 | 0xc7 => DecodedInsn::Branch16 {
                     op,
                     offset: read_i16(code, &mut pc)?,
                 },
@@ -382,8 +394,7 @@ mod test_decoder {
                 | 0x57..=0x5f
                 | 0x60..=0x83
                 | 0x85..=0x98
-                | 0xac..=0xaf
-                | 0xb1 => DecodedInsn::Other(op),
+                | 0xac..=0xb1 => DecodedInsn::Other(op),
                 other => return Err(format!("unexpected opcode 0x{other:02x} at pc {insn_pc}")),
             };
             out.push((insn_pc, insn));
@@ -1333,7 +1344,11 @@ mod tests {
                                 line: 2,
                                 kind: StmtKind::LocalDecl(LocalDecl {
                                     is_final: false,
-                                    ty: PrimitiveType::Int.into(),
+                                    ty: TypeSyntax {
+                                        base: TypeBase::Primitive(PrimitiveType::Int),
+                                        dims: 0,
+                                        span: Span::new(20, 23),
+                                    },
                                     declarators: vec![LocalDeclarator {
                                         span: Span::new(24, 30),
                                         line: 2,
@@ -1364,7 +1379,7 @@ mod tests {
             &Type::Primitive(PrimitiveType::Int)
         );
         assert_eq!(
-            analysis.expr_constant(init_expr),
+            analysis.expr_primitive_constant(init_expr),
             Some(PrimitiveConstant::Int(1))
         );
         assert_eq!(analysis.call(call_expr).invocation().descriptor(), "(I)V");
@@ -1464,5 +1479,201 @@ mod tests {
             assert_eq!(map.frames.len(), 2, "expected 2 frames for {body}");
             assert_eq!(map.frames[1].offset, end_pc);
         }
+    }
+
+    #[test]
+    fn reference_bytecode_null_stack_frames_and_null_branches() {
+        use super::instruction::{IF_ACMPEQ, IF_ACMPNE, IFNONNULL, IFNULL};
+
+        // Live-null across branch and dynamic `c ? null : null` emit exact VerificationType::Null frames.
+        for (src, expected_stacks) in [
+            (
+                "public class X { static void take(String s, int n) {} public static void main(String[] args) { boolean c = args == null; take(null, c ? 1 : 2); } }",
+                vec![
+                    vec![],
+                    vec![VerificationType::Integer],
+                    vec![VerificationType::Null],
+                    vec![VerificationType::Null, VerificationType::Integer],
+                ],
+            ),
+            (
+                "public class X { static void take(String s) {} public static void main(String[] args) { boolean c = args == null; take(c ? null : null); } }",
+                vec![
+                    vec![],
+                    vec![VerificationType::Integer],
+                    vec![],
+                    vec![VerificationType::Null],
+                ],
+            ),
+            (
+                "public class X { static void take(String s, int n) {} public static void main(String[] args) { boolean c = args == null; take(c ? \"a\" : null, c ? 1 : 2); } }",
+                vec![
+                    vec![],
+                    vec![VerificationType::Integer],
+                    vec![],
+                    vec![VerificationType::Object("java/lang/String".into())],
+                    vec![VerificationType::Object("java/lang/String".into())],
+                    vec![
+                        VerificationType::Object("java/lang/String".into()),
+                        VerificationType::Integer,
+                    ],
+                ],
+            ),
+        ] {
+            let code = plan_source(src);
+            let map = stack_map(&code).expect("expected StackMapTable");
+            let stacks: Vec<Vec<VerificationType>> =
+                map.frames.iter().map(|f| f.stack.clone()).collect();
+            assert_eq!(stacks, expected_stacks, "unexpected stacks for `{src}`");
+        }
+
+        // Left-null and parenthesized-null lower to IFNULL/IFNONNULL without IF_ACMP*,
+        // and negated reference comparisons lower with jump_when == true polarity.
+        let left_paren_null = plan_main(
+            "Object r = args; if (null == r) { r = \"a\"; } if ((null) != r) { r = \"b\"; } if (r == (null)) { r = \"c\"; }",
+        );
+        let lp_ops: Vec<u8> = decode_opcodes(&left_paren_null.code)
+            .into_iter()
+            .map(|(_, op)| op)
+            .collect();
+        assert!(lp_ops.contains(&IFNULL) && lp_ops.contains(&IFNONNULL));
+        assert!(!lp_ops.contains(&IF_ACMPEQ) && !lp_ops.contains(&IF_ACMPNE));
+
+        let jump_true = plan_main(
+            "Object r = args; Object s = \"a\"; if (!(r == s)) { r = \"1\"; } if (!(r != s)) { r = \"2\"; } if (!(r == null)) { r = \"3\"; } if (!(r != null)) { r = \"4\"; } if (!(null == r)) { r = \"5\"; } if (!(null != r)) { r = \"6\"; }",
+        );
+        let jt_branches: Vec<u8> = decode_instructions_with_pc(&jump_true.code)
+            .unwrap()
+            .into_iter()
+            .filter_map(|(_, insn)| match insn {
+                DecodedInsn::Branch16 { op, .. } => Some(op),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            jt_branches,
+            vec![IF_ACMPEQ, IF_ACMPNE, IFNULL, IFNONNULL, IFNULL, IFNONNULL]
+        );
+    }
+
+    #[test]
+    fn print_stream_descriptors_and_string_constant_value_emission() {
+        use crate::classfile::ConstantValueEntry;
+        use crate::java_string::JavaString;
+
+        let src = "\
+public class X {
+    static final String C_LIT = \"ok\";
+    static final String C_COND = true ? \"ok\" : 1 / 0 == 0 ? \"a\" : \"b\";
+    static final boolean C_STR_EQ = \"a\" == \"a\";
+    static final boolean C_STR_NE = \"a\" != \"b\";
+    static final Object NC_OBJ = \"a\";
+    static final String NC_NULL = null;
+    static final String NC_COND_NULL = true ? \"a\" : null;
+    static final String NC_PAREN_ABRUPT = true ? \"ok\" : (1 / 0 == 0 ? \"a\" : \"b\");
+    static final String NC_SELF_CYCLE = true ? \"ok\" : X.NC_SELF_CYCLE;
+    static String getStr() { return \"g\"; }
+    public static void main(String[] args) {
+        String s = \"s\";
+        Object o = s;
+        boolean c = args == null;
+        System.out.println(\"a\");
+        System.out.print(\"a\");
+        System.out.println(s);
+        System.out.print(s);
+        System.out.println(getStr());
+        System.out.print(c ? \"a\" : null);
+        System.out.print(c ? null : \"a\");
+        System.out.println(o);
+        System.out.println(c ? o : \"a\");
+        System.out.println(args);
+        System.out.print(o);
+        System.out.print(args);
+        System.out.println();
+    }
+}
+";
+        let tokens = crate::lexer::lex(src).unwrap();
+        let unit = crate::parser::parse(tokens).unwrap();
+        let analysis = crate::sema::analyze(&unit, "X.java").unwrap();
+
+        // Check resolved PrintStream descriptors for every call in main in exact order.
+        let mut descriptors = Vec::new();
+        for member in &unit.class.members {
+            if let crate::ast::ClassMember::Method(m) = member
+                && m.name.text == "main"
+                && let crate::ast::MethodBody::Block { stmts, .. } = &m.body
+            {
+                for stmt in stmts {
+                    if let crate::ast::StmtKind::Expr(expr) = stmt.kind {
+                        let inv = analysis.call(expr).invocation();
+                        descriptors.push((inv.member().to_owned(), inv.descriptor().to_owned()));
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            descriptors,
+            vec![
+                ("println".into(), "(Ljava/lang/String;)V".into()),
+                ("print".into(), "(Ljava/lang/String;)V".into()),
+                ("println".into(), "(Ljava/lang/String;)V".into()),
+                ("print".into(), "(Ljava/lang/String;)V".into()),
+                ("println".into(), "(Ljava/lang/String;)V".into()),
+                ("print".into(), "(Ljava/lang/String;)V".into()),
+                ("print".into(), "(Ljava/lang/String;)V".into()),
+                ("println".into(), "(Ljava/lang/Object;)V".into()),
+                ("println".into(), "(Ljava/lang/Object;)V".into()),
+                ("println".into(), "(Ljava/lang/Object;)V".into()),
+                ("print".into(), "(Ljava/lang/Object;)V".into()),
+                ("print".into(), "(Ljava/lang/Object;)V".into()),
+                ("println".into(), "()V".into()),
+            ]
+        );
+
+        let class_plan = plan(&unit, &analysis).unwrap();
+        let const_value = |name: &str| {
+            class_plan
+                .class_file
+                .fields
+                .iter()
+                .find(|f| f.name == name)
+                .unwrap()
+                .attributes
+                .iter()
+                .find_map(|a| match a {
+                    Attribute::ConstantValue(entry) => Some(entry),
+                    _ => None,
+                })
+        };
+        assert!(matches!(
+            const_value("C_LIT"),
+            Some(ConstantValueEntry::String(s)) if *s == JavaString::from("ok")
+        ));
+        assert!(matches!(
+            const_value("C_COND"),
+            Some(ConstantValueEntry::String(s)) if *s == JavaString::from("ok")
+        ));
+        assert!(matches!(
+            const_value("C_STR_EQ"),
+            Some(ConstantValueEntry::Integer(1))
+        ));
+        assert!(matches!(
+            const_value("C_STR_NE"),
+            Some(ConstantValueEntry::Integer(1))
+        ));
+        assert!(const_value("NC_OBJ").is_none());
+        assert!(const_value("NC_NULL").is_none());
+        assert!(const_value("NC_COND_NULL").is_none());
+        assert!(const_value("NC_PAREN_ABRUPT").is_none());
+        assert!(const_value("NC_SELF_CYCLE").is_none());
+
+        // Class with only ConstantValue and uninitialized reference fields omits <clinit>.
+        let no_clinit_src = "public class NoClinit { static final String K = \"hi\"; static String s; static Object o; }";
+        let t2 = crate::lexer::lex(no_clinit_src).unwrap();
+        let u2 = crate::parser::parse(t2).unwrap();
+        let a2 = crate::sema::analyze(&u2, "NoClinit.java").unwrap();
+        let p2 = plan(&u2, &a2).unwrap();
+        assert!(p2.class_file.methods.iter().all(|m| m.name != "<clinit>"));
     }
 }

@@ -147,6 +147,26 @@ pub(super) fn int_zero_branch(op: CmpOp, jump_when: bool) -> u8 {
     }
 }
 
+/// Two-operand reference equality branch (`if_acmpeq`/`if_acmpne`). Same
+/// negation convention as [`int_icmp_branch`].
+pub(super) fn ref_acmp_branch(op: CmpOp, jump_when: bool) -> u8 {
+    match (op, jump_when) {
+        (CmpOp::Eq, false) | (CmpOp::Ne, true) => IF_ACMPNE,
+        (CmpOp::Eq, true) | (CmpOp::Ne, false) => IF_ACMPEQ,
+        other => panic!("invalid reference comparison op: {other:?}"),
+    }
+}
+
+/// Single-operand reference null branch (`ifnull`/`ifnonnull`). Same negation
+/// convention as [`int_zero_branch`].
+pub(super) fn ref_null_branch(op: CmpOp, jump_when: bool) -> u8 {
+    match (op, jump_when) {
+        (CmpOp::Eq, false) | (CmpOp::Ne, true) => IFNONNULL,
+        (CmpOp::Eq, true) | (CmpOp::Ne, false) => IFNULL,
+        other => panic!("invalid reference null comparison op: {other:?}"),
+    }
+}
+
 /// The `i2b`/`i2s`/`i2c` conversion when narrowing an int-computational value of
 /// type `cur` to `to`. Identity conversions and widening `byte` -> `short` need
 /// no instruction because a `byte` on the stack is already sign-extended into a
@@ -186,6 +206,24 @@ mod tests {
             assert_eq!(
                 negate_conditional(negate_conditional(int_zero_branch(op, true))),
                 int_zero_branch(op, true)
+            );
+        }
+        for op in [Eq, Ne] {
+            assert_eq!(
+                negate_conditional(ref_acmp_branch(op, true)),
+                ref_acmp_branch(op, false)
+            );
+            assert_eq!(
+                negate_conditional(ref_null_branch(op, true)),
+                ref_null_branch(op, false)
+            );
+            assert_eq!(
+                negate_conditional(negate_conditional(ref_acmp_branch(op, true))),
+                ref_acmp_branch(op, true)
+            );
+            assert_eq!(
+                negate_conditional(negate_conditional(ref_null_branch(op, true))),
+                ref_null_branch(op, true)
             );
         }
     }

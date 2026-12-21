@@ -11,6 +11,7 @@ pub mod classfile;
 pub mod codegen;
 pub mod diagnostic;
 mod fxhash;
+pub mod java_string;
 pub mod lexer;
 pub mod parser;
 pub mod sema;
@@ -932,7 +933,6 @@ mod tests {
             "if (true) int x = 1;",
             "int x = 1 + ;",
             "if (true {}",
-            "String s = \"a\";",
             "?",
             ":",
         ] {
@@ -960,16 +960,10 @@ mod tests {
             assert_code(whole, DiagnosticCode::UnsupportedSemantic);
         }
         for body in [
-            "System.out.print(1);",
-            "System.out.println();",
-            "System.out.println(args);",
             "System.out.println(\"a\" + \"b\");",
             "System.out.println(\"a\" + 1);",
-            "System.out.println(\"a\" == \"b\");",
-            "boolean c = true; System.out.println(c ? \"a\" : \"b\");",
             "boolean c = true; System.out.println(c ? \"a\" : 1);",
             "boolean c = true; System.out.println(c ? true : 1);",
-            "args = args;",
             "switch (\"a\") {}",
             "switch (args) { default: break; }",
         ] {
@@ -1360,7 +1354,6 @@ mod tests {
             "if (true) {} else int x = 1;",
             "final final int x = 1;",
             "int final = 1;",
-            "final String s = \"a\";",
             "Foo::bar;",
         ] {
             assert_code(&wrap_main(body), DiagnosticCode::ParseError);
@@ -3061,10 +3054,6 @@ public class MethodOps {
                 "Negative.java",
                 "public class Negative { static String[] f(String[] a) { return a; } }",
             ),
-            (
-                "Negative.java",
-                "public class Negative { static String s; }",
-            ),
             ("Negative.java", "public class Negative { static int[] a; }"),
             (
                 "Negative.java",
@@ -3193,20 +3182,13 @@ public class MethodOps {
             "args.notify();",
             "args.notifyAll();",
             "args.equals(1);",
-            "boolean b = args == args;",
             "System.out.println(args + \"a\");",
-            "main(args);",
-            "main((args));",
             "OtherClass.x = 1;",
             "pkg.OtherClass.x = 1;",
             "OtherClass.a.b = 1;",
         ] {
             assert_code(&wrap_main(body), DiagnosticCode::UnsupportedSemantic);
         }
-        assert_code(
-            "public class Negative { static int main(int x) { return x; } public static void main(String[] args) { main(args); } }",
-            DiagnosticCode::UnsupportedSemantic,
-        );
 
         // Positive controls for unshadowed enclosing class, overloaded main(1), and Foo.K under param K.
         assert!(
@@ -3544,5 +3526,368 @@ public class MethodOps {
         let err = compile(&code_src, "OverClinitCode.java").unwrap_err();
         assert_eq!(err.code, DiagnosticCode::CodegenError);
         assert!(err.message.contains("code"), "got: {}", err.message);
+    }
+
+    #[test]
+    fn reference_types_unicode_positive_controls_and_diagnostics() {
+        // Positive controls: trailing SUB, string literals inside class String/Object,
+        // and dead or folded 65,536-byte strings.
+        for (file, src) in [
+            ("SubRaw.java", "public class SubRaw {}\x1a"),
+            ("SubEsc.java", "public class SubEsc {}\\u001a"),
+            (
+                "String.java",
+                "public class String { static void f() { System.out.println(\"ok\"); } }",
+            ),
+            (
+                "Object.java",
+                "public class Object { static void f() { System.out.println(\"ok\"); } }",
+            ),
+        ] {
+            assert!(
+                compile(src, file).is_ok(),
+                "positive control failed for {file}: {src}"
+            );
+        }
+        let big = "a".repeat(65_536);
+        for body in [
+            format!("if (false) {{ System.out.println(\"{big}\"); }}"),
+            format!("boolean b = \"{big}\" == \"{big}\";"),
+            format!("boolean b = \"{big}\" != \"{big}\";"),
+        ] {
+            assert!(
+                compile(&wrap_main(&body), "Negative.java").is_ok(),
+                "dead/folded 65,536-byte string should compile"
+            );
+        }
+
+        // NJL0001: pre-lex Unicode escapes, literal escapes, char/string limits, SUB, non-ASCII idents.
+        for src in [
+            wrap_main("String s = \"\\u005cu0041\";"),
+            wrap_main("String s = \"\\u000a\";"),
+            wrap_main("String s = \"\\u000d\";"),
+            wrap_main("char c = '\\u000a';"),
+            wrap_main("char c = '\\u000d';"),
+            wrap_main("char c = '\n';"),
+            wrap_main("char c = '😀';"),
+            wrap_main("String s = \"\\😀\";"),
+            wrap_main("int x = \\u００４１;"),
+            wrap_main("// C:\\users\nint x = 1;"),
+            "// \\u12".to_string(),
+            "public class Negative {\x1a int x; }".to_string(),
+            "public class Negative {}\x1a ".to_string(),
+            "public class Negative {}\x1a\x1a".to_string(),
+            wrap_main("int café = 1;"),
+            wrap_main("int \\u00e9 = 1;"),
+            wrap_main("int \\u0161 = 1;"),
+            wrap_main("int\\u0120x = 1;"),
+            wrap_main("String s = \"\\u005c\\u0174\";"),
+            wrap_main("String ok = \"😀\"; int bad = café;"),
+            wrap_main("/* 😀 */ char c = '\\u000a';"),
+        ] {
+            let err =
+                compile(&src, "Negative.java").expect_err(&format!("expected NJL0001 for: {src}"));
+            assert_eq!(err.code, DiagnosticCode::LexicalError, "source: {src}");
+            assert!(
+                src.is_char_boundary(err.span.start) && src.is_char_boundary(err.span.end),
+                "non-char-boundary span {:?} for: {src}",
+                err.span
+            );
+            let rendered = err.render("Negative.java", &src);
+            assert!(!rendered.is_empty());
+        }
+        for (surrogate_src, expected_unit) in [
+            (wrap_main("String s = \"\\u005c\\uD800\";"), "U+D800"),
+            (wrap_main("int \\uD800 = 1;"), "U+D800"),
+            (wrap_main("😀"), "U+D83D"),
+        ] {
+            let err = compile(&surrogate_src, "Negative.java").unwrap_err();
+            assert_eq!(err.code, DiagnosticCode::LexicalError);
+            assert!(
+                surrogate_src.is_char_boundary(err.span.start)
+                    && surrogate_src.is_char_boundary(err.span.end),
+                "non-char-boundary span {:?} for: {surrogate_src}",
+                err.span
+            );
+            assert!(
+                err.message.contains(expected_unit),
+                "expected {expected_unit} in diagnostic, got: {}",
+                err.message
+            );
+            let _ = err.render("Negative.java", &surrogate_src);
+        }
+        // Downstream NJS0001 rendering on supplementary StringLit and Unicode-escaped identifier.
+        for src in [
+            wrap_main("int x = \"😀\";"),
+            wrap_main("int \\u0061 = \"x\";"),
+        ] {
+            let err = compile(&src, "Negative.java").unwrap_err();
+            assert_eq!(err.code, DiagnosticCode::SemanticError);
+            assert!(
+                src.is_char_boundary(err.span.start) && src.is_char_boundary(err.span.end),
+                "non-char-boundary span {:?} for: {src}",
+                err.span
+            );
+            let rendered = err.render("Negative.java", &src);
+            assert!(rendered.contains("NJS0001"));
+        }
+
+        // NJP0001: null in decl positions, unbraced ref local, malformed ref brackets, casts, non-name primary select.
+        for whole in [
+            "public class Negative { static void null() {} }".to_string(),
+            wrap_main("if (true) String s = \"a\";"),
+            wrap_main("String s[0] = null;"),
+            wrap_main("Object o = null; String s = (String) o;"),
+            wrap_main("String s = null; Object o = (Object) s;"),
+            wrap_main("String s = (String) null;"),
+            wrap_main("int n = \"a\".length();"),
+            wrap_main("int n = \"a\".x;"),
+            wrap_main("String s = \"a\"; int n = (s).length();"),
+            "public class Negative { static String getStr() { return \"a\"; } static void m() { int n = getStr().length(); } }".to_string(),
+            wrap_main("null.toString();"),
+        ] {
+            assert_code(&whole, DiagnosticCode::ParseError);
+        }
+
+        // NJP1001: C-style declarator brackets on reference local declarations.
+        assert_code(
+            &wrap_main("String s[] = null;"),
+            DiagnosticCode::UnsupportedSyntax,
+        );
+
+        // NJS0001: reference typing, Object hiding, member reads/writes, shadowing, compound/update, switch(null).
+        for (file, src) in [
+            ("Negative.java", wrap_main("Object o = \"a\"; String s = o;")),
+            (
+                "Negative.java",
+                wrap_main("Object o = \"a\"; boolean c = true; String s = c ? o : \"a\";"),
+            ),
+            ("Negative.java", wrap_main("String s = args;")),
+            ("Negative.java", wrap_main("int x = null;")),
+            ("Negative.java", wrap_main("String s = 1;")),
+            ("Negative.java", wrap_main("Object o = 1;")),
+            (
+                "Negative.java",
+                "public class Negative { static void f(Object o) {} static void m() { f(1); } }".to_string(),
+            ),
+            ("Negative.java", wrap_main("boolean b = 1 == null;")),
+            ("Negative.java", wrap_main("boolean b = \"a\" < \"b\";")),
+            ("Negative.java", wrap_main("boolean b = null <= null;")),
+            ("Negative.java", wrap_main("Object o = null; boolean b = o > o;")),
+            ("Negative.java", wrap_main("Object o = null; boolean b = o >= null;")),
+            ("Negative.java", wrap_main("if (null) {}")),
+            ("Negative.java", wrap_main("String s = \"a\"; boolean b = !s;")),
+            ("Negative.java", wrap_main("int x = null ? 1 : 2;")),
+            ("Negative.java", wrap_main("String s = \"a\"; int x = (int) s;")),
+            ("Negative.java", wrap_main("int x = (int) null;")),
+            (
+                "Negative.java",
+                "public class Negative { static int equals(Object o) { return 0; } }".to_string(),
+            ),
+            (
+                "Object.java",
+                "public class Object { static String toString() { return \"\"; } }".to_string(),
+            ),
+            (
+                "Object.java",
+                "public class Object { static int hashCode() { return 0; } }".to_string(),
+            ),
+            (
+                "Object.java",
+                "public class Object { static Object clone() { return null; } }".to_string(),
+            ),
+            ("Negative.java", wrap_main("System.out.print();")),
+            ("Negative.java", wrap_main("String s = \"a\"; int x = s.x;")),
+            ("Negative.java", wrap_main("Object o = \"a\"; int x = o.x;")),
+            (
+                "Negative.java",
+                "public class Negative { static String s = \"a\"; static void m() { int x = Negative.s.x; } }".to_string(),
+            ),
+            ("Negative.java", wrap_main("String s = \"a\"; Object c = s.CASE_INSENSITIVE_ORDER;")),
+            ("Negative.java", wrap_main("String s = \"a\"; s.x = \"b\";")),
+            ("Negative.java", wrap_main("Object o = \"a\"; o.x = 1;")),
+            (
+                "Negative.java",
+                "public class Negative { static String s = \"a\"; static void m() { Negative.s.x = \"b\"; } }".to_string(),
+            ),
+            (
+                "Negative.java",
+                "public class Negative { static Object o = \"a\"; static void m() { Negative.o.x = 1; } }".to_string(),
+            ),
+            (
+                "Negative.java",
+                "public class Negative { static String x = \"a\"; static void m() { String Negative = \"a\"; Negative.x = \"b\"; } }".to_string(),
+            ),
+            (
+                "Negative.java",
+                "public class Negative { static Object Negative = \"a\"; static String x = \"a\"; static void m() { Negative.x = \"b\"; } }".to_string(),
+            ),
+            (
+                "Negative.java",
+                "public class Negative { static String s = \"a\"; static void m() { int Negative = 0; Negative.s.length(); } }".to_string(),
+            ),
+            (
+                "Negative.java",
+                "public class Negative { static int Negative = 0; static String s = \"a\"; static void m() { Negative.s.length(); } }".to_string(),
+            ),
+            ("Negative.java", wrap_main("String s = \"a\"; s++;")),
+            ("Negative.java", wrap_main("Object o = \"a\"; o += 1;")),
+            ("Negative.java", wrap_main("Object o = \"a\"; o += null;")),
+            ("Negative.java", wrap_main("String s = \"a\"; s -= \"a\";")),
+            ("Negative.java", wrap_main("args += \"a\";")),
+            ("Negative.java", wrap_main("Object o = null; switch (o) {}")),
+            ("Negative.java", wrap_main("switch (null) { default: break; }")),
+            ("Negative.java", wrap_main("boolean c = true; switch (c ? null : null) { default: break; }")),
+        ] {
+            let err = compile(&src, file).expect_err(&format!("expected NJS0001 for {file}: {src}"));
+            assert_eq!(
+                err.code,
+                DiagnosticCode::SemanticError,
+                "wrong code for {file}: {src} -> {:?}: {}",
+                err.code,
+                err.message
+            );
+        }
+
+        // Cause-sensitive NJS0001 checks pinned by diagnostic message.
+        for (src, needle) in [
+            (wrap_main("System.out.println(null);"), "ambiguous"),
+            (wrap_main("System.out.print(null);"), "ambiguous"),
+            (
+                wrap_main("boolean c = true; System.out.println(c ? null : null);"),
+                "ambiguous",
+            ),
+            (
+                "public class Negative { static void main(String s) {} public static void main(String[] args) { main(null); } }".to_string(),
+                "ambiguous",
+            ),
+            (
+                "public class Negative { static void f(Object a, String b) {} static void f(String a, Object b) {} static void m() { f(\"a\", \"b\"); } }".to_string(),
+                "ambiguous",
+            ),
+            (
+                "public class Negative { static void f(Object a, String b) {} static void f(String a, Object b) {} static void m() { f(null, null); } }".to_string(),
+                "ambiguous",
+            ),
+            (
+                wrap_main("int x; if (null == null) { x = 1; } System.out.println(x);"),
+                "might not have been initialized",
+            ),
+            (
+                wrap_main("int x; if (\"a\" == null) {} else { x = 1; } System.out.println(x);"),
+                "might not have been initialized",
+            ),
+            (
+                wrap_main("int x; if ((true ? \"a\" : null) == \"a\") { x = 1; } System.out.println(x);"),
+                "might not have been initialized",
+            ),
+            (
+                wrap_main("final String s = null; int x; if (s == null) { x = 1; } System.out.println(x);"),
+                "might not have been initialized",
+            ),
+            (
+                wrap_main("final Object o = \"a\"; int x; if (o == \"a\") { x = 1; } System.out.println(x);"),
+                "might not have been initialized",
+            ),
+            (
+                "public class Negative { static final String S = true ? \"ok\" : Negative.S; static void m() { int x; if (S == \"ok\") { x = 1; } System.out.println(x); } }".to_string(),
+                "might not have been initialized",
+            ),
+            (
+                "public class Negative { static final String S = false ? Negative.S : \"ok\"; static void m() { int x; if (S == \"ok\") { x = 1; } System.out.println(x); } }".to_string(),
+                "might not have been initialized",
+            ),
+            (
+                wrap_main("String s; s += \"b\";"),
+                "might not have been initialized",
+            ),
+            (
+                wrap_main("boolean c = true; String x; String r = c ? (x = \"a\") : \"b\"; System.out.println(x);"),
+                "might not have been initialized",
+            ),
+            (
+                wrap_main("boolean c = true; String x; String r = c ? \"a\" : (x = \"b\"); System.out.println(x);"),
+                "might not have been initialized",
+            ),
+            (
+                wrap_main("boolean c = true; final String x; String r = c ? (x = \"a\") : \"b\"; x = \"c\";"),
+                "might already have been assigned",
+            ),
+            (
+                wrap_main("boolean c = true; final String x; String r = c ? \"a\" : (x = \"b\"); x = \"c\";"),
+                "might already have been assigned",
+            ),
+            (wrap_main("while (\"a\" == \"b\") {}"), "unreachable"),
+            (wrap_main("while (\"a\" != \"a\") {}"), "unreachable"),
+            (
+                wrap_main("final String s = \"a\"; s += \"b\";"),
+                "cannot assign",
+            ),
+            (
+                wrap_main("final String s; s = \"a\"; s += \"b\";"),
+                "might already have been assigned",
+            ),
+            (
+                "public class Negative { static final Object O; static { O = \"a\"; O += \"b\"; } }".to_string(),
+                "might already have been assigned",
+            ),
+        ] {
+            assert_semantic_with_msg(&src, needle);
+        }
+
+        // NJS1001: self-class shadowing, non-main String[], deferred concat/calls/switch.
+        for (file, src) in [
+            ("Object.java", "public class Object { static Object o; }".to_string()),
+            (
+                "Object.java",
+                "public class Object { static void m() { Object o = null; } }".to_string(),
+            ),
+            (
+                "Object.java",
+                "public class Object { static Object m() { return null; } }".to_string(),
+            ),
+            ("String.java", "public class String { static String s; }".to_string()),
+            (
+                "String.java",
+                "public class String { static void m() { String s = null; } }".to_string(),
+            ),
+            (
+                "String.java",
+                "public class String { static String m() { return null; } }".to_string(),
+            ),
+            ("Negative.java", wrap_main("String[] a = null;")),
+            ("Negative.java", "public class Negative { static String[] a; }".to_string()),
+            ("Negative.java", wrap_main("boolean c = true; Object o = c ? 1 : \"a\";")),
+            ("Negative.java", wrap_main("boolean c = true; Object o = c ? 1 : null;")),
+            ("Negative.java", wrap_main("String s = \"a\"; s += \"b\";")),
+            ("Negative.java", wrap_main("String s = \"a\"; s += 1;")),
+            ("Negative.java", wrap_main("Object o = \"a\"; o += \"b\";")),
+            ("Negative.java", wrap_main("Object o = \"a\"; o.toString();")),
+            ("Negative.java", wrap_main("String s = \"a\"; s.length();")),
+            (
+                "Negative.java",
+                "public class Negative { static String s = \"a\"; static void m() { s.length(); } }".to_string(),
+            ),
+            (
+                "Negative.java",
+                "public class Negative { static String s = \"a\"; static void m() { Negative.s.length(); } }".to_string(),
+            ),
+            ("Negative.java", wrap_main("Object o = null; switch (o) { default: break; }")),
+        ] {
+            let err = compile(&src, file).expect_err(&format!("expected NJS1001 for {file}: {src}"));
+            assert_eq!(
+                err.code,
+                DiagnosticCode::UnsupportedSemantic,
+                "wrong code for {file}: {src} -> {:?}: {}",
+                err.code,
+                err.message
+            );
+        }
+
+        // NJC0001: 65,536-byte ConstantValue string.
+        assert_code(
+            &format!("public class Negative {{ static final String S = \"{big}\"; }}"),
+            DiagnosticCode::CodegenError,
+        );
     }
 }

@@ -46,15 +46,16 @@ impl FixedEntry {
 }
 
 enum Entry {
-    Utf8 { value: Rc<str>, encoded_len: u16 },
+    Utf8(Rc<[u8]>),
     Fixed(FixedEntry),
 }
 
 pub struct ConstantPool {
     /// Append-only pool entries in exact deterministic serialization order.
     entries: Vec<Entry>,
-    /// Lookup-only deduplication index for `CONSTANT_Utf8`; never iterated.
-    utf8_index: FxHashMap<Rc<str>, u16>,
+    /// Lookup-only deduplication index for `CONSTANT_Utf8` keyed by encoded
+    /// Modified UTF-8 bytes; never iterated.
+    utf8_index: FxHashMap<Rc<[u8]>, u16>,
     /// Lookup-only deduplication index for fixed-size entries; never iterated.
     fixed_index: FxHashMap<FixedEntry, u16>,
     /// Index the next interned entry will receive (also `constant_pool_count`).
@@ -109,19 +110,28 @@ impl ConstantPool {
         self.intern_fixed(FixedEntry::NameAndType(name, desc))
     }
 
-    pub fn utf8(&mut self, s: &str) -> Result<u16, ClassfileError> {
-        if let Some(&idx) = self.utf8_index.get(s) {
+    fn intern_utf8_bytes(&mut self, bytes: &[u8]) -> Result<u16, ClassfileError> {
+        if let Some(&idx) = self.utf8_index.get(bytes) {
             return Ok(idx);
         }
-        let encoded_len = modified_utf8::encoded_len(s)?;
         let idx = self.reserve_slots(1)?;
-        let value: Rc<str> = Rc::from(s);
-        self.entries.push(Entry::Utf8 {
-            value: value.clone(),
-            encoded_len,
-        });
+        let value: Rc<[u8]> = Rc::from(bytes);
+        self.entries.push(Entry::Utf8(value.clone()));
         self.utf8_index.insert(value, idx);
         Ok(idx)
+    }
+
+    pub fn utf8(&mut self, s: &str) -> Result<u16, ClassfileError> {
+        if s.len() <= usize::from(u16::MAX) && s.bytes().all(|b| b != 0 && b < 0x80) {
+            return self.intern_utf8_bytes(s.as_bytes());
+        }
+        let encoded = modified_utf8::encode_str(s)?;
+        self.intern_utf8_bytes(&encoded)
+    }
+
+    pub fn utf8_utf16(&mut self, units: &[u16]) -> Result<u16, ClassfileError> {
+        let encoded = modified_utf8::encode_utf16(units)?;
+        self.intern_utf8_bytes(&encoded)
     }
 
     pub fn integer(&mut self, v: i32) -> Result<u16, ClassfileError> {
@@ -155,8 +165,8 @@ impl ConstantPool {
         self.intern_fixed(FixedEntry::Class(name))
     }
 
-    pub fn string(&mut self, s: &str) -> Result<u16, ClassfileError> {
-        let value = self.utf8(s)?;
+    pub fn string_utf16(&mut self, units: &[u16]) -> Result<u16, ClassfileError> {
+        let value = self.utf8_utf16(units)?;
         self.intern_fixed(FixedEntry::StringConst(value))
     }
 
@@ -181,9 +191,9 @@ impl ConstantPool {
         buf.u16(self.count());
         for entry in &self.entries {
             match entry {
-                Entry::Utf8 { value, encoded_len } => {
+                Entry::Utf8(bytes) => {
                     buf.u8(1);
-                    modified_utf8::write(value, *encoded_len, buf);
+                    modified_utf8::write_bytes(bytes, buf);
                 }
                 Entry::Fixed(FixedEntry::Integer(v)) => {
                     buf.u8(3);
@@ -388,7 +398,8 @@ mod tests {
             .unwrap();
         let method = cp.methodref("java/lang/System", "gc", "()V").unwrap();
         let sys_class = cp.class("java/lang/System").unwrap();
-        let special = cp.string("\0\u{1f600}").unwrap();
+        let special_units: Vec<u16> = "\0\u{1f600}".encode_utf16().collect();
+        let special = cp.string_utf16(&special_units).unwrap();
         let count_before_dups = cp.count();
         assert_eq!(
             cp.fieldref("java/lang/System", "out", "Ljava/io/PrintStream;")
@@ -400,7 +411,7 @@ mod tests {
             method
         );
         assert_eq!(cp.class("java/lang/System").unwrap(), sys_class);
-        assert_eq!(cp.string("\0\u{1f600}").unwrap(), special);
+        assert_eq!(cp.string_utf16(&special_units).unwrap(), special);
         assert_eq!(cp.count(), count_before_dups);
 
         let mut buf = ByteBuf::with_capacity(256);
@@ -490,10 +501,7 @@ mod tests {
         let mut slots = Vec::new();
         for &(ch, expected) in endpoints {
             let s = ch.to_string();
-            assert_eq!(
-                modified_utf8::encoded_len(&s),
-                Ok(u16::try_from(expected.len()).unwrap())
-            );
+            assert_eq!(modified_utf8::encode_str(&s).as_deref(), Ok(expected));
             slots.push((cp.utf8(&s).unwrap(), expected));
         }
 
@@ -517,8 +525,9 @@ mod tests {
                 cp.utf8(&oversized),
                 Err(ClassfileError::ModifiedUtf8TooLong { len: expected_len })
             );
+            let oversized_units: Vec<u16> = oversized.encode_utf16().collect();
             assert_eq!(
-                cp.string(&oversized),
+                cp.string_utf16(&oversized_units),
                 Err(ClassfileError::ModifiedUtf8TooLong { len: expected_len })
             );
             assert_eq!(cp.count(), count_before_errors);
@@ -546,7 +555,8 @@ mod tests {
         // Fill pool to 65_535 with composite entries plus 1-slot integers.
         let mut cp = ConstantPool::new();
         let cls = cp.class("Sample").unwrap();
-        let str_idx = cp.string("hello").unwrap();
+        let hello_units: Vec<u16> = "hello".encode_utf16().collect();
+        let str_idx = cp.string_utf16(&hello_units).unwrap();
         let field = cp
             .fieldref("java/lang/System", "out", "Ljava/io/PrintStream;")
             .unwrap();
@@ -562,7 +572,8 @@ mod tests {
 
         // Full-pool duplicate lookups (primitive and composite) must succeed.
         assert_eq!(cp.class("Sample"), Ok(cls));
-        assert_eq!(cp.string("hello"), Ok(str_idx));
+        assert_eq!(cp.string_utf16(&hello_units), Ok(str_idx));
+        assert!(cp.utf8_utf16(&hello_units).is_ok());
         assert_eq!(
             cp.fieldref("java/lang/System", "out", "Ljava/io/PrintStream;"),
             Ok(field)
@@ -577,6 +588,15 @@ mod tests {
         assert_eq!(
             cp.utf8(&"a".repeat(65_536)),
             Err(ClassfileError::ModifiedUtf8TooLong { len: 65_536 })
+        );
+        let over_ascii = vec![u16::from(b'a'); 65_536];
+        assert_eq!(
+            cp.utf8_utf16(&over_ascii),
+            Err(ClassfileError::ModifiedUtf8TooLong { len: 65_536 })
+        );
+        assert_eq!(
+            cp.utf8_utf16(&[u16::from(b'x')]),
+            Err(ClassfileError::ConstantPoolOverflow)
         );
         assert_eq!(cp.integer(val), Err(ClassfileError::ConstantPoolOverflow));
         assert_eq!(cp.utf8("new"), Err(ClassfileError::ConstantPoolOverflow));
@@ -643,5 +663,49 @@ mod tests {
             assert_eq!(cp_one_left.integer(777_777), Ok(65_534));
             assert_eq!(cp_one_left.count(), 65_535);
         }
+    }
+
+    #[test]
+    fn utf16_surrogates_and_cross_api_dedup() {
+        let mut cp = ConstantPool::new();
+        let hi_slot = cp.utf8_utf16(&[0xD800]).unwrap();
+        let lo_slot = cp.utf8_utf16(&[0xDC00]).unwrap();
+        // Cross-API deduplication in both orders across ASCII fast path and NUL/supplementary slow path.
+        for sample in ["hello", "", "A\0\u{1f600}"] {
+            let str_slot = cp.utf8(sample).unwrap();
+            let utf16_units: Vec<u16> = sample.encode_utf16().collect();
+            assert_eq!(cp.utf8_utf16(&utf16_units), Ok(str_slot));
+        }
+        for sample in ["world", "B\0\u{1f680}"] {
+            let utf16_units: Vec<u16> = sample.encode_utf16().collect();
+            let utf16_slot = cp.utf8_utf16(&utf16_units).unwrap();
+            assert_eq!(cp.utf8(sample), Ok(utf16_slot));
+        }
+
+        let exact_surrogates = vec![0xD800u16; 21_845];
+        let exact_slot = cp.utf8_utf16(&exact_surrogates).unwrap();
+        let over_surrogates = vec![0xD800u16; 21_846];
+        assert_eq!(
+            cp.utf8_utf16(&over_surrogates),
+            Err(ClassfileError::ModifiedUtf8TooLong { len: 65_538 })
+        );
+
+        let mut buf = ByteBuf::with_capacity(70_000);
+        cp.serialize(&mut buf);
+        let mut cursor = Cursor::new(buf.as_slice());
+        let decoded = DecodedPool::parse(&mut cursor);
+        assert_eq!(cursor.pos, buf.len());
+        assert_eq!(
+            *decoded.get(hi_slot),
+            DecodedEntry::Utf8(vec![0xED, 0xA0, 0x80])
+        );
+        assert_eq!(
+            *decoded.get(lo_slot),
+            DecodedEntry::Utf8(vec![0xED, 0xB0, 0x80])
+        );
+        let DecodedEntry::Utf8(raw) = decoded.get(exact_slot) else {
+            panic!("expected Utf8 at exact_slot");
+        };
+        assert_eq!(raw.len(), 65_535);
     }
 }

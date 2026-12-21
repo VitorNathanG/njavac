@@ -1,11 +1,12 @@
 use super::super::CodegenError;
 use super::super::stack::{StackTy, StackValue};
-use crate::ast::{BinOp, PrimitiveType};
+use crate::ast::{BinOp, PrimitiveType, Type};
+use crate::java_string::JavaString;
 use crate::sema::{Conversion, FieldId, PrimitiveConstant};
 
 use super::super::instruction::*;
 use super::super::ops::*;
-use super::Gen;
+use super::{Gen, stack_value};
 
 impl Gen<'_, '_> {
     // -------- emitters --------
@@ -97,6 +98,12 @@ impl Gen<'_, '_> {
         }
     }
 
+    /// Load a UTF-16 `String` constant onto the operand stack via `ldc`/`ldc_w`.
+    pub(super) fn emit_string_const(&mut self, s: &JavaString) -> Result<(), CodegenError> {
+        let idx = self.cp.string_utf16(s.units())?;
+        self.emit_ldc(idx, stack_value(&Type::string()))
+    }
+
     /// `ldc`/`ldc_w` of a single-word pool entry (Integer/Float/String).
     pub(super) fn emit_ldc(&mut self, idx: u16, value: StackValue) -> Result<(), CodegenError> {
         if idx <= 0xff {
@@ -119,66 +126,61 @@ impl Gen<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn emit_load(&mut self, slot: u16, ty: PrimitiveType) -> Result<(), CodegenError> {
-        let (short0, indexed) = load_ops(ty);
-        self.emit_local_access(slot, short0, indexed)
+    pub(super) fn emit_load(&mut self, slot: u16, ty: &Type) -> Result<(), CodegenError> {
+        if let Some(prim) = ty.as_primitive() {
+            let (short0, indexed) = load_ops(prim);
+            self.emitter
+                .emit(local_access_instruction(slot, short0, indexed))?;
+        } else {
+            let instruction = local_access_instruction(slot, ALOAD_0, ALOAD);
+            self.emitter
+                .emit(Emission::push(instruction, stack_value(ty)))?;
+        }
+        Ok(())
     }
 
-    pub(super) fn emit_store(&mut self, slot: u16, ty: PrimitiveType) -> Result<(), CodegenError> {
-        let (short0, indexed) = store_ops(ty);
-        self.emit_local_access(slot, short0, indexed)
+    pub(super) fn emit_store(&mut self, slot: u16, ty: &Type) -> Result<(), CodegenError> {
+        if let Some(prim) = ty.as_primitive() {
+            let (short0, indexed) = store_ops(prim);
+            self.emitter
+                .emit(local_access_instruction(slot, short0, indexed))?;
+        } else {
+            let instruction = local_access_instruction(slot, ASTORE_0, ASTORE);
+            self.emitter
+                .emit(Emission::pop(instruction, stack_value(ty)))?;
+        }
+        Ok(())
     }
 
-    fn static_fieldref(&mut self, id: FieldId) -> Result<(u16, PrimitiveType), CodegenError> {
+    pub(super) fn emit_return_value(&mut self, ty: &Type) -> Result<(), CodegenError> {
+        if let Some(prim) = ty.as_primitive() {
+            self.emit_op(return_op(prim))
+        } else {
+            self.emitter.emit(Emission::return_ref(stack_value(ty)))?;
+            Ok(())
+        }
+    }
+
+    fn static_fieldref(&mut self, id: FieldId) -> Result<(u16, StackValue), CodegenError> {
         let field = self.analysis.field(id);
+        let mut descriptor = String::new();
+        field.ty.write_descriptor(&mut descriptor);
         let idx = self
             .cp
-            .fieldref(self.class_name, &field.name, field.ty.descriptor_str())?;
-        Ok((idx, field.ty))
+            .fieldref(self.class_name, &field.name, &descriptor)?;
+        Ok((idx, stack_value(&field.ty)))
     }
 
     pub(super) fn emit_get_static(&mut self, id: FieldId) -> Result<(), CodegenError> {
-        let (idx, ty) = self.static_fieldref(id)?;
-        self.emitter.emit(Emission::field(
-            GETSTATIC,
-            idx,
-            StackValue::Primitive(ty.stack()),
-        ))?;
+        let (idx, sv) = self.static_fieldref(id)?;
+        self.emitter.emit(Emission::field(GETSTATIC, idx, sv))?;
         Ok(())
     }
 
     pub(super) fn emit_put_static(&mut self, id: FieldId) -> Result<(), CodegenError> {
-        let (idx, ty) = self.static_fieldref(id)?;
-        self.emitter
-            .emit(Emission::put_static(idx, StackValue::Primitive(ty.stack())))?;
+        let (idx, sv) = self.static_fieldref(id)?;
+        self.emitter.emit(Emission::put_static(idx, sv))?;
         Ok(())
-    }
-
-    /// Select the local access form: short through slot 3, indexed through 255,
-    /// and `wide` from 256.
-    fn emit_local_access(
-        &mut self,
-        slot: u16,
-        short0: u8,
-        indexed: u8,
-    ) -> Result<(), CodegenError> {
-        match slot {
-            0..=3 => self.emit_op(short0 + slot as u8),
-            4..=255 => {
-                self.emitter.emit(Instruction::U8 {
-                    opcode: indexed,
-                    operand: slot as u8,
-                })?;
-                Ok(())
-            }
-            _ => {
-                self.emitter.emit(Instruction::WideLocal {
-                    opcode: indexed,
-                    slot,
-                })?;
-                Ok(())
-            }
-        }
     }
 
     pub(super) fn emit_binop(&mut self, p: PrimitiveType, op: BinOp) -> Result<(), CodegenError> {
@@ -245,5 +247,21 @@ impl Gen<'_, '_> {
             self.emit_op(cross_conv_op(fs, to.stack()))?;
         }
         Ok(())
+    }
+}
+
+/// Select the local access form: short through slot 3, indexed through 255,
+/// and `wide` from 256.
+fn local_access_instruction(slot: u16, short0: u8, indexed: u8) -> Instruction {
+    match slot {
+        0..=3 => Instruction::Simple(short0 + slot as u8),
+        4..=255 => Instruction::U8 {
+            opcode: indexed,
+            operand: slot as u8,
+        },
+        _ => Instruction::WideLocal {
+            opcode: indexed,
+            slot,
+        },
     }
 }

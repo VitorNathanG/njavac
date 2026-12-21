@@ -1,3 +1,4 @@
+use crate::java_string::JavaString;
 use crate::span::Span;
 
 /// A single lexical token plus the 1-based source line it starts on.
@@ -34,6 +35,7 @@ pub enum TokenKind {
     Short,
     True,
     False,
+    Null,
     If,
     Else,
     Final,
@@ -64,8 +66,8 @@ pub enum TokenKind {
     DoubleLit(f64),
     /// A character literal, as its UTF-16 code unit.
     CharLit(u16),
-    /// A string literal with escapes already decoded to real characters.
-    StringLit(String),
+    /// A string literal decoded to UTF-16 code units.
+    StringLit(JavaString),
 
     // Punctuation / operators.
     LBrace,     // {

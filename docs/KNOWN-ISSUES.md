@@ -2,16 +2,6 @@
 
 These are current active compiler, diagnostic, and verification limitations accepted within the stated bounds. Reassess any entry when its trigger, effect, mitigation, or governing requirement changes, and remove it once fixed and verified.
 
-## Unicode escape and raw non-ASCII handling in string and character literals
-
-Affected scope and observable limit: `crates/njavac-compiler/src/lexer/literal.rs` lacks a JLS 25 §3.3 pre-lex Unicode translation pass and decodes `\uXXXX` inside literal bodies after delimiter scanning:
-- `\u005c` followed by another escape character (such as `"\u005ct"` or `'\u005ct'`) appends a literal backslash followed by `t` instead of translating `\u005c` before string or char escape processing (`"\u005ct"` silently emits `5C 74` instead of tab `09`, and `'\u005ct'` fails to compile).
-- Raw non-ASCII source bytes and surrogate `\uD800`..`\uDFFF` escapes inside string literals are accepted and silently corrupted into Latin-1 mojibake or `U+FFFD` rather than returning a diagnostic.
-
-Evidence: static inspection of `crates/njavac-compiler/src/lexer/literal.rs` (`read_escape`, `read_string`, `read_char`). Impact 10: valid ASCII source with `\u005c` escape sequences or non-ASCII/surrogate string literals can silently produce wrong runtime bytes. Frequency 1 (estimate over supported compilations): requires `\u005c` immediately preceding another escape component, raw non-ASCII bytes, or surrogate escapes inside literals.
-
-Mitigation: ordinary ASCII literals and BMP non-backslash `\uXXXX` escapes compile and verify normally; `docs/LANGUAGE-SUPPORT.md` documents the missing pre-lex Unicode pass. Revisit when implementing full JLS 25 §3.3 Unicode translation and lexical literal hardening. Remove when pre-lex Unicode translation (or explicit lexical rejection) matches GraalVM CE `25.0.2` on differential fixtures covering `"\u005ct"`, `'\u005ct'`, raw UTF-8, and surrogate pairs.
-
 ## Unbounded native recursion depth across compiler stages
 
 Affected scope and observable limit: recursive descent in `parser` (including `TypeLookahead` generic arguments and record patterns), `sema` (including reverse-ordered `static final` `ConstantValue` chains), `codegen`, and boxed AST drop (`ast`) relies on the host thread stack without an explicit nesting cap. Valid or invalid inputs nested thousands of levels deep (such as deeply nested `do ... while (false);`, long flat additive chains in `case` expressions, long reverse-ordered `static final` chains, or nested generic/record lookahead prefixes) can abort the compiler process with a Rust stack overflow instead of returning a structured `Diagnostic`.
@@ -68,7 +58,6 @@ Affected scope and observable limit: the following targeted test and harness gua
 - Mixed fallthrough-plus-continue branching `for` update reachability in `fixtures/control-flow/ForLoops.java` (Impact 7, Frequency 0).
 - Mixed-block guarded-pattern precedence (`case 1: break; case String s when flag -> {}`), non-`when` identifier rejection (`case String s where flag:`), and prefix-stop (`case String s when !:`) probes in `crates/njavac-compiler/src/lib.rs` (Impact 4, Frequency 0).
 - Stale-candidate deletion check in `crates/njavac-benchmark/tests/benchmark_cli.rs` (Impact 6, Frequency 0).
-- Qualified assignment target shadowing guards (`int Negative = 0; Negative.x = 2;` and `static int Negative = 0; Negative.x = 2;` covering `resolve_target` ordering and static-field lookup in `crates/njavac-compiler/src/sema/analyzer/attribution.rs`) in `crates/njavac-compiler/src/lib.rs` (Impact 6, Frequency 0).
 - Taken-jump `else` branch on bare qualified `StaticFieldsAndClinit.boolField` (exercising `gen_if`'s `expr_when_false` lookup on `Select`) in `fixtures/static-members/StaticFieldsAndClinit.java` (Impact 3, Frequency 0).
 - Additional negative and offline boundary guards: missing qualified field reads/writes (`Negative.missing`, `Negative.x.y = 1;`), non-class-named primitive-variable member accesses/calls (`int a = 0; a.g();`, `a.x = 1;`), `static void x;`, standalone `...` expression, and `<clinit>`/`f` presence assertions on `OverMembers` in `crates/njavac-compiler/src/lib.rs`, plus offline `WIDE` (`0xc4`) inspection on `MaxParamSlots` in `crates/njavac-benchmark/src/bin/benchmark/verify/boundaries.rs` (Impact 2 to 3, Frequency 0).
 

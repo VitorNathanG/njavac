@@ -205,11 +205,33 @@ impl<'m> Gen<'_, 'm> {
         target: Label,
         jump_when: bool,
     ) -> Result<(), CodegenError> {
+        if self.analysis.is_ref_compare(expr) {
+            let left_is_null = matches!(
+                self.exprs[self.exprs.unwrap_parens(left)],
+                ExprKind::NullLit
+            );
+            let right_is_null = matches!(
+                self.exprs[self.exprs.unwrap_parens(right)],
+                ExprKind::NullLit
+            );
+            let opcode = if right_is_null {
+                self.gen_value(left)?;
+                ref_null_branch(op, jump_when)
+            } else if left_is_null {
+                self.gen_value(right)?;
+                ref_null_branch(op, jump_when)
+            } else {
+                self.gen_value(left)?;
+                self.gen_value(right)?;
+                ref_acmp_branch(op, jump_when)
+            };
+            return self.emit_cond_branch(opcode, target, self.analysis.expr_after(expr));
+        }
         let facts = self.analysis.binary(expr);
         let opcode = match facts.promoted_type().stack() {
             StackTy::Int => {
                 let right_is_zero = matches!(
-                    self.analysis.expr_constant(right),
+                    self.analysis.expr_primitive_constant(right),
                     Some(PrimitiveConstant::Int(0))
                 ) || self.analysis.boolean_flow(right).code_free()
                     == Some(false);

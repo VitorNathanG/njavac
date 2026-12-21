@@ -105,11 +105,12 @@ fn write_attribute_body(
 ) -> Result<(), ClassfileError> {
     match attribute {
         Attribute::ConstantValue(entry) => {
-            let idx = match *entry {
-                ConstantValueEntry::Integer(v) => cp.integer(v)?,
-                ConstantValueEntry::Long(v) => cp.long(v)?,
-                ConstantValueEntry::Float(bits) => cp.float(f32::from_bits(bits))?,
-                ConstantValueEntry::Double(bits) => cp.double(f64::from_bits(bits))?,
+            let idx = match entry {
+                ConstantValueEntry::Integer(v) => cp.integer(*v)?,
+                ConstantValueEntry::Long(v) => cp.long(*v)?,
+                ConstantValueEntry::Float(bits) => cp.float(f32::from_bits(*bits))?,
+                ConstantValueEntry::Double(bits) => cp.double(f64::from_bits(*bits))?,
+                ConstantValueEntry::String(s) => cp.string_utf16(s.units())?,
             };
             buf.u16(idx);
         }
@@ -240,6 +241,7 @@ fn write_verification_type(
         VerificationType::Float => buf.u8(2),
         VerificationType::Double => buf.u8(3),
         VerificationType::Long => buf.u8(4),
+        VerificationType::Null => buf.u8(5),
         VerificationType::Object(name) => {
             buf.u8(7);
             buf.u16(cp.class(name)?);
@@ -315,6 +317,7 @@ mod tests {
             2 => VerificationType::Float,
             3 => VerificationType::Double,
             4 => VerificationType::Long,
+            5 => VerificationType::Null,
             7 => VerificationType::Object(pool.class_name(c.u16()).to_string()),
             other => panic!("unexpected verification type tag {other}"),
         }
@@ -1523,5 +1526,149 @@ mod tests {
             attributes: Vec::new(),
         };
         let _ = cf.to_bytes(ConstantPool::new());
+    }
+
+    #[test]
+    fn string_constant_value_and_null_verification_type_round_trip() {
+        use crate::java_string::JavaString;
+
+        let payload = JavaString::from_units(vec![0x0041, 0x0000, 0xD83D, 0xDE00, 0xD800]);
+        let field = Field::with_constant_value(
+            0x0018,
+            "S",
+            "Ljava/lang/String;",
+            ConstantValueEntry::String(payload),
+        );
+        let stack_map = StackMapTable {
+            locals_table: vec![
+                vec![VerificationType::Object("[Ljava/lang/String;".into())],
+                vec![
+                    VerificationType::Object("[Ljava/lang/String;".into()),
+                    VerificationType::Null,
+                ],
+            ],
+            entry_locals: LocalsId(0),
+            frames: vec![
+                StackFrame {
+                    offset: 1,
+                    locals: LocalsId(0),
+                    stack: vec![VerificationType::Null],
+                },
+                StackFrame {
+                    offset: 2,
+                    locals: LocalsId(1),
+                    stack: vec![],
+                },
+                StackFrame {
+                    offset: 3,
+                    locals: LocalsId(1),
+                    stack: vec![VerificationType::Null, VerificationType::Integer],
+                },
+            ],
+        };
+        let main = Method::with_code(
+            0x0009,
+            "main",
+            "([Ljava/lang/String;)V",
+            CodeAttribute::new(2, 2, vec![0xb1], Vec::new(), Some(stack_map)),
+        );
+        let cf = ClassFile::new(
+            0x0021,
+            "Sample",
+            "java/lang/Object",
+            vec![field],
+            vec![main],
+            "Sample.java",
+        );
+
+        let bytes = cf.to_bytes(ConstantPool::new()).unwrap();
+        let mut c = Cursor::new(&bytes);
+        assert_eq!(c.u32(), 0xCAFEBABE);
+        let _ = c.take(4);
+        let pool = DecodedPool::parse(&mut c);
+        let _ = c.take(8); // access, this, super, interfaces
+        assert_eq!(c.u16(), 1); // fields
+        assert_eq!(c.u16(), 0x0018);
+        assert_eq!(pool.utf8(c.u16()), "S");
+        assert_eq!(pool.utf8(c.u16()), "Ljava/lang/String;");
+        assert_eq!(c.u16(), 1); // field attrs
+        assert_eq!(pool.utf8(c.u16()), "ConstantValue");
+        assert_eq!(c.u32(), 2);
+        let str_slot = c.u16();
+        let DecodedEntry::StringConst(utf8_slot) = *pool.get(str_slot) else {
+            panic!("expected StringConst at slot {str_slot}");
+        };
+        assert_eq!(
+            *pool.get(utf8_slot),
+            DecodedEntry::Utf8(vec![
+                0x41, 0xC0, 0x80, 0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80, 0xED, 0xA0, 0x80,
+            ])
+        );
+
+        assert_eq!(c.u16(), 1); // methods
+        let _ = c.take(6);
+        assert_eq!(c.u16(), 1);
+        assert_eq!(pool.utf8(c.u16()), "Code");
+        let code_attr_len = c.u32() as usize;
+        let mut cc = Cursor::new(c.take(code_attr_len));
+        let _ = cc.take(4);
+        let code_len = cc.u32() as usize;
+        let _ = cc.take(code_len);
+        assert_eq!(cc.u16(), 0);
+        assert_eq!(cc.u16(), 1);
+        assert_eq!(pool.utf8(cc.u16()), "StackMapTable");
+        let smt_len = cc.u32() as usize;
+        let smt_bytes = cc.take(smt_len);
+        // Pin raw JVMS tag 5 (ITEM_Null) directly in SameLocals1 (65, 5), Append (252, 0, 0, 5),
+        // and Full frame locals/stack entries so a symmetric tag bug cannot evade round-trip decode.
+        assert_eq!(&smt_bytes[0..8], &[0, 3, 65, 5, 252, 0, 0, 5]);
+        assert_eq!(&smt_bytes[smt_bytes.len() - 5..], &[5, 0, 2, 5, 1]);
+        let decoded = decode_stack_map(smt_bytes, &pool);
+        assert_eq!(
+            decoded,
+            vec![
+                DecodedFrame::SameLocals1(1, VerificationType::Null),
+                DecodedFrame::Append(0, vec![VerificationType::Null]),
+                DecodedFrame::Full(
+                    0,
+                    vec![
+                        VerificationType::Object("[Ljava/lang/String;".into()),
+                        VerificationType::Null,
+                    ],
+                    vec![VerificationType::Null, VerificationType::Integer],
+                ),
+            ]
+        );
+
+        // Oversized ConstantValueEntry::String returns ModifiedUtf8TooLong cleanly.
+        let over_cf = ClassFile::new(
+            0x0021,
+            "Sample",
+            "java/lang/Object",
+            vec![Field::with_constant_value(
+                0x0018,
+                "OVER",
+                "Ljava/lang/String;",
+                ConstantValueEntry::String(JavaString::from_units(vec![u16::from(b'a'); 65_536])),
+            )],
+            Vec::new(),
+            "Sample.java",
+        );
+        assert_eq!(
+            over_cf.to_bytes(ConstantPool::new()),
+            Err(ClassfileError::ModifiedUtf8TooLong { len: 65_536 })
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "incompatible with field descriptor")]
+    fn field_with_constant_value_panics_on_string_for_object_descriptor() {
+        use crate::java_string::JavaString;
+        let _ = Field::with_constant_value(
+            0x0018,
+            "O",
+            "Ljava/lang/Object;",
+            ConstantValueEntry::String(JavaString::from("a")),
+        );
     }
 }

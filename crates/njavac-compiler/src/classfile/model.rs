@@ -1,11 +1,13 @@
 use super::error::AttributeKind;
+use crate::java_string::JavaString;
 
 /// A `verification_type_info` in a StackMapTable frame: the verifier's view of
 /// one local or stack slot. The small integral types (`boolean`, `byte`, `char`,
 /// `short`, `int`) map to `Integer`; `Top` preserves an interior physical slot
-/// for an uninitialized local. `Object` carries the referenced class's internal
-/// name, resolved to its constant-pool `Class` index during serialization. A
-/// `Long` or `Double` is a single entry even though it occupies two JVM slots.
+/// for an uninitialized local; `Null` represents the null reference type.
+/// `Object` carries the referenced class's internal name, resolved to its
+/// constant-pool `Class` index during serialization. A `Long` or `Double` is a
+/// single entry even though it occupies two JVM slots.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum VerificationType {
     Top,            // tag 0
@@ -13,6 +15,7 @@ pub enum VerificationType {
     Float,          // tag 2
     Double,         // tag 3
     Long,           // tag 4
+    Null,           // tag 5
     Object(String), // tag 7 + u2 Class index
 }
 
@@ -42,12 +45,13 @@ pub struct StackMapTable {
 /// Constant-pool entry payload for a JVMS 25 §4.7.2 `ConstantValue` attribute.
 /// Floating entries store raw IEEE-754 bit patterns so `-0.0f`/`-0.0` survive
 /// round-trips and `NaN` canonicalizes during pool interning.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ConstantValueEntry {
     Integer(i32),
     Long(i64),
     Float(u32),
     Double(u64),
+    String(JavaString),
 }
 
 /// One owned class-file attribute. Vector order is serialization order.
@@ -96,7 +100,7 @@ impl Field {
         value: ConstantValueEntry,
     ) -> Self {
         let descriptor = descriptor.into();
-        validate_constant_value(&descriptor, value);
+        validate_constant_value(&descriptor, &value);
         Field {
             access_flags,
             name: name.into(),
@@ -108,7 +112,7 @@ impl Field {
     pub(super) fn validate_attributes(&self) {
         let mut seen_constant_value = false;
         for attr in &self.attributes {
-            if let Attribute::ConstantValue(value) = *attr {
+            if let Attribute::ConstantValue(value) = attr {
                 assert!(
                     !seen_constant_value,
                     "field `{}` has duplicate ConstantValue attributes",
@@ -121,36 +125,37 @@ impl Field {
     }
 }
 
-fn validate_constant_value(descriptor: &str, value: ConstantValueEntry) {
+fn validate_constant_value(descriptor: &str, value: &ConstantValueEntry) {
     match (descriptor, value) {
         ("Z", ConstantValueEntry::Integer(v)) => {
             assert!(
-                matches!(v, 0 | 1),
+                matches!(*v, 0 | 1),
                 "boolean ConstantValue {v} out of range 0..=1"
             );
         }
         ("B", ConstantValueEntry::Integer(v)) => {
             assert!(
-                i8::try_from(v).is_ok(),
+                i8::try_from(*v).is_ok(),
                 "byte ConstantValue {v} out of range"
             );
         }
         ("S", ConstantValueEntry::Integer(v)) => {
             assert!(
-                i16::try_from(v).is_ok(),
+                i16::try_from(*v).is_ok(),
                 "short ConstantValue {v} out of range"
             );
         }
         ("C", ConstantValueEntry::Integer(v)) => {
             assert!(
-                u16::try_from(v).is_ok(),
+                u16::try_from(*v).is_ok(),
                 "char ConstantValue {v} out of range"
             );
         }
         ("I", ConstantValueEntry::Integer(_))
         | ("J", ConstantValueEntry::Long(_))
         | ("F", ConstantValueEntry::Float(_))
-        | ("D", ConstantValueEntry::Double(_)) => {}
+        | ("D", ConstantValueEntry::Double(_))
+        | ("Ljava/lang/String;", ConstantValueEntry::String(_)) => {}
         _ => panic!(
             "ConstantValue entry {value:?} is incompatible with field descriptor `{descriptor}`"
         ),

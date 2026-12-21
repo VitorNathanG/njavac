@@ -1,11 +1,21 @@
 use super::buffer::ByteBuf;
 use super::error::ClassfileError;
 
-/// Compute the JVM Modified UTF-8 encoded byte length of `value` over its UTF-16
-/// code units, failing if it exceeds 65,535 bytes.
-pub(super) fn encoded_len(value: &str) -> Result<u16, ClassfileError> {
-    let len: usize = value
-        .encode_utf16()
+/// Encode a Rust UTF-8 string slice into JVM Modified UTF-8 bytes, failing if
+/// the encoded byte length exceeds JVMS 25 §4.4.7's 65,535-byte ceiling.
+pub(super) fn encode_str(value: &str) -> Result<Vec<u8>, ClassfileError> {
+    encode_units(value.encode_utf16())
+}
+
+/// Encode a UTF-16 code-unit slice (including unpaired surrogates and NUL) into
+/// JVM Modified UTF-8 bytes, failing if the encoded byte length exceeds 65,535.
+pub(super) fn encode_utf16(units: &[u16]) -> Result<Vec<u8>, ClassfileError> {
+    encode_units(units.iter().copied())
+}
+
+fn encode_units(units: impl Iterator<Item = u16> + Clone) -> Result<Vec<u8>, ClassfileError> {
+    let len: usize = units
+        .clone()
         .map(|unit| match unit {
             0 => 2,
             1..=0x7f => 1,
@@ -13,33 +23,34 @@ pub(super) fn encoded_len(value: &str) -> Result<u16, ClassfileError> {
             _ => 3,
         })
         .sum();
-    u16::try_from(len).map_err(|_| ClassfileError::ModifiedUtf8TooLong { len })
-}
-
-/// Write one `CONSTANT_Utf8` payload from Java's UTF-16 code units using its
-/// already-validated Modified UTF-8 byte length. Modified UTF-8 encodes NUL as
-/// `c0 80` and encodes each surrogate separately, so a supplementary scalar
-/// occupies six bytes rather than standard UTF-8's four.
-pub(super) fn write(value: &str, encoded_len: u16, buf: &mut ByteBuf) {
-    buf.u16(encoded_len);
-    let payload_start = buf.len();
-    for unit in value.encode_utf16() {
+    let validated_len =
+        u16::try_from(len).map_err(|_| ClassfileError::ModifiedUtf8TooLong { len })?;
+    let mut out = Vec::with_capacity(usize::from(validated_len));
+    for unit in units {
         match unit {
             0 => {
-                buf.u8(0xc0);
-                buf.u8(0x80);
+                out.push(0xc0);
+                out.push(0x80);
             }
-            1..=0x7f => buf.u8(unit as u8),
+            1..=0x7f => out.push(unit as u8),
             0x80..=0x7ff => {
-                buf.u8(0xc0 | (unit >> 6) as u8);
-                buf.u8(0x80 | (unit & 0x3f) as u8);
+                out.push(0xc0 | (unit >> 6) as u8);
+                out.push(0x80 | (unit & 0x3f) as u8);
             }
             _ => {
-                buf.u8(0xe0 | (unit >> 12) as u8);
-                buf.u8(0x80 | ((unit >> 6) & 0x3f) as u8);
-                buf.u8(0x80 | (unit & 0x3f) as u8);
+                out.push(0xe0 | (unit >> 12) as u8);
+                out.push(0x80 | ((unit >> 6) & 0x3f) as u8);
+                out.push(0x80 | (unit & 0x3f) as u8);
             }
         }
     }
-    debug_assert_eq!(buf.len() - payload_start, usize::from(encoded_len));
+    debug_assert_eq!(out.len(), usize::from(validated_len));
+    Ok(out)
+}
+
+/// Write an already-validated Modified UTF-8 byte slice prefixed by its `u2` byte length.
+pub(super) fn write_bytes(bytes: &[u8], buf: &mut ByteBuf) {
+    let len = u16::try_from(bytes.len()).expect("validated Modified UTF-8 length fits u16");
+    buf.u16(len);
+    buf.bytes(bytes);
 }

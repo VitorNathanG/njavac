@@ -5,13 +5,14 @@ use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::span::Span;
 
 use super::super::constants::{
-    BooleanFlow, ConstantFact, PrimitiveConstant, eval_boolean_flow, eval_constant,
+    BooleanFlow, CompileConstant, ConstantFact, PrimitiveConstant, eval_boolean_flow, eval_constant,
 };
 use super::super::{
-    ArgumentConversion, BinaryExpressionFacts, CompoundAssignmentFacts, ConditionalFacts,
-    Conversion, DirectAttribution, MethodHeader, ResolvedCall, ResolvedVar, binary_promote,
-    conditional_numeric_type, is_assignment_convertible, is_implicit_constant_narrowing,
-    is_integral, is_numeric, primitive_widens_to, unary_promote,
+    BinaryExpressionFacts, CompoundAssignmentFacts, ConditionalFacts, Conversion,
+    DirectAttribution, MethodHeader, ResolvedCall, ResolvedVar, ValueConversion, binary_promote,
+    conditional_numeric_type, conditional_reference_type, is_assignment_convertible,
+    is_implicit_constant_narrowing, is_integral, is_numeric, is_reference_subtype,
+    is_strict_applicable, unary_promote,
 };
 use super::{ActiveTarget, BoolFlowState, DaDuState, MethodAnalyzer, intersect};
 
@@ -25,15 +26,17 @@ impl MethodAnalyzer<'_, '_, '_> {
         let constant = eval_constant(
             exprs,
             expr,
-            ty.as_primitive(),
+            ty,
             &|child| self.expr_facts.constant_fact(child),
             &|span| match self.resolutions.get(&span) {
-                Some(ResolvedVar::Local(id)) => self.locals[id.0].constant,
-                Some(ResolvedVar::StaticField(id)) => self.class.fields[id.index()].constant_value,
+                Some(ResolvedVar::Local(id)) => self.locals[id.0].constant.clone(),
+                Some(ResolvedVar::StaticField(id)) => {
+                    self.class.fields[id.index()].constant_value.clone()
+                }
                 None => None,
             },
         );
-        let flow = eval_boolean_flow(exprs, expr, ty, constant.value(), &|child| {
+        let flow = eval_boolean_flow(exprs, expr, ty, constant.primitive(), &|child| {
             self.expr_facts.boolean_flow(child)
         });
         (constant, flow)
@@ -48,7 +51,7 @@ impl MethodAnalyzer<'_, '_, '_> {
     ) -> (ConstantFact, BooleanFlow) {
         let (constant, flow) = self.eval_expr_facts(exprs, expr, ty);
         self.expr_facts
-            .record_expr(expr, ty.clone(), attribution, constant, flow);
+            .record_expr(expr, ty.clone(), attribution, constant.clone(), flow);
         (constant, flow)
     }
 
@@ -189,6 +192,7 @@ impl MethodAnalyzer<'_, '_, '_> {
             | ExprKind::LongLit(_)
             | ExprKind::FloatLit(_)
             | ExprKind::DoubleLit(_)
+            | ExprKind::NullLit
             | ExprKind::CharLit(_)
             | ExprKind::StringLit(_) => {
                 let ty = match &exprs[expr] {
@@ -196,6 +200,7 @@ impl MethodAnalyzer<'_, '_, '_> {
                     ExprKind::LongLit(_) => PrimitiveType::Long.into(),
                     ExprKind::FloatLit(_) => PrimitiveType::Float.into(),
                     ExprKind::DoubleLit(_) => PrimitiveType::Double.into(),
+                    ExprKind::NullLit => Type::Null,
                     ExprKind::CharLit(_) => PrimitiveType::Char.into(),
                     ExprKind::StringLit(_) => Type::string(),
                     _ => unreachable!(),
@@ -241,7 +246,10 @@ impl MethodAnalyzer<'_, '_, '_> {
                 if self.lookup_static_field(&root.text).is_some() {
                     return Err(Diagnostic::semantic(
                         name.span,
-                        format!("cannot dereference primitive field `{}`", root.text),
+                        format!(
+                            "cannot access member `{}` on field `{}`",
+                            name.text, root.text
+                        ),
                     ));
                 }
                 if root.text == self.class.class_name {
@@ -254,7 +262,7 @@ impl MethodAnalyzer<'_, '_, '_> {
                             ));
                         };
                         self.record_var_resolution(field_name.span, ResolvedVar::StaticField(fid));
-                        let ty: Type = self.class.fields[fid.index()].ty.into();
+                        let ty = self.class.fields[fid.index()].ty.clone();
                         let (constant, flow) =
                             self.record_expr_facts(expr, exprs, &ty, DirectAttribution::Leaf);
                         return self.finish_leaf_expr(
@@ -351,10 +359,9 @@ impl MethodAnalyzer<'_, '_, '_> {
             ExprKind::Compare { op, left, right } => {
                 let left_ty = self.validate_expr_value(*left, span, exprs)?;
                 let right_ty = self.validate_expr_value(*right, span, exprs)?;
-                let facts = self.validate_compare(*op, left_ty, right_ty, span)?;
+                let attribution = self.validate_compare(*op, left_ty, right_ty, span)?;
                 let ty: Type = PrimitiveType::Boolean.into();
-                let (constant, flow) =
-                    self.record_expr_facts(expr, exprs, &ty, DirectAttribution::Binary(facts));
+                let (constant, flow) = self.record_expr_facts(expr, exprs, &ty, attribution);
                 self.finish_leaf_expr(expr, ty, constant, flow, in_branch_ctx, true)
             }
             ExprKind::Logical { op, left, right } => {
@@ -491,8 +498,8 @@ impl MethodAnalyzer<'_, '_, '_> {
                     let result_prim = conditional_numeric_type(
                         t,
                         e,
-                        self.expr_facts.expr_constant(*then_expr),
-                        self.expr_facts.expr_constant(*else_expr),
+                        self.expr_facts.expr_primitive_constant(*then_expr),
+                        self.expr_facts.expr_primitive_constant(*else_expr),
                     );
                     let ty: Type = result_prim.into();
                     let facts = ConditionalFacts {
@@ -508,9 +515,20 @@ impl MethodAnalyzer<'_, '_, '_> {
                     return Ok((ty, None));
                 }
 
+                if then_ty.is_reference_or_null() && else_ty.is_reference_or_null() {
+                    let ty = conditional_reference_type(&then_ty, &else_ty);
+                    self.flow = intersect(then_after, &else_after, Some(&post_cond));
+                    self.record_expr_facts(expr, exprs, &ty, DirectAttribution::RefConditional);
+                    if self.bytecode_reachable && cond_flow == BooleanFlow::Dynamic {
+                        let after_id = self.materialize_frame_locals();
+                        self.expr_facts.record_same_frame(expr, after_id);
+                    }
+                    return Ok((ty, None));
+                }
+
                 Err(Diagnostic::unsupported_semantic(
                     span,
-                    "conditional expression requires matching boolean or numeric arms",
+                    "conditional expression requires matching boolean, numeric, or reference arms",
                 ))
             }
             ExprKind::Assign { target, value } => {
@@ -526,7 +544,7 @@ impl MethodAnalyzer<'_, '_, '_> {
                     expr,
                     exprs,
                     &target_ty,
-                    DirectAttribution::Operand(conversion),
+                    DirectAttribution::Assign(conversion),
                 );
                 self.finish_leaf_expr(expr, target_ty, constant, flow, in_branch_ctx, false)
             }
@@ -535,13 +553,23 @@ impl MethodAnalyzer<'_, '_, '_> {
                 self.require_target_writable(var, span)?;
                 self.require_target_assigned(var, span)?;
                 let target_ty = self.target_type(var);
+                let source_ty = self.validate_expr_value(*value, span, exprs)?;
                 if target_ty.as_primitive().is_none() {
+                    self.require_target_blank_final_unassigned(var, span)?;
+                    if *op == BinOp::Add
+                        && (target_ty.is_string()
+                            || (target_ty.is_object() && source_ty.is_string()))
+                    {
+                        return Err(Diagnostic::unsupported_semantic(
+                            span,
+                            "String compound assignment is unsupported",
+                        ));
+                    }
                     return Err(Diagnostic::semantic(
                         span,
                         "invalid compound assignment operands",
                     ));
                 }
-                let source_ty = self.validate_expr_value(*value, span, exprs)?;
                 let facts = self.require_compound(*op, &target_ty, &source_ty, span)?;
                 self.require_target_blank_final_unassigned(var, span)?;
                 self.record_blank_final_assign(var, span);
@@ -581,7 +609,7 @@ impl MethodAnalyzer<'_, '_, '_> {
                         "void expression cannot be used as a value",
                     ));
                 }
-                let constant = self.expr_facts.constant_fact(expr);
+                let constant = self.expr_facts.constant_fact(expr).clone();
                 let flow = self.expr_facts.boolean_flow(expr);
                 self.finish_leaf_expr(expr, return_type, constant, flow, in_branch_ctx, false)
             }
@@ -594,7 +622,9 @@ impl MethodAnalyzer<'_, '_, '_> {
         constant: ConstantFact,
         structural: BoolFlowState,
     ) -> BoolFlowState {
-        if let ConstantFact::Value(PrimitiveConstant::Boolean(v)) = constant {
+        if let ConstantFact::Value(CompileConstant::Primitive(PrimitiveConstant::Boolean(v))) =
+            constant
+        {
             self.flow = incoming.clone();
             self.const_bool_flow(v, incoming)
         } else {
@@ -619,7 +649,9 @@ impl MethodAnalyzer<'_, '_, '_> {
         if !ty.is_boolean() {
             return Ok((ty, None));
         }
-        if let ConstantFact::Value(PrimitiveConstant::Boolean(v)) = constant {
+        if let ConstantFact::Value(CompileConstant::Primitive(PrimitiveConstant::Boolean(v))) =
+            constant
+        {
             let bool_state = self.const_bool_flow(v, self.flow.clone());
             return Ok((ty, Some(bool_state)));
         }
@@ -679,81 +711,25 @@ impl MethodAnalyzer<'_, '_, '_> {
             arg_types.push(self.validate_expr_value(arg, span, exprs)?);
         }
 
-        if arg_types.iter().any(Type::is_string_array) {
-            if let Some(matched) = arity_matches.iter().find(|h| {
-                h.params.iter().zip(&arg_types).all(|(param, arg)| {
-                    if param.is_string_array() {
-                        arg.is_string_array()
-                    } else {
-                        matches!(
-                            (arg.as_primitive(), param.as_primitive()),
-                            (Some(a), Some(p)) if primitive_widens_to(a, p)
-                        )
-                    }
-                })
-            }) {
-                if in_value_context && matched.return_type.is_void() {
-                    return Err(Diagnostic::semantic(
-                        span,
-                        "void expression cannot be used as a value",
-                    ));
-                }
-                return Err(Diagnostic::unsupported_semantic(
-                    span,
-                    "passing String[] as a method argument is unsupported",
+        let chosen = match select_strict_overload(&arity_matches, |h| &h.params, &arg_types) {
+            Ok(&chosen) => chosen,
+            Err(OverloadError::NoneApplicable) => {
+                return Err(Diagnostic::semantic(
+                    method_name.span,
+                    format!("no suitable overload found for `{}`", method_name.text),
                 ));
             }
-            return Err(Diagnostic::semantic(
-                method_name.span,
-                format!("no suitable overload found for `{}`", method_name.text),
-            ));
-        }
-
-        let applicable: Vec<&MethodHeader> = arity_matches
-            .into_iter()
-            .filter(|h| {
-                h.params.iter().zip(&arg_types).all(|(param, arg)| {
-                    matches!(
-                        (arg.as_primitive(), param.as_primitive()),
-                        (Some(a), Some(p)) if primitive_widens_to(a, p)
-                    )
-                })
-            })
-            .collect();
-        if applicable.is_empty() {
-            return Err(Diagnostic::semantic(
-                method_name.span,
-                format!("no suitable overload found for `{}`", method_name.text),
-            ));
-        }
-
-        let most_specific: Vec<&MethodHeader> = applicable
-            .iter()
-            .copied()
-            .filter(|candidate| {
-                applicable.iter().all(|other| {
-                    candidate.params.iter().zip(&other.params).all(|(c, o)| {
-                        matches!(
-                            (c.as_primitive(), o.as_primitive()),
-                            (Some(cp), Some(op)) if primitive_widens_to(cp, op)
-                        )
-                    })
-                })
-            })
-            .collect();
-        if most_specific.len() != 1 {
-            return Err(Diagnostic::semantic(
-                method_name.span,
-                format!("reference to `{}` is ambiguous", method_name.text),
-            ));
-        }
-        let chosen = most_specific[0];
+            Err(OverloadError::Ambiguous) => {
+                return Err(Diagnostic::semantic(
+                    method_name.span,
+                    format!("reference to `{}` is ambiguous", method_name.text),
+                ));
+            }
+        };
         let argument_conversions = arg_types
             .iter()
             .zip(&chosen.params)
-            .map(|(arg, param)| {
-                ArgumentConversion::Primitive(Conversion::new(arg.primitive(), param.primitive()))
-            })
+            .map(|(arg, param)| ValueConversion::from_convertible(arg, param))
             .collect();
         Ok(ResolvedCall::static_method(
             self.class.class_name,
@@ -783,7 +759,8 @@ impl MethodAnalyzer<'_, '_, '_> {
             }
             [qualifier, method_name] => {
                 if let Some(local) = self.lookup_local(&qualifier.text) {
-                    if self.locals[local.id.0].ty.is_string_array() {
+                    let local_ty = &self.locals[local.id.0].ty;
+                    if local_ty.is_string_array() {
                         match (method_name.text.as_str(), args.len()) {
                             ("clone" | "getClass" | "hashCode" | "toString", 0) => {
                                 return Err(Diagnostic::unsupported_semantic(
@@ -818,6 +795,12 @@ impl MethodAnalyzer<'_, '_, '_> {
                             }
                         }
                     }
+                    if local_ty.is_reference_or_null() {
+                        return Err(Diagnostic::unsupported_semantic(
+                            method_name.span,
+                            "method calls on reference values are unsupported",
+                        ));
+                    }
                     return Err(Diagnostic::semantic(
                         method_name.span,
                         format!(
@@ -826,7 +809,13 @@ impl MethodAnalyzer<'_, '_, '_> {
                         ),
                     ));
                 }
-                if self.lookup_static_field(&qualifier.text).is_some() {
+                if let Some(fid) = self.lookup_static_field(&qualifier.text) {
+                    if self.class.fields[fid.index()].ty.is_reference_or_null() {
+                        return Err(Diagnostic::unsupported_semantic(
+                            method_name.span,
+                            "method calls on reference values are unsupported",
+                        ));
+                    }
                     return Err(Diagnostic::semantic(
                         method_name.span,
                         format!(
@@ -850,7 +839,9 @@ impl MethodAnalyzer<'_, '_, '_> {
                 ))
             }
             [root, mid, method_name]
-                if root.text == "System" && mid.text == "out" && method_name.text == "println" =>
+                if root.text == "System"
+                    && mid.text == "out"
+                    && matches!(method_name.text.as_str(), "println" | "print") =>
             {
                 if self.is_variable_in_scope("System") || self.class.class_name == "System" {
                     return Err(Diagnostic::semantic(
@@ -858,10 +849,15 @@ impl MethodAnalyzer<'_, '_, '_> {
                         "`System` is shadowed and cannot resolve java.lang.System",
                     ));
                 }
-                if args.len() > 1 {
+                let member: &'static str = if method_name.text == "println" {
+                    "println"
+                } else {
+                    "print"
+                };
+                if args.len() > 1 || (args.is_empty() && member == "print") {
                     return Err(Diagnostic::semantic(
                         span,
-                        "no suitable overload found for System.out.println",
+                        format!("no suitable overload found for System.out.{member}"),
                     ));
                 }
                 if in_value_context {
@@ -871,32 +867,56 @@ impl MethodAnalyzer<'_, '_, '_> {
                     ));
                 }
                 if args.is_empty() {
-                    return Err(Diagnostic::unsupported_semantic(
-                        span,
-                        "System.out.println() with zero arguments is unsupported",
-                    ));
+                    return Ok(ResolvedCall::print_stream("println", None));
                 }
 
-                let argument_expr = args[0];
-                let argument = self.validate_expr_value(argument_expr, span, exprs)?;
-                if argument.is_string() && !is_string_value(exprs, argument_expr) {
-                    return Err(Diagnostic::unsupported_semantic(
-                        span,
-                        "only string literals are supported as String values",
-                    ));
-                }
-                let parameter = match argument.as_primitive() {
-                    Some(PrimitiveType::Byte | PrimitiveType::Short) => PrimitiveType::Int.into(),
-                    Some(_) => argument.clone(),
-                    None if argument.is_string() => argument.clone(),
-                    None => {
-                        return Err(Diagnostic::unsupported_semantic(
+                let arg_ty = self.validate_expr_value(args[0], span, exprs)?;
+                let candidates = [
+                    Type::Primitive(PrimitiveType::Boolean),
+                    Type::Primitive(PrimitiveType::Char),
+                    Type::Primitive(PrimitiveType::Int),
+                    Type::Primitive(PrimitiveType::Long),
+                    Type::Primitive(PrimitiveType::Float),
+                    Type::Primitive(PrimitiveType::Double),
+                    Type::Array(Box::new(Type::Primitive(PrimitiveType::Char))),
+                    Type::string(),
+                    Type::object(),
+                ];
+                let chosen = match select_strict_overload(
+                    &candidates,
+                    std::slice::from_ref,
+                    std::slice::from_ref(&arg_ty),
+                ) {
+                    Ok(chosen) => chosen,
+                    Err(OverloadError::NoneApplicable) => {
+                        return Err(Diagnostic::semantic(
                             span,
-                            "unsupported println argument type",
+                            format!("no suitable overload found for System.out.{member}"),
+                        ));
+                    }
+                    Err(OverloadError::Ambiguous) => {
+                        return Err(Diagnostic::semantic(
+                            span,
+                            format!("reference to `{member}` is ambiguous"),
                         ));
                     }
                 };
-                Ok(ResolvedCall::println(argument, parameter))
+                Ok(ResolvedCall::print_stream(
+                    member,
+                    Some((arg_ty, chosen.clone())),
+                ))
+            }
+            [root, field, method_name]
+                if !self.is_variable_in_scope(&root.text)
+                    && root.text == self.class.class_name
+                    && self.lookup_static_field(&field.text).is_some_and(|fid| {
+                        self.class.fields[fid.index()].ty.is_reference_or_null()
+                    }) =>
+            {
+                Err(Diagnostic::unsupported_semantic(
+                    method_name.span,
+                    "method calls on reference values are unsupported",
+                ))
             }
             [root, .., method_name] => {
                 if self.is_variable_in_scope(&root.text) || root.text == self.class.class_name {
@@ -907,7 +927,7 @@ impl MethodAnalyzer<'_, '_, '_> {
                 }
                 Err(Diagnostic::unsupported_semantic(
                     method_name.span,
-                    "only System.out.println(...) external calls are supported",
+                    "only System.out.println/print(...) external calls are supported",
                 ))
             }
             [] => unreachable!("flatten_select_chain returns non-empty segments"),
@@ -978,22 +998,23 @@ impl MethodAnalyzer<'_, '_, '_> {
         left: Type,
         right: Type,
         span: Span,
-    ) -> CompileResult<BinaryExpressionFacts> {
+    ) -> CompileResult<DirectAttribution> {
         if matches!(op, CmpOp::Eq | CmpOp::Ne) {
-            if (left.is_string() && right.is_string())
-                || (left.is_string_array() && right.is_string_array())
-            {
-                return Err(Diagnostic::unsupported_semantic(
+            if left.is_reference_or_null() && right.is_reference_or_null() {
+                if is_reference_subtype(&left, &right) || is_reference_subtype(&right, &left) {
+                    return Ok(DirectAttribution::RefCompare);
+                }
+                return Err(Diagnostic::semantic(
                     span,
-                    "reference comparison is unsupported",
+                    format!("incomparable types: {left:?} and {right:?}"),
                 ));
             }
             if left.is_boolean() && right.is_boolean() {
-                return Ok(BinaryExpressionFacts {
+                return Ok(DirectAttribution::Binary(BinaryExpressionFacts {
                     left: Conversion::new(PrimitiveType::Boolean, PrimitiveType::Boolean),
                     right: Conversion::new(PrimitiveType::Boolean, PrimitiveType::Boolean),
                     promoted_type: PrimitiveType::Boolean,
-                });
+                }));
             }
             if !(is_numeric(&left) && is_numeric(&right)) {
                 return Err(Diagnostic::semantic(span, "invalid equality operands"));
@@ -1003,11 +1024,11 @@ impl MethodAnalyzer<'_, '_, '_> {
             self.require_numeric(&right, span, "relational operator")?;
         }
         let promoted = binary_promote(left.primitive(), right.primitive());
-        Ok(BinaryExpressionFacts {
+        Ok(DirectAttribution::Binary(BinaryExpressionFacts {
             left: Conversion::new(left.primitive(), promoted),
             right: Conversion::new(right.primitive(), promoted),
             promoted_type: promoted,
-        })
+        }))
     }
 
     pub(super) fn require_assignable(
@@ -1016,23 +1037,19 @@ impl MethodAnalyzer<'_, '_, '_> {
         source: &Type,
         expr: ExprId,
         span: Span,
-    ) -> CompileResult<Conversion> {
-        if target.as_primitive().is_none() {
-            if target == source {
-                return Err(Diagnostic::unsupported_semantic(
-                    span,
-                    "reference assignment is unsupported",
-                ));
-            }
-            return Err(Diagnostic::semantic(
-                span,
-                format!("cannot assign {source:?} to {target:?}"),
-            ));
+    ) -> CompileResult<ValueConversion> {
+        if is_assignment_convertible(target, source) {
+            return Ok(ValueConversion::from_convertible(source, target));
         }
-        if is_assignment_convertible(target, source)
-            || is_implicit_constant_narrowing(target, source, self.expr_facts.expr_constant(expr))
-        {
-            return Ok(Conversion::new(source.primitive(), target.primitive()));
+        if is_implicit_constant_narrowing(
+            target,
+            source,
+            self.expr_facts.expr_primitive_constant(expr),
+        ) {
+            return Ok(ValueConversion::Primitive(Conversion::new(
+                source.primitive(),
+                target.primitive(),
+            )));
         }
         Err(Diagnostic::semantic(
             span,
@@ -1121,8 +1138,41 @@ impl MethodAnalyzer<'_, '_, '_> {
     }
 }
 
-fn is_string_value(exprs: &ExprArena, expr: ExprId) -> bool {
-    matches!(exprs[exprs.unwrap_parens(expr)], ExprKind::StringLit(_))
+enum OverloadError {
+    NoneApplicable,
+    Ambiguous,
+}
+
+fn select_strict_overload<'a, T>(
+    candidates: &'a [T],
+    params: impl Fn(&T) -> &[Type],
+    args: &[Type],
+) -> Result<&'a T, OverloadError> {
+    let applicable: Vec<&'a T> = candidates
+        .iter()
+        .filter(|c| {
+            let p = params(c);
+            p.len() == args.len()
+                && p.iter()
+                    .zip(args)
+                    .all(|(param, arg)| is_strict_applicable(arg, param))
+        })
+        .collect();
+    if applicable.is_empty() {
+        return Err(OverloadError::NoneApplicable);
+    }
+    let mut most_specific = applicable.iter().copied().filter(|cand| {
+        let cp = params(cand);
+        applicable.iter().all(|other| {
+            cp.iter()
+                .zip(params(other))
+                .all(|(c, o)| is_strict_applicable(c, o))
+        })
+    });
+    match (most_specific.next(), most_specific.next()) {
+        (Some(chosen), None) => Ok(chosen),
+        _ => Err(OverloadError::Ambiguous),
+    }
 }
 
 fn flatten_select_chain(exprs: &ExprArena, mut expr: ExprId) -> Option<Vec<&Name>> {

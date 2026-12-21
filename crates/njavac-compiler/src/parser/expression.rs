@@ -182,6 +182,7 @@ impl Parser {
             TokenKind::CharLit(v) => self.expr(ExprKind::CharLit(v)),
             TokenKind::True => self.expr(ExprKind::BoolLit(true)),
             TokenKind::False => self.expr(ExprKind::BoolLit(false)),
+            TokenKind::Null => self.expr(ExprKind::NullLit),
             TokenKind::StringLit(s) => self.expr(ExprKind::StringLit(s)),
             TokenKind::LParen => {
                 let inner = self.expression()?;

@@ -3,8 +3,8 @@
 //! Parses the supported subset: one `public class` holding static methods,
 //! static fields, `static {}` initializer blocks, and empty `;` class-body
 //! declarations. Method and initializer bodies contain blocks, empty statements,
-//! multi-declarator primitive local declarations (optionally `final`),
-//! `if`/`else`, `while`, `do-while`, basic `for`, labeled statements,
+//! multi-declarator primitive and reference local declarations (optionally
+//! `final`), `if`/`else`, `while`, `do-while`, basic `for`, labeled statements,
 //! `break`/`continue`, `return`, classic integral `switch`, and statement
 //! expressions (method calls, assignments, compound assignments, and `++`/`--`).
 //!
@@ -553,7 +553,7 @@ fn member_modifier_kind(k: &TokenKind) -> Option<ModifierKind> {
     }
 }
 
-/// Unpromoted JLS 25 reserved keywords plus `null`.
+/// Unpromoted JLS 25 reserved keywords.
 fn is_reserved_word(name: &str) -> bool {
     matches!(
         name,
@@ -571,7 +571,6 @@ fn is_reserved_word(name: &str) -> bool {
             | "interface"
             | "native"
             | "new"
-            | "null"
             | "package"
             | "strictfp"
             | "super"
@@ -585,7 +584,7 @@ fn is_reserved_word(name: &str) -> bool {
     )
 }
 
-/// Identifiers forbidden in general identifier positions (reserved words, `null`, and `_`).
+/// Identifiers forbidden in general identifier positions (reserved words and `_`).
 fn is_disallowed_ident(name: &str) -> bool {
     is_reserved_word(name) || name == "_"
 }

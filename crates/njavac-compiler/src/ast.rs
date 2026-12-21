@@ -2,13 +2,14 @@
 //!
 //! The subset is one public class holding static methods, static fields, and
 //! `static {}` initializer blocks in textual declaration order. Bodies hold
-//! blocks, empty statements, multi-declarator primitive local declarations
-//! (optionally `final`), `if`/`else`, `while`, `do-while`, basic `for`, labeled
-//! statements, `break`/`continue`, `return`, classic integral `switch`, and
-//! statement expressions (static calls, `System.out.println(...)`, assignments,
-//! compound assignments, and `++`/`--`). Expressions are typed (`int`/`long`/
-//! `float`/`double`/`boolean`/`char`/`byte`/`short`) with arithmetic, bitwise,
-//! shift, comparison, logical, conditional (`?:`), assignment, update, call,
+//! blocks, empty statements, multi-declarator primitive and reference (`Object`,
+//! `String`) local declarations (optionally `final`), `if`/`else`, `while`,
+//! `do-while`, basic `for`, labeled statements, `break`/`continue`, `return`,
+//! classic integral `switch`, and statement expressions (static calls,
+//! `System.out.println`/`print`, assignments, compound assignments, and
+//! `++`/`--`). Expressions are typed across the eight primitives, `Object`,
+//! `String`, `String[]`, and `null`, with arithmetic, bitwise, shift,
+//! comparison, logical, conditional (`?:`), assignment, update, call,
 //! qualified-name, and conversion operators.
 //!
 //! Expressions live in a compilation-unit-owned arena and refer to children by
@@ -18,6 +19,7 @@
 
 use std::borrow::Cow;
 
+use crate::java_string::JavaString;
 use crate::span::Span;
 
 pub const JAVA_LANG_STRING: &str = "java/lang/String";
@@ -369,7 +371,7 @@ fn set_flag(flag: &mut bool, m: Modifier) -> Result<(), (Span, String)> {
     Ok(())
 }
 
-/// Unresolved base type parsed in a class-member declaration.
+/// Unresolved base type parsed in a class-member or local declaration.
 #[derive(Debug)]
 pub enum TypeBase {
     Primitive(PrimitiveType),
@@ -532,9 +534,14 @@ pub enum Type {
     Primitive(PrimitiveType),
     Class(Cow<'static, str>),
     Array(Box<Type>),
+    Null,
 }
 
 impl Type {
+    pub fn object() -> Self {
+        Type::Class(Cow::Borrowed(JAVA_LANG_OBJECT))
+    }
+
     pub fn string() -> Self {
         Type::Class(Cow::Borrowed(JAVA_LANG_STRING))
     }
@@ -546,7 +553,7 @@ impl Type {
     pub fn as_primitive(&self) -> Option<PrimitiveType> {
         match self {
             Type::Primitive(ty) => Some(*ty),
-            Type::Void | Type::Class(_) | Type::Array(_) => None,
+            Type::Void | Type::Class(_) | Type::Array(_) | Type::Null => None,
         }
     }
 
@@ -563,6 +570,10 @@ impl Type {
         self.as_primitive() == Some(PrimitiveType::Boolean)
     }
 
+    pub fn is_object(&self) -> bool {
+        matches!(self, Type::Class(name) if name.as_ref() == JAVA_LANG_OBJECT)
+    }
+
     pub fn is_string(&self) -> bool {
         matches!(self, Type::Class(name) if name.as_ref() == JAVA_LANG_STRING)
     }
@@ -571,11 +582,19 @@ impl Type {
         matches!(self, Type::Array(element) if element.is_string())
     }
 
+    pub fn is_reference_or_null(&self) -> bool {
+        matches!(self, Type::Class(_) | Type::Array(_) | Type::Null)
+    }
+
+    pub fn is_primitive_or_string(&self) -> bool {
+        matches!(self, Type::Primitive(_)) || self.is_string()
+    }
+
     pub fn width(&self) -> u16 {
         match self {
             Type::Void => panic!("void has no local-slot width"),
             Type::Primitive(ty) => ty.width(),
-            Type::Class(_) | Type::Array(_) => 1,
+            Type::Class(_) | Type::Array(_) | Type::Null => 1,
         }
     }
 
@@ -592,12 +611,13 @@ impl Type {
                 out.push('[');
                 element.write_descriptor(out);
             }
+            Type::Null => panic!("null type has no JVM field descriptor"),
         }
     }
 
     pub fn verifier_name(&self) -> Option<String> {
         match self {
-            Type::Void | Type::Primitive(_) => None,
+            Type::Void | Type::Primitive(_) | Type::Null => None,
             Type::Class(name) => Some(name.to_string()),
             Type::Array(_) => {
                 let mut descriptor = String::new();
@@ -637,7 +657,7 @@ pub struct LocalDeclarator {
 #[derive(Debug)]
 pub struct LocalDecl {
     pub is_final: bool,
-    pub ty: Type,
+    pub ty: TypeSyntax,
     pub declarators: Vec<LocalDeclarator>,
 }
 
@@ -819,11 +839,13 @@ pub enum ExprKind {
     DoubleLit(f64),
     /// A `boolean` literal (`true`/`false`).
     BoolLit(bool),
+    /// The `null` literal (JLS 25 §3.10.8).
+    NullLit,
     /// A character literal (`'a'`), stored as its UTF-16 code unit. Its static
     /// type is `char`; it loads by magnitude like an `int`.
     CharLit(u16),
-    /// A string literal with escapes already decoded to real characters.
-    StringLit(String),
+    /// A string literal decoded to lossless UTF-16 code units.
+    StringLit(JavaString),
     /// A reference to a local variable, parameter, or static field by name.
     Name(Name),
     /// A dotted-name selection (`ClassName.field`, `ClassName.method`, `System.out.println`).
@@ -918,7 +940,8 @@ impl BinOp {
 }
 
 /// Relational and equality operators. Numeric operands undergo binary numeric
-/// promotion (boolean `==`/`!=` bypass numeric promotion); the result is always `boolean`.
+/// promotion (`boolean` and reference/`null` `==`/`!=` bypass numeric promotion);
+/// the result is always `boolean`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CmpOp {
     Lt, // <

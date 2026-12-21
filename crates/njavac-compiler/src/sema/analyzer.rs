@@ -10,11 +10,11 @@ use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::fxhash::FxHashMap;
 use crate::span::Span;
 
-use super::constants::{BooleanFlow, PrimitiveConstant};
+use super::constants::{BooleanFlow, CompileConstant, PrimitiveConstant};
 use super::{
-    ClassContext, Conversion, ExprFacts, FieldId, Finality, FrameLocal, FrameLocalsId, LocalId,
-    LocalInfo, LoopFrames, MemberOrder, MethodHeader, MethodInfo, ResolvedVar, StmtFrames,
-    SwitchPlan, SwitchPlanId, fits_integral_target,
+    ClassContext, ExprFacts, FieldId, Finality, FrameLocal, FrameLocalsId, LocalId, LocalInfo,
+    LoopFrames, MemberOrder, MethodHeader, MethodInfo, ResolvedVar, StmtFrames, SwitchPlan,
+    SwitchPlanId, ValueConversion, fits_integral_target, resolve_type,
 };
 
 /// Dense active-scope index for DA/DU tracking. Indices `0..blank_final_count`
@@ -312,7 +312,7 @@ pub(super) fn analyze_clinit(
     class: &ClassContext<'_>,
     static_init_orders: &[MemberOrder],
     expr_facts: &mut ExprFacts,
-    field_init_conversions: &mut [Option<Conversion>],
+    field_init_conversions: &mut [Option<ValueConversion>],
 ) -> CompileResult<MethodInfo> {
     assert_eq!(
         expr_facts.len(),
@@ -347,9 +347,12 @@ pub(super) fn analyze_clinit(
                             analyzer.bytecode_reachable = prev_reachable;
                         }
                         let source = source_res?;
-                        let target: Type = field_info.ty.into();
-                        let conv =
-                            analyzer.require_assignable(&target, &source, init, decl.span)?;
+                        let conv = analyzer.require_assignable(
+                            &field_info.ty,
+                            &source,
+                            init,
+                            decl.span,
+                        )?;
                         field_init_conversions[field_info.id.index()] = Some(conv);
                     }
                 }
@@ -467,7 +470,7 @@ struct MethodAnalyzer<'a, 'c, 'm> {
     mode: AnalyzerMode,
     locals: Vec<LocalInfo>,
     resolutions: FxHashMap<Span, ResolvedVar>,
-    return_conversions: FxHashMap<Span, Conversion>,
+    return_conversions: FxHashMap<Span, ValueConversion>,
     stmt_frames: FxHashMap<Span, StmtFrames>,
     switch_plans: Vec<SwitchPlan>,
     scopes: Vec<Scope>,
@@ -492,7 +495,7 @@ struct MethodAnalyzer<'a, 'c, 'm> {
 
 fn frame_local(ty: &Type) -> FrameLocal {
     match ty {
-        Type::Void => panic!("void used as a verifier local"),
+        Type::Void | Type::Null => panic!("invalid verifier local type: {ty:?}"),
         Type::Primitive(PrimitiveType::Long) => FrameLocal::Long,
         Type::Primitive(PrimitiveType::Float) => FrameLocal::Float,
         Type::Primitive(PrimitiveType::Double) => FrameLocal::Double,
@@ -712,7 +715,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 ));
             }
             self.record_var_resolution(name.span, ResolvedVar::StaticField(fid));
-            return Ok(self.class.fields[fid.index()].ty.into());
+            return Ok(self.class.fields[fid.index()].ty.clone());
         }
         Err(Diagnostic::semantic(
             name.span,
@@ -723,7 +726,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     fn target_type(&self, target: ActiveTarget) -> Type {
         match target {
             ActiveTarget::Local(local) => self.local_type(local.id),
-            ActiveTarget::StaticField { id, .. } => self.class.fields[id.index()].ty.into(),
+            ActiveTarget::StaticField { id, .. } => self.class.fields[id.index()].ty.clone(),
         }
     }
 
@@ -1043,21 +1046,27 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     }
 
     fn validate_local_decl(&mut self, decl: &LocalDecl, exprs: &ExprArena) -> CompileResult<()> {
+        let target = resolve_type(&decl.ty, self.class.class_name)?;
         for item in &decl.declarators {
             let finality = match (decl.is_final, item.init.is_some()) {
                 (true, true) => Finality::NonBlankFinal,
                 (true, false) => Finality::BlankFinal,
                 (false, _) => Finality::Mutable,
             };
-            let target = decl.ty.clone();
             let local = self.declare(&item.name, target.clone(), finality)?;
             if let Some(init) = item.init {
                 let source = self.validate_expr_value(init, item.span, exprs)?;
                 let conversion = self.require_assignable(&target, &source, init, item.span)?;
                 let constant = if decl.is_final {
-                    self.expr_facts
-                        .expr_constant(init)
-                        .map(|val| val.convert(target.primitive()))
+                    match (&target, self.expr_facts.expr_constant(init)) {
+                        (Type::Primitive(p), Some(CompileConstant::Primitive(val))) => {
+                            Some(CompileConstant::Primitive(val.convert(*p)))
+                        }
+                        (t, Some(CompileConstant::String(s))) if t.is_string() => {
+                            Some(CompileConstant::String(s.clone()))
+                        }
+                        _ => None,
+                    }
                 } else {
                     None
                 };
@@ -1272,7 +1281,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     }
 
     fn const_bool_value(&self, expr: ExprId) -> Option<bool> {
-        match self.expr_facts.expr_constant(expr) {
+        match self.expr_facts.expr_primitive_constant(expr) {
             Some(PrimitiveConstant::Boolean(b)) => Some(b),
             _ => None,
         }
@@ -1709,7 +1718,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         "String switch is unsupported",
                     ));
                 }
-                if selector_ty.is_string_array() {
+                if matches!(selector_ty, Type::Class(_) | Type::Array(_)) {
                     let mut default_count = 0usize;
                     for group in groups {
                         for label in &group.labels {
@@ -1717,7 +1726,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                                 SwitchLabel::Case { span, .. } => {
                                     return Err(Diagnostic::semantic(
                                         *span,
-                                        "incompatible switch case label for String[] selector",
+                                        "incompatible switch case label for reference selector",
                                     ));
                                 }
                                 SwitchLabel::Default { span } => {
@@ -1800,7 +1809,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                                     ));
                                 }
                                 let Some(PrimitiveConstant::Int(val)) =
-                                    self.expr_facts.expr_constant(*expr)
+                                    self.expr_facts.expr_primitive_constant(*expr)
                                 else {
                                     return Err(Diagnostic::semantic(
                                         *span,

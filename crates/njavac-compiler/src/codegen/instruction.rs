@@ -1,4 +1,5 @@
 // ---- opcodes ----
+pub(super) const ACONST_NULL: u8 = 0x01;
 pub(super) const ICONST_M1: u8 = 0x02;
 pub(super) const ICONST_0: u8 = 0x03;
 pub(super) const LCONST_0: u8 = 0x09;
@@ -19,6 +20,7 @@ pub(super) const ILOAD: u8 = 0x15;
 pub(super) const LLOAD: u8 = 0x16;
 pub(super) const FLOAD: u8 = 0x17;
 pub(super) const DLOAD: u8 = 0x18;
+pub(super) const ALOAD: u8 = 0x19;
 pub(super) const ILOAD_0: u8 = 0x1a;
 pub(super) const LLOAD_0: u8 = 0x1e;
 pub(super) const FLOAD_0: u8 = 0x22;
@@ -30,10 +32,12 @@ pub(super) const ISTORE: u8 = 0x36;
 pub(super) const LSTORE: u8 = 0x37;
 pub(super) const FSTORE: u8 = 0x38;
 pub(super) const DSTORE: u8 = 0x39;
+pub(super) const ASTORE: u8 = 0x3a;
 pub(super) const ISTORE_0: u8 = 0x3b;
 pub(super) const LSTORE_0: u8 = 0x3f;
 pub(super) const FSTORE_0: u8 = 0x43;
 pub(super) const DSTORE_0: u8 = 0x47;
+pub(super) const ASTORE_0: u8 = 0x4b;
 
 // Stack manipulation.
 pub(super) const POP: u8 = 0x57;
@@ -120,9 +124,13 @@ pub(super) const IF_ICMPLT: u8 = 0xa1;
 pub(super) const IF_ICMPGE: u8 = 0xa2;
 pub(super) const IF_ICMPGT: u8 = 0xa3;
 pub(super) const IF_ICMPLE: u8 = 0xa4;
+pub(super) const IF_ACMPEQ: u8 = 0xa5;
+pub(super) const IF_ACMPNE: u8 = 0xa6;
 pub(super) const GOTO: u8 = 0xa7;
 pub(super) const TABLESWITCH: u8 = 0xaa;
 pub(super) const LOOKUPSWITCH: u8 = 0xab;
+pub(super) const IFNULL: u8 = 0xc6;
+pub(super) const IFNONNULL: u8 = 0xc7;
 pub(super) const GOTO_W: u8 = 0xc8;
 
 pub(super) const ICONST_1: u8 = 0x04;
@@ -138,6 +146,7 @@ pub(super) const IRETURN: u8 = 0xac;
 pub(super) const LRETURN: u8 = 0xad;
 pub(super) const FRETURN: u8 = 0xae;
 pub(super) const DRETURN: u8 = 0xaf;
+pub(super) const ARETURN: u8 = 0xb0;
 pub(super) const RETURN: u8 = 0xb1;
 
 use super::stack::{StackTy, StackValue};
@@ -146,7 +155,10 @@ use super::stack::{StackTy, StackValue};
 pub(super) enum StackEffect {
     None,
     Push(StackTy),
+    PushNull,
     Pop(StackTy),
+    PopRef,
+    PopTwoRefs,
     Pop1,
     Pop2,
     Dup,
@@ -210,6 +222,7 @@ pub(super) enum EmissionTransfer {
     Fixed,
     Push(StackValue),
     Pop(StackValue),
+    Return(StackValue),
     Invoke {
         receiver: Option<StackValue>,
         parameters: Vec<StackValue>,
@@ -230,11 +243,34 @@ impl Emission {
         }
     }
 
+    pub(super) fn pop(instruction: Instruction, expected: StackValue) -> Self {
+        instruction.assert_valid_form();
+        assert!(
+            instruction.accepts_explicit_pop(&expected),
+            "instruction and explicit pop type are incompatible"
+        );
+        Emission {
+            instruction,
+            transfer: EmissionTransfer::Pop(expected),
+        }
+    }
+
+    pub(super) fn return_ref(expected: StackValue) -> Self {
+        assert!(
+            matches!(expected, StackValue::Reference(_)),
+            "areturn expected type must be a reference"
+        );
+        Emission {
+            instruction: Instruction::Simple(ARETURN),
+            transfer: EmissionTransfer::Return(expected),
+        }
+    }
+
     pub(super) fn field(opcode: u8, index: u16, value: StackValue) -> Self {
         assert_eq!(opcode, GETSTATIC, "unsupported field opcode: {opcode:#x}");
         assert!(
-            !matches!(&value, StackValue::UninitializedThis),
-            "field value cannot be uninitialized this"
+            !matches!(&value, StackValue::UninitializedThis | StackValue::Null),
+            "field value cannot be uninitialized this or null"
         );
         Emission {
             instruction: Instruction::Field { opcode, index },
@@ -244,8 +280,8 @@ impl Emission {
 
     pub(super) fn put_static(index: u16, expected: StackValue) -> Self {
         assert!(
-            !matches!(&expected, StackValue::UninitializedThis),
-            "field value cannot be uninitialized this"
+            !matches!(&expected, StackValue::UninitializedThis | StackValue::Null),
+            "field value cannot be uninitialized this or null"
         );
         Emission {
             instruction: Instruction::Field {
@@ -287,14 +323,15 @@ impl Emission {
         assert!(
             parameters
                 .iter()
-                .all(|value| !matches!(value, StackValue::UninitializedThis)),
-            "invocation parameter cannot be uninitialized this"
+                .all(|value| !matches!(value, StackValue::UninitializedThis | StackValue::Null)),
+            "invocation parameter cannot be uninitialized this or null"
         );
         assert!(
-            result
-                .as_ref()
-                .is_none_or(|value| !matches!(value, StackValue::UninitializedThis)),
-            "invocation result cannot be uninitialized this"
+            result.as_ref().is_none_or(|value| !matches!(
+                value,
+                StackValue::UninitializedThis | StackValue::Null
+            )),
+            "invocation result cannot be uninitialized this or null"
         );
         Emission {
             instruction: Instruction::Invoke { opcode, index },
@@ -326,16 +363,17 @@ impl Instruction {
         let short = |base: u8, opcode: u8| (base..=base + 3).contains(&opcode);
         let valid = match self {
             Instruction::Simple(opcode) => {
-                (ICONST_M1..=DCONST_1).contains(&opcode)
+                (ACONST_NULL..=DCONST_1).contains(&opcode)
                     || short(ILOAD_0, opcode)
                     || short(LLOAD_0, opcode)
                     || short(FLOAD_0, opcode)
                     || short(DLOAD_0, opcode)
-                    || opcode == ALOAD_0
+                    || short(ALOAD_0, opcode)
                     || short(ISTORE_0, opcode)
                     || short(LSTORE_0, opcode)
                     || short(FSTORE_0, opcode)
                     || short(DSTORE_0, opcode)
+                    || short(ASTORE_0, opcode)
                     || opcode == POP
                     || opcode == POP2
                     || opcode == DUP
@@ -343,8 +381,7 @@ impl Instruction {
                     || (IADD..=LXOR).contains(&opcode)
                     || (I2L..=I2S).contains(&opcode)
                     || (LCMP..=DCMPG).contains(&opcode)
-                    || (IRETURN..=DRETURN).contains(&opcode)
-                    || opcode == RETURN
+                    || (IRETURN..=RETURN).contains(&opcode)
             }
             Instruction::U8 { opcode, .. } => {
                 matches!(
@@ -355,10 +392,12 @@ impl Instruction {
                         | LLOAD
                         | FLOAD
                         | DLOAD
+                        | ALOAD
                         | ISTORE
                         | LSTORE
                         | FSTORE
                         | DSTORE
+                        | ASTORE
                 )
             }
             Instruction::U16 { opcode, .. } => matches!(opcode, SIPUSH | LDC_W | LDC2_W),
@@ -366,7 +405,16 @@ impl Instruction {
             Instruction::WideLocal { opcode, .. } => {
                 matches!(
                     opcode,
-                    ILOAD | LLOAD | FLOAD | DLOAD | ISTORE | LSTORE | FSTORE | DSTORE
+                    ILOAD
+                        | LLOAD
+                        | FLOAD
+                        | DLOAD
+                        | ALOAD
+                        | ISTORE
+                        | LSTORE
+                        | FSTORE
+                        | DSTORE
+                        | ASTORE
                 )
             }
             Instruction::Field { opcode, .. } => matches!(opcode, GETSTATIC | PUTSTATIC),
@@ -381,7 +429,8 @@ impl Instruction {
 
     /// Return the complete typed effect for an opcode whose operands determine
     /// its computational types. Ambiguous pool loads, fields, invocations,
-    /// switches, and `aload_0` use the emitter's explicit typed entry points instead.
+    /// switches, and reference loads/stores/returns use the emitter's explicit
+    /// typed entry points instead.
     pub(super) fn stack_effect(self) -> Option<StackEffect> {
         match self {
             Instruction::Simple(opcode)
@@ -399,6 +448,14 @@ impl Instruction {
                     output: None,
                 })
             }
+            Instruction::Branch {
+                opcode: IF_ACMPEQ | IF_ACMPNE,
+                ..
+            } => Some(StackEffect::PopTwoRefs),
+            Instruction::Branch {
+                opcode: IFNULL | IFNONNULL,
+                ..
+            } => Some(StackEffect::PopRef),
             Instruction::Branch { opcode, .. } if (IFEQ..=IFLE).contains(&opcode) => {
                 Some(StackEffect::Pop(StackTy::Int))
             }
@@ -415,8 +472,16 @@ impl Instruction {
                 value,
                 StackValue::Reference(_) | StackValue::UninitializedThis
             ),
+            Instruction::Simple(op) if ((ALOAD_0 + 1)..=(ALOAD_0 + 3)).contains(&op) => {
+                matches!(value, StackValue::Reference(_))
+            }
+            Instruction::U8 { opcode: ALOAD, .. }
+            | Instruction::WideLocal { opcode: ALOAD, .. } => {
+                matches!(value, StackValue::Reference(_))
+            }
             Instruction::U8 { opcode: LDC, .. } | Instruction::U16 { opcode: LDC_W, .. } => {
-                value.width() == 1 && !matches!(value, StackValue::UninitializedThis)
+                value.width() == 1
+                    && !matches!(value, StackValue::UninitializedThis | StackValue::Null)
             }
             Instruction::U16 { opcode: LDC2_W, .. } => matches!(
                 value,
@@ -425,10 +490,23 @@ impl Instruction {
             _ => false,
         }
     }
+
+    fn accepts_explicit_pop(self, value: &StackValue) -> bool {
+        match self {
+            Instruction::Simple(op) if (ASTORE_0..=ASTORE_0 + 3).contains(&op) => {
+                matches!(value, StackValue::Reference(_))
+            }
+            Instruction::U8 { opcode: ASTORE, .. }
+            | Instruction::WideLocal { opcode: ASTORE, .. } => {
+                matches!(value, StackValue::Reference(_))
+            }
+            _ => false,
+        }
+    }
 }
 
 pub(super) fn is_cond_branch_opcode(opcode: u8) -> bool {
-    (IFEQ..=IF_ICMPLE).contains(&opcode)
+    (IFEQ..=IF_ACMPNE).contains(&opcode) || matches!(opcode, IFNULL | IFNONNULL)
 }
 
 /// Invert one JVM conditional branch. Widened conditional encoding uses the
@@ -447,13 +525,18 @@ pub(super) fn negate_conditional(opcode: u8) -> u8 {
         IF_ICMPGE => IF_ICMPLT,
         IF_ICMPGT => IF_ICMPLE,
         IF_ICMPLE => IF_ICMPGT,
+        IF_ACMPEQ => IF_ACMPNE,
+        IF_ACMPNE => IF_ACMPEQ,
+        IFNULL => IFNONNULL,
+        IFNONNULL => IFNULL,
         other => panic!("not a conditional branch opcode: {other:#x}"),
     }
 }
 
 /// Typed stack effect for every current opcode whose physical form determines
-/// its computational types. Ambiguous pool loads, fields, and invocations carry
-/// their modeled values in `Emission` instead.
+/// its computational types. Ambiguous pool loads, fields, invocations, and
+/// reference local/return opcodes carry their modeled values in `Emission`
+/// instead.
 fn fixed_stack_effect(opcode: u8) -> Option<StackEffect> {
     let short = |base: u8| (base..=base + 3).contains(&opcode);
     let push = |ty| Some(StackEffect::Push(ty));
@@ -461,11 +544,12 @@ fn fixed_stack_effect(opcode: u8) -> Option<StackEffect> {
     let unary = |input, output| Some(StackEffect::Unary { input, output });
     let binary = |input, output| Some(StackEffect::Binary { input, output });
     match opcode {
+        ACONST_NULL => Some(StackEffect::PushNull),
         ICONST_M1..=0x08 | BIPUSH | SIPUSH => push(StackTy::Int),
         LCONST_0..=LCONST_1 => push(StackTy::Long),
         FCONST_0..=FCONST_2 => push(StackTy::Float),
         DCONST_0..=DCONST_1 => push(StackTy::Double),
-        LDC | LDC_W | LDC2_W | ALOAD_0 => None,
+        LDC | LDC_W | LDC2_W | ALOAD | ASTORE | ARETURN => None,
         ILOAD => push(StackTy::Int),
         LLOAD => push(StackTy::Long),
         FLOAD => push(StackTy::Float),
@@ -525,6 +609,7 @@ fn fixed_stack_effect(opcode: u8) -> Option<StackEffect> {
         _ if short(LSTORE_0) => pop(StackTy::Long),
         _ if short(FSTORE_0) => pop(StackTy::Float),
         _ if short(DSTORE_0) => pop(StackTy::Double),
+        _ if short(ALOAD_0) || short(ASTORE_0) => None,
         _ => panic!("opcode has no fixed stack effect: {opcode:#x}"),
     }
 }

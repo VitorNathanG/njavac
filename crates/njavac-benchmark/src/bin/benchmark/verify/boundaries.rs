@@ -254,6 +254,9 @@ fn boundary_cases() -> Vec<BoundaryCase> {
         dead_clinit_tail(),
         jls_first_static_constant_value(),
         class_named_system(),
+        jls_first_unicode_surrogate_backslash(),
+        ascii_constant_value_65535(),
+        widened_ref_branches_and_locals(),
     ]
 }
 
@@ -1141,6 +1144,91 @@ public class System {
     )
 }
 
+fn jls_first_unicode_surrogate_backslash() -> BoundaryCase {
+    let source = "\
+public class JlsFirstUnicodeSurrogateBackslash {
+    static String id(String s) {
+        return s;
+    }
+    public static void main(String[] args) {
+        // \\uD800\\\\u000a class Bad {
+        System.out.println(\"\\uD800\\\\u006e\" == \"\\uD800\\134u006e\");
+        System.out.println(\"\\uD800\\\\u006e\" == \"\\uD800\\n\");
+        String runtimeVal = id(\"\\uD800\\\\u006e\");
+        String expectedOctal = id(\"\\uD800\\134u006e\");
+        String wrongNewline = id(\"\\uD800\\n\");
+        System.out.println(runtimeVal == expectedOctal);
+        System.out.println(runtimeVal == wrongNewline);
+        System.out.println(runtimeVal);
+    }
+}
+"
+    .to_string();
+    BoundaryCase::returned(
+        "JlsFirstUnicodeSurrogateBackslash",
+        BoundaryOracle::CandidateOnly,
+        source,
+        None,
+        b"true\nfalse\ntrue\nfalse\n?\\u006e\n".to_vec(),
+    )
+}
+
+fn ascii_constant_value_65535() -> BoundaryCase {
+    let literal = "a".repeat(65_535);
+    let mut expected_stdout = Vec::with_capacity(65_536);
+    expected_stdout.extend_from_slice(literal.as_bytes());
+    expected_stdout.push(b'\n');
+    let source = format!(
+        "public class AsciiConstantValue65535 {{\n    static final String S = \"{literal}\";\n    public static void main(String[] args) {{\n        System.out.println(S);\n    }}\n}}\n"
+    );
+    BoundaryCase::returned(
+        "AsciiConstantValue65535",
+        BoundaryOracle::CandidateOnly,
+        source,
+        None,
+        expected_stdout,
+    )
+}
+
+fn widened_ref_branches_and_locals() -> BoundaryCase {
+    let mut source = String::with_capacity(32_000);
+    write_wide_slot_preamble(
+        &mut source,
+        "WidenedRefBranchesAndLocals",
+        0,
+        Some(
+            "int hits = 0;\n        Object r1 = null, r2 = null, r3 = null, r4 = null, r5 = null, r6 = null;",
+        ),
+    );
+    source.push_str(
+        "        for (int i = 0; i < 6; i++) {\n\
+         \x20           if (i == 0) { r1 = \"a\"; r2 = \"a\"; r3 = \"a\"; r4 = \"a\"; r5 = \"a\"; r6 = \"b\"; }\n\
+         \x20           else if (i == 1) { r1 = null; r2 = null; r3 = \"a\"; r4 = \"a\"; r5 = \"a\"; r6 = \"b\"; }\n\
+         \x20           else if (i == 2) { r1 = null; r2 = \"a\"; r3 = \"a\"; r4 = \"b\"; r5 = \"a\"; r6 = \"b\"; }\n\
+         \x20           else if (i == 3) { r1 = null; r2 = \"a\"; r3 = \"a\"; r4 = \"a\"; r5 = \"a\"; r6 = \"a\"; }\n\
+         \x20           else if (i == 4) { r1 = null; r2 = \"a\"; r3 = \"a\"; r4 = \"a\"; r5 = \"a\"; r6 = \"b\"; }\n\
+         \x20           else { r1 = null; r2 = args; r3 = args; r4 = args; r5 = args; r6 = null; }\n\
+         \x20           if (r1 == null && r2 != null && r3 == r4 && r5 != r6) {\n",
+    );
+    write_wide_adds(&mut source, 2_600);
+    source.push_str(
+        "                hits |= 1 << i;\n\
+         \x20           }\n\
+         \x20       }\n\
+         \x20       System.out.println(hits);\n\
+         \x20       System.out.println(x);\n\
+         \x20   }\n\
+         }\n",
+    );
+    BoundaryCase::returned(
+        "WidenedRefBranchesAndLocals",
+        BoundaryOracle::JavacMatch,
+        source,
+        Some(32_768..=65_535),
+        b"48\n0\n".to_vec(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{BoundaryOracle, boundary_cases};
@@ -1176,6 +1264,8 @@ mod tests {
     struct DecodedInsn {
         pc: usize,
         opcode: u8,
+        wide_op: Option<u8>,
+        wide_slot: Option<u16>,
         branch_i16: Option<i16>,
         branch_i32: Option<i32>,
         switch_info: Option<DecodedSwitch>,
@@ -1369,6 +1459,8 @@ mod tests {
         while pos < code.len() {
             let pc = pos;
             let opcode = read_u8(code, &mut pos)?;
+            let mut wide_op = None;
+            let mut wide_slot = None;
             let mut branch_i16 = None;
             let mut branch_i32 = None;
             let mut switch_info = None;
@@ -1458,9 +1550,15 @@ mod tests {
                 }
                 0xc4 => {
                     let sub = read_u8(code, &mut pos)?;
+                    wide_op = Some(sub);
                     match sub {
-                        0x84 => skip(code, &mut pos, 4)?,
-                        0x15..=0x19 | 0x36..=0x3a | 0xa9 => skip(code, &mut pos, 2)?,
+                        0x84 => {
+                            wide_slot = Some(read_u16(code, &mut pos)?);
+                            skip(code, &mut pos, 2)?;
+                        }
+                        0x15..=0x19 | 0x36..=0x3a | 0xa9 => {
+                            wide_slot = Some(read_u16(code, &mut pos)?);
+                        }
                         _ => return Err(format!("unsupported wide sub-opcode {sub:#04x} at {pc}")),
                     }
                 }
@@ -1469,6 +1567,8 @@ mod tests {
             insns.push(DecodedInsn {
                 pc,
                 opcode,
+                wide_op,
+                wide_slot,
                 branch_i16,
                 branch_i32,
                 switch_info,
@@ -1602,7 +1702,7 @@ mod tests {
     #[test]
     fn boundary_cases_compile_deterministically_with_expected_bytecode_and_metadata() {
         let cases = boundary_cases();
-        assert_eq!(cases.len(), 22);
+        assert_eq!(cases.len(), 25);
         let unique_names: std::collections::BTreeSet<&str> =
             cases.iter().map(|case| case.class_name).collect();
         assert_eq!(
@@ -1616,8 +1716,10 @@ mod tests {
                 "JlsFirstConstFolding"
                 | "JlsFirstSwitchAndLoopFolding"
                 | "JlsFirstStaticConstantValue"
+                | "JlsFirstUnicodeSurrogateBackslash"
                 | "System"
                 | "AsciiString65535"
+                | "AsciiConstantValue65535"
                 | "LocalizedRelaxBranches" => BoundaryOracle::CandidateOnly,
                 _ => BoundaryOracle::JavacMatch,
             };
@@ -2220,6 +2322,49 @@ mod tests {
                 }
                 "System" => {
                     assert!(insns.iter().any(|insn| insn.opcode == 0xb8));
+                }
+                "JlsFirstUnicodeSurrogateBackslash" => {
+                    let expected_mutf8 = [0xed, 0xa0, 0x80, b'\\', b'u', b'0', b'0', b'6', b'e'];
+                    assert!(
+                        decoded.utf8s.contains(&Some(expected_mutf8.as_slice())),
+                        "JlsFirstUnicodeSurrogateBackslash missing exact lone-surrogate + \\u006e UTF-8 entry"
+                    );
+                }
+                "AsciiConstantValue65535" => {
+                    let expected_ascii = vec![b'a'; 65_535];
+                    assert!(
+                        decoded.utf8s.contains(&Some(expected_ascii.as_slice())),
+                        "AsciiConstantValue65535 missing exact 65,535-byte ASCII CONSTANT_Utf8 entry"
+                    );
+                    assert!(
+                        decoded.utf8s.contains(&Some(b"ConstantValue".as_slice())),
+                        "AsciiConstantValue65535 missing ConstantValue attribute"
+                    );
+                    assert!(
+                        !decoded.utf8s.contains(&Some(b"<clinit>".as_slice())),
+                        "AsciiConstantValue65535 unexpectedly emitted <clinit>"
+                    );
+                    assert_eq!(case.expected_stdout.len(), 65_536);
+                }
+                "WidenedRefBranchesAndLocals" => {
+                    // Widened outer loop exit (inverted IF_ICMPLT) plus all four reference
+                    // branches (inverted IFNULL, IFNONNULL, IF_ACMPEQ, IF_ACMPNE) and wide ALOAD/ASTORE.
+                    let widened_cond_ops: Vec<u8> = insns
+                        .windows(2)
+                        .filter(|pair| pair[1].opcode == 0xc8 && pair[0].branch_i16 == Some(8))
+                        .map(|pair| pair[0].opcode)
+                        .collect();
+                    assert_eq!(widened_cond_ops, vec![0xa1, 0xc6, 0xc7, 0xa5, 0xa6]);
+                    assert!(
+                        insns.iter().any(|insn| insn.wide_op == Some(0x19)
+                            && insn.wide_slot.is_some_and(|slot| slot >= 256)),
+                        "WidenedRefBranchesAndLocals missing wide ALOAD (0x19) at slot >= 256"
+                    );
+                    assert!(
+                        insns.iter().any(|insn| insn.wide_op == Some(0x3a)
+                            && insn.wide_slot.is_some_and(|slot| slot >= 256)),
+                        "WidenedRefBranchesAndLocals missing wide ASTORE (0x3a) at slot >= 256"
+                    );
                 }
                 other => panic!("unexpected boundary case {other}"),
             }

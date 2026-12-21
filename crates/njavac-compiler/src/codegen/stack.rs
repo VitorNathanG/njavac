@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use crate::ast::{PrimitiveType, Type};
+use crate::ast::{JAVA_LANG_OBJECT, PrimitiveType, Type};
 
 /// The four JVM operand-stack computational types produced by primitive values.
 /// References stay in `Type` and never enter numeric opcode selection.
@@ -32,6 +32,7 @@ impl PrimitiveType {
 pub(super) enum StackValue {
     Primitive(StackTy),
     Reference(Cow<'static, str>),
+    Null,
     UninitializedThis,
 }
 
@@ -39,6 +40,7 @@ impl StackValue {
     pub(super) fn from_type(ty: &Type) -> Option<Self> {
         match ty {
             Type::Void => None,
+            Type::Null => Some(StackValue::Null),
             Type::Primitive(primitive) => Some(StackValue::Primitive(primitive.stack())),
             Type::Class(name) => Some(StackValue::Reference(name.clone())),
             Type::Array(_) => Some(StackValue::Reference(Cow::Owned(
@@ -52,7 +54,24 @@ impl StackValue {
             StackValue::Primitive(StackTy::Long | StackTy::Double) => 2,
             StackValue::Primitive(StackTy::Int | StackTy::Float)
             | StackValue::Reference(_)
+            | StackValue::Null
             | StackValue::UninitializedThis => 1,
         }
+    }
+
+    /// JVMS operand-stack assignability over the closed type universe:
+    /// exact equality, `Null` to any reference, and any reference to
+    /// `java/lang/Object`. `UninitializedThis` matches only itself.
+    pub(super) fn is_assignable_to(&self, expected: &StackValue) -> bool {
+        self == expected
+            || matches!(
+                (self, expected),
+                (StackValue::Null, StackValue::Reference(_))
+            )
+            || matches!(
+                (self, expected),
+                (StackValue::Reference(_), StackValue::Reference(target))
+                    if target.as_ref() == JAVA_LANG_OBJECT
+            )
     }
 }

@@ -1,20 +1,22 @@
 use crate::ast::{
     BinOp, ExprId, ExprKind, ForExpr, ForInit, LocalDecl, PrimitiveType, Stmt, StmtKind,
-    SwitchGroup, UnaryOp, UpdateForm, UpdateOp,
+    SwitchGroup, Type, UnaryOp, UpdateForm, UpdateOp,
 };
 use crate::diagnostic::CompileResult;
-use crate::sema::{ArgumentConversion, BooleanFlow, Conversion, PrimitiveConstant, ResolvedVar};
+use crate::sema::{
+    BooleanFlow, CompileConstant, Conversion, PrimitiveConstant, ResolvedVar, ValueConversion,
+};
 use crate::span::Span;
 
 use super::super::CodegenError;
 use super::super::instruction::*;
 use super::super::ops::*;
-use super::super::stack::{StackTy, StackValue};
+use super::super::stack::StackTy;
 use super::{
     ContinueTarget, ControlLabels, Gen, invocation_opcode, stack_value, stack_value_or_void,
 };
 
-impl<'m> Gen<'_, 'm> {
+impl<'a, 'm> Gen<'a, 'm> {
     /// Emit one statement. Each reachable statement starts with an empty operand
     /// stack. Empty statements, blocks, uninitialized declarators, labeled empty
     /// statements, code-free `if` conditions, and zero-code loops emit no line
@@ -67,9 +69,9 @@ impl<'m> Gen<'_, 'm> {
                     }
                     Some(expr_id) => {
                         let conversion = self.info.return_conversion(stmt.span);
-                        let op = return_op(conversion.target());
-                        self.gen_converted_operand(*expr_id, conversion)
-                            .and_then(|()| self.emit_op(op))
+                        let ret_ty = self.return_type;
+                        self.gen_converted_value(*expr_id, conversion, ret_ty)
+                            .and_then(|()| self.emit_return_value(ret_ty))
                             .map_err(|err| err.into_diagnostic(stmt.span))?;
                     }
                 }
@@ -155,11 +157,10 @@ impl<'m> Gen<'_, 'm> {
         for item in &decl.declarators {
             if let Some(init) = item.init {
                 self.mark_line(item.line);
-                let target = self.info.ty(&item.name);
+                let target = self.info.declared_type(&item.name);
                 let slot = self.info.slot(&item.name);
                 let conversion = self.info.init_conversion(&item.name);
-                assert_eq!(conversion.target(), target);
-                self.gen_converted_operand(init, conversion)
+                self.gen_converted_value(init, conversion, target)
                     .and_then(|()| self.emit_store(slot, target))
                     .map_err(|err| err.into_diagnostic(item.span))?;
             }
@@ -516,15 +517,14 @@ impl<'m> Gen<'_, 'm> {
             call.argument_conversions().len(),
             "resolved call arity changed"
         );
-        for (&argument, arg_conv) in args.iter().zip(call.argument_conversions()) {
-            match arg_conv {
-                ArgumentConversion::Primitive(conversion) => {
-                    self.gen_converted_operand(argument, *conversion)?;
-                }
-                ArgumentConversion::IdentityReference => self.gen_value(argument)?,
-            }
-        }
         let invocation = call.invocation();
+        for (&argument, (&arg_conv, param_ty)) in args.iter().zip(
+            call.argument_conversions()
+                .iter()
+                .zip(invocation.parameter_types()),
+        ) {
+            self.gen_converted_value(argument, arg_conv, param_ty)?;
+        }
         let method = self.cp.methodref(
             invocation.owner(),
             invocation.member(),
@@ -554,7 +554,7 @@ impl<'m> Gen<'_, 'm> {
         self.info.var_resolution(span)
     }
 
-    fn emit_dup(&mut self, ty: PrimitiveType) -> Result<(), CodegenError> {
+    fn emit_dup(&mut self, ty: &Type) -> Result<(), CodegenError> {
         self.emit_op(if ty.width() == 2 { DUP2 } else { DUP })
     }
 
@@ -576,10 +576,10 @@ impl<'m> Gen<'_, 'm> {
         Ok(false)
     }
 
-    fn var_type(&self, var: ResolvedVar) -> PrimitiveType {
+    fn var_type(&self, var: ResolvedVar) -> &'a Type {
         match var {
-            ResolvedVar::Local(id) => self.info.local_by_id(id).ty.primitive(),
-            ResolvedVar::StaticField(fid) => self.analysis.field(fid).ty,
+            ResolvedVar::Local(id) => &self.info.local_by_id(id).ty,
+            ResolvedVar::StaticField(fid) => &self.analysis.field(fid).ty,
         }
     }
 
@@ -587,7 +587,7 @@ impl<'m> Gen<'_, 'm> {
         match var {
             ResolvedVar::Local(id) => {
                 let local = self.info.local_by_id(id);
-                self.emit_load(local.slot, local.ty.primitive())
+                self.emit_load(local.slot, &local.ty)
             }
             ResolvedVar::StaticField(fid) => self.emit_get_static(fid),
         }
@@ -597,7 +597,7 @@ impl<'m> Gen<'_, 'm> {
         match var {
             ResolvedVar::Local(id) => {
                 let local = self.info.local_by_id(id);
-                self.emit_store(local.slot, local.ty.primitive())
+                self.emit_store(local.slot, &local.ty)
             }
             ResolvedVar::StaticField(fid) => self.emit_put_static(fid),
         }
@@ -612,9 +612,8 @@ impl<'m> Gen<'_, 'm> {
     ) -> Result<(), CodegenError> {
         let var = self.resolve_mutation_target(target);
         let target_ty = self.var_type(var);
-        let conversion = self.analysis.operand_conversion(expr);
-        assert_eq!(conversion.target(), target_ty);
-        self.gen_converted_operand(value, conversion)?;
+        let conversion = self.analysis.assign_conversion(expr);
+        self.gen_converted_value(value, conversion, target_ty)?;
         if keep_value {
             self.emit_dup(target_ty)?;
         }
@@ -630,7 +629,8 @@ impl<'m> Gen<'_, 'm> {
         keep_value: bool,
     ) -> Result<(), CodegenError> {
         let var = self.resolve_mutation_target(target);
-        let target_ty = self.var_type(var);
+        let target_ty_ref = self.var_type(var);
+        let target_ty = target_ty_ref.primitive();
         let facts = self.analysis.compound(expr);
         let p = facts.promoted_type();
 
@@ -639,7 +639,7 @@ impl<'m> Gen<'_, 'm> {
             && target_ty == PrimitiveType::Int
             && matches!(op, BinOp::Add | BinOp::Sub)
             && p == PrimitiveType::Int
-            && let Some(c) = self.analysis.expr_constant(value)
+            && let Some(c) = self.analysis.expr_primitive_constant(value)
         {
             let slot = self.info.local_by_id(id).slot;
             let k = c.to_i32();
@@ -652,7 +652,7 @@ impl<'m> Gen<'_, 'm> {
                 && self.emit_iinc(slot, delta)?
             {
                 if keep_value {
-                    self.emit_load(slot, PrimitiveType::Int)?;
+                    self.emit_load(slot, target_ty_ref)?;
                 }
                 return Ok(());
             }
@@ -671,7 +671,7 @@ impl<'m> Gen<'_, 'm> {
         }
         self.emit_conversion(facts.result())?;
         if keep_value {
-            self.emit_dup(target_ty)?;
+            self.emit_dup(target_ty_ref)?;
         }
         self.emit_store_var(var)
     }
@@ -685,7 +685,8 @@ impl<'m> Gen<'_, 'm> {
         keep_value: bool,
     ) -> Result<(), CodegenError> {
         let var = self.resolve_mutation_target(target);
-        let target_ty = self.var_type(var);
+        let target_ty_ref = self.var_type(var);
+        let target_ty = target_ty_ref.primitive();
         if let ResolvedVar::Local(id) = var
             && target_ty == PrimitiveType::Int
         {
@@ -703,10 +704,10 @@ impl<'m> Gen<'_, 'm> {
                 (true, UpdateForm::Prefix) => {
                     let emitted = self.emit_iinc(slot, delta)?;
                     debug_assert!(emitted);
-                    return self.emit_load(slot, PrimitiveType::Int);
+                    return self.emit_load(slot, target_ty_ref);
                 }
                 (true, UpdateForm::Postfix) => {
-                    self.emit_load(slot, PrimitiveType::Int)?;
+                    self.emit_load(slot, target_ty_ref)?;
                     let emitted = self.emit_iinc(slot, delta)?;
                     debug_assert!(emitted);
                     return Ok(());
@@ -723,13 +724,13 @@ impl<'m> Gen<'_, 'm> {
         let one = PrimitiveConstant::Int(1).convert(promoted);
         self.emit_load_var(var)?;
         if keep_value && form == UpdateForm::Postfix {
-            self.emit_dup(target_ty)?;
+            self.emit_dup(target_ty_ref)?;
         }
         self.load_const(one)?;
         self.emit_binop(promoted, bin_op)?;
         self.emit_conversion(narrow)?;
         if keep_value && form == UpdateForm::Prefix {
-            self.emit_dup(target_ty)?;
+            self.emit_dup(target_ty_ref)?;
         }
         self.emit_store_var(var)
     }
@@ -738,18 +739,34 @@ impl<'m> Gen<'_, 'm> {
 
     /// Emit `expr` leaving its attributed natural-typed value on the stack.
     pub(super) fn gen_value(&mut self, expr: ExprId) -> Result<(), CodegenError> {
-        if let ExprKind::Paren(inner) = &self.exprs[expr] {
-            return self.gen_value(*inner);
+        if let Some(CompileConstant::String(s)) = self.analysis.expr_constant(expr) {
+            return self.emit_string_const(s);
         }
-        if let ExprKind::StringLit(s) = &self.exprs[expr] {
-            let idx = self.cp.string(s)?;
-            return self.emit_ldc(
-                idx,
-                StackValue::from_type(self.analysis.expr_type(expr)).unwrap(),
-            );
+        let ty = self.analysis.expr_type(expr);
+        if let Some(primitive) = ty.as_primitive() {
+            self.gen_primitive(expr, primitive, None)
+        } else {
+            self.gen_nonconst(expr)
         }
-        let primitive = self.analysis.expr_type(expr).primitive();
-        self.gen_primitive(expr, primitive, None)
+    }
+
+    /// Emit an expression through a unified primitive or reference conversion.
+    pub(super) fn gen_converted_value(
+        &mut self,
+        expr: ExprId,
+        conversion: ValueConversion,
+        expected: &Type,
+    ) -> Result<(), CodegenError> {
+        match conversion {
+            ValueConversion::Primitive(conv) => {
+                assert_eq!(expected.as_primitive(), Some(conv.target()));
+                self.gen_converted_operand(expr, conv)
+            }
+            ValueConversion::Reference => {
+                assert!(expected.is_reference_or_null());
+                self.gen_value(expr)
+            }
+        }
     }
 
     /// Emit an expression through the conversion selected by attribution. A
@@ -769,7 +786,7 @@ impl<'m> Gen<'_, 'm> {
         target: PrimitiveType,
         conversion: Option<Conversion>,
     ) -> Result<(), CodegenError> {
-        if let Some(c) = self.analysis.expr_constant(expr) {
+        if let Some(c) = self.analysis.expr_primitive_constant(expr) {
             self.load_const(c.convert(target))
         } else if target == PrimitiveType::Boolean
             && let Some(value) = self.analysis.boolean_flow(expr).code_free()
@@ -788,6 +805,7 @@ impl<'m> Gen<'_, 'm> {
     fn gen_nonconst(&mut self, expr: ExprId) -> Result<(), CodegenError> {
         let exprs = self.exprs;
         match &exprs[expr] {
+            ExprKind::NullLit => self.emit_op(ACONST_NULL),
             ExprKind::Name(n) | ExprKind::Select { name: n, .. } => {
                 let var = self.info.var_resolution(n.span);
                 self.emit_load_var(var)
@@ -842,30 +860,49 @@ impl<'m> Gen<'_, 'm> {
         then_expr: ExprId,
         else_expr: ExprId,
     ) -> Result<(), CodegenError> {
-        let facts = self.analysis.conditional(expr);
+        let is_ref = self.analysis.is_ref_conditional(expr);
+        let (then_conv, else_conv) = if is_ref {
+            (ValueConversion::Reference, ValueConversion::Reference)
+        } else {
+            let facts = self.analysis.conditional(expr);
+            (
+                ValueConversion::Primitive(facts.then_conv()),
+                ValueConversion::Primitive(facts.else_conv()),
+            )
+        };
+        let result_ty = self.analysis.expr_type(expr);
         match self.analysis.boolean_flow(cond) {
-            BooleanFlow::CodeFree(true) => self.gen_converted_operand(then_expr, facts.then_conv()),
+            BooleanFlow::CodeFree(true) => {
+                self.gen_converted_value(then_expr, then_conv, result_ty)
+            }
             BooleanFlow::CodeFree(false) => {
-                self.gen_converted_operand(else_expr, facts.else_conv())
+                self.gen_converted_value(else_expr, else_conv, result_ty)
             }
             BooleanFlow::Always(true) => {
                 self.gen_branch(cond, None, false)?;
-                self.gen_converted_operand(then_expr, facts.then_conv())
+                self.gen_converted_value(then_expr, then_conv, result_ty)
             }
             BooleanFlow::Always(false) => {
                 self.gen_branch(cond, None, true)?;
-                self.gen_converted_operand(else_expr, facts.else_conv())
+                self.gen_converted_value(else_expr, else_conv, result_ty)
             }
             BooleanFlow::Dynamic => {
                 let base_stack = self.emitter.stack_snapshot();
                 let else_label = self.new_label();
                 let merge_label = self.new_label();
+                let merged_top = is_ref.then(|| stack_value(result_ty));
                 self.gen_branch(cond, Some(else_label), false)?;
-                self.gen_converted_operand(then_expr, facts.then_conv())?;
+                self.gen_converted_value(then_expr, then_conv, result_ty)?;
+                if let Some(ref target) = merged_top {
+                    self.emitter.widen_stack_top(target.clone());
+                }
                 self.emit_goto(merge_label)?;
                 self.emitter.restore_stack(base_stack);
                 self.place_label_with_frame(else_label, self.analysis.expr_when_false(cond));
-                self.gen_converted_operand(else_expr, facts.else_conv())?;
+                self.gen_converted_value(else_expr, else_conv, result_ty)?;
+                if let Some(target) = merged_top {
+                    self.emitter.widen_stack_top(target);
+                }
                 self.place_label_with_frame(merge_label, self.analysis.expr_after(expr));
                 Ok(())
             }
@@ -879,7 +916,7 @@ impl<'m> Gen<'_, 'm> {
         right: ExprId,
         conversion: Conversion,
     ) -> Result<(), CodegenError> {
-        if let Some(c) = self.analysis.expr_constant(right) {
+        if let Some(c) = self.analysis.expr_primitive_constant(right) {
             self.emit_int_const(c.to_i32())
         } else {
             self.gen_converted_operand(right, conversion)?;

@@ -2,8 +2,8 @@ use super::{
     Parser, is_disallowed_ident, is_primitive_type, is_reserved_word, is_valid_type_ident,
 };
 use crate::ast::{
-    ForExpr, ForInit, ForStmt, LocalDecl, LocalDeclarator, Name, Stmt, StmtKind, SwitchGroup,
-    SwitchLabel,
+    ExprKind, ForExpr, ForInit, ForStmt, LocalDecl, LocalDeclarator, Name, Stmt, StmtKind,
+    SwitchGroup, SwitchLabel,
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::lexer::{Token, TokenKind};
@@ -57,15 +57,6 @@ impl Parser {
                 StmtKind::Return { expr }
             }
             TokenKind::Switch => self.switch_statement()?,
-            kind if matches!(kind, TokenKind::Final) || is_primitive_type(kind) => {
-                if !allow_local_decl {
-                    return Err(Diagnostic::parse(
-                        self.span(),
-                        "a local declaration is not allowed here",
-                    ));
-                }
-                StmtKind::LocalDecl(self.local_decl_body()?)
-            }
             TokenKind::Ident(name) if is_unsupported_statement_keyword(name) => {
                 if matches!(self.peek_kind(1), TokenKind::Colon | TokenKind::ColonColon) {
                     return Err(Diagnostic::parse(
@@ -77,6 +68,15 @@ impl Parser {
                     self.span(),
                     format!("unsupported Java statement: {name}"),
                 ));
+            }
+            _ if self.starts_local_decl() => {
+                if !allow_local_decl {
+                    return Err(Diagnostic::parse(
+                        self.span(),
+                        "a local declaration is not allowed here",
+                    ));
+                }
+                StmtKind::LocalDecl(self.local_decl_body()?)
             }
             TokenKind::Ident(_) if matches!(self.peek_kind(1), TokenKind::Colon) => {
                 let label = self.expect_name()?;
@@ -168,9 +168,7 @@ impl Parser {
                 self.bump();
                 ForInit::None
             }
-            kind if matches!(kind, TokenKind::Final) || is_primitive_type(kind) => {
-                ForInit::LocalDecl(self.local_decl_body()?)
-            }
+            _ if self.starts_local_decl() => ForInit::LocalDecl(self.local_decl_body()?),
             _ => {
                 let mut exprs = vec![self.for_expr()?];
                 while matches!(self.peek(), TokenKind::Comma) {
@@ -270,10 +268,22 @@ impl Parser {
                             ));
                         }
                         TokenKind::Comma => {
+                            if matches!(self.exprs[expr], ExprKind::NullLit) {
+                                return Err(Diagnostic::parse(
+                                    self.span(),
+                                    "cannot combine `null` with constant case labels",
+                                ));
+                            }
                             let comma_span = self.span();
                             while matches!(self.peek(), TokenKind::Comma) {
                                 self.bump();
-                                let _ = self.conditional()?;
+                                let item = self.conditional()?;
+                                if matches!(self.exprs[item], ExprKind::NullLit) {
+                                    return Err(Diagnostic::parse(
+                                        self.previous_span(),
+                                        "cannot combine `null` with constant case labels",
+                                    ));
+                                }
                             }
                             if matches!(self.peek(), TokenKind::Colon)
                                 || (allow_arrow && matches!(self.peek(), TokenKind::Arrow))
@@ -340,6 +350,23 @@ impl Parser {
         Ok(StmtKind::Switch { selector, groups })
     }
 
+    fn starts_local_decl(&self) -> bool {
+        match self.peek() {
+            TokenKind::Final => true,
+            kind if is_primitive_type(kind) => true,
+            TokenKind::Ident(name) if !is_disallowed_ident(name) => {
+                let mut offset = 1;
+                while matches!(self.peek_kind(offset), TokenKind::LBracket)
+                    && matches!(self.peek_kind(offset + 1), TokenKind::RBracket)
+                {
+                    offset += 2;
+                }
+                matches!(self.peek_kind(offset), TokenKind::Ident(_))
+            }
+            _ => false,
+        }
+    }
+
     // `[final] <ty> name [= init], ...;`
     fn local_decl_body(&mut self) -> CompileResult<LocalDecl> {
         let is_final = if matches!(self.peek(), TokenKind::Final) {
@@ -348,7 +375,7 @@ impl Parser {
         } else {
             false
         };
-        let ty = self.primitive_type()?;
+        let ty = self.parse_type_syntax()?;
         let mut declarators = Vec::new();
         let mut unnamed_span: Option<Span> = None;
         loop {
@@ -363,6 +390,14 @@ impl Parser {
             } else {
                 let line = self.line();
                 let name = self.expect_name()?;
+                if matches!(self.peek(), TokenKind::LBracket)
+                    && matches!(self.peek_kind(1), TokenKind::RBracket)
+                {
+                    return Err(Diagnostic::unsupported_syntax(
+                        self.span(),
+                        "C-style array brackets on local declarator are unsupported",
+                    ));
+                }
                 let init = if matches!(self.peek(), TokenKind::Assign) {
                     self.bump();
                     Some(self.expression()?)
@@ -410,7 +445,7 @@ impl Parser {
     }
 
     fn is_switch_null_label(&self, allow_arrow: bool) -> bool {
-        if !matches!(self.peek(), TokenKind::Ident(s) if s == "null") {
+        if !matches!(self.peek(), TokenKind::Null) {
             return false;
         }
         match self.peek_kind(1) {
@@ -708,6 +743,7 @@ fn can_start_java_expr(tok: &TokenKind) -> bool {
         tok,
         TokenKind::True
             | TokenKind::False
+            | TokenKind::Null
             | TokenKind::IntLit(_)
             | TokenKind::LongLit(_)
             | TokenKind::FloatLit(_)
@@ -724,7 +760,7 @@ fn can_start_java_expr(tok: &TokenKind) -> bool {
             | TokenKind::Switch
             | TokenKind::Void
     ) || is_primitive_type(tok)
-        || matches!(tok, TokenKind::Ident(s) if !is_disallowed_ident(s) || matches!(s.as_str(), "new" | "this" | "super" | "null"))
+        || matches!(tok, TokenKind::Ident(s) if !is_disallowed_ident(s) || matches!(s.as_str(), "new" | "this" | "super"))
 }
 
 fn is_unsupported_statement_keyword(name: &str) -> bool {
