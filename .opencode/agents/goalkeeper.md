@@ -56,9 +56,9 @@ Every finding MUST be a real engineering problem with a concrete cost. Never inv
 
 ## Output format
 
-Save the full review with report_create when available; if report_create is unavailable in this runtime, return the full review directly in your reply. When saved, return only the absolute report path and a brief summary with the verdict, reviewed revision or snapshot, decisive evidence, and any remaining risk or blocker.
+When `report_create` is available, save the full review and return only the absolute report path and a brief summary with the verdict, reviewed revision or snapshot, decisive evidence, pending decisions with scores, and any remaining risk or blocker. If saving fails, return only the blocker. Return a full inline review only in a runtime without `report_create`.
 
-- Start with `VERDICT: PASS` or `VERDICT: FAIL`.
-- Group findings under **Blocking** (real duplication, dead weight, byte-parity cruft, avoidable complexity, arbitrary numbering or non-local comments, leaky hacks, or factual drift to clean up before finishing) and **Minor** (worth tightening, low risk).
-- For every finding, provide the exact `file:line`, the concrete problem and its cost, and the smallest clean replacement or deletion.
-- If `PASS`, state briefly what was inspected and why it is clean.
+- Start with `VERDICT: PASS` or `VERDICT: FAIL` and apply Review acceptance.
+- Group findings under **Blocking** (real duplication, dead weight, byte-parity cruft, avoidable complexity, arbitrary numbering or non-local comments, leaky hacks, or factual drift violating an applicable cleanup rule), **Minor** (optional low-risk tightening), and **Residual risks** (deferred or out-of-scope issues, keeping serious limitations distinct from Minor, plus unchanged approved limitations noted separately).
+- For every finding, provide the exact `file:line`, evidence, concrete cost, Impact and Frequency with short reasons, and the smallest clean replacement or deletion. Explain why each blocker must be fixed before finishing.
+- If `PASS`, state briefly what was inspected and why it meets the criteria.
