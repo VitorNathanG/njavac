@@ -70,23 +70,53 @@ impl ObservationPair {
     }
 }
 
-pub struct ObserveWorker {
+struct WorkerProcess {
     child: Child,
-    stdin: Option<ChildStdin>,
+    stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+}
+
+pub struct ObserveWorker {
+    process: Option<WorkerProcess>,
     java: String,
-    worker_src: PathBuf,
+    worker_path: PathBuf,
+    timeout_ms: Option<u64>,
 }
 
 impl ObserveWorker {
-    pub fn spawn(java: &str, worker_src: &Path) -> std::io::Result<ObserveWorker> {
-        let (child, stdin, stdout) = spawn_process(java, worker_src)?;
+    pub fn spawn(java: &str, worker_path: &Path) -> std::io::Result<ObserveWorker> {
+        Self::spawn_inner(java, worker_path, None)
+    }
+
+    pub fn spawn_with_timeout(
+        java: &str,
+        worker_path: &Path,
+        timeout_ms: u64,
+    ) -> std::io::Result<ObserveWorker> {
+        if i64::try_from(timeout_ms)
+            .ok()
+            .filter(|&ms| ms > 0)
+            .is_none()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "observer timeout_ms must be in 1..=i64::MAX",
+            ));
+        }
+        Self::spawn_inner(java, worker_path, Some(timeout_ms))
+    }
+
+    fn spawn_inner(
+        java: &str,
+        worker_path: &Path,
+        timeout_ms: Option<u64>,
+    ) -> std::io::Result<ObserveWorker> {
+        let process = spawn_process(java, worker_path, timeout_ms)?;
         Ok(ObserveWorker {
-            child,
-            stdin: Some(stdin),
-            stdout,
+            process: Some(process),
             java: java.to_string(),
-            worker_src: worker_src.to_path_buf(),
+            worker_path: worker_path.to_path_buf(),
+            timeout_ms,
         })
     }
 
@@ -98,7 +128,7 @@ impl ObserveWorker {
     ) -> std::io::Result<ObservationPair> {
         let pair = self.request_pair(name, reference, candidate)?;
         if pair.reference.termination == Termination::TimedOut {
-            self.restart()?;
+            self.retire()?;
             let candidate_obs = self.observe_candidate(name, candidate)?;
             return Ok(ObservationPair {
                 reference: pair.reference,
@@ -106,7 +136,7 @@ impl ObserveWorker {
             });
         }
         if pair.candidate.termination == Termination::TimedOut {
-            self.restart()?;
+            self.retire()?;
         }
         Ok(pair)
     }
@@ -118,18 +148,23 @@ impl ObserveWorker {
     ) -> std::io::Result<Observation> {
         let observation = self.request_candidate(name, candidate)?;
         if observation.termination == Termination::TimedOut {
-            self.restart()?;
+            self.retire()?;
         }
         Ok(observation)
     }
 
-    fn stdin_mut(&mut self) -> std::io::Result<&mut ChildStdin> {
-        self.stdin.as_mut().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "observer stdin already closed",
-            )
-        })
+    fn ensure_running(&mut self) -> std::io::Result<&mut WorkerProcess> {
+        if self.process.is_none() {
+            self.process = Some(spawn_process(
+                &self.java,
+                &self.worker_path,
+                self.timeout_ms,
+            )?);
+        }
+        Ok(self
+            .process
+            .as_mut()
+            .expect("observer worker process initialized"))
     }
 
     fn request_pair(
@@ -138,29 +173,29 @@ impl ObserveWorker {
         reference: &[u8],
         candidate: &[u8],
     ) -> std::io::Result<ObservationPair> {
-        let stdin = self.stdin_mut()?;
-        stdin.write_all(&[OP_OBSERVE_PAIR])?;
-        write_frame(stdin, name.as_bytes())?;
-        write_frame(stdin, reference)?;
-        write_frame(stdin, candidate)?;
-        stdin.flush()?;
+        let process = self.ensure_running()?;
+        process.stdin.write_all(&[OP_OBSERVE_PAIR])?;
+        write_frame(&mut process.stdin, name.as_bytes())?;
+        write_frame(&mut process.stdin, reference)?;
+        write_frame(&mut process.stdin, candidate)?;
+        process.stdin.flush()?;
 
         let pair = ObservationPair {
-            reference: read_observation(&mut self.stdout)?,
-            candidate: read_observation(&mut self.stdout)?,
+            reference: read_observation(&mut process.stdout)?,
+            candidate: read_observation(&mut process.stdout)?,
         };
         validate_pair(&pair)?;
         Ok(pair)
     }
 
     fn request_candidate(&mut self, name: &str, candidate: &[u8]) -> std::io::Result<Observation> {
-        let stdin = self.stdin_mut()?;
-        stdin.write_all(&[OP_OBSERVE_CANDIDATE])?;
-        write_frame(stdin, name.as_bytes())?;
-        write_frame(stdin, candidate)?;
-        stdin.flush()?;
+        let process = self.ensure_running()?;
+        process.stdin.write_all(&[OP_OBSERVE_CANDIDATE])?;
+        write_frame(&mut process.stdin, name.as_bytes())?;
+        write_frame(&mut process.stdin, candidate)?;
+        process.stdin.flush()?;
 
-        let observation = read_observation(&mut self.stdout)?;
+        let observation = read_observation(&mut process.stdout)?;
         if observation.termination == Termination::NotRun {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -170,42 +205,68 @@ impl ObserveWorker {
         Ok(observation)
     }
 
-    fn restart(&mut self) -> std::io::Result<()> {
-        self.stdin.take();
-        self.child.wait()?;
-        let (child, stdin, stdout) = spawn_process(&self.java, &self.worker_src)?;
-        self.child = child;
-        self.stdin = Some(stdin);
-        self.stdout = stdout;
+    fn retire(&mut self) -> std::io::Result<()> {
+        if let Some(mut process) = self.process.take() {
+            drop(process.stdin);
+            process.child.wait()?;
+        }
         Ok(())
     }
 }
 
 impl Drop for ObserveWorker {
     fn drop(&mut self) {
-        self.stdin.take();
-        let _ = self.child.wait();
+        if let Some(mut process) = self.process.take() {
+            drop(process.stdin);
+            let _ = process.child.wait();
+        }
     }
+}
+
+/// JVM launch arguments for invoking the observer (`-Xverify:all` plus either
+/// `-cp <dir> Observe` for a precompiled directory or `<file>` for a source file).
+pub fn worker_args(worker_path: &Path) -> Vec<OsString> {
+    build_worker_args(worker_path, worker_path.is_dir(), None)
+}
+
+fn build_worker_args(worker_path: &Path, is_dir: bool, timeout_ms: Option<u64>) -> Vec<OsString> {
+    let mut args = vec![OsString::from("-Xverify:all")];
+    if is_dir {
+        args.push(OsString::from("-cp"));
+        args.push(worker_path.as_os_str().to_os_string());
+        args.push(OsString::from("Observe"));
+    } else {
+        args.push(worker_path.as_os_str().to_os_string());
+    }
+    if let Some(ms) = timeout_ms {
+        args.push(OsString::from("--timeout-ms"));
+        args.push(OsString::from(ms.to_string()));
+    }
+    args
 }
 
 fn spawn_process(
     java: &str,
-    worker_src: &Path,
-) -> std::io::Result<(Child, ChildStdin, BufReader<ChildStdout>)> {
+    worker_path: &Path,
+    timeout_ms: Option<u64>,
+) -> std::io::Result<WorkerProcess> {
+    let is_dir = worker_path.is_dir();
+    let args = build_worker_args(worker_path, is_dir, timeout_ms);
     let mut child = Command::new(java)
-        .arg("-Xverify:all")
-        .arg(worker_src)
+        .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|error| {
+            let formatted_args = args
+                .iter()
+                .map(|arg| arg.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(" ");
             std::io::Error::new(
                 error.kind(),
-                format!(
-                    "cannot spawn observer worker `{java} -Xverify:all {}`: {error}",
-                    worker_src.display()
-                ),
+                format!("cannot spawn observer worker `{java} {formatted_args}`: {error}"),
             )
         })?;
     let stdin = child.stdin.take().ok_or_else(|| {
@@ -235,7 +296,11 @@ fn spawn_process(
             format!("observer worker sent invalid READY marker {ready:#x}"),
         ));
     }
-    Ok((child, stdin, stdout))
+    Ok(WorkerProcess {
+        child,
+        stdin,
+        stdout,
+    })
 }
 
 fn write_frame(w: &mut impl Write, bytes: &[u8]) -> std::io::Result<()> {
@@ -379,11 +444,11 @@ fn validate_pair(pair: &ObservationPair) -> std::io::Result<()> {
     Ok(())
 }
 
-pub fn observer_src_path() -> PathBuf {
-    resolve_observer_src_path(std::env::var_os("NJAVAC_OBSERVER"))
+pub fn observer_path() -> PathBuf {
+    resolve_observer_path(std::env::var_os("NJAVAC_OBSERVER"))
 }
 
-fn resolve_observer_src_path(override_path: Option<OsString>) -> PathBuf {
+fn resolve_observer_path(override_path: Option<OsString>) -> PathBuf {
     override_path
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
@@ -508,18 +573,88 @@ mod tests {
     }
 
     #[test]
-    fn observer_src_path_honors_nonempty_override_and_defaults_to_observe_java() {
+    fn observer_path_honors_nonempty_override_and_defaults_to_observe_java() {
         assert_eq!(
-            resolve_observer_src_path(None),
+            resolve_observer_path(None),
             PathBuf::from("tools/Observe.java")
         );
         assert_eq!(
-            resolve_observer_src_path(Some(OsString::new())),
+            resolve_observer_path(Some(OsString::new())),
             PathBuf::from("tools/Observe.java")
         );
         assert_eq!(
-            resolve_observer_src_path(Some(OsString::from("/opt/njavac/tools/Observe.java"))),
-            PathBuf::from("/opt/njavac/tools/Observe.java")
+            resolve_observer_path(Some(OsString::from("/opt/njavac/tools"))),
+            PathBuf::from("/opt/njavac/tools")
         );
+    }
+
+    #[test]
+    fn worker_args_support_source_files_compiled_directories_and_optional_timeout() {
+        let src = Path::new("/opt/njavac/tools/Observe.java");
+        let dir = Path::new("/opt/njavac/tools");
+        let strings = |args: Vec<OsString>| -> Vec<String> {
+            args.into_iter()
+                .map(|arg| arg.into_string().unwrap())
+                .collect()
+        };
+        assert_eq!(
+            strings(build_worker_args(src, false, None)),
+            vec!["-Xverify:all", "/opt/njavac/tools/Observe.java"]
+        );
+        assert_eq!(
+            strings(build_worker_args(src, false, Some(400))),
+            vec![
+                "-Xverify:all",
+                "/opt/njavac/tools/Observe.java",
+                "--timeout-ms",
+                "400"
+            ]
+        );
+        assert_eq!(
+            strings(build_worker_args(dir, true, None)),
+            vec!["-Xverify:all", "-cp", "/opt/njavac/tools", "Observe"]
+        );
+        assert_eq!(
+            strings(build_worker_args(dir, true, Some(400))),
+            vec![
+                "-Xverify:all",
+                "-cp",
+                "/opt/njavac/tools",
+                "Observe",
+                "--timeout-ms",
+                "400"
+            ]
+        );
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("njavac-observe-args-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let temp_file = temp_dir.join("Observe.java");
+        std::fs::write(&temp_file, "// stub\n").unwrap();
+        assert_eq!(
+            strings(worker_args(&temp_dir)),
+            vec![
+                "-Xverify:all".to_string(),
+                "-cp".to_string(),
+                temp_dir.to_string_lossy().into_owned(),
+                "Observe".to_string()
+            ]
+        );
+        assert_eq!(
+            strings(worker_args(&temp_file)),
+            vec![
+                "-Xverify:all".to_string(),
+                temp_file.to_string_lossy().into_owned()
+            ]
+        );
+        std::fs::remove_dir_all(&temp_dir).unwrap();
+
+        for invalid_ms in [0u64, i64::MAX as u64 + 1] {
+            let err = ObserveWorker::spawn_with_timeout("java", src, invalid_ms)
+                .err()
+                .expect("out-of-range timeout must fail");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
     }
 }

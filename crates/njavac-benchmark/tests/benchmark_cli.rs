@@ -489,30 +489,49 @@ fn observer_path_honors_njavac_observer_env_and_single_component_cwd_file() {
         String::from_utf8_lossy(&output.stdout).contains("correctness only; no report generated")
     );
 
+    let compiled_observer_dir = directory.join("compiled-observer");
+    std::fs::create_dir_all(&compiled_observer_dir).unwrap();
+    std::fs::write(compiled_observer_dir.join("Observe.class"), b"fake").unwrap();
+    let canonical_dir = std::fs::canonicalize(&compiled_observer_dir).unwrap();
+    let ready = printf_octal(&READY_BYTES);
+    let mut pair_bytes = Vec::new();
+    pair_bytes.extend_from_slice(&returned);
+    pair_bytes.extend_from_slice(&returned);
+    let pair = printf_octal(&pair_bytes);
+    let dir_java = script(
+        &directory,
+        "fake-java-dir",
+        &format!(
+            "if [ \"$1\" != \"-Xverify:all\" ] || [ \"$2\" != \"-cp\" ] || [ \"$3\" != {} ] || [ \"$4\" != \"Observe\" ]; then exit 99; fi\nprintf '{ready}'\ndd bs=1 count=1 >/dev/null 2>&1\nprintf '{pair}'\ncat >/dev/null",
+            quote(&canonical_dir)
+        ),
+    );
+    let dir_output = Command::new(env!("CARGO_BIN_EXE_benchmark"))
+        .arg("--no-performance")
+        .arg(&source)
+        .arg("--javac")
+        .arg(&compiler)
+        .arg("--njavac")
+        .arg(&compiler)
+        .arg("--java")
+        .arg(&dir_java)
+        .arg("--observer")
+        .arg(&compiled_observer_dir)
+        .arg("--out-dir")
+        .arg(directory.join("out-dir-obs"))
+        .output()
+        .unwrap();
+    assert!(
+        dir_output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dir_output.stderr)
+    );
+
     std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
-fn verify_modes_enforce_mutual_exclusivity_cwd_independence_and_lazy_observer_spawn() {
-    for args in [
-        &["--verify-observer", "--no-performance"][..],
-        &["--verify-observer", "--verify-instrumentation"][..],
-        &["--verify-observer", "--verify-boundaries"][..],
-        &["--verify-boundaries", "--no-performance"][..],
-        &["--verify-boundaries", "--verify-instrumentation"][..],
-        &["--verify-observer", "Empty.java"][..],
-        &["--verify-boundaries", "Empty.java"][..],
-        &["--verify-observer", "--json", "out.json"][..],
-        &["--verify-boundaries", "--samples", "1"][..],
-    ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_benchmark"))
-            .args(args)
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(2), "{args:?}");
-        assert!(!String::from_utf8_lossy(&output.stderr).contains("panicked"));
-    }
-
+fn verify_modes_enforce_cwd_independence_lazy_spawn_and_verify_all_aggregation() {
     let directory = test_directory("verify-cwd-lazy");
     let empty_cwd = directory.join("empty-cwd");
     std::fs::create_dir_all(&empty_cwd).unwrap();
@@ -549,6 +568,245 @@ fn verify_modes_enforce_mutual_exclusivity_cwd_independence_and_lazy_observer_sp
         assert!(!stderr.contains("panicked"), "{mode_flag}: {stderr}");
         assert!(!stderr.contains("READY"), "{mode_flag}: {stderr}");
     }
+
+    let fixtures_dir = directory.join("fixtures");
+    std::fs::create_dir_all(&fixtures_dir).unwrap();
+    let fixture_source = "public class Empty { public static void main(String[] args) {} }\n";
+    std::fs::write(fixtures_dir.join("Empty.java"), fixture_source).unwrap();
+    let class_bytes = njavac::compile(fixture_source, "Empty.java").unwrap();
+    let class_file = directory.join("Empty.class");
+    std::fs::write(&class_file, &class_bytes).unwrap();
+    let copy_njavac = copy_compiler(&directory, "copy-njavac", &class_file);
+    let failing_javac = script(
+        &directory,
+        "fail-verify-all-javac",
+        "echo verify-all-javac-sentinel >&2; exit 1",
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_benchmark"))
+        .arg("--verify-all")
+        .arg("--fixtures")
+        .arg(&fixtures_dir)
+        .arg("--javac")
+        .arg(&failing_javac)
+        .arg("--njavac")
+        .arg(&copy_njavac)
+        .arg("--alloc-helper")
+        .arg(env!("CARGO_BIN_EXE_benchmark_alloc"))
+        .arg("--java")
+        .arg("/usr/bin/true")
+        .arg("--observer")
+        .arg(&observer)
+        .arg("--out-dir")
+        .arg(directory.join("out-verify-all-javac"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stdout.contains("FAIL  correctness"), "{stdout}");
+    assert!(stdout.contains("FAIL  verify-observer"), "{stdout}");
+    assert!(stdout.contains("FAIL  verify-boundaries"), "{stdout}");
+    assert!(stdout.contains("PASS  verify-instrumentation"), "{stdout}");
+    assert!(stderr.contains("correctness: "), "{stderr}");
+    assert!(stderr.contains("verify-observer: "), "{stderr}");
+    assert!(stderr.contains("verify-boundaries: "), "{stderr}");
+    assert!(stderr.contains("verify-all-javac-sentinel"), "{stderr}");
+    assert!(!stderr.contains("READY"), "{stderr}");
+
+    let mut alt_bytes = class_bytes.clone();
+    *alt_bytes.last_mut().unwrap() ^= 0xff;
+    let alt_file = directory.join("EmptyAlt.class");
+    std::fs::write(&alt_file, &alt_bytes).unwrap();
+    let counter = directory.join("verify-all-nondet-count");
+    let nondet_njavac = script(
+        &directory,
+        "nondet-verify-all-njavac",
+        &format!(
+            "out=$2; mkdir -p \"$out\"; if [ -f {} ]; then cp {} \"$out/Empty.class\"; else : > {}; cp {} \"$out/Empty.class\"; fi",
+            quote(&counter),
+            quote(&alt_file),
+            quote(&counter),
+            quote(&class_file),
+        ),
+    );
+    let nondet_out = Command::new(env!("CARGO_BIN_EXE_benchmark"))
+        .arg("--verify-all")
+        .arg("--fixtures")
+        .arg(&fixtures_dir)
+        .arg("--javac")
+        .arg(&copy_njavac)
+        .arg("--njavac")
+        .arg(&nondet_njavac)
+        .arg("--alloc-helper")
+        .arg(env!("CARGO_BIN_EXE_benchmark_alloc"))
+        .arg("--java")
+        .arg("/usr/bin/true")
+        .arg("--observer")
+        .arg(&observer)
+        .arg("--out-dir")
+        .arg(directory.join("out-verify-all-nondet"))
+        .output()
+        .unwrap();
+    assert_eq!(nondet_out.status.code(), Some(1));
+    let nondet_stderr = String::from_utf8_lossy(&nondet_out.stderr);
+    assert!(
+        nondet_stderr.contains("correctness: 1/1 fixtures failed behavioral correctness")
+            && nondet_stderr
+                .contains("njavac output for Empty changed between identical compilations")
+            && nondet_stderr.contains("first diff at byte"),
+        "{nondet_stderr}"
+    );
+
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn parallel_multi_fixture_correctness_reports_mixed_failures_and_mid_chunk_abort() {
+    let directory = test_directory("parallel-correctness");
+    let fixtures_dir = directory.join("fixtures");
+    std::fs::create_dir_all(&fixtures_dir).unwrap();
+    let observer = directory.join("Observe.java");
+    std::fs::write(&observer, "// placeholder observer\n").unwrap();
+
+    let classes_dir = directory.join("classes");
+    std::fs::create_dir_all(&classes_dir).unwrap();
+    for idx in 0..6 {
+        let name = format!("Case{idx}");
+        let src =
+            format!("public class {name} {{ public static void main(String[] args) {{}} }}\n");
+        std::fs::write(fixtures_dir.join(format!("{name}.java")), &src).unwrap();
+        let bytes = njavac::compile(&src, &format!("{name}.java")).unwrap();
+        std::fs::write(classes_dir.join(format!("{name}.class")), &bytes).unwrap();
+    }
+
+    let copy_all = script(
+        &directory,
+        "copy-all-javac",
+        &format!(
+            "out=$2; mkdir -p \"$out\"; cp {}/*.class \"$out/\"",
+            quote(&classes_dir)
+        ),
+    );
+    let mut alt_case1 = std::fs::read(classes_dir.join("Case1.class")).unwrap();
+    *alt_case1.last_mut().unwrap() ^= 0xff;
+    let alt_case1_file = directory.join("Case1Alt.class");
+    std::fs::write(&alt_case1_file, &alt_case1).unwrap();
+    let counter = directory.join("parallel-nondet-count");
+    let nondet_case1 = script(
+        &directory,
+        "nondet-case1",
+        &format!(
+            "out=$2; mkdir -p \"$out\"; cp {}/*.class \"$out/\"; if [ -f {} ]; then cp {} \"$out/Case1.class\"; else : > {}; fi",
+            quote(&classes_dir),
+            quote(&counter),
+            quote(&alt_case1_file),
+            quote(&counter),
+        ),
+    );
+
+    let returned = encode_observation(0, "");
+    let threw = encode_observation(1, "java.lang.ArithmeticException: div");
+    let ready = printf_octal(&READY_BYTES);
+    let ok_pair = {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&returned);
+        bytes.extend_from_slice(&returned);
+        printf_octal(&bytes)
+    };
+    let mismatch_pair = {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&returned);
+        bytes.extend_from_slice(&threw);
+        printf_octal(&bytes)
+    };
+    let read_u32_fn = "read_u32() {\n  set -- $(dd bs=1 count=4 2>/dev/null | od -An -tu1)\n  [ $# -eq 4 ] || return 1\n  echo $(( ($1 << 24) | ($2 << 16) | ($3 << 8) | $4 ))\n}";
+    // Reads framed protocol requests using POSIX coreutils and mismatches only Case2.
+    let mixed_java = script(
+        &directory,
+        "fake-java-mixed",
+        &format!(
+            "{read_u32_fn}\nprintf '{ready}'\nwhile [ \"$(dd bs=1 count=1 2>/dev/null | wc -c)\" -eq 1 ]; do\n  nlen=$(read_u32) || break\n  name=$(dd bs=1 count=\"$nlen\" 2>/dev/null)\n  rlen=$(read_u32) || break\n  dd bs=1 count=\"$rlen\" >/dev/null 2>&1\n  clen=$(read_u32) || break\n  dd bs=1 count=\"$clen\" >/dev/null 2>&1\n  if [ \"$name\" = \"Case2\" ]; then\n    printf '{mismatch_pair}'\n  else\n    printf '{ok_pair}'\n  fi\ndone"
+        ),
+    );
+    let mixed = Command::new(env!("CARGO_BIN_EXE_benchmark"))
+        .arg("--no-performance")
+        .arg("--fixtures")
+        .arg(&fixtures_dir)
+        .arg("--javac")
+        .arg(&copy_all)
+        .arg("--njavac")
+        .arg(&nondet_case1)
+        .arg("--java")
+        .arg(&mixed_java)
+        .arg("--observer")
+        .arg(&observer)
+        .arg("--out-dir")
+        .arg(directory.join("out-mixed"))
+        .output()
+        .unwrap();
+    assert_eq!(mixed.status.code(), Some(1));
+    let mixed_stdout = String::from_utf8_lossy(&mixed.stdout);
+    let mixed_stderr = String::from_utf8_lossy(&mixed.stderr);
+    let expected_lines = [
+        "PASS  Case0",
+        "FAIL  Case1  (non-deterministic njavac output)",
+        "FAIL  Case2  (observed behavior differs",
+        "PASS  Case3",
+        "PASS  Case4",
+        "PASS  Case5",
+        "2/6 failed. First failure: Case1",
+    ];
+    let mut prev_pos = None;
+    for needle in expected_lines {
+        let pos = mixed_stdout
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing {needle:?} in:\n{mixed_stdout}"));
+        if let Some(prev) = prev_pos {
+            assert!(
+                prev < pos,
+                "out-of-order line {needle:?} in:\n{mixed_stdout}"
+            );
+        }
+        prev_pos = Some(pos);
+    }
+    assert!(
+        mixed_stderr.contains("2/6 fixtures failed behavioral correctness")
+            && !mixed_stderr.contains("panicked"),
+        "{mixed_stderr}"
+    );
+
+    // Drain request 0 completely before replying ok_pair and exiting so the worker
+    // succeeds on Case0 and fails mid-chunk on Case1 without a BrokenPipe race.
+    let abort_java = script(
+        &directory,
+        "fake-java-mid-abort",
+        &format!(
+            "{read_u32_fn}\nprintf '{ready}'\ndd bs=1 count=1 >/dev/null 2>&1\nnlen=$(read_u32) || exit 1\ndd bs=1 count=\"$nlen\" >/dev/null 2>&1\nrlen=$(read_u32) || exit 1\ndd bs=1 count=\"$rlen\" >/dev/null 2>&1\nclen=$(read_u32) || exit 1\ndd bs=1 count=\"$clen\" >/dev/null 2>&1\nprintf '{ok_pair}'\nexit 0"
+        ),
+    );
+    let aborted = Command::new(env!("CARGO_BIN_EXE_benchmark"))
+        .arg("--no-performance")
+        .arg("--fixtures")
+        .arg(&fixtures_dir)
+        .arg("--javac")
+        .arg(&copy_all)
+        .arg("--njavac")
+        .arg(&copy_all)
+        .arg("--java")
+        .arg(&abort_java)
+        .arg("--observer")
+        .arg(&observer)
+        .arg("--out-dir")
+        .arg(directory.join("out-abort"))
+        .output()
+        .unwrap();
+    assert_eq!(aborted.status.code(), Some(1));
+    let abort_stderr = String::from_utf8_lossy(&aborted.stderr);
+    assert!(
+        abort_stderr.contains("behavior observer failed for Case1")
+            && !abort_stderr.contains("panicked"),
+        "{abort_stderr}"
+    );
 
     std::fs::remove_dir_all(directory).unwrap();
 }

@@ -338,8 +338,33 @@ pub(super) fn resolve_executable(value: &str) -> Result<String, String> {
     Ok(canonical.to_string_lossy().into_owned())
 }
 
-pub(super) fn resolve_file(path: &Path) -> Result<PathBuf, String> {
-    canonical_regular_file(path, "file")
+pub(super) fn resolve_observer_path(path: &Path) -> Result<PathBuf, String> {
+    let canonical = path
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve observer {}: {error}", path.display()))?;
+    if canonical.is_file() {
+        if canonical.extension() == Some(OsStr::new("java")) {
+            return Ok(canonical);
+        }
+        return Err(format!(
+            "observer file must end in .java (pass the containing directory for Observe.class): {}",
+            canonical.display()
+        ));
+    }
+    if canonical.is_dir() {
+        let class_file = canonical.join("Observe.class");
+        if class_file.is_file() {
+            return Ok(canonical);
+        }
+        return Err(format!(
+            "observer directory missing Observe.class: {}",
+            canonical.display()
+        ));
+    }
+    Err(format!(
+        "observer path is neither a .java file nor a compiled class directory: {}",
+        canonical.display()
+    ))
 }
 
 fn canonical_regular_file(path: &Path, kind: &str) -> Result<PathBuf, String> {
@@ -358,7 +383,8 @@ fn canonical_regular_file(path: &Path, kind: &str) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ChildUsage, ResourceResponse, parse_response, resolve_executable, resolve_file, usage_delta,
+        ChildUsage, ResourceResponse, parse_response, resolve_executable, resolve_observer_path,
+        usage_delta,
     };
     use crate::model::ResourceSample;
 
@@ -417,16 +443,23 @@ mod tests {
     }
 
     #[test]
-    fn file_resolution_accepts_regular_file_and_rejects_directory() {
+    fn observer_path_resolution_accepts_source_file_or_compiled_class_dir() {
         let dir = std::env::temp_dir().join(format!("njavac-resolve-file-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("Observe.java");
         std::fs::write(&file, b"// observe\n").unwrap();
 
-        let resolved = resolve_file(&file).unwrap();
+        let resolved = resolve_observer_path(&file).unwrap();
         assert_eq!(resolved, std::fs::canonicalize(&file).unwrap());
-        assert!(resolve_file(&dir).is_err());
+        let err = resolve_observer_path(&dir).unwrap_err();
+        assert!(err.contains("missing Observe.class"), "got: {err}");
+
+        std::fs::write(dir.join("Observe.class"), b"fake").unwrap();
+        let class_err = resolve_observer_path(&dir.join("Observe.class")).unwrap_err();
+        assert!(class_err.contains("must end in .java"), "got: {class_err}");
+        let resolved_dir = resolve_observer_path(&dir).unwrap();
+        assert_eq!(resolved_dir, std::fs::canonicalize(&dir).unwrap());
 
         std::fs::remove_dir_all(dir).unwrap();
     }

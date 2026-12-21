@@ -6,8 +6,8 @@ description: Execute the Docker-backed njavac repository gates (formatting, work
 
 ## Procedure
 - Run Docker-backed gates from the repository root (direct host Rust or JDK runs are fast diagnostics only, never acceptance evidence):
-  - Fast verification loop: `make fmt-check`, `make clippy`, and `make test` (which runs clippy, workspace tests, and fresh `make correctness`).
-  - Full deterministic repository gate (required before landing language rungs, compiler rewrites, or oracle changes): `make test-full`, which runs `make test`, `--verify-observer` (`make observe-verify`), `--verify-boundaries` (`make boundary-verify`), and `--verify-instrumentation`.
+  - Default local verification loop: `make test` (runs formatting check, workspace clippy, workspace tests, and `--verify-all` in parallel inside the pinned Rust + GraalVM dev container; supports `FILE=fixtures/...` for a single fixture and `TEST=pattern` for filtered Rust tests). Use `make fmt` to format Rust code.
+  - Hermetic release gate (required before landing language rungs, compiler rewrites, or oracle/build changes): `make ci`, which runs the parallel hermetic `Dockerfile` release build, formatting check, clippy, workspace tests, and `--verify-all` in the clean `ci` image matching GitHub Actions.
 - Measure every shell command with `/usr/bin/time -p` and an explicit timeout.
 - Never weaken fixtures, boundary checks, or verifier checks to pass a gate.
 

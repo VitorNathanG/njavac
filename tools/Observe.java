@@ -56,7 +56,7 @@ public final class Observe {
     private static final int LOAD_FAILED = 2;
     private static final int TIMED_OUT = 3;
     private static final int NOT_RUN = 4;
-    private static final long TIMEOUT_SECONDS = 2;
+    private static final long DEFAULT_TIMEOUT_MS = 5000;
     private static final int READY = 0x4e4a4f42;
     private static final int MAX_OUTPUT_BYTES = 1 << 20;
     private static final int EXPECTED_MAJOR_VERSION = 69;
@@ -65,6 +65,7 @@ public final class Observe {
             new PrintStream(OutputStream.nullOutputStream(), true, StandardCharsets.UTF_8);
 
     public static void main(String[] args) throws IOException {
+        long timeoutMs = parseTimeoutMs(args);
         // Keep the protocol streams attached to the raw descriptors. Observed
         // classes may write to System.out and System.err without corrupting it.
         DataInputStream in = new DataInputStream(
@@ -87,10 +88,10 @@ public final class Observe {
                 byte[] referenceBytes = readFrame(in);
                 byte[] candidateBytes = readFrame(in);
 
-                Result reference = runOne(name, referenceBytes, false);
+                Result reference = runOne(name, referenceBytes, false, timeoutMs);
                 Result candidate = reference.status == TIMED_OUT
                         ? Result.notRun()
-                        : runOne(name, candidateBytes, true);
+                        : runOne(name, candidateBytes, true, timeoutMs);
                 reference.writeTo(out);
                 candidate.writeTo(out);
                 out.flush();
@@ -102,7 +103,7 @@ public final class Observe {
                 String name = readString(in);
                 byte[] candidateBytes = readFrame(in);
 
-                Result candidate = runOne(name, candidateBytes, true);
+                Result candidate = runOne(name, candidateBytes, true, timeoutMs);
                 candidate.writeTo(out);
                 out.flush();
 
@@ -115,13 +116,42 @@ public final class Observe {
         }
     }
 
-    private static Result runOne(String name, byte[] classBytes, boolean checkStructure) {
+    private static long parseTimeoutMs(String[] args) {
+        if (args.length == 0) {
+            return DEFAULT_TIMEOUT_MS;
+        }
+        if (args.length == 2 && "--timeout-ms".equals(args[0])) {
+            long value;
+            try {
+                value = Long.parseLong(args[1]);
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException("invalid --timeout-ms value: " + args[1], e);
+            }
+            if (value <= 0) {
+                throw new IllegalArgumentException("--timeout-ms must be positive: " + value);
+            }
+            return value;
+        }
+        throw new IllegalArgumentException("usage: Observe [--timeout-ms <positive-ms>]");
+    }
+
+    private static Result runOne(
+            String name, byte[] classBytes, boolean checkStructure, long timeoutMs) {
+        if (checkStructure) {
+            String structuralError = validateStructure(classBytes);
+            if (structuralError != null) {
+                return new Result(
+                        LOAD_FAILED,
+                        StreamEvidence.empty(),
+                        StreamEvidence.empty(),
+                        "structural: " + structuralError);
+            }
+        }
         SyncBuffer stdout = new SyncBuffer();
         SyncBuffer stderr = new SyncBuffer();
         PrintStream capturedOut = new PrintStream(stdout, true, StandardCharsets.UTF_8);
         PrintStream capturedErr = new PrintStream(stderr, true, StandardCharsets.UTF_8);
-        FutureTask<Outcome> task =
-                new FutureTask<>(() -> invoke(name, classBytes, checkStructure));
+        FutureTask<Outcome> task = new FutureTask<>(() -> invoke(name, classBytes));
         Thread thread = new Thread(task, "observe-class");
         thread.setDaemon(true);
 
@@ -131,7 +161,7 @@ public final class Observe {
 
         Outcome outcome;
         try {
-            outcome = task.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            outcome = task.get(timeoutMs, TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {
             task.cancel(true);
             outcome = new Outcome(TIMED_OUT, "");
@@ -148,14 +178,8 @@ public final class Observe {
         return new Result(outcome.status, stdout.snapshot(), stderr.snapshot(), outcome.detail);
     }
 
-    private static Outcome invoke(String name, byte[] classBytes, boolean checkStructure) {
+    private static Outcome invoke(String name, byte[] classBytes) {
         try {
-            if (checkStructure) {
-                String structuralError = validateStructure(classBytes);
-                if (structuralError != null) {
-                    return new Outcome(LOAD_FAILED, "structural: " + structuralError);
-                }
-            }
             ByteClassLoader loader = new ByteClassLoader();
             Thread.currentThread().setContextClassLoader(loader);
             Class<?> type = loader.define(name, classBytes);

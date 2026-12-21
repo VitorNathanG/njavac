@@ -9,12 +9,13 @@ JLS 25 and JVMS 25 are normative; the Docker-pinned GraalVM CE `25.0.2` compiler
 All authoritative checks build and run through Docker so every comparison uses the pinned Rust toolchain and GraalVM 25 reference environment:
 
 ```bash
-make clippy        # workspace clippy lints through the pinned Docker toolchain
-make test          # workspace tests and fresh behavioral fixture checks
-make correctness   # fresh behavioral verification against javac and JVM (supports FILE=...)
-make inspect       # compile one source with njavac and inspect via javap (FILE=...)
-make test-full     # full deterministic repository gate
-make help          # list all Docker-backed targets
+make test                                  # full Docker-backed compiler validation (fmt, clippy, tests, correctness, observer, boundaries, instrumentation)
+make test FILE=fixtures/basics/Arith.java  # focused behavioral check for one fixture
+make test TEST=pattern                     # focused Rust unit/integration test filter
+make fmt                                   # format all Rust through the pinned Docker toolchain
+make ci                                    # hermetic release CI build and full verification
+make inspect FILE=Probe.java               # compile one source with njavac and inspect via javap
+make help                                  # list all Docker-backed targets
 ```
 
 ## Documentation

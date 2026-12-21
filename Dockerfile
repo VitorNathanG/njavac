@@ -13,8 +13,6 @@
 # Determinism:
 #   * GraalVM 25.0.2 archives are selected by architecture and SHA-256 verified.
 #   * Base images are digest-pinned; Rust dependencies use `cargo build --locked`.
-# Timing repeatability (CPU pinning, memory caps) lives in the Makefile
-# `benchmark` target's `docker run` flags.
 
 # ---- Fetch and verify the reference JDK -------------------------------------
 FROM debian:bookworm-slim@sha256:7b140f374b289a7c2befc338f42ebe6441b7ea838a042bbd5acbfca6ec875818 AS jdk-fetch
@@ -38,6 +36,12 @@ FROM debian:bookworm-slim@sha256:7b140f374b289a7c2befc338f42ebe6441b7ea838a042bb
 COPY --from=jdk-fetch /opt/graalvm /opt/graalvm
 ENV JAVA_HOME=/opt/graalvm
 ENV JAVAC=$JAVA_HOME/bin/javac
+ENV JAVA=$JAVA_HOME/bin/java
+
+# ---- Precompiled observer classes -------------------------------------------
+FROM reference AS observe-classes
+COPY tools/Observe.java /opt/njavac/tools/Observe.java
+RUN "$JAVA_HOME/bin/javac" -d /opt/njavac/tools /opt/njavac/tools/Observe.java
 
 # ---- Pinned Rust toolchain, formatting, and lint policy ---------------------
 FROM rust:1.95-slim-bookworm@sha256:d7482085ff5b415f84dba5647ae71606650bdef00db7aeb69f4b3d170c3e4082 AS rust-toolchain
@@ -46,43 +50,63 @@ RUN rustup component add --toolchain 1.95.0 rustfmt clippy \
     && cargo clippy --version
 WORKDIR /src
 
-FROM rust-toolchain AS rust-format-check
+# ---- Combined pinned dev environment (Rust + GraalVM, bind-mounted checkout)
+FROM rust-toolchain AS dev
+COPY --from=jdk-fetch /opt/graalvm /opt/graalvm
+ENV JAVA_HOME=/opt/graalvm
+ENV JAVAC=$JAVA_HOME/bin/javac
+ENV JAVA=$JAVA_HOME/bin/java
+ENV PATH="$JAVA_HOME/bin:$PATH"
+WORKDIR /work
+
+# ---- Parallel hermetic Rust checks and release build ------------------------
+FROM rust-toolchain AS rust-src
+ENV CARGO_HOME=/cargo-home
 COPY Cargo.toml Cargo.lock rust-toolchain.toml rustfmt.toml ./
 COPY crates ./crates
-RUN cargo fmt --all -- --check
 
-FROM rust-format-check AS rust-clippy
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target \
-    cargo clippy --workspace --all-targets --locked -- -D warnings
+FROM rust-src AS rust-format-check
+RUN cargo fmt --all -- --check && touch /fmt.ok
 
-# ---- Build the Rust workspace with the pinned toolchain ---------------------
-FROM rust-clippy AS rust-build
+FROM rust-src AS rust-clippy
+RUN --mount=type=cache,id=njavac-cargo-home,target=/cargo-home \
+    --mount=type=cache,id=njavac-target-clippy,target=/src/target,sharing=locked \
+    cargo clippy --workspace --all-targets --locked -- -D warnings \
+    && touch /clippy.ok
+
+FROM rust-src AS rust-build
 # target/ is a cache mount (not in the layer), so copy the binaries out to a
 # real path for downstream capability targets.
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target \
+RUN --mount=type=cache,id=njavac-cargo-home,target=/cargo-home \
+    --mount=type=cache,id=njavac-target-release,target=/src/target,sharing=locked \
     cargo build --release --locked --workspace \
     && mkdir -p /out \
     && cp target/release/njavac target/release/benchmark \
           target/release/benchmark_alloc /out/
 
-# ---- Deterministic workspace unit and integration tests ---------------------
-FROM rust-build AS test
+FROM rust-src AS test
 COPY fixtures ./fixtures
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target \
-    cargo test --locked --workspace --lib --bins --tests
+RUN --mount=type=cache,id=njavac-cargo-home,target=/cargo-home \
+    --mount=type=cache,id=njavac-target-test,target=/src/target,sharing=locked \
+    cargo test --locked --workspace --lib --bins --tests \
+    && touch /test.ok
 
-# ---- Fixture acceptance, benchmarking, and paired diagnostics ---------------
+# ---- Isolated release acceptance and benchmark image ------------------------
 FROM reference AS acceptance
 WORKDIR /work
 # Marks this as the controlled harness so `benchmark` will produce timings.
 ENV NJAVAC_IN_CONTAINER=1
 COPY fixtures ./fixtures
-COPY tools/Observe.java /opt/njavac/tools/
-ENV NJAVAC_OBSERVER=/opt/njavac/tools/Observe.java
+COPY --from=observe-classes /opt/njavac/tools /opt/njavac/tools
+ENV NJAVAC_OBSERVER=/opt/njavac/tools
 COPY --from=rust-build /out/njavac    /usr/local/bin/njavac
 COPY --from=rust-build /out/benchmark /usr/local/bin/benchmark
 COPY --from=rust-build /out/benchmark_alloc /usr/local/bin/benchmark_alloc
 ENTRYPOINT ["benchmark", "--njavac", "/usr/local/bin/njavac", "--alloc-helper", "/usr/local/bin/benchmark_alloc"]
+
+# ---- Hermetic CI gate (pulls all parallel Rust check stamps + acceptance) ---
+FROM acceptance AS ci
+COPY --from=rust-format-check /fmt.ok /tmp/fmt.ok
+COPY --from=rust-clippy /clippy.ok /tmp/clippy.ok
+COPY --from=test /test.ok /tmp/test.ok
+RUN rm -f /tmp/fmt.ok /tmp/clippy.ok /tmp/test.ok

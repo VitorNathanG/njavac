@@ -1,43 +1,307 @@
 use std::path::Path;
+use std::process::Command;
 
 use njavac_observe::Termination;
 
 use super::{
-    OwnedTempRoot, compile_javac_isolated, find_main_code, parse_main_code_attrs, read_u16,
-    read_u32,
+    OwnedTempRoot, compile_javac_batch, find_main_code, parse_main_code_attrs, read_u16, read_u32,
 };
 use crate::Config;
-use crate::correctness::LazyObserver;
+use crate::correctness::{LazyObserver, run_chunked};
+
+const SELF_TEST_TIMEOUT_MS: u64 = 1000;
+const REF_NAME: &str = "ObserveRef";
+const THROW_NAME: &str = "ObserveThrow";
+const LOOP_NAME: &str = "ObserveLoop";
+const TRUNC_NAME: &str = "ObserveTrunc";
+const STRUCT_NAME: &str = "ObserveStruct";
+const TABLE_NAME: &str = "ObserveTable";
+const LOOKUP_NAME: &str = "ObserveLookup";
+
+#[derive(Clone, Copy)]
+enum ObserverTrack {
+    Core,
+    DualTimeout,
+    PairTimeouts,
+    CandAndRetry,
+}
 
 /// Exercise the observer's pair and standalone candidate-only comparison,
 /// structural verification, and lifecycle boundaries with reference-javac
 /// classes, including timeout restart.
-pub(crate) fn verify_observer(cfg: &Config) -> Result<(), String> {
-    const NAME: &str = "ObserveProbe";
-
+pub(crate) fn verify_observer(
+    cfg: &Config,
+    verbose: bool,
+    max_workers: usize,
+) -> Result<String, String> {
     let java = cfg
         .java
         .as_deref()
         .ok_or_else(|| "reference JVM path was not resolved".to_string())?;
     let temp = OwnedTempRoot::new("observer")?;
-    let mut observer = LazyObserver::new(java, &cfg.observer);
 
-    let reference = compile_probe(
-        &cfg.javac,
-        temp.path(),
-        "probe-0",
-        NAME,
-        "System.out.println(\"reference\");",
-    )?;
-    let candidate = compile_probe(
-        &cfg.javac,
-        temp.path(),
-        "probe-1",
-        NAME,
-        "System.out.println(\"candidate\");",
+    let ref_src = probe_source(REF_NAME, "System.out.println(\"reference\");");
+    let cand_src = probe_source(REF_NAME, "System.out.println(\"candidate\");");
+    let throw_src = probe_source(THROW_NAME, "throw new ArithmeticException(\"probe\");");
+    let loop_src = probe_source(LOOP_NAME, "while (true) {}");
+    let loop_return_src = probe_source(LOOP_NAME, "System.out.println(\"reference\");");
+    let trunc_a_src = probe_source(
+        TRUNC_NAME,
+        "byte[] out = new byte[1048577]; out[1048576] = 1; System.out.write(out, 0, out.length);",
+    );
+    let trunc_b_src = probe_source(
+        TRUNC_NAME,
+        "byte[] out = new byte[1048577]; out[1048576] = 2; System.out.write(out, 0, out.length);",
+    );
+    let struct_src = probe_source(
+        STRUCT_NAME,
+        "int x = args.length; if (x > 0) { System.out.println(x); }",
+    );
+    let table_src = probe_source(
+        TABLE_NAME,
+        "int x = 2147483647; switch (x) { \
+         case 2147483640: System.out.println(0); break; \
+         case 2147483641: System.out.println(1); break; \
+         case 2147483642: System.out.println(2); break; \
+         case 2147483643: System.out.println(3); break; \
+         case 2147483644: System.out.println(4); break; \
+         case 2147483645: System.out.println(5); break; \
+         case 2147483646: System.out.println(6); break; \
+         case 2147483647: System.out.println(7); break; }",
+    );
+    let lookup_src = probe_source(
+        LOOKUP_NAME,
+        "int x = 1000; switch (x) { \
+         case 0: System.out.println(0); break; \
+         case 1000: System.out.println(1); break; }",
+    );
+
+    let (batch_a, batch_b) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| {
+            compile_javac_batch(
+                &cfg.javac,
+                temp.path(),
+                "batch-a",
+                &[
+                    (REF_NAME, ref_src.as_str()),
+                    (THROW_NAME, throw_src.as_str()),
+                    (LOOP_NAME, loop_src.as_str()),
+                    (TRUNC_NAME, trunc_a_src.as_str()),
+                    (STRUCT_NAME, struct_src.as_str()),
+                    (TABLE_NAME, table_src.as_str()),
+                    (LOOKUP_NAME, lookup_src.as_str()),
+                ],
+            )
+        });
+        let b = scope.spawn(|| {
+            compile_javac_batch(
+                &cfg.javac,
+                temp.path(),
+                "batch-b",
+                &[
+                    (REF_NAME, cand_src.as_str()),
+                    (LOOP_NAME, loop_return_src.as_str()),
+                    (TRUNC_NAME, trunc_b_src.as_str()),
+                ],
+            )
+        });
+        (
+            a.join().expect("observer batch-a javac thread panicked"),
+            b.join().expect("observer batch-b javac thread panicked"),
+        )
+    });
+    let batch_a = batch_a?;
+    let batch_b = batch_b?;
+
+    let probes = CoreProbes {
+        reference: &batch_a[REF_NAME],
+        candidate: &batch_b[REF_NAME],
+        throwing: &batch_a[THROW_NAME],
+        truncated_a: &batch_a[TRUNC_NAME],
+        truncated_b: &batch_b[TRUNC_NAME],
+        struct_base: &batch_a[STRUCT_NAME],
+        table_base: &batch_a[TABLE_NAME],
+        lookup_base: &batch_a[LOOKUP_NAME],
+    };
+    let looping = &batch_a[LOOP_NAME];
+    let loop_return = &batch_b[LOOP_NAME];
+    let loop_major_68 = mutate_major_version(loop_return, 68)?;
+    let observer_path = cfg.observer.as_path();
+
+    let tracks = [
+        ObserverTrack::Core,
+        ObserverTrack::DualTimeout,
+        ObserverTrack::PairTimeouts,
+        ObserverTrack::CandAndRetry,
+    ];
+    run_chunked(
+        max_workers,
+        &tracks,
+        || (),
+        |_, &track| match track {
+            ObserverTrack::Core => {
+                verify_invalid_timeout_rejected(java, observer_path)?;
+                let mut observer = LazyObserver::new(java, observer_path);
+                verify_core_and_structural(&mut observer, &probes)
+            }
+            ObserverTrack::DualTimeout => {
+                let mut observer =
+                    LazyObserver::with_timeout(java, observer_path, SELF_TEST_TIMEOUT_MS);
+                let timeout = observer.observe_pair(LOOP_NAME, looping, looping)?;
+                require(
+                    timeout.reference.termination == Termination::TimedOut
+                        && timeout.candidate.termination == Termination::TimedOut,
+                    || {
+                        format!(
+                            "dual timeout probe unexpected result: ref={:?}, cand={:?}",
+                            timeout.reference, timeout.candidate
+                        )
+                    },
+                )?;
+                require(!timeout.is_conclusive_match(), || {
+                    "dual timeout probe reported conclusive match".to_string()
+                })
+            }
+            ObserverTrack::PairTimeouts => {
+                let mut observer =
+                    LazyObserver::with_timeout(java, observer_path, SELF_TEST_TIMEOUT_MS);
+                let reference_timeout = observer.observe_pair(LOOP_NAME, looping, loop_return)?;
+                require(
+                    reference_timeout.reference.termination == Termination::TimedOut
+                        && reference_timeout.candidate.termination == Termination::Returned,
+                    || {
+                        format!(
+                            "reference-timeout probe unexpected result: ref={:?}, cand={:?}",
+                            reference_timeout.reference, reference_timeout.candidate
+                        )
+                    },
+                )?;
+                require(!reference_timeout.is_conclusive_match(), || {
+                    "reference-timeout probe reported conclusive match".to_string()
+                })?;
+                let candidate_timeout = observer.observe_pair(LOOP_NAME, loop_return, looping)?;
+                require(
+                    candidate_timeout.reference.termination == Termination::Returned
+                        && candidate_timeout.candidate.termination == Termination::TimedOut,
+                    || {
+                        format!(
+                            "candidate-timeout probe unexpected result: ref={:?}, cand={:?}",
+                            candidate_timeout.reference, candidate_timeout.candidate
+                        )
+                    },
+                )?;
+                require(!candidate_timeout.is_conclusive_match(), || {
+                    "candidate-timeout probe reported conclusive match".to_string()
+                })?;
+                let restarted = observer.observe_pair(LOOP_NAME, loop_return, loop_return)?;
+                require(
+                    restarted.reference.termination == Termination::Returned,
+                    || {
+                        format!(
+                            "restarted observer reference did not return: {:?}",
+                            restarted.reference
+                        )
+                    },
+                )?;
+                require(restarted.reference == restarted.candidate, || {
+                    format!(
+                        "observer failed after timeout restart: ref={:?}, cand={:?}",
+                        restarted.reference, restarted.candidate
+                    )
+                })?;
+                require(restarted.is_conclusive_match(), || {
+                    format!("post-timeout restart was not a conclusive match: {restarted:?}")
+                })
+            }
+            ObserverTrack::CandAndRetry => {
+                let mut observer =
+                    LazyObserver::with_timeout(java, observer_path, SELF_TEST_TIMEOUT_MS);
+                let timed_out = observer.observe_candidate(LOOP_NAME, looping)?;
+                require(timed_out.termination == Termination::TimedOut, || {
+                    format!("candidate-timeout: expected TimedOut, got {timed_out:?}")
+                })?;
+                assert_reference_candidate_returned(
+                    &mut observer,
+                    LOOP_NAME,
+                    loop_return,
+                    "candidate-post-timeout",
+                )?;
+                let retry_major_68 = observer.observe_pair(LOOP_NAME, looping, &loop_major_68)?;
+                if retry_major_68.reference.termination != Termination::TimedOut
+                    || retry_major_68.candidate.termination != Termination::LoadFailed
+                    || !retry_major_68
+                        .candidate
+                        .detail
+                        .starts_with("structural: expected major version 69, got 68")
+                {
+                    return Err(format!(
+                        "timeout retry failed structural check: ref={:?}, cand={:?}",
+                        retry_major_68.reference, retry_major_68.candidate
+                    ));
+                }
+                Ok(())
+            }
+        },
     )?;
 
-    let same = observer.observe_pair(NAME, &reference, &reference)?;
+    let summary = "return/difference/load-failure/throw/timeout/restart/digest/truncation/candidate/structural all pass".to_string();
+    if verbose {
+        println!("verify-observer done: {summary}");
+    }
+    Ok(summary)
+}
+
+fn verify_invalid_timeout_rejected(java: &str, observer_path: &Path) -> Result<(), String> {
+    let output = Command::new(java)
+        .args(njavac_observe::worker_args(observer_path))
+        .args(["--timeout-ms", "0"])
+        .output()
+        .map_err(|error| format!("cannot run invalid-timeout observer probe: {error}"))?;
+    if output.status.success() {
+        return Err("observer accepted --timeout-ms 0".to_string());
+    }
+    if !output.stdout.is_empty() {
+        return Err(format!(
+            "observer wrote {} bytes to stdout on invalid --timeout-ms 0",
+            output.stdout.len()
+        ));
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stderr.contains("--timeout-ms must be positive: 0") {
+        return Err(format!(
+            "observer rejected --timeout-ms 0 with unexpected stderr: {}",
+            stderr.trim()
+        ));
+    }
+    Ok(())
+}
+
+struct CoreProbes<'a> {
+    reference: &'a [u8],
+    candidate: &'a [u8],
+    throwing: &'a [u8],
+    truncated_a: &'a [u8],
+    truncated_b: &'a [u8],
+    struct_base: &'a [u8],
+    table_base: &'a [u8],
+    lookup_base: &'a [u8],
+}
+
+fn verify_core_and_structural(
+    observer: &mut LazyObserver<'_>,
+    probes: &CoreProbes<'_>,
+) -> Result<(), String> {
+    let CoreProbes {
+        reference,
+        candidate,
+        throwing,
+        truncated_a,
+        truncated_b,
+        struct_base,
+        table_base,
+        lookup_base,
+    } = *probes;
+    let same = observer.observe_pair(REF_NAME, reference, reference)?;
     require(same.reference.termination == Termination::Returned, || {
         format!("identical probe did not return: {:?}", same.reference)
     })?;
@@ -66,7 +330,7 @@ pub(crate) fn verify_observer(cfg: &Config) -> Result<(), String> {
         "identical probe stdout unexpectedly truncated".to_string()
     })?;
 
-    let different = observer.observe_pair(NAME, &reference, &candidate)?;
+    let different = observer.observe_pair(REF_NAME, reference, candidate)?;
     require(
         different.reference.termination == Termination::Returned,
         || {
@@ -92,27 +356,20 @@ pub(crate) fn verify_observer(cfg: &Config) -> Result<(), String> {
         "divergent stdout probe reported conclusive match".to_string()
     })?;
 
-    let mut invalid = candidate.clone();
+    let mut invalid = candidate.to_vec();
     *invalid
         .first_mut()
         .ok_or_else(|| "candidate probe classfile is empty".to_string())? ^= 0xff;
     assert_structural_rejection(
-        &mut observer,
-        NAME,
-        &reference,
+        observer,
+        REF_NAME,
+        reference,
         &invalid,
         "bad-magic",
         "bad class magic",
     )?;
 
-    let throwing = compile_probe(
-        &cfg.javac,
-        temp.path(),
-        "probe-2",
-        NAME,
-        "throw new ArithmeticException(\"probe\");",
-    )?;
-    let throws = observer.observe_pair(NAME, &throwing, &throwing)?;
+    let throws = observer.observe_pair(THROW_NAME, throwing, throwing)?;
     require(throws.reference == throws.candidate, || {
         format!(
             "throwing probe disagreed: ref={:?}, cand={:?}",
@@ -135,87 +392,7 @@ pub(crate) fn verify_observer(cfg: &Config) -> Result<(), String> {
         format!("throwing probe was not a conclusive match: {throws:?}")
     })?;
 
-    let looping = compile_probe(&cfg.javac, temp.path(), "probe-3", NAME, "while (true) {}")?;
-    let timeout = observer.observe_pair(NAME, &looping, &looping)?;
-    require(
-        timeout.reference.termination == Termination::TimedOut
-            && timeout.candidate.termination == Termination::TimedOut,
-        || {
-            format!(
-                "dual timeout probe unexpected result: ref={:?}, cand={:?}",
-                timeout.reference, timeout.candidate
-            )
-        },
-    )?;
-    require(!timeout.is_conclusive_match(), || {
-        "dual timeout probe reported conclusive match".to_string()
-    })?;
-
-    let reference_timeout = observer.observe_pair(NAME, &looping, &reference)?;
-    require(
-        reference_timeout.reference.termination == Termination::TimedOut
-            && reference_timeout.candidate.termination == Termination::Returned,
-        || {
-            format!(
-                "reference-timeout probe unexpected result: ref={:?}, cand={:?}",
-                reference_timeout.reference, reference_timeout.candidate
-            )
-        },
-    )?;
-    require(!reference_timeout.is_conclusive_match(), || {
-        "reference-timeout probe reported conclusive match".to_string()
-    })?;
-
-    let candidate_timeout = observer.observe_pair(NAME, &reference, &looping)?;
-    require(
-        candidate_timeout.reference.termination == Termination::Returned
-            && candidate_timeout.candidate.termination == Termination::TimedOut,
-        || {
-            format!(
-                "candidate-timeout probe unexpected result: ref={:?}, cand={:?}",
-                candidate_timeout.reference, candidate_timeout.candidate
-            )
-        },
-    )?;
-    require(!candidate_timeout.is_conclusive_match(), || {
-        "candidate-timeout probe reported conclusive match".to_string()
-    })?;
-
-    let restarted = observer.observe_pair(NAME, &reference, &reference)?;
-    require(
-        restarted.reference.termination == Termination::Returned,
-        || {
-            format!(
-                "restarted observer reference did not return: {:?}",
-                restarted.reference
-            )
-        },
-    )?;
-    require(restarted.reference == restarted.candidate, || {
-        format!(
-            "observer failed after timeout restart: ref={:?}, cand={:?}",
-            restarted.reference, restarted.candidate
-        )
-    })?;
-    require(restarted.is_conclusive_match(), || {
-        format!("post-timeout restart was not a conclusive match: {restarted:?}")
-    })?;
-
-    let truncated_a = compile_probe(
-        &cfg.javac,
-        temp.path(),
-        "probe-4",
-        NAME,
-        "byte[] out = new byte[1048577]; out[1048576] = 1; System.out.write(out, 0, out.length);",
-    )?;
-    let truncated_b = compile_probe(
-        &cfg.javac,
-        temp.path(),
-        "probe-5",
-        NAME,
-        "byte[] out = new byte[1048577]; out[1048576] = 2; System.out.write(out, 0, out.length);",
-    )?;
-    let truncated = observer.observe_pair(NAME, &truncated_a, &truncated_b)?;
+    let truncated = observer.observe_pair(TRUNC_NAME, truncated_a, truncated_b)?;
     require(
         truncated.reference.termination == Termination::Returned,
         || {
@@ -271,13 +448,22 @@ pub(crate) fn verify_observer(cfg: &Config) -> Result<(), String> {
         "truncated probes reported conclusive match".to_string()
     })?;
 
-    verify_candidate_mode(&mut observer, NAME, &reference, &looping)?;
-    verify_structural_mutations(&cfg.javac, temp.path(), &mut observer, NAME, &looping)?;
+    assert_reference_candidate_returned(observer, REF_NAME, reference, "candidate-valid")?;
+    let major_68 = mutate_major_version(reference, 68)?;
+    let structural = observer.observe_candidate(REF_NAME, &major_68)?;
+    require(
+        structural.termination == Termination::LoadFailed
+            && structural
+                .detail
+                .starts_with("structural: expected major version 69, got 68"),
+        || {
+            format!(
+                "candidate-major-68: expected structural major-version failure, got {structural:?}"
+            )
+        },
+    )?;
 
-    println!(
-        "verify-observer done: return/difference/load-failure/throw/timeout/restart/digest/truncation/candidate/structural all pass"
-    );
-    Ok(())
+    verify_structural_mutations(observer, struct_base, table_base, lookup_base)
 }
 
 fn assert_reference_candidate_returned(
@@ -312,57 +498,19 @@ fn assert_reference_candidate_returned(
     Ok(())
 }
 
-fn verify_candidate_mode(
-    observer: &mut LazyObserver<'_>,
-    name: &str,
-    reference: &[u8],
-    looping: &[u8],
-) -> Result<(), String> {
-    assert_reference_candidate_returned(observer, name, reference, "candidate-valid")?;
-
-    let major_68 = mutate_major_version(reference, 68)?;
-    let structural = observer.observe_candidate(name, &major_68)?;
-    require(
-        structural.termination == Termination::LoadFailed
-            && structural
-                .detail
-                .starts_with("structural: expected major version 69, got 68"),
-        || {
-            format!(
-                "candidate-major-68: expected structural major-version failure, got {structural:?}"
-            )
-        },
-    )?;
-
-    let timed_out = observer.observe_candidate(name, looping)?;
-    require(timed_out.termination == Termination::TimedOut, || {
-        format!("candidate-timeout: expected TimedOut, got {timed_out:?}")
-    })?;
-    assert_reference_candidate_returned(observer, name, reference, "candidate-post-timeout")?;
-    Ok(())
-}
-
 fn verify_structural_mutations(
-    javac: &str,
-    temp_root: &Path,
     observer: &mut LazyObserver<'_>,
-    name: &str,
-    looping: &[u8],
+    base: &[u8],
+    table_base: &[u8],
+    lookup_base: &[u8],
 ) -> Result<(), String> {
-    let base = compile_probe(
-        javac,
-        temp_root,
-        "probe-6",
-        name,
-        "int x = args.length; if (x > 0) { System.out.println(x); }",
-    )?;
-    let baseline = observer.observe_pair(name, &base, &base)?;
+    let baseline = observer.observe_pair(STRUCT_NAME, base, base)?;
     require(baseline.is_conclusive_match(), || {
         format!("structural mutation baseline failed: {baseline:?}")
     })?;
 
-    let layout = ClassLayout::parse(&base)?;
-    let branch_pc = layout.first_cond_branch_pc(&base)?;
+    let layout = ClassLayout::parse(base)?;
+    let branch_pc = layout.first_cond_branch_pc(base)?;
     let last_pc = layout
         .code_len
         .checked_sub(1)
@@ -393,34 +541,21 @@ fn verify_structural_mutations(
             format!("return_pc {return_pc} exceeds same_locals_1_stack_item_frame tag range")
         })?;
 
-    let major_68 = mutate_major_version(&base, 68)?;
+    let major_68 = mutate_major_version(base, 68)?;
     assert_structural_rejection(
         observer,
-        name,
-        &base,
+        STRUCT_NAME,
+        base,
         &major_68,
         "major-68",
         "expected major version 69, got 68",
     )?;
-    let retry_major_68 = observer.observe_pair(name, looping, &major_68)?;
-    if retry_major_68.reference.termination != Termination::TimedOut
-        || retry_major_68.candidate.termination != Termination::LoadFailed
-        || !retry_major_68
-            .candidate
-            .detail
-            .starts_with("structural: expected major version 69, got 68")
-    {
-        return Err(format!(
-            "timeout retry failed structural check: ref={:?}, cand={:?}",
-            retry_major_68.reference, retry_major_68.candidate
-        ));
-    }
 
     let cases: [(&str, Vec<u8>, &str); 11] = [
         (
             "trailing-byte",
             {
-                let mut bytes = base.clone();
+                let mut bytes = base.to_vec();
                 bytes.push(0);
                 bytes
             },
@@ -428,93 +563,83 @@ fn verify_structural_mutations(
         ),
         (
             "missing-phantom-long",
-            mutate_missing_phantom_long(&base, &layout)?,
+            mutate_missing_phantom_long(base, &layout)?,
             "has no phantom slot",
         ),
         (
             "misaligned-line-table",
-            mutate_first_line_start_pc(&base, &layout, mid_insn_pc)?,
+            mutate_first_line_start_pc(base, &layout, mid_insn_pc)?,
             "LineNumberTable start_pc",
         ),
         (
             "second-misaligned-line-table",
-            mutate_append_line_table(&base, &layout, mid_insn_pc)?,
+            mutate_append_line_table(base, &layout, mid_insn_pc)?,
             "LineNumberTable start_pc",
         ),
         (
             "branch-into-operand",
-            mutate_branch_offset(&base, &layout, branch_pc, 1)?,
+            mutate_branch_offset(base, &layout, branch_pc, 1)?,
             "branch target",
         ),
         (
             "branch-out-of-range",
-            mutate_branch_offset(&base, &layout, branch_pc, out_of_range_offset)?,
+            mutate_branch_offset(base, &layout, branch_pc, out_of_range_offset)?,
             "out of range",
         ),
         (
             "unknown-opcode",
-            mutate_code_byte(&base, &layout, last_pc, 0xff)?,
+            mutate_code_byte(base, &layout, last_pc, 0xff)?,
             "unknown instruction: 255",
         ),
         (
             "truncated-wide",
-            mutate_code_byte(&base, &layout, last_pc, 0xc4)?,
+            mutate_code_byte(base, &layout, last_pc, 0xc4)?,
             "unknown wide instruction",
         ),
         (
             "misaligned-stack-map",
-            mutate_replace_stack_map(&base, &layout, &[0, 1, mid_frame_tag])?,
+            mutate_replace_stack_map(base, &layout, &[0, 1, mid_frame_tag])?,
             "StackMapTable frame",
         ),
         (
             "invalid-verification-type",
-            mutate_replace_stack_map(&base, &layout, &[0, 1, return_frame_tag, 9])?,
+            mutate_replace_stack_map(base, &layout, &[0, 1, return_frame_tag, 9])?,
             "verification type",
         ),
         (
             "verify-type-mismatch",
-            mutate_code_byte(&base, &layout, 0, 0x03)?,
+            mutate_code_byte(base, &layout, 0, 0x03)?,
             "java.lang.VerifyError",
         ),
     ];
 
     for (label, mutated, expected_detail) in cases {
-        assert_structural_rejection(observer, name, &base, &mutated, label, expected_detail)?;
+        assert_structural_rejection(
+            observer,
+            STRUCT_NAME,
+            base,
+            &mutated,
+            label,
+            expected_detail,
+        )?;
     }
 
-    verify_switch_structural_mutations(javac, temp_root, observer, name)?;
-    Ok(())
+    verify_switch_structural_mutations(observer, table_base, lookup_base)
 }
 
 fn verify_switch_structural_mutations(
-    javac: &str,
-    temp_root: &Path,
     observer: &mut LazyObserver<'_>,
-    name: &str,
+    table_base: &[u8],
+    lookup_base: &[u8],
 ) -> Result<(), String> {
     // Valid tableswitch ending at Integer.MAX_VALUE: must pass without hitting
     // JDK 25's BoundTableSwitchInstruction.cases() int overflow, while failing
     // closed on corrupted padding or mid-instruction jump offsets.
-    let table_base = compile_probe(
-        javac,
-        temp_root,
-        "probe-7",
-        name,
-        "int x = 2147483647; switch (x) { \
-         case 2147483640: System.out.println(0); break; \
-         case 2147483641: System.out.println(1); break; \
-         case 2147483642: System.out.println(2); break; \
-         case 2147483643: System.out.println(3); break; \
-         case 2147483644: System.out.println(4); break; \
-         case 2147483645: System.out.println(5); break; \
-         case 2147483646: System.out.println(6); break; \
-         case 2147483647: System.out.println(7); break; }",
-    )?;
-    let table_ok = observer.observe_pair(name, &table_base, &table_base)?;
+    let table_ok = observer.observe_pair(TABLE_NAME, table_base, table_base)?;
     require(table_ok.is_conclusive_match(), || {
         format!("max-int tableswitch baseline failed: {table_ok:?}")
     })?;
-    let table_layout = ClassLayout::parse(&table_base)?;
+    let table_layout = ClassLayout::parse(table_base)?;
     let table_code =
         &table_base[table_layout.code_offset..table_layout.code_offset + table_layout.code_len];
     if table_code.len() < 24
@@ -528,18 +653,18 @@ fn verify_switch_structural_mutations(
             &table_code[..table_code.len().min(8)]
         ));
     }
-    let bad_table_pad = mutate_code_byte(&table_base, &table_layout, 5, 1)?;
+    let bad_table_pad = mutate_code_byte(table_base, &table_layout, 5, 1)?;
     assert_structural_rejection(
         observer,
-        name,
-        &table_base,
+        TABLE_NAME,
+        table_base,
         &bad_table_pad,
         "tableswitch-nonzero-pad",
         "non-zero tableswitch pad byte",
     )?;
     let target0_off = table_layout.code_offset + 20;
-    let orig_target0 = read_u32_at(&table_base, target0_off)?;
-    let mut bad_table_default = table_base.clone();
+    let orig_target0 = read_u32_at(table_base, target0_off)?;
+    let mut bad_table_default = table_base.to_vec();
     write_u32(
         &mut bad_table_default,
         table_layout.code_offset + 8,
@@ -547,8 +672,8 @@ fn verify_switch_structural_mutations(
     )?;
     assert_structural_rejection(
         observer,
-        name,
-        &table_base,
+        TABLE_NAME,
+        table_base,
         &bad_table_default,
         "tableswitch-mid-default",
         "tableswitch default",
@@ -557,33 +682,24 @@ fn verify_switch_structural_mutations(
         ("tableswitch-mid-first-target", target0_off),
         ("tableswitch-mid-last-target", table_layout.code_offset + 48),
     ] {
-        let mut bad_table_target = table_base.clone();
+        let mut bad_table_target = table_base.to_vec();
         let orig = read_u32_at(&bad_table_target, entry_off)?;
         write_u32(&mut bad_table_target, entry_off, orig + 1)?;
         assert_structural_rejection(
             observer,
-            name,
-            &table_base,
+            TABLE_NAME,
+            table_base,
             &bad_table_target,
             label,
             "tableswitch case",
         )?;
     }
 
-    let lookup_base = compile_probe(
-        javac,
-        temp_root,
-        "probe-8",
-        name,
-        "int x = 1000; switch (x) { \
-         case 0: System.out.println(0); break; \
-         case 1000: System.out.println(1); break; }",
-    )?;
-    let lookup_ok = observer.observe_pair(name, &lookup_base, &lookup_base)?;
+    let lookup_ok = observer.observe_pair(LOOKUP_NAME, lookup_base, lookup_base)?;
     require(lookup_ok.is_conclusive_match(), || {
         format!("lookupswitch baseline failed: {lookup_ok:?}")
     })?;
-    let lookup_layout = ClassLayout::parse(&lookup_base)?;
+    let lookup_layout = ClassLayout::parse(lookup_base)?;
     let lookup_code =
         &lookup_base[lookup_layout.code_offset..lookup_layout.code_offset + lookup_layout.code_len];
     if lookup_code.len() < 32
@@ -597,18 +713,18 @@ fn verify_switch_structural_mutations(
             &lookup_code[..lookup_code.len().min(8)]
         ));
     }
-    let bad_lookup_pad = mutate_code_byte(&lookup_base, &lookup_layout, 7, 1)?;
+    let bad_lookup_pad = mutate_code_byte(lookup_base, &lookup_layout, 7, 1)?;
     assert_structural_rejection(
         observer,
-        name,
-        &lookup_base,
+        LOOKUP_NAME,
+        lookup_base,
         &bad_lookup_pad,
         "lookupswitch-nonzero-pad",
         "non-zero lookupswitch pad byte",
     )?;
     let ltarget0_off = lookup_layout.code_offset + 20;
-    let orig_ltarget0 = read_u32_at(&lookup_base, ltarget0_off)?;
-    let mut bad_lookup_default = lookup_base.clone();
+    let orig_ltarget0 = read_u32_at(lookup_base, ltarget0_off)?;
+    let mut bad_lookup_default = lookup_base.to_vec();
     write_u32(
         &mut bad_lookup_default,
         lookup_layout.code_offset + 8,
@@ -616,23 +732,23 @@ fn verify_switch_structural_mutations(
     )?;
     assert_structural_rejection(
         observer,
-        name,
-        &lookup_base,
+        LOOKUP_NAME,
+        lookup_base,
         &bad_lookup_default,
         "lookupswitch-mid-default",
         "lookupswitch default",
     )?;
-    let mut bad_lookup_dup = lookup_base.clone();
+    let mut bad_lookup_dup = lookup_base.to_vec();
     write_u32(&mut bad_lookup_dup, lookup_layout.code_offset + 24, 0)?;
     assert_structural_rejection(
         observer,
-        name,
-        &lookup_base,
+        LOOKUP_NAME,
+        lookup_base,
         &bad_lookup_dup,
         "lookupswitch-dup-key",
         "lookupswitch keys not strictly ascending",
     )?;
-    let mut bad_lookup_signed = lookup_base.clone();
+    let mut bad_lookup_signed = lookup_base.to_vec();
     write_u32(
         &mut bad_lookup_signed,
         lookup_layout.code_offset + 24,
@@ -640,8 +756,8 @@ fn verify_switch_structural_mutations(
     )?;
     assert_structural_rejection(
         observer,
-        name,
-        &lookup_base,
+        LOOKUP_NAME,
+        lookup_base,
         &bad_lookup_signed,
         "lookupswitch-signed-desc-keys",
         "lookupswitch keys not strictly ascending",
@@ -653,13 +769,13 @@ fn verify_switch_structural_mutations(
             lookup_layout.code_offset + 28,
         ),
     ] {
-        let mut bad_lookup_target = lookup_base.clone();
+        let mut bad_lookup_target = lookup_base.to_vec();
         let orig = read_u32_at(&bad_lookup_target, entry_off)?;
         write_u32(&mut bad_lookup_target, entry_off, orig + 1)?;
         assert_structural_rejection(
             observer,
-            name,
-            &lookup_base,
+            LOOKUP_NAME,
+            lookup_base,
             &bad_lookup_target,
             label,
             "lookupswitch case",
@@ -704,16 +820,8 @@ fn assert_structural_rejection(
     Ok(())
 }
 
-fn compile_probe(
-    javac: &str,
-    temp_root: &Path,
-    subdir: &str,
-    name: &str,
-    body: &str,
-) -> Result<Vec<u8>, String> {
-    let source =
-        format!("public class {name} {{ public static void main(String[] args) {{ {body} }} }}");
-    compile_javac_isolated(javac, temp_root, subdir, name, &source)
+fn probe_source(name: &str, body: &str) -> String {
+    format!("public class {name} {{ public static void main(String[] args) {{ {body} }} }}")
 }
 
 struct ClassLayout {

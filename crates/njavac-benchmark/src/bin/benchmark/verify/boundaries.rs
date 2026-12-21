@@ -1,11 +1,14 @@
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::ops::RangeInclusive;
 
 use njavac_observe::Termination;
 
-use super::{OwnedTempRoot, compile_javac_isolated, main_code_len};
+use super::{OwnedTempRoot, compile_javac_batch, main_code_len};
 use crate::Config;
-use crate::correctness::{LazyObserver, behavior_problem, first_byte_diff, observation_problem};
+use crate::correctness::{
+    LazyObserver, behavior_problem, first_byte_diff, observation_problem, run_chunked,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BoundaryOracle {
@@ -23,104 +26,167 @@ struct BoundaryCase {
 
 /// Compile and verify generated boundary programs (both `javac`-matched and
 /// candidate-only cases) under the persistent JVM observer with `-Xverify:all`.
-pub(crate) fn verify_boundaries(cfg: &Config) -> Result<(), String> {
+pub(crate) fn verify_boundaries(
+    cfg: &Config,
+    verbose: bool,
+    max_workers: usize,
+) -> Result<String, String> {
     let java = cfg
         .java
         .as_deref()
         .ok_or_else(|| "reference JVM path was not resolved".to_string())?;
     let temp = OwnedTempRoot::new("boundaries")?;
-    let mut observer = LazyObserver::new(java, &cfg.observer);
     let cases = boundary_cases();
 
-    println!("boundary verification ({} generated cases):", cases.len());
-    for (idx, case) in cases.iter().enumerate() {
-        let source_file = format!("{}.java", case.class_name);
-        let candidate = njavac::compile(&case.source, &source_file)
-            .map_err(|diagnostic| diagnostic.render(&source_file, &case.source))?;
-        let repeat = njavac::compile(&case.source, &source_file)
-            .map_err(|diagnostic| diagnostic.render(&source_file, &case.source))?;
-        if let Some(offset) = first_byte_diff(&candidate, &repeat) {
-            return Err(format!(
-                "{}: non-deterministic njavac output (first diff at byte {offset}; lengths {} vs {})",
-                case.class_name,
-                candidate.len(),
-                repeat.len()
-            ));
+    let mut seen_names = BTreeSet::new();
+    for case in &cases {
+        if !seen_names.insert(case.class_name) {
+            return Err(format!("duplicate boundary class_name {}", case.class_name));
         }
-
-        if let Some(range) = &case.expected_code_len {
-            let code_len = main_code_len(&candidate)?;
-            if !range.contains(&code_len) {
-                return Err(format!(
-                    "{}: main Code length {code_len} outside expected {}..={}",
-                    case.class_name,
-                    range.start(),
-                    range.end()
-                ));
-            }
-        }
-
-        let (obs, pass_label) = match case.oracle {
-            BoundaryOracle::JavacMatch => {
-                let reference = compile_javac_isolated(
-                    &cfg.javac,
-                    temp.path(),
-                    &format!("case-{idx}"),
-                    case.class_name,
-                    &case.source,
-                )?;
-                let pair = observer.observe_pair(case.class_name, &reference, &candidate)?;
-                if let Some(detail) = behavior_problem(&pair) {
-                    return Err(format!("{}: {detail}", case.class_name));
-                }
-                (pair.candidate, "verifier and behavior match")
-            }
-            BoundaryOracle::CandidateOnly => {
-                let obs = observer.observe_candidate(case.class_name, &candidate)?;
-                if let Some(detail) = observation_problem("candidate", &obs) {
-                    return Err(format!("{}: {detail}", case.class_name));
-                }
-                (obs, "candidate-only verifier and behavior match")
-            }
-        };
-        if obs.termination != Termination::Returned {
-            return Err(format!(
-                "{}: expected normal return, got {:?} (detail: {:?})",
-                case.class_name, obs.termination, obs.detail
-            ));
-        }
-        if obs.stderr.total_length != 0 {
-            return Err(format!(
-                "{}: expected empty stderr, got {} bytes",
-                case.class_name, obs.stderr.total_length
-            ));
-        }
-        if obs.stdout.prefix != case.expected_stdout
-            || obs.stdout.total_length != case.expected_stdout.len() as u64
-        {
-            return Err(format!(
-                "{}: stdout mismatch (expected {} bytes, got {} prefix bytes / {} total bytes)",
-                case.class_name,
-                case.expected_stdout.len(),
-                obs.stdout.prefix.len(),
-                obs.stdout.total_length
-            ));
-        }
-        println!(
-            "  PASS  {}  ({} bytes; {pass_label})",
-            case.class_name,
-            candidate.len()
-        );
     }
 
-    println!("verify-boundaries done: all {} cases pass", cases.len());
-    Ok(())
+    if verbose {
+        println!("boundary verification ({} generated cases):", cases.len());
+    }
+
+    let javac_sources: Vec<(&str, &str)> = cases
+        .iter()
+        .filter(|case| case.oracle == BoundaryOracle::JavacMatch)
+        .map(|case| (case.class_name, case.source.as_str()))
+        .collect();
+
+    let (javac_classes, candidates) = std::thread::scope(|scope| {
+        let jh = scope
+            .spawn(|| compile_javac_batch(&cfg.javac, temp.path(), "javac-batch", &javac_sources));
+        let candidates = run_chunked(
+            max_workers,
+            &cases,
+            || (),
+            |_, case| compile_candidate_case(case),
+        );
+        (
+            jh.join().expect("boundary javac batch thread panicked"),
+            candidates,
+        )
+    });
+
+    let javac_classes = javac_classes?;
+    let candidates = candidates?;
+
+    let pairs: Vec<(&BoundaryCase, &[u8])> = cases
+        .iter()
+        .zip(candidates.iter().map(Vec::as_slice))
+        .collect();
+    let pass_labels = run_chunked(
+        max_workers,
+        &pairs,
+        || LazyObserver::new(java, cfg.observer.as_path()),
+        |observer, &(case, candidate)| {
+            observe_boundary_case(
+                observer,
+                case,
+                candidate,
+                javac_classes.get(case.class_name).map(Vec::as_slice),
+            )
+        },
+    )?;
+
+    if verbose {
+        for ((case, candidate), pass_label) in cases.iter().zip(&candidates).zip(pass_labels) {
+            println!(
+                "  PASS  {}  ({} bytes; {pass_label})",
+                case.class_name,
+                candidate.len()
+            );
+        }
+    }
+
+    let summary = format!("all {} cases pass", cases.len());
+    if verbose {
+        println!("verify-boundaries done: {summary}");
+    }
+    Ok(summary)
+}
+
+fn compile_candidate_case(case: &BoundaryCase) -> Result<Vec<u8>, String> {
+    let source_file = format!("{}.java", case.class_name);
+    let candidate = njavac::compile(&case.source, &source_file)
+        .map_err(|diagnostic| diagnostic.render(&source_file, &case.source))?;
+    let repeat = njavac::compile(&case.source, &source_file)
+        .map_err(|diagnostic| diagnostic.render(&source_file, &case.source))?;
+    if let Some(offset) = first_byte_diff(&candidate, &repeat) {
+        return Err(format!(
+            "{}: non-deterministic njavac output (first diff at byte {offset}; lengths {} vs {})",
+            case.class_name,
+            candidate.len(),
+            repeat.len()
+        ));
+    }
+    if let Some(range) = &case.expected_code_len {
+        let code_len = main_code_len(&candidate)?;
+        if !range.contains(&code_len) {
+            return Err(format!(
+                "{}: main Code length {code_len} outside expected {}..={}",
+                case.class_name,
+                range.start(),
+                range.end()
+            ));
+        }
+    }
+    Ok(candidate)
+}
+
+fn observe_boundary_case(
+    observer: &mut LazyObserver<'_>,
+    case: &BoundaryCase,
+    candidate: &[u8],
+    reference: Option<&[u8]>,
+) -> Result<&'static str, String> {
+    let (obs, pass_label) = match case.oracle {
+        BoundaryOracle::JavacMatch => {
+            let reference = reference
+                .ok_or_else(|| format!("{}: missing javac reference class", case.class_name))?;
+            let pair = observer.observe_pair(case.class_name, reference, candidate)?;
+            if let Some(detail) = behavior_problem(&pair) {
+                return Err(format!("{}: {detail}", case.class_name));
+            }
+            (pair.candidate, "verifier and behavior match")
+        }
+        BoundaryOracle::CandidateOnly => {
+            let obs = observer.observe_candidate(case.class_name, candidate)?;
+            if let Some(detail) = observation_problem("candidate", &obs) {
+                return Err(format!("{}: {detail}", case.class_name));
+            }
+            (obs, "candidate-only verifier and behavior match")
+        }
+    };
+    if obs.termination != Termination::Returned {
+        return Err(format!(
+            "{}: expected normal return, got {:?} (detail: {:?})",
+            case.class_name, obs.termination, obs.detail
+        ));
+    }
+    if obs.stderr.total_length != 0 {
+        return Err(format!(
+            "{}: expected empty stderr, got {} bytes",
+            case.class_name, obs.stderr.total_length
+        ));
+    }
+    if obs.stdout.prefix != case.expected_stdout
+        || obs.stdout.total_length != case.expected_stdout.len() as u64
+    {
+        return Err(format!(
+            "{}: stdout mismatch (expected {} bytes, got {} prefix bytes / {} total bytes)",
+            case.class_name,
+            case.expected_stdout.len(),
+            obs.stdout.prefix.len(),
+            obs.stdout.total_length
+        ));
+    }
+    Ok(pass_label)
 }
 
 fn boundary_cases() -> Vec<BoundaryCase> {
-    // Keep `$Probe$0` first as `JavacMatch` so `java.lang.classfile` initializes
-    // on a small class before 32 KB..65 KB cases and failing-`javac` invocations
-    // abort before the observer spawns.
     vec![
         BoundaryCase {
             class_name: "$Probe$0",
@@ -1348,8 +1414,13 @@ mod tests {
     fn boundary_cases_compile_deterministically_with_expected_bytecode_and_metadata() {
         let cases = boundary_cases();
         assert_eq!(cases.len(), 18);
-        assert_eq!(cases[0].class_name, "$Probe$0");
-        assert_eq!(cases[0].oracle, BoundaryOracle::JavacMatch);
+        let unique_names: std::collections::BTreeSet<&str> =
+            cases.iter().map(|case| case.class_name).collect();
+        assert_eq!(
+            unique_names.len(),
+            cases.len(),
+            "boundary_cases() contains duplicate class names"
+        );
 
         for case in &cases {
             let expected_oracle = match case.class_name {

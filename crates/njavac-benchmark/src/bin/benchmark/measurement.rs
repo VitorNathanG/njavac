@@ -129,7 +129,7 @@ pub(super) fn run(
     })
 }
 
-pub(super) fn instrumented_preflight(workload: &Workload) -> Result<(), String> {
+pub(super) fn instrumented_preflight(workload: &Workload, verbose: bool) -> Result<(), String> {
     for fixture in &workload.fixtures {
         let ordinary =
             njavac::compile(&fixture.source, &fixture.source_file).map_err(|diagnostic| {
@@ -156,10 +156,12 @@ pub(super) fn instrumented_preflight(workload: &Workload) -> Result<(), String> 
         }
         observer.drop_result(observed);
     }
-    println!(
-        "  ordinary and timing-observed output match {} fixtures",
-        workload.fixtures.len()
-    );
+    if verbose {
+        println!(
+            "  ordinary and timing-observed output match {} fixtures",
+            workload.fixtures.len()
+        );
+    }
     Ok(())
 }
 
@@ -689,6 +691,6 @@ mod tests {
             },
             startup_index: 0,
         };
-        assert!(instrumented_preflight(&workload).is_ok());
+        assert!(instrumented_preflight(&workload, false).is_ok());
     }
 }

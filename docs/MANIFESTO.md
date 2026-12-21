@@ -68,8 +68,8 @@ Diagnostics are rendered with byte-based column and caret positions. Crossing pe
 
 All authoritative verification runs in Docker through `Makefile` (`make help`):
 
-- `make fmt-check`, `make clippy`, and `make test`: pinned Rust formatting, workspace lints (`unsafe_code = "forbid"` on pure crates, `warnings = "deny"`, `clippy::all`, `todo`, `unimplemented`), workspace unit/integration tests, and fresh behavioral fixture correctness.
-- `make correctness`: fresh behavioral check compiling fixtures with `javac` and twice with `njavac` (checking determinism), verifying the candidate with JDK 25 `java.lang.classfile` structural checks, and executing both classes under JVM `-Xverify:all` verification through the persistent observer (supports `FILE=...` for one source).
+- `make test`: full local compiler validation in the pinned Rust 1.95.0 and GraalVM CE 25.0.2 dev container, running Rust formatting checks, workspace clippy lints (`unsafe_code = "forbid"` on pure crates, `warnings = "deny"`, `clippy::all`, `todo`, `unimplemented`), workspace unit/integration tests, and `--verify-all` (fresh fixture correctness against `javac` and JVM `-Xverify:all` with two-run determinism and `java.lang.classfile` structural verification, observer self-verification, generated boundary-program verification, and instrumentation verification). Supports `FILE=...` for one fixture and `TEST=...` for filtered Rust tests.
+- `make fmt`: formats all Rust code through the pinned Docker toolchain.
+- `make ci`: hermetic release build and full `--verify-all` verification matching GitHub Actions without reusing local dev cache volumes.
 - `make inspect FILE=...` and `make probe FILE=...`: disassemble one source compiled by `njavac` or reference `javac` via `javap -v -p`.
-- `make test-full`: full deterministic repository gate combining workspace tests, fresh fixture correctness, persistent observer verification (`make observe-verify`), generated boundary-program verification (`make boundary-verify`), and benchmark instrumentation verification.
-- `make benchmark`: controlled single-core performance and allocation reporting kept separate from correctness gates.
+- `make benchmark`: controlled single-core release performance and allocation reporting in the isolated `acceptance` image, kept separate from correctness gates.

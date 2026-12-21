@@ -80,13 +80,11 @@ Mitigation: `crates/njavac-compiler/src/lib.rs` unit tests decode `main` descrip
 
 ## Deferred mutation and harness guards (Frequency 0 today)
 
-Affected scope and observable limit: five targeted test and harness guards are deferred until post-completeness hardening because the current compiler and harness implementations behave correctly today and only a future regression could trigger them:
+Affected scope and observable limit: three targeted test and harness guards are deferred until post-completeness hardening because the current compiler and harness implementations behave correctly today and only a future regression could trigger them:
 - Mixed fallthrough-plus-continue branching `for` update reachability in `fixtures/control-flow/ForLoops.java` (Impact 7, Frequency 0).
 - Mixed-block guarded-pattern precedence (`case 1: break; case String s when flag -> {}`), non-`when` identifier rejection (`case String s where flag:`), and prefix-stop (`case String s when !:`) probes in `crates/njavac-compiler/src/lib.rs` (Impact 4, Frequency 0).
-- Outer-transfer propagation trap for `do` loops and final accumulator check for `switch` in `crates/njavac-compiler/src/fixture_sensitivity.rs` (Impact 4, Frequency 0).
 - Stale-candidate deletion check in `crates/njavac-benchmark/tests/benchmark_cli.rs` (Impact 6, Frequency 0).
-- Boundary case-name uniqueness assertion in `crates/njavac-benchmark/src/bin/benchmark/verify/boundaries.rs` (Impact 5, Frequency 0).
 
-Evidence: static mutation audit across compiler and benchmark test suites. Impact 4 to 7 depending on the future regression class. Frequency 0 (over current verification runs): all five production paths currently pass and match their contracts.
+Evidence: static mutation audit across compiler and benchmark test suites. Impact 4 to 7 depending on the future regression class. Frequency 0 (over current verification runs): all three production paths currently pass and match their contracts.
 
-Mitigation: all five production implementations were independently verified sound by static audit and Docker gates (`make test-full`). Revisit during post-completeness hardening or whenever touching the corresponding `for` reachability, switch lookahead, fixture validator, or benchmark harness code. Remove each item once its focused mutation test is added and verified to fail against the corresponding mutant.
+Mitigation: all three production implementations were independently verified sound by static audit and Docker gates (`make ci`). Revisit during post-completeness hardening or whenever touching the corresponding `for` reachability, switch lookahead, or benchmark harness code. Remove each item once its focused mutation test is added and verified to fail against the corresponding mutant.

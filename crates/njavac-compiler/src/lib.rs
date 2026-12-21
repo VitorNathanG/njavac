@@ -10,8 +10,6 @@ pub mod ast;
 pub mod classfile;
 pub mod codegen;
 pub mod diagnostic;
-#[cfg(test)]
-mod fixture_sensitivity;
 mod fxhash;
 pub mod lexer;
 pub mod parser;
@@ -699,7 +697,7 @@ mod tests {
             .collect()
     }
 
-    pub(crate) fn read_fixture(rel: &str) -> String {
+    fn read_fixture(rel: &str) -> String {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures")
             .join(rel);

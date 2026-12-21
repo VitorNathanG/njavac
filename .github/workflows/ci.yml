@@ -15,8 +15,8 @@ jobs:
   test:
     runs-on: ubuntu-latest
     env:
-      DOCKER_BUILDKIT: "1" # the Dockerfile uses `RUN --mount=type=cache`
+      DOCKER_BUILDKIT: "1" # enables BuildKit cache mounts during image builds
     steps:
       - uses: actions/checkout@v4
       - name: deterministic repository test suite (in Docker)
-        run: make test-full
+        run: make ci

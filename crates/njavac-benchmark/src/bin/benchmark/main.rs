@@ -20,6 +20,7 @@ use model::ReportDocument;
 enum Mode {
     PerformanceReport,
     Correctness,
+    VerifyAll,
     VerifyInstrumentation,
     VerifyObserver,
     VerifyBoundaries,
@@ -64,7 +65,7 @@ impl Config {
             allocation_rounds: 1,
             javac,
             java: None,
-            observer: njavac_observe::observer_src_path(),
+            observer: njavac_observe::observer_path(),
             njavac: "target/release/njavac".into(),
             alloc_helper: "target/release/benchmark_alloc".into(),
             fixtures_dir: "fixtures".into(),
@@ -110,6 +111,7 @@ impl Config {
                     config.json_path = Some(PathBuf::from(next_value(&mut args, &argument)?));
                 }
                 "--no-performance" => select_mode(&mut explicit_mode, Mode::Correctness)?,
+                "--verify-all" => select_mode(&mut explicit_mode, Mode::VerifyAll)?,
                 "--verify-instrumentation" => {
                     select_mode(&mut explicit_mode, Mode::VerifyInstrumentation)?;
                 }
@@ -163,6 +165,12 @@ impl Config {
                 self.javac = resource::resolve_executable(&self.javac)?;
                 self.resolve_observer_tools()?;
             }
+            Mode::VerifyAll => {
+                self.njavac = resource::resolve_executable(&self.njavac)?;
+                self.javac = resource::resolve_executable(&self.javac)?;
+                self.alloc_helper = resource::resolve_executable(&self.alloc_helper)?;
+                self.resolve_observer_tools()?;
+            }
             Mode::VerifyInstrumentation => {
                 self.alloc_helper = resource::resolve_executable(&self.alloc_helper)?;
             }
@@ -180,7 +188,7 @@ impl Config {
             None => derive_java(&self.javac),
         };
         self.java = Some(resource::resolve_executable(&java)?);
-        self.observer = resource::resolve_file(&self.observer)?;
+        self.observer = resource::resolve_observer_path(&self.observer)?;
         Ok(())
     }
 }
@@ -188,7 +196,7 @@ impl Config {
 fn select_mode(slot: &mut Option<Mode>, mode: Mode) -> Result<(), AppError> {
     if slot.is_some_and(|existing| existing != mode) {
         return Err(AppError::Usage(
-            "--no-performance, --verify-instrumentation, --verify-observer, and --verify-boundaries are mutually exclusive"
+            "--no-performance, --verify-all, --verify-instrumentation, --verify-observer, and --verify-boundaries are mutually exclusive"
                 .to_string(),
         ));
     }
@@ -325,12 +333,17 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<(), AppError> {
 
     match config.mode {
         Mode::VerifyObserver => {
-            return verify::verify_observer(&config).map_err(AppError::Runtime);
+            verify::verify_observer(&config, true, 4).map_err(AppError::Runtime)?;
+            return Ok(());
         }
         Mode::VerifyBoundaries => {
-            return verify::verify_boundaries(&config).map_err(AppError::Runtime);
+            verify::verify_boundaries(&config, true, 4).map_err(AppError::Runtime)?;
+            return Ok(());
         }
-        Mode::PerformanceReport | Mode::Correctness | Mode::VerifyInstrumentation => {}
+        Mode::PerformanceReport
+        | Mode::Correctness
+        | Mode::VerifyAll
+        | Mode::VerifyInstrumentation => {}
     }
 
     let fixtures = match &config.single {
@@ -349,28 +362,7 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<(), AppError> {
     };
 
     if config.mode == Mode::VerifyInstrumentation {
-        let workload = measurement::load_workload(&fixtures).map_err(AppError::Runtime)?;
-        measurement::instrumented_preflight(&workload).map_err(AppError::Runtime)?;
-        let output = Command::new(&config.alloc_helper)
-            .arg("--verify-only")
-            .args(&fixtures)
-            .output()
-            .map_err(|error| {
-                AppError::Runtime(format!(
-                    "cannot run allocation instrumentation verification: {error}"
-                ))
-            })?;
-        if !output.status.success() {
-            return Err(AppError::Runtime(format!(
-                "allocation instrumentation verification failed with status {}; stderr: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim(),
-            )));
-        }
-        println!(
-            "instrumentation verification passed for {} fixtures",
-            fixtures.len()
-        );
+        verify_instrumentation(&config, &fixtures, true).map_err(AppError::Runtime)?;
         return Ok(());
     }
 
@@ -382,9 +374,21 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<(), AppError> {
             AppError::Runtime(format!("cannot create {}: {error}", directory.display()))
         })?;
     }
+    if config.mode == Mode::VerifyAll {
+        return run_verify_all(&config, &fixtures, &javac_dir, &njavac_dir, &repeat_dir)
+            .map_err(AppError::Runtime);
+    }
     if config.mode == Mode::Correctness {
-        correctness(&config, &fixtures, &javac_dir, &njavac_dir, &repeat_dir)
-            .map_err(AppError::Runtime)?;
+        correctness(
+            &config,
+            &fixtures,
+            &javac_dir,
+            &njavac_dir,
+            &repeat_dir,
+            true,
+            4,
+        )
+        .map_err(AppError::Runtime)?;
         println!("correctness only; no report generated");
         return Ok(());
     }
@@ -412,20 +416,196 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<(), AppError> {
     report::print_and_publish(&document, config.json_path.as_deref()).map_err(AppError::Runtime)
 }
 
+fn verify_instrumentation(
+    config: &Config,
+    fixtures: &[PathBuf],
+    verbose: bool,
+) -> Result<String, String> {
+    let workload = measurement::load_workload(fixtures)?;
+    measurement::instrumented_preflight(&workload, verbose)?;
+    let output = Command::new(&config.alloc_helper)
+        .arg("--verify-only")
+        .args(fixtures)
+        .output()
+        .map_err(|error| format!("cannot run allocation instrumentation verification: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "allocation instrumentation verification failed with status {}; stderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim(),
+        ));
+    }
+    let summary = format!("passed for {} fixtures", fixtures.len());
+    if verbose {
+        println!("instrumentation verification {summary}");
+    }
+    Ok(summary)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VerifyAllSchedule {
+    Sequential,
+    TwoWave {
+        correctness: usize,
+        boundaries: usize,
+        observer: usize,
+    },
+    Concurrent {
+        correctness: usize,
+        observer: usize,
+        boundaries: usize,
+    },
+}
+
+/// Allocate `--verify-all` JVM worker budgets so peak concurrent observer JVMs
+/// never exceed available CPUs (and cap total workers at 9).
+fn verify_all_schedule(cpus: usize) -> VerifyAllSchedule {
+    let cpus = cpus.max(1);
+    if cpus == 1 {
+        return VerifyAllSchedule::Sequential;
+    }
+    if cpus == 2 {
+        return VerifyAllSchedule::TwoWave {
+            correctness: 1,
+            boundaries: 1,
+            observer: 2,
+        };
+    }
+    let total = cpus.min(9);
+    let observer = if total >= 6 {
+        3
+    } else if total >= 4 {
+        2
+    } else {
+        1
+    };
+    let remaining = total - observer;
+    let correctness = remaining.div_ceil(2);
+    let boundaries = remaining - correctness;
+    VerifyAllSchedule::Concurrent {
+        correctness,
+        observer,
+        boundaries,
+    }
+}
+
+fn run_verify_all(
+    config: &Config,
+    fixtures: &[PathBuf],
+    javac_dir: &Path,
+    njavac_dir: &Path,
+    repeat_dir: &Path,
+) -> Result<(), String> {
+    let cpus = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    let run_corr = |workers| {
+        correctness(
+            config, fixtures, javac_dir, njavac_dir, repeat_dir, false, workers,
+        )
+    };
+    let run_obs = |workers| verify::verify_observer(config, false, workers);
+    let run_bnd = |workers| verify::verify_boundaries(config, false, workers);
+    let run_inst = || verify_instrumentation(config, fixtures, false);
+
+    let results = match verify_all_schedule(cpus) {
+        VerifyAllSchedule::Sequential => [
+            ("correctness", run_corr(1)),
+            ("verify-observer", run_obs(1)),
+            ("verify-boundaries", run_bnd(1)),
+            ("verify-instrumentation", run_inst()),
+        ],
+        VerifyAllSchedule::TwoWave {
+            correctness: corr_workers,
+            boundaries: bnd_workers,
+            observer: obs_workers,
+        } => {
+            let (corr_res, bnd_res, inst_res) = std::thread::scope(|scope| {
+                let corr = scope.spawn(|| run_corr(corr_workers));
+                let bnd = scope.spawn(|| run_bnd(bnd_workers));
+                let inst = scope.spawn(run_inst);
+                (
+                    corr.join()
+                        .expect("correctness verification thread panicked"),
+                    bnd.join().expect("boundary verification thread panicked"),
+                    inst.join()
+                        .expect("instrumentation verification thread panicked"),
+                )
+            });
+            let obs_res = run_obs(obs_workers);
+            [
+                ("correctness", corr_res),
+                ("verify-observer", obs_res),
+                ("verify-boundaries", bnd_res),
+                ("verify-instrumentation", inst_res),
+            ]
+        }
+        VerifyAllSchedule::Concurrent {
+            correctness: corr_workers,
+            observer: obs_workers,
+            boundaries: bnd_workers,
+        } => std::thread::scope(|scope| {
+            let corr = scope.spawn(|| run_corr(corr_workers));
+            let obs = scope.spawn(|| run_obs(obs_workers));
+            let bnd = scope.spawn(|| run_bnd(bnd_workers));
+            let inst = scope.spawn(run_inst);
+            [
+                (
+                    "correctness",
+                    corr.join()
+                        .expect("correctness verification thread panicked"),
+                ),
+                (
+                    "verify-observer",
+                    obs.join().expect("observer verification thread panicked"),
+                ),
+                (
+                    "verify-boundaries",
+                    bnd.join().expect("boundary verification thread panicked"),
+                ),
+                (
+                    "verify-instrumentation",
+                    inst.join()
+                        .expect("instrumentation verification thread panicked"),
+                ),
+            ]
+        }),
+    };
+
+    let mut failed = Vec::new();
+    for (name, result) in results {
+        match result {
+            Ok(summary) => println!("  PASS  {name}  ({summary})"),
+            Err(error) => {
+                println!("  FAIL  {name}");
+                failed.push(format!("{name}: {error}"));
+            }
+        }
+    }
+    if failed.is_empty() {
+        println!("verify-all passed");
+        return Ok(());
+    }
+    Err(failed.join("\n"))
+}
+
 fn print_help() {
     println!(
         "benchmark - controlled performance report and internal verification harness\n\n\
          USAGE:\n  benchmark [OPTIONS] [FILE.java]\n\n\
-         MODES:\n  (default)                 controlled performance/resource report; no correctness gate\n  FILE.java                 focused behavioral correctness only; no report\n  --no-performance          complete live behavioral correctness only; no report\n  --verify-instrumentation  deterministic observer/helper equivalence check\n  --verify-observer         persistent JVM observer self-verification\n  --verify-boundaries       generated boundary-program verification (javac-matched and candidate-only)\n\n\
+         MODES:\n  (default)                 controlled performance/resource report; no correctness gate\n  FILE.java                 focused behavioral correctness only; no report\n  --no-performance          complete live behavioral correctness only; no report\n  --verify-all              run correctness, observer, boundaries, and instrumentation in parallel\n  --verify-instrumentation  deterministic observer/helper equivalence check\n  --verify-observer         persistent JVM observer self-verification\n  --verify-boundaries       generated boundary-program verification (javac-matched and candidate-only)\n\n\
          PERFORMANCE CONTROLS (complete report mode only):\n  --samples N             measured samples (default: 5; positive)\n  --warmup N              untimed warm-ups (default: 2; may be zero)\n  --rounds N              hot and phase corpus rounds/sample (default: 100; positive)\n  --allocation-rounds N   allocation corpus rounds (default: 1; positive)\n  --json PATH             atomically publish a no-clobber JSON report\n\n\
-         PATHS:\n  --fixtures DIR          fixture root (default: fixtures)\n  --out-dir DIR           temporary class output root (default: /tmp/njavac-benchmark)\n  --javac PATH            reference compiler\n  --java PATH             reference JVM for the behavior observer (default: derived from javac or JAVA)\n  --observer PATH         behavior observer source (default: NJAVAC_OBSERVER or tools/Observe.java)\n  --njavac PATH           candidate compiler\n  --alloc-helper PATH     allocation helper\n\n\
-         INTERACTIONS AND STATUS:\n  --no-performance, --verify-instrumentation, --verify-observer, and --verify-boundaries are mutually exclusive.\n  FILE.java selects one fixture for live behavioral correctness (with or without --no-performance) and cannot be combined with any --verify-* mode.\n  --json and explicit performance controls require performance-report mode.\n  Usage errors exit 2; correctness, verification, measurement, and publication failures exit 1."
+         PATHS:\n  --fixtures DIR          fixture root (default: fixtures)\n  --out-dir DIR           temporary class output root (default: /tmp/njavac-benchmark)\n  --javac PATH            reference compiler\n  --java PATH             reference JVM for the behavior observer (default: derived from javac or JAVA)\n  --observer PATH         behavior observer source or compiled class directory (default: NJAVAC_OBSERVER or tools/Observe.java)\n  --njavac PATH           candidate compiler\n  --alloc-helper PATH     allocation helper\n\n\
+         INTERACTIONS AND STATUS:\n  --no-performance, --verify-all, --verify-instrumentation, --verify-observer, and --verify-boundaries are mutually exclusive.\n  FILE.java selects one fixture for live behavioral correctness (with or without --no-performance) and cannot be combined with any --verify-* mode.\n  --json and explicit performance controls require performance-report mode.\n  Usage errors exit 2; correctness, verification, measurement, and publication failures exit 1."
     );
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{AppError, Config, Mode, ParseOutcome, reject_duplicate_class_names};
+    use super::{
+        AppError, Config, Mode, ParseOutcome, VerifyAllSchedule, reject_duplicate_class_names,
+        verify_all_schedule,
+    };
     use std::path::PathBuf;
 
     fn parse(arguments: &[&str]) -> Result<ParseOutcome, AppError> {
@@ -440,6 +620,13 @@ mod tests {
             vec!["--allocation-rounds", "184467440737095516160"],
             vec!["--samples"],
             vec!["A.java", "B.java"],
+            vec!["--no-performance", "--verify-all"],
+            vec!["--verify-all", "--verify-instrumentation"],
+            vec!["--verify-all", "--verify-observer"],
+            vec!["--verify-all", "--verify-boundaries"],
+            vec!["--verify-all", "A.java"],
+            vec!["--verify-all", "--json", "x.json"],
+            vec!["--verify-all", "--samples", "1"],
             vec!["--no-performance", "--verify-instrumentation"],
             vec!["--no-performance", "--verify-observer"],
             vec!["--no-performance", "--verify-boundaries"],
@@ -468,6 +655,10 @@ mod tests {
             Ok(ParseOutcome::Run(cfg)) if cfg.mode == Mode::PerformanceReport
         ));
         assert!(matches!(
+            parse(&["--verify-all"]),
+            Ok(ParseOutcome::Run(cfg)) if cfg.mode == Mode::VerifyAll
+        ));
+        assert!(matches!(
             parse(&["--verify-observer", "--njavac", "/x", "--alloc-helper", "/y"]),
             Ok(ParseOutcome::Run(cfg)) if cfg.mode == Mode::VerifyObserver
         ));
@@ -487,5 +678,42 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn verify_all_schedule_bounds_concurrent_jvm_workers_to_available_cpus() {
+        assert_eq!(verify_all_schedule(0), VerifyAllSchedule::Sequential);
+        assert_eq!(verify_all_schedule(1), VerifyAllSchedule::Sequential);
+        assert_eq!(
+            verify_all_schedule(2),
+            VerifyAllSchedule::TwoWave {
+                correctness: 1,
+                boundaries: 1,
+                observer: 2,
+            }
+        );
+        for cpus in 3..=32 {
+            match verify_all_schedule(cpus) {
+                VerifyAllSchedule::Concurrent {
+                    correctness,
+                    observer,
+                    boundaries,
+                } => {
+                    assert!(
+                        correctness >= 1 && observer >= 1 && boundaries >= 1,
+                        "{cpus}"
+                    );
+                    assert!(
+                        correctness + observer + boundaries <= cpus,
+                        "cpus={cpus}: {correctness}+{observer}+{boundaries}"
+                    );
+                    assert!(
+                        correctness + observer + boundaries <= 9,
+                        "cpus={cpus}: total exceeded cap"
+                    );
+                }
+                other => panic!("expected Concurrent for cpus={cpus}, got {other:?}"),
+            }
+        }
     }
 }

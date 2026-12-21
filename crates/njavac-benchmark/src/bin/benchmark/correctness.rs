@@ -9,27 +9,122 @@ use super::resource::format_command;
 
 const PREVIEW_LIMIT: usize = 200;
 
+pub(super) fn worker_budget(max_workers: usize, items: usize) -> usize {
+    let cpus = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    items.min(cpus).min(max_workers).max(1)
+}
+
+fn split_balanced<T>(items: &[T], chunks: usize) -> Vec<&[T]> {
+    let base = items.len() / chunks;
+    let rem = items.len() % chunks;
+    let mut slices = Vec::with_capacity(chunks);
+    let mut start = 0;
+    for i in 0..chunks {
+        let len = base + usize::from(i < rem);
+        slices.push(&items[start..start + len]);
+        start += len;
+    }
+    slices
+}
+
+/// Process `items` in balanced contiguous chunks across at most `max_workers`
+/// scoped threads, preserving item order and deterministic first-error precedence.
+pub(super) fn run_chunked<T, S, R, Init, F>(
+    max_workers: usize,
+    items: &[T],
+    init_worker: Init,
+    process: F,
+) -> Result<Vec<R>, String>
+where
+    T: Sync,
+    R: Send,
+    Init: Fn() -> S + Sync,
+    F: Fn(&mut S, &T) -> Result<R, String> + Sync,
+{
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let workers = worker_budget(max_workers, items.len());
+    run_chunked_with_workers(workers, items, init_worker, process)
+}
+
+fn run_chunked_with_workers<T, S, R, Init, F>(
+    workers: usize,
+    items: &[T],
+    init_worker: Init,
+    process: F,
+) -> Result<Vec<R>, String>
+where
+    T: Sync,
+    R: Send,
+    Init: Fn() -> S + Sync,
+    F: Fn(&mut S, &T) -> Result<R, String> + Sync,
+{
+    let workers = workers.clamp(1, items.len());
+    let chunks: Vec<Result<Vec<R>, String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = split_balanced(items, workers)
+            .into_iter()
+            .map(|chunk| {
+                let init_worker = &init_worker;
+                let process = &process;
+                scope.spawn(move || {
+                    let mut state = init_worker();
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for item in chunk {
+                        out.push(process(&mut state, item)?);
+                    }
+                    Ok(out)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("parallel worker panicked"))
+            .collect()
+    });
+    let mut results = Vec::with_capacity(items.len());
+    for chunk in chunks {
+        results.extend(chunk?);
+    }
+    Ok(results)
+}
+
 pub(super) struct LazyObserver<'a> {
     java: &'a str,
-    observer_src: &'a Path,
+    observer_path: &'a Path,
+    timeout_ms: Option<u64>,
     worker: Option<ObserveWorker>,
 }
 
 impl<'a> LazyObserver<'a> {
-    pub(super) fn new(java: &'a str, observer_src: &'a Path) -> Self {
+    pub(super) fn new(java: &'a str, observer_path: &'a Path) -> Self {
         Self {
             java,
-            observer_src,
+            observer_path,
+            timeout_ms: None,
+            worker: None,
+        }
+    }
+
+    pub(super) fn with_timeout(java: &'a str, observer_path: &'a Path, timeout_ms: u64) -> Self {
+        Self {
+            java,
+            observer_path,
+            timeout_ms: Some(timeout_ms),
             worker: None,
         }
     }
 
     fn worker_mut(&mut self) -> Result<&mut ObserveWorker, String> {
         if self.worker.is_none() {
-            self.worker = Some(
-                ObserveWorker::spawn(self.java, self.observer_src)
-                    .map_err(|error| format!("cannot start behavior observer: {error}"))?,
-            );
+            let worker = match self.timeout_ms {
+                Some(ms) => ObserveWorker::spawn_with_timeout(self.java, self.observer_path, ms),
+                None => ObserveWorker::spawn(self.java, self.observer_path),
+            }
+            .map_err(|error| format!("cannot start behavior observer: {error}"))?;
+            self.worker = Some(worker);
         }
         Ok(self.worker.as_mut().expect("observer initialized"))
     }
@@ -77,11 +172,15 @@ pub(super) fn correctness(
     javac_dir: &Path,
     njavac_dir: &Path,
     repeat_dir: &Path,
-) -> Result<(), String> {
-    println!(
-        "correctness ({} fixtures, javac vs njavac behavior):",
-        fixtures.len()
-    );
+    verbose: bool,
+    max_workers: usize,
+) -> Result<String, String> {
+    if verbose {
+        println!(
+            "correctness ({} fixtures, javac vs njavac behavior):",
+            fixtures.len()
+        );
+    }
     std::fs::create_dir_all(repeat_dir).map_err(|error| {
         format!(
             "cannot create repeat output directory {}: {error}",
@@ -89,51 +188,62 @@ pub(super) fn correctness(
         )
     })?;
     clear_outputs(fixtures, &[javac_dir, njavac_dir, repeat_dir])?;
-    compile_all(
-        &cfg.javac,
-        javac_dir,
-        fixtures,
-        "javac correctness preflight",
-    )?;
-    compile_all(
-        &cfg.njavac,
-        njavac_dir,
-        fixtures,
-        "njavac correctness preflight",
-    )?;
-    compile_all(
-        &cfg.njavac,
-        repeat_dir,
-        fixtures,
-        "njavac determinism preflight",
-    )?;
+    let (javac_res, (njavac_res, repeat_res)) = std::thread::scope(|scope| {
+        let jh = scope.spawn(|| {
+            compile_all(
+                &cfg.javac,
+                javac_dir,
+                fixtures,
+                "javac correctness preflight",
+            )
+        });
+        let nh = scope.spawn(|| {
+            let first = compile_all(
+                &cfg.njavac,
+                njavac_dir,
+                fixtures,
+                "njavac correctness preflight",
+            );
+            let second = if first.is_ok() {
+                compile_all(
+                    &cfg.njavac,
+                    repeat_dir,
+                    fixtures,
+                    "njavac determinism preflight",
+                )
+            } else {
+                Ok(())
+            };
+            (first, second)
+        });
+        (
+            jh.join().expect("javac correctness thread panicked"),
+            nh.join().expect("njavac correctness thread panicked"),
+        )
+    });
+    javac_res?;
+    njavac_res?;
+    repeat_res?;
 
     let java = cfg
         .java
         .as_deref()
         .ok_or_else(|| "reference JVM path was not resolved".to_string())?;
-    let mut observer = LazyObserver::new(java, &cfg.observer);
 
-    enum LiveFailure {
-        Determinism {
-            base: String,
-            first_file: PathBuf,
-            repeat_file: PathBuf,
-            first_len: usize,
-            repeat_len: usize,
-            first_diff_offset: usize,
-        },
-        Behavior {
-            base: String,
-            reference_file: PathBuf,
-            candidate_file: PathBuf,
-            detail: String,
-        },
+    struct PreparedFixture {
+        base: String,
+        reference_file: PathBuf,
+        candidate_file: PathBuf,
+        repeat_file: PathBuf,
+        reference: Vec<u8>,
+        candidate: Vec<u8>,
+        repeat_len: usize,
+        diff_offset: Option<usize>,
     }
 
-    let mut failures = Vec::new();
+    let mut prepared = Vec::with_capacity(fixtures.len());
     for fixture in fixtures {
-        let base = class_name(fixture)?;
+        let base = class_name(fixture)?.to_string();
         let reference_file = javac_dir.join(format!("{base}.class"));
         let candidate_file = njavac_dir.join(format!("{base}.class"));
         let repeat_file = repeat_dir.join(format!("{base}.class"));
@@ -155,49 +265,108 @@ pub(super) fn correctness(
                 repeat_file.display()
             )
         })?;
+        let diff_offset = first_byte_diff(&candidate, &repeat);
+        prepared.push(PreparedFixture {
+            base,
+            reference_file,
+            candidate_file,
+            repeat_file,
+            reference,
+            candidate,
+            repeat_len: repeat.len(),
+            diff_offset,
+        });
+    }
 
-        if let Some(first_diff_offset) = first_byte_diff(&candidate, &repeat) {
-            println!("  FAIL  {base}  (non-deterministic njavac output)");
+    let to_observe: Vec<usize> = prepared
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| item.diff_offset.is_none().then_some(idx))
+        .collect();
+    let observed = run_chunked(
+        max_workers,
+        &to_observe,
+        || LazyObserver::new(java, cfg.observer.as_path()),
+        |observer, &idx| {
+            let item = &prepared[idx];
+            observer
+                .observe_pair(&item.base, &item.reference, &item.candidate)
+                .map(|pair| behavior_problem(&pair))
+        },
+    )?;
+    let mut observed_iter = observed.into_iter();
+
+    enum LiveFailure {
+        Determinism {
+            base: String,
+            first_file: PathBuf,
+            repeat_file: PathBuf,
+            first_len: usize,
+            repeat_len: usize,
+            first_diff_offset: usize,
+        },
+        Behavior {
+            base: String,
+            reference_file: PathBuf,
+            candidate_file: PathBuf,
+            detail: String,
+        },
+    }
+
+    let mut failures = Vec::new();
+    for item in prepared {
+        if let Some(first_diff_offset) = item.diff_offset {
+            if verbose {
+                println!("  FAIL  {}  (non-deterministic njavac output)", item.base);
+            }
             failures.push(LiveFailure::Determinism {
-                base: base.to_string(),
-                first_file: candidate_file,
-                repeat_file,
-                first_len: candidate.len(),
-                repeat_len: repeat.len(),
+                base: item.base,
+                first_file: item.candidate_file,
+                repeat_file: item.repeat_file,
+                first_len: item.candidate.len(),
+                repeat_len: item.repeat_len,
                 first_diff_offset,
             });
             continue;
         }
-        let pair = observer.observe_pair(base, &reference, &candidate)?;
-        if let Some(detail) = behavior_problem(&pair) {
-            println!("  FAIL  {base}  ({detail})");
+        let problem = observed_iter
+            .next()
+            .expect("observed count matches deterministic fixtures");
+        if let Some(detail) = problem {
+            if verbose {
+                println!("  FAIL  {}  ({detail})", item.base);
+            }
             failures.push(LiveFailure::Behavior {
-                base: base.to_string(),
-                reference_file,
-                candidate_file,
+                base: item.base,
+                reference_file: item.reference_file,
+                candidate_file: item.candidate_file,
                 detail,
             });
-        } else {
+        } else if verbose {
             println!(
-                "  PASS  {base}  ({} bytes; verifier and behavior match)",
-                candidate.len()
+                "  PASS  {}  ({} bytes; verifier and behavior match)",
+                item.base,
+                item.candidate.len()
             );
         }
     }
 
     if failures.is_empty() {
-        println!(
-            "  -> all {} fixtures deterministic and behaviorally equivalent\n",
+        let summary = format!(
+            "all {} fixtures deterministic and behaviorally equivalent",
             fixtures.len()
         );
-        return Ok(());
+        if verbose {
+            println!("  -> {summary}\n");
+        }
+        return Ok(summary);
     }
 
     let first_base = match &failures[0] {
         LiveFailure::Determinism { base, .. } | LiveFailure::Behavior { base, .. } => base,
     };
-    println!(
-        "\n{}/{} failed. First failure: {first_base}",
+    let mut report = format!(
+        "{}/{} failed. First failure: {first_base}\n",
         failures.len(),
         fixtures.len(),
     );
@@ -210,14 +379,11 @@ pub(super) fn correctness(
             repeat_len,
             first_diff_offset,
         } => {
-            println!(
-                "njavac output for {base} changed between identical compilations (first diff at byte {first_diff_offset}; lengths {first_len} vs {repeat_len})"
-            );
-            println!(
-                "  first:  {}\n  repeat: {}",
+            report.push_str(&format!(
+                "njavac output for {base} changed between identical compilations (first diff at byte {first_diff_offset}; lengths {first_len} vs {repeat_len})\n  first:  {}\n  repeat: {}",
                 first_file.display(),
                 repeat_file.display()
-            );
+            ));
         }
         LiveFailure::Behavior {
             reference_file,
@@ -225,16 +391,23 @@ pub(super) fn correctness(
             detail,
             ..
         } => {
-            println!("{detail}");
-            println!(
-                "  reference: {}\n  candidate: {}",
+            report.push_str(&format!(
+                "{detail}\n  reference: {}\n  candidate: {}",
                 reference_file.display(),
                 candidate_file.display()
-            );
+            ));
         }
     }
+    if verbose {
+        println!("\n{report}");
+        return Err(format!(
+            "{}/{} fixtures failed behavioral correctness",
+            failures.len(),
+            fixtures.len()
+        ));
+    }
     Err(format!(
-        "{}/{} fixtures failed behavioral correctness",
+        "{}/{} fixtures failed behavioral correctness\n{report}",
         failures.len(),
         fixtures.len()
     ))
@@ -380,7 +553,10 @@ fn run_checked(command: &[OsString], context: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{behavior_problem, first_byte_diff, observation_problem, remove_if_exists};
+    use super::{
+        behavior_problem, first_byte_diff, observation_problem, remove_if_exists, run_chunked,
+        run_chunked_with_workers, split_balanced,
+    };
     use njavac_observe::{Observation, ObservationPair, OutputEvidence, Termination};
 
     fn output(bytes: &[u8]) -> OutputEvidence {
@@ -558,5 +734,75 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         assert!(remove_if_exists(&path).is_err());
         std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn run_chunked_preserves_order_skips_empty_and_prefers_first_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        let lengths = |n: usize, chunks: usize| -> Vec<usize> {
+            let items: Vec<usize> = (0..n).collect();
+            split_balanced(&items, chunks)
+                .into_iter()
+                .map(<[usize]>::len)
+                .collect()
+        };
+        assert_eq!(lengths(4, 3), vec![2, 1, 1]);
+        assert_eq!(lengths(5, 4), vec![2, 1, 1, 1]);
+        assert_eq!(lengths(7, 3), vec![3, 2, 2]);
+
+        let inits = AtomicUsize::new(0);
+        let empty: Vec<usize> = run_chunked(
+            4,
+            &[] as &[usize],
+            || {
+                inits.fetch_add(1, Ordering::Relaxed);
+            },
+            |_, &item| Ok(item),
+        )
+        .unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(inits.load(Ordering::Relaxed), 0);
+
+        let zero_workers = run_chunked(0, &[0, 1, 2, 3, 4], || (), |_, &item| Ok(item)).unwrap();
+        assert_eq!(zero_workers, vec![0, 1, 2, 3, 4]);
+
+        let items = [0, 1, 2, 3, 4, 5, 6];
+        let ordered = run_chunked_with_workers(
+            3,
+            &items,
+            || 0usize,
+            |seen, &item| {
+                *seen += 1;
+                Ok((item, *seen))
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            ordered,
+            vec![(0, 1), (1, 2), (2, 3), (3, 1), (4, 2), (5, 1), (6, 2)]
+        );
+
+        let (tx, rx) = mpsc::channel();
+        let rx = std::sync::Mutex::new(rx);
+        let err = run_chunked_with_workers(
+            2,
+            &[0, 1, 2, 3],
+            || (),
+            |_, &item| {
+                if item == 2 {
+                    tx.send(()).unwrap();
+                    return Err("later-chunk-error".to_string());
+                }
+                if item == 0 {
+                    rx.lock().unwrap().recv().unwrap();
+                    return Err("earlier-chunk-error".to_string());
+                }
+                Ok(item)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, "earlier-chunk-error");
     }
 }

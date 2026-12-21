@@ -1,25 +1,24 @@
-# njavac - the single command surface. Behavioral and deterministic checks run
-# through Docker: the configured GraalVM javac and JVM in the built image are the
-# behavioral reference, and every compiler build or execution uses an explicit
-# target from Dockerfile.
+# njavac - Docker-backed developer, CI, and benchmark command surface.
+# Every build, lint, test, and behavioral check runs inside the pinned
+# Rust 1.95.0 and GraalVM CE 25.0.2 container toolchains.
 #
-#   make correctness [FILE=fixtures/x/F.java]  # fresh behavioral check: javac oracle, JVM verifier, determinism
-#   make observe-verify                         # verify persistent JVM observer protocol and structural checks
-#   make boundary-verify                        # verify generated compiler boundary programs (javac-matched and candidate-only)
-#   make fmt                                    # format all Rust through the pinned Docker toolchain
-#   make fmt-check                              # verify Rust formatting without modifying the checkout
-#   make clippy                                 # run workspace clippy lints through the pinned Docker toolchain
-#   make test                                   # workspace tests and fresh behavioral fixture check
-#   make test-full                              # complete deterministic repository gate
-#   make benchmark                              # controlled performance/resource report only
-#   make benchmark-help                         # benchmark modes, controls, and binary help
-#   make probe       FILE=Probe.java            # disassemble a source with the reference javac (diagnostic javap)
-#   make inspect     FILE=Probe.java            # compile a source with njavac and inspect via javap
-#   make image                                  # build the fixture-acceptance image
+#   make test [FILE=fixtures/x/F.java] [TEST=pat]  # full compiler validation (or focused fixture/test)
+#   make fmt                                       # format all Rust with the pinned toolchain
+#   make ci                                        # hermetic release CI build and full verification
+#   make probe       FILE=Probe.java               # disassemble a source with reference javac via javap
+#   make inspect     FILE=Probe.java               # compile a source with njavac and inspect via javap
+#   make benchmark                                 # controlled release performance/resource report
+#   make benchmark-help                            # benchmark modes, controls, and binary help
+#   make clean-cache                               # remove local Docker cargo/target cache volumes
 
-IMAGE           ?= njavac-acceptance
-REFERENCE_IMAGE ?= njavac-reference
-RUST_TOOLCHAIN_IMAGE ?= njavac-rust-toolchain
+IMAGE          ?= njavac-acceptance
+CI_IMAGE       ?= njavac-ci
+DEV_IMAGE_TAG   = $(shell (sha256sum Dockerfile rust-toolchain.toml 2>/dev/null || shasum -a 256 Dockerfile rust-toolchain.toml) | (sha256sum 2>/dev/null || shasum -a 256) | cut -c1-12)
+DEV_IMAGE       = njavac-dev:$(DEV_IMAGE_TAG)
+CHECKOUT_HASH   = $(shell printf '%s' "$(CURDIR)" | (sha256sum 2>/dev/null || shasum -a 256) | cut -c1-12)
+DEV_TARGET_VOL ?= njavac-dev-target-$(CHECKOUT_HASH)
+DEV_CARGO_VOL  ?= njavac-dev-cargo
+
 # Performance controls reduce same-host noise: pin one core, fix memory, no swap.
 BENCH_CPU ?= 2
 BENCH_MEM ?= 2g
@@ -34,57 +33,162 @@ BENCH_RUN_ID := $(shell printf '%s' $$$$)
 RESULT_FILE ?= benchmark-$(BENCH_REVISION)-$(BENCH_TIMESTAMP)-$(BENCH_RUN_ID).json
 BENCH_HOST_CPU := $(shell sysctl -n machdep.cpu.brand_string 2>/dev/null || uname -m)
 BENCH_POWER_MODE ?= unknown
-BENCH_UID := $(shell id -u)
-BENCH_GID := $(shell id -g)
+HOST_UID  := $(shell id -u)
+HOST_GID  := $(shell id -g)
 FILE      ?=
-ifneq ($(strip $(FILE)),)
-$(foreach t,$(filter test test-full benchmark observe-verify boundary-verify,$(MAKECMDGOALS)),$(error $(t) does not accept FILE; use make correctness FILE=$(FILE)))
-endif
-RUST_UID   := $(shell id -u)
-RUST_GID   := $(shell id -g)
+TEST      ?=
 
-.PHONY: help test test-full image reference-image rust-toolchain-image fmt fmt-check clippy benchmark-help probe inspect correctness observe-verify boundary-verify benchmark
+EFFECTIVE_GOALS := $(if $(MAKECMDGOALS),$(MAKECMDGOALS),help)
+
+ifneq ($(strip $(FILE)),)
+$(foreach t,$(filter-out test probe inspect,$(EFFECTIVE_GOALS)),$(error $(t) does not accept FILE; use make test FILE=$(FILE)))
+ifneq ($(filter -%,$(FILE)),)
+$(error FILE must be a file path, not an option: $(FILE))
+endif
+ifneq ($(strip $(TEST)),)
+$(error FILE and TEST cannot be combined; pass one to make test)
+endif
+endif
+ifneq ($(strip $(TEST)),)
+$(foreach t,$(filter-out test,$(EFFECTIVE_GOALS)),$(error $(t) does not accept TEST; use make test TEST=$(TEST)))
+ifneq ($(filter -%,$(TEST)),)
+$(error TEST must be a test filter pattern, not an option: $(TEST))
+endif
+endif
+
+DEV_RUN_RO = docker run --rm \
+	--env CARGO_HOME=/cargo-home \
+	--mount type=bind,source="$(CURDIR)",target=/work,readonly \
+	--mount type=volume,source="$(DEV_TARGET_VOL)",target=/target \
+	--mount type=volume,source="$(DEV_CARGO_VOL)",target=/cargo-home \
+	"$(DEV_IMAGE)"
+
+COMPILE_OBSERVE_SH = obs_ver="$$("$$JAVA_HOME/bin/javac" -fullversion 2>&1)"; \
+	obs_src="$$(sha256sum tools/Observe.java)"; \
+	obs_key="$$(printf "%s\n%s\n" "$$obs_ver" "$$obs_src" | sha256sum)"; \
+	obs_dir="/target/observe-classes/$${obs_key%% *}"; \
+	if [ ! -f "$$obs_dir/Observe.class" ]; then \
+	  mkdir -p /target/observe-classes; \
+	  obs_tmp="$$(mktemp -d /target/observe-classes/.tmp.XXXXXX)"; \
+	  if ! "$$JAVA_HOME/bin/javac" -d "$$obs_tmp" tools/Observe.java; then rm -rf "$$obs_tmp"; exit 1; fi; \
+	  if ! mv -T "$$obs_tmp" "$$obs_dir" 2>/dev/null; then rm -rf "$$obs_tmp"; fi; \
+	  test -f "$$obs_dir/Observe.class"; \
+	fi; \
+	printf "%s" "$$obs_dir" > "$$logs/obs_dir"
+
+.PHONY: help dev-image image test fmt ci probe inspect benchmark benchmark-help clean-cache
 
 help:  ## show this help
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | sed -E 's/:.*## /\t/' | sort
 
-image:  ## build the fixture-acceptance Docker image
+dev-image:
+	@img="$(DEV_IMAGE)"; \
+	if ! docker image inspect "$$img" >/dev/null 2>&1; then \
+	  docker build --target dev -t "$$img" .; \
+	fi
+
+image:
 	docker build --target acceptance -t $(IMAGE) .
 
-reference-image:
-	docker build --target reference -t $(REFERENCE_IMAGE) .
+test: dev-image  ## run full compiler validation in Docker (supports FILE= or TEST= for focused runs)
+ifneq ($(strip $(FILE)),)
+	@$(DEV_RUN_RO) sh -eu -c ' \
+	  logs=$$(mktemp -d); trap "rm -rf \"$$logs\"" EXIT; \
+	  ($(COMPILE_OBSERVE_SH)) >"$$logs/observe.log" 2>&1 & p_obs=$$!; \
+	  (exec 9>/target/.dev.lock && flock 9 \
+	    && cargo build --locked --bin njavac --bin benchmark --target-dir /target/dev \
+	    && mkdir -p "$$logs/bin" \
+	    && cp /target/dev/debug/njavac /target/dev/debug/benchmark "$$logs/bin/") >"$$logs/build.log" 2>&1 & p_build=$$!; \
+	  fail=0; \
+	  for pair in "observe:$$p_obs" "build:$$p_build"; do \
+	    name="$${pair%%:*}"; pid="$${pair##*:}"; \
+	    if ! wait "$$pid"; then echo "=== FAIL $$name ===" >&2; cat "$$logs/$$name.log" >&2; fail=1; fi; \
+	  done; \
+	  [ "$$fail" -eq 0 ] || exit 1; \
+	  obs_dir=$$(cat "$$logs/obs_dir"); \
+	  "$$logs/bin/benchmark" \
+	    --njavac "$$logs/bin/njavac" \
+	    --observer "$$obs_dir" \
+	    --out-dir /tmp/njavac-benchmark \
+	    --no-performance "$$1" \
+	' _ '$(subst ','\'',$(FILE))'
+else ifneq ($(strip $(TEST)),)
+	@$(DEV_RUN_RO) sh -eu -c ' \
+	  exec 9>/target/.dev.lock; flock 9; \
+	  exec cargo test --locked --workspace --lib --bins --tests --target-dir /target/dev -- "$$1" \
+	' _ '$(subst ','\'',$(TEST))'
+else
+	@$(DEV_RUN_RO) sh -eu -c ' \
+	  logs=$$(mktemp -d); trap "rm -rf \"$$logs\"" EXIT; \
+	  (cargo fmt --all -- --check) >"$$logs/fmt.log" 2>&1 & p_fmt=$$!; \
+	  (cargo clippy --workspace --all-targets --locked --target-dir /target/clippy -- -D warnings) >"$$logs/clippy.log" 2>&1 & p_clippy=$$!; \
+	  ($(COMPILE_OBSERVE_SH)) >"$$logs/observe.log" 2>&1 & p_obs=$$!; \
+	  (exec 9>/target/.dev.lock && flock 9 \
+	    && cargo test --no-run --locked --workspace --lib --bins --tests --target-dir /target/dev \
+	    && cargo build --locked --workspace --bins --target-dir /target/dev \
+	    && mkdir -p "$$logs/bin" \
+	    && cp /target/dev/debug/njavac /target/dev/debug/benchmark /target/dev/debug/benchmark_alloc "$$logs/bin/") >"$$logs/build.log" 2>&1 & p_build=$$!; \
+	  fail=0; \
+	  for pair in "fmt:$$p_fmt" "clippy:$$p_clippy" "observe:$$p_obs" "build:$$p_build"; do \
+	    name="$${pair%%:*}"; pid="$${pair##*:}"; \
+	    if ! wait "$$pid"; then echo "=== FAIL $$name ===" >&2; cat "$$logs/$$name.log" >&2; fail=1; fi; \
+	  done; \
+	  [ "$$fail" -eq 0 ] || exit 1; \
+	  obs_dir=$$(cat "$$logs/obs_dir"); \
+	  (exec 9>/target/.dev.lock && flock 9 \
+	    && cargo test --locked --workspace --lib --bins --tests --target-dir /target/dev) >"$$logs/test.log" 2>&1 & p_test=$$!; \
+	  ("$$logs/bin/benchmark" \
+	    --njavac "$$logs/bin/njavac" \
+	    --alloc-helper "$$logs/bin/benchmark_alloc" \
+	    --observer "$$obs_dir" \
+	    --out-dir /tmp/njavac-benchmark \
+	    --verify-all) >"$$logs/verify.log" 2>&1 & p_verify=$$!; \
+	  fail=0; \
+	  if ! wait "$$p_test"; then echo "=== FAIL workspace tests ===" >&2; cat "$$logs/test.log" >&2; fail=1; fi; \
+	  if ! wait "$$p_verify"; then echo "=== FAIL verify-all ===" >&2; cat "$$logs/verify.log" >&2; fail=1; fi; \
+	  [ "$$fail" -eq 0 ] || exit 1; \
+	  echo "  PASS  fmt, clippy, workspace tests"; \
+	  cat "$$logs/verify.log" \
+	'
+endif
 
-rust-toolchain-image:
-	docker build --target rust-toolchain -t $(RUST_TOOLCHAIN_IMAGE) .
-
-fmt: rust-toolchain-image  ## format all Rust with the pinned Docker toolchain
+fmt: dev-image  ## format all Rust with the pinned Docker toolchain
 	docker run --rm \
-	  --user "$(RUST_UID):$(RUST_GID)" \
+	  --user "$(HOST_UID):$(HOST_GID)" \
 	  --mount type=bind,source="$(CURDIR)",target=/work \
 	  --workdir /work \
-	  $(RUST_TOOLCHAIN_IMAGE) \
+	  "$(DEV_IMAGE)" \
 	  cargo fmt --all
 
-fmt-check:  ## verify Rust formatting with the pinned Docker toolchain
-	docker build --target rust-format-check .
+ci:  ## run the hermetic release CI build and full verification
+	docker build --target ci -t $(CI_IMAGE) .
+	docker run --rm --user "$(HOST_UID):$(HOST_GID)" $(CI_IMAGE) --verify-all
 
-clippy:  ## run workspace clippy lints with the pinned Docker toolchain
-	docker build --target rust-clippy .
+probe: dev-image  ## disassemble a .java with reference javac: make probe FILE=Probe.java
+	@test -n '$(subst ','\'',$(FILE))' || { echo "usage: make probe FILE=path/to/Probe.java"; exit 2; }
+	@$(DEV_RUN_RO) sh -eu -c ' \
+	  d=$$(mktemp -d); trap "rm -rf \"$$d\"" EXIT; \
+	  "$$JAVA_HOME/bin/javac" -d "$$d" "$$1" && "$$JAVA_HOME/bin/javap" -v -p "$$d"/*.class \
+	' _ '$(subst ','\'',$(FILE))'
 
-test:  ## run workspace tests and fresh behavioral fixture checks
-	docker build --target test .
-	$(MAKE) correctness FILE=
-
-test-full: test  ## run every deterministic pass/fail repository check
-	docker run --rm --user "$(BENCH_UID):$(BENCH_GID)" $(IMAGE) --verify-observer
-	docker run --rm --user "$(BENCH_UID):$(BENCH_GID)" $(IMAGE) --verify-boundaries
-	docker run --rm $(IMAGE) --verify-instrumentation
+inspect: dev-image  ## compile a .java with njavac and inspect via javap: make inspect FILE=Probe.java
+	@test -n '$(subst ','\'',$(FILE))' || { echo "usage: make inspect FILE=path/to/Probe.java"; exit 2; }
+	@$(DEV_RUN_RO) sh -eu -c ' \
+	  logs=$$(mktemp -d); d=$$(mktemp -d); trap "rm -rf \"$$logs\" \"$$d\"" EXIT; \
+	  if ! (exec 9>/target/.dev.lock && flock 9 \
+	    && cargo build --locked --bin njavac --target-dir /target/dev \
+	    && mkdir -p "$$logs/bin" \
+	    && cp /target/dev/debug/njavac "$$logs/bin/") >"$$logs/inspect.log" 2>&1; then \
+	    cat "$$logs/inspect.log" >&2; exit 1; \
+	  fi; \
+	  "$$logs/bin/njavac" -d "$$d" "$$1" && "$$JAVA_HOME/bin/javap" -v -p "$$d"/*.class \
+	' _ '$(subst ','\'',$(FILE))'
 
 benchmark-help: image  ## show benchmark modes, Make controls, and in-image binary help
 	@printf '%s\n' \
 	  'make benchmark' \
 	  '  controlled performance/resource JSON report only' \
-	  '  use make test-full or make correctness for pass/fail correctness' \
+	  '  use make test or make ci for pass/fail correctness' \
 	  '' \
 	  'Make controls (effective values):' \
 	  '  BENCH_CPU=$(BENCH_CPU)  BENCH_MEM=$(BENCH_MEM)' \
@@ -98,34 +202,11 @@ benchmark-help: image  ## show benchmark modes, Make controls, and in-image bina
 	  'In-image binary help:'
 	docker run --rm --entrypoint benchmark $(IMAGE) --help
 
-probe: reference-image  ## disassemble a .java with the configured javac: make probe FILE=Probe.java
-	@test -n "$(FILE)" || { echo "usage: make probe FILE=path/to/Probe.java"; exit 2; }
-	docker run --rm -v "$(CURDIR):/w" -w /w --entrypoint sh $(REFERENCE_IMAGE) -c \
-	  'd=$$(mktemp -d); "$$JAVA_HOME/bin/javac" -d "$$d" "$$1" && "$$JAVA_HOME/bin/javap" -v -p "$$d"/*.class' _ "$(FILE)"
-
-inspect: image  ## compile a .java with njavac and inspect via javap: make inspect FILE=Probe.java
-	@test -n "$(FILE)" || { echo "usage: make inspect FILE=path/to/Probe.java"; exit 2; }
-	docker run --rm -v "$(CURDIR):/w" -w /w --entrypoint sh $(IMAGE) -c \
-	  'd=$$(mktemp -d); /usr/local/bin/njavac -d "$$d" "$$1" && "$$JAVA_HOME/bin/javap" -v -p "$$d"/*.class' _ "$(FILE)"
-
-correctness: image  ## fresh authoritative behavioral fixture check (whole suite, or one FILE=path)
-	@mkdir -p "$(CURDIR)/out"
-	docker run --rm --user "$(BENCH_UID):$(BENCH_GID)" \
-	  $(if $(FILE),-v "$(CURDIR):/w" -w /w,) \
-	  -v "$(CURDIR)/out:/tmp/njavac-benchmark" \
-	  $(IMAGE) --no-performance $(if $(FILE),"$(FILE)",)
-
-observe-verify: image  ## verify persistent JVM observer protocol, timeout restart, and structural checks
-	docker run --rm --user "$(BENCH_UID):$(BENCH_GID)" $(IMAGE) --verify-observer
-
-boundary-verify: image  ## verify generated compiler boundary programs (javac-matched and candidate-only) under -Xverify:all
-	docker run --rm --user "$(BENCH_UID):$(BENCH_GID)" $(IMAGE) --verify-boundaries
-
-benchmark: image  ## run the controlled performance/resource report (no correctness gate)
+benchmark: image  ## run the controlled release performance/resource report
 	mkdir -p "$(RESULTS)"
 	image_id="$$(docker image inspect --format '{{.Id}}' $(IMAGE))"; \
 	docker run --rm \
-	  --user "$(BENCH_UID):$(BENCH_GID)" \
+	  --user "$(HOST_UID):$(HOST_GID)" \
 	  --cpuset-cpus=$(BENCH_CPU) --cpus=1 \
 	  --memory=$(BENCH_MEM) --memory-swap=$(BENCH_MEM) --pids-limit=256 \
 	  --mount type=bind,source="$(CURDIR)/$(RESULTS)",target=/results \
@@ -137,3 +218,6 @@ benchmark: image  ## run the controlled performance/resource report (no correctn
 	  "$$image_id" --samples $(SAMPLES) --warmup $(WARMUP) --rounds $(ROUNDS) \
 	    --allocation-rounds $(ALLOCATION_ROUNDS) --json /results/$(RESULT_FILE) && \
 	echo "host report: $(RESULTS)/$(RESULT_FILE)"
+
+clean-cache:  ## remove local Docker cargo/target cache volumes
+	docker volume rm -f "$(DEV_TARGET_VOL)" "$(DEV_CARGO_VOL)"
