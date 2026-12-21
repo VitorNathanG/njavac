@@ -1,16 +1,16 @@
-//! Abstract syntax tree for the numeric subset plus the first branch.
+//! Abstract syntax tree for the supported Java subset.
 //!
 //! The subset is one public class holding a single `main` method whose body is a
-//! sequence of primitive local declarations, assignments (plain and compound) to
-//! existing locals, `++`/`--`, `if`/`else` statements, and `System.out.println(...)`
-//! calls. Expressions are genuinely typed (`int`/`long`/`float`/`double`/`boolean`/
-//! `char`/`byte`/`short`) with the full arithmetic, bitwise, shift, comparison,
-//! and conversion surface; `if`/`else` introduces the first control flow (and thus
-//! the `StackMapTable`). Locals are still declared at method-body scope.
+//! sequence of blocks, empty statements, multi-declarator primitive local
+//! declarations (optionally `final`), `if`/`else` statements, and statement
+//! expressions (`System.out.println(...)`, assignments, compound assignments,
+//! and `++`/`--`). Expressions are typed (`int`/`long`/`float`/`double`/
+//! `boolean`/`char`/`byte`/`short`) with arithmetic, bitwise, shift, comparison,
+//! logical, conditional (`?:`), assignment, update, and conversion operators.
 //!
 //! Expressions live in a compilation-unit-owned arena and refer to children by
-//! stable `ExprId`. Every statement carries the 1-based source line it starts on
-//! so codegen can build the LineNumberTable from source positions.
+//! stable `ExprId`. Every statement and local declarator carries its 1-based
+//! source line so codegen can build the `LineNumberTable` from source positions.
 
 use std::borrow::Cow;
 
@@ -62,10 +62,11 @@ pub struct Method {
     pub close_line: u32,
 }
 
-/// One formal parameter: a name and its type.
+/// One formal parameter: optional `final`, its name, and its type.
 #[derive(Debug)]
 pub struct Param {
     pub span: Span,
+    pub is_final: bool,
     pub name: Name,
     pub ty: Type,
 }
@@ -219,43 +220,37 @@ pub struct Stmt {
     pub kind: StmtKind,
 }
 
-/// One `if`/`else` arm, preserving whether Java source used braces.
+/// One declarator inside a `LocalDecl` statement (`name [= init]`).
 #[derive(Debug)]
-pub struct BranchBody {
+pub struct LocalDeclarator {
     pub span: Span,
-    pub braced: bool,
-    pub stmts: Vec<Stmt>,
+    /// 1-based source line of `name`, used for `LineNumberTable` entries.
+    pub line: u32,
+    pub name: Name,
+    pub init: Option<ExprId>,
 }
 
 #[derive(Debug)]
 pub enum StmtKind {
-    /// `<ty> name = init;` (initializer optional).
+    /// `;`
+    Empty,
+    /// `{ stmt* }`
+    Block(Vec<Stmt>),
+    /// `[final] <ty> name [= init], ...;`
     LocalDecl {
+        is_final: bool,
         ty: Type,
-        name: Name,
-        init: Option<ExprId>,
+        declarators: Vec<LocalDeclarator>,
     },
-    /// `name = value;` — plain assignment to an already-declared local.
-    Assign { name: Name, value: ExprId },
-    /// `name <op>= value;` — compound assignment. `++`/`--` are lowered here with
-    /// `op = Add`/`Sub` and `value = IntLit(1)`. Pre/post form is irrelevant in
-    /// statement position (the produced value is discarded), so it is not stored.
-    CompoundAssign {
-        name: Name,
-        op: BinOp,
-        value: ExprId,
-    },
-    /// `if (cond) <then> [else <else>]`. Each branch is the block (or single
-    /// statement) it guards. `else if` is just an `If` nested as the sole
-    /// statement of `else_branch`. The enclosing `Stmt`'s line is the condition's
-    /// source position; codegen marks it pending only when the condition emits
-    /// runtime code.
+    /// `if (cond) <then> [else <else>]`. `else if` is an `If` nested as `else_branch`.
+    /// The enclosing `Stmt`'s line is the condition's source position; codegen
+    /// marks it pending only when the condition emits runtime code.
     If {
         cond: ExprId,
-        then_branch: BranchBody,
-        else_branch: Option<BranchBody>,
+        then_branch: Box<Stmt>,
+        else_branch: Option<Box<Stmt>>,
     },
-    /// An expression used as a statement (only `System.out.println(...)`).
+    /// A statement expression (`Call`, `Assign`, `CompoundAssign`, or `Update`).
     Expr(ExprId),
 }
 
@@ -291,6 +286,23 @@ impl ExprArena {
     pub(crate) fn len(&self) -> usize {
         self.nodes.len()
     }
+
+    /// Strip any surrounding `ExprKind::Paren` wrappers and return the inner node.
+    pub(crate) fn unwrap_parens(&self, mut expr: ExprId) -> ExprId {
+        while let ExprKind::Paren(inner) = self[expr] {
+            expr = inner;
+        }
+        expr
+    }
+
+    /// Strip surrounding `ExprKind::Paren` wrappers and return the underlying
+    /// variable name if the expression designates a simple name.
+    pub(crate) fn unwrap_name(&self, expr: ExprId) -> Option<&Name> {
+        match &self[self.unwrap_parens(expr)] {
+            ExprKind::Name(name) => Some(name),
+            _ => None,
+        }
+    }
 }
 
 impl std::ops::Index<ExprId> for ExprArena {
@@ -299,6 +311,29 @@ impl std::ops::Index<ExprId> for ExprArena {
     fn index(&self, id: ExprId) -> &Self::Output {
         &self.nodes[id.index()]
     }
+}
+
+/// Unary prefix operators (`+`, `-`, `~`, `!`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UnaryOp {
+    Plus,
+    Neg,
+    BitNot,
+    Not,
+}
+
+/// Increment or decrement update operator (`++`, `--`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UpdateOp {
+    Inc,
+    Dec,
+}
+
+/// Prefix (`++x`) versus postfix (`x++`) evaluation form.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UpdateForm {
+    Prefix,
+    Postfix,
 }
 
 /// Expression payload. Recursive children are stable arena indices.
@@ -324,12 +359,8 @@ pub enum ExprKind {
     /// One dotted-name selection used structurally in a call target. Sema resolves
     /// the complete chain; this is not yet a general field-access value.
     Select { qualifier: ExprId, name: Name },
-    /// Unary minus, e.g. `-x`. Constant operands fold during semantic analysis.
-    Neg(ExprId),
-    /// Unary bitwise complement `~x` (int/long).
-    BitNot(ExprId),
-    /// Logical negation `!x` (boolean).
-    Not(ExprId),
+    /// Unary prefix operator (`+x`, `-x`, `~x`, `!x`).
+    Unary { op: UnaryOp, expr: ExprId },
     /// A parenthesized expression, preserved in the AST as parsed grouping.
     Paren(ExprId),
     /// An explicit primitive cast `(Type) expr`.
@@ -356,6 +387,26 @@ pub enum ExprKind {
         op: LogOp,
         left: ExprId,
         right: ExprId,
+    },
+    /// Conditional expression `cond ? then_expr : else_expr`.
+    Conditional {
+        cond: ExprId,
+        then_expr: ExprId,
+        else_expr: ExprId,
+    },
+    /// Plain assignment `target = value`.
+    Assign { target: ExprId, value: ExprId },
+    /// Compound assignment `target <op>= value`.
+    CompoundAssign {
+        op: BinOp,
+        target: ExprId,
+        value: ExprId,
+    },
+    /// Prefix or postfix increment/decrement (`++x`, `--x`, `x++`, `x--`).
+    Update {
+        op: UpdateOp,
+        form: UpdateForm,
+        target: ExprId,
     },
     /// A method invocation. The parser preserves the dotted target as source names;
     /// semantic analysis resolves its receiver, owner, signature, and return type.
@@ -395,8 +446,7 @@ pub enum LogOp {
 /// The binary operators of the subset: arithmetic, bitwise, and shift. All are
 /// left-associative. Comparisons live in their own `CmpOp`/`ExprKind::Compare` and
 /// short-circuit `&&`/`||` in `LogOp`/`ExprKind::Logical` (all lower to branches, not
-/// stack ops). The bitwise `And`/`Or` here are the non-short-circuit `&`/`|`. `?:`
-/// is not yet supported.
+/// stack ops). The bitwise `And`/`Or` here are the non-short-circuit `&`/`|`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BinOp {
     Add,

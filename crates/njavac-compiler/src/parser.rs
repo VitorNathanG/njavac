@@ -1,22 +1,19 @@
 //! Recursive-descent parser: tokens -> AST.
 //!
-//! Parses the numeric subset plus the first branch: one `public class` holding a
-//! single `public static void main(String[] args)` method whose body is a
-//! sequence of primitive local declarations, plain and compound assignments,
-//! `++`/`--` statements, `if`/`else` statements, and `System.out.println(...)`
-//! calls.
+//! Parses the supported subset: one `public class` holding a single
+//! `public static void main([final] String[] args)` method whose body contains
+//! blocks, empty statements, multi-declarator primitive local declarations
+//! (optionally `final`), `if`/`else` statements, and statement expressions
+//! (`System.out.println(...)`, assignments, compound assignments, and `++`/`--`).
 //!
-//! Expression precedence (loosest to tightest), all binary levels
-//! left-associative:
+//! Expression precedence (loosest to tightest):
 //!
-//!   `||` < `&&` < `|` < `^` < `&` < `== !=` < `< <= > >=`
-//!   < `<< >> >>>` < `+ -` < `* / %` < unary
+//!   `= op=` (right-assoc) < `?:` (right-assoc) < `||` < `&&` < `|` < `^` < `&`
+//!   < `== !=` < `< <= > >=` < `<< >> >>>` < `+ -` < `* / %`
+//!   < unary (`+`, `-`, `~`, `!`, prefix `++`/`--`, cast) < postfix (`++`/`--`)
 //!
-//! The short-circuit `||`/`&&` are the two loosest levels (below the bitwise `|`).
-//! Unary covers `-`, `~`, `!`, and primitive casts `(T) e`. Parentheses group.
-//! Each statement is tagged with the 1-based source line it begins on so codegen
-//! can build the `LineNumberTable` from source positions.
-//!
+//! Each statement and local declarator carries its 1-based source line so
+//! codegen can build the `LineNumberTable` from source positions.
 mod expression;
 mod statement;
 
@@ -157,7 +154,7 @@ impl Parser {
         })
     }
 
-    // `public static void main(String[] args) { <stmts> }`
+    // `public static void main([final] String[] args) { <stmts> }`
     fn method(&mut self) -> CompileResult<Method> {
         let start = self.span();
         self.expect(&TokenKind::Public)?;
@@ -173,7 +170,7 @@ impl Parser {
         self.expect(&TokenKind::LBrace)?;
         let mut body = Vec::new();
         while !matches!(self.peek(), TokenKind::RBrace) {
-            body.push(self.statement()?);
+            body.push(self.block_statement()?);
         }
         let close_line = self.line();
         self.expect(&TokenKind::RBrace)?;
@@ -191,7 +188,7 @@ impl Parser {
         })
     }
 
-    // Formal parameter list. The subset only ever has `String[] args`.
+    // Formal parameter list. The subset only ever has `[final] String[] args`.
     fn params(&mut self) -> CompileResult<Vec<Param>> {
         let mut params = Vec::new();
         if matches!(self.peek(), TokenKind::RParen) {
@@ -199,10 +196,21 @@ impl Parser {
         }
         loop {
             let start = self.span();
+            let is_final = if matches!(self.peek(), TokenKind::Final) {
+                self.bump();
+                true
+            } else {
+                false
+            };
             let ty = self.param_type()?;
             let name = self.expect_name()?;
             let span = start.join(name.span);
-            params.push(Param { span, name, ty });
+            params.push(Param {
+                span,
+                is_final,
+                name,
+                ty,
+            });
             if matches!(self.peek(), TokenKind::Comma) {
                 self.bump();
             } else {

@@ -16,12 +16,19 @@ impl Lexer<'_> {
             b';' => TokenKind::Semicolon,
             b',' => TokenKind::Comma,
             b'.' => TokenKind::Dot,
+            b'?' => TokenKind::Question,
+            b':' => TokenKind::Colon,
             b'~' => TokenKind::Tilde,
             b'!' => self.if_eq(TokenKind::NotEq, TokenKind::Bang),
             b'=' => self.if_eq(TokenKind::EqEq, TokenKind::Assign),
-            b'+' => self.after('+', TokenKind::PlusPlus, TokenKind::PlusEq, TokenKind::Plus),
-            b'-' => self.after(
-                '-',
+            b'+' => self.if_eq2(
+                b'+',
+                TokenKind::PlusPlus,
+                TokenKind::PlusEq,
+                TokenKind::Plus,
+            ),
+            b'-' => self.if_eq2(
+                b'-',
                 TokenKind::MinusMinus,
                 TokenKind::MinusEq,
                 TokenKind::Minus,
@@ -39,10 +46,10 @@ impl Lexer<'_> {
             b'^' => self.if_eq(TokenKind::CaretEq, TokenKind::Caret),
             b'<' => self.less(),
             b'>' => self.greater(),
-            b'?' | b':' | b'@' => {
+            b'@' => {
                 return Err(Diagnostic::unsupported_syntax(
                     Span::new(self.pos - 1, self.pos),
-                    format!("unsupported Java punctuator: {}", b as char),
+                    "unsupported Java punctuator: @",
                 ));
             }
             other => {
@@ -55,27 +62,6 @@ impl Lexer<'_> {
         Ok(kind)
     }
 
-    /// For `+`/`-`: a doubled form (`++`/`--`), an `=` form (`+=`), else single.
-    fn after(
-        &mut self,
-        ch: char,
-        doubled: TokenKind,
-        eq: TokenKind,
-        single: TokenKind,
-    ) -> TokenKind {
-        match self.peek() {
-            Some(c) if c == ch as u8 => {
-                self.bump();
-                doubled
-            }
-            Some(b'=') => {
-                self.bump();
-                eq
-            }
-            _ => single,
-        }
-    }
-
     /// `op=` if the next byte is `=`, else `op`.
     fn if_eq(&mut self, eq: TokenKind, single: TokenKind) -> TokenKind {
         if self.peek() == Some(b'=') {
@@ -86,8 +72,8 @@ impl Lexer<'_> {
         }
     }
 
-    /// For `&`/`|`: the doubled logical form (`&&`/`||`), the `op=` compound form,
-    /// else the single operator. Longest-match: the doubled form is checked first.
+    /// For `+`/`-`/`&`/`|`: the doubled form (`++`/`--`/`&&`/`||`), the `op=`
+    /// compound form, else the single operator. Longest-match: doubled first.
     fn if_eq2(
         &mut self,
         ch: u8,

@@ -142,6 +142,24 @@ impl OperandStack {
                 self.pop_primitive(ty, anchor);
                 Ok(())
             }
+            StackEffect::Dup | StackEffect::Dup2 => {
+                let (expected_width, op_name) = match effect {
+                    StackEffect::Dup => (1, "dup"),
+                    StackEffect::Dup2 => (2, "dup2"),
+                    _ => unreachable!(),
+                };
+                let top = self.peek_from_top(0).unwrap_or_else(|| {
+                    panic!("operand-stack underflow at instruction {}", anchor.0)
+                });
+                assert_eq!(
+                    top.width(),
+                    expected_width,
+                    "{op_name} requires a category-{expected_width} value at instruction {}",
+                    anchor.0
+                );
+                let cloned = top.clone();
+                self.push(cloned)
+            }
             StackEffect::Unary { input, output } => {
                 let input_value = StackValue::Primitive(input);
                 let output_value = StackValue::Primitive(output);
@@ -796,8 +814,8 @@ mod tests {
 
     use super::*;
     use crate::codegen::instruction::{
-        FCONST_0, GETSTATIC, I2L, ICONST_0, ICONST_1, IFEQ, IFNE, INVOKEVIRTUAL, ISTORE, ISTORE_0,
-        LCONST_0, LDC2_W, LNEG, LSHL, RETURN,
+        DCONST_0, DUP, DUP2, FCONST_0, GETSTATIC, I2L, ICONST_0, ICONST_1, IFEQ, IFNE,
+        INVOKEVIRTUAL, ISTORE, ISTORE_0, LCONST_0, LDC2_W, LNEG, LSHL, RETURN,
     };
 
     const EMPTY_LOCALS: FrameLocalsId = FrameLocalsId::for_test(0);
@@ -1738,5 +1756,110 @@ mod tests {
         let mut emitter = Emitter::new();
         let target = emitter.new_label();
         let _ = emitter.emit_cond_branch(GOTO, target, EMPTY_LOCALS);
+    }
+
+    #[test]
+    fn dup_and_dup2_preserve_types_hit_exact_ceilings_and_overflow_atomically() {
+        // DUP preserves Float and Reference; DUP2 preserves Double.
+        let mut typed = Emitter::new();
+        let receiver = StackValue::Reference(Cow::Borrowed("java/io/PrintStream"));
+        typed.emit(Instruction::Simple(FCONST_0)).unwrap();
+        typed.emit(Instruction::Simple(DUP)).unwrap();
+        typed
+            .emit(Emission::field(GETSTATIC, 1, receiver.clone()))
+            .unwrap();
+        typed.emit(Instruction::Simple(DUP)).unwrap();
+        typed.emit(Instruction::Simple(DCONST_0)).unwrap();
+        typed.emit(Instruction::Simple(DUP2)).unwrap();
+        assert_eq!(
+            typed.stack.iter().cloned().collect::<Vec<_>>(),
+            vec![
+                StackValue::Primitive(StackTy::Float),
+                StackValue::Primitive(StackTy::Float),
+                receiver.clone(),
+                receiver,
+                StackValue::Primitive(StackTy::Double),
+                StackValue::Primitive(StackTy::Double),
+            ]
+        );
+        assert_eq!(typed.stack.words, 8);
+        assert_eq!(typed.max_stack, 8);
+
+        // Exact ceiling success: DUP 65534 -> 65535 and DUP2 65533 -> 65535.
+        let mut dup_ok = fill_emitter_words(65_533);
+        dup_ok.emit(Instruction::Simple(ICONST_0)).unwrap();
+        dup_ok.emit(Instruction::Simple(DUP)).unwrap();
+        assert_eq!(dup_ok.stack.words, u16::MAX);
+        assert_eq!(dup_ok.max_stack, u16::MAX);
+
+        let mut dup2_ok = fill_emitter_words(65_531);
+        dup2_ok.emit(Instruction::Simple(LCONST_0)).unwrap();
+        dup2_ok.emit(Instruction::Simple(DUP2)).unwrap();
+        assert_eq!(dup2_ok.stack.words, u16::MAX);
+        assert_eq!(dup2_ok.max_stack, u16::MAX);
+
+        // Atomic MaxStackOverflow for DUP at 65535, DUP2 at 65534 (Long), and DUP2 at 65535 (Double).
+        for (prefix_words, top_op, start_words, dup_op) in [
+            (65_534u16, ICONST_0, 65_535u16, DUP),
+            (65_532, LCONST_0, 65_534, DUP2),
+            (65_533, DCONST_0, 65_535, DUP2),
+        ] {
+            let mut em = fill_emitter_words(prefix_words);
+            em.emit(Instruction::Simple(top_op)).unwrap();
+            assert_eq!(em.stack.words, start_words);
+            em.set_pending_line(42);
+            let before_insns = em.instructions.len();
+            let before_lines = em.line_events.len();
+            let before_max = em.max_stack;
+            let before_stack: Vec<_> = em.stack.iter().cloned().collect();
+            assert_eq!(
+                em.emit(Instruction::Simple(dup_op)),
+                Err(CodegenError::MaxStackOverflow)
+            );
+            assert_eq!(em.instructions.len(), before_insns);
+            assert_eq!(em.line_events.len(), before_lines);
+            assert_eq!(em.pending_line, Some(42));
+            assert_eq!(em.max_stack, before_max);
+            assert_eq!(em.stack.words, start_words);
+            assert_eq!(em.stack.iter().cloned().collect::<Vec<_>>(), before_stack);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "operand-stack underflow")]
+    fn dup_panics_on_empty_stack() {
+        let mut emitter = Emitter::new();
+        let _ = emitter.emit(Instruction::Simple(DUP));
+    }
+
+    #[test]
+    #[should_panic(expected = "operand-stack underflow")]
+    fn dup2_panics_on_empty_stack() {
+        let mut emitter = Emitter::new();
+        let _ = emitter.emit(Instruction::Simple(DUP2));
+    }
+
+    #[test]
+    #[should_panic(expected = "dup requires a category-1 value")]
+    fn dup_wrong_width_panics_before_overflow_at_65535() {
+        let mut emitter = fill_emitter_words(65_533);
+        emitter.emit(Instruction::Simple(LCONST_0)).unwrap();
+        let _ = emitter.emit(Instruction::Simple(DUP));
+    }
+
+    #[test]
+    #[should_panic(expected = "dup2 requires a category-2 value")]
+    fn dup2_wrong_width_panics_before_overflow_at_65534() {
+        let mut emitter = fill_emitter_words(65_533);
+        emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
+        let _ = emitter.emit(Instruction::Simple(DUP2));
+    }
+
+    #[test]
+    #[should_panic(expected = "dup2 requires a category-2 value")]
+    fn dup2_wrong_width_panics_before_overflow_at_65535() {
+        let mut emitter = fill_emitter_words(65_534);
+        emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
+        let _ = emitter.emit(Instruction::Simple(DUP2));
     }
 }

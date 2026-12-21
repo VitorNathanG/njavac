@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ast::{
-    BinOp, CmpOp, CompilationUnit, ExprId, ExprKind, LogOp, PrimitiveType, Stmt, StmtKind,
+    BinOp, CmpOp, CompilationUnit, ExprId, ExprKind, LogOp, Name, PrimitiveType, Stmt, StmtKind,
+    UnaryOp, UpdateForm, UpdateOp,
 };
+use crate::sema::LocalId;
 use crate::{lexer, parser, sema};
 
 /// Five JVM computational primitive categories; `byte`, `short`, and `char`
@@ -364,15 +366,177 @@ struct FixtureEval<'a> {
     unit: &'a CompilationUnit,
     analysis: &'a sema::Analysis,
     method: &'a sema::MethodInfo,
-    values: BTreeMap<u16, PrimVal>,
-    unread_stores: BTreeSet<u16>,
-    unprinted_compounds: BTreeSet<u16>,
+    values: BTreeMap<LocalId, PrimVal>,
+    unread_stores: BTreeSet<LocalId>,
+    unprinted_compounds: BTreeSet<LocalId>,
     allowed_bool_or_noops: usize,
     branch_polarities: BTreeMap<PolarityKey, BranchPolarity>,
 }
 
+struct CompoundMutation<'a> {
+    line: u32,
+    name: &'a Name,
+    id: LocalId,
+    prev: PrimVal,
+    op: BinOp,
+    lhs_source: PrimitiveType,
+    left_target: PrimitiveType,
+    promoted: PrimitiveType,
+    target_ty: PrimitiveType,
+    rhs: PrimVal,
+    rhs_is_constant: bool,
+    discarded: bool,
+}
+
 impl FixtureEval<'_> {
-    fn eval_expr(&mut self, line: u32, expr: ExprId) -> Result<Option<PrimVal>, String> {
+    fn read_compound_lhs(&mut self, line: u32, name: &Name) -> Result<(LocalId, PrimVal), String> {
+        let fixture = self.fixture;
+        let id = self.method.local_id(name);
+        if self.unprinted_compounds.contains(&id) {
+            return Err(format!(
+                "{fixture}:{line}: unprinted compound mutation on `{}` overwritten by another compound op",
+                name.text
+            ));
+        }
+        self.unread_stores.remove(&id);
+        let prev = *self.values.get(&id).ok_or_else(|| {
+            format!(
+                "{fixture}:{line}: uninitialized compound target `{}`",
+                name.text
+            )
+        })?;
+        Ok((id, prev))
+    }
+
+    fn eval_compound_mutation(
+        &mut self,
+        mutation: CompoundMutation<'_>,
+    ) -> Result<(PrimVal, PrimVal), String> {
+        let CompoundMutation {
+            line,
+            name,
+            id,
+            prev,
+            op,
+            lhs_source,
+            left_target,
+            promoted,
+            target_ty,
+            rhs,
+            rhs_is_constant,
+            discarded,
+        } = mutation;
+        let fixture = self.fixture;
+        let lhs = prev.cast(left_target)?;
+        let res = eval_binop(op, lhs, rhs, promoted)?;
+        check_binop_sensitivity(
+            fixture,
+            line,
+            BinOpEval {
+                op,
+                lhs_source,
+                promoted,
+                lhs,
+                rhs,
+                res,
+            },
+        )?;
+        let stored = res.cast(target_ty)?;
+        if target_ty == PrimitiveType::Int
+            && matches!(op, BinOp::Add | BinOp::Sub)
+            && matches!(promoted, PrimitiveType::Float | PrimitiveType::Double)
+            && rhs_is_constant
+        {
+            let truncated =
+                eval_binop(op, prev, rhs.cast(PrimitiveType::Int)?, PrimitiveType::Int)?;
+            if stored.same_bits(truncated) {
+                return Err(format!(
+                    "{fixture}:{line}: int {op:?}= floating constant `{}` matches int-truncated rhs ({stored:?})",
+                    name.text
+                ));
+            }
+        }
+        if (op.is_shift() || matches!(op, BinOp::Rem | BinOp::Div)) && stored.is_zero() {
+            return Err(format!(
+                "{fixture}:{line}: narrowed compound {op:?}= collapsed `{}` to 0",
+                name.text
+            ));
+        }
+        if op == BinOp::UShr && target_ty != PrimitiveType::Char {
+            let signed_stored = eval_binop(BinOp::Shr, lhs, rhs, promoted)?.cast(target_ty)?;
+            if stored.same_bits(signed_stored) {
+                return Err(format!(
+                    "{fixture}:{line}: narrowed compound >>>= on `{}` matches >>= ({stored:?})",
+                    name.text
+                ));
+            }
+        }
+        if stored.same_bits(prev) {
+            if op == BinOp::Or
+                && matches!(prev, PrimVal::Bool(true))
+                && matches!(rhs, PrimVal::Bool(true))
+            {
+                self.allowed_bool_or_noops += 1;
+            } else {
+                return Err(format!(
+                    "{fixture}:{line}: idempotent compound `{}` {op:?}= {rhs:?} (stayed {prev:?})",
+                    name.text
+                ));
+            }
+        }
+        self.values.insert(id, stored);
+        self.unread_stores.insert(id);
+        if discarded {
+            self.unprinted_compounds.insert(id);
+        }
+        Ok((prev, stored))
+    }
+
+    fn mark_code_free_names_read(&mut self, expr: ExprId) {
+        match &self.unit.exprs[expr] {
+            ExprKind::Name(name) => {
+                let id = self.method.local_id(name);
+                self.unread_stores.remove(&id);
+                self.unprinted_compounds.remove(&id);
+            }
+            ExprKind::Paren(inner)
+            | ExprKind::Unary { expr: inner, .. }
+            | ExprKind::Cast { expr: inner, .. } => {
+                self.mark_code_free_names_read(*inner);
+            }
+            ExprKind::Binary { left, right, .. } | ExprKind::Compare { left, right, .. } => {
+                self.mark_code_free_names_read(*left);
+                self.mark_code_free_names_read(*right);
+            }
+            ExprKind::Logical { op, left, right } => {
+                self.mark_code_free_names_read(*left);
+                let short = matches!(op, LogOp::Or);
+                if self.analysis.boolean_flow(*left).code_free() != Some(short) {
+                    self.mark_code_free_names_read(*right);
+                }
+            }
+            ExprKind::Conditional {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                self.mark_code_free_names_read(*cond);
+                match self.analysis.boolean_flow(*cond).code_free() {
+                    Some(true) => self.mark_code_free_names_read(*then_expr),
+                    Some(false) => self.mark_code_free_names_read(*else_expr),
+                    None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn eval_expr(
+        &mut self,
+        line: u32,
+        expr: ExprId,
+        discarded: bool,
+    ) -> Result<Option<PrimVal>, String> {
         let fixture = self.fixture;
         match &self.unit.exprs[expr] {
             ExprKind::IntLit(v) => Ok(Some(PrimVal::Int(*v))),
@@ -383,48 +547,57 @@ impl FixtureEval<'_> {
             ExprKind::CharLit(v) => Ok(Some(PrimVal::Int(i32::from(*v)))),
             ExprKind::StringLit(_) => Ok(None),
             ExprKind::Name(name) => {
-                let slot = self.method.slot(name);
-                self.unread_stores.remove(&slot);
-                self.unprinted_compounds.remove(&slot);
-                self.values.get(&slot).copied().map(Some).ok_or_else(|| {
+                let id = self.method.local_id(name);
+                self.unread_stores.remove(&id);
+                self.unprinted_compounds.remove(&id);
+                self.values.get(&id).copied().map(Some).ok_or_else(|| {
                     format!("{fixture}:{line}: uninitialized read of `{}`", name.text)
                 })
             }
-            ExprKind::Paren(inner) => self.eval_expr(line, *inner),
-            ExprKind::Neg(inner) => {
-                let conv = self.analysis.operand_conversion(expr);
-                let Some(v) = self.eval_expr(line, *inner)? else {
-                    return Ok(None);
-                };
-                let v = v.cast(conv.target())?;
-                Ok(Some(match v {
-                    PrimVal::Int(n) => PrimVal::Int(n.wrapping_neg()),
-                    PrimVal::Long(n) => PrimVal::Long(n.wrapping_neg()),
-                    PrimVal::Float(n) => PrimVal::Float(-n),
-                    PrimVal::Double(n) => PrimVal::Double(-n),
-                    other => return Err(format!("{fixture}:{line}: invalid neg {other:?}")),
-                }))
-            }
-            ExprKind::BitNot(inner) => {
-                let conv = self.analysis.operand_conversion(expr);
-                let Some(v) = self.eval_expr(line, *inner)? else {
-                    return Ok(None);
-                };
-                let v = v.cast(conv.target())?;
-                Ok(Some(match v {
-                    PrimVal::Int(n) => PrimVal::Int(!n),
-                    PrimVal::Long(n) => PrimVal::Long(!n),
-                    other => return Err(format!("{fixture}:{line}: invalid bitnot {other:?}")),
-                }))
-            }
-            ExprKind::Not(inner) => {
-                let Some(PrimVal::Bool(b)) = self.eval_expr(line, *inner)? else {
-                    return Err(format!("{fixture}:{line}: invalid logical not operand"));
-                };
-                Ok(Some(PrimVal::Bool(!b)))
-            }
+            ExprKind::Paren(inner) => self.eval_expr(line, *inner, false),
+            ExprKind::Unary { op, expr: inner } => match op {
+                UnaryOp::Plus => {
+                    let conv = self.analysis.operand_conversion(expr);
+                    let Some(v) = self.eval_expr(line, *inner, false)? else {
+                        return Ok(None);
+                    };
+                    Ok(Some(v.cast(conv.target())?))
+                }
+                UnaryOp::Neg => {
+                    let conv = self.analysis.operand_conversion(expr);
+                    let Some(v) = self.eval_expr(line, *inner, false)? else {
+                        return Ok(None);
+                    };
+                    let v = v.cast(conv.target())?;
+                    Ok(Some(match v {
+                        PrimVal::Int(n) => PrimVal::Int(n.wrapping_neg()),
+                        PrimVal::Long(n) => PrimVal::Long(n.wrapping_neg()),
+                        PrimVal::Float(n) => PrimVal::Float(-n),
+                        PrimVal::Double(n) => PrimVal::Double(-n),
+                        other => return Err(format!("{fixture}:{line}: invalid neg {other:?}")),
+                    }))
+                }
+                UnaryOp::BitNot => {
+                    let conv = self.analysis.operand_conversion(expr);
+                    let Some(v) = self.eval_expr(line, *inner, false)? else {
+                        return Ok(None);
+                    };
+                    let v = v.cast(conv.target())?;
+                    Ok(Some(match v {
+                        PrimVal::Int(n) => PrimVal::Int(!n),
+                        PrimVal::Long(n) => PrimVal::Long(!n),
+                        other => return Err(format!("{fixture}:{line}: invalid bitnot {other:?}")),
+                    }))
+                }
+                UnaryOp::Not => {
+                    let Some(PrimVal::Bool(b)) = self.eval_expr(line, *inner, false)? else {
+                        return Err(format!("{fixture}:{line}: invalid logical not operand"));
+                    };
+                    Ok(Some(PrimVal::Bool(!b)))
+                }
+            },
             ExprKind::Cast { ty, expr: inner } => {
-                let Some(v) = self.eval_expr(line, *inner)? else {
+                let Some(v) = self.eval_expr(line, *inner, false)? else {
                     return Ok(None);
                 };
                 Ok(Some(v.cast(ty.primitive())?))
@@ -432,11 +605,11 @@ impl FixtureEval<'_> {
             ExprKind::Binary { op, left, right } => {
                 let facts = self.analysis.binary(expr);
                 let lhs = self
-                    .eval_expr(line, *left)?
+                    .eval_expr(line, *left, false)?
                     .ok_or_else(|| format!("{fixture}:{line}: missing binary lhs"))?
                     .cast(facts.left().target())?;
                 let rhs = self
-                    .eval_expr(line, *right)?
+                    .eval_expr(line, *right, false)?
                     .ok_or_else(|| format!("{fixture}:{line}: missing binary rhs"))?
                     .cast(facts.right().target())?;
                 let res = eval_binop(*op, lhs, rhs, facts.promoted_type())?;
@@ -457,17 +630,17 @@ impl FixtureEval<'_> {
             ExprKind::Compare { op, left, right } => {
                 let facts = self.analysis.binary(expr);
                 let lhs = self
-                    .eval_expr(line, *left)?
+                    .eval_expr(line, *left, false)?
                     .ok_or_else(|| format!("{fixture}:{line}: missing compare lhs"))?
                     .cast(facts.left().target())?;
                 let rhs = self
-                    .eval_expr(line, *right)?
+                    .eval_expr(line, *right, false)?
                     .ok_or_else(|| format!("{fixture}:{line}: missing compare rhs"))?
                     .cast(facts.right().target())?;
                 Ok(Some(PrimVal::Bool(eval_compare(*op, lhs, rhs)?)))
             }
             ExprKind::Logical { op, left, right } => {
-                let Some(PrimVal::Bool(lhs)) = self.eval_expr(line, *left)? else {
+                let Some(PrimVal::Bool(lhs)) = self.eval_expr(line, *left, false)? else {
                     return Err(format!("{fixture}:{line}: non-boolean logical lhs"));
                 };
                 let short_circuit = match op {
@@ -477,11 +650,119 @@ impl FixtureEval<'_> {
                 if short_circuit {
                     Ok(Some(PrimVal::Bool(lhs)))
                 } else {
-                    let Some(PrimVal::Bool(rhs)) = self.eval_expr(line, *right)? else {
+                    let Some(PrimVal::Bool(rhs)) = self.eval_expr(line, *right, false)? else {
                         return Err(format!("{fixture}:{line}: non-boolean logical rhs"));
                     };
                     Ok(Some(PrimVal::Bool(rhs)))
                 }
+            }
+            ExprKind::Conditional {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                let facts = self.analysis.conditional(expr);
+                let Some(PrimVal::Bool(taken)) = self.eval_expr(line, *cond, false)? else {
+                    return Err(format!("{fixture}:{line}: non-boolean conditional cond"));
+                };
+                let (arm, conv) = if taken {
+                    (*then_expr, facts.then_conv())
+                } else {
+                    (*else_expr, facts.else_conv())
+                };
+                let Some(val) = self.eval_expr(line, arm, false)? else {
+                    return Ok(None);
+                };
+                Ok(Some(val.cast(conv.target())?))
+            }
+            ExprKind::Assign { target, value } => {
+                let name =
+                    self.unit.exprs.unwrap_name(*target).ok_or_else(|| {
+                        format!("{fixture}:{line}: non-variable assignment target")
+                    })?;
+                let val = self
+                    .eval_expr(line, *value, false)?
+                    .ok_or_else(|| format!("{fixture}:{line}: non-primitive assignment value"))?
+                    .cast(self.method.ty(name))?;
+                let id = self.method.local_id(name);
+                if self.unread_stores.contains(&id) || self.unprinted_compounds.contains(&id) {
+                    return Err(format!(
+                        "{fixture}:{line}: unread store on `{}` overwritten before first read",
+                        name.text
+                    ));
+                }
+                if let Some(prev) = self.values.insert(id, val)
+                    && val.same_bits(prev)
+                {
+                    return Err(format!(
+                        "{fixture}:{line}: idempotent assignment to `{}` ({prev:?})",
+                        name.text
+                    ));
+                }
+                self.unread_stores.insert(id);
+                Ok(Some(val))
+            }
+            ExprKind::CompoundAssign { op, target, value } => {
+                let name = self
+                    .unit
+                    .exprs
+                    .unwrap_name(*target)
+                    .ok_or_else(|| format!("{fixture}:{line}: non-variable compound target"))?;
+                let facts = self.analysis.compound(expr);
+                let (id, prev) = self.read_compound_lhs(line, name)?;
+                let rhs = self
+                    .eval_expr(line, *value, false)?
+                    .ok_or_else(|| format!("{fixture}:{line}: non-primitive compound rhs"))?
+                    .cast(facts.right().target())?;
+                let (_, stored) = self.eval_compound_mutation(CompoundMutation {
+                    line,
+                    name,
+                    id,
+                    prev,
+                    op: *op,
+                    lhs_source: facts.left().source(),
+                    left_target: facts.left().target(),
+                    promoted: facts.promoted_type(),
+                    target_ty: facts.result().target(),
+                    rhs,
+                    rhs_is_constant: self.analysis.expr_constant(*value).is_some(),
+                    discarded,
+                })?;
+                Ok(Some(stored))
+            }
+            ExprKind::Update { op, form, target } => {
+                let name = self
+                    .unit
+                    .exprs
+                    .unwrap_name(*target)
+                    .ok_or_else(|| format!("{fixture}:{line}: non-variable update target"))?;
+                let narrow = self.analysis.operand_conversion(expr);
+                let promoted = narrow.source();
+                let target_ty = narrow.target();
+                let bin_op = match op {
+                    UpdateOp::Inc => BinOp::Add,
+                    UpdateOp::Dec => BinOp::Sub,
+                };
+                let (id, prev) = self.read_compound_lhs(line, name)?;
+                let rhs = PrimVal::Int(1).cast(promoted)?;
+                let (prev, stored) = self.eval_compound_mutation(CompoundMutation {
+                    line,
+                    name,
+                    id,
+                    prev,
+                    op: bin_op,
+                    lhs_source: target_ty,
+                    left_target: promoted,
+                    promoted,
+                    target_ty,
+                    rhs,
+                    rhs_is_constant: false,
+                    discarded,
+                })?;
+                Ok(Some(match form {
+                    UpdateForm::Prefix => stored,
+                    UpdateForm::Postfix => prev,
+                }))
             }
             other => Err(format!(
                 "{fixture}:{line}: unexpected expression in validator: {other:?}"
@@ -504,183 +785,106 @@ impl FixtureEval<'_> {
         }
     }
 
-    fn walk_stmts(&mut self, stmts: &[Stmt]) -> Result<(), String> {
+    fn walk_stmt(&mut self, stmt: &Stmt) -> Result<(), String> {
         let fixture = self.fixture;
-        for stmt in stmts {
-            match &stmt.kind {
-                StmtKind::LocalDecl { name, init, .. } => {
-                    if let Some(expr) = *init {
+        match &stmt.kind {
+            StmtKind::Empty => Ok(()),
+            StmtKind::Block(stmts) => self.walk_stmts(stmts),
+            StmtKind::LocalDecl { declarators, .. } => {
+                for decl in declarators {
+                    if let Some(expr) = decl.init {
                         let val = self
-                            .eval_expr(stmt.line, expr)?
+                            .eval_expr(decl.line, expr, false)?
                             .ok_or_else(|| {
-                                format!("{fixture}:{}: non-primitive local initializer", stmt.line)
+                                format!("{fixture}:{}: non-primitive local initializer", decl.line)
                             })?
-                            .cast(self.method.ty(name))?;
-                        let slot = self.method.slot(name);
-                        self.values.insert(slot, val);
-                        self.unread_stores.insert(slot);
+                            .cast(self.method.ty(&decl.name))?;
+                        let id = self.method.local_id(&decl.name);
+                        self.values.insert(id, val);
+                        self.unread_stores.insert(id);
                     }
                 }
-                StmtKind::Assign { name, value } => {
-                    let val = self
-                        .eval_expr(stmt.line, *value)?
-                        .ok_or_else(|| {
-                            format!("{fixture}:{}: non-primitive assignment value", stmt.line)
-                        })?
-                        .cast(self.method.ty(name))?;
-                    let slot = self.method.slot(name);
-                    if self.unread_stores.contains(&slot)
-                        || self.unprinted_compounds.contains(&slot)
-                    {
-                        return Err(format!(
-                            "{fixture}:{}: unread store on `{}` overwritten before first read",
-                            stmt.line, name.text
-                        ));
-                    }
-                    if let Some(prev) = self.values.insert(slot, val)
-                        && val.same_bits(prev)
-                    {
-                        return Err(format!(
-                            "{fixture}:{}: idempotent assignment to `{}` ({prev:?})",
-                            stmt.line, name.text
-                        ));
-                    }
-                    self.unread_stores.insert(slot);
-                }
-                StmtKind::CompoundAssign { name, op, value } => {
-                    let slot = self.method.slot(name);
-                    if self.unprinted_compounds.contains(&slot) {
-                        return Err(format!(
-                            "{fixture}:{}: unprinted compound mutation on `{}` overwritten by another compound op",
-                            stmt.line, name.text
-                        ));
-                    }
-                    self.unread_stores.remove(&slot);
-                    let prev = *self.values.get(&slot).ok_or_else(|| {
-                        format!(
-                            "{fixture}:{}: uninitialized compound target `{}`",
-                            stmt.line, name.text
-                        )
-                    })?;
-                    let facts = self.method.compound_assignment(stmt.span);
-                    let lhs = prev.cast(facts.left().target())?;
-                    let rhs = self
-                        .eval_expr(stmt.line, *value)?
-                        .ok_or_else(|| {
-                            format!("{fixture}:{}: non-primitive compound rhs", stmt.line)
-                        })?
-                        .cast(facts.right().target())?;
-                    let res = eval_binop(*op, lhs, rhs, facts.promoted_type())?;
-                    check_binop_sensitivity(
-                        fixture,
-                        stmt.line,
-                        BinOpEval {
-                            op: *op,
-                            lhs_source: facts.left().source(),
-                            promoted: facts.promoted_type(),
-                            lhs,
-                            rhs,
-                            res,
-                        },
-                    )?;
-                    let target_ty = facts.result().target();
-                    let stored = res.cast(target_ty)?;
-                    if (op.is_shift() || matches!(*op, BinOp::Rem | BinOp::Div)) && stored.is_zero()
-                    {
-                        return Err(format!(
-                            "{fixture}:{}: narrowed compound {op:?}= collapsed `{}` to 0",
-                            stmt.line, name.text
-                        ));
-                    }
-                    if *op == BinOp::UShr && target_ty != PrimitiveType::Char {
-                        let signed_stored =
-                            eval_binop(BinOp::Shr, lhs, rhs, facts.promoted_type())?
-                                .cast(target_ty)?;
-                        if stored.same_bits(signed_stored) {
-                            return Err(format!(
-                                "{fixture}:{}: narrowed compound >>>= on `{}` matches >>= ({stored:?})",
-                                stmt.line, name.text
-                            ));
-                        }
-                    }
-                    if stored.same_bits(prev) {
-                        if *op == BinOp::Or
-                            && matches!(prev, PrimVal::Bool(true))
-                            && matches!(rhs, PrimVal::Bool(true))
-                        {
-                            self.allowed_bool_or_noops += 1;
-                        } else {
-                            return Err(format!(
-                                "{fixture}:{}: idempotent compound `{}` {op:?}= {rhs:?} (stayed {prev:?})",
-                                stmt.line, name.text
-                            ));
-                        }
-                    }
-                    self.values.insert(slot, stored);
-                    self.unread_stores.insert(slot);
-                    self.unprinted_compounds.insert(slot);
-                }
-                StmtKind::Expr(call_id) => {
+                Ok(())
+            }
+            StmtKind::Expr(expr_id) => match &self.unit.exprs[*expr_id] {
+                ExprKind::Call { args, .. } => {
                     if self.forbid_char_println
-                        && self.analysis.call(*call_id).invocation().descriptor() == "(C)V"
+                        && self.analysis.call(*expr_id).invocation().descriptor() == "(C)V"
                     {
                         return Err(format!(
                             "{fixture}:{}: PrintStream.println(char) masks missing i2c narrowing",
                             stmt.line
                         ));
                     }
-                    let ExprKind::Call { args, .. } = &self.unit.exprs[*call_id] else {
-                        return Err(format!(
-                            "{fixture}:{}: non-call statement expression",
-                            stmt.line
-                        ));
-                    };
                     for arg in args.iter() {
-                        let _ = self.eval_expr(stmt.line, arg)?;
+                        let _ = self.eval_expr(stmt.line, arg, false)?;
                     }
+                    Ok(())
                 }
-                StmtKind::If {
-                    cond,
-                    then_branch,
-                    else_branch,
-                } => {
-                    let take_then = match self.analysis.boolean_flow(*cond) {
-                        sema::BooleanFlow::CodeFree(value) => value,
-                        sema::BooleanFlow::Always(expected) => {
-                            let Some(PrimVal::Bool(actual)) = self.eval_expr(stmt.line, *cond)?
-                            else {
-                                return Err(format!(
-                                    "{fixture}:{}: non-boolean Always condition",
-                                    stmt.line
-                                ));
-                            };
-                            if actual != expected {
-                                return Err(format!(
-                                    "{fixture}:{}: Always({expected}) condition evaluated to {actual}",
-                                    stmt.line
-                                ));
-                            }
-                            expected
-                        }
-                        sema::BooleanFlow::Dynamic => {
-                            let Some(PrimVal::Bool(actual)) = self.eval_expr(stmt.line, *cond)?
-                            else {
-                                return Err(format!(
-                                    "{fixture}:{}: non-boolean if condition",
-                                    stmt.line
-                                ));
-                            };
-                            self.record_branch_polarity(*cond, actual);
-                            actual
-                        }
-                    };
-                    if take_then {
-                        self.walk_stmts(&then_branch.stmts)?;
-                    } else if let Some(arm) = else_branch {
-                        self.walk_stmts(&arm.stmts)?;
+                ExprKind::Assign { .. }
+                | ExprKind::CompoundAssign { .. }
+                | ExprKind::Update { .. } => {
+                    let _ = self.eval_expr(stmt.line, *expr_id, true)?;
+                    Ok(())
+                }
+                other => Err(format!(
+                    "{fixture}:{}: unexpected statement expression: {other:?}",
+                    stmt.line
+                )),
+            },
+            StmtKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                let take_then = match self.analysis.boolean_flow(*cond) {
+                    sema::BooleanFlow::CodeFree(value) => {
+                        self.mark_code_free_names_read(*cond);
+                        value
                     }
+                    sema::BooleanFlow::Always(expected) => {
+                        let Some(PrimVal::Bool(actual)) =
+                            self.eval_expr(stmt.line, *cond, false)?
+                        else {
+                            return Err(format!(
+                                "{fixture}:{}: non-boolean Always condition",
+                                stmt.line
+                            ));
+                        };
+                        if actual != expected {
+                            return Err(format!(
+                                "{fixture}:{}: Always({expected}) condition evaluated to {actual}",
+                                stmt.line
+                            ));
+                        }
+                        expected
+                    }
+                    sema::BooleanFlow::Dynamic => {
+                        let Some(PrimVal::Bool(actual)) =
+                            self.eval_expr(stmt.line, *cond, false)?
+                        else {
+                            return Err(format!(
+                                "{fixture}:{}: non-boolean if condition",
+                                stmt.line
+                            ));
+                        };
+                        self.record_branch_polarity(*cond, actual);
+                        actual
+                    }
+                };
+                if take_then {
+                    self.walk_stmt(then_branch)?;
+                } else if let Some(arm) = else_branch {
+                    self.walk_stmt(arm)?;
                 }
+                Ok(())
             }
+        }
+    }
+
+    fn walk_stmts(&mut self, stmts: &[Stmt]) -> Result<(), String> {
+        for stmt in stmts {
+            self.walk_stmt(stmt)?;
         }
         Ok(())
     }
@@ -758,7 +962,8 @@ fn matrix_and_hardened_fixtures_are_mutation_sensitive_and_free_of_dead_stores()
         ("compound-assign/CompoundAddSubMulMatrix.java", true),
         ("compound-assign/CompoundDivRemMatrix.java", true),
         ("compound-assign/CompoundBitShiftMatrix.java", true),
-        // Straight-line and branch fixtures
+        // Straight-line and branch fixtures (excluding MinDeltaCompound.java, which
+        // exercises `x - Integer.MIN_VALUE == x + Integer.MIN_VALUE` and `byte` 0 wrap-around).
         ("compound-assign/RtCmp3.java", true),
         ("compound-assign/RtCmp4.java", true),
         ("compound-assign/RtCmp5.java", true),
@@ -788,6 +993,10 @@ fn matrix_and_hardened_fixtures_are_mutation_sensitive_and_free_of_dead_stores()
         ("branches/NestedThenElse.java", true),
         ("branches/WideCompare.java", true),
         ("branches/ZeroCompare.java", true),
+        ("scopes/BlockScopingAndSlots.java", true),
+        ("scopes/FinalLocalsAndConstants.java", false),
+        ("operators/ConditionalExpr.java", false),
+        ("operators/ExprAssignIncUnaryPlus.java", true),
     ];
 
     let mut allowed_bool_or_noops = 0usize;
@@ -870,10 +1079,83 @@ fn fixture_mutation_validator_rejects_degenerate_operands_and_dead_stores() {
             "int x = 10; int d = 20; if ((x / d == 0) || true) { System.out.println(1); }",
             "zero-truncating division",
         ),
+        (
+            "compound-lhs-before-rhs-zero-div",
+            "int x = 10; System.out.println(x); int r = (x /= (x = 20)); System.out.println(r + x);",
+            "zero-truncating division",
+        ),
+        (
+            "compound-self-reading-chain",
+            "int x = 1; x += 2; x += x; System.out.println(x);",
+            "unprinted compound mutation",
+        ),
+        (
+            "statement-wide-update-chain",
+            "int w = 50; w++; ++w; w--; --w; System.out.println(w);",
+            "unprinted compound mutation",
+        ),
+        (
+            "idempotent-bool-and-assign",
+            "boolean flag = true; int fx; if (flag &= (fx = 1) > 0) { System.out.println(fx); } System.out.println(flag);",
+            "idempotent compound",
+        ),
+        (
+            "int-float-const-compound-truncation-insensitive",
+            "int ix = 1; int rix = 10 + (ix += 2.5f); System.out.println(rix); System.out.println(ix);",
+            "matches int-truncated rhs",
+        ),
+        (
+            "conditional-taken-arm-zero-div",
+            "boolean c = true; int x = 10, d = 20; System.out.println(c ? x / d : 1);",
+            "zero-truncating division",
+        ),
+        (
+            "value-postfix-zero-absorption",
+            "int x = 0; System.out.println(10 + (x++)); System.out.println(x);",
+            "right-operand additive absorption",
+        ),
+        (
+            "code-free-conditional-untaken-name-stays-unread",
+            "final boolean D = true; int x; if (true ? true : D) { x = 7; } System.out.println(x);",
+            "unread local stores at method exit",
+        ),
     ] {
         let err = validate_fixture(label, &wrap(body), true)
             .err()
             .unwrap_or_else(|| panic!("{label} unexpectedly passed"));
         assert!(err.contains(expected), "{label}: got {err}");
+    }
+
+    // Positive validator checks: JLS 15.26.2 LHS-before-RHS evaluation order, value-position
+    // compound chains, sibling-scope LocalId reuse, CodeFree constant-variable reads,
+    // conditional untaken-arm skipping, and value-position prefix update.
+    for (label, body) in [
+        (
+            "compound-lhs-before-rhs-valid",
+            "byte b = 120; int r = (b += (b = 10)); System.out.println(r + b);",
+        ),
+        (
+            "value-position-compound-chain",
+            "int x = 10; System.out.println(x += 5); System.out.println(x -= 2); System.out.println(x);",
+        ),
+        (
+            "sibling-scope-local-id-reuse",
+            "{ int v = 1; System.out.println(+v); } { long v = 2L; System.out.println(v); }",
+        ),
+        (
+            "code-free-constant-if-read",
+            "final boolean F = true; int x; if (F) { x = 7; } System.out.println(x);",
+        ),
+        (
+            "code-free-conditional-taken-names-read",
+            "final boolean F = true, T = true; int x; if (F ? T : false) { x = 7; } System.out.println(x);",
+        ),
+        (
+            "conditional-untaken-div-zero-and-prefix-update",
+            "boolean c = true; int x = 0; System.out.println(c ? 10 + (++x) : 1 / 0); System.out.println(x);",
+        ),
+    ] {
+        validate_fixture(label, &wrap(body), true)
+            .unwrap_or_else(|err| panic!("{label} unexpectedly failed: {err}"));
     }
 }

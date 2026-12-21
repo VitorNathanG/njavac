@@ -151,7 +151,8 @@ impl Lexer<'_> {
     }
 
     /// Scan a numeric literal (integer or floating point) and resolve it to a
-    /// typed value token.
+    /// typed value token, except decimal minimum-magnitude literals which return
+    /// `IntMinMag` or `LongMinMag` for unary `-` folding in the parser.
     pub(super) fn number(&mut self) -> CompileResult<TokenKind> {
         let start = self.pos;
         // Hex / binary integer prefixes: 0x.. / 0b.. (never floating in the subset).
@@ -239,9 +240,12 @@ impl Lexer<'_> {
         match self.peek() {
             Some(b'L' | b'l') => {
                 self.bump();
-                let radix = if is_octal(&text) { 8 } else { 10 };
-                return long_from_str(&text, radix)
-                    .map(TokenKind::LongLit)
+                let parsed = if is_octal(&text) {
+                    long_from_str(&text, 8).map(TokenKind::LongLit)
+                } else {
+                    decimal_long_from_str(&text)
+                };
+                return parsed
                     .map_err(|message| Diagnostic::lexical(Span::new(start, self.pos), message));
             }
             Some(b'f' | b'F') => {
@@ -267,8 +271,7 @@ impl Lexer<'_> {
                 .map(TokenKind::IntLit)
                 .map_err(|message| Diagnostic::lexical(Span::new(start, self.pos), message))
         } else {
-            int_from_str(&text, 10)
-                .map(TokenKind::IntLit)
+            decimal_int_from_str(&text)
                 .map_err(|message| Diagnostic::lexical(Span::new(start, self.pos), message))
         }
     }
@@ -278,6 +281,36 @@ impl Lexer<'_> {
 /// greater than one, e.g. "010"). A bare "0" is decimal zero.
 fn is_octal(text: &str) -> bool {
     text.len() > 1 && text.starts_with('0')
+}
+
+/// Parse a decimal `int` literal's digit text (underscores already stripped).
+/// `2147483648` yields `TokenKind::IntMinMag` so only unary `-` can fold it.
+fn decimal_int_from_str(digits: &str) -> Result<TokenKind, String> {
+    let value = digits
+        .parse::<u32>()
+        .map_err(|_| "integer number too large".to_string())?;
+    if value <= i32::MAX as u32 {
+        Ok(TokenKind::IntLit(value as i32))
+    } else if value == (i32::MAX as u32) + 1 {
+        Ok(TokenKind::IntMinMag)
+    } else {
+        Err("integer number too large".to_string())
+    }
+}
+
+/// Parse a decimal `long` literal's digit text (underscores already stripped).
+/// `9223372036854775808` yields `TokenKind::LongMinMag` so only unary `-` can fold it.
+fn decimal_long_from_str(digits: &str) -> Result<TokenKind, String> {
+    let value = digits
+        .parse::<u64>()
+        .map_err(|_| "long number too large".to_string())?;
+    if value <= i64::MAX as u64 {
+        Ok(TokenKind::LongLit(value as i64))
+    } else if value == (i64::MAX as u64) + 1 {
+        Ok(TokenKind::LongMinMag)
+    } else {
+        Err("long number too large".to_string())
+    }
 }
 
 /// Parse an integer literal's digit text (underscores already stripped) in the

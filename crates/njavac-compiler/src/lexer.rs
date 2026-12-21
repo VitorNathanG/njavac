@@ -6,8 +6,9 @@
 //!
 //! Supported numeric literals are scanned here: decimal/hex/octal/binary integers
 //! (with `_` separators and an optional `L` suffix) and floating-point literals
-//! (fraction, exponent, `f`/`d` suffix). Each is resolved to its typed value;
-//! the source radix/form leaves no trace in the token stream.
+//! (fraction, exponent, `f`/`d` suffix). Each resolves to its typed value except
+//! decimal minimum-magnitude literals (`IntMinMag`/`LongMinMag`), which remain
+//! distinct so the parser accepts them only as the immediate operand of unary `-`.
 //! Character literals decode escapes (including octal and `\uXXXX`) to a UTF-16
 //! code unit. Source is assumed ASCII outside of literal escapes.
 
@@ -61,9 +62,7 @@ impl<'a> Lexer<'a> {
     }
 
     fn run(mut self) -> CompileResult<Vec<Token>> {
-        // Presize: on this subset there is roughly one token per ~3 source bytes,
-        // so this avoids the token vec reallocating as it grows (the lexer was the
-        // top self-time function and RawVec::grow_one the top allocator path).
+        // Presize at roughly one token per 3 source bytes to avoid repeated Vec reallocations.
         let mut tokens = Vec::with_capacity(self.bytes.len() / 3 + 8);
         loop {
             self.skip_trivia()?;
@@ -174,6 +173,7 @@ impl<'a> Lexer<'a> {
             "false" => TokenKind::False,
             "if" => TokenKind::If,
             "else" => TokenKind::Else,
+            "final" => TokenKind::Final,
             _ => TokenKind::Ident(text.to_string()),
         }
     }

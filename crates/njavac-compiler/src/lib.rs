@@ -228,27 +228,91 @@ mod tests {
             );
         }
 
-        // Non-constant boolean casts collapse when-true/when-false DA per JLS 25 16.1.7 / 16.1.10.
-        for body in [
-            "boolean r = true; boolean v; if ((boolean) (r && false) && v) {}",
-            "boolean r = false; boolean v; if ((boolean) (r || true) || v) {}",
-            "boolean r = false; int x; if ((boolean) (r && false)) {} else { x = 1; } System.out.println(x);",
-            "boolean r = false; int x; if (!((boolean) (r && false))) { x = 1; } System.out.println(x);",
-            "boolean r = false; int x; if ((boolean) (r || true)) { x = 1; } System.out.println(x);",
-            "boolean r = false; int x; if ((boolean) (true || r)) { x = 1; } System.out.println(x);",
-            "boolean r = false; int x; if ((boolean) (false && r)) {} else { x = 1; } System.out.println(x);",
-            "boolean r = false; int x; if ((boolean) (boolean) (true || r)) { x = 1; } System.out.println(x);",
-            "int x; if ((boolean) (1 / 0 == 0 && false)) {} else { x = 1; } System.out.println(x);",
+        // Non-constant boolean casts collapse when-true/when-false DA and DU per
+        // JLS 25 16.1.7 / 16.1.10. Pair each wrapped case with its unwrapped control
+        // so removing the cast compiles cleanly and failure proves cast collapse.
+        for (unwrapped_ok, wrapped_err, expected_msg) in [
+            (
+                "boolean r = true; boolean v; if ((r && false) && v) {}",
+                "boolean r = true; boolean v; if ((boolean) (r && false) && v) {}",
+                "might not have been initialized",
+            ),
+            (
+                "boolean r = false; boolean v; if ((r || true) || v) {}",
+                "boolean r = false; boolean v; if ((boolean) (r || true) || v) {}",
+                "might not have been initialized",
+            ),
+            (
+                "boolean r = false; int x; if (r && false) {} else { x = 1; } System.out.println(x);",
+                "boolean r = false; int x; if ((boolean) (r && false)) {} else { x = 1; } System.out.println(x);",
+                "might not have been initialized",
+            ),
+            (
+                "boolean r = false; int x; if (!(r && false)) { x = 1; } System.out.println(x);",
+                "boolean r = false; int x; if (!((boolean) (r && false))) { x = 1; } System.out.println(x);",
+                "might not have been initialized",
+            ),
+            (
+                "boolean r = false; int x; if (r || true) { x = 1; } System.out.println(x);",
+                "boolean r = false; int x; if ((boolean) (r || true)) { x = 1; } System.out.println(x);",
+                "might not have been initialized",
+            ),
+            (
+                "boolean r = false; int x; if (true || r) { x = 1; } System.out.println(x);",
+                "boolean r = false; int x; if ((boolean) (true || r)) { x = 1; } System.out.println(x);",
+                "might not have been initialized",
+            ),
+            (
+                "boolean r = false; int x; if (false && r) {} else { x = 1; } System.out.println(x);",
+                "boolean r = false; int x; if ((boolean) (false && r)) {} else { x = 1; } System.out.println(x);",
+                "might not have been initialized",
+            ),
+            (
+                "boolean r = false; int x; if (true || r) { x = 1; } System.out.println(x);",
+                "boolean r = false; int x; if ((boolean) (boolean) (true || r)) { x = 1; } System.out.println(x);",
+                "might not have been initialized",
+            ),
+            (
+                "int x; if (1 / 0 == 0 && false) {} else { x = 1; } System.out.println(x);",
+                "int x; if ((boolean) (1 / 0 == 0 && false)) {} else { x = 1; } System.out.println(x);",
+                "might not have been initialized",
+            ),
+            (
+                "boolean r = true; final int x; x = 1; if (r && false) { x = 2; }",
+                "boolean r = true; final int x; x = 1; if ((boolean) (r && false)) { x = 2; }",
+                "might already have been assigned",
+            ),
+            (
+                "boolean c = true; int x; if (c && (x = 1) > 0) { System.out.println(x); }",
+                "boolean c = true; int x; if ((boolean) (c && (x = 1) > 0)) { System.out.println(x); }",
+                "might not have been initialized",
+            ),
+            (
+                "boolean c = true; int x; if (c || (x = 1) < 0) {} else { System.out.println(x); }",
+                "boolean c = true; int x; if ((boolean) (c || (x = 1) < 0)) {} else { System.out.println(x); }",
+                "might not have been initialized",
+            ),
+            (
+                "boolean c = true; final int x; if (c && ((x = 1) > 0 || true)) {} else { x = 2; }",
+                "boolean c = true; final int x; if ((boolean) (c && ((x = 1) > 0 || true))) {} else { x = 2; }",
+                "might already have been assigned",
+            ),
+            (
+                "boolean r = true; int x; int y = (r && false) ? x : 1;",
+                "boolean r = true; int x; int y = (boolean) (r && false) ? x : 1;",
+                "might not have been initialized",
+            ),
+            (
+                "boolean r = true; final int x; x = 1; int y = (r && false) ? (x = 2) : 0;",
+                "boolean r = true; final int x; x = 1; int y = (boolean) (r && false) ? (x = 2) : 0;",
+                "might already have been assigned",
+            ),
         ] {
-            let err = compile(&wrap(body), "X.java").expect_err(&format!(
-                "accepted invalid non-constant cast DA case: {body}"
-            ));
-            assert_eq!(err.code, DiagnosticCode::SemanticError, "{body}");
             assert!(
-                err.message.contains("might not have been initialized"),
-                "{body}: unexpected message {:?}",
-                err.message
+                compile(&wrap(unwrapped_ok), "X.java").is_ok(),
+                "unwrapped control failed to compile: {unwrapped_ok}"
             );
+            assert_semantic_with_msg(&wrap(wrapped_err), expected_msg);
         }
     }
 
@@ -578,10 +642,11 @@ mod tests {
         Other(u8),
     }
 
-    fn decode_instructions(code: &[u8]) -> Vec<DecodedInsn> {
+    fn decode_instructions_with_pc(code: &[u8]) -> Vec<(u16, DecodedInsn)> {
         let mut out = Vec::new();
         let mut pc = 0usize;
         while pc < code.len() {
+            let insn_pc = u16::try_from(pc).expect("test bytecode fits in u16");
             let op = code[pc];
             let insn = match op {
                 0x12 => {
@@ -632,10 +697,17 @@ mod tests {
                 }
                 other => panic!("unexpected opcode 0x{other:02x} at pc {pc}"),
             };
-            out.push(insn);
+            out.push((insn_pc, insn));
         }
         assert_eq!(pc, code.len());
         out
+    }
+
+    fn decode_instructions(code: &[u8]) -> Vec<DecodedInsn> {
+        decode_instructions_with_pc(code)
+            .into_iter()
+            .map(|(_, insn)| insn)
+            .collect()
     }
 
     pub(crate) fn read_fixture(rel: &str) -> String {
@@ -787,11 +859,13 @@ mod tests {
             "int x = 1 + ;",
             "if (true {}",
             "String s = \"a\";",
+            "?",
+            ":",
         ] {
             assert_code(&wrap_main(body), DiagnosticCode::ParseError);
         }
 
-        // NJP1001 (UnsupportedSyntax): all 11 unsupported statement keywords free of :, ?, @ plus standalone @, ?, :
+        // NJP1001 (UnsupportedSyntax): unsupported statement keywords, labeled statements, and `@`.
         for body in [
             "while (true) {}",
             "for (;;) {}",
@@ -804,9 +878,10 @@ mod tests {
             "assert true;",
             "break;",
             "continue;",
+            "label: ;",
+            "label: if (true) {}",
+            "if (true) label: ;",
             "@",
-            "?",
-            ":",
         ] {
             assert_code(&wrap_main(body), DiagnosticCode::UnsupportedSyntax);
         }
@@ -823,7 +898,6 @@ mod tests {
             assert_code(whole, DiagnosticCode::UnsupportedSemantic);
         }
         for body in [
-            "if (true) { int v0 = 1; }",
             "System.out.print(1);",
             "System.out.println();",
             "System.out.println(1, 2);",
@@ -831,6 +905,10 @@ mod tests {
             "System.out.println(\"a\" + \"b\");",
             "System.out.println(\"a\" + 1);",
             "System.out.println(\"a\" == \"b\");",
+            "boolean c = true; System.out.println(c ? \"a\" : \"b\");",
+            "boolean c = true; System.out.println(c ? \"a\" : 1);",
+            "boolean c = true; System.out.println(c ? true : 1);",
+            "args = args;",
         ] {
             assert_code(&wrap_main(body), DiagnosticCode::UnsupportedSemantic);
         }
@@ -854,6 +932,10 @@ mod tests {
             "boolean b = true; b++;",
             "boolean b = true; b += true;",
             "double d = 1.0; d &= 1;",
+            "args = 1;",
+            "args += args;",
+            "args += 1;",
+            "args++;",
             "int i = 1.0;",
             "int x = 1; byte b = x;",
             "short s = 1; byte b = s;",
@@ -1148,5 +1230,288 @@ mod tests {
         assert!(decoded.main_lines.is_none());
         assert!(decoded.init_lines.is_none());
         assert!(!decoded.pool.contains_utf8(b"LineNumberTable"));
+    }
+
+    fn assert_semantic_with_msg(source: &str, needle: &str) {
+        let err = compile(source, "Negative.java").expect_err(&format!(
+            "expected NJS0001 containing {needle:?} for: {source}"
+        ));
+        assert_eq!(
+            err.code,
+            DiagnosticCode::SemanticError,
+            "wrong code for {source}: {:?}: {}",
+            err.code,
+            err.message
+        );
+        assert!(
+            err.message.contains(needle),
+            "expected message containing {needle:?} for {source}, got {:?}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn jls_3_10_1_decimal_min_magnitude_bounds_reject_non_negated_forms() {
+        for body in [
+            "int x = 2147483648;",
+            "int x = 2_147_483_648;",
+            "int x = +2147483648;",
+            "int x = -(2147483648);",
+            "int x = -+2147483648;",
+            "int x = 1 - 2147483648;",
+            "int x = -2147483648++;",
+            "int x = -2147483648--;",
+            "long x = 9223372036854775808L;",
+            "long x = +9223372036854775808L;",
+            "long x = -(9223372036854775808L);",
+            "long x = 1L - 9223372036854775808L;",
+            "long x = -9223372036854775808L++;",
+            "long x = -9223372036854775808L--;",
+            "int x = 2147483649;",
+            "int x = -2147483649;",
+            "long x = 9223372036854775809L;",
+            "long x = -9223372036854775809L;",
+        ] {
+            assert_code(&wrap_main(body), DiagnosticCode::LexicalError);
+        }
+        assert_code(
+            "public class 2147483648 { public static void main(String[] args) {} }",
+            DiagnosticCode::ParseError,
+        );
+    }
+
+    #[test]
+    fn blocks_scoping_and_final_syntax_boundaries_return_expected_codes() {
+        for whole in [
+            "public class final { public static void main(String[] args) {} }",
+            "public final class X { public static void main(String[] args) {} }",
+            "public class X { public static final void main(String[] args) {} }",
+            "public class X { public static void main(final final String[] args) {} }",
+        ] {
+            assert_code(whole, DiagnosticCode::ParseError);
+        }
+        for body in [
+            "if (true) final int x = 1;",
+            "if (true) {} else int x = 1;",
+            "final final int x = 1;",
+            "int final = 1;",
+            "final String s = \"a\";",
+            "Foo::bar;",
+        ] {
+            assert_code(&wrap_main(body), DiagnosticCode::ParseError);
+        }
+        for body in [
+            "int x = 1; { int x = 2; }",
+            "{ int x = 1; } System.out.println(x);",
+        ] {
+            assert_code(&wrap_main(body), DiagnosticCode::SemanticError);
+        }
+    }
+
+    #[test]
+    fn conditional_void_and_precedence_negatives_bypass_statement_masking() {
+        for (body, needle) in [
+            ("System.out.println(1 ? \"a\" : \"b\");", "boolean"),
+            ("System.out.println(1 && args);", "boolean"),
+            ("true ? 1 : 2;", "statement expression"),
+            ("(System.out.println(1));", "statement expression"),
+            ("System.out.println((System.out.println(1)));", "void"),
+            ("System.out.println(System.out.println(1));", "void"),
+            ("System.out.println(System.out.println(1) + args);", "void"),
+            ("System.out.println(\"a\" + System.out.println(1));", "void"),
+            (
+                "System.out.println(\"a\" == System.out.println(1));",
+                "void",
+            ),
+            (
+                "boolean c = true; System.out.println(c ? System.out.println(1) : args);",
+                "void",
+            ),
+            (
+                "boolean c = true; System.out.println(c ? \"a\" : System.out.println(1));",
+                "void",
+            ),
+            ("System.out.println(+true);", "numeric"),
+            ("System.out.println(+\"a\");", "numeric"),
+            (
+                "boolean c = true; int a = 0, b = 0; int r = c ? a = 1 : b = 2;",
+                "left-hand side",
+            ),
+        ] {
+            assert_semantic_with_msg(&wrap_main(body), needle);
+        }
+
+        for body in [
+            "int x = 2; byte b = true ? 1 : x;",
+            "boolean c = true; byte b = c ? 1 : 2;",
+            "byte b = true ? 1 : (1 / 0);",
+            "boolean c = true; byte b0 = 1; byte b = c ? b0 : 128;",
+            "boolean c = true; byte b0 = 1; byte b = c ? b0 : (short) 1;",
+            "boolean c = true; byte b0 = 1; byte b = c ? b0 : 'A';",
+            "boolean c = true; char ch = 'A'; char r = c ? ch : (byte) 65;",
+            "boolean c = true; char ch = 'A'; char r = c ? (byte) 65 : ch;",
+            "byte b0 = 1; byte b = +b0;",
+            "final int Z = 1 / 0; byte b = true ? 1 : Z;",
+        ] {
+            assert_code(&wrap_main(body), DiagnosticCode::SemanticError);
+        }
+        assert_semantic_with_msg(
+            &wrap_main("final int D = true ? 1 : D; byte b = D;"),
+            "cannot assign",
+        );
+    }
+
+    #[test]
+    fn compound_constant_boolean_non_constant_merges_and_final_dadu_negatives() {
+        // Compound constant-boolean DA/DU leakage (including unevaluated integral division by zero).
+        for body in [
+            "int x; if (false && (1 == 1)) {} else { System.out.println(x); }",
+            "int x; if (true || (1 == 1)) { System.out.println(x); }",
+            "int x; if (true ? true : false) { System.out.println(x); }",
+            "int x; if (true ? false : true) {} else { System.out.println(x); }",
+            "int x; boolean b = false && true; System.out.println(x);",
+            "final int x; x = 1; boolean b = true || false; x = 2;",
+            "int x; if (false && 1 / 0 == 0) {} else { System.out.println(x); }",
+            "int x; if (true || 1 / 0 == 0) { System.out.println(x); }",
+            "int x; if (true ? true : 1 / 0 == 0) { System.out.println(x); }",
+        ] {
+            assert_code(&wrap_main(body), DiagnosticCode::SemanticError);
+        }
+
+        // Non-constant boolean merges, expression targets, dead-branch DA/DU, and final DU.
+        for body in [
+            "1 = 2;",
+            "int x = 1; (x + 1) = 2;",
+            "int x = 1; (x + 1)++;",
+            "1++;",
+            "int x = 1; (x++)++;",
+            "int x = 1; (x = 1);",
+            "int x = 1; (x++);",
+            "int x; int y = x + (x = 2);",
+            "int x; x += (x = 1);",
+            "boolean c = true; int x; if (c && (x = 1) > 0) {} else { System.out.println(x); }",
+            "boolean c = true; int x; if (c || (x = 1) > 0) { System.out.println(x); }",
+            "boolean c = true; int x; boolean b = c && (x = 1) > 0; System.out.println(x);",
+            "boolean c = true; int x; if (c ? (x = 1) == 1 : false) {} else { System.out.println(x); }",
+            "if (false) { int v; System.out.println(v); }",
+            "if (false) { int x = x; }",
+            "if (false) { final int y; y++; }",
+            "if (false) { final int x; x = 1; x = 2; }",
+            "final int x = 1; x = 2;",
+            "final int x = 1; x += 1;",
+            "final int x = 1; if (false) { x = 2; }",
+            "final int x = 1; if (false) { x += 1; }",
+            "final int x = 1; if (false) { x++; }",
+            "final int a = (a = 1);",
+            "final int a = false ? (a = 1) : 2;",
+            "final int x; x = 1; x = 2;",
+            "boolean c = true; final int x; if (c) { x = 1; } x = 2;",
+            "final int a = 1, b; b = 2; b = 3;",
+            "final int x; x = (x = 1);",
+            "final int x; if (false) { x = (x = 1); }",
+            "final int x; if (false) { x += (x = 1); }",
+            "final int x; if (false) { x = 1; } x = 2;",
+            "final int x; if (false) { x = 1; x = 2; }",
+            "final int x; if (false) { x++; x++; }",
+            "final int x; if (false) { x += 1; x += 1; }",
+            "final int x; if (false && (x = 1) == 1) {} x = 2;",
+            "final int x; if (true || (x = 1) == 1) {} x = 2;",
+            "final int x; int y = true ? 1 : (x = 2); x = 3;",
+            "final int x; boolean b = true ? true : (x = 1) == 1; x = 2;",
+            "final int x; x = 1; x += 1;",
+            "final int x; x = 1; x++;",
+            "int x; x++;",
+            "final int x; x = 10; byte b = x;",
+            "int r = 10; final int x = r; byte b = x;",
+        ] {
+            assert_code(&wrap_main(body), DiagnosticCode::SemanticError);
+        }
+
+        // Reassigning final formal parameter (live and dead branches).
+        for body in ["args = args;", "if (false) { args = args; }"] {
+            let src = format!(
+                "public class Negative {{ public static void main(final String[] args) {{ {body} }} }}"
+            );
+            assert_code(&src, DiagnosticCode::SemanticError);
+        }
+    }
+
+    #[test]
+    fn line_number_table_tracks_declarators_and_omits_code_free_leaks_before_goto() {
+        // Each zero-code statement (`;`, `{}`, standalone `int r;`, trailing
+        // uninitialized declarator `q`, and folded empty `if`) sits immediately
+        // before `emit_goto(end_label)` at the end of a dynamic `if`/`else` `then`
+        // arm so any leaked `mark_line` attaches to `GOTO` instead of being clobbered.
+        let src = "\
+public class Lines {
+    public static void main(String[] args) {
+        boolean c = true;
+        int x = 0;
+        if (c) {
+            x = 1;
+            ;
+        } else {
+            x = 2;
+        }
+        if (c) {
+            x = 3;
+            {}
+        } else {
+            x = 4;
+        }
+        if (c) {
+            x = 5;
+            int r;
+        } else {
+            x = 6;
+        }
+        if (c) {
+            int p = 1,
+                q;
+        } else {
+            x = 7;
+        }
+        if (c) {
+            x = 8;
+            if (true ? true : false) {}
+        } else {
+            x = 9;
+        }
+        int
+            a = 1,
+            b,
+            c2 = 2;
+        int d = true ? 1 : 2;
+        if (true ? true : false) {
+            x = a + c2 + d;
+        }
+    }
+}
+";
+        let bytes = compile(src, "Lines.java").expect("Lines compiles");
+        let decoded = decode_class(&bytes);
+        let lines = decoded.main_lines.expect("expected LineNumberTable");
+        let recorded_lines: Vec<u16> = lines.iter().map(|&(_, line)| line).collect();
+        // Verify exact lines (no line 7 `;`, no line 13 `{}`, no line 19 `int r;`,
+        // no line 25 `q;`, no line 31 folded empty `if`, no line 35 `int` keyword,
+        // no line 37 `b,`, no line 40 folded `if` header; exact declarator lines 36 & 38).
+        assert_eq!(
+            recorded_lines,
+            vec![
+                3, 4, 5, 6, 9, 11, 12, 15, 17, 18, 21, 23, 24, 27, 29, 30, 33, 36, 38, 39, 41, 43
+            ]
+        );
+        // Verify no LineNumberTable entry lands on any GOTO (0xa7) instruction.
+        let goto_pcs: Vec<u16> = decode_instructions_with_pc(&decoded.main_code)
+            .into_iter()
+            .filter_map(|(pc, insn)| matches!(insn, DecodedInsn::Other(0xa7)).then_some(pc))
+            .collect();
+        assert_eq!(goto_pcs.len(), 5);
+        for &(start_pc, line) in &lines {
+            assert!(
+                !goto_pcs.contains(&start_pc),
+                "spurious LineNumberTable entry at GOTO pc {start_pc} (line {line})"
+            );
+        }
     }
 }

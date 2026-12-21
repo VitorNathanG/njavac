@@ -2,7 +2,7 @@
 
 This document specifies the currently implemented Java 25 subset of `njavac` on the path to a complete Java 25 compiler (excluding JSR 269 annotation processing and `--enable-preview` preview features). A program is within contract when it is valid Java 25 under JLS 25, satisfies every structural, statement, expression, literal, and size limit below, and is accepted by the Docker-pinned reference `javac` except for confirmed reference `javac` bugs and JLS-first divergences recorded in [Known `javac` Bugs](JAVAC-BUGS.md). See [Manifesto and Architecture](MANIFESTO.md) for the compatibility contract.
 
-Acceptance by `njavac` alone does not establish support. Known overly broad acceptances outside contract include a public class whose name differs from the source basename, shadowed `String` or `System` names that do not denote `java.lang.String` or `java.lang.System`, unimplemented Java reserved keywords (such as `final`, `new`, `while`, `return`, `const`, `goto`, and `_`) and `null` lexed as identifiers outside statement-start checks, raw non-ASCII bytes and surrogate `\uD800`..`\uDFFF` escapes in string literals silently corrupted instead of refused, and malformed literal details rejected by JLS 25 and the reference compiler.
+Acceptance by `njavac` alone does not establish support. Known overly broad acceptances outside contract include a public class whose name differs from the source basename, shadowed `String` or `System` names that do not denote `java.lang.String` or `java.lang.System`, unimplemented Java reserved keywords (such as `new`, `while`, `return`, `const`, `goto`, and `_`) and `null` lexed as identifiers outside statement-start checks, raw non-ASCII bytes and surrogate `\uD800`..`\uDFFF` escapes in string literals silently corrupted instead of refused, and malformed literal details beyond JLS 25 §3.10.1 decimal minimum-magnitude bounds (which are enforced).
 
 ## Compilation-Unit Shape
 
@@ -18,33 +18,34 @@ public class Example {
 
 - One source file produces one class with no explicit `extends`, `implements`, type parameters, annotations, packages, imports, modules, fields, constructors, initializers, nested types, or extra modifiers.
 - The public class name must match the source filename without `.java`.
-- The sole method must be `public static void main(String[] name)`. The parameter name is arbitrary and may not be read or assigned; `String` must be spelled unqualified and denote `java.lang.String`.
+- The sole method must be `public static void main([final] String[] name)`. The parameter name is arbitrary and may not be read or assigned (`final` parameter reassignment returns `NJS0001`; non-`final` `args = args;` returns `NJS1001` and `args = 1;` returns `NJS0001`); `String` must be spelled unqualified and denote `java.lang.String`.
 - `njavac` emits the implicit no-argument constructor, `SourceFile`, `LineNumberTable` (for methods with at least one emitted instruction on source lines `1..=65,535`), and `StackMapTable` for methods with reachable branch targets.
 
-## Local Declarations and Definite Assignment
+## Local Declarations, Scoping, `final`, and Definite Assignment
 
 All eight primitive types are supported as locals: `boolean`, `byte`, `short`, `char`, `int`, `long`, `float`, and `double`. `long` and `double` occupy two local slots and two operand-stack words; all other primitives occupy one. Wide local loads and stores use the JVM `wide` prefix above one-byte slot indices.
 
-- Declarations use a single declarator (`type name;` or `type name = expr;`) directly inside the `main` method body. Braced declarations inside `if` or `else` arms are refused with `NJS1001`; unbraced declarations in branch arms are syntax errors (`NJP0001`).
-- Standalone nested blocks, multiple declarators, `final`, `var`, arrays, reference locals, and local types are not supported.
-- Local reads require definite assignment following JLS 25 rules across `if`/`else` joins and constant or short-circuit conditions: non-constant `(boolean)` casts collapse when-true/when-false definite assignment per JLS 25 §16.1.7, while constant boolean casts fold per JLS 25 §15.29. Reads in unreachable arms or dead `&&`/`||` operands remain subject to name resolution and type checking.
+- Declarations support single and multiple declarators (`[final] type name [= expr], ...;`) inside the `main` method body, standalone `{ ... }` blocks, and braced `if` or `else` arms. Unbraced declarations directly in `if` or `else` arms are syntax errors (`NJP0001`, JLS 25 §14.9).
+- Lexical blocks enforce enclosing-scope no-shadowing (JLS 25 §6.4) and reclaim physical local slots across sibling scopes while retaining `max_locals` as the high-water mark.
+- `final` locals support initialized `final` locals, blank `final` locals with full JLS 25 Chapter 16 definite-unassignment (DU) checking across branches, short-circuit operators, conditional expressions, dead arms, and non-constant `(boolean)` casts, and JLS 25 §4.12.4 compile-time constant variables (only initialized `final` locals whose initializer is a JLS 25 §15.29 constant expression fold as constant variables).
+- `var`, arrays, reference locals, and local types are not supported.
+- Local reads and assignments enforce full JLS 25 Chapter 16 definite assignment (DA) and definite unassignment (DU) across blocks, `if`/`else` joins, assignments, updates, constant or short-circuit conditions, and conditional expressions: non-constant `(boolean)` casts collapse when-true/when-false DA/DU per JLS 25 §16.1.7, while constant boolean casts fold per JLS 25 §15.29. Reads and declarations in unreachable arms or dead `&&`/`||`/`?:` operands remain subject to name resolution, type checking, and JLS 25 Chapter 16 rules.
 - Identifiers are ASCII letters, `_`, `$`, and ASCII digits after the first character.
 
 ## Statements
 
-Supported statements in the method body and branch arms:
+Supported statements in the method body, nested blocks, and branch arms:
 
-- Primitive local declarations (method body top level only).
-- Plain assignment (`name = expr;`) and compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`, `>>>=`).
-- Prefix and postfix `++` and `--` in statement position only.
-- `System.out.println(expr);` with exactly one argument.
-- `if`, `else if`, and `else`, nested or unnested, with braced arms or a single supported non-declaration statement.
+- Empty statements (`;`) and lexical blocks (`{ ... }`).
+- Primitive local declarations (optionally `final`, single or multiple declarators, inside blocks only).
+- Statement expressions (JLS 25 §14.8): `System.out.println(expr);` (one argument), plain assignment (`target = expr;`), compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`, `>>>=`), and prefix or postfix `++`/`--` (including parenthesized variable targets per JLS 25 §15.8.5). Non-statement expressions (such as `(x = 1);`, `(x++);`, `(System.out.println(1));`, and `c ? 1 : 2;`) are rejected with `NJS0001`.
+- `if`, `else if`, and `else`, nested or unnested, with braced blocks or a single supported non-declaration statement.
 
-Assignment and increment/decrement are statements only, not value-producing expressions. Statements starting with `while`, `for`, `do`, `switch`, `return`, `throw`, `try`, `synchronized`, `assert`, `break`, or `continue` are refused with `NJP1001`.
+Statements starting with `while`, `for`, `do`, `switch`, `return`, `throw`, `try`, `synchronized`, `assert`, `break`, or `continue`, as well as labeled statements (`label: stmt`), are refused with `NJP1001`.
 
 ## Literals and Text Limits
 
-- Integers: decimal, hexadecimal (`0x`/`0X`), octal (leading `0`), and binary (`0b`/`0B`) with valid underscores, optional `L`/`l`, and unsigned negative bit patterns (such as `0xFFFFFFFF`). Unary `-` combines with literals for signed minimum values; unary `+` is unsupported.
+- Integers: decimal, hexadecimal (`0x`/`0X`), octal (leading `0`), and binary (`0b`/`0B`) with valid underscores and optional `L`/`l`. Decimal minimum-magnitude literals (`2147483648` and `9223372036854775808L`) follow JLS 25 §3.10.1 and are accepted only as the immediate unparenthesized operand of unary `-` (not followed by postfix `++`/`--`), returning `NJL0001` elsewhere; unsigned bit patterns above signed maximum apply only to hexadecimal, octal, and binary integer literals (such as `0xFFFFFFFF`).
 - Floating point: decimal literals with optional `.`, exponent (`e`/`E` with optional sign), `f`/`F`/`d`/`D` suffix (default `double`), and valid underscores. Hexadecimal floating literals are unsupported. Special IEEE-754 values (`NaN`, infinities, `-0.0`, `+0.0`) are reachable through folding; `NaN` values are canonicalized in the constant pool while `-0.0` remains distinct from `+0.0`.
 - Booleans: `true` and `false`. `null`, class literals, and text blocks are unsupported.
 - Characters and strings: simple escapes (`\t`, `\n`, `\r`, `\"`, `\'`, `\\`, `\b`, `\f`, `\s`), octal escapes (`\0`..`\377`), and limited BMP non-surrogate `\uXXXX` escapes inside literal bodies that do not alter surrounding delimiters or line structure. There is no pre-lex Unicode translation pass, direct non-ASCII source text is unsupported, and surrogate escapes in strings are outside support (known defect: raw non-ASCII bytes and surrogate `\uD800`..`\uDFFF` escapes inside string literals are currently accepted and silently corrupted into Latin-1 mojibake or `U+FFFD` rather than returning a diagnostic; tracked in [Roadmap](ROADMAP.md)).
@@ -52,10 +53,12 @@ Assignment and increment/decrement are statements only, not value-producing expr
 
 ## Expressions and Constant Folding
 
-Parentheses and primitive casts `(primitiveType) expr` are supported (`boolean` casts only from `boolean`). Supported operators from lowest to highest precedence (all binary levels left-associative):
+Parentheses and primitive casts `(primitiveType) expr` are supported (`boolean` casts only from `boolean`). `void` method calls cannot appear in any value context (`NJS0001`). Supported operators from lowest to highest precedence (assignment and conditional are right-associative; all binary levels are left-associative):
 
 | Family | Operators | Operand rules |
 | --- | --- | --- |
+| Assignment | `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`, `>>>=` | right-associative; variable target (optionally parenthesized) |
+| Conditional | `?:` | right-associative; `boolean` condition, matching `boolean` or numeric arms (JLS 25 §15.25.1, §15.25.2) |
 | Short-circuit OR | `||` | `boolean` only |
 | Short-circuit AND | `&&` | `boolean` only |
 | Bitwise / logical OR | `|` | both integral or both `boolean` |
@@ -66,11 +69,12 @@ Parentheses and primitive casts `(primitiveType) expr` are supported (`boolean` 
 | Shift | `<<`, `>>`, `>>>` | integral only; result follows unary promotion of left operand |
 | Additive | `+`, `-` | numeric only (no string concatenation) |
 | Multiplicative | `*`, `/`, `%` | numeric only |
-| Unary | `-`, `~`, `!` | numeric, integral, and `boolean` respectively |
+| Unary | `+`, `-`, `~`, `!`, prefix `++`/`--`, `(primitiveType)` | numeric (`+`, `-`, `++`/`--`), integral (`~`), `boolean` (`!`), primitive cast |
+| Postfix | `++`, `--` | tighter than unary (`-x++` parses as `-(x++)`); numeric variable target |
 
-Java binary numeric promotion applies across `int`, `long`, `float`, and `double` (`byte`, `short`, `char` promote to `int`). Shift distances consume `int` (narrowing runtime `long` distances). Assignment supports widening and Java constant-expression narrowing into `byte`, `short`, and `char`. Compound assignment narrows the promoted result back to the target type.
+Java binary numeric promotion applies across `int`, `long`, `float`, and `double` (`byte`, `short`, `char` promote to `int`). Unary `+` promotes `byte`/`short`/`char` to `int` and preserves `-0.0f`/`-0.0`. Numeric conditional expressions follow JLS 25 §15.25.2 (same type, `{byte, short} -> short`, constant-`int` narrowing into `byte`/`short`/`char`, and binary numeric promotion otherwise). Shift distances consume `int` (narrowing runtime `long` distances). Assignment supports widening and Java constant-expression narrowing into `byte`, `short`, and `char`. Compound assignment evaluates the left-hand target before the right-hand operand (JLS 25 §15.26.2) and narrows the promoted result back to the target type.
 
-Constant primitive subtrees fold with wrapping integer arithmetic, IEEE-754 floating arithmetic (including floating-point `/ 0.0` and `% 0.0` yielding infinities and `NaN`), Java shift masking (including `long >>> long`), comparisons, casts, and boolean logic per JLS 25 §15.29. Evaluated integral `/` and `%` by zero do not fold and raise `ArithmeticException` at runtime. Short-circuit expressions whose unevaluated arm contains a parenthesized abrupt subexpression (such as `true || (1 / 0 == 0)`) or a runtime operand (such as `true || r`) are not JLS 25 §15.29 constant expressions, while still short-circuiting without throwing at runtime and preserving JLS 25 §16.1.2/§16.1.3 definite-assignment flow when uncast. Short-circuit expressions whose unevaluated arm uses only permitted JLS 25 §15.29 constructs without parenthesizing an abrupt subexpression (such as `true || 1 / 0 == 0` or `false && 1L % 0L == 0L`) fold as JLS 25 §15.29 constant expressions.
+Constant primitive subtrees — including JLS 25 §4.12.4 `final` constant variables, unary `+`, and conditional `?:` — fold with wrapping integer arithmetic, IEEE-754 floating arithmetic (including floating-point `/ 0.0` and `% 0.0` yielding infinities and `NaN`), Java shift masking (including `long >>> long`), comparisons, casts, and boolean logic per JLS 25 §15.29. Evaluated integral `/` and `%` by zero do not fold and raise `ArithmeticException` at runtime. Short-circuit `&&`, `||`, and `?:` expressions whose unevaluated arm contains a parenthesized abrupt subexpression (such as `true || (1 / 0 == 0)` or `true ? 1 : (1 / 0)`) or a runtime operand (such as `true || r` or `true ? 1 : x`) are not JLS 25 §15.29 constant expressions, while still short-circuiting without throwing at runtime and preserving JLS 25 §16.1.2/§16.1.3/§16.1.5 definite-assignment flow when uncast. Short-circuit expressions whose unevaluated arm uses only permitted JLS 25 §15.29 constructs without parenthesizing an abrupt subexpression (such as `true || 1 / 0 == 0`, `false && 1L % 0L == 0L`, or `true ? 1 : 1 / 0`) fold as JLS 25 §15.29 constant expressions.
 
 ## Printing
 
@@ -83,7 +87,7 @@ Constant primitive subtrees fold with wrapping integer arithmetic, IEEE-754 floa
 
 ## Conditions and Boolean Materialization
 
-Comparisons, `!`, `&&`, and `||` work directly as `if` conditions and materialize into `boolean` values both on an empty operand stack (such as local assignments) and over a live operand stack (such as `System.out.println(a < b)` or `b & (a < b)`).
+Comparisons, `!`, `&&`, `||`, and boolean `?:` work directly as `if` and `?:` conditions and materialize into `boolean` values both on an empty operand stack (such as local assignments) and over a live operand stack (such as `System.out.println(a < b)`, `b & (a < b)`, or `System.out.println(c ? a < b : b < d)`), including mid-condition assignments. Numeric `?:` also evaluates over empty and live operand stacks (such as `10 + (c ? 1 : 2)`).
 
 ## Comments, Line Numbers, and Size Limits
 
@@ -91,8 +95,8 @@ Space, tab, `LF`, `CR`, `CRLF`, `//` comments, and non-nesting `/* ... */` comme
 
 ## Deliberate Refusals and Excluded Areas
 
-Deliberate subset refusals use `NJP1001` (unsupported statements and punctuators `?`, `:`, `@`) and `NJS1001` (unsupported class shape, `String[]` reads, `String` concatenation or equality, call targets/arity/arguments, and braced branch-local declarations); `NJC1001` is currently unused (reserved for unsupported backend shapes). Permanent JVMS hard limits return `NJC0001`, and other out-of-subset inputs may fail earlier with `NJL0001`, `NJP0001`, or `NJS0001`.
+Deliberate subset refusals use `NJP1001` (unsupported statement keywords, labeled statements, and `@`; standalone `?` and `:` return `NJP0001`) and `NJS1001` (unsupported class shape, `String[]` reads and non-`final` `args = args;` self-assignment, `String` concatenation or equality, reference or mixed boolean/numeric `?:` arms, and unsupported call targets/arity/arguments); `NJC1001` is currently unused (reserved for unsupported backend shapes). Permanent JVMS hard limits return `NJC0001`, and other out-of-subset inputs may fail earlier with `NJL0001`, `NJP0001`, or `NJS0001`.
 
-Java 25 language features beyond the surface above are not yet implemented and are planned in [Roadmap](ROADMAP.md): blocks, loops, `switch`, `?:`, exceptions, `return`, synchronization, assertions, arrays, objects, fields, general methods, constructors, packages, imports, generics, annotation syntax and bytecode metadata, lambdas, records, enums, interfaces, sealed hierarchies, pattern matching, modules, and finalized Java 25 JEPs.
+Java 25 language features beyond the surface above are not yet implemented and are planned in [Roadmap](ROADMAP.md): loops, `switch`, exceptions, `return`, synchronization, assertions, arrays, objects, fields, general methods, constructors, packages, imports, generics, annotation syntax and bytecode metadata, lambdas, records, enums, interfaces, sealed hierarchies, pattern matching, modules, and finalized Java 25 JEPs.
 
 Permanently excluded from scope: JSR 269 annotation processing (`javax.annotation.processing`, `-processor`) and `--enable-preview` preview features.

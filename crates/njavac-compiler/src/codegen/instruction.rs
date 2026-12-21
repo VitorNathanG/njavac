@@ -35,6 +35,10 @@ pub(super) const LSTORE_0: u8 = 0x3f;
 pub(super) const FSTORE_0: u8 = 0x43;
 pub(super) const DSTORE_0: u8 = 0x47;
 
+// Stack manipulation.
+pub(super) const DUP: u8 = 0x59;
+pub(super) const DUP2: u8 = 0x5c;
+
 // Arithmetic.
 pub(super) const IADD: u8 = 0x60;
 pub(super) const LADD: u8 = 0x61;
@@ -131,6 +135,8 @@ pub(super) enum StackEffect {
     None,
     Push(StackTy),
     Pop(StackTy),
+    Dup,
+    Dup2,
     Unary {
         input: StackTy,
         output: StackTy,
@@ -281,6 +287,8 @@ impl Instruction {
                     || short(LSTORE_0, opcode)
                     || short(FSTORE_0, opcode)
                     || short(DSTORE_0, opcode)
+                    || opcode == DUP
+                    || opcode == DUP2
                     || (IADD..=LXOR).contains(&opcode)
                     || (I2L..=I2S).contains(&opcode)
                     || (LCMP..=DCMPG).contains(&opcode)
@@ -424,6 +432,8 @@ fn fixed_stack_effect(opcode: u8) -> Option<StackEffect> {
         LSTORE => pop(StackTy::Long),
         FSTORE => pop(StackTy::Float),
         DSTORE => pop(StackTy::Double),
+        DUP => Some(StackEffect::Dup),
+        DUP2 => Some(StackEffect::Dup2),
 
         IADD | ISUB | IMUL | IDIV | IREM | IAND | IOR | IXOR => {
             binary(StackTy::Int, Some(StackTy::Int))

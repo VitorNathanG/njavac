@@ -131,8 +131,10 @@ pub fn generate(
 #[cfg(test)]
 mod tests {
     use super::instruction::{
-        GETSTATIC, GOTO, GOTO_W, ICONST_0, ICONST_1, ICONST_M1, IDIV, IF_ICMPGE, IF_ICMPNE, IFEQ,
-        IFNE, ILOAD_0, INVOKEVIRTUAL, ISTORE_0, RETURN, is_cond_branch_opcode,
+        BIPUSH, DADD, DCONST_1, DLOAD, DLOAD_0, DMUL, DSTORE, DSTORE_0, DUP, DUP2, GETSTATIC, GOTO,
+        GOTO_W, I2B, IADD, ICONST_0, ICONST_1, ICONST_M1, IDIV, IF_ICMPGE, IF_ICMPLT, IF_ICMPNE,
+        IFEQ, IFNE, IINC, ILOAD, ILOAD_0, IMUL, INVOKEVIRTUAL, ISTORE, ISTORE_0, LADD, LDC2_W,
+        LLOAD, LLOAD_0, LMUL, LSTORE, LSTORE_0, RETURN, is_cond_branch_opcode,
     };
     use super::{ClassPlan, plan};
     use crate::classfile::{Attribute, CodeAttribute, StackMapTable};
@@ -171,8 +173,8 @@ mod tests {
             })
     }
 
-    /// Decode `(pc, opcode)` pairs for small test bodies containing only known
-    /// 1-byte opcodes, 3-byte narrow branches, or 5-byte `goto_w`.
+    /// Decode `(pc, opcode)` pairs for small test bodies containing known narrow
+    /// instructions and `goto_w`.
     fn decode_narrow_opcodes(code: &[u8]) -> Vec<(u16, u8)> {
         let mut out = Vec::new();
         let mut pc = 0;
@@ -180,12 +182,28 @@ mod tests {
             let op = code[pc];
             out.push((pc as u16, op));
             pc += match op {
-                GOTO => 3,
+                GOTO | IINC | LDC2_W => 3,
                 GOTO_W => 5,
                 op if is_cond_branch_opcode(op) => 3,
-                ICONST_M1..=0x08 | IDIV | RETURN => 1,
+                BIPUSH | ILOAD | LLOAD | DLOAD | ISTORE | LSTORE | DSTORE => 2,
+                ICONST_M1..=DCONST_1
+                | DUP
+                | DUP2
+                | IADD
+                | LADD
+                | DADD
+                | IMUL
+                | LMUL
+                | DMUL
+                | IDIV
+                | I2B
+                | RETURN => 1,
                 op if (ILOAD_0..=ILOAD_0 + 3).contains(&op)
-                    || (ISTORE_0..=ISTORE_0 + 3).contains(&op) =>
+                    || (LLOAD_0..=LLOAD_0 + 3).contains(&op)
+                    || (DLOAD_0..=DLOAD_0 + 3).contains(&op)
+                    || (ISTORE_0..=ISTORE_0 + 3).contains(&op)
+                    || (LSTORE_0..=LSTORE_0 + 3).contains(&op)
+                    || (DSTORE_0..=DSTORE_0 + 3).contains(&op) =>
                 {
                     1
                 }
@@ -252,9 +270,59 @@ mod tests {
             one_arm.code,
         );
         assert_eq!(
+            plan_main("int a = 1; int b = 2; if (a < b) {} else ;").code,
+            one_arm.code,
+        );
+        assert_eq!(
+            plan_main("int a = 1; int b = 2; if (a < b) {} else { int c; }").code,
+            one_arm.code,
+        );
+        assert_eq!(
+            plan_main("int a = 1; int b = 2; if (a < b) {} else { if (true) {} }").code,
+            one_arm.code,
+        );
+        assert_eq!(
             plan_main("int a = 1; int b = 2; if (a < b) {} else { if (false) { a = 3; } }").code,
             one_arm.code,
         );
+
+        // Live else arms covering every positive branch of stmt_emits_code must emit
+        // a trailing GOTO plus the else body's side effect or exception path.
+        for (body, expected_op) in [
+            (
+                "int a = 1; int b = 2; if (a < b) {} else { int c, d = 3; }",
+                ISTORE,
+            ),
+            (
+                "int a = 1; int b = 2; if (a < b) {} else { int c = 3, d; }",
+                ISTORE_0 + 3,
+            ),
+            (
+                "int a = 1; int b = 2; if (a < b) {} else { if (true) { a = 3; } }",
+                ISTORE_0 + 1,
+            ),
+            (
+                "int a = 1; int b = 2; if (a < b) {} else { if (false) {} else { a = 3; } }",
+                ISTORE_0 + 1,
+            ),
+            (
+                "int a = 1; int b = 2; if (a < b) {} else { if ((a = 3) > 0) {} }",
+                ISTORE_0 + 1,
+            ),
+            (
+                "int a = 1; int b = 2; if (a < b) {} else { if ((1 / 0 == 0) && false) {} }",
+                IDIV,
+            ),
+        ] {
+            let ops: Vec<u8> = decode_narrow_opcodes(&plan_main(body).code)
+                .into_iter()
+                .map(|(_, op)| op)
+                .collect();
+            assert!(
+                ops.contains(&GOTO) && ops.contains(&expected_op),
+                "expected GOTO and 0x{expected_op:02x} for live else `{body}`, got {ops:x?}"
+            );
+        }
     }
 
     #[test]
@@ -402,10 +470,38 @@ mod tests {
             vec![(two_ints.clone(), vec![])]
         );
 
-        // if/else with straight-line then arm exercises emit_goto after semantic_locals clears.
+        // if/else with straight-line arms records distinct else and exit frames.
         assert_eq!(
             frame_pairs("int i0 = 1; int i1 = 2; int r; if (i0 < i1) { r = 10; } else { r = 20; }",),
-            vec![(two_ints, vec![]), (three_ints, vec![])]
+            vec![(two_ints.clone(), vec![]), (three_ints, vec![])]
+        );
+
+        // Value-position asymmetric Logical and Conditional merge_label frames exclude
+        // arm-only assignments (`x`) so verifier joins use `expr_after`.
+        let one_int = vec![args, int.clone()];
+        assert_eq!(
+            frame_pairs("boolean c = true; int x; boolean r = c && (x = 1) > 0;"),
+            vec![
+                (one_int.clone(), vec![]),
+                (one_int.clone(), vec![int.clone()]),
+            ]
+        );
+        assert_eq!(
+            frame_pairs("boolean c = true; int x; boolean r = c || (x = 1) < 0;"),
+            vec![
+                (one_int.clone(), vec![]),
+                (two_ints.clone(), vec![]),
+                (one_int.clone(), vec![int.clone()]),
+            ]
+        );
+        assert_eq!(
+            frame_pairs("boolean c = true; int x; boolean r = c ? (x = 1) > 0 : false;"),
+            vec![
+                (two_ints.clone(), vec![]),
+                (two_ints, vec![int.clone()]),
+                (one_int.clone(), vec![]),
+                (one_int, vec![int]),
+            ]
         );
     }
 
@@ -433,8 +529,8 @@ mod tests {
     #[test]
     fn out_of_order_expr_ids_compile_without_stack_map() {
         use crate::ast::{
-            CallArgs, Class, CompilationUnit, ExprArena, ExprKind, JAVA_LANG_OBJECT, Method, Name,
-            Param, PrimitiveType, Stmt, StmtKind, Type,
+            CallArgs, Class, CompilationUnit, ExprArena, ExprKind, JAVA_LANG_OBJECT,
+            LocalDeclarator, Method, Name, Param, PrimitiveType, Stmt, StmtKind, Type,
         };
         use crate::sema::PrimitiveConstant;
         use crate::span::Span;
@@ -486,6 +582,7 @@ mod tests {
                     return_type: Type::Void,
                     params: vec![Param {
                         span: Span::new(6, 15),
+                        is_final: false,
                         name: Name {
                             text: "args".into(),
                             span: Span::new(11, 15),
@@ -497,12 +594,17 @@ mod tests {
                             span: Span::new(20, 30),
                             line: 2,
                             kind: StmtKind::LocalDecl {
+                                is_final: false,
                                 ty: PrimitiveType::Int.into(),
-                                name: Name {
-                                    text: "a".into(),
-                                    span: Span::new(24, 25),
-                                },
-                                init: Some(init_expr),
+                                declarators: vec![LocalDeclarator {
+                                    span: Span::new(24, 30),
+                                    line: 2,
+                                    name: Name {
+                                        text: "a".into(),
+                                        span: Span::new(24, 25),
+                                    },
+                                    init: Some(init_expr),
+                                }],
                             },
                         },
                         Stmt {
@@ -540,5 +642,88 @@ mod tests {
         assert_eq!(code.code[5], ICONST_0);
         assert_eq!(code.code[6], INVOKEVIRTUAL);
         assert_eq!(code.code[9], RETURN);
+    }
+
+    #[test]
+    fn statement_updates_omit_dup_and_value_postfix_long_uses_dup2_with_exact_max_stack() {
+        let stmt_body = "\
+            int i = 1; i = 2; i += 3; i *= 2; i++; ++i;
+            byte b = 1; b = 2; b += 3; b *= 2; b++; ++b;
+            long l = 1L; l = 2L; l += 3L; l *= 2L; l++; ++l;
+            double d = 1.0; d = 2.0; d += 1.0; d *= 1.0; d++; ++d;";
+        let stmt_code = plan_main(stmt_body);
+        let stmt_ops: Vec<u8> = decode_narrow_opcodes(&stmt_code.code)
+            .into_iter()
+            .map(|(_, op)| op)
+            .collect();
+        assert!(
+            !stmt_ops.contains(&DUP) && !stmt_ops.contains(&DUP2),
+            "statement-position Assign/CompoundAssign/Update emitted DUP/DUP2: {stmt_ops:x?}"
+        );
+
+        let postfix_long = plan_main("long l = 1L; long r = 1L + (l++);");
+        let postfix_ops: Vec<u8> = decode_narrow_opcodes(&postfix_long.code)
+            .into_iter()
+            .map(|(_, op)| op)
+            .collect();
+        assert!(
+            postfix_ops.contains(&DUP2),
+            "missing DUP2 in {postfix_ops:x?}"
+        );
+        assert_eq!(postfix_long.max_stack, 8);
+    }
+
+    #[test]
+    fn ternary_short_circuit_folding_and_then_can_fallthrough_emit_exact_bytecode() {
+        let folded = plan_main("int x = true ? 1 : 1 / 0;");
+        let folded_ops: Vec<u8> = decode_narrow_opcodes(&folded.code)
+            .into_iter()
+            .map(|(_, op)| op)
+            .collect();
+        assert!(folded_ops.contains(&ICONST_1));
+        assert!(!folded_ops.contains(&IDIV));
+        assert!(stack_map(&folded).is_none());
+
+        let abrupt = plan_main("int x = true ? 1 / 0 : 2;");
+        let abrupt_ops: Vec<u8> = decode_narrow_opcodes(&abrupt.code)
+            .into_iter()
+            .map(|(_, op)| op)
+            .collect();
+        assert!(abrupt_ops.contains(&IDIV));
+
+        for (body, expected_cmp_op) in [
+            (
+                "boolean c = true; int x = 1, y = 2; if (c ? false : x < y) { x = 1; }",
+                IF_ICMPGE,
+            ),
+            (
+                "boolean c = true; int x = 1, y = 2; if (!(c ? true : x < y)) { x = 1; }",
+                IF_ICMPLT,
+            ),
+        ] {
+            let code = plan_main(body);
+            let decoded = decode_narrow_opcodes(&code.code);
+            let gotos: Vec<(u16, u8)> = decoded
+                .iter()
+                .copied()
+                .filter(|&(_, op)| op == GOTO || op == GOTO_W)
+                .collect();
+            assert_eq!(gotos.len(), 1, "expected exactly one GOTO for {body}");
+            let (goto_pc, goto_op) = gotos[0];
+            assert_eq!(goto_op, GOTO);
+            let goto_offset = i16::from_be_bytes([
+                code.code[usize::from(goto_pc) + 1],
+                code.code[usize::from(goto_pc) + 2],
+            ]);
+            let end_pc = (i32::from(goto_pc) + i32::from(goto_offset)) as u16;
+            assert!(decoded.contains(&(end_pc, RETURN)));
+            assert!(
+                decoded.iter().any(|&(_, op)| op == expected_cmp_op),
+                "missing expected comparison branch for {body}"
+            );
+            let map = stack_map(&code).expect("expected StackMapTable");
+            assert_eq!(map.frames.len(), 2, "expected 2 frames for {body}");
+            assert_eq!(map.frames[1].offset, end_pc);
+        }
     }
 }

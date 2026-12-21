@@ -92,7 +92,6 @@ pub(super) fn gen_method(
         info,
         exprs,
         emitter: Emitter::new(),
-        semantic_locals: None,
     };
 
     for stmt in &method.body {
@@ -134,16 +133,14 @@ fn descriptor_of(method: &Method) -> String {
 }
 
 /// Per-method lowering state. The emitter owns the ordered computational operand
-/// stack and its verifier projection; lowering only restores opaque path snapshots.
+/// stack and its verifier projection; lowering passes explicit per-target
+/// `FrameLocalsId` snapshots from `Analysis` and `MethodInfo`.
 struct Gen<'a> {
     cp: &'a mut ConstantPool,
     analysis: &'a Analysis,
     info: &'a MethodInfo,
     exprs: &'a ExprArena,
     emitter: Emitter,
-    /// Active statement's materialized verifier-local snapshot when the current
-    /// lowering point emits control flow; cleared outside statements.
-    semantic_locals: Option<FrameLocalsId>,
 }
 
 impl<'a> Gen<'a> {
@@ -165,10 +162,7 @@ impl<'a> Gen<'a> {
     }
 
     /// Bind a label at the current instruction boundary and record its frame.
-    fn place_label_with_frame(&mut self, label: Label) {
-        let locals = self
-            .semantic_locals
-            .expect("control-flow label emitted without materialized frame locals");
+    fn place_label_with_frame(&mut self, label: Label, locals: FrameLocalsId) {
         self.emitter.place_label_with_frame(label, locals);
     }
 
@@ -179,79 +173,13 @@ impl<'a> Gen<'a> {
     }
 
     /// Emit a conditional branch whose target remains symbolic until final layout.
-    fn emit_cond_branch(&mut self, opcode: u8, label: Label) -> Result<(), CodegenError> {
-        let locals = self
-            .semantic_locals
-            .expect("conditional branch emitted without materialized frame locals");
+    fn emit_cond_branch(
+        &mut self,
+        opcode: u8,
+        label: Label,
+        locals: FrameLocalsId,
+    ) -> Result<(), CodegenError> {
         self.emitter.emit_cond_branch(opcode, label, locals)?;
         Ok(())
-    }
-
-    fn install_stmt_entry(&mut self, span: Span) {
-        self.semantic_locals = self.info.stmt_entry_frame_locals_id(span);
-    }
-
-    fn install_stmt_exit(&mut self, span: Span) {
-        self.semantic_locals = self.info.stmt_exit_frame_locals_id(span);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Gen;
-    use crate::classfile::ConstantPool;
-    use crate::codegen::assembler::Emitter;
-    use crate::codegen::instruction::{ICONST_0, IFEQ};
-
-    fn with_lowered_branching_stmt(check: impl FnOnce(&mut Gen<'_>)) {
-        let source = "public class X { public static void main(String[] args) { int i0 = 1; int i1 = 2; boolean out = i0 < i1; } }";
-        let tokens = crate::lexer::lex(source).unwrap();
-        let unit = crate::parser::parse(tokens).unwrap();
-        let analysis = crate::sema::analyze(&unit).unwrap();
-        let info = &analysis.methods[0];
-        let body = &unit.class.methods[0].body;
-        assert!(info.stmt_entry_frame_locals_id(body[2].span).is_some());
-
-        let mut cp = ConstantPool::new();
-        let mut g = Gen {
-            cp: &mut cp,
-            analysis: &analysis,
-            info,
-            exprs: &unit.exprs,
-            emitter: Emitter::new(),
-            semantic_locals: None,
-        };
-        assert!(g.semantic_locals.is_none());
-        for stmt in body {
-            g.gen_stmt(stmt).unwrap();
-        }
-        check(&mut g);
-    }
-
-    #[test]
-    fn gen_stmt_clears_semantic_locals_after_branching_statement() {
-        with_lowered_branching_stmt(|g| {
-            assert!(g.semantic_locals.is_none());
-        });
-    }
-
-    #[test]
-    #[should_panic(expected = "control-flow label emitted without materialized frame locals")]
-    fn place_label_with_frame_panics_after_gen_stmt_clears_semantic_locals() {
-        with_lowered_branching_stmt(|g| {
-            let label = g.new_label();
-            g.place_label_with_frame(label);
-        });
-    }
-
-    #[test]
-    #[should_panic(expected = "conditional branch emitted without materialized frame locals")]
-    fn emit_cond_branch_panics_after_gen_stmt_clears_semantic_locals() {
-        with_lowered_branching_stmt(|g| {
-            // Push an Int first so operand-stack underflow cannot mask the missing-locals panic.
-            g.emit_op(ICONST_0).unwrap();
-            let label = g.new_label();
-            let _ = g.emit_cond_branch(IFEQ, label);
-        });
     }
 }

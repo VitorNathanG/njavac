@@ -1,16 +1,50 @@
 use super::{Parser, is_primitive_type};
-use crate::ast::{BinOp, CallArgs, CmpOp, ExprId, ExprKind, LogOp, Name};
+use crate::ast::{
+    BinOp, CallArgs, CmpOp, ExprId, ExprKind, LogOp, Name, UnaryOp, UpdateForm, UpdateOp,
+};
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::lexer::TokenKind;
 
 impl Parser {
     pub(super) fn expression(&mut self) -> CompileResult<ExprId> {
-        self.expression_bp(0)
+        self.assignment()
     }
 
-    /// Parse every binary/logical level from one binding-power table. All current
-    /// operators are left-associative, so the right binding power is one greater
-    /// than the left (`a+b+c` becomes `(a+b)+c`).
+    // assignment -> conditional ( ('=' | op=) assignment )?
+    fn assignment(&mut self) -> CompileResult<ExprId> {
+        let target = self.conditional()?;
+        if matches!(self.peek(), TokenKind::Assign) {
+            self.bump();
+            let value = self.assignment()?;
+            return Ok(self.expr(ExprKind::Assign { target, value }));
+        }
+        if let Some(op) = compound_op(self.peek()) {
+            self.bump();
+            let value = self.assignment()?;
+            return Ok(self.expr(ExprKind::CompoundAssign { op, target, value }));
+        }
+        Ok(target)
+    }
+
+    // conditional -> expression_bp(0) ( '?' expression ':' conditional )?
+    fn conditional(&mut self) -> CompileResult<ExprId> {
+        let cond = self.expression_bp(0)?;
+        if matches!(self.peek(), TokenKind::Question) {
+            self.bump();
+            let then_expr = self.expression()?;
+            self.expect(&TokenKind::Colon)?;
+            let else_expr = self.conditional()?;
+            return Ok(self.expr(ExprKind::Conditional {
+                cond,
+                then_expr,
+                else_expr,
+            }));
+        }
+        Ok(cond)
+    }
+
+    /// Parse every left-associative binary/logical level from one binding-power
+    /// table (`right_bp = left_bp + 1`).
     fn expression_bp(&mut self, min_bp: u8) -> CompileResult<ExprId> {
         let mut left = self.unary()?;
         while let Some((op, left_bp, right_bp)) = infix_binding_power(self.peek()) {
@@ -25,23 +59,75 @@ impl Parser {
         Ok(left)
     }
 
-    // unary -> '-' unary | '~' unary | '(' primitive ')' unary | primary
+    // unary -> '+' unary | '-' (MinMag | unary) | '~' unary | '!' unary
+    //        | '++' unary | '--' unary | '(' primitive ')' unary | postfix
     fn unary(&mut self) -> CompileResult<ExprId> {
         let expr = match self.peek() {
-            TokenKind::Minus => {
+            TokenKind::Plus => {
                 self.bump();
                 let inner = self.unary()?;
-                self.expr(ExprKind::Neg(inner))
+                self.expr(ExprKind::Unary {
+                    op: UnaryOp::Plus,
+                    expr: inner,
+                })
+            }
+            TokenKind::Minus => {
+                self.bump();
+                if !matches!(
+                    self.peek_kind(1),
+                    TokenKind::PlusPlus | TokenKind::MinusMinus
+                ) {
+                    match self.peek() {
+                        TokenKind::IntMinMag => {
+                            self.bump();
+                            return Ok(self.expr(ExprKind::IntLit(i32::MIN)));
+                        }
+                        TokenKind::LongMinMag => {
+                            self.bump();
+                            return Ok(self.expr(ExprKind::LongLit(i64::MIN)));
+                        }
+                        _ => {}
+                    }
+                }
+                let inner = self.unary()?;
+                self.expr(ExprKind::Unary {
+                    op: UnaryOp::Neg,
+                    expr: inner,
+                })
             }
             TokenKind::Tilde => {
                 self.bump();
                 let inner = self.unary()?;
-                self.expr(ExprKind::BitNot(inner))
+                self.expr(ExprKind::Unary {
+                    op: UnaryOp::BitNot,
+                    expr: inner,
+                })
             }
             TokenKind::Bang => {
                 self.bump();
                 let inner = self.unary()?;
-                self.expr(ExprKind::Not(inner))
+                self.expr(ExprKind::Unary {
+                    op: UnaryOp::Not,
+                    expr: inner,
+                })
+            }
+            TokenKind::PlusPlus => {
+                self.bump();
+                let target = self.unary()?;
+                self.expr(ExprKind::Update {
+                    op: UpdateOp::Inc,
+                    form: UpdateForm::Prefix,
+                    target,
+                })
+            }
+            TokenKind::MinusMinus => {
+                self.bump();
+                let target = self.unary()?;
+                self.expr(ExprKind::Update {
+                    op: UpdateOp::Dec,
+                    form: UpdateForm::Prefix,
+                    target,
+                })
             }
             TokenKind::LParen if self.is_cast() => {
                 self.bump(); // (
@@ -50,8 +136,27 @@ impl Parser {
                 let inner = self.unary()?;
                 self.expr(ExprKind::Cast { ty, expr: inner })
             }
-            _ => return self.primary(),
+            _ => return self.postfix(),
         };
+        Ok(expr)
+    }
+
+    // postfix -> primary ('++' | '--')*
+    fn postfix(&mut self) -> CompileResult<ExprId> {
+        let mut expr = self.primary()?;
+        loop {
+            let op = match self.peek() {
+                TokenKind::PlusPlus => UpdateOp::Inc,
+                TokenKind::MinusMinus => UpdateOp::Dec,
+                _ => break,
+            };
+            self.bump();
+            expr = self.expr(ExprKind::Update {
+                op,
+                form: UpdateForm::Postfix,
+                target: expr,
+            });
+        }
         Ok(expr)
     }
 
@@ -68,6 +173,12 @@ impl Parser {
         let expr = match token.kind {
             TokenKind::IntLit(v) => self.expr(ExprKind::IntLit(v)),
             TokenKind::LongLit(v) => self.expr(ExprKind::LongLit(v)),
+            TokenKind::IntMinMag => {
+                return Err(Diagnostic::lexical(token.span, "integer number too large"));
+            }
+            TokenKind::LongMinMag => {
+                return Err(Diagnostic::lexical(token.span, "long number too large"));
+            }
             TokenKind::FloatLit(v) => self.expr(ExprKind::FloatLit(v)),
             TokenKind::DoubleLit(v) => self.expr(ExprKind::DoubleLit(v)),
             TokenKind::CharLit(v) => self.expr(ExprKind::CharLit(v)),
@@ -133,6 +244,24 @@ impl Parser {
             args: CallArgs { first, rest },
         }))
     }
+}
+
+/// The compound-assignment operator a token denotes, if any.
+fn compound_op(k: &TokenKind) -> Option<BinOp> {
+    Some(match k {
+        TokenKind::PlusEq => BinOp::Add,
+        TokenKind::MinusEq => BinOp::Sub,
+        TokenKind::StarEq => BinOp::Mul,
+        TokenKind::SlashEq => BinOp::Div,
+        TokenKind::PercentEq => BinOp::Rem,
+        TokenKind::AmpEq => BinOp::And,
+        TokenKind::PipeEq => BinOp::Or,
+        TokenKind::CaretEq => BinOp::Xor,
+        TokenKind::ShlEq => BinOp::Shl,
+        TokenKind::ShrEq => BinOp::Shr,
+        TokenKind::UShrEq => BinOp::UShr,
+        _ => return None,
+    })
 }
 
 #[derive(Clone, Copy)]

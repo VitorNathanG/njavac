@@ -22,7 +22,7 @@ make help          # list all Docker-backed targets
 - [Manifesto and Architecture](docs/MANIFESTO.md): compatibility contract, compiler pipeline, workspace DAG, CLI/library entry points, diagnostics, and verification model.
 - [Language Support](docs/LANGUAGE-SUPPORT.md): currently implemented Java 25 subset, limits, deliberate refusals, and permanent exclusions.
 - [Known `javac` Bugs](docs/JAVAC-BUGS.md): JLS-first divergence policy and confirmed GraalVM CE `25.0.2` reference `javac` bugs with reproducers.
-- [Roadmap](docs/ROADMAP.md): immediate foundational queue, ordered near-horizon language rungs, macro milestones to complete Java 25, and deferred ideas.
+- [Roadmap](docs/ROADMAP.md): ordered near-horizon language rungs, macro milestones to complete Java 25, and deferred ideas.
 
 ## License
 

@@ -1,4 +1,4 @@
-// Compound assignment with the i32::MIN delta corner wraps modulo 2^32 for
+// Compound assignment with the Integer.MIN_VALUE delta corner wraps modulo 2^32 for
 // int targets and narrows for byte targets across both `+=` and `-=`.
 public class MinDeltaCompound {
     public static void main(String[] args) {
@@ -10,5 +10,8 @@ public class MinDeltaCompound {
         System.out.println(b);
         System.out.println(c);
         System.out.println(d);
+        int e = 5;
+        System.out.println(10 + (e -= -2147483648));
+        System.out.println(e);
     }
 }

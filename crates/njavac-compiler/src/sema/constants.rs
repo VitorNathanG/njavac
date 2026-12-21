@@ -1,4 +1,6 @@
-use crate::ast::{BinOp, CmpOp, ExprArena, ExprId, ExprKind, LogOp, PrimitiveType};
+use crate::ast::{
+    BinOp, CmpOp, ExprArena, ExprId, ExprKind, LogOp, Name, PrimitiveType, Type, UnaryOp,
+};
 
 /// One primitive constant recognized during semantic analysis. Floating values
 /// use bits so NaN and signed zero remain stable, comparable facts.
@@ -101,15 +103,23 @@ impl BooleanFlow {
             Self::CodeFree(value) => Self::CodeFree(!value),
         }
     }
+
+    fn with_side_effects(self) -> Self {
+        match self {
+            Self::CodeFree(value) | Self::Always(value) => Self::Always(value),
+            Self::Dynamic => Self::Dynamic,
+        }
+    }
 }
 
 /// Compute boolean outcome reachability and code-free status from the
 /// expression's own constant fact and its immediate children's attributed flows.
-/// `&&` and `||` propagate impossible outcomes structurally while keeping
-/// runtime prefixes such as `(1 / 0 == 0) && false` non-code-free (`Always`).
+/// `&&`, `||`, and boolean `?:` propagate impossible outcomes structurally while
+/// keeping runtime prefixes such as `(1 / 0 == 0) && false` non-code-free (`Always`).
 pub(super) fn eval_boolean_flow(
     exprs: &ExprArena,
     expr: ExprId,
+    ty: &Type,
     constant: Option<PrimitiveConstant>,
     child_flow: &impl Fn(ExprId) -> BooleanFlow,
 ) -> BooleanFlow {
@@ -117,7 +127,10 @@ pub(super) fn eval_boolean_flow(
         return BooleanFlow::CodeFree(value);
     }
     match &exprs[expr] {
-        ExprKind::Not(inner) => child_flow(*inner).negate(),
+        ExprKind::Unary {
+            op: UnaryOp::Not,
+            expr: inner,
+        } => child_flow(*inner).negate(),
         ExprKind::Paren(inner) => child_flow(*inner),
         ExprKind::Logical { op, left, right } => {
             let short = matches!(op, LogOp::Or);
@@ -136,6 +149,23 @@ pub(super) fn eval_boolean_flow(
                 (BooleanFlow::Always(_) | BooleanFlow::Dynamic, _) => BooleanFlow::Dynamic,
             }
         }
+        ExprKind::Conditional {
+            cond,
+            then_expr,
+            else_expr,
+        } if ty.is_boolean() => match child_flow(*cond) {
+            BooleanFlow::CodeFree(true) => child_flow(*then_expr),
+            BooleanFlow::CodeFree(false) => child_flow(*else_expr),
+            BooleanFlow::Always(true) => child_flow(*then_expr).with_side_effects(),
+            BooleanFlow::Always(false) => child_flow(*else_expr).with_side_effects(),
+            BooleanFlow::Dynamic => match (child_flow(*then_expr), child_flow(*else_expr)) {
+                (
+                    BooleanFlow::CodeFree(t) | BooleanFlow::Always(t),
+                    BooleanFlow::CodeFree(e) | BooleanFlow::Always(e),
+                ) if t == e => BooleanFlow::Always(t),
+                _ => BooleanFlow::Dynamic,
+            },
+        },
         _ => BooleanFlow::Dynamic,
     }
 }
@@ -146,7 +176,9 @@ pub(super) fn eval_boolean_flow(
 pub(super) fn eval_constant(
     exprs: &ExprArena,
     expr: ExprId,
+    result_prim: Option<PrimitiveType>,
     child_constant: &impl Fn(ExprId) -> ConstantFact,
+    local_constant: &impl Fn(&Name) -> Option<PrimitiveConstant>,
 ) -> ConstantFact {
     use ConstantFact::{AbruptConstant, NonConstant, Value};
 
@@ -157,31 +189,37 @@ pub(super) fn eval_constant(
         ExprKind::DoubleLit(value) => Value(PrimitiveConstant::Double(value.to_bits())),
         ExprKind::BoolLit(value) => Value(PrimitiveConstant::Boolean(*value)),
         ExprKind::CharLit(value) => Value(PrimitiveConstant::Int(*value as i32)),
-        ExprKind::Neg(inner) => match child_constant(*inner) {
+        ExprKind::Name(name) => local_constant(name).map_or(NonConstant, Value),
+        ExprKind::Unary { op, expr: inner } => match child_constant(*inner) {
             NonConstant => NonConstant,
             AbruptConstant => AbruptConstant,
-            Value(v) => match v.numeric() {
-                Some(NumericConst::Int(n)) => Value(PrimitiveConstant::Int(n.wrapping_neg())),
-                Some(NumericConst::Long(n)) => Value(PrimitiveConstant::Long(n.wrapping_neg())),
-                Some(NumericConst::Float(n)) => Value(PrimitiveConstant::Float((-n).to_bits())),
-                Some(NumericConst::Double(n)) => Value(PrimitiveConstant::Double((-n).to_bits())),
-                None => NonConstant,
+            Value(v) => match op {
+                UnaryOp::Plus => {
+                    if v.numeric().is_some() {
+                        Value(v)
+                    } else {
+                        NonConstant
+                    }
+                }
+                UnaryOp::Neg => match v.numeric() {
+                    Some(NumericConst::Int(n)) => Value(PrimitiveConstant::Int(n.wrapping_neg())),
+                    Some(NumericConst::Long(n)) => Value(PrimitiveConstant::Long(n.wrapping_neg())),
+                    Some(NumericConst::Float(n)) => Value(PrimitiveConstant::Float((-n).to_bits())),
+                    Some(NumericConst::Double(n)) => {
+                        Value(PrimitiveConstant::Double((-n).to_bits()))
+                    }
+                    None => NonConstant,
+                },
+                UnaryOp::BitNot => match v.numeric() {
+                    Some(NumericConst::Int(n)) => Value(PrimitiveConstant::Int(!n)),
+                    Some(NumericConst::Long(n)) => Value(PrimitiveConstant::Long(!n)),
+                    Some(NumericConst::Float(_) | NumericConst::Double(_)) | None => NonConstant,
+                },
+                UnaryOp::Not => match v {
+                    PrimitiveConstant::Boolean(value) => Value(PrimitiveConstant::Boolean(!value)),
+                    _ => NonConstant,
+                },
             },
-        },
-        ExprKind::BitNot(inner) => match child_constant(*inner) {
-            NonConstant => NonConstant,
-            AbruptConstant => AbruptConstant,
-            Value(v) => match v.numeric() {
-                Some(NumericConst::Int(n)) => Value(PrimitiveConstant::Int(!n)),
-                Some(NumericConst::Long(n)) => Value(PrimitiveConstant::Long(!n)),
-                Some(NumericConst::Float(_) | NumericConst::Double(_)) | None => NonConstant,
-            },
-        },
-        ExprKind::Not(inner) => match child_constant(*inner) {
-            NonConstant => NonConstant,
-            AbruptConstant => AbruptConstant,
-            Value(PrimitiveConstant::Boolean(value)) => Value(PrimitiveConstant::Boolean(!value)),
-            Value(_) => NonConstant,
         },
         ExprKind::Paren(inner) => match child_constant(*inner) {
             Value(value) => Value(value),
@@ -276,9 +314,46 @@ pub(super) fn eval_constant(
                 _ => NonConstant,
             }
         }
+        ExprKind::Conditional {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            let cond_fact = child_constant(*cond);
+            let then_fact = child_constant(*then_expr);
+            let else_fact = child_constant(*else_expr);
+            if matches!(cond_fact, NonConstant)
+                || matches!(then_fact, NonConstant)
+                || matches!(else_fact, NonConstant)
+            {
+                return NonConstant;
+            }
+            match cond_fact {
+                AbruptConstant => AbruptConstant,
+                Value(PrimitiveConstant::Boolean(b)) => {
+                    let selected = if b { then_fact } else { else_fact };
+                    match selected {
+                        AbruptConstant => AbruptConstant,
+                        NonConstant => unreachable!("filtered above"),
+                        Value(value) => match result_prim {
+                            Some(target)
+                                if matches!(value, PrimitiveConstant::Boolean(_))
+                                    == (target == PrimitiveType::Boolean) =>
+                            {
+                                Value(value.convert(target))
+                            }
+                            _ => NonConstant,
+                        },
+                    }
+                }
+                _ => NonConstant,
+            }
+        }
         ExprKind::StringLit(_)
-        | ExprKind::Name(_)
         | ExprKind::Select { .. }
+        | ExprKind::Assign { .. }
+        | ExprKind::CompoundAssign { .. }
+        | ExprKind::Update { .. }
         | ExprKind::Call { .. } => NonConstant,
     }
 }
@@ -469,6 +544,7 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+    use crate::span::Span;
 
     #[test]
     fn constant_evaluation_composes_immediate_child_facts() {
@@ -488,14 +564,20 @@ mod tests {
         });
         let queries = Cell::new(0);
 
-        let value = eval_constant(&exprs, product, &|expr| {
-            queries.set(queries.get() + 1);
-            match expr {
-                id if id == sum => ConstantFact::Value(PrimitiveConstant::Int(3)),
-                id if id == three => ConstantFact::Value(PrimitiveConstant::Int(3)),
-                _ => panic!("constant evaluation queried a non-child expression"),
-            }
-        });
+        let value = eval_constant(
+            &exprs,
+            product,
+            Some(PrimitiveType::Int),
+            &|expr| {
+                queries.set(queries.get() + 1);
+                match expr {
+                    id if id == sum => ConstantFact::Value(PrimitiveConstant::Int(3)),
+                    id if id == three => ConstantFact::Value(PrimitiveConstant::Int(3)),
+                    _ => panic!("constant evaluation queried a non-child expression"),
+                }
+            },
+            &|_| None,
+        );
 
         assert_eq!(value, ConstantFact::Value(PrimitiveConstant::Int(9)));
         assert_eq!(queries.get(), 2);
@@ -503,16 +585,37 @@ mod tests {
 
     #[test]
     fn constant_fact_lattice_and_long_ushr_rules() {
-        use crate::ast::Type;
         use ConstantFact::{AbruptConstant, NonConstant, Value};
 
         let mut exprs = ExprArena::default();
+        let c = exprs.alloc(ExprKind::BoolLit(true));
         let l = exprs.alloc(ExprKind::IntLit(0));
         let r = exprs.alloc(ExprKind::IntLit(0));
         let paren = exprs.alloc(ExprKind::Paren(l));
-        let neg = exprs.alloc(ExprKind::Neg(l));
-        let bitnot = exprs.alloc(ExprKind::BitNot(l));
-        let not_expr = exprs.alloc(ExprKind::Not(l));
+        let plus = exprs.alloc(ExprKind::Unary {
+            op: UnaryOp::Plus,
+            expr: l,
+        });
+        let neg = exprs.alloc(ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr: l,
+        });
+        let bitnot = exprs.alloc(ExprKind::Unary {
+            op: UnaryOp::BitNot,
+            expr: l,
+        });
+        let not_expr = exprs.alloc(ExprKind::Unary {
+            op: UnaryOp::Not,
+            expr: l,
+        });
+        let name_const = exprs.alloc(ExprKind::Name(Name {
+            text: "C".into(),
+            span: Span::new(0, 1),
+        }));
+        let name_dyn = exprs.alloc(ExprKind::Name(Name {
+            text: "x".into(),
+            span: Span::new(2, 3),
+        }));
         let cast_bool = exprs.alloc(ExprKind::Cast {
             ty: Type::Primitive(PrimitiveType::Boolean),
             expr: l,
@@ -560,18 +663,36 @@ mod tests {
             left: l,
             right: r,
         });
+        let cond_expr = exprs.alloc(ExprKind::Conditional {
+            cond: c,
+            then_expr: l,
+            else_expr: r,
+        });
 
         let eval = |expr, lf, rf| {
-            eval_constant(&exprs, expr, &|child| {
-                if child == l {
-                    lf
-                } else if child == r {
-                    rf
-                } else {
-                    panic!("unexpected child query")
-                }
-            })
+            eval_constant(
+                &exprs,
+                expr,
+                Some(PrimitiveType::Int),
+                &|child| {
+                    if child == l {
+                        lf
+                    } else if child == r {
+                        rf
+                    } else {
+                        panic!("unexpected child query")
+                    }
+                },
+                &|name| (name.text == "C").then_some(PrimitiveConstant::Long(42)),
+            )
         };
+
+        // Constant variable lookup resolves final constants and keeps mutable names NonConstant.
+        assert_eq!(
+            eval(name_const, NonConstant, NonConstant),
+            Value(PrimitiveConstant::Long(42))
+        );
+        assert_eq!(eval(name_dyn, NonConstant, NonConstant), NonConstant);
 
         // Paren preserves Value and downgrades AbruptConstant to NonConstant.
         assert_eq!(
@@ -582,10 +703,27 @@ mod tests {
         assert_eq!(eval(paren, NonConstant, NonConstant), NonConstant);
 
         // Unary operators and primitive casts propagate NonConstant and AbruptConstant.
-        for unary in [neg, bitnot, not_expr, cast_bool, cast_int] {
+        for unary in [plus, neg, bitnot, not_expr, cast_bool, cast_int] {
             assert_eq!(eval(unary, NonConstant, NonConstant), NonConstant);
             assert_eq!(eval(unary, AbruptConstant, NonConstant), AbruptConstant);
         }
+        // Unary::Plus preserves numeric constants and stays panic-free on boolean inputs.
+        assert_eq!(
+            eval(plus, Value(PrimitiveConstant::Int(7)), NonConstant),
+            Value(PrimitiveConstant::Int(7))
+        );
+        assert_eq!(
+            eval(
+                plus,
+                Value(PrimitiveConstant::Double((-0.0f64).to_bits())),
+                NonConstant
+            ),
+            Value(PrimitiveConstant::Double((-0.0f64).to_bits()))
+        );
+        assert_eq!(
+            eval(plus, Value(PrimitiveConstant::Boolean(true)), NonConstant),
+            NonConstant
+        );
         // Non-primitive cast returns NonConstant without panicking.
         for child in [
             NonConstant,
@@ -816,13 +954,151 @@ mod tests {
                 );
             }
         }
+
+        // Conditional constant folding: result_prim conversion, unevaluated abrupt arms, and panic-free guards.
+        let eval_cond = |result_prim, cf, tf, ef| {
+            eval_constant(
+                &exprs,
+                cond_expr,
+                result_prim,
+                &|child| {
+                    if child == c {
+                        cf
+                    } else if child == l {
+                        tf
+                    } else if child == r {
+                        ef
+                    } else {
+                        panic!("unexpected child query")
+                    }
+                },
+                &|_| None,
+            )
+        };
+        assert_eq!(
+            eval_cond(
+                Some(PrimitiveType::Long),
+                Value(PrimitiveConstant::Boolean(true)),
+                Value(PrimitiveConstant::Int(1)),
+                Value(PrimitiveConstant::Long(2)),
+            ),
+            Value(PrimitiveConstant::Long(1))
+        );
+        assert_eq!(
+            eval_cond(
+                Some(PrimitiveType::Double),
+                Value(PrimitiveConstant::Boolean(true)),
+                Value(PrimitiveConstant::Int(1)),
+                Value(PrimitiveConstant::Double(2.0f64.to_bits())),
+            ),
+            Value(PrimitiveConstant::Double(1.0f64.to_bits()))
+        );
+        assert_eq!(
+            eval_cond(
+                Some(PrimitiveType::Int),
+                Value(PrimitiveConstant::Boolean(true)),
+                Value(PrimitiveConstant::Int(1)),
+                AbruptConstant,
+            ),
+            Value(PrimitiveConstant::Int(1))
+        );
+        assert_eq!(
+            eval_cond(
+                Some(PrimitiveType::Int),
+                Value(PrimitiveConstant::Boolean(true)),
+                AbruptConstant,
+                Value(PrimitiveConstant::Int(2)),
+            ),
+            AbruptConstant
+        );
+        assert_eq!(
+            eval_cond(
+                Some(PrimitiveType::Long),
+                Value(PrimitiveConstant::Boolean(false)),
+                Value(PrimitiveConstant::Long(1)),
+                Value(PrimitiveConstant::Int(2)),
+            ),
+            Value(PrimitiveConstant::Long(2))
+        );
+        assert_eq!(
+            eval_cond(
+                Some(PrimitiveType::Int),
+                Value(PrimitiveConstant::Boolean(false)),
+                AbruptConstant,
+                Value(PrimitiveConstant::Int(2)),
+            ),
+            Value(PrimitiveConstant::Int(2))
+        );
+        assert_eq!(
+            eval_cond(
+                Some(PrimitiveType::Int),
+                Value(PrimitiveConstant::Boolean(false)),
+                Value(PrimitiveConstant::Int(1)),
+                AbruptConstant,
+            ),
+            AbruptConstant
+        );
+        assert_eq!(
+            eval_cond(
+                Some(PrimitiveType::Int),
+                AbruptConstant,
+                Value(PrimitiveConstant::Int(1)),
+                Value(PrimitiveConstant::Int(2)),
+            ),
+            AbruptConstant
+        );
+        assert_eq!(
+            eval_cond(
+                Some(PrimitiveType::Int),
+                Value(PrimitiveConstant::Boolean(true)),
+                Value(PrimitiveConstant::Int(1)),
+                NonConstant,
+            ),
+            NonConstant
+        );
+        assert_eq!(
+            eval_cond(
+                Some(PrimitiveType::Int),
+                AbruptConstant,
+                NonConstant,
+                Value(PrimitiveConstant::Int(2)),
+            ),
+            NonConstant
+        );
+        // Synthetic non-boolean cond or mismatched result_prim stays panic-free.
+        assert_eq!(
+            eval_cond(
+                Some(PrimitiveType::Int),
+                Value(PrimitiveConstant::Int(1)),
+                Value(PrimitiveConstant::Int(2)),
+                Value(PrimitiveConstant::Int(3)),
+            ),
+            NonConstant
+        );
+        assert_eq!(
+            eval_cond(
+                Some(PrimitiveType::Boolean),
+                Value(PrimitiveConstant::Boolean(true)),
+                Value(PrimitiveConstant::Int(1)),
+                Value(PrimitiveConstant::Int(2)),
+            ),
+            NonConstant
+        );
+        assert_eq!(
+            eval_cond(
+                None,
+                Value(PrimitiveConstant::Boolean(true)),
+                Value(PrimitiveConstant::Int(1)),
+                Value(PrimitiveConstant::Int(2)),
+            ),
+            NonConstant
+        );
     }
 
     #[test]
     fn boolean_flow_composes_code_free_always_and_dynamic_children() {
-        use crate::ast::Type;
-
         let mut exprs = ExprArena::default();
+        let cond = exprs.alloc(ExprKind::BoolLit(true));
         let left = exprs.alloc(ExprKind::BoolLit(false));
         let right = exprs.alloc(ExprKind::BoolLit(true));
         let and_expr = exprs.alloc(ExprKind::Logical {
@@ -835,8 +1111,28 @@ mod tests {
             left,
             right,
         });
-        let not_expr = exprs.alloc(ExprKind::Not(left));
+        let not_expr = exprs.alloc(ExprKind::Unary {
+            op: UnaryOp::Not,
+            expr: left,
+        });
+        let plus_expr = exprs.alloc(ExprKind::Unary {
+            op: UnaryOp::Plus,
+            expr: left,
+        });
+        let neg_expr = exprs.alloc(ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr: left,
+        });
+        let bitnot_expr = exprs.alloc(ExprKind::Unary {
+            op: UnaryOp::BitNot,
+            expr: left,
+        });
         let paren_expr = exprs.alloc(ExprKind::Paren(left));
+        let cond_expr = exprs.alloc(ExprKind::Conditional {
+            cond,
+            then_expr: left,
+            else_expr: right,
+        });
         let bool_cast = exprs.alloc(ExprKind::Cast {
             ty: Type::Primitive(PrimitiveType::Boolean),
             expr: left,
@@ -846,9 +1142,14 @@ mod tests {
             expr: left,
         });
 
-        let eval = |expr, l, r| {
-            eval_boolean_flow(&exprs, expr, None, &|child| {
-                if child == left {
+        let bool_ty: Type = PrimitiveType::Boolean.into();
+        let int_ty: Type = PrimitiveType::Int.into();
+
+        let eval = |expr, ty: &Type, c, l, r| {
+            eval_boolean_flow(&exprs, expr, ty, None, &|child| {
+                if child == cond {
+                    c
+                } else if child == left {
                     l
                 } else if child == right {
                     r
@@ -863,6 +1164,7 @@ mod tests {
                 eval_boolean_flow(
                     &exprs,
                     and_expr,
+                    &bool_ty,
                     Some(PrimitiveConstant::Boolean(constant)),
                     &|_| panic!("constant should not query children")
                 ),
@@ -872,6 +1174,7 @@ mod tests {
                 eval_boolean_flow(
                     &exprs,
                     bool_cast,
+                    &bool_ty,
                     Some(PrimitiveConstant::Boolean(constant)),
                     &|_| panic!("constant cast should not query children")
                 ),
@@ -879,7 +1182,24 @@ mod tests {
             );
         }
         assert_eq!(
-            eval(int_cast, BooleanFlow::CodeFree(true), BooleanFlow::Dynamic),
+            eval(
+                int_cast,
+                &int_ty,
+                BooleanFlow::Dynamic,
+                BooleanFlow::CodeFree(true),
+                BooleanFlow::Dynamic
+            ),
+            BooleanFlow::Dynamic,
+        );
+        // Non-boolean Conditional always returns Dynamic even when arms carry CodeFree flows.
+        assert_eq!(
+            eval(
+                cond_expr,
+                &int_ty,
+                BooleanFlow::CodeFree(true),
+                BooleanFlow::CodeFree(true),
+                BooleanFlow::CodeFree(true),
+            ),
             BooleanFlow::Dynamic,
         );
 
@@ -919,12 +1239,45 @@ mod tests {
             assert_eq!(flow.when_true(), ct);
             assert_eq!(flow.when_false(), cfal);
             assert_eq!(
-                eval(not_expr, flow, BooleanFlow::Dynamic),
+                eval(
+                    not_expr,
+                    &bool_ty,
+                    BooleanFlow::Dynamic,
+                    flow,
+                    BooleanFlow::Dynamic
+                ),
                 from_semantics((cf, cfal, ct))
             );
-            assert_eq!(eval(paren_expr, flow, BooleanFlow::Dynamic), flow);
+            for non_not in [plus_expr, neg_expr, bitnot_expr] {
+                assert_eq!(
+                    eval(
+                        non_not,
+                        &int_ty,
+                        BooleanFlow::Dynamic,
+                        flow,
+                        BooleanFlow::Dynamic
+                    ),
+                    BooleanFlow::Dynamic
+                );
+            }
             assert_eq!(
-                eval(bool_cast, flow, BooleanFlow::Dynamic),
+                eval(
+                    paren_expr,
+                    &bool_ty,
+                    BooleanFlow::Dynamic,
+                    flow,
+                    BooleanFlow::Dynamic
+                ),
+                flow
+            );
+            assert_eq!(
+                eval(
+                    bool_cast,
+                    &bool_ty,
+                    BooleanFlow::Dynamic,
+                    flow,
+                    BooleanFlow::Dynamic
+                ),
                 BooleanFlow::Dynamic
             );
         }
@@ -935,11 +1288,39 @@ mod tests {
                 let (r_cf, r_t, r_f) = semantics(r);
                 let expected_and =
                     from_semantics((l_cf && (!l_t || r_cf), l_t && r_t, l_f || (l_t && r_f)));
-                assert_eq!(eval(and_expr, l, r), expected_and, "And({l:?}, {r:?})");
+                assert_eq!(
+                    eval(and_expr, &bool_ty, BooleanFlow::Dynamic, l, r),
+                    expected_and,
+                    "And({l:?}, {r:?})"
+                );
 
                 let expected_or =
                     from_semantics((l_cf && (!l_f || r_cf), l_t || (l_f && r_t), l_f && r_f));
-                assert_eq!(eval(or_expr, l, r), expected_or, "Or({l:?}, {r:?})");
+                assert_eq!(
+                    eval(or_expr, &bool_ty, BooleanFlow::Dynamic, l, r),
+                    expected_or,
+                    "Or({l:?}, {r:?})"
+                );
+            }
+        }
+
+        // Exhaustive 5x5x5 boolean Conditional matrix.
+        for c_flow in all {
+            let (c_cf, c_t, c_f) = semantics(c_flow);
+            for t_flow in all {
+                let (t_cf, t_t, t_f) = semantics(t_flow);
+                for e_flow in all {
+                    let (e_cf, e_t, e_f) = semantics(e_flow);
+                    let can_t = (c_t && t_t) || (c_f && e_t);
+                    let can_f = (c_t && t_f) || (c_f && e_f);
+                    let code_free = c_cf && (!c_t || t_cf) && (!c_f || e_cf);
+                    let expected = from_semantics((code_free, can_t, can_f));
+                    assert_eq!(
+                        eval(cond_expr, &bool_ty, c_flow, t_flow, e_flow),
+                        expected,
+                        "Cond({c_flow:?}, {t_flow:?}, {e_flow:?})"
+                    );
+                }
             }
         }
     }

@@ -141,6 +141,7 @@ fn boundary_cases() -> Vec<BoundaryCase> {
         near_limit_code_length(),
         jls_first_const_folding(),
         lazy_frame_locals_matrix(),
+        widened_mid_condition_assign(),
     ]
 }
 
@@ -157,19 +158,23 @@ fn write_wide_slot_preamble(out: &mut String, class_name: &str, init_x: i32, ext
     }
 }
 
-fn write_wide_adds(out: &mut String, count: usize) {
+fn write_wide_adds_for(out: &mut String, indent: &str, var: &str, count: usize) {
     for chunk_start in (0..count).step_by(16) {
         let chunk_len = (count - chunk_start).min(16);
-        out.push_str("            ");
+        out.push_str(indent);
         for i in 0..chunk_len {
             if i > 0 {
                 out.push(' ');
             }
-            out.push_str("x += x;");
+            let _ = write!(out, "{var} += {var};");
         }
         out.push('\n');
     }
-    out.push_str("            x = -x;\n");
+    let _ = writeln!(out, "{indent}{var} = -{var};");
+}
+
+fn write_wide_adds(out: &mut String, count: usize) {
+    write_wide_adds_for(out, "            ", "x", count);
 }
 
 fn long_conditional_narrow() -> BoundaryCase {
@@ -428,12 +433,22 @@ public class JlsFirstConstFolding {
         System.out.println((false && 1L % 0L == 0L) == false);
         System.out.println((boolean) (true || 1 / 0 == 0));
         System.out.println((boolean) (false && 1L % 0L == 0L));
+        byte c0 = true ? 1 : 1 / 0;
+        byte c1 = false ? 1L % 0L == 0L ? 1 : 2 : 3;
+        final int FC = true ? 1 : 1 / 0;
+        byte c2 = FC;
+        final long FL = -1L;
+        byte c3 = (int) (FL >>> 57L);
+        System.out.println(c0);
+        System.out.println(c1);
+        System.out.println(c2);
+        System.out.println(c3);
     }
 }
 "
     .to_string();
     let expected_stdout =
-        b"9223372036854775807\n0\n1\n127\n63\n31\n1\n15\n10\n11\n12\n13\n14\ntrue\ntrue\ntrue\nfalse\n"
+        b"9223372036854775807\n0\n1\n127\n63\n31\n1\n15\n10\n11\n12\n13\n14\ntrue\ntrue\ntrue\nfalse\n1\n3\n1\n127\n"
             .to_vec();
     BoundaryCase {
         class_name: "JlsFirstConstFolding",
@@ -538,8 +553,8 @@ fn lazy_frame_locals_matrix() -> BoundaryCase {
         }
 ",
     );
-    // 50 additional locals push LocalId past 64 into word 1 with category-1/2
-    // types and interior unassigned Top holes in both word 0 and word 1.
+    // 50 additional method-scope locals push simultaneously active locals past
+    // 64 with category-1/2 types and interior unassigned holes on both sides of 64.
     let mut int_names = Vec::new();
     let mut long_names = Vec::new();
     let mut double_names = Vec::new();
@@ -583,7 +598,7 @@ fn lazy_frame_locals_matrix() -> BoundaryCase {
         }
     }
     // Keep the arm-local branching println last in both arms (here and in the
-    // word-0 merge above) so both arm snapshots remain populated at merge time.
+    // earlier merge above) so both arm snapshots remain populated at merge time.
     let _ = writeln!(source, "        int after;");
     let _ = writeln!(source, "        int arm_t;");
     let _ = writeln!(source, "        int arm_e;");
@@ -641,6 +656,55 @@ fn lazy_frame_locals_matrix() -> BoundaryCase {
     }
 }
 
+/// Generated `JavacMatch` boundary case nesting both a widened `Compare`
+/// conditional (`if ((x = 1) < 2)`) and a widened leaf-assignment conditional
+/// (`if (b = ((y = 1) > 0))`) around one shared ~33 KB inner body so total code
+/// length stays well below 65,535 bytes while exercising widened fallthrough
+/// locals, `APPEND`, `SAME_LOCALS_1`, `FULL`, `CHOP(1)`, and `CHOP(3)`.
+fn widened_mid_condition_assign() -> BoundaryCase {
+    let mut source = String::with_capacity(28_000);
+    source.push_str(
+        "public class WidenedMidConditionAssign {
+    public static void main(String[] args) {
+        int x;
+        if ((x = 1) < 2) {
+            int r1 = x;
+            boolean b;
+            int y;
+            if (b = ((y = 1) > 0)) {
+                int r2 = y;
+                if (b) {
+                    r1 += r2;
+                }
+                {
+",
+    );
+    for idx in 0..125 {
+        let _ = writeln!(source, "                    long p{idx:03};");
+    }
+    source.push_str("                    int p = 1;\n");
+    write_wide_adds_for(&mut source, "                    ", "p", 2_600);
+    source.push_str(
+        "                }
+            }
+            System.out.println(r1);
+            System.out.println(b);
+            System.out.println(y);
+        }
+        System.out.println(x);
+    }
+}
+",
+    );
+    BoundaryCase {
+        class_name: "WidenedMidConditionAssign",
+        oracle: BoundaryOracle::JavacMatch,
+        source,
+        expected_code_len: Some(33_000..=65_535),
+        expected_stdout: b"2\ntrue\n1\n1\n".to_vec(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{BoundaryOracle, boundary_cases};
@@ -648,7 +712,13 @@ mod tests {
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum VType {
-        Other(u8),
+        Top,
+        Integer,
+        Float,
+        Double,
+        Long,
+        Null,
+        UninitializedThis,
         Object(String),
         Uninitialized(u16),
     }
@@ -656,6 +726,7 @@ mod tests {
     #[derive(Debug, Clone)]
     struct DecodedFrame {
         pc: usize,
+        locals: Vec<VType>,
         stack: Vec<VType>,
     }
 
@@ -742,7 +813,13 @@ mod tests {
     ) -> Result<VType, String> {
         let tag = read_u8(bytes, pos)?;
         match tag {
-            0..=6 => Ok(VType::Other(tag)),
+            0 => Ok(VType::Top),
+            1 => Ok(VType::Integer),
+            2 => Ok(VType::Float),
+            3 => Ok(VType::Double),
+            4 => Ok(VType::Long),
+            5 => Ok(VType::Null),
+            6 => Ok(VType::UninitializedThis),
             7 => {
                 let cpool_index = usize::from(read_u16(bytes, pos)?);
                 Ok(VType::Object(class_name_at(cpool_index)?))
@@ -760,6 +837,7 @@ mod tests {
         let count = usize::from(read_u16(bytes, &mut pos)?);
         let mut frames = Vec::with_capacity(count);
         let mut prev_pc: Option<usize> = None;
+        let mut current_locals = vec![VType::Object("[Ljava/lang/String;".to_string())];
         for _ in 0..count {
             let tag = read_u8(bytes, &mut pos)?;
             let (delta, stack) = match tag {
@@ -772,19 +850,33 @@ mod tests {
                     let delta = usize::from(read_u16(bytes, &mut pos)?);
                     (delta, vec![decode_vtype(bytes, &mut pos, class_name_at)?])
                 }
-                248..=251 => (usize::from(read_u16(bytes, &mut pos)?), Vec::new()),
+                248..=250 => {
+                    let delta = usize::from(read_u16(bytes, &mut pos)?);
+                    let chop = usize::from(251 - tag);
+                    let new_len = current_locals.len().checked_sub(chop).ok_or_else(|| {
+                        format!(
+                            "CHOP({chop}) underflows {} active locals",
+                            current_locals.len()
+                        )
+                    })?;
+                    current_locals.truncate(new_len);
+                    (delta, Vec::new())
+                }
+                251 => (usize::from(read_u16(bytes, &mut pos)?), Vec::new()),
                 252..=254 => {
                     let delta = usize::from(read_u16(bytes, &mut pos)?);
                     for _ in 0..(tag - 251) {
-                        let _ = decode_vtype(bytes, &mut pos, class_name_at)?;
+                        current_locals.push(decode_vtype(bytes, &mut pos, class_name_at)?);
                     }
                     (delta, Vec::new())
                 }
                 255 => {
                     let delta = usize::from(read_u16(bytes, &mut pos)?);
                     let locals_count = usize::from(read_u16(bytes, &mut pos)?);
+                    current_locals.clear();
+                    current_locals.reserve(locals_count);
                     for _ in 0..locals_count {
-                        let _ = decode_vtype(bytes, &mut pos, class_name_at)?;
+                        current_locals.push(decode_vtype(bytes, &mut pos, class_name_at)?);
                     }
                     let stack_count = usize::from(read_u16(bytes, &mut pos)?);
                     let mut stack = Vec::with_capacity(stack_count);
@@ -800,7 +892,11 @@ mod tests {
                 Some(prev) => prev + 1 + delta,
             };
             prev_pc = Some(pc);
-            frames.push(DecodedFrame { pc, stack });
+            frames.push(DecodedFrame {
+                pc,
+                locals: current_locals.clone(),
+                stack,
+            });
         }
         if pos != bytes.len() {
             return Err("trailing bytes in StackMapTable".to_string());
@@ -858,9 +954,18 @@ mod tests {
     }
 
     #[test]
+    fn decode_stack_map_rejects_chop_underflow() {
+        // 1 frame: CHOP(2) (tag 249) with offset_delta 0 on 1 entry local ([args]).
+        let malformed = [0x00u8, 0x01, 249, 0x00, 0x00];
+        let err = decode_stack_map(&malformed, &|_| Ok(String::new()))
+            .expect_err("expected CHOP underflow error");
+        assert!(err.contains("underflows"), "unexpected error: {err}");
+    }
+
+    #[test]
     fn boundary_cases_compile_deterministically_with_expected_bytecode_and_metadata() {
         let cases = boundary_cases();
-        assert_eq!(cases.len(), 13);
+        assert_eq!(cases.len(), 14);
         assert_eq!(cases[0].class_name, "$Probe$0");
         assert_eq!(cases[0].oracle, BoundaryOracle::JavacMatch);
 
@@ -930,20 +1035,27 @@ mod tests {
                     let target_pc =
                         usize::try_from(goto_insn.pc as i32 + goto_insn.branch_i32.unwrap())
                             .unwrap();
+                    let fallthrough_frame = decoded
+                        .main_frames
+                        .iter()
+                        .find(|f| f.pc == cond.pc + 8 && f.stack.is_empty())
+                        .unwrap_or_else(|| {
+                            panic!("missing empty-stack fallthrough frame at {}", cond.pc + 8)
+                        });
+                    let target_frame = decoded
+                        .main_frames
+                        .iter()
+                        .find(|f| f.pc == target_pc && f.stack.is_empty())
+                        .unwrap_or_else(|| {
+                            panic!("missing long if end_label frame at {target_pc}")
+                        });
                     assert!(
-                        decoded
-                            .main_frames
-                            .iter()
-                            .any(|f| f.pc == cond.pc + 8 && f.stack.is_empty()),
-                        "missing empty-stack fallthrough frame at {}",
-                        cond.pc + 8
+                        fallthrough_frame.locals.len() > 1,
+                        "expected non-empty widened locals in LongConditionalFat"
                     );
-                    assert!(
-                        decoded
-                            .main_frames
-                            .iter()
-                            .any(|f| f.pc == target_pc && f.stack.is_empty()),
-                        "missing long if end_label frame at {target_pc}"
+                    assert_eq!(
+                        target_frame.locals, fallthrough_frame.locals,
+                        "SAME_FRAME_EXTENDED target_pc did not preserve widened locals"
                     );
                     assert!(
                         insns.iter().any(|insn| insn.opcode == 0xa0),
@@ -1123,14 +1235,14 @@ mod tests {
                         decoded
                             .main_frames
                             .iter()
-                            .any(|f| f.stack == vec![VType::Other(1)]),
+                            .any(|f| f.stack == vec![VType::Integer]),
                         "LazyFrameLocalsMatrix missing single-Int stack frame"
                     );
                     assert!(
                         decoded
                             .main_frames
                             .iter()
-                            .any(|f| f.stack == vec![VType::Other(1), VType::Other(1)]),
+                            .any(|f| f.stack == vec![VType::Integer, VType::Integer]),
                         "LazyFrameLocalsMatrix missing live two-Int merge frame"
                     );
                     assert!(
@@ -1146,11 +1258,103 @@ mod tests {
                             f.stack
                                 == vec![
                                     VType::Object("java/io/PrintStream".to_string()),
-                                    VType::Other(1),
+                                    VType::Integer,
                                 ]
                         }),
                         "LazyFrameLocalsMatrix missing live PrintStream + Int merge frame"
                     );
+                }
+                "WidenedMidConditionAssign" => {
+                    let args = VType::Object("[Ljava/lang/String;".to_string());
+                    let goto_ws: Vec<_> = insns
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, insn)| insn.opcode == 0xc8)
+                        .collect();
+                    assert_eq!(
+                        goto_ws.len(),
+                        2,
+                        "WidenedMidConditionAssign should widen exactly two conditional branches"
+                    );
+                    let (goto1_idx, goto1_insn) = goto_ws[0];
+                    let (goto2_idx, goto2_insn) = goto_ws[1];
+                    let cond1 = &insns[goto1_idx - 1];
+                    let cond2 = &insns[goto2_idx - 1];
+                    assert_eq!(
+                        cond1.opcode, 0xa1,
+                        "outer widened Compare should emit inverted IF_ICMPLT (0xa1)"
+                    );
+                    assert_eq!(cond1.branch_i16, Some(8));
+                    assert_eq!(
+                        cond2.opcode, 0x9a,
+                        "inner widened leaf Assign should emit inverted IFNE (0x9a)"
+                    );
+                    assert_eq!(cond2.branch_i16, Some(8));
+                    let end1 =
+                        usize::try_from(goto1_insn.pc as i32 + goto1_insn.branch_i32.unwrap())
+                            .unwrap();
+                    let end2 =
+                        usize::try_from(goto2_insn.pc as i32 + goto2_insn.branch_i32.unwrap())
+                            .unwrap();
+                    assert_ne!(
+                        end2, end1,
+                        "inner and outer widened targets must be distinct"
+                    );
+
+                    let locals_2 = vec![args.clone(), VType::Integer];
+                    let locals_5 = vec![
+                        args.clone(),
+                        VType::Integer,
+                        VType::Integer,
+                        VType::Integer,
+                        VType::Integer,
+                    ];
+                    let locals_6 = vec![
+                        args,
+                        VType::Integer,
+                        VType::Integer,
+                        VType::Integer,
+                        VType::Integer,
+                        VType::Integer,
+                    ];
+
+                    let f_cond1 = decoded
+                        .main_frames
+                        .iter()
+                        .find(|f| f.pc == cond1.pc + 8)
+                        .expect("missing outer widened fallthrough frame");
+                    assert_eq!(f_cond1.locals, locals_2);
+                    assert!(f_cond1.stack.is_empty());
+
+                    let f_cond2 = decoded
+                        .main_frames
+                        .iter()
+                        .find(|f| f.pc == cond2.pc + 8)
+                        .expect("missing inner widened fallthrough frame");
+                    assert_eq!(f_cond2.locals, locals_5);
+                    assert!(f_cond2.stack.is_empty());
+
+                    let end2_pos = decoded
+                        .main_frames
+                        .iter()
+                        .position(|f| f.pc == end2)
+                        .expect("missing inner widened target frame");
+                    assert!(end2_pos > 0, "expected a frame preceding end2");
+                    assert_eq!(
+                        decoded.main_frames[end2_pos - 1].locals,
+                        locals_6,
+                        "frame preceding end2 must include r2 so end2 exercises CHOP(1)"
+                    );
+                    assert_eq!(decoded.main_frames[end2_pos].locals, locals_5);
+                    assert!(decoded.main_frames[end2_pos].stack.is_empty());
+
+                    let f_end1 = decoded
+                        .main_frames
+                        .iter()
+                        .find(|f| f.pc == end1)
+                        .expect("missing outer widened target frame");
+                    assert_eq!(f_end1.locals, locals_2);
+                    assert!(f_end1.stack.is_empty());
                 }
                 other => panic!("unexpected boundary case {other}"),
             }

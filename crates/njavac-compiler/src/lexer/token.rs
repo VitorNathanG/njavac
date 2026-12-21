@@ -34,14 +34,19 @@ pub enum TokenKind {
     False,
     If,
     Else,
+    Final,
 
     // Literals and names.
     /// An identifier (not a keyword).
     Ident(String),
     /// An integer literal, resolved to its 32-bit value (any radix/form).
     IntLit(i32),
+    /// Decimal `2147483648`, valid only as the immediate operand of unary `-`.
+    IntMinMag,
     /// A `long` literal, resolved to its 64-bit value.
     LongLit(i64),
+    /// Decimal `9223372036854775808L`, valid only as the immediate operand of unary `-`.
+    LongMinMag,
     /// A `float` literal.
     FloatLit(f32),
     /// A `double` literal.
@@ -61,6 +66,8 @@ pub enum TokenKind {
     Semicolon,  // ;
     Comma,      // ,
     Dot,        // .
+    Question,   // ?
+    Colon,      // :
     Assign,     // =
     Plus,       // +
     Minus,      // -
