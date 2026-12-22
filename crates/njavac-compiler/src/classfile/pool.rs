@@ -384,6 +384,21 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing pool slot {slot}"))
         }
 
+        /// Owner, name, and descriptor of the `CONSTANT_Methodref` at `slot`.
+        pub(crate) fn methodref(&self, slot: u16) -> (&str, &str, &str) {
+            let DecodedEntry::Methodref(owner, name_and_type) = *self.get(slot) else {
+                panic!("pool slot {slot} is not Methodref");
+            };
+            let DecodedEntry::NameAndType(name, descriptor) = *self.get(name_and_type) else {
+                panic!("pool slot {name_and_type} is not NameAndType");
+            };
+            (
+                self.class_name(owner),
+                self.utf8(name),
+                self.utf8(descriptor),
+            )
+        }
+
         pub(crate) fn utf8(&self, slot: u16) -> &str {
             let DecodedEntry::Utf8(bytes) = self.get(slot) else {
                 panic!("pool slot {slot} is not Utf8");

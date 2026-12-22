@@ -1,5 +1,8 @@
 use super::{Parser, is_disallowed_ident, is_primitive_type};
-use crate::ast::{BinOp, CmpOp, ExprId, ExprKind, LogOp, Name, UnaryOp, UpdateForm, UpdateOp};
+use crate::ast::{
+    BinOp, CmpOp, ExprId, ExprKind, LogOp, Name, NewArrayExpr, NewArrayKind, TypeBase, UnaryOp,
+    UpdateForm, UpdateOp,
+};
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::lexer::TokenKind;
 
@@ -73,7 +76,10 @@ impl Parser {
                 self.bump();
                 if !matches!(
                     self.peek_kind(1),
-                    TokenKind::PlusPlus | TokenKind::MinusMinus
+                    TokenKind::PlusPlus
+                        | TokenKind::MinusMinus
+                        | TokenKind::LBracket
+                        | TokenKind::Dot
                 ) {
                     match self.peek() {
                         TokenKind::IntMinMag => {
@@ -129,7 +135,7 @@ impl Parser {
             }
             TokenKind::LParen if self.is_cast() => {
                 self.bump(); // (
-                let ty = self.primitive_type()?;
+                let ty = self.primitive_type()?.into();
                 self.expect(&TokenKind::RParen)?;
                 let inner = self.unary()?;
                 self.expr(ExprKind::Cast { ty, expr: inner })
@@ -139,9 +145,12 @@ impl Parser {
         Ok(expr)
     }
 
-    // postfix -> primary ('++' | '--')*
+    // postfix -> primary access_suffix* ('++' | '--')*
     fn postfix(&mut self) -> CompileResult<ExprId> {
         let mut expr = self.primary()?;
+        if matches!(self.peek(), TokenKind::LBracket | TokenKind::Dot) {
+            expr = self.access_suffixes(expr)?;
+        }
         loop {
             let op = match self.peek() {
                 TokenKind::PlusPlus => UpdateOp::Inc,
@@ -165,7 +174,7 @@ impl Parser {
         is_primitive_type(self.peek_kind(1)) && matches!(self.peek_kind(2), TokenKind::RParen)
     }
 
-    // primary -> literal | '(' expression ')' | name-or-call
+    // primary -> literal | '(' expression ')' | name [args] | array creation
     fn primary(&mut self) -> CompileResult<ExprId> {
         let token = self.bump();
         let expr = match token.kind {
@@ -202,11 +211,13 @@ impl Parser {
                         format!("unexpected keyword in expression: `{name}`"),
                     ));
                 }
-                self.name_or_call(Name {
+                let target = self.expr(ExprKind::Name(Name {
                     text: name,
                     span: token.span,
-                })?
+                }));
+                self.optional_call(target)?
             }
+            TokenKind::New => self.array_creation()?,
             other => {
                 return Err(Diagnostic::parse(
                     token.span,
@@ -217,23 +228,38 @@ impl Parser {
         Ok(expr)
     }
 
-    /// Parse a local or field name, dotted selection, or method invocation
-    /// without resolving any component. Sema owns name, target, and overload
-    /// resolution.
-    fn name_or_call(&mut self, first: Name) -> CompileResult<ExprId> {
-        let mut target = self.expr(ExprKind::Name(first));
-        while matches!(self.peek(), TokenKind::Dot) {
-            self.bump();
-            let name = self.expect_name()?;
-            target = self.expr(ExprKind::Select {
-                qualifier: target,
-                name,
-            });
+    /// Parse `[index]`, `.name`, and `.name(args)` suffixes without resolving any
+    /// component. Sema owns name, target, and overload resolution. Kept apart
+    /// from `postfix` so operands without a suffix do not pay for its frame.
+    #[inline(never)]
+    fn access_suffixes(&mut self, mut expr: ExprId) -> CompileResult<ExprId> {
+        loop {
+            match self.peek() {
+                TokenKind::LBracket => {
+                    self.bump();
+                    let index = self.expression()?;
+                    self.expect(&TokenKind::RBracket)?;
+                    expr = self.expr(ExprKind::Index { array: expr, index });
+                }
+                TokenKind::Dot => {
+                    self.bump();
+                    let name = self.expect_name()?;
+                    let target = self.expr(ExprKind::Select {
+                        qualifier: expr,
+                        name,
+                    });
+                    expr = self.optional_call(target)?;
+                }
+                _ => return Ok(expr),
+            }
         }
+    }
+
+    /// Wrap `target` in a call if an argument list follows.
+    fn optional_call(&mut self, target: ExprId) -> CompileResult<ExprId> {
         if !matches!(self.peek(), TokenKind::LParen) {
             return Ok(target);
         }
-
         self.bump();
         let mut args = Vec::new();
         if !matches!(self.peek(), TokenKind::RParen) {
@@ -245,6 +271,58 @@ impl Parser {
         }
         self.expect(&TokenKind::RParen)?;
         Ok(self.expr(ExprKind::Call { target, args }))
+    }
+
+    // array_creation -> 'new' type ( ('[' expression ']')+ ('[' ']')* | ('[' ']')+ array_initializer )
+    // Kept apart from `primary` so other operands do not pay for its frame.
+    #[inline(never)]
+    fn array_creation(&mut self) -> CompileResult<ExprId> {
+        let start = self.span();
+        let base = self.parse_type_base()?;
+        let base_span = start.join(self.previous_span());
+        if matches!(self.peek(), TokenKind::LParen) && matches!(base, TypeBase::Named(_)) {
+            return Err(Diagnostic::unsupported_syntax(
+                base_span,
+                "object creation with `new` is unsupported",
+            ));
+        }
+        if !matches!(self.peek(), TokenKind::LBracket) {
+            return Err(Diagnostic::parse(
+                self.span(),
+                format!("expected LBracket, found {:?}", self.peek()),
+            ));
+        }
+
+        let kind = if matches!(self.peek_kind(1), TokenKind::RBracket) {
+            let dims = self.parse_array_dims()?;
+            let init = self.array_initializer()?;
+            NewArrayKind::Init { dims, init }
+        } else {
+            let mut dim_exprs = Vec::new();
+            while matches!(self.peek(), TokenKind::LBracket)
+                && !matches!(self.peek_kind(1), TokenKind::RBracket)
+            {
+                self.bump();
+                dim_exprs.push(self.expression()?);
+                self.expect(&TokenKind::RBracket)?;
+            }
+            let empty_dims = self.parse_array_dims()?;
+            if matches!(self.peek(), TokenKind::LBrace) {
+                return Err(Diagnostic::parse(
+                    self.span(),
+                    "array creation with dimension expressions cannot have an initializer",
+                ));
+            }
+            NewArrayKind::Dims {
+                dim_exprs,
+                empty_dims,
+            }
+        };
+        Ok(self.expr(ExprKind::NewArray(Box::new(NewArrayExpr {
+            base,
+            base_span,
+            kind,
+        }))))
     }
 }
 

@@ -27,11 +27,13 @@ use constants::{
 };
 
 use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::num::NonZeroU8;
 
 use crate::ast::{
-    BinOp, ClassMember, CmpOp, CompilationUnit, ExprArena, ExprId, ExprKind, JAVA_LANG_OBJECT,
-    MethodBody, MethodDecl, Name, PrimitiveType, ReturnTypeSyntax, Type, TypeBase, TypeSyntax,
-    UnaryOp, Visibility,
+    ArrayElement, ArrayInitArena, ArrayInitId, ArrayType, BinOp, ClassMember, ClassType, CmpOp,
+    CompilationUnit, ExprArena, ExprId, ExprKind, JAVA_LANG_OBJECT, MethodBody, MethodDecl, Name,
+    PrimitiveType, ReturnTypeSyntax, Type, TypeBase, TypeSyntax, UnaryOp, VarInit, Visibility,
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::fxhash::{FxHashMap, FxHashSet};
@@ -90,7 +92,7 @@ pub struct FieldInfo {
     pub(crate) finality: Finality,
     pub(crate) ty: Type,
     pub(crate) member_order: MemberOrder,
-    pub(crate) init: Option<ExprId>,
+    pub(crate) init: Option<VarInit>,
     pub(crate) constant_value: Option<CompileConstant>,
     pub(crate) init_conversion: Option<ValueConversion>,
 }
@@ -272,7 +274,7 @@ pub(crate) enum ValueConversion {
 }
 
 impl ValueConversion {
-    pub(crate) fn from_convertible(source: &Type, target: &Type) -> Self {
+    pub(crate) fn from_convertible(source: Type, target: Type) -> Self {
         match (source.as_primitive(), target.as_primitive()) {
             (Some(s), Some(t)) => ValueConversion::Primitive(Conversion::new(s, t)),
             (None, None) => {
@@ -299,6 +301,8 @@ enum ExpressionAttribution {
     Compound(CompoundAssignmentFacts),
     Conditional(ConditionalFacts),
     RefConditional,
+    ArrayLength,
+    ArrayClone,
     Call(CallId),
 }
 
@@ -312,10 +316,31 @@ enum DirectAttribution {
     Compound(CompoundAssignmentFacts),
     Conditional(ConditionalFacts),
     RefConditional,
+    ArrayLength,
+    ArrayClone,
+}
+
+/// Resolved type and per-element conversions of one array initializer. Nested
+/// array initializers convert as references.
+#[derive(PartialEq, Eq, Debug)]
+pub(crate) struct ArrayInitFacts {
+    array_type: ArrayType,
+    element_conversions: Vec<ValueConversion>,
+}
+
+impl ArrayInitFacts {
+    pub(crate) fn array_type(&self) -> ArrayType {
+        self.array_type
+    }
+
+    pub(crate) fn element_conversions(&self) -> &[ValueConversion] {
+        &self.element_conversions
+    }
 }
 
 /// Compilation-unit expression facts indexed directly by `ExprId`, paired with
-/// dense append-only side tables for calls and split boolean frames.
+/// dense append-only side tables for calls and split boolean frames, and array
+/// initializer facts indexed by `ArrayInitId`.
 struct ExprFacts {
     types: Vec<Option<Type>>,
     attributions: Vec<ExpressionAttribution>,
@@ -324,10 +349,11 @@ struct ExprFacts {
     frames: Vec<ExprFrames>,
     bool_frames: Vec<BoolFrames>,
     calls: Vec<ResolvedCall>,
+    array_inits: Vec<Option<ArrayInitFacts>>,
 }
 
 impl ExprFacts {
-    fn new(expr_count: usize) -> Self {
+    fn new(expr_count: usize, array_init_count: usize) -> Self {
         Self {
             types: vec![None; expr_count],
             attributions: vec![ExpressionAttribution::Missing; expr_count],
@@ -336,6 +362,9 @@ impl ExprFacts {
             frames: vec![ExprFrames::None; expr_count],
             bool_frames: Vec::new(),
             calls: Vec::new(),
+            array_inits: std::iter::repeat_with(|| None)
+                .take(array_init_count)
+                .collect(),
         }
     }
 
@@ -351,7 +380,7 @@ impl ExprFacts {
         boolean_flow: BooleanFlow,
     ) {
         match &self.types[index] {
-            Some(previous) => assert_eq!(previous, &ty, "expression type changed between visits"),
+            Some(previous) => assert_eq!(*previous, ty, "expression type changed between visits"),
             None => self.types[index] = Some(ty),
         }
         match &self.constants[index] {
@@ -390,6 +419,8 @@ impl ExprFacts {
             DirectAttribution::Compound(facts) => ExpressionAttribution::Compound(facts),
             DirectAttribution::Conditional(facts) => ExpressionAttribution::Conditional(facts),
             DirectAttribution::RefConditional => ExpressionAttribution::RefConditional,
+            DirectAttribution::ArrayLength => ExpressionAttribution::ArrayLength,
+            DirectAttribution::ArrayClone => ExpressionAttribution::ArrayClone,
         };
         match self.attributions[index] {
             ExpressionAttribution::Missing => self.attributions[index] = expected,
@@ -427,6 +458,20 @@ impl ExprFacts {
                 panic!("expression attribution changed between visits: {previous:?}");
             }
         }
+    }
+
+    fn record_array_init(&mut self, id: ArrayInitId, facts: ArrayInitFacts) {
+        let previous = self.array_inits[id.0 as usize].replace(facts);
+        assert!(
+            previous.is_none(),
+            "array initializer {id:?} attributed twice"
+        );
+    }
+
+    fn array_init(&self, id: ArrayInitId) -> &ArrayInitFacts {
+        self.array_inits[id.0 as usize]
+            .as_ref()
+            .unwrap_or_else(|| panic!("sema did not attribute array initializer {id:?}"))
     }
 
     fn record_same_frame(&mut self, expr: ExprId, id: FrameLocalsId) {
@@ -482,10 +527,11 @@ impl ExprFacts {
         }
     }
 
-    fn expr_type(&self, expr: ExprId) -> &Type {
+    fn expr_type(&self, expr: ExprId) -> Type {
         self.types
             .get(expr.index())
-            .and_then(Option::as_ref)
+            .copied()
+            .flatten()
             .unwrap_or_else(|| panic!("sema did not record expression type for {expr:?}"))
     }
 
@@ -550,6 +596,20 @@ impl ExprFacts {
         matches!(
             self.expression_attribution(expr),
             ExpressionAttribution::RefConditional
+        )
+    }
+
+    fn is_array_length(&self, expr: ExprId) -> bool {
+        matches!(
+            self.expression_attribution(expr),
+            ExpressionAttribution::ArrayLength
+        )
+    }
+
+    fn is_array_clone(&self, expr: ExprId) -> bool {
+        matches!(
+            self.expression_attribution(expr),
+            ExpressionAttribution::ArrayClone
         )
     }
 
@@ -734,12 +794,14 @@ pub(crate) enum InvocationKind {
     Static,
 }
 
+/// A static field of class type read as a call receiver. Its class need not be
+/// a type the language subset can name.
 #[derive(PartialEq, Eq, Debug)]
 pub(crate) struct ResolvedStaticField {
     owner: Cow<'static, str>,
     member: Cow<'static, str>,
     descriptor: Cow<'static, str>,
-    ty: Type,
+    verifier_name: Cow<'static, str>,
 }
 
 impl ResolvedStaticField {
@@ -747,15 +809,22 @@ impl ResolvedStaticField {
         owner: impl Into<Cow<'static, str>>,
         member: impl Into<Cow<'static, str>>,
         descriptor: impl Into<Cow<'static, str>>,
-        ty: Type,
+        verifier_name: impl Into<Cow<'static, str>>,
     ) -> Self {
         let descriptor = descriptor.into();
-        assert!(type_descriptor_matches(&descriptor, &ty));
+        let verifier_name = verifier_name.into();
+        assert_eq!(
+            descriptor
+                .strip_prefix('L')
+                .and_then(|rest| rest.strip_suffix(';')),
+            Some(verifier_name.as_ref()),
+            "static field descriptor does not match its verifier name"
+        );
         Self {
             owner: owner.into(),
             member: member.into(),
             descriptor,
-            ty,
+            verifier_name,
         }
     }
 
@@ -771,8 +840,8 @@ impl ResolvedStaticField {
         &self.descriptor
     }
 
-    pub(crate) fn ty(&self) -> &Type {
-        &self.ty
+    pub(crate) fn verifier_name(&self) -> &Cow<'static, str> {
+        &self.verifier_name
     }
 }
 
@@ -799,7 +868,7 @@ impl ResolvedInvocation {
         assert!(method_descriptor_matches(
             &descriptor,
             &parameter_types,
-            &return_type
+            return_type
         ));
         Self {
             owner: owner.into(),
@@ -831,8 +900,8 @@ impl ResolvedInvocation {
         &self.parameter_types
     }
 
-    pub(crate) fn return_type(&self) -> &Type {
-        &self.return_type
+    pub(crate) fn return_type(&self) -> Type {
+        self.return_type
     }
 }
 
@@ -851,17 +920,17 @@ impl ResolvedCall {
         let (parameter_types, argument_conversions) = match arg_and_param {
             None => (Vec::new(), Vec::new()),
             Some((arg, param)) => {
-                let conv = ValueConversion::from_convertible(&arg, &param);
+                let conv = ValueConversion::from_convertible(arg, param);
                 (vec![param], vec![conv])
             }
         };
-        let descriptor = print_stream_descriptor(parameter_types.first());
+        let descriptor = print_stream_descriptor(parameter_types.first().copied());
         Self {
             receiver: Some(ResolvedStaticField::new(
                 "java/lang/System",
                 "out",
                 "Ljava/io/PrintStream;",
-                Type::Class("java/io/PrintStream".into()),
+                "java/io/PrintStream",
             )),
             invocation: ResolvedInvocation::new(
                 "java/io/PrintStream",
@@ -889,7 +958,7 @@ impl ResolvedCall {
                 InvocationKind::Static,
                 Cow::Owned(header.descriptor.clone()),
                 header.params.clone(),
-                header.return_type.clone(),
+                header.return_type,
             ),
             argument_conversions,
         }
@@ -908,7 +977,7 @@ impl ResolvedCall {
     }
 }
 
-fn print_stream_descriptor(parameter_type: Option<&Type>) -> &'static str {
+fn print_stream_descriptor(parameter_type: Option<Type>) -> &'static str {
     match parameter_type {
         None => "()V",
         Some(ty) => match ty.as_primitive() {
@@ -923,6 +992,7 @@ fn print_stream_descriptor(parameter_type: Option<&Type>) -> &'static str {
             }
             None if ty.is_string() => "(Ljava/lang/String;)V",
             None if ty.is_object() => "(Ljava/lang/Object;)V",
+            None if ty.is_char_array() => "([C)V",
             None => unreachable!("unsupported resolved PrintStream parameter"),
         },
     }
@@ -931,7 +1001,7 @@ fn print_stream_descriptor(parameter_type: Option<&Type>) -> &'static str {
 fn method_descriptor_matches(
     descriptor: &str,
     parameter_types: &[Type],
-    return_type: &Type,
+    return_type: Type,
 ) -> bool {
     let bytes = descriptor.as_bytes();
     let mut offset = 0;
@@ -940,7 +1010,7 @@ fn method_descriptor_matches(
     }
     offset += 1;
     for parameter in parameter_types {
-        if !consume_type_descriptor(bytes, &mut offset, parameter) {
+        if !consume_type_descriptor(bytes, &mut offset, *parameter) {
             return false;
         }
     }
@@ -951,12 +1021,7 @@ fn method_descriptor_matches(
     consume_type_descriptor(bytes, &mut offset, return_type) && offset == bytes.len()
 }
 
-fn type_descriptor_matches(descriptor: &str, ty: &Type) -> bool {
-    let mut offset = 0;
-    consume_type_descriptor(descriptor.as_bytes(), &mut offset, ty) && offset == descriptor.len()
-}
-
-fn consume_type_descriptor(bytes: &[u8], offset: &mut usize, ty: &Type) -> bool {
+fn consume_type_descriptor(bytes: &[u8], offset: &mut usize, ty: Type) -> bool {
     match ty {
         Type::Void => consume_descriptor_byte(bytes, offset, b'V'),
         Type::Primitive(primitive) => consume_descriptor_byte(
@@ -973,7 +1038,8 @@ fn consume_type_descriptor(bytes: &[u8], offset: &mut usize, ty: &Type) -> bool 
                 PrimitiveType::Short => b'S',
             },
         ),
-        Type::Class(name) => {
+        Type::Class(class) => {
+            let name = class.verifier_name();
             if !consume_descriptor_byte(bytes, offset, b'L') {
                 return false;
             }
@@ -984,9 +1050,9 @@ fn consume_type_descriptor(bytes: &[u8], offset: &mut usize, ty: &Type) -> bool 
             *offset = end;
             consume_descriptor_byte(bytes, offset, b';')
         }
-        Type::Array(element) => {
-            consume_descriptor_byte(bytes, offset, b'[')
-                && consume_type_descriptor(bytes, offset, element)
+        Type::Array(array) => {
+            (0..array.dims()).all(|_| consume_descriptor_byte(bytes, offset, b'['))
+                && consume_type_descriptor(bytes, offset, array.element().into())
         }
         Type::Null => false,
     }
@@ -1032,8 +1098,8 @@ impl MethodInfo {
         self.local(name).slot
     }
 
-    pub fn declared_type(&self, name: &Name) -> &Type {
-        &self.local(name).ty
+    pub fn declared_type(&self, name: &Name) -> Type {
+        self.local(name).ty
     }
 
     pub(crate) fn init_conversion(&self, name: &Name) -> ValueConversion {
@@ -1130,12 +1196,13 @@ pub fn analyze(unit: &CompilationUnit, source_file: &str) -> CompileResult<Analy
     // Pre-resolve acyclic ConstantValue expressions on NonBlankFinal static fields.
     resolve_constant_values(unit, &mut fields, &field_by_name);
 
-    let mut expr_facts = ExprFacts::new(unit.exprs.len());
+    let mut expr_facts = ExprFacts::new(unit.exprs.len(), unit.array_inits.len());
     let mut field_init_conversions = vec![None; fields.len()];
 
     let clinit = {
         let class_ctx = ClassContext {
             class_name: &unit.class.name,
+            array_inits: &unit.array_inits,
             fields: &fields,
             field_by_name: &field_by_name,
             method_headers: &method_headers,
@@ -1163,6 +1230,7 @@ pub fn analyze(unit: &CompilationUnit, source_file: &str) -> CompileResult<Analy
 
     let class_ctx = ClassContext {
         class_name: &unit.class.name,
+        array_inits: &unit.array_inits,
         fields: &fields,
         field_by_name: &field_by_name,
         method_headers: &method_headers,
@@ -1210,6 +1278,7 @@ pub fn analyze(unit: &CompilationUnit, source_file: &str) -> CompileResult<Analy
 
 pub(super) struct ClassContext<'a> {
     pub(super) class_name: &'a str,
+    pub(super) array_inits: &'a ArrayInitArena,
     pub(super) fields: &'a [FieldInfo],
     pub(super) field_by_name: &'a FxHashMap<&'a str, FieldId>,
     pub(super) method_headers: &'a [MethodHeader],
@@ -1336,8 +1405,8 @@ fn collect_class_headers(unit: &CompilationUnit) -> CompileResult<CollectedClass
                         "transient and volatile field modifiers are unsupported",
                     ));
                 }
-                let ty = resolve_type(&field.ty, class_name)?;
                 for decl in &field.declarators {
+                    let ty = resolve_declared_type(&field.ty, decl.extra_dims, class_name)?;
                     let id = FieldId(fields.len());
                     let member_order = MemberOrder(next_order);
                     next_order += 1;
@@ -1352,7 +1421,7 @@ fn collect_class_headers(unit: &CompilationUnit) -> CompileResult<CollectedClass
                         declaration: decl.name.span,
                         visibility: field.modifiers.visibility(),
                         finality,
-                        ty: ty.clone(),
+                        ty,
                         member_order,
                         init: decl.init,
                         constant_value: None,
@@ -1396,33 +1465,13 @@ fn collect_class_headers(unit: &CompilationUnit) -> CompileResult<CollectedClass
 
                 let return_type = match &method.return_type {
                     ReturnTypeSyntax::Void(_) => Type::Void,
-                    ReturnTypeSyntax::Type(ty) => resolve_type(ty, class_name)?,
+                    ReturnTypeSyntax::Type(ty) => resolve_declared_type(ty, 0, class_name)?,
                 };
 
-                let is_canonical_main = method.modifiers.visibility() == Visibility::Public
-                    && method.modifiers.is_static()
-                    && return_type.is_void()
-                    && method.name.text == "main"
-                    && method.params.len() == 1
-                    && class_name != "String"
-                    && matches!(
-                        &method.params[0].ty,
-                        TypeSyntax {
-                            base: TypeBase::Named(n),
-                            dims: 1,
-                            ..
-                        } if n.text == "String"
-                    );
-
-                let params = if is_canonical_main {
-                    vec![Type::string_array()]
-                } else {
-                    let mut resolved = Vec::with_capacity(method.params.len());
-                    for param in &method.params {
-                        resolved.push(resolve_type(&param.ty, class_name)?);
-                    }
-                    resolved
-                };
+                let mut params = Vec::with_capacity(method.params.len());
+                for param in &method.params {
+                    params.push(resolve_declared_type(&param.ty, 0, class_name)?);
+                }
 
                 let mut descriptor = String::from("(");
                 for p in &params {
@@ -1461,31 +1510,41 @@ fn collect_class_headers(unit: &CompilationUnit) -> CompileResult<CollectedClass
     })
 }
 
-fn resolve_type(ty: &TypeSyntax, class_name: &str) -> CompileResult<Type> {
-    match (&ty.base, ty.dims) {
-        (TypeBase::Primitive(p), 0) => Ok(Type::Primitive(*p)),
-        (_, d) if d > 0 => Err(Diagnostic::unsupported_semantic(
-            ty.span,
-            "array types are unsupported here",
-        )),
-        (TypeBase::Named(name), 0) => {
-            if name.text == class_name {
+/// Resolve a declaration's type together with the bracket pairs after its name.
+fn resolve_declared_type(
+    ty: &TypeSyntax,
+    extra_dims: u32,
+    class_name: &str,
+) -> CompileResult<Type> {
+    let dims = ty.dims.saturating_add(extra_dims as usize);
+    resolve_type(&ty.base, dims, ty.span, class_name)
+}
+
+/// Resolve a base type with `dims` array dimensions. An unsupported base is
+/// reported before the JVMS 25 §4.3.2 limit of 255 dimensions.
+fn resolve_type(base: &TypeBase, dims: usize, span: Span, class_name: &str) -> CompileResult<Type> {
+    let element = match base {
+        TypeBase::Primitive(ty) => ArrayElement::from(*ty),
+        TypeBase::Named(name) if name.text == class_name => {
+            return Err(Diagnostic::unsupported_semantic(
+                span,
+                format!("self-class reference type `{}` is unsupported", name.text),
+            ));
+        }
+        TypeBase::Named(name) => match name.text.as_str() {
+            "Object" => ClassType::Object.into(),
+            "String" => ClassType::String.into(),
+            _ => {
                 return Err(Diagnostic::unsupported_semantic(
-                    ty.span,
-                    format!("self-class reference type `{}` is unsupported", name.text),
+                    span,
+                    format!("reference type `{}` is unsupported here", name.text),
                 ));
             }
-            match name.text.as_str() {
-                "Object" => Ok(Type::object()),
-                "String" => Ok(Type::string()),
-                _ => Err(Diagnostic::unsupported_semantic(
-                    ty.span,
-                    format!("reference type `{}` is unsupported here", name.text),
-                )),
-            }
-        }
-        _ => unreachable!(),
-    }
+        },
+    };
+    let dims = u8::try_from(dims)
+        .map_err(|_| Diagnostic::codegen(span, "array type exceeds JVM 255-dimension limit"))?;
+    Ok(NonZeroU8::new(dims).map_or_else(|| element.into(), |dims| Type::array(element, dims)))
 }
 
 #[derive(Clone, Copy)]
@@ -1789,18 +1848,19 @@ fn resolve_constant_values(
                 self.states[id.0] = ConstResolveState::Resolved(None);
                 return None;
             }
-            let Some(init) = field.init else {
+            // An array initializer never denotes a constant.
+            let Some(VarInit::Expr(init)) = field.init else {
                 self.states[id.0] = ConstResolveState::Resolved(None);
                 return None;
             };
             self.states[id.0] = ConstResolveState::Evaluating;
             let resolved = match self.eval_expr(init, field.member_order) {
-                Some((expr_ty, ConstantFact::Value(c))) => match (&field.ty, c) {
+                Some((expr_ty, ConstantFact::Value(c))) => match (field.ty, c) {
                     (Type::Primitive(target_prim), CompileConstant::Primitive(prim_val)) => {
-                        if is_assignment_convertible(&field.ty, &expr_ty)
-                            || is_implicit_constant_narrowing(&field.ty, &expr_ty, Some(prim_val))
+                        if is_assignment_convertible(field.ty, expr_ty)
+                            || is_implicit_constant_narrowing(field.ty, expr_ty, Some(prim_val))
                         {
-                            Some(CompileConstant::Primitive(prim_val.convert(*target_prim)))
+                            Some(CompileConstant::Primitive(prim_val.convert(target_prim)))
                         } else {
                             None
                         }
@@ -1861,10 +1921,10 @@ fn resolve_constant_values(
                     let &fid = self.field_by_name.get(name.text.as_str())?;
                     let target = &self.fields[fid.0];
                     if target.member_order >= current_order {
-                        return Some((target.ty.clone(), NonConstant));
+                        return Some((target.ty, NonConstant));
                     }
                     let fact = self.resolve_field(fid).map_or(NonConstant, Value);
-                    Some((target.ty.clone(), fact))
+                    Some((target.ty, fact))
                 }
                 ExprKind::Select { qualifier, name } => {
                     if self.class_name_shadowed {
@@ -1877,7 +1937,7 @@ fn resolve_constant_values(
                         return None;
                     }
                     let &fid = self.field_by_name.get(name.text.as_str())?;
-                    let ty = self.fields[fid.0].ty.clone();
+                    let ty = self.fields[fid.0].ty;
                     let fact = self.resolve_field(fid).map_or(NonConstant, Value);
                     Some((ty, fact))
                 }
@@ -1927,13 +1987,12 @@ fn resolve_constant_values(
                     let (rt, rf) = self.eval_expr(*right, current_order)?;
                     let valid = if matches!(op, CmpOp::Eq | CmpOp::Ne) {
                         (lt.is_boolean() && rt.is_boolean())
-                            || (is_numeric(&lt) && is_numeric(&rt))
+                            || (is_numeric(lt) && is_numeric(rt))
                             || (lt.is_reference_or_null()
                                 && rt.is_reference_or_null()
-                                && (is_reference_subtype(&lt, &rt)
-                                    || is_reference_subtype(&rt, &lt)))
+                                && (is_reference_subtype(lt, rt) || is_reference_subtype(rt, lt)))
                     } else {
-                        is_numeric(&lt) && is_numeric(&rt)
+                        is_numeric(lt) && is_numeric(rt)
                     };
                     if !valid {
                         return None;
@@ -1965,7 +2024,7 @@ fn resolve_constant_values(
                     }
                     let result_ty = if tt.is_boolean() && et.is_boolean() {
                         PrimitiveType::Boolean.into()
-                    } else if is_numeric(&tt) && is_numeric(&et) {
+                    } else if is_numeric(tt) && is_numeric(et) {
                         conditional_numeric_type(
                             tt.primitive(),
                             et.primitive(),
@@ -1974,14 +2033,16 @@ fn resolve_constant_values(
                         )
                         .into()
                     } else if tt.is_reference_or_null() && et.is_reference_or_null() {
-                        conditional_reference_type(&tt, &et)
+                        lub_reference(tt, et)
                     } else {
                         return None;
                     };
-                    let folded = fold_conditional(&result_ty, &cf, &tf, &ef);
+                    let folded = fold_conditional(result_ty, &cf, &tf, &ef);
                     Some((result_ty, folded))
                 }
-                ExprKind::Assign { .. }
+                ExprKind::Index { .. }
+                | ExprKind::NewArray(_)
+                | ExprKind::Assign { .. }
                 | ExprKind::CompoundAssign { .. }
                 | ExprKind::Update { .. }
                 | ExprKind::Call { .. } => None,
@@ -2028,7 +2089,7 @@ impl Analysis {
         &self.default_constructor
     }
 
-    pub fn expr_type(&self, expr: ExprId) -> &Type {
+    pub fn expr_type(&self, expr: ExprId) -> Type {
         self.expr_facts.expr_type(expr)
     }
 
@@ -2062,6 +2123,18 @@ impl Analysis {
 
     pub(crate) fn is_ref_conditional(&self, expr: ExprId) -> bool {
         self.expr_facts.is_ref_conditional(expr)
+    }
+
+    pub(crate) fn is_array_length(&self, expr: ExprId) -> bool {
+        self.expr_facts.is_array_length(expr)
+    }
+
+    pub(crate) fn is_array_clone(&self, expr: ExprId) -> bool {
+        self.expr_facts.is_array_clone(expr)
+    }
+
+    pub(crate) fn array_init(&self, id: ArrayInitId) -> &ArrayInitFacts {
+        self.expr_facts.array_init(id)
     }
 
     pub(crate) fn call(&self, expr: ExprId) -> &ResolvedCall {
@@ -2108,21 +2181,42 @@ fn primitive_widens_to(source: PrimitiveType, target: PrimitiveType) -> bool {
         )
 }
 
-/// Closed reference subtyping relation over `{Null, String, String[], char[], Object}`.
-fn is_reference_subtype(sub: &Type, sup: &Type) -> bool {
+fn is_class_subtype(sub: ClassType, sup: ClassType) -> bool {
+    sub == sup
+        || sup == ClassType::Object
+        || (sup == ClassType::Serializable && sub != ClassType::Object)
+}
+
+/// Reference subtyping (JLS 25 §4.10.2, §4.10.3) over `null`, the supported
+/// classes, and their arrays.
+fn is_reference_subtype(sub: Type, sup: Type) -> bool {
     match (sub, sup) {
-        (Type::Null, Type::Class(_) | Type::Array(_) | Type::Null) => true,
-        (Type::Class(_) | Type::Array(_), Type::Class(_) | Type::Array(_)) => {
-            sub == sup || sup.is_object()
+        (Type::Null, _) => sup.is_reference_or_null(),
+        (Type::Class(sub), Type::Class(sup)) => is_class_subtype(sub, sup),
+        // Every array is an Object, Cloneable, and Serializable.
+        (Type::Array(_), Type::Class(sup)) => sup != ClassType::String,
+        (Type::Array(sub_array), Type::Array(sup_array)) => {
+            if sub_array == sup_array {
+                return true;
+            }
+            let ArrayElement::Class(sup_class) = sup_array.element() else {
+                return false;
+            };
+            match sub_array.dims().cmp(&sup_array.dims()) {
+                Ordering::Less => false,
+                Ordering::Equal => matches!(sub_array.element(),
+                    ArrayElement::Class(sub_class) if is_class_subtype(sub_class, sup_class)),
+                Ordering::Greater => sup_class != ClassType::String,
+            }
         }
         _ => false,
     }
 }
 
 /// JLS 25 §15.12.2 strict invocation applicability / parameter specificity.
-fn is_strict_applicable(arg: &Type, param: &Type) -> bool {
+fn is_strict_applicable(arg: Type, param: Type) -> bool {
     match (arg, param) {
-        (Type::Primitive(a), Type::Primitive(p)) => primitive_widens_to(*a, *p),
+        (Type::Primitive(a), Type::Primitive(p)) => primitive_widens_to(a, p),
         (a, p) if a.is_reference_or_null() && p.is_reference_or_null() => {
             is_reference_subtype(a, p)
         }
@@ -2130,30 +2224,67 @@ fn is_strict_applicable(arg: &Type, param: &Type) -> bool {
     }
 }
 
-/// JLS 25 §15.25.3 standalone reference conditional type over the closed reference universe.
-fn conditional_reference_type(then_ty: &Type, else_ty: &Type) -> Type {
-    match (then_ty, else_ty) {
-        (Type::Null, Type::Null) => Type::Null,
-        (Type::Null, other) | (other, Type::Null) => other.clone(),
-        (a, b) if a == b => a.clone(),
-        _ => Type::object(),
+/// Type of a reference conditional (JLS 25 §15.25.3). Array operands merge one
+/// dimension at a time, so `int[][]` and `long[][]` yield an array whose
+/// component is `Object & Cloneable & Serializable`.
+pub(crate) fn lub_reference(a: Type, b: Type) -> Type {
+    if a == Type::Null {
+        return b;
     }
+    if b == Type::Null {
+        return a;
+    }
+    let (mut x, mut y) = (a, b);
+    let mut shared_dims = 0u8;
+    let merged = loop {
+        if is_reference_subtype(x, y) {
+            break y;
+        }
+        if is_reference_subtype(y, x) {
+            break x;
+        }
+        match (x, y) {
+            (Type::Array(ax), Type::Array(ay)) => {
+                (x, y) = (ax.component_type(), ay.component_type());
+                if x.as_primitive().is_some() || y.as_primitive().is_some() {
+                    break Type::cloneable_serializable();
+                }
+                shared_dims += 1;
+            }
+            // `String` against an array or another array's common supertype.
+            _ => break Type::serializable(),
+        }
+    };
+    wrap_dims(merged, shared_dims)
 }
 
-fn is_numeric(ty: &Type) -> bool {
+/// Add `extra` array dimensions around a reference type.
+fn wrap_dims(ty: Type, extra: u8) -> Type {
+    let (element, dims) = match ty {
+        Type::Class(class) => (class.into(), 0),
+        Type::Array(array) => (array.element(), array.dims()),
+        Type::Void | Type::Null | Type::Primitive(_) => {
+            panic!("cannot add array dimensions to {ty:?}")
+        }
+    };
+    let total = dims
+        .checked_add(extra)
+        .expect("merged array type exceeds the dimensions of its operands");
+    NonZeroU8::new(total).map_or(ty, |dims| Type::array(element, dims))
+}
+
+fn is_numeric(ty: Type) -> bool {
     ty.as_primitive().is_some_and(PrimitiveType::is_numeric)
 }
 
-fn is_integral(ty: &Type) -> bool {
+fn is_integral(ty: Type) -> bool {
     ty.as_primitive().is_some_and(PrimitiveType::is_integral)
 }
 
-fn is_assignment_convertible(target: &Type, source: &Type) -> bool {
+fn is_assignment_convertible(target: Type, source: Type) -> bool {
     match (target, source) {
-        (Type::Primitive(t), Type::Primitive(s)) => primitive_widens_to(*s, *t),
-        (t, s) if matches!(t, Type::Class(_) | Type::Array(_)) && s.is_reference_or_null() => {
-            is_reference_subtype(s, t)
-        }
+        (Type::Primitive(t), Type::Primitive(s)) => primitive_widens_to(s, t),
+        (t, s) if t.is_reference() && s.is_reference_or_null() => is_reference_subtype(s, t),
         _ => false,
     }
 }
@@ -2161,8 +2292,8 @@ fn is_assignment_convertible(target: &Type, source: &Type) -> bool {
 /// Accept Java's implicit constant narrowing only when attribution can evaluate
 /// an int-family constant and its value fits the target.
 fn is_implicit_constant_narrowing(
-    target: &Type,
-    source: &Type,
+    target: Type,
+    source: Type,
     constant: Option<PrimitiveConstant>,
 ) -> bool {
     let Some(target) = target.as_primitive() else {
@@ -2201,14 +2332,14 @@ fn conditional_numeric_type(
         t,
         PrimitiveType::Byte | PrimitiveType::Short | PrimitiveType::Char
     ) && e == PrimitiveType::Int
-        && is_implicit_constant_narrowing(&t.into(), &e.into(), else_const)
+        && is_implicit_constant_narrowing(t.into(), e.into(), else_const)
     {
         t
     } else if matches!(
         e,
         PrimitiveType::Byte | PrimitiveType::Short | PrimitiveType::Char
     ) && t == PrimitiveType::Int
-        && is_implicit_constant_narrowing(&e.into(), &t.into(), then_const)
+        && is_implicit_constant_narrowing(e.into(), t.into(), then_const)
     {
         e
     } else {
@@ -2260,15 +2391,17 @@ fn binary_promote(a: PrimitiveType, b: PrimitiveType) -> PrimitiveType {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU8;
+
     use crate::ast::{
-        ClassMember, ExprKind, LocalDeclarator, MethodBody, MethodDecl, MethodModifiers,
-        PrimitiveType, ReturnTypeSyntax, Stmt, StmtKind, Type,
+        ArrayElement, ClassMember, ClassType, ExprKind, LocalDeclarator, MethodBody, MethodDecl,
+        MethodModifiers, PrimitiveType, ReturnTypeSyntax, Stmt, StmtKind, Type, VarInit,
     };
 
     use super::{
         BoolFrames, CollectedClass, Conversion, ExprFrames, ExpressionAttribution, FrameLocal,
         FrameLocalsId, InvocationKind, MethodHeader, PrimitiveConstant, analyze,
-        collect_class_headers, resolve_constant_values,
+        collect_class_headers, is_reference_subtype, lub_reference, resolve_constant_values,
     };
     use crate::{lexer, parser};
 
@@ -2316,12 +2449,173 @@ mod tests {
         (unit, analysis)
     }
 
+    fn expr_init(init: Option<VarInit>) -> crate::ast::ExprId {
+        match init {
+            Some(VarInit::Expr(expr)) => expr,
+            other => panic!("expected an expression initializer, got {other:?}"),
+        }
+    }
+
     fn args_frame() -> FrameLocal {
         FrameLocal::Object("[Ljava/lang/String;".into())
     }
 
     #[test]
+    fn reference_subtyping_covers_the_closed_type_universe() {
+        let [object, string, serializable, cloneable] = [
+            Type::object(),
+            Type::string(),
+            Type::serializable(),
+            Type::cloneable_serializable(),
+        ];
+        let array =
+            |element: ArrayElement, dims: u8| Type::array(element, NonZeroU8::new(dims).unwrap());
+        let classes = [
+            ClassType::Object,
+            ClassType::String,
+            ClassType::Serializable,
+            ClassType::CloneableSerializable,
+        ];
+        let int = Type::Primitive(PrimitiveType::Int);
+
+        for (sub, supertypes) in [
+            (object, &[object][..]),
+            (string, &[object, string, serializable]),
+            (serializable, &[object, serializable]),
+            (cloneable, &[object, serializable, cloneable]),
+        ] {
+            for sup in [object, string, serializable, cloneable] {
+                assert_eq!(
+                    is_reference_subtype(sub, sup),
+                    supertypes.contains(&sup),
+                    "{sub:?} <: {sup:?}"
+                );
+            }
+            assert!(is_reference_subtype(Type::Null, sub));
+            assert!(!is_reference_subtype(sub, Type::Null));
+            assert!(!is_reference_subtype(sub, int));
+            assert!(!is_reference_subtype(int, sub));
+            assert!(!is_reference_subtype(
+                sub,
+                array(PrimitiveType::Int.into(), 1)
+            ));
+        }
+        assert!(is_reference_subtype(Type::Null, Type::Null));
+        assert!(!is_reference_subtype(Type::Null, int));
+
+        let mut elements: Vec<ArrayElement> = classes.map(ArrayElement::Class).into();
+        elements.extend([PrimitiveType::Int, PrimitiveType::Short].map(ArrayElement::Primitive));
+        // Class elements that every array, or every element class, converts to.
+        let array_supertypes = [
+            ArrayElement::Class(ClassType::Object),
+            ArrayElement::Class(ClassType::Serializable),
+            ArrayElement::Class(ClassType::CloneableSerializable),
+        ];
+        for &sub in &elements {
+            for sub_dims in 1..=3 {
+                let sub_ty = array(sub, sub_dims);
+                assert!(is_reference_subtype(Type::Null, sub_ty));
+                assert!(!is_reference_subtype(sub_ty, Type::Null));
+                for (class, expected) in [
+                    (object, true),
+                    (string, false),
+                    (serializable, true),
+                    (cloneable, true),
+                ] {
+                    assert_eq!(is_reference_subtype(sub_ty, class), expected, "{sub_ty:?}");
+                }
+                for &sup in &elements {
+                    for sup_dims in 1..=3 {
+                        use ArrayElement::Class;
+                        use ClassType::{CloneableSerializable, Object, Serializable, String};
+                        let expected = if sub_dims == sup_dims {
+                            sub == sup
+                                || matches!(
+                                    (sub, sup),
+                                    (
+                                        Class(String | Serializable | CloneableSerializable),
+                                        Class(Object)
+                                    ) | (
+                                        Class(String | CloneableSerializable),
+                                        Class(Serializable)
+                                    )
+                                )
+                        } else {
+                            sub_dims > sup_dims && array_supertypes.contains(&sup)
+                        };
+                        let sup_ty = array(sup, sup_dims);
+                        assert_eq!(
+                            is_reference_subtype(sub_ty, sup_ty),
+                            expected,
+                            "{sub_ty:?} <: {sup_ty:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn conditional_types_of_reference_operands_match_hand_written_results() {
+        let array =
+            |element: ArrayElement, dims: u8| Type::array(element, NonZeroU8::new(dims).unwrap());
+        let ints = |dims| array(PrimitiveType::Int.into(), dims);
+        let longs = |dims| array(PrimitiveType::Long.into(), dims);
+        let strings = |dims| array(ClassType::String.into(), dims);
+        let objects = |dims| array(ClassType::Object.into(), dims);
+        let serializables = |dims| array(ClassType::Serializable.into(), dims);
+        let cloneables = |dims| array(ClassType::CloneableSerializable.into(), dims);
+        let [object, string, serializable, cloneable] = [
+            Type::object(),
+            Type::string(),
+            Type::serializable(),
+            Type::cloneable_serializable(),
+        ];
+        for (a, b, expected) in [
+            (Type::Null, Type::Null, Type::Null),
+            (Type::Null, string, string),
+            (Type::Null, ints(2), ints(2)),
+            (string, string, string),
+            (string, object, object),
+            (string, serializable, serializable),
+            (string, cloneable, serializable),
+            (serializable, cloneable, serializable),
+            (cloneable, object, object),
+            (string, ints(1), serializable),
+            (string, strings(1), serializable),
+            (serializable, ints(1), serializable),
+            (cloneable, ints(1), cloneable),
+            (ints(1), object, object),
+            (ints(1), ints(1), ints(1)),
+            (ints(1), longs(1), cloneable),
+            (ints(1), strings(1), cloneable),
+            (ints(1), objects(1), cloneable),
+            (ints(1), ints(2), cloneable),
+            (ints(2), longs(2), cloneables(1)),
+            (ints(2), strings(2), cloneables(1)),
+            (ints(3), longs(2), cloneables(1)),
+            (ints(3), longs(3), cloneables(2)),
+            (ints(2), strings(1), serializables(1)),
+            (ints(3), strings(2), serializables(2)),
+            (strings(1), strings(2), serializables(1)),
+            (strings(1), objects(1), objects(1)),
+            (strings(1), serializables(1), serializables(1)),
+            (strings(1), cloneables(1), serializables(1)),
+            (ints(2), objects(1), objects(1)),
+            (ints(2), cloneables(1), cloneables(1)),
+            (ints(255), longs(255), cloneables(254)),
+            (ints(255), strings(254), serializables(254)),
+        ] {
+            assert_eq!(lub_reference(a, b), expected, "{a:?} with {b:?}");
+            assert_eq!(lub_reference(b, a), expected, "{b:?} with {a:?}");
+        }
+    }
+
+    #[test]
     fn dense_fact_layouts_stay_compact() {
+        assert!(std::mem::size_of::<Type>() <= 4);
+        assert!(std::mem::size_of::<Option<Type>>() <= 4);
+        assert_eq!(std::mem::size_of::<ExprKind>(), 48);
         assert_eq!(std::mem::size_of::<ExpressionAttribution>(), 8);
         assert_eq!(std::mem::size_of::<ExprFrames>(), 8);
         assert_eq!(std::mem::size_of::<BoolFrames>(), 12);
@@ -2348,9 +2642,7 @@ mod tests {
         let StmtKind::LocalDecl(decl) = &body[2].kind else {
             panic!("expected double local decl");
         };
-        let sum = decl.declarators[0]
-            .init
-            .expect("expected initialized local");
+        let sum = expr_init(decl.declarators[0].init);
         assert!(matches!(unit.exprs[sum], ExprKind::Binary { .. }));
         let sum_facts = analysis.binary(sum);
         assert_eq!(sum_facts.promoted_type(), PrimitiveType::Long);
@@ -2413,7 +2705,7 @@ mod tests {
             invocation.parameter_types(),
             &[Type::Primitive(PrimitiveType::Int)]
         );
-        assert_eq!(invocation.return_type(), &Type::Void);
+        assert_eq!(invocation.return_type(), Type::Void);
         primitive_conversion(
             call.argument_conversions()[0],
             PrimitiveType::Byte,
@@ -2439,7 +2731,7 @@ mod tests {
         assert_eq!(default_constructor.kind(), InvocationKind::Special);
         assert_eq!(default_constructor.descriptor(), "()V");
         assert!(default_constructor.parameter_types().is_empty());
-        assert_eq!(default_constructor.return_type(), &Type::Void);
+        assert_eq!(default_constructor.return_type(), Type::Void);
     }
 
     #[test]
@@ -2772,7 +3064,8 @@ mod tests {
                                         text: "a".into(),
                                         span: Span::new(24, 25),
                                     },
-                                    init: Some(e1),
+                                    extra_dims: 0,
+                                    init: Some(VarInit::Expr(e1)),
                                 }],
                             }),
                         },
@@ -2817,9 +3110,10 @@ mod tests {
             field_by_name: &empty_fields,
             method_headers: &headers,
             methods_by_name: &empty_methods,
+            array_inits: &crate::ast::ArrayInitArena::default(),
         };
 
-        let mut shared_facts = super::ExprFacts::new(shared_exprs.len());
+        let mut shared_facts = super::ExprFacts::new(shared_exprs.len(), 0);
         let _ = super::analyzer::analyze_method(
             &method_one,
             &headers[0],
@@ -2838,11 +3132,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             shared_facts.expr_type(m1_first),
-            &Type::Primitive(PrimitiveType::Long)
+            Type::Primitive(PrimitiveType::Long)
         );
         assert_eq!(
             shared_facts.expr_type(m2_first),
-            &Type::Primitive(PrimitiveType::Int)
+            Type::Primitive(PrimitiveType::Int)
         );
         assert_eq!(shared_facts.calls.len(), 2);
         assert_eq!(shared_facts.call(m1_call).invocation().descriptor(), "(Z)V");
@@ -2852,7 +3146,7 @@ mod tests {
     fn revisit_fixture() -> (crate::ast::ExprId, super::ExprFacts) {
         let mut exprs = crate::ast::ExprArena::default();
         let expr = exprs.alloc(ExprKind::IntLit(0));
-        (expr, super::ExprFacts::new(exprs.len()))
+        (expr, super::ExprFacts::new(exprs.len(), 0))
     }
 
     #[test]
@@ -2860,7 +3154,7 @@ mod tests {
         let mut exprs = crate::ast::ExprArena::default();
         let call_expr = exprs.alloc(ExprKind::IntLit(0));
         let leaf_expr = exprs.alloc(ExprKind::IntLit(1));
-        let mut facts = super::ExprFacts::new(exprs.len());
+        let mut facts = super::ExprFacts::new(exprs.len(), 0);
         let int_call = || {
             super::ResolvedCall::print_stream(
                 "println",
@@ -2896,7 +3190,7 @@ mod tests {
         assert_eq!(facts.calls.len(), 1);
         assert_eq!(facts.bool_frames.len(), 1);
         assert_eq!(facts.call(call_expr).invocation().descriptor(), "(I)V");
-        assert_eq!(facts.expr_type(leaf_expr), &PrimitiveType::Int.into());
+        assert_eq!(facts.expr_type(leaf_expr), PrimitiveType::Int.into());
         assert_eq!(
             facts.expr_primitive_constant(leaf_expr),
             Some(super::PrimitiveConstant::Int(1))

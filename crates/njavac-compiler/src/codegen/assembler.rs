@@ -1,15 +1,19 @@
-use crate::ast::JAVA_LANG_OBJECT;
-use crate::classfile::{ClassfileError, LocalsId, StackFrame, StackMapTable, VerificationType};
+use std::rc::Rc;
+
+use crate::ast::{JAVA_LANG_OBJECT, PrimitiveType};
+use crate::classfile::{
+    ClassfileError, LocalsId, StackFrame, StackId, StackMapTable, VerificationType,
+};
 use crate::fxhash::FxHashMap;
 use crate::sema::{FrameLocal, FrameLocalsId};
 
 use super::CodegenError;
 use super::instruction::{
     CodePosition, Emission, EmissionTransfer, GOTO, GOTO_W, IINC, INVOKEDYNAMIC, Instruction,
-    InstructionAnchor, LOOKUPSWITCH, Label, LookupSwitchId, StackEffect, TABLESWITCH,
-    TableSwitchId, WIDE, is_cond_branch_opcode, negate_conditional,
+    InstructionAnchor, LOOKUPSWITCH, Label, LookupSwitchId, MULTIANEWARRAY, NEWARRAY, StackEffect,
+    TABLESWITCH, TableSwitchId, WIDE, is_cond_branch_opcode, negate_conditional,
 };
-use super::stack::{StackTy, StackValue};
+use super::stack::{StackArrayType, StackTy, StackValue};
 
 #[derive(Clone, Copy)]
 struct LabelBinding {
@@ -24,13 +28,13 @@ struct LineEvent {
 struct LabelFrameReq {
     label: Label,
     locals: FrameLocalsId,
-    stack: Option<StackSnapshot>,
+    stack: StackId,
 }
 
 struct FallthroughFrameReq {
     branch: InstructionAnchor,
     locals: FrameLocalsId,
-    stack: Option<StackSnapshot>,
+    stack: StackId,
 }
 
 #[derive(Clone)]
@@ -38,7 +42,7 @@ pub(super) struct StackSnapshot {
     stack: OperandStack,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct OperandStack {
     first: Option<StackValue>,
     second: Option<StackValue>,
@@ -74,15 +78,124 @@ impl OperandStack {
             .and_then(|idx| self.get(idx))
     }
 
+    fn value_at(&self, depth: usize, anchor: InstructionAnchor) -> &StackValue {
+        self.peek_from_top(depth)
+            .unwrap_or_else(|| panic!("operand-stack underflow at instruction {}", anchor.0))
+    }
+
     fn check_pop(&self, depth: usize, expected: &StackValue, anchor: InstructionAnchor) {
-        let actual = self
-            .peek_from_top(depth)
-            .unwrap_or_else(|| panic!("operand-stack underflow at instruction {}", anchor.0));
+        let actual = self.value_at(depth, anchor);
         assert!(
             actual.is_assignable_to(expected),
             "operand-stack type mismatch at instruction {}: expected {expected:?}, got {actual:?}",
             anchor.0
         );
+    }
+
+    /// Require an initialized reference or `null` at `depth`.
+    fn check_ref(&self, depth: usize, anchor: InstructionAnchor) {
+        let actual = self.value_at(depth, anchor);
+        assert!(
+            actual.is_typed_reference() || *actual == StackValue::Null,
+            "operand-stack type mismatch at instruction {}: expected reference or null, got {actual:?}",
+            anchor.0
+        );
+    }
+
+    /// Require an array or `null` at `depth`, returning the array's type.
+    fn check_array(&self, depth: usize, anchor: InstructionAnchor) -> Option<StackArrayType> {
+        match self.peek_from_top(depth) {
+            Some(StackValue::Array(array)) => Some(*array),
+            Some(StackValue::Null) => None,
+            other => panic!(
+                "operand-stack type mismatch at instruction {}: expected array or null, got {other:?}",
+                anchor.0
+            ),
+        }
+    }
+
+    /// Require `null` or a one-dimensional primitive array that the element
+    /// instructions for `element` accept.
+    fn check_primitive_array(
+        &self,
+        depth: usize,
+        element: PrimitiveType,
+        anchor: InstructionAnchor,
+    ) {
+        if let Some(array) = self.check_array(depth, anchor) {
+            let component = array.primitive_component();
+            assert!(
+                component == Some(element)
+                    || (element == PrimitiveType::Byte
+                        && component == Some(PrimitiveType::Boolean)),
+                "operand-stack type mismatch at instruction {}: expected {element:?} array, got {array:?}",
+                anchor.0
+            );
+        }
+    }
+
+    /// Require `null` or an array whose elements are references.
+    fn check_reference_array(
+        &self,
+        depth: usize,
+        anchor: InstructionAnchor,
+    ) -> Option<StackArrayType> {
+        let array = self.check_array(depth, anchor)?;
+        assert!(
+            array.primitive_component().is_none(),
+            "operand-stack type mismatch at instruction {}: expected reference array, got {array:?}",
+            anchor.0
+        );
+        Some(array)
+    }
+
+    /// Duplicate the top value below the two single-word values under it.
+    fn dup_x2(
+        &mut self,
+        op_name: &str,
+        top_width: u16,
+        anchor: InstructionAnchor,
+    ) -> Result<(), CodegenError> {
+        let widths = [0, 1, 2].map(|depth| self.peek_from_top(depth).map(StackValue::width));
+        assert_eq!(
+            widths,
+            [Some(top_width), Some(1), Some(1)],
+            "{op_name} operand widths mismatch at instruction {}",
+            anchor.0
+        );
+        self.check_depth(0, top_width)?;
+        let top = self.pop_raw(anchor);
+        let second = self.pop_raw(anchor);
+        let third = self.pop_raw(anchor);
+        for value in [top.clone(), third, second, top] {
+            self.push(value)?;
+        }
+        Ok(())
+    }
+
+    fn create_array(
+        &mut self,
+        dimensions: u8,
+        result: StackArrayType,
+        anchor: InstructionAnchor,
+    ) -> Result<(), CodegenError> {
+        let count = StackValue::Primitive(StackTy::Int);
+        for depth in 0..usize::from(dimensions) {
+            self.check_pop(depth, &count, anchor);
+        }
+        for _ in 0..dimensions {
+            self.pop_raw(anchor);
+        }
+        self.push(StackValue::Array(result))
+    }
+
+    fn apply_checkcast(
+        &mut self,
+        target: StackArrayType,
+        anchor: InstructionAnchor,
+    ) -> Result<(), CodegenError> {
+        self.pop_ref(anchor);
+        self.push(StackValue::Array(target))
     }
 
     fn check_depth(&self, pop_words: u16, push_words: u16) -> Result<(), CodegenError> {
@@ -138,12 +251,8 @@ impl OperandStack {
     }
 
     fn pop_ref(&mut self, anchor: InstructionAnchor) {
-        let actual = self.pop_raw(anchor);
-        assert!(
-            matches!(actual, StackValue::Reference(_) | StackValue::Null),
-            "operand-stack type mismatch at instruction {}: expected reference or null, got {actual:?}",
-            anchor.0
-        );
+        self.check_ref(0, anchor);
+        self.pop_raw(anchor);
     }
 
     fn widen_top(&mut self, target: StackValue) {
@@ -197,23 +306,79 @@ impl OperandStack {
                 );
                 Ok(())
             }
-            StackEffect::Dup | StackEffect::Dup2 => {
-                let (expected_width, op_name) = match effect {
-                    StackEffect::Dup => (1, "dup"),
-                    StackEffect::Dup2 => (2, "dup2"),
-                    _ => unreachable!(),
-                };
-                let top = self.peek_from_top(0).unwrap_or_else(|| {
-                    panic!("operand-stack underflow at instruction {}", anchor.0)
-                });
+            StackEffect::Dup => {
+                let top = self.value_at(0, anchor);
                 assert_eq!(
                     top.width(),
-                    expected_width,
-                    "{op_name} requires a category-{expected_width} value at instruction {}",
+                    1,
+                    "dup requires a category-1 value at instruction {}",
                     anchor.0
                 );
                 let cloned = top.clone();
                 self.push(cloned)
+            }
+            StackEffect::Dup2 => {
+                let top = self.value_at(0, anchor);
+                if top.width() == 2 {
+                    let cloned = top.clone();
+                    return self.push(cloned);
+                }
+                let second = self
+                    .peek_from_top(1)
+                    .filter(|second| second.width() == 1)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "dup2 requires one category-2 or two category-1 values at instruction {}",
+                            anchor.0
+                        )
+                    });
+                let (second, top) = (second.clone(), top.clone());
+                self.check_depth(0, 2)?;
+                self.push(second)?;
+                self.push(top)
+            }
+            StackEffect::DupX2 => self.dup_x2("dup_x2", 1, anchor),
+            StackEffect::Dup2X2 => self.dup_x2("dup2_x2", 2, anchor),
+            StackEffect::NewPrimitiveArray(code) => {
+                self.pop_primitive(StackTy::Int, anchor);
+                self.push(code.array_value())
+            }
+            StackEffect::ArrayLength => {
+                self.check_array(0, anchor);
+                self.pop_raw(anchor);
+                self.push(StackValue::Primitive(StackTy::Int))
+            }
+            StackEffect::PrimitiveArrayLoad(element) => {
+                self.check_pop(0, &StackValue::Primitive(StackTy::Int), anchor);
+                self.check_primitive_array(1, element, anchor);
+                self.pop_raw(anchor);
+                self.pop_raw(anchor);
+                self.push(StackValue::Primitive(element.stack()))
+            }
+            StackEffect::PrimitiveArrayStore(element) => {
+                self.check_pop(0, &StackValue::Primitive(element.stack()), anchor);
+                self.check_pop(1, &StackValue::Primitive(StackTy::Int), anchor);
+                self.check_primitive_array(2, element, anchor);
+                self.pop_raw(anchor);
+                self.pop_raw(anchor);
+                self.pop_raw(anchor);
+                Ok(())
+            }
+            StackEffect::ReferenceArrayLoad => {
+                self.check_pop(0, &StackValue::Primitive(StackTy::Int), anchor);
+                let array = self.check_reference_array(1, anchor);
+                self.pop_raw(anchor);
+                self.pop_raw(anchor);
+                self.push(array.map_or(StackValue::Null, StackArrayType::component))
+            }
+            StackEffect::ReferenceArrayStore => {
+                self.check_ref(0, anchor);
+                self.check_pop(1, &StackValue::Primitive(StackTy::Int), anchor);
+                self.check_reference_array(2, anchor);
+                self.pop_raw(anchor);
+                self.pop_raw(anchor);
+                self.pop_raw(anchor);
+                Ok(())
             }
             StackEffect::Unary { input, output } => {
                 let input_value = StackValue::Primitive(input);
@@ -345,6 +510,10 @@ pub(super) struct Emitter {
     pending_line: Option<u16>,
     max_stack: u16,
     stack: OperandStack,
+    /// Distinct non-empty stacks requested by frames, in first-use order.
+    /// `StackId` `n + 1` names entry `n`; `StackId::EMPTY` has no entry.
+    frame_stacks: Vec<Rc<OperandStack>>,
+    frame_stack_ids: FxHashMap<Rc<OperandStack>, StackId>,
 }
 
 impl Emitter {
@@ -360,6 +529,8 @@ impl Emitter {
             pending_line: None,
             max_stack: 0,
             stack: OperandStack::new(),
+            frame_stacks: Vec::new(),
+            frame_stack_ids: FxHashMap::default(),
         }
     }
 
@@ -420,6 +591,12 @@ impl Emitter {
                 self.stack
                     .apply_invoke(receiver.as_ref(), &parameters, result, anchor)?;
             }
+            EmissionTransfer::CreateArray { dimensions, result } => {
+                self.stack.create_array(dimensions, result, anchor)?;
+            }
+            EmissionTransfer::CheckCast(target) => {
+                self.stack.apply_checkcast(target, anchor)?;
+            }
         }
         let recorded = self.record(instruction);
         debug_assert_eq!(recorded, anchor);
@@ -445,10 +622,11 @@ impl Emitter {
         let binding = &mut self.labels[label.0];
         debug_assert!(binding.position.is_none(), "branch label placed twice");
         binding.position = Some(position);
+        let stack = self.frame_stack_id();
         self.label_frames.push(LabelFrameReq {
             label,
             locals,
-            stack: self.optional_stack_snapshot(),
+            stack,
         });
     }
 
@@ -470,10 +648,11 @@ impl Emitter {
             "expected conditional branch opcode, got {opcode:#x}"
         );
         let anchor = self.emit(Instruction::Branch { opcode, target })?;
+        let stack = self.frame_stack_id();
         self.fallthrough_frames.push(FallthroughFrameReq {
             branch: anchor,
             locals: fallthrough_locals,
-            stack: self.optional_stack_snapshot(),
+            stack,
         });
         Ok(anchor)
     }
@@ -554,8 +733,19 @@ impl Emitter {
         self.pending_line = u16::try_from(line).ok();
     }
 
-    fn optional_stack_snapshot(&self) -> Option<StackSnapshot> {
-        (!self.stack.is_empty()).then(|| self.stack.snapshot())
+    /// Intern the current operand stack for a frame request.
+    fn frame_stack_id(&mut self) -> StackId {
+        if self.stack.is_empty() {
+            return StackId::EMPTY;
+        }
+        if let Some(&id) = self.frame_stack_ids.get(&self.stack) {
+            return id;
+        }
+        let stack = Rc::new(self.stack.clone());
+        self.frame_stacks.push(Rc::clone(&stack));
+        let id = StackId(self.frame_stacks.len());
+        self.frame_stack_ids.insert(stack, id);
+        id
     }
 
     fn label_position(&self, label: Label) -> CodePosition {
@@ -570,16 +760,17 @@ impl Emitter {
             (true, Instruction::Branch { opcode, .. }) if is_cond_branch_opcode(opcode) => 8,
             (true, _) => unreachable!("non-branch instruction marked widened"),
             (false, Instruction::Simple(_)) => 1,
-            (false, Instruction::U8 { .. }) => 2,
+            (false, Instruction::U8 { .. } | Instruction::NewArray(_)) => 2,
             (
                 false,
                 Instruction::U16 { .. }
                 | Instruction::Iinc { .. }
                 | Instruction::Field { .. }
                 | Instruction::Invoke { .. }
+                | Instruction::Class { .. }
                 | Instruction::Branch { .. },
             ) => 3,
-            (false, Instruction::WideLocal { .. }) => 4,
+            (false, Instruction::WideLocal { .. } | Instruction::MultiANewArray { .. }) => 4,
             (false, Instruction::InvokeDynamic { .. }) => 5,
             (false, Instruction::WideIinc { .. }) => 6,
             (false, Instruction::TableSwitch(id)) => {
@@ -711,10 +902,10 @@ impl Emitter {
             });
         }
 
-        struct ActiveFrame<'a> {
+        struct ActiveFrame {
             pc: u16,
             locals: FrameLocalsId,
-            stack: Option<&'a StackSnapshot>,
+            stack: StackId,
         }
 
         let mut active = Vec::with_capacity(self.label_frames.len());
@@ -723,7 +914,7 @@ impl Emitter {
                 active.push(ActiveFrame {
                     pc: pcs[self.label_position(req.label).0],
                     locals: req.locals,
-                    stack: req.stack.as_ref(),
+                    stack: req.stack,
                 });
             }
         }
@@ -737,7 +928,7 @@ impl Emitter {
                     active.push(ActiveFrame {
                         pc: pcs[req.branch.0 + 1],
                         locals: req.locals,
-                        stack: req.stack.as_ref(),
+                        stack: req.stack,
                     });
                 }
             }
@@ -755,6 +946,10 @@ impl Emitter {
             &mut locals_map,
             verification_locals(&sema_locals[entry_locals_id.index()]),
         );
+        let mut stack_table: Vec<Vec<VerificationType>> = std::iter::once(Vec::new())
+            .chain(self.frame_stacks.iter().map(|s| verification_stack(s)))
+            .collect();
+        let mut merged_stack_ids: Option<FxHashMap<Vec<VerificationType>, StackId>> = None;
         let mut sema_id_to_table = vec![None; sema_locals.len()];
         sema_id_to_table[entry_locals_id.index()] = Some(entry_locals);
 
@@ -771,16 +966,25 @@ impl Emitter {
                 sema_id_to_table[entry.locals.index()] = Some(idx);
                 idx
             };
-            let stack = entry
-                .stack
-                .map_or_else(Vec::new, |snapshot| verification_stack(&snapshot.stack));
             let offset = entry.pc;
             if let Some(previous) = frames
                 .last_mut()
                 .filter(|previous| previous.offset == offset)
             {
-                if previous.stack != stack {
-                    previous.stack = meet_stack(&previous.stack, &stack, offset);
+                if previous.stack != entry.stack {
+                    let merged = meet_stack(
+                        &stack_table[previous.stack.0],
+                        &stack_table[entry.stack.0],
+                        offset,
+                    );
+                    let ids = merged_stack_ids.get_or_insert_with(|| {
+                        let known = stack_table.iter().enumerate();
+                        known.map(|(i, s)| (s.clone(), StackId(i))).collect()
+                    });
+                    previous.stack = *ids.entry(merged).or_insert_with_key(|merged| {
+                        stack_table.push(merged.clone());
+                        StackId(stack_table.len() - 1)
+                    });
                 }
                 if previous.locals != locals_idx {
                     let merged = meet_locals(
@@ -794,12 +998,13 @@ impl Emitter {
             frames.push(StackFrame {
                 offset,
                 locals: locals_idx,
-                stack,
+                stack: entry.stack,
             });
         }
         Some(StackMapTable {
             locals_table,
             entry_locals,
+            stack_table,
             frames,
         })
     }
@@ -835,6 +1040,19 @@ impl Emitter {
                     push_u16(&mut code, index);
                     code.push(0);
                     code.push(0);
+                }
+                Instruction::NewArray(element) => {
+                    code.push(NEWARRAY);
+                    code.push(element as u8);
+                }
+                Instruction::Class { op, index } => {
+                    code.push(op as u8);
+                    push_u16(&mut code, index);
+                }
+                Instruction::MultiANewArray { index, dimensions } => {
+                    code.push(MULTIANEWARRAY);
+                    push_u16(&mut code, index);
+                    code.push(dimensions);
                 }
                 Instruction::Iinc { slot, delta } => {
                     code.push(IINC);
@@ -999,10 +1217,30 @@ fn meet_verification_type(a: &VerificationType, b: &VerificationType) -> Option<
         | (VerificationType::Object(t), VerificationType::Null) => {
             Some(VerificationType::Object(t.clone()))
         }
-        (VerificationType::Object(_), VerificationType::Object(_)) => {
-            Some(VerificationType::Object(JAVA_LANG_OBJECT.to_owned()))
+        (VerificationType::Object(a), VerificationType::Object(b)) => {
+            Some(VerificationType::Object(common_supertype(a, b)))
         }
         _ => None,
+    }
+}
+
+/// Least verifier supertype of two distinct class or array names: `Object` with
+/// as many dimensions as both share above reference components.
+fn common_supertype(a: &str, b: &str) -> String {
+    let is_reference = |descriptor: &str| descriptor.starts_with(['[', 'L']);
+    let mut dims = 0;
+    let (mut a, mut b) = (a, b);
+    while let (Some(a_component), Some(b_component)) = (a.strip_prefix('['), b.strip_prefix('['))
+        && is_reference(a_component)
+        && is_reference(b_component)
+    {
+        dims += 1;
+        (a, b) = (a_component, b_component);
+    }
+    if dims == 0 {
+        JAVA_LANG_OBJECT.to_owned()
+    } else {
+        format!("{}L{JAVA_LANG_OBJECT};", "[".repeat(dims))
     }
 }
 
@@ -1080,6 +1318,7 @@ fn verification_stack(stack: &OperandStack) -> Vec<VerificationType> {
             StackValue::Primitive(StackTy::Long) => VerificationType::Long,
             StackValue::Primitive(StackTy::Double) => VerificationType::Double,
             StackValue::Reference(name) => VerificationType::Object(name.to_string()),
+            StackValue::Array(array) => VerificationType::Object(array.verifier_name()),
             StackValue::Null => VerificationType::Null,
             StackValue::UninitializedThis => {
                 panic!("uninitialized this cannot enter a current frame")
@@ -1095,12 +1334,16 @@ fn push_u16(code: &mut Vec<u8>, v: u16) {
 #[cfg(test)]
 mod tests {
     use std::borrow::Cow;
+    use std::num::NonZeroU8;
 
     use super::*;
+    use crate::ast::{ArrayElement, ArrayType, ClassType, Type};
     use crate::codegen::instruction::{
-        DCONST_0, DRETURN, DUP, DUP2, FCONST_0, FRETURN, GETSTATIC, I2L, ICONST_0, ICONST_1, IFEQ,
-        IFNE, INVOKESPECIAL, INVOKESTATIC, INVOKEVIRTUAL, IRETURN, ISTORE, ISTORE_0, LCONST_0,
-        LDC2_W, LNEG, LRETURN, LSHL, POP, POP2, RETURN,
+        AALOAD, AASTORE, ACONST_NULL, ARRAYLENGTH, BALOAD, BASTORE, CALOAD, CASTORE, DALOAD,
+        DASTORE, DCONST_0, DRETURN, DUP, DUP_X2, DUP2, DUP2_X2, FALOAD, FASTORE, FCONST_0, FRETURN,
+        GETSTATIC, I2L, IALOAD, IASTORE, ICONST_0, ICONST_1, IFEQ, IFNE, INVOKESPECIAL,
+        INVOKESTATIC, INVOKEVIRTUAL, IRETURN, ISTORE, ISTORE_0, LALOAD, LASTORE, LCONST_0, LDC2_W,
+        LNEG, LRETURN, LSHL, POP, POP2, PrimitiveArrayCode, RETURN, SALOAD, SASTORE,
     };
 
     const EMPTY_LOCALS: FrameLocalsId = FrameLocalsId::for_test(0);
@@ -1127,7 +1370,7 @@ mod tests {
 
         assert_eq!(emitter.stack.words, 2);
         assert_eq!(emitter.max_stack, 3);
-        let stack = verification_stack(&emitter.label_frames[0].stack.as_ref().unwrap().stack);
+        let stack = verification_stack(&emitter.frame_stacks[emitter.label_frames[0].stack.0 - 1]);
         assert_eq!(stack, vec![VerificationType::Double]);
     }
 
@@ -1144,7 +1387,7 @@ mod tests {
         let target = emitter.new_label();
         emitter.place_label_with_frame(target, EMPTY_LOCALS);
 
-        let stack = verification_stack(&emitter.label_frames[0].stack.as_ref().unwrap().stack);
+        let stack = verification_stack(&emitter.frame_stacks[emitter.label_frames[0].stack.0 - 1]);
         assert_eq!(
             stack,
             vec![VerificationType::Object("java/io/PrintStream".into())]
@@ -1278,7 +1521,7 @@ mod tests {
         let assembled = emitter.finish(&sema_locals, EMPTY_LOCALS).unwrap();
         let stack_map = assembled.stack_map.expect("expected stack map");
         assert_eq!(stack_map.frames.len(), 1);
-        assert!(stack_map.frames[0].stack.is_empty());
+        assert_eq!(stack_map.frames[0].stack, StackId::EMPTY);
         assert_eq!(
             stack_map.locals_table[stack_map.frames[0].locals.0],
             vec![VerificationType::Integer]
@@ -2094,7 +2337,7 @@ mod tests {
         // Zero fallthrough frame for the two narrow conditionals; end_unref dropped.
         assert_eq!(smt.frames.len(), 3);
         assert_eq!(smt.frames[0].offset, 13);
-        assert!(smt.frames[0].stack.is_empty());
+        assert_eq!(smt.frames[0].stack, StackId::EMPTY);
         assert_eq!(
             smt.locals_table[smt.frames[0].locals.0],
             vec![
@@ -2260,21 +2503,7 @@ mod tests {
             let mut em = fill_emitter_words(prefix_words);
             em.emit(Instruction::Simple(top_op)).unwrap();
             assert_eq!(em.stack.words, start_words);
-            em.set_pending_line(42);
-            let before_insns = em.instructions.len();
-            let before_lines = em.line_events.len();
-            let before_max = em.max_stack;
-            let before_stack: Vec<_> = em.stack.iter().cloned().collect();
-            assert_eq!(
-                em.emit(Instruction::Simple(dup_op)),
-                Err(CodegenError::MaxStackOverflow)
-            );
-            assert_eq!(em.instructions.len(), before_insns);
-            assert_eq!(em.line_events.len(), before_lines);
-            assert_eq!(em.pending_line, Some(42));
-            assert_eq!(em.max_stack, before_max);
-            assert_eq!(em.stack.words, start_words);
-            assert_eq!(em.stack.iter().cloned().collect::<Vec<_>>(), before_stack);
+            assert_overflow_is_atomic(&mut em, dup_op);
         }
     }
 
@@ -2300,20 +2529,529 @@ mod tests {
         let _ = emitter.emit(Instruction::Simple(DUP));
     }
 
-    #[test]
-    #[should_panic(expected = "dup2 requires a category-2 value")]
-    fn dup2_wrong_width_panics_before_overflow_at_65534() {
-        let mut emitter = fill_emitter_words(65_533);
-        emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
-        let _ = emitter.emit(Instruction::Simple(DUP2));
+    fn assert_overflow_is_atomic(emitter: &mut Emitter, opcode: u8) {
+        emitter.set_pending_line(42);
+        let instructions = emitter.instructions.len();
+        let lines = emitter.line_events.len();
+        let max_stack = emitter.max_stack;
+        let stack = emitter.stack.clone();
+        assert_eq!(
+            emitter.emit(Instruction::Simple(opcode)),
+            Err(CodegenError::MaxStackOverflow)
+        );
+        assert_eq!(emitter.instructions.len(), instructions);
+        assert_eq!(emitter.line_events.len(), lines);
+        assert_eq!(emitter.pending_line, Some(42));
+        assert_eq!(emitter.max_stack, max_stack);
+        assert_eq!(emitter.stack.words, stack.words);
+        assert!(emitter.stack == stack);
+    }
+
+    /// A `words`-word stack whose only single-word values are the lowest one (for
+    /// an odd count) and the given `tops`.
+    fn emitter_with_tops(words: u16, tops: &[u8]) -> Emitter {
+        let mut emitter = Emitter::new();
+        let top_words: u16 = tops
+            .iter()
+            .map(|&op| if op == LCONST_0 { 2 } else { 1 })
+            .sum();
+        let base = words - top_words;
+        if base % 2 == 1 {
+            emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
+        }
+        for _ in 0..base / 2 {
+            emitter.emit(Instruction::Simple(LCONST_0)).unwrap();
+        }
+        for &op in tops {
+            emitter.emit(Instruction::Simple(op)).unwrap();
+        }
+        assert_eq!(emitter.stack.words, words);
+        emitter
     }
 
     #[test]
-    #[should_panic(expected = "dup2 requires a category-2 value")]
-    fn dup2_wrong_width_panics_before_overflow_at_65535() {
-        let mut emitter = fill_emitter_words(65_534);
-        emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
-        let _ = emitter.emit(Instruction::Simple(DUP2));
+    fn dup_forms_place_copies_and_check_ceilings_atomically() {
+        let int = StackValue::Primitive(StackTy::Int);
+        let float = StackValue::Primitive(StackTy::Float);
+        let long = StackValue::Primitive(StackTy::Long);
+        let values: &[(u8, &[u8], &[&StackValue])] = &[
+            (DUP2, &[ICONST_0, FCONST_0], &[&int, &float, &int, &float]),
+            (DUP2, &[LCONST_0], &[&long, &long]),
+            (
+                DUP_X2,
+                &[ICONST_0, ACONST_NULL, FCONST_0],
+                &[&float, &int, &StackValue::Null, &float],
+            ),
+            (
+                DUP2_X2,
+                &[ACONST_NULL, ICONST_0, LCONST_0],
+                &[&long, &StackValue::Null, &int, &long],
+            ),
+        ];
+        for &(opcode, operands, expected) in values {
+            // Deeper values move the result across the inline slots into the overflow vector.
+            for below in 0..4u16 {
+                let mut emitter = Emitter::new();
+                for _ in 0..below {
+                    emitter.emit(Instruction::Simple(DCONST_0)).unwrap();
+                }
+                for &op in operands {
+                    emitter.emit(Instruction::Simple(op)).unwrap();
+                }
+                emitter.emit(Instruction::Simple(opcode)).unwrap();
+                let top: Vec<_> = emitter.stack.iter().skip(usize::from(below)).collect();
+                assert_eq!(top, expected, "opcode {opcode:#x} above {below} values");
+                let words: u16 = expected.iter().map(|value| value.width()).sum();
+                assert_eq!(emitter.stack.words, words + below * 2);
+                assert_eq!(emitter.max_stack, words + below * 2);
+            }
+        }
+
+        let int_pair: &[u8] = &[ICONST_0, ICONST_0];
+        let int_triple: &[u8] = &[ICONST_0, ICONST_0, ICONST_0];
+        let long_triple: &[u8] = &[ICONST_0, ICONST_0, LCONST_0];
+        for (opcode, operands, added) in [
+            (DUP2, int_pair, 2),
+            (DUP_X2, int_triple, 1),
+            (DUP2_X2, long_triple, 2),
+        ] {
+            let mut fits = emitter_with_tops(u16::MAX - added, operands);
+            fits.emit(Instruction::Simple(opcode)).unwrap();
+            assert_eq!(fits.stack.words, u16::MAX);
+            assert_eq!(fits.max_stack, u16::MAX);
+            for words in u16::MAX - added + 1..=u16::MAX {
+                assert_overflow_is_atomic(&mut emitter_with_tops(words, operands), opcode);
+            }
+        }
+    }
+
+    fn caught<T>(run: impl FnOnce() -> T + std::panic::UnwindSafe) -> Result<T, String> {
+        std::panic::catch_unwind(run).map_err(|payload| {
+            payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                .expect("panic payload is a string")
+        })
+    }
+
+    #[test]
+    fn dup_forms_reject_wrong_widths_before_overflow() {
+        let dup2 = "dup2 requires one category-2 or two category-1 values";
+        let dup_x2 = "dup_x2 operand widths mismatch";
+        let dup2_x2 = "dup2_x2 operand widths mismatch";
+        let cases: &[(u8, u16, &[u8], &str)] = &[
+            (DUP2, 1, &[ICONST_0], dup2),
+            (DUP2, 65_534, &[LCONST_0, ICONST_0], dup2),
+            (DUP2, 65_535, &[LCONST_0, ICONST_0], dup2),
+            (DUP_X2, 0, &[], dup_x2),
+            (DUP_X2, 2, &[ICONST_0, ICONST_0], dup_x2),
+            (DUP_X2, 65_535, &[LCONST_0, ICONST_0], dup_x2),
+            (DUP_X2, 65_535, &[ICONST_0, LCONST_0, ICONST_0], dup_x2),
+            (DUP_X2, 65_535, &[ICONST_0, ICONST_0, LCONST_0], dup_x2),
+            (DUP2_X2, 3, &[ICONST_0, LCONST_0], dup2_x2),
+            (DUP2_X2, 65_535, &[LCONST_0, LCONST_0], dup2_x2),
+            (DUP2_X2, 65_535, &[LCONST_0, ICONST_0, LCONST_0], dup2_x2),
+            (DUP2_X2, 65_535, &[ICONST_0, ICONST_0, ICONST_0], dup2_x2),
+        ];
+        for &(opcode, words, tops, expected) in cases {
+            let message = caught(move || {
+                let _ = emitter_with_tops(words, tops).emit(Instruction::Simple(opcode));
+            })
+            .unwrap_err();
+            assert!(
+                message.contains(expected),
+                "opcode {opcode:#x} at {words} words over {tops:?}: {message}"
+            );
+        }
+    }
+
+    fn array_type(element: impl Into<ArrayElement>, dims: u8) -> ArrayType {
+        ArrayType::new(element.into(), NonZeroU8::new(dims).unwrap())
+    }
+
+    fn array_value(element: impl Into<ArrayElement>, dims: u8) -> StackValue {
+        StackValue::Array(StackArrayType::new(array_type(element, dims)))
+    }
+
+    /// Emit `instruction` over exactly `operands`, returning the resulting stack
+    /// or the panic text of the operand check.
+    fn transfer(
+        operands: &[StackValue],
+        emission: impl FnOnce() -> Emission + std::panic::UnwindSafe,
+    ) -> Result<Vec<StackValue>, String> {
+        let operands = operands.to_vec();
+        caught(move || {
+            let mut emitter = Emitter::new();
+            for value in operands {
+                emitter.stack.push(value).unwrap();
+            }
+            emitter.emit(emission()).unwrap();
+            emitter.stack.iter().cloned().collect()
+        })
+    }
+
+    #[test]
+    fn array_element_instructions_accept_only_matching_arrays_or_null() {
+        use PrimitiveType::{Boolean, Byte, Char, Double, Float, Int, Long, Short};
+
+        let int = StackValue::Primitive(StackTy::Int);
+        let elements = [Boolean, Byte, Char, Short, Int, Long, Float, Double];
+        let mut receivers: Vec<StackValue> =
+            elements.iter().map(|&ty| array_value(ty, 1)).collect();
+        receivers.extend([
+            array_value(Int, 2),
+            array_value(ClassType::String, 1),
+            StackValue::Null,
+            StackValue::Reference(Cow::Borrowed(JAVA_LANG_OBJECT)),
+            int.clone(),
+        ]);
+        for (load, store, accepted) in [
+            (IALOAD, IASTORE, &[Int][..]),
+            (LALOAD, LASTORE, &[Long]),
+            (FALOAD, FASTORE, &[Float]),
+            (DALOAD, DASTORE, &[Double]),
+            (BALOAD, BASTORE, &[Byte, Boolean]),
+            (CALOAD, CASTORE, &[Char]),
+            (SALOAD, SASTORE, &[Short]),
+        ] {
+            let value = StackValue::Primitive(accepted[0].stack());
+            for receiver in &receivers {
+                let valid = *receiver == StackValue::Null
+                    || accepted.iter().any(|&ty| *receiver == array_value(ty, 1));
+                let loaded = transfer(&[receiver.clone(), int.clone()], move || {
+                    Instruction::Simple(load).into()
+                });
+                let stored = transfer(&[receiver.clone(), int.clone(), value.clone()], move || {
+                    Instruction::Simple(store).into()
+                });
+                if valid {
+                    assert_eq!(loaded, Ok(vec![value.clone()]), "{load:#x} on {receiver:?}");
+                    assert_eq!(stored, Ok(vec![]), "{store:#x} on {receiver:?}");
+                } else {
+                    assert!(loaded.is_err(), "{load:#x} on {receiver:?}");
+                    assert!(stored.is_err(), "{store:#x} on {receiver:?}");
+                }
+            }
+            let wrong_value = StackValue::Null;
+            assert!(
+                transfer(&[StackValue::Null, int.clone(), wrong_value], move || {
+                    Instruction::Simple(store).into()
+                })
+                .is_err()
+            );
+            assert!(
+                transfer(&[StackValue::Null, StackValue::Null, value], move || {
+                    Instruction::Simple(store).into()
+                })
+                .is_err()
+            );
+            let long = StackValue::Primitive(StackTy::Long);
+            assert!(
+                transfer(&[StackValue::Null, long], move || {
+                    Instruction::Simple(load).into()
+                })
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn reference_array_instructions_follow_verifier_rules() {
+        let int = StackValue::Primitive(StackTy::Int);
+        let object = StackValue::Reference(Cow::Borrowed(JAVA_LANG_OBJECT));
+        let load = || Instruction::Simple(AALOAD).into();
+        let store = || Instruction::Simple(AASTORE).into();
+        let length = || Instruction::Simple(ARRAYLENGTH).into();
+        let component = |receiver: StackValue| transfer(&[receiver, int.clone()], load);
+
+        assert_eq!(component(StackValue::Null), Ok(vec![StackValue::Null]));
+        assert_eq!(
+            component(array_value(PrimitiveType::Int, 2)),
+            Ok(vec![array_value(PrimitiveType::Int, 1)])
+        );
+        assert_eq!(
+            component(array_value(ClassType::String, 1)),
+            Ok(vec![StackValue::Reference(Cow::Borrowed(
+                "java/lang/String"
+            ))])
+        );
+        assert_eq!(
+            component(array_value(ClassType::Serializable, 1)),
+            Ok(vec![object.clone()])
+        );
+        assert!(component(array_value(PrimitiveType::Int, 1)).is_err());
+        assert!(component(object.clone()).is_err());
+        assert!(transfer(&[StackValue::Null, object.clone()], load).is_err());
+
+        let strings = array_value(ClassType::String, 1);
+        for value in [
+            StackValue::Null,
+            object.clone(),
+            array_value(PrimitiveType::Int, 1),
+        ] {
+            for receiver in [StackValue::Null, strings.clone()] {
+                let operands = [receiver, int.clone(), value.clone()];
+                assert_eq!(transfer(&operands, store), Ok(vec![]));
+            }
+        }
+        for operands in [
+            [
+                array_value(PrimitiveType::Int, 1),
+                int.clone(),
+                object.clone(),
+            ],
+            [object.clone(), int.clone(), object.clone()],
+            [strings.clone(), int.clone(), int.clone()],
+            [strings.clone(), object.clone(), object.clone()],
+            [strings.clone(), int.clone(), StackValue::UninitializedThis],
+        ] {
+            assert!(transfer(&operands, store).is_err(), "{operands:?}");
+        }
+
+        for receiver in [
+            StackValue::Null,
+            array_value(PrimitiveType::Int, 1),
+            strings.clone(),
+        ] {
+            assert_eq!(transfer(&[receiver], length), Ok(vec![int.clone()]));
+        }
+        assert!(transfer(std::slice::from_ref(&object), length).is_err());
+
+        let target = array_type(PrimitiveType::Int, 1);
+        let cast = move || Emission::check_cast(7, StackArrayType::new(target));
+        for value in [StackValue::Null, object, strings] {
+            assert_eq!(
+                transfer(&[value], cast),
+                Ok(vec![StackValue::Array(StackArrayType::new(target))])
+            );
+        }
+        assert!(transfer(&[int], cast).is_err());
+        assert!(transfer(&[StackValue::UninitializedThis], cast).is_err());
+    }
+
+    #[test]
+    fn array_creation_checks_operands_and_encodes_every_form() {
+        let int = StackValue::Primitive(StackTy::Int);
+        let cube = array_type(PrimitiveType::Int, 3);
+        let created = StackValue::Array(StackArrayType::new(cube));
+        let multi = move |dimensions| {
+            move || Emission::new_multi_array(3, dimensions, StackArrayType::new(cube))
+        };
+        let ints = |count: usize| vec![int.clone(); count];
+        for dimensions in 1..=3u8 {
+            assert_eq!(
+                transfer(&ints(usize::from(dimensions)), multi(dimensions)),
+                Ok(vec![created.clone()])
+            );
+        }
+        assert!(transfer(&ints(2), multi(3)).is_err());
+        assert!(transfer(&[StackValue::Null, int.clone()], multi(2)).is_err());
+        for dimensions in [0, 4] {
+            let message = caught(move || drop(multi(dimensions)())).unwrap_err();
+            assert!(message.contains("dimension count"), "{message}");
+        }
+        assert_eq!(
+            transfer(&ints(1), move || {
+                Emission::new_reference_array(3, StackArrayType::new(cube))
+            }),
+            Ok(vec![created])
+        );
+        let message = caught(|| {
+            let vector = StackArrayType::new(array_type(PrimitiveType::Int, 1));
+            drop(Emission::new_reference_array(3, vector));
+        })
+        .unwrap_err();
+        assert!(
+            message.contains("one-dimensional primitive array"),
+            "{message}"
+        );
+
+        let mut emitter = Emitter::new();
+        let emissions: [Emission; 4] = [
+            Instruction::NewArray(PrimitiveArrayCode::Long).into(),
+            Emission::new_reference_array(0x0102, StackArrayType::new(cube)),
+            Emission::new_multi_array(0x0304, 1, StackArrayType::new(cube)),
+            Emission::check_cast(0x0506, StackArrayType::new(cube)),
+        ];
+        for (index, emission) in emissions.into_iter().enumerate() {
+            if index < 3 {
+                emitter.emit(Instruction::Simple(ICONST_1)).unwrap();
+            }
+            emitter.emit(emission).unwrap();
+            if index != 2 {
+                emitter.emit(Instruction::Simple(POP)).unwrap();
+            }
+        }
+        emitter.emit(Instruction::Simple(RETURN)).unwrap();
+        assert_eq!(
+            emitter.finish_straight_line().unwrap().code,
+            [
+                0x04, 0xbc, 11, 0x57, 0x04, 0xbd, 1, 2, 0x57, 0x04, 0xc5, 3, 4, 1, 0xc0, 5, 6,
+                0x57, 0xb1
+            ]
+        );
+    }
+
+    #[test]
+    fn frame_stacks_are_shared_and_merges_reuse_equal_entries() {
+        let strings = array_value(ClassType::String, 1);
+        let objects = array_value(ClassType::Object, 1);
+        let ints2 = array_value(PrimitiveType::Int, 2);
+        let object_array = VerificationType::Object("[Ljava/lang/Object;".into());
+
+        // Many branches over one unchanged stack need one entry besides the empty stack.
+        let mut shared = Emitter::new();
+        shared.stack.push(strings.clone()).unwrap();
+        for _ in 0..50 {
+            let label = shared.new_label();
+            shared.emit(Instruction::Simple(ICONST_0)).unwrap();
+            shared.emit_cond_branch(IFEQ, label, EMPTY_LOCALS).unwrap();
+            emit_stack_neutral_bytes(&mut shared, 3);
+            shared.place_label_with_frame(label, EMPTY_LOCALS);
+        }
+        shared.emit(Instruction::Simple(POP)).unwrap();
+        shared.emit(Instruction::Simple(RETURN)).unwrap();
+        let map = shared
+            .finish(&[vec![]], EMPTY_LOCALS)
+            .unwrap()
+            .stack_map
+            .unwrap();
+        assert_eq!(map.frames.len(), 50);
+        assert_eq!(map.stack_table.len(), 2);
+        assert!(map.stack_table[StackId::EMPTY.0].is_empty());
+
+        // Two labels at one position, each reached with a different stack.
+        let merge_at_one_position = |stacks: [&StackValue; 2], seen: Option<&StackValue>| {
+            let mut emitter = Emitter::new();
+            let labels = [emitter.new_label(), emitter.new_label()];
+            if let Some(value) = seen {
+                let label = emitter.new_label();
+                emitter.stack.push(value.clone()).unwrap();
+                emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
+                emitter.emit_cond_branch(IFEQ, label, EMPTY_LOCALS).unwrap();
+                emit_stack_neutral_bytes(&mut emitter, 3);
+                emitter.place_label_with_frame(label, EMPTY_LOCALS);
+                emitter.emit(Instruction::Simple(POP)).unwrap();
+            }
+            for (label, value) in labels.into_iter().zip(stacks) {
+                emitter.stack.push(value.clone()).unwrap();
+                emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
+                emitter.emit_cond_branch(IFEQ, label, EMPTY_LOCALS).unwrap();
+                emitter.emit(Instruction::Simple(POP)).unwrap();
+            }
+            for (label, value) in labels.into_iter().zip(stacks) {
+                emitter.stack.push(value.clone()).unwrap();
+                emitter.place_label_with_frame(label, EMPTY_LOCALS);
+                emitter.stack.pop_raw(InstructionAnchor(0));
+            }
+            emitter.emit(Instruction::Simple(RETURN)).unwrap();
+            let map = emitter
+                .finish(&[vec![]], EMPTY_LOCALS)
+                .unwrap()
+                .stack_map
+                .unwrap();
+            let merged = map.frames.last().unwrap().stack;
+            (map.stack_table[merged.0].clone(), map.stack_table.len())
+        };
+        assert_eq!(
+            merge_at_one_position([&strings, &ints2], None),
+            (vec![object_array.clone()], 4)
+        );
+        assert_eq!(
+            merge_at_one_position([&strings, &ints2], Some(&objects)),
+            (vec![object_array.clone()], 4)
+        );
+        assert_eq!(
+            merge_at_one_position([&strings, &objects], None),
+            (vec![object_array], 3)
+        );
+        assert_eq!(
+            merge_at_one_position([&strings, &strings], None),
+            (
+                vec![VerificationType::Object("[Ljava/lang/String;".into())],
+                2
+            )
+        );
+    }
+
+    fn reference_universe() -> Vec<Type> {
+        let mut types = vec![
+            Type::object(),
+            Type::string(),
+            Type::serializable(),
+            Type::cloneable_serializable(),
+        ];
+        for dims in [1, 2, 3, 254, 255] {
+            types.extend(
+                [
+                    PrimitiveType::Int,
+                    PrimitiveType::Long,
+                    PrimitiveType::Boolean,
+                ]
+                .map(|ty| Type::Array(array_type(ty, dims))),
+            );
+            types.extend(
+                [
+                    ClassType::Object,
+                    ClassType::String,
+                    ClassType::Serializable,
+                    ClassType::CloneableSerializable,
+                ]
+                .map(|class| Type::Array(array_type(class, dims))),
+            );
+        }
+        types
+    }
+
+    #[test]
+    fn verifier_merge_matches_assignability_and_conditional_types() {
+        let verifier = |ty: Type| {
+            VerificationType::Object(ty.verifier_name().expect("reference type").into_owned())
+        };
+        for &a in &reference_universe() {
+            for &b in &reference_universe() {
+                let merged = meet_verification_type(&verifier(a), &verifier(b));
+                assert_eq!(
+                    merged,
+                    Some(verifier(crate::sema::lub_reference(a, b))),
+                    "{a:?} with {b:?}"
+                );
+                let (from, to) = (
+                    StackValue::from_type(a).unwrap(),
+                    StackValue::from_type(b).unwrap(),
+                );
+                assert_eq!(
+                    from.is_assignable_to(&to),
+                    merged == Some(verifier(b)),
+                    "{a:?} to {b:?}"
+                );
+            }
+        }
+
+        for (a, b, expected) in [
+            ("[I", "[J", "java/lang/Object"),
+            ("[I", "[Ljava/lang/Object;", "java/lang/Object"),
+            ("[I", "java/lang/String", "java/lang/Object"),
+            ("[[I", "[[J", "[Ljava/lang/Object;"),
+            ("[[I", "[J", "java/lang/Object"),
+            ("[[I", "[Ljava/lang/String;", "[Ljava/lang/Object;"),
+            ("[[[I", "[[[J", "[[Ljava/lang/Object;"),
+            ("[[[I", "[[Ljava/lang/String;", "[[Ljava/lang/Object;"),
+            (
+                "[Ljava/lang/String;",
+                "[Ljava/lang/Object;",
+                "[Ljava/lang/Object;",
+            ),
+            (
+                "[[Ljava/lang/String;",
+                "[Ljava/lang/Object;",
+                "[Ljava/lang/Object;",
+            ),
+        ] {
+            assert_eq!(common_supertype(a, b), expected, "{a} with {b}");
+            assert_eq!(common_supertype(b, a), expected, "{b} with {a}");
+        }
     }
 
     #[test]

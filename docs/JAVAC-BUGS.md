@@ -685,7 +685,7 @@ class GenericArrayExp {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: compile time doubles per added dimension (~4x per +2 dimensions: 20 dimensions 55 ms, 22 dimensions 168 ms, 24 dimensions 633 ms, 26 dimensions 2410 ms; concrete `String` with 255 `[]` pairs compiles in 13 ms in the same run). At 255 dimensions, `timeout 6 javac GenericArrayExp.java` exits `124` with empty output.
 - Required `njavac` behavior: compare array component types linearly in dimension count (avoiding exponential recursion).
-- Current `njavac` status: affects Arrays; Generics in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Generics in [Roadmap](ROADMAP.md).
 
 #### Over-255-Dimension Array Types Accepted in Generic Type Arguments (JVMS 25 §4.3.2, §4.7.9.1)
 
@@ -705,7 +705,7 @@ public class ArrayDims256 {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, emits a `Signature` attribute containing 256 `[` characters (which `javap -v -p` prints while exiting `1` with `Error: illegal array depth value`), and `java -Xverify:all ArrayDims256` throws `java.lang.UnsupportedOperationException: java.lang.IllegalArgumentException` inside `Class.arrayType` / `Array.newArray`. Controls using a 256-dimension `int` array type argument in `implements Comparable` and `var e = f.get(0);` reject with `error: array type has too many dimensions`.
 - Required `njavac` behavior: reject array types exceeding 255 dimensions uniformly in generic type arguments (`NJS0001` or classfile limit diagnostic).
-- Current `njavac` status: affects Arrays; Generics in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Generics in [Roadmap](ROADMAP.md).
 
 #### Array Access Expressions Omit Capture Conversion in Standalone `?:` and `switch` Operands (JLS 25 §15.10.3, §15.11.1, §15.12.3, §15.25.3, §15.28.1, §4.10.4)
 
@@ -732,7 +732,26 @@ class ArrayAccessCapture {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` rejects `(cond ? box.f : box.f).add(1)` and `(cond ? get() : get()).add(1)` (`error: incompatible types: int cannot be converted to CAP#1`, `CAP#1 extends Object from capture of ? extends Object`), while accepting all four `arr[0]` forms (`cond ? arr[0] : arr[0]`, `cond ? box.f : arr[0]`, `cond ? get() : arr[0]`, and `rSwitch`/`cSwitch`; similarly, passing `arr[0]` to a two-argument generic method `sameL(arr[0], arr[0])` reports uncaptured `found: List<? super Integer>,List<? super Integer>`, whereas passing a local variable reports `found: List<CAP#1>,List<CAP#2>`).
 - Required `njavac` behavior: apply capture conversion (§5.1.10) to value-position array access expressions consistently with field accesses and method invocations per JLS 25 §15.10.3 (rejecting all five `.add(1)` calls and `cSwitch` with `NJS0001`).
-- Current `njavac` status: affects Arrays; Generics; Switch Expressions, Records, Sealed Hierarchies, Pattern Matching, and Unnamed `_` (Switch Expressions) in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Generics; Switch Expressions, Records, Sealed Hierarchies, Pattern Matching, and Unnamed `_` (Switch Expressions) in [Roadmap](ROADMAP.md).
+
+#### Member Access or Reference Indexing on a Constant-Folded `null` Conditional Crashes `javac` With `AssertionError` (JLS 25 §15.25.3)
+
+- OpenJDK JBS: `JDK-8394468` (reported fixed in JDK 28).
+- Specification rule: under JLS 25 §15.25.3, a conditional with one operand of the null type and the other of reference type `T` has type `T`, whatever the value of its condition. `.length`, `.clone()`, and `[0]` on a conditional of array type are therefore legal and throw `NullPointerException` at run time.
+- Minimal reproducer (`NullCondLength.java`):
+
+```java
+public class NullCondLength {
+    public static void main(String[] args) {
+        int n = (true ? null : args).length;
+        System.out.println(n);
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `4` with `java.lang.AssertionError: Invalid pool entry` at `Type.poolTag(Type.java:129)`. The crash also occurs with `(false ? a : null).length`, `.clone()`, `(true ? null : s).length()` on a `String`, nested conditionals, and conditions that `javac` folds although they are not constant expressions, such as `true || c`. Loading an element of an array of references, as in `(true ? null : strings)[0]` and `(true ? null : int2d)[0][0] = 5`, fails with a bare `AssertionError`. Controls with a runtime condition, with one-dimensional primitive indexing, with a plain store to a reference element, or with the conditional stored in a local first compile cleanly.
+- Required `njavac` behavior: accept these expressions with the array type and throw `NullPointerException` at run time.
+- Current `njavac` status: implemented for `.length`, `.clone()`, and indexing (verified by compiler tests and the live `-Xverify:all` `JlsFirstNullCondArrayLength`, `JlsFirstNullCondArrayClone`, and `JlsFirstNullCondRefArrayIndex` boundary checks); method calls on `String` values affect Binary `.class`/JAR/JDK `jimage` Reader, Packages, Imports, and Full JLS 6.5 Name Resolution in [Roadmap](ROADMAP.md).
 
 ### String Concatenation, Definite Assignment, Exceptions, and Loops
 
@@ -830,7 +849,7 @@ public class ConcatSupertypeVerify {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac -Xlint:all` exits `0` with zero warnings on non-generic left-hand-side types, emits intermediate `invokedynamic` chunks returning `Ljava/lang/Object;` feeding a combining call expecting `(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;`, and `java -Xverify:all ConcatSupertypeVerify` fails with `java.lang.VerifyError: Bad type on operand stack` (`Type 'java/lang/Object' (current frame, stack[1]) is not assignable to 'java/lang/String'`). Also reproduces on `Comparable<?>`, `CharSequence`, `Serializable`, generic `<T>` (with an `[unchecked]` cast warning), and chunked `long` chains; controls with 198 `s` operands, a `String` left-hand side, or `o = o + ...` pass.
 - Required `njavac` behavior: emit `Ljava/lang/String;` as the return descriptor for every intermediate concatenation chunk (passing `-Xverify:all` and printing `200`).
-- Current `njavac` status: implemented for `Object += String` in `njavac` (every concatenation chunk emits `Ljava/lang/String;` as its return descriptor, verified by compiler tests and the live `-Xverify:all` `ChunkedObjectCompoundConcat` boundary check); proper supertypes of `String` beyond `Object` and compatible type variables inherit the same chunked lowering when Inheritance, Interfaces, Polymorphism, Bridges, and `@PolymorphicSignature` and Generics land in [Roadmap](ROADMAP.md).
+- Current `njavac` status: implemented for `Object += String` and for elements of `Object[]` and of the `Serializable` array that a `?:` can produce (every concatenation chunk emits `Ljava/lang/String;` as its return descriptor, verified by compiler tests and the live `-Xverify:all` `ChunkedObjectCompoundConcat` and `ChunkedObjectArrayConcat` boundary checks); the remaining proper supertypes of `String` and compatible type variables inherit the same chunked lowering when Inheritance, Interfaces, Polymorphism, Bridges, and `@PolymorphicSignature` and Generics land in [Roadmap](ROADMAP.md).
 
 #### Boolean `switch` Expression With `try`/`finally` `yield` Allows Blank-`final` Double-Assignment and Breaks Definite Assignment (JLS 25 §4.12.4, §16.1.6, §16.2.15)
 
@@ -1890,12 +1909,13 @@ Items below are not classified as standalone JLS 25 / JVMS 25 `javac` bytecode-l
 - Conservative `Comparable<? super Number>` cast to `(Integer)` rejected: diverges from literal JLS 25 §4.5.1 upper-bound-only provably-distinct wording while remaining semantically sound (an `Integer` implements `Comparable<Integer>`, never `Comparable<Number>` or `Comparable<Object>`); `njavac` matches `javac 25.0.2`'s conservative rejection (see Verification Limits).
 - Qualified `C.this.x`, `((C) this).x`, and `C.X` bypassing blank-`final` DA (`JDK-8193904`, reported open spec gap in JLS 25 §16): matches literal JLS 25 §16 wording restricting DA tracking to simple names and `this.field`; `njavac` follows literal JLS 25 §16.
 - Early-construction `this.staticField = expr` accepted (no confirmed standalone `javac` JBS ID; related to specification issue `JDK-8373719`, "Clarify rules for this/super field accesses in early construction"): `javac 25.0.2` accepts `this.staticField = 2; super();` (distinct from `PrologueSuperStatic`'s `super.f = 2` rejection under §15.11.2); `njavac` matches `javac 25.0.2` pending direct confirmation of published JLS 25 §15.8.3 wording and `JDK-8373719` (see Verification Limits).
+- Type of a `?:` over array types whose component types have an intersection as their least upper bound, such as `int[][]` and `long[][]` (JLS 25 §4.9, §4.10.4, §15.25.3): the literal least-upper-bound rules produce an intersection of array types (`Cloneable[]` and `Serializable[]`), for which §4.9 requires a compile-time error because neither is a subtype of the other. `javac 25.0.2` accepts the expression: it takes the least upper bound of the component types, one dimension at a time, and gives an array of `Object & Serializable & Cloneable`; `njavac` matches `javac 25.0.2`.
 - Diagnostic-only quirks: unnamed-module cross-package `sealed` `permits` error swaps subclass/superclass names; `--source 8` with `import module java.base;` emits cascading `imported module not found` after the unsupported-feature error; escaped `\u000d\u000a` and `\u000a\u000d` do not advance diagnostic line numbers identically to raw `CRLF` and raw `LF` followed by `CR`; `njavac` does not replicate `javac` diagnostic-text errors and maps diagnostics and `LineNumberTable` via physical source byte spans.
 
 ## Verification Limits
 
 - All minimal reproducers in the first two sections are verified against the pinned GraalVM CE `25.0.2` Docker image via `javac`, `javap`, and `java -Xverify:all`; supplementary controls, variant sweeps, and paired observations in the third section were verified empirically against the same pinned image.
-- Direct verification against the published Oracle JLS 25 / JVMS 25 specification text and official OpenJDK JBS issue records remains pending across all entries except published Oracle JLS 25 §15.29 (covering `ShortCircuitDivZero` and the §15.29 constant-expression rules in `LongUshrConst` and `BoolCastDa`; other cited JLS/JVMS clauses and OpenJDK JBS records remain pending, and cited JBS open/closed statuses and fix versions are point-in-time summaries subject to change).
+- Direct verification against the published Oracle JLS 25 / JVMS 25 specification text and official OpenJDK JBS issue records remains pending across all entries except published Oracle JLS 25 §15.29 (covering `ShortCircuitDivZero` and the §15.29 constant-expression rules in `LongUshrConst` and `BoolCastDa`) and §4.9 (covering the `?:` over array types; other cited JLS/JVMS clauses and OpenJDK JBS records remain pending, and cited JBS open/closed statuses and fix versions are point-in-time summaries subject to change).
 - Polarity-pending clauses, javadocs, and JBS resolutions needing direct official verification:
   - JLS 25 and JVMS 25 clauses: JLS 25 §4.5.1 / §4.7 / §15.10.1 (`? extends Object` reifiability and generic array creation), §4.12.4 (dead-branch assignments and effectively-final status), §5.1.6.2 and §5.5 (narrowing reference conversion from `Object` and raw types to `G<? extends U>` matching `G`'s declared upper bound `U`), §5.1.8 and §15.25.1–§15.25.2 (wrapper-bounded type variables in `?:`), §5.3 / §15.12.2.2 / §15.12.2.4 / §15.12.3 / §15.25.3 / §15.28.1 (signature-polymorphic variable-arity invocation, poly `?:` and `switch` boxing, and poly null-typed arguments), §6.5.6.1 and §14.11.1 (normative three-context list versus right-hand-side gloss for simple expression-name capture conversion in standalone `?:` / `switch` operands and simple-name wildcard `switch` selectors), §7.7.2 (`package-info.java`-only `exports`), §8.9.1 / §8.9.2 (qualified static field forward references in enum constant arguments), §9.4.3 (`default` overrides of `protected` `Object.clone()` and `Object.finalize()`), §9.6.4.2 and JVMS 25 §4.7.20.1 (binary retention and `localvar_target` representation of unnamed pattern `LOCAL_VARIABLE` type annotations; `catch` `EXCEPTION_PARAMETER` `0x42` is unconditionally required), §15.8.3 (early-construction `this.staticField = expr` legality), §15.13.3 / §15.27.2 (void-targeted `@PolymorphicSignature` method references versus expression lambdas), and §16.1.6 (`finally` updates on exiting `yield` across `switch` expression types).
   - OpenJDK JBS and JDK javadoc records: `JDK-8347912` (`package-info.java`-only `exports`), `JDK-8294461` / `JDK-8299849` (dead-branch effectively-final assignments), `JDK-8373719` (early-construction `this`/`super` field-access specification clarification), `JDK-8396674` (automatic module JAR containing an unnamed-package class), and JDK 25 `SwitchBootstraps.typeSwitch` `invocationName` javadoc (distinct from confirmed `JDK-8363917` on `SwitchBootstraps.enumSwitch`).

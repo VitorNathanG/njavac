@@ -302,7 +302,7 @@ impl BooleanFlow {
 pub(super) fn eval_boolean_flow(
     exprs: &ExprArena,
     expr: ExprId,
-    ty: &Type,
+    ty: Type,
     constant: Option<PrimitiveConstant>,
     child_flow: &impl Fn(ExprId) -> BooleanFlow,
 ) -> BooleanFlow {
@@ -359,7 +359,7 @@ pub(super) fn eval_boolean_flow(
 pub(super) fn eval_constant<'a>(
     exprs: &ExprArena,
     expr: ExprId,
-    result_ty: &Type,
+    result_ty: Type,
     child_constant: &impl Fn(ExprId) -> &'a ConstantFact,
     var_constant: &impl Fn(Span) -> Option<CompileConstant>,
 ) -> ConstantFact {
@@ -416,7 +416,9 @@ pub(super) fn eval_constant<'a>(
             child_constant(*then_expr),
             child_constant(*else_expr),
         ),
-        ExprKind::Assign { .. }
+        ExprKind::Index { .. }
+        | ExprKind::NewArray(_)
+        | ExprKind::Assign { .. }
         | ExprKind::CompoundAssign { .. }
         | ExprKind::Update { .. }
         | ExprKind::Call { .. } => NonConstant,
@@ -606,7 +608,7 @@ pub(super) fn fold_logical(op: LogOp, left: &ConstantFact, right: &ConstantFact)
 }
 
 pub(super) fn fold_conditional(
-    result_ty: &Type,
+    result_ty: Type,
     cond_fact: &ConstantFact,
     then_fact: &ConstantFact,
     else_fact: &ConstantFact,
@@ -628,9 +630,9 @@ pub(super) fn fold_conditional(
                 (NonConstant, _) => unreachable!("filtered above"),
                 (Value(CompileConstant::Primitive(value)), Type::Primitive(target))
                     if matches!(value, PrimitiveConstant::Boolean(_))
-                        == (*target == PrimitiveType::Boolean) =>
+                        == (target == PrimitiveType::Boolean) =>
                 {
-                    Value(CompileConstant::Primitive(value.convert(*target)))
+                    Value(CompileConstant::Primitive(value.convert(target)))
                 }
                 (Value(CompileConstant::String(value)), ty) if ty.is_string() => {
                     Value(CompileConstant::String(value.clone()))
@@ -907,7 +909,7 @@ mod tests {
         let value = eval_constant(
             &exprs,
             product,
-            &int_ty,
+            int_ty,
             &|expr| {
                 queries.set(queries.get() + 1);
                 match expr {
@@ -1018,7 +1020,7 @@ mod tests {
             eval_constant(
                 &exprs,
                 expr,
-                &int_ty,
+                int_ty,
                 &|child| {
                     if child == l {
                         lf
@@ -1319,7 +1321,7 @@ mod tests {
                 eval_constant(
                     &exprs,
                     cond_expr,
-                    &result_ty,
+                    result_ty,
                     &|child| {
                         if child == c {
                             cf
@@ -1519,10 +1521,10 @@ mod tests {
         });
         let char_ty: Type = PrimitiveType::Char.into();
         let int_ty: Type = PrimitiveType::Int.into();
-        let char_fact = eval_constant(&exprs, ch, &char_ty, &|_| unreachable!(), &|_| None);
+        let char_fact = eval_constant(&exprs, ch, char_ty, &|_| unreachable!(), &|_| None);
         assert_eq!(char_fact, p(PrimitiveConstant::Char(65)));
         assert_eq!(
-            eval_constant(&exprs, plus_ch, &int_ty, &|_| &char_fact, &|_| None),
+            eval_constant(&exprs, plus_ch, int_ty, &|_| &char_fact, &|_| None),
             p(PrimitiveConstant::Int(65))
         );
         assert_eq!(PrimitiveConstant::Char(0x8000).to_i32(), 0x8000);
@@ -1693,7 +1695,7 @@ mod tests {
         let bool_ty: Type = PrimitiveType::Boolean.into();
         let int_ty: Type = PrimitiveType::Int.into();
 
-        let eval = |expr, ty: &Type, c, l, r| {
+        let eval = |expr, ty: Type, c, l, r| {
             eval_boolean_flow(&exprs, expr, ty, None, &|child| {
                 if child == cond {
                     c
@@ -1712,7 +1714,7 @@ mod tests {
                 eval_boolean_flow(
                     &exprs,
                     and_expr,
-                    &bool_ty,
+                    bool_ty,
                     Some(PrimitiveConstant::Boolean(constant)),
                     &|_| panic!("constant should not query children")
                 ),
@@ -1722,7 +1724,7 @@ mod tests {
                 eval_boolean_flow(
                     &exprs,
                     bool_cast,
-                    &bool_ty,
+                    bool_ty,
                     Some(PrimitiveConstant::Boolean(constant)),
                     &|_| panic!("constant cast should not query children")
                 ),
@@ -1732,7 +1734,7 @@ mod tests {
         assert_eq!(
             eval(
                 int_cast,
-                &int_ty,
+                int_ty,
                 BooleanFlow::Dynamic,
                 BooleanFlow::CodeFree(true),
                 BooleanFlow::Dynamic
@@ -1743,7 +1745,7 @@ mod tests {
         assert_eq!(
             eval(
                 cond_expr,
-                &int_ty,
+                int_ty,
                 BooleanFlow::CodeFree(true),
                 BooleanFlow::CodeFree(true),
                 BooleanFlow::CodeFree(true),
@@ -1789,7 +1791,7 @@ mod tests {
             assert_eq!(
                 eval(
                     not_expr,
-                    &bool_ty,
+                    bool_ty,
                     BooleanFlow::Dynamic,
                     flow,
                     BooleanFlow::Dynamic
@@ -1800,7 +1802,7 @@ mod tests {
                 assert_eq!(
                     eval(
                         non_not,
-                        &int_ty,
+                        int_ty,
                         BooleanFlow::Dynamic,
                         flow,
                         BooleanFlow::Dynamic
@@ -1811,7 +1813,7 @@ mod tests {
             assert_eq!(
                 eval(
                     paren_expr,
-                    &bool_ty,
+                    bool_ty,
                     BooleanFlow::Dynamic,
                     flow,
                     BooleanFlow::Dynamic
@@ -1821,7 +1823,7 @@ mod tests {
             assert_eq!(
                 eval(
                     bool_cast,
-                    &bool_ty,
+                    bool_ty,
                     BooleanFlow::Dynamic,
                     flow,
                     BooleanFlow::Dynamic
@@ -1837,7 +1839,7 @@ mod tests {
                 let expected_and =
                     from_semantics((l_cf && (!l_t || r_cf), l_t && r_t, l_f || (l_t && r_f)));
                 assert_eq!(
-                    eval(and_expr, &bool_ty, BooleanFlow::Dynamic, l, r),
+                    eval(and_expr, bool_ty, BooleanFlow::Dynamic, l, r),
                     expected_and,
                     "And({l:?}, {r:?})"
                 );
@@ -1845,7 +1847,7 @@ mod tests {
                 let expected_or =
                     from_semantics((l_cf && (!l_f || r_cf), l_t || (l_f && r_t), l_f && r_f));
                 assert_eq!(
-                    eval(or_expr, &bool_ty, BooleanFlow::Dynamic, l, r),
+                    eval(or_expr, bool_ty, BooleanFlow::Dynamic, l, r),
                     expected_or,
                     "Or({l:?}, {r:?})"
                 );
@@ -1864,7 +1866,7 @@ mod tests {
                     let code_free = c_cf && (!c_t || t_cf) && (!c_f || e_cf);
                     let expected = from_semantics((code_free, can_t, can_f));
                     assert_eq!(
-                        eval(cond_expr, &bool_ty, c_flow, t_flow, e_flow),
+                        eval(cond_expr, bool_ty, c_flow, t_flow, e_flow),
                         expected,
                         "Cond({c_flow:?}, {t_flow:?}, {e_flow:?})"
                     );

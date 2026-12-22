@@ -102,7 +102,7 @@ impl Gen<'_, '_> {
     /// Load a UTF-16 `String` constant onto the operand stack via `ldc`/`ldc_w`.
     pub(super) fn emit_string_const(&mut self, s: &JavaString) -> Result<(), CodegenError> {
         let idx = self.lowering.cp.string_utf16(s.units())?;
-        self.emit_ldc(idx, stack_value(&Type::string()))
+        self.emit_ldc(idx, stack_value(Type::string()))
     }
 
     /// `ldc`/`ldc_w` of a single-word pool entry (Integer/Float/String).
@@ -127,7 +127,7 @@ impl Gen<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn emit_load(&mut self, slot: u16, ty: &Type) -> Result<(), CodegenError> {
+    pub(super) fn emit_load(&mut self, slot: u16, ty: Type) -> Result<(), CodegenError> {
         if let Some(prim) = ty.as_primitive() {
             let (short0, indexed) = load_ops(prim);
             self.emitter
@@ -140,7 +140,7 @@ impl Gen<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn emit_store(&mut self, slot: u16, ty: &Type) -> Result<(), CodegenError> {
+    pub(super) fn emit_store(&mut self, slot: u16, ty: Type) -> Result<(), CodegenError> {
         if let Some(prim) = ty.as_primitive() {
             let (short0, indexed) = store_ops(prim);
             self.emitter
@@ -153,7 +153,7 @@ impl Gen<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn emit_return_value(&mut self, ty: &Type) -> Result<(), CodegenError> {
+    pub(super) fn emit_return_value(&mut self, ty: Type) -> Result<(), CodegenError> {
         if let Some(prim) = ty.as_primitive() {
             self.emit_op(return_op(prim))
         } else {
@@ -170,7 +170,7 @@ impl Gen<'_, '_> {
             .lowering
             .cp
             .fieldref(self.class_name, &field.name, &descriptor)?;
-        Ok((idx, stack_value(&field.ty)))
+        Ok((idx, stack_value(field.ty)))
     }
 
     pub(super) fn emit_get_static(&mut self, id: FieldId) -> Result<(), CodegenError> {

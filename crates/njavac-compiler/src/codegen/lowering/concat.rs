@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use crate::ast::{
-    BinOp, ExprId, ExprKind, JAVA_LANG_OBJECT, JAVA_LANG_STRING, PrimitiveType, Type,
+    BinOp, ClassType, ExprId, ExprKind, JAVA_LANG_OBJECT, JAVA_LANG_STRING, PrimitiveType, Type,
 };
 use crate::classfile::{
     BootstrapArg, BootstrapMethod, ClassfileError, ReferenceKind, modified_utf8_len,
@@ -31,7 +31,7 @@ enum PendingConst {
 /// descriptor, expected stack value, and JVM slot width. Non-`String` reference
 /// and null types erase to `Ljava/lang/Object;`, matching `StringConcatFactory`
 /// specialization and keeping every chunk descriptor bounded.
-pub(in crate::codegen) fn concat_operand_spec(ty: &Type) -> (&'static str, StackValue, usize) {
+pub(in crate::codegen) fn concat_operand_spec(ty: Type) -> (&'static str, StackValue, usize) {
     match ty {
         Type::Primitive(PrimitiveType::Boolean) => ("Z", StackValue::Primitive(StackTy::Int), 1),
         Type::Primitive(PrimitiveType::Byte) => ("B", StackValue::Primitive(StackTy::Int), 1),
@@ -41,7 +41,7 @@ pub(in crate::codegen) fn concat_operand_spec(ty: &Type) -> (&'static str, Stack
         Type::Primitive(PrimitiveType::Long) => ("J", StackValue::Primitive(StackTy::Long), 2),
         Type::Primitive(PrimitiveType::Float) => ("F", StackValue::Primitive(StackTy::Float), 1),
         Type::Primitive(PrimitiveType::Double) => ("D", StackValue::Primitive(StackTy::Double), 2),
-        Type::Class(name) if name == JAVA_LANG_STRING => (
+        Type::Class(ClassType::String) => (
             "Ljava/lang/String;",
             StackValue::Reference(Cow::Borrowed(JAVA_LANG_STRING)),
             1,
@@ -265,16 +265,16 @@ impl Gen<'_, '_> {
         value: ExprId,
         keep_value: bool,
     ) -> Result<(), CodegenError> {
-        let var = self.resolve_mutation_target(target);
-        let target_ty = self.var_type(var);
-        self.emit_load_var(var)?;
+        let target = self.resolve_mutation_target(target);
+        self.gen_target_operands(target)?;
+        self.emit_target_load(target)?;
         let mut chunk = ConcatChunk::new();
-        let (desc, stack, width) = concat_operand_spec(target_ty);
+        let (desc, stack, width) = concat_operand_spec(self.target_type(target));
         chunk.push_dynamic_spec(desc, stack, width);
         self.emit_concat_expr(chunk, value)?;
         if keep_value {
-            self.emit_dup(target_ty)?;
+            self.emit_target_dup(target)?;
         }
-        self.emit_store_var(var)
+        self.emit_target_store(target)
     }
 }

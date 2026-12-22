@@ -10,13 +10,17 @@ Evidence: static inspection across `crates/njavac-compiler/src/{ast.rs,parser/,s
 
 | Shape | Release | Debug |
 | --- | --- | --- |
-| Concatenation in nested call arguments `q(q("s" + 1) + 1)` | 1,800 | 340 |
-| Plain nested calls `q(q(s))` | 2,300 | 580 |
-| `else if` chain, nested blocks | 3,880 | 370 |
-| Chained `?:` | 4,000 | 680 |
-| Flat `&&` chain | 5,090 | 760 |
-| Nested parenthesized `(a - (a - ...))` | 9,070 | 890 |
-| Flat `a + a + ...` | 15,940 | 5,710 |
+| Concatenation in nested call arguments `q(q("s" + 1) + 1)` | 1,900 | 375 |
+| Plain nested calls `q(q(s))` | 2,350 | 640 |
+| Nested array creations `new int[]{new int[]{1}[0]}[0]` | 2,370 | 510 |
+| Flat `a.clone().clone()` chain | 2,950 | 760 |
+| `else if` chain, nested blocks | 3,650 | 375 |
+| Chained `?:` | 4,350 | 710 |
+| Nested indexing `a[a[0]]` | 4,550 | 985 |
+| Flat `&&` chain | 5,500 | 785 |
+| Nested parenthesized `(a - (a - ...))` | 9,200 | 850 |
+| Flat `a + a + ...` | 15,600 | 5,500 |
+| Nested array initializer braces `{{...}}` | 37,600 | 4,950 |
 
 Impact 9: compiler process aborts instead of emitting a diagnostic or compiling valid deep source. Frequency 1 (estimate over supported compilations): reachable today only on synthetically extreme nesting depths.
 
@@ -31,6 +35,14 @@ Affected scope and observable limit: `sema` materializes a dense physical-slot `
 Evidence: static complexity trace of `crates/njavac-compiler/src/sema/analyzer.rs` (`materialize_state`, `push_loop`, `finalize_loop`), `crates/njavac-compiler/src/sema.rs`, and `crates/njavac-compiler/src/codegen/assembler.rs`. Impact 7: high memory consumption or out-of-memory failure on extreme valid methods. Frequency 1 (estimate over supported compilations): requires tens of thousands of sparse locals with thousands of sibling loops, or thousands of distinct prefix-extending branch targets in one method.
 
 Mitigation: unchanged DA states reuse cached `FrameLocalsId` within scopes; ordinary methods stay compact. Revisit after language completeness when refactoring verifier-frame representation. Remove when equivalent states are shared before dense expansion, assembler stops duplicating unique vectors, and monotone append prefixes avoid quadratic retention, verified by a scaled entry-count test.
+
+## Quadratic memory for operand stacks live across many branches
+
+Affected scope and observable limit: `verification_stack` in `crates/njavac-compiler/src/codegen/assembler.rs` converts every distinct operand stack to its own `Vec<VerificationType>`, and each entry owns a copy of its class name or array descriptor. A method that branches at thousands of different stack depths therefore uses memory proportional to branches times depth times descriptor length.
+
+Evidence: executed measurement of one method with 6,500 conditionals evaluated over live operands: 6.6 GB peak and 16 s with 255-dimension arrays, and 1.9 GB with `int[]`. Impact 7: high memory use or an out-of-memory failure on an extreme valid method. Frequency 1 (estimate over supported compilations): requires thousands of conditionals nested in one expression.
+
+Mitigation: identical stacks are stored once, so branches over an unchanged stack add no entries. Revisit after language completeness when refactoring verifier-frame representation. Remove when stack entries share their names and prefixes, verified by a scaled entry-count test.
 
 ## Unused `if` exit frame retained when `then` diverges and `else` is non-empty
 
@@ -68,21 +80,22 @@ Mitigation: LF and CRLF files render accurate line numbers; `LineNumberTable` al
 
 Affected scope and observable limit: `codegen` marks source lines only at statement, declarator, `for`-clause, and condition starts. When a statement spans several lines, a stack-trace frame names the first line of the statement instead of the line the reference compiler records for:
 - a method call on a continuation line, including calls in arguments, `&&`/`||` operands, `return` expressions, and static field initializers;
+- an array `.clone()` on a continuation line;
 - a condition or arm on a continuation line, in a `?:` whose condition does not fold to `true` or `false` and that is evaluated as a value rather than as a branch condition or an operand of `&&`, `||`, or `!`;
 - a `for` condition whose top-level operator is on a continuation line, or a `while` or `do ... while` condition whose opening parenthesis is on a line after `while`;
-- a `/` or `%` evaluated after a call, or after a condition or arm of such a `?:`, on a continuation line.
+- an operation that can throw, such as `/`, `%`, an array access or store, `.length`, or an array creation, evaluated after a call, an array `.clone()`, or a condition or arm of such a `?:` on a continuation line.
 
 In `int r = add(` / `div(4, 2),` / `div(1, 0));` split over three lines, the reference trace names the third line and `njavac` names the first. Exception class, message, method names, and program results are unaffected. The compatibility contract requires the same standard error as the reference JVM and also lets `njavac` choose its own `LineNumberTable`; which clause governs trace lines is undecided. The differential observer compares exception class and message but not trace lines, so the gates do not detect the difference.
 
-Evidence: executed differential reproducers for every listed position; `gen_call` and `gen_conditional_value` in `crates/njavac-compiler/src/codegen/lowering/body.rs` never call `mark_line`, and those expression nodes carry no line. Impact 5: traces and debugger stepping point at the wrong line of the right method. Frequency 3 (estimate over supported programs): wrapped calls and `?:` chains are common, but the effect needs an exception passing through one.
+Evidence: executed differential reproducers for every listed position; `gen_call` and `gen_conditional_value` in `crates/njavac-compiler/src/codegen/lowering/body.rs`, and `gen_array_clone` in `crates/njavac-compiler/src/codegen/lowering/array.rs` never call `mark_line`, and those expression nodes carry no line. Impact 5: traces and debugger stepping point at the wrong line of the right method. Frequency 3 (estimate over supported programs): wrapped calls and `?:` chains are common, but the effect needs an exception passing through one.
 
-Mitigation: single-line statements report exact lines. Revisit when the contract question is decided, and before exceptions are implemented. Remove when calls, the parts of a `?:` evaluated as a value, and loop conditions mark their own lines and the observer compares trace lines, or when the contract states statement-level granularity.
+Mitigation: single-line statements report exact lines. Revisit when the contract question is decided, and before exceptions are implemented. Remove when calls (including array `.clone()`), the parts of a `?:` evaluated as a value, and loop conditions mark their own lines and the observer compares trace lines, or when the contract states statement-level granularity.
 
 ## Unqualified calls to a method named `yield` accepted
 
-Affected scope and observable limit: `yield(4)` and `yield(4);` compile when the class declares a static method named `yield`. JLS 25 §3.8 excludes `yield` from `UnqualifiedMethodIdentifier`, so both forms are invalid; only `ClassName.yield(4)` is legal, and it works.
+Affected scope and observable limit: `yield(4)` and `yield(4);` compile when the class declares a static method named `yield`. JLS 25 §3.8 excludes `yield` from `UnqualifiedMethodIdentifier`, so both forms are invalid; only `ClassName.yield(4)` is legal, and it works. The same applies when the call is followed by a suffix, as in `yield(4)[0]` and `yield(4).length`.
 
-Evidence: executed differential reproducers for the value and statement forms; `name_or_call` in `crates/njavac-compiler/src/parser/expression.rs` accepts any name before `(`. Impact 4: an invalid program compiles and runs the named method, and the same source would change meaning once `switch` expressions exist. Frequency 1 (estimate over supported compilations): requires a method named `yield` called without a qualifier.
+Evidence: executed differential reproducers for the value and statement forms; `primary` in `crates/njavac-compiler/src/parser/expression.rs` accepts any non-reserved name before `(`. Impact 4: an invalid program compiles and runs the named method, and the same source would change meaning once `switch` expressions exist. Frequency 1 (estimate over supported compilations): requires a method named `yield` called without a qualifier.
 
 Mitigation: none; the emitted call targets the declared method. Revisit no later than `switch` expressions. Remove when both forms return `NJP0001` and the qualified form is covered by a positive test.
 
@@ -96,7 +109,7 @@ Mitigation: overloads more specific than the inherited ones, such as `wait(int)`
 
 ## `NullPointerException` text for a `String` `switch` on `null`
 
-Affected scope and observable limit: when the selector is `null`, the JVM's message names the value on which `hashCode()` was called. The reference compiler copies the selector into a temporary local and calls `hashCode()` on the copy, while `njavac` calls it on the selector value, so the messages name different sources (`"<local5>" is null` against `"<local4>" is null`). The exception class and the failing call are the same.
+Affected scope and observable limit: when the selector is `null`, the JVM's message names the value on which `hashCode()` was called. The reference compiler copies the selector into a temporary local and calls `hashCode()` on the copy, while `njavac` calls it on the selector value, so the messages name different sources (`"<local5>" is null` against `"<local4>" is null`, or against `"<local4>[0]" is null` for an array element). The exception class and the failing call are the same.
 
 Evidence: executed differential reproducer; `String` `switch` lowering in `crates/njavac-compiler/src/codegen/lowering/`. Impact 2: different message text on standard error. Frequency 2 (estimate over supported programs): requires an uncaught exception from a `null` `String` selector.
 
@@ -134,14 +147,31 @@ Mitigation: single-line statements report the correct line. Revisit when adding 
 ## Internal names and misleading codes in diagnostics
 
 Affected scope and observable limit: some refusals are correct but describe the problem in the wrong terms:
-- Messages print Rust `Debug` values, such as `cannot assign Class("java/lang/String") to Primitive(Int)` and `expected Semicolon, found StringLit(JavaString([108, 105, 116]))` (Impact 2, Frequency 5).
-- Boxing into `Object` (`Object o = 5;`, or a primitive argument for an `Object` parameter) returns `NJS0001`, and reference casts such as `(String) o` return `NJP0001`. Both are valid Java outside the supported subset, yet the codes report a source error, and the documented refusal list names neither (Impact 2, Frequency 4).
+- Messages print Rust `Debug` values, such as `cannot assign Class(String) to Primitive(Int)` and `expected Semicolon, found StringLit(JavaString([108, 105, 116]))` (Impact 2, Frequency 5).
+- Boxing into `Object` (`Object o = 5;`, a primitive argument for an `Object` parameter, `Object[] a = {1, "x"};`, or `a[0] = 5;`) and unboxing casts such as `(int) a[0]` return `NJS0001`, and reference casts such as `(String) o` return `NJP0001`. All are valid Java outside the supported subset, yet the codes report a source error, and the documented refusal list names none of them (Impact 2, Frequency 4).
+- A static field selected through a `String` value, such as `"a".CASE_INSENSITIVE_ORDER`, returns `NJS0001` although it is valid Java outside the supported subset (Impact 2, Frequency 1).
 - `switch (null) { default: ... }` returns `NJS0001` although the reference compiler accepts it (Impact 2, Frequency 1).
 - `main(String... args)` returns `NJP1001` with a message about qualified or parameterized types instead of varargs (Impact 1, Frequency 2).
 
 Evidence: executed reproducers; `{:?}` formatting in `crates/njavac-compiler/src/parser.rs`, `crates/njavac-compiler/src/parser/`, and `crates/njavac-compiler/src/sema/analyzer/attribution.rs`. Frequencies are estimates over compilations of supported programs, including failed ones.
 
 Mitigation: every case is refused before class-file emission. Revisit when implementing boxing and reference casts. Remove when types and tokens print in Java spelling and unsupported forms return `NJS1001` or `NJP1001` with the name of the missing feature.
+
+## Array types above 255 dimensions refused in unreachable code
+
+Affected scope and observable limit: a local declaration or array creation whose type has more than 255 dimensions returns `NJC0001` even in code the reference compiler does not emit, for example inside `if (false)`, after `if (true) return;`, in an unselected constant `?:` arm, or in an operand skipped by `false &&`. The reference compiler accepts those programs, because no class-file descriptor is written.
+
+Evidence: executed differential reproducers for the listed positions; `resolve_type` in `crates/njavac-compiler/src/sema.rs` checks the limit when it resolves a type. Impact 5: avoidable structured refusal. Frequency 1 (estimate over supported compilations): requires more than 255 bracket pairs in dead code.
+
+Mitigation: deterministic refusal via `NJC0001`; the reference compiler also refuses such types in reachable code. Revisit when refining dead-code emission. Remove when the limit is checked only where a descriptor or instruction is emitted and each listed position passes boundary verification.
+
+## `?:` over unrelated array types accepted as in `javac`
+
+Affected scope and observable limit: `c ? new int[1][] : new long[1][]` compiles, with an array of `Object & Cloneable & Serializable` as its type. Read literally, JLS 25 §4.10.4 and §4.9 require a compile-time error, because the candidate bounds are `Cloneable[]` and `Serializable[]` and neither is a subtype of the other. [Known `javac` Bugs](JAVAC-BUGS.md) records the specification gap.
+
+Evidence: executed differential reproducer; `lub_reference` in `crates/njavac-compiler/src/sema.rs` peels shared dimensions as the reference compiler does. Impact 2: a program that a literal reading forbids compiles, with the same behavior as under the reference compiler. Frequency 1 (estimate over supported compilations): requires multi-dimensional arrays of different primitive or class element types in one `?:`.
+
+Mitigation: results match the reference compiler. Whether to keep this or to return `NJS0001` is undecided; refusing would reject programs the reference compiler accepts. Remove when the choice is ratified.
 
 ## Dead code behind null comparisons counted toward the method size limit
 
@@ -191,7 +221,7 @@ Affected scope and observable limit: the following targeted test and harness gua
 - Mixed-block guarded-pattern precedence (`case 1: break; case String s when flag -> {}`), non-`when` identifier rejection (`case String s where flag:`), and prefix-stop (`case String s when !:`) probes in `crates/njavac-compiler/src/lib.rs` (Impact 4, Frequency 0).
 - Stale-candidate deletion check in `crates/njavac-benchmark/tests/benchmark_cli.rs` (Impact 6, Frequency 0).
 - Taken-jump `else` branch on bare qualified `StaticFieldsAndClinit.boolField` (exercising `gen_if`'s `expr_when_false` lookup on `Select`) in `fixtures/static-members/StaticFieldsAndClinit.java` (Impact 3, Frequency 0).
-- Additional negative and offline boundary guards: missing qualified field reads/writes (`Negative.missing`, `Negative.x.y = 1;`), non-class-named primitive-variable member accesses/calls (`int a = 0; a.g();`, `a.x = 1;`), `static void x;`, standalone `...` expression, and `<clinit>`/`f` presence assertions on `OverMembers` in `crates/njavac-compiler/src/lib.rs`, plus offline `WIDE` (`0xc4`) inspection on `MaxParamSlots` in `crates/njavac-benchmark/src/bin/benchmark/verify/boundaries.rs` (Impact 2 to 3, Frequency 0).
+- Additional negative and offline boundary guards: `static void x;`, standalone `...` expression, and `<clinit>`/`f` presence assertions on `OverMembers` in `crates/njavac-compiler/src/lib.rs`, plus offline `WIDE` (`0xc4`) inspection on `MaxParamSlots` in `crates/njavac-benchmark/src/bin/benchmark/verify/boundaries.rs` (Impact 2 to 3, Frequency 0).
 - Multi-byte Modified UTF-8 constant spill and `PendingConst::Merged` byte-accounting guards in `crates/njavac-compiler/src/codegen.rs` (Impact 5, Frequency 0).
 - `String` `switch` temporary-slot reclamation guard declaring a switch-body local at the 65,534 `tmp_slot` ceiling in `crates/njavac-compiler/src/lib.rs` (Impact 5, Frequency 0).
 - `CompilePhase::CodegenPlan` phase/span guard for single oversized constant concatenation pieces exceeding 65,535 Modified UTF-8 bytes in `crates/njavac-compiler/src/lib.rs` (Impact 2, Frequency 0).
@@ -199,4 +229,4 @@ Affected scope and observable limit: the following targeted test and harness gua
 
 Evidence: static mutation audit across compiler, fixture, and benchmark test suites. Impact 2 to 7 depending on the future regression class. Frequency 0 (over current verification runs): all corresponding production paths currently pass and match their contracts.
 
-Mitigation: all corresponding production implementations were independently verified sound by static audit and Docker gates (`make ci`). Revisit during post-completeness hardening or whenever touching the corresponding `for` reachability, switch lookahead, qualified-member attribution, static-field branch lowering, `String` concatenation or `switch` lowering, `invokedynamic` assembly, boundary decoder, or benchmark harness code. Remove each item once its focused mutation test is added and verified to fail against the corresponding mutant.
+Mitigation: all corresponding production implementations were independently verified sound by static audit and Docker gates (`make ci`). Revisit during post-completeness hardening or whenever touching the corresponding `for` reachability, switch lookahead, static-field branch lowering, `String` concatenation or `switch` lowering, `invokedynamic` assembly, boundary decoder, or benchmark harness code. Remove each item once its focused mutation test is added and verified to fail against the corresponding mutant.

@@ -393,6 +393,7 @@ fn keyword_kind(text: &str) -> Option<TokenKind> {
         "case" => TokenKind::Case,
         "default" => TokenKind::Default,
         "return" => TokenKind::Return,
+        "new" => TokenKind::New,
         _ => return None,
     })
 }

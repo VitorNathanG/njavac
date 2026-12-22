@@ -135,12 +135,11 @@ pub fn plan(unit: &CompilationUnit, analysis: &Analysis) -> CompileResult<ClassP
             method_idx += 1;
             methods.push(lowering::gen_method(
                 &mut lowering,
-                &class.name,
+                unit,
                 m,
                 header,
                 analysis,
                 info,
-                &unit.exprs,
             )?);
         }
     }
@@ -184,13 +183,22 @@ pub fn generate(unit: &CompilationUnit, analysis: &Analysis) -> CompileResult<Ve
 
 #[cfg(test)]
 mod test_decoder {
-    use super::instruction::{INVOKEDYNAMIC, LOOKUPSWITCH, TABLESWITCH};
+    use super::instruction::{INVOKEDYNAMIC, LOOKUPSWITCH, MULTIANEWARRAY, NEWARRAY, TABLESWITCH};
 
     #[derive(Debug, PartialEq, Eq)]
     pub(crate) enum DecodedInsn {
         Ldc(u8),
         LdcW(u16),
         InvokeDynamic(u16),
+        NewArray(u8),
+        Class {
+            op: u8,
+            index: u16,
+        },
+        MultiANewArray {
+            index: u16,
+            dimensions: u8,
+        },
         Wide {
             op: u8,
             slot: u16,
@@ -224,6 +232,9 @@ mod test_decoder {
                 Self::Ldc(_) => 0x12,
                 Self::LdcW(_) => 0x13,
                 Self::InvokeDynamic(_) => INVOKEDYNAMIC,
+                Self::NewArray(_) => NEWARRAY,
+                Self::Class { op, .. } => op,
+                Self::MultiANewArray { .. } => MULTIANEWARRAY,
                 Self::Wide { .. } => 0xc4,
                 Self::Branch16 { op, .. } | Self::Branch32 { op, .. } | Self::Other(op) => op,
                 Self::TableSwitch { .. } => TABLESWITCH,
@@ -400,6 +411,25 @@ mod test_decoder {
                     let _ = take_bytes(code, &mut pc, 2)?;
                     DecodedInsn::Other(op)
                 }
+                NEWARRAY => {
+                    let element = read_u8(code, &mut pc)?;
+                    if !(4..=11).contains(&element) {
+                        return Err(format!("invalid newarray type {element} at pc {insn_pc}"));
+                    }
+                    DecodedInsn::NewArray(element)
+                }
+                0xbd | 0xc0 => DecodedInsn::Class {
+                    op,
+                    index: read_u16(code, &mut pc)?,
+                },
+                MULTIANEWARRAY => {
+                    let index = read_u16(code, &mut pc)?;
+                    let dimensions = read_u8(code, &mut pc)?;
+                    if dimensions == 0 {
+                        return Err(format!("multianewarray without dimensions at pc {insn_pc}"));
+                    }
+                    DecodedInsn::MultiANewArray { index, dimensions }
+                }
                 // 5-byte invokedynamic: u2 CP index followed by two mandatory zero bytes.
                 INVOKEDYNAMIC => {
                     let index = read_u16(code, &mut pc)?;
@@ -413,12 +443,13 @@ mod test_decoder {
                 }
                 // 1-byte instructions emitted by this compiler.
                 0x00..=0x0f
-                | 0x1a..=0x2d
-                | 0x3b..=0x4e
+                | 0x1a..=0x35
+                | 0x3b..=0x56
                 | 0x57..=0x5f
                 | 0x60..=0x83
                 | 0x85..=0x98
-                | 0xac..=0xb1 => DecodedInsn::Other(op),
+                | 0xac..=0xb1
+                | 0xbe => DecodedInsn::Other(op),
                 other => return Err(format!("unexpected opcode 0x{other:02x} at pc {insn_pc}")),
             };
             out.push((insn_pc, insn));
@@ -1183,7 +1214,7 @@ mod tests {
                 .map(|frame| {
                     (
                         map.locals_table[frame.locals.0].clone(),
-                        frame.stack.clone(),
+                        map.stack_table[frame.stack.0].clone(),
                     )
                 })
                 .collect()
@@ -1384,7 +1415,8 @@ mod tests {
                                             text: "a".into(),
                                             span: Span::new(24, 25),
                                         },
-                                        init: Some(init_expr),
+                                        extra_dims: 0,
+                                        init: Some(crate::ast::VarInit::Expr(init_expr)),
                                     }],
                                 }),
                             },
@@ -1399,12 +1431,13 @@ mod tests {
                 })],
             },
             exprs,
+            array_inits: crate::ast::ArrayInitArena::default(),
         };
 
         let analysis = crate::sema::analyze(&unit, "OutOfOrder.java").unwrap();
         assert_eq!(
             analysis.expr_type(init_expr),
-            &Type::Primitive(PrimitiveType::Int)
+            Type::Primitive(PrimitiveType::Int)
         );
         assert_eq!(
             analysis.expr_primitive_constant(init_expr),
@@ -1550,8 +1583,11 @@ mod tests {
         ] {
             let code = plan_source(src);
             let map = stack_map(&code).expect("expected StackMapTable");
-            let stacks: Vec<Vec<VerificationType>> =
-                map.frames.iter().map(|f| f.stack.clone()).collect();
+            let stacks: Vec<Vec<VerificationType>> = map
+                .frames
+                .iter()
+                .map(|f| map.stack_table[f.stack.0].clone())
+                .collect();
             assert_eq!(stacks, expected_stacks, "unexpected stacks for `{src}`");
         }
 
@@ -1713,7 +1749,9 @@ public class X {
         use super::instruction::INVOKEDYNAMIC;
         use super::lowering::concat_operand_spec;
         use super::stack::StackValue;
-        use crate::ast::Type;
+        use std::num::NonZeroU8;
+
+        use crate::ast::{ArrayElement, ClassType, PrimitiveType, Type};
         use crate::classfile::{BootstrapArg, ConstantValueEntry, Cursor, DecodedPool};
         use crate::java_string::JavaString;
 
@@ -1729,9 +1767,24 @@ public class X {
             );
         }
 
-        // Direct check on concat_operand_spec including long synthetic class name erasure.
+        for erased in [
+            Type::object(),
+            Type::serializable(),
+            Type::cloneable_serializable(),
+            Type::array(ArrayElement::Class(ClassType::String), NonZeroU8::MIN),
+            Type::array(ArrayElement::Primitive(PrimitiveType::Char), NonZeroU8::MIN),
+        ] {
+            assert_eq!(
+                concat_operand_spec(erased),
+                (
+                    "Ljava/lang/Object;",
+                    StackValue::Reference(Cow::Borrowed("java/lang/Object")),
+                    1,
+                )
+            );
+        }
         assert_eq!(
-            concat_operand_spec(&Type::Class(Cow::Owned("A".repeat(330)))),
+            concat_operand_spec(Type::Null),
             (
                 "Ljava/lang/Object;",
                 StackValue::Reference(Cow::Borrowed("java/lang/Object")),
@@ -1739,23 +1792,7 @@ public class X {
             )
         );
         assert_eq!(
-            concat_operand_spec(&Type::string_array()),
-            (
-                "Ljava/lang/Object;",
-                StackValue::Reference(Cow::Borrowed("java/lang/Object")),
-                1,
-            )
-        );
-        assert_eq!(
-            concat_operand_spec(&Type::Null),
-            (
-                "Ljava/lang/Object;",
-                StackValue::Reference(Cow::Borrowed("java/lang/Object")),
-                1,
-            )
-        );
-        assert_eq!(
-            concat_operand_spec(&Type::string()),
+            concat_operand_spec(Type::string()),
             (
                 "Ljava/lang/String;",
                 StackValue::Reference(Cow::Borrowed("java/lang/String")),

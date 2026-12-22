@@ -228,7 +228,8 @@ fn write_stack_map_body(
             }
         };
         let locals = &stack_map.locals_table[f.locals.0];
-        match classify_frame(&stack_map.locals_table, f.locals, &f.stack, prev_locals) {
+        let stack = &stack_map.stack_table[f.stack.0];
+        match classify_frame(&stack_map.locals_table, f.locals, stack, prev_locals) {
             FrameShape::Same if delta <= 63 => buf.u8(delta as u8),
             FrameShape::Same => {
                 buf.u8(251); // same_frame_extended
@@ -261,8 +262,8 @@ fn write_stack_map_body(
                 for vt in locals {
                     write_verification_type(vt, buf, cp)?;
                 }
-                buf.u16(checked_u16_count(TableKind::StackMapStack, f.stack.len())?);
-                for vt in &f.stack {
+                buf.u16(checked_u16_count(TableKind::StackMapStack, stack.len())?);
+                for vt in stack {
                     write_verification_type(vt, buf, cp)?;
                 }
             }
@@ -341,7 +342,7 @@ mod tests {
     use super::*;
     use crate::classfile::buffer::Cursor;
     use crate::classfile::pool::{DecodedEntry, DecodedPool};
-    use crate::classfile::{CodeAttribute, ConstantValueEntry, Field, Method, StackFrame};
+    use crate::classfile::{CodeAttribute, ConstantValueEntry, Field, Method, StackFrame, StackId};
 
     #[derive(Debug, PartialEq, Eq)]
     pub(crate) enum DecodedFrame {
@@ -441,66 +442,72 @@ mod tests {
                 appended_four.clone(),
             ],
             entry_locals: LocalsId(0),
+            stack_table: vec![
+                vec![],
+                vec![VerificationType::Object("FrameOnlyStack".to_string())],
+                vec![VerificationType::Integer],
+                vec![
+                    VerificationType::Object("java/io/PrintStream".to_string()),
+                    VerificationType::Integer,
+                ],
+            ],
             frames: vec![
                 // Same at delta == 63 and SameExtended at delta == 64.
                 StackFrame {
                     offset: 63,
                     locals: LocalsId(0),
-                    stack: vec![],
+                    stack: StackId::EMPTY,
                 },
                 StackFrame {
                     offset: 128,
                     locals: LocalsId(0),
-                    stack: vec![],
+                    stack: StackId::EMPTY,
                 },
                 // SameLocals1 at delta == 63 (frame-only Object) and Extended at delta == 64.
                 StackFrame {
                     offset: 192,
                     locals: LocalsId(0),
-                    stack: vec![VerificationType::Object("FrameOnlyStack".to_string())],
+                    stack: StackId(1),
                 },
                 StackFrame {
                     offset: 257,
                     locals: LocalsId(0),
-                    stack: vec![VerificationType::Integer],
+                    stack: StackId(2),
                 },
                 // Append k == 3 (tag 254) and Chop k == 3 (tag 248).
                 StackFrame {
                     offset: 260,
                     locals: LocalsId(1),
-                    stack: vec![],
+                    stack: StackId::EMPTY,
                 },
                 StackFrame {
                     offset: 265,
                     locals: LocalsId(0),
-                    stack: vec![],
+                    stack: StackId::EMPTY,
                 },
                 // Full due to live 2-item stack (reusing caller-interned PrintStream class).
                 StackFrame {
                     offset: 270,
                     locals: LocalsId(2),
-                    stack: vec![
-                        VerificationType::Object("java/io/PrintStream".to_string()),
-                        VerificationType::Integer,
-                    ],
+                    stack: StackId(3),
                 },
                 // Full despite length delta +1 and empty stack because prefix slot 1 differs.
                 StackFrame {
                     offset: 275,
                     locals: LocalsId(3),
-                    stack: vec![],
+                    stack: StackId::EMPTY,
                 },
                 // Full due to append overflow (k == 4 > 3).
                 StackFrame {
                     offset: 280,
                     locals: LocalsId(4),
-                    stack: vec![],
+                    stack: StackId::EMPTY,
                 },
                 // Full due to chop overflow (k == 4 > 3).
                 StackFrame {
                     offset: 285,
                     locals: LocalsId(3),
-                    stack: vec![],
+                    stack: StackId::EMPTY,
                 },
             ],
         };
@@ -675,16 +682,17 @@ mod tests {
         let stack_map = StackMapTable {
             locals_table: vec![entry],
             entry_locals: LocalsId(0),
+            stack_table: vec![vec![]],
             frames: vec![
                 StackFrame {
                     offset: 0,
                     locals: LocalsId(0),
-                    stack: vec![],
+                    stack: StackId::EMPTY,
                 },
                 StackFrame {
                     offset: 5,
                     locals: LocalsId(0),
-                    stack: vec![],
+                    stack: StackId::EMPTY,
                 },
             ],
         };
@@ -770,10 +778,14 @@ mod tests {
             let smt = StackMapTable {
                 locals_table: vec![vec![]],
                 entry_locals: LocalsId(0),
+                stack_table: vec![
+                    vec![],
+                    vec![VerificationType::Object(frame_class.to_string())],
+                ],
                 frames: vec![StackFrame {
                     offset: 0,
                     locals: LocalsId(0),
-                    stack: vec![VerificationType::Object(frame_class.to_string())],
+                    stack: StackId(1),
                 }],
             };
             let code = CodeAttribute::new(1, 0, vec![0xb1], Vec::new(), Some(smt));
@@ -1047,11 +1059,12 @@ mod tests {
                     Some(StackMapTable {
                         locals_table: vec![vec![]],
                         entry_locals: LocalsId(0),
+                        stack_table: vec![vec![]],
                         frames: (0..=u16::MAX)
                             .map(|offset| StackFrame {
                                 offset,
                                 locals: LocalsId(0),
-                                stack: Vec::new(),
+                                stack: StackId::EMPTY,
                             })
                             .collect(),
                     }),
@@ -1082,10 +1095,11 @@ mod tests {
                     Some(StackMapTable {
                         locals_table: vec![vec![], vec![VerificationType::Integer; 65_536]],
                         entry_locals: LocalsId(0),
+                        stack_table: vec![vec![]],
                         frames: vec![StackFrame {
                             offset: 0,
                             locals: LocalsId(1),
-                            stack: Vec::new(),
+                            stack: StackId::EMPTY,
                         }],
                     }),
                 ),
@@ -1113,10 +1127,11 @@ mod tests {
                     Some(StackMapTable {
                         locals_table: vec![vec![]],
                         entry_locals: LocalsId(0),
+                        stack_table: vec![vec![], vec![VerificationType::Integer; 65_536]],
                         frames: vec![StackFrame {
                             offset: 0,
                             locals: LocalsId(0),
-                            stack: vec![VerificationType::Integer; 65_536],
+                            stack: StackId(1),
                         }],
                     }),
                 ),
@@ -1193,6 +1208,7 @@ mod tests {
                     attributes: vec![Attribute::StackMapTable(StackMapTable {
                         locals_table: vec![vec![]],
                         entry_locals: LocalsId(0),
+                        stack_table: vec![vec![]],
                         frames: Vec::new(),
                     })],
                 },
@@ -1218,16 +1234,17 @@ mod tests {
                     Some(StackMapTable {
                         locals_table: vec![vec![]],
                         entry_locals: LocalsId(0),
+                        stack_table: vec![vec![]],
                         frames: vec![
                             StackFrame {
                                 offset: 5,
                                 locals: LocalsId(0),
-                                stack: Vec::new(),
+                                stack: StackId::EMPTY,
                             },
                             StackFrame {
                                 offset: 5,
                                 locals: LocalsId(0),
-                                stack: Vec::new(),
+                                stack: StackId::EMPTY,
                             },
                         ],
                     }),
@@ -1254,16 +1271,17 @@ mod tests {
                     Some(StackMapTable {
                         locals_table: vec![vec![]],
                         entry_locals: LocalsId(0),
+                        stack_table: vec![vec![]],
                         frames: vec![
                             StackFrame {
                                 offset: 10,
                                 locals: LocalsId(0),
-                                stack: Vec::new(),
+                                stack: StackId::EMPTY,
                             },
                             StackFrame {
                                 offset: 4,
                                 locals: LocalsId(0),
-                                stack: Vec::new(),
+                                stack: StackId::EMPTY,
                             },
                         ],
                     }),
@@ -1595,21 +1613,26 @@ mod tests {
                 ],
             ],
             entry_locals: LocalsId(0),
+            stack_table: vec![
+                vec![],
+                vec![VerificationType::Null],
+                vec![VerificationType::Null, VerificationType::Integer],
+            ],
             frames: vec![
                 StackFrame {
                     offset: 1,
                     locals: LocalsId(0),
-                    stack: vec![VerificationType::Null],
+                    stack: StackId(1),
                 },
                 StackFrame {
                     offset: 2,
                     locals: LocalsId(1),
-                    stack: vec![],
+                    stack: StackId::EMPTY,
                 },
                 StackFrame {
                     offset: 3,
                     locals: LocalsId(1),
-                    stack: vec![VerificationType::Null, VerificationType::Integer],
+                    stack: StackId(2),
                 },
             ],
         };

@@ -98,6 +98,8 @@ pub fn compile_observed<O: CompileObserver>(
 
 #[cfg(test)]
 mod tests {
+    mod arrays;
+
     use super::{CompileObserver, CompilePhase, compile, compile_observed};
     use crate::classfile::{self, DecodedFrame, decode_stack_map};
     use crate::codegen::{DecodedInsn, decode_instructions_with_pc};
@@ -951,14 +953,10 @@ mod tests {
         }
 
         // NJS1001 (UnsupportedSemantic)
-        for whole in [
+        assert_code(
             "public class Negative { public void main(String[] args) {} }",
-            "public class Negative { public static void main(String[] args) {} public static void other(String[] args) {} }",
-            "public class Negative { public static void foo(String[] args) {} }",
-            "public class Negative { public static void main(String[] a, int b) {} }",
-        ] {
-            assert_code(whole, DiagnosticCode::UnsupportedSemantic);
-        }
+            DiagnosticCode::UnsupportedSemantic,
+        );
         for body in [
             "boolean c = true; System.out.println(c ? \"a\" : 1);",
             "boolean c = true; System.out.println(c ? true : 1);",
@@ -1902,7 +1900,6 @@ public class LoopLines {
             "for (List<> x : list) {}",
             "switch (1) { case List<int> x: break; }",
             "for (List<String[0]> x : list) {}",
-            "switch (1) { case List<String[0]> l: break; }",
             "for (List<String[> x : list) {}",
             "for (int[ x : arr) {}",
             "for (int x[ : arr) {}",
@@ -3033,7 +3030,7 @@ public class MethodOps {
 
     #[test]
     fn string_system_and_enclosing_class_shadowing_boundaries() {
-        // String shadowing and unsupported reference/array signatures -> NJS1001.
+        // String and Object shadowing -> NJS1001.
         for (file, src) in [
             (
                 "String.java",
@@ -3042,23 +3039,6 @@ public class MethodOps {
             (
                 "Object.java",
                 "public class Object { static boolean equals(Object o) { return false; } }",
-            ),
-            (
-                "Negative.java",
-                "public class Negative { static void f(String[] a) {} }",
-            ),
-            (
-                "Negative.java",
-                "public class Negative { static String[] f(String[] a) { return a; } }",
-            ),
-            ("Negative.java", "public class Negative { static int[] a; }"),
-            (
-                "Negative.java",
-                "public class Negative { static int[] f() { while (true) {} } }",
-            ),
-            (
-                "Negative.java",
-                "public class Negative { static void f(int[] a) {} }",
             ),
         ] {
             let err = compile(src, file).expect_err(src);
@@ -3120,18 +3100,13 @@ public class MethodOps {
             "public class Negative { public static void main(String[] args) { int System = 1; System.out.print(1); } }",
             "public class Negative { static int x = 1; static void m() { int y = Negative.x.y; } }",
             "public class Negative { static int x = 1; static void m() { Negative.x.y(); } }",
-            "public class Negative { public static void main(String[] args) { int y = args.x; } }",
             "public class Negative { public static void main(String[] args) { args.helper(args.length); } }",
             "public class Negative { public static void main(String[] args) { int y = args.length.x; } }",
             "public class Negative { public static void main(String[] args) { args.toString(args.length); } }",
             "public class Negative { public static void main(String[] args) { args.equals(); } }",
             "public class Negative { public static void main(String[] args) { args.equals(args.length, 1); } }",
-            "public class Negative { public static void main(String[] args) { args.wait(); } }",
             "public class Negative { public static void main(String[] args) { args.wait(args.length); } }",
             "public class Negative { public static void main(String[] args) { args.wait(1, 0); } }",
-            "public class Negative { static void voidCall() {} public static void main(String[] args) { args.equals(voidCall()); } }",
-            "public class Negative { public static void main(String[] args) { args.length = 1; } }",
-            "public class Negative { public static void main(String[] args) { args.length++; } }",
             "public class Negative { public static void main(String[] args) { System.out = 1; } }",
             "public class Negative { public static void main(String[] args) { System.in = 1; } }",
             "public class Negative { public static void main(String[] args) { System.err = 1; } }",
@@ -3139,7 +3114,6 @@ public class MethodOps {
             "public class Negative { public static void main(String[] args) { int x = main(args = args); } }",
             "public class Negative { static int main(int x) { return x; } public static void main(String[] args) { int y = main(args); } }",
             "public class Negative { static int main(int x) { return x; } public static void main(String[] args) { int y = Negative.main(args); } }",
-            "public class Negative { public static void main(String[] args) { int x = args.notify(); } }",
             "public class Negative { public static void main(String[] args) { int x = args.notifyAll(); } }",
             "public class Negative { public static void main(String[] args) { int x = 1; x += main(args); } }",
             "public class Negative { public static void main(String[] args) { switch (main(args)) {} } }",
@@ -3160,7 +3134,6 @@ public class MethodOps {
             "public class Negative { static int f; public static void main(String[] args) { f = args; } }",
             "public class Negative { public static void main(String[] args) { int x = args; } }",
             "public class Negative { public static void main(String[] args) { args = \"a\"; } }",
-            "public class Negative { public static void main(String[] args) { boolean b = args == \"a\"; } }",
             "public class Negative { public static void main(String[] args) { boolean b = \"a\" == args; } }",
             "public class Negative { public static void main(String[] args) { switch (args) { case 1: break; default: break; } } }",
             "public class Negative { public static void main(String[] args) { switch (args) { default: break; default: break; } } }",
@@ -3171,15 +3144,8 @@ public class MethodOps {
 
         // Valid unsupported reference / external boundaries -> NJS1001.
         for body in [
-            "int n = args.length;",
-            "args.clone();",
-            "args.getClass();",
-            "args.hashCode();",
-            "args.toString();",
-            "args.notify();",
-            "args.notifyAll();",
-            "args.equals(1);",
             "OtherClass.x = 1;",
+            "System.other = 1;",
             "pkg.OtherClass.x = 1;",
             "OtherClass.a.b = 1;",
         ] {
@@ -3253,9 +3219,6 @@ public class MethodOps {
             "static <T> void f() {}",
             "static void f() throws Exception {}",
             "static void f(int... x) {}",
-            "static int x[];",
-            "static void f(int a[]) {}",
-            "static int f()[] { while (true) {} }",
         ] {
             assert_code(
                 &format!("public class Negative {{ {member} }}"),
@@ -3628,7 +3591,7 @@ public class MethodOps {
             assert!(rendered.contains("NJS0001"));
         }
 
-        // NJP0001: null in decl positions, unbraced ref local, malformed ref brackets, casts, non-name primary select.
+        // NJP0001: null in decl positions, unbraced ref local, malformed ref brackets, casts.
         for whole in [
             "public class Negative { static void null() {} }".to_string(),
             wrap_main("if (true) String s = \"a\";"),
@@ -3636,20 +3599,9 @@ public class MethodOps {
             wrap_main("Object o = null; String s = (String) o;"),
             wrap_main("String s = null; Object o = (Object) s;"),
             wrap_main("String s = (String) null;"),
-            wrap_main("int n = \"a\".length();"),
-            wrap_main("int n = \"a\".x;"),
-            wrap_main("String s = \"a\"; int n = (s).length();"),
-            "public class Negative { static String getStr() { return \"a\"; } static void m() { int n = getStr().length(); } }".to_string(),
-            wrap_main("null.toString();"),
         ] {
             assert_code(&whole, DiagnosticCode::ParseError);
         }
-
-        // NJP1001: C-style declarator brackets on reference local declarations.
-        assert_code(
-            &wrap_main("String s[] = null;"),
-            DiagnosticCode::UnsupportedSyntax,
-        );
 
         // NJS0001: reference typing, Object hiding, member reads/writes, shadowing, compound/update, switch(Object).
         for (file, src) in [
@@ -3730,7 +3682,6 @@ public class MethodOps {
             ("Negative.java", wrap_main("Object o = \"a\"; o += 1;")),
             ("Negative.java", wrap_main("Object o = \"a\"; o += null;")),
             ("Negative.java", wrap_main("String s = \"a\"; s -= \"a\";")),
-            ("Negative.java", wrap_main("args += \"a\";")),
             ("Negative.java", wrap_main("Object o = null; switch (o) {}")),
         ] {
             let err = compile(&src, file).expect_err(&format!("expected NJS0001 for {file}: {src}"));
@@ -3829,7 +3780,7 @@ public class MethodOps {
             assert_semantic_with_msg(&src, needle);
         }
 
-        // NJS1001: self-class shadowing, non-main String[], deferred ternary/calls/switch.
+        // NJS1001: self-class shadowing, deferred ternary/calls/switch.
         for (file, src) in [
             ("Object.java", "public class Object { static Object o; }".to_string()),
             (
@@ -3849,12 +3800,16 @@ public class MethodOps {
                 "String.java",
                 "public class String { static String m() { return null; } }".to_string(),
             ),
-            ("Negative.java", wrap_main("String[] a = null;")),
-            ("Negative.java", "public class Negative { static String[] a; }".to_string()),
             ("Negative.java", wrap_main("boolean c = true; Object o = c ? 1 : \"a\";")),
             ("Negative.java", wrap_main("boolean c = true; Object o = c ? 1 : null;")),
             ("Negative.java", wrap_main("Object o = \"a\"; o.toString();")),
             ("Negative.java", wrap_main("String s = \"a\"; s.length();")),
+            ("Negative.java", wrap_main("int n = \"a\".length();")),
+            ("Negative.java", wrap_main("String s = \"a\"; int n = (s).length();")),
+            (
+                "Negative.java",
+                "public class Negative { static String getStr() { return \"a\"; } static void m() { int n = getStr().length(); } }".to_string(),
+            ),
             (
                 "Negative.java",
                 "public class Negative { static String s = \"a\"; static void m() { s.length(); } }".to_string(),

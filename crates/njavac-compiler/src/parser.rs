@@ -3,9 +3,9 @@
 //! Parses the supported subset: one `public class` holding static methods,
 //! static fields, `static {}` initializer blocks, and empty `;` class-body
 //! declarations. Method and initializer bodies contain blocks, empty statements,
-//! multi-declarator primitive and reference local declarations (optionally
+//! multi-declarator primitive, reference, and array local declarations (optionally
 //! `final`), `if`/`else`, `while`, `do-while`, basic `for`, labeled statements,
-//! `break`/`continue`, `return`, classic integral `switch`, and statement
+//! `break`/`continue`, `return`, classic `switch`, and statement
 //! expressions (method calls, assignments, compound assignments, and `++`/`--`).
 //!
 //! Expression precedence (loosest to tightest):
@@ -13,6 +13,7 @@
 //!   `= op=` (right-assoc) < `?:` (right-assoc) < `||` < `&&` < `|` < `^` < `&`
 //!   < `== !=` < `< <= > >=` < `<< >> >>>` < `+ -` < `* / %`
 //!   < unary (`+`, `-`, `~`, `!`, prefix `++`/`--`, cast) < postfix (`++`/`--`)
+//!   < access and call suffixes (`[index]`, `.name`, `.name(args)`)
 //!
 //! Each statement, declarator, and `for` clause carries its 1-based source line
 //! so codegen can build the `LineNumberTable` from source positions.
@@ -20,10 +21,11 @@ mod expression;
 mod statement;
 
 use crate::ast::{
-    Class, ClassMember, CompilationUnit, ExprArena, ExprId, ExprKind, FieldDecl, FieldDeclarator,
-    FieldModifiers, JAVA_LANG_OBJECT, MethodBody, MethodDecl, MethodModifiers, Modifier,
-    ModifierKind, Name, Param, PrimitiveType, ReturnTypeSyntax, StaticInitBlock, Type, TypeBase,
-    TypeSyntax, validate_constructor_modifiers, validate_no_duplicate_or_conflicting_access,
+    ArrayInit, ArrayInitArena, ArrayInitId, Class, ClassMember, CompilationUnit, ExprArena, ExprId,
+    ExprKind, FieldDecl, FieldDeclarator, FieldModifiers, JAVA_LANG_OBJECT, MethodBody, MethodDecl,
+    MethodModifiers, Modifier, ModifierKind, Name, Param, PrimitiveType, ReturnTypeSyntax,
+    StaticInitBlock, TypeBase, TypeSyntax, VarInit, validate_constructor_modifiers,
+    validate_no_duplicate_or_conflicting_access,
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::lexer::{Token, TokenKind};
@@ -35,6 +37,7 @@ pub fn parse(tokens: Vec<Token>) -> CompileResult<CompilationUnit> {
         tokens,
         pos: 0,
         exprs: ExprArena::default(),
+        array_inits: ArrayInitArena::default(),
     }
     .compilation_unit()
 }
@@ -43,6 +46,7 @@ struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     exprs: ExprArena,
+    array_inits: ArrayInitArena,
 }
 
 impl Parser {
@@ -135,6 +139,7 @@ impl Parser {
             span: class.span,
             class,
             exprs: self.exprs,
+            array_inits: self.array_inits,
         })
     }
 
@@ -260,7 +265,7 @@ impl Parser {
             _ => {}
         }
 
-        let return_type = self.parse_return_type_syntax()?;
+        let mut return_type = self.parse_return_type_syntax()?;
         let name = self.expect_name()?;
 
         if matches!(self.peek(), TokenKind::LParen) {
@@ -269,16 +274,14 @@ impl Parser {
             self.expect(&TokenKind::RParen)?;
 
             if matches!(self.peek(), TokenKind::LBracket) {
-                if matches!(return_type, ReturnTypeSyntax::Void(_)) {
+                let ReturnTypeSyntax::Type(ty) = &mut return_type else {
                     return Err(Diagnostic::parse(
                         self.span(),
                         "void method cannot have array return brackets",
                     ));
-                }
-                return Err(Diagnostic::unsupported_syntax(
-                    self.span(),
-                    "C-style array brackets on method return type are unsupported",
-                ));
+                };
+                let extra_dims = self.parse_array_dims()?;
+                ty.add_dims(extra_dims, self.previous_span());
             }
             if matches!(self.peek(), TokenKind::Ident(s) if s == "throws") {
                 return Err(Diagnostic::unsupported_syntax(
@@ -335,26 +338,12 @@ impl Parser {
         let mut cur_name = name;
         let mut cur_line = self.tokens[self.pos - 1].line;
         loop {
-            if matches!(self.peek(), TokenKind::LBracket) {
-                return Err(Diagnostic::unsupported_syntax(
-                    self.span(),
-                    "C-style array brackets on field declarator are unsupported",
-                ));
-            }
-            let init = if matches!(self.peek(), TokenKind::Assign) {
-                self.bump();
-                Some(self.expression()?)
-            } else {
-                None
-            };
-            let decl_span = if init.is_some() {
-                cur_name.span.join(self.previous_span())
-            } else {
-                cur_name.span
-            };
+            let extra_dims = self.parse_array_dims()?;
+            let init = self.optional_declarator_init()?;
             declarators.push(FieldDeclarator {
-                span: decl_span,
+                span: cur_name.span.join(self.previous_span()),
                 line: cur_line,
+                extra_dims,
                 name: cur_name,
                 init,
             });
@@ -404,44 +393,100 @@ impl Parser {
 
     fn parse_type_syntax(&mut self) -> CompileResult<TypeSyntax> {
         let start = self.span();
-        let base = if is_primitive_type(self.peek()) {
-            TypeBase::Primitive(self.primitive_type()?.primitive())
-        } else if matches!(self.peek(), TokenKind::Ident(_)) {
-            let name = self.expect_name()?;
-            if matches!(self.peek(), TokenKind::Dot) {
-                return Err(Diagnostic::unsupported_syntax(
-                    start.join(self.span()),
-                    "qualified or parameterized type is unsupported",
-                ));
-            }
-            if !is_valid_type_ident(&name.text) {
-                return Err(Diagnostic::parse(
-                    name.span,
-                    format!("`{}` cannot be used as a type name", name.text),
-                ));
-            }
-            if matches!(self.peek(), TokenKind::Lt) {
-                return Err(Diagnostic::unsupported_syntax(
-                    start.join(self.span()),
-                    "qualified or parameterized type is unsupported",
-                ));
-            }
-            TypeBase::Named(name)
-        } else {
+        let base = self.parse_type_base()?;
+        let mut ty = TypeSyntax {
+            base,
+            dims: 0,
+            span: start.join(self.previous_span()),
+        };
+        let dims = self.parse_array_dims()?;
+        ty.add_dims(dims, self.previous_span());
+        Ok(ty)
+    }
+
+    /// Parse a primitive keyword or simple type name.
+    fn parse_type_base(&mut self) -> CompileResult<TypeBase> {
+        let start = self.span();
+        if is_primitive_type(self.peek()) {
+            return Ok(TypeBase::Primitive(self.primitive_type()?));
+        }
+        if !matches!(self.peek(), TokenKind::Ident(_)) {
             return Err(Diagnostic::parse(
                 self.span(),
                 format!("expected a type, found {:?}", self.peek()),
             ));
-        };
+        }
+        let name = self.expect_name()?;
+        if matches!(self.peek(), TokenKind::Dot) {
+            return Err(Diagnostic::unsupported_syntax(
+                start.join(self.span()),
+                "qualified or parameterized type is unsupported",
+            ));
+        }
+        if !is_valid_type_ident(&name.text) {
+            return Err(Diagnostic::parse(
+                name.span,
+                format!("`{}` cannot be used as a type name", name.text),
+            ));
+        }
+        if matches!(self.peek(), TokenKind::Lt) {
+            return Err(Diagnostic::unsupported_syntax(
+                start.join(self.span()),
+                "qualified or parameterized type is unsupported",
+            ));
+        }
+        Ok(TypeBase::Named(name))
+    }
 
-        let mut dims = 0usize;
+    /// Consume zero or more `[]` pairs and return their count, which saturates
+    /// far above the JVM dimension limit.
+    fn parse_array_dims(&mut self) -> CompileResult<u32> {
+        let mut dims = 0u32;
         while matches!(self.peek(), TokenKind::LBracket) {
             self.bump();
             self.expect(&TokenKind::RBracket)?;
-            dims += 1;
+            dims = dims.saturating_add(1);
         }
+        Ok(dims)
+    }
+
+    /// Parse `= <initializer>` after a declarator, if present.
+    fn optional_declarator_init(&mut self) -> CompileResult<Option<VarInit>> {
+        if !matches!(self.peek(), TokenKind::Assign) {
+            return Ok(None);
+        }
+        self.bump();
+        self.var_initializer().map(Some)
+    }
+
+    // var_initializer -> array_initializer | expression
+    fn var_initializer(&mut self) -> CompileResult<VarInit> {
+        if matches!(self.peek(), TokenKind::LBrace) {
+            Ok(VarInit::ArrayInit(self.array_initializer()?))
+        } else {
+            Ok(VarInit::Expr(self.expression()?))
+        }
+    }
+
+    // array_initializer -> '{' [ var_initializer (',' var_initializer)* ] [','] '}'
+    fn array_initializer(&mut self) -> CompileResult<ArrayInitId> {
+        let start = self.span();
+        self.expect(&TokenKind::LBrace)?;
+        let mut elements = Vec::new();
+        if matches!(self.peek(), TokenKind::Comma) {
+            self.bump();
+        } else {
+            while !matches!(self.peek(), TokenKind::RBrace) {
+                elements.push(self.var_initializer()?);
+                if !matches!(self.peek(), TokenKind::Comma) {
+                    break;
+                }
+                self.bump();
+            }
+        }
+        self.expect(&TokenKind::RBrace)?;
         let span = start.join(self.previous_span());
-        Ok(TypeSyntax { base, dims, span })
+        Ok(self.array_inits.alloc(ArrayInit { span, elements }))
     }
 
     fn params(&mut self) -> CompileResult<Vec<Param>> {
@@ -457,7 +502,7 @@ impl Parser {
             } else {
                 false
             };
-            let ty = self.parse_type_syntax()?;
+            let mut ty = self.parse_type_syntax()?;
             if matches!(self.peek(), TokenKind::Dot)
                 && matches!(self.peek_kind(1), TokenKind::Dot)
                 && matches!(self.peek_kind(2), TokenKind::Dot)
@@ -468,13 +513,9 @@ impl Parser {
                 ));
             }
             let name = self.expect_name()?;
-            if matches!(self.peek(), TokenKind::LBracket) {
-                return Err(Diagnostic::unsupported_syntax(
-                    self.span(),
-                    "C-style array brackets on parameter are unsupported",
-                ));
-            }
-            let span = start.join(name.span);
+            let extra_dims = self.parse_array_dims()?;
+            ty.add_dims(extra_dims, self.previous_span());
+            let span = start.join(self.previous_span());
             params.push(Param {
                 span,
                 is_final,
@@ -491,7 +532,7 @@ impl Parser {
     }
 
     /// Consume a primitive type keyword.
-    fn primitive_type(&mut self) -> CompileResult<Type> {
+    fn primitive_type(&mut self) -> CompileResult<PrimitiveType> {
         let ty = match self.peek() {
             TokenKind::Int => PrimitiveType::Int,
             TokenKind::Long => PrimitiveType::Long,
@@ -509,7 +550,7 @@ impl Parser {
             }
         };
         self.bump();
-        Ok(ty.into())
+        Ok(ty)
     }
 
     /// Look ahead `n` tokens from the current position (saturating at Eof).
@@ -570,7 +611,6 @@ fn is_reserved_word(name: &str) -> bool {
             | "instanceof"
             | "interface"
             | "native"
-            | "new"
             | "package"
             | "strictfp"
             | "super"

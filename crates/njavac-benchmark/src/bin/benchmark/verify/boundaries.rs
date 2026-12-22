@@ -261,6 +261,17 @@ fn boundary_cases() -> Vec<BoundaryCase> {
         chunked_object_compound_concat(),
         zero_arg_leading_concat(),
         widened_string_switch_collision(),
+        array_dims_255(),
+        widened_array_assign(),
+        widened_array_compound(),
+        widened_array_initializer(),
+        colliding_array_lca_merge(),
+        large_array_initializer_stack(),
+        chunked_string_array_concat(),
+        chunked_object_array_concat(),
+        jls_first_null_cond_array_length(),
+        jls_first_null_cond_array_clone(),
+        jls_first_null_cond_ref_array_index(),
     ]
 }
 
@@ -1413,6 +1424,263 @@ fn widened_string_switch_collision() -> BoundaryCase {
     )
 }
 
+fn array_dims_255() -> BoundaryCase {
+    let all = "[]".repeat(255);
+    let ones = "[1]".repeat(255);
+    let zeros = "[0]".repeat(255);
+    let rest = "[]".repeat(254);
+    let source = format!(
+        "public class ArrayDims255 {{\n\
+         \x20   static int{all} ints;\n\
+         \x20   static String{all} strings;\n\
+         \x20   public static void main(String[] args) {{\n\
+         \x20       ints = new int{ones};\n\
+         \x20       strings = new String[3]{rest};\n\
+         \x20       ints{zeros} = 7;\n\
+         \x20       System.out.println(ints{zeros});\n\
+         \x20       System.out.println(ints.length);\n\
+         \x20       System.out.println(strings.length);\n\
+         \x20       System.out.println(strings[2] == null);\n\
+         \x20       System.out.println(ints.clone(){zeros});\n\
+         \x20       System.out.println(strings.clone().length);\n\
+         \x20   }}\n\
+         }}\n"
+    );
+    BoundaryCase::returned(
+        "ArrayDims255",
+        BoundaryOracle::JavacMatch,
+        source,
+        None,
+        b"7\n1\n3\ntrue\n7\n3\n".to_vec(),
+    )
+}
+
+/// Leaves of the balanced sum that pushes one conditional arm past 32 KB.
+const WIDENED_SUM_LEAVES: usize = 7_000;
+
+fn write_balanced_sum(out: &mut String, count: usize) {
+    if count == 1 {
+        out.push('x');
+        return;
+    }
+    let left = count / 2;
+    out.push('(');
+    write_balanced_sum(out, left);
+    out.push_str(" + ");
+    write_balanced_sum(out, count - left);
+    out.push(')');
+}
+
+/// `before (x > 0 ? <sum of x over 32 KB> : 5) after`, then print `a[1]`.
+fn widened_array_case(
+    class_name: &'static str,
+    extra: Option<&str>,
+    before: &str,
+    after: &str,
+    expected_stdout: &[u8],
+) -> BoundaryCase {
+    let mut source = String::with_capacity(48_000);
+    write_wide_slot_preamble(&mut source, class_name, 1, extra);
+    let _ = write!(source, "        {before}(x > 0 ? ");
+    write_balanced_sum(&mut source, WIDENED_SUM_LEAVES);
+    let _ = writeln!(source, " : 5){after}");
+    source.push_str("        System.out.println(a[1]);\n    }\n}\n");
+    BoundaryCase::returned(
+        class_name,
+        BoundaryOracle::JavacMatch,
+        source,
+        Some(35_000..=35_200),
+        expected_stdout.to_vec(),
+    )
+}
+
+fn widened_array_assign() -> BoundaryCase {
+    widened_array_case(
+        "WidenedArrayAssign",
+        Some("int[] a = {10, 20};"),
+        "a[x] = ",
+        ";",
+        b"7000\n",
+    )
+}
+
+fn widened_array_compound() -> BoundaryCase {
+    widened_array_case(
+        "WidenedArrayCompound",
+        Some("int[] a = {10, 20};"),
+        "a[x] += ",
+        ";",
+        b"7020\n",
+    )
+}
+
+fn widened_array_initializer() -> BoundaryCase {
+    widened_array_case(
+        "WidenedArrayInitializer",
+        None,
+        "int[] a = {10, ",
+        "};",
+        b"7000\n",
+    )
+}
+
+fn colliding_array_lca_merge() -> BoundaryCase {
+    BoundaryCase::returned(
+        "CollidingArrayLcaMerge",
+        BoundaryOracle::JavacMatch,
+        "public class CollidingArrayLcaMerge {\n\
+         \x20   public static void main(String[] args) {\n\
+         \x20       Object[] oa = {\"o\"};\n\
+         \x20       String[] sa1 = {\"s1\"};\n\
+         \x20       String[] sa2 = {\"s2\"};\n\
+         \x20       int[][] int2d = {{1}};\n\
+         \x20       String[][] str2d = {{\"a\"}};\n\
+         \x20       String[][] str2d2 = {{\"b\"}};\n\
+         \x20       for (int i = 0; i < 3; i++) {\n\
+         \x20           boolean c1 = i == 0;\n\
+         \x20           boolean c2 = i == 1;\n\
+         \x20           Object e = (c1 ? oa : (c2 ? sa1 : sa2))[0];\n\
+         \x20           Object f = (c1 ? int2d : (c2 ? str2d : str2d2))[0];\n\
+         \x20           System.out.println(e);\n\
+         \x20           if (f == int2d[0]) System.out.println(\"int2d\");\n\
+         \x20           if (f == str2d[0]) System.out.println(\"str2d\");\n\
+         \x20           if (f == str2d2[0]) System.out.println(\"str2d2\");\n\
+         \x20       }\n\
+         \x20   }\n\
+         }\n"
+        .to_string(),
+        None,
+        b"o\nint2d\ns1\nstr2d\ns2\nstr2d2\n".to_vec(),
+    )
+}
+
+fn large_array_initializer_stack() -> BoundaryCase {
+    let elements: Vec<String> = (0..1_000).map(|i| (i * 7 + 1).to_string()).collect();
+    let mut source = format!(
+        "public class LargeArrayInitializerStack {{\n\
+         \x20   public static void main(String[] args) {{\n\
+         \x20       int[] a = {{{}}};\n",
+        elements.join(", ")
+    );
+    let mut expected = String::new();
+    for index in [0, 127, 128, 255, 256, 999] {
+        let _ = writeln!(source, "        System.out.println(a[{index}]);");
+        let _ = writeln!(expected, "{}", elements[index]);
+    }
+    source.push_str("    }\n}\n");
+    BoundaryCase::returned(
+        "LargeArrayInitializerStack",
+        BoundaryOracle::JavacMatch,
+        source,
+        None,
+        expected.into_bytes(),
+    )
+}
+
+fn chunked_string_array_concat() -> BoundaryCase {
+    let source = format!(
+        "public class ChunkedStringArrayConcat {{\n\
+         \x20   public static void main(String[] args) {{\n\
+         \x20       String s = \"x\";\n\
+         \x20       int i = 0;\n\
+         \x20       String[] a = {{\"p\", \"a\"}};\n\
+         \x20       a[++i] += s{};\n\
+         \x20       System.out.println(i);\n\
+         \x20       System.out.println(a[0]);\n\
+         \x20       System.out.println(a[1]);\n\
+         \x20   }}\n\
+         }}\n",
+        " + s".repeat(249)
+    );
+    BoundaryCase::returned(
+        "ChunkedStringArrayConcat",
+        BoundaryOracle::JavacMatch,
+        source,
+        None,
+        format!("1\np\na{}\n", "x".repeat(250)).into_bytes(),
+    )
+}
+
+fn chunked_object_array_concat() -> BoundaryCase {
+    let operands = " + s".repeat(249);
+    let source = format!(
+        "public class ChunkedObjectArrayConcat {{\n\
+         \x20   public static void main(String[] args) {{\n\
+         \x20       String s = \"x\";\n\
+         \x20       int i = 0;\n\
+         \x20       Object[] a = {{\"p\", \"a\"}};\n\
+         \x20       a[++i] += s{operands};\n\
+         \x20       String[] strings = {{\"b\"}};\n\
+         \x20       int[][] ints = {{{{1}}}};\n\
+         \x20       (args == null ? ints : strings)[0] += s{operands};\n\
+         \x20       System.out.println(i);\n\
+         \x20       System.out.println(a[0]);\n\
+         \x20       System.out.println(a[1]);\n\
+         \x20       System.out.println(strings[0]);\n\
+         \x20   }}\n\
+         }}\n"
+    );
+    let tail = "x".repeat(250);
+    BoundaryCase::returned(
+        "ChunkedObjectArrayConcat",
+        BoundaryOracle::CandidateOnly,
+        source,
+        None,
+        format!("1\np\na{tail}\nb{tail}\n").into_bytes(),
+    )
+}
+
+/// A class whose `main` prints `before` and then throws a `NullPointerException`;
+/// its remaining methods are only verified.
+fn null_receiver_case(class_name: &'static str, main_body: &str, helpers: &str) -> BoundaryCase {
+    BoundaryCase {
+        class_name,
+        oracle: BoundaryOracle::CandidateOnly,
+        expected_termination: ExpectedTermination::Threw("java.lang.NullPointerException"),
+        source: format!(
+            "public class {class_name} {{\n\
+             {helpers}\
+             \x20   public static void main(String[] args) {{\n\
+             \x20       System.out.println(\"before\");\n\
+             {main_body}\
+             \x20       System.out.println(\"after\");\n\
+             \x20   }}\n\
+             }}\n"
+        ),
+        expected_code_len: None,
+        expected_stdout: b"before\n".to_vec(),
+    }
+}
+
+fn jls_first_null_cond_array_length() -> BoundaryCase {
+    null_receiver_case(
+        "JlsFirstNullCondArrayLength",
+        "        int[] a = {1};\n        int n = (true ? null : a).length;\n",
+        "    static int falseArm(int[] a) { return (false ? a : null).length; }\n",
+    )
+}
+
+fn jls_first_null_cond_array_clone() -> BoundaryCase {
+    null_receiver_case(
+        "JlsFirstNullCondArrayClone",
+        "        int[] a = {1};\n        (true ? null : a).clone();\n",
+        "    static String[] strings(String[] a) { return (true ? null : a).clone(); }\n",
+    )
+}
+
+fn jls_first_null_cond_ref_array_index() -> BoundaryCase {
+    null_receiver_case(
+        "JlsFirstNullCondRefArrayIndex",
+        "        int[][] a = {{1}};\n        int n = ((true ? null : a)[0]).length;\n",
+        "    static int[] cloned(int[][] a) { return ((true ? null : a)[0]).clone(); }\n\
+         \x20   static String concat(String[] a) { return ((true ? null : a)[0]) + \"x\"; }\n\
+         \x20   static void switched(String[] a) { switch ((true ? null : a)[0]) { case \"a\": break; } }\n\
+         \x20   static void compound(String[] a) { (true ? null : a)[0] += \"x\"; }\n\
+         \x20   static void branchIndex(int[] a, boolean c) { (true ? null : a)[c ? 0 : 1] = 2; }\n\
+         \x20   static void nested(int[][] a) { (true ? null : a)[0][0] = 5; }\n",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{BoundaryOracle, boundary_cases};
@@ -1455,6 +1723,8 @@ mod tests {
         wide_op: Option<u8>,
         wide_slot: Option<u16>,
         indy_index: Option<u16>,
+        class_index: Option<u16>,
+        dimensions: Option<u8>,
         branch_i16: Option<i16>,
         branch_i32: Option<i32>,
         switch_info: Option<DecodedSwitch>,
@@ -1465,13 +1735,30 @@ mod tests {
         utf8s: Vec<Option<&'a [u8]>>,
         name_and_types: Vec<Option<(u16, u16)>>,
         invoke_dynamics: Vec<Option<(u16, u16)>>,
+        class_name_indices: Vec<Option<u16>>,
         bootstrap_arg_counts: Option<Vec<usize>>,
         main_code: &'a [u8],
+        main_max_stack: u16,
         main_lines: Option<Vec<(u16, u16)>>,
         main_frames: Vec<DecodedFrame>,
     }
 
     impl DecodedClass<'_> {
+        /// Opcode, class operand, and dimension count of each array creation in `main`.
+        fn array_creations(&self, insns: &[DecodedInsn]) -> Vec<(u8, String, Option<u8>)> {
+            insns
+                .iter()
+                .filter(|insn| matches!(insn.opcode, 0xbd | 0xc5))
+                .map(|insn| {
+                    let class_index = usize::from(insn.class_index.unwrap());
+                    let name_index = usize::from(self.class_name_indices[class_index].unwrap());
+                    let name = self.utf8s[name_index].unwrap().to_vec();
+                    let name = String::from_utf8(name).unwrap();
+                    (insn.opcode, name, insn.dimensions)
+                })
+                .collect()
+        }
+
         fn indy_descriptor(&self, cp_idx: u16) -> Result<&str, String> {
             let (_, nat_idx) = self
                 .invoke_dynamics
@@ -1521,6 +1808,9 @@ mod tests {
         };
         let this_class = class_name_at(usize::from(main.this_class_index))?;
         let main_code = &bytes[main.code_offset..main.after_code_offset];
+        // `max_stack`, `max_locals`, and `code_length` precede the code.
+        let mut max_stack_pos = main.code_offset - 8;
+        let main_max_stack = read_u16(bytes, &mut max_stack_pos)?;
 
         let attrs = parse_main_code_attrs(bytes, &main)?;
         let mut main_lines: Option<Vec<(u16, u16)>> = None;
@@ -1561,6 +1851,8 @@ mod tests {
             utf8s: main.utf8s,
             name_and_types: main.name_and_types,
             invoke_dynamics: main.invoke_dynamics,
+            class_name_indices: main.class_name_indices,
+            main_max_stack,
             bootstrap_arg_counts,
             main_code,
             main_lines,
@@ -1692,6 +1984,8 @@ mod tests {
             let mut wide_op = None;
             let mut wide_slot = None;
             let mut indy_index = None;
+            let mut class_index = None;
+            let mut dimensions = None;
             let mut branch_i16 = None;
             let mut branch_i32 = None;
             let mut switch_info = None;
@@ -1707,10 +2001,27 @@ mod tests {
                 0x15..=0x19 | 0x36..=0x3a => {
                     narrow_slot = Some(read_u8(code, &mut pos)?);
                 }
-                0x10 | 0x12 | 0xa9 | 0xbc => {
+                0xbc => {
+                    let element = read_u8(code, &mut pos)?;
+                    if !(4..=11).contains(&element) {
+                        return Err(format!("invalid newarray type {element} at pc {pc}"));
+                    }
+                }
+                0xbd => {
+                    class_index = Some(read_u16(code, &mut pos)?);
+                }
+                0xc5 => {
+                    class_index = Some(read_u16(code, &mut pos)?);
+                    let count = read_u8(code, &mut pos)?;
+                    if count == 0 {
+                        return Err(format!("multianewarray without dimensions at pc {pc}"));
+                    }
+                    dimensions = Some(count);
+                }
+                0x10 | 0x12 | 0xa9 => {
                     skip(code, &mut pos, 1)?;
                 }
-                0x11 | 0x13 | 0x14 | 0x84 | 0xb2..=0xb8 | 0xbb | 0xbd | 0xc0 | 0xc1 => {
+                0x11 | 0x13 | 0x14 | 0x84 | 0xb2..=0xb8 | 0xbb | 0xc0 | 0xc1 => {
                     skip(code, &mut pos, 2)?;
                 }
                 0xba => {
@@ -1815,6 +2126,8 @@ mod tests {
                 wide_op,
                 wide_slot,
                 indy_index,
+                class_index,
+                dimensions,
                 branch_i16,
                 branch_i32,
                 switch_info,
@@ -1944,6 +2257,17 @@ mod tests {
                 vec![0xba, 0, 1, 1, 0],
                 "non-zero invokedynamic trailing bytes",
             ),
+            ("newarray type 3", vec![0xbc, 3], "invalid newarray type 3"),
+            (
+                "newarray type 12",
+                vec![0xbc, 12],
+                "invalid newarray type 12",
+            ),
+            (
+                "multianewarray with zero dimensions",
+                vec![0xc5, 0, 1, 0],
+                "multianewarray without dimensions",
+            ),
         ] {
             let err = decode_instructions(&bytes).expect_err(&format!(
                 "expected Err for malformed instruction vector `{label}`"
@@ -1958,7 +2282,7 @@ mod tests {
     #[test]
     fn boundary_cases_compile_deterministically_with_expected_bytecode_and_metadata() {
         let cases = boundary_cases();
-        assert_eq!(cases.len(), 29);
+        assert_eq!(cases.len(), 40);
         let unique_names: std::collections::BTreeSet<&str> =
             cases.iter().map(|case| case.class_name).collect();
         assert_eq!(
@@ -1979,6 +2303,10 @@ mod tests {
                 | "AsciiConcat65535"
                 | "ChunkedObjectCompoundConcat"
                 | "ZeroArgLeadingConcat"
+                | "ChunkedObjectArrayConcat"
+                | "JlsFirstNullCondArrayLength"
+                | "JlsFirstNullCondArrayClone"
+                | "JlsFirstNullCondRefArrayIndex"
                 | "LocalizedRelaxBranches" => BoundaryOracle::CandidateOnly,
                 _ => BoundaryOracle::JavacMatch,
             };
@@ -2738,6 +3066,69 @@ mod tests {
                         group_frame.locals
                     );
                 }
+                "ArrayDims255" => {
+                    let brackets = "[".repeat(254);
+                    assert_eq!(
+                        decoded.array_creations(&insns),
+                        [
+                            (0xc5, format!("[{brackets}I"), Some(255)),
+                            (0xbd, format!("{brackets}Ljava/lang/String;"), None),
+                        ]
+                    );
+                }
+                "WidenedArrayAssign" | "WidenedArrayCompound" | "WidenedArrayInitializer" => {
+                    let widened: Vec<_> = insns
+                        .windows(2)
+                        .filter(|pair| pair[1].opcode == 0xc8)
+                        .map(|pair| (pair[0].opcode, pair[0].branch_i16))
+                        .collect();
+                    assert_eq!(widened, [(0x9d, Some(8))], "{}", case.class_name);
+                    let ints = || VType::Object("[I".to_string());
+                    let live = match case.class_name {
+                        "WidenedArrayAssign" => vec![ints(), VType::Integer],
+                        "WidenedArrayCompound" => vec![ints(), VType::Integer, VType::Integer],
+                        _ => vec![ints(), ints(), VType::Integer],
+                    };
+                    let mut joined = live.clone();
+                    joined.push(VType::Integer);
+                    let stacks: Vec<_> = decoded.main_frames.iter().map(|f| &f.stack).collect();
+                    assert_eq!(stacks, [&live, &live, &joined], "{}", case.class_name);
+                }
+                "CollidingArrayLcaMerge" => {
+                    let merged = vec![VType::Object("[Ljava/lang/Object;".to_string())];
+                    let array_stacks: Vec<_> = decoded
+                        .main_frames
+                        .iter()
+                        .map(|f| &f.stack)
+                        .filter(|stack| matches!(stack[..], [VType::Object(_)]))
+                        .collect();
+                    assert_eq!(array_stacks, [&merged, &merged]);
+                }
+                "LargeArrayInitializerStack" => {
+                    assert_eq!(
+                        insns.iter().filter(|insn| insn.opcode == 0x4f).count(),
+                        1_000
+                    );
+                    assert!(
+                        decoded.main_max_stack <= 5,
+                        "initializer stack grew to {}",
+                        decoded.main_max_stack
+                    );
+                }
+                "ChunkedStringArrayConcat" | "ChunkedObjectArrayConcat" => {
+                    let statements = usize::from(case.class_name == "ChunkedObjectArrayConcat") + 1;
+                    let chunks = insns
+                        .iter()
+                        .filter(|insn| insn.indy_index.is_some())
+                        .count();
+                    assert!(chunks >= 2 * statements, "only {chunks} concat chunks");
+                    let count = |opcode| insns.iter().filter(|insn| insn.opcode == opcode).count();
+                    assert_eq!(count(0x5c), statements, "one DUP2 per compound assignment");
+                }
+                // The Docker run observes the exception; there is no layout to check.
+                "JlsFirstNullCondArrayLength"
+                | "JlsFirstNullCondArrayClone"
+                | "JlsFirstNullCondRefArrayIndex" => {}
                 other => panic!("unexpected boundary case {other}"),
             }
         }

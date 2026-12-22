@@ -1,3 +1,4 @@
+mod array;
 mod body;
 mod concat;
 mod condition;
@@ -7,7 +8,8 @@ mod emit;
 pub(super) use concat::concat_operand_spec;
 
 use crate::ast::{
-    ClassMember, CompilationUnit, ExprArena, MethodBody, MethodDecl, Type, Visibility,
+    ArrayInitArena, ClassMember, CompilationUnit, ExprArena, MethodBody, MethodDecl, Type,
+    Visibility,
 };
 use crate::classfile::{
     BootstrapMethod, ClassfileError, CodeAttribute, ConstantPool, Method as CfMethod, TableKind,
@@ -102,6 +104,7 @@ fn gen_init_inner(
     let params = invocation
         .parameter_types()
         .iter()
+        .copied()
         .map(stack_value)
         .collect();
     emitter.emit(Emission::invoke(
@@ -136,23 +139,22 @@ fn invocation_opcode(kind: InvocationKind) -> u8 {
     }
 }
 
-fn stack_value(ty: &Type) -> StackValue {
+fn stack_value(ty: Type) -> StackValue {
     StackValue::from_type(ty).expect("void used as an operand-stack value")
 }
 
-fn stack_value_or_void(ty: &Type) -> Option<StackValue> {
+fn stack_value_or_void(ty: Type) -> Option<StackValue> {
     StackValue::from_type(ty)
 }
 
 /// Emit one static method body.
 pub(super) fn gen_method(
     lowering: &mut ClassLowering,
-    class_name: &str,
+    unit: &CompilationUnit,
     method: &MethodDecl,
     header: &MethodHeader,
     analysis: &Analysis,
     info: &MethodInfo,
-    exprs: &ExprArena,
 ) -> CompileResult<CfMethod> {
     let MethodBody::Block {
         stmts, close_line, ..
@@ -162,11 +164,12 @@ pub(super) fn gen_method(
     };
     let mut g = Gen {
         lowering,
-        class_name,
-        return_type: &header.return_type,
+        class_name: &unit.class.name,
+        return_type: header.return_type,
         analysis,
         info,
-        exprs,
+        exprs: &unit.exprs,
+        array_inits: &unit.array_inits,
         emitter: Emitter::new(),
         control_stack: Vec::new(),
         codegen_reachable: true,
@@ -227,10 +230,11 @@ pub(super) fn gen_clinit(
     let mut g = Gen {
         lowering,
         class_name: &unit.class.name,
-        return_type: &Type::Void,
+        return_type: Type::Void,
         analysis,
         info,
         exprs: &unit.exprs,
+        array_inits: &unit.array_inits,
         emitter: Emitter::new(),
         control_stack: Vec::new(),
         codegen_reachable: true,
@@ -253,7 +257,7 @@ pub(super) fn gen_clinit(
                         let before = g.emitter.instruction_count();
                         g.mark_line(decl.line);
                         let conv = field_info.init_conversion();
-                        g.gen_converted_value(init, conv, &field_info.ty)
+                        g.gen_var_init(init, conv, field_info.ty)
                             .and_then(|()| g.emit_put_static(field_info.id))
                             .map_err(|err| err.into_diagnostic(decl.span))?;
                         if g.emitter.instruction_count() > before {
@@ -333,10 +337,11 @@ enum ControlLabels<'m> {
 struct Gen<'a, 'm> {
     lowering: &'a mut ClassLowering,
     class_name: &'a str,
-    return_type: &'a Type,
+    return_type: Type,
     analysis: &'a Analysis,
     info: &'a MethodInfo,
     exprs: &'a ExprArena,
+    array_inits: &'a ArrayInitArena,
     emitter: Emitter,
     control_stack: Vec<ControlLabels<'m>>,
     codegen_reachable: bool,

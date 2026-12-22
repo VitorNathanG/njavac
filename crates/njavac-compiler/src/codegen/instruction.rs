@@ -39,11 +39,31 @@ pub(super) const FSTORE_0: u8 = 0x43;
 pub(super) const DSTORE_0: u8 = 0x47;
 pub(super) const ASTORE_0: u8 = 0x4b;
 
+// Array element loads and stores, in JVMS opcode order.
+pub(super) const IALOAD: u8 = 0x2e;
+pub(super) const LALOAD: u8 = 0x2f;
+pub(super) const FALOAD: u8 = 0x30;
+pub(super) const DALOAD: u8 = 0x31;
+pub(super) const AALOAD: u8 = 0x32;
+pub(super) const BALOAD: u8 = 0x33;
+pub(super) const CALOAD: u8 = 0x34;
+pub(super) const SALOAD: u8 = 0x35;
+pub(super) const IASTORE: u8 = 0x4f;
+pub(super) const LASTORE: u8 = 0x50;
+pub(super) const FASTORE: u8 = 0x51;
+pub(super) const DASTORE: u8 = 0x52;
+pub(super) const AASTORE: u8 = 0x53;
+pub(super) const BASTORE: u8 = 0x54;
+pub(super) const CASTORE: u8 = 0x55;
+pub(super) const SASTORE: u8 = 0x56;
+
 // Stack manipulation.
 pub(super) const POP: u8 = 0x57;
 pub(super) const POP2: u8 = 0x58;
 pub(super) const DUP: u8 = 0x59;
+pub(super) const DUP_X2: u8 = 0x5b;
 pub(super) const DUP2: u8 = 0x5c;
+pub(super) const DUP2_X2: u8 = 0x5e;
 
 // Arithmetic.
 pub(super) const IADD: u8 = 0x60;
@@ -143,6 +163,9 @@ pub(super) const INVOKEVIRTUAL: u8 = 0xb6;
 pub(super) const INVOKESPECIAL: u8 = 0xb7;
 pub(super) const INVOKESTATIC: u8 = 0xb8;
 pub(super) const INVOKEDYNAMIC: u8 = 0xba;
+pub(super) const NEWARRAY: u8 = 0xbc;
+pub(super) const ARRAYLENGTH: u8 = 0xbe;
+pub(super) const MULTIANEWARRAY: u8 = 0xc5;
 pub(super) const IRETURN: u8 = 0xac;
 pub(super) const LRETURN: u8 = 0xad;
 pub(super) const FRETURN: u8 = 0xae;
@@ -150,7 +173,68 @@ pub(super) const DRETURN: u8 = 0xaf;
 pub(super) const ARETURN: u8 = 0xb0;
 pub(super) const RETURN: u8 = 0xb1;
 
-use super::stack::{StackTy, StackValue};
+use std::num::NonZeroU8;
+
+use crate::ast::{ArrayElement, ArrayType, PrimitiveType};
+
+use super::stack::{StackArrayType, StackTy, StackValue};
+
+/// Element type operand of `newarray` (JVMS 25 Table 6.5.newarray-A).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(super) enum PrimitiveArrayCode {
+    Boolean = 4,
+    Char = 5,
+    Float = 6,
+    Double = 7,
+    Byte = 8,
+    Short = 9,
+    Int = 10,
+    Long = 11,
+}
+
+impl From<PrimitiveType> for PrimitiveArrayCode {
+    fn from(ty: PrimitiveType) -> Self {
+        match ty {
+            PrimitiveType::Boolean => Self::Boolean,
+            PrimitiveType::Char => Self::Char,
+            PrimitiveType::Float => Self::Float,
+            PrimitiveType::Double => Self::Double,
+            PrimitiveType::Byte => Self::Byte,
+            PrimitiveType::Short => Self::Short,
+            PrimitiveType::Int => Self::Int,
+            PrimitiveType::Long => Self::Long,
+        }
+    }
+}
+
+impl PrimitiveArrayCode {
+    /// The one-dimensional array that `newarray` creates for this code.
+    pub(super) fn array_value(self) -> StackValue {
+        let element = match self {
+            Self::Boolean => PrimitiveType::Boolean,
+            Self::Char => PrimitiveType::Char,
+            Self::Float => PrimitiveType::Float,
+            Self::Double => PrimitiveType::Double,
+            Self::Byte => PrimitiveType::Byte,
+            Self::Short => PrimitiveType::Short,
+            Self::Int => PrimitiveType::Int,
+            Self::Long => PrimitiveType::Long,
+        };
+        StackValue::Array(StackArrayType::new(ArrayType::new(
+            ArrayElement::Primitive(element),
+            NonZeroU8::MIN,
+        )))
+    }
+}
+
+/// Opcodes whose only operand is a `CONSTANT_Class` index.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(super) enum ClassOp {
+    ANewArray = 0xbd,
+    CheckCast = 0xc0,
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum StackEffect {
@@ -164,6 +248,16 @@ pub(super) enum StackEffect {
     Pop2,
     Dup,
     Dup2,
+    DupX2,
+    Dup2X2,
+    NewPrimitiveArray(PrimitiveArrayCode),
+    ArrayLength,
+    /// Load an element of this type; `Byte` also accepts `boolean[]`.
+    PrimitiveArrayLoad(PrimitiveType),
+    /// Store an element of this type; `Byte` also accepts `boolean[]`.
+    PrimitiveArrayStore(PrimitiveType),
+    ReferenceArrayLoad,
+    ReferenceArrayStore,
     Unary {
         input: StackTy,
         output: StackTy,
@@ -207,6 +301,9 @@ pub(super) enum Instruction {
     Field { opcode: u8, index: u16 },
     Invoke { opcode: u8, index: u16 },
     InvokeDynamic { index: u16 },
+    NewArray(PrimitiveArrayCode),
+    Class { op: ClassOp, index: u16 },
+    MultiANewArray { index: u16, dimensions: u8 },
     Branch { opcode: u8, target: Label },
     TableSwitch(TableSwitchId),
     LookupSwitch(LookupSwitchId),
@@ -230,6 +327,12 @@ pub(super) enum EmissionTransfer {
         parameters: Vec<StackValue>,
         result: Option<StackValue>,
     },
+    /// Pop `dimensions` counts and push the created array.
+    CreateArray {
+        dimensions: u8,
+        result: StackArrayType,
+    },
+    CheckCast(StackArrayType),
 }
 
 impl Emission {
@@ -259,7 +362,7 @@ impl Emission {
 
     pub(super) fn return_ref(expected: StackValue) -> Self {
         assert!(
-            matches!(expected, StackValue::Reference(_)),
+            expected.is_typed_reference(),
             "areturn expected type must be a reference"
         );
         Emission {
@@ -307,7 +410,9 @@ impl Emission {
             }
             INVOKEVIRTUAL => {
                 assert!(
-                    matches!(&receiver, Some(StackValue::Reference(_))),
+                    receiver
+                        .as_ref()
+                        .is_some_and(StackValue::is_typed_reference),
                     "invokevirtual receiver must be a reference"
                 );
             }
@@ -370,6 +475,47 @@ impl Emission {
         }
     }
 
+    /// `anewarray` creating `result`, whose component class is at `index`.
+    pub(super) fn new_reference_array(index: u16, result: StackArrayType) -> Self {
+        assert!(
+            result.primitive_component().is_none(),
+            "anewarray cannot create a one-dimensional primitive array"
+        );
+        Emission {
+            instruction: Instruction::Class {
+                op: ClassOp::ANewArray,
+                index,
+            },
+            transfer: EmissionTransfer::CreateArray {
+                dimensions: 1,
+                result,
+            },
+        }
+    }
+
+    /// `multianewarray` creating `result`, whose own class is at `index`.
+    pub(super) fn new_multi_array(index: u16, dimensions: u8, result: StackArrayType) -> Self {
+        assert!(
+            (1..=result.dims()).contains(&dimensions),
+            "multianewarray dimension count {dimensions} is outside 1..={}",
+            result.dims()
+        );
+        Emission {
+            instruction: Instruction::MultiANewArray { index, dimensions },
+            transfer: EmissionTransfer::CreateArray { dimensions, result },
+        }
+    }
+
+    pub(super) fn check_cast(index: u16, target: StackArrayType) -> Self {
+        Emission {
+            instruction: Instruction::Class {
+                op: ClassOp::CheckCast,
+                index,
+            },
+            transfer: EmissionTransfer::CheckCast(target),
+        }
+    }
+
     pub(super) fn into_parts(self) -> (Instruction, EmissionTransfer) {
         (self.instruction, self.transfer)
     }
@@ -403,8 +549,13 @@ impl Instruction {
                     || short(ASTORE_0, opcode)
                     || opcode == POP
                     || opcode == POP2
+                    || (IALOAD..=SALOAD).contains(&opcode)
+                    || (IASTORE..=SASTORE).contains(&opcode)
                     || opcode == DUP
+                    || opcode == DUP_X2
                     || opcode == DUP2
+                    || opcode == DUP2_X2
+                    || opcode == ARRAYLENGTH
                     || (IADD..=LXOR).contains(&opcode)
                     || (I2L..=I2S).contains(&opcode)
                     || (LCMP..=DCMPG).contains(&opcode)
@@ -448,7 +599,10 @@ impl Instruction {
             Instruction::Invoke { opcode, .. } => {
                 matches!(opcode, INVOKEVIRTUAL | INVOKESPECIAL | INVOKESTATIC)
             }
-            Instruction::InvokeDynamic { .. } => true,
+            Instruction::InvokeDynamic { .. }
+            | Instruction::NewArray(_)
+            | Instruction::Class { .. } => true,
+            Instruction::MultiANewArray { dimensions, .. } => dimensions >= 1,
             Instruction::Branch { opcode, .. } => opcode == GOTO || is_cond_branch_opcode(opcode),
             Instruction::TableSwitch(_) | Instruction::LookupSwitch(_) => false,
         };
@@ -457,8 +611,8 @@ impl Instruction {
 
     /// Return the complete typed effect for an opcode whose operands determine
     /// its computational types. Ambiguous pool loads, fields, invocations,
-    /// switches, and reference loads/stores/returns use the emitter's explicit
-    /// typed entry points instead.
+    /// switches, class-operand instructions, and reference local loads/stores and
+    /// returns use the emitter's explicit typed entry points instead.
     pub(super) fn stack_effect(self) -> Option<StackEffect> {
         match self {
             Instruction::Simple(opcode)
@@ -466,9 +620,12 @@ impl Instruction {
             | Instruction::U16 { opcode, .. }
             | Instruction::WideLocal { opcode, .. } => fixed_stack_effect(opcode),
             Instruction::Iinc { .. } | Instruction::WideIinc { .. } => Some(StackEffect::None),
+            Instruction::NewArray(code) => Some(StackEffect::NewPrimitiveArray(code)),
             Instruction::Field { .. }
             | Instruction::Invoke { .. }
             | Instruction::InvokeDynamic { .. }
+            | Instruction::Class { .. }
+            | Instruction::MultiANewArray { .. }
             | Instruction::TableSwitch(_)
             | Instruction::LookupSwitch(_) => None,
             Instruction::Branch { opcode, .. } if (IF_ICMPEQ..=IF_ICMPLE).contains(&opcode) => {
@@ -497,20 +654,19 @@ impl Instruction {
 
     fn accepts_explicit_push(self, value: &StackValue) -> bool {
         match self {
-            Instruction::Simple(ALOAD_0) => matches!(
-                value,
-                StackValue::Reference(_) | StackValue::UninitializedThis
-            ),
+            Instruction::Simple(ALOAD_0) => {
+                value.is_typed_reference() || *value == StackValue::UninitializedThis
+            }
             Instruction::Simple(op) if ((ALOAD_0 + 1)..=(ALOAD_0 + 3)).contains(&op) => {
-                matches!(value, StackValue::Reference(_))
+                value.is_typed_reference()
             }
             Instruction::U8 { opcode: ALOAD, .. }
-            | Instruction::WideLocal { opcode: ALOAD, .. } => {
-                matches!(value, StackValue::Reference(_))
-            }
+            | Instruction::WideLocal { opcode: ALOAD, .. } => value.is_typed_reference(),
             Instruction::U8 { opcode: LDC, .. } | Instruction::U16 { opcode: LDC_W, .. } => {
-                value.width() == 1
-                    && !matches!(value, StackValue::UninitializedThis | StackValue::Null)
+                matches!(
+                    value,
+                    StackValue::Primitive(StackTy::Int | StackTy::Float) | StackValue::Reference(_)
+                )
             }
             Instruction::U16 { opcode: LDC2_W, .. } => matches!(
                 value,
@@ -523,12 +679,10 @@ impl Instruction {
     fn accepts_explicit_pop(self, value: &StackValue) -> bool {
         match self {
             Instruction::Simple(op) if (ASTORE_0..=ASTORE_0 + 3).contains(&op) => {
-                matches!(value, StackValue::Reference(_))
+                value.is_typed_reference()
             }
             Instruction::U8 { opcode: ASTORE, .. }
-            | Instruction::WideLocal { opcode: ASTORE, .. } => {
-                matches!(value, StackValue::Reference(_))
-            }
+            | Instruction::WideLocal { opcode: ASTORE, .. } => value.is_typed_reference(),
             _ => false,
         }
     }
@@ -563,15 +717,17 @@ pub(super) fn negate_conditional(opcode: u8) -> u8 {
 }
 
 /// Typed stack effect for every current opcode whose physical form determines
-/// its computational types. Ambiguous pool loads, fields, invocations, and
-/// reference local/return opcodes carry their modeled values in `Emission`
-/// instead.
+/// its computational types. Ambiguous pool loads, fields, invocations,
+/// class-operand instructions, and reference local/return opcodes carry their
+/// modeled values in `Emission` instead.
 fn fixed_stack_effect(opcode: u8) -> Option<StackEffect> {
     let short = |base: u8| (base..=base + 3).contains(&opcode);
     let push = |ty| Some(StackEffect::Push(ty));
     let pop = |ty| Some(StackEffect::Pop(ty));
     let unary = |input, output| Some(StackEffect::Unary { input, output });
     let binary = |input, output| Some(StackEffect::Binary { input, output });
+    let load = |ty| Some(StackEffect::PrimitiveArrayLoad(ty));
+    let store = |ty| Some(StackEffect::PrimitiveArrayStore(ty));
     match opcode {
         ACONST_NULL => Some(StackEffect::PushNull),
         ICONST_M1..=0x08 | BIPUSH | SIPUSH => push(StackTy::Int),
@@ -591,6 +747,26 @@ fn fixed_stack_effect(opcode: u8) -> Option<StackEffect> {
         POP2 => Some(StackEffect::Pop2),
         DUP => Some(StackEffect::Dup),
         DUP2 => Some(StackEffect::Dup2),
+        DUP_X2 => Some(StackEffect::DupX2),
+        DUP2_X2 => Some(StackEffect::Dup2X2),
+
+        ARRAYLENGTH => Some(StackEffect::ArrayLength),
+        AALOAD => Some(StackEffect::ReferenceArrayLoad),
+        AASTORE => Some(StackEffect::ReferenceArrayStore),
+        IALOAD => load(PrimitiveType::Int),
+        LALOAD => load(PrimitiveType::Long),
+        FALOAD => load(PrimitiveType::Float),
+        DALOAD => load(PrimitiveType::Double),
+        BALOAD => load(PrimitiveType::Byte),
+        CALOAD => load(PrimitiveType::Char),
+        SALOAD => load(PrimitiveType::Short),
+        IASTORE => store(PrimitiveType::Int),
+        LASTORE => store(PrimitiveType::Long),
+        FASTORE => store(PrimitiveType::Float),
+        DASTORE => store(PrimitiveType::Double),
+        BASTORE => store(PrimitiveType::Byte),
+        CASTORE => store(PrimitiveType::Char),
+        SASTORE => store(PrimitiveType::Short),
 
         IADD | ISUB | IMUL | IDIV | IREM | IAND | IOR | IXOR => {
             binary(StackTy::Int, Some(StackTy::Int))

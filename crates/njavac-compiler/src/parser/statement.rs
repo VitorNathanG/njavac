@@ -367,7 +367,7 @@ impl Parser {
         }
     }
 
-    // `[final] <ty> name [= init], ...;`
+    // `[final] <ty> name []* [= init], ...;`
     fn local_decl_body(&mut self) -> CompileResult<LocalDecl> {
         let is_final = if matches!(self.peek(), TokenKind::Final) {
             self.bump();
@@ -386,32 +386,16 @@ impl Parser {
                 unnamed_span.get_or_insert(span);
                 self.bump(); // _
                 self.bump(); // =
-                let _ = self.expression()?;
+                let _ = self.var_initializer()?;
             } else {
                 let line = self.line();
                 let name = self.expect_name()?;
-                if matches!(self.peek(), TokenKind::LBracket)
-                    && matches!(self.peek_kind(1), TokenKind::RBracket)
-                {
-                    return Err(Diagnostic::unsupported_syntax(
-                        self.span(),
-                        "C-style array brackets on local declarator are unsupported",
-                    ));
-                }
-                let init = if matches!(self.peek(), TokenKind::Assign) {
-                    self.bump();
-                    Some(self.expression()?)
-                } else {
-                    None
-                };
-                let span = if init.is_some() {
-                    name.span.join(self.previous_span())
-                } else {
-                    name.span
-                };
+                let extra_dims = self.parse_array_dims()?;
+                let init = self.optional_declarator_init()?;
                 declarators.push(LocalDeclarator {
-                    span,
+                    span: name.span.join(self.previous_span()),
                     line,
+                    extra_dims,
                     name,
                     init,
                 });
@@ -758,9 +742,10 @@ fn can_start_java_expr(tok: &TokenKind) -> bool {
             | TokenKind::PlusPlus
             | TokenKind::MinusMinus
             | TokenKind::Switch
+            | TokenKind::New
             | TokenKind::Void
     ) || is_primitive_type(tok)
-        || matches!(tok, TokenKind::Ident(s) if !is_disallowed_ident(s) || matches!(s.as_str(), "new" | "this" | "super"))
+        || matches!(tok, TokenKind::Ident(s) if !is_disallowed_ident(s) || matches!(s.as_str(), "this" | "super"))
 }
 
 fn is_unsupported_statement_keyword(name: &str) -> bool {

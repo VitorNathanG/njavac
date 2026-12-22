@@ -3,8 +3,9 @@ mod attribution;
 use std::collections::BTreeMap;
 
 use crate::ast::{
-    ClassMember, CompilationUnit, ExprArena, ExprId, ExprKind, ForInit, JAVA_LANG_STRING,
-    LocalDecl, MethodBody, MethodDecl, Name, PrimitiveType, Stmt, StmtKind, SwitchLabel, Type,
+    ArrayInitId, ClassMember, CompilationUnit, ExprArena, ExprId, ExprKind, ForInit,
+    JAVA_LANG_STRING, LocalDecl, MethodBody, MethodDecl, Name, PrimitiveType, Stmt, StmtKind,
+    SwitchLabel, Type, VarInit,
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::fxhash::{FxHashMap, FxHashSet};
@@ -13,10 +14,10 @@ use crate::span::Span;
 
 use super::constants::{BooleanFlow, CompileConstant, PrimitiveConstant};
 use super::{
-    ClassContext, ExprFacts, FieldId, Finality, FrameLocal, FrameLocalsId, LocalId, LocalInfo,
-    LoopFrames, MemberOrder, MethodHeader, MethodInfo, ResolvedVar, StmtFrames, SwitchDispatch,
-    SwitchPlan, SwitchPlanId, ValueConversion, fits_integral_target, java_string_hash,
-    resolve_type,
+    ArrayInitFacts, ClassContext, ExprFacts, FieldId, Finality, FrameLocal, FrameLocalsId, LocalId,
+    LocalInfo, LoopFrames, MemberOrder, MethodHeader, MethodInfo, ResolvedVar, StmtFrames,
+    SwitchDispatch, SwitchPlan, SwitchPlanId, ValueConversion, fits_integral_target,
+    java_string_hash, resolve_declared_type,
 };
 
 /// Dense active-scope index for DA/DU tracking. Indices `0..blank_final_count`
@@ -40,7 +41,12 @@ struct ResolvedLocal {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ActiveTarget {
     Local(ResolvedLocal),
-    StaticField { id: FieldId, qualified: bool },
+    StaticField {
+        id: FieldId,
+        qualified: bool,
+    },
+    /// An array element of this type: never `final` and always initialized.
+    ArrayElement(Type),
 }
 
 enum AnalyzerMode {
@@ -344,18 +350,12 @@ pub(super) fn analyze_clinit(
                         if is_const_value {
                             analyzer.bytecode_reachable = false;
                         }
-                        let source_res = analyzer.validate_expr_value(init, decl.span, &unit.exprs);
+                        let conv =
+                            analyzer.validate_var_init(init, field_info.ty, decl.span, &unit.exprs);
                         if is_const_value {
                             analyzer.bytecode_reachable = prev_reachable;
                         }
-                        let source = source_res?;
-                        let conv = analyzer.require_assignable(
-                            &field_info.ty,
-                            &source,
-                            init,
-                            decl.span,
-                        )?;
-                        field_init_conversions[field_info.id.index()] = Some(conv);
+                        field_init_conversions[field_info.id.index()] = Some(conv?);
                     }
                 }
             }
@@ -423,16 +423,16 @@ pub(super) fn analyze_method(
     let MethodBody::Block { stmts, .. } = &method.body else {
         unreachable!("non-block method reached analyzer");
     };
-    let mut analyzer = MethodAnalyzer::new_method(class, header.return_type.clone(), expr_facts);
+    let mut analyzer = MethodAnalyzer::new_method(class, header.return_type, expr_facts);
 
     // Parameters take the low slots and enter DA (and not DU) at method entry.
-    for (param, ty) in method.params.iter().zip(&header.params) {
+    for (param, &ty) in method.params.iter().zip(&header.params) {
         let finality = if param.is_final {
             Finality::NonBlankFinal
         } else {
             Finality::Mutable
         };
-        let local = analyzer.declare(&param.name, ty.clone(), finality)?;
+        let local = analyzer.declare(&param.name, ty, finality)?;
         analyzer.mark_local_assigned(local);
     }
     let entry_frame_locals = analyzer.materialize_frame_locals();
@@ -495,7 +495,7 @@ struct MethodAnalyzer<'a, 'c, 'm> {
     max_locals: u16,
 }
 
-fn frame_local(ty: &Type) -> FrameLocal {
+fn frame_local(ty: Type) -> FrameLocal {
     match ty {
         Type::Void | Type::Null => panic!("invalid verifier local type: {ty:?}"),
         Type::Primitive(PrimitiveType::Long) => FrameLocal::Long,
@@ -504,7 +504,8 @@ fn frame_local(ty: &Type) -> FrameLocal {
         Type::Primitive(_) => FrameLocal::Integer,
         Type::Class(_) | Type::Array(_) => FrameLocal::Object(
             ty.verifier_name()
-                .expect("reference type has no verifier name"),
+                .expect("reference type has no verifier name")
+                .into_owned(),
         ),
     }
 }
@@ -727,7 +728,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 ));
             }
             self.record_var_resolution(name.span, ResolvedVar::StaticField(fid));
-            return Ok(self.class.fields[fid.index()].ty.clone());
+            return Ok(self.class.fields[fid.index()].ty);
         }
         Err(Diagnostic::semantic(
             name.span,
@@ -738,7 +739,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     fn target_type(&self, target: ActiveTarget) -> Type {
         match target {
             ActiveTarget::Local(local) => self.local_type(local.id),
-            ActiveTarget::StaticField { id, .. } => self.class.fields[id.index()].ty.clone(),
+            ActiveTarget::StaticField { id, .. } => self.class.fields[id.index()].ty,
+            ActiveTarget::ArrayElement(ty) => ty,
         }
     }
 
@@ -751,7 +753,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     }
 
     fn local_type(&self, id: LocalId) -> Type {
-        self.locals[id.0].ty.clone()
+        self.locals[id.0].ty
     }
 
     /// Build verifier locals from definite assignment and physical slot positions,
@@ -776,7 +778,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 continue;
             };
             let local = &self.locals[id.0];
-            let previous = starts[usize::from(local.slot)].replace(frame_local(&local.ty));
+            let previous = starts[usize::from(local.slot)].replace(frame_local(local.ty));
             assert!(
                 previous.is_none(),
                 "assigned locals overlap at slot {}",
@@ -901,7 +903,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             }
             ActiveTarget::StaticField {
                 qualified: true, ..
-            } => {}
+            }
+            | ActiveTarget::ArrayElement(_) => {}
         }
     }
 
@@ -924,7 +927,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             }
             ActiveTarget::StaticField {
                 qualified: true, ..
-            } => return,
+            }
+            | ActiveTarget::ArrayElement(_) => return,
         };
         let Some(&loop_idx) = self.active_loops.last() else {
             return;
@@ -972,6 +976,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 }
                 Ok(())
             }
+            ActiveTarget::ArrayElement(_) => Ok(()),
         }
     }
 
@@ -1010,7 +1015,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             }
             ActiveTarget::StaticField {
                 qualified: true, ..
-            } => Ok(()),
+            }
+            | ActiveTarget::ArrayElement(_) => Ok(()),
         }
     }
 
@@ -1053,40 +1059,90 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             }
             ActiveTarget::StaticField {
                 qualified: true, ..
-            } => Ok(()),
+            }
+            | ActiveTarget::ArrayElement(_) => Ok(()),
         }
     }
 
     fn validate_local_decl(&mut self, decl: &LocalDecl, exprs: &ExprArena) -> CompileResult<()> {
-        let target = resolve_type(&decl.ty, self.class.class_name)?;
         for item in &decl.declarators {
+            let target = resolve_declared_type(&decl.ty, item.extra_dims, self.class.class_name)?;
             let finality = match (decl.is_final, item.init.is_some()) {
                 (true, true) => Finality::NonBlankFinal,
                 (true, false) => Finality::BlankFinal,
                 (false, _) => Finality::Mutable,
             };
-            let local = self.declare(&item.name, target.clone(), finality)?;
+            let local = self.declare(&item.name, target, finality)?;
             if let Some(init) = item.init {
-                let source = self.validate_expr_value(init, item.span, exprs)?;
-                let conversion = self.require_assignable(&target, &source, init, item.span)?;
-                let constant = if decl.is_final {
-                    match (&target, self.expr_facts.expr_constant(init)) {
-                        (Type::Primitive(p), Some(CompileConstant::Primitive(val))) => {
-                            Some(CompileConstant::Primitive(val.convert(*p)))
+                let conversion = self.validate_var_init(init, target, item.span, exprs)?;
+                let constant = match init {
+                    VarInit::Expr(expr) if decl.is_final => {
+                        match (target, self.expr_facts.expr_constant(expr)) {
+                            (Type::Primitive(p), Some(CompileConstant::Primitive(val))) => {
+                                Some(CompileConstant::Primitive(val.convert(p)))
+                            }
+                            (t, Some(CompileConstant::String(s))) if t.is_string() => {
+                                Some(CompileConstant::String(s.clone()))
+                            }
+                            _ => None,
                         }
-                        (t, Some(CompileConstant::String(s))) if t.is_string() => {
-                            Some(CompileConstant::String(s.clone()))
-                        }
-                        _ => None,
                     }
-                } else {
-                    None
+                    VarInit::Expr(_) | VarInit::ArrayInit(_) => None,
                 };
                 self.locals[local.id.0].init_conversion = Some(conversion);
                 self.locals[local.id.0].constant = constant;
                 self.mark_local_assigned(local);
             }
         }
+        Ok(())
+    }
+
+    /// Validate an initializer against the type of the variable or array element
+    /// it initializes.
+    fn validate_var_init(
+        &mut self,
+        init: VarInit,
+        target: Type,
+        span: Span,
+        exprs: &ExprArena,
+    ) -> CompileResult<ValueConversion> {
+        match init {
+            VarInit::Expr(expr) => {
+                let source = self.validate_expr_value(expr, span, exprs)?;
+                self.require_assignable(target, source, expr, span)
+            }
+            VarInit::ArrayInit(id) => {
+                self.validate_array_init(id, target, exprs)?;
+                Ok(ValueConversion::Reference)
+            }
+        }
+    }
+
+    fn validate_array_init(
+        &mut self,
+        id: ArrayInitId,
+        target: Type,
+        exprs: &ExprArena,
+    ) -> CompileResult<()> {
+        let init = &self.class.array_inits[id];
+        let Some(array_type) = target.as_array() else {
+            return Err(Diagnostic::semantic(
+                init.span,
+                "illegal initializer for a non-array type",
+            ));
+        };
+        let component = array_type.component_type();
+        let mut element_conversions = Vec::with_capacity(init.elements.len());
+        for &element in &init.elements {
+            element_conversions.push(self.validate_var_init(element, component, init.span, exprs)?);
+        }
+        self.expr_facts.record_array_init(
+            id,
+            ArrayInitFacts {
+                array_type,
+                element_conversions,
+            },
+        );
         Ok(())
     }
 
@@ -1343,7 +1399,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         return Err(Diagnostic::semantic(stmt.span, "return outside method"));
                     }
                     AnalyzerMode::Method { return_type } => {
-                        let return_type = return_type.clone();
+                        let return_type = *return_type;
                         match (return_type.is_void(), expr) {
                             (true, None) => {}
                             (true, Some(_)) => {
@@ -1362,8 +1418,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                                 let source =
                                     self.validate_expr_value(*expr_id, stmt.span, exprs)?;
                                 let conv = self.require_assignable(
-                                    &return_type,
-                                    &source,
+                                    return_type,
+                                    source,
                                     *expr_id,
                                     stmt.span,
                                 )?;
@@ -1388,7 +1444,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             } => {
                 let incoming_reachable = self.bytecode_reachable;
                 let (cond_ty, cond_bool) = self.validate_expr(*cond, stmt.span, exprs, true)?;
-                self.require_boolean(&cond_ty, stmt.span, "if condition")?;
+                self.require_boolean(cond_ty, stmt.span, "if condition")?;
                 let post_cond = self.flow.clone();
                 let cond_bool = cond_bool.expect("boolean condition must yield BoolFlowState");
                 let cond_flow = self.expr_facts.boolean_flow(*cond);
@@ -1549,7 +1605,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 let entry_state = self.push_loop(immediate_label, active_base, active_base);
 
                 let (cond_ty, cond_bool) = self.validate_expr(*cond, stmt.span, exprs, true)?;
-                self.require_boolean(&cond_ty, stmt.span, "while condition")?;
+                self.require_boolean(cond_ty, stmt.span, "while condition")?;
                 let cond_bool = cond_bool.expect("boolean condition must yield BoolFlowState");
                 let cond_flow = self.expr_facts.boolean_flow(*cond);
                 let const_bool = self.const_bool_value(*cond);
@@ -1609,7 +1665,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 {
                     let (cond_ty, cond_bool) =
                         self.validate_expr(cond.expr, cond.span, exprs, true)?;
-                    self.require_boolean(&cond_ty, cond.span, "for condition")?;
+                    self.require_boolean(cond_ty, cond.span, "for condition")?;
                     let cond_bool = cond_bool.expect("boolean condition must yield BoolFlowState");
                     let cond_flow = self.expr_facts.boolean_flow(cond.expr);
                     let const_bool = self.const_bool_value(cond.expr);
@@ -1693,7 +1749,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 self.flow = before_cond;
                 self.bytecode_reachable = cond_reachable;
                 let (cond_ty, cond_bool) = self.validate_expr(*cond, stmt.span, exprs, true)?;
-                self.require_boolean(&cond_ty, stmt.span, "do-while condition")?;
+                self.require_boolean(cond_ty, stmt.span, "do-while condition")?;
                 let cond_bool = cond_bool.expect("boolean condition must yield BoolFlowState");
                 let cond_flow = self.expr_facts.boolean_flow(*cond);
                 let const_bool = self.const_bool_value(*cond);
@@ -1732,7 +1788,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 let selector_ty = self.validate_expr_value(*selector, stmt.span, exprs)?;
                 let selector_kind = if selector_ty.is_string() {
                     SwitchSelector::String
-                } else if matches!(selector_ty, Type::Class(_) | Type::Array(_)) {
+                } else if selector_ty.is_reference() {
                     let mut default_count = 0usize;
                     for group in groups {
                         for label in &group.labels {
@@ -1999,13 +2055,20 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU8;
+
     use super::{ActiveIndex, LocalBitSet, MethodAnalyzer};
-    use crate::ast::{Name, PrimitiveType, Type};
+    use crate::ast::{ArrayElement, ArrayInitArena, ClassType, Name, PrimitiveType, Type};
     use crate::fxhash::FxHashMap;
     use crate::sema::{ClassContext, ExprFacts, Finality, FrameLocal};
     use crate::span::Span;
 
+    fn string_array() -> Type {
+        Type::array(ArrayElement::Class(ClassType::String), NonZeroU8::MIN)
+    }
+
     fn empty_class_ctx<'a>(
+        array_inits: &'a ArrayInitArena,
         field_by_name: &'a FxHashMap<&'a str, super::FieldId>,
         methods_by_name: &'a FxHashMap<&'a str, Vec<crate::sema::MethodId>>,
     ) -> ClassContext<'a> {
@@ -2015,6 +2078,7 @@ mod tests {
             field_by_name,
             method_headers: &[],
             methods_by_name,
+            array_inits,
         }
     }
 
@@ -2127,8 +2191,9 @@ mod tests {
     fn exit_scope_invalidates_cached_frame_locals_only_when_assigned_locals_leave() {
         let fields = FxHashMap::default();
         let methods = FxHashMap::default();
-        let ctx = empty_class_ctx(&fields, &methods);
-        let mut expr_facts = ExprFacts::new(0);
+        let array_inits = ArrayInitArena::default();
+        let ctx = empty_class_ctx(&array_inits, &fields, &methods);
+        let mut expr_facts = ExprFacts::new(0, 0);
         let mut analyzer = MethodAnalyzer::new_method(&ctx, Type::Void, &mut expr_facts);
         let name = |text: &str, start: usize| Name {
             text: text.into(),
@@ -2136,7 +2201,7 @@ mod tests {
         };
 
         let args_local = analyzer
-            .declare(&name("args", 0), Type::string_array(), Finality::Mutable)
+            .declare(&name("args", 0), string_array(), Finality::Mutable)
             .unwrap();
         analyzer.mark_local_assigned(args_local);
         let entry_id = analyzer.materialize_frame_locals();
@@ -2237,8 +2302,9 @@ mod tests {
     fn sequential_sibling_scopes_keep_local_bitsets_bounded_to_active_depth() {
         let fields = FxHashMap::default();
         let methods = FxHashMap::default();
-        let ctx = empty_class_ctx(&fields, &methods);
-        let mut expr_facts = ExprFacts::new(0);
+        let array_inits = ArrayInitArena::default();
+        let ctx = empty_class_ctx(&array_inits, &fields, &methods);
+        let mut expr_facts = ExprFacts::new(0, 0);
         let mut analyzer = MethodAnalyzer::new_method(&ctx, Type::Void, &mut expr_facts);
         let args = analyzer
             .declare(
@@ -2246,7 +2312,7 @@ mod tests {
                     text: "args".into(),
                     span: Span::new(0, 4),
                 },
-                Type::string_array(),
+                string_array(),
                 Finality::Mutable,
             )
             .unwrap();

@@ -189,8 +189,7 @@ impl Lexer<'_> {
                 break;
             }
         }
-        // Fractional part. In the subset a `.` following digits is always a
-        // decimal point (there is no `123.member`), so this is unambiguous.
+        // A `.` directly after unsuffixed decimal digits is always a decimal point.
         if self.peek() == Some(u16::from(b'.')) {
             is_float = true;
             text.push('.');
@@ -227,7 +226,7 @@ impl Lexer<'_> {
         }
         // Type suffix.
         match self.peek().and_then(ascii_byte) {
-            Some(b'L' | b'l') => {
+            Some(b'L' | b'l') if !is_float => {
                 self.bump();
                 let parsed = if is_octal(&text) {
                     long_from_str(&text, 8).map(TokenKind::LongLit)

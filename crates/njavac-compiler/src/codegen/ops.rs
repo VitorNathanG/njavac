@@ -1,5 +1,5 @@
 use super::stack::StackTy;
-use crate::ast::{BinOp, CmpOp, PrimitiveType};
+use crate::ast::{BinOp, CmpOp, PrimitiveType, Type};
 
 use super::instruction::*;
 
@@ -30,6 +30,34 @@ pub(super) fn return_op(ty: PrimitiveType) -> u8 {
         StackTy::Long => LRETURN,
         StackTy::Float => FRETURN,
         StackTy::Double => DRETURN,
+    }
+}
+
+/// Load opcode for an array element of type `component`.
+pub(super) fn array_load_op(component: Type) -> u8 {
+    match component.as_primitive() {
+        None => AALOAD,
+        Some(PrimitiveType::Boolean | PrimitiveType::Byte) => BALOAD,
+        Some(PrimitiveType::Char) => CALOAD,
+        Some(PrimitiveType::Short) => SALOAD,
+        Some(PrimitiveType::Int) => IALOAD,
+        Some(PrimitiveType::Long) => LALOAD,
+        Some(PrimitiveType::Float) => FALOAD,
+        Some(PrimitiveType::Double) => DALOAD,
+    }
+}
+
+/// Store opcode for an array element of type `component`.
+pub(super) fn array_store_op(component: Type) -> u8 {
+    match component.as_primitive() {
+        None => AASTORE,
+        Some(PrimitiveType::Boolean | PrimitiveType::Byte) => BASTORE,
+        Some(PrimitiveType::Char) => CASTORE,
+        Some(PrimitiveType::Short) => SASTORE,
+        Some(PrimitiveType::Int) => IASTORE,
+        Some(PrimitiveType::Long) => LASTORE,
+        Some(PrimitiveType::Float) => FASTORE,
+        Some(PrimitiveType::Double) => DASTORE,
     }
 }
 

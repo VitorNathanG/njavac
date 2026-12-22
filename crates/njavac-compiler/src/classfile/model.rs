@@ -24,15 +24,24 @@ pub enum VerificationType {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct LocalsId(pub usize);
 
-/// One stack-map point: the verifier state (deduplicated locals index plus
-/// operand stack) at a branch target, keyed by its absolute bytecode offset.
+/// Typed index into a method's `StackMapTable` operand-stack table.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct StackId(pub usize);
+
+impl StackId {
+    /// The empty operand stack, always the first table entry.
+    pub const EMPTY: StackId = StackId(0);
+}
+
+/// One stack-map point: the verifier state (indices of its locals and operand
+/// stack) at a branch target, keyed by its absolute bytecode offset.
 /// Codegen produces these in strictly increasing offset order; serialization
 /// derives each JVMS `offset_delta` and selects the compact frame form relative
 /// to the previous frame's state.
 pub struct StackFrame {
     pub offset: u16,
     pub locals: LocalsId,
-    pub stack: Vec<VerificationType>,
+    pub stack: StackId,
 }
 
 /// Complete verifier stack-map metadata for one method with at least one live
@@ -40,6 +49,7 @@ pub struct StackFrame {
 pub struct StackMapTable {
     pub locals_table: Vec<Vec<VerificationType>>,
     pub entry_locals: LocalsId,
+    pub stack_table: Vec<Vec<VerificationType>>,
     pub frames: Vec<StackFrame>,
 }
 

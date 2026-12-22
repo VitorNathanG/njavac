@@ -48,6 +48,7 @@ pub enum TokenKind {
     Case,
     Default,
     Return,
+    New,
 
     // Literals and names.
     /// A word token without a dedicated keyword variant (includes unpromoted reserved keywords).

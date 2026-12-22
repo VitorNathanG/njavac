@@ -15,6 +15,7 @@ use super::super::CodegenError;
 use super::super::instruction::*;
 use super::super::ops::*;
 use super::super::stack::{StackTy, StackValue};
+use super::array::MutationTarget;
 use super::{
     ContinueTarget, ControlLabels, Gen, invocation_opcode, stack_value, stack_value_or_void,
 };
@@ -163,7 +164,7 @@ impl<'a, 'm> Gen<'a, 'm> {
                 let target = self.info.declared_type(&item.name);
                 let slot = self.info.slot(&item.name);
                 let conversion = self.info.init_conversion(&item.name);
-                self.gen_converted_value(init, conversion, target)
+                self.gen_var_init(init, conversion, target)
                     .and_then(|()| self.emit_store(slot, target))
                     .map_err(|err| err.into_diagnostic(item.span))?;
             }
@@ -509,7 +510,7 @@ impl<'a, 'm> Gen<'a, 'm> {
                     .map_err(|err| CodegenError::from(err).into_diagnostic(stmt_span))?;
 
                 self.emit_op(DUP)
-                    .and_then(|()| self.emit_store(*tmp_slot, &string_ty))
+                    .and_then(|()| self.emit_store(*tmp_slot, string_ty))
                     .and_then(|()| {
                         self.emitter.emit(Emission::invoke(
                             INVOKEVIRTUAL,
@@ -535,7 +536,7 @@ impl<'a, 'm> Gen<'a, 'm> {
                 for ((_, entries), &bucket_label) in buckets.iter().zip(&bucket_labels) {
                     self.place_label_with_frame(bucket_label, *dispatch_frame);
                     for (case_str, group_idx) in entries {
-                        self.emit_load(*tmp_slot, &string_ty)
+                        self.emit_load(*tmp_slot, string_ty)
                             .and_then(|()| self.emit_string_const(case_str))
                             .and_then(|()| {
                                 self.emitter.emit(Emission::invoke(
@@ -601,6 +602,10 @@ impl<'a, 'm> Gen<'a, 'm> {
 
     fn gen_expr_stmt(&mut self, expr: ExprId) -> Result<(), CodegenError> {
         match &self.exprs[expr] {
+            ExprKind::Call { target, .. } if self.analysis.is_array_clone(expr) => {
+                self.gen_array_clone(*target)?;
+                self.emit_op(POP)
+            }
             ExprKind::Call { args, .. } => {
                 self.gen_call(expr, args)?;
                 let ret = self.analysis.call(expr).invocation().return_type();
@@ -628,7 +633,7 @@ impl<'a, 'm> Gen<'a, 'm> {
                 receiver.member(),
                 receiver.descriptor(),
             )?;
-            let sv = stack_value(receiver.ty());
+            let sv = StackValue::Reference(receiver.verifier_name().clone());
             self.emitter
                 .emit(Emission::field(GETSTATIC, field, sv.clone()))?;
             Some(sv)
@@ -646,7 +651,7 @@ impl<'a, 'm> Gen<'a, 'm> {
                 .iter()
                 .zip(invocation.parameter_types()),
         ) {
-            self.gen_converted_value(argument, arg_conv, param_ty)?;
+            self.gen_converted_value(argument, arg_conv, *param_ty)?;
         }
         let method = self.lowering.cp.methodref(
             invocation.owner(),
@@ -656,6 +661,7 @@ impl<'a, 'm> Gen<'a, 'm> {
         let params = invocation
             .parameter_types()
             .iter()
+            .copied()
             .map(stack_value)
             .collect();
         self.emitter.emit(Emission::invoke(
@@ -668,17 +674,20 @@ impl<'a, 'm> Gen<'a, 'm> {
         Ok(())
     }
 
-    pub(super) fn resolve_mutation_target(&self, target: ExprId) -> ResolvedVar {
+    pub(super) fn resolve_mutation_target(&self, target: ExprId) -> MutationTarget {
         let inner = self.exprs.unwrap_parens(target);
-        let span = match &self.exprs[inner] {
-            ExprKind::Name(name) | ExprKind::Select { name, .. } => name.span,
-            other => panic!("validated mutation target must be a variable: {other:?}"),
-        };
-        self.info.var_resolution(span)
-    }
-
-    pub(super) fn emit_dup(&mut self, ty: &Type) -> Result<(), CodegenError> {
-        self.emit_op(if ty.width() == 2 { DUP2 } else { DUP })
+        match &self.exprs[inner] {
+            ExprKind::Name(name) | ExprKind::Select { name, .. } => {
+                MutationTarget::Var(self.info.var_resolution(name.span))
+            }
+            ExprKind::Index { array, index } => MutationTarget::ArrayElement {
+                array: *array,
+                index: *index,
+            },
+            other => {
+                panic!("validated mutation target must be a variable or array element: {other:?}")
+            }
+        }
     }
 
     fn emit_iinc(&mut self, slot: u16, delta: i32) -> Result<bool, CodegenError> {
@@ -699,10 +708,10 @@ impl<'a, 'm> Gen<'a, 'm> {
         Ok(false)
     }
 
-    pub(super) fn var_type(&self, var: ResolvedVar) -> &'a Type {
+    pub(super) fn var_type(&self, var: ResolvedVar) -> Type {
         match var {
-            ResolvedVar::Local(id) => &self.info.local_by_id(id).ty,
-            ResolvedVar::StaticField(fid) => &self.analysis.field(fid).ty,
+            ResolvedVar::Local(id) => self.info.local_by_id(id).ty,
+            ResolvedVar::StaticField(fid) => self.analysis.field(fid).ty,
         }
     }
 
@@ -710,7 +719,7 @@ impl<'a, 'm> Gen<'a, 'm> {
         match var {
             ResolvedVar::Local(id) => {
                 let local = self.info.local_by_id(id);
-                self.emit_load(local.slot, &local.ty)
+                self.emit_load(local.slot, local.ty)
             }
             ResolvedVar::StaticField(fid) => self.emit_get_static(fid),
         }
@@ -720,7 +729,7 @@ impl<'a, 'm> Gen<'a, 'm> {
         match var {
             ResolvedVar::Local(id) => {
                 let local = self.info.local_by_id(id);
-                self.emit_store(local.slot, &local.ty)
+                self.emit_store(local.slot, local.ty)
             }
             ResolvedVar::StaticField(fid) => self.emit_put_static(fid),
         }
@@ -733,14 +742,14 @@ impl<'a, 'm> Gen<'a, 'm> {
         value: ExprId,
         keep_value: bool,
     ) -> Result<(), CodegenError> {
-        let var = self.resolve_mutation_target(target);
-        let target_ty = self.var_type(var);
+        let target = self.resolve_mutation_target(target);
         let conversion = self.analysis.assign_conversion(expr);
-        self.gen_converted_value(value, conversion, target_ty)?;
+        self.gen_target_operands(target)?;
+        self.gen_converted_value(value, conversion, self.target_type(target))?;
         if keep_value {
-            self.emit_dup(target_ty)?;
+            self.emit_target_dup(target)?;
         }
-        self.emit_store_var(var)
+        self.emit_target_store(target)
     }
 
     fn gen_compound(
@@ -754,15 +763,14 @@ impl<'a, 'm> Gen<'a, 'm> {
         if self.analysis.is_string_concat(expr) {
             return self.gen_string_compound_assign(target, value, keep_value);
         }
-        let var = self.resolve_mutation_target(target);
-        let target_ty_ref = self.var_type(var);
-        let target_ty = target_ty_ref.primitive();
+        let target = self.resolve_mutation_target(target);
+        let target_ty = self.target_type(target);
         let facts = self.analysis.compound(expr);
         let p = facts.promoted_type();
 
         // `iinc` / `wide iinc` fast path applies only to `int` local variables.
-        if let ResolvedVar::Local(id) = var
-            && target_ty == PrimitiveType::Int
+        if let MutationTarget::Var(ResolvedVar::Local(id)) = target
+            && target_ty == PrimitiveType::Int.into()
             && matches!(op, BinOp::Add | BinOp::Sub)
             && p == PrimitiveType::Int
             && let Some(c) = self.analysis.expr_primitive_constant(value)
@@ -778,7 +786,7 @@ impl<'a, 'm> Gen<'a, 'm> {
                 && self.emit_iinc(slot, delta)?
             {
                 if keep_value {
-                    self.emit_load(slot, target_ty_ref)?;
+                    self.emit_load(slot, target_ty)?;
                 }
                 return Ok(());
             }
@@ -786,7 +794,8 @@ impl<'a, 'm> Gen<'a, 'm> {
 
         // General form: load target before RHS, compute in promoted type `p`,
         // narrow back to `target_ty`, duplicate if value-producing, then store.
-        self.emit_load_var(var)?;
+        self.gen_target_operands(target)?;
+        self.emit_target_load(target)?;
         self.emit_conversion(facts.left())?;
         if op.is_shift() {
             self.gen_shift_distance(value, facts.right())?;
@@ -797,9 +806,9 @@ impl<'a, 'm> Gen<'a, 'm> {
         }
         self.emit_conversion(facts.result())?;
         if keep_value {
-            self.emit_dup(target_ty_ref)?;
+            self.emit_target_dup(target)?;
         }
-        self.emit_store_var(var)
+        self.emit_target_store(target)
     }
 
     fn gen_update(
@@ -810,11 +819,10 @@ impl<'a, 'm> Gen<'a, 'm> {
         target: ExprId,
         keep_value: bool,
     ) -> Result<(), CodegenError> {
-        let var = self.resolve_mutation_target(target);
-        let target_ty_ref = self.var_type(var);
-        let target_ty = target_ty_ref.primitive();
-        if let ResolvedVar::Local(id) = var
-            && target_ty == PrimitiveType::Int
+        let target = self.resolve_mutation_target(target);
+        let target_ty = self.target_type(target);
+        if let MutationTarget::Var(ResolvedVar::Local(id)) = target
+            && target_ty == PrimitiveType::Int.into()
         {
             let slot = self.info.local_by_id(id).slot;
             let delta = match op {
@@ -830,10 +838,10 @@ impl<'a, 'm> Gen<'a, 'm> {
                 (true, UpdateForm::Prefix) => {
                     let emitted = self.emit_iinc(slot, delta)?;
                     debug_assert!(emitted);
-                    return self.emit_load(slot, target_ty_ref);
+                    return self.emit_load(slot, target_ty);
                 }
                 (true, UpdateForm::Postfix) => {
-                    self.emit_load(slot, target_ty_ref)?;
+                    self.emit_load(slot, target_ty)?;
                     let emitted = self.emit_iinc(slot, delta)?;
                     debug_assert!(emitted);
                     return Ok(());
@@ -848,17 +856,18 @@ impl<'a, 'm> Gen<'a, 'm> {
             UpdateOp::Dec => BinOp::Sub,
         };
         let one = PrimitiveConstant::Int(1).convert(promoted);
-        self.emit_load_var(var)?;
+        self.gen_target_operands(target)?;
+        self.emit_target_load(target)?;
         if keep_value && form == UpdateForm::Postfix {
-            self.emit_dup(target_ty_ref)?;
+            self.emit_target_dup(target)?;
         }
         self.load_const(one)?;
         self.emit_binop(promoted, bin_op)?;
         self.emit_conversion(narrow)?;
         if keep_value && form == UpdateForm::Prefix {
-            self.emit_dup(target_ty_ref)?;
+            self.emit_target_dup(target)?;
         }
-        self.emit_store_var(var)
+        self.emit_target_store(target)
     }
 
     // -------- expression values --------
@@ -881,7 +890,7 @@ impl<'a, 'm> Gen<'a, 'm> {
         &mut self,
         expr: ExprId,
         conversion: ValueConversion,
-        expected: &Type,
+        expected: Type,
     ) -> Result<(), CodegenError> {
         match conversion {
             ValueConversion::Primitive(conv) => {
@@ -932,6 +941,14 @@ impl<'a, 'm> Gen<'a, 'm> {
         let exprs = self.exprs;
         match &exprs[expr] {
             ExprKind::NullLit => self.emit_op(ACONST_NULL),
+            ExprKind::NewArray(new_array) => self.gen_new_array(expr, new_array),
+            ExprKind::Index { array, index } => self.gen_array_read(expr, *array, *index),
+            ExprKind::Select { qualifier, .. } if self.analysis.is_array_length(expr) => {
+                self.gen_array_length(*qualifier)
+            }
+            ExprKind::Call { target, .. } if self.analysis.is_array_clone(expr) => {
+                self.gen_array_clone(*target)
+            }
             ExprKind::Name(n) | ExprKind::Select { name: n, .. } => {
                 let var = self.info.var_resolution(n.span);
                 self.emit_load_var(var)
