@@ -15,6 +15,7 @@ impl Gen<'_, '_> {
     pub(super) fn load_const(&mut self, c: PrimitiveConstant) -> Result<(), CodegenError> {
         match c {
             PrimitiveConstant::Int(v) => self.emit_int_const(v),
+            PrimitiveConstant::Char(v) => self.emit_int_const(i32::from(v)),
             PrimitiveConstant::Long(v) => self.emit_long_const(v),
             PrimitiveConstant::Float(bits) => self.emit_float_const(f32::from_bits(bits)),
             PrimitiveConstant::Double(bits) => self.emit_double_const(f64::from_bits(bits)),
@@ -42,7 +43,7 @@ impl Gen<'_, '_> {
                 Ok(())
             }
             _ => {
-                let idx = self.cp.integer(v)?;
+                let idx = self.lowering.cp.integer(v)?;
                 self.emit_ldc(idx, StackValue::Primitive(StackTy::Int))
             }
         }
@@ -53,7 +54,7 @@ impl Gen<'_, '_> {
             0 => self.emit_op(LCONST_0),
             1 => self.emit_op(LCONST_1),
             _ => {
-                let idx = self.cp.long(v)?;
+                let idx = self.lowering.cp.long(v)?;
                 self.emitter.emit(Emission::push(
                     Instruction::U16 {
                         opcode: LDC2_W,
@@ -74,7 +75,7 @@ impl Gen<'_, '_> {
             b if b == 1.0f32.to_bits() => self.emit_op(FCONST_1),
             b if b == 2.0f32.to_bits() => self.emit_op(FCONST_2),
             _ => {
-                let idx = self.cp.float(v)?;
+                let idx = self.lowering.cp.float(v)?;
                 self.emit_ldc(idx, StackValue::Primitive(StackTy::Float))
             }
         }
@@ -85,7 +86,7 @@ impl Gen<'_, '_> {
             b if b == 0.0f64.to_bits() => self.emit_op(DCONST_0),
             b if b == 1.0f64.to_bits() => self.emit_op(DCONST_1),
             _ => {
-                let idx = self.cp.double(v)?;
+                let idx = self.lowering.cp.double(v)?;
                 self.emitter.emit(Emission::push(
                     Instruction::U16 {
                         opcode: LDC2_W,
@@ -100,7 +101,7 @@ impl Gen<'_, '_> {
 
     /// Load a UTF-16 `String` constant onto the operand stack via `ldc`/`ldc_w`.
     pub(super) fn emit_string_const(&mut self, s: &JavaString) -> Result<(), CodegenError> {
-        let idx = self.cp.string_utf16(s.units())?;
+        let idx = self.lowering.cp.string_utf16(s.units())?;
         self.emit_ldc(idx, stack_value(&Type::string()))
     }
 
@@ -166,6 +167,7 @@ impl Gen<'_, '_> {
         let mut descriptor = String::new();
         field.ty.write_descriptor(&mut descriptor);
         let idx = self
+            .lowering
             .cp
             .fieldref(self.class_name, &field.name, &descriptor)?;
         Ok((idx, stack_value(&field.ty)))
@@ -199,7 +201,7 @@ impl Gen<'_, '_> {
     pub(super) fn emit_bitnot(&mut self, p: PrimitiveType) -> Result<(), CodegenError> {
         match p.stack() {
             StackTy::Long => {
-                let idx = self.cp.long(-1)?;
+                let idx = self.lowering.cp.long(-1)?;
                 self.emitter.emit(Emission::push(
                     Instruction::U16 {
                         opcode: LDC2_W,

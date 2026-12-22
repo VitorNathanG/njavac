@@ -960,11 +960,8 @@ mod tests {
             assert_code(whole, DiagnosticCode::UnsupportedSemantic);
         }
         for body in [
-            "System.out.println(\"a\" + \"b\");",
-            "System.out.println(\"a\" + 1);",
             "boolean c = true; System.out.println(c ? \"a\" : 1);",
             "boolean c = true; System.out.println(c ? true : 1);",
-            "switch (\"a\") {}",
             "switch (args) { default: break; }",
         ] {
             assert_code(&wrap_main(body), DiagnosticCode::UnsupportedSemantic);
@@ -3182,7 +3179,6 @@ public class MethodOps {
             "args.notify();",
             "args.notifyAll();",
             "args.equals(1);",
-            "System.out.println(args + \"a\");",
             "OtherClass.x = 1;",
             "pkg.OtherClass.x = 1;",
             "OtherClass.a.b = 1;",
@@ -3655,7 +3651,7 @@ public class MethodOps {
             DiagnosticCode::UnsupportedSyntax,
         );
 
-        // NJS0001: reference typing, Object hiding, member reads/writes, shadowing, compound/update, switch(null).
+        // NJS0001: reference typing, Object hiding, member reads/writes, shadowing, compound/update, switch(Object).
         for (file, src) in [
             ("Negative.java", wrap_main("Object o = \"a\"; String s = o;")),
             (
@@ -3736,8 +3732,6 @@ public class MethodOps {
             ("Negative.java", wrap_main("String s = \"a\"; s -= \"a\";")),
             ("Negative.java", wrap_main("args += \"a\";")),
             ("Negative.java", wrap_main("Object o = null; switch (o) {}")),
-            ("Negative.java", wrap_main("switch (null) { default: break; }")),
-            ("Negative.java", wrap_main("boolean c = true; switch (c ? null : null) { default: break; }")),
         ] {
             let err = compile(&src, file).expect_err(&format!("expected NJS0001 for {file}: {src}"));
             assert_eq!(
@@ -3835,7 +3829,7 @@ public class MethodOps {
             assert_semantic_with_msg(&src, needle);
         }
 
-        // NJS1001: self-class shadowing, non-main String[], deferred concat/calls/switch.
+        // NJS1001: self-class shadowing, non-main String[], deferred ternary/calls/switch.
         for (file, src) in [
             ("Object.java", "public class Object { static Object o; }".to_string()),
             (
@@ -3859,9 +3853,6 @@ public class MethodOps {
             ("Negative.java", "public class Negative { static String[] a; }".to_string()),
             ("Negative.java", wrap_main("boolean c = true; Object o = c ? 1 : \"a\";")),
             ("Negative.java", wrap_main("boolean c = true; Object o = c ? 1 : null;")),
-            ("Negative.java", wrap_main("String s = \"a\"; s += \"b\";")),
-            ("Negative.java", wrap_main("String s = \"a\"; s += 1;")),
-            ("Negative.java", wrap_main("Object o = \"a\"; o += \"b\";")),
             ("Negative.java", wrap_main("Object o = \"a\"; o.toString();")),
             ("Negative.java", wrap_main("String s = \"a\"; s.length();")),
             (
@@ -3889,5 +3880,226 @@ public class MethodOps {
             &format!("public class Negative {{ static final String S = \"{big}\"; }}"),
             DiagnosticCode::CodegenError,
         );
+    }
+
+    #[test]
+    fn string_concat_and_switch_negatives_and_controls() {
+        use std::fmt::Write as _;
+
+        // NJS0001: invalid concat / compound assignment operands, typing, and void/missing RHS.
+        for src in [
+            wrap_main("Object o = \"a\"; o += o;"),
+            wrap_main("Object o = \"a\"; o += (o += \"a\");"),
+            wrap_main("Object o = \"a\"; Object r = o + o;"),
+            wrap_main("Object r = null + null;"),
+            wrap_main("String s = \"a\" - \"b\";"),
+            wrap_main("Object o = \"a\"; String s = (o += \"a\");"),
+            wrap_main("String s = \"a\"; s += missing;"),
+            "public class Negative { static void v() {} public static void main(String[] args) { String s = \"a\"; s += v(); } }".to_string(),
+            "public class Negative { static void v() {} public static void main(String[] args) { String s = \"a\" + v(); } }".to_string(),
+            // String switch: invalid case types, null/non-constant cases, duplicates, unreachable, DA/DU.
+            wrap_main("String s = \"a\"; switch (s) { case 1: break; }"),
+            wrap_main("String s = \"a\"; switch (s) { case 'a': break; }"),
+            wrap_main("String s = \"a\"; switch (s) { case (null): break; }"),
+            wrap_main("final String N = null; String s = \"a\"; switch (s) { case N: break; }"),
+            wrap_main("String s = \"a\"; String s2 = \"b\"; switch (s) { case s2: break; }"),
+            wrap_main("String s = \"a\"; switch (s) { case \"a\" + null: break; }"),
+            wrap_main("boolean c = true; String s = \"a\"; switch (s) { case c ? \"a\" : null: break; }"),
+            wrap_main("String s = \"a\"; switch (s) { case true ? \"ok\" : 1 / 0 + s: break; }"),
+            wrap_main("String s = \"a\"; switch (s) { case true ? \"ok\" : s + 1 / 0: break; }"),
+            wrap_main("String s = \"a\"; switch (s) { case true ? \"ok\" : \"\" + 1 / 0 + null: break; }"),
+            wrap_main("String s = \"a\"; switch (s) { case true ? \"ok\" : (\"\" + 1 / 0): break; }"),
+            "public class Negative { static final String A = Negative.A + \"x\"; public static void main(String[] args) { String s = \"a\"; switch (s) { case A: break; } } }".to_string(),
+            wrap_main("String s = \"a\"; switch (s) { case \"ab\": case \"a\" + \"b\": break; }"),
+            wrap_main("String s = \"a\"; switch (s) { case \"\\uD800\": case \"\" + '\\uD800': break; }"),
+            wrap_main("String s = \"a\"; if (false) { switch (s) { case \"a\": case \"a\": break; } }"),
+            wrap_main("String s = \"a\"; switch (s) { default: break; default: break; }"),
+            wrap_main("String s = \"a\"; switch (s) { case \"a\": return; int x = 1; }"),
+            wrap_main("String s = \"a\"; int x; switch (s) { case \"a\": x = 1; break; } System.out.println(x);"),
+            wrap_main("String s = \"a\"; final int x; switch (s) { case \"a\": x = 1; case \"b\": x = 2; break; }"),
+        ] {
+            assert_code(&src, DiagnosticCode::SemanticError);
+        }
+
+        // Message-pinned NJS0001 checks: dead-branch/loop blank-final DU, non-constant DA, switch selector message.
+        for (src, needle) in [
+            (
+                wrap_main("final Object o; o = \"a\"; o += \"b\";"),
+                "might already have been assigned",
+            ),
+            (
+                wrap_main("final String s; if (false) { s += \"x\"; } s = \"y\";"),
+                "might already have been assigned",
+            ),
+            (
+                wrap_main("final Object o; if (false) { o += \"x\"; } o = \"y\";"),
+                "might already have been assigned",
+            ),
+            (
+                wrap_main(
+                    "final String s; boolean c = false; while (c) { if (false) { s += \"x\"; } } s = \"y\";",
+                ),
+                "might already have been assigned",
+            ),
+            (
+                wrap_main(
+                    "boolean c = true; final String s; if (false) { while (c) { s += \"x\"; } }",
+                ),
+                "might be assigned in loop",
+            ),
+            (
+                wrap_main(
+                    "boolean c = true; final Object o; if (false) { while (c) { o += \"x\"; } }",
+                ),
+                "might be assigned in loop",
+            ),
+            (
+                wrap_main(
+                    "int x; if ((\"a\" + null) == \"anull\") { x = 1; } System.out.println(x);",
+                ),
+                "might not have been initialized",
+            ),
+            (
+                wrap_main(
+                    "Object o = \"a\"; int x; if ((\"\" + o) == \"a\") { x = 1; } System.out.println(x);",
+                ),
+                "might not have been initialized",
+            ),
+            (
+                wrap_main(
+                    "int x; if ((true ? \"ok\" : (\"\" + 1 / 0)) == \"ok\") { x = 1; } System.out.println(x);",
+                ),
+                "might not have been initialized",
+            ),
+            (
+                wrap_main(
+                    "int x; if ((true ? \"ok\" : (\"a\" + \"b\") + null) == \"ok\") { x = 1; } System.out.println(x);",
+                ),
+                "might not have been initialized",
+            ),
+            (
+                wrap_main(
+                    "int x; if ((true ? \"ok\" : null + (\"a\" + \"b\")) == \"ok\") { x = 1; } System.out.println(x);",
+                ),
+                "might not have been initialized",
+            ),
+            (
+                wrap_main("switch (null) { default: break; }"),
+                "switch selector must have type byte, short, char, int, or String",
+            ),
+            (
+                wrap_main("boolean c = true; switch (c ? null : null) { default: break; }"),
+                "switch selector must have type byte, short, char, int, or String",
+            ),
+        ] {
+            assert_semantic_with_msg(&src, needle);
+        }
+
+        // Positive controls: left-abrupt String case, dead and comparison-folded 80,000-byte constant concat.
+        let a40k = "a".repeat(40_000);
+        let b40k = "b".repeat(40_000);
+        for src in [
+            wrap_main(
+                "String s = \"ok\"; switch (s) { case true ? \"ok\" : 1 / 0 + \"\": break; }",
+            ),
+            wrap_main(
+                "String s = \"ok\"; switch (s) { case true ? \"ok\" : (\"a\" + \"b\") + 1 / 0: break; }",
+            ),
+            wrap_main(
+                "String s = \"ok\"; switch (s) { case true ? \"ok\" : 1 / 0 + (\"a\" + \"b\"): break; }",
+            ),
+            format!(
+                "public class Pos {{ static final String A = \"{a40k}\"; static final String B = \"{b40k}\"; public static void main(String[] args) {{ if (false) {{ String r = A + B; }} boolean eq = (A + B) == (A + B); System.out.println(eq); }} }}"
+            ),
+        ] {
+            let file = if src.contains("class Pos") {
+                "Pos.java"
+            } else {
+                "Negative.java"
+            };
+            assert!(
+                compile(&src, file).is_ok(),
+                "positive control failed: {src}"
+            );
+        }
+
+        // NJC0001: oversized constant concat in ldc, ConstantValue, case (including case sharing default),
+        // left-associated (A + B) + x, and right-associated x + (A + B).
+        for src in [
+            format!(
+                "public class Negative {{ static final String A = \"{a40k}\"; static final String B = \"{b40k}\"; public static void main(String[] args) {{ System.out.println(A + B); }} }}"
+            ),
+            format!(
+                "public class Negative {{ static final String A = \"{a40k}\"; static final String B = \"{b40k}\"; static final String AB = A + B; }}"
+            ),
+            format!(
+                "public class Negative {{ static final String A = \"{a40k}\"; static final String B = \"{b40k}\"; public static void main(String[] args) {{ String s = \"x\"; switch (s) {{ case A + B: default: break; }} }} }}"
+            ),
+            format!(
+                "public class Negative {{ static final String A = \"{a40k}\"; static final String B = \"{b40k}\"; public static void main(String[] args) {{ String x = \"z\"; System.out.println((A + B) + x); }} }}"
+            ),
+            format!(
+                "public class Negative {{ static final String A = \"{a40k}\"; static final String B = \"{b40k}\"; public static void main(String[] args) {{ String x = \"z\"; System.out.println(x + (A + B)); }} }}"
+            ),
+        ] {
+            let err = compile(&src, "Negative.java")
+                .expect_err(&format!("expected NJC0001 for oversized concat: {src}"));
+            assert_eq!(err.code, DiagnosticCode::CodegenError);
+            assert!(
+                err.message.contains("modified UTF-8"),
+                "expected modified UTF-8 limit message, got: {}",
+                err.message
+            );
+        }
+
+        // String switch tmp_slot overflow at 65,535 live slots (NJC0001) paired with identical-preamble
+        // empty/dead/exact-65534/sibling-block positive controls.
+        let mut preamble = String::with_capacity(420_000);
+        for i in 0..32_766usize {
+            let _ = write!(preamble, "long l{i}; ");
+        }
+        let overflow_src = format!(
+            "public class Negative {{ static void f(String s) {{ {preamble}long l32766 = 0L; switch (s) {{ case \"a\": break; }} }} }}"
+        );
+        let err = compile(&overflow_src, "Negative.java").unwrap_err();
+        assert_eq!(err.code, DiagnosticCode::CodegenError);
+        assert!(
+            err.message.contains("method local slots exceed 65535"),
+            "unexpected tmp_slot overflow message: {}",
+            err.message
+        );
+
+        // NJS0001 precedes NJC0001 on 65,535-slot methods with an invalid switch case label.
+        let sema_first_src = format!(
+            "public class Negative {{ static void f(String s) {{ {preamble}long l32766 = 0L; switch (s) {{ case 1: break; }} }} }}"
+        );
+        assert_code(&sema_first_src, DiagnosticCode::SemanticError);
+
+        for (label, body) in [
+            (
+                "empty switch on 65535 live slots",
+                format!("{preamble}long l32766 = 0L; switch (s) {{}}"),
+            ),
+            (
+                "dead String switch on 65535 live slots",
+                format!(
+                    "{preamble}long l32766 = 0L; if (false) {{ switch (s) {{ case \"a\": break; }} }}"
+                ),
+            ),
+            (
+                "exact ceiling tmp_slot == 65534",
+                format!("{preamble}int tail = 0; switch (s) {{ case \"a\": break; }}"),
+            ),
+            (
+                "sibling block with 65535 locals + separate String switch",
+                format!("{{ {preamble}long l32766 = 0L; }} switch (s) {{ case \"a\": break; }}"),
+            ),
+        ] {
+            let src = format!("public class Pos {{ static void f(String s) {{ {body} }} }}");
+            assert!(
+                compile(&src, "Pos.java").is_ok(),
+                "positive control `{label}` failed"
+            );
+        }
     }
 }

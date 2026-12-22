@@ -5,9 +5,9 @@ use crate::sema::{FrameLocal, FrameLocalsId};
 
 use super::CodegenError;
 use super::instruction::{
-    CodePosition, Emission, EmissionTransfer, GOTO, GOTO_W, IINC, Instruction, InstructionAnchor,
-    LOOKUPSWITCH, Label, LookupSwitchId, StackEffect, TABLESWITCH, TableSwitchId, WIDE,
-    is_cond_branch_opcode, negate_conditional,
+    CodePosition, Emission, EmissionTransfer, GOTO, GOTO_W, IINC, INVOKEDYNAMIC, Instruction,
+    InstructionAnchor, LOOKUPSWITCH, Label, LookupSwitchId, StackEffect, TABLESWITCH,
+    TableSwitchId, WIDE, is_cond_branch_opcode, negate_conditional,
 };
 use super::stack::{StackTy, StackValue};
 
@@ -580,6 +580,7 @@ impl Emitter {
                 | Instruction::Branch { .. },
             ) => 3,
             (false, Instruction::WideLocal { .. }) => 4,
+            (false, Instruction::InvokeDynamic { .. }) => 5,
             (false, Instruction::WideIinc { .. }) => 6,
             (false, Instruction::TableSwitch(id)) => {
                 let pad = 3 - (pc & 3);
@@ -828,6 +829,12 @@ impl Emitter {
                 } => {
                     code.push(opcode);
                     push_u16(&mut code, operand);
+                }
+                Instruction::InvokeDynamic { index } => {
+                    code.push(INVOKEDYNAMIC);
+                    push_u16(&mut code, index);
+                    code.push(0);
+                    code.push(0);
                 }
                 Instruction::Iinc { slot, delta } => {
                     code.push(IINC);

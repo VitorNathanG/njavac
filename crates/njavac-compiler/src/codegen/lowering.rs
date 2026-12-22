@@ -1,12 +1,19 @@
 mod body;
+mod concat;
 mod condition;
 mod emit;
+
+#[cfg(test)]
+pub(super) use concat::concat_operand_spec;
 
 use crate::ast::{
     ClassMember, CompilationUnit, ExprArena, MethodBody, MethodDecl, Type, Visibility,
 };
-use crate::classfile::{CodeAttribute, ConstantPool, Method as CfMethod};
+use crate::classfile::{
+    BootstrapMethod, ClassfileError, CodeAttribute, ConstantPool, Method as CfMethod, TableKind,
+};
 use crate::diagnostic::CompileResult;
+use crate::fxhash::FxHashMap;
 use crate::sema::{
     Analysis, FrameLocalsId, InvocationKind, MethodHeader, MethodInfo, ResolvedInvocation,
 };
@@ -16,6 +23,46 @@ use super::CodegenError;
 use super::assembler::Emitter;
 use super::instruction::*;
 use super::stack::StackValue;
+
+/// Class-wide constant pool and deduplicated `BootstrapMethods` table shared
+/// deterministically across all lowered methods and `<clinit>`.
+pub(super) struct ClassLowering {
+    pub(super) cp: ConstantPool,
+    bootstrap_methods: Vec<BootstrapMethod>,
+    bootstrap_index: FxHashMap<BootstrapMethod, u16>,
+}
+
+impl ClassLowering {
+    pub(super) fn new() -> Self {
+        Self {
+            cp: ConstantPool::new(),
+            bootstrap_methods: Vec::new(),
+            bootstrap_index: FxHashMap::default(),
+        }
+    }
+
+    pub(super) fn intern_bootstrap_method(
+        &mut self,
+        method: BootstrapMethod,
+    ) -> Result<u16, CodegenError> {
+        if let Some(&idx) = self.bootstrap_index.get(&method) {
+            return Ok(idx);
+        }
+        let next_len = self.bootstrap_methods.len() + 1;
+        u16::try_from(next_len).map_err(|_| ClassfileError::TableTooLarge {
+            kind: TableKind::BootstrapMethods,
+            len: next_len,
+        })?;
+        let idx = self.bootstrap_methods.len() as u16;
+        self.bootstrap_methods.push(method.clone());
+        self.bootstrap_index.insert(method, idx);
+        Ok(idx)
+    }
+
+    pub(super) fn into_parts(self) -> (ConstantPool, Vec<BootstrapMethod>) {
+        (self.cp, self.bootstrap_methods)
+    }
+}
 
 pub(super) fn visibility_flags(visibility: Visibility) -> u16 {
     match visibility {
@@ -99,7 +146,7 @@ fn stack_value_or_void(ty: &Type) -> Option<StackValue> {
 
 /// Emit one static method body.
 pub(super) fn gen_method(
-    cp: &mut ConstantPool,
+    lowering: &mut ClassLowering,
     class_name: &str,
     method: &MethodDecl,
     header: &MethodHeader,
@@ -114,7 +161,7 @@ pub(super) fn gen_method(
         unreachable!("non-block method reached codegen");
     };
     let mut g = Gen {
-        cp,
+        lowering,
         class_name,
         return_type: &header.return_type,
         analysis,
@@ -172,13 +219,13 @@ pub(super) fn gen_method(
 /// Synthesize `<clinit>()V` in exact textual member order, omitting `<clinit>`
 /// completely if no runtime initializer or `static {}` block emits instructions.
 pub(super) fn gen_clinit(
-    cp: &mut ConstantPool,
+    lowering: &mut ClassLowering,
     unit: &CompilationUnit,
     analysis: &Analysis,
     info: &MethodInfo,
 ) -> CompileResult<Option<CfMethod>> {
     let mut g = Gen {
-        cp,
+        lowering,
         class_name: &unit.class.name,
         return_type: &Type::Void,
         analysis,
@@ -284,7 +331,7 @@ enum ControlLabels<'m> {
 /// stack and its verifier projection; lowering passes explicit per-target
 /// `FrameLocalsId` snapshots from `Analysis` and `MethodInfo`.
 struct Gen<'a, 'm> {
-    cp: &'a mut ConstantPool,
+    lowering: &'a mut ClassLowering,
     class_name: &'a str,
     return_type: &'a Type,
     analysis: &'a Analysis,

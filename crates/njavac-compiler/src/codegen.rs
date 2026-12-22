@@ -19,7 +19,9 @@ mod stack;
 use std::fmt;
 
 use crate::ast::{ClassMember, CompilationUnit};
-use crate::classfile::{ClassFile, ClassfileError, ConstantPool, ConstantValueEntry, Field};
+use crate::classfile::{
+    Attribute, ClassFile, ClassfileError, ConstantPool, ConstantValueEntry, Field,
+};
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::sema::{Analysis, CompileConstant, PrimitiveConstant};
 use crate::span::Span;
@@ -79,7 +81,7 @@ pub fn plan(unit: &CompilationUnit, analysis: &Analysis) -> CompileResult<ClassP
         analysis.arena_identity(),
         "analysis belongs to a different expression arena"
     );
-    let mut cp = ConstantPool::new();
+    let mut lowering = lowering::ClassLowering::new();
     let class = &unit.class;
 
     let mut fields = Vec::with_capacity(analysis.fields.len());
@@ -93,6 +95,9 @@ pub fn plan(unit: &CompilationUnit, analysis: &Analysis) -> CompileResult<ClassP
             let entry = match constant {
                 CompileConstant::Primitive(PrimitiveConstant::Int(v)) => {
                     ConstantValueEntry::Integer(*v)
+                }
+                CompileConstant::Primitive(PrimitiveConstant::Char(v)) => {
+                    ConstantValueEntry::Integer(i32::from(*v))
                 }
                 CompileConstant::Primitive(PrimitiveConstant::Boolean(v)) => {
                     ConstantValueEntry::Integer(i32::from(*v))
@@ -117,7 +122,7 @@ pub fn plan(unit: &CompilationUnit, analysis: &Analysis) -> CompileResult<ClassP
 
     let mut methods = Vec::with_capacity(analysis.methods.len() + 2);
     methods.push(lowering::gen_init(
-        &mut cp,
+        &mut lowering.cp,
         analysis.default_constructor(),
         class.line,
         class.name_span,
@@ -129,7 +134,7 @@ pub fn plan(unit: &CompilationUnit, analysis: &Analysis) -> CompileResult<ClassP
             let info = &analysis.methods[method_idx];
             method_idx += 1;
             methods.push(lowering::gen_method(
-                &mut cp,
+                &mut lowering,
                 &class.name,
                 m,
                 header,
@@ -146,12 +151,13 @@ pub fn plan(unit: &CompilationUnit, analysis: &Analysis) -> CompileResult<ClassP
     );
 
     if let Some(clinit_info) = &analysis.clinit
-        && let Some(clinit) = lowering::gen_clinit(&mut cp, unit, analysis, clinit_info)?
+        && let Some(clinit) = lowering::gen_clinit(&mut lowering, unit, analysis, clinit_info)?
     {
         methods.push(clinit);
     }
 
-    let class_file = ClassFile::new(
+    let (cp, bootstrap_methods) = lowering.into_parts();
+    let mut class_file = ClassFile::new(
         0x0021, // ACC_PUBLIC | ACC_SUPER
         class.name.clone(),
         class.super_class.clone(),
@@ -159,6 +165,11 @@ pub fn plan(unit: &CompilationUnit, analysis: &Analysis) -> CompileResult<ClassP
         methods,
         analysis.source_file(),
     );
+    if !bootstrap_methods.is_empty() {
+        class_file
+            .attributes
+            .push(Attribute::BootstrapMethods(bootstrap_methods));
+    }
     Ok(ClassPlan {
         class_span: class.name_span,
         class_file,
@@ -173,12 +184,13 @@ pub fn generate(unit: &CompilationUnit, analysis: &Analysis) -> CompileResult<Ve
 
 #[cfg(test)]
 mod test_decoder {
-    use super::instruction::{LOOKUPSWITCH, TABLESWITCH};
+    use super::instruction::{INVOKEDYNAMIC, LOOKUPSWITCH, TABLESWITCH};
 
     #[derive(Debug, PartialEq, Eq)]
     pub(crate) enum DecodedInsn {
         Ldc(u8),
         LdcW(u16),
+        InvokeDynamic(u16),
         Wide {
             op: u8,
             slot: u16,
@@ -211,6 +223,7 @@ mod test_decoder {
             match *self {
                 Self::Ldc(_) => 0x12,
                 Self::LdcW(_) => 0x13,
+                Self::InvokeDynamic(_) => INVOKEDYNAMIC,
                 Self::Wide { .. } => 0xc4,
                 Self::Branch16 { op, .. } | Self::Branch32 { op, .. } | Self::Other(op) => op,
                 Self::TableSwitch { .. } => TABLESWITCH,
@@ -387,6 +400,17 @@ mod test_decoder {
                     let _ = take_bytes(code, &mut pc, 2)?;
                     DecodedInsn::Other(op)
                 }
+                // 5-byte invokedynamic: u2 CP index followed by two mandatory zero bytes.
+                INVOKEDYNAMIC => {
+                    let index = read_u16(code, &mut pc)?;
+                    let zeros = take_bytes(code, &mut pc, 2)?;
+                    if zeros != [0, 0] {
+                        return Err(format!(
+                            "non-zero invokedynamic trailing bytes {zeros:?} at pc {insn_pc}"
+                        ));
+                    }
+                    DecodedInsn::InvokeDynamic(index)
+                }
                 // 1-byte instructions emitted by this compiler.
                 0x00..=0x0f
                 | 0x1a..=0x2d
@@ -429,11 +453,15 @@ mod tests {
             .expect("main method has no Code attribute")
     }
 
-    fn plan_source(source: &str) -> CodeAttribute {
+    fn plan_class(source: &str) -> ClassPlan {
         let tokens = crate::lexer::lex(source).unwrap();
         let unit = crate::parser::parse(tokens).unwrap();
         let analysis = crate::sema::analyze(&unit, "X.java").unwrap();
-        main_code(plan(&unit, &analysis).unwrap())
+        plan(&unit, &analysis).unwrap()
+    }
+
+    fn plan_source(source: &str) -> CodeAttribute {
+        main_code(plan_class(source))
     }
 
     fn plan_main(body: &str) -> CodeAttribute {
@@ -1675,5 +1703,522 @@ public class X {
         let a2 = crate::sema::analyze(&u2, "NoClinit.java").unwrap();
         let p2 = plan(&u2, &a2).unwrap();
         assert!(p2.class_file.methods.iter().all(|m| m.name != "<clinit>"));
+    }
+
+    #[test]
+    fn concat_invokedynamic_bsm_dedup_escaping_spills_erasure_and_chunking() {
+        use std::borrow::Cow;
+        use std::fmt::Write as _;
+
+        use super::instruction::INVOKEDYNAMIC;
+        use super::lowering::concat_operand_spec;
+        use super::stack::StackValue;
+        use crate::ast::Type;
+        use crate::classfile::{BootstrapArg, ConstantValueEntry, Cursor, DecodedPool};
+        use crate::java_string::JavaString;
+
+        // Decoder rejects non-zero invokedynamic trailing bytes in either position.
+        for bad_indy in [
+            vec![INVOKEDYNAMIC, 0x00, 0x05, 0x00, 0x01],
+            vec![INVOKEDYNAMIC, 0x00, 0x05, 0x01, 0x00],
+        ] {
+            assert!(
+                decode_instructions_with_pc(&bad_indy)
+                    .unwrap_err()
+                    .contains("non-zero invokedynamic trailing bytes")
+            );
+        }
+
+        // Direct check on concat_operand_spec including long synthetic class name erasure.
+        assert_eq!(
+            concat_operand_spec(&Type::Class(Cow::Owned("A".repeat(330)))),
+            (
+                "Ljava/lang/Object;",
+                StackValue::Reference(Cow::Borrowed("java/lang/Object")),
+                1,
+            )
+        );
+        assert_eq!(
+            concat_operand_spec(&Type::string_array()),
+            (
+                "Ljava/lang/Object;",
+                StackValue::Reference(Cow::Borrowed("java/lang/Object")),
+                1,
+            )
+        );
+        assert_eq!(
+            concat_operand_spec(&Type::Null),
+            (
+                "Ljava/lang/Object;",
+                StackValue::Reference(Cow::Borrowed("java/lang/Object")),
+                1,
+            )
+        );
+        assert_eq!(
+            concat_operand_spec(&Type::string()),
+            (
+                "Ljava/lang/String;",
+                StackValue::Reference(Cow::Borrowed("java/lang/String")),
+                1,
+            )
+        );
+
+        let field_cv = |cp: &ClassPlan, name: &str| -> Option<ConstantValueEntry> {
+            cp.class_file
+                .fields
+                .iter()
+                .find(|f| f.name == name)
+                .unwrap()
+                .attributes
+                .iter()
+                .find_map(|a| match a {
+                    Attribute::ConstantValue(entry) => Some(entry.clone()),
+                    _ => None,
+                })
+        };
+
+        // Class with only compile-time constant concatenation omits BootstrapMethods
+        // completely while emitting ConstantValue on static final constant fields
+        // (including folded string-concatenation subtrees paired with unevaluated abrupt operands).
+        let no_bsm = plan_class(
+            "public class X { static final String S = \"\" + 'A' + 1.0f + true; static final String C = true ? \"ok\" : \"\" + 1 / 0; static final String CPL = true ? \"ok\" : (\"a\" + \"b\") + 1 / 0; static final String CPR = true ? \"ok\" : 1 / 0 + (\"a\" + \"b\"); public static void main(String[] args) { System.out.println(S); System.out.println(C); System.out.println(CPL); System.out.println(CPR); } }",
+        );
+        assert!(
+            no_bsm
+                .class_file
+                .attributes
+                .iter()
+                .all(|a| !matches!(a, Attribute::BootstrapMethods(_)))
+        );
+        assert!(matches!(
+            field_cv(&no_bsm, "S"),
+            Some(ConstantValueEntry::String(ref s)) if *s == JavaString::from("A1.0true")
+        ));
+        for name in ["C", "CPL", "CPR"] {
+            assert!(matches!(
+                field_cv(&no_bsm, name),
+                Some(ConstantValueEntry::String(ref s)) if *s == JavaString::from("ok")
+            ));
+        }
+
+        // Non-constant static final String initializers omit ConstantValue
+        // (including folded string-concatenation subtrees paired with null in either order).
+        let cv_plan = plan_class(
+            "public class X { static final String N1 = \"a\" + null; static final String N2 = true ? \"ok\" : (\"\" + 1 / 0); static final String NPL = true ? \"ok\" : (\"a\" + \"b\") + null; static final String NPR = true ? \"ok\" : null + (\"a\" + \"b\"); public static void main(String[] args) { System.out.println(N1); System.out.println(N2); System.out.println(NPL); System.out.println(NPR); } }",
+        );
+        for name in ["N1", "N2", "NPL", "NPR"] {
+            assert!(field_cv(&cv_plan, name).is_none());
+        }
+
+        // Identical runtime concatenations deduplicate BootstrapMethods and InvokeDynamic
+        // entries across methods, proving String[] args erases to Ljava/lang/Object;.
+        let dedup_plan = plan_class(
+            "public class X { static String f(Object a, Object o) { return \"\" + a + o + null; } public static void main(String[] args) { Object o = args; String r1 = \"\" + args + o + null; String r2 = \"p\" + '\\u0001' + o + '\\u0002'; System.out.println(r1); System.out.println(r2); } }",
+        );
+        let bsm = dedup_plan
+            .class_file
+            .attributes
+            .iter()
+            .find_map(|a| match a {
+                Attribute::BootstrapMethods(m) => Some(m),
+                _ => None,
+            })
+            .expect("expected BootstrapMethods");
+        assert_eq!(bsm.len(), 2);
+        assert_eq!(
+            bsm[0].arguments,
+            vec![BootstrapArg::String(JavaString::from_units(vec![
+                0x0001, 0x0001, 0x0001,
+            ]))]
+        );
+        // Entry 1 escapes \u0001 and \u0002 via \u0002 static arguments.
+        assert_eq!(
+            bsm[1].arguments,
+            vec![
+                BootstrapArg::String(JavaString::from_units(vec![0x0002, 0x0001, 0x0002])),
+                BootstrapArg::String(JavaString::from_units(vec![b'p' as u16, 0x0001])),
+                BootstrapArg::String(JavaString::from_units(vec![0x0002])),
+            ]
+        );
+        let method_indys = |cp: &ClassPlan, name: &str| -> Vec<u16> {
+            let code = cp
+                .class_file
+                .methods
+                .iter()
+                .find(|m| m.name == name)
+                .unwrap()
+                .attributes
+                .iter()
+                .find_map(|a| match a {
+                    Attribute::Code(c) => Some(c),
+                    _ => None,
+                })
+                .unwrap();
+            decode_instructions_with_pc(&code.code)
+                .unwrap()
+                .into_iter()
+                .filter_map(|(_, insn)| match insn {
+                    DecodedInsn::InvokeDynamic(idx) => Some(idx),
+                    _ => None,
+                })
+                .collect()
+        };
+        let f_indys = method_indys(&dedup_plan, "f");
+        let main_indys = method_indys(&dedup_plan, "main");
+        assert_eq!(f_indys.len(), 1);
+        assert_eq!(main_indys.len(), 2);
+        assert_eq!(
+            f_indys[0], main_indys[0],
+            "args concat in main must reuse the exact InvokeDynamic entry for (Object, Object, Object)String"
+        );
+        // Verify erased descriptor in serialized constant pool.
+        let dedup_bytes = dedup_plan.to_bytes().unwrap();
+        let mut c = Cursor::new(&dedup_bytes);
+        assert_eq!(c.u32(), 0xCAFEBABE);
+        let _ = c.take(4);
+        let pool = DecodedPool::parse(&mut c);
+        assert!(pool.contains_utf8(
+            b"(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/String;"
+        ));
+
+        // Exact 65,535-byte constant + x emits 1 invokedynamic with recipe "\u0002\u0001".
+        let a65535 = "a".repeat(65_535);
+        let exact65k_src = format!(
+            "public class X {{ static final String A = \"{a65535}\"; public static void main(String[] args) {{ String x = \"z\"; String r = A + x; System.out.println(r); }} }}"
+        );
+        let exact65k_plan = plan_class(&exact65k_src);
+        let exact_bsm = exact65k_plan
+            .class_file
+            .attributes
+            .iter()
+            .find_map(|a| match a {
+                Attribute::BootstrapMethods(m) => Some(m.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(exact_bsm.len(), 1);
+        assert_eq!(
+            exact_bsm[0].arguments[0],
+            BootstrapArg::String(JavaString::from_units(vec![0x0002, 0x0001]))
+        );
+        let exact_indys: Vec<u16> = decode_instructions_with_pc(&main_code(exact65k_plan).code)
+            .unwrap()
+            .into_iter()
+            .filter_map(|(_, insn)| match insn {
+                DecodedInsn::InvokeDynamic(idx) => Some(idx),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(exact_indys.len(), 1);
+
+        // Multi-piece oversized recipe spill: a40k + x + b40k fits in 1 invokedynamic.
+        let a40k = "a".repeat(40_000);
+        let b40k = "b".repeat(40_000);
+        let spill_src = format!(
+            "public class X {{ static final String A = \"{a40k}\"; static final String B = \"{b40k}\"; public static void main(String[] args) {{ String x = \"z\"; String r = A + x + B; System.out.println(r); }} }}"
+        );
+        let spill_code = plan_source(&spill_src);
+        assert_eq!(
+            decode_opcodes(&spill_code.code)
+                .into_iter()
+                .filter(|&(_, op)| op == INVOKEDYNAMIC)
+                .count(),
+            1
+        );
+
+        // Three right-associated 65,534-byte constant pieces before x fill the
+        // recipe to 65,535 bytes and flush a zero-arg chunk before the third piece.
+        let a65534 = "a".repeat(65_534);
+        let b65534 = "b".repeat(65_534);
+        let c65534 = "c".repeat(65_534);
+        let triple_src = format!(
+            "public class X {{ static final String A = \"{a65534}\"; static final String B = \"{b65534}\"; static final String C = \"{c65534}\"; public static void main(String[] args) {{ String x = \"z\"; String r = A + (B + (C + x)); System.out.println(r); }} }}"
+        );
+        let triple_plan = plan_class(&triple_src);
+        let triple_bsm_counts: Vec<usize> = triple_plan
+            .class_file
+            .attributes
+            .iter()
+            .find_map(|a| match a {
+                Attribute::BootstrapMethods(m) => {
+                    Some(m.iter().map(|entry| entry.arguments.len()).collect())
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(triple_bsm_counts, vec![2, 2]);
+        let triple_indys = method_indys(&triple_plan, "main");
+        assert_eq!(triple_indys.len(), 2);
+        let triple_bytes = triple_plan.to_bytes().unwrap();
+        let mut tc = Cursor::new(&triple_bytes);
+        let _ = tc.take(8);
+        let tpool = DecodedPool::parse(&mut tc);
+        let indy_desc = |pool: &DecodedPool, idx: u16| -> String {
+            let crate::classfile::DecodedEntry::InvokeDynamic(_, nat) = *pool.get(idx) else {
+                panic!("expected InvokeDynamic at {idx}");
+            };
+            let crate::classfile::DecodedEntry::NameAndType(_, desc) = *pool.get(nat) else {
+                panic!("expected NameAndType at {nat}");
+            };
+            pool.utf8(desc).to_string()
+        };
+        assert_eq!(indy_desc(&tpool, triple_indys[0]), "()Ljava/lang/String;");
+        assert_eq!(
+            indy_desc(&tpool, triple_indys[1]),
+            "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"
+        );
+
+        // 202 right-associated 40,000-byte constant pieces before x flush a valid zero-arg ()Ljava/lang/String; chunk.
+        let mut nested = String::from("x");
+        for _ in 0..202 {
+            nested = format!("C + ({nested})");
+        }
+        let zero_arg_src = format!(
+            "public class X {{ static final String C = \"{a40k}\"; public static void main(String[] args) {{ String x = \"z\"; String r = {nested}; System.out.println(r); }} }}"
+        );
+        let zero_arg_plan = plan_class(&zero_arg_src);
+        let zero_bsm = zero_arg_plan
+            .class_file
+            .attributes
+            .iter()
+            .find_map(|a| match a {
+                Attribute::BootstrapMethods(m) => Some(m.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(zero_bsm.len(), 2);
+        assert_eq!(zero_bsm[0].arguments.len(), 201);
+        assert_eq!(zero_bsm[1].arguments.len(), 2);
+        let zero_bytes = zero_arg_plan.to_bytes().unwrap();
+        let mut zc = Cursor::new(&zero_bytes);
+        let _ = zc.take(8);
+        let zpool = DecodedPool::parse(&mut zc);
+        assert!(zpool.contains_utf8(b"()Ljava/lang/String;"));
+        assert!(zpool.contains_utf8(b"(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"));
+
+        // Exact chunking boundaries: 200 vs 201 int, 100 vs 101 long, 1 int + 99/100 long, and 201 \u0001 pieces.
+        let count_indys = |body: &str| {
+            decode_opcodes(&plan_main(body).code)
+                .into_iter()
+                .filter(|&(_, op)| op == INVOKEDYNAMIC)
+                .count()
+        };
+        let make_chain = |decl: &str, prefix: &str, var: &str, n: usize| {
+            let mut s = format!("{decl} String r = {prefix}");
+            for _ in 0..n {
+                let _ = write!(s, " + {var}");
+            }
+            s.push(';');
+            s
+        };
+        assert_eq!(count_indys(&make_chain("int a = 1;", "\"\"", "a", 200)), 1);
+        assert_eq!(count_indys(&make_chain("int a = 1;", "\"\"", "a", 201)), 2);
+        assert_eq!(
+            count_indys(&make_chain("long l = 1L;", "\"\"", "l", 100)),
+            1
+        );
+        assert_eq!(
+            count_indys(&make_chain("long l = 1L;", "\"\"", "l", 101)),
+            2
+        );
+        assert_eq!(
+            count_indys(&make_chain("int i = 1; long l = 1L;", "\"\" + i", "l", 99)),
+            1
+        );
+        assert_eq!(
+            count_indys(&make_chain("int i = 1; long l = 1L;", "\"\" + i", "l", 100)),
+            2
+        );
+
+        let mut bsm_cap = String::from("String x = \"a\"; String r = \"\\u0001\"");
+        for _ in 0..200 {
+            bsm_cap.push_str(" + x + \"\\u0001\"");
+        }
+        bsm_cap.push(';');
+        assert_eq!(count_indys(&bsm_cap), 2);
+    }
+
+    #[test]
+    fn string_switch_frames_tableswitch_lookupswitch_empty_and_wide_slot() {
+        use std::fmt::Write as _;
+
+        use super::instruction::{ALOAD, ASTORE, INVOKESTATIC};
+        use crate::classfile::{Cursor, DecodedFrame, DecodedPool, decode_stack_map};
+
+        // Dense single-char keys use TABLESWITCH; preceding long/double and an
+        // unassigned outer local emit exact APPEND(1) / CHOP(1) without Top or Full.
+        let dense_src = "public class X { static void run(long l, double d, String s) { int unassigned; switch (s) { case \"a\": System.out.println(1); break; case \"b\": System.out.println(2); break; case \"c\": System.out.println(3); break; default: System.out.println(0); } } }";
+        let dense_plan = plan_class(dense_src);
+        let dense_code = dense_plan
+            .class_file
+            .methods
+            .iter()
+            .find(|m| m.name == "run")
+            .unwrap()
+            .attributes
+            .iter()
+            .find_map(|a| match a {
+                Attribute::Code(c) => Some(c.code.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let dense_ops: Vec<u8> = decode_opcodes(&dense_code)
+            .into_iter()
+            .map(|(_, op)| op)
+            .collect();
+        assert!(dense_ops.contains(&TABLESWITCH));
+        assert!(!dense_ops.contains(&LOOKUPSWITCH));
+        // run(long l [0..2], double d [2..4], String s [4]) allocates tmp_slot at physical slot 5.
+        let dense_decoded = decode_instructions_with_pc(&dense_code).unwrap();
+        assert!(
+            dense_decoded.iter().any(|&(pc, ref insn)| {
+                matches!(insn, DecodedInsn::Other(op) if *op == ASTORE)
+                    && dense_code[usize::from(pc) + 1] == 5
+            }),
+            "expected ASTORE 5 for tmp_slot in run(long, double, String)"
+        );
+        assert!(
+            dense_decoded.iter().any(|&(pc, ref insn)| {
+                matches!(insn, DecodedInsn::Other(op) if *op == ALOAD)
+                    && dense_code[usize::from(pc) + 1] == 5
+            }),
+            "expected ALOAD 5 for tmp_slot in run(long, double, String)"
+        );
+
+        // Decode serialized StackMapTable to verify exact APPEND(1) / CHOP(1) without FULL_FRAME or Top padding.
+        let dense_bytes = dense_plan.to_bytes().unwrap();
+        let mut c = Cursor::new(&dense_bytes);
+        let _ = c.take(8);
+        let pool = DecodedPool::parse(&mut c);
+        let _ = c.take(10); // access, this, super, interfaces, fields
+        let method_count = usize::from(c.u16());
+        let mut smt_frames = None;
+        for _ in 0..method_count {
+            let _ = c.u16();
+            let name = pool.utf8(c.u16()).to_string();
+            let _ = c.u16();
+            let attr_count = usize::from(c.u16());
+            for _ in 0..attr_count {
+                let aname = pool.utf8(c.u16()).to_string();
+                let alen = c.u32() as usize;
+                let abytes = c.take(alen);
+                if name == "run" && aname == "Code" {
+                    let mut cc = Cursor::new(abytes);
+                    let _ = cc.take(4);
+                    let clen = cc.u32() as usize;
+                    let _ = cc.take(clen);
+                    let _ = cc.u16();
+                    let sub_count = usize::from(cc.u16());
+                    for _ in 0..sub_count {
+                        let sname = pool.utf8(cc.u16()).to_string();
+                        let slen = cc.u32() as usize;
+                        let sbytes = cc.take(slen);
+                        if sname == "StackMapTable" {
+                            smt_frames = Some(decode_stack_map(sbytes, &pool));
+                        }
+                    }
+                }
+            }
+        }
+        let frames = smt_frames.expect("expected StackMapTable for String switch");
+        assert!(
+            frames.iter().any(|f| matches!(
+                f,
+                DecodedFrame::Append(_, added)
+                    if added == &vec![VerificationType::Object("java/lang/String".into())]
+            )),
+            "expected APPEND(1, String) dispatch frame, got {frames:?}"
+        );
+        assert!(
+            frames.iter().any(|f| matches!(f, DecodedFrame::Chop(_, 1))),
+            "expected CHOP(1) group entry frame, got {frames:?}"
+        );
+        assert!(
+            frames
+                .iter()
+                .all(|f| !matches!(f, DecodedFrame::Full(_, _, _))),
+            "unexpected FULL_FRAME in String switch: {frames:?}"
+        );
+
+        // Sparse String keys select LOOKUPSWITCH.
+        let sparse_code = plan_main(
+            "String s = \"x\"; switch (s) { case \"alpha\": break; case \"omega\": break; }",
+        );
+        let sparse_ops: Vec<u8> = decode_opcodes(&sparse_code.code)
+            .into_iter()
+            .map(|(_, op)| op)
+            .collect();
+        assert!(sparse_ops.contains(&LOOKUPSWITCH));
+        assert!(!sparse_ops.contains(&TABLESWITCH));
+
+        // Empty and default-only String switches emit Objects.requireNonNull (INVOKESTATIC) with zero frames.
+        for empty_body in [
+            "String s = \"a\"; switch (s) {}",
+            "String s = \"a\"; switch (s) { default: System.out.println(1); }",
+        ] {
+            let src = format!(
+                "public class X {{ public static void main(String[] args) {{ {empty_body} }} }}"
+            );
+            let p = plan_class(&src);
+            let code = p
+                .class_file
+                .methods
+                .iter()
+                .find(|m| m.name == "main")
+                .unwrap()
+                .attributes
+                .iter()
+                .find_map(|a| match a {
+                    Attribute::Code(c) => Some(c),
+                    _ => None,
+                })
+                .unwrap();
+            let ops: Vec<u8> = decode_opcodes(&code.code)
+                .into_iter()
+                .map(|(_, op)| op)
+                .collect();
+            assert!(
+                ops.contains(&INVOKESTATIC),
+                "missing requireNonNull for `{empty_body}`"
+            );
+            assert!(!ops.contains(&TABLESWITCH) && !ops.contains(&LOOKUPSWITCH));
+            assert!(
+                stack_map(code).is_none(),
+                "unexpected StackMapTable for `{empty_body}`"
+            );
+            let bytes = p.to_bytes().unwrap();
+            let mut cur = Cursor::new(&bytes);
+            let _ = cur.take(8);
+            let pool = DecodedPool::parse(&mut cur);
+            assert!(pool.contains_utf8(b"java/util/Objects"));
+            assert!(pool.contains_utf8(b"requireNonNull"));
+        }
+
+        // PrimitiveConstant::Char(0) preserves the zero-comparison branch peephole (IFNE without IF_ICMPNE).
+        let nul_cmp_code = plan_main("char c = 'a'; if (c == '\\0') { System.out.println(1); }");
+        let nul_ops: Vec<u8> = decode_opcodes(&nul_cmp_code.code)
+            .into_iter()
+            .map(|(_, op)| op)
+            .collect();
+        assert!(nul_ops.contains(&IFNE));
+        assert!(!nul_ops.contains(&IF_ICMPNE));
+
+        // tmp_slot >= 256 uses WIDE ASTORE and WIDE ALOAD (s occupies narrow slot 1;
+        // 130 longs occupy slots 2..=261, placing tmp_slot at exact slot 262).
+        let mut wide_body = String::from("String s = \"a\";\n");
+        for i in 0..130 {
+            let _ = writeln!(wide_body, "long l{i} = {i}L;");
+        }
+        wide_body.push_str("switch (s) { case \"a\": System.out.println(l0); break; }");
+        let wide_code = plan_main(&wide_body);
+        let wide_decoded = decode_instructions_with_pc(&wide_code.code).unwrap();
+        assert!(wide_decoded.iter().any(|(_, insn)| matches!(
+            insn,
+            DecodedInsn::Wide { op, slot: 262 } if *op == ASTORE
+        )));
+        assert!(wide_decoded.iter().any(|(_, insn)| matches!(
+            insn,
+            DecodedInsn::Wide { op, slot: 262 } if *op == ALOAD
+        )));
     }
 }

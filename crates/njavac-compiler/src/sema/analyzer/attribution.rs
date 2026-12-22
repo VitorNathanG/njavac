@@ -5,14 +5,15 @@ use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::span::Span;
 
 use super::super::constants::{
-    BooleanFlow, CompileConstant, ConstantFact, PrimitiveConstant, eval_boolean_flow, eval_constant,
+    BooleanFlow, CompileConstant, ConcatFact, ConstantFact, PrimitiveConstant, eval_boolean_flow,
+    eval_constant,
 };
 use super::super::{
     BinaryExpressionFacts, CompoundAssignmentFacts, ConditionalFacts, Conversion,
-    DirectAttribution, MethodHeader, ResolvedCall, ResolvedVar, ValueConversion, binary_promote,
-    conditional_numeric_type, conditional_reference_type, is_assignment_convertible,
-    is_implicit_constant_narrowing, is_integral, is_numeric, is_reference_subtype,
-    is_strict_applicable, unary_promote,
+    DirectAttribution, ExprFacts, MethodHeader, ResolvedCall, ResolvedVar, ValueConversion,
+    binary_promote, conditional_numeric_type, conditional_reference_type,
+    is_assignment_convertible, is_implicit_constant_narrowing, is_integral, is_numeric,
+    is_reference_subtype, is_strict_applicable, unary_promote,
 };
 use super::{ActiveTarget, BoolFlowState, DaDuState, MethodAnalyzer, intersect};
 
@@ -221,106 +222,14 @@ impl MethodAnalyzer<'_, '_, '_> {
                 self.finish_leaf_expr(expr, ty, constant, flow, in_branch_ctx, false)
             }
             ExprKind::Select { name, .. } => {
-                let Some(segments) = flatten_select_chain(exprs, expr) else {
-                    return Err(Diagnostic::unsupported_semantic(
-                        span,
-                        "unsupported qualified field access",
-                    ));
-                };
-                let root = segments[0];
-                if let Some(local) = self.lookup_local(&root.text) {
-                    if self.locals[local.id.0].ty.is_string_array()
-                        && segments.len() == 2
-                        && segments[1].text == "length"
-                    {
-                        return Err(Diagnostic::unsupported_semantic(
-                            name.span,
-                            "array length access is unsupported",
-                        ));
-                    }
-                    return Err(Diagnostic::semantic(
-                        name.span,
-                        format!("cannot access member `{}` on `{}`", name.text, root.text),
-                    ));
-                }
-                if self.lookup_static_field(&root.text).is_some() {
-                    return Err(Diagnostic::semantic(
-                        name.span,
-                        format!(
-                            "cannot access member `{}` on field `{}`",
-                            name.text, root.text
-                        ),
-                    ));
-                }
-                if root.text == self.class.class_name {
-                    if segments.len() == 2 {
-                        let field_name = segments[1];
-                        let Some(fid) = self.lookup_static_field(&field_name.text) else {
-                            return Err(Diagnostic::semantic(
-                                field_name.span,
-                                format!("cannot find symbol `{}`", field_name.text),
-                            ));
-                        };
-                        self.record_var_resolution(field_name.span, ResolvedVar::StaticField(fid));
-                        let ty = self.class.fields[fid.index()].ty.clone();
-                        let (constant, flow) =
-                            self.record_expr_facts(expr, exprs, &ty, DirectAttribution::Leaf);
-                        return self.finish_leaf_expr(
-                            expr,
-                            ty,
-                            constant,
-                            flow,
-                            in_branch_ctx,
-                            false,
-                        );
-                    }
-                    return Err(Diagnostic::semantic(
-                        name.span,
-                        format!("cannot dereference `{}`", segments[1].text),
-                    ));
-                }
-                Err(Diagnostic::unsupported_semantic(
-                    name.span,
-                    "external qualified field access is unsupported",
-                ))
+                self.validate_select(expr, name, span, exprs, in_branch_ctx)
             }
             ExprKind::Unary {
                 op: UnaryOp::Not,
                 expr: inner,
-            } => {
-                let (inner_ty, inner_bool) = self.validate_expr(*inner, span, exprs, true)?;
-                self.require_boolean(&inner_ty, span, "unary `!`")?;
-                let inner_bool = inner_bool.expect("boolean operand must yield BoolFlowState");
-                let ty: Type = PrimitiveType::Boolean.into();
-                let attribution = DirectAttribution::Operand(Conversion::new(
-                    PrimitiveType::Boolean,
-                    PrimitiveType::Boolean,
-                ));
-                let (_, flow) = self.record_expr_facts(expr, exprs, &ty, attribution);
-                let mut bool_state = BoolFlowState {
-                    when_true: inner_bool.when_false,
-                    when_false: inner_bool.when_true,
-                };
-                if self.bytecode_reachable && flow.code_free().is_none() {
-                    self.record_bool_frames(expr, flow, &mut bool_state);
-                }
-                Ok((ty, Some(bool_state)))
-            }
+            } => self.validate_not(expr, *inner, span, exprs),
             ExprKind::Unary { op, expr: inner } => {
-                let inner_ty = self.validate_expr_value(*inner, span, exprs)?;
-                match op {
-                    UnaryOp::Plus => self.require_numeric(&inner_ty, span, "unary `+`")?,
-                    UnaryOp::Neg => self.require_numeric(&inner_ty, span, "unary `-`")?,
-                    UnaryOp::BitNot => self.require_integral(&inner_ty, span, "unary `~`")?,
-                    UnaryOp::Not => unreachable!("handled above"),
-                }
-                let promoted: Type = unary_promote(inner_ty.primitive()).into();
-                let attribution = DirectAttribution::Operand(Conversion::new(
-                    inner_ty.primitive(),
-                    promoted.primitive(),
-                ));
-                self.record_expr_facts(expr, exprs, &promoted, attribution);
-                Ok((promoted, None))
+                self.validate_unary_non_not(expr, *op, *inner, span, exprs)
             }
             ExprKind::Paren(inner) => {
                 let (ty, inner_bool) = self.validate_expr(*inner, span, exprs, in_branch_ctx)?;
@@ -348,14 +257,7 @@ impl MethodAnalyzer<'_, '_, '_> {
                 let (constant, flow) = self.record_expr_facts(expr, exprs, &target, attribution);
                 self.finish_leaf_expr(expr, target, constant, flow, in_branch_ctx, false)
             }
-            ExprKind::Binary { op, left, right } => {
-                let left_ty = self.validate_expr_value(*left, span, exprs)?;
-                let right_ty = self.validate_expr_value(*right, span, exprs)?;
-                let (ty, facts) = self.validate_binary(*op, left_ty, right_ty, span)?;
-                let (constant, flow) =
-                    self.record_expr_facts(expr, exprs, &ty, DirectAttribution::Binary(facts));
-                self.finish_leaf_expr(expr, ty, constant, flow, in_branch_ctx, false)
-            }
+            ExprKind::Binary { .. } => self.validate_binary_chain(expr, span, exprs, in_branch_ctx),
             ExprKind::Compare { op, left, right } => {
                 let left_ty = self.validate_expr_value(*left, span, exprs)?;
                 let right_ty = self.validate_expr_value(*right, span, exprs)?;
@@ -364,243 +266,15 @@ impl MethodAnalyzer<'_, '_, '_> {
                 let (constant, flow) = self.record_expr_facts(expr, exprs, &ty, attribution);
                 self.finish_leaf_expr(expr, ty, constant, flow, in_branch_ctx, true)
             }
-            ExprKind::Logical { op, left, right } => {
-                let incoming_reachable = self.bytecode_reachable;
-                let (left_ty, left_bool) = self.validate_expr(*left, span, exprs, true)?;
-                self.require_boolean(&left_ty, span, "logical operator")?;
-                let left_bool = left_bool.expect("boolean left operand must yield BoolFlowState");
-                let left_flow = self.expr_facts.boolean_flow(*left);
-                let post_left = self.flow.clone();
-                let right_in_branch =
-                    in_branch_ctx || left_flow.code_free() != Some(*op == LogOp::And);
-
-                let BoolFlowState {
-                    when_true: left_wt,
-                    when_false: left_wf,
-                } = left_bool;
-                let (right_entry, right_reachable, short_state) = match op {
-                    LogOp::And => (
-                        left_wt,
-                        incoming_reachable && left_flow.when_true(),
-                        left_wf,
-                    ),
-                    LogOp::Or => (
-                        left_wf,
-                        incoming_reachable && left_flow.when_false(),
-                        left_wt,
-                    ),
-                };
-                self.flow = right_entry;
-                self.bytecode_reachable = right_reachable;
-                let right_res = self.validate_expr(*right, span, exprs, right_in_branch);
-                self.bytecode_reachable = incoming_reachable;
-                let (right_ty, right_bool) = right_res?;
-                self.require_boolean(&right_ty, span, "logical operator")?;
-                let right_bool =
-                    right_bool.expect("boolean right operand must yield BoolFlowState");
-                let (when_true, when_false) = match op {
-                    LogOp::And => (
-                        right_bool.when_true,
-                        intersect(short_state, &right_bool.when_false, Some(&post_left)),
-                    ),
-                    LogOp::Or => (
-                        intersect(short_state, &right_bool.when_true, Some(&post_left)),
-                        right_bool.when_false,
-                    ),
-                };
-
-                let ty: Type = PrimitiveType::Boolean.into();
-                let attribution = DirectAttribution::Binary(BinaryExpressionFacts {
-                    left: Conversion::new(PrimitiveType::Boolean, PrimitiveType::Boolean),
-                    right: Conversion::new(PrimitiveType::Boolean, PrimitiveType::Boolean),
-                    promoted_type: PrimitiveType::Boolean,
-                });
-                let (constant, flow) = self.record_expr_facts(expr, exprs, &ty, attribution);
-                let mut bool_state = self.finalize_bool_flow(
-                    post_left,
-                    constant,
-                    BoolFlowState {
-                        when_true,
-                        when_false,
-                    },
-                );
-                if self.bytecode_reachable && flow.code_free().is_none() && right_in_branch {
-                    self.record_bool_frames(expr, flow, &mut bool_state);
-                }
-                Ok((ty, Some(bool_state)))
+            ExprKind::Logical { .. } => self.validate_logical(expr, span, exprs, in_branch_ctx),
+            ExprKind::Conditional { .. } => {
+                self.validate_conditional(expr, span, exprs, in_branch_ctx)
             }
-            ExprKind::Conditional {
-                cond,
-                then_expr,
-                else_expr,
-            } => {
-                let incoming_reachable = self.bytecode_reachable;
-                let (cond_ty, cond_bool) = self.validate_expr(*cond, span, exprs, true)?;
-                self.require_boolean(&cond_ty, span, "conditional condition")?;
-                let cond_bool = cond_bool.expect("boolean condition must yield BoolFlowState");
-                let cond_flow = self.expr_facts.boolean_flow(*cond);
-                let post_cond = self.flow.clone();
-
-                self.flow = cond_bool.when_true;
-                self.bytecode_reachable = incoming_reachable && cond_flow.when_true();
-                let then_res = self.validate_expr(*then_expr, span, exprs, in_branch_ctx);
-                self.bytecode_reachable = incoming_reachable;
-                let (then_ty, then_bool) = then_res?;
-                let then_after = std::mem::replace(&mut self.flow, cond_bool.when_false);
-
-                self.bytecode_reachable = incoming_reachable && cond_flow.when_false();
-                let else_res = self.validate_expr(*else_expr, span, exprs, in_branch_ctx);
-                self.bytecode_reachable = incoming_reachable;
-                let (else_ty, else_bool) = else_res?;
-                let else_after = std::mem::replace(&mut self.flow, DaDuState::entry());
-
-                if then_ty.is_boolean() && else_ty.is_boolean() {
-                    let then_bool = then_bool.expect("boolean then arm must yield BoolFlowState");
-                    let else_bool = else_bool.expect("boolean else arm must yield BoolFlowState");
-                    let when_true =
-                        intersect(then_bool.when_true, &else_bool.when_true, Some(&post_cond));
-                    let when_false = intersect(
-                        then_bool.when_false,
-                        &else_bool.when_false,
-                        Some(&post_cond),
-                    );
-                    let ty: Type = PrimitiveType::Boolean.into();
-                    let facts = ConditionalFacts {
-                        then_conv: Conversion::new(PrimitiveType::Boolean, PrimitiveType::Boolean),
-                        else_conv: Conversion::new(PrimitiveType::Boolean, PrimitiveType::Boolean),
-                    };
-                    let (constant, flow) = self.record_expr_facts(
-                        expr,
-                        exprs,
-                        &ty,
-                        DirectAttribution::Conditional(facts),
-                    );
-                    let mut bool_state = self.finalize_bool_flow(
-                        post_cond,
-                        constant,
-                        BoolFlowState {
-                            when_true,
-                            when_false,
-                        },
-                    );
-                    if self.bytecode_reachable
-                        && flow.code_free().is_none()
-                        && (in_branch_ctx || cond_flow == BooleanFlow::Dynamic)
-                    {
-                        self.record_bool_frames(expr, flow, &mut bool_state);
-                    }
-                    return Ok((ty, Some(bool_state)));
-                }
-
-                if is_numeric(&then_ty) && is_numeric(&else_ty) {
-                    let t = then_ty.primitive();
-                    let e = else_ty.primitive();
-                    let result_prim = conditional_numeric_type(
-                        t,
-                        e,
-                        self.expr_facts.expr_primitive_constant(*then_expr),
-                        self.expr_facts.expr_primitive_constant(*else_expr),
-                    );
-                    let ty: Type = result_prim.into();
-                    let facts = ConditionalFacts {
-                        then_conv: Conversion::new(t, result_prim),
-                        else_conv: Conversion::new(e, result_prim),
-                    };
-                    self.flow = intersect(then_after, &else_after, Some(&post_cond));
-                    self.record_expr_facts(expr, exprs, &ty, DirectAttribution::Conditional(facts));
-                    if self.bytecode_reachable && cond_flow == BooleanFlow::Dynamic {
-                        let after_id = self.materialize_frame_locals();
-                        self.expr_facts.record_same_frame(expr, after_id);
-                    }
-                    return Ok((ty, None));
-                }
-
-                if then_ty.is_reference_or_null() && else_ty.is_reference_or_null() {
-                    let ty = conditional_reference_type(&then_ty, &else_ty);
-                    self.flow = intersect(then_after, &else_after, Some(&post_cond));
-                    self.record_expr_facts(expr, exprs, &ty, DirectAttribution::RefConditional);
-                    if self.bytecode_reachable && cond_flow == BooleanFlow::Dynamic {
-                        let after_id = self.materialize_frame_locals();
-                        self.expr_facts.record_same_frame(expr, after_id);
-                    }
-                    return Ok((ty, None));
-                }
-
-                Err(Diagnostic::unsupported_semantic(
-                    span,
-                    "conditional expression requires matching boolean, numeric, or reference arms",
-                ))
+            ExprKind::Assign { .. } => self.validate_assign(expr, span, exprs, in_branch_ctx),
+            ExprKind::CompoundAssign { .. } => {
+                self.validate_compound_assign(expr, span, exprs, in_branch_ctx)
             }
-            ExprKind::Assign { target, value } => {
-                let var = self.resolve_target(*target, span, exprs, true)?;
-                self.require_target_writable(var, span)?;
-                let target_ty = self.target_type(var);
-                let source_ty = self.validate_expr_value(*value, span, exprs)?;
-                let conversion = self.require_assignable(&target_ty, &source_ty, *value, span)?;
-                self.require_target_blank_final_unassigned(var, span)?;
-                self.record_blank_final_assign(var, span);
-                self.mark_target_assigned(var);
-                let (constant, flow) = self.record_expr_facts(
-                    expr,
-                    exprs,
-                    &target_ty,
-                    DirectAttribution::Assign(conversion),
-                );
-                self.finish_leaf_expr(expr, target_ty, constant, flow, in_branch_ctx, false)
-            }
-            ExprKind::CompoundAssign { op, target, value } => {
-                let var = self.resolve_target(*target, span, exprs, false)?;
-                self.require_target_writable(var, span)?;
-                self.require_target_assigned(var, span)?;
-                let target_ty = self.target_type(var);
-                let source_ty = self.validate_expr_value(*value, span, exprs)?;
-                if target_ty.as_primitive().is_none() {
-                    self.require_target_blank_final_unassigned(var, span)?;
-                    if *op == BinOp::Add
-                        && (target_ty.is_string()
-                            || (target_ty.is_object() && source_ty.is_string()))
-                    {
-                        return Err(Diagnostic::unsupported_semantic(
-                            span,
-                            "String compound assignment is unsupported",
-                        ));
-                    }
-                    return Err(Diagnostic::semantic(
-                        span,
-                        "invalid compound assignment operands",
-                    ));
-                }
-                let facts = self.require_compound(*op, &target_ty, &source_ty, span)?;
-                self.require_target_blank_final_unassigned(var, span)?;
-                self.record_blank_final_assign(var, span);
-                self.mark_target_assigned(var);
-                let (constant, flow) = self.record_expr_facts(
-                    expr,
-                    exprs,
-                    &target_ty,
-                    DirectAttribution::Compound(facts),
-                );
-                self.finish_leaf_expr(expr, target_ty, constant, flow, in_branch_ctx, false)
-            }
-            ExprKind::Update { target, .. } => {
-                let var = self.resolve_target(*target, span, exprs, false)?;
-                self.require_target_writable(var, span)?;
-                self.require_target_assigned(var, span)?;
-                let target_ty = self.target_type(var);
-                self.require_numeric(&target_ty, span, "increment/decrement operator")?;
-                self.require_target_blank_final_unassigned(var, span)?;
-                let target_prim = target_ty.primitive();
-                let conversion = Conversion::new(unary_promote(target_prim), target_prim);
-                self.record_blank_final_assign(var, span);
-                self.mark_target_assigned(var);
-                self.record_expr_facts(
-                    expr,
-                    exprs,
-                    &target_ty,
-                    DirectAttribution::Operand(conversion),
-                );
-                Ok((target_ty, None))
-            }
+            ExprKind::Update { target, .. } => self.validate_update(expr, *target, span, exprs),
             ExprKind::Call { target, args } => {
                 let return_type = self.validate_call(expr, *target, args, span, exprs, true)?;
                 if return_type.is_void() {
@@ -614,6 +288,547 @@ impl MethodAnalyzer<'_, '_, '_> {
                 self.finish_leaf_expr(expr, return_type, constant, flow, in_branch_ctx, false)
             }
         }
+    }
+
+    fn validate_select(
+        &mut self,
+        expr: ExprId,
+        name: &Name,
+        span: Span,
+        exprs: &ExprArena,
+        in_branch_ctx: bool,
+    ) -> CompileResult<(Type, Option<BoolFlowState>)> {
+        let Some(segments) = flatten_select_chain(exprs, expr) else {
+            return Err(Diagnostic::unsupported_semantic(
+                span,
+                "unsupported qualified field access",
+            ));
+        };
+        let root = segments[0];
+        if let Some(local) = self.lookup_local(&root.text) {
+            if self.locals[local.id.0].ty.is_string_array()
+                && segments.len() == 2
+                && segments[1].text == "length"
+            {
+                return Err(Diagnostic::unsupported_semantic(
+                    name.span,
+                    "array length access is unsupported",
+                ));
+            }
+            return Err(Diagnostic::semantic(
+                name.span,
+                format!("cannot access member `{}` on `{}`", name.text, root.text),
+            ));
+        }
+        if self.lookup_static_field(&root.text).is_some() {
+            return Err(Diagnostic::semantic(
+                name.span,
+                format!(
+                    "cannot access member `{}` on field `{}`",
+                    name.text, root.text
+                ),
+            ));
+        }
+        if root.text == self.class.class_name {
+            if segments.len() == 2 {
+                let field_name = segments[1];
+                let Some(fid) = self.lookup_static_field(&field_name.text) else {
+                    return Err(Diagnostic::semantic(
+                        field_name.span,
+                        format!("cannot find symbol `{}`", field_name.text),
+                    ));
+                };
+                self.record_var_resolution(field_name.span, ResolvedVar::StaticField(fid));
+                let ty = self.class.fields[fid.index()].ty.clone();
+                let (constant, flow) =
+                    self.record_expr_facts(expr, exprs, &ty, DirectAttribution::Leaf);
+                return self.finish_leaf_expr(expr, ty, constant, flow, in_branch_ctx, false);
+            }
+            return Err(Diagnostic::semantic(
+                name.span,
+                format!("cannot dereference `{}`", segments[1].text),
+            ));
+        }
+        Err(Diagnostic::unsupported_semantic(
+            name.span,
+            "external qualified field access is unsupported",
+        ))
+    }
+
+    fn validate_not(
+        &mut self,
+        expr: ExprId,
+        inner: ExprId,
+        span: Span,
+        exprs: &ExprArena,
+    ) -> CompileResult<(Type, Option<BoolFlowState>)> {
+        let (inner_ty, inner_bool) = self.validate_expr(inner, span, exprs, true)?;
+        self.require_boolean(&inner_ty, span, "unary `!`")?;
+        let inner_bool = inner_bool.expect("boolean operand must yield BoolFlowState");
+        let ty: Type = PrimitiveType::Boolean.into();
+        let attribution = DirectAttribution::Operand(Conversion::new(
+            PrimitiveType::Boolean,
+            PrimitiveType::Boolean,
+        ));
+        let (_, flow) = self.record_expr_facts(expr, exprs, &ty, attribution);
+        let mut bool_state = BoolFlowState {
+            when_true: inner_bool.when_false,
+            when_false: inner_bool.when_true,
+        };
+        if self.bytecode_reachable && flow.code_free().is_none() {
+            self.record_bool_frames(expr, flow, &mut bool_state);
+        }
+        Ok((ty, Some(bool_state)))
+    }
+
+    fn validate_unary_non_not(
+        &mut self,
+        expr: ExprId,
+        op: UnaryOp,
+        inner: ExprId,
+        span: Span,
+        exprs: &ExprArena,
+    ) -> CompileResult<(Type, Option<BoolFlowState>)> {
+        let inner_ty = self.validate_expr_value(inner, span, exprs)?;
+        match op {
+            UnaryOp::Plus => self.require_numeric(&inner_ty, span, "unary `+`")?,
+            UnaryOp::Neg => self.require_numeric(&inner_ty, span, "unary `-`")?,
+            UnaryOp::BitNot => self.require_integral(&inner_ty, span, "unary `~`")?,
+            UnaryOp::Not => unreachable!("handled above"),
+        }
+        let promoted: Type = unary_promote(inner_ty.primitive()).into();
+        let attribution =
+            DirectAttribution::Operand(Conversion::new(inner_ty.primitive(), promoted.primitive()));
+        self.record_expr_facts(expr, exprs, &promoted, attribution);
+        Ok((promoted, None))
+    }
+
+    /// Validate any binary/parenthesized expression tree iteratively so deep
+    /// left- or right-associated `+` chains stay O(1) in Rust call-stack depth
+    /// and O(total UTF-16 units) in time and memory while preserving strict
+    /// left-to-right attribution order.
+    fn validate_binary_chain(
+        &mut self,
+        root: ExprId,
+        span: Span,
+        exprs: &ExprArena,
+        in_branch_ctx: bool,
+    ) -> CompileResult<(Type, Option<BoolFlowState>)> {
+        enum Work {
+            Eval(ExprId),
+            FinishParen(ExprId),
+            EvalRight {
+                expr: ExprId,
+                op: BinOp,
+                right: ExprId,
+            },
+            CombineBinary {
+                expr: ExprId,
+                op: BinOp,
+            },
+        }
+
+        fn absorb_pending(
+            expr_facts: &mut ExprFacts,
+            expr: ExprId,
+            pending_attr: Option<DirectAttribution>,
+        ) {
+            if let Some(attr) = pending_attr {
+                expr_facts.record_expr(
+                    expr,
+                    Type::string(),
+                    attr,
+                    ConstantFact::NonConstant,
+                    BooleanFlow::Dynamic,
+                );
+            }
+        }
+
+        fn flush_pending(
+            expr_facts: &mut ExprFacts,
+            expr: ExprId,
+            val: ConcatFact,
+            pending_attr: Option<DirectAttribution>,
+        ) -> ConstantFact {
+            let fact = val.into_fact();
+            if let Some(attr) = pending_attr {
+                expr_facts.record_expr(
+                    expr,
+                    Type::string(),
+                    attr,
+                    fact.clone(),
+                    BooleanFlow::Dynamic,
+                );
+            }
+            fact
+        }
+
+        let mut work = vec![Work::Eval(root)];
+        let mut stack: Vec<(ExprId, Type, ConcatFact, Option<DirectAttribution>)> = Vec::new();
+
+        while let Some(step) = work.pop() {
+            match step {
+                Work::Eval(expr) => match &exprs[expr] {
+                    ExprKind::Paren(inner) => {
+                        work.push(Work::FinishParen(expr));
+                        work.push(Work::Eval(*inner));
+                    }
+                    ExprKind::Binary { op, left, right } => {
+                        work.push(Work::EvalRight {
+                            expr,
+                            op: *op,
+                            right: *right,
+                        });
+                        work.push(Work::Eval(*left));
+                    }
+                    _ => {
+                        let ty = self.validate_expr_value(expr, span, exprs)?;
+                        let fact = self.expr_facts.constant_fact(expr).clone();
+                        stack.push((expr, ty, ConcatFact::Fact(fact), None));
+                    }
+                },
+                Work::FinishParen(expr) => {
+                    let (inner_expr, ty, inner_val, inner_attr) =
+                        stack.pop().expect("missing parenthesized operand");
+                    if inner_attr.is_some() {
+                        absorb_pending(self.expr_facts, inner_expr, inner_attr);
+                        stack.push((
+                            expr,
+                            ty,
+                            inner_val.fold_paren(),
+                            Some(DirectAttribution::Leaf),
+                        ));
+                    } else {
+                        let (fact, _) =
+                            self.record_expr_facts(expr, exprs, &ty, DirectAttribution::Leaf);
+                        stack.push((expr, ty, ConcatFact::Fact(fact), None));
+                    }
+                }
+                Work::EvalRight { expr, op, right } => {
+                    work.push(Work::CombineBinary { expr, op });
+                    work.push(Work::Eval(right));
+                }
+                Work::CombineBinary { expr, op } => {
+                    let (right_expr, right_ty, right_val, right_attr) =
+                        stack.pop().expect("missing right binary operand");
+                    let (left_expr, left_ty, left_val, left_attr) =
+                        stack.pop().expect("missing left binary operand");
+                    let (ty, attribution) = self.validate_binary(op, left_ty, right_ty, span)?;
+                    if matches!(attribution, DirectAttribution::StringConcat) {
+                        if left_val.is_constant_value() && right_val.is_constant_value() {
+                            absorb_pending(self.expr_facts, left_expr, left_attr);
+                            absorb_pending(self.expr_facts, right_expr, right_attr);
+                            stack.push((
+                                expr,
+                                ty,
+                                ConcatFact::combine(left_val, right_val),
+                                Some(DirectAttribution::StringConcat),
+                            ));
+                        } else {
+                            let lf = flush_pending(self.expr_facts, left_expr, left_val, left_attr);
+                            let rf =
+                                flush_pending(self.expr_facts, right_expr, right_val, right_attr);
+                            let fact =
+                                ConcatFact::combine(ConcatFact::Fact(lf), ConcatFact::Fact(rf))
+                                    .into_fact();
+                            self.expr_facts.record_expr(
+                                expr,
+                                ty.clone(),
+                                DirectAttribution::StringConcat,
+                                fact.clone(),
+                                BooleanFlow::Dynamic,
+                            );
+                            stack.push((expr, ty, ConcatFact::Fact(fact), None));
+                        }
+                    } else {
+                        debug_assert!(left_attr.is_none() && right_attr.is_none());
+                        let (fact, _) = self.record_expr_facts(expr, exprs, &ty, attribution);
+                        stack.push((expr, ty, ConcatFact::Fact(fact), None));
+                    }
+                }
+            }
+        }
+
+        debug_assert_eq!(stack.len(), 1);
+        let (root_expr, ty, root_val, root_attr) = stack.pop().expect("missing binary root");
+        debug_assert_eq!(root_expr, root);
+        let flow = if root_attr.is_some() {
+            BooleanFlow::Dynamic
+        } else {
+            self.expr_facts.boolean_flow(root)
+        };
+        let constant = flush_pending(self.expr_facts, root, root_val, root_attr);
+        self.finish_leaf_expr(root, ty, constant, flow, in_branch_ctx, false)
+    }
+
+    fn validate_logical(
+        &mut self,
+        expr: ExprId,
+        span: Span,
+        exprs: &ExprArena,
+        in_branch_ctx: bool,
+    ) -> CompileResult<(Type, Option<BoolFlowState>)> {
+        let ExprKind::Logical { op, left, right } = exprs[expr] else {
+            unreachable!()
+        };
+        let incoming_reachable = self.bytecode_reachable;
+        let (left_ty, left_bool) = self.validate_expr(left, span, exprs, true)?;
+        self.require_boolean(&left_ty, span, "logical operator")?;
+        let left_bool = left_bool.expect("boolean left operand must yield BoolFlowState");
+        let left_flow = self.expr_facts.boolean_flow(left);
+        let post_left = self.flow.clone();
+        let right_in_branch = in_branch_ctx || left_flow.code_free() != Some(op == LogOp::And);
+
+        let BoolFlowState {
+            when_true: left_wt,
+            when_false: left_wf,
+        } = left_bool;
+        let (right_entry, right_reachable, short_state) = match op {
+            LogOp::And => (
+                left_wt,
+                incoming_reachable && left_flow.when_true(),
+                left_wf,
+            ),
+            LogOp::Or => (
+                left_wf,
+                incoming_reachable && left_flow.when_false(),
+                left_wt,
+            ),
+        };
+        self.flow = right_entry;
+        self.bytecode_reachable = right_reachable;
+        let right_res = self.validate_expr(right, span, exprs, right_in_branch);
+        self.bytecode_reachable = incoming_reachable;
+        let (right_ty, right_bool) = right_res?;
+        self.require_boolean(&right_ty, span, "logical operator")?;
+        let right_bool = right_bool.expect("boolean right operand must yield BoolFlowState");
+        let (when_true, when_false) = match op {
+            LogOp::And => (
+                right_bool.when_true,
+                intersect(short_state, &right_bool.when_false, Some(&post_left)),
+            ),
+            LogOp::Or => (
+                intersect(short_state, &right_bool.when_true, Some(&post_left)),
+                right_bool.when_false,
+            ),
+        };
+
+        let ty: Type = PrimitiveType::Boolean.into();
+        let attribution = DirectAttribution::Binary(BinaryExpressionFacts {
+            left: Conversion::new(PrimitiveType::Boolean, PrimitiveType::Boolean),
+            right: Conversion::new(PrimitiveType::Boolean, PrimitiveType::Boolean),
+            promoted_type: PrimitiveType::Boolean,
+        });
+        let (constant, flow) = self.record_expr_facts(expr, exprs, &ty, attribution);
+        let mut bool_state = self.finalize_bool_flow(
+            post_left,
+            constant,
+            BoolFlowState {
+                when_true,
+                when_false,
+            },
+        );
+        if self.bytecode_reachable && flow.code_free().is_none() && right_in_branch {
+            self.record_bool_frames(expr, flow, &mut bool_state);
+        }
+        Ok((ty, Some(bool_state)))
+    }
+
+    fn validate_conditional(
+        &mut self,
+        expr: ExprId,
+        span: Span,
+        exprs: &ExprArena,
+        in_branch_ctx: bool,
+    ) -> CompileResult<(Type, Option<BoolFlowState>)> {
+        let ExprKind::Conditional {
+            cond,
+            then_expr,
+            else_expr,
+        } = exprs[expr]
+        else {
+            unreachable!()
+        };
+        let incoming_reachable = self.bytecode_reachable;
+        let (cond_ty, cond_bool) = self.validate_expr(cond, span, exprs, true)?;
+        self.require_boolean(&cond_ty, span, "conditional condition")?;
+        let cond_bool = cond_bool.expect("boolean condition must yield BoolFlowState");
+        let cond_flow = self.expr_facts.boolean_flow(cond);
+        let post_cond = self.flow.clone();
+
+        self.flow = cond_bool.when_true;
+        self.bytecode_reachable = incoming_reachable && cond_flow.when_true();
+        let then_res = self.validate_expr(then_expr, span, exprs, in_branch_ctx);
+        self.bytecode_reachable = incoming_reachable;
+        let (then_ty, then_bool) = then_res?;
+        let then_after = std::mem::replace(&mut self.flow, cond_bool.when_false);
+
+        self.bytecode_reachable = incoming_reachable && cond_flow.when_false();
+        let else_res = self.validate_expr(else_expr, span, exprs, in_branch_ctx);
+        self.bytecode_reachable = incoming_reachable;
+        let (else_ty, else_bool) = else_res?;
+        let else_after = std::mem::replace(&mut self.flow, DaDuState::entry());
+
+        if then_ty.is_boolean() && else_ty.is_boolean() {
+            let then_bool = then_bool.expect("boolean then arm must yield BoolFlowState");
+            let else_bool = else_bool.expect("boolean else arm must yield BoolFlowState");
+            let when_true = intersect(then_bool.when_true, &else_bool.when_true, Some(&post_cond));
+            let when_false = intersect(
+                then_bool.when_false,
+                &else_bool.when_false,
+                Some(&post_cond),
+            );
+            let ty: Type = PrimitiveType::Boolean.into();
+            let facts = ConditionalFacts {
+                then_conv: Conversion::new(PrimitiveType::Boolean, PrimitiveType::Boolean),
+                else_conv: Conversion::new(PrimitiveType::Boolean, PrimitiveType::Boolean),
+            };
+            let (constant, flow) =
+                self.record_expr_facts(expr, exprs, &ty, DirectAttribution::Conditional(facts));
+            let mut bool_state = self.finalize_bool_flow(
+                post_cond,
+                constant,
+                BoolFlowState {
+                    when_true,
+                    when_false,
+                },
+            );
+            if self.bytecode_reachable
+                && flow.code_free().is_none()
+                && (in_branch_ctx || cond_flow == BooleanFlow::Dynamic)
+            {
+                self.record_bool_frames(expr, flow, &mut bool_state);
+            }
+            return Ok((ty, Some(bool_state)));
+        }
+
+        if is_numeric(&then_ty) && is_numeric(&else_ty) {
+            let t = then_ty.primitive();
+            let e = else_ty.primitive();
+            let result_prim = conditional_numeric_type(
+                t,
+                e,
+                self.expr_facts.expr_primitive_constant(then_expr),
+                self.expr_facts.expr_primitive_constant(else_expr),
+            );
+            let ty: Type = result_prim.into();
+            let facts = ConditionalFacts {
+                then_conv: Conversion::new(t, result_prim),
+                else_conv: Conversion::new(e, result_prim),
+            };
+            self.flow = intersect(then_after, &else_after, Some(&post_cond));
+            self.record_expr_facts(expr, exprs, &ty, DirectAttribution::Conditional(facts));
+            if self.bytecode_reachable && cond_flow == BooleanFlow::Dynamic {
+                let after_id = self.materialize_frame_locals();
+                self.expr_facts.record_same_frame(expr, after_id);
+            }
+            return Ok((ty, None));
+        }
+
+        if then_ty.is_reference_or_null() && else_ty.is_reference_or_null() {
+            let ty = conditional_reference_type(&then_ty, &else_ty);
+            self.flow = intersect(then_after, &else_after, Some(&post_cond));
+            self.record_expr_facts(expr, exprs, &ty, DirectAttribution::RefConditional);
+            if self.bytecode_reachable && cond_flow == BooleanFlow::Dynamic {
+                let after_id = self.materialize_frame_locals();
+                self.expr_facts.record_same_frame(expr, after_id);
+            }
+            return Ok((ty, None));
+        }
+
+        Err(Diagnostic::unsupported_semantic(
+            span,
+            "conditional expression requires matching boolean, numeric, or reference arms",
+        ))
+    }
+
+    fn validate_assign(
+        &mut self,
+        expr: ExprId,
+        span: Span,
+        exprs: &ExprArena,
+        in_branch_ctx: bool,
+    ) -> CompileResult<(Type, Option<BoolFlowState>)> {
+        let ExprKind::Assign { target, value } = exprs[expr] else {
+            unreachable!()
+        };
+        let var = self.resolve_target(target, span, exprs, true)?;
+        self.require_target_writable(var, span)?;
+        let target_ty = self.target_type(var);
+        let source_ty = self.validate_expr_value(value, span, exprs)?;
+        let conversion = self.require_assignable(&target_ty, &source_ty, value, span)?;
+        self.require_target_blank_final_unassigned(var, span)?;
+        self.record_blank_final_assign(var, span);
+        self.mark_target_assigned(var);
+        let (constant, flow) = self.record_expr_facts(
+            expr,
+            exprs,
+            &target_ty,
+            DirectAttribution::Assign(conversion),
+        );
+        self.finish_leaf_expr(expr, target_ty, constant, flow, in_branch_ctx, false)
+    }
+
+    fn validate_compound_assign(
+        &mut self,
+        expr: ExprId,
+        span: Span,
+        exprs: &ExprArena,
+        in_branch_ctx: bool,
+    ) -> CompileResult<(Type, Option<BoolFlowState>)> {
+        let ExprKind::CompoundAssign { op, target, value } = exprs[expr] else {
+            unreachable!()
+        };
+        let var = self.resolve_target(target, span, exprs, false)?;
+        self.require_target_writable(var, span)?;
+        self.require_target_assigned(var, span)?;
+        let target_ty = self.target_type(var);
+        let source_ty = self.validate_expr_value(value, span, exprs)?;
+        let attribution = if target_ty.as_primitive().is_none() {
+            if op == BinOp::Add
+                && (target_ty.is_string() || (target_ty.is_object() && source_ty.is_string()))
+            {
+                DirectAttribution::StringConcat
+            } else {
+                return Err(Diagnostic::semantic(
+                    span,
+                    "invalid compound assignment operands",
+                ));
+            }
+        } else {
+            DirectAttribution::Compound(self.require_compound(op, &target_ty, &source_ty, span)?)
+        };
+        self.require_target_blank_final_unassigned(var, span)?;
+        self.record_blank_final_assign(var, span);
+        self.mark_target_assigned(var);
+        let (constant, flow) = self.record_expr_facts(expr, exprs, &target_ty, attribution);
+        self.finish_leaf_expr(expr, target_ty, constant, flow, in_branch_ctx, false)
+    }
+
+    fn validate_update(
+        &mut self,
+        expr: ExprId,
+        target: ExprId,
+        span: Span,
+        exprs: &ExprArena,
+    ) -> CompileResult<(Type, Option<BoolFlowState>)> {
+        let var = self.resolve_target(target, span, exprs, false)?;
+        self.require_target_writable(var, span)?;
+        self.require_target_assigned(var, span)?;
+        let target_ty = self.target_type(var);
+        self.require_numeric(&target_ty, span, "increment/decrement operator")?;
+        self.require_target_blank_final_unassigned(var, span)?;
+        let target_prim = target_ty.primitive();
+        let conversion = Conversion::new(unary_promote(target_prim), target_prim);
+        self.record_blank_final_assign(var, span);
+        self.mark_target_assigned(var);
+        self.record_expr_facts(
+            expr,
+            exprs,
+            &target_ty,
+            DirectAttribution::Operand(conversion),
+        );
+        Ok((target_ty, None))
     }
 
     fn finalize_bool_flow(
@@ -940,12 +1155,9 @@ impl MethodAnalyzer<'_, '_, '_> {
         left: Type,
         right: Type,
         span: Span,
-    ) -> CompileResult<(Type, BinaryExpressionFacts)> {
+    ) -> CompileResult<(Type, DirectAttribution)> {
         if op == BinOp::Add && (left.is_string() || right.is_string()) {
-            return Err(Diagnostic::unsupported_semantic(
-                span,
-                "String concatenation is unsupported",
-            ));
+            return Ok((Type::string(), DirectAttribution::StringConcat));
         }
         if matches!(op, BinOp::And | BinOp::Or | BinOp::Xor)
             && left.is_boolean()
@@ -953,11 +1165,11 @@ impl MethodAnalyzer<'_, '_, '_> {
         {
             return Ok((
                 PrimitiveType::Boolean.into(),
-                BinaryExpressionFacts {
+                DirectAttribution::Binary(BinaryExpressionFacts {
                     left: Conversion::new(PrimitiveType::Boolean, PrimitiveType::Boolean),
                     right: Conversion::new(PrimitiveType::Boolean, PrimitiveType::Boolean),
                     promoted_type: PrimitiveType::Boolean,
-                },
+                }),
             ));
         }
         if op.is_shift() {
@@ -967,11 +1179,11 @@ impl MethodAnalyzer<'_, '_, '_> {
             let right_promoted = unary_promote(right.primitive());
             return Ok((
                 promoted.into(),
-                BinaryExpressionFacts {
+                DirectAttribution::Binary(BinaryExpressionFacts {
                     left: Conversion::new(left.primitive(), promoted),
                     right: Conversion::new(right.primitive(), right_promoted),
                     promoted_type: promoted,
-                },
+                }),
             ));
         }
         if matches!(op, BinOp::And | BinOp::Or | BinOp::Xor) {
@@ -984,11 +1196,11 @@ impl MethodAnalyzer<'_, '_, '_> {
         let result = binary_promote(left.primitive(), right.primitive());
         Ok((
             result.into(),
-            BinaryExpressionFacts {
+            DirectAttribution::Binary(BinaryExpressionFacts {
                 left: Conversion::new(left.primitive(), result),
                 right: Conversion::new(right.primitive(), result),
                 promoted_type: result,
-            },
+            }),
         ))
     }
 

@@ -232,7 +232,7 @@ impl<'m> Gen<'_, 'm> {
             StackTy::Int => {
                 let right_is_zero = matches!(
                     self.analysis.expr_primitive_constant(right),
-                    Some(PrimitiveConstant::Int(0))
+                    Some(PrimitiveConstant::Int(0) | PrimitiveConstant::Char(0))
                 ) || self.analysis.boolean_flow(right).code_free()
                     == Some(false);
                 if right_is_zero {

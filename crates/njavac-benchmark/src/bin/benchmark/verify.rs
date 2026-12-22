@@ -187,6 +187,10 @@ struct MainCode<'a> {
     this_class_index: u16,
     #[cfg(test)]
     class_name_indices: Vec<Option<u16>>,
+    #[cfg(test)]
+    name_and_types: Vec<Option<(u16, u16)>>,
+    #[cfg(test)]
+    invoke_dynamics: Vec<Option<(u16, u16)>>,
     code_attr_len_offset: usize,
     code_attr_end: usize,
     code_offset: usize,
@@ -199,6 +203,10 @@ struct ParsedConstantPool<'a> {
     utf8s: Vec<Option<&'a [u8]>>,
     #[cfg(test)]
     class_name_indices: Vec<Option<u16>>,
+    #[cfg(test)]
+    name_and_types: Vec<Option<(u16, u16)>>,
+    #[cfg(test)]
+    invoke_dynamics: Vec<Option<(u16, u16)>>,
 }
 
 fn parse_constant_pool(bytes: &[u8]) -> Result<ParsedConstantPool<'_>, String> {
@@ -213,6 +221,10 @@ fn parse_constant_pool(bytes: &[u8]) -> Result<ParsedConstantPool<'_>, String> {
     let mut utf8s: Vec<Option<&[u8]>> = vec![None; cp_count];
     #[cfg(test)]
     let mut class_name_indices: Vec<Option<u16>> = vec![None; cp_count];
+    #[cfg(test)]
+    let mut name_and_types: Vec<Option<(u16, u16)>> = vec![None; cp_count];
+    #[cfg(test)]
+    let mut invoke_dynamics: Vec<Option<(u16, u16)>> = vec![None; cp_count];
     let mut index = 1usize;
     while index < cp_count {
         let tag = read_u8(bytes, &mut pos)?;
@@ -222,7 +234,25 @@ fn parse_constant_pool(bytes: &[u8]) -> Result<ParsedConstantPool<'_>, String> {
                 let payload = read_slice(bytes, &mut pos, len)?;
                 utf8s[index] = Some(payload);
             }
-            3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => skip(bytes, &mut pos, 4)?,
+            3 | 4 | 9 | 10 | 11 | 17 => skip(bytes, &mut pos, 4)?,
+            12 => {
+                let name_idx = read_u16(bytes, &mut pos)?;
+                let desc_idx = read_u16(bytes, &mut pos)?;
+                #[cfg(test)]
+                {
+                    name_and_types[index] = Some((name_idx, desc_idx));
+                }
+                let _ = (name_idx, desc_idx);
+            }
+            18 => {
+                let bsm_idx = read_u16(bytes, &mut pos)?;
+                let nat_idx = read_u16(bytes, &mut pos)?;
+                #[cfg(test)]
+                {
+                    invoke_dynamics[index] = Some((bsm_idx, nat_idx));
+                }
+                let _ = (bsm_idx, nat_idx);
+            }
             5 | 6 => {
                 skip(bytes, &mut pos, 8)?;
                 index += 1;
@@ -249,6 +279,10 @@ fn parse_constant_pool(bytes: &[u8]) -> Result<ParsedConstantPool<'_>, String> {
         utf8s,
         #[cfg(test)]
         class_name_indices,
+        #[cfg(test)]
+        name_and_types,
+        #[cfg(test)]
+        invoke_dynamics,
     })
 }
 
@@ -277,6 +311,10 @@ fn find_main_code(bytes: &[u8]) -> Result<MainCode<'_>, String> {
         utf8s,
         #[cfg(test)]
         class_name_indices,
+        #[cfg(test)]
+        name_and_types,
+        #[cfg(test)]
+        invoke_dynamics,
     } = parse_constant_pool(bytes)?;
     let (mut pos, this_class_index, methods) = skip_to_methods(bytes, cp_end)?;
     let _ = this_class_index;
@@ -313,6 +351,10 @@ fn find_main_code(bytes: &[u8]) -> Result<MainCode<'_>, String> {
                     this_class_index,
                     #[cfg(test)]
                     class_name_indices,
+                    #[cfg(test)]
+                    name_and_types,
+                    #[cfg(test)]
+                    invoke_dynamics,
                     code_attr_len_offset: attr_len_offset,
                     code_attr_end: attr_end,
                     code_offset,
@@ -328,6 +370,46 @@ fn find_main_code(bytes: &[u8]) -> Result<MainCode<'_>, String> {
 
 fn main_code_len(bytes: &[u8]) -> Result<usize, String> {
     Ok(find_main_code(bytes)?.code_len)
+}
+
+#[cfg(test)]
+fn parse_bootstrap_arg_counts(
+    bytes: &[u8],
+    cp_end: usize,
+    utf8s: &[Option<&[u8]>],
+) -> Result<Option<Vec<usize>>, String> {
+    let (mut pos, _, methods) = skip_to_methods(bytes, cp_end)?;
+    for _ in 0..methods {
+        skip(bytes, &mut pos, 6)?;
+        skip_attrs(bytes, &mut pos)?;
+    }
+    let class_attrs = usize::from(read_u16(bytes, &mut pos)?);
+    let mut bsm_counts: Option<Vec<usize>> = None;
+    for _ in 0..class_attrs {
+        let name_idx = usize::from(read_u16(bytes, &mut pos)?);
+        let len = usize::try_from(read_u32(bytes, &mut pos)?)
+            .map_err(|_| "class attribute length overflow".to_string())?;
+        let payload = read_slice(bytes, &mut pos, len)?;
+        if utf8s.get(name_idx).copied().flatten() == Some(b"BootstrapMethods") {
+            if bsm_counts.is_some() {
+                return Err("duplicate BootstrapMethods attribute".to_string());
+            }
+            let mut bpos = 0usize;
+            let count = usize::from(read_u16(payload, &mut bpos)?);
+            let mut args = Vec::with_capacity(count);
+            for _ in 0..count {
+                skip(payload, &mut bpos, 2)?; // bootstrap_method_ref
+                let num_args = usize::from(read_u16(payload, &mut bpos)?);
+                skip(payload, &mut bpos, num_args * 2)?;
+                args.push(num_args);
+            }
+            if bpos != payload.len() {
+                return Err("trailing bytes in BootstrapMethods attribute".to_string());
+            }
+            bsm_counts = Some(args);
+        }
+    }
+    Ok(bsm_counts)
 }
 
 struct CodeSubAttr<'a> {

@@ -1,17 +1,20 @@
+use std::borrow::Cow;
+
 use crate::ast::{
-    BinOp, ExprId, ExprKind, ForExpr, ForInit, LocalDecl, PrimitiveType, Stmt, StmtKind,
-    SwitchGroup, Type, UnaryOp, UpdateForm, UpdateOp,
+    BinOp, ExprId, ExprKind, ForExpr, ForInit, JAVA_LANG_OBJECT, JAVA_LANG_STRING, LocalDecl,
+    PrimitiveType, Stmt, StmtKind, SwitchGroup, Type, UnaryOp, UpdateForm, UpdateOp,
 };
 use crate::diagnostic::CompileResult;
 use crate::sema::{
-    BooleanFlow, CompileConstant, Conversion, PrimitiveConstant, ResolvedVar, ValueConversion,
+    BooleanFlow, CompileConstant, Conversion, FrameLocalsId, PrimitiveConstant, ResolvedVar,
+    SwitchDispatch, ValueConversion,
 };
 use crate::span::Span;
 
 use super::super::CodegenError;
 use super::super::instruction::*;
 use super::super::ops::*;
-use super::super::stack::StackTy;
+use super::super::stack::{StackTy, StackValue};
 use super::{
     ContinueTarget, ControlLabels, Gen, invocation_opcode, stack_value, stack_value_or_void,
 };
@@ -372,6 +375,39 @@ impl<'a, 'm> Gen<'a, 'm> {
         Ok(())
     }
 
+    fn emit_int_switch(
+        &mut self,
+        default_label: Label,
+        cases: Vec<(i32, Label)>,
+    ) -> Result<(), CodegenError> {
+        if cases.is_empty() {
+            self.emitter.emit_lookup_switch(default_label, cases)?;
+            return Ok(());
+        }
+        let low = cases[0].0;
+        let high = cases.last().unwrap().0;
+        let span = i64::from(high) - i64::from(low) + 1;
+        let table_bytes = 12i64.saturating_add(span.saturating_mul(4));
+        let lookup_bytes = 8i64.saturating_add((cases.len() as i64).saturating_mul(8));
+        if table_bytes <= lookup_bytes {
+            let mut targets = vec![
+                default_label;
+                usize::try_from(span)
+                    .expect("selected tableswitch span fits usize")
+            ];
+            for (key, label) in cases {
+                let offset = usize::try_from(i64::from(key) - i64::from(low))
+                    .expect("tableswitch offset fits usize");
+                targets[offset] = label;
+            }
+            self.emitter
+                .emit_table_switch(low, high, default_label, targets)?;
+        } else {
+            self.emitter.emit_lookup_switch(default_label, cases)?;
+        }
+        Ok(())
+    }
+
     fn gen_switch(
         &mut self,
         stmt_span: Span,
@@ -385,6 +421,39 @@ impl<'a, 'm> Gen<'a, 'm> {
         self.mark_line(line);
         self.gen_value(selector)
             .map_err(|err| err.into_diagnostic(stmt_span))?;
+
+        if matches!(plan.dispatch, SwitchDispatch::StringEmpty) {
+            let require_non_null = self
+                .lowering
+                .cp
+                .methodref(
+                    "java/util/Objects",
+                    "requireNonNull",
+                    "(Ljava/lang/Object;)Ljava/lang/Object;",
+                )
+                .map_err(|err| CodegenError::from(err).into_diagnostic(stmt_span))?;
+            let object_ref = StackValue::Reference(Cow::Borrowed(JAVA_LANG_OBJECT));
+            self.emitter
+                .emit(Emission::invoke(
+                    INVOKESTATIC,
+                    require_non_null,
+                    None,
+                    vec![object_ref.clone()],
+                    Some(object_ref),
+                ))
+                .and_then(|_| self.emit_op(POP))
+                .map_err(|err| err.into_diagnostic(stmt_span))?;
+
+            self.control_stack
+                .push(ControlLabels::Switch { break_label: None });
+            if let Some(default_idx) = plan.default_group {
+                for inner in &groups[default_idx].stmts {
+                    self.gen_stmt(inner)?;
+                }
+            }
+            self.finish_switch_control(plan.exit_frame);
+            return Ok(());
+        }
 
         let end_label = (plan.default_group.is_none()
             || groups.last().is_some_and(|g| g.stmts.is_empty()))
@@ -409,41 +478,91 @@ impl<'a, 'm> Gen<'a, 'm> {
             |idx| group_labels[idx],
         );
 
-        let cases = &plan.cases;
-        if cases.is_empty() {
-            self.emitter
-                .emit_lookup_switch(default_label, Vec::new())
-                .map_err(|err| err.into_diagnostic(stmt_span))?;
-        } else {
-            let low = cases[0].0;
-            let high = cases.last().unwrap().0;
-            let span = i64::from(high) - i64::from(low) + 1;
-            let table_bytes = 12i64.saturating_add(span.saturating_mul(4));
-            let lookup_bytes = 8i64.saturating_add((cases.len() as i64).saturating_mul(8));
-            if table_bytes <= lookup_bytes {
-                let mut targets = vec![
-                    default_label;
-                    usize::try_from(span)
-                        .expect("selected tableswitch span fits usize")
-                ];
-                for &(key, group_idx) in cases {
-                    let offset = usize::try_from(i64::from(key) - i64::from(low))
-                        .expect("tableswitch offset fits usize");
-                    targets[offset] = group_labels[group_idx];
-                }
-                self.emitter
-                    .emit_table_switch(low, high, default_label, targets)
-                    .map_err(|err| err.into_diagnostic(stmt_span))?;
-            } else {
-                let entries = cases
+        let entry_frame = match &plan.dispatch {
+            SwitchDispatch::Integral { cases, entry_frame } => {
+                let entries: Vec<(i32, Label)> = cases
                     .iter()
                     .map(|&(key, group_idx)| (key, group_labels[group_idx]))
                     .collect();
-                self.emitter
-                    .emit_lookup_switch(default_label, entries)
+                self.emit_int_switch(default_label, entries)
                     .map_err(|err| err.into_diagnostic(stmt_span))?;
+                *entry_frame
             }
-        }
+            SwitchDispatch::String {
+                buckets,
+                entry_frame,
+                tmp_slot,
+                dispatch_frame,
+            } => {
+                let string_ty = Type::string();
+                let string_ref = StackValue::Reference(Cow::Borrowed(JAVA_LANG_STRING));
+                let object_ref = StackValue::Reference(Cow::Borrowed(JAVA_LANG_OBJECT));
+                let hash_code_ref = self
+                    .lowering
+                    .cp
+                    .methodref(JAVA_LANG_STRING, "hashCode", "()I")
+                    .map_err(|err| CodegenError::from(err).into_diagnostic(stmt_span))?;
+                let equals_ref = self
+                    .lowering
+                    .cp
+                    .methodref(JAVA_LANG_STRING, "equals", "(Ljava/lang/Object;)Z")
+                    .map_err(|err| CodegenError::from(err).into_diagnostic(stmt_span))?;
+
+                self.emit_op(DUP)
+                    .and_then(|()| self.emit_store(*tmp_slot, &string_ty))
+                    .and_then(|()| {
+                        self.emitter.emit(Emission::invoke(
+                            INVOKEVIRTUAL,
+                            hash_code_ref,
+                            Some(string_ref.clone()),
+                            Vec::new(),
+                            Some(StackValue::Primitive(StackTy::Int)),
+                        ))?;
+                        Ok(())
+                    })
+                    .map_err(|err| err.into_diagnostic(stmt_span))?;
+
+                let bucket_labels: Vec<Label> =
+                    (0..buckets.len()).map(|_| self.new_label()).collect();
+                let hash_entries: Vec<(i32, Label)> = buckets
+                    .iter()
+                    .zip(&bucket_labels)
+                    .map(|((hash, _), &label)| (*hash, label))
+                    .collect();
+                self.emit_int_switch(default_label, hash_entries)
+                    .map_err(|err| err.into_diagnostic(stmt_span))?;
+
+                for ((_, entries), &bucket_label) in buckets.iter().zip(&bucket_labels) {
+                    self.place_label_with_frame(bucket_label, *dispatch_frame);
+                    for (case_str, group_idx) in entries {
+                        self.emit_load(*tmp_slot, &string_ty)
+                            .and_then(|()| self.emit_string_const(case_str))
+                            .and_then(|()| {
+                                self.emitter.emit(Emission::invoke(
+                                    INVOKEVIRTUAL,
+                                    equals_ref,
+                                    Some(string_ref.clone()),
+                                    vec![object_ref.clone()],
+                                    Some(StackValue::Primitive(StackTy::Int)),
+                                ))?;
+                                Ok(())
+                            })
+                            .and_then(|()| {
+                                self.emit_cond_branch(
+                                    IFNE,
+                                    group_labels[*group_idx],
+                                    *dispatch_frame,
+                                )
+                            })
+                            .map_err(|err| err.into_diagnostic(stmt_span))?;
+                    }
+                    self.emit_goto(default_label)
+                        .map_err(|err| err.into_diagnostic(stmt_span))?;
+                }
+                *entry_frame
+            }
+            SwitchDispatch::StringEmpty => unreachable!("handled above"),
+        };
 
         self.control_stack.push(ControlLabels::Switch {
             break_label: end_label,
@@ -452,28 +571,30 @@ impl<'a, 'm> Gen<'a, 'm> {
             if group.stmts.is_empty() {
                 continue;
             }
-            self.place_label_with_frame(group_labels[idx], plan.entry_frame);
+            self.place_label_with_frame(group_labels[idx], entry_frame);
             self.codegen_reachable = true;
             for inner in &group.stmts {
                 self.gen_stmt(inner)?;
             }
         }
+        self.finish_switch_control(plan.exit_frame);
+        Ok(())
+    }
+
+    fn finish_switch_control(&mut self, exit_frame: Option<FrameLocalsId>) {
         let ControlLabels::Switch {
             break_label: end_label,
         } = self.control_stack.pop().expect("control_stack underflow")
         else {
             unreachable!()
         };
-
         if let Some(el) = end_label {
             self.place_label_with_frame(
                 el,
-                plan.exit_frame
-                    .expect("referenced switch exit label lost its frame"),
+                exit_frame.expect("referenced switch exit label lost its frame"),
             );
             self.codegen_reachable = true;
         }
-        Ok(())
     }
 
     // -------- expression statements and mutations --------
@@ -502,9 +623,11 @@ impl<'a, 'm> Gen<'a, 'm> {
     fn gen_call(&mut self, expr: ExprId, args: &[ExprId]) -> Result<(), CodegenError> {
         let call = self.analysis.call(expr);
         let receiver_stack = if let Some(receiver) = call.receiver() {
-            let field =
-                self.cp
-                    .fieldref(receiver.owner(), receiver.member(), receiver.descriptor())?;
+            let field = self.lowering.cp.fieldref(
+                receiver.owner(),
+                receiver.member(),
+                receiver.descriptor(),
+            )?;
             let sv = stack_value(receiver.ty());
             self.emitter
                 .emit(Emission::field(GETSTATIC, field, sv.clone()))?;
@@ -525,7 +648,7 @@ impl<'a, 'm> Gen<'a, 'm> {
         ) {
             self.gen_converted_value(argument, arg_conv, param_ty)?;
         }
-        let method = self.cp.methodref(
+        let method = self.lowering.cp.methodref(
             invocation.owner(),
             invocation.member(),
             invocation.descriptor(),
@@ -545,7 +668,7 @@ impl<'a, 'm> Gen<'a, 'm> {
         Ok(())
     }
 
-    fn resolve_mutation_target(&self, target: ExprId) -> ResolvedVar {
+    pub(super) fn resolve_mutation_target(&self, target: ExprId) -> ResolvedVar {
         let inner = self.exprs.unwrap_parens(target);
         let span = match &self.exprs[inner] {
             ExprKind::Name(name) | ExprKind::Select { name, .. } => name.span,
@@ -554,7 +677,7 @@ impl<'a, 'm> Gen<'a, 'm> {
         self.info.var_resolution(span)
     }
 
-    fn emit_dup(&mut self, ty: &Type) -> Result<(), CodegenError> {
+    pub(super) fn emit_dup(&mut self, ty: &Type) -> Result<(), CodegenError> {
         self.emit_op(if ty.width() == 2 { DUP2 } else { DUP })
     }
 
@@ -576,14 +699,14 @@ impl<'a, 'm> Gen<'a, 'm> {
         Ok(false)
     }
 
-    fn var_type(&self, var: ResolvedVar) -> &'a Type {
+    pub(super) fn var_type(&self, var: ResolvedVar) -> &'a Type {
         match var {
             ResolvedVar::Local(id) => &self.info.local_by_id(id).ty,
             ResolvedVar::StaticField(fid) => &self.analysis.field(fid).ty,
         }
     }
 
-    fn emit_load_var(&mut self, var: ResolvedVar) -> Result<(), CodegenError> {
+    pub(super) fn emit_load_var(&mut self, var: ResolvedVar) -> Result<(), CodegenError> {
         match var {
             ResolvedVar::Local(id) => {
                 let local = self.info.local_by_id(id);
@@ -593,7 +716,7 @@ impl<'a, 'm> Gen<'a, 'm> {
         }
     }
 
-    fn emit_store_var(&mut self, var: ResolvedVar) -> Result<(), CodegenError> {
+    pub(super) fn emit_store_var(&mut self, var: ResolvedVar) -> Result<(), CodegenError> {
         match var {
             ResolvedVar::Local(id) => {
                 let local = self.info.local_by_id(id);
@@ -628,6 +751,9 @@ impl<'a, 'm> Gen<'a, 'm> {
         value: ExprId,
         keep_value: bool,
     ) -> Result<(), CodegenError> {
+        if self.analysis.is_string_concat(expr) {
+            return self.gen_string_compound_assign(target, value, keep_value);
+        }
         let var = self.resolve_mutation_target(target);
         let target_ty_ref = self.var_type(var);
         let target_ty = target_ty_ref.primitive();
@@ -934,6 +1060,9 @@ impl<'a, 'm> Gen<'a, 'm> {
         left: ExprId,
         right: ExprId,
     ) -> Result<(), CodegenError> {
+        if self.analysis.is_string_concat(expr) {
+            return self.gen_string_concat(expr);
+        }
         let facts = self.analysis.binary(expr);
         let p = facts.promoted_type();
 

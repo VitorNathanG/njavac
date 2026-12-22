@@ -223,14 +223,18 @@ impl Drop for ObserveWorker {
     }
 }
 
-/// JVM launch arguments for invoking the observer (`-Xverify:all` plus either
-/// `-cp <dir> Observe` for a precompiled directory or `<file>` for a source file).
+/// JVM launch arguments for invoking the observer (`-Xverify:all` and
+/// `-XX:-ShowCodeDetailsInExceptionMessages`, plus either `-cp <dir> Observe`
+/// for a precompiled directory or `<file>` for a source file).
 pub fn worker_args(worker_path: &Path) -> Vec<OsString> {
     build_worker_args(worker_path, worker_path.is_dir(), None)
 }
 
 fn build_worker_args(worker_path: &Path, is_dir: bool, timeout_ms: Option<u64>) -> Vec<OsString> {
-    let mut args = vec![OsString::from("-Xverify:all")];
+    let mut args = vec![
+        OsString::from("-Xverify:all"),
+        OsString::from("-XX:-ShowCodeDetailsInExceptionMessages"),
+    ];
     if is_dir {
         args.push(OsString::from("-cp"));
         args.push(worker_path.as_os_str().to_os_string());
@@ -599,12 +603,17 @@ mod tests {
         };
         assert_eq!(
             strings(build_worker_args(src, false, None)),
-            vec!["-Xverify:all", "/opt/njavac/tools/Observe.java"]
+            vec![
+                "-Xverify:all",
+                "-XX:-ShowCodeDetailsInExceptionMessages",
+                "/opt/njavac/tools/Observe.java"
+            ]
         );
         assert_eq!(
             strings(build_worker_args(src, false, Some(400))),
             vec![
                 "-Xverify:all",
+                "-XX:-ShowCodeDetailsInExceptionMessages",
                 "/opt/njavac/tools/Observe.java",
                 "--timeout-ms",
                 "400"
@@ -612,12 +621,19 @@ mod tests {
         );
         assert_eq!(
             strings(build_worker_args(dir, true, None)),
-            vec!["-Xverify:all", "-cp", "/opt/njavac/tools", "Observe"]
+            vec![
+                "-Xverify:all",
+                "-XX:-ShowCodeDetailsInExceptionMessages",
+                "-cp",
+                "/opt/njavac/tools",
+                "Observe"
+            ]
         );
         assert_eq!(
             strings(build_worker_args(dir, true, Some(400))),
             vec![
                 "-Xverify:all",
+                "-XX:-ShowCodeDetailsInExceptionMessages",
                 "-cp",
                 "/opt/njavac/tools",
                 "Observe",
@@ -636,6 +652,7 @@ mod tests {
             strings(worker_args(&temp_dir)),
             vec![
                 "-Xverify:all".to_string(),
+                "-XX:-ShowCodeDetailsInExceptionMessages".to_string(),
                 "-cp".to_string(),
                 temp_dir.to_string_lossy().into_owned(),
                 "Observe".to_string()
@@ -645,6 +662,7 @@ mod tests {
             strings(worker_args(&temp_file)),
             vec![
                 "-Xverify:all".to_string(),
+                "-XX:-ShowCodeDetailsInExceptionMessages".to_string(),
                 temp_file.to_string_lossy().into_owned()
             ]
         );

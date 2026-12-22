@@ -6,6 +6,13 @@ use super::buffer::ByteBuf;
 use super::error::ClassfileError;
 use super::modified_utf8;
 
+/// JVMS 25 §5.4.3.5 `CONSTANT_MethodHandle` reference kind.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(u8)]
+pub enum ReferenceKind {
+    InvokeStatic = 6,
+}
+
 /// A non-UTF8 constant-pool entry whose child references are already resolved
 /// 1-based pool indices.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -32,6 +39,10 @@ enum FixedEntry {
     Fieldref(u16, u16),
     /// `CONSTANT_Methodref`: indices of owner `CONSTANT_Class` and `CONSTANT_NameAndType`.
     Methodref(u16, u16),
+    /// `CONSTANT_MethodHandle`: reference kind and target `CONSTANT_Methodref`.
+    MethodHandle(ReferenceKind, u16),
+    /// `CONSTANT_InvokeDynamic`: `BootstrapMethods` attribute index and `CONSTANT_NameAndType`.
+    InvokeDynamic(u16, u16),
 }
 
 impl FixedEntry {
@@ -187,6 +198,37 @@ impl ConstantPool {
         self.intern_fixed(FixedEntry::Methodref(class, nat))
     }
 
+    pub fn method_handle(
+        &mut self,
+        kind: ReferenceKind,
+        owner: &str,
+        name: &str,
+        desc: &str,
+    ) -> Result<u16, ClassfileError> {
+        let target = self.methodref(owner, name, desc)?;
+        self.intern_fixed(FixedEntry::MethodHandle(kind, target))
+    }
+
+    pub fn invoke_dynamic(
+        &mut self,
+        bootstrap_method_attr_index: u16,
+        name: &str,
+        desc: &str,
+    ) -> Result<u16, ClassfileError> {
+        let nat = self.name_and_type(name, desc)?;
+        self.intern_fixed(FixedEntry::InvokeDynamic(bootstrap_method_attr_index, nat))
+    }
+
+    pub(super) fn max_invoke_dynamic_bsm_index(&self) -> Option<u16> {
+        self.entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Fixed(FixedEntry::InvokeDynamic(bsm_idx, _)) => Some(*bsm_idx),
+                _ => None,
+            })
+            .max()
+    }
+
     pub(super) fn serialize(&self, buf: &mut ByteBuf) {
         buf.u16(self.count());
         for entry in &self.entries {
@@ -236,6 +278,16 @@ impl ConstantPool {
                     buf.u16(*name);
                     buf.u16(*desc);
                 }
+                Entry::Fixed(FixedEntry::MethodHandle(kind, reference)) => {
+                    buf.u8(15);
+                    buf.u8(*kind as u8);
+                    buf.u16(*reference);
+                }
+                Entry::Fixed(FixedEntry::InvokeDynamic(bsm_attr_index, nat)) => {
+                    buf.u8(18);
+                    buf.u16(*bsm_attr_index);
+                    buf.u16(*nat);
+                }
             }
         }
     }
@@ -263,6 +315,8 @@ mod tests {
         Fieldref(u16, u16),
         Methodref(u16, u16),
         NameAndType(u16, u16),
+        MethodHandle(u8, u16),
+        InvokeDynamic(u16, u16),
     }
 
     pub(crate) struct DecodedPool {
@@ -299,6 +353,8 @@ mod tests {
                     9 => (DecodedEntry::Fieldref(c.u16(), c.u16()), 1),
                     10 => (DecodedEntry::Methodref(c.u16(), c.u16()), 1),
                     12 => (DecodedEntry::NameAndType(c.u16(), c.u16()), 1),
+                    15 => (DecodedEntry::MethodHandle(c.u8(), c.u16()), 1),
+                    18 => (DecodedEntry::InvokeDynamic(c.u16(), c.u16()), 1),
                     other => panic!("unexpected constant-pool tag {other}"),
                 };
                 entries.insert(u16::try_from(idx).expect("pool slot fits u16"), entry);
@@ -707,5 +763,111 @@ mod tests {
             panic!("expected Utf8 at exact_slot");
         };
         assert_eq!(raw.len(), 65_535);
+    }
+
+    #[test]
+    fn method_handle_and_invoke_dynamic_wire_bytes_dedup_and_max_bsm_index() {
+        let mut cp = ConstantPool::new();
+        assert_eq!(cp.max_invoke_dynamic_bsm_index(), None);
+
+        let handle = cp
+            .method_handle(
+                ReferenceKind::InvokeStatic,
+                "java/lang/invoke/StringConcatFactory",
+                "makeConcatWithConstants",
+                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;",
+            )
+            .unwrap();
+        let target_mref = cp
+            .methodref(
+                "java/lang/invoke/StringConcatFactory",
+                "makeConcatWithConstants",
+                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;",
+            )
+            .unwrap();
+        assert!(target_mref < handle);
+
+        let indy0 = cp
+            .invoke_dynamic(0, "makeConcatWithConstants", "(I)Ljava/lang/String;")
+            .unwrap();
+        let indy2 = cp
+            .invoke_dynamic(2, "makeConcatWithConstants", "(I)Ljava/lang/String;")
+            .unwrap();
+        let indy1 = cp
+            .invoke_dynamic(1, "makeConcatWithConstants", "(J)Ljava/lang/String;")
+            .unwrap();
+        assert_ne!(indy0, indy2);
+        assert_ne!(indy2, indy1);
+        assert_eq!(cp.max_invoke_dynamic_bsm_index(), Some(2));
+
+        // Deduplication preserves existing indices and count.
+        let count_before_dups = cp.count();
+        assert_eq!(
+            cp.method_handle(
+                ReferenceKind::InvokeStatic,
+                "java/lang/invoke/StringConcatFactory",
+                "makeConcatWithConstants",
+                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;",
+            )
+            .unwrap(),
+            handle
+        );
+        assert_eq!(
+            cp.invoke_dynamic(0, "makeConcatWithConstants", "(I)Ljava/lang/String;")
+                .unwrap(),
+            indy0
+        );
+        assert_eq!(cp.count(), count_before_dups);
+
+        let mut buf = ByteBuf::with_capacity(512);
+        cp.serialize(&mut buf);
+        let raw = buf.as_slice();
+        // Verify exact raw wire bytes for tag 15 (REF_invokeStatic=6) and tag 18.
+        let handle_tail = [15u8, 6, (target_mref >> 8) as u8, target_mref as u8];
+        assert!(raw.windows(handle_tail.len()).any(|w| w == handle_tail));
+
+        let mut cursor = Cursor::new(raw);
+        let pool = DecodedPool::parse(&mut cursor);
+        assert_eq!(cursor.pos, raw.len());
+        assert_eq!(
+            *pool.get(handle),
+            DecodedEntry::MethodHandle(6, target_mref)
+        );
+        let DecodedEntry::InvokeDynamic(bsm0, nat0) = *pool.get(indy0) else {
+            panic!("expected InvokeDynamic at slot {indy0}");
+        };
+        let indy0_tail = [18u8, 0, 0, (nat0 >> 8) as u8, nat0 as u8];
+        assert!(raw.windows(indy0_tail.len()).any(|w| w == indy0_tail));
+        let DecodedEntry::InvokeDynamic(bsm2, nat2) = *pool.get(indy2) else {
+            panic!("expected InvokeDynamic at slot {indy2}");
+        };
+        assert_eq!(bsm0, 0);
+        assert_eq!(bsm2, 2);
+        assert_eq!(nat0, nat2);
+        let DecodedEntry::NameAndType(name_slot, desc_slot) = *pool.get(nat0) else {
+            panic!("expected NameAndType at slot {nat0}");
+        };
+        assert_eq!(pool.utf8(name_slot), "makeConcatWithConstants");
+        assert_eq!(pool.utf8(desc_slot), "(I)Ljava/lang/String;");
+
+        // Full-pool overflow rejects new MethodHandle / InvokeDynamic while allowing duplicates.
+        let mut n = 0i32;
+        while cp.count() < u16::MAX {
+            cp.integer(n).unwrap();
+            n += 1;
+        }
+        assert_eq!(
+            cp.invoke_dynamic(0, "makeConcatWithConstants", "(I)Ljava/lang/String;"),
+            Ok(indy0)
+        );
+        assert_eq!(
+            cp.invoke_dynamic(1, "makeConcatWithConstants", "(I)Ljava/lang/String;"),
+            Err(ClassfileError::ConstantPoolOverflow)
+        );
+        assert_eq!(
+            cp.method_handle(ReferenceKind::InvokeStatic, "A", "b", "()V"),
+            Err(ClassfileError::ConstantPoolOverflow)
+        );
+        assert_eq!(cp.count(), u16::MAX);
     }
 }

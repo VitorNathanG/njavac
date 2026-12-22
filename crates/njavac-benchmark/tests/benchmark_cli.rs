@@ -116,7 +116,7 @@ fn fake_java_observer_capturing(
         directory,
         name,
         &format!(
-            "if [ \"$1\" != \"-Xverify:all\" ] || [ \"$2\" != {} ]; then exit 99; fi\nprintf '{ready}'\n{io_body}",
+            "if [ \"$#\" -ne 3 ] || [ \"$1\" != \"-Xverify:all\" ] || [ \"$2\" != \"-XX:-ShowCodeDetailsInExceptionMessages\" ] || [ \"$3\" != {} ]; then exit 99; fi\nprintf '{ready}'\n{io_body}",
             quote(&canonical_observer)
         ),
     )
@@ -502,7 +502,7 @@ fn observer_path_honors_njavac_observer_env_and_single_component_cwd_file() {
         &directory,
         "fake-java-dir",
         &format!(
-            "if [ \"$1\" != \"-Xverify:all\" ] || [ \"$2\" != \"-cp\" ] || [ \"$3\" != {} ] || [ \"$4\" != \"Observe\" ]; then exit 99; fi\nprintf '{ready}'\ndd bs=1 count=1 >/dev/null 2>&1\nprintf '{pair}'\ncat >/dev/null",
+            "if [ \"$#\" -ne 5 ] || [ \"$1\" != \"-Xverify:all\" ] || [ \"$2\" != \"-XX:-ShowCodeDetailsInExceptionMessages\" ] || [ \"$3\" != \"-cp\" ] || [ \"$4\" != {} ] || [ \"$5\" != \"Observe\" ]; then exit 99; fi\nprintf '{ready}'\ndd bs=1 count=1 >/dev/null 2>&1\nprintf '{pair}'\ncat >/dev/null",
             quote(&canonical_dir)
         ),
     );

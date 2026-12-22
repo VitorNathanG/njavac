@@ -16,11 +16,14 @@
 
 mod analyzer;
 mod constants;
+mod schubfach;
 
-pub(crate) use constants::{BooleanFlow, CompileConstant, PrimitiveConstant};
+pub(crate) use constants::{
+    BooleanFlow, CompileConstant, PrimitiveConstant, compile_constant_to_utf16,
+};
 use constants::{
-    ConstantFact, fold_binary, fold_cast, fold_compare, fold_conditional, fold_logical, fold_paren,
-    fold_unary,
+    ConcatFact, ConstantFact, fold_binary, fold_cast, fold_compare, fold_conditional, fold_logical,
+    fold_paren, fold_unary,
 };
 
 use std::borrow::Cow;
@@ -32,6 +35,7 @@ use crate::ast::{
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::fxhash::{FxHashMap, FxHashSet};
+use crate::java_string::JavaString;
 use crate::span::Span;
 
 /// Stable identity of one local declaration within a method or `<clinit>`.
@@ -290,6 +294,7 @@ enum ExpressionAttribution {
     Operand(Conversion),
     Assign(ValueConversion),
     Binary(BinaryExpressionFacts),
+    StringConcat,
     RefCompare,
     Compound(CompoundAssignmentFacts),
     Conditional(ConditionalFacts),
@@ -302,6 +307,7 @@ enum DirectAttribution {
     Operand(Conversion),
     Assign(ValueConversion),
     Binary(BinaryExpressionFacts),
+    StringConcat,
     RefCompare,
     Compound(CompoundAssignmentFacts),
     Conditional(ConditionalFacts),
@@ -379,6 +385,7 @@ impl ExprFacts {
             DirectAttribution::Operand(conversion) => ExpressionAttribution::Operand(conversion),
             DirectAttribution::Assign(conversion) => ExpressionAttribution::Assign(conversion),
             DirectAttribution::Binary(facts) => ExpressionAttribution::Binary(facts),
+            DirectAttribution::StringConcat => ExpressionAttribution::StringConcat,
             DirectAttribution::RefCompare => ExpressionAttribution::RefCompare,
             DirectAttribution::Compound(facts) => ExpressionAttribution::Compound(facts),
             DirectAttribution::Conditional(facts) => ExpressionAttribution::Conditional(facts),
@@ -509,6 +516,13 @@ impl ExprFacts {
             ExpressionAttribution::Binary(facts) => facts,
             _ => panic!("expression {expr:?} has no attributed binary operands"),
         }
+    }
+
+    fn is_string_concat(&self, expr: ExprId) -> bool {
+        matches!(
+            self.expression_attribution(expr),
+            ExpressionAttribution::StringConcat
+        )
     }
 
     fn is_ref_compare(&self, expr: ExprId) -> bool {
@@ -658,17 +672,44 @@ pub(crate) enum StmtFrames {
     Switch(SwitchPlanId),
 }
 
+/// Dispatch shape for one reachable `switch` statement.
+pub(crate) enum SwitchDispatch {
+    /// Integral `switch` with sorted unique `(key, group_index)` pairs in
+    /// strictly ascending `i32` order and the `after_selector` entry frame.
+    Integral {
+        cases: Vec<(i32, usize)>,
+        entry_frame: FrameLocalsId,
+    },
+    /// Empty or `default`-only `String` `switch`: performs an O(1) null check
+    /// without allocating a temporary slot or dispatch frames.
+    StringEmpty,
+    /// Non-empty `String` `switch` grouped by ascending signed `i32` UTF-16
+    /// `hashCode`, with deterministic source-ordered collision buckets,
+    /// `entry_frame`, and scoped temporary `String` slot + `dispatch_frame`.
+    String {
+        buckets: Vec<(i32, Vec<(JavaString, usize)>)>,
+        entry_frame: FrameLocalsId,
+        tmp_slot: u16,
+        dispatch_frame: FrameLocalsId,
+    },
+}
+
 /// Resolved switch dispatch table and verifier-local frames for one reachable `switch`.
 pub(crate) struct SwitchPlan {
-    /// Sorted unique `(key, group_index)` pairs in strictly ascending `i32` order.
-    pub(crate) cases: Vec<(i32, usize)>,
+    pub(crate) dispatch: SwitchDispatch,
     /// Index of the `SwitchGroup` carrying `default:`, if present.
     pub(crate) default_group: Option<usize>,
-    /// Verifier locals at entry to any switch group (equals `after_selector` frame).
-    pub(crate) entry_frame: FrameLocalsId,
     /// Verifier locals at `end_label` when a switch dispatch, trailing empty group,
     /// or emitted `break` targets the end of the switch.
     pub(crate) exit_frame: Option<FrameLocalsId>,
+}
+
+/// Java `String.hashCode()` over UTF-16 code units.
+pub(super) fn java_string_hash(value: &JavaString) -> i32 {
+    value
+        .units()
+        .iter()
+        .fold(0i32, |h, &u| h.wrapping_mul(31).wrapping_add(i32::from(u)))
 }
 
 /// Analysis result for one method or `<clinit>`: ordered locals, variable
@@ -1649,6 +1690,94 @@ fn resolve_constant_values(
     }
 
     impl Resolver<'_> {
+        fn eval_binary_chain(
+            &mut self,
+            root: ExprId,
+            current_order: MemberOrder,
+        ) -> Option<(Type, ConstantFact)> {
+            enum Work {
+                Eval(ExprId),
+                FinishParen,
+                EvalRight { op: BinOp, right: ExprId },
+                CombineBinary(BinOp),
+            }
+
+            let mut work = vec![Work::Eval(root)];
+            let mut values: Vec<(Type, ConcatFact)> = Vec::new();
+
+            while let Some(step) = work.pop() {
+                match step {
+                    Work::Eval(expr) => match &self.exprs[expr] {
+                        ExprKind::Paren(inner) => {
+                            work.push(Work::FinishParen);
+                            work.push(Work::Eval(*inner));
+                        }
+                        ExprKind::Binary { op, left, right } => {
+                            work.push(Work::EvalRight {
+                                op: *op,
+                                right: *right,
+                            });
+                            work.push(Work::Eval(*left));
+                        }
+                        _ => {
+                            let (ty, fact) = self.eval_expr(expr, current_order)?;
+                            values.push((ty, ConcatFact::Fact(fact)));
+                        }
+                    },
+                    Work::FinishParen => {
+                        let (ty, val) = values.pop().expect("missing parenthesized operand");
+                        values.push((ty, val.fold_paren()));
+                    }
+                    Work::EvalRight { op, right } => {
+                        work.push(Work::CombineBinary(op));
+                        work.push(Work::Eval(right));
+                    }
+                    Work::CombineBinary(op) => {
+                        // Both operands are already evaluated unconditionally so cycles poison.
+                        let (rt_ty, rf) = values.pop().expect("missing right binary operand");
+                        let (lt_ty, lf) = values.pop().expect("missing left binary operand");
+                        if op == BinOp::Add && (lt_ty.is_string() || rt_ty.is_string()) {
+                            values.push((Type::string(), ConcatFact::combine(lf, rf)));
+                        } else {
+                            let (lt, rt) = (lt_ty.as_primitive()?, rt_ty.as_primitive()?);
+                            let (ConcatFact::Fact(lf), ConcatFact::Fact(rf)) = (lf, rf) else {
+                                unreachable!("primitive operand cannot be pending string")
+                            };
+                            let out_prim = if matches!(op, BinOp::And | BinOp::Or | BinOp::Xor)
+                                && lt == PrimitiveType::Boolean
+                                && rt == PrimitiveType::Boolean
+                            {
+                                PrimitiveType::Boolean
+                            } else if op.is_shift() {
+                                if !lt.is_integral() || !rt.is_integral() {
+                                    return None;
+                                }
+                                unary_promote(lt)
+                            } else if matches!(op, BinOp::And | BinOp::Or | BinOp::Xor) {
+                                if !lt.is_integral() || !rt.is_integral() {
+                                    return None;
+                                }
+                                binary_promote(lt, rt)
+                            } else {
+                                if !lt.is_numeric() || !rt.is_numeric() {
+                                    return None;
+                                }
+                                binary_promote(lt, rt)
+                            };
+                            values.push((
+                                out_prim.into(),
+                                ConcatFact::Fact(fold_binary(op, &lf, &rf)),
+                            ));
+                        }
+                    }
+                }
+            }
+
+            debug_assert_eq!(values.len(), 1);
+            let (ty, val) = values.pop().expect("missing binary root");
+            Some((ty, val.into_fact()))
+        }
+
         fn resolve_field(&mut self, id: FieldId) -> Option<CompileConstant> {
             match &self.states[id.0] {
                 ConstResolveState::Resolved(val) => return val.clone(),
@@ -1723,9 +1852,7 @@ fn resolve_constant_values(
                 ExprKind::NullLit => Some((Type::Null, NonConstant)),
                 ExprKind::CharLit(v) => Some((
                     PrimitiveType::Char.into(),
-                    Value(CompileConstant::Primitive(PrimitiveConstant::Int(
-                        *v as i32,
-                    ))),
+                    Value(CompileConstant::Primitive(PrimitiveConstant::Char(*v))),
                 )),
                 ExprKind::StringLit(s) => {
                     Some((Type::string(), Value(CompileConstant::String(s.clone()))))
@@ -1794,33 +1921,7 @@ fn resolve_constant_values(
                     }
                     Some((target.into(), fold_cast(Some(target), &inner_fact)))
                 }
-                ExprKind::Binary { op, left, right } => {
-                    let (lt_ty, lf) = self.eval_expr(*left, current_order)?;
-                    let (rt_ty, rf) = self.eval_expr(*right, current_order)?;
-                    let (lt, rt) = (lt_ty.as_primitive()?, rt_ty.as_primitive()?);
-                    let out_prim = if matches!(op, BinOp::And | BinOp::Or | BinOp::Xor)
-                        && lt == PrimitiveType::Boolean
-                        && rt == PrimitiveType::Boolean
-                    {
-                        PrimitiveType::Boolean
-                    } else if op.is_shift() {
-                        if !lt.is_integral() || !rt.is_integral() {
-                            return None;
-                        }
-                        unary_promote(lt)
-                    } else if matches!(op, BinOp::And | BinOp::Or | BinOp::Xor) {
-                        if !lt.is_integral() || !rt.is_integral() {
-                            return None;
-                        }
-                        binary_promote(lt, rt)
-                    } else {
-                        if !lt.is_numeric() || !rt.is_numeric() {
-                            return None;
-                        }
-                        binary_promote(lt, rt)
-                    };
-                    Some((out_prim.into(), fold_binary(*op, &lf, &rf)))
-                }
+                ExprKind::Binary { .. } => self.eval_binary_chain(expr, current_order),
                 ExprKind::Compare { op, left, right } => {
                     let (lt, lf) = self.eval_expr(*left, current_order)?;
                     let (rt, rf) = self.eval_expr(*right, current_order)?;
@@ -1941,6 +2042,10 @@ impl Analysis {
 
     pub(crate) fn binary(&self, expr: ExprId) -> BinaryExpressionFacts {
         self.expr_facts.binary(expr)
+    }
+
+    pub(crate) fn is_string_concat(&self, expr: ExprId) -> bool {
+        self.expr_facts.is_string_concat(expr)
     }
 
     pub(crate) fn is_ref_compare(&self, expr: ExprId) -> bool {
@@ -2069,7 +2174,7 @@ fn is_implicit_constant_narrowing(
     ) {
         return false;
     }
-    let Some(PrimitiveConstant::Int(value)) = constant else {
+    let Some(value) = constant.and_then(PrimitiveConstant::as_int_value) else {
         return false;
     };
     matches!(
@@ -3150,6 +3255,115 @@ mod tests {
                 "unexpected snapshot count for `{body}`"
             );
         }
+
+        // Empty and default-only String switches without break allocate zero extra snapshots.
+        for body in [
+            "String s = \"a\"; switch (s) {}",
+            "String s = \"a\"; switch (s) { default: }",
+            "String s = \"a\"; switch (s) { default: System.out.println(1); }",
+        ] {
+            let (unit, analysis) = analyze_main(body);
+            let sw_stmt = main_body(&unit)
+                .iter()
+                .find(|s| matches!(s.kind, StmtKind::Switch { .. }))
+                .expect("expected switch statement");
+            let plan = analysis.methods[0].switch_plan(sw_stmt.span);
+            assert!(
+                matches!(plan.dispatch, super::SwitchDispatch::StringEmpty),
+                "expected StringEmpty dispatch for `{body}`"
+            );
+            assert!(
+                plan.exit_frame.is_none(),
+                "unexpected exit_frame for `{body}`"
+            );
+            assert_eq!(
+                analysis.methods[0].frame_locals_table().len(),
+                1,
+                "unexpected snapshot count for `{body}`"
+            );
+        }
+    }
+
+    #[test]
+    fn constant_string_concat_chains_preserve_order_and_drop_intermediates() {
+        use super::{CompileConstant, ConstantFact};
+        use crate::java_string::JavaString;
+
+        let mut long_terms = Vec::with_capacity(2_000);
+        long_terms.push("\"H\"");
+        long_terms.extend(std::iter::repeat_n("\"a\"", 1_998));
+        long_terms.push("\"T\"");
+        let terms = long_terms.join(" + ");
+        let long_src = format!(
+            "public class Main {{ \
+                static final String S = {terms}; \
+                static final String R = \"a\" + (\"b\" + \"c\"); \
+                static final String B = (\"a\" + \"b\") + (\"c\" + \"d\"); \
+                static final String U = (\"a\" + \"b\") + (\"c\" + \"d\" + \"e\"); \
+                public static void main(String[] args) {{ \
+                    String r = {terms}; \
+                    String t1 = \"a\" + (\"b\" + \"c\"); \
+                    String t2 = (\"a\" + \"b\") + (\"c\" + \"d\"); \
+                    String t3 = (\"a\" + \"b\") + (\"c\" + \"d\" + \"e\"); \
+                    String d = args + (\"x\" + \"y\"); \
+                    System.out.println(r); \
+                    System.out.println(t1); \
+                    System.out.println(t2); \
+                    System.out.println(t3); \
+                    System.out.println(d); \
+                }} \
+            }}"
+        );
+        let tokens = crate::lexer::lex(&long_src).unwrap();
+        let unit = crate::parser::parse(tokens).unwrap();
+        let analysis = analyze(&unit, "Main.java").unwrap();
+        let expected_long = format!("H{}T", "a".repeat(1_998));
+        assert_eq!(
+            analysis.fields[0].constant_value,
+            Some(CompileConstant::String(JavaString::from(
+                expected_long.as_str()
+            )))
+        );
+        assert_eq!(
+            analysis.fields[1].constant_value,
+            Some(CompileConstant::String(JavaString::from("abc")))
+        );
+        assert_eq!(
+            analysis.fields[2].constant_value,
+            Some(CompileConstant::String(JavaString::from("abcd")))
+        );
+        assert_eq!(
+            analysis.fields[3].constant_value,
+            Some(CompileConstant::String(JavaString::from("abcde")))
+        );
+        let mut retained: Vec<String> = analysis
+            .expr_facts
+            .constants
+            .iter()
+            .filter_map(|c| match c {
+                Some(ConstantFact::Value(CompileConstant::String(s))) if s.units().len() > 1 => {
+                    Some(String::from_utf16(s.units()).unwrap())
+                }
+                _ => None,
+            })
+            .collect();
+        retained.sort();
+        let mut expected_retained = vec![
+            expected_long.clone(),
+            expected_long,
+            "abc".to_string(),
+            "abc".to_string(),
+            "abcd".to_string(),
+            "abcd".to_string(),
+            "abcde".to_string(),
+            "abcde".to_string(),
+            "xy".to_string(),
+        ];
+        expected_retained.sort();
+        assert_eq!(
+            retained, expected_retained,
+            "only maximal constant chain roots and runtime-RHS boundary subtrees should retain folded JavaString constants"
+        );
     }
 
     #[test]
@@ -3384,7 +3598,10 @@ mod tests {
         let if_stmt = &stmts[2];
         let plan = info.switch_plan(switch_stmt.span);
         assert_eq!(plan.exit_frame, None);
-        assert_eq!(info.exit_frame(if_stmt.span), plan.entry_frame);
+        let super::SwitchDispatch::Integral { entry_frame, .. } = plan.dispatch else {
+            panic!("expected integral switch dispatch");
+        };
+        assert_eq!(info.exit_frame(if_stmt.span), entry_frame);
         assert_eq!(info.frame_locals_table().len(), 2);
 
         // Missing default, trailing empty group, and emitted break all materialize switch exit_frame.

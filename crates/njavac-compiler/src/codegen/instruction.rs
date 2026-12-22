@@ -142,6 +142,7 @@ pub(super) const PUTSTATIC: u8 = 0xb3;
 pub(super) const INVOKEVIRTUAL: u8 = 0xb6;
 pub(super) const INVOKESPECIAL: u8 = 0xb7;
 pub(super) const INVOKESTATIC: u8 = 0xb8;
+pub(super) const INVOKEDYNAMIC: u8 = 0xba;
 pub(super) const IRETURN: u8 = 0xac;
 pub(super) const LRETURN: u8 = 0xad;
 pub(super) const FRETURN: u8 = 0xae;
@@ -205,6 +206,7 @@ pub(super) enum Instruction {
     WideIinc { slot: u16, delta: i16 },
     Field { opcode: u8, index: u16 },
     Invoke { opcode: u8, index: u16 },
+    InvokeDynamic { index: u16 },
     Branch { opcode: u8, target: Label },
     TableSwitch(TableSwitchId),
     LookupSwitch(LookupSwitchId),
@@ -343,6 +345,31 @@ impl Emission {
         }
     }
 
+    pub(super) fn invoke_dynamic(
+        index: u16,
+        parameters: Vec<StackValue>,
+        result: StackValue,
+    ) -> Self {
+        assert!(
+            parameters
+                .iter()
+                .all(|value| !matches!(value, StackValue::UninitializedThis | StackValue::Null)),
+            "invokedynamic parameter cannot be uninitialized this or null"
+        );
+        assert!(
+            !matches!(result, StackValue::UninitializedThis | StackValue::Null),
+            "invokedynamic result cannot be uninitialized this or null"
+        );
+        Emission {
+            instruction: Instruction::InvokeDynamic { index },
+            transfer: EmissionTransfer::Invoke {
+                receiver: None,
+                parameters,
+                result: Some(result),
+            },
+        }
+    }
+
     pub(super) fn into_parts(self) -> (Instruction, EmissionTransfer) {
         (self.instruction, self.transfer)
     }
@@ -421,6 +448,7 @@ impl Instruction {
             Instruction::Invoke { opcode, .. } => {
                 matches!(opcode, INVOKEVIRTUAL | INVOKESPECIAL | INVOKESTATIC)
             }
+            Instruction::InvokeDynamic { .. } => true,
             Instruction::Branch { opcode, .. } => opcode == GOTO || is_cond_branch_opcode(opcode),
             Instruction::TableSwitch(_) | Instruction::LookupSwitch(_) => false,
         };
@@ -440,6 +468,7 @@ impl Instruction {
             Instruction::Iinc { .. } | Instruction::WideIinc { .. } => Some(StackEffect::None),
             Instruction::Field { .. }
             | Instruction::Invoke { .. }
+            | Instruction::InvokeDynamic { .. }
             | Instruction::TableSwitch(_)
             | Instruction::LookupSwitch(_) => None,
             Instruction::Branch { opcode, .. } if (IF_ICMPEQ..=IF_ICMPLE).contains(&opcode) => {

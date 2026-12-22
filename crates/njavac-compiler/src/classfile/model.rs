@@ -1,4 +1,5 @@
 use super::error::AttributeKind;
+use super::pool::ReferenceKind;
 use crate::java_string::JavaString;
 
 /// A `verification_type_info` in a StackMapTable frame: the verifier's view of
@@ -54,6 +55,22 @@ pub enum ConstantValueEntry {
     String(JavaString),
 }
 
+/// Static bootstrap argument in a JVMS 25 §4.7.23 `BootstrapMethods` entry.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum BootstrapArg {
+    String(JavaString),
+}
+
+/// One deduplicable entry in a class's JVMS 25 §4.7.23 `BootstrapMethods` attribute.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct BootstrapMethod {
+    pub kind: ReferenceKind,
+    pub owner: String,
+    pub name: String,
+    pub descriptor: String,
+    pub arguments: Vec<BootstrapArg>,
+}
+
 /// One owned class-file attribute. Vector order is serialization order.
 pub enum Attribute {
     ConstantValue(ConstantValueEntry),
@@ -61,6 +78,7 @@ pub enum Attribute {
     LineNumberTable(Vec<(u16, u16)>),
     StackMapTable(StackMapTable),
     SourceFile(String),
+    BootstrapMethods(Vec<BootstrapMethod>),
 }
 
 impl Attribute {
@@ -71,6 +89,7 @@ impl Attribute {
             Self::LineNumberTable(_) => AttributeKind::LineNumberTable,
             Self::StackMapTable(_) => AttributeKind::StackMapTable,
             Self::SourceFile(_) => AttributeKind::SourceFile,
+            Self::BootstrapMethods(_) => AttributeKind::BootstrapMethods,
         }
     }
 }

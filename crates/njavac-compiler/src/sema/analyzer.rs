@@ -3,18 +3,20 @@ mod attribution;
 use std::collections::BTreeMap;
 
 use crate::ast::{
-    ClassMember, CompilationUnit, ExprArena, ExprId, ExprKind, ForInit, LocalDecl, MethodBody,
-    MethodDecl, Name, PrimitiveType, Stmt, StmtKind, SwitchLabel, Type,
+    ClassMember, CompilationUnit, ExprArena, ExprId, ExprKind, ForInit, JAVA_LANG_STRING,
+    LocalDecl, MethodBody, MethodDecl, Name, PrimitiveType, Stmt, StmtKind, SwitchLabel, Type,
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
-use crate::fxhash::FxHashMap;
+use crate::fxhash::{FxHashMap, FxHashSet};
+use crate::java_string::JavaString;
 use crate::span::Span;
 
 use super::constants::{BooleanFlow, CompileConstant, PrimitiveConstant};
 use super::{
     ClassContext, ExprFacts, FieldId, Finality, FrameLocal, FrameLocalsId, LocalId, LocalInfo,
-    LoopFrames, MemberOrder, MethodHeader, MethodInfo, ResolvedVar, StmtFrames, SwitchPlan,
-    SwitchPlanId, ValueConversion, fits_integral_target, resolve_type,
+    LoopFrames, MemberOrder, MethodHeader, MethodInfo, ResolvedVar, StmtFrames, SwitchDispatch,
+    SwitchPlan, SwitchPlanId, ValueConversion, fits_integral_target, java_string_hash,
+    resolve_type,
 };
 
 /// Dense active-scope index for DA/DU tracking. Indices `0..blank_final_count`
@@ -505,6 +507,16 @@ fn frame_local(ty: &Type) -> FrameLocal {
                 .expect("reference type has no verifier name"),
         ),
     }
+}
+
+fn frame_locals_slot_span(locals: &[FrameLocal]) -> usize {
+    locals
+        .iter()
+        .map(|local| match local {
+            FrameLocal::Long | FrameLocal::Double => 2,
+            FrameLocal::Top | FrameLocal::Integer | FrameLocal::Float | FrameLocal::Object(_) => 1,
+        })
+        .sum()
 }
 
 impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
@@ -1710,15 +1722,17 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 )
             }
             StmtKind::Switch { selector, groups } => {
+                #[derive(Clone, Copy)]
+                enum SwitchSelector {
+                    Integral(PrimitiveType),
+                    String,
+                }
+
                 let incoming_reachable = self.bytecode_reachable;
                 let selector_ty = self.validate_expr_value(*selector, stmt.span, exprs)?;
-                if selector_ty.is_string() {
-                    return Err(Diagnostic::unsupported_semantic(
-                        stmt.span,
-                        "String switch is unsupported",
-                    ));
-                }
-                if matches!(selector_ty, Type::Class(_) | Type::Array(_)) {
+                let selector_kind = if selector_ty.is_string() {
+                    SwitchSelector::String
+                } else if matches!(selector_ty, Type::Class(_) | Type::Array(_)) {
                     let mut default_count = 0usize;
                     for group in groups {
                         for label in &group.labels {
@@ -1751,8 +1765,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         stmt.span,
                         "reference-type switch is unsupported",
                     ));
-                }
-                let Some(selector_prim) = selector_ty.as_primitive().filter(|p| {
+                } else if let Some(selector_prim) = selector_ty.as_primitive().filter(|p| {
                     matches!(
                         p,
                         PrimitiveType::Byte
@@ -1760,14 +1773,26 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                             | PrimitiveType::Char
                             | PrimitiveType::Int
                     )
-                }) else {
+                }) {
+                    SwitchSelector::Integral(selector_prim)
+                } else {
                     return Err(Diagnostic::semantic(
                         stmt.span,
-                        "switch selector must have type byte, short, char, or int",
+                        "switch selector must have type byte, short, char, int, or String",
                     ));
                 };
 
-                let entry_frame = incoming_reachable.then(|| self.materialize_frame_locals());
+                let has_string_cases = matches!(selector_kind, SwitchSelector::String)
+                    && groups.iter().any(|group| {
+                        group
+                            .labels
+                            .iter()
+                            .any(|label| matches!(label, SwitchLabel::Case { .. }))
+                    });
+                let needs_entry_frame =
+                    matches!(selector_kind, SwitchSelector::Integral(_)) || has_string_cases;
+                let entry_frame = (incoming_reachable && needs_entry_frame)
+                    .then(|| self.materialize_frame_locals());
                 let after_selector = self.flow.clone();
                 let before_switch_active_base = self.active_vars.len();
 
@@ -1779,7 +1804,10 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     has_bytecode_break: false,
                 });
 
-                let mut seen_cases: BTreeMap<i32, usize> = BTreeMap::new();
+                let mut seen_int_cases: BTreeMap<i32, usize> = BTreeMap::new();
+                let mut seen_string_cases: FxHashSet<JavaString> = FxHashSet::default();
+                let mut seen_string_buckets: BTreeMap<i32, Vec<(JavaString, usize)>> =
+                    BTreeMap::new();
                 let mut default_group: Option<usize> = None;
                 let mut fallthrough = self.vacuous();
                 let mut direct_entry = after_selector.clone();
@@ -1794,39 +1822,73 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                                 self.flow = after_selector.clone();
                                 self.bytecode_reachable = false;
                                 let case_ty = self.validate_expr_value(*expr, *span, exprs)?;
-                                if !matches!(
-                                    case_ty.as_primitive(),
-                                    Some(
-                                        PrimitiveType::Byte
-                                            | PrimitiveType::Short
-                                            | PrimitiveType::Char
-                                            | PrimitiveType::Int
-                                    )
-                                ) {
-                                    return Err(Diagnostic::semantic(
-                                        *span,
-                                        "switch case label must be an integral constant expression",
-                                    ));
-                                }
-                                let Some(PrimitiveConstant::Int(val)) =
-                                    self.expr_facts.expr_primitive_constant(*expr)
-                                else {
-                                    return Err(Diagnostic::semantic(
-                                        *span,
-                                        "switch case label must be a constant expression",
-                                    ));
-                                };
-                                if !fits_integral_target(selector_prim, val) {
-                                    return Err(Diagnostic::semantic(
-                                        *span,
-                                        "switch case constant is out of range for selector type",
-                                    ));
-                                }
-                                if seen_cases.insert(val, group_idx).is_some() {
-                                    return Err(Diagnostic::semantic(
-                                        *span,
-                                        format!("duplicate case label `{val}`"),
-                                    ));
+                                match selector_kind {
+                                    SwitchSelector::Integral(selector_prim) => {
+                                        if !matches!(
+                                            case_ty.as_primitive(),
+                                            Some(
+                                                PrimitiveType::Byte
+                                                    | PrimitiveType::Short
+                                                    | PrimitiveType::Char
+                                                    | PrimitiveType::Int
+                                            )
+                                        ) {
+                                            return Err(Diagnostic::semantic(
+                                                *span,
+                                                "switch case label must be an integral constant expression",
+                                            ));
+                                        }
+                                        let Some(val) = self
+                                            .expr_facts
+                                            .expr_primitive_constant(*expr)
+                                            .and_then(PrimitiveConstant::as_int_value)
+                                        else {
+                                            return Err(Diagnostic::semantic(
+                                                *span,
+                                                "switch case label must be a constant expression",
+                                            ));
+                                        };
+                                        if !fits_integral_target(selector_prim, val) {
+                                            return Err(Diagnostic::semantic(
+                                                *span,
+                                                "switch case constant is out of range for selector type",
+                                            ));
+                                        }
+                                        if seen_int_cases.insert(val, group_idx).is_some() {
+                                            return Err(Diagnostic::semantic(
+                                                *span,
+                                                format!("duplicate case label `{val}`"),
+                                            ));
+                                        }
+                                    }
+                                    SwitchSelector::String => {
+                                        if !case_ty.is_string() {
+                                            return Err(Diagnostic::semantic(
+                                                *span,
+                                                "switch case label must be a String constant expression",
+                                            ));
+                                        }
+                                        let Some(CompileConstant::String(val)) =
+                                            self.expr_facts.expr_constant(*expr)
+                                        else {
+                                            return Err(Diagnostic::semantic(
+                                                *span,
+                                                "switch case label must be a constant expression",
+                                            ));
+                                        };
+                                        let val = val.clone();
+                                        if !seen_string_cases.insert(val.clone()) {
+                                            return Err(Diagnostic::semantic(
+                                                *span,
+                                                "duplicate case label",
+                                            ));
+                                        }
+                                        let hash = java_string_hash(&val);
+                                        seen_string_buckets
+                                            .entry(hash)
+                                            .or_default()
+                                            .push((val, group_idx));
+                                    }
                                 }
                             }
                             SwitchLabel::Default { span } => {
@@ -1881,16 +1943,49 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         || target.has_bytecode_break);
                 self.bytecode_reachable = exit_bytecode_reachable;
 
-                if let Some(entry_frame) = entry_frame {
-                    let exit_target_needed = default_group.is_none()
-                        || groups.last().is_some_and(|g| g.stmts.is_empty())
-                        || target.has_bytecode_break;
+                if incoming_reachable {
+                    let dispatch = match selector_kind {
+                        SwitchSelector::Integral(_) => SwitchDispatch::Integral {
+                            cases: seen_int_cases.into_iter().collect(),
+                            entry_frame: entry_frame
+                                .expect("reachable integral switch has entry_frame"),
+                        },
+                        SwitchSelector::String if seen_string_buckets.is_empty() => {
+                            SwitchDispatch::StringEmpty
+                        }
+                        SwitchSelector::String => {
+                            let entry_frame = entry_frame
+                                .expect("reachable non-empty String switch has entry_frame");
+                            let slot_span =
+                                frame_locals_slot_span(&self.frame_locals[entry_frame.index()]);
+                            let tmp_slot = u16::try_from(slot_span)
+                                .expect("frame locals slot span exceeds u16");
+                            let end_slot = tmp_slot.checked_add(1).ok_or_else(|| {
+                                Diagnostic::codegen(stmt.span, "method local slots exceed 65535")
+                            })?;
+                            self.max_locals = self.max_locals.max(end_slot);
+                            let mut dispatch_locals =
+                                self.frame_locals[entry_frame.index()].clone();
+                            dispatch_locals.push(FrameLocal::Object(JAVA_LANG_STRING.into()));
+                            let dispatch_frame = FrameLocalsId::new(self.frame_locals.len());
+                            self.frame_locals.push(dispatch_locals);
+                            SwitchDispatch::String {
+                                buckets: seen_string_buckets.into_iter().collect(),
+                                entry_frame,
+                                tmp_slot,
+                                dispatch_frame,
+                            }
+                        }
+                    };
+                    let exit_target_needed = target.has_bytecode_break
+                        || (!matches!(dispatch, SwitchDispatch::StringEmpty)
+                            && (default_group.is_none()
+                                || groups.last().is_some_and(|g| g.stmts.is_empty())));
                     let exit_frame = exit_target_needed.then(|| self.materialize_frame_locals());
                     let plan_id = SwitchPlanId::new(self.switch_plans.len());
                     self.switch_plans.push(SwitchPlan {
-                        cases: seen_cases.into_iter().collect(),
+                        dispatch,
                         default_group,
-                        entry_frame,
                         exit_frame,
                     });
                     self.record_stmt_frames(stmt.span, StmtFrames::Switch(plan_id));

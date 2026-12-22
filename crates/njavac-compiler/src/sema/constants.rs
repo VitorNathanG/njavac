@@ -1,12 +1,19 @@
+use std::collections::VecDeque;
+
 use crate::ast::{BinOp, CmpOp, ExprArena, ExprId, ExprKind, LogOp, PrimitiveType, Type, UnaryOp};
 use crate::java_string::JavaString;
 use crate::span::Span;
 
+use super::schubfach;
+
 /// One primitive constant recognized during semantic analysis. Floating values
-/// use bits so NaN and signed zero remain stable, comparable facts.
+/// use bits so NaN and signed zero remain stable, comparable facts; `Char`
+/// stays distinct from `Int` so constant `String` concatenation formats UTF-16
+/// code units instead of decimal integers.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum PrimitiveConstant {
     Int(i32),
+    Char(u16),
     Long(i64),
     Float(u32),
     Double(u64),
@@ -17,6 +24,7 @@ impl PrimitiveConstant {
     fn numeric(self) -> Option<NumericConst> {
         Some(match self {
             Self::Int(value) => NumericConst::Int(value),
+            Self::Char(value) => NumericConst::Int(i32::from(value)),
             Self::Long(value) => NumericConst::Long(value),
             Self::Float(bits) => NumericConst::Float(f32::from_bits(bits)),
             Self::Double(bits) => NumericConst::Double(f64::from_bits(bits)),
@@ -33,6 +41,14 @@ impl PrimitiveConstant {
         }
     }
 
+    pub(crate) fn as_int_value(self) -> Option<i32> {
+        match self {
+            Self::Int(value) => Some(value),
+            Self::Char(value) => Some(i32::from(value)),
+            Self::Long(_) | Self::Float(_) | Self::Double(_) | Self::Boolean(_) => None,
+        }
+    }
+
     pub(crate) fn to_i32(self) -> i32 {
         self.numeric().expect("expected numeric constant").to_i32()
     }
@@ -43,14 +59,161 @@ impl PrimitiveConstant {
             (Self::Boolean(_), _) | (_, PrimitiveType::Boolean) => {
                 panic!("invalid constant conversion between boolean and numeric types")
             }
+            (_, PrimitiveType::Char) => {
+                // JLS 25 §5.1.3 two-step narrowing: float/double -> saturating int -> low 16 bits.
+                let int_val = self
+                    .numeric()
+                    .expect("numeric constant checked above")
+                    .to_i32();
+                Self::Char(int_val as u16)
+            }
             _ => Self::from_numeric(
                 self.numeric()
                     .expect("numeric constant checked above")
-                    .cast(ty)
-                    .expect("numeric target checked above"),
+                    .cast(ty),
             ),
         }
     }
+}
+
+fn append_compile_constant_utf16(constant: &CompileConstant, out: &mut Vec<u16>) {
+    match constant {
+        CompileConstant::String(value) => out.extend_from_slice(value.units()),
+        CompileConstant::Primitive(prim) => match *prim {
+            PrimitiveConstant::Boolean(value) => {
+                let text = if value { "true" } else { "false" };
+                out.extend(text.bytes().map(u16::from));
+            }
+            PrimitiveConstant::Char(unit) => out.push(unit),
+            PrimitiveConstant::Int(value) => {
+                out.extend(value.to_string().bytes().map(u16::from));
+            }
+            PrimitiveConstant::Long(value) => {
+                out.extend(value.to_string().bytes().map(u16::from));
+            }
+            PrimitiveConstant::Float(bits) => {
+                out.extend(schubfach::format_f32(bits).bytes().map(u16::from));
+            }
+            PrimitiveConstant::Double(bits) => {
+                out.extend(schubfach::format_f64(bits).bytes().map(u16::from));
+            }
+        },
+    }
+}
+
+/// Deferred sequence of compile-time constant concatenation leaves, folded
+/// once at the root of a maximal constant `String` `+` subtree so long chains
+/// stay O(total UTF-16 units) in time and memory.
+#[derive(Clone, Debug)]
+pub(super) struct PendingStringConcat {
+    parts: VecDeque<CompileConstant>,
+}
+
+impl PendingStringConcat {
+    fn from_pair(left: CompileConstant, right: CompileConstant) -> Self {
+        let mut parts = VecDeque::with_capacity(2);
+        parts.push_back(left);
+        parts.push_back(right);
+        Self { parts }
+    }
+
+    fn push_back(&mut self, value: CompileConstant) {
+        self.parts.push_back(value);
+    }
+
+    fn push_front(&mut self, value: CompileConstant) {
+        self.parts.push_front(value);
+    }
+
+    fn append(mut self, mut other: Self) -> Self {
+        if self.parts.len() >= other.parts.len() {
+            self.parts.extend(other.parts);
+            self
+        } else {
+            while let Some(part) = self.parts.pop_back() {
+                other.parts.push_front(part);
+            }
+            other
+        }
+    }
+
+    fn materialize(self) -> JavaString {
+        let mut capacity = 0usize;
+        for part in &self.parts {
+            let est = match part {
+                CompileConstant::String(value) => value.units().len(),
+                CompileConstant::Primitive(PrimitiveConstant::Char(_)) => 1,
+                CompileConstant::Primitive(_) => 16,
+            };
+            capacity = capacity.saturating_add(est);
+        }
+        let mut units = Vec::with_capacity(capacity);
+        for part in &self.parts {
+            append_compile_constant_utf16(part, &mut units);
+        }
+        JavaString::from_units(units)
+    }
+}
+
+/// Closed JLS 25 §15.29 string-concatenation constant fact shared by iterative
+/// binary-chain attribution and static-field constant resolution.
+#[derive(Clone, Debug)]
+pub(super) enum ConcatFact {
+    Fact(ConstantFact),
+    Pending(PendingStringConcat),
+}
+
+impl ConcatFact {
+    pub(super) fn is_constant_value(&self) -> bool {
+        matches!(self, Self::Pending(_) | Self::Fact(ConstantFact::Value(_)))
+    }
+
+    pub(super) fn fold_paren(self) -> Self {
+        match self {
+            Self::Pending(parts) => Self::Pending(parts),
+            Self::Fact(fact) => Self::Fact(fold_paren(&fact)),
+        }
+    }
+
+    pub(super) fn combine(left: Self, right: Self) -> Self {
+        use ConstantFact::{AbruptConstant, NonConstant, Value};
+        match (left, right) {
+            (Self::Pending(lp), Self::Pending(rp)) => Self::Pending(lp.append(rp)),
+            (Self::Pending(mut lp), Self::Fact(Value(rv))) => {
+                lp.push_back(rv);
+                Self::Pending(lp)
+            }
+            (Self::Fact(Value(lv)), Self::Pending(mut rp)) => {
+                rp.push_front(lv);
+                Self::Pending(rp)
+            }
+            (Self::Fact(Value(lv)), Self::Fact(Value(rv))) => {
+                Self::Pending(PendingStringConcat::from_pair(lv, rv))
+            }
+            (Self::Fact(NonConstant), _) | (_, Self::Fact(NonConstant)) => Self::Fact(NonConstant),
+            _ => Self::Fact(AbruptConstant),
+        }
+    }
+
+    pub(super) fn into_fact(self) -> ConstantFact {
+        match self {
+            Self::Pending(parts) => {
+                ConstantFact::Value(CompileConstant::String(parts.materialize()))
+            }
+            Self::Fact(fact) => fact,
+        }
+    }
+}
+
+/// Format a compile-time constant into its Java UTF-16 `String` representation
+/// for constant `String` concatenation (JLS 25 §15.18.1, §15.29).
+pub(crate) fn compile_constant_to_utf16(constant: &CompileConstant) -> JavaString {
+    if let CompileConstant::String(value) = constant {
+        return value.clone();
+    }
+    let mut units = Vec::new();
+    append_compile_constant_utf16(constant, &mut units);
+    JavaString::from_units(units)
 }
 
 /// One compile-time constant value (primitive or `String`, JLS 25 §15.29).
@@ -219,9 +382,9 @@ pub(super) fn eval_constant<'a>(
             *value,
         ))),
         ExprKind::NullLit => NonConstant,
-        ExprKind::CharLit(value) => Value(CompileConstant::Primitive(PrimitiveConstant::Int(
-            *value as i32,
-        ))),
+        ExprKind::CharLit(value) => {
+            Value(CompileConstant::Primitive(PrimitiveConstant::Char(*value)))
+        }
         ExprKind::StringLit(value) => Value(CompileConstant::String(value.clone())),
         ExprKind::Name(name) | ExprKind::Select { name, .. } => {
             var_constant(name.span).map_or(NonConstant, Value)
@@ -230,6 +393,11 @@ pub(super) fn eval_constant<'a>(
         ExprKind::Paren(inner) => fold_paren(child_constant(*inner)),
         ExprKind::Cast { ty, expr } => fold_cast(ty.as_primitive(), child_constant(*expr)),
         ExprKind::Binary { op, left, right } => {
+            // String `+` folds iteratively via `ConcatFact` in binary-chain passes.
+            debug_assert!(
+                !(*op == BinOp::Add && result_ty.is_string()),
+                "String concatenation must fold through ConcatFact"
+            );
             fold_binary(*op, child_constant(*left), child_constant(*right))
         }
         ExprKind::Compare { op, left, right } => {
@@ -269,13 +437,12 @@ pub(super) fn fold_unary(op: UnaryOp, inner: &ConstantFact) -> ConstantFact {
         AbruptConstant => AbruptConstant,
         Value(CompileConstant::String(_)) => NonConstant,
         Value(CompileConstant::Primitive(v)) => match op {
-            UnaryOp::Plus => {
-                if v.numeric().is_some() {
-                    Value(CompileConstant::Primitive(*v))
-                } else {
-                    NonConstant
-                }
-            }
+            UnaryOp::Plus => match v.numeric() {
+                Some(n) => Value(CompileConstant::Primitive(PrimitiveConstant::from_numeric(
+                    n,
+                ))),
+                None => NonConstant,
+            },
             UnaryOp::Neg => match v.numeric() {
                 Some(NumericConst::Int(n)) => Value(CompileConstant::Primitive(
                     PrimitiveConstant::Int(n.wrapping_neg()),
@@ -327,14 +494,10 @@ pub(super) fn fold_cast(target: Option<PrimitiveType>, inner: &ConstantFact) -> 
                 _ => NonConstant,
             }
         }
-        Value(CompileConstant::Primitive(value)) => value
-            .numeric()
-            .and_then(|n| n.cast(target))
-            .map_or(NonConstant, |n| {
-                Value(CompileConstant::Primitive(PrimitiveConstant::from_numeric(
-                    n,
-                )))
-            }),
+        Value(CompileConstant::Primitive(value)) if value.numeric().is_some() => {
+            Value(CompileConstant::Primitive(value.convert(target)))
+        }
+        Value(CompileConstant::Primitive(_)) => NonConstant,
     }
 }
 
@@ -536,17 +699,18 @@ impl NumericConst {
         }
     }
 
-    fn cast(self, ty: PrimitiveType) -> Option<Self> {
-        Some(match ty {
+    fn cast(self, ty: PrimitiveType) -> Self {
+        match ty {
             PrimitiveType::Int => Self::Int(self.to_i32()),
             PrimitiveType::Long => Self::Long(self.to_i64()),
             PrimitiveType::Float => Self::Float(self.to_f32()),
             PrimitiveType::Double => Self::Double(self.to_f64()),
             PrimitiveType::Byte => Self::Int((self.to_i32() as i8) as i32),
             PrimitiveType::Short => Self::Int((self.to_i32() as i16) as i32),
-            PrimitiveType::Char => Self::Int((self.to_i32() as u16) as i32),
-            PrimitiveType::Boolean => return None,
-        })
+            PrimitiveType::Char | PrimitiveType::Boolean => {
+                unreachable!("char and boolean targets handled before NumericConst::cast")
+            }
+        }
     }
 }
 
@@ -1336,6 +1500,146 @@ mod tests {
                 &p(PrimitiveConstant::Int(2)),
             ),
             NonConstant
+        );
+    }
+
+    #[test]
+    fn char_constant_preservation_conversions_and_string_concat_folding() {
+        use ConstantFact::{AbruptConstant, NonConstant, Value};
+
+        let p = |v: PrimitiveConstant| Value(CompileConstant::Primitive(v));
+        let s = |v: &str| Value(CompileConstant::String(JavaString::from(v)));
+
+        // CharLit preserves Char; UnaryOp::Plus promotes Char to Int.
+        let mut exprs = ExprArena::default();
+        let ch = exprs.alloc(ExprKind::CharLit(b'A' as u16));
+        let plus_ch = exprs.alloc(ExprKind::Unary {
+            op: UnaryOp::Plus,
+            expr: ch,
+        });
+        let char_ty: Type = PrimitiveType::Char.into();
+        let int_ty: Type = PrimitiveType::Int.into();
+        let char_fact = eval_constant(&exprs, ch, &char_ty, &|_| unreachable!(), &|_| None);
+        assert_eq!(char_fact, p(PrimitiveConstant::Char(65)));
+        assert_eq!(
+            eval_constant(&exprs, plus_ch, &int_ty, &|_| &char_fact, &|_| None),
+            p(PrimitiveConstant::Int(65))
+        );
+        assert_eq!(PrimitiveConstant::Char(0x8000).to_i32(), 0x8000);
+        assert_eq!(PrimitiveConstant::Char(65).as_int_value(), Some(65));
+        assert_eq!(PrimitiveConstant::Long(65).as_int_value(), None);
+
+        // JLS 25 §5.1.3 two-step narrowing to char.
+        for (src, expected) in [
+            (PrimitiveConstant::Int(-1), 65535u16),
+            (PrimitiveConstant::Float(f32::NAN.to_bits()), 0),
+            (PrimitiveConstant::Double(f64::NAN.to_bits()), 0),
+            (PrimitiveConstant::Double(f64::NEG_INFINITY.to_bits()), 0),
+            (PrimitiveConstant::Double(f64::INFINITY.to_bits()), 65535),
+            (PrimitiveConstant::Double((-1.0f64).to_bits()), 65535),
+            (PrimitiveConstant::Double(70_000.0f64.to_bits()), 4464),
+        ] {
+            assert_eq!(
+                fold_cast(Some(PrimitiveType::Char), &p(src)),
+                p(PrimitiveConstant::Char(expected)),
+                "cast {src:?} to char"
+            );
+        }
+        // Invalid boolean -> char cast stays panic-free and returns NonConstant.
+        assert_eq!(
+            fold_cast(
+                Some(PrimitiveType::Char),
+                &p(PrimitiveConstant::Boolean(true))
+            ),
+            NonConstant
+        );
+
+        // Complete 4x4 String concatenation constant lattice through live ConcatFact:
+        // NonConstant > AbruptConstant > {Pending, Value}.
+        let cf = ConcatFact::Fact;
+        let pending_ab = || ConcatFact::combine(cf(s("a")), cf(s("b")));
+        let lattice_operands = [
+            ("pending", pending_ab(), 0u8),
+            ("value", cf(s("v")), 0u8),
+            ("abrupt", cf(AbruptConstant), 1u8),
+            ("non_const", cf(NonConstant), 2u8),
+        ];
+        for (l_name, l_fact, l_rank) in &lattice_operands {
+            for (r_name, r_fact, r_rank) in &lattice_operands {
+                let combined = ConcatFact::combine(l_fact.clone(), r_fact.clone()).into_fact();
+                match (*l_rank).max(*r_rank) {
+                    2 => assert_eq!(
+                        combined, NonConstant,
+                        "expected NonConstant for ({l_name}, {r_name})"
+                    ),
+                    1 => assert_eq!(
+                        combined, AbruptConstant,
+                        "expected AbruptConstant for ({l_name}, {r_name})"
+                    ),
+                    _ => assert!(
+                        matches!(combined, Value(CompileConstant::String(_))),
+                        "expected String Value for ({l_name}, {r_name}), got {combined:?}"
+                    ),
+                }
+            }
+        }
+        assert_eq!(pending_ab().fold_paren().into_fact(), s("ab"));
+        assert_eq!(cf(AbruptConstant).fold_paren().into_fact(), NonConstant);
+
+        // Tree-combining order preservation: left-assoc (push_back), right-assoc (push_front),
+        // balanced append (len >= other), and smaller-left append (len < other).
+        let left_assoc =
+            ConcatFact::combine(ConcatFact::combine(cf(s("a")), cf(s("b"))), cf(s("c")));
+        assert_eq!(left_assoc.into_fact(), s("abc"));
+        let right_assoc =
+            ConcatFact::combine(cf(s("a")), ConcatFact::combine(cf(s("b")), cf(s("c"))));
+        assert_eq!(right_assoc.into_fact(), s("abc"));
+        let ab = ConcatFact::combine(cf(s("a")), cf(s("b")));
+        let cd = ConcatFact::combine(cf(s("c")), cf(s("d")));
+        assert_eq!(ConcatFact::combine(ab.clone(), cd).into_fact(), s("abcd"));
+        let cde = ConcatFact::combine(ConcatFact::combine(cf(s("c")), cf(s("d"))), cf(s("e")));
+        assert_eq!(ConcatFact::combine(ab, cde).into_fact(), s("abcde"));
+
+        // Formatting across all 7 CompileConstant variants, including lone surrogates and NUL.
+        assert_eq!(
+            compile_constant_to_utf16(&CompileConstant::String(JavaString::from("hi"))),
+            JavaString::from("hi")
+        );
+        assert_eq!(
+            compile_constant_to_utf16(&CompileConstant::Primitive(PrimitiveConstant::Char(0xD800))),
+            JavaString::from_units(vec![0xD800])
+        );
+        assert_eq!(
+            compile_constant_to_utf16(&CompileConstant::Primitive(PrimitiveConstant::Char(0))),
+            JavaString::from_units(vec![0])
+        );
+        assert_eq!(
+            ConcatFact::combine(cf(s("x=")), cf(p(PrimitiveConstant::Boolean(false)))).into_fact(),
+            s("x=false")
+        );
+        assert_eq!(
+            ConcatFact::combine(cf(s("n=")), cf(p(PrimitiveConstant::Int(-42)))).into_fact(),
+            s("n=-42")
+        );
+        assert_eq!(
+            ConcatFact::combine(cf(s("l=")), cf(p(PrimitiveConstant::Long(i64::MIN)))).into_fact(),
+            s("l=-9223372036854775808")
+        );
+        assert_eq!(
+            ConcatFact::combine(
+                cf(s("")),
+                cf(p(PrimitiveConstant::Float(0.01f32.to_bits())))
+            )
+            .into_fact(),
+            s("0.01")
+        );
+        assert_eq!(
+            ConcatFact::combine(
+                cf(s("")),
+                cf(p(PrimitiveConstant::Double(1e23f64.to_bits())))
+            )
+            .into_fact(),
+            s("1.0E23")
         );
     }
 

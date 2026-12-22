@@ -13,10 +13,11 @@ mod writer;
 
 pub use error::{AttributeKind, ClassfileError, TableKind};
 pub use model::{
-    Attribute, ClassFile, CodeAttribute, ConstantValueEntry, Field, LocalsId, Method, StackFrame,
-    StackMapTable, VerificationType,
+    Attribute, BootstrapArg, BootstrapMethod, ClassFile, CodeAttribute, ConstantValueEntry, Field,
+    LocalsId, Method, StackFrame, StackMapTable, VerificationType,
 };
-pub use pool::ConstantPool;
+pub use modified_utf8::modified_utf8_len;
+pub use pool::{ConstantPool, ReferenceKind};
 
 #[cfg(test)]
 pub(crate) use buffer::Cursor;

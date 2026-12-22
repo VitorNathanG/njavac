@@ -31,6 +31,7 @@ const CLINIT_VS_MAIN_NAME: &str = "ObserveClinitVsMain";
 const CLINIT_VS_RETURN_NAME: &str = "ObserveClinitVsReturn";
 const CLINIT_SOF_NAME: &str = "ObserveClinitSof";
 const CLINIT_LINKAGE_NAME: &str = "ObserveClinitLinkage";
+const JVM_NPE_NORM_NAME: &str = "ObserveJvmNpeNorm";
 
 #[derive(Clone, Copy)]
 enum ObserverTrack {
@@ -135,8 +136,17 @@ pub(crate) fn verify_observer(
     let clinit_linkage_src = format!(
         "public class {CLINIT_LINKAGE_NAME} {{ static {{ if (true) throw new NoClassDefFoundError(\"missing\"); }} public static void main(String[] args) {{}} }}"
     );
+    let jvm_npe_a_src = probe_source(JVM_NPE_NORM_NAME, "String s = null; int h = s.hashCode();");
+    let jvm_npe_b_src = probe_source(
+        JVM_NPE_NORM_NAME,
+        "int pad = 0; String t = null; int len = t.length();",
+    );
+    let jvm_npe_explicit_src = probe_source(
+        JVM_NPE_NORM_NAME,
+        "if (true) throw new NullPointerException(\"probe\");",
+    );
 
-    let (batch_a, batch_b) = std::thread::scope(|scope| {
+    let (batch_a, batch_b, batch_c) = std::thread::scope(|scope| {
         let a = scope.spawn(|| {
             compile_javac_batch(
                 &cfg.javac,
@@ -163,6 +173,7 @@ pub(crate) fn verify_observer(
                     (CLINIT_VS_RETURN_NAME, clinit_vs_return_a_src.as_str()),
                     (CLINIT_SOF_NAME, clinit_sof_src.as_str()),
                     (CLINIT_LINKAGE_NAME, clinit_linkage_src.as_str()),
+                    (JVM_NPE_NORM_NAME, jvm_npe_a_src.as_str()),
                 ],
             )
         });
@@ -178,16 +189,27 @@ pub(crate) fn verify_observer(
                     (CLINIT_MISMATCH_NAME, clinit_mismatch_b_src.as_str()),
                     (CLINIT_VS_MAIN_NAME, clinit_vs_main_b_src.as_str()),
                     (CLINIT_VS_RETURN_NAME, clinit_vs_return_b_src.as_str()),
+                    (JVM_NPE_NORM_NAME, jvm_npe_b_src.as_str()),
                 ],
+            )
+        });
+        let c = scope.spawn(|| {
+            compile_javac_batch(
+                &cfg.javac,
+                temp.path(),
+                "batch-c",
+                &[(JVM_NPE_NORM_NAME, jvm_npe_explicit_src.as_str())],
             )
         });
         (
             a.join().expect("observer batch-a javac thread panicked"),
             b.join().expect("observer batch-b javac thread panicked"),
+            c.join().expect("observer batch-c javac thread panicked"),
         )
     });
     let batch_a = batch_a?;
     let batch_b = batch_b?;
+    let batch_c = batch_c?;
 
     let probes = CoreProbes {
         reference: &batch_a[REF_NAME],
@@ -214,6 +236,9 @@ pub(crate) fn verify_observer(
         clinit_vs_return_b: &batch_b[CLINIT_VS_RETURN_NAME],
         clinit_sof: &batch_a[CLINIT_SOF_NAME],
         clinit_linkage: &batch_a[CLINIT_LINKAGE_NAME],
+        jvm_npe_a: &batch_a[JVM_NPE_NORM_NAME],
+        jvm_npe_b: &batch_b[JVM_NPE_NORM_NAME],
+        jvm_npe_explicit: &batch_c[JVM_NPE_NORM_NAME],
     };
     let looping = &batch_a[LOOP_NAME];
     let loop_return = &batch_b[LOOP_NAME];
@@ -393,6 +418,9 @@ struct CoreProbes<'a> {
     clinit_vs_return_b: &'a [u8],
     clinit_sof: &'a [u8],
     clinit_linkage: &'a [u8],
+    jvm_npe_a: &'a [u8],
+    jvm_npe_b: &'a [u8],
+    jvm_npe_explicit: &'a [u8],
 }
 
 fn verify_core_and_structural(
@@ -771,6 +799,28 @@ fn verify_class_shape_and_clinit_probes(
         linkage.termination == Termination::LoadFailed
             && linkage.detail == "java.lang.NoClassDefFoundError: missing",
         || format!("clinit NoClassDefFoundError should remain LoadFailed, got {linkage:?}"),
+    )?;
+
+    // With `-XX:-ShowCodeDetailsInExceptionMessages`, JVM-generated NPEs
+    // normalize to `java.lang.NullPointerException` regardless of slot/opcode
+    // while explicit NPE messages remain distinct.
+    let npe_norm = observer.observe_pair(JVM_NPE_NORM_NAME, probes.jvm_npe_a, probes.jvm_npe_b)?;
+    require(
+        npe_norm.reference.termination == Termination::Threw
+            && npe_norm.reference.detail == "java.lang.NullPointerException"
+            && npe_norm.candidate.detail == "java.lang.NullPointerException"
+            && npe_norm.is_conclusive_match(),
+        || format!("JVM NPE normalization match failed: {npe_norm:?}"),
+    )?;
+    let npe_explicit =
+        observer.observe_pair(JVM_NPE_NORM_NAME, probes.jvm_npe_a, probes.jvm_npe_explicit)?;
+    require(
+        npe_explicit.reference.termination == Termination::Threw
+            && npe_explicit.reference.detail == "java.lang.NullPointerException"
+            && npe_explicit.candidate.termination == Termination::Threw
+            && npe_explicit.candidate.detail == "java.lang.NullPointerException: probe"
+            && !npe_explicit.is_conclusive_match(),
+        || format!("JVM NPE vs explicit message mismatch failed: {npe_explicit:?}"),
     )?;
 
     Ok(())

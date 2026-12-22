@@ -13,6 +13,8 @@ pub enum TableKind {
     StackMapFrames,
     StackMapLocals,
     StackMapStack,
+    BootstrapMethods,
+    BootstrapArguments,
 }
 
 impl TableKind {
@@ -28,6 +30,8 @@ impl TableKind {
             Self::StackMapFrames => "StackMapTable frames",
             Self::StackMapLocals => "StackMapTable locals",
             Self::StackMapStack => "StackMapTable stack",
+            Self::BootstrapMethods => "BootstrapMethods",
+            Self::BootstrapArguments => "BootstrapMethods arguments",
         }
     }
 }
@@ -40,6 +44,7 @@ pub enum AttributeKind {
     LineNumberTable,
     StackMapTable,
     SourceFile,
+    BootstrapMethods,
 }
 
 impl AttributeKind {
@@ -50,6 +55,7 @@ impl AttributeKind {
             Self::LineNumberTable => "LineNumberTable",
             Self::StackMapTable => "StackMapTable",
             Self::SourceFile => "SourceFile",
+            Self::BootstrapMethods => "BootstrapMethods",
         }
     }
 }
@@ -146,6 +152,14 @@ mod tests {
                 TableKind::StackMapStack,
                 "StackMapTable stack count 65536 exceeds 65535",
             ),
+            (
+                TableKind::BootstrapMethods,
+                "BootstrapMethods count 65536 exceeds 65535",
+            ),
+            (
+                TableKind::BootstrapArguments,
+                "BootstrapMethods arguments count 65536 exceeds 65535",
+            ),
         ];
         for (kind, expected) in table_cases {
             assert_eq!(
@@ -179,6 +193,11 @@ mod tests {
                 AttributeKind::SourceFile,
                 "SourceFile",
                 "SourceFile attribute length 4294967296 exceeds 4294967295 bytes",
+            ),
+            (
+                AttributeKind::BootstrapMethods,
+                "BootstrapMethods",
+                "BootstrapMethods attribute length 4294967296 exceeds 4294967295 bytes",
             ),
         ];
         for (kind, name, expected) in attr_cases {

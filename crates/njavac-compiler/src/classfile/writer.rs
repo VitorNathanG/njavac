@@ -1,7 +1,8 @@
 use super::buffer::ByteBuf;
 use super::error::{AttributeKind, ClassfileError, TableKind};
 use super::model::{
-    Attribute, ClassFile, ConstantValueEntry, LocalsId, StackMapTable, VerificationType,
+    Attribute, BootstrapArg, ClassFile, ConstantValueEntry, LocalsId, StackMapTable,
+    VerificationType,
 };
 use super::pool::ConstantPool;
 
@@ -41,12 +42,10 @@ impl ClassFile {
             )?;
         }
 
-        write_attributes(
-            &mut body,
-            TableKind::ClassAttributes,
-            &self.attributes,
-            &mut cp,
-        )?;
+        let class_attr_count =
+            checked_u16_count(TableKind::ClassAttributes, self.attributes.len())?;
+        validate_bootstrap_methods(&self.attributes, &cp);
+        write_attributes_with_count(&mut body, class_attr_count, &self.attributes, &mut cp)?;
 
         let mut buf = ByteBuf::with_capacity(body.len() + 512);
         buf.u32(0xCAFEBABE);
@@ -55,6 +54,30 @@ impl ClassFile {
         cp.serialize(&mut buf);
         buf.bytes(body.as_slice());
         Ok(buf.into_vec())
+    }
+}
+
+fn validate_bootstrap_methods(attributes: &[Attribute], cp: &ConstantPool) {
+    let mut bsm_count: Option<usize> = None;
+    for attr in attributes {
+        if let Attribute::BootstrapMethods(methods) = attr {
+            assert!(
+                bsm_count.is_none(),
+                "class has duplicate BootstrapMethods attributes"
+            );
+            bsm_count = Some(methods.len());
+        }
+    }
+    if let Some(max_idx) = cp.max_invoke_dynamic_bsm_index() {
+        let len = bsm_count.unwrap_or_else(|| {
+            panic!(
+                "CONSTANT_InvokeDynamic references BootstrapMethods index {max_idx} without a BootstrapMethods attribute"
+            )
+        });
+        assert!(
+            usize::from(max_idx) < len,
+            "CONSTANT_InvokeDynamic references out-of-range BootstrapMethods index {max_idx} (len {len})"
+        );
     }
 }
 
@@ -144,6 +167,27 @@ fn write_attribute_body(
             write_stack_map_body(buf, stack_map, cp)?;
         }
         Attribute::SourceFile(source_file) => buf.u16(cp.utf8(source_file)?),
+        Attribute::BootstrapMethods(methods) => {
+            buf.u16(checked_u16_count(
+                TableKind::BootstrapMethods,
+                methods.len(),
+            )?);
+            for method in methods {
+                let handle =
+                    cp.method_handle(method.kind, &method.owner, &method.name, &method.descriptor)?;
+                buf.u16(handle);
+                buf.u16(checked_u16_count(
+                    TableKind::BootstrapArguments,
+                    method.arguments.len(),
+                )?);
+                for arg in &method.arguments {
+                    let idx = match arg {
+                        BootstrapArg::String(s) => cp.string_utf16(s.units())?,
+                    };
+                    buf.u16(idx);
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -812,6 +856,8 @@ mod tests {
             TableKind::StackMapFrames,
             TableKind::StackMapLocals,
             TableKind::StackMapStack,
+            TableKind::BootstrapMethods,
+            TableKind::BootstrapArguments,
         ] {
             assert_eq!(checked_u16_count(kind, 65_535), Ok(65_535));
             assert_eq!(
@@ -1092,6 +1138,7 @@ mod tests {
             AttributeKind::LineNumberTable,
             AttributeKind::StackMapTable,
             AttributeKind::SourceFile,
+            AttributeKind::BootstrapMethods,
         ] {
             assert_eq!(checked_u32_len(kind, u32::MAX as usize), Ok(u32::MAX));
             if let Ok(over) = usize::try_from(u64::from(u32::MAX) + 1) {
@@ -1670,5 +1717,202 @@ mod tests {
             "Ljava/lang/Object;",
             ConstantValueEntry::String(JavaString::from("a")),
         );
+    }
+
+    #[test]
+    fn bootstrap_methods_wire_bytes_dedup_and_limits() {
+        use crate::classfile::{BootstrapArg, BootstrapMethod, ReferenceKind};
+        use crate::java_string::JavaString;
+
+        let bsm_desc = "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;";
+        let recipe = JavaString::from_units(vec![0x0001, 0x0002]);
+        let literal = JavaString::from_units(vec![0x0001, 0xD800]);
+        let bsm0 = BootstrapMethod {
+            kind: ReferenceKind::InvokeStatic,
+            owner: "java/lang/invoke/StringConcatFactory".into(),
+            name: "makeConcatWithConstants".into(),
+            descriptor: bsm_desc.into(),
+            arguments: vec![
+                BootstrapArg::String(recipe.clone()),
+                BootstrapArg::String(literal.clone()),
+            ],
+        };
+        let bsm1 = BootstrapMethod {
+            kind: ReferenceKind::InvokeStatic,
+            owner: "java/lang/invoke/StringConcatFactory".into(),
+            name: "makeConcatWithConstants".into(),
+            descriptor: bsm_desc.into(),
+            arguments: vec![BootstrapArg::String(recipe.clone())],
+        };
+
+        let mut cp = ConstantPool::new();
+        let indy0 = cp
+            .invoke_dynamic(0, "makeConcatWithConstants", "(I)Ljava/lang/String;")
+            .unwrap();
+        let indy1 = cp
+            .invoke_dynamic(1, "makeConcatWithConstants", "()Ljava/lang/String;")
+            .unwrap();
+        let mut cf = ClassFile::new(
+            0x0021,
+            "Sample",
+            "java/lang/Object",
+            Vec::new(),
+            vec![minimal_method("m")],
+            "Sample.java",
+        );
+        cf.attributes
+            .push(Attribute::BootstrapMethods(vec![bsm0.clone(), bsm1]));
+
+        let bytes = cf.to_bytes(cp).unwrap();
+        let mut c = Cursor::new(&bytes);
+        assert_eq!(c.u32(), 0xCAFEBABE);
+        let _ = c.take(4);
+        let pool = DecodedPool::parse(&mut c);
+        let _ = c.take(10); // access, this, super, interfaces, fields
+        assert_eq!(c.u16(), 1); // methods
+        let _ = c.take(6);
+        assert_eq!(c.u16(), 1);
+        assert_eq!(pool.utf8(c.u16()), "Code");
+        let code_len = c.u32() as usize;
+        let _ = c.take(code_len);
+
+        assert_eq!(c.u16(), 2); // SourceFile, BootstrapMethods
+        assert_eq!(pool.utf8(c.u16()), "SourceFile");
+        assert_eq!(c.u32(), 2);
+        assert_eq!(pool.utf8(c.u16()), "Sample.java");
+
+        assert_eq!(pool.utf8(c.u16()), "BootstrapMethods");
+        let attr_len = c.u32() as usize;
+        assert_eq!(attr_len, 2 + (4 + 4) + (4 + 2));
+        let mut bc = Cursor::new(c.take(attr_len));
+        assert_eq!(bc.u16(), 2); // num_bootstrap_methods
+        let mh0 = bc.u16();
+        assert_eq!(bc.u16(), 2); // num_bootstrap_arguments
+        let arg0_0 = bc.u16();
+        let arg0_1 = bc.u16();
+        let mh1 = bc.u16();
+        assert_eq!(bc.u16(), 1);
+        let arg1_0 = bc.u16();
+        assert_eq!(bc.pos, attr_len);
+        assert_eq!(c.pos, bytes.len());
+
+        // Identical MethodHandle and repeated recipe String deduplicate across entries.
+        assert_eq!(mh0, mh1);
+        assert_eq!(arg0_0, arg1_0);
+        assert!(matches!(pool.get(mh0), DecodedEntry::MethodHandle(6, _)));
+        assert!(matches!(pool.get(indy0), DecodedEntry::InvokeDynamic(0, _)));
+        assert!(matches!(pool.get(indy1), DecodedEntry::InvokeDynamic(1, _)));
+        let DecodedEntry::StringConst(lit_utf8) = *pool.get(arg0_1) else {
+            panic!("expected StringConst for bootstrap argument");
+        };
+        assert_eq!(
+            *pool.get(lit_utf8),
+            DecodedEntry::Utf8(vec![0x01, 0xED, 0xA0, 0x80])
+        );
+
+        // TableTooLarge on BootstrapMethods count 65_536.
+        let mut too_many_bsm = minimal_class(Vec::new(), "Sample.java");
+        too_many_bsm
+            .attributes
+            .push(Attribute::BootstrapMethods(vec![bsm0.clone(); 65_536]));
+        assert_eq!(
+            too_many_bsm.to_bytes(ConstantPool::new()),
+            Err(ClassfileError::TableTooLarge {
+                kind: TableKind::BootstrapMethods,
+                len: 65_536,
+            })
+        );
+
+        // TableTooLarge on BootstrapArguments count 65_536.
+        let mut too_many_args = minimal_class(Vec::new(), "Sample.java");
+        too_many_args
+            .attributes
+            .push(Attribute::BootstrapMethods(vec![BootstrapMethod {
+                arguments: vec![BootstrapArg::String(recipe); 65_536],
+                ..bsm0.clone()
+            }]));
+        assert_eq!(
+            too_many_args.to_bytes(ConstantPool::new()),
+            Err(ClassfileError::TableTooLarge {
+                kind: TableKind::BootstrapArguments,
+                len: 65_536,
+            })
+        );
+
+        // Oversized 65_536-byte BootstrapArg::String fails with ModifiedUtf8TooLong.
+        let mut oversized_arg = minimal_class(Vec::new(), "Sample.java");
+        oversized_arg
+            .attributes
+            .push(Attribute::BootstrapMethods(vec![BootstrapMethod {
+                arguments: vec![BootstrapArg::String(JavaString::from_units(vec![
+                    u16::from(
+                        b'a'
+                    );
+                    65_536
+                ]))],
+                ..bsm0
+            }]));
+        assert_eq!(
+            oversized_arg.to_bytes(ConstantPool::new()),
+            Err(ClassfileError::ModifiedUtf8TooLong { len: 65_536 })
+        );
+
+        // ClassAttributes count overflow takes precedence over duplicate BootstrapMethods panic.
+        let many_dup_bsm = ClassFile {
+            access_flags: 0x0021,
+            this_class: "Sample".into(),
+            super_class: "java/lang/Object".into(),
+            fields: Vec::new(),
+            methods: Vec::new(),
+            attributes: (0..65_536)
+                .map(|_| Attribute::BootstrapMethods(Vec::new()))
+                .collect(),
+        };
+        assert_eq!(
+            many_dup_bsm.to_bytes(ConstantPool::new()),
+            Err(ClassfileError::TableTooLarge {
+                kind: TableKind::ClassAttributes,
+                len: 65_536,
+            })
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate BootstrapMethods attributes")]
+    fn to_bytes_panics_on_duplicate_bootstrap_methods_attributes() {
+        let mut cf = minimal_class(Vec::new(), "Sample.java");
+        cf.attributes.push(Attribute::BootstrapMethods(Vec::new()));
+        cf.attributes.push(Attribute::BootstrapMethods(Vec::new()));
+        let _ = cf.to_bytes(ConstantPool::new());
+    }
+
+    #[test]
+    #[should_panic(expected = "without a BootstrapMethods attribute")]
+    fn to_bytes_panics_on_invoke_dynamic_without_bootstrap_methods() {
+        let mut cp = ConstantPool::new();
+        cp.invoke_dynamic(0, "makeConcatWithConstants", "()Ljava/lang/String;")
+            .unwrap();
+        let cf = minimal_class(Vec::new(), "Sample.java");
+        let _ = cf.to_bytes(cp);
+    }
+
+    #[test]
+    #[should_panic(expected = "out-of-range BootstrapMethods index")]
+    fn to_bytes_panics_on_invoke_dynamic_out_of_range_bsm_index() {
+        use crate::classfile::{BootstrapMethod, ReferenceKind};
+
+        let mut cp = ConstantPool::new();
+        cp.invoke_dynamic(1, "makeConcatWithConstants", "()Ljava/lang/String;")
+            .unwrap();
+        let mut cf = minimal_class(Vec::new(), "Sample.java");
+        cf.attributes
+            .push(Attribute::BootstrapMethods(vec![BootstrapMethod {
+                kind: ReferenceKind::InvokeStatic,
+                owner: "A".into(),
+                name: "b".into(),
+                descriptor: "()V".into(),
+                arguments: Vec::new(),
+            }]));
+        let _ = cf.to_bytes(cp);
     }
 }

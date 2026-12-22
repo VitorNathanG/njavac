@@ -257,6 +257,10 @@ fn boundary_cases() -> Vec<BoundaryCase> {
         jls_first_unicode_surrogate_backslash(),
         ascii_constant_value_65535(),
         widened_ref_branches_and_locals(),
+        ascii_concat_65535(),
+        chunked_object_compound_concat(),
+        zero_arg_leading_concat(),
+        widened_string_switch_collision(),
     ]
 }
 
@@ -590,15 +594,30 @@ public class JlsFirstSwitchAndLoopFolding {
     public static void main(String[] args) {
         OUT:
         for (int s = 0; ; s++) {
+            String k;
             switch (s) {
                 case (int) (1L >>> 1L):
                     System.out.println(100);
+                    k = \"0\";
                     break;
                 case (true ? 1 : 1 / 0):
                     System.out.println(201);
+                    k = \"ok\";
                     break;
                 default:
                     System.out.println(302);
+                    k = \"other\";
+                    break;
+            }
+            switch (k) {
+                case \"\" + (1L >>> 1L):
+                    System.out.println(400);
+                    break;
+                case true ? \"ok\" : \"\" + 1 / 0:
+                    System.out.println(501);
+                    break;
+                default:
+                    System.out.println(602);
                     break OUT;
             }
         }
@@ -635,7 +654,7 @@ public class JlsFirstSwitchAndLoopFolding {
         BoundaryOracle::CandidateOnly,
         source,
         None,
-        b"100\n201\n302\n1\n2\n3\n4\n".to_vec(),
+        b"100\n400\n201\n501\n302\n602\n1\n2\n3\n4\n".to_vec(),
     )
 }
 
@@ -1103,10 +1122,14 @@ public class JlsFirstStaticConstantValue {
         System.out.println(JlsFirstStaticConstantValue.L);
         System.out.println(JlsFirstStaticConstantValue.X);
         System.out.println(JlsFirstStaticConstantValue.B);
+        System.out.println(JlsFirstStaticConstantValue.S_SHIFT);
+        System.out.println(JlsFirstStaticConstantValue.S_COND);
     }
     static final long L = 8L >>> 1L;
     static final int X = true ? 1 : 1 / 0;
     static final boolean B = true || 1 / 0 == 0;
+    static final String S_SHIFT = \"\" + (8L >>> 1L);
+    static final String S_COND = true ? \"ok\" : \"\" + 1 / 0;
     public static void main(String[] args) {}
 }
 "
@@ -1116,7 +1139,7 @@ public class JlsFirstStaticConstantValue {
         BoundaryOracle::CandidateOnly,
         source,
         None,
-        b"4\n1\ntrue\n".to_vec(),
+        b"4\n1\ntrue\n4\nok\n".to_vec(),
     )
 }
 
@@ -1229,10 +1252,174 @@ fn widened_ref_branches_and_locals() -> BoundaryCase {
     )
 }
 
+fn ascii_concat_65535() -> BoundaryCase {
+    let prefix = "a".repeat(65_534);
+    let source = format!(
+        "public class AsciiConcat65535 {{\n\
+         \x20   static final String S = \"{prefix}\" + \"a\";\n\
+         \x20   public static void main(String[] args) {{\n\
+         \x20       String dyn = \"z\";\n\
+         \x20       System.out.println(S);\n\
+         \x20       System.out.println(S + dyn);\n\
+         \x20   }}\n\
+         }}\n"
+    );
+    let mut expected = Vec::with_capacity(65_535 * 2 + 3);
+    expected.extend_from_slice(&[b'a'; 65_535]);
+    expected.push(b'\n');
+    expected.extend_from_slice(&[b'a'; 65_535]);
+    expected.extend_from_slice(b"z\n");
+    BoundaryCase::returned(
+        "AsciiConcat65535",
+        BoundaryOracle::CandidateOnly,
+        source,
+        None,
+        expected,
+    )
+}
+
+fn chunked_object_compound_concat() -> BoundaryCase {
+    let mut source = String::with_capacity(4_096);
+    source.push_str(
+        "public class ChunkedObjectCompoundConcat {\n\
+         \x20   public static void main(String[] args) {\n\
+         \x20       String s = \"x\";\n\
+         \x20       Object o = \"a\";\n\
+         \x20       o += s",
+    );
+    for _ in 1..200 {
+        source.push_str(" + s");
+    }
+    source.push_str(
+        ";\n\
+         \x20       long l = 1L;\n\
+         \x20       Object o2 = \"b\";\n\
+         \x20       o2 += \"!\"",
+    );
+    for _ in 0..100 {
+        source.push_str(" + l");
+    }
+    source.push_str(
+        ";\n\
+         \x20       System.out.println(o);\n\
+         \x20       System.out.println(o2);\n\
+         \x20   }\n\
+         }\n",
+    );
+    let mut expected = Vec::with_capacity(320);
+    expected.push(b'a');
+    expected.extend_from_slice(&[b'x'; 200]);
+    expected.extend_from_slice(b"\nb!");
+    expected.extend_from_slice(&[b'1'; 100]);
+    expected.push(b'\n');
+    BoundaryCase::returned(
+        "ChunkedObjectCompoundConcat",
+        BoundaryOracle::CandidateOnly,
+        source,
+        None,
+        expected,
+    )
+}
+
+fn zero_arg_leading_concat() -> BoundaryCase {
+    let a = "a".repeat(65_534);
+    let b = "b".repeat(65_534);
+    let c40k = "c".repeat(40_000);
+    let mut nested = String::from("x");
+    for _ in 0..202 {
+        nested = format!("C40K + ({nested})");
+    }
+    let source = format!(
+        "public class ZeroArgLeadingConcat {{\n\
+         \x20   static final String A = \"{a}\";\n\
+         \x20   static final String B = \"{b}\";\n\
+         \x20   static final String C40K = \"{c40k}\";\n\
+         \x20   public static void main(String[] args) {{\n\
+         \x20       String x = \"!\";\n\
+         \x20       String r1 = A + (B + x);\n\
+         \x20       System.out.println(r1);\n\
+         \x20       String r2 = {nested};\n\
+         \x20       System.out.println(r2 != null);\n\
+         \x20       System.out.println(r2 != x);\n\
+         \x20       System.out.println(r2 != \"\");\n\
+         \x20       System.out.println(r2 != C40K);\n\
+         \x20   }}\n\
+         }}\n"
+    );
+    let mut expected = Vec::with_capacity(65_534 * 2 + 32);
+    expected.extend_from_slice(&[b'a'; 65_534]);
+    expected.extend_from_slice(&[b'b'; 65_534]);
+    expected.extend_from_slice(b"!\ntrue\ntrue\ntrue\ntrue\n");
+    BoundaryCase::returned(
+        "ZeroArgLeadingConcat",
+        BoundaryOracle::CandidateOnly,
+        source,
+        None,
+        expected,
+    )
+}
+
+fn widened_string_switch_collision() -> BoundaryCase {
+    let mut source = String::with_capacity(32_000);
+    source.push_str(
+        "public class WidenedStringSwitchCollision {\n\
+         \x20   public static void main(String[] args) {\n\
+         \x20       for (int i = 0; i < 5; i++) {\n\
+         \x20           String key;\n\
+         \x20           if (i == 0) {\n\
+         \x20               key = \"AaAa\";\n\
+         \x20           } else if (i == 1) {\n\
+         \x20               key = \"BBBB\";\n\
+         \x20           } else if (i == 2) {\n\
+         \x20               key = \"AaBB\";\n\
+         \x20           } else if (i == 3) {\n\
+         \x20               key = \"other\";\n\
+         \x20           } else {\n\
+         \x20               key = \"sled\";\n\
+         \x20           }\n\
+         \x20           switch (key) {\n\
+         \x20               case \"sled\": {\n",
+    );
+    for idx in 0..128 {
+        let _ = writeln!(source, "                    long p{idx:03};");
+    }
+    source.push_str("                    int x = 1;\n");
+    source.push_str("                    int step = 1;\n");
+    write_wide_adds_by(&mut source, "                    ", "x", "step", 2_600);
+    source.push_str(
+        "                    System.out.println(x);\n\
+         \x20                   break;\n\
+         \x20               }\n\
+         \x20               case \"AaAa\":\n\
+         \x20                   System.out.println(1);\n\
+         \x20                   break;\n\
+         \x20               case \"BBBB\":\n\
+         \x20                   System.out.println(2);\n\
+         \x20                   break;\n\
+         \x20               default:\n\
+         \x20                   System.out.println(0);\n\
+         \x20                   break;\n\
+         \x20           }\n\
+         \x20       }\n\
+         \x20   }\n\
+         }\n",
+    );
+    BoundaryCase::returned(
+        "WidenedStringSwitchCollision",
+        BoundaryOracle::JavacMatch,
+        source,
+        Some(32_768..=65_535),
+        b"1\n2\n0\n0\n-2601\n".to_vec(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{BoundaryOracle, boundary_cases};
-    use crate::verify::{find_main_code, parse_main_code_attrs, read_u8, read_u16, read_u32, skip};
+    use crate::verify::{
+        find_main_code, parse_bootstrap_arg_counts, parse_main_code_attrs, read_u8, read_u16,
+        read_u32, skip,
+    };
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum VType {
@@ -1264,8 +1451,10 @@ mod tests {
     struct DecodedInsn {
         pc: usize,
         opcode: u8,
+        narrow_slot: Option<u8>,
         wide_op: Option<u8>,
         wide_slot: Option<u16>,
+        indy_index: Option<u16>,
         branch_i16: Option<i16>,
         branch_i32: Option<i32>,
         switch_info: Option<DecodedSwitch>,
@@ -1274,9 +1463,45 @@ mod tests {
     struct DecodedClass<'a> {
         this_class: String,
         utf8s: Vec<Option<&'a [u8]>>,
+        name_and_types: Vec<Option<(u16, u16)>>,
+        invoke_dynamics: Vec<Option<(u16, u16)>>,
+        bootstrap_arg_counts: Option<Vec<usize>>,
         main_code: &'a [u8],
         main_lines: Option<Vec<(u16, u16)>>,
         main_frames: Vec<DecodedFrame>,
+    }
+
+    impl DecodedClass<'_> {
+        fn indy_descriptor(&self, cp_idx: u16) -> Result<&str, String> {
+            let (_, nat_idx) = self
+                .invoke_dynamics
+                .get(usize::from(cp_idx))
+                .copied()
+                .flatten()
+                .ok_or_else(|| format!("cp index {cp_idx} is not InvokeDynamic"))?;
+            let (_, desc_idx) = self
+                .name_and_types
+                .get(usize::from(nat_idx))
+                .copied()
+                .flatten()
+                .ok_or_else(|| format!("cp index {nat_idx} is not NameAndType"))?;
+            let raw = self
+                .utf8s
+                .get(usize::from(desc_idx))
+                .copied()
+                .flatten()
+                .ok_or_else(|| format!("cp index {desc_idx} is not Utf8"))?;
+            std::str::from_utf8(raw).map_err(|_| "non-UTF-8 descriptor".to_string())
+        }
+    }
+
+    fn aload_slot(insn: &DecodedInsn) -> Option<u16> {
+        match insn.opcode {
+            0x2a..=0x2d => Some(u16::from(insn.opcode - 0x2a)),
+            0x19 => insn.narrow_slot.map(u16::from),
+            0xc4 if insn.wide_op == Some(0x19) => insn.wide_slot,
+            _ => None,
+        }
     }
 
     fn decode_class(bytes: &[u8]) -> Result<DecodedClass<'_>, String> {
@@ -1330,9 +1555,13 @@ mod tests {
             }
         }
 
+        let bootstrap_arg_counts = parse_bootstrap_arg_counts(bytes, main.cp_end, &main.utf8s)?;
         Ok(DecodedClass {
             this_class,
             utf8s: main.utf8s,
+            name_and_types: main.name_and_types,
+            invoke_dynamics: main.invoke_dynamics,
+            bootstrap_arg_counts,
             main_code,
             main_lines,
             main_frames: main_frames.unwrap_or_default(),
@@ -1459,8 +1688,10 @@ mod tests {
         while pos < code.len() {
             let pc = pos;
             let opcode = read_u8(code, &mut pos)?;
+            let mut narrow_slot = None;
             let mut wide_op = None;
             let mut wide_slot = None;
+            let mut indy_index = None;
             let mut branch_i16 = None;
             let mut branch_i32 = None;
             let mut switch_info = None;
@@ -1473,11 +1704,24 @@ mod tests {
                 | 0xac..=0xb1
                 | 0xbe
                 | 0xbf => {}
-                0x10 | 0x12 | 0x15..=0x19 | 0x36..=0x3a | 0xa9 | 0xbc => {
+                0x15..=0x19 | 0x36..=0x3a => {
+                    narrow_slot = Some(read_u8(code, &mut pos)?);
+                }
+                0x10 | 0x12 | 0xa9 | 0xbc => {
                     skip(code, &mut pos, 1)?;
                 }
                 0x11 | 0x13 | 0x14 | 0x84 | 0xb2..=0xb8 | 0xbb | 0xbd | 0xc0 | 0xc1 => {
                     skip(code, &mut pos, 2)?;
+                }
+                0xba => {
+                    indy_index = Some(read_u16(code, &mut pos)?);
+                    let z0 = read_u8(code, &mut pos)?;
+                    let z1 = read_u8(code, &mut pos)?;
+                    if z0 != 0 || z1 != 0 {
+                        return Err(format!(
+                            "non-zero invokedynamic trailing bytes [{z0}, {z1}] at pc {pc}"
+                        ));
+                    }
                 }
                 0x99..=0xa8 | 0xc6 | 0xc7 => {
                     branch_i16 = Some(read_u16(code, &mut pos)? as i16);
@@ -1567,8 +1811,10 @@ mod tests {
             insns.push(DecodedInsn {
                 pc,
                 opcode,
+                narrow_slot,
                 wide_op,
                 wide_slot,
+                indy_index,
                 branch_i16,
                 branch_i32,
                 switch_info,
@@ -1688,13 +1934,23 @@ mod tests {
                 desc_signed,
                 "not strictly ascending",
             ),
+            (
+                "non-zero invokedynamic trailing byte 1",
+                vec![0xba, 0, 1, 0, 1],
+                "non-zero invokedynamic trailing bytes",
+            ),
+            (
+                "non-zero invokedynamic trailing byte 0",
+                vec![0xba, 0, 1, 1, 0],
+                "non-zero invokedynamic trailing bytes",
+            ),
         ] {
             let err = decode_instructions(&bytes).expect_err(&format!(
-                "expected Err for malformed switch vector `{label}`"
+                "expected Err for malformed instruction vector `{label}`"
             ));
             assert!(
                 err.contains(expected_err),
-                "malformed switch vector `{label}` returned unexpected error `{err}`"
+                "malformed instruction vector `{label}` returned unexpected error `{err}`"
             );
         }
     }
@@ -1702,7 +1958,7 @@ mod tests {
     #[test]
     fn boundary_cases_compile_deterministically_with_expected_bytecode_and_metadata() {
         let cases = boundary_cases();
-        assert_eq!(cases.len(), 25);
+        assert_eq!(cases.len(), 29);
         let unique_names: std::collections::BTreeSet<&str> =
             cases.iter().map(|case| case.class_name).collect();
         assert_eq!(
@@ -1720,6 +1976,9 @@ mod tests {
                 | "System"
                 | "AsciiString65535"
                 | "AsciiConstantValue65535"
+                | "AsciiConcat65535"
+                | "ChunkedObjectCompoundConcat"
+                | "ZeroArgLeadingConcat"
                 | "LocalizedRelaxBranches" => BoundaryOracle::CandidateOnly,
                 _ => BoundaryOracle::JavacMatch,
             };
@@ -1980,25 +2239,34 @@ mod tests {
                     );
                 }
                 "JlsFirstSwitchAndLoopFolding" => {
-                    for forbidden in [0x6cu8, 0x6d, 0x70, 0x71, 0x7d] {
+                    for forbidden in [0x6cu8, 0x6d, 0x70, 0x71, 0x7d, 0xba] {
                         assert!(
                             insns.iter().all(|insn| insn.opcode != forbidden),
                             "JlsFirstSwitchAndLoopFolding unexpectedly emitted opcode 0x{forbidden:02x}"
                         );
                     }
-                    assert!(
-                        insns
-                            .iter()
-                            .all(|insn| !(0x99..=0xa6).contains(&insn.opcode)),
-                        "JlsFirstSwitchAndLoopFolding unexpectedly emitted a conditional branch"
+                    let cond_ops: Vec<u8> = insns
+                        .iter()
+                        .filter(|insn| {
+                            (0x99..=0xa6).contains(&insn.opcode)
+                                || matches!(insn.opcode, 0xc6 | 0xc7)
+                        })
+                        .map(|insn| insn.opcode)
+                        .collect();
+                    assert_eq!(
+                        cond_ops,
+                        vec![0x9a, 0x9a],
+                        "JlsFirstSwitchAndLoopFolding unexpected conditional branches: {cond_ops:x?}"
                     );
                     let switches: Vec<_> = insns
                         .iter()
                         .filter_map(|insn| insn.switch_info.as_ref())
                         .collect();
-                    assert_eq!(switches.len(), 1);
-                    let keys: Vec<i32> = switches[0].cases.iter().map(|&(k, _)| k).collect();
-                    assert_eq!(keys, vec![0, 1]);
+                    assert_eq!(switches.len(), 2);
+                    let keys0: Vec<i32> = switches[0].cases.iter().map(|&(k, _)| k).collect();
+                    let keys1: Vec<i32> = switches[1].cases.iter().map(|&(k, _)| k).collect();
+                    assert_eq!(keys0, vec![0, 1]);
+                    assert_eq!(keys1, vec![48, 3_548]);
                 }
                 "LazyFrameLocalsMatrix" => {
                     assert!(
@@ -2364,6 +2632,110 @@ mod tests {
                         insns.iter().any(|insn| insn.wide_op == Some(0x3a)
                             && insn.wide_slot.is_some_and(|slot| slot >= 256)),
                         "WidenedRefBranchesAndLocals missing wide ASTORE (0x3a) at slot >= 256"
+                    );
+                }
+                "AsciiConcat65535" => {
+                    let expected_ascii = vec![b'a'; 65_535];
+                    assert!(
+                        decoded.utf8s.contains(&Some(expected_ascii.as_slice())),
+                        "AsciiConcat65535 missing exact 65,535-byte CONSTANT_Utf8"
+                    );
+                    assert!(decoded.utf8s.contains(&Some(b"ConstantValue".as_slice())));
+                    assert!(!decoded.utf8s.contains(&Some(b"<clinit>".as_slice())));
+                    assert_eq!(decoded.bootstrap_arg_counts.as_deref(), Some(&[2][..]));
+                    assert_eq!(insns.iter().filter(|insn| insn.opcode == 0xba).count(), 1);
+                }
+                "ChunkedObjectCompoundConcat" => {
+                    let indy_descs: Vec<&str> = insns
+                        .iter()
+                        .filter_map(|insn| insn.indy_index)
+                        .map(|idx| decoded.indy_descriptor(idx).unwrap())
+                        .collect();
+                    assert_eq!(indy_descs.len(), 4);
+                    assert!(
+                        indy_descs
+                            .iter()
+                            .all(|desc| desc.ends_with(")Ljava/lang/String;")),
+                        "every ChunkedObjectCompoundConcat chunk must return String, got {indy_descs:?}"
+                    );
+                    assert_eq!(
+                        indy_descs[1],
+                        "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"
+                    );
+                    assert_eq!(indy_descs[3], "(Ljava/lang/String;J)Ljava/lang/String;");
+                    assert_eq!(
+                        decoded.bootstrap_arg_counts.as_deref(),
+                        Some(&[1, 1, 1][..])
+                    );
+                }
+                "ZeroArgLeadingConcat" => {
+                    let indy_descs: Vec<&str> = insns
+                        .iter()
+                        .filter_map(|insn| insn.indy_index)
+                        .map(|idx| decoded.indy_descriptor(idx).unwrap())
+                        .collect();
+                    assert_eq!(
+                        indy_descs,
+                        vec![
+                            "()Ljava/lang/String;",
+                            "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                            "()Ljava/lang/String;",
+                            "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                        ]
+                    );
+                    assert_eq!(
+                        decoded.bootstrap_arg_counts.as_deref(),
+                        Some(&[2, 1, 201, 2][..])
+                    );
+                }
+                "WidenedStringSwitchCollision" => {
+                    let widened_ifeq: Vec<(usize, &DecodedInsn, &DecodedInsn)> = insns
+                        .windows(2)
+                        .enumerate()
+                        .filter_map(|(idx, pair)| {
+                            (pair[0].opcode == 0x99
+                                && pair[0].branch_i16 == Some(8)
+                                && pair[1].opcode == 0xc8)
+                                .then_some((idx, &pair[0], &pair[1]))
+                        })
+                        .collect();
+                    assert_eq!(
+                        widened_ifeq.len(),
+                        2,
+                        "expected both colliding String.equals IFNE branches to widen"
+                    );
+                    let (_, cond, goto_w) = widened_ifeq[0];
+                    let fallthrough_pc = cond.pc + 8;
+                    let next_insn = insns
+                        .iter()
+                        .find(|insn| insn.pc == fallthrough_pc)
+                        .expect("missing instruction at widened String.equals fallthrough");
+                    let tmp_slot = aload_slot(next_insn).unwrap_or_else(|| {
+                        panic!("expected aload tmp_slot at pc {fallthrough_pc}, got {next_insn:?}")
+                    });
+                    let fallthrough_frame = decoded
+                        .main_frames
+                        .iter()
+                        .find(|f| f.pc == fallthrough_pc && f.stack.is_empty())
+                        .expect("missing dispatch_frame at widened String.equals fallthrough");
+                    assert_eq!(
+                        fallthrough_frame.locals.get(usize::from(tmp_slot)),
+                        Some(&VType::Object("java/lang/String".to_string())),
+                        "fallthrough frame at {fallthrough_pc} missing String tmp_slot {tmp_slot}: {:?}",
+                        fallthrough_frame.locals
+                    );
+                    let group_pc =
+                        usize::try_from(goto_w.pc as i32 + goto_w.branch_i32.unwrap()).unwrap();
+                    let group_frame = decoded
+                        .main_frames
+                        .iter()
+                        .find(|f| f.pc == group_pc && f.stack.is_empty())
+                        .expect("missing entry_frame at widened case group");
+                    assert_eq!(
+                        group_frame.locals.len(),
+                        usize::from(tmp_slot),
+                        "group entry_frame should chop tmp_slot {tmp_slot}: {:?}",
+                        group_frame.locals
                     );
                 }
                 other => panic!("unexpected boundary case {other}"),
