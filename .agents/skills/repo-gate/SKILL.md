@@ -13,7 +13,7 @@ description: Execute the Docker-backed njavac repository gates (formatting, work
 
 ## Escalating Recurring Failures
 When an audit finds a defect that passed the gate, or the same failure recurs two or more times:
-- Prefer a workspace or compiler lint, a focused negative or mutation test, or an observable fixture or boundary check over ad-hoc regex scripts.
+- Prefer a workspace or compiler lint, a focused negative test, or an observable fixture or boundary check over ad-hoc regex scripts.
 - Prune redundant manual prose from `.agents/skills/` and `.agents/rules/`.
 
 ## Output

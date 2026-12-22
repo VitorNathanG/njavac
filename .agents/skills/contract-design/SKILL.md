@@ -11,7 +11,7 @@ Never derive a specification by copying an implementation's branches. Draft cont
 - Specify exact JLS semantics for the in-scope surface: grammar, name resolution, type promotion, conversions, constant folding, definite assignment, evaluation order, and abrupt completion.
 - Specify JVMS and determinism invariants: operand stack depth and types, category-2 widths (`long`, `double`), `StackMapTable` frame merges, branch offset limits, constant-pool and UTF-8 encoding limits, and deterministic ordering.
 - Specify fail-closed diagnostic boundaries: exact error codes (`NJL0001`/`NJP0001`/`NJS0001`/`NJC0001`) for invalid inputs within the supported surface and permanent JVMS hard limits, plus simple deliberate refusals (`NJP1001`/`NJS1001`/`NJC1001`) where cheap and already modeled. For out-of-subset future Java 25 syntax or semantics, any deterministic structured refusal is valid; do not design speculative mini-parsers or multi-token lookahead tables for future features merely to split `NJP0001`/`NJS0001` from `NJP1001`/`NJS1001`.
-- Plan independent verification before coding: observable behavioral fixtures (printing outputs and exception edges rather than silent compilation), negative diagnostic tests, structural/verifier boundary checks, and plausible miscompilations (fail-open and wrong-value mutants) each check must catch through the real entry point.
+- Plan independent verification before coding: observable behavioral fixtures (printing outputs and exception edges rather than silent compilation), negative diagnostic tests, structural/verifier boundary checks, and plausible miscompilations (fail-open and wrong values) each check must catch through the real entry point.
 
 ## Independent Multi-Focus Review Loop
 The coordinator assigns each narrow track to a fresh independent read-only reviewer in parallel, supplying only the relevant contract section and the bounded list of files owned by that track (avoid making every reviewer re-read the entire repository). Each reviewer saves the required verdict and all findings, then returns the report path and executive summary.
@@ -27,4 +27,4 @@ Never reuse reviewers across passes, never label a pass "final", never mention p
 
 ## Implement and Verify
 - Treat the ratified contract as fixed during implementation; if new evidence invalidates an assumption, return to contract alignment instead of silently weakening tests or invariants.
-- Implement the code, observable fixtures, and negative/mutation checks, then run `repo-gate` and fresh `goalkeeper`, `critical-reviewer`, and `adversarial-audit` reviews.
+- Implement the code, observable fixtures, and negative checks, then run `repo-gate` and fresh `goalkeeper`, `critical-reviewer`, and `adversarial-audit` reviews.

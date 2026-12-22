@@ -220,7 +220,7 @@ Evidence: each case reproduced against pinned GraalVM CE `25.0.2`. Frequencies a
 
 Mitigation: `njavac` output is correct in every case. Revisit when a differential run reports one of these shapes. Remove each item once the catalog records it with its reproducer.
 
-## Deferred mutation and harness guards (Frequency 0 today)
+## Deferred test and harness guards (Frequency 0 today)
 
 Affected scope and observable limit: the following targeted test and harness guards are deferred until post-completeness hardening because the current compiler and harness implementations behave correctly today and only a future regression could trigger them:
 - Mixed fallthrough-plus-continue branching `for` update reachability in `fixtures/control-flow/ForLoops.java` (Impact 7, Frequency 0).
@@ -233,6 +233,6 @@ Affected scope and observable limit: the following targeted test and harness gua
 - `CompilePhase::CodegenPlan` phase/span guard for single oversized constant concatenation pieces exceeding 65,535 Modified UTF-8 bytes in `crates/njavac-compiler/src/lib.rs` (Impact 2, Frequency 0).
 - Direct unit tests for `Emission::invoke_dynamic` (`Null`/`UninitializedThis` assertions and zero-arg `MaxStackOverflow`) in `crates/njavac-compiler/src/codegen/assembler.rs` and `ClassLowering::intern_bootstrap_method` 65,535/65,536 table bounds in `crates/njavac-compiler/src/codegen/lowering.rs` (Impact 2, Frequency 0).
 
-Evidence: static mutation audit across compiler, fixture, and benchmark test suites. Impact 2 to 7 depending on the future regression class. Frequency 0 (over current verification runs): all corresponding production paths currently pass and match their contracts.
+Evidence: static audit across compiler, fixture, and benchmark test suites. Impact 2 to 7 depending on the future regression class. Frequency 0 (over current verification runs): all corresponding production paths currently pass and match their contracts.
 
-Mitigation: all corresponding production implementations were independently verified sound by static audit and Docker gates (`make ci`). Revisit during post-completeness hardening or whenever touching the corresponding `for` reachability, switch lookahead, static-field branch lowering, `String` concatenation or `switch` lowering, `invokedynamic` assembly, boundary decoder, or benchmark harness code. Remove each item once its focused mutation test is added and verified to fail against the corresponding mutant.
+Mitigation: all corresponding production implementations were independently verified sound by static audit and Docker gates (`make ci`). Revisit during post-completeness hardening or whenever touching the corresponding `for` reachability, switch lookahead, static-field branch lowering, `String` concatenation or `switch` lowering, `invokedynamic` assembly, boundary decoder, or benchmark harness code. Remove each item once its focused test is added.
