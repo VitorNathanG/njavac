@@ -889,15 +889,16 @@ mod tests {
     #[test]
     fn constant_evaluation_composes_immediate_child_facts() {
         let mut exprs = ExprArena::default();
-        let one = exprs.alloc(ExprKind::IntLit(1));
-        let two = exprs.alloc(ExprKind::IntLit(2));
-        let sum = exprs.alloc(ExprKind::Binary {
+        let mut alloc = |kind| exprs.alloc(kind, 1);
+        let one = alloc(ExprKind::IntLit(1));
+        let two = alloc(ExprKind::IntLit(2));
+        let sum = alloc(ExprKind::Binary {
             op: BinOp::Add,
             left: one,
             right: two,
         });
-        let three = exprs.alloc(ExprKind::IntLit(3));
-        let product = exprs.alloc(ExprKind::Binary {
+        let three = alloc(ExprKind::IntLit(3));
+        let product = alloc(ExprKind::Binary {
             op: BinOp::Mul,
             left: sum,
             right: three,
@@ -934,82 +935,83 @@ mod tests {
         let s = |v: &str| Value(CompileConstant::String(JavaString::from(v)));
 
         let mut exprs = ExprArena::default();
-        let c = exprs.alloc(ExprKind::BoolLit(true));
-        let l = exprs.alloc(ExprKind::IntLit(0));
-        let r = exprs.alloc(ExprKind::IntLit(0));
-        let paren = exprs.alloc(ExprKind::Paren(l));
-        let plus = exprs.alloc(ExprKind::Unary {
+        let mut alloc = |kind| exprs.alloc(kind, 1);
+        let c = alloc(ExprKind::BoolLit(true));
+        let l = alloc(ExprKind::IntLit(0));
+        let r = alloc(ExprKind::IntLit(0));
+        let paren = alloc(ExprKind::Paren(l));
+        let plus = alloc(ExprKind::Unary {
             op: UnaryOp::Plus,
             expr: l,
         });
-        let neg = exprs.alloc(ExprKind::Unary {
+        let neg = alloc(ExprKind::Unary {
             op: UnaryOp::Neg,
             expr: l,
         });
-        let bitnot = exprs.alloc(ExprKind::Unary {
+        let bitnot = alloc(ExprKind::Unary {
             op: UnaryOp::BitNot,
             expr: l,
         });
-        let not_expr = exprs.alloc(ExprKind::Unary {
+        let not_expr = alloc(ExprKind::Unary {
             op: UnaryOp::Not,
             expr: l,
         });
-        let name_const = exprs.alloc(ExprKind::Name(Name {
+        let name_const = alloc(ExprKind::Name(Name {
             text: "C".into(),
             span: Span::new(0, 1),
         }));
-        let name_dyn = exprs.alloc(ExprKind::Name(Name {
+        let name_dyn = alloc(ExprKind::Name(Name {
             text: "x".into(),
             span: Span::new(2, 3),
         }));
-        let cast_bool = exprs.alloc(ExprKind::Cast {
+        let cast_bool = alloc(ExprKind::Cast {
             ty: Type::Primitive(PrimitiveType::Boolean),
             expr: l,
         });
-        let cast_int = exprs.alloc(ExprKind::Cast {
+        let cast_int = alloc(ExprKind::Cast {
             ty: Type::Primitive(PrimitiveType::Int),
             expr: l,
         });
-        let cast_string = exprs.alloc(ExprKind::Cast {
+        let cast_string = alloc(ExprKind::Cast {
             ty: Type::string(),
             expr: l,
         });
-        let add_expr = exprs.alloc(ExprKind::Binary {
+        let add_expr = alloc(ExprKind::Binary {
             op: BinOp::Add,
             left: l,
             right: r,
         });
-        let div_expr = exprs.alloc(ExprKind::Binary {
+        let div_expr = alloc(ExprKind::Binary {
             op: BinOp::Div,
             left: l,
             right: r,
         });
-        let rem_expr = exprs.alloc(ExprKind::Binary {
+        let rem_expr = alloc(ExprKind::Binary {
             op: BinOp::Rem,
             left: l,
             right: r,
         });
-        let ushr_expr = exprs.alloc(ExprKind::Binary {
+        let ushr_expr = alloc(ExprKind::Binary {
             op: BinOp::UShr,
             left: l,
             right: r,
         });
-        let eq_expr = exprs.alloc(ExprKind::Compare {
+        let eq_expr = alloc(ExprKind::Compare {
             op: CmpOp::Eq,
             left: l,
             right: r,
         });
-        let and_expr = exprs.alloc(ExprKind::Logical {
+        let and_expr = alloc(ExprKind::Logical {
             op: LogOp::And,
             left: l,
             right: r,
         });
-        let or_expr = exprs.alloc(ExprKind::Logical {
+        let or_expr = alloc(ExprKind::Logical {
             op: LogOp::Or,
             left: l,
             right: r,
         });
-        let cond_expr = exprs.alloc(ExprKind::Conditional {
+        let cond_expr = alloc(ExprKind::Conditional {
             cond: c,
             then_expr: l,
             else_expr: r,
@@ -1514,8 +1516,9 @@ mod tests {
 
         // CharLit preserves Char; UnaryOp::Plus promotes Char to Int.
         let mut exprs = ExprArena::default();
-        let ch = exprs.alloc(ExprKind::CharLit(b'A' as u16));
-        let plus_ch = exprs.alloc(ExprKind::Unary {
+        let mut alloc = |kind| exprs.alloc(kind, 1);
+        let ch = alloc(ExprKind::CharLit(b'A' as u16));
+        let plus_ch = alloc(ExprKind::Unary {
             op: UnaryOp::Plus,
             expr: ch,
         });
@@ -1648,46 +1651,47 @@ mod tests {
     #[test]
     fn boolean_flow_composes_code_free_always_and_dynamic_children() {
         let mut exprs = ExprArena::default();
-        let cond = exprs.alloc(ExprKind::BoolLit(true));
-        let left = exprs.alloc(ExprKind::BoolLit(false));
-        let right = exprs.alloc(ExprKind::BoolLit(true));
-        let and_expr = exprs.alloc(ExprKind::Logical {
+        let mut alloc = |kind| exprs.alloc(kind, 1);
+        let cond = alloc(ExprKind::BoolLit(true));
+        let left = alloc(ExprKind::BoolLit(false));
+        let right = alloc(ExprKind::BoolLit(true));
+        let and_expr = alloc(ExprKind::Logical {
             op: LogOp::And,
             left,
             right,
         });
-        let or_expr = exprs.alloc(ExprKind::Logical {
+        let or_expr = alloc(ExprKind::Logical {
             op: LogOp::Or,
             left,
             right,
         });
-        let not_expr = exprs.alloc(ExprKind::Unary {
+        let not_expr = alloc(ExprKind::Unary {
             op: UnaryOp::Not,
             expr: left,
         });
-        let plus_expr = exprs.alloc(ExprKind::Unary {
+        let plus_expr = alloc(ExprKind::Unary {
             op: UnaryOp::Plus,
             expr: left,
         });
-        let neg_expr = exprs.alloc(ExprKind::Unary {
+        let neg_expr = alloc(ExprKind::Unary {
             op: UnaryOp::Neg,
             expr: left,
         });
-        let bitnot_expr = exprs.alloc(ExprKind::Unary {
+        let bitnot_expr = alloc(ExprKind::Unary {
             op: UnaryOp::BitNot,
             expr: left,
         });
-        let paren_expr = exprs.alloc(ExprKind::Paren(left));
-        let cond_expr = exprs.alloc(ExprKind::Conditional {
+        let paren_expr = alloc(ExprKind::Paren(left));
+        let cond_expr = alloc(ExprKind::Conditional {
             cond,
             then_expr: left,
             else_expr: right,
         });
-        let bool_cast = exprs.alloc(ExprKind::Cast {
+        let bool_cast = alloc(ExprKind::Cast {
             ty: Type::Primitive(PrimitiveType::Boolean),
             expr: left,
         });
-        let int_cast = exprs.alloc(ExprKind::Cast {
+        let int_cast = alloc(ExprKind::Cast {
             ty: Type::Primitive(PrimitiveType::Int),
             expr: left,
         });

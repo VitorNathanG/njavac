@@ -3010,28 +3010,40 @@ mod tests {
         use crate::span::Span;
 
         let alloc_println = |arena: &mut ExprArena, arg: crate::ast::ExprId, base: usize| {
-            let sys = arena.alloc(ExprKind::Name(Name {
-                text: "System".into(),
-                span: Span::new(base, base + 6),
-            }));
-            let out = arena.alloc(ExprKind::Select {
-                qualifier: sys,
-                name: Name {
-                    text: "out".into(),
-                    span: Span::new(base + 7, base + 10),
+            let sys = arena.alloc(
+                ExprKind::Name(Name {
+                    text: "System".into(),
+                    span: Span::new(base, base + 6),
+                }),
+                1,
+            );
+            let out = arena.alloc(
+                ExprKind::Select {
+                    qualifier: sys,
+                    name: Name {
+                        text: "out".into(),
+                        span: Span::new(base + 7, base + 10),
+                    },
                 },
-            });
-            let prn = arena.alloc(ExprKind::Select {
-                qualifier: out,
-                name: Name {
-                    text: "println".into(),
-                    span: Span::new(base + 11, base + 18),
+                1,
+            );
+            let prn = arena.alloc(
+                ExprKind::Select {
+                    qualifier: out,
+                    name: Name {
+                        text: "println".into(),
+                        span: Span::new(base + 11, base + 18),
+                    },
                 },
-            });
-            arena.alloc(ExprKind::Call {
-                target: prn,
-                args: vec![arg],
-            })
+                1,
+            );
+            arena.alloc(
+                ExprKind::Call {
+                    target: prn,
+                    args: vec![arg],
+                },
+                1,
+            )
         };
 
         let mk_method = |name: &str, e1, t1: PrimitiveType, call_expr| {
@@ -3090,11 +3102,11 @@ mod tests {
         };
 
         let mut shared_exprs = ExprArena::default();
-        let m1_call_arg = shared_exprs.alloc(ExprKind::BoolLit(true));
+        let m1_call_arg = shared_exprs.alloc(ExprKind::BoolLit(true), 1);
         let m1_call = alloc_println(&mut shared_exprs, m1_call_arg, 200);
-        let m2_first = shared_exprs.alloc(ExprKind::IntLit(10));
-        let m1_first = shared_exprs.alloc(ExprKind::LongLit(20));
-        let m2_call_arg = shared_exprs.alloc(ExprKind::DoubleLit(3.5));
+        let m2_first = shared_exprs.alloc(ExprKind::IntLit(10), 1);
+        let m1_first = shared_exprs.alloc(ExprKind::LongLit(20), 1);
+        let m2_call_arg = shared_exprs.alloc(ExprKind::DoubleLit(3.5), 1);
         let m2_call = alloc_println(&mut shared_exprs, m2_call_arg, 100);
         assert!(m1_call.index() < m1_first.index());
         assert!(m2_first.index() < m1_first.index());
@@ -3145,15 +3157,15 @@ mod tests {
 
     fn revisit_fixture() -> (crate::ast::ExprId, super::ExprFacts) {
         let mut exprs = crate::ast::ExprArena::default();
-        let expr = exprs.alloc(ExprKind::IntLit(0));
+        let expr = exprs.alloc(ExprKind::IntLit(0), 1);
         (expr, super::ExprFacts::new(exprs.len(), 0))
     }
 
     #[test]
     fn expr_facts_revisit_deduplicates_identical_entries() {
         let mut exprs = crate::ast::ExprArena::default();
-        let call_expr = exprs.alloc(ExprKind::IntLit(0));
-        let leaf_expr = exprs.alloc(ExprKind::IntLit(1));
+        let call_expr = exprs.alloc(ExprKind::IntLit(0), 1);
+        let leaf_expr = exprs.alloc(ExprKind::IntLit(1), 1);
         let mut facts = super::ExprFacts::new(exprs.len(), 0);
         let int_call = || {
             super::ResolvedCall::print_stream(

@@ -14,15 +14,16 @@ impl Parser {
     // assignment -> conditional ( ('=' | op=) assignment )?
     fn assignment(&mut self) -> CompileResult<ExprId> {
         let target = self.conditional()?;
+        let line = self.line();
         if matches!(self.peek(), TokenKind::Assign) {
             self.bump();
             let value = self.assignment()?;
-            return Ok(self.expr(ExprKind::Assign { target, value }));
+            return Ok(self.expr(ExprKind::Assign { target, value }, line));
         }
         if let Some(op) = compound_op(self.peek()) {
             self.bump();
             let value = self.assignment()?;
-            return Ok(self.expr(ExprKind::CompoundAssign { op, target, value }));
+            return Ok(self.expr(ExprKind::CompoundAssign { op, target, value }, line));
         }
         Ok(target)
     }
@@ -30,16 +31,20 @@ impl Parser {
     // conditional -> expression_bp(0) ( '?' expression ':' conditional )?
     pub(super) fn conditional(&mut self) -> CompileResult<ExprId> {
         let cond = self.expression_bp(0)?;
+        let line = self.line();
         if matches!(self.peek(), TokenKind::Question) {
             self.bump();
             let then_expr = self.expression()?;
             self.expect(&TokenKind::Colon)?;
             let else_expr = self.conditional()?;
-            return Ok(self.expr(ExprKind::Conditional {
-                cond,
-                then_expr,
-                else_expr,
-            }));
+            return Ok(self.expr(
+                ExprKind::Conditional {
+                    cond,
+                    then_expr,
+                    else_expr,
+                },
+                line,
+            ));
         }
         Ok(cond)
     }
@@ -52,10 +57,10 @@ impl Parser {
             if left_bp < min_bp {
                 break;
             }
-            self.bump();
+            let line = self.bump().line;
             let right = self.expression_bp(right_bp)?;
             let kind = op.apply(left, right);
-            left = self.expr(kind);
+            left = self.expr(kind, line);
         }
         Ok(left)
     }
@@ -63,86 +68,50 @@ impl Parser {
     // unary -> '+' unary | '-' (MinMag | unary) | '~' unary | '!' unary
     //        | '++' unary | '--' unary | '(' primitive ')' unary | postfix
     fn unary(&mut self) -> CompileResult<ExprId> {
-        let expr = match self.peek() {
-            TokenKind::Plus => {
-                self.bump();
-                let inner = self.unary()?;
-                self.expr(ExprKind::Unary {
-                    op: UnaryOp::Plus,
-                    expr: inner,
-                })
-            }
-            TokenKind::Minus => {
-                self.bump();
-                if !matches!(
-                    self.peek_kind(1),
-                    TokenKind::PlusPlus
-                        | TokenKind::MinusMinus
-                        | TokenKind::LBracket
-                        | TokenKind::Dot
-                ) {
-                    match self.peek() {
-                        TokenKind::IntMinMag => {
-                            self.bump();
-                            return Ok(self.expr(ExprKind::IntLit(i32::MIN)));
-                        }
-                        TokenKind::LongMinMag => {
-                            self.bump();
-                            return Ok(self.expr(ExprKind::LongLit(i64::MIN)));
-                        }
-                        _ => {}
-                    }
-                }
-                let inner = self.unary()?;
-                self.expr(ExprKind::Unary {
-                    op: UnaryOp::Neg,
-                    expr: inner,
-                })
-            }
-            TokenKind::Tilde => {
-                self.bump();
-                let inner = self.unary()?;
-                self.expr(ExprKind::Unary {
-                    op: UnaryOp::BitNot,
-                    expr: inner,
-                })
-            }
-            TokenKind::Bang => {
-                self.bump();
-                let inner = self.unary()?;
-                self.expr(ExprKind::Unary {
-                    op: UnaryOp::Not,
-                    expr: inner,
-                })
-            }
-            TokenKind::PlusPlus => {
-                self.bump();
-                let target = self.unary()?;
-                self.expr(ExprKind::Update {
-                    op: UpdateOp::Inc,
-                    form: UpdateForm::Prefix,
-                    target,
-                })
-            }
-            TokenKind::MinusMinus => {
-                self.bump();
-                let target = self.unary()?;
-                self.expr(ExprKind::Update {
-                    op: UpdateOp::Dec,
-                    form: UpdateForm::Prefix,
-                    target,
-                })
-            }
-            TokenKind::LParen if self.is_cast() => {
-                self.bump(); // (
-                let ty = self.primitive_type()?.into();
-                self.expect(&TokenKind::RParen)?;
-                let inner = self.unary()?;
-                self.expr(ExprKind::Cast { ty, expr: inner })
-            }
+        let op = match self.peek() {
+            TokenKind::Plus => UnaryOp::Plus,
+            TokenKind::Minus => UnaryOp::Neg,
+            TokenKind::Tilde => UnaryOp::BitNot,
+            TokenKind::Bang => UnaryOp::Not,
+            TokenKind::PlusPlus => return self.prefix_update(UpdateOp::Inc),
+            TokenKind::MinusMinus => return self.prefix_update(UpdateOp::Dec),
+            TokenKind::LParen if self.is_cast() => return self.cast(),
             _ => return self.postfix(),
         };
-        Ok(expr)
+        let line = self.bump().line;
+        if matches!(op, UnaryOp::Neg)
+            && !matches!(
+                self.peek_kind(1),
+                TokenKind::PlusPlus | TokenKind::MinusMinus | TokenKind::LBracket | TokenKind::Dot
+            )
+        {
+            let minimum = match self.peek() {
+                TokenKind::IntMinMag => Some(ExprKind::IntLit(i32::MIN)),
+                TokenKind::LongMinMag => Some(ExprKind::LongLit(i64::MIN)),
+                _ => None,
+            };
+            if let Some(minimum) = minimum {
+                self.bump();
+                return Ok(self.expr(minimum, line));
+            }
+        }
+        let expr = self.unary()?;
+        Ok(self.expr(ExprKind::Unary { op, expr }, line))
+    }
+
+    fn prefix_update(&mut self, op: UpdateOp) -> CompileResult<ExprId> {
+        let line = self.bump().line;
+        let target = self.unary()?;
+        let form = UpdateForm::Prefix;
+        Ok(self.expr(ExprKind::Update { op, form, target }, line))
+    }
+
+    fn cast(&mut self) -> CompileResult<ExprId> {
+        let line = self.bump().line;
+        let ty = self.primitive_type()?.into();
+        self.expect(&TokenKind::RParen)?;
+        let expr = self.unary()?;
+        Ok(self.expr(ExprKind::Cast { ty, expr }, line))
     }
 
     // postfix -> primary access_suffix* ('++' | '--')*
@@ -157,12 +126,15 @@ impl Parser {
                 TokenKind::MinusMinus => UpdateOp::Dec,
                 _ => break,
             };
-            self.bump();
-            expr = self.expr(ExprKind::Update {
-                op,
-                form: UpdateForm::Postfix,
-                target: expr,
-            });
+            let line = self.bump().line;
+            expr = self.expr(
+                ExprKind::Update {
+                    op,
+                    form: UpdateForm::Postfix,
+                    target: expr,
+                },
+                line,
+            );
         }
         Ok(expr)
     }
@@ -178,25 +150,25 @@ impl Parser {
     fn primary(&mut self) -> CompileResult<ExprId> {
         let token = self.bump();
         let expr = match token.kind {
-            TokenKind::IntLit(v) => self.expr(ExprKind::IntLit(v)),
-            TokenKind::LongLit(v) => self.expr(ExprKind::LongLit(v)),
+            TokenKind::IntLit(v) => self.expr(ExprKind::IntLit(v), token.line),
+            TokenKind::LongLit(v) => self.expr(ExprKind::LongLit(v), token.line),
             TokenKind::IntMinMag => {
                 return Err(Diagnostic::lexical(token.span, "integer number too large"));
             }
             TokenKind::LongMinMag => {
                 return Err(Diagnostic::lexical(token.span, "long number too large"));
             }
-            TokenKind::FloatLit(v) => self.expr(ExprKind::FloatLit(v)),
-            TokenKind::DoubleLit(v) => self.expr(ExprKind::DoubleLit(v)),
-            TokenKind::CharLit(v) => self.expr(ExprKind::CharLit(v)),
-            TokenKind::True => self.expr(ExprKind::BoolLit(true)),
-            TokenKind::False => self.expr(ExprKind::BoolLit(false)),
-            TokenKind::Null => self.expr(ExprKind::NullLit),
-            TokenKind::StringLit(s) => self.expr(ExprKind::StringLit(s)),
+            TokenKind::FloatLit(v) => self.expr(ExprKind::FloatLit(v), token.line),
+            TokenKind::DoubleLit(v) => self.expr(ExprKind::DoubleLit(v), token.line),
+            TokenKind::CharLit(v) => self.expr(ExprKind::CharLit(v), token.line),
+            TokenKind::True => self.expr(ExprKind::BoolLit(true), token.line),
+            TokenKind::False => self.expr(ExprKind::BoolLit(false), token.line),
+            TokenKind::Null => self.expr(ExprKind::NullLit, token.line),
+            TokenKind::StringLit(s) => self.expr(ExprKind::StringLit(s), token.line),
             TokenKind::LParen => {
                 let inner = self.expression()?;
                 self.expect(&TokenKind::RParen)?;
-                self.expr(ExprKind::Paren(inner))
+                self.expr(ExprKind::Paren(inner), token.line)
             }
             TokenKind::Switch if matches!(self.peek(), TokenKind::LParen) => {
                 return Err(Diagnostic::unsupported_syntax(
@@ -211,13 +183,16 @@ impl Parser {
                         format!("unexpected keyword in expression: `{name}`"),
                     ));
                 }
-                let target = self.expr(ExprKind::Name(Name {
-                    text: name,
-                    span: token.span,
-                }));
+                let target = self.expr(
+                    ExprKind::Name(Name {
+                        text: name,
+                        span: token.span,
+                    }),
+                    token.line,
+                );
                 self.optional_call(target)?
             }
-            TokenKind::New => self.array_creation()?,
+            TokenKind::New => self.array_creation(token.line)?,
             other => {
                 return Err(Diagnostic::parse(
                     token.span,
@@ -234,20 +209,24 @@ impl Parser {
     #[inline(never)]
     fn access_suffixes(&mut self, mut expr: ExprId) -> CompileResult<ExprId> {
         loop {
+            let line = self.line();
             match self.peek() {
                 TokenKind::LBracket => {
                     self.bump();
                     let index = self.expression()?;
                     self.expect(&TokenKind::RBracket)?;
-                    expr = self.expr(ExprKind::Index { array: expr, index });
+                    expr = self.expr(ExprKind::Index { array: expr, index }, line);
                 }
                 TokenKind::Dot => {
                     self.bump();
                     let name = self.expect_name()?;
-                    let target = self.expr(ExprKind::Select {
-                        qualifier: expr,
-                        name,
-                    });
+                    let target = self.expr(
+                        ExprKind::Select {
+                            qualifier: expr,
+                            name,
+                        },
+                        line,
+                    );
                     expr = self.optional_call(target)?;
                 }
                 _ => return Ok(expr),
@@ -260,7 +239,7 @@ impl Parser {
         if !matches!(self.peek(), TokenKind::LParen) {
             return Ok(target);
         }
-        self.bump();
+        let line = self.bump().line;
         let mut args = Vec::new();
         if !matches!(self.peek(), TokenKind::RParen) {
             args.push(self.expression()?);
@@ -270,13 +249,13 @@ impl Parser {
             }
         }
         self.expect(&TokenKind::RParen)?;
-        Ok(self.expr(ExprKind::Call { target, args }))
+        Ok(self.expr(ExprKind::Call { target, args }, line))
     }
 
     // array_creation -> 'new' type ( ('[' expression ']')+ ('[' ']')* | ('[' ']')+ array_initializer )
     // Kept apart from `primary` so other operands do not pay for its frame.
     #[inline(never)]
-    fn array_creation(&mut self) -> CompileResult<ExprId> {
+    fn array_creation(&mut self, line: u32) -> CompileResult<ExprId> {
         let start = self.span();
         let base = self.parse_type_base()?;
         let base_span = start.join(self.previous_span());
@@ -318,11 +297,14 @@ impl Parser {
                 empty_dims,
             }
         };
-        Ok(self.expr(ExprKind::NewArray(Box::new(NewArrayExpr {
-            base,
-            base_span,
-            kind,
-        }))))
+        Ok(self.expr(
+            ExprKind::NewArray(Box::new(NewArrayExpr {
+                base,
+                base_span,
+                kind,
+            })),
+            line,
+        ))
     }
 }
 

@@ -1337,30 +1337,42 @@ mod tests {
 
         // Allocate statement 2's call expression before statement 1's initializer.
         let mut exprs = ExprArena::default();
-        let arg = exprs.alloc(ExprKind::IntLit(0));
-        let sys = exprs.alloc(ExprKind::Name(Name {
-            text: "System".into(),
-            span: Span::new(10, 16),
-        }));
-        let out = exprs.alloc(ExprKind::Select {
-            qualifier: sys,
-            name: Name {
-                text: "out".into(),
-                span: Span::new(17, 20),
+        let arg = exprs.alloc(ExprKind::IntLit(0), 1);
+        let sys = exprs.alloc(
+            ExprKind::Name(Name {
+                text: "System".into(),
+                span: Span::new(10, 16),
+            }),
+            1,
+        );
+        let out = exprs.alloc(
+            ExprKind::Select {
+                qualifier: sys,
+                name: Name {
+                    text: "out".into(),
+                    span: Span::new(17, 20),
+                },
             },
-        });
-        let prn = exprs.alloc(ExprKind::Select {
-            qualifier: out,
-            name: Name {
-                text: "println".into(),
-                span: Span::new(21, 28),
+            1,
+        );
+        let prn = exprs.alloc(
+            ExprKind::Select {
+                qualifier: out,
+                name: Name {
+                    text: "println".into(),
+                    span: Span::new(21, 28),
+                },
             },
-        });
-        let call_expr = exprs.alloc(ExprKind::Call {
-            target: prn,
-            args: vec![arg],
-        });
-        let init_expr = exprs.alloc(ExprKind::IntLit(1));
+            1,
+        );
+        let call_expr = exprs.alloc(
+            ExprKind::Call {
+                target: prn,
+                args: vec![arg],
+            },
+            1,
+        );
+        let init_expr = exprs.alloc(ExprKind::IntLit(1), 1);
         assert!(call_expr.index() < init_expr.index());
 
         let unit = CompilationUnit {

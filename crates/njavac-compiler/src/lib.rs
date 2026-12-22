@@ -99,6 +99,7 @@ pub fn compile_observed<O: CompileObserver>(
 #[cfg(test)]
 mod tests {
     mod arrays;
+    mod lines;
 
     use super::{CompileObserver, CompilePhase, compile, compile_observed};
     use crate::classfile::{self, DecodedFrame, decode_stack_map};

@@ -1599,7 +1599,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 self.record_control_transfer(target_idx, active_base, true);
                 Ok(false)
             }
-            StmtKind::While { cond, body } => {
+            StmtKind::While { cond, body, .. } => {
                 let incoming_reachable = self.bytecode_reachable;
                 let active_base = self.active_vars.len();
                 let entry_state = self.push_loop(immediate_label, active_base, active_base);

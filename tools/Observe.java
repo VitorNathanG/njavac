@@ -61,6 +61,7 @@ public final class Observe {
     private static final int MAX_OUTPUT_BYTES = 1 << 20;
     private static final int EXPECTED_MAJOR_VERSION = 69;
     private static final int MAX_THROWABLE_DEPTH = 8;
+    private static final String OBSERVED_LOADER_NAME = "observed";
 
     private static final int ACC_PUBLIC = 0x0001;
     private static final int ACC_STATIC = 0x0008;
@@ -644,10 +645,32 @@ public final class Observe {
                 return t.getClass().getName() + ": " + throwableDetail(cause, depth + 1);
             }
         }
+        StringBuilder detail = new StringBuilder(t.getClass().getName());
         String message = t.getMessage();
-        return message == null || message.isEmpty()
-                ? t.getClass().getName()
-                : t.getClass().getName() + ": " + message;
+        if (message != null && !message.isEmpty()) {
+            detail.append(": ").append(message);
+        }
+        appendObservedFrames(detail, t);
+        return detail.toString();
+    }
+
+    /**
+     * Append {@code method:line} for each frame of the observed class, innermost first. A
+     * {@link VirtualMachineError} gets none: the depth of a stack overflow varies between runs, and
+     * the JVM records traces only for the first few {@link OutOfMemoryError}s of a process.
+     */
+    private static void appendObservedFrames(StringBuilder detail, Throwable t) {
+        if (t instanceof VirtualMachineError) {
+            return;
+        }
+        for (StackTraceElement frame : t.getStackTrace()) {
+            if (OBSERVED_LOADER_NAME.equals(frame.getClassLoaderName())) {
+                detail.append('\n')
+                        .append(frame.getMethodName())
+                        .append(':')
+                        .append(frame.getLineNumber());
+            }
+        }
     }
 
     private static String readString(DataInputStream in) throws IOException {
@@ -671,7 +694,7 @@ public final class Observe {
 
     private static final class ByteClassLoader extends ClassLoader {
         ByteClassLoader() {
-            super(ClassLoader.getPlatformClassLoader());
+            super(OBSERVED_LOADER_NAME, ClassLoader.getPlatformClassLoader());
         }
 
         Class<?> define(String name, byte[] bytes) {

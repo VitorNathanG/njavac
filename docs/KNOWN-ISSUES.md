@@ -18,7 +18,7 @@ Evidence: static inspection across `crates/njavac-compiler/src/{ast.rs,parser/,s
 | Chained `?:` | 4,350 | 710 |
 | Nested indexing `a[a[0]]` | 4,550 | 985 |
 | Flat `&&` chain | 5,500 | 785 |
-| Nested parenthesized `(a - (a - ...))` | 9,200 | 850 |
+| Nested parenthesized `(a - (a - ...))` | 8,900 | 1,100 |
 | Flat `a + a + ...` | 15,600 | 5,500 |
 | Nested array initializer braces `{{...}}` | 37,600 | 4,950 |
 
@@ -76,20 +76,26 @@ Evidence: static inspection of `crates/njavac-compiler/src/lexer.rs` versus `cra
 
 Mitigation: LF and CRLF files render accurate line numbers; `LineNumberTable` already handles CR, LF, and CRLF uniformly. Revisit after language completeness when unifying source line-map utilities. Remove when diagnostic rendering handles CR, LF, and CRLF identically and a bare-CR negative test verifies exact line and column output.
 
-## Statement-level line numbers in exception stack traces
+## Stack-trace lines around folded and rewritten expressions
 
-Affected scope and observable limit: `codegen` marks source lines only at statement, declarator, `for`-clause, and condition starts. When a statement spans several lines, a stack-trace frame names the first line of the statement instead of the line the reference compiler records for:
-- a method call on a continuation line, including calls in arguments, `&&`/`||` operands, `return` expressions, and static field initializers;
-- an array `.clone()` on a continuation line;
-- a condition or arm on a continuation line, in a `?:` whose condition does not fold to `true` or `false` and that is evaluated as a value rather than as a branch condition or an operand of `&&`, `||`, or `!`;
-- a `for` condition whose top-level operator is on a continuation line, or a `while` or `do ... while` condition whose opening parenthesis is on a line after `while`;
-- an operation that can throw, such as `/`, `%`, an array access or store, `.length`, or an array creation, evaluated after a call, an array `.clone()`, or a condition or arm of such a `?:` on a continuation line.
+Affected scope and observable limit: the reference compiler folds and rewrites some expressions before it assigns lines, while `njavac` uses the line of the source operator or token. When a statement, declarator, loop condition with its parentheses, `for` update, or `switch` header contains one of these forms and spans several lines, a stack-trace frame can name another of its lines:
+- `&&` or `||` whose left operand is folded by either compiler, or `?:` whose condition is. In `while (CHECK` / `&& a[i] > 0)` with a constant `CHECK`, the reference trace names the second line and `njavac` names the first;
+- `!` over a folded operand that is not a constant expression, as in `(!(true || c)) ? a : b`;
+- a constant `long >>> long`, which only `njavac` folds, as in `(1L >>> 1L == 0) ? a : b`, or a condition that uses a constant variable initialized with one;
+- `==` or `!=` with one operand of the null type and the other of the null type or a constant `String`, as in `null == null ? a : b`;
+- a `+` chain with adjacent string literals. In `c ? "none" : "first " +` / `"second " +` / `a[i]`, the reference trace names the third line and `njavac` names the second;
+- a compound assignment to a local variable or static field whose right side applies a unary operator, `++`, `--`, or another compound assignment to the same variable, as in `c ? (x /= -x) : 0`;
+- an empty `switch` on a `String`. For `switch` / `(s) { }`, the reference trace names the line of the `(` and `njavac` names the line of `switch`.
 
-In `int r = add(` / `div(4, 2),` / `div(1, 0));` split over three lines, the reference trace names the third line and `njavac` names the first. Exception class, message, method names, and program results are unaffected. The compatibility contract requires the same standard error as the reference JVM and also lets `njavac` choose its own `LineNumberTable`; which clause governs trace lines is undecided. The differential observer compares exception class and message but not trace lines, so the gates do not detect the difference.
+Separately, a method with code both at or below and above line 65,535 can differ without any of these forms. Class files cannot record a higher line, so instructions above it keep the last recorded one, or none. The two compilers can differ in that line, for example for a constant local variable, for which only `njavac` emits code.
 
-Evidence: executed differential reproducers for every listed position; `gen_call` and `gen_conditional_value` in `crates/njavac-compiler/src/codegen/lowering/body.rs`, and `gen_array_clone` in `crates/njavac-compiler/src/codegen/lowering/array.rs` never call `mark_line`, and those expression nodes carry no line. Impact 5: traces and debugger stepping point at the wrong line of the right method. Frequency 3 (estimate over supported programs): wrapped calls and `?:` chains are common, but the effect needs an exception passing through one.
+The JVM can throw a `StackOverflowError` on entry to a method, and the innermost frame then names the line of the method's first instruction. The two compilers can differ in that line, even with one statement per line, when only one of them emits code for the first statement. For a constant local variable, or an `if` that compares `null` with `null` or with a constant `String`, `njavac` names the line of that statement and the reference compiler names the next line that emits code. For an `if` whose condition only `njavac` folds, such as `1L >>> 1L == 5`, it is the reverse.
 
-Mitigation: single-line statements report exact lines. Revisit when the contract question is decided, and before exceptions are implemented. Remove when calls (including array `.clone()`), the parts of a `?:` evaluated as a value, and loop conditions mark their own lines and the observer compares trace lines, or when the contract states statement-level granularity.
+Exception class, message, method names, and program results are unaffected.
+
+Evidence: differential runs over 29,941 generated programs with random line breaks. In the 21,999 programs without these forms, no line differed. In the others, every difference in line belonged to a clause that contains one. In 24 methods `njavac` also emits unreachable instructions that the reference compiler drops after folding a comparison with `null`; the lines of the remaining instructions were compared as well. Executed reproducers cover what the generator does not produce: line 65,535, `StackOverflowError` on method entry, folded loop conditions, and an empty `switch`. Impact 5: a frame names the wrong line of the right method. Frequency 1 (estimate over supported programs): needs an exception and one of these forms with a line break inside the statement or clause that contains it, a method that crosses line 65,535, or a stack overflow on method entry.
+
+Mitigation: apart from a `StackOverflowError` on method entry, a statement or clause written on one line, at or below line 65,535, reports its exact line. Revisit when exceptions are implemented. Remove an item, or the paragraph on line 65,535 or `StackOverflowError`, when `njavac` reports the reference line for that case and a unit row or fixture covers it.
 
 ## Unqualified calls to a method named `yield` accepted
 
@@ -109,11 +115,11 @@ Mitigation: overloads more specific than the inherited ones, such as `wait(int)`
 
 ## `NullPointerException` text for a `String` `switch` on `null`
 
-Affected scope and observable limit: when the selector is `null`, the JVM's message names the value on which `hashCode()` was called. The reference compiler copies the selector into a temporary local and calls `hashCode()` on the copy, while `njavac` calls it on the selector value, so the messages name different sources (`"<local5>" is null` against `"<local4>" is null`, or against `"<local4>[0]" is null` for an array element). The exception class and the failing call are the same.
+Affected scope and observable limit: when the selector is `null`, the JVM's message names the value on which `hashCode()` was called. For a `switch` with at least one group, the reference compiler copies the selector into a temporary local and calls `hashCode()` on the copy, while `njavac` calls it on the selector value, so the messages name different sources (`"<local5>" is null` against `"<local4>" is null`, or against `"<local4>[0]" is null` for an array element). The exception class is the same, and so is the failing call when the `switch` has a `case`. For a `switch` with only a `default` group, `njavac` calls `Objects.requireNonNull` instead: the message is missing and the trace has one more JDK frame, which displaces the outermost frame in a trace that reaches the JVM limit of 1,024.
 
 Evidence: executed differential reproducer; `String` `switch` lowering in `crates/njavac-compiler/src/codegen/lowering/`. Impact 2: different message text on standard error. Frequency 2 (estimate over supported programs): requires an uncaught exception from a `null` `String` selector.
 
-Mitigation: none needed for program results. Whether JVM-generated messages that depend on local layout belong to the compatibility contract is undecided. Remove when that is decided, either by calling `hashCode()` on a copy or by excluding such text from the contract.
+Mitigation: none needed for program results. Whether JVM-generated messages that depend on local layout belong to the compatibility contract is undecided. Remove when a `switch` with only a `default` group no longer adds a frame and that question is decided, either by calling `hashCode()` on a copy or by excluding such text from the contract.
 
 ## Top-level `;` declarations rejected
 
@@ -179,7 +185,7 @@ Affected scope and observable limit: comparisons of `null` with `null` or with a
 
 Evidence: executed differential reproducers with 66,006-byte and 66,415-byte methods. Impact 5: avoidable structured refusal. Frequency 1 (estimate over supported compilations): requires such a comparison guarding code near the method size limit.
 
-Mitigation: methods that fit behave identically. Revisit when refining dead-code emission. Remove when branches decided by null literals are omitted without treating the comparison as a constant expression.
+Mitigation: methods that fit behave identically, except for the stack-trace lines described in [Stack-trace lines around folded and rewritten expressions](#stack-trace-lines-around-folded-and-rewritten-expressions). Revisit when refining dead-code emission. Remove when branches decided by null literals are omitted without treating the comparison as a constant expression.
 
 ## Unread constant locals emitted into bytecode
 
@@ -187,7 +193,7 @@ Affected scope and observable limit: every `final` local with a constant initial
 
 Evidence: executed differential reproducers with 13,000 `final int` locals and with a 22,000-character CJK constant; `gen_local_decl` in `crates/njavac-compiler/src/codegen/lowering/body.rs` always emits the store. Impact 5: avoidable structured refusal. Frequency 1 (estimate over supported compilations): requires a method near the size limit or an oversized non-ASCII constant.
 
-Mitigation: programs within the limits behave identically. Revisit when refining dead-code emission. Remove when unread constant locals emit no code, verifier frames treat their slots as unset, and both shapes pass boundary verification.
+Mitigation: programs within the limits behave identically, except for the line that a `StackOverflowError` on method entry can name. Revisit when refining dead-code emission. Remove when unread constant locals emit no code, verifier frames treat their slots as unset, and both shapes pass boundary verification.
 
 ## Unbounded memory in constant `String` folding
 

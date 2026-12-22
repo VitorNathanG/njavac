@@ -14,9 +14,6 @@
 //!   < `== !=` < `< <= > >=` < `<< >> >>>` < `+ -` < `* / %`
 //!   < unary (`+`, `-`, `~`, `!`, prefix `++`/`--`, cast) < postfix (`++`/`--`)
 //!   < access and call suffixes (`[index]`, `.name`, `.name(args)`)
-//!
-//! Each statement, declarator, and `for` clause carries its 1-based source line
-//! so codegen can build the `LineNumberTable` from source positions.
 mod expression;
 mod statement;
 
@@ -50,8 +47,8 @@ struct Parser {
 }
 
 impl Parser {
-    fn expr(&mut self, kind: ExprKind) -> ExprId {
-        self.exprs.alloc(kind)
+    fn expr(&mut self, kind: ExprKind, line: u32) -> ExprId {
+        self.exprs.alloc(kind, line)
     }
     fn peek(&self) -> &TokenKind {
         &self.tokens[self.pos].kind

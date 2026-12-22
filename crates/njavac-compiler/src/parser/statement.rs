@@ -2,7 +2,7 @@ use super::{
     Parser, is_disallowed_ident, is_primitive_type, is_reserved_word, is_valid_type_ident,
 };
 use crate::ast::{
-    ExprKind, ForExpr, ForInit, ForStmt, LocalDecl, LocalDeclarator, Name, Stmt, StmtKind,
+    ExprKind, ForCond, ForExpr, ForInit, ForStmt, LocalDecl, LocalDeclarator, Name, Stmt, StmtKind,
     SwitchGroup, SwitchLabel,
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
@@ -127,19 +127,24 @@ impl Parser {
     // `while (cond) <body>`
     fn while_statement(&mut self) -> CompileResult<StmtKind> {
         self.expect(&TokenKind::While)?;
+        let cond_line = self.line();
         self.expect(&TokenKind::LParen)?;
         let cond = self.expression()?;
         self.expect(&TokenKind::RParen)?;
         let body = Box::new(self.sub_statement()?);
-        Ok(StmtKind::While { cond, body })
+        Ok(StmtKind::While {
+            cond,
+            cond_line,
+            body,
+        })
     }
 
     // `do <body> while (cond);`
     fn do_statement(&mut self) -> CompileResult<StmtKind> {
         self.expect(&TokenKind::Do)?;
         let body = Box::new(self.sub_statement()?);
-        let cond_line = self.line();
         self.expect(&TokenKind::While)?;
+        let cond_line = self.line();
         self.expect(&TokenKind::LParen)?;
         let cond = self.expression()?;
         self.expect(&TokenKind::RParen)?;
@@ -184,9 +189,11 @@ impl Parser {
             self.bump();
             None
         } else {
-            let expr = self.for_expr()?;
+            let start = self.span();
+            let expr = self.expression()?;
+            let span = start.join(self.previous_span());
             self.expect(&TokenKind::Semicolon)?;
-            Some(expr)
+            Some(ForCond { expr, span })
         };
 
         let mut update = Vec::new();

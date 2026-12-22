@@ -13,9 +13,9 @@
 //! selection, array creation and access, and conversion operators.
 //!
 //! Expressions live in a compilation-unit-owned arena and refer to children by
-//! stable `ExprId`. Every statement, declarator, and `for` clause carries its
-//! 1-based source line so codegen can build the `LineNumberTable` from source
-//! positions.
+//! stable `ExprId`. Every statement, declarator, `for` initializer or update
+//! item, `while` or `do` condition, and expression carries a 1-based source line
+//! so codegen can build the `LineNumberTable` from source positions.
 
 use std::borrow::Cow;
 use std::num::NonZeroU8;
@@ -799,12 +799,19 @@ pub struct LocalDecl {
     pub declarators: Vec<LocalDeclarator>,
 }
 
-/// One expression inside a basic `for` header (`init`, `cond`, or `update`),
+/// One expression in the `init` or `update` clause of a basic `for` header,
 /// carrying its source line and span for diagnostics and `LineNumberTable`.
 #[derive(Debug)]
 pub struct ForExpr {
     pub expr: ExprId,
     pub line: u32,
+    pub span: Span,
+}
+
+/// The condition of a basic `for` header.
+#[derive(Debug)]
+pub struct ForCond {
+    pub expr: ExprId,
     pub span: Span,
 }
 
@@ -820,7 +827,7 @@ pub enum ForInit {
 #[derive(Debug)]
 pub struct ForStmt {
     pub init: ForInit,
-    pub cond: Option<ForExpr>,
+    pub cond: Option<ForCond>,
     pub update: Vec<ForExpr>,
     pub body: Box<Stmt>,
 }
@@ -848,16 +855,20 @@ pub enum StmtKind {
     /// `[final] <ty> name [= init], ...;`
     LocalDecl(LocalDecl),
     /// `if (cond) <then> [else <else>]`. `else if` is an `If` nested as `else_branch`.
-    /// The enclosing `Stmt`'s line is the condition's source position; codegen
-    /// marks it pending only when the condition emits runtime code.
+    /// Codegen marks the enclosing `Stmt`'s line before the condition, only when
+    /// the condition emits runtime code.
     If {
         cond: ExprId,
         then_branch: Box<Stmt>,
         else_branch: Option<Box<Stmt>>,
     },
-    /// `while (cond) <body>`
-    While { cond: ExprId, body: Box<Stmt> },
-    /// `do <body> while (cond);`
+    /// `while (cond) <body>`. `cond_line` is the line of the `(`.
+    While {
+        cond: ExprId,
+        cond_line: u32,
+        body: Box<Stmt>,
+    },
+    /// `do <body> while (cond);`. `cond_line` is the line of the `(`.
     Do {
         body: Box<Stmt>,
         cond: ExprId,
@@ -907,13 +918,23 @@ impl ExprId {
 #[derive(Default, Debug)]
 pub struct ExprArena {
     nodes: Vec<ExprKind>,
+    lines: Vec<u32>,
 }
 
 impl ExprArena {
-    pub(crate) fn alloc(&mut self, kind: ExprKind) -> ExprId {
+    /// Add a node. `line` is the source line of the token that anchors it in
+    /// stack traces: an infix or postfix operator, `?`, `[`, `.`, or the `(` of
+    /// a call, and otherwise the first token of the expression.
+    pub(crate) fn alloc(&mut self, kind: ExprKind, line: u32) -> ExprId {
         let id = ExprId(self.nodes.len());
         self.nodes.push(kind);
+        self.lines.push(line);
         id
+    }
+
+    /// The source line of the token that anchors `id` in stack traces.
+    pub(crate) fn line(&self, id: ExprId) -> u32 {
+        self.lines[id.index()]
     }
 
     pub(crate) fn identity(&self) -> (usize, usize) {

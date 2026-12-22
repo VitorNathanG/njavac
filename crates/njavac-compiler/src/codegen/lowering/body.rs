@@ -117,10 +117,14 @@ impl<'a, 'm> Gen<'a, 'm> {
                 self.codegen_reachable = false;
                 Ok(())
             }
-            StmtKind::While { cond, body } => self.gen_pretest_loop(
+            StmtKind::While {
+                cond,
+                cond_line,
+                body,
+            } => self.gen_pretest_loop(
                 stmt.span,
                 stmt.line,
-                Some((*cond, stmt.line, stmt.span)),
+                Some((*cond, *cond_line, stmt.span)),
                 body,
                 &[],
                 immediate_label,
@@ -140,7 +144,10 @@ impl<'a, 'm> Gen<'a, 'm> {
                 self.gen_pretest_loop(
                     stmt.span,
                     stmt.line,
-                    for_stmt.cond.as_ref().map(|c| (c.expr, c.line, c.span)),
+                    for_stmt
+                        .cond
+                        .as_ref()
+                        .map(|c| (c.expr, self.exprs.line(c.expr), c.span)),
                     &for_stmt.body,
                     &for_stmt.update,
                     immediate_label,
@@ -423,6 +430,11 @@ impl<'a, 'm> Gen<'a, 'm> {
         self.gen_value(selector)
             .map_err(|err| err.into_diagnostic(stmt_span))?;
 
+        if !matches!(plan.dispatch, SwitchDispatch::Integral { .. }) {
+            // The null check belongs to the `switch`, not to the last call or
+            // `?:` operand of the selector.
+            self.mark_line(line);
+        }
         if matches!(plan.dispatch, SwitchDispatch::StringEmpty) {
             let require_non_null = self
                 .lowering
@@ -603,7 +615,7 @@ impl<'a, 'm> Gen<'a, 'm> {
     fn gen_expr_stmt(&mut self, expr: ExprId) -> Result<(), CodegenError> {
         match &self.exprs[expr] {
             ExprKind::Call { target, .. } if self.analysis.is_array_clone(expr) => {
-                self.gen_array_clone(*target)?;
+                self.gen_array_clone(expr, *target)?;
                 self.emit_op(POP)
             }
             ExprKind::Call { args, .. } => {
@@ -664,6 +676,7 @@ impl<'a, 'm> Gen<'a, 'm> {
             .copied()
             .map(stack_value)
             .collect();
+        self.mark_line(self.exprs.line(expr));
         self.emitter.emit(Emission::invoke(
             invocation_opcode(invocation.kind()),
             method,
@@ -947,7 +960,7 @@ impl<'a, 'm> Gen<'a, 'm> {
                 self.gen_array_length(*qualifier)
             }
             ExprKind::Call { target, .. } if self.analysis.is_array_clone(expr) => {
-                self.gen_array_clone(*target)
+                self.gen_array_clone(expr, *target)
             }
             ExprKind::Name(n) | ExprKind::Select { name: n, .. } => {
                 let var = self.info.var_resolution(n.span);
@@ -1022,11 +1035,15 @@ impl<'a, 'm> Gen<'a, 'm> {
                 self.gen_converted_value(else_expr, else_conv, result_ty)
             }
             BooleanFlow::Always(true) => {
+                self.mark_line(self.exprs.line(cond));
                 self.gen_branch(cond, None, false)?;
+                self.mark_line(self.exprs.line(then_expr));
                 self.gen_converted_value(then_expr, then_conv, result_ty)
             }
             BooleanFlow::Always(false) => {
+                self.mark_line(self.exprs.line(cond));
                 self.gen_branch(cond, None, true)?;
+                self.mark_line(self.exprs.line(else_expr));
                 self.gen_converted_value(else_expr, else_conv, result_ty)
             }
             BooleanFlow::Dynamic => {
@@ -1034,7 +1051,9 @@ impl<'a, 'm> Gen<'a, 'm> {
                 let else_label = self.new_label();
                 let merge_label = self.new_label();
                 let merged_top = is_ref.then(|| stack_value(result_ty));
+                self.mark_line(self.exprs.line(cond));
                 self.gen_branch(cond, Some(else_label), false)?;
+                self.mark_line(self.exprs.line(then_expr));
                 self.gen_converted_value(then_expr, then_conv, result_ty)?;
                 if let Some(ref target) = merged_top {
                     self.emitter.widen_stack_top(target.clone());
@@ -1042,6 +1061,7 @@ impl<'a, 'm> Gen<'a, 'm> {
                 self.emit_goto(merge_label)?;
                 self.emitter.restore_stack(base_stack);
                 self.place_label_with_frame(else_label, self.analysis.expr_when_false(cond));
+                self.mark_line(self.exprs.line(else_expr));
                 self.gen_converted_value(else_expr, else_conv, result_ty)?;
                 if let Some(target) = merged_top {
                     self.emitter.widen_stack_top(target);

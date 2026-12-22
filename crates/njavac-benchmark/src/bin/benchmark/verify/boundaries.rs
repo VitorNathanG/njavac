@@ -1118,7 +1118,7 @@ public class DeadClinitTail {
         class_name: "DeadClinitTail",
         oracle: BoundaryOracle::JavacMatch,
         expected_termination: ExpectedTermination::Threw(
-            "java.lang.ExceptionInInitializerError: java.lang.ArithmeticException: / by zero",
+            "java.lang.ExceptionInInitializerError: java.lang.ArithmeticException: / by zero\n<clinit>:7",
         ),
         source,
         expected_code_len: None,
@@ -1632,11 +1632,17 @@ fn chunked_object_array_concat() -> BoundaryCase {
 
 /// A class whose `main` prints `before` and then throws a `NullPointerException`;
 /// its remaining methods are only verified.
-fn null_receiver_case(class_name: &'static str, main_body: &str, helpers: &str) -> BoundaryCase {
+/// `expected_detail` ends in the line of the statement that throws.
+fn null_receiver_case(
+    class_name: &'static str,
+    expected_detail: &'static str,
+    main_body: &str,
+    helpers: &str,
+) -> BoundaryCase {
     BoundaryCase {
         class_name,
         oracle: BoundaryOracle::CandidateOnly,
-        expected_termination: ExpectedTermination::Threw("java.lang.NullPointerException"),
+        expected_termination: ExpectedTermination::Threw(expected_detail),
         source: format!(
             "public class {class_name} {{\n\
              {helpers}\
@@ -1655,6 +1661,7 @@ fn null_receiver_case(class_name: &'static str, main_body: &str, helpers: &str) 
 fn jls_first_null_cond_array_length() -> BoundaryCase {
     null_receiver_case(
         "JlsFirstNullCondArrayLength",
+        "java.lang.NullPointerException\nmain:6",
         "        int[] a = {1};\n        int n = (true ? null : a).length;\n",
         "    static int falseArm(int[] a) { return (false ? a : null).length; }\n",
     )
@@ -1663,6 +1670,7 @@ fn jls_first_null_cond_array_length() -> BoundaryCase {
 fn jls_first_null_cond_array_clone() -> BoundaryCase {
     null_receiver_case(
         "JlsFirstNullCondArrayClone",
+        "java.lang.NullPointerException\nmain:6",
         "        int[] a = {1};\n        (true ? null : a).clone();\n",
         "    static String[] strings(String[] a) { return (true ? null : a).clone(); }\n",
     )
@@ -1671,6 +1679,7 @@ fn jls_first_null_cond_array_clone() -> BoundaryCase {
 fn jls_first_null_cond_ref_array_index() -> BoundaryCase {
     null_receiver_case(
         "JlsFirstNullCondRefArrayIndex",
+        "java.lang.NullPointerException\nmain:11",
         "        int[][] a = {{1}};\n        int n = ((true ? null : a)[0]).length;\n",
         "    static int[] cloned(int[][] a) { return ((true ? null : a)[0]).clone(); }\n\
          \x20   static String concat(String[] a) { return ((true ? null : a)[0]) + \"x\"; }\n\
@@ -2908,7 +2917,7 @@ mod tests {
                     assert_eq!(
                         case.expected_termination,
                         super::ExpectedTermination::Threw(
-                            "java.lang.ExceptionInInitializerError: java.lang.ArithmeticException: / by zero"
+                            "java.lang.ExceptionInInitializerError: java.lang.ArithmeticException: / by zero\n<clinit>:7"
                         )
                     );
                     assert_eq!(decoded.main_code, &[0xb1]);

@@ -113,9 +113,13 @@ impl Gen<'_, '_> {
         self.emit_op(ARRAYLENGTH)
     }
 
-    /// Emit the call to `callee`, the selection `array.clone`, and cast the
+    /// Emit `call`, whose callee is the selection `array.clone`, and cast the
     /// `Object` result back to the array type.
-    pub(super) fn gen_array_clone(&mut self, callee: ExprId) -> Result<(), CodegenError> {
+    pub(super) fn gen_array_clone(
+        &mut self,
+        call: ExprId,
+        callee: ExprId,
+    ) -> Result<(), CodegenError> {
         let ExprKind::Select { qualifier, .. } = &self.exprs[callee] else {
             panic!("array clone callee must be a member selection");
         };
@@ -127,6 +131,7 @@ impl Gen<'_, '_> {
             .lowering
             .cp
             .methodref(&name, "clone", "()Ljava/lang/Object;")?;
+        self.mark_line(self.exprs.line(call));
         self.emitter.emit(Emission::invoke(
             INVOKEVIRTUAL,
             method,

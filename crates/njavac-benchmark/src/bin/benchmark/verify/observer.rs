@@ -32,6 +32,9 @@ const CLINIT_VS_RETURN_NAME: &str = "ObserveClinitVsReturn";
 const CLINIT_SOF_NAME: &str = "ObserveClinitSof";
 const CLINIT_LINKAGE_NAME: &str = "ObserveClinitLinkage";
 const JVM_NPE_NORM_NAME: &str = "ObserveJvmNpeNorm";
+const HEAP_LIMIT_NAME: &str = "ObserveHeapLimit";
+/// Shares its name with the observer's own class, which must not hide its frames.
+const TRACE_LINES_NAME: &str = "Observe";
 
 #[derive(Clone, Copy)]
 enum ObserverTrack {
@@ -146,6 +149,11 @@ pub(crate) fn verify_observer(
         "if (true) throw new NullPointerException(\"probe\");",
     );
 
+    let heap_limit_src = probe_source(HEAP_LIMIT_NAME, "int[] x = new int[2147483647];");
+    let trace_src = trace_lines_source("fail();\n\n", "return 1 / 0;\n");
+    let trace_throw_src = trace_lines_source("fail();\n\n", "\nreturn 1 / 0;\n");
+    let trace_call_src = trace_lines_source("\nfail();\n", "return 1 / 0;\n");
+
     let (batch_a, batch_b, batch_c) = std::thread::scope(|scope| {
         let a = scope.spawn(|| {
             compile_javac_batch(
@@ -174,6 +182,8 @@ pub(crate) fn verify_observer(
                     (CLINIT_SOF_NAME, clinit_sof_src.as_str()),
                     (CLINIT_LINKAGE_NAME, clinit_linkage_src.as_str()),
                     (JVM_NPE_NORM_NAME, jvm_npe_a_src.as_str()),
+                    (HEAP_LIMIT_NAME, heap_limit_src.as_str()),
+                    (TRACE_LINES_NAME, trace_src.as_str()),
                 ],
             )
         });
@@ -190,6 +200,7 @@ pub(crate) fn verify_observer(
                     (CLINIT_VS_MAIN_NAME, clinit_vs_main_b_src.as_str()),
                     (CLINIT_VS_RETURN_NAME, clinit_vs_return_b_src.as_str()),
                     (JVM_NPE_NORM_NAME, jvm_npe_b_src.as_str()),
+                    (TRACE_LINES_NAME, trace_throw_src.as_str()),
                 ],
             )
         });
@@ -198,7 +209,10 @@ pub(crate) fn verify_observer(
                 &cfg.javac,
                 temp.path(),
                 "batch-c",
-                &[(JVM_NPE_NORM_NAME, jvm_npe_explicit_src.as_str())],
+                &[
+                    (JVM_NPE_NORM_NAME, jvm_npe_explicit_src.as_str()),
+                    (TRACE_LINES_NAME, trace_call_src.as_str()),
+                ],
             )
         });
         (
@@ -239,6 +253,10 @@ pub(crate) fn verify_observer(
         jvm_npe_a: &batch_a[JVM_NPE_NORM_NAME],
         jvm_npe_b: &batch_b[JVM_NPE_NORM_NAME],
         jvm_npe_explicit: &batch_c[JVM_NPE_NORM_NAME],
+        heap_limit: &batch_a[HEAP_LIMIT_NAME],
+        trace: &batch_a[TRACE_LINES_NAME],
+        trace_throw_moved: &batch_b[TRACE_LINES_NAME],
+        trace_call_moved: &batch_c[TRACE_LINES_NAME],
     };
     let looping = &batch_a[LOOP_NAME];
     let loop_return = &batch_b[LOOP_NAME];
@@ -361,7 +379,7 @@ pub(crate) fn verify_observer(
         },
     )?;
 
-    let summary = "return/difference/load-failure/throw/timeout/restart/digest/truncation/candidate/structural all pass".to_string();
+    let summary = "return/difference/load-failure/throw/timeout/restart/digest/truncation/candidate/structural/trace-lines all pass".to_string();
     if verbose {
         println!("verify-observer done: {summary}");
     }
@@ -421,6 +439,10 @@ struct CoreProbes<'a> {
     jvm_npe_a: &'a [u8],
     jvm_npe_b: &'a [u8],
     jvm_npe_explicit: &'a [u8],
+    heap_limit: &'a [u8],
+    trace: &'a [u8],
+    trace_throw_moved: &'a [u8],
+    trace_call_moved: &'a [u8],
 }
 
 fn verify_core_and_structural(
@@ -601,7 +623,8 @@ fn verify_core_and_structural(
     )?;
 
     verify_structural_mutations(observer, struct_base, table_base, lookup_base)?;
-    verify_class_shape_and_clinit_probes(observer, probes)
+    verify_class_shape_and_clinit_probes(observer, probes)?;
+    verify_trace_line_probes(observer, probes)
 }
 
 fn assert_candidate_structural_rejection(
@@ -622,6 +645,15 @@ fn assert_candidate_structural_rejection(
         ));
     }
     Ok(())
+}
+
+/// `main` calls `fail`, which throws. Both bodies take whole lines, so a leading
+/// line break moves one of them; `call` must always span two lines.
+fn trace_lines_source(call: &str, throwing: &str) -> String {
+    format!(
+        "public class {TRACE_LINES_NAME} {{\npublic static void main(String[] args) {{\n{call}}}\n\
+         static int fail() {{\n{throwing}}}\n}}\n"
+    )
 }
 
 fn verify_class_shape_and_clinit_probes(
@@ -721,8 +753,7 @@ fn verify_class_shape_and_clinit_probes(
         || format!("overloaded final main probe failed: {overload_ok:?}"),
     )?;
 
-    let clinit_div_detail =
-        "java.lang.ExceptionInInitializerError: java.lang.ArithmeticException: / by zero";
+    let clinit_div_detail = "java.lang.ExceptionInInitializerError: java.lang.ArithmeticException: / by zero\n<clinit>:1";
     let div_pair = observer.observe_pair(
         CLINIT_MISMATCH_NAME,
         probes.clinit_mismatch_a,
@@ -739,7 +770,8 @@ fn verify_class_shape_and_clinit_probes(
         observer.observe_pair(DIRECT_EIIE_NAME, probes.direct_eiie, probes.direct_eiie)?;
     require(
         eiie_pair.reference.termination == Termination::Threw
-            && eiie_pair.reference.detail == "java.lang.ExceptionInInitializerError: direct"
+            && eiie_pair.reference.detail
+                == "java.lang.ExceptionInInitializerError: direct\nmain:1"
             && eiie_pair.is_conclusive_match(),
         || format!("direct ExceptionInInitializerError probe failed: {eiie_pair:?}"),
     )?;
@@ -754,7 +786,7 @@ fn verify_class_shape_and_clinit_probes(
             && mismatch_pair.reference.detail == clinit_div_detail
             && mismatch_pair.candidate.termination == Termination::Threw
             && mismatch_pair.candidate.detail
-                == "java.lang.ExceptionInInitializerError: java.lang.NullPointerException: probe"
+                == "java.lang.ExceptionInInitializerError: java.lang.NullPointerException: probe\n<clinit>:1"
             && !mismatch_pair.is_conclusive_match(),
         || format!("clinit cause mismatch probe failed: {mismatch_pair:?}"),
     )?;
@@ -768,7 +800,7 @@ fn verify_class_shape_and_clinit_probes(
         vs_main_pair.reference.termination == Termination::Threw
             && vs_main_pair.reference.detail == clinit_div_detail
             && vs_main_pair.candidate.termination == Termination::Threw
-            && vs_main_pair.candidate.detail == "java.lang.ArithmeticException: / by zero"
+            && vs_main_pair.candidate.detail == "java.lang.ArithmeticException: / by zero\nmain:1"
             && !vs_main_pair.is_conclusive_match(),
         || format!("clinit vs main ArithmeticException probe failed: {vs_main_pair:?}"),
     )?;
@@ -797,7 +829,7 @@ fn verify_class_shape_and_clinit_probes(
     let linkage = observer.observe_candidate(CLINIT_LINKAGE_NAME, probes.clinit_linkage)?;
     require(
         linkage.termination == Termination::LoadFailed
-            && linkage.detail == "java.lang.NoClassDefFoundError: missing",
+            && linkage.detail == "java.lang.NoClassDefFoundError: missing\n<clinit>:1",
         || format!("clinit NoClassDefFoundError should remain LoadFailed, got {linkage:?}"),
     )?;
 
@@ -807,8 +839,8 @@ fn verify_class_shape_and_clinit_probes(
     let npe_norm = observer.observe_pair(JVM_NPE_NORM_NAME, probes.jvm_npe_a, probes.jvm_npe_b)?;
     require(
         npe_norm.reference.termination == Termination::Threw
-            && npe_norm.reference.detail == "java.lang.NullPointerException"
-            && npe_norm.candidate.detail == "java.lang.NullPointerException"
+            && npe_norm.reference.detail == "java.lang.NullPointerException\nmain:1"
+            && npe_norm.candidate.detail == "java.lang.NullPointerException\nmain:1"
             && npe_norm.is_conclusive_match(),
         || format!("JVM NPE normalization match failed: {npe_norm:?}"),
     )?;
@@ -816,13 +848,57 @@ fn verify_class_shape_and_clinit_probes(
         observer.observe_pair(JVM_NPE_NORM_NAME, probes.jvm_npe_a, probes.jvm_npe_explicit)?;
     require(
         npe_explicit.reference.termination == Termination::Threw
-            && npe_explicit.reference.detail == "java.lang.NullPointerException"
+            && npe_explicit.reference.detail == "java.lang.NullPointerException\nmain:1"
             && npe_explicit.candidate.termination == Termination::Threw
-            && npe_explicit.candidate.detail == "java.lang.NullPointerException: probe"
+            && npe_explicit.candidate.detail == "java.lang.NullPointerException: probe\nmain:1"
             && !npe_explicit.is_conclusive_match(),
         || format!("JVM NPE vs explicit message mismatch failed: {npe_explicit:?}"),
-    )?;
+    )
+}
 
+/// Check that the line of every frame of the observed class takes part in the
+/// comparison, and that errors without a repeatable trace report no frames.
+fn verify_trace_line_probes(
+    observer: &mut LazyObserver<'_>,
+    probes: &CoreProbes<'_>,
+) -> Result<(), String> {
+    let same = observer.observe_pair(TRACE_LINES_NAME, probes.trace, probes.trace)?;
+    require(
+        same.reference.termination == Termination::Threw
+            && same.reference.detail == "java.lang.ArithmeticException: / by zero\nfail:7\nmain:3"
+            && same.is_conclusive_match(),
+        || format!("trace line match failed: {same:?}"),
+    )?;
+    for (label, moved, detail) in [
+        (
+            "throwing line",
+            probes.trace_throw_moved,
+            "java.lang.ArithmeticException: / by zero\nfail:8\nmain:3",
+        ),
+        (
+            "calling line",
+            probes.trace_call_moved,
+            "java.lang.ArithmeticException: / by zero\nfail:7\nmain:4",
+        ),
+    ] {
+        let pair = observer.observe_pair(TRACE_LINES_NAME, probes.trace, moved)?;
+        require(
+            pair.candidate.termination == Termination::Threw
+                && pair.candidate.detail == detail
+                && !pair.is_conclusive_match(),
+            || format!("different {label} was not reported: {pair:?}"),
+        )?;
+    }
+
+    for _ in 0..5 {
+        let heap = observer.observe_candidate(HEAP_LIMIT_NAME, probes.heap_limit)?;
+        require(
+            heap.termination == Termination::Threw
+                && heap.detail
+                    == "java.lang.OutOfMemoryError: Requested array size exceeds VM limit",
+            || format!("OutOfMemoryError detail is not repeatable: {heap:?}"),
+        )?;
+    }
     Ok(())
 }
 
