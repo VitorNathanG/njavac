@@ -1,12 +1,13 @@
 //! Recursive-descent parser: tokens -> AST.
 //!
-//! Parses the supported subset: one `public class` holding static methods,
-//! static fields, `static {}` initializer blocks, and empty `;` class-body
+//! Parses the supported subset: one `public class` holding constructors, methods,
+//! fields, `static {}` initializer blocks, and empty `;` class-body
 //! declarations. Method and initializer bodies contain blocks, empty statements,
 //! multi-declarator primitive, reference, and array local declarations (optionally
 //! `final`), `if`/`else`, `while`, `do-while`, basic `for`, labeled statements,
-//! `break`/`continue`, `return`, classic `switch`, and statement
-//! expressions (method calls, assignments, compound assignments, and `++`/`--`).
+//! `break`/`continue`, `return`, classic `switch`, `super()`, and statement
+//! expressions (method calls, object creation, assignments, compound
+//! assignments, and `++`/`--`).
 //!
 //! Expression precedence (loosest to tightest):
 //!
@@ -18,11 +19,11 @@ mod expression;
 mod statement;
 
 use crate::ast::{
-    ArrayInit, ArrayInitArena, ArrayInitId, Class, ClassMember, CompilationUnit, ExprArena, ExprId,
-    ExprKind, FieldDecl, FieldDeclarator, FieldModifiers, JAVA_LANG_OBJECT, MethodBody, MethodDecl,
-    MethodModifiers, Modifier, ModifierKind, Name, Param, PrimitiveType, ReturnTypeSyntax,
-    StaticInitBlock, TypeBase, TypeSyntax, VarInit, validate_constructor_modifiers,
-    validate_no_duplicate_or_conflicting_access,
+    ArrayInit, ArrayInitArena, ArrayInitId, Class, ClassMember, CompilationUnit, ConstructorDecl,
+    ExprArena, ExprId, ExprKind, FieldDecl, FieldDeclarator, FieldModifiers, MethodBody,
+    MethodDecl, MethodModifiers, Modifier, ModifierKind, Name, Param, PrimitiveType,
+    ReturnTypeSyntax, StaticInitBlock, TypeBase, TypeSyntax, VarInit, Visibility,
+    validate_constructor_modifiers, validate_no_duplicate_or_conflicting_access,
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::lexer::{Token, TokenKind};
@@ -142,9 +143,9 @@ impl Parser {
 
     // `public class Name { <members> }`
     fn class(&mut self) -> CompileResult<Class> {
-        let line = self.line();
         let start = self.span();
         self.expect(&TokenKind::Public)?;
+        let line = self.line();
         self.expect(&TokenKind::Class)?;
         let (name, name_span) = self.expect_ident_spanned()?;
         if !is_valid_type_ident(&name) {
@@ -170,7 +171,6 @@ impl Parser {
             span,
             name,
             name_span,
-            super_class: JAVA_LANG_OBJECT.to_owned(),
             line,
             members,
         })
@@ -188,6 +188,7 @@ impl Parser {
 
     fn class_member(&mut self, class_name: &str) -> CompileResult<ClassMember> {
         let start = self.span();
+        let line = self.line();
         let modifiers = self.scan_member_modifiers();
         validate_no_duplicate_or_conflicting_access(&modifiers)
             .map_err(|(s, m)| Diagnostic::parse(s, m))?;
@@ -252,12 +253,9 @@ impl Parser {
             TokenKind::Ident(ident)
                 if ident == class_name && matches!(self.peek_kind(1), TokenKind::LParen) =>
             {
-                validate_constructor_modifiers(&modifiers)
+                let visibility = validate_constructor_modifiers(&modifiers)
                     .map_err(|(s, m)| Diagnostic::parse(s, m))?;
-                return Err(Diagnostic::unsupported_syntax(
-                    self.span(),
-                    "constructor declaration is unsupported",
-                ));
+                return self.constructor(visibility).map(ClassMember::Constructor);
             }
             _ => {}
         }
@@ -280,12 +278,7 @@ impl Parser {
                 let extra_dims = self.parse_array_dims()?;
                 ty.add_dims(extra_dims, self.previous_span());
             }
-            if matches!(self.peek(), TokenKind::Ident(s) if s == "throws") {
-                return Err(Diagnostic::unsupported_syntax(
-                    self.span(),
-                    "throws clause is unsupported",
-                ));
-            }
+            self.refuse_throws_clause()?;
 
             let has_body = match self.peek() {
                 TokenKind::LBrace => true,
@@ -356,10 +349,41 @@ impl Parser {
         let span = start.join(self.previous_span());
         Ok(ClassMember::Field(FieldDecl {
             span,
+            line,
             modifiers: field_mods,
             ty,
             declarators,
         }))
+    }
+
+    // constructor -> Name '(' params ')' '{' block_statement* '}'
+    fn constructor(&mut self, visibility: Visibility) -> CompileResult<ConstructorDecl> {
+        let name_span = self.span();
+        self.bump();
+        self.expect(&TokenKind::LParen)?;
+        let params = self.params()?;
+        self.expect(&TokenKind::RParen)?;
+        self.refuse_throws_clause()?;
+        let open_line = self.line();
+        let (body, close_line) = self.parse_braced_body()?;
+        Ok(ConstructorDecl {
+            visibility,
+            name_span,
+            params,
+            open_line,
+            body,
+            close_line,
+        })
+    }
+
+    fn refuse_throws_clause(&self) -> CompileResult<()> {
+        if matches!(self.peek(), TokenKind::Ident(s) if s == "throws") {
+            return Err(Diagnostic::unsupported_syntax(
+                self.span(),
+                "throws clause is unsupported",
+            ));
+        }
+        Ok(())
     }
 
     fn parse_braced_body(&mut self) -> CompileResult<(Vec<crate::ast::Stmt>, u32)> {

@@ -69,6 +69,23 @@ impl Parser {
                     format!("unsupported Java statement: {name}"),
                 ));
             }
+            TokenKind::Ident(name)
+                if name == "this" && matches!(self.peek_kind(1), TokenKind::LParen) =>
+            {
+                return Err(Diagnostic::unsupported_syntax(
+                    self.span(),
+                    "constructor call `this(...)` is unsupported",
+                ));
+            }
+            TokenKind::Ident(name)
+                if name == "super" && matches!(self.peek_kind(1), TokenKind::LParen) =>
+            {
+                self.bump();
+                let paren_line = self.line();
+                let args = self.arguments()?;
+                self.expect(&TokenKind::Semicolon)?;
+                StmtKind::SuperCall { args, paren_line }
+            }
             _ if self.starts_local_decl() => {
                 if !allow_local_decl {
                     return Err(Diagnostic::parse(

@@ -87,10 +87,12 @@ pub fn plan(unit: &CompilationUnit, analysis: &Analysis) -> CompileResult<ClassP
     let mut fields = Vec::with_capacity(analysis.fields.len());
     for field in &analysis.fields {
         let access_flags = lowering::visibility_flags(field.visibility)
-            | 0x0008 // ACC_STATIC
+            | lowering::static_flag(field.is_static)
             | if field.is_final() { 0x0010 } else { 0 };
         let mut descriptor = String::new();
-        field.ty.write_descriptor(&mut descriptor);
+        field
+            .ty
+            .write_descriptor(analysis.classes(), &mut descriptor);
         let cf_field = if let Some(constant) = field.constant_value() {
             let entry = match constant {
                 CompileConstant::Primitive(PrimitiveConstant::Int(v)) => {
@@ -120,29 +122,55 @@ pub fn plan(unit: &CompilationUnit, analysis: &Analysis) -> CompileResult<ClassP
         fields.push(cf_field);
     }
 
-    let mut methods = Vec::with_capacity(analysis.methods.len() + 2);
-    methods.push(lowering::gen_init(
-        &mut lowering.cp,
-        analysis.default_constructor(),
-        class.line,
-        class.name_span,
-    )?);
+    let mut methods = Vec::with_capacity(analysis.constructors.len() + analysis.methods.len() + 1);
+    let mut constructors = analysis.constructors.iter();
+    let has_implicit_constructor = !class
+        .members
+        .iter()
+        .any(|member| matches!(member, ClassMember::Constructor(_)));
+    if has_implicit_constructor {
+        let info = constructors.next().expect("implicit constructor analysis");
+        methods.push(lowering::gen_constructor(
+            &mut lowering,
+            unit,
+            None,
+            analysis,
+            info,
+        )?);
+    }
     let mut method_idx = 0usize;
     for member in &class.members {
-        if let ClassMember::Method(m) = member {
-            let header = &analysis.method_headers[method_idx];
-            let info = &analysis.methods[method_idx];
-            method_idx += 1;
-            methods.push(lowering::gen_method(
-                &mut lowering,
-                unit,
-                m,
-                header,
-                analysis,
-                info,
-            )?);
+        match member {
+            ClassMember::Constructor(constructor) => {
+                let info = constructors.next().expect("declared constructor analysis");
+                methods.push(lowering::gen_constructor(
+                    &mut lowering,
+                    unit,
+                    Some(constructor),
+                    analysis,
+                    info,
+                )?);
+            }
+            ClassMember::Method(m) => {
+                let header = &analysis.method_headers[method_idx];
+                let info = &analysis.methods[method_idx];
+                method_idx += 1;
+                methods.push(lowering::gen_method(
+                    &mut lowering,
+                    unit,
+                    m,
+                    header,
+                    analysis,
+                    info,
+                )?);
+            }
+            ClassMember::Field(_) | ClassMember::StaticInit(_) => {}
         }
     }
+    assert!(
+        constructors.next().is_none(),
+        "analysis constructor count does not match the compilation unit"
+    );
     assert_eq!(
         method_idx,
         analysis.methods.len(),
@@ -159,7 +187,10 @@ pub fn plan(unit: &CompilationUnit, analysis: &Analysis) -> CompileResult<ClassP
     let mut class_file = ClassFile::new(
         0x0021, // ACC_PUBLIC | ACC_SUPER
         class.name.clone(),
-        class.super_class.clone(),
+        analysis
+            .super_constructor()
+            .owner()
+            .internal_name(analysis.classes()),
         fields,
         methods,
         analysis.source_file(),
@@ -418,7 +449,7 @@ mod test_decoder {
                     }
                     DecodedInsn::NewArray(element)
                 }
-                0xbd | 0xc0 => DecodedInsn::Class {
+                0xbb | 0xbd | 0xc0 => DecodedInsn::Class {
                     op,
                     index: read_u16(code, &mut pc)?,
                 },
@@ -1328,9 +1359,9 @@ mod tests {
     #[test]
     fn out_of_order_expr_ids_compile_without_stack_map() {
         use crate::ast::{
-            Class, ClassMember, CompilationUnit, ExprArena, ExprKind, JAVA_LANG_OBJECT, LocalDecl,
-            LocalDeclarator, MethodBody, MethodDecl, MethodModifiers, Name, Param, PrimitiveType,
-            ReturnTypeSyntax, Stmt, StmtKind, Type, TypeBase, TypeSyntax,
+            Class, ClassMember, CompilationUnit, ExprArena, ExprKind, LocalDecl, LocalDeclarator,
+            MethodBody, MethodDecl, MethodModifiers, Name, Param, PrimitiveType, ReturnTypeSyntax,
+            Stmt, StmtKind, Type, TypeBase, TypeSyntax,
         };
         use crate::sema::PrimitiveConstant;
         use crate::span::Span;
@@ -1381,7 +1412,6 @@ mod tests {
                 span: Span::new(0, 90),
                 name: "OutOfOrder".into(),
                 name_span: Span::new(0, 10),
-                super_class: JAVA_LANG_OBJECT.into(),
                 line: 1,
                 members: vec![ClassMember::Method(MethodDecl {
                     span: Span::new(0, 80),
@@ -1755,7 +1785,6 @@ public class X {
 
     #[test]
     fn concat_invokedynamic_bsm_dedup_escaping_spills_erasure_and_chunking() {
-        use std::borrow::Cow;
         use std::fmt::Write as _;
 
         use super::instruction::INVOKEDYNAMIC;
@@ -1779,18 +1808,22 @@ public class X {
             );
         }
 
-        for erased in [
+        for converted in [
             Type::object(),
+            Type::string(),
             Type::serializable(),
             Type::cloneable_serializable(),
+            Type::Class(ClassType::Source(
+                crate::ast::ClassTable::default().declare("C"),
+            )),
             Type::array(ArrayElement::Class(ClassType::String), NonZeroU8::MIN),
             Type::array(ArrayElement::Primitive(PrimitiveType::Char), NonZeroU8::MIN),
         ] {
             assert_eq!(
-                concat_operand_spec(erased),
+                concat_operand_spec(converted),
                 (
-                    "Ljava/lang/Object;",
-                    StackValue::Reference(Cow::Borrowed("java/lang/Object")),
+                    "Ljava/lang/String;",
+                    StackValue::Class(ClassType::String),
                     1,
                 )
             );
@@ -1799,15 +1832,7 @@ public class X {
             concat_operand_spec(Type::Null),
             (
                 "Ljava/lang/Object;",
-                StackValue::Reference(Cow::Borrowed("java/lang/Object")),
-                1,
-            )
-        );
-        assert_eq!(
-            concat_operand_spec(Type::string()),
-            (
-                "Ljava/lang/String;",
-                StackValue::Reference(Cow::Borrowed("java/lang/String")),
+                StackValue::Class(ClassType::Object),
                 1,
             )
         );
@@ -1860,7 +1885,7 @@ public class X {
         }
 
         // Identical runtime concatenations deduplicate BootstrapMethods and InvokeDynamic
-        // entries across methods, proving String[] args erases to Ljava/lang/Object;.
+        // entries across methods, whatever the static types of the operands were.
         let dedup_plan = plan_class(
             "public class X { static String f(Object a, Object o) { return \"\" + a + o + null; } public static void main(String[] args) { Object o = args; String r1 = \"\" + args + o + null; String r2 = \"p\" + '\\u0001' + o + '\\u0002'; System.out.println(r1); System.out.println(r2); } }",
         );
@@ -1918,16 +1943,16 @@ public class X {
         assert_eq!(main_indys.len(), 2);
         assert_eq!(
             f_indys[0], main_indys[0],
-            "args concat in main must reuse the exact InvokeDynamic entry for (Object, Object, Object)String"
+            "args concat in main must reuse the exact InvokeDynamic entry for (String, String, Object)String"
         );
-        // Verify erased descriptor in serialized constant pool.
+        // Every reference operand arrives as a String; only `null` stays an Object.
         let dedup_bytes = dedup_plan.to_bytes().unwrap();
         let mut c = Cursor::new(&dedup_bytes);
         assert_eq!(c.u32(), 0xCAFEBABE);
         let _ = c.take(4);
         let pool = DecodedPool::parse(&mut c);
         assert!(pool.contains_utf8(
-            b"(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/String;"
+            b"(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Object;)Ljava/lang/String;"
         ));
 
         // Exact 65,535-byte constant + x emits 1 invokedynamic with recipe "\u0002\u0001".

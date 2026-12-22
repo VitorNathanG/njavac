@@ -1,13 +1,11 @@
-use std::borrow::Cow;
-
 use crate::ast::{
-    BinOp, ExprId, ExprKind, ForExpr, ForInit, JAVA_LANG_OBJECT, JAVA_LANG_STRING, LocalDecl,
+    BinOp, ClassType, ExprId, ExprKind, ForExpr, ForInit, JAVA_LANG_STRING, LocalDecl,
     PrimitiveType, Stmt, StmtKind, SwitchGroup, Type, UnaryOp, UpdateForm, UpdateOp,
 };
 use crate::diagnostic::CompileResult;
 use crate::sema::{
-    BooleanFlow, CompileConstant, Conversion, FrameLocalsId, PrimitiveConstant, ResolvedVar,
-    SwitchDispatch, ValueConversion,
+    BooleanFlow, CallReceiver, CompileConstant, Conversion, FrameLocalsId, InvocationOwner,
+    LocalId, PrimitiveConstant, ResolvedCall, SwitchDispatch, ValueConversion,
 };
 use crate::span::Span;
 
@@ -15,9 +13,9 @@ use super::super::CodegenError;
 use super::super::instruction::*;
 use super::super::ops::*;
 use super::super::stack::{StackTy, StackValue};
-use super::array::MutationTarget;
+use super::variable::VariableTarget;
 use super::{
-    ContinueTarget, ControlLabels, Gen, invocation_opcode, stack_value, stack_value_or_void,
+    ContinueTarget, ControlLabels, Gen, parameter_values, stack_value, stack_value_or_void,
 };
 
 impl<'a, 'm> Gen<'a, 'm> {
@@ -63,6 +61,9 @@ impl<'a, 'm> Gen<'a, 'm> {
                 self.gen_expr_stmt(*expr)
                     .map_err(|err| err.into_diagnostic(stmt.span))?;
                 Ok(())
+            }
+            StmtKind::SuperCall { .. } => {
+                unreachable!("validated `super()` is the first statement of a constructor")
             }
             StmtKind::Return { expr } => {
                 self.mark_line(stmt.line);
@@ -445,13 +446,13 @@ impl<'a, 'm> Gen<'a, 'm> {
                     "(Ljava/lang/Object;)Ljava/lang/Object;",
                 )
                 .map_err(|err| CodegenError::from(err).into_diagnostic(stmt_span))?;
-            let object_ref = StackValue::Reference(Cow::Borrowed(JAVA_LANG_OBJECT));
+            let object_ref = StackValue::Class(ClassType::Object);
             self.emitter
                 .emit(Emission::invoke(
                     INVOKESTATIC,
                     require_non_null,
                     None,
-                    vec![object_ref.clone()],
+                    vec![object_ref],
                     Some(object_ref),
                 ))
                 .and_then(|_| self.emit_op(POP))
@@ -508,8 +509,8 @@ impl<'a, 'm> Gen<'a, 'm> {
                 dispatch_frame,
             } => {
                 let string_ty = Type::string();
-                let string_ref = StackValue::Reference(Cow::Borrowed(JAVA_LANG_STRING));
-                let object_ref = StackValue::Reference(Cow::Borrowed(JAVA_LANG_OBJECT));
+                let string_ref = StackValue::Class(ClassType::String);
+                let object_ref = StackValue::Class(ClassType::Object);
                 let hash_code_ref = self
                     .lowering
                     .cp
@@ -527,7 +528,7 @@ impl<'a, 'm> Gen<'a, 'm> {
                         self.emitter.emit(Emission::invoke(
                             INVOKEVIRTUAL,
                             hash_code_ref,
-                            Some(string_ref.clone()),
+                            Some(string_ref),
                             Vec::new(),
                             Some(StackValue::Primitive(StackTy::Int)),
                         ))?;
@@ -554,8 +555,8 @@ impl<'a, 'm> Gen<'a, 'm> {
                                 self.emitter.emit(Emission::invoke(
                                     INVOKEVIRTUAL,
                                     equals_ref,
-                                    Some(string_ref.clone()),
-                                    vec![object_ref.clone()],
+                                    Some(string_ref),
+                                    vec![object_ref],
                                     Some(StackValue::Primitive(StackTy::Int)),
                                 ))?;
                                 Ok(())
@@ -618,8 +619,9 @@ impl<'a, 'm> Gen<'a, 'm> {
                 self.gen_array_clone(expr, *target)?;
                 self.emit_op(POP)
             }
-            ExprKind::Call { args, .. } => {
-                self.gen_call(expr, args)?;
+            ExprKind::NewObject(_) => self.gen_discarded_object(expr),
+            ExprKind::Call { target, args } => {
+                self.gen_call(expr, *target, args)?;
                 let ret = self.analysis.call(expr).invocation().return_type();
                 if !ret.is_void() {
                     self.emit_op(if ret.width() == 2 { POP2 } else { POP })?;
@@ -637,70 +639,78 @@ impl<'a, 'm> Gen<'a, 'm> {
         }
     }
 
-    fn gen_call(&mut self, expr: ExprId, args: &[ExprId]) -> Result<(), CodegenError> {
+    fn gen_call(
+        &mut self,
+        expr: ExprId,
+        callee: ExprId,
+        args: &[ExprId],
+    ) -> Result<(), CodegenError> {
         let call = self.analysis.call(expr);
-        let receiver_stack = if let Some(receiver) = call.receiver() {
-            let field = self.lowering.cp.fieldref(
-                receiver.owner(),
-                receiver.member(),
-                receiver.descriptor(),
-            )?;
-            let sv = StackValue::Reference(receiver.verifier_name().clone());
-            self.emitter
-                .emit(Emission::field(GETSTATIC, field, sv.clone()))?;
-            Some(sv)
-        } else {
-            None
-        };
-        assert_eq!(
-            args.len(),
-            call.argument_conversions().len(),
-            "resolved call arity changed"
-        );
         let invocation = call.invocation();
-        for (&argument, (&arg_conv, param_ty)) in args.iter().zip(
-            call.argument_conversions()
-                .iter()
-                .zip(invocation.parameter_types()),
-        ) {
-            self.gen_converted_value(argument, arg_conv, *param_ty)?;
+        let qualifier = || match &self.exprs[callee] {
+            ExprKind::Select { qualifier, .. } => *qualifier,
+            other => panic!("call receiver without a qualifier: {other:?}"),
+        };
+        let mut opcode = INVOKEVIRTUAL;
+        match call.receiver() {
+            CallReceiver::None => opcode = INVOKESTATIC,
+            CallReceiver::DiscardedQualifier => {
+                self.gen_discarded_object(qualifier())?;
+                opcode = INVOKESTATIC;
+            }
+            CallReceiver::This => self.emit_this()?,
+            CallReceiver::Qualifier => self.gen_value(qualifier())?,
+            CallReceiver::SystemOut => {
+                let field = self.lowering.cp.fieldref(
+                    "java/lang/System",
+                    "out",
+                    "Ljava/io/PrintStream;",
+                )?;
+                self.emitter
+                    .emit(Emission::get_static(field, StackValue::PrintStream))?;
+            }
+            CallReceiver::NewObject => panic!("constructor call in a method call expression"),
         }
-        let method = self.lowering.cp.methodref(
-            invocation.owner(),
-            invocation.member(),
-            invocation.descriptor(),
-        )?;
-        let params = invocation
-            .parameter_types()
-            .iter()
-            .copied()
-            .map(stack_value)
-            .collect();
+        self.gen_arguments(call, args)?;
+        let method = self.methodref(invocation)?;
+        let receiver = (opcode == INVOKEVIRTUAL).then(|| invocation.owner().into());
         self.mark_line(self.exprs.line(expr));
         self.emitter.emit(Emission::invoke(
-            invocation_opcode(invocation.kind()),
+            opcode,
             method,
-            receiver_stack,
-            params,
+            receiver,
+            parameter_values(invocation),
             stack_value_or_void(invocation.return_type()),
         ))?;
         Ok(())
     }
 
-    pub(super) fn resolve_mutation_target(&self, target: ExprId) -> MutationTarget {
-        let inner = self.exprs.unwrap_parens(target);
-        match &self.exprs[inner] {
-            ExprKind::Name(name) | ExprKind::Select { name, .. } => {
-                MutationTarget::Var(self.info.var_resolution(name.span))
-            }
-            ExprKind::Index { array, index } => MutationTarget::ArrayElement {
-                array: *array,
-                index: *index,
-            },
-            other => {
-                panic!("validated mutation target must be a variable or array element: {other:?}")
-            }
+    fn gen_arguments(&mut self, call: &ResolvedCall, args: &[ExprId]) -> Result<(), CodegenError> {
+        let conversions = call.argument_conversions();
+        assert_eq!(args.len(), conversions.len(), "resolved call arity changed");
+        let parameters = call.invocation().parameter_types();
+        for (&argument, (&conversion, &parameter)) in
+            args.iter().zip(conversions.iter().zip(parameters))
+        {
+            self.gen_converted_value(argument, conversion, parameter)?;
         }
+        Ok(())
+    }
+
+    fn gen_new_object(&mut self, expr: ExprId, args: &[ExprId]) -> Result<(), CodegenError> {
+        let call = self.analysis.call(expr);
+        let constructor = call.invocation();
+        let InvocationOwner::Class(class) = constructor.owner() else {
+            panic!("created object of a class outside the language subset")
+        };
+        let index = self
+            .lowering
+            .cp
+            .class(class.internal_name(self.analysis.classes()))?;
+        self.emitter.emit(Emission::new_object(index, class))?;
+        self.emit_op(DUP)?;
+        self.gen_arguments(call, args)?;
+        self.emit_constructor_call(constructor)
     }
 
     fn emit_iinc(&mut self, slot: u16, delta: i32) -> Result<bool, CodegenError> {
@@ -721,31 +731,9 @@ impl<'a, 'm> Gen<'a, 'm> {
         Ok(false)
     }
 
-    pub(super) fn var_type(&self, var: ResolvedVar) -> Type {
-        match var {
-            ResolvedVar::Local(id) => self.info.local_by_id(id).ty,
-            ResolvedVar::StaticField(fid) => self.analysis.field(fid).ty,
-        }
-    }
-
-    pub(super) fn emit_load_var(&mut self, var: ResolvedVar) -> Result<(), CodegenError> {
-        match var {
-            ResolvedVar::Local(id) => {
-                let local = self.info.local_by_id(id);
-                self.emit_load(local.slot, local.ty)
-            }
-            ResolvedVar::StaticField(fid) => self.emit_get_static(fid),
-        }
-    }
-
-    pub(super) fn emit_store_var(&mut self, var: ResolvedVar) -> Result<(), CodegenError> {
-        match var {
-            ResolvedVar::Local(id) => {
-                let local = self.info.local_by_id(id);
-                self.emit_store(local.slot, local.ty)
-            }
-            ResolvedVar::StaticField(fid) => self.emit_put_static(fid),
-        }
+    pub(super) fn emit_load_local(&mut self, id: LocalId) -> Result<(), CodegenError> {
+        let local = self.info.local_by_id(id);
+        self.emit_load(local.slot, local.ty)
     }
 
     fn gen_assign(
@@ -755,7 +743,7 @@ impl<'a, 'm> Gen<'a, 'm> {
         value: ExprId,
         keep_value: bool,
     ) -> Result<(), CodegenError> {
-        let target = self.resolve_mutation_target(target);
+        let target = self.resolve_variable_target(target);
         let conversion = self.analysis.assign_conversion(expr);
         self.gen_target_operands(target)?;
         self.gen_converted_value(value, conversion, self.target_type(target))?;
@@ -776,13 +764,13 @@ impl<'a, 'm> Gen<'a, 'm> {
         if self.analysis.is_string_concat(expr) {
             return self.gen_string_compound_assign(target, value, keep_value);
         }
-        let target = self.resolve_mutation_target(target);
+        let target = self.resolve_variable_target(target);
         let target_ty = self.target_type(target);
         let facts = self.analysis.compound(expr);
         let p = facts.promoted_type();
 
         // `iinc` / `wide iinc` fast path applies only to `int` local variables.
-        if let MutationTarget::Var(ResolvedVar::Local(id)) = target
+        if let VariableTarget::Local(id) = target
             && target_ty == PrimitiveType::Int.into()
             && matches!(op, BinOp::Add | BinOp::Sub)
             && p == PrimitiveType::Int
@@ -832,9 +820,9 @@ impl<'a, 'm> Gen<'a, 'm> {
         target: ExprId,
         keep_value: bool,
     ) -> Result<(), CodegenError> {
-        let target = self.resolve_mutation_target(target);
+        let target = self.resolve_variable_target(target);
         let target_ty = self.target_type(target);
-        if let MutationTarget::Var(ResolvedVar::Local(id)) = target
+        if let VariableTarget::Local(id) = target
             && target_ty == PrimitiveType::Int.into()
         {
             let slot = self.info.local_by_id(id).slot;
@@ -962,11 +950,10 @@ impl<'a, 'm> Gen<'a, 'm> {
             ExprKind::Call { target, .. } if self.analysis.is_array_clone(expr) => {
                 self.gen_array_clone(expr, *target)
             }
-            ExprKind::Name(n) | ExprKind::Select { name: n, .. } => {
-                let var = self.info.var_resolution(n.span);
-                self.emit_load_var(var)
-            }
-            ExprKind::Call { args, .. } => self.gen_call(expr, args),
+            ExprKind::Name(_) | ExprKind::Select { .. } => self.gen_variable_read(expr),
+            ExprKind::This => self.emit_this(),
+            ExprKind::NewObject(new_object) => self.gen_new_object(expr, &new_object.args),
+            ExprKind::Call { target, args } => self.gen_call(expr, *target, args),
             ExprKind::Unary { op, expr: inner } => match op {
                 UnaryOp::Plus => {
                     let conversion = self.analysis.operand_conversion(expr);
@@ -1055,8 +1042,8 @@ impl<'a, 'm> Gen<'a, 'm> {
                 self.gen_branch(cond, Some(else_label), false)?;
                 self.mark_line(self.exprs.line(then_expr));
                 self.gen_converted_value(then_expr, then_conv, result_ty)?;
-                if let Some(ref target) = merged_top {
-                    self.emitter.widen_stack_top(target.clone());
+                if let Some(target) = merged_top {
+                    self.emitter.widen_stack_top(target);
                 }
                 self.emit_goto(merge_label)?;
                 self.emitter.restore_stack(base_stack);

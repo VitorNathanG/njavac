@@ -1,6 +1,7 @@
-use std::borrow::Cow;
+use crate::ast::{ArrayElement, ArrayType, ClassTable, ClassType, PrimitiveType, Type};
+use crate::sema::InvocationOwner;
 
-use crate::ast::{ArrayElement, ArrayType, ClassType, JAVA_LANG_OBJECT, PrimitiveType, Type};
+use super::instruction::InstructionAnchor;
 
 /// The four JVM operand-stack computational types produced by primitive values.
 /// References stay in `Type` and never enter numeric opcode selection.
@@ -32,22 +33,15 @@ pub(super) struct StackArrayType(ArrayType);
 
 impl StackArrayType {
     pub(super) fn new(ty: ArrayType) -> Self {
-        let element = match ty.element() {
-            ArrayElement::Class(ClassType::Serializable | ClassType::CloneableSerializable) => {
-                ArrayElement::Class(ClassType::Object)
-            }
-            element @ (ArrayElement::Primitive(_)
-            | ArrayElement::Class(ClassType::Object | ClassType::String)) => element,
-        };
-        Self(ArrayType::new(element, ty.dims_nonzero()))
+        Self(ty.erased())
     }
 
     pub(super) fn dims(self) -> u8 {
         self.0.dims()
     }
 
-    pub(super) fn verifier_name(self) -> String {
-        self.0.verifier_name()
+    pub(super) fn internal_name(self, classes: &ClassTable) -> String {
+        self.0.internal_name(classes)
     }
 
     pub(super) fn component(self) -> StackValue {
@@ -59,8 +53,8 @@ impl StackArrayType {
         self.0.component_type().as_primitive()
     }
 
-    /// JVMS 25 §4.10.1.2 covariance. Every array is an `Object`, and only
-    /// `Object` and `String` remain as class elements.
+    /// JVMS 25 §4.10.1.2 covariance. Every array is an `Object`, and `Object` is
+    /// the only element class that has subclasses.
     fn is_assignable_to(self, expected: Self) -> bool {
         self == expected
             || (expected.0.element() == ArrayElement::Class(ClassType::Object)
@@ -71,16 +65,33 @@ impl StackArrayType {
 }
 
 /// One JVM computational value carried by the symbolic operand stack. This is
-/// deliberately narrower than serialized verifier types: `Top` is not a value,
-/// and uninitialized `this` is retained only for the straight-line constructor.
-/// `Reference` holds class names only.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+/// deliberately narrower than serialized verifier types: `Top` is not a value.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(super) enum StackValue {
     Primitive(StackTy),
-    Reference(Cow<'static, str>),
+    /// A class type after erasure.
+    Class(ClassType),
+    /// `java.io.PrintStream`, which is not a type of the language subset.
+    PrintStream,
     Array(StackArrayType),
     Null,
+    /// `this` before the superclass constructor call.
     UninitializedThis,
+    /// An object of `class` created by the `new` instruction at `site`, before its
+    /// constructor call.
+    Uninitialized {
+        site: InstructionAnchor,
+        class: ClassType,
+    },
+}
+
+impl From<InvocationOwner> for StackValue {
+    fn from(owner: InvocationOwner) -> Self {
+        match owner {
+            InvocationOwner::Class(class) => StackValue::Class(class.erased()),
+            InvocationOwner::PrintStream => StackValue::PrintStream,
+        }
+    }
 }
 
 impl StackValue {
@@ -89,7 +100,7 @@ impl StackValue {
             Type::Void => None,
             Type::Null => Some(StackValue::Null),
             Type::Primitive(primitive) => Some(StackValue::Primitive(primitive.stack())),
-            Type::Class(class) => Some(StackValue::Reference(Cow::Borrowed(class.verifier_name()))),
+            Type::Class(class) => Some(StackValue::Class(class.erased())),
             Type::Array(array) => Some(StackValue::Array(StackArrayType::new(array))),
         }
     }
@@ -98,29 +109,44 @@ impl StackValue {
         match self {
             StackValue::Primitive(StackTy::Long | StackTy::Double) => 2,
             StackValue::Primitive(StackTy::Int | StackTy::Float)
-            | StackValue::Reference(_)
+            | StackValue::Class(_)
+            | StackValue::PrintStream
             | StackValue::Array(_)
             | StackValue::Null
-            | StackValue::UninitializedThis => 1,
+            | StackValue::UninitializedThis
+            | StackValue::Uninitialized { .. } => 1,
         }
     }
 
     /// Whether this is an initialized class or array reference with a known type.
     pub(super) fn is_typed_reference(&self) -> bool {
-        matches!(self, StackValue::Reference(_) | StackValue::Array(_))
+        matches!(
+            self,
+            StackValue::Class(_) | StackValue::PrintStream | StackValue::Array(_)
+        )
+    }
+
+    /// Whether an instruction other than a constructor call or a stack copy may
+    /// use this value.
+    pub(super) fn is_initialized(&self) -> bool {
+        !matches!(
+            self,
+            StackValue::UninitializedThis | StackValue::Uninitialized { .. }
+        )
+    }
+
+    /// Whether a field, parameter, or result can declare this value's type.
+    pub(super) fn is_declarable(&self) -> bool {
+        self.is_initialized() && *self != StackValue::Null
     }
 
     /// JVMS operand-stack assignability over the closed type universe: exact
     /// equality, `Null` to any reference, any reference to `java/lang/Object`,
-    /// and array covariance. `UninitializedThis` matches only itself.
+    /// and array covariance. An uninitialized value matches only itself.
     pub(super) fn is_assignable_to(&self, expected: &StackValue) -> bool {
         match (self, expected) {
             (StackValue::Null, _) => expected.is_typed_reference() || *expected == StackValue::Null,
-            (StackValue::Reference(_) | StackValue::Array(_), StackValue::Reference(target))
-                if target.as_ref() == JAVA_LANG_OBJECT =>
-            {
-                true
-            }
+            (_, StackValue::Class(ClassType::Object)) => self.is_typed_reference(),
             (StackValue::Array(actual), StackValue::Array(expected)) => {
                 actual.is_assignable_to(*expected)
             }
@@ -141,7 +167,10 @@ mod tests {
 
     #[test]
     fn array_values_keep_the_verifier_name_of_their_type() {
+        let mut classes = ClassTable::default();
+        let source = ClassType::Source(classes.declare("C"));
         for class in [
+            source,
             ClassType::Object,
             ClassType::String,
             ClassType::Serializable,
@@ -150,8 +179,8 @@ mod tests {
             for dims in [1, 2, 255] {
                 let ty = ArrayType::new(class.into(), NonZeroU8::new(dims).unwrap());
                 assert_eq!(
-                    StackArrayType::new(ty).verifier_name(),
-                    ty.verifier_name(),
+                    StackArrayType::new(ty).internal_name(&classes),
+                    ty.internal_name(&classes),
                     "{ty:?}"
                 );
             }
@@ -165,6 +194,7 @@ mod tests {
             array(ClassType::Object, 1)
         );
         assert_ne!(array(ClassType::String, 1), array(ClassType::Object, 1));
+        assert_ne!(array(source, 1), array(ClassType::Object, 1));
     }
 
     #[test]
@@ -175,6 +205,14 @@ mod tests {
         let ints = array(PrimitiveType::Int, 1);
         let objects = array(ClassType::Object, 1);
         let strings = array(ClassType::String, 1);
+        let mut classes = ClassTable::default();
+        let source_class = ClassType::Source(classes.declare("C"));
+        let source = StackValue::Class(source_class);
+        let sources = array(source_class, 1);
+        let created = |site| StackValue::Uninitialized {
+            site: InstructionAnchor(site),
+            class: source_class,
+        };
         for (from, to, expected) in [
             (&ints, &object, true),
             (&ints, &string, false),
@@ -204,6 +242,23 @@ mod tests {
             (&StackValue::Null, &int, false),
             (&StackValue::Null, &StackValue::UninitializedThis, false),
             (&StackValue::UninitializedThis, &object, false),
+            (&source, &object, true),
+            (&source, &string, false),
+            (&object, &source, false),
+            (&StackValue::Null, &source, true),
+            (&ints, &source, false),
+            (&sources, &source, false),
+            (&sources, &object, true),
+            (&sources, &objects, true),
+            (&sources, &strings, false),
+            (&objects, &sources, false),
+            (&StackValue::PrintStream, &object, true),
+            (&StackValue::PrintStream, &string, false),
+            (&created(1), &created(1), true),
+            (&created(1), &created(2), false),
+            (&created(1), &source, false),
+            (&created(1), &object, false),
+            (&StackValue::Null, &created(1), false),
         ] {
             assert_eq!(from.is_assignable_to(to), expected, "{from:?} to {to:?}");
         }

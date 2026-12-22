@@ -342,7 +342,8 @@ fn stmt_emits_code(stmt: &Stmt, analysis: &Analysis) -> bool {
                 .is_some_and(|arm| stmt_emits_code(arm, analysis)),
             None => true,
         },
-        StmtKind::Expr(_)
+        StmtKind::SuperCall { .. }
+        | StmtKind::Expr(_)
         | StmtKind::Return { .. }
         | StmtKind::Break { .. }
         | StmtKind::Continue { .. }

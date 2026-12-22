@@ -287,9 +287,14 @@ fn write_verification_type(
         VerificationType::Double => buf.u8(3),
         VerificationType::Long => buf.u8(4),
         VerificationType::Null => buf.u8(5),
+        VerificationType::UninitializedThis => buf.u8(6),
         VerificationType::Object(name) => {
             buf.u8(7);
             buf.u16(cp.class(name)?);
+        }
+        VerificationType::Uninitialized(offset) => {
+            buf.u8(8);
+            buf.u16(*offset);
         }
     }
     Ok(())
@@ -364,6 +369,7 @@ mod tests {
             4 => VerificationType::Long,
             5 => VerificationType::Null,
             7 => VerificationType::Object(pool.class_name(c.u16()).to_string()),
+            8 => VerificationType::Uninitialized(c.u16()),
             other => panic!("unexpected verification type tag {other}"),
         }
     }

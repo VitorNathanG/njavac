@@ -100,6 +100,7 @@ pub fn compile_observed<O: CompileObserver>(
 mod tests {
     mod arrays;
     mod lines;
+    mod objects;
 
     use super::{CompileObserver, CompilePhase, compile, compile_observed};
     use crate::classfile::{self, DecodedFrame, decode_stack_map};
@@ -955,7 +956,7 @@ mod tests {
 
         // NJS1001 (UnsupportedSemantic)
         assert_code(
-            "public class Negative { public void main(String[] args) {} }",
+            "public class Negative { public synchronized void main(String[] args) {} }",
             DiagnosticCode::UnsupportedSemantic,
         );
         for body in [
@@ -1098,7 +1099,7 @@ mod tests {
     fn constant_pool_overflow_in_codegen_plan_reports_statement_span_and_balanced_observer() {
         use std::fmt::Write as _;
 
-        // gen_init uses 6 pool slots (next_index = 7); 32_764 distinct longs fill slots
+        // The implicit constructor uses 6 pool slots (next_index = 7); 32_764 distinct longs fill slots
         // 7..=65_534 (next_index = 65_535); the 32_765th assignment overflows during CodegenPlan.
         let mut src = String::with_capacity(420_000);
         src.push_str("public class X { public static void main(String[] args) { long x = 0L; ");
@@ -3194,9 +3195,6 @@ public class MethodOps {
             "public private record.Inner x;",
             "public private <T> void f() {}",
             "static static <T> void f() {}",
-            "static Negative() {}",
-            "final Negative() {}",
-            "public private Negative() {}",
         ] {
             assert_code(
                 &format!("public class Negative {{ {member} }}"),
@@ -3206,9 +3204,6 @@ public class MethodOps {
 
         // Unsupported valid member syntax -> NJP1001.
         for member in [
-            "Negative() {}",
-            "public Negative() {}",
-            "{}",
             "static class Inner {}",
             "static interface I {}",
             "static enum E {}",
@@ -3229,19 +3224,16 @@ public class MethodOps {
 
         // Unsupported valid member semantics -> NJS1001.
         for member in [
-            "int x;",
-            "void f() {}",
+            "synchronized void f() {}",
+            "strictfp void f() {}",
             "native void f();",
             "static volatile int x;",
             "static transient int x;",
             "static synchronized void f() {}",
             "static strictfp void f() {}",
             "static native void f();",
-            "public int hashCode() { return 0; }",
-            "public String toString() { return \"\"; }",
-            "public boolean equals(Object o) { return false; }",
-            "public Object clone() { return \"\"; }",
-            "protected void finalize() {}",
+            "public String clone() { return \"\"; }",
+            "protected Negative clone() { return this; }",
         ] {
             assert_code(
                 &format!("public class Negative {{ {member} }}"),
@@ -3268,7 +3260,7 @@ public class MethodOps {
             "void wait() {}",
             "void wait(long t) {}",
             "void wait(long t, int n) {}",
-            "private int hashCode() { return 0; }",
+            "int hashCode() { return 0; }",
             "public void hashCode() {}",
             "String toString() { return \"\"; }",
             "public int toString() { return 0; }",
@@ -3311,6 +3303,7 @@ public class MethodOps {
             "public class Negative { public static void f(int a) {} private static void f(final int b) {} }",
             "public class Negative { static void f(String a) {} static void f(String b) {} }",
             "public class Negative { void f() {} static void f() {} }",
+            "public class Negative { void f() {} void f() {} }",
             "public class Negative { public static void main(String[] a) {} private static int main(String[] b) { return 0; } }",
             "public class Negative { static void f(String a, String a) {} }",
             "public class Negative { public static void main(String[] args) { noSuchMethod(args); } }",
@@ -3348,7 +3341,7 @@ public class MethodOps {
             assert_code(src, DiagnosticCode::SemanticError);
         }
 
-        // JVMS 25 §4.3.3 >255 parameter slots -> NJC0001 (including instance method ahead of NJS1001).
+        // JVMS 25 §4.3.3 >255 parameter slots -> NJC0001 (`this` takes one slot of an instance method or constructor).
         let make_params = |ty: &str, count: usize| -> String {
             (0..count)
                 .map(|i| format!("{ty} p{i}"))
@@ -3360,6 +3353,8 @@ public class MethodOps {
             format!("static void f({}) {{}}", make_params("long", 128)),
             format!("static void f({}, double d) {{}}", make_params("long", 127)),
             format!("void inst({}) {{}}", make_params("int", 255)),
+            format!("Negative({}) {{}}", make_params("int", 255)),
+            format!("Negative({}, int i) {{}}", make_params("long", 127)),
         ] {
             assert_code(
                 &format!("public class Negative {{ {sig} }}"),
@@ -3372,6 +3367,7 @@ public class MethodOps {
     fn static_fields_clinit_and_limits_negatives() {
         for src in [
             "public class Negative { static int x; static int x; }",
+            "public class Negative { int x; static int x; }",
             "public class Negative { static int x; static String x; }",
             "public class Negative { static String x; static int x; }",
             "public class Negative { static int a = b; static int b = 1; }",
@@ -3792,6 +3788,15 @@ public class MethodOps {
                 "Object.java",
                 "public class Object { static Object m() { return null; } }".to_string(),
             ),
+            (
+                "Object.java",
+                "public class Object { static void m() { new Object(); } }".to_string(),
+            ),
+            (
+                "String.java",
+                "public class String { static void m() { new String(); } }".to_string(),
+            ),
+            ("Negative.java", wrap_main("System.in.out.println(7);")),
             ("String.java", "public class String { static String s; }".to_string()),
             (
                 "String.java",
@@ -3803,7 +3808,7 @@ public class MethodOps {
             ),
             ("Negative.java", wrap_main("boolean c = true; Object o = c ? 1 : \"a\";")),
             ("Negative.java", wrap_main("boolean c = true; Object o = c ? 1 : null;")),
-            ("Negative.java", wrap_main("Object o = \"a\"; o.toString();")),
+            ("Negative.java", wrap_main("Object o = \"a\"; o.getClass();")),
             ("Negative.java", wrap_main("String s = \"a\"; s.length();")),
             ("Negative.java", wrap_main("int n = \"a\".length();")),
             ("Negative.java", wrap_main("String s = \"a\"; int n = (s).length();")),

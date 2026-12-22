@@ -3,7 +3,9 @@
 // Protocol (big-endian int32 lengths): each request begins with a 1-byte opcode.
 // Opcode 0 (OBSERVE_PAIR) sends framed UTF-8 binary class name, framed reference
 // class bytes, and framed candidate class bytes, and returns two observations
-// (reference then candidate). Opcode 1 (OBSERVE_CANDIDATE) sends framed name and
+// (reference then candidate). The candidate must declare the fields and methods of
+// the reference, with the same descriptors and access flags; a static initializer is
+// exempt because reflection cannot observe it. Opcode 1 (OBSERVE_CANDIDATE) sends framed name and
 // framed candidate class bytes, and returns one observation. Candidate classes
 // undergo structural and bytecode verification via java.lang.classfile before
 // loading. An observation is int status, stdout evidence, stderr evidence, and
@@ -25,6 +27,7 @@ import java.lang.classfile.Attribute;
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.ClassModel;
 import java.lang.classfile.CodeElement;
+import java.lang.classfile.FieldModel;
 import java.lang.classfile.Instruction;
 import java.lang.classfile.Label;
 import java.lang.classfile.MethodModel;
@@ -42,7 +45,12 @@ import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
@@ -64,11 +72,14 @@ public final class Observe {
     private static final String OBSERVED_LOADER_NAME = "observed";
 
     private static final int ACC_PUBLIC = 0x0001;
+    private static final int ACC_PRIVATE = 0x0002;
+    private static final int ACC_PROTECTED = 0x0004;
     private static final int ACC_STATIC = 0x0008;
     private static final int ACC_VARARGS = 0x0080;
     private static final int ACC_NATIVE = 0x0100;
     private static final int ACC_INTERFACE = 0x0200;
     private static final int ACC_ABSTRACT = 0x0400;
+    private static final int ACCESS_FLAGS = ACC_PUBLIC | ACC_PRIVATE | ACC_PROTECTED;
 
     private static final PrintStream NULL_STREAM =
             new PrintStream(OutputStream.nullOutputStream(), true, StandardCharsets.UTF_8);
@@ -97,10 +108,10 @@ public final class Observe {
                 byte[] referenceBytes = readFrame(in);
                 byte[] candidateBytes = readFrame(in);
 
-                Result reference = runOne(name, referenceBytes, false, timeoutMs);
+                Result reference = runOne(name, referenceBytes, timeoutMs);
                 Result candidate = reference.status == TIMED_OUT
                         ? Result.notRun()
-                        : runOne(name, candidateBytes, true, timeoutMs);
+                        : runCandidate(name, referenceBytes, candidateBytes, timeoutMs);
                 reference.writeTo(out);
                 candidate.writeTo(out);
                 out.flush();
@@ -112,7 +123,7 @@ public final class Observe {
                 String name = readString(in);
                 byte[] candidateBytes = readFrame(in);
 
-                Result candidate = runOne(name, candidateBytes, true, timeoutMs);
+                Result candidate = runCandidate(name, null, candidateBytes, timeoutMs);
                 candidate.writeTo(out);
                 out.flush();
 
@@ -144,18 +155,24 @@ public final class Observe {
         throw new IllegalArgumentException("usage: Observe [--timeout-ms <positive-ms>]");
     }
 
-    private static Result runOne(
-            String name, byte[] classBytes, boolean checkStructure, long timeoutMs) {
-        if (checkStructure) {
-            String structuralError = validateStructure(classBytes);
-            if (structuralError != null) {
-                return new Result(
-                        LOAD_FAILED,
-                        StreamEvidence.empty(),
-                        StreamEvidence.empty(),
-                        "structural: " + structuralError);
-            }
+    /** Check the candidate before running it. {@code referenceBytes} may be null. */
+    private static Result runCandidate(
+            String name, byte[] referenceBytes, byte[] candidateBytes, long timeoutMs) {
+        String structuralError = validateStructure(candidateBytes);
+        if (structuralError == null && referenceBytes != null) {
+            structuralError = compareMembers(referenceBytes, candidateBytes);
         }
+        if (structuralError != null) {
+            return new Result(
+                    LOAD_FAILED,
+                    StreamEvidence.empty(),
+                    StreamEvidence.empty(),
+                    "structural: " + structuralError);
+        }
+        return runOne(name, candidateBytes, timeoutMs);
+    }
+
+    private static Result runOne(String name, byte[] classBytes, long timeoutMs) {
         SyncBuffer stdout = new SyncBuffer();
         SyncBuffer stderr = new SyncBuffer();
         PrintStream capturedOut = new PrintStream(stdout, true, StandardCharsets.UTF_8);
@@ -245,6 +262,47 @@ public final class Observe {
         }
     }
 
+    private static String compareMembers(byte[] referenceBytes, byte[] candidateBytes) {
+        TreeMap<String, Integer> reference = memberFlags(referenceBytes);
+        TreeMap<String, Integer> candidate = memberFlags(candidateBytes);
+        TreeSet<String> members = new TreeSet<>(reference.keySet());
+        members.addAll(candidate.keySet());
+        for (String member : members) {
+            Integer expected = reference.get(member);
+            Integer actual = candidate.get(member);
+            if (!Objects.equals(expected, actual)) {
+                return String.format("member mismatch: %s (expected flags=%s, got flags=%s)",
+                        member, describeFlags(expected), describeFlags(actual));
+            }
+        }
+        return null;
+    }
+
+    private static String describeFlags(Integer flags) {
+        return flags == null ? "none" : String.format("0x%04x", flags);
+    }
+
+    /** Access flags by kind, name, and descriptor of every member except {@code <clinit>}. */
+    private static TreeMap<String, Integer> memberFlags(byte[] classBytes) {
+        ClassModel model = ClassFile.of().parse(classBytes);
+        TreeMap<String, Integer> flags = new TreeMap<>();
+        for (FieldModel field : model.fields()) {
+            flags.put(
+                    "field " + field.fieldName().stringValue() + " "
+                            + field.fieldType().stringValue(),
+                    field.flags().flagsMask());
+        }
+        for (MethodModel method : model.methods()) {
+            String name = method.methodName().stringValue();
+            if (!"<clinit>".equals(name)) {
+                flags.put(
+                        "method " + name + method.methodType().stringValue(),
+                        method.flags().flagsMask());
+            }
+        }
+        return flags;
+    }
+
     private static String validateClassShape(ClassModel model) {
         int classFlags = model.flags().flagsMask();
         if ((classFlags & ACC_PUBLIC) == 0
@@ -253,7 +311,7 @@ public final class Observe {
                     "class must be public and concrete (flags=0x%04x)", classFlags);
         }
 
-        int initCount = 0;
+        Set<String> constructors = new HashSet<>();
         int mainCount = 0;
         int clinitCount = 0;
 
@@ -269,17 +327,17 @@ public final class Observe {
                 return "non-void main method descriptor: " + desc;
             }
 
-            if ("<init>".equals(methodName) && "()V".equals(desc)) {
-                initCount++;
-                if (initCount > 1) {
-                    return "duplicate <init>()V constructor";
+            if ("<init>".equals(methodName)) {
+                if (!constructors.add(desc)) {
+                    return "duplicate <init>" + desc + " constructor";
                 }
-                if ((flags & ACC_PUBLIC) == 0
-                        || (flags & (ACC_STATIC | ACC_ABSTRACT | ACC_NATIVE)) != 0
+                if (!desc.endsWith(")V")
+                        || (flags & ~ACCESS_FLAGS) != 0
+                        || Integer.bitCount(flags) > 1
                         || !hasCode) {
                     return String.format(
-                            "invalid <init>()V constructor shape (flags=0x%04x, hasCode=%b)",
-                            flags, hasCode);
+                            "invalid <init>%s constructor shape (flags=0x%04x, hasCode=%b)",
+                            desc, flags, hasCode);
                 }
             } else if ("main".equals(methodName) && "([Ljava/lang/String;)V".equals(desc)) {
                 mainCount++;
@@ -309,8 +367,8 @@ public final class Observe {
             }
         }
 
-        if (initCount == 0) {
-            return "missing public <init>()V constructor";
+        if (constructors.isEmpty()) {
+            return "missing <init> constructor";
         }
         if (mainCount == 0) {
             return "missing public static void main(String[]) method";

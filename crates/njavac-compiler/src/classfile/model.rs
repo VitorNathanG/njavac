@@ -11,13 +11,17 @@ use crate::java_string::JavaString;
 /// single entry even though it occupies two JVM slots.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum VerificationType {
-    Top,            // tag 0
-    Integer,        // tag 1
-    Float,          // tag 2
-    Double,         // tag 3
-    Long,           // tag 4
-    Null,           // tag 5
+    Top,     // tag 0
+    Integer, // tag 1
+    Float,   // tag 2
+    Double,  // tag 3
+    Long,    // tag 4
+    Null,    // tag 5
+    /// `this` before the superclass constructor call.
+    UninitializedThis, // tag 6
     Object(String), // tag 7 + u2 Class index
+    /// An object whose `new` instruction is at this offset.
+    Uninitialized(u16), // tag 8 + u2 offset
 }
 
 /// Typed index into a method's deduplicated `StackMapTable` locals table.

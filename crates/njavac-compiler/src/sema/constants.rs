@@ -416,7 +416,9 @@ pub(super) fn eval_constant<'a>(
             child_constant(*then_expr),
             child_constant(*else_expr),
         ),
-        ExprKind::Index { .. }
+        ExprKind::This
+        | ExprKind::NewObject(_)
+        | ExprKind::Index { .. }
         | ExprKind::NewArray(_)
         | ExprKind::Assign { .. }
         | ExprKind::CompoundAssign { .. }

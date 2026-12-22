@@ -116,8 +116,6 @@ fn array_syntax_negatives() {
     }
 
     for body in [
-        "Object x = new Object();",
-        "Object x = new Foo();",
         "Object x = new java.lang.String[1];",
         "Object x = new var.Inner[1];",
         "Object x = new var.Inner();",
@@ -144,7 +142,8 @@ fn array_type_and_conversion_negatives() {
     const INCOMPARABLE: &str = "incomparable types";
     const LENGTH: &str = "cannot assign a value to final variable `length`";
     const NO_MEMBER: &str = "cannot access member";
-    const NO_METHOD: &str = "on this receiver";
+    const NO_METHOD: &str = "cannot find method";
+    const NOT_REFERENCE: &str = "on a value of type";
     const PROTECTED: &str = "`clone` has protected access";
     const VOID: &str = "void expression cannot be used as a value";
 
@@ -222,7 +221,7 @@ fn array_type_and_conversion_negatives() {
         ("int x = null.x;", NO_MEMBER),
         ("int x = n.length;", NO_MEMBER),
         ("a.clone(1);", NO_METHOD),
-        ("a.wait();", NO_METHOD),
+        ("a.wait();", "unreported checked exception"),
         ("a.notify(1);", NO_METHOD),
         ("Object x = a.notify(1);", NO_METHOD),
         ("a.notifyAll(1);", NO_METHOD),
@@ -231,9 +230,9 @@ fn array_type_and_conversion_negatives() {
         ("a.toString(1);", NO_METHOD),
         ("a.equals();", NO_METHOD),
         ("a.equals(o, o);", NO_METHOD),
-        ("(1).toString();", NO_METHOD),
-        ("null.toString();", NO_METHOD),
-        ("n.g();", NO_METHOD),
+        ("(1).toString();", NOT_REFERENCE),
+        ("null.toString();", NOT_REFERENCE),
+        ("n.g();", NOT_REFERENCE),
         ("(c ? a : la).clone();", PROTECTED),
         ("(c ? \"a\" : new int[0]).clone();", PROTECTED),
         ("o.clone();", PROTECTED),
@@ -381,10 +380,6 @@ fn array_definite_assignment_and_forward_reference_negatives() {
 fn array_unsupported_semantics() {
     for (file, source) in [
         (
-            "Foo.java",
-            "public class Foo { static Foo[] a; }".to_string(),
-        ),
-        (
             "String.java",
             "public class String { static String[] a; }".to_string(),
         ),
@@ -394,6 +389,7 @@ fn array_unsupported_semantics() {
             member(&format!("static Unknown{} a;", "[]".repeat(256))),
         ),
         ("Negative.java", with_locals("Object x = new Unknown[l];")),
+        ("Negative.java", with_locals("Object x = new Unknown();")),
         (
             "Negative.java",
             member("static int[] a; static final int N = true ? 1 : a;"),
@@ -411,9 +407,6 @@ fn array_unsupported_semantics() {
             member("protected int clone()[] { return null; }"),
         ),
         ("Negative.java", with_locals("a.getClass();")),
-        ("Negative.java", with_locals("a.hashCode();")),
-        ("Negative.java", with_locals("a.toString();")),
-        ("Negative.java", with_locals("a.equals(o);")),
         ("Negative.java", with_locals("a.notify();")),
         ("Negative.java", with_locals("a.notifyAll();")),
         (
@@ -511,16 +504,16 @@ fn array_dimension_and_descriptor_limits() {
             DiagnosticCode::CodegenError,
         ),
         (
-            member(&format!("int y; static int{deep} x;")),
+            member(&format!("final int y = 0; static int{deep} x;")),
             DiagnosticCode::UnsupportedSemantic,
         ),
         // Within one member, unsupported modifiers come before its types.
         (
-            member(&format!("int{deep} x;")),
+            member(&format!("final int{deep} x;")),
             DiagnosticCode::UnsupportedSemantic,
         ),
         (
-            member(&format!("void f(int{deep} a) {{}}")),
+            member(&format!("synchronized void f(int{deep} a) {{}}")),
             DiagnosticCode::UnsupportedSemantic,
         ),
     ] {

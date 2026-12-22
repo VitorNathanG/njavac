@@ -6,21 +6,22 @@ These are current active compiler, diagnostic, and verification limitations acce
 
 Affected scope and observable limit: recursive descent in `parser` (including `TypeLookahead` generic arguments and record patterns), `sema` (including reverse-ordered `static final` `ConstantValue` chains), `codegen`, and boxed AST drop (`ast`) relies on the host thread stack without an explicit nesting cap. Valid or invalid inputs nested thousands of levels deep (such as deeply nested `do ... while (false);`, long flat additive chains in runtime arithmetic, long reverse-ordered `static final` chains, or nested generic/record lookahead prefixes) can abort the compiler process with a Rust stack overflow instead of returning a structured `Diagnostic`. Because one process compiles every input file, the abort also skips the remaining files on the command line.
 
-Evidence: static inspection across `crates/njavac-compiler/src/{ast.rs,parser/,sema/,codegen/}`, plus the smallest aborting sizes measured in the pinned Linux container with an 8 MiB main-thread stack (to about 5%):
+Evidence: static inspection across `crates/njavac-compiler/src/{ast.rs,parser/,sema/,codegen/}`, plus the smallest aborting sizes measured in the pinned Linux container with an 8 MiB main-thread stack (to about 1%):
 
 | Shape | Release | Debug |
 | --- | --- | --- |
-| Concatenation in nested call arguments `q(q("s" + 1) + 1)` | 1,900 | 375 |
-| Plain nested calls `q(q(s))` | 2,350 | 640 |
-| Nested array creations `new int[]{new int[]{1}[0]}[0]` | 2,370 | 510 |
-| Flat `a.clone().clone()` chain | 2,950 | 760 |
-| `else if` chain, nested blocks | 3,650 | 375 |
-| Chained `?:` | 4,350 | 710 |
-| Nested indexing `a[a[0]]` | 4,550 | 985 |
-| Flat `&&` chain | 5,500 | 785 |
-| Nested parenthesized `(a - (a - ...))` | 8,900 | 1,100 |
-| Flat `a + a + ...` | 15,600 | 5,500 |
-| Nested array initializer braces `{{...}}` | 37,600 | 4,950 |
+| Concatenation in nested call arguments `q(q("s" + 1) + 1)` | 2,350 | 330 |
+| Plain nested calls `q(q(s))` | 2,900 | 570 |
+| Nested array creations `new int[]{new int[]{1}[0]}[0]` | 3,400 | 450 |
+| `else if` chain, nested blocks | 3,775 | 370 |
+| Chained `?:` | 4,325 | 650 |
+| Flat `a.clone().clone()` chain | 4,525 | 740 |
+| Flat `&&` chain | 5,500 | 720 |
+| Nested object creations `new X(new X(null))` | 5,950 | 775 |
+| Nested indexing `a[a[0]]` | 6,500 | 850 |
+| Nested parenthesized `(a - (a - ...))` | 9,200 | 1,150 |
+| Flat `a + a + ...` | 15,400 | 5,450 |
+| Nested array initializer braces `{{...}}` | 37,600 | 4,925 |
 
 Impact 9: compiler process aborts instead of emitting a diagnostic or compiling valid deep source. Frequency 1 (estimate over supported compilations): reachable today only on synthetically extreme nesting depths.
 
@@ -84,34 +85,35 @@ Affected scope and observable limit: the reference compiler folds and rewrites s
 - a constant `long >>> long`, which only `njavac` folds, as in `(1L >>> 1L == 0) ? a : b`, or a condition that uses a constant variable initialized with one;
 - `==` or `!=` with one operand of the null type and the other of the null type or a constant `String`, as in `null == null ? a : b`;
 - a `+` chain with adjacent string literals. In `c ? "none" : "first " +` / `"second " +` / `a[i]`, the reference trace names the third line and `njavac` names the second;
-- a compound assignment to a local variable or static field whose right side applies a unary operator, `++`, `--`, or another compound assignment to the same variable, as in `c ? (x /= -x) : 0`;
+- a compound assignment to a local variable or field whose right side applies a unary operator, `++`, `--`, or another compound assignment to the same variable, or to the same field of any object, as in `c ? (x /= -x) : 0`;
+- a condition that is a constant field selected through an expression, as in `this.K ? a : b`, which only the reference compiler folds after it evaluates the qualifier;
 - an empty `switch` on a `String`. For `switch` / `(s) { }`, the reference trace names the line of the `(` and `njavac` names the line of `switch`.
 
 Separately, a method with code both at or below and above line 65,535 can differ without any of these forms. Class files cannot record a higher line, so instructions above it keep the last recorded one, or none. The two compilers can differ in that line, for example for a constant local variable, for which only `njavac` emits code.
 
 The JVM can throw a `StackOverflowError` on entry to a method, and the innermost frame then names the line of the method's first instruction. The two compilers can differ in that line, even with one statement per line, when only one of them emits code for the first statement. For a constant local variable, or an `if` that compares `null` with `null` or with a constant `String`, `njavac` names the line of that statement and the reference compiler names the next line that emits code. For an `if` whose condition only `njavac` folds, such as `1L >>> 1L == 5`, it is the reverse.
 
-Exception class, message, method names, and program results are unaffected.
+Exception class, method names, and program results are unaffected. The text that the JVM generates for a `NullPointerException` can differ for a condition or a compound assignment in this list, because it describes how the bytecode obtained the null value.
 
-Evidence: differential runs over 29,941 generated programs with random line breaks. In the 21,999 programs without these forms, no line differed. In the others, every difference in line belonged to a clause that contains one. In 24 methods `njavac` also emits unreachable instructions that the reference compiler drops after folding a comparison with `null`; the lines of the remaining instructions were compared as well. Executed reproducers cover what the generator does not produce: line 65,535, `StackOverflowError` on method entry, folded loop conditions, and an empty `switch`. Impact 5: a frame names the wrong line of the right method. Frequency 1 (estimate over supported programs): needs an exception and one of these forms with a line break inside the statement or clause that contains it, a method that crosses line 65,535, or a stack overflow on method entry.
+Evidence: differential runs over 29,941 generated programs with random line breaks. In the 21,999 programs without these forms, no line differed. In the others, every difference in line belonged to a clause that contains one. In 24 methods `njavac` also emits unreachable instructions that the reference compiler drops after folding a comparison with `null`; the lines of the remaining instructions were compared as well. In another 6,400 generated programs that use constructors, instance members, and `new`, 37 traces differed, each in a clause with one of these forms. Executed reproducers cover what the generator does not produce: line 65,535, `StackOverflowError` on method entry, folded loop conditions, and an empty `switch`. Impact 5: a frame names the wrong line of the right method. Frequency 1 (estimate over supported programs): needs an exception and one of these forms with a line break inside the statement or clause that contains it, a method that crosses line 65,535, or a stack overflow on method entry.
 
 Mitigation: apart from a `StackOverflowError` on method entry, a statement or clause written on one line, at or below line 65,535, reports its exact line. Revisit when exceptions are implemented. Remove an item, or the paragraph on line 65,535 or `StackOverflowError`, when `njavac` reports the reference line for that case and a unit row or fixture covers it.
 
 ## Unqualified calls to a method named `yield` accepted
 
-Affected scope and observable limit: `yield(4)` and `yield(4);` compile when the class declares a static method named `yield`. JLS 25 §3.8 excludes `yield` from `UnqualifiedMethodIdentifier`, so both forms are invalid; only `ClassName.yield(4)` is legal, and it works. The same applies when the call is followed by a suffix, as in `yield(4)[0]` and `yield(4).length`.
+Affected scope and observable limit: `yield(4)` and `yield(4);` compile when the class declares a method named `yield`. JLS 25 §3.8 excludes `yield` from `UnqualifiedMethodIdentifier`, so both forms are invalid; only a qualified call such as `ClassName.yield(4)` or `this.yield(4)` is legal, and it works. The same applies when the call is followed by a suffix, as in `yield(4)[0]` and `yield(4).length`.
 
-Evidence: executed differential reproducers for the value and statement forms; `primary` in `crates/njavac-compiler/src/parser/expression.rs` accepts any non-reserved name before `(`. Impact 4: an invalid program compiles and runs the named method, and the same source would change meaning once `switch` expressions exist. Frequency 1 (estimate over supported compilations): requires a method named `yield` called without a qualifier.
+Evidence: executed differential reproducers for the value and statement forms; `named_primary` in `crates/njavac-compiler/src/parser/expression.rs` accepts any non-reserved name before `(`. Impact 4: an invalid program compiles and runs the named method, and the same source would change meaning once `switch` expressions exist. Frequency 1 (estimate over supported compilations): requires a method named `yield` called without a qualifier.
 
 Mitigation: none; the emitted call targets the declared method. Revisit no later than `switch` expressions. Remove when both forms return `NJP0001` and the qualified form is covered by a positive test.
 
-## `Object.wait` overloads ignored during overload resolution
+## Forward compound assignment in a field initializer refused as in `javac`
 
-Affected scope and observable limit: same-class call resolution considers only methods declared in the class. With `static void wait(double)` declared, `wait(5)` compiles although JLS 25 §15.12.2.5 selects the inherited instance method `wait(long)`, which §15.12.3 forbids in a static context. With `static void wait(int, long)`, `wait(1, 2)` compiles although it is ambiguous with the inherited `wait(long, int)`. Other `Object` methods cannot trigger this in the current subset.
+Affected scope and observable limit: `static int x = (y += 1); static int y;` returns `NJS0001`, and so does the same form with instance fields. JLS 25 §8.3.3 exempts a simple name on the left-hand side of an assignment expression, and §15.26 counts compound assignment as one. The reference compiler exempts only simple assignment and also refuses the program.
 
-Evidence: executed differential reproducers for both forms; `resolve_same_class_call` in `crates/njavac-compiler/src/sema/analyzer/attribution.rs` builds candidates from `methods_by_name` only. Impact 4: an invalid program compiles and calls a method Java would not select. Frequency 1 (estimate over supported compilations): requires a static `wait` overload less specific than, or incomparable with, an inherited one.
+Evidence: executed differential reproducers for static and instance fields; `check_unqualified_field_order` in `crates/njavac-compiler/src/sema/analyzer.rs` applies to every target that is also read. Impact 4: a program that a literal reading permits is refused by both compilers. Frequency 1 (estimate over supported compilations): requires a compound assignment to a field declared later.
 
-Mitigation: overloads more specific than the inherited ones, such as `wait(int)`, resolve correctly. Revisit no later than instance methods. Remove when inherited `Object` methods take part in most-specific selection and both forms return `NJS0001`.
+Mitigation: `ClassName.y += 1` and `this.y += 1` compile. `njavac` deliberately follows the reference compiler. Remove when the reference compiler accepts the form and `njavac` does too.
 
 ## `NullPointerException` text for a `String` `switch` on `null`
 
@@ -153,15 +155,15 @@ Mitigation: single-line statements report the correct line. Revisit when adding 
 ## Internal names and misleading codes in diagnostics
 
 Affected scope and observable limit: some refusals are correct but describe the problem in the wrong terms:
-- Messages print Rust `Debug` values, such as `cannot assign Class(String) to Primitive(Int)` and `expected Semicolon, found StringLit(JavaString([108, 105, 116]))` (Impact 2, Frequency 5).
-- Boxing into `Object` (`Object o = 5;`, a primitive argument for an `Object` parameter, `Object[] a = {1, "x"};`, or `a[0] = 5;`) and unboxing casts such as `(int) a[0]` return `NJS0001`, and reference casts such as `(String) o` return `NJP0001`. All are valid Java outside the supported subset, yet the codes report a source error, and the documented refusal list names none of them (Impact 2, Frequency 4).
+- Messages print tokens as Rust `Debug` values, such as `expected Semicolon, found StringLit(JavaString([108, 105, 116]))` (Impact 2, Frequency 5).
+- Boxing into `Object` (`Object o = 5;`, a primitive argument for an `Object` parameter, as in `c.equals(1)`, `Object[] a = {1, "x"};`, or `a[0] = 5;`) and unboxing casts such as `(int) a[0]` return `NJS0001`, and reference casts such as `(String) o` return `NJP0001`. All are valid Java outside the supported subset, yet the codes report a source error, and the documented refusal list names none of them (Impact 2, Frequency 4).
 - A static field selected through a `String` value, such as `"a".CASE_INSENSITIVE_ORDER`, returns `NJS0001` although it is valid Java outside the supported subset (Impact 2, Frequency 1).
 - `switch (null) { default: ... }` returns `NJS0001` although the reference compiler accepts it (Impact 2, Frequency 1).
 - `main(String... args)` returns `NJP1001` with a message about qualified or parameterized types instead of varargs (Impact 1, Frequency 2).
 
-Evidence: executed reproducers; `{:?}` formatting in `crates/njavac-compiler/src/parser.rs`, `crates/njavac-compiler/src/parser/`, and `crates/njavac-compiler/src/sema/analyzer/attribution.rs`. Frequencies are estimates over compilations of supported programs, including failed ones.
+Evidence: executed reproducers; `{:?}` formatting in `crates/njavac-compiler/src/parser.rs` and `crates/njavac-compiler/src/parser/`. Frequencies are estimates over compilations of supported programs, including failed ones.
 
-Mitigation: every case is refused before class-file emission. Revisit when implementing boxing and reference casts. Remove when types and tokens print in Java spelling and unsupported forms return `NJS1001` or `NJP1001` with the name of the missing feature.
+Mitigation: every case is refused before class-file emission. Revisit when implementing boxing and reference casts. Remove when tokens print in Java spelling and unsupported forms return `NJS1001` or `NJP1001` with the name of the missing feature.
 
 ## Array types above 255 dimensions refused in unreachable code
 
@@ -231,7 +233,7 @@ Affected scope and observable limit: the following targeted test and harness gua
 - Multi-byte Modified UTF-8 constant spill and `PendingConst::Merged` byte-accounting guards in `crates/njavac-compiler/src/codegen.rs` (Impact 5, Frequency 0).
 - `String` `switch` temporary-slot reclamation guard declaring a switch-body local at the 65,534 `tmp_slot` ceiling in `crates/njavac-compiler/src/lib.rs` (Impact 5, Frequency 0).
 - `CompilePhase::CodegenPlan` phase/span guard for single oversized constant concatenation pieces exceeding 65,535 Modified UTF-8 bytes in `crates/njavac-compiler/src/lib.rs` (Impact 2, Frequency 0).
-- Direct unit tests for `Emission::invoke_dynamic` (`Null`/`UninitializedThis` assertions and zero-arg `MaxStackOverflow`) in `crates/njavac-compiler/src/codegen/assembler.rs` and `ClassLowering::intern_bootstrap_method` 65,535/65,536 table bounds in `crates/njavac-compiler/src/codegen/lowering.rs` (Impact 2, Frequency 0).
+- Direct unit tests for `Emission::invoke_dynamic` (`Null`/`UninitializedThis`/`Uninitialized` assertions and zero-arg `MaxStackOverflow`) in `crates/njavac-compiler/src/codegen/assembler.rs` and `ClassLowering::intern_bootstrap_method` 65,535/65,536 table bounds in `crates/njavac-compiler/src/codegen/lowering.rs` (Impact 2, Frequency 0).
 
 Evidence: static audit across compiler, fixture, and benchmark test suites. Impact 2 to 7 depending on the future regression class. Frequency 0 (over current verification runs): all corresponding production paths currently pass and match their contracts.
 

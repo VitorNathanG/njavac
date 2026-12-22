@@ -1,8 +1,4 @@
-use std::borrow::Cow;
-
-use crate::ast::{
-    BinOp, ClassType, ExprId, ExprKind, JAVA_LANG_OBJECT, JAVA_LANG_STRING, PrimitiveType, Type,
-};
+use crate::ast::{BinOp, ClassType, ExprId, ExprKind, JAVA_LANG_STRING, PrimitiveType, Type};
 use crate::classfile::{
     BootstrapArg, BootstrapMethod, ClassfileError, ReferenceKind, modified_utf8_len,
 };
@@ -10,7 +6,7 @@ use crate::java_string::JavaString;
 use crate::sema::compile_constant_to_utf16;
 
 use super::super::CodegenError;
-use super::super::instruction::Emission;
+use super::super::instruction::{Emission, INVOKESTATIC};
 use super::super::stack::{StackTy, StackValue};
 use super::Gen;
 
@@ -27,10 +23,15 @@ enum PendingConst {
     Merged(Vec<u16>, usize),
 }
 
+/// Whether an operand of type `ty` becomes a `String` as soon as it is evaluated,
+/// so that a later operand cannot change its text (JLS 25 §15.18.1).
+fn needs_string_conversion(ty: Type) -> bool {
+    ty.is_reference() && !ty.is_string()
+}
+
 /// Map one runtime concatenation operand type to its `invokedynamic` parameter
-/// descriptor, expected stack value, and JVM slot width. Non-`String` reference
-/// and null types erase to `Ljava/lang/Object;`, matching `StringConcatFactory`
-/// specialization and keeping every chunk descriptor bounded.
+/// descriptor, expected stack value, and JVM slot width. A reference operand is a
+/// `String` by then, and `null` is passed as an `Object`.
 pub(in crate::codegen) fn concat_operand_spec(ty: Type) -> (&'static str, StackValue, usize) {
     match ty {
         Type::Primitive(PrimitiveType::Boolean) => ("Z", StackValue::Primitive(StackTy::Int), 1),
@@ -41,14 +42,14 @@ pub(in crate::codegen) fn concat_operand_spec(ty: Type) -> (&'static str, StackV
         Type::Primitive(PrimitiveType::Long) => ("J", StackValue::Primitive(StackTy::Long), 2),
         Type::Primitive(PrimitiveType::Float) => ("F", StackValue::Primitive(StackTy::Float), 1),
         Type::Primitive(PrimitiveType::Double) => ("D", StackValue::Primitive(StackTy::Double), 2),
-        Type::Class(ClassType::String) => (
+        Type::Class(_) | Type::Array(_) => (
             "Ljava/lang/String;",
-            StackValue::Reference(Cow::Borrowed(JAVA_LANG_STRING)),
+            StackValue::Class(ClassType::String),
             1,
         ),
-        Type::Class(_) | Type::Array(_) | Type::Null => (
+        Type::Null => (
             "Ljava/lang/Object;",
-            StackValue::Reference(Cow::Borrowed(JAVA_LANG_OBJECT)),
+            StackValue::Class(ClassType::Object),
             1,
         ),
         Type::Void => panic!("void operand in String concatenation"),
@@ -116,12 +117,9 @@ impl ConcatChunk {
                 .cp
                 .invoke_dynamic(bsm_idx, MAKE_CONCAT_WITH_CONSTANTS, &call_desc)?;
         let params = std::mem::take(&mut self.param_stack);
-        let string_ref = StackValue::Reference(Cow::Borrowed(JAVA_LANG_STRING));
-        g.emitter.emit(Emission::invoke_dynamic(
-            indy_idx,
-            params,
-            string_ref.clone(),
-        ))?;
+        let string_ref = StackValue::Class(ClassType::String);
+        g.emitter
+            .emit(Emission::invoke_dynamic(indy_idx, params, string_ref))?;
 
         self.recipe_mutf8_bytes = 0;
         self.param_desc.clear();
@@ -216,6 +214,7 @@ impl ConcatChunk {
             self.flush(g, true)?;
         }
         g.gen_value(expr)?;
+        g.emit_string_conversion(ty)?;
         self.push_dynamic_spec(desc, stack, width);
         Ok(())
     }
@@ -227,6 +226,26 @@ impl ConcatChunk {
 }
 
 impl Gen<'_, '_> {
+    /// Convert a concatenation operand of type `ty` on top of the stack.
+    fn emit_string_conversion(&mut self, ty: Type) -> Result<(), CodegenError> {
+        if !needs_string_conversion(ty) {
+            return Ok(());
+        }
+        let method = self.lowering.cp.methodref(
+            JAVA_LANG_STRING,
+            "valueOf",
+            "(Ljava/lang/Object;)Ljava/lang/String;",
+        )?;
+        self.emitter.emit(Emission::invoke(
+            INVOKESTATIC,
+            method,
+            None,
+            vec![StackValue::Class(ClassType::Object)],
+            Some(StackValue::Class(ClassType::String)),
+        ))?;
+        Ok(())
+    }
+
     fn emit_concat_expr(
         &mut self,
         mut chunk: ConcatChunk,
@@ -265,11 +284,13 @@ impl Gen<'_, '_> {
         value: ExprId,
         keep_value: bool,
     ) -> Result<(), CodegenError> {
-        let target = self.resolve_mutation_target(target);
+        let target = self.resolve_variable_target(target);
         self.gen_target_operands(target)?;
         self.emit_target_load(target)?;
+        let target_ty = self.target_type(target);
+        self.emit_string_conversion(target_ty)?;
         let mut chunk = ConcatChunk::new();
-        let (desc, stack, width) = concat_operand_spec(self.target_type(target));
+        let (desc, stack, width) = concat_operand_spec(target_ty);
         chunk.push_dynamic_spec(desc, stack, width);
         self.emit_concat_expr(chunk, value)?;
         if keep_value {

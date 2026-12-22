@@ -1,23 +1,22 @@
 //! Abstract syntax tree for the supported Java subset.
 //!
-//! The subset is one public class holding static methods, static fields, and
+//! The subset is one public class holding constructors, methods, fields, and
 //! `static {}` initializer blocks in textual declaration order. Bodies hold
 //! blocks, empty statements, multi-declarator primitive, `Object`, `String`, and
 //! array local declarations (optionally `final`), `if`/`else`, `while`,
 //! `do-while`, basic `for`, labeled statements, `break`/`continue`, `return`,
-//! classic `switch`, and statement expressions (static calls, array `clone()`,
-//! `System.out.println`/`print`, assignments, compound assignments, and
-//! `++`/`--`). Expressions are typed across the eight primitives, `Object`,
-//! `String`, their arrays, and `null`, with arithmetic, bitwise, shift,
-//! comparison, logical, conditional (`?:`), assignment, update, call, member
-//! selection, array creation and access, and conversion operators.
+//! classic `switch`, `super()`, and statement expressions (calls, object
+//! creation, assignments, compound assignments, and `++`/`--`). Expressions are
+//! typed across the eight primitives, `Object`, `String`, the source class,
+//! their arrays, and `null`, with arithmetic, bitwise, shift, comparison,
+//! logical, conditional (`?:`), assignment, update, call, member selection,
+//! object creation, array creation and access, and conversion operators.
 //!
 //! Expressions live in a compilation-unit-owned arena and refer to children by
 //! stable `ExprId`. Every statement, declarator, `for` initializer or update
 //! item, `while` or `do` condition, and expression carries a 1-based source line
 //! so codegen can build the `LineNumberTable` from source positions.
 
-use std::borrow::Cow;
 use std::num::NonZeroU8;
 
 use crate::java_string::JavaString;
@@ -306,8 +305,11 @@ impl MethodModifiers {
     }
 }
 
-/// Validate constructor modifiers (at most one access modifier, JLS 25 §8.8.3).
-pub fn validate_constructor_modifiers(modifiers: &[Modifier]) -> Result<(), (Span, String)> {
+/// Validate constructor modifiers (at most one access modifier, JLS 25 §8.8.3)
+/// and return the constructor's visibility.
+pub fn validate_constructor_modifiers(
+    modifiers: &[Modifier],
+) -> Result<Visibility, (Span, String)> {
     let mut visibility = None;
     for &m in modifiers {
         match m.kind {
@@ -322,7 +324,7 @@ pub fn validate_constructor_modifiers(modifiers: &[Modifier]) -> Result<(), (Spa
             }
         }
     }
-    Ok(())
+    Ok(visibility.unwrap_or(Visibility::PackagePrivate))
 }
 
 /// Reject duplicate or conflicting access modifiers on a member header.
@@ -411,12 +413,10 @@ pub struct Class {
     pub span: Span,
     pub name: String,
     pub name_span: Span,
-    /// Canonical JVM internal name of the superclass. Classes without an explicit
-    /// `extends` clause inherit `java/lang/Object`.
-    pub super_class: String,
-    /// Source line of the class declaration (used for the `<init>` line entry).
+    /// Source line of the `class` keyword, used by the implicit constructor.
     pub line: u32,
-    /// Declared fields, methods, and `static {}` blocks in exact textual order.
+    /// Declared fields, constructors, methods, and `static {}` blocks in exact
+    /// textual order.
     pub members: Vec<ClassMember>,
 }
 
@@ -424,6 +424,7 @@ pub struct Class {
 #[derive(Debug)]
 pub enum ClassMember {
     Field(FieldDecl),
+    Constructor(ConstructorDecl),
     Method(MethodDecl),
     StaticInit(StaticInitBlock),
 }
@@ -432,7 +433,8 @@ pub enum ClassMember {
 #[derive(Debug)]
 pub struct FieldDeclarator {
     pub span: Span,
-    /// 1-based source line of `name`, used for `<clinit>` `LineNumberTable` entries.
+    /// 1-based source line of `name`, used for a static initializer's
+    /// `LineNumberTable` entry.
     pub line: u32,
     /// Bracket pairs after `name`, added to the declaration type's own.
     pub extra_dims: u32,
@@ -444,6 +446,9 @@ pub struct FieldDeclarator {
 #[derive(Debug)]
 pub struct FieldDecl {
     pub span: Span,
+    /// 1-based source line of the declaration's first token, used for the
+    /// `LineNumberTable` entries of instance initializers.
+    pub line: u32,
     pub modifiers: FieldModifiers,
     pub ty: TypeSyntax,
     pub declarators: Vec<FieldDeclarator>,
@@ -470,6 +475,19 @@ pub struct MethodDecl {
     pub name: Name,
     pub params: Vec<Param>,
     pub body: MethodBody,
+}
+
+/// A constructor declaration inside a class body.
+#[derive(Debug)]
+pub struct ConstructorDecl {
+    pub visibility: Visibility,
+    pub name_span: Span,
+    pub params: Vec<Param>,
+    /// Source line of the body's opening brace, used by an implicit `super()`.
+    pub open_line: u32,
+    pub body: Vec<Stmt>,
+    /// Source line of the body's closing brace (target of trailing `return`).
+    pub close_line: u32,
 }
 
 /// A `static { stmt* }` class initializer block.
@@ -526,7 +544,20 @@ impl PrimitiveType {
         )
     }
 
-    pub(crate) fn descriptor_str(self) -> &'static str {
+    fn source_name(self) -> &'static str {
+        match self {
+            PrimitiveType::Int => "int",
+            PrimitiveType::Long => "long",
+            PrimitiveType::Float => "float",
+            PrimitiveType::Double => "double",
+            PrimitiveType::Boolean => "boolean",
+            PrimitiveType::Char => "char",
+            PrimitiveType::Byte => "byte",
+            PrimitiveType::Short => "short",
+        }
+    }
+
+    fn descriptor_str(self) -> &'static str {
         match self {
             PrimitiveType::Int => "I",
             PrimitiveType::Long => "J",
@@ -540,11 +571,50 @@ impl PrimitiveType {
     }
 }
 
+/// Index of a class declared in source, valid in the `ClassTable` that issued it.
+/// Stored as bytes so that it does not raise the alignment of `Type`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct ClassId([u8; 2]);
+
+impl ClassId {
+    fn index(self) -> usize {
+        usize::from(u16::from_ne_bytes(self.0))
+    }
+}
+
+/// Names of the classes declared in source, in textual order.
+#[derive(Default, Debug)]
+pub struct ClassTable {
+    names: Vec<String>,
+}
+
+impl ClassTable {
+    pub fn declare(&mut self, name: &str) -> ClassId {
+        let index = u16::try_from(self.names.len()).expect("source class count fits in u16");
+        self.names.push(name.to_owned());
+        ClassId(index.to_ne_bytes())
+    }
+
+    /// The class whose simple name is `name`.
+    pub fn find(&self, name: &str) -> Option<ClassId> {
+        let index = self.names.iter().position(|declared| declared == name)?;
+        u16::try_from(index)
+            .ok()
+            .map(|index| ClassId(index.to_ne_bytes()))
+    }
+
+    pub fn name(&self, id: ClassId) -> &str {
+        &self.names[id.index()]
+    }
+}
+
 /// A reference class type of the supported subset.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ClassType {
     Object,
     String,
+    /// A class declared in source.
+    Source(ClassId),
     /// `java.io.Serializable`, produced only by reference conditional typing.
     Serializable,
     /// `Object & Cloneable & Serializable`, produced only by reference
@@ -553,20 +623,41 @@ pub enum ClassType {
 }
 
 impl ClassType {
-    /// JVM internal name after erasure. The verifier treats interfaces as
+    /// The class the verifier uses for this type. It treats interfaces as
     /// `Object`, so both conditional result types erase to it.
-    pub fn verifier_name(self) -> &'static str {
+    pub fn erased(self) -> Self {
+        match self {
+            ClassType::Object | ClassType::Serializable | ClassType::CloneableSerializable => {
+                ClassType::Object
+            }
+            class @ (ClassType::String | ClassType::Source(_)) => class,
+        }
+    }
+
+    /// JVM internal name after erasure.
+    pub fn internal_name(self, classes: &ClassTable) -> &str {
         match self {
             ClassType::String => JAVA_LANG_STRING,
+            ClassType::Source(id) => classes.name(id),
             ClassType::Object | ClassType::Serializable | ClassType::CloneableSerializable => {
                 JAVA_LANG_OBJECT
             }
         }
     }
 
-    fn write_descriptor(self, out: &mut String) {
+    fn source_name(self, classes: &ClassTable) -> &str {
+        match self {
+            ClassType::Object => "Object",
+            ClassType::String => "String",
+            ClassType::Source(id) => classes.name(id),
+            ClassType::Serializable => "Serializable",
+            ClassType::CloneableSerializable => "Cloneable & Serializable",
+        }
+    }
+
+    fn write_descriptor(self, classes: &ClassTable, out: &mut String) {
         out.push('L');
-        out.push_str(self.verifier_name());
+        out.push_str(self.internal_name(classes));
         out.push(';');
     }
 }
@@ -598,10 +689,6 @@ impl ArrayType {
         self.dims.get()
     }
 
-    pub fn dims_nonzero(self) -> NonZeroU8 {
-        self.dims
-    }
-
     /// The type of `a[i]` for an array `a` of this type.
     pub fn component_type(self) -> Type {
         match NonZeroU8::new(self.dims.get() - 1) {
@@ -610,20 +697,29 @@ impl ArrayType {
         }
     }
 
-    pub fn write_descriptor(self, out: &mut String) {
+    /// This type with its element class erased as the verifier sees it.
+    pub fn erased(self) -> Self {
+        let element = match self.element {
+            ArrayElement::Class(class) => ArrayElement::Class(class.erased()),
+            element @ ArrayElement::Primitive(_) => element,
+        };
+        Self::new(element, self.dims)
+    }
+
+    pub fn write_descriptor(self, classes: &ClassTable, out: &mut String) {
         for _ in 0..self.dims.get() {
             out.push('[');
         }
         match self.element {
             ArrayElement::Primitive(ty) => out.push_str(ty.descriptor_str()),
-            ArrayElement::Class(class) => class.write_descriptor(out),
+            ArrayElement::Class(class) => class.write_descriptor(classes, out),
         }
     }
 
     /// The array descriptor, which is also its `CONSTANT_Class` and verifier name.
-    pub fn verifier_name(self) -> String {
+    pub fn internal_name(self, classes: &ClassTable) -> String {
         let mut descriptor = String::new();
-        self.write_descriptor(&mut descriptor);
+        self.write_descriptor(classes, &mut descriptor);
         descriptor
     }
 }
@@ -698,12 +794,6 @@ impl Type {
         matches!(self, Type::Array(_))
     }
 
-    /// Whether this is exactly `char[]`.
-    pub fn is_char_array(self) -> bool {
-        matches!(self, Type::Array(array)
-            if array.dims() == 1 && array.element() == ArrayElement::Primitive(PrimitiveType::Char))
-    }
-
     pub fn is_reference(self) -> bool {
         matches!(self, Type::Class(_) | Type::Array(_))
     }
@@ -724,21 +814,32 @@ impl Type {
         }
     }
 
-    pub fn write_descriptor(self, out: &mut String) {
+    pub fn write_descriptor(self, classes: &ClassTable, out: &mut String) {
         match self {
             Type::Void => out.push('V'),
             Type::Primitive(ty) => out.push_str(ty.descriptor_str()),
-            Type::Class(class) => class.write_descriptor(out),
-            Type::Array(array) => array.write_descriptor(out),
+            Type::Class(class) => class.write_descriptor(classes, out),
+            Type::Array(array) => array.write_descriptor(classes, out),
             Type::Null => panic!("null type has no JVM field descriptor"),
         }
     }
 
-    pub fn verifier_name(self) -> Option<Cow<'static, str>> {
+    /// The type as a diagnostic writes it.
+    pub fn source_name(self, classes: &ClassTable) -> String {
         match self {
-            Type::Void | Type::Primitive(_) | Type::Null => None,
-            Type::Class(class) => Some(Cow::Borrowed(class.verifier_name())),
-            Type::Array(array) => Some(Cow::Owned(array.verifier_name())),
+            Type::Void => "void".to_owned(),
+            Type::Null => "null".to_owned(),
+            Type::Primitive(ty) => ty.source_name().to_owned(),
+            Type::Class(class) => class.source_name(classes).to_owned(),
+            Type::Array(array) => {
+                let element = Type::from(array.element()).source_name(classes);
+                let dims = "[]".repeat(usize::from(array.dims()));
+                if array.element() == ArrayElement::Class(ClassType::CloneableSerializable) {
+                    format!("({element}){dims}")
+                } else {
+                    format!("{element}{dims}")
+                }
+            }
         }
     }
 }
@@ -889,7 +990,10 @@ pub enum StmtKind {
         selector: ExprId,
         groups: Vec<SwitchGroup>,
     },
-    /// A statement expression (`Call`, `Assign`, `CompoundAssign`, or `Update`).
+    /// `super(args);`. `paren_line` is the line of the `(`.
+    SuperCall { args: Vec<ExprId>, paren_line: u32 },
+    /// A statement expression (`Call`, `NewObject`, `Assign`, `CompoundAssign`, or
+    /// `Update`).
     Expr(ExprId),
 }
 
@@ -1007,6 +1111,13 @@ pub enum VarInit {
     ArrayInit(ArrayInitId),
 }
 
+/// An object creation expression `new C(args)`.
+#[derive(Debug)]
+pub struct NewObjectExpr {
+    pub class: Name,
+    pub args: Vec<ExprId>,
+}
+
 /// An array creation expression.
 #[derive(Debug)]
 pub struct NewArrayExpr {
@@ -1069,12 +1180,16 @@ pub enum ExprKind {
     CharLit(u16),
     /// A string literal decoded to lossless UTF-16 code units.
     StringLit(JavaString),
-    /// A reference to a local variable, parameter, or static field by name.
+    /// A reference to a local variable, parameter, or field by name.
     Name(Name),
+    /// The current object, `this`.
+    This,
     /// A member selection on a name or any other primary (`ClassName.field`, `a[0].length`).
     Select { qualifier: ExprId, name: Name },
     /// An array element access `array[index]`.
     Index { array: ExprId, index: ExprId },
+    /// An object creation expression, boxed to keep the payload enum small.
+    NewObject(Box<NewObjectExpr>),
     /// An array creation expression, boxed to keep the payload enum small.
     NewArray(Box<NewArrayExpr>),
     /// Unary prefix operator (`+x`, `-x`, `~x`, `!x`).

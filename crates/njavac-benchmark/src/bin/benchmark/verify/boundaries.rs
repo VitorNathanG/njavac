@@ -272,6 +272,14 @@ fn boundary_cases() -> Vec<BoundaryCase> {
         jls_first_null_cond_array_length(),
         jls_first_null_cond_array_clone(),
         jls_first_null_cond_ref_array_index(),
+        jls_first_null_cond_field(),
+        jls_first_null_cond_field_store(),
+        jls_first_null_cond_field_update(),
+        jls_first_null_cond_call(),
+        jls_first_null_cond_string_call(),
+        jls_first_null_cond_string_to_string(),
+        widened_before_creation(),
+        widened_creation_arguments(),
     ]
 }
 
@@ -1690,6 +1698,122 @@ fn jls_first_null_cond_ref_array_index() -> BoundaryCase {
     )
 }
 
+fn jls_first_null_cond_field() -> BoundaryCase {
+    BoundaryCase {
+        expected_stdout: b"before\n2\n".to_vec(),
+        ..null_receiver_case(
+            "JlsFirstNullCondField",
+            "java.lang.NullPointerException\nmain:8",
+            "        JlsFirstNullCondField c = new JlsFirstNullCondField();\n\
+             \x20       (true ? null : c).s = 1;\n\
+             \x20       System.out.println((true ? null : c).s + (true ? null : c).K);\n\
+             \x20       int n = (true ? null : c).f;\n",
+            "    int f; static int s; static final int K = 1;\n",
+        )
+    }
+}
+
+fn jls_first_null_cond_field_store() -> BoundaryCase {
+    null_receiver_case(
+        "JlsFirstNullCondFieldStore",
+        "java.lang.NullPointerException\nmain:6",
+        "        JlsFirstNullCondFieldStore c = new JlsFirstNullCondFieldStore();\n\
+         \x20       (true ? null : c).f = 1;\n",
+        "    int f;\n",
+    )
+}
+
+/// The null check comes with the read, before the right side is evaluated.
+fn jls_first_null_cond_field_update() -> BoundaryCase {
+    null_receiver_case(
+        "JlsFirstNullCondFieldUpdate",
+        "java.lang.NullPointerException\nmain:8",
+        "        JlsFirstNullCondFieldUpdate c = new JlsFirstNullCondFieldUpdate();\n\
+         \x20       (true ? null : c).f += one();\n",
+        "    int f;\n\
+         \x20   static int step(JlsFirstNullCondFieldUpdate c) { return (false ? c : null).f++; }\n\
+         \x20   static int one() { System.out.println(\"one\"); return 1; }\n",
+    )
+}
+
+fn jls_first_null_cond_call() -> BoundaryCase {
+    null_receiver_case(
+        "JlsFirstNullCondCall",
+        "java.lang.NullPointerException\nmain:8",
+        "        JlsFirstNullCondCall c = new JlsFirstNullCondCall();\n\
+         \x20       (true ? null : c).anywhere();\n\
+         \x20       (true ? null : c).instance(1L);\n",
+        "    void instance(long x) {} static void anywhere() {}\n\
+         \x20   static String text(JlsFirstNullCondCall c) { return (true ? null : c).toString(); }\n",
+    )
+}
+
+fn jls_first_null_cond_string_call() -> BoundaryCase {
+    null_receiver_case(
+        "JlsFirstNullCondStringCall",
+        "java.lang.NullPointerException\nmain:6",
+        "        String s = \"s\";\n        int h = (true ? null : s).hashCode();\n",
+        "    static boolean same(String s) { return (false ? s : null).equals(s); }\n",
+    )
+}
+
+fn jls_first_null_cond_string_to_string() -> BoundaryCase {
+    null_receiver_case(
+        "JlsFirstNullCondStringToString",
+        "java.lang.NullPointerException\nmain:5",
+        "        String s = \"s\";\n        String t = (true ? null : s).toString();\n",
+        "",
+    )
+}
+
+/// Close `main` and the class around the members that `new` uses.
+fn write_created_members(out: &mut String, class_name: &str) {
+    let _ = write!(
+        out,
+        "    }}\n    int v;\n    {class_name}(int v, {class_name} inner) {{\n\
+         \x20       this.v = v + (inner == null ? 0 : inner.v);\n    }}\n}}\n"
+    );
+}
+
+/// The widened branch moves the `new` that later frames refer to.
+fn widened_before_creation() -> BoundaryCase {
+    let name = "WidenedBeforeCreation";
+    let mut source = String::with_capacity(26_000);
+    write_wide_slot_preamble(&mut source, name, -1, None);
+    source.push_str("        if (x > 0) {\n");
+    write_wide_adds(&mut source, 2_600);
+    let _ = writeln!(
+        source,
+        "        }}\n        System.out.println(new {name}(x > 0 ? 1 : 2, null).v);"
+    );
+    write_created_members(&mut source, name);
+    BoundaryCase::returned(
+        name,
+        BoundaryOracle::JavacMatch,
+        source,
+        Some(33_000..=65_535),
+        b"2\n".to_vec(),
+    )
+}
+
+/// The widened branch is inside the arguments of one `new` and before another.
+fn widened_creation_arguments() -> BoundaryCase {
+    let name = "WidenedCreationArguments";
+    let mut source = String::with_capacity(48_000);
+    write_wide_slot_preamble(&mut source, name, 1, None);
+    let _ = write!(source, "        System.out.println(new {name}(x > 0 ? ");
+    write_balanced_sum(&mut source, WIDENED_SUM_LEAVES);
+    let _ = writeln!(source, " : 5, new {name}(x != 0 ? 1 : 2, null)).v);");
+    write_created_members(&mut source, name);
+    BoundaryCase::returned(
+        name,
+        BoundaryOracle::JavacMatch,
+        source,
+        Some(35_000..=35_200),
+        b"7001\n".to_vec(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{BoundaryOracle, boundary_cases};
@@ -2291,7 +2415,7 @@ mod tests {
     #[test]
     fn boundary_cases_compile_deterministically_with_expected_bytecode_and_metadata() {
         let cases = boundary_cases();
-        assert_eq!(cases.len(), 40);
+        assert_eq!(cases.len(), 48);
         let unique_names: std::collections::BTreeSet<&str> =
             cases.iter().map(|case| case.class_name).collect();
         assert_eq!(
@@ -2316,6 +2440,12 @@ mod tests {
                 | "JlsFirstNullCondArrayLength"
                 | "JlsFirstNullCondArrayClone"
                 | "JlsFirstNullCondRefArrayIndex"
+                | "JlsFirstNullCondField"
+                | "JlsFirstNullCondFieldStore"
+                | "JlsFirstNullCondFieldUpdate"
+                | "JlsFirstNullCondCall"
+                | "JlsFirstNullCondStringCall"
+                | "JlsFirstNullCondStringToString"
                 | "LocalizedRelaxBranches" => BoundaryOracle::CandidateOnly,
                 _ => BoundaryOracle::JavacMatch,
             };
@@ -2345,6 +2475,40 @@ mod tests {
             }
 
             match case.class_name {
+                "WidenedBeforeCreation" | "WidenedCreationArguments" => {
+                    let goto_w = insns
+                        .iter()
+                        .find(|insn| insn.opcode == 0xc8)
+                        .expect("no widened branch");
+                    let created: Vec<VType> = insns
+                        .iter()
+                        .filter(|insn| insn.opcode == 0xbb)
+                        .map(|insn| VType::Uninitialized(u16::try_from(insn.pc).unwrap()))
+                        .collect();
+                    let pending = |frame: &DecodedFrame| -> Vec<VType> {
+                        let mut stack = frame.stack.clone();
+                        stack.retain(|value| matches!(value, VType::Uninitialized(_)));
+                        stack
+                    };
+                    let mut stacks: Vec<Vec<VType>> =
+                        decoded.main_frames.iter().map(pending).collect();
+                    stacks.dedup();
+                    // `new` pushes one value and `dup` another.
+                    let twice = |value: &VType| [value.clone(), value.clone()];
+                    let expected = match created.as_slice() {
+                        [only] => vec![vec![], twice(only).to_vec()],
+                        [outer, inner] => {
+                            vec![twice(outer).to_vec(), [twice(outer), twice(inner)].concat()]
+                        }
+                        _ => panic!("unexpected number of created objects"),
+                    };
+                    assert_eq!(stacks, expected, "{}", case.class_name);
+                    assert!(
+                        created.iter().any(|value| matches!(value, VType::Uninitialized(pc) if usize::from(*pc) > goto_w.pc)),
+                        "{}: no object is created after the widened branch",
+                        case.class_name
+                    );
+                }
                 "$Probe$0" => {
                     assert_eq!(decoded.this_class, "$Probe$0");
                 }
@@ -3137,7 +3301,13 @@ mod tests {
                 // The Docker run observes the exception; there is no layout to check.
                 "JlsFirstNullCondArrayLength"
                 | "JlsFirstNullCondArrayClone"
-                | "JlsFirstNullCondRefArrayIndex" => {}
+                | "JlsFirstNullCondRefArrayIndex"
+                | "JlsFirstNullCondField"
+                | "JlsFirstNullCondFieldStore"
+                | "JlsFirstNullCondFieldUpdate"
+                | "JlsFirstNullCondCall"
+                | "JlsFirstNullCondStringCall"
+                | "JlsFirstNullCondStringToString" => {}
                 other => panic!("unexpected boundary case {other}"),
             }
         }

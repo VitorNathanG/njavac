@@ -5,7 +5,7 @@ use njavac_observe::Termination;
 
 use super::{
     OwnedTempRoot, compile_javac_batch, find_main_code, parse_constant_pool, parse_main_code_attrs,
-    read_u16, read_u32, skip_attrs, skip_to_methods,
+    read_u16, read_u32, skip, skip_attrs,
 };
 use crate::Config;
 use crate::correctness::{LazyObserver, run_chunked};
@@ -24,6 +24,7 @@ const MAIN_PKG_NAME: &str = "ObserveMainPkg";
 const MAIN_INST_NAME: &str = "ObserveMainInst";
 const MAIN_VARARGS_NAME: &str = "ObserveMainVarargs";
 const CLINIT_SHAPE_NAME: &str = "ObserveClinitShape";
+const MEMBERS_NAME: &str = "ObserveMembers";
 const OVERLOAD_MAIN_NAME: &str = "ObserveOverloadMain";
 const DIRECT_EIIE_NAME: &str = "ObserveDirectEiie";
 const CLINIT_MISMATCH_NAME: &str = "ObserveClinitMismatch";
@@ -108,6 +109,8 @@ pub(crate) fn verify_observer(
     let clinit_shape_src = format!(
         "public class {CLINIT_SHAPE_NAME} {{ static int x = 1; public static void main(String[] args) {{ System.out.println(x); }} }}"
     );
+    let members_src = members_source("void m(int x) {}");
+    let members_missing_src = members_source("");
     let overload_main_src = format!(
         "public class {OVERLOAD_MAIN_NAME} {{ static void main(int x) {{}} public static final void main(String[] args) {{ System.out.println(1); }} }}"
     );
@@ -174,6 +177,7 @@ pub(crate) fn verify_observer(
                     (MAIN_INST_NAME, main_inst_src.as_str()),
                     (MAIN_VARARGS_NAME, main_varargs_src.as_str()),
                     (CLINIT_SHAPE_NAME, clinit_shape_src.as_str()),
+                    (MEMBERS_NAME, members_src.as_str()),
                     (OVERLOAD_MAIN_NAME, overload_main_src.as_str()),
                     (DIRECT_EIIE_NAME, direct_eiie_src.as_str()),
                     (CLINIT_MISMATCH_NAME, clinit_mismatch_a_src.as_str()),
@@ -196,6 +200,7 @@ pub(crate) fn verify_observer(
                     (REF_NAME, cand_src.as_str()),
                     (LOOP_NAME, loop_return_src.as_str()),
                     (TRUNC_NAME, trunc_b_src.as_str()),
+                    (MEMBERS_NAME, members_missing_src.as_str()),
                     (CLINIT_MISMATCH_NAME, clinit_mismatch_b_src.as_str()),
                     (CLINIT_VS_MAIN_NAME, clinit_vs_main_b_src.as_str()),
                     (CLINIT_VS_RETURN_NAME, clinit_vs_return_b_src.as_str()),
@@ -240,6 +245,8 @@ pub(crate) fn verify_observer(
         main_inst: &batch_a[MAIN_INST_NAME],
         main_varargs: &batch_a[MAIN_VARARGS_NAME],
         clinit_shape: &batch_a[CLINIT_SHAPE_NAME],
+        members: &batch_a[MEMBERS_NAME],
+        members_missing: &batch_b[MEMBERS_NAME],
         overload_main: &batch_a[OVERLOAD_MAIN_NAME],
         direct_eiie: &batch_a[DIRECT_EIIE_NAME],
         clinit_mismatch_a: &batch_a[CLINIT_MISMATCH_NAME],
@@ -426,6 +433,8 @@ struct CoreProbes<'a> {
     main_inst: &'a [u8],
     main_varargs: &'a [u8],
     clinit_shape: &'a [u8],
+    members: &'a [u8],
+    members_missing: &'a [u8],
     overload_main: &'a [u8],
     direct_eiie: &'a [u8],
     clinit_mismatch_a: &'a [u8],
@@ -656,6 +665,162 @@ fn trace_lines_source(call: &str, throwing: &str) -> String {
     )
 }
 
+/// Neither constructor is public or free of parameters.
+fn members_source(method: &str) -> String {
+    format!(
+        "public class {MEMBERS_NAME} {{ int f; long g; {method} int n(int x) {{ return x; }} {MEMBERS_NAME}(int x) {{}} \
+         private {MEMBERS_NAME}(long x) {{ f = 7; }} \
+         public static void main(String[] args) {{ System.out.println(new {MEMBERS_NAME}(1L).f); }} }}"
+    )
+}
+
+/// Check the accepted constructor shapes and the comparison of declared members.
+fn verify_member_probes(
+    observer: &mut LazyObserver<'_>,
+    probes: &CoreProbes<'_>,
+) -> Result<(), String> {
+    let same = observer.observe_pair(MEMBERS_NAME, probes.members, probes.members)?;
+    require(
+        same.reference.termination == Termination::Returned
+            && same.reference.stdout.prefix == b"7\n"
+            && same.is_conclusive_match(),
+        || format!("member positive control failed: {same:?}"),
+    )?;
+
+    let main_name = utf8_index(probes.reference, "main")?;
+    let int_constructor = utf8_index(probes.members, "(I)V")?;
+    let int_result = utf8_index(probes.members, "(I)I")?;
+    let long_type = utf8_index(probes.members, "J")?;
+    let no_parameters = utf8_index(probes.members, "()V")?;
+    let mut without_code = probes.members.to_vec();
+    let code_name = without_code
+        .windows(7)
+        .position(|bytes| bytes == b"\x01\0\x04Code")
+        .ok_or("classfile missing Utf8 Code")?;
+    without_code[code_name + 3..code_name + 7].copy_from_slice(b"None");
+    let final_method = mutate_member_flags(probes.members, "m", "(I)V", |flags| flags | 0x0010)?;
+    for (name, reference, candidate, label, expected_detail) in [
+        (
+            REF_NAME,
+            probes.reference,
+            mutate_member_flags(probes.reference, "<init>", "()V", |flags| flags & !0x0001)?,
+            "init-non-public",
+            "member mismatch: method <init>()V (expected flags=0x0001, got flags=0x0000)",
+        ),
+        (
+            MEMBERS_NAME,
+            probes.members,
+            probes.members_missing.to_vec(),
+            "method-missing",
+            "member mismatch: method m(I)V (expected flags=0x0000, got flags=none)",
+        ),
+        (
+            MEMBERS_NAME,
+            probes.members_missing,
+            probes.members.to_vec(),
+            "method-extra",
+            "member mismatch: method m(I)V (expected flags=none, got flags=0x0000)",
+        ),
+        (
+            MEMBERS_NAME,
+            probes.members,
+            mutate_member_flags(probes.members, "f", "I", |flags| flags | 0x0008)?,
+            "field-static",
+            "member mismatch: field f I (expected flags=0x0000, got flags=0x0008)",
+        ),
+        (
+            MEMBERS_NAME,
+            probes.members,
+            mutate_member(probes.members, "f", "I", |header| {
+                header.descriptor = long_type;
+            })?,
+            "field-type",
+            "member mismatch: field f I (expected flags=0x0000, got flags=none)",
+        ),
+        (
+            MEMBERS_NAME,
+            probes.members,
+            mutate_member(probes.members, "m", "(I)V", |header| {
+                header.descriptor = no_parameters;
+            })?,
+            "method-descriptor",
+            "member mismatch: method m()V (expected flags=none, got flags=0x0000)",
+        ),
+        (
+            MEMBERS_NAME,
+            probes.members,
+            mutate_member_flags(&final_method, "g", "J", |flags| flags | 0x0001)?,
+            "first-of-two-members",
+            "member mismatch: field g J (expected flags=0x0000, got flags=0x0001)",
+        ),
+        (
+            MEMBERS_NAME,
+            probes.members,
+            final_method,
+            "method-final",
+            "member mismatch: method m(I)V (expected flags=0x0000, got flags=0x0010)",
+        ),
+        (
+            MEMBERS_NAME,
+            probes.members,
+            mutate_member_flags(probes.members, "<init>", "(I)V", |flags| flags | 0x1000)?,
+            "init-synthetic",
+            "invalid <init>(I)V constructor shape (flags=0x1000, hasCode=true)",
+        ),
+        (
+            MEMBERS_NAME,
+            probes.members,
+            mutate_member(probes.members, "<init>", "(I)V", |header| {
+                header.descriptor = int_result;
+            })?,
+            "init-non-void",
+            "invalid <init>(I)I constructor shape (flags=0x0000, hasCode=true)",
+        ),
+        (
+            MEMBERS_NAME,
+            probes.members,
+            without_code,
+            "init-without-code",
+            "invalid <init>(I)V constructor shape (flags=0x0000, hasCode=false)",
+        ),
+        (
+            MEMBERS_NAME,
+            probes.members,
+            mutate_member_flags(probes.members, "<init>", "(J)V", |flags| flags | 0x0001)?,
+            "init-two-access-flags",
+            "invalid <init>(J)V constructor shape",
+        ),
+        (
+            REF_NAME,
+            probes.reference,
+            mutate_member(probes.reference, "<init>", "()V", |header| {
+                header.name = main_name;
+            })?,
+            "init-missing",
+            "missing <init> constructor",
+        ),
+        (
+            MEMBERS_NAME,
+            probes.members,
+            mutate_member(probes.members, "<init>", "(J)V", |header| {
+                header.descriptor = int_constructor;
+            })?,
+            "init-duplicate",
+            "duplicate <init>(I)V constructor",
+        ),
+    ] {
+        assert_structural_rejection(
+            observer,
+            name,
+            reference,
+            &candidate,
+            label,
+            expected_detail,
+        )?;
+    }
+    Ok(())
+}
+
 fn verify_class_shape_and_clinit_probes(
     observer: &mut LazyObserver<'_>,
     probes: &CoreProbes<'_>,
@@ -688,16 +853,7 @@ fn verify_class_shape_and_clinit_probes(
         )?;
     }
 
-    let non_public_init =
-        mutate_method_access_flags(probes.reference, "<init>", "()V", |flags| flags & !0x0001)?;
-    assert_structural_rejection(
-        observer,
-        REF_NAME,
-        probes.reference,
-        &non_public_init,
-        "init-non-public",
-        "invalid <init>()V constructor shape",
-    )?;
+    verify_member_probes(observer, probes)?;
 
     let non_public_class = mutate_class_access_flags(probes.reference, |flags| flags & !0x0001)?;
     assert_structural_rejection(
@@ -728,10 +884,9 @@ fn verify_class_shape_and_clinit_probes(
         || format!("clinit positive shape control failed: {clinit_ok:?}"),
     )?;
 
-    let non_static_clinit =
-        mutate_method_access_flags(probes.clinit_shape, "<clinit>", "()V", |flags| {
-            flags & !0x0008
-        })?;
+    let non_static_clinit = mutate_member_flags(probes.clinit_shape, "<clinit>", "()V", |flags| {
+        flags & !0x0008
+    })?;
     assert_structural_rejection(
         observer,
         CLINIT_SHAPE_NAME,
@@ -1399,31 +1554,69 @@ fn mutate_class_access_flags(
     Ok(out)
 }
 
-fn mutate_method_access_flags(
+/// The fixed-size start of a `field_info` or `method_info` structure.
+struct MemberHeader {
+    flags: u16,
+    name: u16,
+    descriptor: u16,
+}
+
+/// Change the header of the field or method with this name and descriptor.
+fn mutate_member(
     base: &[u8],
-    method_name: &str,
-    method_desc: &str,
-    transform: impl FnOnce(u16) -> u16,
+    name: &str,
+    descriptor: &str,
+    transform: impl FnOnce(&mut MemberHeader),
 ) -> Result<Vec<u8>, String> {
     let cp = parse_constant_pool(base)?;
-    let (mut pos, _, methods) = skip_to_methods(base, cp.cp_end)?;
-    for _ in 0..methods {
-        let flags_offset = pos;
-        let flags = read_u16(base, &mut pos)?;
-        let name_idx = usize::from(read_u16(base, &mut pos)?);
-        let desc_idx = usize::from(read_u16(base, &mut pos)?);
-        if cp.utf8s.get(name_idx).copied().flatten() == Some(method_name.as_bytes())
-            && cp.utf8s.get(desc_idx).copied().flatten() == Some(method_desc.as_bytes())
-        {
-            let mut out = base.to_vec();
-            write_u16(&mut out, flags_offset, transform(flags))?;
-            return Ok(out);
+    let mut pos = cp.cp_end;
+    skip(base, &mut pos, 6)?; // access_flags, this_class, super_class
+    let interfaces = usize::from(read_u16(base, &mut pos)?);
+    skip(base, &mut pos, 2 * interfaces)?;
+    // The field table, then the method table.
+    for _ in 0..2 {
+        for _ in 0..read_u16(base, &mut pos)? {
+            let start = pos;
+            let mut header = MemberHeader {
+                flags: read_u16(base, &mut pos)?,
+                name: read_u16(base, &mut pos)?,
+                descriptor: read_u16(base, &mut pos)?,
+            };
+            let utf8 = |index: u16| cp.utf8s.get(usize::from(index)).copied().flatten();
+            if utf8(header.name) == Some(name.as_bytes())
+                && utf8(header.descriptor) == Some(descriptor.as_bytes())
+            {
+                transform(&mut header);
+                let mut out = base.to_vec();
+                write_u16(&mut out, start, header.flags)?;
+                write_u16(&mut out, start + 2, header.name)?;
+                write_u16(&mut out, start + 4, header.descriptor)?;
+                return Ok(out);
+            }
+            skip_attrs(base, &mut pos)?;
         }
-        skip_attrs(base, &mut pos)?;
     }
-    Err(format!(
-        "classfile missing method {method_name}{method_desc}"
-    ))
+    Err(format!("classfile missing member {name} {descriptor}"))
+}
+
+fn mutate_member_flags(
+    base: &[u8],
+    name: &str,
+    descriptor: &str,
+    transform: impl FnOnce(u16) -> u16,
+) -> Result<Vec<u8>, String> {
+    mutate_member(base, name, descriptor, |header| {
+        header.flags = transform(header.flags);
+    })
+}
+
+fn utf8_index(base: &[u8], text: &str) -> Result<u16, String> {
+    parse_constant_pool(base)?
+        .utf8s
+        .iter()
+        .position(|utf8| *utf8 == Some(text.as_bytes()))
+        .and_then(|index| u16::try_from(index).ok())
+        .ok_or_else(|| format!("classfile missing Utf8 {text}"))
 }
 
 fn mutate_missing_phantom_long(base: &[u8], layout: &ClassLayout) -> Result<Vec<u8>, String> {

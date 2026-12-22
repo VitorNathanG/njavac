@@ -1,7 +1,7 @@
 use super::{Parser, is_disallowed_ident, is_primitive_type};
 use crate::ast::{
-    BinOp, CmpOp, ExprId, ExprKind, LogOp, Name, NewArrayExpr, NewArrayKind, TypeBase, UnaryOp,
-    UpdateForm, UpdateOp,
+    BinOp, CmpOp, ExprId, ExprKind, LogOp, Name, NewArrayExpr, NewArrayKind, NewObjectExpr,
+    TypeBase, UnaryOp, UpdateForm, UpdateOp,
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::lexer::TokenKind;
@@ -146,7 +146,7 @@ impl Parser {
         is_primitive_type(self.peek_kind(1)) && matches!(self.peek_kind(2), TokenKind::RParen)
     }
 
-    // primary -> literal | '(' expression ')' | name [args] | array creation
+    // primary -> literal | '(' expression ')' | name [args] | 'this' | creation
     fn primary(&mut self) -> CompileResult<ExprId> {
         let token = self.bump();
         let expr = match token.kind {
@@ -176,23 +176,14 @@ impl Parser {
                     "switch expression is unsupported",
                 ));
             }
-            TokenKind::Ident(name) => {
-                if is_disallowed_ident(&name) {
-                    return Err(Diagnostic::parse(
-                        token.span,
-                        format!("unexpected keyword in expression: `{name}`"),
-                    ));
-                }
-                let target = self.expr(
-                    ExprKind::Name(Name {
-                        text: name,
-                        span: token.span,
-                    }),
-                    token.line,
-                );
-                self.optional_call(target)?
-            }
-            TokenKind::New => self.array_creation(token.line)?,
+            TokenKind::Ident(name) => self.named_primary(
+                Name {
+                    text: name,
+                    span: token.span,
+                },
+                token.line,
+            )?,
+            TokenKind::New => self.creation(token.line)?,
             other => {
                 return Err(Diagnostic::parse(
                     token.span,
@@ -201,6 +192,29 @@ impl Parser {
             }
         };
         Ok(expr)
+    }
+
+    // named_primary -> 'this' | name [args]
+    // Kept apart from `primary` so other operands do not pay for its frame.
+    #[inline(never)]
+    fn named_primary(&mut self, name: Name, line: u32) -> CompileResult<ExprId> {
+        if name.text == "this" {
+            return Ok(self.expr(ExprKind::This, line));
+        }
+        if name.text == "super" && matches!(self.peek(), TokenKind::Dot) {
+            return Err(Diagnostic::unsupported_syntax(
+                name.span,
+                "member access through `super` is unsupported",
+            ));
+        }
+        if is_disallowed_ident(&name.text) {
+            return Err(Diagnostic::parse(
+                name.span,
+                format!("unexpected keyword in expression: `{}`", name.text),
+            ));
+        }
+        let target = self.expr(ExprKind::Name(name), line);
+        self.optional_call(target)
     }
 
     /// Parse `[index]`, `.name`, and `.name(args)` suffixes without resolving any
@@ -219,6 +233,7 @@ impl Parser {
                 }
                 TokenKind::Dot => {
                     self.bump();
+                    self.refuse_qualified_keyword()?;
                     let name = self.expect_name()?;
                     let target = self.expr(
                         ExprKind::Select {
@@ -234,12 +249,30 @@ impl Parser {
         }
     }
 
+    /// Refuse the Java forms `C.this`, `C.super`, and `outer.new Inner()`.
+    fn refuse_qualified_keyword(&self) -> CompileResult<()> {
+        let message = match self.peek() {
+            TokenKind::New => "qualified object creation is unsupported",
+            TokenKind::Ident(name) if name == "this" => "qualified `this` is unsupported",
+            TokenKind::Ident(name) if name == "super" => "qualified `super` is unsupported",
+            _ => return Ok(()),
+        };
+        Err(Diagnostic::unsupported_syntax(self.span(), message))
+    }
+
     /// Wrap `target` in a call if an argument list follows.
     fn optional_call(&mut self, target: ExprId) -> CompileResult<ExprId> {
         if !matches!(self.peek(), TokenKind::LParen) {
             return Ok(target);
         }
-        let line = self.bump().line;
+        let line = self.line();
+        let args = self.arguments()?;
+        Ok(self.expr(ExprKind::Call { target, args }, line))
+    }
+
+    // arguments -> '(' [ expression (',' expression)* ] ')'
+    pub(super) fn arguments(&mut self) -> CompileResult<Vec<ExprId>> {
+        self.expect(&TokenKind::LParen)?;
         let mut args = Vec::new();
         if !matches!(self.peek(), TokenKind::RParen) {
             args.push(self.expression()?);
@@ -249,22 +282,31 @@ impl Parser {
             }
         }
         self.expect(&TokenKind::RParen)?;
-        Ok(self.expr(ExprKind::Call { target, args }, line))
+        Ok(args)
     }
 
+    // creation -> 'new' Name arguments | array_creation
     // array_creation -> 'new' type ( ('[' expression ']')+ ('[' ']')* | ('[' ']')+ array_initializer )
     // Kept apart from `primary` so other operands do not pay for its frame.
     #[inline(never)]
-    fn array_creation(&mut self, line: u32) -> CompileResult<ExprId> {
+    fn creation(&mut self, line: u32) -> CompileResult<ExprId> {
         let start = self.span();
         let base = self.parse_type_base()?;
         let base_span = start.join(self.previous_span());
-        if matches!(self.peek(), TokenKind::LParen) && matches!(base, TypeBase::Named(_)) {
-            return Err(Diagnostic::unsupported_syntax(
-                base_span,
-                "object creation with `new` is unsupported",
-            ));
-        }
+        let base = match base {
+            TypeBase::Named(class) if matches!(self.peek(), TokenKind::LParen) => {
+                let args = self.arguments()?;
+                if matches!(self.peek(), TokenKind::LBrace) {
+                    return Err(Diagnostic::unsupported_syntax(
+                        self.span(),
+                        "anonymous class body is unsupported",
+                    ));
+                }
+                let new_object = Box::new(NewObjectExpr { class, args });
+                return Ok(self.expr(ExprKind::NewObject(new_object), line));
+            }
+            base => base,
+        };
         if !matches!(self.peek(), TokenKind::LBracket) {
             return Err(Diagnostic::parse(
                 self.span(),

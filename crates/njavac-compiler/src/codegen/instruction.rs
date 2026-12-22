@@ -61,8 +61,10 @@ pub(super) const SASTORE: u8 = 0x56;
 pub(super) const POP: u8 = 0x57;
 pub(super) const POP2: u8 = 0x58;
 pub(super) const DUP: u8 = 0x59;
+pub(super) const DUP_X1: u8 = 0x5a;
 pub(super) const DUP_X2: u8 = 0x5b;
 pub(super) const DUP2: u8 = 0x5c;
+pub(super) const DUP2_X1: u8 = 0x5d;
 pub(super) const DUP2_X2: u8 = 0x5e;
 
 // Arithmetic.
@@ -159,6 +161,8 @@ pub(super) const ICONST_3: u8 = 0x06;
 
 pub(super) const GETSTATIC: u8 = 0xb2;
 pub(super) const PUTSTATIC: u8 = 0xb3;
+pub(super) const GETFIELD: u8 = 0xb4;
+pub(super) const PUTFIELD: u8 = 0xb5;
 pub(super) const INVOKEVIRTUAL: u8 = 0xb6;
 pub(super) const INVOKESPECIAL: u8 = 0xb7;
 pub(super) const INVOKESTATIC: u8 = 0xb8;
@@ -175,7 +179,7 @@ pub(super) const RETURN: u8 = 0xb1;
 
 use std::num::NonZeroU8;
 
-use crate::ast::{ArrayElement, ArrayType, PrimitiveType};
+use crate::ast::{ArrayElement, ArrayType, ClassType, PrimitiveType};
 
 use super::stack::{StackArrayType, StackTy, StackValue};
 
@@ -232,6 +236,7 @@ impl PrimitiveArrayCode {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub(super) enum ClassOp {
+    New = 0xbb,
     ANewArray = 0xbd,
     CheckCast = 0xc0,
 }
@@ -248,7 +253,9 @@ pub(super) enum StackEffect {
     Pop2,
     Dup,
     Dup2,
+    DupX1,
     DupX2,
+    Dup2X1,
     Dup2X2,
     NewPrimitiveArray(PrimitiveArrayCode),
     ArrayLength,
@@ -322,10 +329,20 @@ pub(super) enum EmissionTransfer {
     Push(StackValue),
     Pop(StackValue),
     Return(StackValue),
+    /// Pop the parameters and the receiver, then push the result. Instance field
+    /// instructions have this transfer too.
     Invoke {
         receiver: Option<StackValue>,
         parameters: Vec<StackValue>,
         result: Option<StackValue>,
+    },
+    /// Push the uninitialized object that this `new` creates.
+    NewObject(ClassType),
+    /// Pop the parameters and an uninitialized object of `class`, and turn every
+    /// copy of that object into an initialized one.
+    Construct {
+        class: ClassType,
+        parameters: Vec<StackValue>,
     },
     /// Pop `dimensions` counts and push the created array.
     CreateArray {
@@ -371,22 +388,24 @@ impl Emission {
         }
     }
 
-    pub(super) fn field(opcode: u8, index: u16, value: StackValue) -> Self {
-        assert_eq!(opcode, GETSTATIC, "unsupported field opcode: {opcode:#x}");
+    pub(super) fn get_static(index: u16, value: StackValue) -> Self {
         assert!(
-            !matches!(&value, StackValue::UninitializedThis | StackValue::Null),
-            "field value cannot be uninitialized this or null"
+            value.is_declarable(),
+            "field value cannot be uninitialized or null"
         );
         Emission {
-            instruction: Instruction::Field { opcode, index },
+            instruction: Instruction::Field {
+                opcode: GETSTATIC,
+                index,
+            },
             transfer: EmissionTransfer::Push(value),
         }
     }
 
     pub(super) fn put_static(index: u16, expected: StackValue) -> Self {
         assert!(
-            !matches!(&expected, StackValue::UninitializedThis | StackValue::Null),
-            "field value cannot be uninitialized this or null"
+            expected.is_declarable(),
+            "field value cannot be uninitialized or null"
         );
         Emission {
             instruction: Instruction::Field {
@@ -394,6 +413,68 @@ impl Emission {
                 index,
             },
             transfer: EmissionTransfer::Pop(expected),
+        }
+    }
+
+    pub(super) fn get_field(index: u16, owner: ClassType, value: StackValue) -> Self {
+        assert!(
+            value.is_declarable(),
+            "field value cannot be uninitialized or null"
+        );
+        Emission {
+            instruction: Instruction::Field {
+                opcode: GETFIELD,
+                index,
+            },
+            transfer: EmissionTransfer::Invoke {
+                receiver: Some(StackValue::Class(owner)),
+                parameters: Vec::new(),
+                result: Some(value),
+            },
+        }
+    }
+
+    pub(super) fn put_field(index: u16, owner: ClassType, expected: StackValue) -> Self {
+        assert!(
+            expected.is_declarable(),
+            "field value cannot be uninitialized or null"
+        );
+        Emission {
+            instruction: Instruction::Field {
+                opcode: PUTFIELD,
+                index,
+            },
+            transfer: EmissionTransfer::Invoke {
+                receiver: Some(StackValue::Class(owner)),
+                parameters: vec![expected],
+                result: None,
+            },
+        }
+    }
+
+    /// `new` creating an object of `class`, whose pool entry is at `index`.
+    pub(super) fn new_object(index: u16, class: ClassType) -> Self {
+        Emission {
+            instruction: Instruction::Class {
+                op: ClassOp::New,
+                index,
+            },
+            transfer: EmissionTransfer::NewObject(class),
+        }
+    }
+
+    /// `invokespecial` of the constructor of `class` at `index`.
+    pub(super) fn construct(index: u16, class: ClassType, parameters: Vec<StackValue>) -> Self {
+        assert!(
+            parameters.iter().all(StackValue::is_declarable),
+            "constructor parameter cannot be uninitialized or null"
+        );
+        Emission {
+            instruction: Instruction::Invoke {
+                opcode: INVOKESPECIAL,
+                index,
+            },
+            transfer: EmissionTransfer::Construct { class, parameters },
         }
     }
 
@@ -416,29 +497,15 @@ impl Emission {
                     "invokevirtual receiver must be a reference"
                 );
             }
-            INVOKESPECIAL => {
-                assert!(
-                    matches!(
-                        &receiver,
-                        Some(StackValue::Reference(_) | StackValue::UninitializedThis)
-                    ),
-                    "invokespecial receiver must be a reference or uninitialized this"
-                );
-            }
             other => panic!("unsupported invocation opcode: {other:#x}"),
         }
         assert!(
-            parameters
-                .iter()
-                .all(|value| !matches!(value, StackValue::UninitializedThis | StackValue::Null)),
-            "invocation parameter cannot be uninitialized this or null"
+            parameters.iter().all(StackValue::is_declarable),
+            "invocation parameter cannot be uninitialized or null"
         );
         assert!(
-            result.as_ref().is_none_or(|value| !matches!(
-                value,
-                StackValue::UninitializedThis | StackValue::Null
-            )),
-            "invocation result cannot be uninitialized this or null"
+            result.as_ref().is_none_or(StackValue::is_declarable),
+            "invocation result cannot be uninitialized or null"
         );
         Emission {
             instruction: Instruction::Invoke { opcode, index },
@@ -456,14 +523,12 @@ impl Emission {
         result: StackValue,
     ) -> Self {
         assert!(
-            parameters
-                .iter()
-                .all(|value| !matches!(value, StackValue::UninitializedThis | StackValue::Null)),
-            "invokedynamic parameter cannot be uninitialized this or null"
+            parameters.iter().all(StackValue::is_declarable),
+            "invokedynamic parameter cannot be uninitialized or null"
         );
         assert!(
-            !matches!(result, StackValue::UninitializedThis | StackValue::Null),
-            "invokedynamic result cannot be uninitialized this or null"
+            result.is_declarable(),
+            "invokedynamic result cannot be uninitialized or null"
         );
         Emission {
             instruction: Instruction::InvokeDynamic { index },
@@ -552,7 +617,9 @@ impl Instruction {
                     || (IALOAD..=SALOAD).contains(&opcode)
                     || (IASTORE..=SASTORE).contains(&opcode)
                     || opcode == DUP
+                    || opcode == DUP_X1
                     || opcode == DUP_X2
+                    || opcode == DUP2_X1
                     || opcode == DUP2
                     || opcode == DUP2_X2
                     || opcode == ARRAYLENGTH
@@ -595,7 +662,9 @@ impl Instruction {
                         | ASTORE
                 )
             }
-            Instruction::Field { opcode, .. } => matches!(opcode, GETSTATIC | PUTSTATIC),
+            Instruction::Field { opcode, .. } => {
+                matches!(opcode, GETSTATIC | PUTSTATIC | GETFIELD | PUTFIELD)
+            }
             Instruction::Invoke { opcode, .. } => {
                 matches!(opcode, INVOKEVIRTUAL | INVOKESPECIAL | INVOKESTATIC)
             }
@@ -665,7 +734,8 @@ impl Instruction {
             Instruction::U8 { opcode: LDC, .. } | Instruction::U16 { opcode: LDC_W, .. } => {
                 matches!(
                     value,
-                    StackValue::Primitive(StackTy::Int | StackTy::Float) | StackValue::Reference(_)
+                    StackValue::Primitive(StackTy::Int | StackTy::Float)
+                        | StackValue::Class(ClassType::String)
                 )
             }
             Instruction::U16 { opcode: LDC2_W, .. } => matches!(
@@ -747,7 +817,9 @@ fn fixed_stack_effect(opcode: u8) -> Option<StackEffect> {
         POP2 => Some(StackEffect::Pop2),
         DUP => Some(StackEffect::Dup),
         DUP2 => Some(StackEffect::Dup2),
+        DUP_X1 => Some(StackEffect::DupX1),
         DUP_X2 => Some(StackEffect::DupX2),
+        DUP2_X1 => Some(StackEffect::Dup2X1),
         DUP2_X2 => Some(StackEffect::Dup2X2),
 
         ARRAYLENGTH => Some(StackEffect::ArrayLength),

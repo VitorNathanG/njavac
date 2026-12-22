@@ -1,20 +1,13 @@
 use crate::ast::{
     ArrayInitId, ArrayType, ExprId, ExprKind, NewArrayExpr, NewArrayKind, Type, VarInit,
 };
-use crate::sema::{ResolvedVar, ValueConversion};
+use crate::sema::ValueConversion;
 
 use super::super::CodegenError;
 use super::super::instruction::*;
 use super::super::ops::{array_load_op, array_store_op};
 use super::super::stack::{StackArrayType, StackValue};
 use super::Gen;
-
-/// Resolved left-hand side of an assignment, compound assignment, or update.
-#[derive(Clone, Copy)]
-pub(super) enum MutationTarget {
-    Var(ResolvedVar),
-    ArrayElement { array: ExprId, index: ExprId },
-}
 
 impl Gen<'_, '_> {
     /// Emit a declarator or element initializer, leaving its value on the stack.
@@ -49,7 +42,8 @@ impl Gen<'_, '_> {
         let dimensions =
             u8::try_from(dim_exprs.len()).expect("array dimension expressions exceed array type");
         let result = StackArrayType::new(array);
-        let index = self.lowering.cp.class(&result.verifier_name())?;
+        let name = result.internal_name(self.analysis.classes());
+        let index = self.lowering.cp.class(&name)?;
         self.emitter
             .emit(Emission::new_multi_array(index, dimensions, result))?;
         Ok(())
@@ -86,10 +80,14 @@ impl Gen<'_, '_> {
             self.emitter.emit(Instruction::NewArray(primitive.into()))?;
             return Ok(());
         }
-        let component_name = component
-            .verifier_name()
-            .expect("reference component has a verifier name");
-        let index = self.lowering.cp.class(&component_name)?;
+        let classes = self.analysis.classes();
+        let index = match component {
+            Type::Class(class) => self.lowering.cp.class(class.internal_name(classes))?,
+            Type::Array(array) => self.lowering.cp.class(&array.internal_name(classes))?,
+            Type::Void | Type::Null | Type::Primitive(_) => {
+                panic!("invalid reference array component {component:?}")
+            }
+        };
         self.emitter.emit(Emission::new_reference_array(
             index,
             StackArrayType::new(array),
@@ -126,7 +124,7 @@ impl Gen<'_, '_> {
         let array = *qualifier;
         self.gen_value(array)?;
         let ty = StackArrayType::new(self.expr_array_type(array));
-        let name = ty.verifier_name();
+        let name = ty.internal_name(self.analysis.classes());
         let method = self
             .lowering
             .cp
@@ -144,65 +142,10 @@ impl Gen<'_, '_> {
         Ok(())
     }
 
-    fn expr_array_type(&self, expr: ExprId) -> ArrayType {
+    pub(super) fn expr_array_type(&self, expr: ExprId) -> ArrayType {
         self.analysis
             .expr_type(expr)
             .as_array()
             .expect("validated array expression lost its array type")
-    }
-
-    pub(super) fn target_type(&self, target: MutationTarget) -> Type {
-        match target {
-            MutationTarget::Var(var) => self.var_type(var),
-            MutationTarget::ArrayElement { array, .. } => {
-                self.expr_array_type(array).component_type()
-            }
-        }
-    }
-
-    /// Emit the operands that stay below the stored value: nothing for a
-    /// variable, the array and index for an array element.
-    pub(super) fn gen_target_operands(
-        &mut self,
-        target: MutationTarget,
-    ) -> Result<(), CodegenError> {
-        match target {
-            MutationTarget::Var(_) => Ok(()),
-            MutationTarget::ArrayElement { array, index } => {
-                self.gen_value(array)?;
-                self.gen_value(index)
-            }
-        }
-    }
-
-    /// Load the target's current value, keeping its operands for the store.
-    pub(super) fn emit_target_load(&mut self, target: MutationTarget) -> Result<(), CodegenError> {
-        match target {
-            MutationTarget::Var(var) => self.emit_load_var(var),
-            MutationTarget::ArrayElement { .. } => {
-                self.emit_op(DUP2)?;
-                self.emit_op(array_load_op(self.target_type(target)))
-            }
-        }
-    }
-
-    /// Duplicate the value on top of the stack below the target's operands.
-    pub(super) fn emit_target_dup(&mut self, target: MutationTarget) -> Result<(), CodegenError> {
-        let is_wide = self.target_type(target).width() == 2;
-        self.emit_op(match (target, is_wide) {
-            (MutationTarget::Var(_), false) => DUP,
-            (MutationTarget::Var(_), true) => DUP2,
-            (MutationTarget::ArrayElement { .. }, false) => DUP_X2,
-            (MutationTarget::ArrayElement { .. }, true) => DUP2_X2,
-        })
-    }
-
-    pub(super) fn emit_target_store(&mut self, target: MutationTarget) -> Result<(), CodegenError> {
-        match target {
-            MutationTarget::Var(var) => self.emit_store_var(var),
-            MutationTarget::ArrayElement { .. } => {
-                self.emit_op(array_store_op(self.target_type(target)))
-            }
-        }
     }
 }

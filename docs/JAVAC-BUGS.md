@@ -737,7 +737,7 @@ class ArrayAccessCapture {
 #### Member Access or Reference Indexing on a Constant-Folded `null` Conditional Crashes `javac` With `AssertionError` (JLS 25 §15.25.3)
 
 - OpenJDK JBS: `JDK-8394468` (reported fixed in JDK 28).
-- Specification rule: under JLS 25 §15.25.3, a conditional with one operand of the null type and the other of reference type `T` has type `T`, whatever the value of its condition. `.length`, `.clone()`, and `[0]` on a conditional of array type are therefore legal and throw `NullPointerException` at run time.
+- Specification rule: under JLS 25 §15.25.3, a conditional with one operand of the null type and the other of reference type `T` has type `T`, whatever the value of its condition. `.length`, `.clone()`, and `[0]` on a conditional of array type, and an instance member selected on a conditional of class type, are therefore legal and throw `NullPointerException` at run time.
 - Minimal reproducer (`NullCondLength.java`):
 
 ```java
@@ -749,9 +749,9 @@ public class NullCondLength {
 }
 ```
 
-- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `4` with `java.lang.AssertionError: Invalid pool entry` at `Type.poolTag(Type.java:129)`. The crash also occurs with `(false ? a : null).length`, `.clone()`, `(true ? null : s).length()` on a `String`, nested conditionals, and conditions that `javac` folds although they are not constant expressions, such as `true || c`. Loading an element of an array of references, as in `(true ? null : strings)[0]` and `(true ? null : int2d)[0][0] = 5`, fails with a bare `AssertionError`. Controls with a runtime condition, with one-dimensional primitive indexing, with a plain store to a reference element, or with the conditional stored in a local first compile cleanly.
-- Required `njavac` behavior: accept these expressions with the array type and throw `NullPointerException` at run time.
-- Current `njavac` status: implemented for `.length`, `.clone()`, and indexing (verified by compiler tests and the live `-Xverify:all` `JlsFirstNullCondArrayLength`, `JlsFirstNullCondArrayClone`, and `JlsFirstNullCondRefArrayIndex` boundary checks); method calls on `String` values affect Binary `.class`/JAR/JDK `jimage` Reader, Packages, Imports, and Full JLS 6.5 Name Resolution in [Roadmap](ROADMAP.md).
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `4` with `java.lang.AssertionError: Invalid pool entry` at `Type.poolTag(Type.java:129)`. The crash also occurs with `(false ? a : null).length`, `.clone()`, `(true ? null : s).length()`, `.toString()`, `.equals(...)`, or `.hashCode()` on a `String`, a field access or call on the enclosing class such as `(true ? null : c).f`, nested conditionals, and conditions that `javac` folds although they are not constant expressions, such as `true || c`. Loading an element of an array of references, as in `(true ? null : strings)[0]` and `(true ? null : int2d)[0][0] = 5`, fails with a bare `AssertionError`. Controls with a runtime condition, with one-dimensional primitive indexing, with a plain store to a reference element, or with the conditional stored in a local first compile cleanly.
+- Required `njavac` behavior: accept these expressions with the type of the other operand and throw `NullPointerException` at run time.
+- Current `njavac` status: implemented for `.length`, `.clone()`, indexing, members of the enclosing class, and `toString`, `equals`, and `hashCode` on a `String` (verified by compiler tests and the live `-Xverify:all` `JlsFirstNullCondArrayLength`, `JlsFirstNullCondArrayClone`, `JlsFirstNullCondRefArrayIndex`, `JlsFirstNullCondField`, `JlsFirstNullCondFieldStore`, `JlsFirstNullCondFieldUpdate`, `JlsFirstNullCondCall`, `JlsFirstNullCondStringCall`, and `JlsFirstNullCondStringToString` boundary checks); other `String` methods affect Binary `.class`/JAR/JDK `jimage` Reader, Packages, Imports, and Full JLS 6.5 Name Resolution in [Roadmap](ROADMAP.md).
 
 ### String Concatenation, Definite Assignment, Exceptions, and Loops
 

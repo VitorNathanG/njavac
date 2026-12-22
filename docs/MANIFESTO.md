@@ -18,7 +18,7 @@ For every valid Java 25 program inside [Language Support](LANGUAGE-SUPPORT.md), 
 The workspace keeps an acyclic crate graph under `crates/`:
 
 - `njavac-compiler`: self-contained compiler library (`lexer -> parser -> ast -> sema -> codegen -> classfile`).
-- `njavac-observe`: persistent JVM execution observer protocol and worker driver (`tools/Observe.java`), including JDK 25 `java.lang.classfile` structural verification on candidate classes.
+- `njavac-observe`: persistent JVM execution observer protocol and worker driver (`tools/Observe.java`), including JDK 25 `java.lang.classfile` structural verification on candidate classes and comparison of the name, descriptor, and access flags of every field, constructor, and method with the reference class (except `<clinit>`, which reflection cannot see).
 - `njavac`: stable library facade and CLI binary (`njavac-compiler`).
 - `njavac-benchmark`: fixture correctness runner, observer and boundary verification modes, and isolated performance/allocation harness (`njavac`, `njavac-compiler`, `njavac-observe`).
 
@@ -26,8 +26,8 @@ Inside `njavac-compiler`, lowering is direct and predictable from typed AST to s
 
 - `lexer`: tokenizes supported source text, tracks byte spans and 1-based line numbers, and decodes supported literals.
 - `parser`: builds one `CompilationUnit` and an append-only `ExprArena` preserving syntax needed downstream.
-- `sema`: enforces JLS 25 §7.6 public-class filename matching, collects class field and method headers, pre-resolves acyclic `static final` `ConstantValue` expressions, validates `<clinit>` initialization (JLS 25 §8.3.3 forward references and §16.8 blank `static final` DA/DU), resolves locals, static fields, same-class static method overloads, and `System.out.println`/`print` overloads (with JLS 25 §6.5.2 shadowing), assigns types and local slots, folds compile-time constants, tracks definite assignment, and records verifier-local snapshots.
-- `codegen`: lowers attributed fields, `<init>()V`, static methods, and optional `<clinit>()V` to symbolic instructions, resolves labels and branch widths, tracks typed operand stacks and high water, assembles `LineNumberTable` and `StackMapTable` metadata, and plans the `ClassFile` (`CompilePhase::CodegenPlan`).
+- `sema`: enforces JLS 25 §7.6 public-class filename matching, builds the class table that gives each source class an identifier, collects field, method, and constructor headers, pre-resolves acyclic `static final` `ConstantValue` expressions, validates `<clinit>` initialization (JLS 25 §8.3.3 forward references and §16.8 blank `static final` DA/DU), analyzes the instance field initializers once for all constructors, resolves locals, fields, method and constructor overloads (including the inherited `Object` methods), and `System.out.println`/`print` overloads (with JLS 25 §6.5.2 shadowing), assigns types and local slots, folds compile-time constants, tracks definite assignment, and records verifier-local snapshots.
+- `codegen`: lowers attributed fields, constructors (each with its own copy of the instance field initializers), methods, and optional `<clinit>()V` to symbolic instructions, resolves labels and branch widths, tracks typed operand stacks and high water, including objects whose constructor has not run yet, writes class names from the class table, assembles `LineNumberTable` and `StackMapTable` metadata, and plans the `ClassFile` (`CompilePhase::CodegenPlan`).
 - `classfile`: manages deterministic constant-pool interning and serializes class bytes (`CompilePhase::ClassfileEmit`) without making Java semantic decisions.
 
 ## Library and CLI Entry Points

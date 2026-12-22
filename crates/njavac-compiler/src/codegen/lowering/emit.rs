@@ -2,11 +2,13 @@ use super::super::CodegenError;
 use super::super::stack::{StackTy, StackValue};
 use crate::ast::{BinOp, PrimitiveType, Type};
 use crate::java_string::JavaString;
-use crate::sema::{Conversion, FieldId, PrimitiveConstant};
+use crate::sema::{
+    CompileConstant, Conversion, FieldId, InvocationOwner, PrimitiveConstant, ResolvedInvocation,
+};
 
 use super::super::instruction::*;
 use super::super::ops::*;
-use super::{Gen, stack_value};
+use super::{Gen, parameter_values, stack_value};
 
 impl Gen<'_, '_> {
     // -------- emitters --------
@@ -162,26 +164,78 @@ impl Gen<'_, '_> {
         }
     }
 
-    fn static_fieldref(&mut self, id: FieldId) -> Result<(u16, StackValue), CodegenError> {
-        let field = self.analysis.field(id);
-        let mut descriptor = String::new();
-        field.ty.write_descriptor(&mut descriptor);
-        let idx = self
-            .lowering
-            .cp
-            .fieldref(self.class_name, &field.name, &descriptor)?;
-        Ok((idx, stack_value(field.ty)))
+    /// Load the initialized current object.
+    pub(super) fn emit_this(&mut self) -> Result<(), CodegenError> {
+        self.emit_load(0, Type::Class(self.analysis.this_class()))
     }
 
-    pub(super) fn emit_get_static(&mut self, id: FieldId) -> Result<(), CodegenError> {
-        let (idx, sv) = self.static_fieldref(id)?;
-        self.emitter.emit(Emission::field(GETSTATIC, idx, sv))?;
+    pub(super) fn load_compile_const(
+        &mut self,
+        constant: &CompileConstant,
+    ) -> Result<(), CodegenError> {
+        match constant {
+            CompileConstant::Primitive(value) => self.load_const(*value),
+            CompileConstant::String(value) => self.emit_string_const(value),
+        }
+    }
+
+    /// Intern a field and return its pool index and value.
+    fn fieldref(&mut self, id: FieldId) -> Result<(u16, StackValue), CodegenError> {
+        let field = self.analysis.field(id);
+        let classes = self.analysis.classes();
+        let mut descriptor = String::new();
+        field.ty.write_descriptor(classes, &mut descriptor);
+        let owner = self.analysis.this_class().internal_name(classes);
+        let index = self.lowering.cp.fieldref(owner, &field.name, &descriptor)?;
+        Ok((index, stack_value(field.ty)))
+    }
+
+    /// Read a field. An instance field takes its object from the stack.
+    pub(super) fn emit_get_field(&mut self, id: FieldId) -> Result<(), CodegenError> {
+        let (index, value) = self.fieldref(id)?;
+        self.emitter.emit(if self.analysis.field(id).is_static {
+            Emission::get_static(index, value)
+        } else {
+            Emission::get_field(index, self.analysis.this_class(), value)
+        })?;
         Ok(())
     }
 
-    pub(super) fn emit_put_static(&mut self, id: FieldId) -> Result<(), CodegenError> {
-        let (idx, sv) = self.static_fieldref(id)?;
-        self.emitter.emit(Emission::put_static(idx, sv))?;
+    /// Store into a field. An instance field takes its object from below the value.
+    pub(super) fn emit_put_field(&mut self, id: FieldId) -> Result<(), CodegenError> {
+        let (index, value) = self.fieldref(id)?;
+        self.emitter.emit(if self.analysis.field(id).is_static {
+            Emission::put_static(index, value)
+        } else {
+            Emission::put_field(index, self.analysis.this_class(), value)
+        })?;
+        Ok(())
+    }
+
+    /// Intern the method or constructor that `invocation` selects.
+    pub(super) fn methodref(
+        &mut self,
+        invocation: &ResolvedInvocation,
+    ) -> Result<u16, CodegenError> {
+        Ok(self.lowering.cp.methodref(
+            invocation.owner().internal_name(self.analysis.classes()),
+            invocation.member(),
+            invocation.descriptor(),
+        )?)
+    }
+
+    /// Call a constructor whose object and arguments are on the stack.
+    pub(super) fn emit_constructor_call(
+        &mut self,
+        constructor: &ResolvedInvocation,
+    ) -> Result<(), CodegenError> {
+        let InvocationOwner::Class(class) = constructor.owner() else {
+            panic!("constructor of a class outside the language subset")
+        };
+        let index = self.methodref(constructor)?;
+        let parameters = parameter_values(constructor);
+        self.emitter
+            .emit(Emission::construct(index, class, parameters))?;
         Ok(())
     }
 

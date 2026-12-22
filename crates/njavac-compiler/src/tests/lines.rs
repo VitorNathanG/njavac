@@ -304,3 +304,114 @@ fn static_field_initializers_mark_calls_and_conditionals() {
         assert_eq!(token_lines("", field, "", "<clinit>"), expected, "{field}");
     }
 }
+
+#[test]
+fn constructors_mark_their_brace_or_super_call_and_then_each_initializer() {
+    for (members, expected) in [
+        ("L ( int a ) { f = a ; }", "5:{ 2a b7 | 6:f 1b b3 | 10:} b1"),
+        (
+            "L ( ) { super ( ) ; f = 1 ; }",
+            "4:super 2a | 5:( b7 | 8:f 04 b3 | 12:} b1",
+        ),
+        (
+            "protected int x = 1 , y = g ( 2 ) ; long z = x / y ; L ( ) { f = 1 ; }",
+            "23:{ 2a b7 | 0:protected 2a 04 b5 2a 05 | 9:( b8 b5 | 13:long 2a 2a b4 2a b4 6c 85 b5 | 24:f 04 b3 | 28:} b1",
+        ),
+        (
+            "private int x = e ? g ( 1 ) : 1 / f ; L ( ) { }",
+            "18:{ 2a b7 | 0:private 2a | 4:e b2 99 | 7:( 04 b8 a7 | 12:/ 04 b2 6c b5 | 19:} b1",
+        ),
+    ] {
+        assert_eq!(
+            token_lines("", members, "", "<init>"),
+            expected,
+            "{members}"
+        );
+    }
+}
+
+#[test]
+fn object_expressions_mark_only_method_calls_and_conditional_operands() {
+    for (before, rows) in [
+        (
+            "L(int a) {} L(L a, int b) {} int h; static L s; L n; static final int K = 1; \
+             L w(int x) { return this; } \
+             static void t(L p, int i, boolean c, Object o, String z) {",
+            &[
+                (
+                    "p = new L ( g ( i ) ) ;",
+                    "0:p bb 59 1b | 6:( b8 b7 4b | 11:} b1",
+                ),
+                (
+                    "new L ( new L ( g ( i ) ) , c ? 1 : i ) ;",
+                    "0:new bb 59 bb 59 1b | 7:( b8 b7 | 12:c 1c 99 | 14:1 04 a7 | 16:i 1b b7 57 | 19:} b1",
+                ),
+                ("p . h = g ( i ) ;", "0:p 2a 1b | 5:( b8 b5 | 9:} b1"),
+                ("p . h += 1 / i ;", "0:p 2a 59 b4 04 1b 6c 60 b5 | 8:} b1"),
+                ("p . n . h ++ ;", "0:p 2a b4 59 b4 04 60 b5 | 7:} b1"),
+                (
+                    "i = c ? p . h : p . n . h ;",
+                    "2:c 1c 99 | 5:. 2a b4 a7 | 11:. 2a b4 b4 3c | 14:} b1",
+                ),
+                (
+                    "p = c ? new L ( 1 ) : p ;",
+                    "2:c 1c 99 | 4:new bb 59 04 b7 a7 | 10:p 2a 4b | 12:} b1",
+                ),
+                (
+                    "p . w ( 1 ) . w ( i ) . h = 2 ;",
+                    "0:p 2a 04 | 3:( b6 1b | 8:( b6 05 b5 | 16:} b1",
+                ),
+                (
+                    "z = z + p + o . toString ( ) ;",
+                    "0:z 19 2a b8 2d | 9:( b6 ba 3a | 12:} b1",
+                ),
+                ("o += z + p ;", "0:o 2d b8 19 2a b8 ba 4e | 6:} b1"),
+                (
+                    "i = p . w ( 1 ) . K ;",
+                    "0:i 2a 04 | 5:( b6 57 04 3c | 11:} b1",
+                ),
+                (
+                    "p . w ( 1 ) . s = p ;",
+                    "0:p 2a 04 | 3:( b6 57 2a b3 | 11:} b1",
+                ),
+                (
+                    "if ( p . h == i ) p = null ;",
+                    "0:if 2a b4 1b a0 | 8:p 01 4b | 12:} b1",
+                ),
+            ][..],
+        ),
+        (
+            "int h; boolean z; L w() { return this; } void t(boolean c) {",
+            &[
+                ("w ( ) . w ( ) ;", "0:w 2a | 1:( b6 | 5:( b6 57 | 8:} b1"),
+                ("if ( z ) h = 1 ;", "0:if 2a b4 99 | 4:h 2a 04 b5 | 8:} b1"),
+                (
+                    "while ( this . z ) h ++ ;",
+                    "1:( 2a b4 99 | 6:h 2a 59 b4 04 60 b5 a7 | 9:} b1",
+                ),
+                (
+                    "L p = c ? this : w ( ) ;",
+                    "3:c 1b 99 | 5:this 2a a7 | 8:( 2a b6 4d | 11:} b1",
+                ),
+            ],
+        ),
+    ] {
+        for (statement, expected) in rows {
+            assert_eq!(
+                token_lines(before, statement, "}", "t"),
+                *expected,
+                "{statement}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_implicit_constructor_marks_the_class_keyword_and_each_initializer() {
+    let bytes = compile("public\nclass L {\nint x =\n1;\n}", "L.java").expect("class compiles");
+    let class = decode_full_class(&bytes);
+    let [constructor] = &class.methods[..] else {
+        panic!("expected only the implicit constructor");
+    };
+    assert_eq!(constructor.lines.as_deref(), Some(&[(0, 2), (4, 3)][..]));
+}

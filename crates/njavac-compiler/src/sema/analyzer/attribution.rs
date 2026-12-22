@@ -1,7 +1,8 @@
 use crate::ast::{
-    BinOp, CmpOp, ExprArena, ExprId, ExprKind, LogOp, Name, NewArrayExpr, NewArrayKind,
-    PrimitiveType, Type, UnaryOp,
+    BinOp, ClassType, CmpOp, ExprArena, ExprId, ExprKind, LogOp, Name, NewArrayExpr, NewArrayKind,
+    NewObjectExpr, PrimitiveType, Type, UnaryOp,
 };
+use std::fmt;
 use std::num::NonZeroU8;
 
 use crate::diagnostic::{CompileResult, Diagnostic};
@@ -12,15 +13,16 @@ use super::super::constants::{
     eval_constant,
 };
 use super::super::{
-    BinaryExpressionFacts, CompoundAssignmentFacts, ConditionalFacts, Conversion,
-    DirectAttribution, ExprFacts, FieldId, MethodHeader, ResolvedCall, ResolvedVar,
-    ValueConversion, binary_promote, conditional_numeric_type, is_assignment_convertible,
-    is_implicit_constant_narrowing, is_integral, is_numeric, is_reference_subtype,
-    is_strict_applicable, lub_reference, resolve_type, unary_promote,
+    BinaryExpressionFacts, CallReceiver, CompoundAssignmentFacts, ConditionalFacts, Conversion,
+    DirectAttribution, ExprFacts, FieldAccess, FieldId, InvocationOwner, MethodHeader,
+    ResolvedCall, ResolvedInvocation, ResolvedVar, ValueConversion, binary_promote,
+    conditional_numeric_type, is_assignment_convertible, is_implicit_constant_narrowing,
+    is_integral, is_numeric, is_reference_comparable, is_reference_subtype, is_strict_applicable,
+    lub_reference, resolve_class, resolve_type, unary_promote,
 };
 use super::{ActiveTarget, BoolFlowState, DaDuState, MethodAnalyzer, intersect};
 
-impl MethodAnalyzer<'_, '_, '_> {
+impl<'c> MethodAnalyzer<'_, 'c, '_> {
     fn eval_expr_facts(
         &self,
         exprs: &ExprArena,
@@ -34,10 +36,16 @@ impl MethodAnalyzer<'_, '_, '_> {
             &|child| self.expr_facts.constant_fact(child),
             &|span| match self.resolutions.get(&span) {
                 Some(ResolvedVar::Local(id)) => self.locals[id.0].constant.clone(),
-                Some(ResolvedVar::StaticField(id)) => {
-                    self.class.fields[id.index()].constant_value.clone()
-                }
-                None => None,
+                Some(ResolvedVar::Field {
+                    id,
+                    access: FieldAccess::Direct,
+                }) => self.class.fields[id.index()].constant_value.clone(),
+                // JLS 25 §15.29 admits only simple names and `TypeName.Identifier`.
+                Some(ResolvedVar::Field {
+                    access: FieldAccess::Expression,
+                    ..
+                })
+                | None => None,
             },
         );
         let flow = eval_boolean_flow(exprs, expr, ty, constant.primitive(), &|child| {
@@ -83,11 +91,15 @@ impl MethodAnalyzer<'_, '_, '_> {
         Ok(ty)
     }
 
+    /// Record a call whose expression has type `ty`.
+    fn record_call(&mut self, expr: ExprId, ty: Type, call: ResolvedCall, exprs: &ExprArena) {
+        let (constant, flow) = self.eval_expr_facts(exprs, expr, ty);
+        self.expr_facts.record_call(expr, ty, call, constant, flow);
+    }
+
     fn record_method_call(&mut self, expr: ExprId, call: ResolvedCall, exprs: &ExprArena) -> Type {
         let return_type = call.invocation().return_type();
-        let (constant, flow) = self.eval_expr_facts(exprs, expr, return_type);
-        self.expr_facts
-            .record_call(expr, return_type, call, constant, flow);
+        self.record_call(expr, return_type, call, exprs);
         return_type
     }
 
@@ -105,12 +117,19 @@ impl MethodAnalyzer<'_, '_, '_> {
                     self.record_var_resolution(name.span, ResolvedVar::Local(local.id));
                     return Ok(ActiveTarget::Local(local));
                 }
-                if let Some(fid) = self.lookup_static_field(&name.text) {
+                if let Some(fid) = self.lookup_field(&name.text) {
+                    self.check_unqualified_field_context(fid, name.span)?;
                     if !is_simple_assign {
                         self.check_unqualified_field_order(fid, name.span)?;
                     }
-                    self.record_var_resolution(name.span, ResolvedVar::StaticField(fid));
-                    return Ok(ActiveTarget::StaticField {
+                    self.record_var_resolution(
+                        name.span,
+                        ResolvedVar::Field {
+                            id: fid,
+                            access: FieldAccess::Direct,
+                        },
+                    );
+                    return Ok(ActiveTarget::Field {
                         id: fid,
                         qualified: false,
                     });
@@ -146,7 +165,7 @@ impl MethodAnalyzer<'_, '_, '_> {
             && !self.is_variable_in_scope(&root.text)
         {
             let is_direct = matches!(exprs[qualifier], ExprKind::Name(_));
-            if root.text != self.class.class_name {
+            if root.text != self.class.class_name() {
                 if is_direct
                     && root.text == "System"
                     && matches!(name.text.as_str(), "out" | "in" | "err")
@@ -163,13 +182,20 @@ impl MethodAnalyzer<'_, '_, '_> {
             }
             if is_direct {
                 let id = self.resolve_class_field(name)?;
-                return Ok(ActiveTarget::StaticField {
+                return Ok(ActiveTarget::Field {
                     id,
                     qualified: true,
                 });
             }
         }
         let receiver = self.validate_expr_value(qualifier, span, exprs)?;
+        if let Type::Class(ClassType::Source(_)) = receiver {
+            let id = self.resolve_member_field(name, FieldAccess::Expression)?;
+            return Ok(ActiveTarget::Field {
+                id,
+                qualified: true,
+            });
+        }
         let message = if receiver.is_array() && name.text == "length" {
             "cannot assign a value to final variable `length`".to_owned()
         } else {
@@ -178,15 +204,30 @@ impl MethodAnalyzer<'_, '_, '_> {
         Err(Diagnostic::semantic(name.span, message))
     }
 
-    /// Resolve `name` as a static field selected through the enclosing class.
+    /// Resolve `name` as a field selected through the name of the source class.
     fn resolve_class_field(&mut self, name: &Name) -> CompileResult<FieldId> {
-        let Some(id) = self.lookup_static_field(&name.text) else {
+        let id = self.resolve_member_field(name, FieldAccess::Direct)?;
+        if !self.class.fields[id.index()].is_static {
+            return Err(Diagnostic::semantic(
+                name.span,
+                format!(
+                    "non-static field `{}` cannot be referenced through the class name",
+                    name.text
+                ),
+            ));
+        }
+        Ok(id)
+    }
+
+    /// Resolve `name` as a member of the source class.
+    fn resolve_member_field(&mut self, name: &Name, access: FieldAccess) -> CompileResult<FieldId> {
+        let Some(id) = self.lookup_field(&name.text) else {
             return Err(Diagnostic::semantic(
                 name.span,
                 format!("cannot find symbol `{}`", name.text),
             ));
         };
-        self.record_var_resolution(name.span, ResolvedVar::StaticField(id));
+        self.record_var_resolution(name.span, ResolvedVar::Field { id, access });
         Ok(id)
     }
 
@@ -230,8 +271,23 @@ impl MethodAnalyzer<'_, '_, '_> {
                     self.record_expr_facts(expr, exprs, ty, DirectAttribution::Leaf);
                 self.finish_leaf_expr(expr, ty, constant, flow, in_branch_ctx, false)
             }
+            ExprKind::This => {
+                if !self.has_this {
+                    return Err(Diagnostic::semantic(
+                        span,
+                        "`this` cannot be referenced from a static context",
+                    ));
+                }
+                let ty = self.this_type();
+                self.record_expr_facts(expr, exprs, ty, DirectAttribution::Leaf);
+                Ok((ty, None))
+            }
             ExprKind::Select { .. } | ExprKind::Index { .. } => {
                 self.validate_postfix_chain(expr, span, exprs, in_branch_ctx)
+            }
+            ExprKind::NewObject(new_object) => {
+                let ty = self.validate_new_object(expr, new_object, span, exprs)?;
+                Ok((ty, None))
             }
             ExprKind::NewArray(new_array) => {
                 let ty = self.validate_new_array(expr, new_array, span, exprs)?;
@@ -327,7 +383,7 @@ impl MethodAnalyzer<'_, '_, '_> {
             (ExprKind::Name(root), Some(ExprKind::Select { name, .. }))
                 if !self.is_variable_in_scope(&root.text) =>
             {
-                if root.text != self.class.class_name {
+                if root.text != self.class.class_name() {
                     return Err(Diagnostic::unsupported_semantic(
                         name.span,
                         "external qualified field access is unsupported",
@@ -348,6 +404,14 @@ impl MethodAnalyzer<'_, '_, '_> {
         };
         for &step in steps.iter().rev() {
             ty = match &exprs[step] {
+                ExprKind::Select { name, .. }
+                    if matches!(ty, Type::Class(ClassType::Source(_))) =>
+                {
+                    let id = self.resolve_member_field(name, FieldAccess::Expression)?;
+                    let field_ty = self.class.fields[id.index()].ty;
+                    self.record_expr_facts(step, exprs, field_ty, DirectAttribution::Leaf);
+                    field_ty
+                }
                 ExprKind::Select { name, .. } => {
                     if !ty.is_array() || name.text != "length" {
                         return Err(Diagnostic::semantic(
@@ -407,7 +471,7 @@ impl MethodAnalyzer<'_, '_, '_> {
             &new_array.base,
             dims,
             new_array.base_span,
-            self.class.class_name,
+            self.class.classes,
         )?;
         match &new_array.kind {
             NewArrayKind::Dims { dim_exprs, .. } => {
@@ -955,34 +1019,57 @@ impl MethodAnalyzer<'_, '_, '_> {
         ))
     }
 
-    fn resolve_same_class_call(
+    /// The methods named `name` that a call can select.
+    fn method_candidates(
+        &self,
+        qualifier: MethodQualifier,
+        name: &str,
+    ) -> Vec<MethodCandidate<'c>> {
+        let is_source_class = matches!(
+            qualifier,
+            MethodQualifier::None
+                | MethodQualifier::ClassName
+                | MethodQualifier::Expression(Type::Class(ClassType::Source(_)))
+        );
+        let mut candidates = Vec::new();
+        if is_source_class {
+            let class = self.class;
+            let declared = class.methods_by_name.get(name).into_iter().flatten();
+            candidates.extend(
+                declared.map(|id| MethodCandidate::Declared(&class.method_headers[id.index()])),
+            );
+        }
+        let declared_count = candidates.len();
+        for method in OBJECT_METHODS.iter().filter(|method| method.name == name) {
+            let is_overridden = candidates[..declared_count]
+                .iter()
+                .any(|declared| declared.params() == method.params);
+            if !is_overridden {
+                candidates.push(MethodCandidate::Inherited(method));
+            }
+        }
+        candidates
+    }
+
+    /// Validate the arguments and select the most specific applicable candidate.
+    fn select_candidate<'k>(
         &mut self,
-        method_name: &Name,
+        candidates: Vec<MethodCandidate<'k>>,
+        callee: Callee<'_>,
         args: &[ExprId],
         span: Span,
         exprs: &ExprArena,
         in_value_context: bool,
-    ) -> CompileResult<ResolvedCall> {
-        let arity_matches: Vec<&MethodHeader> = self
-            .class
-            .methods_by_name
-            .get(method_name.text.as_str())
-            .into_iter()
-            .flatten()
-            .map(|&id| &self.class.method_headers[id.index()])
-            .filter(|h| h.params.len() == args.len())
-            .collect();
+    ) -> CompileResult<(MethodCandidate<'k>, Vec<Type>)> {
+        let mut arity_matches = candidates;
+        arity_matches.retain(|candidate| candidate.params().len() == args.len());
         if arity_matches.is_empty() {
             return Err(Diagnostic::semantic(
-                method_name.span,
-                format!(
-                    "cannot find method `{}` with {} argument(s)",
-                    method_name.text,
-                    args.len()
-                ),
+                callee.name.span,
+                format!("cannot find {callee} with {} argument(s)", args.len()),
             ));
         }
-        if in_value_context && arity_matches.iter().all(|h| h.return_type.is_void()) {
+        if in_value_context && arity_matches.iter().all(MethodCandidate::is_void) {
             return Err(Diagnostic::semantic(
                 span,
                 "void expression cannot be used as a value",
@@ -994,31 +1081,161 @@ impl MethodAnalyzer<'_, '_, '_> {
             arg_types.push(self.validate_expr_value(arg, span, exprs)?);
         }
 
-        let chosen = match select_strict_overload(&arity_matches, |h| &h.params, &arg_types) {
-            Ok(&chosen) => chosen,
-            Err(OverloadError::NoneApplicable) => {
+        match select_strict_overload(&arity_matches, |candidate| candidate.params(), &arg_types) {
+            Ok(&chosen) => Ok((chosen, arg_types)),
+            Err(OverloadError::NoneApplicable) => Err(Diagnostic::semantic(
+                callee.name.span,
+                format!("no suitable overload found for {callee}"),
+            )),
+            Err(OverloadError::Ambiguous) => Err(Diagnostic::semantic(
+                callee.name.span,
+                format!("reference to {callee} is ambiguous"),
+            )),
+        }
+    }
+
+    fn resolve_method_call(
+        &mut self,
+        qualifier: MethodQualifier,
+        name: &Name,
+        args: &[ExprId],
+        span: Span,
+        exprs: &ExprArena,
+        in_value_context: bool,
+    ) -> CompileResult<ResolvedCall> {
+        if let MethodQualifier::Expression(receiver) = qualifier
+            && !matches!(receiver, Type::Class(ClassType::Source(_)))
+            // An array declares a public `clone`.
+            && !(receiver.is_array() && name.text == "clone")
+            && OBJECT_METHODS
+                .iter()
+                .any(|method| method.is_protected && method.name == name.text)
+        {
+            return Err(Diagnostic::semantic(
+                name.span,
+                format!("`{}` has protected access in `java.lang.Object`", name.text),
+            ));
+        }
+        let candidates = self.method_candidates(qualifier, &name.text);
+        let callee = Callee {
+            kind: "method",
+            name,
+        };
+        let (chosen, arg_types) =
+            self.select_candidate(candidates, callee, args, span, exprs, in_value_context)?;
+
+        let is_static = matches!(chosen, MethodCandidate::Declared(header) if header.is_static);
+        let receiver = match (qualifier, is_static) {
+            (MethodQualifier::None | MethodQualifier::ClassName, true) => CallReceiver::None,
+            (MethodQualifier::Expression(_), true) => CallReceiver::DiscardedQualifier,
+            (MethodQualifier::Expression(_), false) => CallReceiver::Qualifier,
+            (MethodQualifier::None, false) if self.has_this => CallReceiver::This,
+            (MethodQualifier::None | MethodQualifier::ClassName, false) => {
                 return Err(Diagnostic::semantic(
-                    method_name.span,
-                    format!("no suitable overload found for `{}`", method_name.text),
-                ));
-            }
-            Err(OverloadError::Ambiguous) => {
-                return Err(Diagnostic::semantic(
-                    method_name.span,
-                    format!("reference to `{}` is ambiguous", method_name.text),
+                    name.span,
+                    format!("non-static {callee} cannot be referenced from a static context"),
                 ));
             }
         };
-        let argument_conversions = arg_types
-            .iter()
-            .zip(&chosen.params)
-            .map(|(&arg, &param)| ValueConversion::from_convertible(arg, param))
-            .collect();
-        Ok(ResolvedCall::static_method(
-            self.class.class_name,
-            chosen,
-            argument_conversions,
-        ))
+        match chosen {
+            MethodCandidate::Declared(header) => Ok(ResolvedCall::declared(
+                self.class.classes,
+                self.class.this_class,
+                receiver,
+                header,
+                &arg_types,
+            )),
+            MethodCandidate::Inherited(method) => match method.call {
+                ObjectMethodCall::Supported { return_type } => {
+                    // `String` overrides every supported method.
+                    let owner = match qualifier {
+                        MethodQualifier::Expression(receiver) if receiver.is_string() => {
+                            ClassType::String
+                        }
+                        _ => ClassType::Object,
+                    };
+                    let invocation = ResolvedInvocation::new(
+                        self.class.classes,
+                        InvocationOwner::Class(owner),
+                        method.name,
+                        method.params.to_vec(),
+                        return_type,
+                    );
+                    Ok(ResolvedCall::new(receiver, invocation, &arg_types))
+                }
+                ObjectMethodCall::Unsupported => Err(Diagnostic::unsupported_semantic(
+                    name.span,
+                    format!("`java.lang.Object` {callee} is unsupported"),
+                )),
+                ObjectMethodCall::Throws => Err(Diagnostic::semantic(
+                    name.span,
+                    format!("unreported checked exception thrown by {callee}"),
+                )),
+            },
+        }
+    }
+
+    fn validate_new_object(
+        &mut self,
+        expr: ExprId,
+        new_object: &NewObjectExpr,
+        span: Span,
+        exprs: &ExprArena,
+    ) -> CompileResult<Type> {
+        let name = &new_object.class;
+        let class_type = resolve_class(&name.text, name.span, self.class.classes)?;
+        let (call, class_type) = match class_type {
+            ClassType::Source(id) => {
+                let class = self.class;
+                let candidates = class
+                    .constructor_headers
+                    .iter()
+                    .map(MethodCandidate::Declared)
+                    .collect();
+                let (chosen, arg_types) = self.select_candidate(
+                    candidates,
+                    Callee {
+                        kind: "constructor",
+                        name,
+                    },
+                    &new_object.args,
+                    span,
+                    exprs,
+                    false,
+                )?;
+                let MethodCandidate::Declared(header) = chosen else {
+                    unreachable!("constructors are not inherited")
+                };
+                let call = ResolvedCall::declared(
+                    class.classes,
+                    id,
+                    CallReceiver::NewObject,
+                    header,
+                    &arg_types,
+                );
+                (call, class_type)
+            }
+            ClassType::Object if new_object.args.is_empty() => {
+                let invocation = ResolvedInvocation::object_constructor(self.class.classes);
+                let call = ResolvedCall::new(CallReceiver::NewObject, invocation, &[]);
+                (call, class_type)
+            }
+            ClassType::Object => {
+                return Err(Diagnostic::semantic(
+                    name.span,
+                    "the constructor of `java.lang.Object` takes no arguments",
+                ));
+            }
+            ClassType::String | ClassType::Serializable | ClassType::CloneableSerializable => {
+                return Err(Diagnostic::unsupported_semantic(
+                    name.span,
+                    format!("creating an object of class `{}` is unsupported", name.text),
+                ));
+            }
+        };
+        let ty = Type::Class(class_type);
+        self.record_call(expr, ty, call, exprs);
+        Ok(ty)
     }
 
     pub(super) fn validate_call(
@@ -1032,106 +1249,85 @@ impl MethodAnalyzer<'_, '_, '_> {
     ) -> CompileResult<Type> {
         let (qualifier, method_name) = match &exprs[target] {
             ExprKind::Name(method_name) => {
-                let call =
-                    self.resolve_same_class_call(method_name, args, span, exprs, in_value_context)?;
+                let call = self.resolve_method_call(
+                    MethodQualifier::None,
+                    method_name,
+                    args,
+                    span,
+                    exprs,
+                    in_value_context,
+                )?;
                 return Ok(self.record_method_call(expr, call, exprs));
             }
             ExprKind::Select { qualifier, name } => (*qualifier, name),
             other => panic!("parser produced an invalid call target: {other:?}"),
         };
 
-        if let ExprKind::Select {
-            qualifier: root,
-            name: field,
-        } = &exprs[qualifier]
-            && let ExprKind::Name(root) = &exprs[*root]
-            && root.text == "System"
-            && field.text == "out"
-            && let Some(member) = print_member(&method_name.text)
-        {
-            if self.is_variable_in_scope("System") || self.class.class_name == "System" {
-                return Err(Diagnostic::semantic(
-                    root.span,
-                    "`System` is shadowed and cannot resolve java.lang.System",
-                ));
-            }
-            let call = self.resolve_print_call(member, args, span, exprs, in_value_context)?;
-            return Ok(self.record_method_call(expr, call, exprs));
-        }
-
         if let Some(root) = select_chain_root(exprs, qualifier)
             && !self.is_variable_in_scope(&root.text)
         {
-            if root.text != self.class.class_name {
+            if root.text != self.class.class_name() {
+                if root.text == "System"
+                    && let ExprKind::Select {
+                        qualifier: system,
+                        name: field,
+                    } = &exprs[qualifier]
+                    && matches!(exprs[*system], ExprKind::Name(_))
+                    && field.text == "out"
+                    && let Some(member) = print_member(&method_name.text)
+                {
+                    let call =
+                        self.resolve_print_call(member, args, span, exprs, in_value_context)?;
+                    return Ok(self.record_method_call(expr, call, exprs));
+                }
                 return Err(Diagnostic::unsupported_semantic(
                     method_name.span,
                     "only System.out.println/print(...) external calls are supported",
                 ));
             }
             if matches!(exprs[qualifier], ExprKind::Name(_)) {
-                let call =
-                    self.resolve_same_class_call(method_name, args, span, exprs, in_value_context)?;
+                let call = self.resolve_method_call(
+                    MethodQualifier::ClassName,
+                    method_name,
+                    args,
+                    span,
+                    exprs,
+                    in_value_context,
+                )?;
                 return Ok(self.record_method_call(expr, call, exprs));
             }
         }
 
         let receiver = self.validate_expr_value(qualifier, span, exprs)?;
-        self.validate_receiver_call(receiver, method_name, args, span, exprs, in_value_context)?;
-        self.record_expr_facts(expr, exprs, receiver, DirectAttribution::ArrayClone);
-        Ok(receiver)
-    }
-
-    /// Check a method call on an expression value. Only `clone()` on arrays is
-    /// supported; other valid members of `Object` are refused as unsupported.
-    fn validate_receiver_call(
-        &mut self,
-        receiver: Type,
-        method_name: &Name,
-        args: &[ExprId],
-        span: Span,
-        exprs: &ExprArena,
-        in_value_context: bool,
-    ) -> CompileResult<()> {
-        let unsupported = || {
-            Diagnostic::unsupported_semantic(
+        if receiver.is_array() && method_name.text == "clone" && args.is_empty() {
+            self.record_expr_facts(expr, exprs, receiver, DirectAttribution::ArrayClone);
+            return Ok(receiver);
+        }
+        if receiver.is_string() && !is_object_method_of_string(&method_name.text) {
+            return Err(Diagnostic::unsupported_semantic(
                 method_name.span,
-                "method calls on reference values are unsupported",
-            )
-        };
-        let not_found = || {
-            Diagnostic::semantic(
+                format!("`String` method `{}` is unsupported", method_name.text),
+            ));
+        }
+        if !receiver.is_reference() {
+            return Err(Diagnostic::semantic(
                 method_name.span,
                 format!(
-                    "cannot invoke `{}` with {} argument(s) on this receiver",
+                    "cannot invoke `{}` on a value of type `{}`",
                     method_name.text,
-                    args.len()
+                    receiver.source_name(self.class.classes)
                 ),
-            )
-        };
-        match receiver {
-            Type::Array(_) => match (method_name.text.as_str(), args) {
-                ("clone", []) => Ok(()),
-                ("getClass" | "hashCode" | "toString", []) => Err(unsupported()),
-                ("notify" | "notifyAll", []) if in_value_context => Err(Diagnostic::semantic(
-                    span,
-                    "void expression cannot be used as a value",
-                )),
-                ("notify" | "notifyAll", []) => Err(unsupported()),
-                ("equals", &[argument]) => {
-                    self.validate_expr_value(argument, span, exprs)?;
-                    Err(unsupported())
-                }
-                _ => Err(not_found()),
-            },
-            // `Object.clone()` is protected and inaccessible through these types.
-            Type::Class(_) if method_name.text == "clone" => Err(Diagnostic::semantic(
-                method_name.span,
-                "`clone` has protected access in java.lang.Object",
-            )),
-            Type::Class(_) => Err(unsupported()),
-            Type::Null | Type::Primitive(_) => Err(not_found()),
-            Type::Void => unreachable!("receiver was validated as a value"),
+            ));
         }
+        let call = self.resolve_method_call(
+            MethodQualifier::Expression(receiver),
+            method_name,
+            args,
+            span,
+            exprs,
+            in_value_context,
+        )?;
+        Ok(self.record_method_call(expr, call, exprs))
     }
 
     fn resolve_print_call(
@@ -1155,7 +1351,11 @@ impl MethodAnalyzer<'_, '_, '_> {
             ));
         }
         let &[argument] = args else {
-            return Ok(ResolvedCall::print_stream("println", None));
+            return Ok(ResolvedCall::print_stream(
+                self.class.classes,
+                "println",
+                None,
+            ));
         };
 
         let arg_ty = self.validate_expr_value(argument, span, exprs)?;
@@ -1171,7 +1371,11 @@ impl MethodAnalyzer<'_, '_, '_> {
             Type::object(),
         ];
         match select_strict_overload(&candidates, std::slice::from_ref, &[arg_ty]) {
-            Ok(&chosen) => Ok(ResolvedCall::print_stream(member, Some((arg_ty, chosen)))),
+            Ok(&chosen) => Ok(ResolvedCall::print_stream(
+                self.class.classes,
+                member,
+                Some((arg_ty, chosen)),
+            )),
             Err(OverloadError::NoneApplicable) => Err(Diagnostic::semantic(
                 span,
                 format!("no suitable overload found for System.out.{member}"),
@@ -1247,12 +1451,16 @@ impl MethodAnalyzer<'_, '_, '_> {
     ) -> CompileResult<DirectAttribution> {
         if matches!(op, CmpOp::Eq | CmpOp::Ne) {
             if left.is_reference_or_null() && right.is_reference_or_null() {
-                if is_reference_subtype(left, right) || is_reference_subtype(right, left) {
+                if is_reference_comparable(left, right) {
                     return Ok(DirectAttribution::RefCompare);
                 }
                 return Err(Diagnostic::semantic(
                     span,
-                    format!("incomparable types: {left:?} and {right:?}"),
+                    format!(
+                        "incomparable types: `{}` and `{}`",
+                        left.source_name(self.class.classes),
+                        right.source_name(self.class.classes)
+                    ),
                 ));
             }
             if left.is_boolean() && right.is_boolean() {
@@ -1299,7 +1507,11 @@ impl MethodAnalyzer<'_, '_, '_> {
         }
         Err(Diagnostic::semantic(
             span,
-            format!("cannot assign {source:?} to {target:?}"),
+            format!(
+                "cannot assign `{}` to `{}`",
+                source.source_name(self.class.classes),
+                target.source_name(self.class.classes)
+            ),
         ))
     }
 
@@ -1390,6 +1602,145 @@ impl MethodAnalyzer<'_, '_, '_> {
         }
     }
 }
+
+/// Whether calls of this method on a `String` resolve among the methods of
+/// `Object`. Every other name is refused, because `String` may declare more.
+fn is_object_method_of_string(name: &str) -> bool {
+    OBJECT_METHODS
+        .iter()
+        .any(|method| method.name == name && !matches!(method.call, ObjectMethodCall::Unsupported))
+}
+
+/// The invoked member as diagnostics name it.
+#[derive(Clone, Copy)]
+struct Callee<'n> {
+    kind: &'static str,
+    name: &'n Name,
+}
+
+impl fmt::Display for Callee<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} `{}`", self.kind, self.name.text)
+    }
+}
+
+/// How a call names the method's class or object.
+#[derive(Clone, Copy)]
+enum MethodQualifier {
+    /// A simple method name.
+    None,
+    /// The name of the source class.
+    ClassName,
+    /// An expression of this type.
+    Expression(Type),
+}
+
+/// A method that overload resolution can select.
+#[derive(Clone, Copy)]
+enum MethodCandidate<'c> {
+    Declared(&'c MethodHeader),
+    Inherited(&'static ObjectMethod),
+}
+
+impl<'c> MethodCandidate<'c> {
+    fn params(&self) -> &'c [Type] {
+        match self {
+            MethodCandidate::Declared(header) => &header.params,
+            MethodCandidate::Inherited(method) => method.params,
+        }
+    }
+
+    fn is_void(&self) -> bool {
+        match self {
+            MethodCandidate::Declared(header) => header.return_type.is_void(),
+            MethodCandidate::Inherited(method) => method.is_void,
+        }
+    }
+}
+
+/// An instance method of `java.lang.Object`.
+struct ObjectMethod {
+    name: &'static str,
+    params: &'static [Type],
+    is_void: bool,
+    /// Whether the method is `protected`. Then it is a member of the source class
+    /// but inaccessible through any other type.
+    is_protected: bool,
+    call: ObjectMethodCall,
+}
+
+enum ObjectMethodCall {
+    Supported {
+        return_type: Type,
+    },
+    Unsupported,
+    /// The method declares a checked exception, which the subset can neither
+    /// catch nor declare.
+    Throws,
+}
+
+impl ObjectMethod {
+    const fn supported(name: &'static str, params: &'static [Type], return_type: Type) -> Self {
+        Self {
+            name,
+            params,
+            is_void: false,
+            is_protected: false,
+            call: ObjectMethodCall::Supported { return_type },
+        }
+    }
+
+    const fn unsupported(name: &'static str, is_void: bool) -> Self {
+        Self {
+            name,
+            params: &[],
+            is_void,
+            is_protected: false,
+            call: ObjectMethodCall::Unsupported,
+        }
+    }
+
+    const fn wait(params: &'static [Type]) -> Self {
+        Self {
+            name: "wait",
+            params,
+            is_void: true,
+            is_protected: false,
+            call: ObjectMethodCall::Throws,
+        }
+    }
+
+    const fn protected(name: &'static str, is_void: bool) -> Self {
+        Self {
+            name,
+            params: &[],
+            is_void,
+            is_protected: true,
+            call: ObjectMethodCall::Throws,
+        }
+    }
+}
+
+static OBJECT_METHODS: [ObjectMethod; 11] = [
+    ObjectMethod::supported("toString", &[], Type::Class(ClassType::String)),
+    ObjectMethod::supported(
+        "equals",
+        &[Type::Class(ClassType::Object)],
+        Type::Primitive(PrimitiveType::Boolean),
+    ),
+    ObjectMethod::supported("hashCode", &[], Type::Primitive(PrimitiveType::Int)),
+    ObjectMethod::unsupported("getClass", false),
+    ObjectMethod::unsupported("notify", true),
+    ObjectMethod::unsupported("notifyAll", true),
+    ObjectMethod::wait(&[]),
+    ObjectMethod::wait(&[Type::Primitive(PrimitiveType::Long)]),
+    ObjectMethod::wait(&[
+        Type::Primitive(PrimitiveType::Long),
+        Type::Primitive(PrimitiveType::Int),
+    ]),
+    ObjectMethod::protected("clone", false),
+    ObjectMethod::protected("finalize", true),
+];
 
 enum OverloadError {
     NoneApplicable,

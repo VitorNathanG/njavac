@@ -3,9 +3,9 @@ mod attribution;
 use std::collections::BTreeMap;
 
 use crate::ast::{
-    ArrayInitId, ClassMember, CompilationUnit, ExprArena, ExprId, ExprKind, ForInit,
-    JAVA_LANG_STRING, LocalDecl, MethodBody, MethodDecl, Name, PrimitiveType, Stmt, StmtKind,
-    SwitchLabel, Type, VarInit,
+    ArrayInitId, ClassMember, ClassType, CompilationUnit, ExprArena, ExprId, ExprKind, ForInit,
+    LocalDecl, MethodBody, MethodDecl, Name, Param, PrimitiveType, Stmt, StmtKind, SwitchLabel,
+    Type, VarInit,
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::fxhash::{FxHashMap, FxHashSet};
@@ -14,10 +14,10 @@ use crate::span::Span;
 
 use super::constants::{BooleanFlow, CompileConstant, PrimitiveConstant};
 use super::{
-    ArrayInitFacts, ClassContext, ExprFacts, FieldId, Finality, FrameLocal, FrameLocalsId, LocalId,
-    LocalInfo, LoopFrames, MemberOrder, MethodHeader, MethodInfo, ResolvedVar, StmtFrames,
-    SwitchDispatch, SwitchPlan, SwitchPlanId, ValueConversion, fits_integral_target,
-    java_string_hash, resolve_declared_type,
+    ArrayInitFacts, ClassContext, ExprFacts, FieldAccess, FieldId, Finality, FrameLocal,
+    FrameLocalsId, LocalId, LocalInfo, LoopFrames, MemberOrder, MethodHeader, MethodInfo,
+    ResolvedVar, StmtFrames, SwitchDispatch, SwitchPlan, SwitchPlanId, ValueConversion,
+    fits_integral_target, java_string_hash, resolve_declared_type,
 };
 
 /// Dense active-scope index for DA/DU tracking. Indices `0..blank_final_count`
@@ -41,7 +41,7 @@ struct ResolvedLocal {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ActiveTarget {
     Local(ResolvedLocal),
-    StaticField {
+    Field {
         id: FieldId,
         qualified: bool,
     },
@@ -50,8 +50,16 @@ enum ActiveTarget {
 }
 
 enum AnalyzerMode {
-    Method { return_type: Type },
-    Clinit { current_order: MemberOrder },
+    /// A method, or a constructor, whose return type is `void`.
+    Method {
+        return_type: Type,
+    },
+    Clinit {
+        current_order: MemberOrder,
+    },
+    InstanceInit {
+        current_order: MemberOrder,
+    },
 }
 
 /// Deterministic set of `ActiveIndex`es backed by canonical `u64` words with no
@@ -340,6 +348,9 @@ pub(super) fn analyze_clinit(
                 for decl in &field_decl.declarators {
                     let field_info = &class.fields[field_idx];
                     field_idx += 1;
+                    if !field_info.is_static {
+                        continue;
+                    }
                     analyzer.mode = AnalyzerMode::Clinit {
                         current_order: field_info.member_order,
                     };
@@ -378,7 +389,7 @@ pub(super) fn analyze_clinit(
                     ));
                 }
             }
-            ClassMember::Method(_) => {}
+            ClassMember::Constructor(_) | ClassMember::Method(_) => {}
         }
     }
 
@@ -393,19 +404,97 @@ pub(super) fn analyze_clinit(
         }
     }
 
-    debug_assert!(analyzer.control_stack.is_empty());
-    debug_assert!(analyzer.active_loops.is_empty());
+    Ok(analyzer.finish(entry_frame_locals))
+}
 
-    Ok(MethodInfo {
-        locals: analyzer.locals,
-        resolutions: analyzer.resolutions,
-        return_conversions: analyzer.return_conversions,
-        stmt_frames: analyzer.stmt_frames,
-        switch_plans: analyzer.switch_plans,
-        frame_locals: analyzer.frame_locals,
-        entry_frame_locals,
-        max_locals: analyzer.max_locals,
-    })
+/// Analyze the instance field initializers in textual order. Their only local is
+/// the initialized `this`, so every constructor can share the result.
+pub(super) fn analyze_instance_init(
+    unit: &CompilationUnit,
+    class: &ClassContext<'_>,
+    expr_facts: &mut ExprFacts,
+    field_init_conversions: &mut [Option<ValueConversion>],
+) -> CompileResult<MethodInfo> {
+    let mut analyzer = MethodAnalyzer::new_method(class, Type::Void, true, expr_facts);
+    let entry_frame_locals = analyzer.materialize_frame_locals();
+    let declarators = unit.class.members.iter().flat_map(|member| match member {
+        ClassMember::Field(field) => field.declarators.as_slice(),
+        ClassMember::Constructor(_) | ClassMember::Method(_) | ClassMember::StaticInit(_) => &[],
+    });
+    for (field, declarator) in class.fields.iter().zip(declarators) {
+        if field.is_static {
+            continue;
+        }
+        if let Some(init) = declarator.init {
+            analyzer.mode = AnalyzerMode::InstanceInit {
+                current_order: field.member_order,
+            };
+            let conversion =
+                analyzer.validate_var_init(init, field.ty, declarator.span, &unit.exprs)?;
+            field_init_conversions[field.id.index()] = Some(conversion);
+        }
+    }
+    Ok(analyzer.finish(entry_frame_locals))
+}
+
+/// Analyze a constructor body and return it with the verifier locals that follow
+/// the superclass constructor call.
+pub(super) fn analyze_constructor(
+    params: &[Param],
+    body: &[Stmt],
+    header: &MethodHeader,
+    class: &ClassContext<'_>,
+    exprs: &ExprArena,
+    expr_facts: &mut ExprFacts,
+) -> CompileResult<(MethodInfo, FrameLocalsId)> {
+    let mut analyzer = MethodAnalyzer::new_method(class, Type::Void, true, expr_facts);
+    analyzer.declare_params(params, &header.params)?;
+    let initialized = analyzer.materialize_frame_locals();
+    let mut entry_locals = analyzer.frame_locals[initialized.index()].clone();
+    entry_locals[0] = FrameLocal::UninitializedThis;
+    let entry = FrameLocalsId::new(analyzer.frame_locals.len());
+    analyzer.frame_locals.push(entry_locals);
+
+    let mut has_super_call = false;
+    // Reported last, so that an invalid program is not refused as unsupported.
+    let mut late_super_call = None;
+    let mut jls_reachable = true;
+    for (index, stmt) in body.iter().enumerate() {
+        let StmtKind::SuperCall { args, .. } = &stmt.kind else {
+            jls_reachable = analyzer.validate_stmt(stmt, exprs, jls_reachable)?;
+            continue;
+        };
+        if !jls_reachable {
+            return Err(unreachable_statement(stmt.span));
+        }
+        if has_super_call {
+            return Err(Diagnostic::semantic(
+                stmt.span,
+                "constructor calls `super()` more than once",
+            ));
+        }
+        if !args.is_empty() {
+            return Err(Diagnostic::semantic(
+                stmt.span,
+                "the constructor of `java.lang.Object` takes no arguments",
+            ));
+        }
+        has_super_call = true;
+        if index > 0 {
+            late_super_call = Some(stmt.span);
+        }
+    }
+    if let Some(span) = late_super_call {
+        return Err(Diagnostic::unsupported_semantic(
+            span,
+            "`super()` after another statement is unsupported",
+        ));
+    }
+    Ok((analyzer.finish(entry), initialized))
+}
+
+fn unreachable_statement(span: Span) -> Diagnostic {
+    Diagnostic::semantic(span, "unreachable statement")
 }
 
 pub(super) fn analyze_method(
@@ -423,18 +512,9 @@ pub(super) fn analyze_method(
     let MethodBody::Block { stmts, .. } = &method.body else {
         unreachable!("non-block method reached analyzer");
     };
-    let mut analyzer = MethodAnalyzer::new_method(class, header.return_type, expr_facts);
-
-    // Parameters take the low slots and enter DA (and not DU) at method entry.
-    for (param, &ty) in method.params.iter().zip(&header.params) {
-        let finality = if param.is_final {
-            Finality::NonBlankFinal
-        } else {
-            Finality::Mutable
-        };
-        let local = analyzer.declare(&param.name, ty, finality)?;
-        analyzer.mark_local_assigned(local);
-    }
+    let mut analyzer =
+        MethodAnalyzer::new_method(class, header.return_type, !header.is_static, expr_facts);
+    analyzer.declare_params(&method.params, &header.params)?;
     let entry_frame_locals = analyzer.materialize_frame_locals();
     let mut jls_reachable = true;
     for stmt in stmts {
@@ -446,19 +526,7 @@ pub(super) fn analyze_method(
             "missing return statement",
         ));
     }
-    debug_assert!(analyzer.control_stack.is_empty());
-    debug_assert!(analyzer.active_loops.is_empty());
-
-    Ok(MethodInfo {
-        locals: analyzer.locals,
-        resolutions: analyzer.resolutions,
-        return_conversions: analyzer.return_conversions,
-        stmt_frames: analyzer.stmt_frames,
-        switch_plans: analyzer.switch_plans,
-        frame_locals: analyzer.frame_locals,
-        entry_frame_locals,
-        max_locals: analyzer.max_locals,
-    })
+    Ok(analyzer.finish(entry_frame_locals))
 }
 
 struct Scope {
@@ -470,6 +538,8 @@ struct Scope {
 struct MethodAnalyzer<'a, 'c, 'm> {
     class: &'c ClassContext<'c>,
     mode: AnalyzerMode,
+    /// Whether the body runs on an object, which takes local slot 0.
+    has_this: bool,
     locals: Vec<LocalInfo>,
     resolutions: FxHashMap<Span, ResolvedVar>,
     return_conversions: FxHashMap<Span, ValueConversion>,
@@ -502,11 +572,8 @@ fn frame_local(ty: Type) -> FrameLocal {
         Type::Primitive(PrimitiveType::Float) => FrameLocal::Float,
         Type::Primitive(PrimitiveType::Double) => FrameLocal::Double,
         Type::Primitive(_) => FrameLocal::Integer,
-        Type::Class(_) | Type::Array(_) => FrameLocal::Object(
-            ty.verifier_name()
-                .expect("reference type has no verifier name")
-                .into_owned(),
-        ),
+        Type::Class(class) => FrameLocal::Class(class.erased()),
+        Type::Array(array) => FrameLocal::Array(array.erased()),
     }
 }
 
@@ -515,7 +582,12 @@ fn frame_locals_slot_span(locals: &[FrameLocal]) -> usize {
         .iter()
         .map(|local| match local {
             FrameLocal::Long | FrameLocal::Double => 2,
-            FrameLocal::Top | FrameLocal::Integer | FrameLocal::Float | FrameLocal::Object(_) => 1,
+            FrameLocal::Top
+            | FrameLocal::Integer
+            | FrameLocal::Float
+            | FrameLocal::Class(_)
+            | FrameLocal::Array(_)
+            | FrameLocal::UninitializedThis => 1,
         })
         .sum()
 }
@@ -524,11 +596,14 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     fn new_method(
         class: &'c ClassContext<'c>,
         return_type: Type,
+        has_this: bool,
         expr_facts: &'a mut ExprFacts,
     ) -> Self {
+        let first_slot = u16::from(has_this);
         Self {
             class,
             mode: AnalyzerMode::Method { return_type },
+            has_this,
             locals: Vec::new(),
             resolutions: FxHashMap::default(),
             return_conversions: FxHashMap::default(),
@@ -548,9 +623,44 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             bytecode_reachable: true,
             frame_locals: Vec::with_capacity(1),
             expr_facts,
-            next_slot: 0,
-            max_locals: 0,
+            next_slot: first_slot,
+            max_locals: first_slot,
         }
+    }
+
+    fn finish(self, entry_frame_locals: FrameLocalsId) -> MethodInfo {
+        debug_assert!(self.control_stack.is_empty());
+        debug_assert!(self.active_loops.is_empty());
+        MethodInfo {
+            locals: self.locals,
+            resolutions: self.resolutions,
+            return_conversions: self.return_conversions,
+            stmt_frames: self.stmt_frames,
+            switch_plans: self.switch_plans,
+            frame_locals: self.frame_locals,
+            entry_frame_locals,
+            max_locals: self.max_locals,
+        }
+    }
+
+    /// Declare the parameters, which take the first free slots and are assigned
+    /// on entry.
+    fn declare_params(&mut self, params: &[Param], types: &[Type]) -> CompileResult<()> {
+        for (param, &ty) in params.iter().zip(types) {
+            let finality = if param.is_final {
+                Finality::NonBlankFinal
+            } else {
+                Finality::Mutable
+            };
+            let local = self.declare(&param.name, ty, finality)?;
+            self.mark_local_assigned(local);
+        }
+        Ok(())
+    }
+
+    /// The type of `this`.
+    fn this_type(&self) -> Type {
+        Type::Class(ClassType::Source(self.class.this_class))
     }
 
     fn new_clinit(class: &'c ClassContext<'c>, expr_facts: &'a mut ExprFacts) -> Self {
@@ -571,6 +681,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             mode: AnalyzerMode::Clinit {
                 current_order: MemberOrder(0),
             },
+            has_this: false,
             locals: Vec::new(),
             resolutions: FxHashMap::default(),
             return_conversions: FxHashMap::default(),
@@ -677,12 +788,12 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             .find_map(|scope| scope.symbols.get(text).copied())
     }
 
-    fn lookup_static_field(&self, text: &str) -> Option<FieldId> {
+    fn lookup_field(&self, text: &str) -> Option<FieldId> {
         self.class.field_by_name.get(text).copied()
     }
 
     fn is_variable_in_scope(&self, text: &str) -> bool {
-        self.lookup_local(text).is_some() || self.lookup_static_field(text).is_some()
+        self.lookup_local(text).is_some() || self.lookup_field(text).is_some()
     }
 
     fn record_var_resolution(&mut self, span: Span, var: ResolvedVar) {
@@ -693,16 +804,36 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         );
     }
 
-    fn check_unqualified_field_order(&self, id: FieldId, span: Span) -> CompileResult<()> {
-        if let AnalyzerMode::Clinit { current_order } = self.mode
-            && self.class.fields[id.index()].member_order >= current_order
-        {
+    /// Check a field selected by simple name: an instance field needs `this`.
+    fn check_unqualified_field_context(&self, id: FieldId, span: Span) -> CompileResult<()> {
+        let field = &self.class.fields[id.index()];
+        if !field.is_static && !self.has_this {
             return Err(Diagnostic::semantic(
                 span,
                 format!(
-                    "illegal forward reference to static field `{}`",
-                    self.class.fields[id.index()].name
+                    "non-static field `{}` cannot be referenced from a static context",
+                    field.name
                 ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_unqualified_field_order(&self, id: FieldId, span: Span) -> CompileResult<()> {
+        let field = &self.class.fields[id.index()];
+        let (kind, current_order) = match self.mode {
+            AnalyzerMode::Clinit { current_order } if field.is_static => ("static", current_order),
+            AnalyzerMode::InstanceInit { current_order } if !field.is_static => {
+                ("instance", current_order)
+            }
+            AnalyzerMode::Method { .. }
+            | AnalyzerMode::Clinit { .. }
+            | AnalyzerMode::InstanceInit { .. } => return Ok(()),
+        };
+        if field.member_order >= current_order {
+            return Err(Diagnostic::semantic(
+                span,
+                format!("illegal forward reference to {kind} field `{}`", field.name),
             ));
         }
         Ok(())
@@ -714,7 +845,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             self.require_local_assigned(local, name.span)?;
             return Ok(self.local_type(local.id));
         }
-        if let Some(fid) = self.lookup_static_field(&name.text) {
+        if let Some(fid) = self.lookup_field(&name.text) {
+            self.check_unqualified_field_context(fid, name.span)?;
             self.check_unqualified_field_order(fid, name.span)?;
             if let Some(active) = self.blank_final_active[fid.index()]
                 && !self.flow.da.contains(active)
@@ -727,7 +859,13 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     ),
                 ));
             }
-            self.record_var_resolution(name.span, ResolvedVar::StaticField(fid));
+            self.record_var_resolution(
+                name.span,
+                ResolvedVar::Field {
+                    id: fid,
+                    access: FieldAccess::Direct,
+                },
+            );
             return Ok(self.class.fields[fid.index()].ty);
         }
         Err(Diagnostic::semantic(
@@ -739,7 +877,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     fn target_type(&self, target: ActiveTarget) -> Type {
         match target {
             ActiveTarget::Local(local) => self.local_type(local.id),
-            ActiveTarget::StaticField { id, .. } => self.class.fields[id.index()].ty,
+            ActiveTarget::Field { id, .. } => self.class.fields[id.index()].ty,
             ActiveTarget::ArrayElement(ty) => ty,
         }
     }
@@ -759,7 +897,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     /// Build verifier locals from definite assignment and physical slot positions,
     /// ignoring `BlankStaticField` bits. Unassigned interior slots become `Top`;
     /// trailing `Top` entries are omitted. A category-2 local advances two slots
-    /// but contributes one verifier entry.
+    /// but contributes one verifier entry. `this` takes slot 0 and counts as
+    /// initialized.
     fn build_frame_locals_for(&self, da: &LocalBitSet) -> Vec<FrameLocal> {
         let last_assigned_slot = da
             .iter()
@@ -771,8 +910,12 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 }
             })
             .max()
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .max(usize::from(self.has_this));
         let mut starts: Vec<Option<FrameLocal>> = vec![None; last_assigned_slot];
+        if self.has_this {
+            starts[0] = Some(frame_local(self.this_type()));
+        }
         for active in da.iter() {
             let ActiveVar::Local(id) = self.active_vars[active.0] else {
                 continue;
@@ -893,7 +1036,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     fn mark_target_assigned(&mut self, target: ActiveTarget) {
         match target {
             ActiveTarget::Local(local) => self.mark_local_assigned(local),
-            ActiveTarget::StaticField {
+            ActiveTarget::Field {
                 id,
                 qualified: false,
             } => {
@@ -901,7 +1044,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     self.mark_blank_field_assigned(active);
                 }
             }
-            ActiveTarget::StaticField {
+            ActiveTarget::Field {
                 qualified: true, ..
             }
             | ActiveTarget::ArrayElement(_) => {}
@@ -916,7 +1059,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 }
                 local.active
             }
-            ActiveTarget::StaticField {
+            ActiveTarget::Field {
                 id,
                 qualified: false,
             } => {
@@ -925,7 +1068,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 };
                 active
             }
-            ActiveTarget::StaticField {
+            ActiveTarget::Field {
                 qualified: true, ..
             }
             | ActiveTarget::ArrayElement(_) => return,
@@ -959,13 +1102,13 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 }
                 Ok(())
             }
-            ActiveTarget::StaticField { id, qualified } => {
+            ActiveTarget::Field { id, qualified } => {
                 let field = &self.class.fields[id.index()];
                 let forbidden = match field.finality {
                     Finality::Mutable => false,
                     Finality::NonBlankFinal => true,
                     Finality::BlankFinal => {
-                        qualified || matches!(self.mode, AnalyzerMode::Method { .. })
+                        qualified || !matches!(self.mode, AnalyzerMode::Clinit { .. })
                     }
                 };
                 if forbidden {
@@ -996,7 +1139,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     fn require_target_assigned(&self, target: ActiveTarget, span: Span) -> CompileResult<()> {
         match target {
             ActiveTarget::Local(local) => self.require_local_assigned(local, span),
-            ActiveTarget::StaticField {
+            ActiveTarget::Field {
                 id,
                 qualified: false,
             } => {
@@ -1013,7 +1156,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 }
                 Ok(())
             }
-            ActiveTarget::StaticField {
+            ActiveTarget::Field {
                 qualified: true, ..
             }
             | ActiveTarget::ArrayElement(_) => Ok(()),
@@ -1040,7 +1183,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 }
                 Ok(())
             }
-            ActiveTarget::StaticField {
+            ActiveTarget::Field {
                 id,
                 qualified: false,
             } => {
@@ -1057,7 +1200,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 }
                 Ok(())
             }
-            ActiveTarget::StaticField {
+            ActiveTarget::Field {
                 qualified: true, ..
             }
             | ActiveTarget::ArrayElement(_) => Ok(()),
@@ -1066,7 +1209,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
 
     fn validate_local_decl(&mut self, decl: &LocalDecl, exprs: &ExprArena) -> CompileResult<()> {
         for item in &decl.declarators {
-            let target = resolve_declared_type(&decl.ty, item.extra_dims, self.class.class_name)?;
+            let target = resolve_declared_type(&decl.ty, item.extra_dims, self.class.classes)?;
             let finality = match (decl.is_final, item.init.is_some()) {
                 (true, true) => Finality::NonBlankFinal,
                 (true, false) => Finality::BlankFinal,
@@ -1157,7 +1300,10 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 let _ = self.validate_call(expr, *target, args, span, exprs, false)?;
                 Ok(())
             }
-            ExprKind::Assign { .. } | ExprKind::CompoundAssign { .. } | ExprKind::Update { .. } => {
+            ExprKind::NewObject(_)
+            | ExprKind::Assign { .. }
+            | ExprKind::CompoundAssign { .. }
+            | ExprKind::Update { .. } => {
                 let _ = self.validate_expr_value(expr, span, exprs)?;
                 Ok(())
             }
@@ -1372,7 +1518,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         immediate_label: Option<&'m str>,
     ) -> CompileResult<bool> {
         if !jls_reachable {
-            return Err(Diagnostic::semantic(stmt.span, "unreachable statement"));
+            return Err(unreachable_statement(stmt.span));
         }
         match &stmt.kind {
             StmtKind::Empty => Ok(true),
@@ -1393,10 +1539,17 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 self.validate_stmt_expr(*expr, stmt.span, exprs)?;
                 Ok(true)
             }
+            StmtKind::SuperCall { .. } => Err(Diagnostic::semantic(
+                stmt.span,
+                "`super()` must be a statement of a constructor body",
+            )),
             StmtKind::Return { expr } => {
                 match &self.mode {
                     AnalyzerMode::Clinit { .. } => {
                         return Err(Diagnostic::semantic(stmt.span, "return outside method"));
+                    }
+                    AnalyzerMode::InstanceInit { .. } => {
+                        unreachable!("a field initializer contains no statements")
                     }
                     AnalyzerMode::Method { return_type } => {
                         let return_type = *return_type;
@@ -2022,7 +2175,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                             self.max_locals = self.max_locals.max(end_slot);
                             let mut dispatch_locals =
                                 self.frame_locals[entry_frame.index()].clone();
-                            dispatch_locals.push(FrameLocal::Object(JAVA_LANG_STRING.into()));
+                            dispatch_locals.push(FrameLocal::Class(ClassType::String));
                             let dispatch_frame = FrameLocalsId::new(self.frame_locals.len());
                             self.frame_locals.push(dispatch_locals);
                             SwitchDispatch::String {
@@ -2058,7 +2211,9 @@ mod tests {
     use std::num::NonZeroU8;
 
     use super::{ActiveIndex, LocalBitSet, MethodAnalyzer};
-    use crate::ast::{ArrayElement, ArrayInitArena, ClassType, Name, PrimitiveType, Type};
+    use crate::ast::{
+        ArrayElement, ArrayInitArena, ClassTable, ClassType, Name, PrimitiveType, Type,
+    };
     use crate::fxhash::FxHashMap;
     use crate::sema::{ClassContext, ExprFacts, Finality, FrameLocal};
     use crate::span::Span;
@@ -2068,14 +2223,18 @@ mod tests {
     }
 
     fn empty_class_ctx<'a>(
+        classes: &'a mut ClassTable,
         array_inits: &'a ArrayInitArena,
         field_by_name: &'a FxHashMap<&'a str, super::FieldId>,
         methods_by_name: &'a FxHashMap<&'a str, Vec<crate::sema::MethodId>>,
     ) -> ClassContext<'a> {
+        let this_class = classes.declare("Test");
         ClassContext {
-            class_name: "Test",
+            classes,
+            this_class,
             fields: &[],
             field_by_name,
+            constructor_headers: &[],
             method_headers: &[],
             methods_by_name,
             array_inits,
@@ -2192,9 +2351,10 @@ mod tests {
         let fields = FxHashMap::default();
         let methods = FxHashMap::default();
         let array_inits = ArrayInitArena::default();
-        let ctx = empty_class_ctx(&array_inits, &fields, &methods);
+        let mut classes = ClassTable::default();
+        let ctx = empty_class_ctx(&mut classes, &array_inits, &fields, &methods);
         let mut expr_facts = ExprFacts::new(0, 0);
-        let mut analyzer = MethodAnalyzer::new_method(&ctx, Type::Void, &mut expr_facts);
+        let mut analyzer = MethodAnalyzer::new_method(&ctx, Type::Void, false, &mut expr_facts);
         let name = |text: &str, start: usize| Name {
             text: text.into(),
             span: Span::new(start, start + text.len()),
@@ -2247,7 +2407,7 @@ mod tests {
         assert_eq!(
             analyzer.frame_locals[with_inner.index()],
             vec![
-                FrameLocal::Object("[Ljava/lang/String;".into()),
+                super::frame_local(string_array()),
                 FrameLocal::Integer,
                 FrameLocal::Top,
                 FrameLocal::Integer,
@@ -2263,7 +2423,7 @@ mod tests {
         let after_exit = analyzer.materialize_frame_locals();
         assert_eq!(
             analyzer.frame_locals[after_exit.index()],
-            vec![FrameLocal::Object("[Ljava/lang/String;".into())]
+            vec![super::frame_local(string_array())]
         );
 
         analyzer.enter_scope();
@@ -2303,9 +2463,10 @@ mod tests {
         let fields = FxHashMap::default();
         let methods = FxHashMap::default();
         let array_inits = ArrayInitArena::default();
-        let ctx = empty_class_ctx(&array_inits, &fields, &methods);
+        let mut classes = ClassTable::default();
+        let ctx = empty_class_ctx(&mut classes, &array_inits, &fields, &methods);
         let mut expr_facts = ExprFacts::new(0, 0);
-        let mut analyzer = MethodAnalyzer::new_method(&ctx, Type::Void, &mut expr_facts);
+        let mut analyzer = MethodAnalyzer::new_method(&ctx, Type::Void, false, &mut expr_facts);
         let args = analyzer
             .declare(
                 &Name {
