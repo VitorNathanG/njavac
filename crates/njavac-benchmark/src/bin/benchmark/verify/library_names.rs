@@ -62,7 +62,7 @@ const UNKNOWN_NAMES: [&str; 50] = [
 
 /// Files that are accepted, or refused with the code. They read packages whose names have
 /// no dot, one, and several, and packages of several modules.
-const FILES: [(&str, Option<DiagnosticCode>); 24] = [
+const FILES: [(&str, Option<DiagnosticCode>); 29] = [
     ("import java.util.*; import java.sql.*;", None),
     ("import java.util.logging.Level;", None),
     ("import java.util.concurrent.atomic.*;", None),
@@ -106,9 +106,23 @@ const FILES: [(&str, Option<DiagnosticCode>); 24] = [
     ("import sun.net.www.*;", Some(DiagnosticCode::SemanticError)),
     ("package java.util;", Some(DiagnosticCode::SemanticError)),
     ("package java.sql;", Some(DiagnosticCode::SemanticError)),
+    ("import java.util.Map.Entry;", None),
+    ("import java.util.TreeMap.*;", None),
     (
-        "import java.util.Map.Entry;",
-        Some(DiagnosticCode::UnsupportedSemantic),
+        "import java.util.TreeMap.Entry;",
+        Some(DiagnosticCode::SemanticError),
+    ),
+    (
+        "import java.util.HashMap.Entry;",
+        Some(DiagnosticCode::SemanticError),
+    ),
+    (
+        "import static java.util.Map.Entry; import static java.lang.Thread.State; import java.util.Map.Entry;",
+        None,
+    ),
+    (
+        "import static java.util.ResourceBundle.Control; import java.util.logging.Level; import static java.lang.System.Logger.Level;",
+        Some(DiagnosticCode::SemanticError),
     ),
     (
         "import java.lang.StableValue;",
@@ -117,9 +131,14 @@ const FILES: [(&str, Option<DiagnosticCode>); 24] = [
 ];
 
 /// Statements that are refused with the code.
-const REFUSED: [(&str, DiagnosticCode); 5] = [
+const REFUSED: [(&str, DiagnosticCode); 7] = [
     ("StableValue s = null;", DiagnosticCode::UnsupportedSemantic),
     ("Thread$State s = null;", DiagnosticCode::SemanticError),
+    ("Object s = Thread.State;", DiagnosticCode::SemanticError),
+    (
+        "java.util.TreeMap.Entry e = null;",
+        DiagnosticCode::SemanticError,
+    ),
     (
         "switch (Thread.currentThread().getState()) {}",
         DiagnosticCode::UnsupportedSemantic,

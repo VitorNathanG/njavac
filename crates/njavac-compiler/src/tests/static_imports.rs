@@ -173,16 +173,6 @@ fn a_static_import_names_an_accessible_class_and_member() {
         ),
         (
             UnsupportedSemantic,
-            "member class `Entry` is unsupported",
-            &[
-                "import static java.util.Map.¦Entry;",
-                "import static java.util.TreeMap.¦Entry;",
-                "import static java.util.Map.¦Entry.comparingByKey;",
-                "import static java.util.Map.¦Entry.*;",
-            ],
-        ),
-        (
-            UnsupportedSemantic,
             "`java.lang.StableValue` is a preview class, which is unsupported",
             &["import static java.lang.¦StableValue.*;"],
         ),
@@ -528,43 +518,13 @@ fn a_method_of_the_class_shadows_all_imported_ones() {
 }
 
 #[test]
-fn member_classes_of_imports_on_demand_are_unsupported_where_they_are_used() {
-    refuse(&[
-        (
-            UnsupportedSemantic,
-            "member class `Level` is unsupported",
-            &[
-                "import static java.util.Calendar.*; class C { ¦Level x; }",
-                "import static java.util.Calendar.*; import static java.util.GregorianCalendar.*; \
-                 class C { ¦Level x; }",
-                "import static java.util.Calendar.*; class C { Object f() { return ¦Level.X; } }",
-                "import static java.util.Calendar.*; class C { void f() { ¦Level.x(); } }",
-            ],
-        ),
-        (
-            SemanticError,
-            "reference to `Level` is ambiguous",
-            &[
-                "import static java.util.Calendar.*; import java.util.logging.*; class C { ¦Level x; }",
-            ],
-        ),
-        (
-            SemanticError,
-            "cannot find symbol `Node`",
-            &["import static java.util.Calendar.*; class C { ¦Node x; }"],
-        ),
-    ]);
-    // Any other declaration of the name shadows them.
-    accept(
-        "import static java.util.Calendar.*; import java.util.logging.Level; class C { Level x; }",
-    );
-    accept("import static java.util.Calendar.*; class C { Level x; } class Level {}");
-    // They obscure a package.
+fn member_classes_imported_on_demand_obscure_a_package() {
+    accept("import static java.util.Calendar.*; class C { void f() { Level.x(); } }");
     assert_refused(
-        UnsupportedSemantic,
-        "member class `Level` is unsupported",
+        SemanticError,
+        "cannot find symbol `F1`",
         &[
-            "import static java.util.Calendar.*; class C { int f() { return ¦Level.F1.x; } }",
+            "import static java.util.Calendar.*; class C { int f() { return Level.¦F1.x; } }",
             "package Level; public class F1 { public static int x; }",
         ],
     );

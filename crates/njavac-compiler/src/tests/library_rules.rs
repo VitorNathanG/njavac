@@ -512,15 +512,11 @@ fn names_follow_scopes_and_imports() {
                 "void f(Sub s) { s.¦Kind = null; }",
             ],
         ),
+        // A class is no variable.
         (
-            UnsupportedSemantic,
-            "member class `Kind` is unsupported",
-            &[
-                "Object f() { return Sub.¦Kind; }",
-                "Object f() { return Sub.¦Kind.x; }",
-                "void f() { Sub.¦Kind.x = 1; }",
-                "Object f() { return Below.¦Kind; }",
-            ],
+            SemanticError,
+            "cannot find symbol `State`",
+            &["void f() { Thread.¦State = null; }"],
         ),
         (
             UnsupportedSemantic,

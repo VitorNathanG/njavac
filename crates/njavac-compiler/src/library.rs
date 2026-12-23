@@ -21,7 +21,8 @@ use image::Image;
 
 pub(crate) use class_file::{
     ACC_ABSTRACT, ACC_FINAL, ACC_NATIVE, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC,
-    ClassFileRecord, ConstantRecord, FieldRecord, InnerClassRecord, MethodRecord, Origin,
+    ACC_SYNTHETIC, ClassFileRecord, ConstantRecord, FieldRecord, InnerClassRecord, MethodRecord,
+    Origin,
 };
 pub(crate) use hierarchy::{Member, Supertype, is_inherited, methods};
 #[cfg(test)]
@@ -216,7 +217,7 @@ impl Library {
     }
 
     /// A failure that the class file of `class` causes.
-    fn error_of(&self, class: &str, reason: String) -> LibraryError {
+    pub(crate) fn error_of(&self, class: &str, reason: String) -> LibraryError {
         match self.on_class_path(class) {
             Ok(Some(found)) => LibraryError {
                 path: Some(found.path()),
@@ -321,28 +322,19 @@ impl Library {
         }
     }
 
-    /// Whether code of the package `from`, outside any module, can use `class`: a
-    /// `public` top-level class of a visible package, or a `public` member class of an
-    /// accessible class (JLS 25 §6.6.1). In a package of the class path, a class that is
-    /// not `private` is as good as a `public` one for code of the same package.
+    /// Whether code of the package `from`, outside any module, can use the members of a
+    /// value of `class`: a `public` class of a visible package. In a package of the class
+    /// path, a class that is not `private` is as good as a `public` one for code of the same
+    /// package. The classes that enclose it need not be accessible, because a subclass of
+    /// one of them can give the name (JLS 25 §6.6.1, §8.5).
     pub(crate) fn is_accessible(&self, class: &str, from: &str) -> Result<bool, LibraryError> {
-        let mut record = self.require(class)?;
-        let mut inner = vec![record.name.clone()];
-        while let Some(entry) = record.own_inner_class() {
-            let Some(outer) = entry
-                .outer
-                .as_deref()
-                .filter(|_| record.permits(entry.flags, from))
-            else {
-                return Ok(false);
-            };
-            if inner.iter().any(|it| it == outer) {
-                return Err(self.error_of(outer, format!("{outer}: the class encloses itself")));
-            }
-            inner.push(outer.to_owned());
-            record = self.require(outer)?;
-        }
-        Ok(record.permits(record.flags, from)
+        let record = self.require(class)?;
+        let flags = match record.own_inner_class() {
+            Some(InnerClassRecord { outer: None, .. }) => return Ok(false),
+            Some(entry) => entry.flags,
+            None => record.flags,
+        };
+        Ok(record.permits(flags, from)
             && (record.origin == Origin::ClassPath
                 || self.is_visible_jdk_package(record.package())?))
     }

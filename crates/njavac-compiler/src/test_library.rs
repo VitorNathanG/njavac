@@ -987,6 +987,9 @@ pub(crate) fn standard_classes() -> Vec<ClassSpec> {
             .method(PUBLIC | STATIC, "of", "(I)I")
             .inner(PUBLIC | STATIC, "java/util/Calendar$Level", Some("java/util/Calendar"), Some("Level"))
             .inner(STATIC, "java/util/Calendar$Node", Some("java/util/Calendar"), Some("Node")),
+        class("java/util/Calendar$Level")
+            .inner(PUBLIC | STATIC, "java/util/Calendar$Level", Some("java/util/Calendar"), Some("Level"))
+            .method(PUBLIC | STATIC, "x", "()V"),
         class("java/util/GregorianCalendar")
             .extends("java/util/Calendar")
             .field(PUBLIC, "count", "I")

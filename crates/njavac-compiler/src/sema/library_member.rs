@@ -2,14 +2,14 @@
 
 use std::num::NonZeroU8;
 
+use super::CONSTRUCTOR_NAME;
 use super::analyzer::{OBJECT_METHODS, ObjectMethodCall};
 use super::constants::{CompileConstant, PrimitiveConstant};
-use super::{CONSTRUCTOR_NAME, FieldAccess};
 use crate::ast::{ArrayElement, ClassTable, ClassType, Name, PrimitiveType, Type};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::java_string::JavaString;
 use crate::library::{
-    ACC_ABSTRACT, ACC_FINAL, ACC_NATIVE, ACC_PROTECTED, ACC_PUBLIC, ClassFileRecord,
+    ACC_ABSTRACT, ACC_FINAL, ACC_NATIVE, ACC_PROTECTED, ACC_PUBLIC, ACC_SYNTHETIC, ClassFileRecord,
     ConstantRecord, Element, ErasedType, FieldRecord, InnerClassRecord, JAVA_LANG_OBJECT,
     JAVA_LANG_STRING, Library, LibraryClassId, LibraryError, Member, MethodRecord, Origin,
     Primitive, Supertype, TypeUse, is_inherited, methods,
@@ -166,22 +166,12 @@ pub(super) fn find_field(
     owner: ClassType,
     class: LibraryClassId,
     name: &str,
-    access: FieldAccess,
     from: &str,
     span: Span,
 ) -> SemaResult<LibraryField> {
     let found = usable_fields(classes, class, name, from)?;
     match found[..] {
         [field] => library_field(classes, owner, field, span),
-        [] if access == FieldAccess::Direct
-            && member_class(classes.supertypes(class)?, name, from).is_some() =>
-        {
-            Err(Diagnostic::unsupported_semantic(
-                span,
-                format!("member class `{name}` is unsupported"),
-            )
-            .into())
-        }
         [] => Err(Diagnostic::semantic(span, format!("cannot find symbol `{name}`")).into()),
         _ => Err(Diagnostic::semantic(span, format!("reference to `{name}` is ambiguous")).into()),
     }
@@ -217,25 +207,40 @@ pub(super) fn library_field(
     })
 }
 
-/// The member class `name` of the class whose supertypes are `types` that code in the
-/// package `from` can use.
-pub(super) fn member_class<'t>(
-    types: &'t [Supertype],
+/// The member classes `name` of the class `class` that code in the package `from`
+/// can use. One that the class declares hides those of its supertypes, also if it is not
+/// usable (JLS 25 §8.5), and the supertypes are needed only if there is none.
+pub(super) fn member_classes<'t>(
+    classes: &'t ClassTable<'_>,
+    class: LibraryClassId,
     name: &str,
     from: &str,
-) -> Option<&'t InnerClassRecord> {
-    // One that is not usable also hides those of the supertypes (JLS 25 §8.5).
-    Supertype::declaring(types, |record| declared_class(record, name).is_some())
-        .into_iter()
-        .find_map(|position| {
-            declared_class(&types[position].record, name)
-                .filter(|it| is_usable(types, position, it.flags, from))
-        })
+) -> Result<Vec<&'t InnerClassRecord>, LibraryError> {
+    let record = classes.library().record(class);
+    if let Some(own) = declared_class(record, name) {
+        let is_usable = record.permits(own.flags, from);
+        return Ok(is_usable.then_some(own).into_iter().collect());
+    }
+    let types = classes.supertypes(class)?;
+    let mut found: Vec<&InnerClassRecord> = Vec::new();
+    for position in Supertype::declaring(types, |it| declared_class(it, name).is_some()) {
+        let member = declared_class(&types[position].record, name);
+        found.extend(member.filter(|it| is_usable(types, position, it.flags, from)));
+    }
+    Ok(found)
 }
 
-fn declared_class<'t>(record: &'t ClassFileRecord, name: &str) -> Option<&'t InnerClassRecord> {
+/// The member class `name` that a class declares. One that a compiler added does not count.
+pub(super) fn declared_class<'t>(
+    record: &'t ClassFileRecord,
+    name: &str,
+) -> Option<&'t InnerClassRecord> {
     let mut entries = record.inner_classes.iter();
-    entries.find(|it| it.outer.as_ref() == Some(&record.name) && it.name.as_deref() == Some(name))
+    entries.find(|it| {
+        it.outer.as_ref() == Some(&record.name)
+            && it.name.as_deref() == Some(name)
+            && it.flags & ACC_SYNTHETIC == 0
+    })
 }
 
 /// The value of a `ConstantValue` as a constant of type `ty`.

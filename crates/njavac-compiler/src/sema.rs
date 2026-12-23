@@ -1957,9 +1957,8 @@ fn resolve_constant_values(
             let ClassType::Library(id) = owner else {
                 return None;
             };
-            let access = FieldAccess::Direct;
             let from = self.classes.package(user);
-            let field = find_field(self.classes, owner, id, &name.text, access, from, name.span);
+            let field = find_field(self.classes, owner, id, &name.text, from, name.span);
             self.found(field)
         }
 

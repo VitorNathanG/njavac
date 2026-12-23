@@ -183,6 +183,7 @@ mod tests {
     mod library_reader;
     mod library_rules;
     mod lines;
+    mod member_classes;
     mod objects;
     mod packages;
     mod static_imports;

@@ -248,28 +248,9 @@ fn an_import_names_an_accessible_class_or_a_package() {
             &["import java.lang.¦StableValue;"],
         ),
         (
-            UnsupportedSemantic,
-            "member class `Entry` is unsupported",
-            &[
-                "import java.util.Map.¦Entry;",
-                "import java.util.Map.¦Entry.*;",
-            ],
-        ),
-        // Only the class that declares a member class can import it.
-        (
-            SemanticError,
-            "cannot find symbol `Entry`",
-            &["import java.util.TreeMap.¦Entry;"],
-        ),
-        (
             SemanticError,
             "cannot find symbol `X`",
             &["import p.F1.¦X;", "import p.F1.¦X.*;"],
-        ),
-        (
-            UnsupportedSemantic,
-            "the import of the member classes of `java.util.Map` is unsupported",
-            &["import ¦java.util.Map.*;"],
         ),
         (
             SemanticError,
@@ -503,15 +484,6 @@ fn a_qualified_name_is_a_type_in_every_position() {
             SemanticError,
             "cannot find symbol `F1`",
             &["class A { p.¦F1 x; } class p {}"],
-        ),
-        (
-            UnsupportedSemantic,
-            "member class `Entry` is unsupported",
-            &[
-                "class A { java.util.Map.¦Entry x; }",
-                "import java.util.*; class A { Map.¦Entry x; }",
-                "import java.util.*; class A { TreeMap.¦Entry x; }",
-            ],
         ),
         (
             SemanticError,

@@ -232,11 +232,20 @@ Evidence: static complexity trace of `require_blank_fields_assigned` in `crates/
 
 Mitigation: each visit is one table lookup. Remove when the check visits only the tracked blank `final` fields.
 
+## Member classes named like a method or an inaccessible field
+
+Affected scope and observable limit: for a library class `A` with a member class `S` and a method `S`, or a field `S` that is not accessible, `A.S.k` selects `k` from the member class. By the text of JLS 25 §6.5.2 the method or field makes `A.S` an expression name, which is an error. The reference compiler selects the member class too (Impact 4, Frequency 1).
+
+Evidence: executed reproducers with both compilers. The frequency is an estimate over supported compilations: a member class must have the exact name of such a member.
+
+Mitigation: the program behaves as with the reference compiler. Remove when such a name returns `NJS0001`, or when the text of §6.5.2 is clarified.
+
 ## Name clashes with the JDK, and packages without classes
 
-Affected scope and observable limit: three programs on the edge of the package rules of JLS 25 §7 compile:
+Affected scope and observable limit: four programs on the edge of the package rules of JLS 25 §7 compile:
 - A source class whose full name is that of a JDK package, such as a class `util` in a package `java`, although §7.1 forbids it. The reference compiler accepts it too (Impact 4, Frequency 1).
 - A source package whose full name is that of a JDK class, such as `package java.lang.String;`, although §7.1 forbids it. The reference compiler refuses it (Impact 4, Frequency 1).
+- An import `p.A.*` if the class path has a class and a package `p.A`, although §7.1 forbids it. It gives the classes of the package, but the name `p.A.X` gives a member class (Impact 4, Frequency 1).
 - An import on demand of a package that only files without classes declare. The package is observable under §7.4.3, but the reference compiler refuses the import (Impact 2, Frequency 1).
 
 Evidence: executed reproducers with both compilers. Frequencies are estimates over supported compilations.
@@ -253,7 +262,7 @@ Mitigation: names of ordinary length cost one table lookup per segment. Remove w
 
 ## Damaged or crafted class files
 
-Affected scope and observable limit: the reader in `crates/njavac-compiler/src/library/` detects cut and malformed files, but does not check every rule on the relation between valid parts of an image or class file. It accepts a `Signature` whose parameters or supertypes do not match the class file, so a diagnostic can name the source instead of the file (Impact 3, Frequency 1). A `Signature` that breaks the grammar makes the class unusable, although the JVM ignores it (Impact 5, Frequency 1). A crafted file can also cost much time or memory: many methods with one name are compared in pairs, and long type parameter lists expand to several hundred times their size (Impact 7, Frequency 1).
+Affected scope and observable limit: the reader in `crates/njavac-compiler/src/library/` detects cut and malformed files, but does not check every rule on the relation between valid parts of an image or class file. It accepts a `Signature` whose parameters or supertypes do not match the class file, so a diagnostic can name the source instead of the file (Impact 3, Frequency 1). A `Signature` that breaks the grammar makes the class unusable, although the JVM ignores it (Impact 5, Frequency 1). So does a member class whose own file does not list it in `InnerClasses`, as JVMS 25 §4.7.6 requires (Impact 4, Frequency 1). A crafted file can also cost much time or memory: many methods with one name are compared in pairs, and long type parameter lists expand to several hundred times their size (Impact 7, Frequency 1).
 
 Evidence: static trace; time and memory are estimates. Frequencies are estimates over supported compilations. All classes of `java.base` in the pinned JDK are read correctly, except `jdk/internal/module/SystemModulesMap`, whose class file has another major version and is refused.
 
@@ -297,9 +306,10 @@ Mitigation: the last two end the compilation with the reason, and the first two 
 
 ## Rare class paths
 
-Affected scope and observable limit: three uses of a class path differ from the reference compiler:
+Affected scope and observable limit: four uses of a class path differ from the reference compiler or the specification:
 - On a file system that ignores case, the directory `p` also answers for a package `P`, so `import P.*;` is accepted. A class found there is refused, because its file declares another name (Impact 3, Frequency 1). A source class `a.Order` is refused as a clash if the class path has a package `a.order` (Impact 5, Frequency 2).
-- If a class has a superclass whose own superclass is missing, a field that the first superclass declares is refused with the missing class as the reason (Impact 4, Frequency 1). In the opposite direction, a string concatenation, a `?:`, and an unused static import on demand are accepted although a superclass is missing (Impact 1, Frequency 1).
+- If a class has a superclass whose own superclass is missing, a field that the first superclass declares is refused with the missing class as the reason (Impact 4, Frequency 1). So is every simple name after an import of the member classes on demand of such a class, unless a class of the package or an import by name gives it (Impact 4, Frequency 1). In the opposite direction, a string concatenation, a `?:`, and an unused static import on demand are accepted although a superclass is missing (Impact 1, Frequency 1).
+- An expression can name a class whose name is no valid type identifier, such as `p.A.record.k` with a member class `record`, although JLS 25 §6.5.2 does not count it (Impact 3, Frequency 1).
 - A `native` method with the single parameter `Object...` in a class of the class path is treated like the signature polymorphic ones of the JDK (JLS 25 §15.12.3) and refused (Impact 4, Frequency 1).
 
 Evidence: executed reproducers for the missing superclasses, and static traces for the others. Frequencies are estimates over supported compilations.

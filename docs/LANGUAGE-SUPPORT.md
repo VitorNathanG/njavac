@@ -98,9 +98,9 @@ public class Order {
 ```
 
 - A file has an optional `package` declaration, then `import T;`, `import p.*;`, `import static T.m;`, and `import static T.*;` declarations. It can have no class at all. `import module` returns `NJP1001`.
-- A simple class name denotes, in this order, a class of the file or one that it imports by name, a class of the package, and an accessible class of `java.lang`, of the packages imported on demand, or a static member class that `import static T.*;` gives, which returns `NJS1001` where it is used. If two of the last give the class, its use returns `NJS0001` (JLS 25 §6.4.1, §6.5.5.1).
+- A simple class name denotes, in this order, a class of the file or one that it imports by name, a class of the package, and an accessible class that an import on demand gives, also the implicit one of `java.lang`. If the last give two different classes, the use of the name returns `NJS0001` (JLS 25 §6.4.1, §6.5.5.1).
 - An import by name of a class that does not exist or is not accessible, of a second class with one simple name, or of another class than the one the file declares with this name returns `NJS0001`, also if it is not used. So does the import on demand of a package that does not exist (§7.5).
-- An import by name of a static member gives the accessible static fields and methods with this name, and returns `NJS0001` if there is none, or `NJS1001` for a static member class, also if it is not used. An import on demand gives all accessible static members of the class (§7.5.3, §7.5.4). Members of a superclass are included, and the first import in the file that gives a member determines the class that the class file names.
+- An import by name of a static member gives the accessible static fields, methods, and member classes with this name, and returns `NJS0001` if there is none, also if it is not used. An import on demand gives all accessible static members of the class (§7.5.3, §7.5.4). Members of a superclass are included, and the first import in the file that gives a member determines the class that the class file names.
 - An imported field is used like `T.f`: it can be assigned, is a constant expression if `T.f` is, and does not initialize `T` in that case. Local variables and fields of the class shadow it, and it obscures classes and packages in expressions. A field imported by name shadows those on demand; two different ones of the same kind return `NJS0001` where the name is used (§6.4.1, §6.4.2).
 - A call by simple name selects among all imported methods with this name. One that is imported by name shadows those on demand with the same signature. A method of the class with this name, also one of `Object` such as `toString`, shadows all imported ones, whatever its parameters (§6.4.1, §15.12.1). See [Known `javac` Bugs](JAVAC-BUGS.md) for two calls that the reference compiler treats differently.
 - A qualified class name such as `java.util.Date` is allowed wherever a class name is, and `a.b.C.K` is a constant expression if `C.K` is. A variable `a`, or a class `a` in scope, obscures the package `a` in expressions, and the class also in types (§6.4.2).
@@ -109,7 +109,7 @@ public class Order {
 
 ## Library Classes
 
-A library class is a top-level class or interface with a class file: a public one in the image of the JDK 25 given to the command, or one on the class path. Those of `java.lang` are in scope without an import (JLS 25 §7.3). Library classes can be used wherever this document allows a source class as a type. An unknown type name returns `NJS0001`.
+A library class is a class or interface with a class file, also a member class of another one: a public one in the image of the JDK 25 given to the command, or one on the class path. Those of `java.lang` are in scope without an import (JLS 25 §7.3). Library classes can be used wherever this document allows a source class as a type. An unknown type name returns `NJS0001`.
 
 ```java
 StringBuilder text = new StringBuilder("max ");
@@ -118,6 +118,8 @@ System.out.println(text);
 ```
 
 - `C.f`, `C.m(...)`, and `new C(...)` select the static members and constructors of a library class, and `e.f` and `e.m(...)` the members of an expression of such a class or of `String`. The class of the expression can be in another package, such as `java.io.PrintStream` for `System.out`. Members that a class inherits from its superclasses and interfaces are included (JLS 25 §8.2). Only `public` members are accessible, and in the package of a class on the class path all but the `private` ones.
+- `T.C` names the member class `C` that `T` declares or inherits, in types, in `new`, and before a static member, as in `Thread.State.NEW` or `java.util.Map.Entry`. A member that `T` declares hides the inherited ones, also if it is not accessible, and two different inherited ones return `NJS0001` (§6.5.5.2, §8.5). In an expression, a field with the same name comes first (§6.5.2). `new` with an inner class, which is a member class that is not static, returns `NJS0001`, because it needs an enclosing instance (§15.9.2).
+- `import T.C;` gives a member class, and `import T.*;` all accessible ones of `T`, also those that are inherited or not static. Every class name in an import must be canonical, so `import T.C;` needs a `C` that `T` declares itself; only the member name of a static import can be inherited (§6.7, §7.5).
 - Overload selection is the strict phase described above, with the supertypes in the class files. A method of variable arity takes its array parameter.
 - `C.K` is a constant expression if `K` is a constant `static` field: it folds, and can be a `case` label (JLS 25 §15.29). `e.K` evaluates `e` and is not a constant expression.
 - A class file that refers to a nested library class, as for `Thread.currentThread().getState().name()`, lists it and its enclosing nested classes in `InnerClasses` (JVMS 25 §4.7.6).
@@ -140,10 +142,10 @@ These valid programs return `NJS1001`:
 
 - boxing and unboxing in any place, such as `Object o = 1;`, `int x = Integer.valueOf(1);`, or `System.out.printf("%d", 5)`, and calls that pass separate arguments for a parameter of variable arity;
 - a call for which an accessible candidate has type parameters, or a parameter type with a type variable or a type argument other than `?`; a member whose result or field type mentions a type variable;
-- a member of an interface, such as `length()` or `hashCode()` on a `CharSequence`, also by a static import, and member classes in types, imports, and expressions, such as `Thread.State`, `Thread.State.NEW`, and a `State` that `import static java.lang.Thread.*;` gives;
+- a member of an interface, such as `length()` or `hashCode()` on a `CharSequence`, also by a static import;
 - a call of a method that a class inherits from two supertypes of which none overrides the other, unless a superclass implements it;
 - a call for which a class file has a method with type parameters or type variables of which it is not certain that another one overrides it, also through a raw supertype;
-- preview classes and members;
+- preview classes and members, and a member class whose binary name a source class has, such as `A$S`;
 - `==`, `!=`, and `?:` over two types of which neither converts to the other, `==` and `!=` if the wider type has type parameters, as with two values of `Class`, `+=` with a target of an interface type, and `switch` over a library type.
 
 ## Arrays
@@ -232,6 +234,6 @@ Space, tab, form feed (`0x0C`), `LF`, `CR`, `CRLF`, optional trailing `SUB` (`0x
 
 Deliberate subset refusals use `NJP1001` (unimplemented statement keywords `throw`, `try`, `synchronized`, `assert`; `super.member`, `ClassName.this`, `x.new T()`, anonymous class bodies, nested `class`/`interface`/`enum`/`record`, generic member declarations, parameterized member types, `throws` clauses, varargs `...`, `new` with a parameterized type; `import module`; unnamed local variable declarations `int _ = ...;`; enhanced `for`; `switch` arrow rules `->`, comma-separated `case` constants, `case null` / `case null, default`, and Java 25 `switch` type/record/guarded pattern labels; expression-position `switch (...)`; and `@`; standalone `?`, `:`, `->`, `::`, and `...` return `NJP0001`) and `NJS1001` (`super()` or `this(...)` after another statement, a `clone()` override that returns another reference type than `Object`, `transient`/`volatile`/`synchronized`/`strictfp`/`native` members, `getClass()`, `notify()`, and `notifyAll()`, `default`-only `switch` over a reference other than `String`, mixed primitive/reference or boolean/numeric `?:` arms, and the uses of library classes listed in [Library Classes](#library-classes)). A member access or call on `null` (such as `null.toString()`), the `clone()` and `finalize()` of `Object` on a value of another class (protected access), and calls to `wait` and to the inherited `clone()` and `finalize()`, whose checked exceptions cannot be handled yet, return `NJS0001`; `NJC1001` is currently unused (reserved for unsupported backend shapes). Permanent JVMS hard limits return `NJC0001`, and other out-of-subset inputs fail closed with a deterministic `NJL0001`, `NJP0001`, or `NJS0001`.
 
-Java 25 language features beyond the surface above are not yet implemented and are planned in [Roadmap](ROADMAP.md): enhanced `for`, `switch` expressions, exceptions, synchronization, assertions, member classes of the library, generics, annotation syntax and bytecode metadata, lambdas, records, enums, interfaces, sealed hierarchies, pattern matching, unnamed `_`, modules, and finalized Java 25 JEPs.
+Java 25 language features beyond the surface above are not yet implemented and are planned in [Roadmap](ROADMAP.md): enhanced `for`, `switch` expressions, exceptions, synchronization, assertions, generics, annotation syntax and bytecode metadata, lambdas, records, enums, interfaces, sealed hierarchies, pattern matching, unnamed `_`, modules, and finalized Java 25 JEPs.
 
 Permanently excluded from scope: JSR 269 annotation processing (`javax.annotation.processing`, `-processor`) and `--enable-preview` preview features.

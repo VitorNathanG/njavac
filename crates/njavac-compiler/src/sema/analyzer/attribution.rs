@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::fmt;
 
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
-use crate::library::{JAVA_LANG_STRING, LibraryClassId, LibraryError, MethodRecord};
+use crate::library::{ACC_STATIC, JAVA_LANG_STRING, LibraryClassId, LibraryError, MethodRecord};
 use crate::span::Span;
 
 use super::super::constants::{
@@ -283,15 +283,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             .into());
         };
         let from = self.class.scope.unit.package();
-        let field = find_field(
-            self.class.classes,
-            class,
-            id,
-            &name.text,
-            access,
-            from,
-            name.span,
-        )?;
+        let field = find_field(self.class.classes, class, id, &name.text, from, name.span)?;
         if access == FieldAccess::Direct && !field.is_static {
             return Err(Diagnostic::semantic(
                 name.span,
@@ -1570,6 +1562,17 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             _ => classes.library().require(JAVA_LANG_STRING)?,
         };
         let record = classes.library().record(id);
+        let own_entry = record.own_inner_class();
+        if own_entry.is_some_and(|it| it.flags & ACC_STATIC == 0) {
+            return Err(Diagnostic::semantic(
+                name.span,
+                format!(
+                    "`{}` is an inner class, which needs an enclosing instance",
+                    name.text
+                ),
+            )
+            .into());
+        }
         if is_abstract(record) {
             return Err(Diagnostic::semantic(
                 name.span,

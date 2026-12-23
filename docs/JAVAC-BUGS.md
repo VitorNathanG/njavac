@@ -181,7 +181,7 @@ class CapUnbox {
 
 ### Names, Imports, Access Control, Qualifying Types, and JPMS
 
-#### Member Class of `java.lang` Accepted by Its Binary Name (JLS 25 §6.3, §7.3)
+#### Member Class Accepted by Its Binary Name (JLS 25 §6.3, §7.3, §7.5.2)
 
 - OpenJDK JBS: None confirmed.
 - Specification rule: JLS 25 §7.3 imports the `public` top-level classes and interfaces of `java.lang`, and §6.3 gives a member class no scope outside its class. `Thread$State` is the binary name of the member `State` of `Thread` (§13.1), not the simple name of a class in scope.
@@ -196,7 +196,7 @@ class BinaryNameOfMember {
 }
 ```
 
-- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and `java -Xverify:all BinaryNameOfMember` prints `RUNNABLE`.
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and `java -Xverify:all BinaryNameOfMember` prints `RUNNABLE`. It also accepts `A$S` for the member `S` of a class file `p.A` after `import p.*;`.
 - Required `njavac` behavior: reject `Thread$State` with `NJS0001` (`cannot find symbol`).
 - Current `njavac` status: rejects the program as required.
 
@@ -227,7 +227,27 @@ public class U {}
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac -Xlint:all` compiles all three files with exit `0` and zero warnings (mixing single-type and single-static imports or referencing `Inner` is rejected).
 - Required `njavac` behavior: reject duplicate-simple-name single-static-import declarations referencing distinct types with `NJS0001`.
-- Current `njavac` status: refuses the nested classes of the reproducer with `NJP1001`, and the import by name of a member class of the library with `NJS1001`; affects Member Classes of the Library and the nested classes in [Roadmap](ROADMAP.md).
+- Current `njavac` status: refuses the imports if `p1.A` and `p2.B` are class files; the nested classes of the source files return `NJP1001` until nested classes land, see [Roadmap](ROADMAP.md).
+
+#### Type Import on Demand Omits Inherited Member Classes (JLS 25 §7.5.2, §8.2)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: JLS 25 §7.5.2 imports all accessible classes and interfaces of the named class as needed, and the members of a class include those it inherits (§8.2). §7.5.2 also says that a static import on demand of the same class has the effect "as if the static member classes and interfaces of that class or interface (§8.5, §9.5) are imported only once", and the static form gives inherited ones.
+- Minimal reproducer (`InheritedOnDemand.java`):
+
+```java
+import java.util.HashMap.*;
+class InheritedOnDemand {
+    public static void main(String[] args) {
+        SimpleEntry entry = null;
+        System.out.println(entry);
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `1` with `cannot find symbol` for `SimpleEntry`, which `HashMap` inherits from `AbstractMap`. With `import static java.util.HashMap.*;` it exits `0`.
+- Required `njavac` behavior: accept the program and print `null`. A name that an inherited member class and another import on demand give is ambiguous where it is used (`NJS0001`), such as `Double` with `import java.awt.Point.*;`.
+- Current `njavac` status: implemented for library classes.
 
 #### Applicable Method Imported by Name Hides Better Overloads Imported on Demand (JLS 25 §6.4.1, §15.12.1, §15.12.2.5)
 

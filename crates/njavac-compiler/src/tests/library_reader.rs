@@ -871,7 +871,7 @@ fn threads_share_a_library() {
 }
 
 #[test]
-fn access_follows_exports_and_enclosing_classes() {
+fn access_follows_exports_and_flags() {
     let member = |flags: u16, inner_flags: u16, outer: Option<&str>, name: &str| {
         ClassSpec::new(flags, name).inner(inner_flags, name, outer, Some("Member"))
     };
@@ -901,7 +901,6 @@ fn access_follows_exports_and_enclosing_classes() {
             "java/lang/Closed$Public",
         ),
         member(PUBLIC, PUBLIC, None, "java/lang/Open$1Local"),
-        member(PUBLIC, PUBLIC, Some("java/lang/Loop"), "java/lang/Loop"),
     ]);
     for (class, expected) in [
         ("java/lang/Open", true),
@@ -911,12 +910,11 @@ fn access_follows_exports_and_enclosing_classes() {
         ("java/lang/Open$Public", true),
         ("java/lang/Open$Protected", false),
         ("java/lang/Open$Private", false),
-        ("java/lang/Closed$Public", false),
+        ("java/lang/Closed$Public", true),
         ("java/lang/Open$1Local", false),
     ] {
         assert_eq!(library.is_accessible(class, ""), Ok(expected), "{class}");
     }
-    assert!(library.is_accessible("java/lang/Loop", "").is_err());
     assert_eq!(library.has_implicit_import("Open"), Ok(true));
     for name in ["Closed", "Open$Public", "Absent"] {
         assert_eq!(library.has_implicit_import(name), Ok(false), "{name}");

@@ -35,7 +35,7 @@ impl Root {
         path
     }
 
-    fn with(classes: &[ClassSpec]) -> Self {
+    pub(super) fn with(classes: &[ClassSpec]) -> Self {
         let root = Self::new();
         for class in classes {
             root.write(&format!("d/{}.class", class.name), &class.encode());
@@ -59,7 +59,14 @@ impl Drop for Root {
 fn jdk() -> Library {
     let mut classes = standard_classes();
     classes.push(ClassSpec::new(PUBLIC, "request/Other"));
-    classes.push(ClassSpec::new(PUBLIC, "logging/internal/Other"));
+    for name in ["logging/internal/Other", "logging/internal/Other$In"] {
+        classes.push(ClassSpec::new(PUBLIC, name).inner(
+            PUBLIC | STATIC,
+            "logging/internal/Other$In",
+            Some("logging/internal/Other"),
+            Some("In"),
+        ));
+    }
     crate::test_library::library_of_image(&Tables::new(&resources(&classes)).encode())
 }
 

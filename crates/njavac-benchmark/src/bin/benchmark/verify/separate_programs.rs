@@ -7,7 +7,7 @@ use crate::correctness::OwnedTempRoot;
 
 /// Files that only the reference compiler can compile. `p.Leaf` extends a class of another
 /// package, which extends one of its own.
-const HIERARCHY: [(&str, &str); 4] = [
+const HIERARCHY: [(&str, &str); 5] = [
     (
         "p/Base.java",
         r#"package p;
@@ -36,6 +36,25 @@ class Hidden { public int x = 7; public String toString() { return "shown"; } }
     (
         "p/Leaf.java",
         "package p; public class Leaf extends q.Middle {}\n",
+    ),
+    (
+        "p/Nested.java",
+        r#"package p;
+public class Nested extends Holder {
+    public static int Both = 5;
+    public static class Both { public static int k = 6; }
+    static class Near { static final int K = 12; int own = 13; }
+}
+abstract class Holder {
+    public static class Item {
+        public static final int K = 9;
+        public int size = 1;
+        public Item() {}
+        public Item grow() { size += 10; return this; }
+        public static class Deep { public static String name() { return "deep"; } }
+    }
+}
+"#,
     ),
 ];
 
@@ -72,6 +91,8 @@ const USERS: [(&str, &str); 3] = [
         r#"import static r.Counter.half;
 import p.*;
 import r.Counter;
+import static p.Nested.Both;
+import static p.Nested.Item;
 class Main {
     static int kind(int a) {
         switch (a) { case Leaf.SIDES: return 1; case Leaf.SIDES + 1: return 2; default: return 3; }
@@ -87,6 +108,8 @@ class Main {
         Object hidden = leaf.hidden;
         System.out.println(hidden + " " + leaf.NAME + " " + kind(4) + kind(5) + kind(6));
         System.out.println(java.lang.Math.max(1, 2) + " " + p.Inside.all() + " " + r.Near.own());
+        Nested.Item item = new Item().grow();
+        System.out.println(item.size + Item.K + p.Nested.Item.Deep.name() + Both + new Both().k + Nested.Both);
     }
 }
 "#,
@@ -101,7 +124,8 @@ public class Inside {
     public static String all() {
         Base base = new Base();
         return base.near + " " + base.kept + " " + new q.Middle().kept + " " + base.hidden.x
-            + " " + Base.s(1) + " " + Leaf.s(1) + " " + kind(5) + kind(6) + " " + Math.max(1, 2);
+            + " " + Base.s(1) + " " + Leaf.s(1) + " " + kind(5) + kind(6) + " " + Math.max(1, 2)
+            + " " + Nested.Near.K + new Nested.Near().own + new Holder.Item().size;
     }
 }
 "#,
