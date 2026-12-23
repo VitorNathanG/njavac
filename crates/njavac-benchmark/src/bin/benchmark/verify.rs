@@ -1,142 +1,34 @@
 mod boundaries;
+mod class_sets;
 mod observer;
 
 pub(super) use boundaries::verify_boundaries;
 pub(super) use observer::verify_observer;
 
-use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-static TEMP_SERIAL: AtomicUsize = AtomicUsize::new(0);
+use njavac_observe::ClassSet;
 
-struct OwnedTempRoot {
-    path: PathBuf,
+use crate::correctness::LazyObserver;
+
+/// Compile a generated program of one source file with the reference compiler.
+fn compile_reference(
+    observer: &mut LazyObserver<'_>,
+    directory: &Path,
+    name: &str,
+    source: &str,
+) -> Result<ClassSet, String> {
+    let file = write_source(directory, name, source)?;
+    observer
+        .compile(name, &[&file])?
+        .map_err(|diagnostics| format!("{name}: reference compilation refused: {diagnostics}"))
 }
 
-impl OwnedTempRoot {
-    fn new(label: &str) -> Result<Self, String> {
-        let serial = TEMP_SERIAL.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "njavac-verify-{label}-{}-{serial}",
-            std::process::id(),
-        ));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).map_err(|error| {
-            format!(
-                "cannot create temporary directory {}: {error}",
-                path.display()
-            )
-        })?;
-        Ok(Self { path })
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for OwnedTempRoot {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
-fn compile_javac_batch(
-    javac: &str,
-    temp_root: &Path,
-    subdir: &str,
-    sources: &[(&str, &str)],
-) -> Result<BTreeMap<String, Vec<u8>>, String> {
-    if sources.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let case_dir = temp_root.join(subdir);
-    let src_dir = case_dir.join("src");
-    let out_dir = case_dir.join("out");
-    std::fs::create_dir_all(&src_dir).map_err(|error| {
-        format!(
-            "{subdir}: cannot create source directory {}: {error}",
-            src_dir.display()
-        )
-    })?;
-    std::fs::create_dir_all(&out_dir).map_err(|error| {
-        format!(
-            "{subdir}: cannot create output directory {}: {error}",
-            out_dir.display()
-        )
-    })?;
-
-    let mut expected_files = BTreeMap::new();
-    let mut src_files = Vec::with_capacity(sources.len());
-    for &(class_name, source) in sources {
-        if expected_files
-            .insert(OsString::from(format!("{class_name}.class")), class_name)
-            .is_some()
-        {
-            return Err(format!("{subdir}: duplicate class name {class_name}"));
-        }
-        let src_file = src_dir.join(format!("{class_name}.java"));
-        std::fs::write(&src_file, source)
-            .map_err(|error| format!("{subdir}: cannot write {}: {error}", src_file.display()))?;
-        src_files.push(src_file);
-    }
-
-    let output = Command::new(javac)
-        .arg("-d")
-        .arg(&out_dir)
-        .args(&src_files)
-        .output()
-        .map_err(|error| format!("{subdir}: cannot run javac {javac:?}: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "{subdir}: javac failed with status {}; stderr: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim(),
-        ));
-    }
-
-    let entries = std::fs::read_dir(&out_dir)
-        .map_err(|error| format!("{subdir}: cannot read {}: {error}", out_dir.display()))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| format!("{subdir}: cannot inspect {}: {error}", out_dir.display()))?;
-    if entries.len() != expected_files.len() {
-        return Err(format!(
-            "{subdir}: javac emitted {} entries, expected {}",
-            entries.len(),
-            expected_files.len()
-        ));
-    }
-
-    let mut classes = BTreeMap::new();
-    for entry in entries {
-        let file_type = entry.file_type().map_err(|error| {
-            format!(
-                "{subdir}: cannot inspect {}: {error}",
-                entry.path().display()
-            )
-        })?;
-        if !file_type.is_file() {
-            return Err(format!(
-                "{subdir}: emitted entry {} is not a regular file",
-                entry.path().display()
-            ));
-        }
-        let file_name = entry.file_name();
-        let Some(&class_name) = expected_files.get(&file_name) else {
-            return Err(format!(
-                "{subdir}: unexpected emitted entry {}",
-                file_name.to_string_lossy(),
-            ));
-        };
-        let bytes = std::fs::read(entry.path()).map_err(|error| {
-            format!("{subdir}: cannot read {}: {error}", entry.path().display())
-        })?;
-        classes.insert(class_name.to_string(), bytes);
-    }
-    Ok(classes)
+fn write_source(directory: &Path, name: &str, source: &str) -> Result<PathBuf, String> {
+    let file = directory.join(format!("{name}.java"));
+    std::fs::write(&file, source)
+        .map_err(|error| format!("cannot write {}: {error}", file.display()))?;
+    Ok(file)
 }
 
 fn read_slice<'a>(bytes: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8], String> {
@@ -461,138 +353,4 @@ fn parse_main_code_attrs<'a>(
         attrs_count_offset,
         sub_attrs,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use std::os::unix::fs::PermissionsExt;
-    use std::path::{Path, PathBuf};
-
-    use super::{OwnedTempRoot, compile_javac_batch};
-
-    fn fake_javac(dir: &Path, name: &str, body: &str) -> PathBuf {
-        let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        let mut perms = std::fs::metadata(&path).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&path, perms).unwrap();
-        path
-    }
-
-    #[test]
-    fn compile_javac_batch_enforces_exit_status_and_exact_class_set() {
-        let root = OwnedTempRoot::new("javac-batch").unwrap();
-        let scripts = root.path().join("bin");
-        std::fs::create_dir_all(&scripts).unwrap();
-
-        assert!(
-            compile_javac_batch("/nonexistent/javac", root.path(), "batch-empty", &[])
-                .unwrap()
-                .is_empty()
-        );
-
-        let failing = fake_javac(
-            &scripts,
-            "fail-javac",
-            "printf 'a' > \"$2/Probe.class\"; echo sentinel-err >&2; exit 3",
-        );
-        let err = compile_javac_batch(
-            failing.to_str().unwrap(),
-            root.path(),
-            "case-fail",
-            &[("Probe", "public class Probe {}")],
-        )
-        .unwrap_err();
-        assert!(err.contains("case-fail") && err.contains("sentinel-err"));
-
-        let empty = fake_javac(&scripts, "empty-javac", "exit 0");
-        let err = compile_javac_batch(
-            empty.to_str().unwrap(),
-            root.path(),
-            "case-missing",
-            &[("Probe", "public class Probe {}")],
-        )
-        .unwrap_err();
-        assert!(err.contains("emitted 0 entries"));
-
-        let extra = fake_javac(
-            &scripts,
-            "extra-javac",
-            "printf 'a' > \"$2/Probe.class\"; printf 'b' > \"$2/Extra.class\"",
-        );
-        let err = compile_javac_batch(
-            extra.to_str().unwrap(),
-            root.path(),
-            "case-extra",
-            &[("Probe", "public class Probe {}")],
-        )
-        .unwrap_err();
-        assert!(err.contains("emitted 2 entries"));
-
-        let dir_entry = fake_javac(&scripts, "dir-javac", "mkdir -p \"$2/Probe.class\"");
-        let err = compile_javac_batch(
-            dir_entry.to_str().unwrap(),
-            root.path(),
-            "case-dir",
-            &[("Probe", "public class Probe {}")],
-        )
-        .unwrap_err();
-        assert!(err.contains("not a regular file"));
-
-        let multi = fake_javac(
-            &scripts,
-            "multi-javac",
-            "out=$2; shift 2; for f in \"$@\"; do base=$(basename \"$f\" .java); printf \"%s\" \"$base\" > \"$out/$base.class\"; done",
-        );
-        let batch = compile_javac_batch(
-            multi.to_str().unwrap(),
-            root.path(),
-            "batch-ok",
-            &[
-                ("$Probe$0", "public class $Probe$0 {}"),
-                ("Alpha", "public class Alpha {}"),
-                ("Beta", "public class Beta {}"),
-            ],
-        )
-        .unwrap();
-        assert_eq!(batch.len(), 3);
-        assert_eq!(batch["$Probe$0"], b"$Probe$0");
-        assert_eq!(batch["Alpha"], b"Alpha");
-        assert_eq!(batch["Beta"], b"Beta");
-
-        let dup_err = compile_javac_batch(
-            multi.to_str().unwrap(),
-            root.path(),
-            "batch-dup",
-            &[
-                ("Same", "public class Same {}"),
-                ("Same", "public class Same {}"),
-            ],
-        )
-        .unwrap_err();
-        assert!(
-            dup_err.contains("duplicate class name Same"),
-            "got: {dup_err}"
-        );
-
-        let bad_multi = fake_javac(
-            &scripts,
-            "bad-multi-javac",
-            "printf 'a' > \"$2/Alpha.class\"; printf 'b' > \"$2/Wrong.class\"",
-        );
-        let wrong_err = compile_javac_batch(
-            bad_multi.to_str().unwrap(),
-            root.path(),
-            "batch-wrong",
-            &[
-                ("Alpha", "public class Alpha {}"),
-                ("Beta", "public class Beta {}"),
-            ],
-        )
-        .unwrap_err();
-        assert!(
-            wrong_err.contains("unexpected emitted entry Wrong.class"),
-            "got: {wrong_err}"
-        );
-    }
 }

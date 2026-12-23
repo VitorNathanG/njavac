@@ -109,7 +109,6 @@ ifneq ($(strip $(FILE)),)
 	  "$$logs/bin/benchmark" \
 	    --njavac "$$logs/bin/njavac" \
 	    --observer "$$obs_dir" \
-	    --out-dir /tmp/njavac-benchmark \
 	    --no-performance "$$1" \
 	' _ '$(subst ','\'',$(FILE))'
 else ifneq ($(strip $(TEST)),)
@@ -141,7 +140,6 @@ else
 	    --njavac "$$logs/bin/njavac" \
 	    --alloc-helper "$$logs/bin/benchmark_alloc" \
 	    --observer "$$obs_dir" \
-	    --out-dir /tmp/njavac-benchmark \
 	    --verify-all) >"$$logs/verify.log" 2>&1 & p_verify=$$!; \
 	  fail=0; \
 	  if ! wait "$$p_test"; then echo "=== FAIL workspace tests ===" >&2; cat "$$logs/test.log" >&2; fail=1; fi; \

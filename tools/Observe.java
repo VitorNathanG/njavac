@@ -1,18 +1,23 @@
-// Persistent execution observer for pairs of class files.
+// Persistent execution observer for pairs of class sets, and reference compiler.
 //
-// Protocol (big-endian int32 lengths): each request begins with a 1-byte opcode.
-// Opcode 0 (OBSERVE_PAIR) sends framed UTF-8 binary class name, framed reference
-// class bytes, and framed candidate class bytes, and returns two observations
-// (reference then candidate). The candidate must declare the fields and methods of
-// the reference, with the same descriptors and access flags; a static initializer is
-// exempt because reflection cannot observe it. Opcode 1 (OBSERVE_CANDIDATE) sends framed name and
-// framed candidate class bytes, and returns one observation. Candidate classes
-// undergo structural and bytecode verification via java.lang.classfile before
-// loading. An observation is int status, stdout evidence, stderr evidence, and
-// framed UTF-8 detail. Stream evidence is framed bounded prefix, int64 total
-// length, framed SHA-256 digest of the complete stream, and int truncation flag.
+// Protocol (big-endian int32 lengths): each request begins with a 1-byte opcode. A
+// class set is an int count followed by a framed UTF-8 binary name and framed bytes
+// for each class. Opcode 0 (OBSERVE_PAIR) sends the framed entry class name, the
+// reference set, and the candidate set, and returns two observations (reference then
+// candidate). Opcode 1 (OBSERVE_CANDIDATE) sends the entry name and the candidate set,
+// and returns one observation. Opcode 2 (COMPILE) sends an int count and framed source
+// paths, and returns int 1 and a class set, or int 0 and framed UTF-8 diagnostics.
+//
+// The candidate must have the classes of the reference, with the same access flags,
+// supertypes, fields, and methods; a static initializer is exempt because reflection
+// cannot observe it. Candidate classes undergo structural and bytecode verification via
+// java.lang.classfile before loading. An observation is int status, stdout evidence,
+// stderr evidence, and framed UTF-8 detail. Stream evidence is framed bounded prefix,
+// int64 total length, framed SHA-256 digest of the complete stream, and int truncation
+// flag.
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -23,8 +28,10 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PrintStream;
+import java.io.StringWriter;
 import java.lang.classfile.Attribute;
 import java.lang.classfile.ClassFile;
+import java.lang.classfile.ClassHierarchyResolver;
 import java.lang.classfile.ClassModel;
 import java.lang.classfile.CodeElement;
 import java.lang.classfile.FieldModel;
@@ -40,8 +47,10 @@ import java.lang.classfile.instruction.BranchInstruction;
 import java.lang.classfile.instruction.ExceptionCatch;
 import java.lang.classfile.instruction.LookupSwitchInstruction;
 import java.lang.classfile.instruction.TableSwitchInstruction;
+import java.lang.constant.ClassDesc;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -55,10 +64,21 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Function;
+import java.util.stream.Collectors;
+import javax.tools.FileObject;
+import javax.tools.ForwardingJavaFileManager;
+import javax.tools.JavaCompiler;
+import javax.tools.JavaFileObject;
+import javax.tools.SimpleJavaFileObject;
+import javax.tools.StandardJavaFileManager;
+import javax.tools.StandardLocation;
+import javax.tools.ToolProvider;
 
 public final class Observe {
     private static final int OBSERVE_PAIR = 0;
     private static final int OBSERVE_CANDIDATE = 1;
+    private static final int COMPILE = 2;
     private static final int RETURNED = 0;
     private static final int THREW = 1;
     private static final int LOAD_FAILED = 2;
@@ -105,13 +125,13 @@ public final class Observe {
             }
             if (opcode == OBSERVE_PAIR) {
                 String name = readString(in);
-                byte[] referenceBytes = readFrame(in);
-                byte[] candidateBytes = readFrame(in);
+                TreeMap<String, byte[]> referenceSet = readClassSet(in);
+                TreeMap<String, byte[]> candidateSet = readClassSet(in);
 
-                Result reference = runOne(name, referenceBytes, timeoutMs);
+                Result reference = runOne(name, referenceSet, timeoutMs);
                 Result candidate = reference.status == TIMED_OUT
                         ? Result.notRun()
-                        : runCandidate(name, referenceBytes, candidateBytes, timeoutMs);
+                        : runCandidate(name, referenceSet, candidateSet, timeoutMs);
                 reference.writeTo(out);
                 candidate.writeTo(out);
                 out.flush();
@@ -121,15 +141,22 @@ public final class Observe {
                 }
             } else if (opcode == OBSERVE_CANDIDATE) {
                 String name = readString(in);
-                byte[] candidateBytes = readFrame(in);
+                TreeMap<String, byte[]> candidateSet = readClassSet(in);
 
-                Result candidate = runCandidate(name, null, candidateBytes, timeoutMs);
+                Result candidate = runCandidate(name, null, candidateSet, timeoutMs);
                 candidate.writeTo(out);
                 out.flush();
 
                 if (candidate.status == TIMED_OUT) {
                     Runtime.getRuntime().halt(124);
                 }
+            } else if (opcode == COMPILE) {
+                String[] sources = new String[in.readInt()];
+                for (int i = 0; i < sources.length; i++) {
+                    sources[i] = readString(in);
+                }
+                compileReference(sources, out);
+                out.flush();
             } else {
                 throw new IOException("unknown observer request opcode: " + opcode);
             }
@@ -155,13 +182,13 @@ public final class Observe {
         throw new IllegalArgumentException("usage: Observe [--timeout-ms <positive-ms>]");
     }
 
-    /** Check the candidate before running it. {@code referenceBytes} may be null. */
+    /** Check the candidate before running it. {@code reference} may be null. */
     private static Result runCandidate(
-            String name, byte[] referenceBytes, byte[] candidateBytes, long timeoutMs) {
-        String structuralError = validateStructure(candidateBytes);
-        if (structuralError == null && referenceBytes != null) {
-            structuralError = compareMembers(referenceBytes, candidateBytes);
-        }
+            String name,
+            TreeMap<String, byte[]> reference,
+            TreeMap<String, byte[]> candidate,
+            long timeoutMs) {
+        String structuralError = validateSet(name, reference, candidate);
         if (structuralError != null) {
             return new Result(
                     LOAD_FAILED,
@@ -169,15 +196,52 @@ public final class Observe {
                     StreamEvidence.empty(),
                     "structural: " + structuralError);
         }
-        return runOne(name, candidateBytes, timeoutMs);
+        return runOne(name, candidate, timeoutMs);
     }
 
-    private static Result runOne(String name, byte[] classBytes, long timeoutMs) {
+    private static String validateSet(
+            String entry, TreeMap<String, byte[]> reference, TreeMap<String, byte[]> candidate) {
+        if (reference != null) {
+            TreeSet<String> names = new TreeSet<>(reference.keySet());
+            names.addAll(candidate.keySet());
+            for (String name : names) {
+                if (!candidate.containsKey(name)) {
+                    return "missing class " + name;
+                }
+                if (!reference.containsKey(name)) {
+                    return "unexpected class " + name;
+                }
+            }
+        }
+        if (!candidate.containsKey(entry)) {
+            return "missing entry class " + entry;
+        }
+        for (var item : candidate.entrySet()) {
+            String name = item.getKey();
+            byte[] expected = reference == null ? null : reference.get(name);
+            String error = validateStructure(name, name.equals(entry), item.getValue(), expected);
+            if (error != null) {
+                return name + ": " + error;
+            }
+        }
+        // Verifying a class reads the superclasses of the others, so every class
+        // must have the right ones first.
+        for (var item : candidate.entrySet()) {
+            String error = verifyBytecode(item.getValue(), candidate);
+            if (error != null) {
+                return item.getKey() + ": " + error;
+            }
+        }
+        return null;
+    }
+
+    private static Result runOne(
+            String name, TreeMap<String, byte[]> classes, long timeoutMs) {
         SyncBuffer stdout = new SyncBuffer();
         SyncBuffer stderr = new SyncBuffer();
         PrintStream capturedOut = new PrintStream(stdout, true, StandardCharsets.UTF_8);
         PrintStream capturedErr = new PrintStream(stderr, true, StandardCharsets.UTF_8);
-        FutureTask<Outcome> task = new FutureTask<>(() -> invoke(name, classBytes));
+        FutureTask<Outcome> task = new FutureTask<>(() -> invoke(name, classes));
         Thread thread = new Thread(task, "observe-class");
         thread.setDaemon(true);
 
@@ -204,12 +268,17 @@ public final class Observe {
         return new Result(outcome.status, stdout.snapshot(), stderr.snapshot(), outcome.detail);
     }
 
-    private static Outcome invoke(String name, byte[] classBytes) {
+    private static Outcome invoke(String name, TreeMap<String, byte[]> classes) {
         try {
-            ByteClassLoader loader = new ByteClassLoader();
+            SetClassLoader loader = new SetClassLoader(classes);
             Thread.currentThread().setContextClassLoader(loader);
-            Class<?> type = loader.define(name, classBytes);
-            Method main = type.getMethod("main", String[].class);
+            for (String declared : classes.keySet()) {
+                // Listing the methods links the class, and so verifies it, without
+                // initializing it.
+                loader.loadClass(declared).getDeclaredMethods();
+            }
+            Method main = loader.loadClass(name).getMethod("main", String[].class);
+            main.setAccessible(true);
             try {
                 main.invoke(null, (Object) new String[0]);
                 return new Outcome(RETURNED, "");
@@ -224,14 +293,19 @@ public final class Observe {
         }
     }
 
-    private static String validateStructure(byte[] classBytes) {
+    /** Compares the declarations with those of {@code reference} unless it is null. */
+    private static String validateStructure(
+            String name, boolean isEntry, byte[] classBytes, byte[] reference) {
         try {
             String rawError = validateRawClassFraming(classBytes);
             if (rawError != null) {
                 return rawError;
             }
-            ClassFile classFile = ClassFile.of();
-            ClassModel model = classFile.parse(classBytes);
+            ClassModel model = ClassFile.of().parse(classBytes);
+            String declaredName = binaryName(model.thisClass().asSymbol());
+            if (!declaredName.equals(name)) {
+                return "declares class " + declaredName;
+            }
             for (MethodModel method : model.methods()) {
                 int codeAttributes = 0;
                 for (Attribute<?> attr : method.attributes()) {
@@ -248,31 +322,48 @@ public final class Observe {
                     }
                 }
             }
-            String shapeError = validateClassShape(model);
-            if (shapeError != null) {
+            String shapeError = validateClassShape(model, isEntry);
+            if (shapeError != null || reference == null) {
                 return shapeError;
             }
-            List<VerifyError> verifyErrors = classFile.verify(model);
-            if (!verifyErrors.isEmpty()) {
-                return throwableDetail(verifyErrors.getFirst());
-            }
-            return null;
+            return compareDeclarations(reference, classBytes);
         } catch (Throwable t) {
             return throwableDetail(t);
         }
     }
 
-    private static String compareMembers(byte[] referenceBytes, byte[] candidateBytes) {
-        TreeMap<String, Integer> reference = memberFlags(referenceBytes);
-        TreeMap<String, Integer> candidate = memberFlags(candidateBytes);
-        TreeSet<String> members = new TreeSet<>(reference.keySet());
-        members.addAll(candidate.keySet());
-        for (String member : members) {
-            Integer expected = reference.get(member);
-            Integer actual = candidate.get(member);
+    private static String verifyBytecode(byte[] classBytes, TreeMap<String, byte[]> classes) {
+        Function<ClassDesc, InputStream> declared = type -> {
+            byte[] bytes = classes.get(binaryName(type));
+            return bytes == null ? null : new ByteArrayInputStream(bytes);
+        };
+        try {
+            List<VerifyError> errors = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(
+                            ClassHierarchyResolver.ofResourceParsing(declared)
+                                    .orElse(ClassHierarchyResolver.defaultResolver())))
+                    .verify(classBytes);
+            return errors.isEmpty() ? null : throwableDetail(errors.getFirst());
+        } catch (Throwable t) {
+            return throwableDetail(t);
+        }
+    }
+
+    private static String binaryName(ClassDesc type) {
+        String descriptor = type.descriptorString();
+        return descriptor.substring(1, descriptor.length() - 1).replace('/', '.');
+    }
+
+    private static String compareDeclarations(byte[] referenceBytes, byte[] candidateBytes) {
+        TreeMap<String, Integer> reference = declarationFlags(referenceBytes);
+        TreeMap<String, Integer> candidate = declarationFlags(candidateBytes);
+        TreeSet<String> declarations = new TreeSet<>(reference.keySet());
+        declarations.addAll(candidate.keySet());
+        for (String declaration : declarations) {
+            Integer expected = reference.get(declaration);
+            Integer actual = candidate.get(declaration);
             if (!Objects.equals(expected, actual)) {
-                return String.format("member mismatch: %s (expected flags=%s, got flags=%s)",
-                        member, describeFlags(expected), describeFlags(actual));
+                return String.format("declaration mismatch: %s (expected flags=%s, got flags=%s)",
+                        declaration, describeFlags(expected), describeFlags(actual));
             }
         }
         return null;
@@ -282,10 +373,19 @@ public final class Observe {
         return flags == null ? "none" : String.format("0x%04x", flags);
     }
 
-    /** Access flags by kind, name, and descriptor of every member except {@code <clinit>}. */
-    private static TreeMap<String, Integer> memberFlags(byte[] classBytes) {
+    /**
+     * Access flags of the class, with its supertypes, and of every member except
+     * {@code <clinit>}.
+     */
+    private static TreeMap<String, Integer> declarationFlags(byte[] classBytes) {
         ClassModel model = ClassFile.of().parse(classBytes);
         TreeMap<String, Integer> flags = new TreeMap<>();
+        String header = "class extends "
+                + model.superclass().map(type -> type.asInternalName()).orElse("nothing")
+                + model.interfaces().stream()
+                        .map(type -> " implements " + type.asInternalName())
+                        .collect(Collectors.joining());
+        flags.put(header, model.flags().flagsMask());
         for (FieldModel field : model.fields()) {
             flags.put(
                     "field " + field.fieldName().stringValue() + " "
@@ -303,12 +403,10 @@ public final class Observe {
         return flags;
     }
 
-    private static String validateClassShape(ClassModel model) {
+    private static String validateClassShape(ClassModel model, boolean isEntry) {
         int classFlags = model.flags().flagsMask();
-        if ((classFlags & ACC_PUBLIC) == 0
-                || (classFlags & (ACC_INTERFACE | ACC_ABSTRACT)) != 0) {
-            return String.format(
-                    "class must be public and concrete (flags=0x%04x)", classFlags);
+        if ((classFlags & (ACC_INTERFACE | ACC_ABSTRACT)) != 0) {
+            return String.format("class must be concrete (flags=0x%04x)", classFlags);
         }
 
         Set<String> constructors = new HashSet<>();
@@ -321,7 +419,8 @@ public final class Observe {
             int flags = method.flags().flagsMask();
             boolean hasCode = method.code().isPresent();
 
-            if ("main".equals(methodName)
+            if (isEntry
+                    && "main".equals(methodName)
                     && desc.startsWith("([Ljava/lang/String;)")
                     && !"([Ljava/lang/String;)V".equals(desc)) {
                 return "non-void main method descriptor: " + desc;
@@ -339,7 +438,9 @@ public final class Observe {
                             "invalid <init>%s constructor shape (flags=0x%04x, hasCode=%b)",
                             desc, flags, hasCode);
                 }
-            } else if ("main".equals(methodName) && "([Ljava/lang/String;)V".equals(desc)) {
+            } else if (isEntry
+                    && "main".equals(methodName)
+                    && "([Ljava/lang/String;)V".equals(desc)) {
                 mainCount++;
                 if (mainCount > 1) {
                     return "duplicate main([Ljava/lang/String;)V method";
@@ -370,7 +471,7 @@ public final class Observe {
         if (constructors.isEmpty()) {
             return "missing <init> constructor";
         }
-        if (mainCount == 0) {
+        if (isEntry && mainCount == 0) {
             return "missing public static void main(String[]) method";
         }
         return null;
@@ -713,9 +814,10 @@ public final class Observe {
     }
 
     /**
-     * Append {@code method:line} for each frame of the observed class, innermost first. A
-     * {@link VirtualMachineError} gets none: the depth of a stack overflow varies between runs, and
-     * the JVM records traces only for the first few {@link OutOfMemoryError}s of a process.
+     * Append {@code Class.method(file:line)} for each frame of an observed class, innermost
+     * first. A {@link VirtualMachineError} gets none: the depth of a stack overflow varies
+     * between runs, and the JVM records traces only for the first few
+     * {@link OutOfMemoryError}s of a process.
      */
     private static void appendObservedFrames(StringBuilder detail, Throwable t) {
         if (t instanceof VirtualMachineError) {
@@ -724,9 +826,14 @@ public final class Observe {
         for (StackTraceElement frame : t.getStackTrace()) {
             if (OBSERVED_LOADER_NAME.equals(frame.getClassLoaderName())) {
                 detail.append('\n')
+                        .append(frame.getClassName())
+                        .append('.')
                         .append(frame.getMethodName())
+                        .append('(')
+                        .append(frame.getFileName())
                         .append(':')
-                        .append(frame.getLineNumber());
+                        .append(frame.getLineNumber())
+                        .append(')');
             }
         }
     }
@@ -750,12 +857,109 @@ public final class Observe {
         out.write(bytes);
     }
 
-    private static final class ByteClassLoader extends ClassLoader {
-        ByteClassLoader() {
-            super(OBSERVED_LOADER_NAME, ClassLoader.getPlatformClassLoader());
+    private static TreeMap<String, byte[]> readClassSet(DataInputStream in) throws IOException {
+        TreeMap<String, byte[]> classes = new TreeMap<>();
+        int count = in.readInt();
+        for (int i = 0; i < count; i++) {
+            String name = readString(in);
+            if (classes.put(name, readFrame(in)) != null) {
+                throw new IOException("duplicate class in set: " + name);
+            }
+        }
+        return classes;
+    }
+
+    private static void compileReference(String[] sources, DataOutputStream out) throws IOException {
+        StringWriter diagnostics = new StringWriter();
+        TreeMap<String, ByteArrayOutputStream> classes = compile(sources, diagnostics);
+        if (classes == null) {
+            out.writeInt(0);
+            writeFrame(out, diagnostics.toString().getBytes(StandardCharsets.UTF_8));
+            return;
+        }
+        out.writeInt(1);
+        out.writeInt(classes.size());
+        for (var item : classes.entrySet()) {
+            writeFrame(out, item.getKey().getBytes(StandardCharsets.UTF_8));
+            writeFrame(out, item.getValue().toByteArray());
+        }
+    }
+
+    /** Returns null, with the reason in {@code diagnostics}, if the compilation fails. */
+    private static TreeMap<String, ByteArrayOutputStream> compile(
+            String[] sources, StringWriter diagnostics) {
+        JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+        try (MemoryFileManager files =
+                new MemoryFileManager(compiler.getStandardFileManager(null, null, null))) {
+            boolean compiled = compiler.getTask(
+                            diagnostics,
+                            files,
+                            null,
+                            List.of("-proc:none"),
+                            null,
+                            files.sources(sources))
+                    .call();
+            if (compiled) {
+                return files.classes;
+            }
+        } catch (Throwable t) {
+            diagnostics.append(throwableDetail(t));
+        }
+        return null;
+    }
+
+    /** Keeps the emitted classes in memory, and finds no class or source outside the JDK. */
+    private static final class MemoryFileManager
+            extends ForwardingJavaFileManager<StandardJavaFileManager> {
+        private final TreeMap<String, ByteArrayOutputStream> classes = new TreeMap<>();
+
+        MemoryFileManager(StandardJavaFileManager files) {
+            super(files);
         }
 
-        Class<?> define(String name, byte[] bytes) {
+        Iterable<? extends JavaFileObject> sources(String[] sources) {
+            return fileManager.getJavaFileObjects(sources);
+        }
+
+        @Override
+        public Iterable<JavaFileObject> list(
+                Location location, String packageName, Set<JavaFileObject.Kind> kinds, boolean recurse)
+                throws IOException {
+            if (location == StandardLocation.CLASS_PATH) {
+                return List.of();
+            }
+            return super.list(location, packageName, kinds, recurse);
+        }
+
+        @Override
+        public JavaFileObject getJavaFileForOutput(
+                Location location, String className, JavaFileObject.Kind kind, FileObject sibling) {
+            URI uri = URI.create("memory:///" + className.replace('.', '/') + kind.extension);
+            return new SimpleJavaFileObject(uri, kind) {
+                @Override
+                public OutputStream openOutputStream() {
+                    ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                    classes.put(className, bytes);
+                    return bytes;
+                }
+            };
+        }
+    }
+
+    private static final class SetClassLoader extends ClassLoader {
+        private final TreeMap<String, byte[]> classes;
+
+        SetClassLoader(TreeMap<String, byte[]> classes) {
+            super(OBSERVED_LOADER_NAME, ClassLoader.getPlatformClassLoader());
+            this.classes = classes;
+        }
+
+        @Override
+        protected Class<?> findClass(String name) throws ClassNotFoundException {
+            byte[] bytes = classes.get(name);
+            if (bytes == null) {
+                throw new ClassNotFoundException(name);
+            }
             return defineClass(name, bytes, 0, bytes.length);
         }
     }

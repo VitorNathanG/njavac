@@ -1,16 +1,18 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 
 use njavac_observe::Termination;
 
+use super::class_sets::verify_class_sets;
 use super::{
-    OwnedTempRoot, compile_javac_batch, find_main_code, parse_constant_pool, parse_main_code_attrs,
-    read_u16, read_u32, skip, skip_attrs,
+    compile_reference, find_main_code, parse_constant_pool, parse_main_code_attrs, read_u16,
+    read_u32, skip, skip_attrs,
 };
 use crate::Config;
-use crate::correctness::{LazyObserver, run_chunked};
+use crate::correctness::{LazyObserver, OwnedTempRoot, run_chunked};
 
-const SELF_TEST_TIMEOUT_MS: u64 = 1000;
+pub(super) const SELF_TEST_TIMEOUT_MS: u64 = 1000;
 const REF_NAME: &str = "ObserveRef";
 const THROW_NAME: &str = "ObserveThrow";
 const LOOP_NAME: &str = "ObserveLoop";
@@ -43,11 +45,12 @@ enum ObserverTrack {
     DualTimeout,
     PairTimeouts,
     CandAndRetry,
+    ClassSets,
 }
 
-/// Exercise the observer's pair and standalone candidate-only comparison,
-/// structural verification, and lifecycle boundaries with reference-javac
-/// classes, including timeout restart.
+/// Exercise the reference compilation, pair and standalone candidate-only
+/// comparison, structural verification, and lifecycle boundaries of the
+/// observer, including timeout restart.
 pub(crate) fn verify_observer(
     cfg: &Config,
     verbose: bool,
@@ -157,78 +160,61 @@ pub(crate) fn verify_observer(
     let trace_throw_src = trace_lines_source("fail();\n\n", "\nreturn 1 / 0;\n");
     let trace_call_src = trace_lines_source("\nfail();\n", "return 1 / 0;\n");
 
-    let (batch_a, batch_b, batch_c) = std::thread::scope(|scope| {
-        let a = scope.spawn(|| {
-            compile_javac_batch(
-                &cfg.javac,
-                temp.path(),
-                "batch-a",
-                &[
-                    (REF_NAME, ref_src.as_str()),
-                    (THROW_NAME, throw_src.as_str()),
-                    (LOOP_NAME, loop_src.as_str()),
-                    (TRUNC_NAME, trunc_a_src.as_str()),
-                    (STRUCT_NAME, struct_src.as_str()),
-                    (TABLE_NAME, table_src.as_str()),
-                    (LOOKUP_NAME, lookup_src.as_str()),
-                    (MAIN_NON_VOID_NAME, main_non_void_src.as_str()),
-                    (MAIN_MISSING_NAME, main_missing_src.as_str()),
-                    (MAIN_PKG_NAME, main_pkg_src.as_str()),
-                    (MAIN_INST_NAME, main_inst_src.as_str()),
-                    (MAIN_VARARGS_NAME, main_varargs_src.as_str()),
-                    (CLINIT_SHAPE_NAME, clinit_shape_src.as_str()),
-                    (MEMBERS_NAME, members_src.as_str()),
-                    (OVERLOAD_MAIN_NAME, overload_main_src.as_str()),
-                    (DIRECT_EIIE_NAME, direct_eiie_src.as_str()),
-                    (CLINIT_MISMATCH_NAME, clinit_mismatch_a_src.as_str()),
-                    (CLINIT_VS_MAIN_NAME, clinit_vs_main_a_src.as_str()),
-                    (CLINIT_VS_RETURN_NAME, clinit_vs_return_a_src.as_str()),
-                    (CLINIT_SOF_NAME, clinit_sof_src.as_str()),
-                    (CLINIT_LINKAGE_NAME, clinit_linkage_src.as_str()),
-                    (JVM_NPE_NORM_NAME, jvm_npe_a_src.as_str()),
-                    (HEAP_LIMIT_NAME, heap_limit_src.as_str()),
-                    (TRACE_LINES_NAME, trace_src.as_str()),
-                ],
-            )
-        });
-        let b = scope.spawn(|| {
-            compile_javac_batch(
-                &cfg.javac,
-                temp.path(),
-                "batch-b",
-                &[
-                    (REF_NAME, cand_src.as_str()),
-                    (LOOP_NAME, loop_return_src.as_str()),
-                    (TRUNC_NAME, trunc_b_src.as_str()),
-                    (MEMBERS_NAME, members_missing_src.as_str()),
-                    (CLINIT_MISMATCH_NAME, clinit_mismatch_b_src.as_str()),
-                    (CLINIT_VS_MAIN_NAME, clinit_vs_main_b_src.as_str()),
-                    (CLINIT_VS_RETURN_NAME, clinit_vs_return_b_src.as_str()),
-                    (JVM_NPE_NORM_NAME, jvm_npe_b_src.as_str()),
-                    (TRACE_LINES_NAME, trace_throw_src.as_str()),
-                ],
-            )
-        });
-        let c = scope.spawn(|| {
-            compile_javac_batch(
-                &cfg.javac,
-                temp.path(),
-                "batch-c",
-                &[
-                    (JVM_NPE_NORM_NAME, jvm_npe_explicit_src.as_str()),
-                    (TRACE_LINES_NAME, trace_call_src.as_str()),
-                ],
-            )
-        });
-        (
-            a.join().expect("observer batch-a javac thread panicked"),
-            b.join().expect("observer batch-b javac thread panicked"),
-            c.join().expect("observer batch-c javac thread panicked"),
-        )
-    });
-    let batch_a = batch_a?;
-    let batch_b = batch_b?;
-    let batch_c = batch_c?;
+    let mut compiler = LazyObserver::new(java, cfg.observer.as_path());
+    let batch_a = compile_probes(
+        &mut compiler,
+        temp.path(),
+        &[
+            (REF_NAME, &ref_src),
+            (THROW_NAME, &throw_src),
+            (LOOP_NAME, &loop_src),
+            (TRUNC_NAME, &trunc_a_src),
+            (STRUCT_NAME, &struct_src),
+            (TABLE_NAME, &table_src),
+            (LOOKUP_NAME, &lookup_src),
+            (MAIN_NON_VOID_NAME, &main_non_void_src),
+            (MAIN_MISSING_NAME, &main_missing_src),
+            (MAIN_PKG_NAME, &main_pkg_src),
+            (MAIN_INST_NAME, &main_inst_src),
+            (MAIN_VARARGS_NAME, &main_varargs_src),
+            (CLINIT_SHAPE_NAME, &clinit_shape_src),
+            (MEMBERS_NAME, &members_src),
+            (OVERLOAD_MAIN_NAME, &overload_main_src),
+            (DIRECT_EIIE_NAME, &direct_eiie_src),
+            (CLINIT_MISMATCH_NAME, &clinit_mismatch_a_src),
+            (CLINIT_VS_MAIN_NAME, &clinit_vs_main_a_src),
+            (CLINIT_VS_RETURN_NAME, &clinit_vs_return_a_src),
+            (CLINIT_SOF_NAME, &clinit_sof_src),
+            (CLINIT_LINKAGE_NAME, &clinit_linkage_src),
+            (JVM_NPE_NORM_NAME, &jvm_npe_a_src),
+            (HEAP_LIMIT_NAME, &heap_limit_src),
+            (TRACE_LINES_NAME, &trace_src),
+        ],
+    )?;
+    let batch_b = compile_probes(
+        &mut compiler,
+        temp.path(),
+        &[
+            (REF_NAME, &cand_src),
+            (LOOP_NAME, &loop_return_src),
+            (TRUNC_NAME, &trunc_b_src),
+            (MEMBERS_NAME, &members_missing_src),
+            (CLINIT_MISMATCH_NAME, &clinit_mismatch_b_src),
+            (CLINIT_VS_MAIN_NAME, &clinit_vs_main_b_src),
+            (CLINIT_VS_RETURN_NAME, &clinit_vs_return_b_src),
+            (JVM_NPE_NORM_NAME, &jvm_npe_b_src),
+            (TRACE_LINES_NAME, &trace_throw_src),
+        ],
+    )?;
+    let batch_c = compile_probes(
+        &mut compiler,
+        temp.path(),
+        &[
+            (JVM_NPE_NORM_NAME, &jvm_npe_explicit_src),
+            (TRACE_LINES_NAME, &trace_call_src),
+        ],
+    )?;
+    drop(compiler);
 
     let probes = CoreProbes {
         reference: &batch_a[REF_NAME],
@@ -275,6 +261,7 @@ pub(crate) fn verify_observer(
         ObserverTrack::DualTimeout,
         ObserverTrack::PairTimeouts,
         ObserverTrack::CandAndRetry,
+        ObserverTrack::ClassSets,
     ];
     run_chunked(
         max_workers,
@@ -289,7 +276,7 @@ pub(crate) fn verify_observer(
             ObserverTrack::DualTimeout => {
                 let mut observer =
                     LazyObserver::with_timeout(java, observer_path, SELF_TEST_TIMEOUT_MS);
-                let timeout = observer.observe_pair(LOOP_NAME, looping, looping)?;
+                let timeout = observer.observe_class_pair(LOOP_NAME, looping, looping)?;
                 require(
                     timeout.reference.termination == Termination::TimedOut
                         && timeout.candidate.termination == Termination::TimedOut,
@@ -307,7 +294,8 @@ pub(crate) fn verify_observer(
             ObserverTrack::PairTimeouts => {
                 let mut observer =
                     LazyObserver::with_timeout(java, observer_path, SELF_TEST_TIMEOUT_MS);
-                let reference_timeout = observer.observe_pair(LOOP_NAME, looping, loop_return)?;
+                let reference_timeout =
+                    observer.observe_class_pair(LOOP_NAME, looping, loop_return)?;
                 require(
                     reference_timeout.reference.termination == Termination::TimedOut
                         && reference_timeout.candidate.termination == Termination::Returned,
@@ -321,7 +309,8 @@ pub(crate) fn verify_observer(
                 require(!reference_timeout.is_conclusive_match(), || {
                     "reference-timeout probe reported conclusive match".to_string()
                 })?;
-                let candidate_timeout = observer.observe_pair(LOOP_NAME, loop_return, looping)?;
+                let candidate_timeout =
+                    observer.observe_class_pair(LOOP_NAME, loop_return, looping)?;
                 require(
                     candidate_timeout.reference.termination == Termination::Returned
                         && candidate_timeout.candidate.termination == Termination::TimedOut,
@@ -335,7 +324,7 @@ pub(crate) fn verify_observer(
                 require(!candidate_timeout.is_conclusive_match(), || {
                     "candidate-timeout probe reported conclusive match".to_string()
                 })?;
-                let restarted = observer.observe_pair(LOOP_NAME, loop_return, loop_return)?;
+                let restarted = observer.observe_class_pair(LOOP_NAME, loop_return, loop_return)?;
                 require(
                     restarted.reference.termination == Termination::Returned,
                     || {
@@ -358,7 +347,7 @@ pub(crate) fn verify_observer(
             ObserverTrack::CandAndRetry => {
                 let mut observer =
                     LazyObserver::with_timeout(java, observer_path, SELF_TEST_TIMEOUT_MS);
-                let timed_out = observer.observe_candidate(LOOP_NAME, looping)?;
+                let timed_out = observer.observe_class(LOOP_NAME, looping)?;
                 require(timed_out.termination == Termination::TimedOut, || {
                     format!("candidate-timeout: expected TimedOut, got {timed_out:?}")
                 })?;
@@ -368,13 +357,14 @@ pub(crate) fn verify_observer(
                     loop_return,
                     "candidate-post-timeout",
                 )?;
-                let retry_major_68 = observer.observe_pair(LOOP_NAME, looping, &loop_major_68)?;
+                let retry_major_68 =
+                    observer.observe_class_pair(LOOP_NAME, looping, &loop_major_68)?;
                 if retry_major_68.reference.termination != Termination::TimedOut
                     || retry_major_68.candidate.termination != Termination::LoadFailed
                     || !retry_major_68
                         .candidate
                         .detail
-                        .starts_with("structural: expected major version 69, got 68")
+                        .starts_with("structural: ObserveLoop: expected major version 69, got 68")
                 {
                     return Err(format!(
                         "timeout retry failed structural check: ref={:?}, cand={:?}",
@@ -383,14 +373,32 @@ pub(crate) fn verify_observer(
                 }
                 Ok(())
             }
+            ObserverTrack::ClassSets => verify_class_sets(cfg, java, temp.path()),
         },
     )?;
 
-    let summary = "return/difference/load-failure/throw/timeout/restart/digest/truncation/candidate/structural/trace-lines all pass".to_string();
+    let summary = "return/difference/load-failure/throw/timeout/restart/digest/truncation/candidate/structural/trace-lines/class-sets all pass".to_string();
     if verbose {
         println!("verify-observer done: {summary}");
     }
     Ok(summary)
+}
+
+/// Compile programs of one class each, and return the class of each by name.
+fn compile_probes(
+    observer: &mut LazyObserver<'_>,
+    directory: &Path,
+    sources: &[(&str, &str)],
+) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let mut classes = BTreeMap::new();
+    for &(name, source) in sources {
+        let compiled = compile_reference(observer, directory, name, source)?;
+        let bytes = compiled
+            .get(name)
+            .ok_or_else(|| format!("{name}: reference compilation gave no such class"))?;
+        classes.insert(name.to_string(), bytes.to_vec());
+    }
+    Ok(classes)
 }
 
 fn verify_invalid_timeout_rejected(java: &str, observer_path: &Path) -> Result<(), String> {
@@ -469,7 +477,7 @@ fn verify_core_and_structural(
         lookup_base,
         ..
     } = *probes;
-    let same = observer.observe_pair(REF_NAME, reference, reference)?;
+    let same = observer.observe_class_pair(REF_NAME, reference, reference)?;
     require(same.reference.termination == Termination::Returned, || {
         format!("identical probe did not return: {:?}", same.reference)
     })?;
@@ -498,7 +506,7 @@ fn verify_core_and_structural(
         "identical probe stdout unexpectedly truncated".to_string()
     })?;
 
-    let different = observer.observe_pair(REF_NAME, reference, candidate)?;
+    let different = observer.observe_class_pair(REF_NAME, reference, candidate)?;
     require(
         different.reference.termination == Termination::Returned,
         || {
@@ -537,7 +545,7 @@ fn verify_core_and_structural(
         "bad class magic",
     )?;
 
-    let throws = observer.observe_pair(THROW_NAME, throwing, throwing)?;
+    let throws = observer.observe_class_pair(THROW_NAME, throwing, throwing)?;
     require(throws.reference == throws.candidate, || {
         format!(
             "throwing probe disagreed: ref={:?}, cand={:?}",
@@ -560,7 +568,7 @@ fn verify_core_and_structural(
         format!("throwing probe was not a conclusive match: {throws:?}")
     })?;
 
-    let truncated = observer.observe_pair(TRUNC_NAME, truncated_a, truncated_b)?;
+    let truncated = observer.observe_class_pair(TRUNC_NAME, truncated_a, truncated_b)?;
     require(
         truncated.reference.termination == Termination::Returned,
         || {
@@ -618,12 +626,12 @@ fn verify_core_and_structural(
 
     assert_reference_candidate_returned(observer, REF_NAME, reference, "candidate-valid")?;
     let major_68 = mutate_major_version(reference, 68)?;
-    let structural = observer.observe_candidate(REF_NAME, &major_68)?;
+    let structural = observer.observe_class(REF_NAME, &major_68)?;
     require(
         structural.termination == Termination::LoadFailed
             && structural
                 .detail
-                .starts_with("structural: expected major version 69, got 68"),
+                .starts_with("structural: ObserveRef: expected major version 69, got 68"),
         || {
             format!(
                 "candidate-major-68: expected structural major-version failure, got {structural:?}"
@@ -643,7 +651,7 @@ fn assert_candidate_structural_rejection(
     label: &str,
     expected_detail: &str,
 ) -> Result<(), String> {
-    let obs = observer.observe_candidate(name, candidate)?;
+    let obs = observer.observe_class(name, candidate)?;
     if obs.termination != Termination::LoadFailed {
         return Err(format!("{label}: candidate was not rejected: {obs:?}"));
     }
@@ -679,7 +687,7 @@ fn verify_member_probes(
     observer: &mut LazyObserver<'_>,
     probes: &CoreProbes<'_>,
 ) -> Result<(), String> {
-    let same = observer.observe_pair(MEMBERS_NAME, probes.members, probes.members)?;
+    let same = observer.observe_class_pair(MEMBERS_NAME, probes.members, probes.members)?;
     require(
         same.reference.termination == Termination::Returned
             && same.reference.stdout.prefix == b"7\n"
@@ -705,28 +713,28 @@ fn verify_member_probes(
             probes.reference,
             mutate_member_flags(probes.reference, "<init>", "()V", |flags| flags & !0x0001)?,
             "init-non-public",
-            "member mismatch: method <init>()V (expected flags=0x0001, got flags=0x0000)",
+            "declaration mismatch: method <init>()V (expected flags=0x0001, got flags=0x0000)",
         ),
         (
             MEMBERS_NAME,
             probes.members,
             probes.members_missing.to_vec(),
             "method-missing",
-            "member mismatch: method m(I)V (expected flags=0x0000, got flags=none)",
+            "declaration mismatch: method m(I)V (expected flags=0x0000, got flags=none)",
         ),
         (
             MEMBERS_NAME,
             probes.members_missing,
             probes.members.to_vec(),
             "method-extra",
-            "member mismatch: method m(I)V (expected flags=none, got flags=0x0000)",
+            "declaration mismatch: method m(I)V (expected flags=none, got flags=0x0000)",
         ),
         (
             MEMBERS_NAME,
             probes.members,
             mutate_member_flags(probes.members, "f", "I", |flags| flags | 0x0008)?,
             "field-static",
-            "member mismatch: field f I (expected flags=0x0000, got flags=0x0008)",
+            "declaration mismatch: field f I (expected flags=0x0000, got flags=0x0008)",
         ),
         (
             MEMBERS_NAME,
@@ -735,7 +743,7 @@ fn verify_member_probes(
                 header.descriptor = long_type;
             })?,
             "field-type",
-            "member mismatch: field f I (expected flags=0x0000, got flags=none)",
+            "declaration mismatch: field f I (expected flags=0x0000, got flags=none)",
         ),
         (
             MEMBERS_NAME,
@@ -744,21 +752,21 @@ fn verify_member_probes(
                 header.descriptor = no_parameters;
             })?,
             "method-descriptor",
-            "member mismatch: method m()V (expected flags=none, got flags=0x0000)",
+            "declaration mismatch: method m()V (expected flags=none, got flags=0x0000)",
         ),
         (
             MEMBERS_NAME,
             probes.members,
             mutate_member_flags(&final_method, "g", "J", |flags| flags | 0x0001)?,
             "first-of-two-members",
-            "member mismatch: field g J (expected flags=0x0000, got flags=0x0001)",
+            "declaration mismatch: field g J (expected flags=0x0000, got flags=0x0001)",
         ),
         (
             MEMBERS_NAME,
             probes.members,
             final_method,
             "method-final",
-            "member mismatch: method m(I)V (expected flags=0x0000, got flags=0x0010)",
+            "declaration mismatch: method m(I)V (expected flags=0x0000, got flags=0x0010)",
         ),
         (
             MEMBERS_NAME,
@@ -862,7 +870,7 @@ fn verify_class_shape_and_clinit_probes(
         probes.reference,
         &non_public_class,
         "class-non-public",
-        "class must be public and concrete",
+        "declaration mismatch: class extends java/lang/Object (expected flags=0x0021, got flags=0x0020)",
     )?;
 
     let abstract_class = mutate_class_access_flags(probes.reference, |flags| flags | 0x0400)?;
@@ -872,11 +880,11 @@ fn verify_class_shape_and_clinit_probes(
         probes.reference,
         &abstract_class,
         "class-abstract",
-        "class must be public and concrete",
+        "class must be concrete (flags=0x0421)",
     )?;
 
     let clinit_ok =
-        observer.observe_pair(CLINIT_SHAPE_NAME, probes.clinit_shape, probes.clinit_shape)?;
+        observer.observe_class_pair(CLINIT_SHAPE_NAME, probes.clinit_shape, probes.clinit_shape)?;
     require(
         clinit_ok.reference.termination == Termination::Returned
             && clinit_ok.reference.stdout.prefix == b"1\n"
@@ -896,7 +904,7 @@ fn verify_class_shape_and_clinit_probes(
         "invalid <clinit> method shape",
     )?;
 
-    let overload_ok = observer.observe_pair(
+    let overload_ok = observer.observe_class_pair(
         OVERLOAD_MAIN_NAME,
         probes.overload_main,
         probes.overload_main,
@@ -908,72 +916,78 @@ fn verify_class_shape_and_clinit_probes(
         || format!("overloaded final main probe failed: {overload_ok:?}"),
     )?;
 
-    let clinit_div_detail = "java.lang.ExceptionInInitializerError: java.lang.ArithmeticException: / by zero\n<clinit>:1";
-    let div_pair = observer.observe_pair(
+    let clinit_div_detail = |class: &str| {
+        format!(
+            "java.lang.ExceptionInInitializerError: java.lang.ArithmeticException: / by zero\n{class}.<clinit>({class}.java:1)"
+        )
+    };
+    let div_pair = observer.observe_class_pair(
         CLINIT_MISMATCH_NAME,
         probes.clinit_mismatch_a,
         probes.clinit_mismatch_a,
     )?;
     require(
         div_pair.reference.termination == Termination::Threw
-            && div_pair.reference.detail == clinit_div_detail
+            && div_pair.reference.detail == clinit_div_detail(CLINIT_MISMATCH_NAME)
             && div_pair.is_conclusive_match(),
         || format!("clinit ArithmeticException match failed: {div_pair:?}"),
     )?;
 
     let eiie_pair =
-        observer.observe_pair(DIRECT_EIIE_NAME, probes.direct_eiie, probes.direct_eiie)?;
+        observer.observe_class_pair(DIRECT_EIIE_NAME, probes.direct_eiie, probes.direct_eiie)?;
     require(
         eiie_pair.reference.termination == Termination::Threw
             && eiie_pair.reference.detail
-                == "java.lang.ExceptionInInitializerError: direct\nmain:1"
+                == "java.lang.ExceptionInInitializerError: direct\nObserveDirectEiie.main(ObserveDirectEiie.java:1)"
             && eiie_pair.is_conclusive_match(),
         || format!("direct ExceptionInInitializerError probe failed: {eiie_pair:?}"),
     )?;
 
-    let mismatch_pair = observer.observe_pair(
+    let mismatch_pair = observer.observe_class_pair(
         CLINIT_MISMATCH_NAME,
         probes.clinit_mismatch_a,
         probes.clinit_mismatch_b,
     )?;
     require(
         mismatch_pair.reference.termination == Termination::Threw
-            && mismatch_pair.reference.detail == clinit_div_detail
+            && mismatch_pair.reference.detail == clinit_div_detail(CLINIT_MISMATCH_NAME)
             && mismatch_pair.candidate.termination == Termination::Threw
             && mismatch_pair.candidate.detail
-                == "java.lang.ExceptionInInitializerError: java.lang.NullPointerException: probe\n<clinit>:1"
+                == "java.lang.ExceptionInInitializerError: java.lang.NullPointerException: probe\nObserveClinitMismatch.<clinit>(ObserveClinitMismatch.java:1)"
             && !mismatch_pair.is_conclusive_match(),
         || format!("clinit cause mismatch probe failed: {mismatch_pair:?}"),
     )?;
 
-    let vs_main_pair = observer.observe_pair(
+    let vs_main_pair = observer.observe_class_pair(
         CLINIT_VS_MAIN_NAME,
         probes.clinit_vs_main_a,
         probes.clinit_vs_main_b,
     )?;
     require(
         vs_main_pair.reference.termination == Termination::Threw
-            && vs_main_pair.reference.detail == clinit_div_detail
+            && vs_main_pair.reference.detail == clinit_div_detail(CLINIT_VS_MAIN_NAME)
             && vs_main_pair.candidate.termination == Termination::Threw
-            && vs_main_pair.candidate.detail == "java.lang.ArithmeticException: / by zero\nmain:1"
+            && vs_main_pair.candidate.detail
+                == "java.lang.ArithmeticException: / by zero\nObserveClinitVsMain.main(ObserveClinitVsMain.java:1)"
             && !vs_main_pair.is_conclusive_match(),
         || format!("clinit vs main ArithmeticException probe failed: {vs_main_pair:?}"),
     )?;
 
-    let vs_return_pair = observer.observe_pair(
+    let vs_return_pair = observer.observe_class_pair(
         CLINIT_VS_RETURN_NAME,
         probes.clinit_vs_return_a,
         probes.clinit_vs_return_b,
     )?;
     require(
         vs_return_pair.reference.termination == Termination::Threw
-            && vs_return_pair.reference.detail == clinit_div_detail
+            && vs_return_pair.reference.detail == clinit_div_detail(CLINIT_VS_RETURN_NAME)
             && vs_return_pair.candidate.termination == Termination::Returned
             && !vs_return_pair.is_conclusive_match(),
         || format!("clinit throw vs return probe failed: {vs_return_pair:?}"),
     )?;
 
-    let sof_pair = observer.observe_pair(CLINIT_SOF_NAME, probes.clinit_sof, probes.clinit_sof)?;
+    let sof_pair =
+        observer.observe_class_pair(CLINIT_SOF_NAME, probes.clinit_sof, probes.clinit_sof)?;
     require(
         sof_pair.reference.termination == Termination::Threw
             && sof_pair.reference.detail == "java.lang.StackOverflowError"
@@ -981,31 +995,40 @@ fn verify_class_shape_and_clinit_probes(
         || format!("clinit StackOverflowError probe failed: {sof_pair:?}"),
     )?;
 
-    let linkage = observer.observe_candidate(CLINIT_LINKAGE_NAME, probes.clinit_linkage)?;
+    let linkage = observer.observe_class(CLINIT_LINKAGE_NAME, probes.clinit_linkage)?;
     require(
         linkage.termination == Termination::LoadFailed
-            && linkage.detail == "java.lang.NoClassDefFoundError: missing\n<clinit>:1",
+            && linkage.detail
+                == "java.lang.NoClassDefFoundError: missing\nObserveClinitLinkage.<clinit>(ObserveClinitLinkage.java:1)",
         || format!("clinit NoClassDefFoundError should remain LoadFailed, got {linkage:?}"),
     )?;
 
     // With `-XX:-ShowCodeDetailsInExceptionMessages`, JVM-generated NPEs
     // normalize to `java.lang.NullPointerException` regardless of slot/opcode
     // while explicit NPE messages remain distinct.
-    let npe_norm = observer.observe_pair(JVM_NPE_NORM_NAME, probes.jvm_npe_a, probes.jvm_npe_b)?;
+    let npe_norm =
+        observer.observe_class_pair(JVM_NPE_NORM_NAME, probes.jvm_npe_a, probes.jvm_npe_b)?;
     require(
         npe_norm.reference.termination == Termination::Threw
-            && npe_norm.reference.detail == "java.lang.NullPointerException\nmain:1"
-            && npe_norm.candidate.detail == "java.lang.NullPointerException\nmain:1"
+            && npe_norm.reference.detail
+                == "java.lang.NullPointerException\nObserveJvmNpeNorm.main(ObserveJvmNpeNorm.java:1)"
+            && npe_norm.candidate.detail
+                == "java.lang.NullPointerException\nObserveJvmNpeNorm.main(ObserveJvmNpeNorm.java:1)"
             && npe_norm.is_conclusive_match(),
         || format!("JVM NPE normalization match failed: {npe_norm:?}"),
     )?;
-    let npe_explicit =
-        observer.observe_pair(JVM_NPE_NORM_NAME, probes.jvm_npe_a, probes.jvm_npe_explicit)?;
+    let npe_explicit = observer.observe_class_pair(
+        JVM_NPE_NORM_NAME,
+        probes.jvm_npe_a,
+        probes.jvm_npe_explicit,
+    )?;
     require(
         npe_explicit.reference.termination == Termination::Threw
-            && npe_explicit.reference.detail == "java.lang.NullPointerException\nmain:1"
+            && npe_explicit.reference.detail
+                == "java.lang.NullPointerException\nObserveJvmNpeNorm.main(ObserveJvmNpeNorm.java:1)"
             && npe_explicit.candidate.termination == Termination::Threw
-            && npe_explicit.candidate.detail == "java.lang.NullPointerException: probe\nmain:1"
+            && npe_explicit.candidate.detail
+                == "java.lang.NullPointerException: probe\nObserveJvmNpeNorm.main(ObserveJvmNpeNorm.java:1)"
             && !npe_explicit.is_conclusive_match(),
         || format!("JVM NPE vs explicit message mismatch failed: {npe_explicit:?}"),
     )
@@ -1017,10 +1040,11 @@ fn verify_trace_line_probes(
     observer: &mut LazyObserver<'_>,
     probes: &CoreProbes<'_>,
 ) -> Result<(), String> {
-    let same = observer.observe_pair(TRACE_LINES_NAME, probes.trace, probes.trace)?;
+    let same = observer.observe_class_pair(TRACE_LINES_NAME, probes.trace, probes.trace)?;
     require(
         same.reference.termination == Termination::Threw
-            && same.reference.detail == "java.lang.ArithmeticException: / by zero\nfail:7\nmain:3"
+            && same.reference.detail
+                == "java.lang.ArithmeticException: / by zero\nObserve.fail(Observe.java:7)\nObserve.main(Observe.java:3)"
             && same.is_conclusive_match(),
         || format!("trace line match failed: {same:?}"),
     )?;
@@ -1028,15 +1052,15 @@ fn verify_trace_line_probes(
         (
             "throwing line",
             probes.trace_throw_moved,
-            "java.lang.ArithmeticException: / by zero\nfail:8\nmain:3",
+            "java.lang.ArithmeticException: / by zero\nObserve.fail(Observe.java:8)\nObserve.main(Observe.java:3)",
         ),
         (
             "calling line",
             probes.trace_call_moved,
-            "java.lang.ArithmeticException: / by zero\nfail:7\nmain:4",
+            "java.lang.ArithmeticException: / by zero\nObserve.fail(Observe.java:7)\nObserve.main(Observe.java:4)",
         ),
     ] {
-        let pair = observer.observe_pair(TRACE_LINES_NAME, probes.trace, moved)?;
+        let pair = observer.observe_class_pair(TRACE_LINES_NAME, probes.trace, moved)?;
         require(
             pair.candidate.termination == Termination::Threw
                 && pair.candidate.detail == detail
@@ -1046,7 +1070,7 @@ fn verify_trace_line_probes(
     }
 
     for _ in 0..5 {
-        let heap = observer.observe_candidate(HEAP_LIMIT_NAME, probes.heap_limit)?;
+        let heap = observer.observe_class(HEAP_LIMIT_NAME, probes.heap_limit)?;
         require(
             heap.termination == Termination::Threw
                 && heap.detail
@@ -1063,7 +1087,7 @@ fn assert_reference_candidate_returned(
     reference: &[u8],
     label: &str,
 ) -> Result<(), String> {
-    let obs = observer.observe_candidate(name, reference)?;
+    let obs = observer.observe_class(name, reference)?;
     require(obs.termination == Termination::Returned, || {
         format!("{label}: expected Returned, got {obs:?}")
     })?;
@@ -1095,7 +1119,7 @@ fn verify_structural_mutations(
     table_base: &[u8],
     lookup_base: &[u8],
 ) -> Result<(), String> {
-    let baseline = observer.observe_pair(STRUCT_NAME, base, base)?;
+    let baseline = observer.observe_class_pair(STRUCT_NAME, base, base)?;
     require(baseline.is_conclusive_match(), || {
         format!("structural mutation baseline failed: {baseline:?}")
     })?;
@@ -1226,7 +1250,7 @@ fn verify_switch_structural_mutations(
     // Valid tableswitch ending at Integer.MAX_VALUE: must pass without hitting
     // JDK 25's BoundTableSwitchInstruction.cases() int overflow, while failing
     // closed on corrupted padding or mid-instruction jump offsets.
-    let table_ok = observer.observe_pair(TABLE_NAME, table_base, table_base)?;
+    let table_ok = observer.observe_class_pair(TABLE_NAME, table_base, table_base)?;
     require(table_ok.is_conclusive_match(), || {
         format!("max-int tableswitch baseline failed: {table_ok:?}")
     })?;
@@ -1286,7 +1310,7 @@ fn verify_switch_structural_mutations(
         )?;
     }
 
-    let lookup_ok = observer.observe_pair(LOOKUP_NAME, lookup_base, lookup_base)?;
+    let lookup_ok = observer.observe_class_pair(LOOKUP_NAME, lookup_base, lookup_base)?;
     require(lookup_ok.is_conclusive_match(), || {
         format!("lookupswitch baseline failed: {lookup_ok:?}")
     })?;
@@ -1375,7 +1399,7 @@ fn verify_switch_structural_mutations(
     Ok(())
 }
 
-fn require(condition: bool, detail: impl FnOnce() -> String) -> Result<(), String> {
+pub(super) fn require(condition: bool, detail: impl FnOnce() -> String) -> Result<(), String> {
     if condition { Ok(()) } else { Err(detail()) }
 }
 
@@ -1387,7 +1411,7 @@ fn assert_structural_rejection(
     label: &str,
     expected_detail: &str,
 ) -> Result<(), String> {
-    let pair = observer.observe_pair(name, reference, candidate)?;
+    let pair = observer.observe_class_pair(name, reference, candidate)?;
     if pair.reference.termination != Termination::Returned {
         return Err(format!("{label}: reference failed: {:?}", pair.reference));
     }
@@ -1415,7 +1439,7 @@ fn probe_source(name: &str, body: &str) -> String {
     format!("public class {name} {{ public static void main(String[] args) {{ {body} }} }}")
 }
 
-struct ClassLayout {
+pub(super) struct ClassLayout {
     cp_end: usize,
     lnt_name_index: u16,
     code_attr_len_offset: usize,
@@ -1430,7 +1454,7 @@ struct ClassLayout {
 }
 
 impl ClassLayout {
-    fn parse(bytes: &[u8]) -> Result<Self, String> {
+    pub(super) fn parse(bytes: &[u8]) -> Result<Self, String> {
         let main = find_main_code(bytes)?;
         let lnt_name_index = main
             .utf8s
@@ -1537,7 +1561,7 @@ fn write_u32(bytes: &mut [u8], offset: usize, value: u32) -> Result<(), String> 
     Ok(())
 }
 
-fn mutate_major_version(base: &[u8], major: u16) -> Result<Vec<u8>, String> {
+pub(super) fn mutate_major_version(base: &[u8], major: u16) -> Result<Vec<u8>, String> {
     let mut out = base.to_vec();
     write_u16(&mut out, 6, major)?;
     Ok(out)
@@ -1555,14 +1579,14 @@ fn mutate_class_access_flags(
 }
 
 /// The fixed-size start of a `field_info` or `method_info` structure.
-struct MemberHeader {
+pub(super) struct MemberHeader {
     flags: u16,
-    name: u16,
-    descriptor: u16,
+    pub(super) name: u16,
+    pub(super) descriptor: u16,
 }
 
 /// Change the header of the field or method with this name and descriptor.
-fn mutate_member(
+pub(super) fn mutate_member(
     base: &[u8],
     name: &str,
     descriptor: &str,
@@ -1599,7 +1623,7 @@ fn mutate_member(
     Err(format!("classfile missing member {name} {descriptor}"))
 }
 
-fn mutate_member_flags(
+pub(super) fn mutate_member_flags(
     base: &[u8],
     name: &str,
     descriptor: &str,
@@ -1610,7 +1634,7 @@ fn mutate_member_flags(
     })
 }
 
-fn utf8_index(base: &[u8], text: &str) -> Result<u16, String> {
+pub(super) fn utf8_index(base: &[u8], text: &str) -> Result<u16, String> {
     parse_constant_pool(base)?
         .utf8s
         .iter()
@@ -1634,7 +1658,7 @@ fn mutate_missing_phantom_long(base: &[u8], layout: &ClassLayout) -> Result<Vec<
     Ok(out)
 }
 
-fn mutate_first_line_start_pc(
+pub(super) fn mutate_first_line_start_pc(
     base: &[u8],
     layout: &ClassLayout,
     start_pc: u16,

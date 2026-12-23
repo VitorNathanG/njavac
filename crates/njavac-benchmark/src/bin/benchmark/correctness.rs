@@ -1,13 +1,55 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use njavac_observe::{Observation, ObservationPair, ObserveWorker, OutputEvidence, Termination};
+use njavac_observe::{
+    ClassSet, Observation, ObservationPair, ObserveWorker, OutputEvidence, Termination,
+};
 
 use super::Config;
 use super::resource::format_command;
 
 const PREVIEW_LIMIT: usize = 200;
+
+static TEMP_SERIAL: AtomicUsize = AtomicUsize::new(0);
+
+/// A new temporary directory, deleted with its content when dropped.
+pub(super) struct OwnedTempRoot {
+    path: PathBuf,
+}
+
+impl OwnedTempRoot {
+    pub(super) fn new(label: &str) -> Result<Self, String> {
+        loop {
+            let serial = TEMP_SERIAL.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "njavac-verify-{label}-{}-{serial}",
+                std::process::id(),
+            ));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => {
+                    return Err(format!(
+                        "cannot create temporary directory {}: {error}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for OwnedTempRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
 
 pub(super) fn worker_budget(max_workers: usize, items: usize) -> usize {
     let cpus = std::thread::available_parallelism()
@@ -117,37 +159,72 @@ impl<'a> LazyObserver<'a> {
         }
     }
 
-    fn worker_mut(&mut self) -> Result<&mut ObserveWorker, String> {
+    fn worker_mut(&mut self, name: &str) -> Result<&mut ObserveWorker, String> {
         if self.worker.is_none() {
             let worker = match self.timeout_ms {
                 Some(ms) => ObserveWorker::spawn_with_timeout(self.java, self.observer_path, ms),
                 None => ObserveWorker::spawn(self.java, self.observer_path),
             }
-            .map_err(|error| format!("cannot start behavior observer: {error}"))?;
+            .map_err(|error| format!("cannot start behavior observer for {name}: {error}"))?;
             self.worker = Some(worker);
         }
         Ok(self.worker.as_mut().expect("observer initialized"))
     }
 
+    /// Compile `sources` together with the reference compiler. The inner error holds the
+    /// diagnostics of a refused compilation.
+    pub(super) fn compile(
+        &mut self,
+        name: &str,
+        sources: &[&Path],
+    ) -> Result<Result<ClassSet, String>, String> {
+        self.worker_mut(name)?
+            .compile(sources)
+            .map_err(|error| format!("reference compiler failed for {name}: {error}"))
+    }
+
     pub(super) fn observe_pair(
+        &mut self,
+        entry: &str,
+        reference: &ClassSet,
+        candidate: &ClassSet,
+    ) -> Result<ObservationPair, String> {
+        self.worker_mut(entry)?
+            .observe_pair(entry, reference, candidate)
+            .map_err(|error| format!("behavior observer failed for {entry}: {error}"))
+    }
+
+    pub(super) fn observe_candidate(
+        &mut self,
+        entry: &str,
+        candidate: &ClassSet,
+    ) -> Result<Observation, String> {
+        self.worker_mut(entry)?
+            .observe_candidate(entry, candidate)
+            .map_err(|error| format!("behavior observer failed for {entry}: {error}"))
+    }
+
+    /// Observe a pair of programs of one class each.
+    pub(super) fn observe_class_pair(
         &mut self,
         name: &str,
         reference: &[u8],
         candidate: &[u8],
     ) -> Result<ObservationPair, String> {
-        self.worker_mut()?
-            .observe_pair(name, reference, candidate)
-            .map_err(|error| format!("behavior observer failed for {name}: {error}"))
+        self.observe_pair(
+            name,
+            &ClassSet::from_iter([(name, reference)]),
+            &ClassSet::from_iter([(name, candidate)]),
+        )
     }
 
-    pub(super) fn observe_candidate(
+    /// Observe a candidate program of one class.
+    pub(super) fn observe_class(
         &mut self,
         name: &str,
         candidate: &[u8],
     ) -> Result<Observation, String> {
-        self.worker_mut()?
-            .observe_candidate(name, candidate)
-            .map_err(|error| format!("behavior observer failed for {name}: {error}"))
+        self.observe_candidate(name, &ClassSet::from_iter([(name, candidate)]))
     }
 }
 
@@ -169,9 +246,6 @@ pub(super) fn remove_if_exists(path: &Path) -> Result<(), String> {
 pub(super) fn correctness(
     cfg: &Config,
     fixtures: &[PathBuf],
-    javac_dir: &Path,
-    njavac_dir: &Path,
-    repeat_dir: &Path,
     verbose: bool,
     max_workers: usize,
 ) -> Result<String, String> {
@@ -181,177 +255,39 @@ pub(super) fn correctness(
             fixtures.len()
         );
     }
-    std::fs::create_dir_all(repeat_dir).map_err(|error| {
-        format!(
-            "cannot create repeat output directory {}: {error}",
-            repeat_dir.display()
-        )
-    })?;
-    clear_outputs(fixtures, &[javac_dir, njavac_dir, repeat_dir])?;
-    let (javac_res, (njavac_res, repeat_res)) = std::thread::scope(|scope| {
-        let jh = scope.spawn(|| {
-            compile_all(
-                &cfg.javac,
-                javac_dir,
-                fixtures,
-                "javac correctness preflight",
-            )
-        });
-        let nh = scope.spawn(|| {
-            let first = compile_all(
-                &cfg.njavac,
-                njavac_dir,
-                fixtures,
-                "njavac correctness preflight",
-            );
-            let second = if first.is_ok() {
-                compile_all(
-                    &cfg.njavac,
-                    repeat_dir,
-                    fixtures,
-                    "njavac determinism preflight",
-                )
-            } else {
-                Ok(())
-            };
-            (first, second)
-        });
-        (
-            jh.join().expect("javac correctness thread panicked"),
-            nh.join().expect("njavac correctness thread panicked"),
-        )
-    });
-    javac_res?;
-    njavac_res?;
-    repeat_res?;
-
     let java = cfg
         .java
         .as_deref()
         .ok_or_else(|| "reference JVM path was not resolved".to_string())?;
-
-    struct PreparedFixture {
-        base: String,
-        reference_file: PathBuf,
-        candidate_file: PathBuf,
-        repeat_file: PathBuf,
-        reference: Vec<u8>,
-        candidate: Vec<u8>,
-        repeat_len: usize,
-        diff_offset: Option<usize>,
-    }
-
-    let mut prepared = Vec::with_capacity(fixtures.len());
-    for fixture in fixtures {
-        let base = class_name(fixture)?.to_string();
-        let reference_file = javac_dir.join(format!("{base}.class"));
-        let candidate_file = njavac_dir.join(format!("{base}.class"));
-        let repeat_file = repeat_dir.join(format!("{base}.class"));
-        let reference = std::fs::read(&reference_file).map_err(|error| {
-            format!(
-                "reference output missing at {}: {error}",
-                reference_file.display()
-            )
-        })?;
-        let candidate = std::fs::read(&candidate_file).map_err(|error| {
-            format!(
-                "njavac output missing at {}: {error}",
-                candidate_file.display()
-            )
-        })?;
-        let repeat = std::fs::read(&repeat_file).map_err(|error| {
-            format!(
-                "repeated njavac output missing at {}: {error}",
-                repeat_file.display()
-            )
-        })?;
-        let diff_offset = first_byte_diff(&candidate, &repeat);
-        prepared.push(PreparedFixture {
-            base,
-            reference_file,
-            candidate_file,
-            repeat_file,
-            reference,
-            candidate,
-            repeat_len: repeat.len(),
-            diff_offset,
-        });
-    }
-
-    let to_observe: Vec<usize> = prepared
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, item)| item.diff_offset.is_none().then_some(idx))
-        .collect();
-    let observed = run_chunked(
+    let temp = OwnedTempRoot::new("correctness")?;
+    let outcomes = run_chunked(
         max_workers,
-        &to_observe,
+        fixtures,
         || LazyObserver::new(java, cfg.observer.as_path()),
-        |observer, &idx| {
-            let item = &prepared[idx];
-            observer
-                .observe_pair(&item.base, &item.reference, &item.candidate)
-                .map(|pair| behavior_problem(&pair))
-        },
+        |observer, fixture| check_fixture(&cfg.njavac, temp.path(), observer, fixture),
     )?;
-    let mut observed_iter = observed.into_iter();
 
-    enum LiveFailure {
-        Determinism {
-            base: String,
-            first_file: PathBuf,
-            repeat_file: PathBuf,
-            first_len: usize,
-            repeat_len: usize,
-            first_diff_offset: usize,
-        },
-        Behavior {
-            base: String,
-            reference_file: PathBuf,
-            candidate_file: PathBuf,
-            detail: String,
-        },
-    }
-
-    let mut failures = Vec::new();
-    for item in prepared {
-        if let Some(first_diff_offset) = item.diff_offset {
-            if verbose {
-                println!("  FAIL  {}  (non-deterministic njavac output)", item.base);
+    let mut failures = 0;
+    let mut first_failure = None;
+    for (fixture, outcome) in fixtures.iter().zip(outcomes) {
+        let base = class_name(fixture)?;
+        match outcome {
+            Ok(size) => {
+                if verbose {
+                    println!("  PASS  {base}  ({size} bytes; verifier and behavior match)");
+                }
             }
-            failures.push(LiveFailure::Determinism {
-                base: item.base,
-                first_file: item.candidate_file,
-                repeat_file: item.repeat_file,
-                first_len: item.candidate.len(),
-                repeat_len: item.repeat_len,
-                first_diff_offset,
-            });
-            continue;
-        }
-        let problem = observed_iter
-            .next()
-            .expect("observed count matches deterministic fixtures");
-        if let Some(detail) = problem {
-            if verbose {
-                println!("  FAIL  {}  ({detail})", item.base);
+            Err(detail) => {
+                if verbose {
+                    println!("  FAIL  {base}  ({detail})");
+                }
+                failures += 1;
+                first_failure.get_or_insert_with(|| format!("{base}: {detail}"));
             }
-            failures.push(LiveFailure::Behavior {
-                base: item.base,
-                reference_file: item.reference_file,
-                candidate_file: item.candidate_file,
-                detail,
-            });
-        } else if verbose {
-            println!(
-                "  PASS  {}  ({} bytes; verifier and behavior match)",
-                item.base,
-                item.candidate.len()
-            );
         }
     }
 
-    if failures.is_empty() {
+    let Some(first_failure) = first_failure else {
         let summary = format!(
             "all {} fixtures deterministic and behaviorally equivalent",
             fixtures.len()
@@ -360,57 +296,122 @@ pub(super) fn correctness(
             println!("  -> {summary}\n");
         }
         return Ok(summary);
-    }
-
-    let first_base = match &failures[0] {
-        LiveFailure::Determinism { base, .. } | LiveFailure::Behavior { base, .. } => base,
     };
-    let mut report = format!(
-        "{}/{} failed. First failure: {first_base}\n",
-        failures.len(),
-        fixtures.len(),
-    );
-    match &failures[0] {
-        LiveFailure::Determinism {
-            base,
-            first_file,
-            repeat_file,
-            first_len,
-            repeat_len,
-            first_diff_offset,
-        } => {
-            report.push_str(&format!(
-                "njavac output for {base} changed between identical compilations (first diff at byte {first_diff_offset}; lengths {first_len} vs {repeat_len})\n  first:  {}\n  repeat: {}",
-                first_file.display(),
-                repeat_file.display()
-            ));
-        }
-        LiveFailure::Behavior {
-            reference_file,
-            candidate_file,
-            detail,
-            ..
-        } => {
-            report.push_str(&format!(
-                "{detail}\n  reference: {}\n  candidate: {}",
-                reference_file.display(),
-                candidate_file.display()
-            ));
-        }
-    }
-    if verbose {
-        println!("\n{report}");
-        return Err(format!(
-            "{}/{} fixtures failed behavioral correctness",
-            failures.len(),
-            fixtures.len()
-        ));
-    }
     Err(format!(
-        "{}/{} fixtures failed behavioral correctness\n{report}",
-        failures.len(),
+        "{failures}/{} fixtures failed correctness. First failure: {first_failure}",
         fixtures.len()
     ))
+}
+
+/// Compile and observe one fixture. The inner result is the size of the
+/// candidate classes, or the first failure of this fixture. The outer error is
+/// a broken observer.
+fn check_fixture(
+    njavac: &str,
+    temp_root: &Path,
+    observer: &mut LazyObserver<'_>,
+    fixture: &Path,
+) -> Result<Result<usize, String>, String> {
+    let base = class_name(fixture)?;
+    let candidate = match compile_candidate(njavac, temp_root, fixture, base) {
+        Ok(candidate) => candidate,
+        Err(detail) => return Ok(Err(detail)),
+    };
+    let reference = match observer.compile(base, &[fixture])? {
+        Ok(reference) => reference,
+        Err(diagnostics) => {
+            return Ok(Err(format!(
+                "reference compilation refused: {}",
+                diagnostics.trim()
+            )));
+        }
+    };
+    if let Some(difference) = reference.name_difference(&candidate) {
+        return Ok(Err(format!("class set differs: {difference}")));
+    }
+    let pair = observer.observe_pair(base, &reference, &candidate)?;
+    Ok(match behavior_problem(&pair) {
+        Some(detail) => Err(detail),
+        None => Ok(candidate.iter().map(|(_, bytes)| bytes.len()).sum()),
+    })
+}
+
+/// Compile a fixture twice, in separate processes and directories, and require
+/// equal classes.
+fn compile_candidate(
+    njavac: &str,
+    temp_root: &Path,
+    fixture: &Path,
+    base: &str,
+) -> Result<ClassSet, String> {
+    let compile = |run: &str| {
+        let directory = temp_root.join(run).join(base);
+        std::fs::create_dir_all(&directory)
+            .map_err(|error| format!("cannot create {}: {error}", directory.display()))?;
+        run_checked(
+            &[
+                OsString::from(njavac),
+                OsString::from("-d"),
+                directory.as_os_str().into(),
+                fixture.as_os_str().into(),
+            ],
+            "njavac compilation",
+        )?;
+        read_classes(&directory)
+    };
+    let first = compile("njavac")?;
+    let repeat = compile("njavac-repeat")?;
+    if let Some(difference) = first.name_difference(&repeat) {
+        return Err(format!("non-deterministic njavac output: {difference}"));
+    }
+    for ((name, bytes), (_, repeated)) in first.iter().zip(repeat.iter()) {
+        if let Some(offset) = first_byte_diff(bytes, repeated) {
+            return Err(format!(
+                "non-deterministic njavac output: class {name} (first diff at byte {offset}; lengths {} vs {})",
+                bytes.len(),
+                repeated.len()
+            ));
+        }
+    }
+    Ok(first)
+}
+
+/// Read every class file under `directory`; nothing else may be there. A dot in
+/// a name would give one class two places.
+pub(super) fn read_classes(directory: &Path) -> Result<ClassSet, String> {
+    let mut classes = Vec::new();
+    collect_classes(directory, "", &mut classes)?;
+    Ok(classes.into_iter().collect())
+}
+
+fn collect_classes(
+    directory: &Path,
+    package: &str,
+    classes: &mut Vec<(String, Vec<u8>)>,
+) -> Result<(), String> {
+    let context = |error| format!("cannot read {}: {error}", directory.display());
+    for entry in std::fs::read_dir(directory).map_err(context)? {
+        let entry = entry.map_err(context)?;
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(context)?;
+        let file_name = entry.file_name();
+        let name = file_name
+            .to_str()
+            .ok_or_else(|| format!("{} is not UTF-8", path.display()))?;
+        if file_type.is_dir() && !name.contains('.') {
+            collect_classes(&path, &format!("{package}{name}."), classes)?;
+        } else if let Some(stem) = name
+            .strip_suffix(".class")
+            .filter(|stem| file_type.is_file() && !stem.contains('.'))
+        {
+            let bytes = std::fs::read(&path)
+                .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+            classes.push((format!("{package}{stem}"), bytes));
+        } else {
+            return Err(format!("output {} is not a class file", path.display()));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn first_byte_diff(left: &[u8], right: &[u8]) -> Option<usize> {
@@ -418,31 +419,6 @@ pub(super) fn first_byte_diff(left: &[u8], right: &[u8]) -> Option<usize> {
     (0..common)
         .find(|&index| left[index] != right[index])
         .or_else(|| (left.len() != right.len()).then_some(common))
-}
-
-fn clear_outputs(fixtures: &[PathBuf], directories: &[&Path]) -> Result<(), String> {
-    for directory in directories {
-        for fixture in fixtures {
-            let base = class_name(fixture)?;
-            remove_if_exists(&directory.join(format!("{base}.class")))?;
-        }
-    }
-    Ok(())
-}
-
-fn compile_all(
-    compiler: &str,
-    directory: &Path,
-    fixtures: &[PathBuf],
-    context: &str,
-) -> Result<(), String> {
-    let mut command = vec![
-        OsString::from(compiler),
-        OsString::from("-d"),
-        directory.as_os_str().into(),
-    ];
-    command.extend(fixtures.iter().map(|fixture| fixture.as_os_str().into()));
-    run_checked(&command, context)
 }
 
 fn termination_problem(side: &str, observation: &Observation) -> Option<String> {

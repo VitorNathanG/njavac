@@ -3,12 +3,14 @@
 //! Persistent JVM observer for verifying and observing reference and candidate class behavior.
 //!
 //! The observer reuses a configured JVM worker across opcode-tagged framed
-//! requests (`OP_OBSERVE_PAIR` for a reference/candidate pair, or
+//! requests (`OP_OBSERVE_PAIR` for a reference/candidate pair of class sets,
 //! `OP_OBSERVE_CANDIDATE` for standalone candidate-only observation and
-//! candidate retries after a reference timeout) and replaces the worker after
-//! any timeout. Candidate classes undergo structural and bytecode verification
-//! via `java.lang.classfile` before loading in fresh class loaders.
+//! candidate retries after a reference timeout, or `OP_COMPILE` for reference
+//! compilation) and replaces the worker after any timeout. Candidate classes
+//! undergo structural and bytecode verification via `java.lang.classfile`
+//! before loading in fresh class loaders.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -19,7 +21,48 @@ use sha2::{Digest, Sha256};
 const READY: i32 = 0x4e4a4f42;
 const OP_OBSERVE_PAIR: u8 = 0;
 const OP_OBSERVE_CANDIDATE: u8 = 1;
-const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
+const OP_COMPILE: u8 = 2;
+
+/// The bytes of each class of a program by binary name, in name order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassSet(BTreeMap<String, Vec<u8>>);
+
+impl ClassSet {
+    pub fn get(&self, name: &str) -> Option<&[u8]> {
+        self.0.get(name).map(Vec::as_slice)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        self.0
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+    }
+
+    /// Describe the first class, in name order, that only one of the sets has.
+    pub fn name_difference(&self, candidate: &ClassSet) -> Option<String> {
+        let missing = self.0.keys().find(|name| !candidate.0.contains_key(*name));
+        let extra = candidate.0.keys().find(|name| !self.0.contains_key(*name));
+        match (missing, extra) {
+            (Some(missing), Some(extra)) if extra < missing => {
+                Some(format!("unexpected class {extra}"))
+            }
+            (Some(missing), _) => Some(format!("missing class {missing}")),
+            (None, Some(extra)) => Some(format!("unexpected class {extra}")),
+            (None, None) => None,
+        }
+    }
+}
+
+impl<N: Into<String>, B: Into<Vec<u8>>> FromIterator<(N, B)> for ClassSet {
+    fn from_iter<I: IntoIterator<Item = (N, B)>>(classes: I) -> Self {
+        Self(
+            classes
+                .into_iter()
+                .map(|(name, bytes)| (name.into(), bytes.into()))
+                .collect(),
+        )
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Termination {
@@ -120,16 +163,34 @@ impl ObserveWorker {
         })
     }
 
+    /// Compile `sources` together with the reference compiler. The inner error
+    /// holds the diagnostics of a refused compilation.
+    pub fn compile(&mut self, sources: &[&Path]) -> std::io::Result<Result<ClassSet, String>> {
+        let sources: Option<Vec<&str>> = sources.iter().map(|source| source.to_str()).collect();
+        let sources = sources.ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "non-utf8 source path")
+        })?;
+        let process = self.ensure_running()?;
+        process.stdin.write_all(&[OP_COMPILE])?;
+        write_count(&mut process.stdin, sources.len())?;
+        for source in sources {
+            write_frame(&mut process.stdin, source.as_bytes())?;
+        }
+        process.stdin.flush()?;
+        read_compilation(&mut process.stdout)
+    }
+
+    /// Run `main` of the class `entry` of each set.
     pub fn observe_pair(
         &mut self,
-        name: &str,
-        reference: &[u8],
-        candidate: &[u8],
+        entry: &str,
+        reference: &ClassSet,
+        candidate: &ClassSet,
     ) -> std::io::Result<ObservationPair> {
-        let pair = self.request_pair(name, reference, candidate)?;
+        let pair = self.request_pair(entry, reference, candidate)?;
         if pair.reference.termination == Termination::TimedOut {
             self.retire()?;
-            let candidate_obs = self.observe_candidate(name, candidate)?;
+            let candidate_obs = self.observe_candidate(entry, candidate)?;
             return Ok(ObservationPair {
                 reference: pair.reference,
                 candidate: candidate_obs,
@@ -143,10 +204,10 @@ impl ObserveWorker {
 
     pub fn observe_candidate(
         &mut self,
-        name: &str,
-        candidate: &[u8],
+        entry: &str,
+        candidate: &ClassSet,
     ) -> std::io::Result<Observation> {
-        let observation = self.request_candidate(name, candidate)?;
+        let observation = self.request_candidate(entry, candidate)?;
         if observation.termination == Termination::TimedOut {
             self.retire()?;
         }
@@ -169,15 +230,15 @@ impl ObserveWorker {
 
     fn request_pair(
         &mut self,
-        name: &str,
-        reference: &[u8],
-        candidate: &[u8],
+        entry: &str,
+        reference: &ClassSet,
+        candidate: &ClassSet,
     ) -> std::io::Result<ObservationPair> {
         let process = self.ensure_running()?;
         process.stdin.write_all(&[OP_OBSERVE_PAIR])?;
-        write_frame(&mut process.stdin, name.as_bytes())?;
-        write_frame(&mut process.stdin, reference)?;
-        write_frame(&mut process.stdin, candidate)?;
+        write_frame(&mut process.stdin, entry.as_bytes())?;
+        write_class_set(&mut process.stdin, reference)?;
+        write_class_set(&mut process.stdin, candidate)?;
         process.stdin.flush()?;
 
         let pair = ObservationPair {
@@ -188,11 +249,15 @@ impl ObserveWorker {
         Ok(pair)
     }
 
-    fn request_candidate(&mut self, name: &str, candidate: &[u8]) -> std::io::Result<Observation> {
+    fn request_candidate(
+        &mut self,
+        entry: &str,
+        candidate: &ClassSet,
+    ) -> std::io::Result<Observation> {
         let process = self.ensure_running()?;
         process.stdin.write_all(&[OP_OBSERVE_CANDIDATE])?;
-        write_frame(&mut process.stdin, name.as_bytes())?;
-        write_frame(&mut process.stdin, candidate)?;
+        write_frame(&mut process.stdin, entry.as_bytes())?;
+        write_class_set(&mut process.stdin, candidate)?;
         process.stdin.flush()?;
 
         let observation = read_observation(&mut process.stdout)?;
@@ -207,7 +272,8 @@ impl ObserveWorker {
 
     fn retire(&mut self) -> std::io::Result<()> {
         if let Some(mut process) = self.process.take() {
-            drop(process.stdin);
+            // An unread reply would keep the worker from ending.
+            drop((process.stdin, process.stdout));
             process.child.wait()?;
         }
         Ok(())
@@ -217,7 +283,8 @@ impl ObserveWorker {
 impl Drop for ObserveWorker {
     fn drop(&mut self) {
         if let Some(mut process) = self.process.take() {
-            drop(process.stdin);
+            // An unread reply would keep the worker from ending.
+            drop((process.stdin, process.stdout));
             let _ = process.child.wait();
         }
     }
@@ -314,6 +381,49 @@ fn write_frame(w: &mut impl Write, bytes: &[u8]) -> std::io::Result<()> {
     w.write_all(bytes)
 }
 
+fn write_count(w: &mut impl Write, count: usize) -> std::io::Result<()> {
+    let count = i32::try_from(count)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "too many items"))?;
+    w.write_all(&count.to_be_bytes())
+}
+
+fn write_class_set(w: &mut impl Write, classes: &ClassSet) -> std::io::Result<()> {
+    write_count(w, classes.0.len())?;
+    for (name, bytes) in classes.iter() {
+        write_frame(w, name.as_bytes())?;
+        write_frame(w, bytes)?;
+    }
+    Ok(())
+}
+
+fn read_class_set(r: &mut impl Read) -> std::io::Result<ClassSet> {
+    let invalid = |message| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
+    let mut classes = BTreeMap::new();
+    for _ in 0..read_i32(r)? {
+        let name = String::from_utf8(read_frame(r)?).map_err(|_| invalid("non-utf8 class name"))?;
+        if classes.insert(name, read_frame(r)?).is_some() {
+            return Err(invalid("duplicate class in set"));
+        }
+    }
+    if classes.is_empty() {
+        return Err(invalid("empty class set"));
+    }
+    Ok(ClassSet(classes))
+}
+
+fn read_compilation(r: &mut impl Read) -> std::io::Result<Result<ClassSet, String>> {
+    let invalid = |message| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
+    match read_i32(r)? {
+        1 => Ok(Ok(read_class_set(r)?)),
+        0 => match String::from_utf8(read_frame(r)?) {
+            Ok(diagnostics) if diagnostics.is_empty() => Ok(Err("no diagnostics".to_string())),
+            Ok(diagnostics) => Ok(Err(diagnostics)),
+            Err(_) => Err(invalid("non-utf8 diagnostics")),
+        },
+        _ => Err(invalid("unknown compilation status")),
+    }
+}
+
 fn read_i32(r: &mut impl Read) -> std::io::Result<i32> {
     let mut bytes = [0u8; 4];
     r.read_exact(&mut bytes)?;
@@ -327,21 +437,14 @@ fn read_u64(r: &mut impl Read) -> std::io::Result<u64> {
 }
 
 fn read_frame(r: &mut impl Read) -> std::io::Result<Vec<u8>> {
-    let len = read_i32(r)?;
-    if len < 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "negative frame length",
-        ));
+    let len = u64::try_from(read_i32(r)?).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "negative frame length")
+    })?;
+    let mut bytes = Vec::new();
+    // Memory grows with the bytes received, not with a length that may be wrong.
+    if r.take(len).read_to_end(&mut bytes)? as u64 != len {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
     }
-    if len as usize > MAX_FRAME_LEN {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "observer frame too large",
-        ));
-    }
-    let mut bytes = vec![0u8; len as usize];
-    r.read_exact(&mut bytes)?;
     Ok(bytes)
 }
 
@@ -518,6 +621,60 @@ mod tests {
                 err.contains(expected),
                 "expected error containing {expected:?}, got {err:?}"
             );
+        }
+    }
+
+    #[test]
+    fn class_set_protocol_round_trips_and_rejects_inconsistent_replies() {
+        let classes: ClassSet = [("p.B", b"bb"), ("A", b"aa")].into_iter().collect();
+        let mut set = Vec::new();
+        write_class_set(&mut set, &classes).unwrap();
+        let mut expected = 2i32.to_be_bytes().to_vec();
+        for bytes in [b"A".as_slice(), b"aa", b"p.B", b"bb"] {
+            frame(bytes, &mut expected);
+        }
+        assert_eq!(set, expected);
+
+        let reply = |status: i32, body: &[u8]| [&status.to_be_bytes(), body].concat();
+        let read = |bytes: Vec<u8>| read_compilation(&mut bytes.as_slice());
+        assert_eq!(read(reply(1, &set)).unwrap(), Ok(classes));
+        let mut diagnostics = Vec::new();
+        frame(b"error", &mut diagnostics);
+        assert_eq!(
+            read(reply(0, &diagnostics)).unwrap(),
+            Err("error".to_string())
+        );
+        let empty = 0i32.to_be_bytes();
+        assert_eq!(
+            read(reply(0, &empty)).unwrap(),
+            Err("no diagnostics".to_string())
+        );
+
+        let mut duplicate = 2i32.to_be_bytes().to_vec();
+        for bytes in [b"A", b"a", b"A", b"a"] {
+            frame(bytes, &mut duplicate);
+        }
+        for (bytes, expected) in [
+            (reply(1, &duplicate), "duplicate class in set"),
+            (reply(1, &empty), "empty class set"),
+            (reply(2, &set), "unknown compilation status"),
+        ] {
+            assert_eq!(read(bytes).unwrap_err().to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn name_difference_reports_the_first_missing_or_extra_class() {
+        let set = |names: &[&str]| -> ClassSet { names.iter().map(|&name| (name, [])).collect() };
+        for (reference, candidate, expected) in [
+            (["A", "B"].as_slice(), ["A", "B"].as_slice(), None),
+            (&["A", "C"], &["A"], Some("missing class C")),
+            (&["A"], &["A", "B"], Some("unexpected class B")),
+            (&["A", "C"], &["A", "B"], Some("unexpected class B")),
+            (&["A", "B"], &["A", "C"], Some("missing class B")),
+        ] {
+            let difference = set(reference).name_difference(&set(candidate));
+            assert_eq!(difference.as_deref(), expected);
         }
     }
 

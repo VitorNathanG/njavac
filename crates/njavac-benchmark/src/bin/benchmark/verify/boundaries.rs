@@ -1,13 +1,15 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::ops::RangeInclusive;
+use std::path::Path;
 
-use njavac_observe::Termination;
+use njavac_observe::{ClassSet, Termination};
 
-use super::{OwnedTempRoot, compile_javac_batch, main_code_len};
+use super::{compile_reference, main_code_len};
 use crate::Config;
 use crate::correctness::{
-    LazyObserver, behavior_problem, first_byte_diff, observation_problem, run_chunked,
+    LazyObserver, OwnedTempRoot, behavior_problem, first_byte_diff, observation_problem,
+    run_chunked,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,29 +77,12 @@ pub(crate) fn verify_boundaries(
         println!("boundary verification ({} generated cases):", cases.len());
     }
 
-    let javac_sources: Vec<(&str, &str)> = cases
-        .iter()
-        .filter(|case| case.oracle == BoundaryOracle::JavacMatch)
-        .map(|case| (case.class_name, case.source.as_str()))
-        .collect();
-
-    let (javac_classes, candidates) = std::thread::scope(|scope| {
-        let jh = scope
-            .spawn(|| compile_javac_batch(&cfg.javac, temp.path(), "javac-batch", &javac_sources));
-        let candidates = run_chunked(
-            max_workers,
-            &cases,
-            || (),
-            |_, case| compile_candidate_case(case),
-        );
-        (
-            jh.join().expect("boundary javac batch thread panicked"),
-            candidates,
-        )
-    });
-
-    let javac_classes = javac_classes?;
-    let candidates = candidates?;
+    let candidates = run_chunked(
+        max_workers,
+        &cases,
+        || (),
+        |_, case| compile_candidate_case(case),
+    )?;
 
     let pairs: Vec<(&BoundaryCase, &[u8])> = cases
         .iter()
@@ -108,12 +93,7 @@ pub(crate) fn verify_boundaries(
         &pairs,
         || LazyObserver::new(java, cfg.observer.as_path()),
         |observer, &(case, candidate)| {
-            observe_boundary_case(
-                observer,
-                case,
-                candidate,
-                javac_classes.get(case.class_name).map(Vec::as_slice),
-            )
+            observe_boundary_case(observer, temp.path(), case, candidate)
         },
     )?;
 
@@ -164,22 +144,22 @@ fn compile_candidate_case(case: &BoundaryCase) -> Result<Vec<u8>, String> {
 
 fn observe_boundary_case(
     observer: &mut LazyObserver<'_>,
+    temp_root: &Path,
     case: &BoundaryCase,
     candidate: &[u8],
-    reference: Option<&[u8]>,
 ) -> Result<&'static str, String> {
     let (obs, pass_label) = match case.oracle {
         BoundaryOracle::JavacMatch => {
-            let reference = reference
-                .ok_or_else(|| format!("{}: missing javac reference class", case.class_name))?;
-            let pair = observer.observe_pair(case.class_name, reference, candidate)?;
+            let reference = compile_reference(observer, temp_root, case.class_name, &case.source)?;
+            let candidate = ClassSet::from_iter([(case.class_name, candidate)]);
+            let pair = observer.observe_pair(case.class_name, &reference, &candidate)?;
             if let Some(detail) = behavior_problem(&pair) {
                 return Err(format!("{}: {detail}", case.class_name));
             }
             (pair.candidate, "verifier and behavior match")
         }
         BoundaryOracle::CandidateOnly => {
-            let obs = observer.observe_candidate(case.class_name, candidate)?;
+            let obs = observer.observe_class(case.class_name, candidate)?;
             if let Some(detail) = observation_problem("candidate", &obs) {
                 return Err(format!("{}: {detail}", case.class_name));
             }
@@ -1126,7 +1106,7 @@ public class DeadClinitTail {
         class_name: "DeadClinitTail",
         oracle: BoundaryOracle::JavacMatch,
         expected_termination: ExpectedTermination::Threw(
-            "java.lang.ExceptionInInitializerError: java.lang.ArithmeticException: / by zero\n<clinit>:7",
+            "java.lang.ExceptionInInitializerError: java.lang.ArithmeticException: / by zero\nDeadClinitTail.<clinit>(DeadClinitTail.java:7)",
         ),
         source,
         expected_code_len: None,
@@ -1640,7 +1620,7 @@ fn chunked_object_array_concat() -> BoundaryCase {
 
 /// A class whose `main` prints `before` and then throws a `NullPointerException`;
 /// its remaining methods are only verified.
-/// `expected_detail` ends in the line of the statement that throws.
+/// `expected_detail` ends in the frame of the statement that throws.
 fn null_receiver_case(
     class_name: &'static str,
     expected_detail: &'static str,
@@ -1669,7 +1649,7 @@ fn null_receiver_case(
 fn jls_first_null_cond_array_length() -> BoundaryCase {
     null_receiver_case(
         "JlsFirstNullCondArrayLength",
-        "java.lang.NullPointerException\nmain:6",
+        "java.lang.NullPointerException\nJlsFirstNullCondArrayLength.main(JlsFirstNullCondArrayLength.java:6)",
         "        int[] a = {1};\n        int n = (true ? null : a).length;\n",
         "    static int falseArm(int[] a) { return (false ? a : null).length; }\n",
     )
@@ -1678,7 +1658,7 @@ fn jls_first_null_cond_array_length() -> BoundaryCase {
 fn jls_first_null_cond_array_clone() -> BoundaryCase {
     null_receiver_case(
         "JlsFirstNullCondArrayClone",
-        "java.lang.NullPointerException\nmain:6",
+        "java.lang.NullPointerException\nJlsFirstNullCondArrayClone.main(JlsFirstNullCondArrayClone.java:6)",
         "        int[] a = {1};\n        (true ? null : a).clone();\n",
         "    static String[] strings(String[] a) { return (true ? null : a).clone(); }\n",
     )
@@ -1687,7 +1667,7 @@ fn jls_first_null_cond_array_clone() -> BoundaryCase {
 fn jls_first_null_cond_ref_array_index() -> BoundaryCase {
     null_receiver_case(
         "JlsFirstNullCondRefArrayIndex",
-        "java.lang.NullPointerException\nmain:11",
+        "java.lang.NullPointerException\nJlsFirstNullCondRefArrayIndex.main(JlsFirstNullCondRefArrayIndex.java:11)",
         "        int[][] a = {{1}};\n        int n = ((true ? null : a)[0]).length;\n",
         "    static int[] cloned(int[][] a) { return ((true ? null : a)[0]).clone(); }\n\
          \x20   static String concat(String[] a) { return ((true ? null : a)[0]) + \"x\"; }\n\
@@ -1703,7 +1683,7 @@ fn jls_first_null_cond_field() -> BoundaryCase {
         expected_stdout: b"before\n2\n".to_vec(),
         ..null_receiver_case(
             "JlsFirstNullCondField",
-            "java.lang.NullPointerException\nmain:8",
+            "java.lang.NullPointerException\nJlsFirstNullCondField.main(JlsFirstNullCondField.java:8)",
             "        JlsFirstNullCondField c = new JlsFirstNullCondField();\n\
              \x20       (true ? null : c).s = 1;\n\
              \x20       System.out.println((true ? null : c).s + (true ? null : c).K);\n\
@@ -1716,7 +1696,7 @@ fn jls_first_null_cond_field() -> BoundaryCase {
 fn jls_first_null_cond_field_store() -> BoundaryCase {
     null_receiver_case(
         "JlsFirstNullCondFieldStore",
-        "java.lang.NullPointerException\nmain:6",
+        "java.lang.NullPointerException\nJlsFirstNullCondFieldStore.main(JlsFirstNullCondFieldStore.java:6)",
         "        JlsFirstNullCondFieldStore c = new JlsFirstNullCondFieldStore();\n\
          \x20       (true ? null : c).f = 1;\n",
         "    int f;\n",
@@ -1727,7 +1707,7 @@ fn jls_first_null_cond_field_store() -> BoundaryCase {
 fn jls_first_null_cond_field_update() -> BoundaryCase {
     null_receiver_case(
         "JlsFirstNullCondFieldUpdate",
-        "java.lang.NullPointerException\nmain:8",
+        "java.lang.NullPointerException\nJlsFirstNullCondFieldUpdate.main(JlsFirstNullCondFieldUpdate.java:8)",
         "        JlsFirstNullCondFieldUpdate c = new JlsFirstNullCondFieldUpdate();\n\
          \x20       (true ? null : c).f += one();\n",
         "    int f;\n\
@@ -1739,7 +1719,7 @@ fn jls_first_null_cond_field_update() -> BoundaryCase {
 fn jls_first_null_cond_call() -> BoundaryCase {
     null_receiver_case(
         "JlsFirstNullCondCall",
-        "java.lang.NullPointerException\nmain:8",
+        "java.lang.NullPointerException\nJlsFirstNullCondCall.main(JlsFirstNullCondCall.java:8)",
         "        JlsFirstNullCondCall c = new JlsFirstNullCondCall();\n\
          \x20       (true ? null : c).anywhere();\n\
          \x20       (true ? null : c).instance(1L);\n",
@@ -1751,7 +1731,7 @@ fn jls_first_null_cond_call() -> BoundaryCase {
 fn jls_first_null_cond_string_call() -> BoundaryCase {
     null_receiver_case(
         "JlsFirstNullCondStringCall",
-        "java.lang.NullPointerException\nmain:6",
+        "java.lang.NullPointerException\nJlsFirstNullCondStringCall.main(JlsFirstNullCondStringCall.java:6)",
         "        String s = \"s\";\n        int h = (true ? null : s).hashCode();\n",
         "    static boolean same(String s) { return (false ? s : null).equals(s); }\n",
     )
@@ -1760,7 +1740,7 @@ fn jls_first_null_cond_string_call() -> BoundaryCase {
 fn jls_first_null_cond_string_to_string() -> BoundaryCase {
     null_receiver_case(
         "JlsFirstNullCondStringToString",
-        "java.lang.NullPointerException\nmain:5",
+        "java.lang.NullPointerException\nJlsFirstNullCondStringToString.main(JlsFirstNullCondStringToString.java:5)",
         "        String s = \"s\";\n        String t = (true ? null : s).toString();\n",
         "",
     )
@@ -3081,7 +3061,7 @@ mod tests {
                     assert_eq!(
                         case.expected_termination,
                         super::ExpectedTermination::Threw(
-                            "java.lang.ExceptionInInitializerError: java.lang.ArithmeticException: / by zero\n<clinit>:7"
+                            "java.lang.ExceptionInInitializerError: java.lang.ArithmeticException: / by zero\nDeadClinitTail.<clinit>(DeadClinitTail.java:7)"
                         )
                     );
                     assert_eq!(decoded.main_code, &[0xb1]);

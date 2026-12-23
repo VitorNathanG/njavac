@@ -366,29 +366,11 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<(), AppError> {
         return Ok(());
     }
 
-    let javac_dir = PathBuf::from(&config.out_dir).join("javac");
-    let njavac_dir = PathBuf::from(&config.out_dir).join("njavac");
-    let repeat_dir = PathBuf::from(&config.out_dir).join("njavac-repeat");
-    for directory in [&javac_dir, &njavac_dir] {
-        std::fs::create_dir_all(directory).map_err(|error| {
-            AppError::Runtime(format!("cannot create {}: {error}", directory.display()))
-        })?;
-    }
     if config.mode == Mode::VerifyAll {
-        return run_verify_all(&config, &fixtures, &javac_dir, &njavac_dir, &repeat_dir)
-            .map_err(AppError::Runtime);
+        return run_verify_all(&config, &fixtures).map_err(AppError::Runtime);
     }
     if config.mode == Mode::Correctness {
-        correctness(
-            &config,
-            &fixtures,
-            &javac_dir,
-            &njavac_dir,
-            &repeat_dir,
-            true,
-            4,
-        )
-        .map_err(AppError::Runtime)?;
+        correctness(&config, &fixtures, true, 4).map_err(AppError::Runtime)?;
         println!("correctness only; no report generated");
         return Ok(());
     }
@@ -400,6 +382,13 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<(), AppError> {
     }
     if let Some(path) = config.json_path.as_deref() {
         report::preflight_destination(path).map_err(AppError::Runtime)?;
+    }
+    let javac_dir = PathBuf::from(&config.out_dir).join("javac");
+    let njavac_dir = PathBuf::from(&config.out_dir).join("njavac");
+    for directory in [&javac_dir, &njavac_dir] {
+        std::fs::create_dir_all(directory).map_err(|error| {
+            AppError::Runtime(format!("cannot create {}: {error}", directory.display()))
+        })?;
     }
     let context = report::collect_context(&config).map_err(AppError::Runtime)?;
     let workload = measurement::load_workload(&fixtures).map_err(AppError::Runtime)?;
@@ -489,21 +478,11 @@ fn verify_all_schedule(cpus: usize) -> VerifyAllSchedule {
     }
 }
 
-fn run_verify_all(
-    config: &Config,
-    fixtures: &[PathBuf],
-    javac_dir: &Path,
-    njavac_dir: &Path,
-    repeat_dir: &Path,
-) -> Result<(), String> {
+fn run_verify_all(config: &Config, fixtures: &[PathBuf]) -> Result<(), String> {
     let cpus = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1);
-    let run_corr = |workers| {
-        correctness(
-            config, fixtures, javac_dir, njavac_dir, repeat_dir, false, workers,
-        )
-    };
+    let run_corr = |workers| correctness(config, fixtures, false, workers);
     let run_obs = |workers| verify::verify_observer(config, false, workers);
     let run_bnd = |workers| verify::verify_boundaries(config, false, workers);
     let run_inst = || verify_instrumentation(config, fixtures, false);
@@ -595,7 +574,7 @@ fn print_help() {
          USAGE:\n  benchmark [OPTIONS] [FILE.java]\n\n\
          MODES:\n  (default)                 controlled performance/resource report; no correctness gate\n  FILE.java                 focused behavioral correctness only; no report\n  --no-performance          complete live behavioral correctness only; no report\n  --verify-all              run correctness, observer, boundaries, and instrumentation in parallel\n  --verify-instrumentation  deterministic observer/helper equivalence check\n  --verify-observer         persistent JVM observer self-verification\n  --verify-boundaries       generated boundary-program verification (javac-matched and candidate-only)\n\n\
          PERFORMANCE CONTROLS (complete report mode only):\n  --samples N             measured samples (default: 5; positive)\n  --warmup N              untimed warm-ups (default: 2; may be zero)\n  --rounds N              hot and phase corpus rounds/sample (default: 100; positive)\n  --allocation-rounds N   allocation corpus rounds (default: 1; positive)\n  --json PATH             atomically publish a no-clobber JSON report\n\n\
-         PATHS:\n  --fixtures DIR          fixture root (default: fixtures)\n  --out-dir DIR           temporary class output root (default: /tmp/njavac-benchmark)\n  --javac PATH            reference compiler\n  --java PATH             reference JVM for the behavior observer (default: derived from javac or JAVA)\n  --observer PATH         behavior observer source or compiled class directory (default: NJAVAC_OBSERVER or tools/Observe.java)\n  --njavac PATH           candidate compiler\n  --alloc-helper PATH     allocation helper\n\n\
+         PATHS:\n  --fixtures DIR          fixture root (default: fixtures)\n  --out-dir DIR           class output root of the performance report (default: /tmp/njavac-benchmark)\n  --javac PATH            reference compiler of the performance report, also compared with --java by --verify-observer\n  --java PATH             reference JVM and compiler for correctness and verification (default: JAVA, or the java beside --javac)\n  --observer PATH         behavior observer source or compiled class directory (default: NJAVAC_OBSERVER or tools/Observe.java)\n  --njavac PATH           candidate compiler\n  --alloc-helper PATH     allocation helper\n\n\
          INTERACTIONS AND STATUS:\n  --no-performance, --verify-all, --verify-instrumentation, --verify-observer, and --verify-boundaries are mutually exclusive.\n  FILE.java selects one fixture for live behavioral correctness (with or without --no-performance) and cannot be combined with any --verify-* mode.\n  --json and explicit performance controls require performance-report mode.\n  Usage errors exit 2; correctness, verification, measurement, and publication failures exit 1."
     );
 }

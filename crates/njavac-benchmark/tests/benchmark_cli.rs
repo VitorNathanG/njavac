@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const READY_BYTES: [u8; 4] = 0x4e4a_4f42_i32.to_be_bytes();
@@ -58,10 +58,7 @@ fn copy_compiler(directory: &Path, name: &str, class_file: &Path) -> PathBuf {
     script(
         directory,
         name,
-        &format!(
-            "out=$2; mkdir -p \"$out\"; cp {} \"$out/Empty.class\"",
-            quote(class_file)
-        ),
+        &format!("cp {} \"$2/Empty.class\"", quote(class_file)),
     )
 }
 
@@ -91,79 +88,104 @@ fn printf_octal(bytes: &[u8]) -> String {
     escaped
 }
 
-fn fake_java_observer_capturing(
-    directory: &Path,
-    name: &str,
-    expected_observer: &Path,
-    ref_obs: &[u8],
-    cand_obs: &[u8],
-    capture: Option<&Path>,
-) -> PathBuf {
-    let mut response = Vec::with_capacity(ref_obs.len() + cand_obs.len());
-    response.extend_from_slice(ref_obs);
-    response.extend_from_slice(cand_obs);
-    let ready = printf_octal(&READY_BYTES);
-    let pair = printf_octal(&response);
-    let canonical_observer = std::fs::canonicalize(expected_observer).unwrap();
-    let io_body = match capture {
-        Some(path) => {
-            let quoted = quote(path);
-            format!("dd bs=1 count=1 of={quoted} 2>/dev/null\nprintf '{pair}'\ncat >> {quoted}")
+/// Replies of a scripted observer: a directory for each kind of request, with a
+/// file for each fixture and a `default` for the others.
+struct Replies(PathBuf);
+
+impl Replies {
+    fn new(directory: &Path, name: &str) -> Self {
+        let root = directory.join(format!("{name}-replies"));
+        for request in ["compile", "pair", "candidate"] {
+            std::fs::create_dir_all(root.join(request)).unwrap();
         }
-        None => format!("dd bs=1 count=1 >/dev/null 2>&1\nprintf '{pair}'\ncat >/dev/null"),
-    };
-    script(
-        directory,
-        name,
-        &format!(
-            "if [ \"$#\" -ne 3 ] || [ \"$1\" != \"-Xverify:all\" ] || [ \"$2\" != \"-XX:-ShowCodeDetailsInExceptionMessages\" ] || [ \"$3\" != {} ]; then exit 99; fi\nprintf '{ready}'\n{io_body}",
-            quote(&canonical_observer)
-        ),
-    )
+        let returned = encode_observation(0, "");
+        std::fs::write(root.join("candidate/default"), &returned).unwrap();
+        Self(root).pair("default", &returned, &returned)
+    }
+
+    fn compiled(self, fixture: &str, classes: &[(&str, &[u8])]) -> Self {
+        let mut reply = 1i32.to_be_bytes().to_vec();
+        encode_class_set(&mut reply, classes);
+        std::fs::write(self.0.join("compile").join(fixture), reply).unwrap();
+        self
+    }
+
+    fn refused(self, fixture: &str, diagnostics: &str) -> Self {
+        let mut reply = 0i32.to_be_bytes().to_vec();
+        encode_frame(&mut reply, diagnostics.as_bytes());
+        std::fs::write(self.0.join("compile").join(fixture), reply).unwrap();
+        self
+    }
+
+    fn pair(self, fixture: &str, reference: &[u8], candidate: &[u8]) -> Self {
+        std::fs::write(
+            self.0.join("pair").join(fixture),
+            [reference, candidate].concat(),
+        )
+        .unwrap();
+        self
+    }
+
+    /// A `java` that accepts only `worker` as the arguments after the JVM options,
+    /// and ends at a request that has no reply.
+    fn java(&self, directory: &Path, name: &str, worker: &str, capture: Option<&Path>) -> PathBuf {
+        let ready = printf_octal(&READY_BYTES);
+        let input = capture.map_or(String::new(), |path| format!("tee {} | ", quote(path)));
+        script(
+            directory,
+            name,
+            &format!(
+                r#"if [ "$*" != "-Xverify:all -XX:-ShowCodeDetailsInExceptionMessages "{worker} ]; then exit 99; fi
+replies={replies}
+number() {{
+  set -- $(dd bs=1 count=4 2>/dev/null | od -An -tu1)
+  [ $# -eq 4 ] || return 1
+  echo $(( ($1 << 24) | ($2 << 16) | ($3 << 8) | $4 ))
+}}
+frame() {{ length=$(number) && dd bs=1 count="$length" 2>/dev/null; }}
+class_set() {{
+  classes=$(number) || return 1
+  while [ "$classes" -gt 0 ]; do frame >/dev/null; frame >/dev/null; classes=$((classes - 1)); done
+}}
+reply() {{ if [ -f "$replies/$1/$2" ]; then cat "$replies/$1/$2"; else cat "$replies/$1/default"; fi; }}
+serve() {{
+  printf '{ready}'
+  while opcode=$(dd bs=1 count=1 2>/dev/null | od -An -tu1) && [ -n "$opcode" ]; do
+    if [ $opcode -eq 2 ]; then
+      number >/dev/null
+      source=$(frame)
+      reply compile "$(basename "$source" .java)" || exit 1
+    else
+      name=$(frame)
+      class_set
+      kind=candidate
+      if [ $opcode -eq 0 ]; then class_set; kind=pair; fi
+      reply $kind "$name" || exit 1
+    fi
+  done
+}}
+{input}serve"#,
+                replies = quote(&self.0),
+            ),
+        )
+    }
 }
 
-fn fake_java_observer(
-    directory: &Path,
-    name: &str,
-    expected_observer: &Path,
-    ref_obs: &[u8],
-    cand_obs: &[u8],
-) -> PathBuf {
-    fake_java_observer_capturing(directory, name, expected_observer, ref_obs, cand_obs, None)
+fn source_worker(observer: &Path) -> String {
+    quote(&std::fs::canonicalize(observer).unwrap())
+}
+
+fn encode_class_set(out: &mut Vec<u8>, classes: &[(&str, &[u8])]) {
+    out.extend_from_slice(&(classes.len() as i32).to_be_bytes());
+    for (name, bytes) in classes {
+        encode_frame(out, name.as_bytes());
+        encode_frame(out, bytes);
+    }
 }
 
 fn encode_frame(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
     out.extend_from_slice(bytes);
-}
-
-fn run_live(
-    source: &Path,
-    no_performance: bool,
-    javac: &Path,
-    njavac: &Path,
-    java: &Path,
-    observer: &Path,
-    out_dir: &Path,
-) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_benchmark"));
-    if no_performance {
-        command.arg("--no-performance");
-    }
-    command
-        .arg(source)
-        .arg("--javac")
-        .arg(javac)
-        .arg("--njavac")
-        .arg(njavac)
-        .arg("--java")
-        .arg(java)
-        .arg("--observer")
-        .arg(observer)
-        .arg("--out-dir")
-        .arg(out_dir)
-        .output()
-        .unwrap()
 }
 
 #[test]
@@ -178,36 +200,39 @@ fn live_focused_correctness_produces_no_report() {
     assert_ne!(ref_bytes, cand_bytes);
     let cand_file = directory.join("EmptyCand.class");
     std::fs::write(&cand_file, &cand_bytes).unwrap();
-    let javac = copy_compiler(&directory, "ref-compiler", &class_file);
     let njavac = copy_compiler(&directory, "cand-compiler", &cand_file);
     let capture = directory.join("observer-request.bin");
-    let returned = encode_observation(0, "");
-    let java = fake_java_observer_capturing(
-        &directory,
-        "fake-java-pass",
-        &observer,
-        &returned,
-        &returned,
-        Some(&capture),
-    );
-    let output = run_live(
-        &source,
-        false,
-        &javac,
-        &njavac,
-        &java,
-        &observer,
-        &directory.join("out"),
-    );
+    let java = Replies::new(&directory, "pass")
+        .compiled("Empty", &[("Empty", &ref_bytes)])
+        .java(
+            &directory,
+            "fake-java-pass",
+            &source_worker(&observer),
+            Some(&capture),
+        );
+    let output = Command::new(env!("CARGO_BIN_EXE_benchmark"))
+        .arg(&source)
+        .arg("--javac")
+        .arg("/usr/bin/true")
+        .arg("--njavac")
+        .arg(&njavac)
+        .arg("--java")
+        .arg(&java)
+        .arg("--observer")
+        .arg(&observer)
+        .output()
+        .unwrap();
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let mut expected_req = vec![0u8];
+    let mut expected_req = vec![2u8, 0, 0, 0, 1];
+    encode_frame(&mut expected_req, source.to_str().unwrap().as_bytes());
+    expected_req.push(0);
     encode_frame(&mut expected_req, b"Empty");
-    encode_frame(&mut expected_req, &ref_bytes);
-    encode_frame(&mut expected_req, &cand_bytes);
+    encode_class_set(&mut expected_req, &[("Empty", &ref_bytes)]);
+    encode_class_set(&mut expected_req, &[("Empty", &cand_bytes)]);
     assert_eq!(std::fs::read(&capture).unwrap(), expected_req);
     assert!(
         String::from_utf8_lossy(&output.stdout).contains("correctness only; no report generated")
@@ -239,127 +264,237 @@ fn usage_errors_exit_two_without_panicking() {
     assert!(!String::from_utf8_lossy(&output.stderr).contains("panicked"));
 }
 
+fn write_tree(root: &Path, files: &[(&str, &str)]) {
+    std::fs::create_dir_all(root).unwrap();
+    for (name, content) in files {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+}
+
 #[test]
-fn live_behavioral_mode_reports_compile_missing_determinism_and_load_failures() {
-    let (directory, source, class_file, observer) = prepare("live-failures");
-    let javac = copy_compiler(&directory, "copy-javac", &class_file);
+fn correctness_reports_the_failure_of_each_fixture_in_order() {
+    let directory = test_directory("failures");
+    let fixtures = directory.join("fixtures");
+    let trees = directory.join("trees");
+    let observer = directory.join("Observe.java");
+    std::fs::write(&observer, "// placeholder observer\n").unwrap();
+    let out_dir = directory.join("out");
+    let temp_dir = directory.join("temp");
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    write_tree(&out_dir.join("njavac"), &[("NoClass.class", "main")]);
+
+    type Files = &'static [(&'static str, &'static str)];
+    // Each fixture with the files of its first compilation, those of the second one if
+    // they differ, and its result.
+    let cases: [(&str, Files, Option<Files>, &str); 15] = [
+        (
+            "Pass",
+            &[("Pass.class", "main"), ("Other.class", "other")],
+            None,
+            "PASS  Pass  (9 bytes;",
+        ),
+        (
+            "Refused",
+            &[],
+            None,
+            "FAIL  Refused  (njavac compilation failed with status",
+        ),
+        (
+            "NoReference",
+            &[("NoReference.class", "main")],
+            None,
+            "FAIL  NoReference  (reference compilation refused: reference-sentinel)",
+        ),
+        (
+            "Extra",
+            &[
+                ("Extra.class", "main"),
+                ("Other.class", "other"),
+                ("Third.class", ""),
+            ],
+            None,
+            "FAIL  Extra  (class set differs: unexpected class Third)",
+        ),
+        (
+            "Nested",
+            &[
+                ("Nested.class", "main"),
+                ("Other.class", "other"),
+                ("p/q/Third.class", ""),
+            ],
+            None,
+            "FAIL  Nested  (class set differs: unexpected class p.q.Third)",
+        ),
+        (
+            "Missing",
+            &[("Missing.class", "main")],
+            None,
+            "FAIL  Missing  (class set differs: missing class Other)",
+        ),
+        (
+            "NoClass",
+            &[],
+            None,
+            "FAIL  NoClass  (class set differs: missing class NoClass)",
+        ),
+        (
+            "Foreign",
+            &[("Foreign.class", "main"), ("p/notes.txt", "")],
+            None,
+            "notes.txt is not a class file)",
+        ),
+        (
+            "DottedPackage",
+            &[
+                ("DottedPackage.class", "main"),
+                ("p.q/Other.class", "other"),
+            ],
+            None,
+            "p.q is not a class file)",
+        ),
+        (
+            "Dotted",
+            &[("Dotted.class", "main"), ("p.Other.class", "other")],
+            None,
+            "p.Other.class is not a class file)",
+        ),
+        (
+            "Bytes",
+            &[("Bytes.class", "main"), ("Other.class", "other")],
+            Some(&[("Bytes.class", "main"), ("Other.class", "otter")]),
+            "FAIL  Bytes  (non-deterministic njavac output: class Other (first diff at byte 2; lengths 5 vs 5))",
+        ),
+        (
+            "Names",
+            &[("Names.class", "main")],
+            Some(&[("Names.class", "main"), ("Other.class", "other")]),
+            "FAIL  Names  (non-deterministic njavac output: unexpected class Other)",
+        ),
+        (
+            "Behavior",
+            &[("Behavior.class", "main"), ("Other.class", "other")],
+            None,
+            "FAIL  Behavior  (observed behavior differs",
+        ),
+        (
+            "Load",
+            &[("Load.class", "main"), ("Other.class", "other")],
+            None,
+            "FAIL  Load  (candidate class failed verification or loading: termination=LoadFailed, detail=\"structural: load-sentinel\"",
+        ),
+        (
+            "Zero",
+            &[("Zero.class", "main"), ("Other.class", "other")],
+            None,
+            "PASS  Zero  (9 bytes;",
+        ),
+    ];
     let returned = encode_observation(0, "");
-    let pass_java = fake_java_observer(&directory, "fake-java-ok", &observer, &returned, &returned);
-
-    let failing_javac = script(
+    let mut replies = Replies::new(&directory, "failures")
+        .pair(
+            "Behavior",
+            &returned,
+            &encode_observation(1, "java.lang.Error"),
+        )
+        .pair(
+            "Load",
+            &returned,
+            &encode_observation(2, "structural: load-sentinel"),
+        );
+    for (index, (name, first, repeat, _)) in cases.iter().enumerate() {
+        // The run sorts its fixtures by path.
+        write_tree(
+            &fixtures.join(format!("{index:02}")),
+            &[(&format!("{name}.java"), "")],
+        );
+        write_tree(&trees.join("njavac").join(name), first);
+        write_tree(
+            &trees.join("njavac-repeat").join(name),
+            repeat.unwrap_or(first),
+        );
+        replies = if *name == "NoReference" {
+            replies.refused(name, "reference-sentinel\n")
+        } else {
+            replies.compiled(name, &[(name, b"main"), ("Other", b"other")])
+        };
+    }
+    let njavac = script(
         &directory,
-        "failing-javac",
-        "echo javac-sentinel >&2; exit 7",
-    );
-    let output = run_live(
-        &source,
-        true,
-        &failing_javac,
-        &javac,
-        &pass_java,
-        &observer,
-        &directory.join("out-javac-fail"),
-    );
-    assert_eq!(output.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("javac correctness preflight"));
-    assert!(stderr.contains("javac-sentinel"));
-
-    let failing_njavac = script(
-        &directory,
-        "failing-njavac",
-        "echo njavac-sentinel >&2; exit 9",
-    );
-    let output = run_live(
-        &source,
-        true,
-        &javac,
-        &failing_njavac,
-        &pass_java,
-        &observer,
-        &directory.join("out-njavac-fail"),
-    );
-    assert_eq!(output.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("njavac correctness preflight"));
-    assert!(stderr.contains("njavac-sentinel"));
-
-    let stale_out = directory.join("out-missing");
-    std::fs::create_dir_all(stale_out.join("njavac")).unwrap();
-    std::fs::copy(&class_file, stale_out.join("njavac/Empty.class")).unwrap();
-    let output = run_live(
-        &source,
-        true,
-        &javac,
-        Path::new("/usr/bin/true"),
-        &pass_java,
-        &observer,
-        &stale_out,
-    );
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("output missing"));
-
-    let repeated = directory.join("repeated.class");
-    let mut bytes = std::fs::read(&class_file).unwrap();
-    *bytes.last_mut().unwrap() ^= 0xff;
-    std::fs::write(&repeated, bytes).unwrap();
-    let counter = directory.join("njavac-calls");
-    let nondet_compiler = script(
-        &directory,
-        "nondeterministic-njavac",
+        "tree-njavac",
         &format!(
-            "out=$2; mkdir -p \"$out\"; if [ -f {} ]; then cp {} \"$out/Empty.class\"; else : > {}; cp {} \"$out/Empty.class\"; fi",
-            quote(&counter),
-            quote(&repeated),
-            quote(&counter),
-            quote(&class_file),
+            "name=$(basename \"$3\" .java)\nif [ \"$name\" = Refused ]; then echo njavac-sentinel >&2; exit 9; fi\ncp -R {}/\"$(basename \"$(dirname \"$2\")\")/$name/.\" \"$2\"",
+            quote(&trees)
         ),
     );
-    let det_out = directory.join("out-determinism");
-    let output = run_live(
-        &source,
-        true,
-        &javac,
-        &nondet_compiler,
-        &pass_java,
-        &observer,
-        &det_out,
-    );
+    let run = |java: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_benchmark"))
+            .arg("--no-performance")
+            .arg("--fixtures")
+            .arg(&fixtures)
+            .arg("--javac")
+            .arg("/usr/bin/true")
+            .arg("--njavac")
+            .arg(&njavac)
+            .arg("--java")
+            .arg(java)
+            .arg("--observer")
+            .arg(&observer)
+            .arg("--out-dir")
+            .arg(&out_dir)
+            .env("TMPDIR", &temp_dir)
+            .output()
+            .unwrap()
+    };
+
+    let output = run(&replies.java(&directory, "java", &source_worker(&observer), None));
     assert_eq!(output.status.code(), Some(1));
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut rest = &*stdout;
+    for (_, _, _, expected) in &cases {
+        let position = rest
+            .find(expected)
+            .unwrap_or_else(|| panic!("missing or misplaced {expected:?} in:\n{stdout}"));
+        rest = &rest[position + expected.len()..];
+    }
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stdout.contains("non-deterministic njavac output"),
-        "{stdout}"
+        stderr.contains("13/15 fixtures failed correctness. First failure: Refused: ")
+            && stderr.contains("njavac-sentinel"),
+        "{stderr}"
     );
-    assert!(stdout.contains("first diff at byte"), "{stdout}");
-    assert!(stderr.contains("failed behavioral correctness"), "{stderr}");
-    assert!(det_out.join("njavac/Empty.class").is_file());
-    assert!(det_out.join("njavac-repeat/Empty.class").is_file());
 
-    let load_failed = encode_observation(2, "structural: expected major version 69, got 68");
-    let fail_java = fake_java_observer(
-        &directory,
-        "fake-java-load-fail",
-        &observer,
-        &returned,
-        &load_failed,
-    );
-    let output = run_live(
-        &source,
-        true,
-        &javac,
-        &javac,
-        &fail_java,
-        &observer,
-        &directory.join("out-load-fail"),
-    );
+    // The run deletes its own directory, and leaves the output directory alone.
+    assert_eq!(temp_dir.read_dir().unwrap().count(), 0);
+    assert!(out_dir.join("njavac/NoClass.class").is_file());
+    assert_eq!(out_dir.read_dir().unwrap().count(), 1);
+
+    // A rejected reply that the observer is still writing ends the run.
+    std::fs::write(replies.0.join("compile/Extra"), [7; 1 << 20]).unwrap();
+    let output = run(&replies.java(&directory, "java-reply", &source_worker(&observer), None));
     assert_eq!(output.status.code(), Some(1));
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stdout.contains("candidate class failed verification or loading")
-            && stdout.contains("structural: expected major version 69, got 68"),
-        "{stdout}"
+        stderr.contains("reference compiler failed for Extra") && !stderr.contains("panicked"),
+        "{stderr}"
+    );
+
+    // The observer ends at the first request without a reply.
+    std::fs::remove_file(replies.0.join("pair/default")).unwrap();
+    let output = run(&replies.java(&directory, "java-abort", &source_worker(&observer), None));
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("behavior observer failed for Pass") && !stderr.contains("panicked"),
+        "{stderr}"
+    );
+    let output = run(Path::new("/usr/bin/true"));
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cannot start behavior observer for Pass"),
+        "{stderr}"
     );
 
     std::fs::remove_dir_all(directory).unwrap();
@@ -423,8 +558,9 @@ fn resource_child_and_allocation_helper_protocols_work_end_to_end() {
 fn observer_path_honors_njavac_observer_env_and_single_component_cwd_file() {
     let (directory, source, class_file, observer) = prepare("observer-env");
     let compiler = copy_compiler(&directory, "matching", &class_file);
-    let returned = encode_observation(0, "");
-    let java = fake_java_observer(&directory, "fake-java-env", &observer, &returned, &returned);
+    let bytes = std::fs::read(&class_file).unwrap();
+    let replies = Replies::new(&directory, "env").compiled("Empty", &[("Empty", &bytes)]);
+    let java = replies.java(&directory, "fake-java-env", &source_worker(&observer), None);
     let empty_cwd = directory.join("empty-cwd");
     std::fs::create_dir_all(&empty_cwd).unwrap();
 
@@ -439,8 +575,6 @@ fn observer_path_honors_njavac_observer_env_and_single_component_cwd_file() {
         .arg(&compiler)
         .arg("--java")
         .arg(&java)
-        .arg("--out-dir")
-        .arg(directory.join("out-env"))
         .output()
         .unwrap();
     assert!(
@@ -456,12 +590,11 @@ fn observer_path_honors_njavac_observer_env_and_single_component_cwd_file() {
     std::fs::create_dir_all(&cwd_with_observer).unwrap();
     let local_observer = cwd_with_observer.join("Observe.java");
     std::fs::write(&local_observer, "// local single-component observer\n").unwrap();
-    let local_java = fake_java_observer(
+    let local_java = replies.java(
         &directory,
         "fake-java-local",
-        &local_observer,
-        &returned,
-        &returned,
+        &source_worker(&local_observer),
+        None,
     );
     let output = Command::new(env!("CARGO_BIN_EXE_benchmark"))
         .current_dir(&cwd_with_observer)
@@ -476,8 +609,6 @@ fn observer_path_honors_njavac_observer_env_and_single_component_cwd_file() {
         .arg(&local_java)
         .arg("--observer")
         .arg("Observe.java")
-        .arg("--out-dir")
-        .arg(directory.join("out-local"))
         .output()
         .unwrap();
     assert!(
@@ -493,18 +624,11 @@ fn observer_path_honors_njavac_observer_env_and_single_component_cwd_file() {
     std::fs::create_dir_all(&compiled_observer_dir).unwrap();
     std::fs::write(compiled_observer_dir.join("Observe.class"), b"fake").unwrap();
     let canonical_dir = std::fs::canonicalize(&compiled_observer_dir).unwrap();
-    let ready = printf_octal(&READY_BYTES);
-    let mut pair_bytes = Vec::new();
-    pair_bytes.extend_from_slice(&returned);
-    pair_bytes.extend_from_slice(&returned);
-    let pair = printf_octal(&pair_bytes);
-    let dir_java = script(
+    let dir_java = replies.java(
         &directory,
         "fake-java-dir",
-        &format!(
-            "if [ \"$#\" -ne 5 ] || [ \"$1\" != \"-Xverify:all\" ] || [ \"$2\" != \"-XX:-ShowCodeDetailsInExceptionMessages\" ] || [ \"$3\" != \"-cp\" ] || [ \"$4\" != {} ] || [ \"$5\" != \"Observe\" ]; then exit 99; fi\nprintf '{ready}'\ndd bs=1 count=1 >/dev/null 2>&1\nprintf '{pair}'\ncat >/dev/null",
-            quote(&canonical_dir)
-        ),
+        &format!("\"-cp \"{}\" Observe\"", quote(&canonical_dir)),
+        None,
     );
     let dir_output = Command::new(env!("CARGO_BIN_EXE_benchmark"))
         .arg("--no-performance")
@@ -517,8 +641,6 @@ fn observer_path_honors_njavac_observer_env_and_single_component_cwd_file() {
         .arg(&dir_java)
         .arg("--observer")
         .arg(&compiled_observer_dir)
-        .arg("--out-dir")
-        .arg(directory.join("out-dir-obs"))
         .output()
         .unwrap();
     assert!(
@@ -538,15 +660,11 @@ fn verify_modes_enforce_cwd_independence_lazy_spawn_and_verify_all_aggregation()
     let observer = directory.join("Observe.java");
     std::fs::write(&observer, "// placeholder observer\n").unwrap();
 
-    for (mode_flag, sentinel) in [
-        ("--verify-observer", "verify-observer-javac-sentinel"),
-        ("--verify-boundaries", "verify-boundaries-javac-sentinel"),
-    ] {
-        let failing_javac = script(
-            &directory,
-            &format!("fail-javac-{sentinel}"),
-            &format!("echo {sentinel} >&2; exit 1"),
-        );
+    let refusing_java = Replies::new(&directory, "refusing")
+        .refused("default", "reference-sentinel")
+        .java(&directory, "refusing-java", &source_worker(&observer), None);
+
+    for mode_flag in ["--verify-observer", "--verify-boundaries"] {
         let output = Command::new(env!("CARGO_BIN_EXE_benchmark"))
             .current_dir(&empty_cwd)
             .arg("--njavac")
@@ -555,18 +673,20 @@ fn verify_modes_enforce_cwd_independence_lazy_spawn_and_verify_all_aggregation()
             .arg("/nonexistent/benchmark_alloc")
             .arg(mode_flag)
             .arg("--javac")
-            .arg(&failing_javac)
-            .arg("--java")
             .arg("/usr/bin/true")
+            .arg("--java")
+            .arg(&refusing_java)
             .arg("--observer")
             .arg(&observer)
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(1), "{mode_flag}");
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains(sentinel), "{mode_flag}: {stderr}");
+        assert!(
+            stderr.contains("reference-sentinel"),
+            "{mode_flag}: {stderr}"
+        );
         assert!(!stderr.contains("panicked"), "{mode_flag}: {stderr}");
-        assert!(!stderr.contains("READY"), "{mode_flag}: {stderr}");
     }
 
     let fixtures_dir = directory.join("fixtures");
@@ -577,27 +697,20 @@ fn verify_modes_enforce_cwd_independence_lazy_spawn_and_verify_all_aggregation()
     let class_file = directory.join("Empty.class");
     std::fs::write(&class_file, &class_bytes).unwrap();
     let copy_njavac = copy_compiler(&directory, "copy-njavac", &class_file);
-    let failing_javac = script(
-        &directory,
-        "fail-verify-all-javac",
-        "echo verify-all-javac-sentinel >&2; exit 1",
-    );
     let output = Command::new(env!("CARGO_BIN_EXE_benchmark"))
         .arg("--verify-all")
         .arg("--fixtures")
         .arg(&fixtures_dir)
         .arg("--javac")
-        .arg(&failing_javac)
+        .arg("/usr/bin/true")
         .arg("--njavac")
         .arg(&copy_njavac)
         .arg("--alloc-helper")
         .arg(env!("CARGO_BIN_EXE_benchmark_alloc"))
         .arg("--java")
-        .arg("/usr/bin/true")
+        .arg(&refusing_java)
         .arg("--observer")
         .arg(&observer)
-        .arg("--out-dir")
-        .arg(directory.join("out-verify-all-javac"))
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
@@ -607,28 +720,28 @@ fn verify_modes_enforce_cwd_independence_lazy_spawn_and_verify_all_aggregation()
     assert!(stdout.contains("FAIL  verify-observer"), "{stdout}");
     assert!(stdout.contains("FAIL  verify-boundaries"), "{stdout}");
     assert!(stdout.contains("PASS  verify-instrumentation"), "{stdout}");
-    assert!(stderr.contains("correctness: "), "{stderr}");
-    assert!(stderr.contains("verify-observer: "), "{stderr}");
-    assert!(stderr.contains("verify-boundaries: "), "{stderr}");
-    assert!(stderr.contains("verify-all-javac-sentinel"), "{stderr}");
-    assert!(!stderr.contains("READY"), "{stderr}");
+    for mode in ["correctness: ", "verify-observer: ", "verify-boundaries: "] {
+        let failure = stderr.lines().find(|line| line.contains(mode));
+        assert!(
+            failure.is_some_and(|line| line.contains("reference-sentinel")),
+            "{mode}: {stderr}"
+        );
+    }
 
     let mut alt_bytes = class_bytes.clone();
     *alt_bytes.last_mut().unwrap() ^= 0xff;
     let alt_file = directory.join("EmptyAlt.class");
     std::fs::write(&alt_file, &alt_bytes).unwrap();
-    let counter = directory.join("verify-all-nondet-count");
     let nondet_njavac = script(
         &directory,
         "nondet-verify-all-njavac",
         &format!(
-            "out=$2; mkdir -p \"$out\"; if [ -f {} ]; then cp {} \"$out/Empty.class\"; else : > {}; cp {} \"$out/Empty.class\"; fi",
-            quote(&counter),
+            "case $2 in */njavac-repeat/*) cp {} \"$2/Empty.class\";; *) cp {} \"$2/Empty.class\";; esac",
             quote(&alt_file),
-            quote(&counter),
             quote(&class_file),
         ),
     );
+    // No observer starts for a fixture that fails before its reference compilation.
     let nondet_out = Command::new(env!("CARGO_BIN_EXE_benchmark"))
         .arg("--verify-all")
         .arg("--fixtures")
@@ -643,169 +756,15 @@ fn verify_modes_enforce_cwd_independence_lazy_spawn_and_verify_all_aggregation()
         .arg("/usr/bin/true")
         .arg("--observer")
         .arg(&observer)
-        .arg("--out-dir")
-        .arg(directory.join("out-verify-all-nondet"))
         .output()
         .unwrap();
     assert_eq!(nondet_out.status.code(), Some(1));
     let nondet_stderr = String::from_utf8_lossy(&nondet_out.stderr);
     assert!(
-        nondet_stderr.contains("correctness: 1/1 fixtures failed behavioral correctness")
-            && nondet_stderr
-                .contains("njavac output for Empty changed between identical compilations")
-            && nondet_stderr.contains("first diff at byte"),
+        nondet_stderr.contains(
+            "correctness: 1/1 fixtures failed correctness. First failure: Empty: non-deterministic njavac output: class Empty (first diff at byte"
+        ),
         "{nondet_stderr}"
-    );
-
-    std::fs::remove_dir_all(directory).unwrap();
-}
-
-#[test]
-fn parallel_multi_fixture_correctness_reports_mixed_failures_and_mid_chunk_abort() {
-    let directory = test_directory("parallel-correctness");
-    let fixtures_dir = directory.join("fixtures");
-    std::fs::create_dir_all(&fixtures_dir).unwrap();
-    let observer = directory.join("Observe.java");
-    std::fs::write(&observer, "// placeholder observer\n").unwrap();
-
-    let classes_dir = directory.join("classes");
-    std::fs::create_dir_all(&classes_dir).unwrap();
-    for idx in 0..6 {
-        let name = format!("Case{idx}");
-        let src =
-            format!("public class {name} {{ public static void main(String[] args) {{}} }}\n");
-        std::fs::write(fixtures_dir.join(format!("{name}.java")), &src).unwrap();
-        let bytes = njavac::compile(&src, &format!("{name}.java")).unwrap();
-        std::fs::write(classes_dir.join(format!("{name}.class")), &bytes).unwrap();
-    }
-
-    let copy_all = script(
-        &directory,
-        "copy-all-javac",
-        &format!(
-            "out=$2; mkdir -p \"$out\"; cp {}/*.class \"$out/\"",
-            quote(&classes_dir)
-        ),
-    );
-    let mut alt_case1 = std::fs::read(classes_dir.join("Case1.class")).unwrap();
-    *alt_case1.last_mut().unwrap() ^= 0xff;
-    let alt_case1_file = directory.join("Case1Alt.class");
-    std::fs::write(&alt_case1_file, &alt_case1).unwrap();
-    let counter = directory.join("parallel-nondet-count");
-    let nondet_case1 = script(
-        &directory,
-        "nondet-case1",
-        &format!(
-            "out=$2; mkdir -p \"$out\"; cp {}/*.class \"$out/\"; if [ -f {} ]; then cp {} \"$out/Case1.class\"; else : > {}; fi",
-            quote(&classes_dir),
-            quote(&counter),
-            quote(&alt_case1_file),
-            quote(&counter),
-        ),
-    );
-
-    let returned = encode_observation(0, "");
-    let threw = encode_observation(1, "java.lang.ArithmeticException: div");
-    let ready = printf_octal(&READY_BYTES);
-    let ok_pair = {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&returned);
-        bytes.extend_from_slice(&returned);
-        printf_octal(&bytes)
-    };
-    let mismatch_pair = {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&returned);
-        bytes.extend_from_slice(&threw);
-        printf_octal(&bytes)
-    };
-    let read_u32_fn = "read_u32() {\n  set -- $(dd bs=1 count=4 2>/dev/null | od -An -tu1)\n  [ $# -eq 4 ] || return 1\n  echo $(( ($1 << 24) | ($2 << 16) | ($3 << 8) | $4 ))\n}";
-    // Reads framed protocol requests using POSIX coreutils and mismatches only Case2.
-    let mixed_java = script(
-        &directory,
-        "fake-java-mixed",
-        &format!(
-            "{read_u32_fn}\nprintf '{ready}'\nwhile [ \"$(dd bs=1 count=1 2>/dev/null | wc -c)\" -eq 1 ]; do\n  nlen=$(read_u32) || break\n  name=$(dd bs=1 count=\"$nlen\" 2>/dev/null)\n  rlen=$(read_u32) || break\n  dd bs=1 count=\"$rlen\" >/dev/null 2>&1\n  clen=$(read_u32) || break\n  dd bs=1 count=\"$clen\" >/dev/null 2>&1\n  if [ \"$name\" = \"Case2\" ]; then\n    printf '{mismatch_pair}'\n  else\n    printf '{ok_pair}'\n  fi\ndone"
-        ),
-    );
-    let mixed = Command::new(env!("CARGO_BIN_EXE_benchmark"))
-        .arg("--no-performance")
-        .arg("--fixtures")
-        .arg(&fixtures_dir)
-        .arg("--javac")
-        .arg(&copy_all)
-        .arg("--njavac")
-        .arg(&nondet_case1)
-        .arg("--java")
-        .arg(&mixed_java)
-        .arg("--observer")
-        .arg(&observer)
-        .arg("--out-dir")
-        .arg(directory.join("out-mixed"))
-        .output()
-        .unwrap();
-    assert_eq!(mixed.status.code(), Some(1));
-    let mixed_stdout = String::from_utf8_lossy(&mixed.stdout);
-    let mixed_stderr = String::from_utf8_lossy(&mixed.stderr);
-    let expected_lines = [
-        "PASS  Case0",
-        "FAIL  Case1  (non-deterministic njavac output)",
-        "FAIL  Case2  (observed behavior differs",
-        "PASS  Case3",
-        "PASS  Case4",
-        "PASS  Case5",
-        "2/6 failed. First failure: Case1",
-    ];
-    let mut prev_pos = None;
-    for needle in expected_lines {
-        let pos = mixed_stdout
-            .find(needle)
-            .unwrap_or_else(|| panic!("missing {needle:?} in:\n{mixed_stdout}"));
-        if let Some(prev) = prev_pos {
-            assert!(
-                prev < pos,
-                "out-of-order line {needle:?} in:\n{mixed_stdout}"
-            );
-        }
-        prev_pos = Some(pos);
-    }
-    assert!(
-        mixed_stderr.contains("2/6 fixtures failed behavioral correctness")
-            && !mixed_stderr.contains("panicked"),
-        "{mixed_stderr}"
-    );
-
-    // Drain request 0 completely before replying ok_pair and exiting so the worker
-    // succeeds on Case0 and fails mid-chunk on Case1 without a BrokenPipe race.
-    let abort_java = script(
-        &directory,
-        "fake-java-mid-abort",
-        &format!(
-            "{read_u32_fn}\nprintf '{ready}'\ndd bs=1 count=1 >/dev/null 2>&1\nnlen=$(read_u32) || exit 1\ndd bs=1 count=\"$nlen\" >/dev/null 2>&1\nrlen=$(read_u32) || exit 1\ndd bs=1 count=\"$rlen\" >/dev/null 2>&1\nclen=$(read_u32) || exit 1\ndd bs=1 count=\"$clen\" >/dev/null 2>&1\nprintf '{ok_pair}'\nexit 0"
-        ),
-    );
-    let aborted = Command::new(env!("CARGO_BIN_EXE_benchmark"))
-        .arg("--no-performance")
-        .arg("--fixtures")
-        .arg(&fixtures_dir)
-        .arg("--javac")
-        .arg(&copy_all)
-        .arg("--njavac")
-        .arg(&copy_all)
-        .arg("--java")
-        .arg(&abort_java)
-        .arg("--observer")
-        .arg(&observer)
-        .arg("--out-dir")
-        .arg(directory.join("out-abort"))
-        .output()
-        .unwrap();
-    assert_eq!(aborted.status.code(), Some(1));
-    let abort_stderr = String::from_utf8_lossy(&aborted.stderr);
-    assert!(
-        abort_stderr.contains("behavior observer failed for Case1")
-            && !abort_stderr.contains("panicked"),
-        "{abort_stderr}"
     );
 
     std::fs::remove_dir_all(directory).unwrap();
