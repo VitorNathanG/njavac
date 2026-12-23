@@ -233,7 +233,7 @@ fn check_package_name(package: &QualifiedName, library: &Library) -> SemaResult<
     let segments: Vec<&Name> = package.segments().collect();
     for len in 2..=segments.len() {
         let name = package_name(segments[..len].iter().copied());
-        if library.class_path_file(&name)?.is_some() {
+        if library.is_on_class_path(&name)? {
             return Err(Diagnostic::semantic(
                 package.span(),
                 format!(

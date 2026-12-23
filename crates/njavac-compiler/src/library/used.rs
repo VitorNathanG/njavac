@@ -69,7 +69,7 @@ impl<'l> UsedClasses<'l> {
         &self,
         name: &str,
     ) -> Result<Option<LibraryClassId>, LibraryError> {
-        if self.library.class_path_file(name)?.is_none() {
+        if !self.library.is_on_class_path(name)? {
             return Ok(None);
         }
         self.find(name)

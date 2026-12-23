@@ -109,7 +109,7 @@ public class Order {
 
 ## Library Classes
 
-A library class is a top-level class or interface with a class file: a public one in the image of the JDK 25 given to the command, or one in a directory of the class path. Those of `java.lang` are in scope without an import (JLS 25 §7.3). Library classes can be used wherever this document allows a source class as a type. An unknown type name returns `NJS0001`.
+A library class is a top-level class or interface with a class file: a public one in the image of the JDK 25 given to the command, or one on the class path. Those of `java.lang` are in scope without an import (JLS 25 §7.3). Library classes can be used wherever this document allows a source class as a type. An unknown type name returns `NJS0001`.
 
 ```java
 StringBuilder text = new StringBuilder("max ");
@@ -124,14 +124,17 @@ System.out.println(text);
 - A library class and `String` convert to their superclasses and interfaces, and arrays convert accordingly. `==` and `!=` accept two reference types if one converts to the other and the wider one has no type parameters. A reference `?:` accepts two types if one converts to the other.
 - A call of a method or constructor that declares a checked exception returns `NJS0001`, because such an exception can neither be caught nor declared yet. So do an assignment to a `final` field and `new` with an abstract class or an interface.
 
-The class path is a list of directories, in which the class `p.C` is `p/C.class`:
+The class path is a list of directories and JAR files, in which the class `p.C` is `p/C.class`:
 
-- The first directory that has the file counts. A class of the source files wins over all of them. The packages of the JDK have no classes on the class path, as for the class loader of an application; this includes those that no module exports.
+- The first entry that has the file counts. A class of the source files wins over all of them. The packages of the JDK have no classes on the class path, as for the class loader of an application; this includes those that no module exports.
 - A class of the package of a file is in scope without an import and hides those imported on demand, such as those of `java.lang` (JLS 25 §6.4.1). A package exists if it has a class file for a class.
 - A member with package access is inherited only within the package: `p.C` does not have that of `p.A` if a class of another package is between them (§8.2). A value of an inaccessible class can be used like one of a source class.
 - A source package with the name of a class on the class path, and a source class in a named package with the name of a package there, return `NJS0001` (§7.1).
 - Class files have the versions 45.3 to 69.0 without preview features; the reference compiler accepts version 70 with a warning. The supertypes of a class are read where they matter, such as for a call. A file that cannot be read, declares another class, or names a missing supertype ends the compilation with the reason.
-- Source files are not searched on the class path, unlike by the reference compiler. JAR files, and a class whose supertype the source files declare, are unsupported.
+- A JAR file is a ZIP archive with stored or deflated entries, also with 64-bit fields or other data before it, whatever its name. Of entries with equal names the last one counts. Entries of more than 64 MiB and those with a wrong checksum are refused when they are read; the reference compiler does not check the latter.
+- The entries that the `Class-Path` attribute of a manifest names come right after its JAR file: paths and `file:` URLs of JAR files, and of directories if they end in `/`, `.`, or `..`. They are relative to the file, or to the target if the class path has a link. Other URLs and missing files are ignored. In a JAR file with `Multi-Release: true`, the class of the highest version from 8 to 25 counts.
+- A JAR file with a malformed directory or manifest, an encrypted entry, another compression method, or other data after it ends the compilation when a name is first looked up, also if no class of it is used. A file that is no ZIP archive is ignored, unless its name ends in `.jar` or `.zip`.
+- Source files are not searched on the class path, unlike by the reference compiler. A class whose supertype the source files declare is unsupported.
 
 These valid programs return `NJS1001`:
 
@@ -229,6 +232,6 @@ Space, tab, form feed (`0x0C`), `LF`, `CR`, `CRLF`, optional trailing `SUB` (`0x
 
 Deliberate subset refusals use `NJP1001` (unimplemented statement keywords `throw`, `try`, `synchronized`, `assert`; `super.member`, `ClassName.this`, `x.new T()`, anonymous class bodies, nested `class`/`interface`/`enum`/`record`, generic member declarations, parameterized member types, `throws` clauses, varargs `...`, `new` with a parameterized type; `import module`; unnamed local variable declarations `int _ = ...;`; enhanced `for`; `switch` arrow rules `->`, comma-separated `case` constants, `case null` / `case null, default`, and Java 25 `switch` type/record/guarded pattern labels; expression-position `switch (...)`; and `@`; standalone `?`, `:`, `->`, `::`, and `...` return `NJP0001`) and `NJS1001` (`super()` or `this(...)` after another statement, a `clone()` override that returns another reference type than `Object`, `transient`/`volatile`/`synchronized`/`strictfp`/`native` members, `getClass()`, `notify()`, and `notifyAll()`, `default`-only `switch` over a reference other than `String`, mixed primitive/reference or boolean/numeric `?:` arms, and the uses of library classes listed in [Library Classes](#library-classes)). A member access or call on `null` (such as `null.toString()`), the `clone()` and `finalize()` of `Object` on a value of another class (protected access), and calls to `wait` and to the inherited `clone()` and `finalize()`, whose checked exceptions cannot be handled yet, return `NJS0001`; `NJC1001` is currently unused (reserved for unsupported backend shapes). Permanent JVMS hard limits return `NJC0001`, and other out-of-subset inputs fail closed with a deterministic `NJL0001`, `NJP0001`, or `NJS0001`.
 
-Java 25 language features beyond the surface above are not yet implemented and are planned in [Roadmap](ROADMAP.md): enhanced `for`, `switch` expressions, exceptions, synchronization, assertions, JAR files, generics, annotation syntax and bytecode metadata, lambdas, records, enums, interfaces, sealed hierarchies, pattern matching, unnamed `_`, modules, and finalized Java 25 JEPs.
+Java 25 language features beyond the surface above are not yet implemented and are planned in [Roadmap](ROADMAP.md): enhanced `for`, `switch` expressions, exceptions, synchronization, assertions, member classes of the library, generics, annotation syntax and bytecode metadata, lambdas, records, enums, interfaces, sealed hierarchies, pattern matching, unnamed `_`, modules, and finalized Java 25 JEPs.
 
 Permanently excluded from scope: JSR 269 annotation processing (`javax.annotation.processing`, `-processor`) and `--enable-preview` preview features.

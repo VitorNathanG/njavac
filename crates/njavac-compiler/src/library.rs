@@ -1,10 +1,13 @@
 //! The compiled classes that a program can use: those of the JDK, read from its image,
-//! and those in the directories of the class path.
+//! and those in the directories and archives of the class path.
 
+mod archive;
 mod class_file;
 mod class_path;
 mod hierarchy;
 mod image;
+mod inflate;
+mod manifest;
 mod signature;
 mod used;
 
@@ -13,7 +16,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use class_path::ClassPath;
+use class_path::{ClassPath, FoundClass};
 use image::Image;
 
 pub(crate) use class_file::{
@@ -21,6 +24,8 @@ pub(crate) use class_file::{
     ClassFileRecord, ConstantRecord, FieldRecord, InnerClassRecord, MethodRecord, Origin,
 };
 pub(crate) use hierarchy::{Member, Supertype, is_inherited, methods};
+#[cfg(test)]
+pub(crate) use inflate::{checksum, inflate};
 pub(crate) use signature::{Element, ErasedType, Primitive, TypeUse};
 pub use used::LibraryClassId;
 pub(crate) use used::UsedClasses;
@@ -42,7 +47,7 @@ enum Kind {
 /// Why the library could not give an answer. It has no position in the source.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LibraryError {
-    /// The image, class file, or directory, or `None` if the failure is not in one.
+    /// The image, class file, archive, or directory, or `None` if the failure is not in one.
     pub path: Option<PathBuf>,
     pub reason: String,
 }
@@ -181,12 +186,12 @@ impl Library {
         }
     }
 
-    /// Add the classes in `directories`, of which the first one that has a class
-    /// counts. Each directory is read when a name of a package is first looked up.
+    /// Add the classes in the directories and JAR files at `paths`, of which the first
+    /// one that has a class counts. Nothing is read before a name is looked up.
     #[must_use]
-    pub fn with_class_path(self, directories: Vec<PathBuf>) -> Self {
+    pub fn with_class_path(self, paths: Vec<PathBuf>) -> Self {
         Self {
-            class_path: ClassPath::new(directories),
+            class_path: ClassPath::new(paths),
             classes: Known::default(),
             ..self
         }
@@ -212,9 +217,9 @@ impl Library {
 
     /// A failure that the class file of `class` causes.
     fn error_of(&self, class: &str, reason: String) -> LibraryError {
-        match self.class_path_file(class) {
-            Ok(Some(path)) => LibraryError {
-                path: Some(path),
+        match self.on_class_path(class) {
+            Ok(Some(found)) => LibraryError {
+                path: Some(found.path()),
                 reason,
             },
             _ => self.error(reason),
@@ -225,8 +230,8 @@ impl Library {
     /// has no such class.
     pub(crate) fn find(&self, name: &str) -> Result<Option<Arc<ClassFileRecord>>, LibraryError> {
         self.classes.get(name, || {
-            if let Some(path) = self.class_path_file(name)? {
-                return Ok(Some(Arc::new(class_path::read(&path, name)?)));
+            if let Some(found) = self.on_class_path(name)? {
+                return Ok(Some(Arc::new(found.read()?)));
             }
             let found = self.opened()?.read(name);
             found.map_err(|reason| self.error(format!("{name}: {reason}")))
@@ -240,13 +245,18 @@ impl Library {
     /// The class file on the class path for the class with the binary name `name`. The
     /// loader of an application takes the classes in a package of the JDK from the JDK
     /// alone, so the class path has none there. This asks the JDK only if there is a file.
-    pub(crate) fn class_path_file(&self, name: &str) -> Result<Option<PathBuf>, LibraryError> {
+    fn on_class_path<'a>(&'a self, name: &'a str) -> Result<Option<FoundClass<'a>>, LibraryError> {
         let (package, base) = name.rsplit_once('/').unwrap_or(("", name));
-        let file = self.class_path.file(package, base)?;
-        Ok(match file {
+        let found = self.class_path.find(package, base)?;
+        Ok(match found {
             Some(_) if self.is_jdk_package(package)? => None,
-            file => file,
+            found => found,
         })
+    }
+
+    /// Whether the class with the binary name `name` is taken from the class path.
+    pub(crate) fn is_on_class_path(&self, name: &str) -> Result<bool, LibraryError> {
+        Ok(self.on_class_path(name)?.is_some())
     }
 
     /// Whether the JDK alone has the classes of `package`.

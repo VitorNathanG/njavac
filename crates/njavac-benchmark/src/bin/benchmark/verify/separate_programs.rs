@@ -160,7 +160,19 @@ pub(super) fn verify_separate_programs(java: &str, njavac: &str) -> Result<(), S
     )?;
     run(root, njavac, &[&["-d", "candidate"], &paths(&PLAIN)])?;
 
-    let class_path = "candidate:reference";
+    // The class files of the reference compiler are in an archive that another one names.
+    let write = std::fs::write(root.join("manifest"), "Class-Path: reference.jar\n");
+    write.map_err(|error| format!("cannot write the manifest: {error}"))?;
+    let jar = &["-m", "jdk.jartool/sun.tools.jar.Main", "--create", "--file"];
+    run(
+        root,
+        java,
+        &[jar, &["reference.jar", "-C", "reference", "."]],
+    )?;
+    let options = &["main.jar", "--manifest", "manifest", "-C", "candidate", "."];
+    run(root, java, &[jar, options])?;
+
+    let class_path = "main.jar";
     // The reference compiler would also look for sources in the current directory.
     let options = &["-implicit:none", "-sourcepath", "none", "-cp", class_path];
     run(
@@ -180,8 +192,8 @@ pub(super) fn verify_separate_programs(java: &str, njavac: &str) -> Result<(), S
         let options = &["-Xverify:all", "-cp", class_path, "Main"];
         run(root, java, &[options])
     };
-    let expected = execute("reference-users:reference")?;
-    let found = execute("candidate-users:candidate:reference")?;
+    let expected = execute("reference-users:main.jar")?;
+    let found = execute("candidate-users:main.jar")?;
     if found != expected {
         return Err(format!(
             "a program of two parts printed {found:?} instead of {expected:?}"

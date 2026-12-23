@@ -13,10 +13,10 @@ use crate::test_library::{
 use crate::{CompiledUnit, SourceUnit};
 
 /// A directory with subdirectories for class paths, deleted when dropped.
-struct Root(PathBuf);
+pub(super) struct Root(pub(super) PathBuf);
 
 impl Root {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static SERIAL: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
             "njavac-test-class-path-{}-{}",
@@ -28,7 +28,7 @@ impl Root {
     }
 
     /// Write a file, for a class `p/C` in the directory `d` to `d/p/C.class`.
-    fn write(&self, name: &str, bytes: &[u8]) -> PathBuf {
+    pub(super) fn write(&self, name: &str, bytes: &[u8]) -> PathBuf {
         let path = self.0.join(name);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, bytes).unwrap();
@@ -43,7 +43,7 @@ impl Root {
         root
     }
 
-    fn library(&self, directories: &[&str]) -> Library {
+    pub(super) fn library(&self, directories: &[&str]) -> Library {
         let directories = directories.iter().map(|it| self.0.join(it)).collect();
         jdk().with_class_path(directories)
     }
@@ -64,7 +64,10 @@ fn jdk() -> Library {
 }
 
 /// Compile files that have the names of their classes.
-fn compile(library: &Library, sources: &[&str]) -> Result<Vec<CompiledUnit>, CompileError> {
+pub(super) fn compile(
+    library: &Library,
+    sources: &[&str],
+) -> Result<Vec<CompiledUnit>, CompileError> {
     let name = |source: &str| {
         let class = source.split("class ").nth(1).unwrap_or("X");
         format!("{}.java", class.split(' ').next().unwrap())
@@ -82,7 +85,7 @@ fn compile(library: &Library, sources: &[&str]) -> Result<Vec<CompiledUnit>, Com
 }
 
 /// The members to which the method `f` of the first class refers.
-fn references(library: &Library, source: &str) -> Vec<String> {
+pub(super) fn references(library: &Library, source: &str) -> Vec<String> {
     let units = compile(library, &[source]).unwrap_or_else(|error| panic!("{source}: {error:?}"));
     references_of(&decode_full_class(&units[0].classes[0].bytes))
 }
@@ -96,7 +99,7 @@ fn assert_refused(library: &Library, source: &str) {
     }
 }
 
-fn library_failure(library: &Library, source: &str) -> (Option<PathBuf>, String) {
+pub(super) fn library_failure(library: &Library, source: &str) -> (Option<PathBuf>, String) {
     match compile(library, &[source]) {
         Err(CompileError::Library(error)) => (error.path, error.reason),
         other => panic!("{source}: {other:?}"),

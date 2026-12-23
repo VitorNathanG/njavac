@@ -8,7 +8,7 @@ JLS 25 and JVMS 25 are normative; confirmed reference GraalVM CE `25.0.2` `javac
 
 ```mermaid
 flowchart TD
-    Classpath["JAR Files and Member Classes of the Library"] --> Inheritance["Inheritance, Interfaces, Bridges, PolymorphicSignature"]
+    Classpath["Member Classes of the Library"] --> Inheritance["Inheritance, Interfaces, Bridges, PolymorphicSignature"]
     Inheritance --> Corpus["Corpus Differential Testing (make corpus)"]
     Corpus --> Desugar["Typed-AST Desugar Seam + Post-Desugar Slots and Frames"]
     Desugar --> Exceptions["Exceptions, T.class, finally, try-with-resources, assert, synchronized"]
@@ -27,15 +27,14 @@ flowchart TD
 
 Execute one cohesive milestone per cycle in strict JLS/JVMS dependency order. Every milestone compiles, passes `java.lang.classfile` structural verification and JVM `-Xverify:all`, and executes with observable behavioral verification under `make test` and `make ci`.
 
-### JAR Files and Member Classes of the Library
+### Member Classes of the Library
 
-- Scope and semantics: read class files from JAR archives, also through `dir/*` entries and the `Class-Path` attribute of a manifest; accept a class of the class path whose supertype the source files declare; and name member classes of library classes in types, imports, and expressions (JLS 25 §6.5), rejecting conflicting single-static imports of member classes even when unused per `JDK-8398191`.
+- Scope and semantics: accept a class of the class path whose supertype the source files declare; and name member classes of library classes in types, imports, and expressions (JLS 25 §6.5), rejecting conflicting single-static imports of member classes even when unused per `JDK-8398191`.
 - Compiler impact:
-  - Extend the class path of the `library` module with a minimal ZIP and DEFLATE reader for JAR files (an external crate needs explicit approval), with multi-release JAR files read as version 25.
   - Decode the further attributes that later items need: `EnclosingMethod`, `Deprecated`, `MethodParameters`, `NestHost`, `NestMembers`, `Record`, `PermittedSubclasses`, and annotations beyond the preview mark `jdk.internal.javac.PreviewFeature` (`@Deprecated`, `@SafeVarargs`, `@FunctionalInterface`, and `PreviewFeature(reflective = true)`).
-  - Handle Docker stage boundaries cleanly: unit tests with synthetic class files and JAR files run in `test` (no JDK), while `-cp` integration checks run through compiled binaries of `make test` and `make ci` inside `dev` and `acceptance`.
+  - Handle Docker stage boundaries cleanly: unit tests with synthetic class files run in `test` (no JDK), while `-cp` integration checks run through compiled binaries of `make test` and `make ci` inside `dev` and `acceptance`.
 - Deliberate boundaries until Inheritance and Interfaces lands: reject `protected` access to another package, and refuse calls of interface methods (`NJS1001`).
-- Exit criteria: programs compiled in parts call JAR libraries across named packages; negative tests reject conflicting static imports of member classes (`NJS0001`) and damaged archives.
+- Exit criteria: programs name member classes of the JDK and of a class path across named packages; negative tests reject conflicting static imports of member classes (`NJS0001`).
 
 ### Inheritance, Interfaces, Polymorphism, Bridges, and `@PolymorphicSignature`
 
@@ -156,7 +155,7 @@ Each milestone below is strictly acyclic and grows the differential corpus (`mak
   - Align `Diagnostic::render` with JLS 3.4 (`CRLF`, bare `CR`, and bare `LF` each counted as one line terminator and stripped from rendered `source_line`).
   - Enforce JLS 3.10.2 float/double overflow-to-infinity and nonzero underflow-to-zero rejection (`NJL0001`), JLS 3.10.1/3.10.2 strictly-between-digits underscore validation (preserving octal `0_7`), and empty hex/binary/exponent rejection.
   - Unicode 16.0 `Character.isJavaIdentifierStart`/`Part` tables (including supplementary code points and ignorable code points), hexadecimal floating-point literals (JLS 3.10.2), and Text Blocks (JEP 378: incidental whitespace stripping, `CR`/`CRLF` normalization, `\<LineTerminator>`, `\s` preservation), honoring the JLS-first divergences (`JDK-8399079`, ignorable keyword classification, and the 65,535-byte ASCII text-block limit) in [Known `javac` Bugs](JAVAC-BUGS.md).
-- Remaining modifiers, attributes, and platform loaders: `native` (code-less methods), `strictfp` (JEP 306: accepted with warning, never emitting `ACC_STRICT` in major 69), `volatile`, `transient`, Multi-Release JARs (JEP 238, `META-INF/versions/<N>`), `--release 25` / `-source 25` / `-target 25` validation (against exported `lib/modules` or `$JAVA_HOME/lib/ct.sym`, refusing releases `< 25` with structured `NJC1001`/`NJS1001` diagnostics while class-file emission targets major version 69), `-parameters` (`MethodParameters` on all methods/constructors), and `-g` / `-g:{none,lines,vars,source}` (`LocalVariableTable`, `LocalVariableTypeTable`).
+- Remaining modifiers, attributes, and platform loaders: `native` (code-less methods), `strictfp` (JEP 306: accepted with warning, never emitting `ACC_STRICT` in major 69), `volatile`, `transient`, `--release 25` / `-source 25` / `-target 25` validation (against exported `lib/modules` or `$JAVA_HOME/lib/ct.sym`, refusing releases `< 25` with structured `NJC1001`/`NJS1001` diagnostics while class-file emission targets major version 69), `-parameters` (`MethodParameters` on all methods/constructors), and `-g` / `-g:{none,lines,vars,source}` (`LocalVariableTable`, `LocalVariableTypeTable`).
 - Multi-error recovery and warnings: replace fail-fast `CompileResult<T>` with `DiagnosticSink`, parser synchronization points (members, blocks, statements), `Type::Error` poisoning in `sema` to suppress cascades, and `Severity::Warning` (`@Deprecated`, reflective `PreviewFeature(reflective = true)` APIs, unchecked/raw/varargs heap pollution, `strictfp`, `-Xlint`, `-Werror`, `-nowarn`).
 - `javac` CLI compatibility: `-d`, `-cp`/`-classpath`/`--class-path`, `-sourcepath`, `--module-path`/`-p`, `--module-source-path`, `--add-modules`, `--add-exports`, `--add-reads`, `--limit-modules`, `--release`/`-source`/`-target` (Java 25), `-encoding`, `-parameters`, `-g`, `-implicit`, `-Xlint`, `-Xpkginfo`, `-Werror`, `-nowarn`, `-version`, and `@argfiles`.
 - Exit criteria: unit tests verify `Diagnostic::render` line, column, source line, and caret placement across `LF`, bare `CR`, `CRLF`, and mixed endings; positive fixtures verify octal `0_7`, Unicode 16.0 identifiers, hexadecimal floats, and text blocks; negative tests reject invalid underscore positions, float/double overflow and underflow, and empty hex/binary/exponent literals (`NJL0001`); corpus compiles and passes real multi-module Java 25 projects (including self-compiling Java tools in the repo and curated OpenJDK langtools-style conformance suites) with verified bytecode, deterministic output, and full diagnostic recovery.

@@ -8,13 +8,13 @@
 //! given several times. Every class gets its own file under `-d <dir>` or beside
 //! its source. If a source cannot be read or compiled, no class file is written.
 //! Classes of the JDK are read from `--system <jdk>`, else from `JAVA_HOME`. Other
-//! compiled classes are read from the directories in `-cp <path>`, else in `CLASSPATH`,
-//! else from the current directory. Source files are not searched there.
+//! compiled classes are read from the directories and JAR files in `-cp <path>`, else in
+//! `CLASSPATH`, else from the current directory. Source files are not searched there.
 //! Any failure makes the process exit non-zero.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -72,8 +72,8 @@ fn main() -> ExitCode {
     }
 
     let class_path = class_path.or_else(|| std::env::var_os("CLASSPATH"));
-    let directories = match class_directories(&class_path.unwrap_or_default()) {
-        Ok(directories) => directories,
+    let class_path = match split_class_path(&class_path.unwrap_or_default()) {
+        Ok(paths) => paths,
         Err(message) => {
             eprintln!("njavac: {message}");
             return ExitCode::FAILURE;
@@ -83,7 +83,7 @@ fn main() -> ExitCode {
         system.or_else(|| std::env::var_os("JAVA_HOME")),
         "no JDK is given: use --system or set JAVA_HOME",
     )
-    .with_class_path(directories);
+    .with_class_path(class_path);
     let result = read_inputs(&inputs).and_then(|inputs| {
         build(&inputs, out_dir.as_deref(), &library).map_err(|message| vec![message])
     });
@@ -98,32 +98,55 @@ fn main() -> ExitCode {
     }
 }
 
-/// The directories of a class path. An empty entry is the current directory, and so is an
-/// empty path. Other files than JAR files are ignored, like entries that do not exist.
-fn class_directories(class_path: &OsStr) -> Result<Vec<PathBuf>, String> {
-    let mut directories = Vec::new();
+/// The entries of a class path. An empty entry is the current directory, and so is an
+/// empty path. An entry `*`, also in a directory, stands for the JAR files there, which
+/// are sorted to give the same result each time.
+fn split_class_path(class_path: &OsStr) -> Result<Vec<PathBuf>, String> {
+    let mut paths = Vec::new();
     for entry in std::env::split_paths(class_path) {
-        if entry.file_name() == Some(OsStr::new("*")) || is_archive(&entry) {
-            return Err(format!(
-                "{}: JAR files on the class path are unsupported",
-                entry.display()
-            ));
-        }
         if entry.as_os_str().is_empty() {
-            directories.push(PathBuf::from("."));
-        } else if entry.is_dir() {
-            directories.push(entry);
+            paths.push(PathBuf::from("."));
+        } else if is_pattern(&entry) {
+            let directory = entry.with_file_name("");
+            let files = jar_files(&directory);
+            paths.extend(files.map_err(|error| format!("{}: {error}", entry.display()))?);
+        } else {
+            paths.push(entry);
         }
     }
-    Ok(directories)
+    Ok(paths)
 }
 
-/// Whether `path` is a file that starts like a ZIP archive.
-fn is_archive(path: &Path) -> bool {
-    let mut start = [0; 2];
-    path.is_file()
-        && std::fs::File::open(path).is_ok_and(|mut file| file.read_exact(&mut start).is_ok())
-        && start == *b"PK"
+/// Whether an entry is `*`, also in a directory, but without a slash after it.
+fn is_pattern(entry: &Path) -> bool {
+    let directory = entry.as_os_str().as_bytes().strip_suffix(b"*");
+    directory.is_some_and(|it| it.is_empty() || it.ends_with(b"/"))
+}
+
+/// The JAR files in a directory, which can be absent or empty for the current one. A name
+/// with a colon could not be written in a class path, so `java` leaves it out.
+fn jar_files(directory: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let listed = match directory.as_os_str().is_empty() {
+        true => Path::new("."),
+        false => directory,
+    };
+    let entries = match std::fs::read_dir(listed) {
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(Vec::new());
+        }
+        entries => entries?,
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let name = entry?.file_name();
+        let bytes = name.as_bytes();
+        let is_jar = bytes.ends_with(b".jar") || bytes.ends_with(b".JAR");
+        if is_jar && !bytes.contains(&b':') {
+            files.push(directory.join(name));
+        }
+    }
+    files.sort();
+    Ok(files)
 }
 
 fn build(inputs: &[Input<'_>], out_dir: Option<&Path>, library: &Library) -> Result<(), String> {

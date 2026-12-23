@@ -283,6 +283,18 @@ Evidence: two executed reproducers with equal results of both compilers. Impact 
 
 Mitigation: the library can be compiled again, which reports its error. Remove when inheritance is decided at each supertype.
 
+## Unusual JAR files and manifest URLs
+
+Affected scope and observable limit: four kinds of JAR files and URLs are read differently than by the class loader of the JDK:
+- If a manifest names an archive both directly and through a link in another directory, only the first counts, so the URLs of its own manifest are resolved only once (Impact 6, Frequency 1).
+- In `Class-Path`, `a//../b.jar` is read as `b.jar` instead of `a/b.jar`, the URLs of an archive that is named with an escaped slash start in another directory, and the host `localhost` counts only in lower case (Impact 6, Frequency 1).
+- An archive with other data after it, which the class loader accepts and the reference compiler refuses if its name ends in `.jar`, is refused with any name (Impact 5, Frequency 1).
+- An archive with a wrong checksum is refused, although neither the reference compiler nor the class loader compares it (Impact 5, Frequency 1).
+
+Evidence: executed reproducers for the last two, and static traces for the others. Frequencies are estimates over supported compilations; no tool that builds archives is known to give one of these.
+
+Mitigation: the last two end the compilation with the reason, and the first two usually end it with a missing class. Remove each item when it is read like by the class loader.
+
 ## Rare class paths
 
 Affected scope and observable limit: three uses of a class path differ from the reference compiler:

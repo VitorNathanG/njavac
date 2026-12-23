@@ -176,6 +176,7 @@ fn emit(plans: Vec<ClassPlan>, unit_count: usize) -> Result<Vec<CompiledUnit>, C
 
 #[cfg(test)]
 mod tests {
+    mod archives;
     mod arrays;
     mod class_path;
     mod classes;

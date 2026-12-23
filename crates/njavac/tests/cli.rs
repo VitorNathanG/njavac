@@ -424,7 +424,11 @@ fn the_last_class_path_wins_over_the_environment() {
             "B.java",
             "class B { int f(Used used) { return used.b; } }\n",
         ),
-        ("some.jar", "PK\u{3}\u{4}"),
+        ("bad/some.jar", "PK\u{3}\u{4}"),
+        ("bad/more.JAR", "no archive"),
+        ("bad/less.Jar", "no archive"),
+        ("bad/a:b.jar", "no archive"),
+        ("root.jar", "no archive"),
         ("text", "no archive"),
     ]);
     for source in ["a/Used.java", "b/Used.java"] {
@@ -444,7 +448,8 @@ fn the_last_class_path_wins_over_the_environment() {
         (None, &["-cp", "text:absent:a:b", "A.java"]),
         (Some("a"), &["A.java"]),
         (Some("a"), &["-cp", "b", "B.java"]),
-        (Some("some.jar"), &["-cp", "b", "B.java"]),
+        (Some("bad/some.jar"), &["-cp", "b", "B.java"]),
+        (None, &["-cp", "a/*:absent/*:bad/*/:a", "A.java"]),
     ] {
         let output = run(variable, args);
         assert!(output.status.success(), "{variable:?} {args:?}: {output:?}");
@@ -464,15 +469,20 @@ fn the_last_class_path_wins_over_the_environment() {
     // Neither the current directory nor the variable adds to the option.
     let output = run(Some("a"), &["-cp", "b", "A.java"]);
     assert_refused(&output, &["A.java:1:"]);
-    for path in ["some.jar", "a:some.jar", "a/*", "*"] {
-        let message = "JAR files on the class path are unsupported";
+    for (path, file) in [
+        ("bad/some.jar", "bad/some.jar"),
+        ("a:bad/some.jar", "bad/some.jar"),
+        ("bad/*", "bad/more.JAR"),
+        ("*", "root.jar"),
+    ] {
+        let message = format!("njavac: {file}: the file is not a JAR file");
         for output in [
             run(None, &["-cp", path, "A.java"]),
             run(Some(path), &["A.java"]),
         ] {
             assert_eq!(output.status.code(), Some(1));
             let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(stderr.contains(message), "{stderr}");
+            assert!(stderr.contains(&message), "{stderr}");
         }
     }
 }
