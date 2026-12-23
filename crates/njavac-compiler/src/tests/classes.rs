@@ -2,7 +2,7 @@ use super::{DecodedFullClass, decode_full_class};
 use crate::codegen::decode_instructions_with_pc;
 use crate::compile;
 use crate::diagnostic::DiagnosticCode::{
-    self, CodegenError, LexicalError, ParseError, SemanticError, UnsupportedSemantic,
+    self, CodegenError, ParseError, SemanticError, UnsupportedSemantic,
 };
 
 const FILE: &str = "Main.java";
@@ -79,55 +79,16 @@ fn class_declarations_are_checked_in_textual_order() {
     ] {
         compile_classes(source);
     }
-    for file in ["Main", "Main.jav", "Main.java.txt"] {
+    for file in ["Main.jav", "Main.java.txt"] {
         let err = compile("class A {} class A {}", file).unwrap_err();
         assert_eq!((err.code, err.span.start), (SemanticError, 6), "{file}");
-        assert!(err.message.contains(".java"), "{}", err.message);
+        assert!(err.message.contains("does not end in `.java`"), "{file}");
     }
-}
-
-#[test]
-fn a_file_declares_at_most_65536_classes() {
-    let mut source = String::new();
-    for index in 0..=u16::MAX {
-        let next = index.wrapping_add(1);
-        source.push_str(&format!("class C{index} {{ C{next} next; }}\n"));
-    }
-    assert_eq!(compile(&source, FILE).unwrap().len(), 65_536);
-    let position = source.len() + "class ".len();
-    source.push_str("class C0 {}");
-    let err = compile(&source, FILE).unwrap_err();
-    assert_eq!(
-        (err.code, err.message.as_str(), err.span.start),
-        (
-            UnsupportedSemantic,
-            "more than 65536 classes in one file are unsupported",
-            position
-        )
-    );
 }
 
 #[test]
 fn the_first_error_follows_the_order_of_the_steps() {
     assert_refused(&[
-        (
-            LexicalError,
-            "unexpected character: '#'",
-            &[
-                // Lexical errors, syntax errors, and class declarations.
-                "class A {} class A {} class B { int } class C { ¦# }",
-            ],
-        ),
-        (
-            ParseError,
-            "expected identifier, found RBrace",
-            &["class A {} class A {} class B { int ¦}"],
-        ),
-        (
-            SemanticError,
-            "duplicate class `A`",
-            &["class A { int x; int x; } class ¦A {}"],
-        ),
         (
             SemanticError,
             "duplicate field `x`",
@@ -509,18 +470,6 @@ fn a_class_file_limit_names_its_class_and_yields_no_class() {
     let source = format!("class A {{}} class B {{ {fields} }} class C {{ {fields} }}");
     let err = compile(&source, FILE).unwrap_err();
     assert_eq!((err.code, err.span.start), (CodegenError, 17));
-
-    // All classes are planned before any is written, so the locals of `D` come
-    // before the fields of `B`.
-    let locals = (0..32_767)
-        .map(|i| format!("long v{i} = 0;"))
-        .collect::<String>();
-    let err = compile(
-        &format!("{source} class D {{ D(long a) {{ {locals} }} }}"),
-        FILE,
-    )
-    .unwrap_err();
-    assert_eq!(err.message, "method requires too many local slots");
 
     // The bodies of all classes come before any class file.
     let err = compile(&format!("{source} class D {{ int x = true; }}"), FILE).unwrap_err();

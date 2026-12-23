@@ -2,11 +2,11 @@
 # Every build, lint, test, and behavioral check runs inside the pinned
 # Rust 1.95.0 and GraalVM CE 25.0.2 container toolchains.
 #
-#   make test [FILE=fixtures/x/F.java] [TEST=pat]  # full compiler validation (or focused fixture/test)
+#   make test [FILE=fixtures/x/F.java or a directory] [TEST=pat]  # full compiler validation (or focused fixture/test)
 #   make fmt                                       # format all Rust with the pinned toolchain
 #   make ci                                        # hermetic release CI build and full verification
-#   make probe       FILE=Probe.java               # disassemble a source with reference javac via javap
-#   make inspect     FILE=Probe.java               # compile a source with njavac and inspect via javap
+#   make probe       FILE=Probe.java               # disassemble a source, or a directory of sources, with reference javac via javap
+#   make inspect     FILE=Probe.java               # compile a source, or a directory of sources, with njavac and inspect via javap
 #   make benchmark                                 # controlled release performance/resource report
 #   make benchmark-help                            # benchmark modes, controls, and binary help
 #   make clean-cache                               # remove local Docker cargo/target cache volumes
@@ -43,7 +43,7 @@ EFFECTIVE_GOALS := $(if $(MAKECMDGOALS),$(MAKECMDGOALS),help)
 ifneq ($(strip $(FILE)),)
 $(foreach t,$(filter-out test probe inspect,$(EFFECTIVE_GOALS)),$(error $(t) does not accept FILE; use make test FILE=$(FILE)))
 ifneq ($(filter -%,$(FILE)),)
-$(error FILE must be a file path, not an option: $(FILE))
+$(error FILE must be a file or directory path, not an option: $(FILE))
 endif
 ifneq ($(strip $(TEST)),)
 $(error FILE and TEST cannot be combined; pass one to make test)
@@ -162,15 +162,16 @@ ci:  ## run the hermetic release CI build and full verification
 	docker build --target ci -t $(CI_IMAGE) .
 	docker run --rm --user "$(HOST_UID):$(HOST_GID)" $(CI_IMAGE) --verify-all
 
-probe: dev-image  ## disassemble a .java with reference javac: make probe FILE=Probe.java
-	@test -n '$(subst ','\'',$(FILE))' || { echo "usage: make probe FILE=path/to/Probe.java"; exit 2; }
+probe: dev-image  ## disassemble a .java or a directory with reference javac: make probe FILE=Probe.java
+	@test -n '$(subst ','\'',$(FILE))' || { echo "usage: make probe FILE=<file.java or directory>"; exit 2; }
 	@$(DEV_RUN_RO) sh -eu -c ' \
 	  d=$$(mktemp -d); trap "rm -rf \"$$d\"" EXIT; \
-	  "$$JAVA_HOME/bin/javac" -d "$$d" "$$1" && "$$JAVA_HOME/bin/javap" -v -p "$$d"/*.class \
+	  if [ -d "$$1" ]; then set -- "$$1"/*.java; fi; \
+	  "$$JAVA_HOME/bin/javac" -d "$$d" "$$@" && "$$JAVA_HOME/bin/javap" -v -p "$$d"/*.class \
 	' _ '$(subst ','\'',$(FILE))'
 
-inspect: dev-image  ## compile a .java with njavac and inspect via javap: make inspect FILE=Probe.java
-	@test -n '$(subst ','\'',$(FILE))' || { echo "usage: make inspect FILE=path/to/Probe.java"; exit 2; }
+inspect: dev-image  ## compile a .java or a directory with njavac and inspect via javap: make inspect FILE=Probe.java
+	@test -n '$(subst ','\'',$(FILE))' || { echo "usage: make inspect FILE=<file.java or directory>"; exit 2; }
 	@$(DEV_RUN_RO) sh -eu -c ' \
 	  logs=$$(mktemp -d); d=$$(mktemp -d); trap "rm -rf \"$$logs\" \"$$d\"" EXIT; \
 	  if ! (exec 9>/target/.dev.lock && flock 9 \
@@ -179,7 +180,8 @@ inspect: dev-image  ## compile a .java with njavac and inspect via javap: make i
 	    && cp /target/dev/debug/njavac "$$logs/bin/") >"$$logs/inspect.log" 2>&1; then \
 	    cat "$$logs/inspect.log" >&2; exit 1; \
 	  fi; \
-	  "$$logs/bin/njavac" -d "$$d" "$$1" && "$$JAVA_HOME/bin/javap" -v -p "$$d"/*.class \
+	  if [ -d "$$1" ]; then set -- "$$1"/*.java; fi; \
+	  "$$logs/bin/njavac" -d "$$d" "$$@" && "$$JAVA_HOME/bin/javap" -v -p "$$d"/*.class \
 	' _ '$(subst ','\'',$(FILE))'
 
 benchmark-help: image  ## show benchmark modes, Make controls, and in-image binary help

@@ -55,12 +55,29 @@ fn script(directory: &Path, name: &str, body: &str) -> PathBuf {
 #[test]
 fn a_report_measures_every_class_in_new_directories() {
     let directory = test_directory("report");
-    let source =
-        "public class Empty { public static void main(String[] args) {} }\nclass Extra {}\n";
-    write_tree(&directory.join("fixtures"), &[("Empty.java", source)]);
+    let sources = [
+        (
+            "Double/Double.java",
+            "public class Double { public static void main(String[] args) { new Part(); } }\n",
+        ),
+        ("Double/Part.java", "class Part {}\n"),
+        (
+            "Empty.java",
+            "public class Empty { public static void main(String[] args) {} }\nclass Extra {}\n",
+        ),
+    ];
+    write_tree(&directory.join("fixtures"), &sources);
     let out_dir = directory.join("out");
     write_tree(&out_dir, &[("Extra.class", "foreign")]);
-    let classes = njavac::compile(source, "Empty.java").unwrap();
+    let units = sources.map(|(source_file, source)| njavac::SourceUnit {
+        source,
+        source_file,
+    });
+    let classes: Vec<_> = njavac::compile_units(&units)
+        .unwrap()
+        .into_iter()
+        .flat_map(|unit| unit.classes)
+        .collect();
     for class in &classes {
         let path = directory.join(format!("{}.class", class.binary_name));
         std::fs::write(path, &class.bytes).unwrap();
@@ -73,8 +90,12 @@ fn a_report_measures_every_class_in_new_directories() {
         );
         script(&directory, name, &body)
     };
-    let complete = compiler("complete", "Empty.class Extra.class");
-    let partial = compiler("partial", "Empty.class");
+    let complete = compiler(
+        "complete",
+        "Double.class Part.class Empty.class Extra.class",
+    );
+    let partial = compiler("partial", "Double.class Part.class Empty.class");
+    let without_part = compiler("without-part", "Double.class Empty.class Extra.class");
     let report = directory.join("report.json");
     let run = |javac: &Path, njavac: &Path| {
         Command::new(env!("CARGO_BIN_EXE_benchmark"))
@@ -96,12 +117,16 @@ fn a_report_measures_every_class_in_new_directories() {
             .unwrap()
     };
 
-    for (javac, njavac) in [(&partial, &complete), (&complete, &partial)] {
+    for (javac, njavac, class) in [
+        (&partial, &complete, "Extra.class"),
+        (&complete, &partial, "Extra.class"),
+        (&complete, &without_part, "Part.class"),
+    ] {
         let output = run(javac, njavac);
         assert_eq!(output.status.code(), Some(1));
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            stderr.contains("omitted") && stderr.contains("Extra.class"),
+            stderr.contains("omitted") && stderr.contains(class),
             "{stderr}"
         );
         assert!(!report.exists());
@@ -110,10 +135,17 @@ fn a_report_measures_every_class_in_new_directories() {
     let output = run(&complete, &complete);
     assert!(output.status.success(), "{output:?}");
     let bytes: usize = classes.iter().map(|class| class.bytes.len()).sum();
-    let json = std::fs::read_to_string(&report).unwrap();
-    assert!(
-        json.contains(&format!("\"output_class_bytes\": {bytes},")),
-        "{json}"
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+    let workload = &json["workload"];
+    assert_eq!(workload["output_class_bytes"], bytes);
+    assert_eq!(workload["files"], 3);
+    let minimal = workload["minimal_input_fixture"].as_str().unwrap();
+    assert!(minimal.ends_with("Empty.java"), "{minimal}");
+    let performance = &json["measurements"]["performance"];
+    assert_eq!(performance["whole_corpus_cli_compile"]["files"], 3);
+    assert_eq!(
+        performance["minimal_input_fresh_process_compile"]["files"],
+        1
     );
 
     assert_eq!(
@@ -121,6 +153,51 @@ fn a_report_measures_every_class_in_new_directories() {
         b"foreign"
     );
     assert_eq!(out_dir.read_dir().unwrap().count(), 1);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn only_a_report_needs_a_fixture_of_one_file() {
+    let directory = test_directory("only-directories");
+    write_tree(
+        &directory.join("fixtures"),
+        &[
+            ("Pair/Pair.java", "class Pair {}"),
+            ("Pair/Part.java", "class Part {}"),
+            ("Two/Part.java", "class Part {}"),
+            ("Two/Two.java", "class Two {}"),
+        ],
+    );
+    let compiler = script(&directory, "compiler", "echo scripted");
+    let report = directory.join("report.json");
+    let run = |arguments: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_benchmark"))
+            .args(arguments)
+            .arg("--fixtures")
+            .arg(directory.join("fixtures"))
+            .arg("--javac")
+            .arg(&compiler)
+            .arg("--njavac")
+            .arg(&compiler)
+            .arg("--alloc-helper")
+            .arg(env!("CARGO_BIN_EXE_benchmark_alloc"))
+            .arg("--out-dir")
+            .arg(directory.join("out"))
+            .env("NJAVAC_BENCHMARK_ALLOW_HOST", "1")
+            .output()
+            .unwrap()
+    };
+    let output = run(&["--verify-instrumentation"]);
+    assert!(output.status.success(), "{output:?}");
+
+    let output = run(&["--json", report.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("no fixture of one file for the minimal input"),
+        "{stderr}"
+    );
+    assert!(!report.exists());
     std::fs::remove_dir_all(directory).unwrap();
 }
 
@@ -337,6 +414,39 @@ fn usage_errors_exit_two_without_panicking() {
     assert!(!String::from_utf8_lossy(&output.stderr).contains("panicked"));
 }
 
+#[test]
+fn a_fixture_argument_is_named_by_its_real_directory() {
+    let directory = test_directory("arguments");
+    write_tree(
+        &directory,
+        &[("Pair/Pair.java", ""), ("Pair/Part.java", "")],
+    );
+    let run = |argument: &str| {
+        Command::new(env!("CARGO_BIN_EXE_benchmark"))
+            .args(["--javac", "/usr/bin/true", "--njavac", "/usr/bin/true"])
+            .args(["--java", "/usr/bin/true", "--observer", "Pair.java"])
+            .arg(argument)
+            .current_dir(directory.join("Pair"))
+            .output()
+            .unwrap()
+    };
+    let output = run("Part.java");
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("belongs to the directory fixture"),
+        "{stderr}"
+    );
+    let output = run(".");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cannot start behavior observer for Pair:"),
+        "{stderr}"
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 fn write_tree(root: &Path, files: &[(&str, &str)]) {
     std::fs::create_dir_all(root).unwrap();
     for (name, content) in files {
@@ -361,7 +471,7 @@ fn correctness_reports_the_failure_of_each_fixture_in_order() {
     type Files = &'static [(&'static str, &'static str)];
     // Each fixture with the files of its first compilation, those of the second one if
     // they differ, and its result.
-    let cases: [(&str, Files, Option<Files>, &str); 17] = [
+    let cases: [(&str, Files, Option<Files>, &str); 20] = [
         (
             "Pass",
             &[("Pass.class", "main"), ("Other.class", "other")],
@@ -464,6 +574,24 @@ fn correctness_reports_the_failure_of_each_fixture_in_order() {
             "Pass.java also declares class Other)",
         ),
         (
+            "HidingObject",
+            &[("HidingObject.class", "main"), ("Object.class", "other")],
+            None,
+            "FAIL  HidingObject  (class Object hides java.lang.Object in other fixtures)",
+        ),
+        (
+            "HidingString",
+            &[("HidingString.class", "main"), ("String.class", "other")],
+            None,
+            "FAIL  HidingString  (class String hides java.lang.String in other fixtures)",
+        ),
+        (
+            "Order",
+            &[("Order.class", "main")],
+            None,
+            "FAIL  Order  (non-deterministic njavac output: class Other (first diff at byte 0; lengths 13 vs 11))",
+        ),
+        (
             "Hiding",
             &[("Hiding.class", "main"), ("System.class", "other")],
             None,
@@ -490,10 +618,15 @@ fn correctness_reports_the_failure_of_each_fixture_in_order() {
         );
     for (index, (name, first, repeat, _)) in cases.iter().enumerate() {
         // The run sorts its fixtures by path.
-        write_tree(
-            &fixtures.join(format!("{index:02}")),
-            &[(&format!("{name}.java"), "")],
-        );
+        let group = fixtures.join(format!("{index:02}"));
+        if *name == "Order" {
+            write_tree(
+                &group.join(name),
+                &[("Order.java", ""), ("Another.java", "")],
+            );
+        } else {
+            write_tree(&group, &[(&format!("{name}.java"), "")]);
+        }
         write_tree(&trees.join("njavac").join(name), first);
         write_tree(
             &trees.join("njavac-repeat").join(name),
@@ -501,6 +634,8 @@ fn correctness_reports_the_failure_of_each_fixture_in_order() {
         );
         replies = match *name {
             "NoReference" => replies.refused(name, "reference-sentinel\n"),
+            "HidingObject" => replies.compiled(name, &[(name, b"main"), ("Object", b"other")]),
+            "HidingString" => replies.compiled(name, &[(name, b"main"), ("String", b"other")]),
             "Hiding" => replies.compiled(name, &[(name, b"main"), ("System", b"other")]),
             "Zero" => replies.compiled(name, &[(name, b"main")]),
             _ => replies.compiled(name, &[(name, b"main"), ("Other", b"other")]),
@@ -510,7 +645,7 @@ fn correctness_reports_the_failure_of_each_fixture_in_order() {
         &directory,
         "tree-njavac",
         &format!(
-            "name=$(basename \"$3\" .java)\nif [ \"$name\" = Refused ]; then echo njavac-sentinel >&2; exit 9; fi\ncp -R {}/\"$(basename \"$(dirname \"$2\")\")/$name/.\" \"$2\"",
+            "name=$(basename \"$2\")\nif [ \"$name\" = Refused ]; then echo njavac-sentinel >&2; exit 9; fi\ncp -R {}/\"$(basename \"$(dirname \"$2\")\")/$name/.\" \"$2\"\nif [ \"$name\" = Order ]; then basename \"$3\" > \"$2/Other.class\"; fi",
             quote(&trees)
         ),
     );
@@ -546,7 +681,7 @@ fn correctness_reports_the_failure_of_each_fixture_in_order() {
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("15/17 fixtures failed correctness. First failure: Refused: ")
+        stderr.contains("18/20 fixtures failed correctness. First failure: Refused: ")
             && stderr.contains("njavac-sentinel"),
         "{stderr}"
     );

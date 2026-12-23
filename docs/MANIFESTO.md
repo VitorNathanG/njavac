@@ -25,20 +25,21 @@ The workspace keeps an acyclic crate graph under `crates/`:
 Inside `njavac-compiler`, lowering is direct and predictable from typed AST to symbolic JVM instructions to class bytes, with no SSA or generic optimizing IR:
 
 - `lexer`: tokenizes supported source text, tracks byte spans and 1-based line numbers, and decodes supported literals.
-- `parser`: builds one `CompilationUnit` and an append-only `ExprArena` preserving syntax needed downstream.
+- `parser`: builds one `Program` with the classes of all source units and an append-only `ExprArena`, preserving syntax needed downstream.
 - `sema`: checks the class names and the name of a `public` class (JLS 25 §7.6), builds the class table that gives each source class an identifier, collects the field, method, and constructor headers of all classes before it analyzes any body, pre-resolves constant `final` fields, validates field initialization (JLS 25 §8.3.3 forward references and §16.8 and §16.9 blank `final` DA/DU), analyzes the instance field initializers and initializer blocks once for all constructors, resolves locals, fields, method and constructor overloads (including the inherited `Object` methods), and `System.out.println`/`print` overloads (with JLS 25 §6.5.2 shadowing), assigns types and local slots, folds compile-time constants, tracks definite assignment, and records verifier-local snapshots.
 - `codegen`: lowers attributed fields, constructors (each one that calls the superclass constructor gets its own copy of the instance initializers, with their local slots after its parameters), methods, and optional `<clinit>()V` to symbolic instructions, resolves labels and branch widths, tracks typed operand stacks and high water, including objects whose constructor has not run yet, writes class names from the class table, assembles `LineNumberTable` and `StackMapTable` metadata, and plans the `ClassFile` (`CompilePhase::CodegenPlan`).
 - `classfile`: manages deterministic constant-pool interning and serializes class bytes (`CompilePhase::ClassfileEmit`) without making Java semantic decisions.
 
 ## Library and CLI Entry Points
 
-The facade entry point in `crates/njavac/src/lib.rs` is:
+The facade entry points in `crates/njavac/src/lib.rs` are:
 
 ```rust
 pub fn compile(source: &str, source_file: &str) -> diagnostic::CompileResult<Vec<CompiledClass>>
+pub fn compile_units(units: &[SourceUnit<'_>]) -> Result<Vec<CompiledUnit>, diagnostic::UnitDiagnostic>
 ```
 
-The result has one `CompiledClass { binary_name, bytes }` for each class of the source, at least one, in textual order. After any leading `/` or `\` path prefix, `source_file` must end in `.java`, and a `public` class must have that name without the suffix (JLS 25 §7.6; `NJS0001` otherwise). The basename populates the emitted `SourceFile` attributes.
+`compile_units` compiles `SourceUnit { source, source_file }` values as one program and returns one `CompiledUnit { classes }` for each, in the order given; `compile` does the same for a single one. The classes are `CompiledClass { binary_name, bytes }` values, at least one for each source, in textual order. The bytes of a class do not depend on the order of the units. After any leading `/` or `\` path prefix, `source_file` must end in `.java`, and a `public` class must have that name without the suffix (JLS 25 §7.6; `NJS0001` otherwise). The basename populates the emitted `SourceFile` attributes. One diagnostic is returned, the first in this order of steps, each over all units in the order given: lexical analysis, syntax, class declarations, member headers, bodies, code generation, and class-file serialization; `UnitDiagnostic { unit, diagnostic }` names the unit that its spans refer to.
 
 The CLI binary accepts:
 
@@ -46,7 +47,7 @@ The CLI binary accepts:
 njavac [-d <directory>] <file.java> [<file.java> ...]
 ```
 
-Each input file is currently compiled independently with no cross-file resolution (multi-file compilation and classpath resolution are planned in [Roadmap](ROADMAP.md)). An input with the real directory and the file name of an earlier one is skipped. Every class is written to `<ClassName>.class` in `-d` or beside the source, after all inputs are compiled. The class files of earlier runs with these names are removed first, and a run never replaces a class file that it wrote: an input whose class would do so fails there, and keeps the files that it has already written. Exit status is `0` when every file succeeds, `1` if any file has an I/O error, a returned diagnostic, or a refused class file (continuing with the other inputs), and `2` on invalid CLI syntax.
+The files of one command are compiled together as one program (classpath resolution is planned in [Roadmap](ROADMAP.md)). An input with the real directory and the file name of an earlier one is skipped. The `-d` directory is created first, and nothing else happens if that fails. If any file cannot be read, each such file is reported and nothing is compiled. After a diagnostic, no class file is written or removed. Otherwise the class files of earlier runs with the names of the new ones are removed, and every class is written to `<ClassName>.class` in `-d` or beside its source. A run never replaces a class file that it wrote. The first failure to remove or write a file ends the run; files already removed or written stay so, and a file whose writing failed can be incomplete. Exit status is `0` on success, `1` on any of these failures, and `2` on invalid CLI syntax.
 
 ## Diagnostics Versus Panics
 
@@ -68,8 +69,8 @@ Diagnostics are rendered with byte-based column and caret positions. Crossing pe
 
 All authoritative verification runs in Docker through `Makefile` (`make help`):
 
-- `make test`: full local compiler validation in the pinned Rust 1.95.0 and GraalVM CE 25.0.2 dev container, running Rust formatting checks, workspace clippy lints (`unsafe_code = "forbid"` on pure crates, `warnings = "deny"`, `clippy::all`, `todo`, `unimplemented`), workspace unit/integration tests, and `--verify-all` (fresh fixture correctness, with each fixture compiled on its own, against `javac` and JVM `-Xverify:all` with two-run determinism and `java.lang.classfile` structural verification, observer self-verification, generated boundary-program verification, and instrumentation verification). Supports `FILE=...` for one fixture and `TEST=...` for filtered Rust tests.
+- `make test`: full local compiler validation in the pinned Rust 1.95.0 and GraalVM CE 25.0.2 dev container, running Rust formatting checks, workspace clippy lints (`unsafe_code = "forbid"` on pure crates, `warnings = "deny"`, `clippy::all`, `todo`, `unimplemented`), workspace unit/integration tests, and `--verify-all` (fresh fixture correctness, with each fixture compiled on its own, against `javac` and JVM `-Xverify:all` with two-run determinism and `java.lang.classfile` structural verification, observer self-verification, generated boundary-program verification, and instrumentation verification). A fixture is one source file, or a directory that contains a source file with its own name; the files of such a directory compile together, in name order in the first run and in reverse order in the second. Supports `FILE=...` for one fixture and `TEST=...` for filtered Rust tests.
 - `make fmt`: formats all Rust code through the pinned Docker toolchain.
 - `make ci`: hermetic release build and full `--verify-all` verification matching GitHub Actions without reusing local dev cache volumes.
-- `make inspect FILE=...` and `make probe FILE=...`: disassemble one source compiled by `njavac` or reference `javac` via `javap -v -p`.
+- `make inspect FILE=...` and `make probe FILE=...`: disassemble one source, or all sources directly in one directory, compiled by `njavac` or reference `javac` via `javap -v -p`.
 - `make benchmark`: controlled single-core release performance and allocation reporting in the isolated `acceptance` image, kept separate from correctness gates.

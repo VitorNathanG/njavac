@@ -19,28 +19,44 @@ mod expression;
 mod statement;
 
 use crate::ast::{
-    ArrayInit, ArrayInitArena, ArrayInitId, Class, ClassMember, CompilationUnit, ConstructorDecl,
-    ExprArena, ExprId, ExprKind, FieldDecl, FieldDeclarator, FieldModifiers, InitializerBlock,
-    MethodBody, MethodDecl, MethodModifiers, Modifier, ModifierKind, Name, Param, PrimitiveType,
-    ReturnTypeSyntax, TypeBase, TypeSyntax, VarInit, Visibility, validate_constructor_modifiers,
+    ArrayInit, ArrayInitArena, ArrayInitId, Class, ClassMember, ConstructorDecl, ExprArena, ExprId,
+    ExprKind, FieldDecl, FieldDeclarator, FieldModifiers, InitializerBlock, MethodBody, MethodDecl,
+    MethodModifiers, Modifier, ModifierKind, Name, Param, PrimitiveType, Program, ReturnTypeSyntax,
+    TypeBase, TypeSyntax, VarInit, Visibility, validate_constructor_modifiers,
     validate_no_duplicate_or_conflicting_access,
 };
-use crate::diagnostic::{CompileResult, Diagnostic};
+use crate::diagnostic::{CompileResult, Diagnostic, UnitDiagnostic};
 use crate::lexer::{Token, TokenKind};
 use crate::span::Span;
 
-/// Parse a token stream (as produced by `lexer::lex`) into a `CompilationUnit`.
-pub fn parse(tokens: Vec<Token>) -> CompileResult<CompilationUnit> {
-    Parser {
-        tokens,
+/// Parse the token streams of source units (as produced by `lexer::lex`).
+pub fn parse(units: Vec<Vec<Token>>) -> Result<Program, UnitDiagnostic> {
+    let mut parser = Parser {
+        unit: 0,
+        tokens: Vec::new(),
         pos: 0,
         exprs: ExprArena::default(),
         array_inits: ArrayInitArena::default(),
+    };
+    let mut classes = Vec::new();
+    for (unit, tokens) in units.into_iter().enumerate() {
+        parser.unit = unit;
+        parser.tokens = tokens;
+        parser.pos = 0;
+        parser
+            .compilation_unit(&mut classes)
+            .map_err(|diagnostic| diagnostic.in_unit(unit))?;
     }
-    .compilation_unit()
+    Ok(Program {
+        classes,
+        exprs: parser.exprs,
+        array_inits: parser.array_inits,
+    })
 }
 
 struct Parser {
+    /// The position of the source unit that `tokens` belong to.
+    unit: usize,
     tokens: Vec<Token>,
     pos: usize,
     exprs: ExprArena,
@@ -124,19 +140,15 @@ impl Parser {
     }
 
     // compilation unit -> { `;` } class { class | `;` }
-    fn compilation_unit(mut self) -> CompileResult<CompilationUnit> {
-        let mut classes = Vec::new();
+    fn compilation_unit(&mut self, classes: &mut Vec<Class>) -> CompileResult<()> {
         self.skip_semicolons();
-        while classes.is_empty() || !matches!(self.peek(), TokenKind::Eof) {
+        loop {
             classes.push(self.class()?);
             self.skip_semicolons();
+            if matches!(self.peek(), TokenKind::Eof) {
+                return Ok(());
+            }
         }
-        Ok(CompilationUnit {
-            span: classes[0].span.join(classes[classes.len() - 1].span),
-            classes,
-            exprs: self.exprs,
-            array_inits: self.array_inits,
-        })
     }
 
     fn skip_semicolons(&mut self) {
@@ -173,6 +185,7 @@ impl Parser {
 
         let span = start.join(self.previous_span());
         Ok(Class {
+            unit: self.unit,
             span,
             is_public,
             name,

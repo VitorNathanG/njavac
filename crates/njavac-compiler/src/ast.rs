@@ -12,7 +12,7 @@
 //! logical, conditional (`?:`), assignment, update, call, member selection,
 //! object creation, array creation and access, and conversion operators.
 //!
-//! Expressions live in a compilation-unit-owned arena and refer to children by
+//! Expressions live in a program-owned arena and refer to children by
 //! stable `ExprId`. Every statement, declarator, `for` initializer or update
 //! item, `while` or `do` condition, and expression carries a 1-based source line
 //! so codegen can build the `LineNumberTable` from source positions.
@@ -34,10 +34,11 @@ pub struct Name {
     pub span: Span,
 }
 
-/// A whole compilation unit: its top-level classes, at least one, in textual order.
+/// The source units that are compiled together.
 #[derive(Debug)]
-pub struct CompilationUnit {
-    pub span: Span,
+pub struct Program {
+    /// The top-level classes, at least one of each unit, in the order of the units
+    /// and then of the text.
     pub classes: Vec<Class>,
     pub exprs: ExprArena,
     pub array_inits: ArrayInitArena,
@@ -412,6 +413,8 @@ pub enum ReturnTypeSyntax {
 /// `[public] class Name { ... }`.
 #[derive(Debug)]
 pub struct Class {
+    /// The position of its source unit, which its spans and lines refer to.
+    pub unit: usize,
     pub span: Span,
     pub is_public: bool,
     pub name: String,
@@ -597,7 +600,7 @@ impl ClassId {
     }
 }
 
-/// Names of the classes declared in source, in textual order.
+/// Names of the classes declared in source, in the order of the program.
 #[derive(Default, Debug)]
 pub struct ClassTable {
     names: Vec<String>,
@@ -1051,7 +1054,7 @@ impl ExprId {
     }
 }
 
-/// Append-only storage for every expression payload in one compilation unit.
+/// Append-only storage for every expression payload of one program.
 /// Parser allocation order is child-before-parent, preserving the exact tree
 /// shape while allowing semantic facts to use `ExprId` as a dense table index.
 #[derive(Default, Debug)]
@@ -1112,7 +1115,7 @@ pub struct ArrayInit {
     pub elements: Vec<VarInit>,
 }
 
-/// Append-only storage for every array initializer in one compilation unit.
+/// Append-only storage for every array initializer of one program.
 #[derive(Default, Debug)]
 pub struct ArrayInitArena {
     nodes: Vec<ArrayInit>,

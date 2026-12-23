@@ -4,7 +4,7 @@ These are current active compiler, diagnostic, and verification limitations acce
 
 ## Unbounded native recursion depth across compiler stages
 
-Affected scope and observable limit: recursive descent in `parser` (including `TypeLookahead` generic arguments and record patterns), `sema` (including reverse-ordered `static final` `ConstantValue` chains), `codegen`, and boxed AST drop (`ast`) relies on the host thread stack without an explicit nesting cap. Valid or invalid inputs nested thousands of levels deep (such as deeply nested `do ... while (false);`, long flat additive chains in runtime arithmetic, long reverse-ordered `static final` chains, or nested generic/record lookahead prefixes) can abort the compiler process with a Rust stack overflow instead of returning a structured `Diagnostic`. Because one process compiles every input file before it writes any class file, the abort leaves no class file for any input on the command line.
+Affected scope and observable limit: recursive descent in `parser` (including `TypeLookahead` generic arguments and record patterns), `sema` (including reverse-ordered `static final` `ConstantValue` chains), `codegen`, and boxed AST drop (`ast`) relies on the host thread stack without an explicit nesting cap. Valid or invalid inputs nested thousands of levels deep (such as deeply nested `do ... while (false);`, long flat additive chains in runtime arithmetic, long reverse-ordered `static final` chains, or nested generic/record lookahead prefixes) can abort the compiler process with a Rust stack overflow instead of returning a structured `Diagnostic`. Because one command compiles its files as one program, the abort leaves no class file for any of them.
 
 Evidence: static inspection across `crates/njavac-compiler/src/{ast.rs,parser/,sema/,codegen/}`, plus the smallest aborting sizes measured in the pinned Linux container with an 8 MiB main-thread stack (to about 1%):
 
@@ -143,7 +143,7 @@ Mitigation: none needed for program results. Whether JVM-generated messages that
 
 ## CLI panic on non-UTF-8 arguments
 
-Affected scope and observable limit: a file name, parent directory, or `-d` value that is not valid UTF-8 makes the CLI panic with exit status 101 before compiling any input. The documented exit statuses are 1 for a per-file failure and 2 for an invalid command line.
+Affected scope and observable limit: a file name, parent directory, or `-d` value that is not valid UTF-8 makes the CLI panic with exit status 101 before compiling any input. The documented exit statuses are 1 for a failure and 2 for an invalid command line.
 
 Evidence: executed reproducer with an `X\xFF.java` argument; `std::env::args()` in `crates/njavac/src/main.rs` panics on such arguments. Impact 4: nothing is compiled, including valid files on the same command line. Frequency 1 (estimate over supported compilations): requires a non-UTF-8 path.
 
@@ -209,7 +209,7 @@ Mitigation: programs within the limits behave identically, except for the line t
 
 ## Unbounded memory in constant `String` folding
 
-Affected scope and observable limit: constant concatenations are built in full before the 65,535-byte limit is checked. Repeated doubling (`S1 = S0 + S0; S2 = S1 + S1; ...`) of a 2-character constant exhausts a 1.5 GB container at 28 doublings, so the operating system kills the process instead of `njavac` returning `NJC0001`. No class file is written for any input of the command. The source is already invalid from the 15th doubling, except inside dead or comparison-folded contexts.
+Affected scope and observable limit: constant concatenations are built in full before the 65,535-byte limit is checked. Repeated doubling (`S1 = S0 + S0; S2 = S1 + S1; ...`) of a 2-character constant exhausts a 1.5 GB container at 28 doublings, so the operating system kills the process instead of `njavac` returning `NJC0001`. No class file is written for any file of the command. The source is already invalid from the 15th doubling, except inside dead or comparison-folded contexts.
 
 Evidence: executed reproducer; `PendingStringConcat::materialize` in `crates/njavac-compiler/src/sema/constants.rs` has no length bound. Impact 9: the compiler process is killed without a diagnostic. Frequency 1 (estimate over supported compilations): requires deliberately exponential constants.
 

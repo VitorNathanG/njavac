@@ -8,8 +8,7 @@ JLS 25 and JVMS 25 are normative; confirmed reference GraalVM CE `25.0.2` `javac
 
 ```mermaid
 flowchart TD
-    MultiFile["Multi-File Compilation Session"] --> Classpath["Binary .class/JAR/jimage Reader, Packages, Imports, Full JLS 6.5"]
-    Classpath --> Inheritance["Inheritance, Interfaces, Bridges, PolymorphicSignature"]
+    Classpath["Binary .class/JAR/jimage Reader, Packages, Imports, Full JLS 6.5"] --> Inheritance["Inheritance, Interfaces, Bridges, PolymorphicSignature"]
     Inheritance --> Corpus["Corpus Differential Testing (make corpus)"]
     Corpus --> Desugar["Typed-AST Desugar Seam + Post-Desugar Slots and Frames"]
     Desugar --> Exceptions["Exceptions, T.class, finally, try-with-resources, assert, synchronized"]
@@ -27,14 +26,6 @@ flowchart TD
 ## Ordered Near-Horizon Language Rungs
 
 Execute one cohesive milestone per cycle in strict JLS/JVMS dependency order. Every milestone compiles, passes `java.lang.classfile` structural verification and JVM `-Xverify:all`, and executes with observable behavioral verification under `make test` and `make ci`.
-
-### Multi-File Compilation Session
-
-- Scope and semantics: compile the `.java` files of one command in one joint session, with mutual resolution between files.
-- Compiler and tooling impact:
-  - Add `SourceUnit` and `compile_units(&[SourceUnit], &CompileOptions) -> CompileResult<Vec<CompiledClass>>` in `njavac-compiler` and `njavac`; update CLI `njavac` to compile all input files jointly; preserve `CompilePhase` boundaries across `compile_units` for `njavac-benchmark`.
-  - Update `njavac-benchmark` across `main.rs` discovery, `correctness.rs`, `measurement.rs`, and `benchmark_alloc.rs` to compile multi-file fixture groups, or keep multi-file fixtures in a dedicated directory outside the single-file benchmark workload.
-- Exit criteria: observable fixtures compile and run mutually referencing multi-file programs; negative tests reject duplicate binary class names across files (`NJS0001`).
 
 ### Binary `.class`/JAR/JDK `jimage` Reader, Packages, Imports, and Full JLS 6.5 Name Resolution
 

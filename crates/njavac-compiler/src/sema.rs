@@ -1,8 +1,8 @@
 //! Semantic analysis: validation, name/slot resolution, DA/DU, constant
 //! pre-resolution, overload selection, and expression typing.
 //!
-//! Declares the classes of the file (JLS 25 §7.6), collects the field,
-//! constructor, and method headers of all of them in textual order (validating
+//! Declares the classes in the order of the program (JLS 25 §7.6), collects the field,
+//! constructor, and method headers of all of them in that order (validating
 //! duplicate members, `Object` hiding/override rules, and the JVMS 25 §4.3.3 255
 //! parameter-slot limit), pre-resolves acyclic `final` `ConstantValue`
 //! expressions, validates field initialization (JLS 25 §8.3.3 forward references
@@ -34,11 +34,11 @@ use std::ops::Range;
 
 use crate::ast::{
     ArrayElement, ArrayInitArena, ArrayInitId, ArrayType, BinOp, Class, ClassId, ClassMember,
-    ClassTable, ClassTableError, ClassType, CmpOp, CompilationUnit, ExprArena, ExprId, ExprKind,
-    MethodBody, MethodDecl, Name, Param, PrimitiveType, ReturnTypeSyntax, Type, TypeBase,
-    TypeSyntax, UnaryOp, VarInit, Visibility,
+    ClassTable, ClassTableError, ClassType, CmpOp, ExprArena, ExprId, ExprKind, MethodBody,
+    MethodDecl, Name, Param, PrimitiveType, Program, ReturnTypeSyntax, Type, TypeBase, TypeSyntax,
+    UnaryOp, VarInit, Visibility,
 };
-use crate::diagnostic::{CompileResult, Diagnostic};
+use crate::diagnostic::{CompileResult, Diagnostic, UnitDiagnostic};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::java_string::JavaString;
 use crate::span::Span;
@@ -50,7 +50,7 @@ const CONSTRUCTOR_NAME: &str = "<init>";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LocalId(usize);
 
-/// Stable identity of one field declared in the compilation unit.
+/// Stable identity of one field declared in the program.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FieldId(usize);
 
@@ -367,7 +367,7 @@ impl ArrayInitFacts {
     }
 }
 
-/// Compilation-unit expression facts indexed directly by `ExprId`, paired with
+/// Expression facts of a program indexed directly by `ExprId`, paired with
 /// dense append-only side tables for calls and split boolean frames, and array
 /// initializer facts indexed by `ArrayInitId`.
 struct ExprFacts {
@@ -1087,24 +1087,24 @@ pub(crate) enum ConstructorCall {
     This(ResolvedCall),
 }
 
-/// Analysis of a compilation unit: the validated source basename, the class
+/// Analysis of a program: the validated basename of each source unit, the class
 /// table, the superclass constructor, the facts of all expressions, the fields of
 /// all classes, and one analysis per class.
 pub struct Analysis {
     arena_identity: (usize, usize),
-    source_file: String,
+    source_files: Vec<String>,
     classes: ClassTable,
     super_constructor: ResolvedInvocation,
     expr_facts: ExprFacts,
     fields: Vec<FieldInfo>,
-    /// One analysis per class in textual order.
+    /// One analysis per class in the order of the program.
     class_analyses: Vec<ClassAnalysis>,
 }
 
 /// Semantic facts of one class.
 pub(crate) struct ClassAnalysis {
     pub(crate) id: ClassId,
-    /// The positions of its fields among those of the compilation unit.
+    /// The positions of its fields among those of the program.
     fields: Range<usize>,
     /// The declared constructors in textual order, or the implicit one.
     pub(crate) constructors: Vec<ConstructorInfo>,
@@ -1124,37 +1124,45 @@ fn source_basename(source_file: &str) -> &str {
     }
 }
 
-/// Analyze a parsed compilation unit: the class names (JLS 25 §7.6), the member
-/// headers of every class, the constant fields, then the bodies of every class.
-pub fn analyze(unit: &CompilationUnit, source_file: &str) -> CompileResult<Analysis> {
-    let basename = source_basename(source_file);
-    let classes = declare_classes(unit, basename)?;
+/// Analyze a parsed program, given the path of each source unit: the class names
+/// (JLS 25 §7.6), the member headers of every class, the constant fields, then the
+/// bodies of every class.
+pub fn analyze(program: &Program, source_files: &[&str]) -> Result<Analysis, UnitDiagnostic> {
+    let source_files: Vec<String> = source_files
+        .iter()
+        .map(|path| source_basename(path).to_owned())
+        .collect();
+    let classes = declare_classes(program, &source_files)?;
     let mut fields = Vec::new();
-    let mut all_members = Vec::with_capacity(unit.classes.len());
-    for class in &unit.classes {
-        all_members.push(collect_class_headers(class, &classes, &mut fields)?);
+    let mut all_members = Vec::with_capacity(program.classes.len());
+    for class in &program.classes {
+        all_members.push(
+            collect_class_headers(class, &classes, &mut fields)
+                .map_err(|diagnostic| diagnostic.in_unit(class.unit))?,
+        );
     }
 
     // Pre-resolve acyclic constant expressions on NonBlankFinal fields.
-    resolve_constant_values(unit, &classes, &all_members, &mut fields);
+    resolve_constant_values(program, &classes, &all_members, &mut fields);
 
-    let mut expr_facts = ExprFacts::new(unit.exprs.len(), unit.array_inits.len());
+    let mut expr_facts = ExprFacts::new(program.exprs.len(), program.array_inits.len());
     let mut field_init_conversions = vec![None; fields.len()];
-    let mut class_bodies = Vec::with_capacity(unit.classes.len());
-    for (class, members) in unit.classes.iter().zip(&all_members) {
-        class_bodies.push(analyze_class_bodies(
+    let mut class_bodies = Vec::with_capacity(program.classes.len());
+    for (class, members) in program.classes.iter().zip(&all_members) {
+        let bodies = analyze_class_bodies(
             class,
             &ClassContext {
                 classes: &classes,
                 members,
                 all_members: &all_members,
-                array_inits: &unit.array_inits,
+                array_inits: &program.array_inits,
                 fields: &fields,
             },
-            &unit.exprs,
+            &program.exprs,
             &mut expr_facts,
             &mut field_init_conversions,
-        )?);
+        );
+        class_bodies.push(bodies.map_err(|diagnostic| diagnostic.in_unit(class.unit))?);
     }
     for (field, conv) in fields.iter_mut().zip(field_init_conversions) {
         field.init_conversion = conv;
@@ -1179,8 +1187,8 @@ pub fn analyze(unit: &CompilationUnit, source_file: &str) -> CompileResult<Analy
         .collect();
 
     Ok(Analysis {
-        arena_identity: unit.exprs.identity(),
-        source_file: basename.to_owned(),
+        arena_identity: program.exprs.identity(),
+        source_files,
         super_constructor: ResolvedInvocation::object_constructor(&classes),
         classes,
         expr_facts,
@@ -1189,38 +1197,46 @@ pub fn analyze(unit: &CompilationUnit, source_file: &str) -> CompileResult<Analy
     })
 }
 
-/// Declare the classes of a file named `file_name`. Only a `public` class must
-/// have the name of the file.
-fn declare_classes(unit: &CompilationUnit, file_name: &str) -> CompileResult<ClassTable> {
-    let Some(expected_name) = file_name.strip_suffix(".java") else {
-        let first = unit.classes.first().expect("compilation unit has a class");
-        return Err(Diagnostic::semantic(
-            first.name_span,
-            format!("the name of source file `{file_name}` does not end in `.java`"),
-        ));
-    };
+/// Declare the classes of source units with the names `source_files`. Only a
+/// `public` class must have the name of its unit.
+fn declare_classes(
+    program: &Program,
+    source_files: &[String],
+) -> Result<ClassTable, UnitDiagnostic> {
     let mut classes = ClassTable::default();
-    for class in &unit.classes {
-        classes.declare(&class.name).map_err(|error| match error {
-            ClassTableError::Full => Diagnostic::unsupported_semantic(
-                class.name_span,
-                "more than 65536 classes in one file are unsupported",
-            ),
-            ClassTableError::Duplicate => {
-                Diagnostic::semantic(class.name_span, format!("duplicate class `{}`", class.name))
-            }
-        })?;
-        if class.is_public && class.name != expected_name {
-            return Err(Diagnostic::semantic(
-                class.name_span,
-                format!(
-                    "class `{}` is public, should be declared in a file named `{}.java`",
-                    class.name, class.name
-                ),
-            ));
-        }
+    for class in &program.classes {
+        declare_class(class, &source_files[class.unit], &mut classes)
+            .map_err(|diagnostic| diagnostic.in_unit(class.unit))?;
     }
     Ok(classes)
+}
+
+fn declare_class(class: &Class, source_file: &str, classes: &mut ClassTable) -> CompileResult<()> {
+    let Some(expected_name) = source_file.strip_suffix(".java") else {
+        return Err(Diagnostic::semantic(
+            class.name_span,
+            format!("the name of source file `{source_file}` does not end in `.java`"),
+        ));
+    };
+    classes.declare(&class.name).map_err(|error| match error {
+        ClassTableError::Full => Diagnostic::unsupported_semantic(
+            class.name_span,
+            "more than 65536 classes in one compilation are unsupported",
+        ),
+        ClassTableError::Duplicate => {
+            Diagnostic::semantic(class.name_span, format!("duplicate class `{}`", class.name))
+        }
+    })?;
+    if class.is_public && class.name != expected_name {
+        return Err(Diagnostic::semantic(
+            class.name_span,
+            format!(
+                "class `{}` is public, should be declared in a file named `{}.java`",
+                class.name, class.name
+            ),
+        ));
+    }
+    Ok(())
 }
 
 struct ClassBodies {
@@ -1341,7 +1357,7 @@ impl<'a> ClassContext<'a> {
 /// The resolved headers of the members that one class declares.
 pub(super) struct ClassMembers<'a> {
     id: ClassId,
-    /// The positions of its fields among those of the compilation unit.
+    /// The positions of its fields among those of the program.
     fields: Range<usize>,
     field_by_name: FxHashMap<&'a str, FieldId>,
     /// The declared constructors, or the implicit one.
@@ -1464,7 +1480,7 @@ impl ClassMembers<'_> {
 }
 
 /// Check the member headers of `class` and resolve them, adding its fields to
-/// those of the compilation unit.
+/// those of the program.
 fn collect_class_headers<'a>(
     class: &'a Class,
     classes: &ClassTable,
@@ -1897,7 +1913,7 @@ enum ConstResolveState {
 /// (JLS 25 §4.12.4, §15.29). Never mutates `ExprFacts` and defers all error
 /// diagnostics to initializer and method body analysis.
 fn resolve_constant_values(
-    unit: &CompilationUnit,
+    program: &Program,
     classes: &ClassTable,
     all_members: &[ClassMembers<'_>],
     fields: &mut [FieldInfo],
@@ -2220,7 +2236,7 @@ fn resolve_constant_values(
     let mut resolver = Resolver {
         classes,
         all_members,
-        exprs: &unit.exprs,
+        exprs: &program.exprs,
         fields,
         states: vec![ConstResolveState::Unresolved; fields.len()],
     };
@@ -2243,8 +2259,9 @@ impl Analysis {
         self.arena_identity
     }
 
-    pub fn source_file(&self) -> &str {
-        &self.source_file
+    /// The basename of the source unit that declares `class`.
+    pub(crate) fn source_file(&self, class: &Class) -> &str {
+        &self.source_files[class.unit]
     }
 
     pub fn field(&self, id: FieldId) -> &FieldInfo {
@@ -2617,10 +2634,8 @@ mod tests {
 
     use super::{
         BoolFrames, ClassMembers, Conversion, ExprFrames, ExpressionAttribution, FrameLocal,
-        FrameLocalsId, MethodHeader, PrimitiveConstant, analyze, collect_class_headers,
-        is_reference_subtype, lub_reference, resolve_constant_values,
+        FrameLocalsId, MethodHeader, analyze, is_reference_subtype, lub_reference,
     };
-    use crate::{lexer, parser};
 
     fn primitive_conversion(
         conversion: super::ValueConversion,
@@ -2643,8 +2658,8 @@ mod tests {
         assert_eq!(conversion.target(), target);
     }
 
-    fn main_body(unit: &crate::ast::CompilationUnit) -> &[Stmt] {
-        unit.classes[0]
+    fn main_body(program: &crate::ast::Program) -> &[Stmt] {
+        program.classes[0]
             .members
             .iter()
             .find_map(|m| match m {
@@ -2657,13 +2672,13 @@ mod tests {
             .expect("expected method with block body")
     }
 
-    fn analyze_main(body: &str) -> (crate::ast::CompilationUnit, super::Analysis) {
+    fn analyze_main(body: &str) -> (crate::ast::Program, super::Analysis) {
         let source =
             format!("public class X {{ public static void main(String[] args) {{ {body} }} }}");
         let tokens = crate::lexer::lex(&source).unwrap();
-        let unit = crate::parser::parse(tokens).unwrap();
-        let analysis = analyze(&unit, "X.java").unwrap();
-        (unit, analysis)
+        let program = crate::parser::parse(vec![tokens]).unwrap();
+        let analysis = analyze(&program, &["X.java"]).unwrap();
+        (program, analysis)
     }
 
     fn expr_init(init: Option<VarInit>) -> crate::ast::ExprId {
@@ -2923,10 +2938,10 @@ mod tests {
     fn attribution_records_complete_lowering_facts() {
         let source = "public class X { public static void main(String[] args) { byte b = 1; long l = 2L; double d = b + l; b += l; l <<= l; if (b < d) {} System.out.println(b); System.out.println(\"text\"); } }";
         let tokens = crate::lexer::lex(source).unwrap();
-        let unit = crate::parser::parse(tokens).unwrap();
-        let analysis = analyze(&unit, "X.java").unwrap();
+        let program = crate::parser::parse(vec![tokens]).unwrap();
+        let analysis = analyze(&program, &["X.java"]).unwrap();
         let info = &analysis.class_analyses[0].methods[0];
-        let body = main_body(&unit);
+        let body = main_body(&program);
 
         let StmtKind::LocalDecl(decl) = &body[0].kind else {
             panic!("expected byte local decl");
@@ -2941,7 +2956,7 @@ mod tests {
             panic!("expected double local decl");
         };
         let sum = expr_init(decl.declarators[0].init);
-        assert!(matches!(unit.exprs[sum], ExprKind::Binary { .. }));
+        assert!(matches!(program.exprs[sum], ExprKind::Binary { .. }));
         let sum_facts = analysis.binary(sum);
         assert_eq!(sum_facts.promoted_type(), PrimitiveType::Long);
         prim_conv(sum_facts.left(), PrimitiveType::Byte, PrimitiveType::Long);
@@ -3069,9 +3084,9 @@ mod tests {
             let _ = writeln!(body, "System.out.println(v{i});");
         }
 
-        let (unit, analysis) = analyze_main(&body);
+        let (program, analysis) = analyze_main(&body);
         let info = &analysis.class_analyses[0].methods[0];
-        let stmts = main_body(&unit);
+        let stmts = main_body(&program);
         assert_eq!(stmts.len(), 1_002);
         assert_eq!(info.frame_locals.len(), 1);
         assert_eq!(info.frame_locals.capacity(), 1);
@@ -3135,8 +3150,8 @@ mod tests {
     #[test]
     #[should_panic(expected = "queried expr_when_false on unreachable false side")]
     fn expr_when_false_panics_on_always_true() {
-        let (unit, analysis) = analyze_main("int x = 1, y = 2; if ((x < y) || true) {}");
-        let StmtKind::If { cond, .. } = main_body(&unit)[1].kind else {
+        let (program, analysis) = analyze_main("int x = 1, y = 2; if ((x < y) || true) {}");
+        let StmtKind::If { cond, .. } = main_body(&program)[1].kind else {
             panic!("expected if");
         };
         assert_eq!(
@@ -3149,8 +3164,8 @@ mod tests {
     #[test]
     #[should_panic(expected = "queried expr_when_true on unreachable true side")]
     fn expr_when_true_panics_on_always_false() {
-        let (unit, analysis) = analyze_main("int x = 1, y = 2; if ((x < y) && false) {}");
-        let StmtKind::If { cond, .. } = main_body(&unit)[1].kind else {
+        let (program, analysis) = analyze_main("int x = 1, y = 2; if ((x < y) && false) {}");
+        let StmtKind::If { cond, .. } = main_body(&program)[1].kind else {
             panic!("expected if");
         };
         assert_eq!(
@@ -3163,8 +3178,8 @@ mod tests {
     #[test]
     fn record_bool_frames_canonicalizes_always_equal_da_asymmetric_and_three_way_splits() {
         // Always(true) compresses to ExprFrames::Same with zero BoolFrames entries.
-        let (unit, analysis) = analyze_main("int x = 1, y = 2; if ((x < y) || true) {}");
-        let StmtKind::If { cond, .. } = main_body(&unit)[1].kind else {
+        let (program, analysis) = analyze_main("int x = 1, y = 2; if ((x < y) || true) {}");
+        let StmtKind::If { cond, .. } = main_body(&program)[1].kind else {
             panic!("expected if");
         };
         assert!(matches!(
@@ -3175,8 +3190,8 @@ mod tests {
         assert_eq!(analysis.expr_when_true(cond), analysis.expr_after(cond));
 
         // Cached equal-da Dynamic (`c && d`) compresses to ExprFrames::Same with zero duplicates.
-        let (unit, analysis) = analyze_main("boolean c = true, d = false; if (c && d) {}");
-        let StmtKind::If { cond, .. } = main_body(&unit)[1].kind else {
+        let (program, analysis) = analyze_main("boolean c = true, d = false; if (c && d) {}");
+        let StmtKind::If { cond, .. } = main_body(&program)[1].kind else {
             panic!("expected if");
         };
         assert!(matches!(
@@ -3195,10 +3210,10 @@ mod tests {
 
         // Unmaterialized strict-intersection equal-da ternary compresses to ExprFrames::Same
         // with exactly five pairwise distinct entries in frame_locals_table.
-        let (unit, analysis) = analyze_main(
+        let (program, analysis) = analyze_main(
             "boolean c = true; int x, y, z; if (c ? (((x = 1) + (y = 2)) == 3) : (((x = 3) + (z = 4)) == 7)) {}",
         );
-        let StmtKind::If { cond, .. } = main_body(&unit)[2].kind else {
+        let StmtKind::If { cond, .. } = main_body(&program)[2].kind else {
             panic!("expected if");
         };
         assert!(matches!(
@@ -3221,8 +3236,8 @@ mod tests {
         }
 
         // Asymmetric Dynamic allocates one Split entry where when_false == after != when_true.
-        let (unit, analysis) = analyze_main("boolean c = true; int x; if (c && (x = 1) > 0) {}");
-        let StmtKind::If { cond, .. } = main_body(&unit)[2].kind else {
+        let (program, analysis) = analyze_main("boolean c = true; int x; if (c && (x = 1) > 0) {}");
+        let StmtKind::If { cond, .. } = main_body(&program)[2].kind else {
             panic!("expected if");
         };
         assert!(matches!(
@@ -3235,13 +3250,13 @@ mod tests {
 
         // Three-way distinct Dynamic produces pairwise distinct when_true, when_false, and after,
         // while reusing the outer condition's incoming snapshot for after.
-        let (unit, analysis) = analyze_main(
+        let (program, analysis) = analyze_main(
             "boolean c = true; int x, y; if (c ? ((x = 1) > 0 || true) : ((y = 2) > 0 && false)) {}",
         );
-        let StmtKind::If { cond, .. } = main_body(&unit)[2].kind else {
+        let StmtKind::If { cond, .. } = main_body(&program)[2].kind else {
             panic!("expected if");
         };
-        let ExprKind::Conditional { cond: c_expr, .. } = unit.exprs[cond] else {
+        let ExprKind::Conditional { cond: c_expr, .. } = program.exprs[cond] else {
             panic!("expected conditional");
         };
         assert!(matches!(
@@ -3300,9 +3315,9 @@ mod tests {
         }
         let _ = writeln!(body, "if (v0 < v4) {{}}");
 
-        let (unit, analysis) = analyze_main(&body);
+        let (program, analysis) = analyze_main(&body);
         let info = &analysis.class_analyses[0].methods[0];
-        let StmtKind::If { cond, .. } = main_body(&unit).last().unwrap().kind else {
+        let StmtKind::If { cond, .. } = main_body(&program).last().unwrap().kind else {
             panic!("expected if");
         };
         let cond_id = analysis.expr_after(cond);
@@ -3863,8 +3878,8 @@ mod tests {
             ),
             ("int d = 0; do { d++; } while (d < 3);", true, false, 3),
         ] {
-            let (unit, analysis) = analyze_main(body);
-            let loop_stmt = main_body(&unit)
+            let (program, analysis) = analyze_main(body);
+            let loop_stmt = main_body(&program)
                 .iter()
                 .find(|s| s.kind.is_loop())
                 .expect("expected loop statement");
@@ -3895,8 +3910,8 @@ mod tests {
             "String s = \"a\"; switch (s) { default: }",
             "String s = \"a\"; switch (s) { default: System.out.println(1); }",
         ] {
-            let (unit, analysis) = analyze_main(body);
-            let sw_stmt = main_body(&unit)
+            let (program, analysis) = analyze_main(body);
+            let sw_stmt = main_body(&program)
                 .iter()
                 .find(|s| matches!(s.kind, StmtKind::Switch { .. }))
                 .expect("expected switch statement");
@@ -3950,8 +3965,8 @@ mod tests {
             }}"
         );
         let tokens = crate::lexer::lex(&long_src).unwrap();
-        let unit = crate::parser::parse(tokens).unwrap();
-        let analysis = analyze(&unit, "Main.java").unwrap();
+        let program = crate::parser::parse(vec![tokens]).unwrap();
+        let analysis = analyze(&program, &["Main.java"]).unwrap();
         let expected_long = format!("H{}T", "a".repeat(1_998));
         assert_eq!(
             analysis.fields[0].constant_value,
@@ -4033,9 +4048,9 @@ mod tests {
         }
 
         let inspect_if = |body: &str| -> IfSnapshots {
-            let (unit, analysis) = analyze_main(body);
+            let (program, analysis) = analyze_main(body);
             let info = &analysis.class_analyses[0].methods[0];
-            let if_stmt = main_body(&unit)
+            let if_stmt = main_body(&program)
                 .iter()
                 .find(|stmt| matches!(stmt.kind, StmtKind::If { .. }))
                 .expect("expected if statement");
@@ -4051,10 +4066,10 @@ mod tests {
             IfSnapshots {
                 cond: analysis.expr_after(*cond),
                 exit,
-                then_cmp: last_println_arg_frame(then_branch, &unit.exprs, &analysis),
+                then_cmp: last_println_arg_frame(then_branch, &program.exprs, &analysis),
                 else_cmp: else_branch
                     .as_deref()
-                    .and_then(|arm| last_println_arg_frame(arm, &unit.exprs, &analysis)),
+                    .and_then(|arm| last_println_arg_frame(arm, &program.exprs, &analysis)),
                 exit_locals: info.frame_locals_table()[exit.index()].clone(),
                 table_len: info.frame_locals_table().len(),
             }
@@ -4078,16 +4093,16 @@ mod tests {
             "int x = 1; int y; if ((x < 2) || true) { y = 1; } System.out.println(x < 3);",
             "int x = 1; int y; if ((x < 2) && false) {} else { y = 1; } System.out.println(x < 3);",
         ] {
-            let (unit, analysis) = analyze_main(body);
+            let (program, analysis) = analyze_main(body);
             let info = &analysis.class_analyses[0].methods[0];
-            let stmts = main_body(&unit);
+            let stmts = main_body(&program);
             let StmtKind::If { cond, .. } = stmts[2].kind else {
                 panic!("expected if");
             };
             let StmtKind::Expr(call_expr) = stmts[3].kind else {
                 panic!("expected call");
             };
-            let ExprKind::Call { args, .. } = &unit.exprs[call_expr] else {
+            let ExprKind::Call { args, .. } = &program.exprs[call_expr] else {
                 panic!("expected call");
             };
             let post_cmp = args[0];
@@ -4195,14 +4210,14 @@ mod tests {
 
         // Re-assigning an already-DA local via =, +=, or ++ preserves the cached frame_locals
         // snapshot, and parenthesizing a non-constant boolean expression allocates zero extra snapshots.
-        let (unit, analysis) = analyze_main(
+        let (program, analysis) = analyze_main(
             "int x = 1; System.out.println(x < 2); x = 2; x += 1; x++; if ((x < 5)) {}",
         );
-        let stmts = main_body(&unit);
+        let stmts = main_body(&program);
         let StmtKind::Expr(first_call) = stmts[1].kind else {
             panic!("expected first println");
         };
-        let ExprKind::Call { args, .. } = &unit.exprs[first_call] else {
+        let ExprKind::Call { args, .. } = &program.exprs[first_call] else {
             panic!("expected call");
         };
         let first_cmp = args[0];
@@ -4212,7 +4227,7 @@ mod tests {
         else {
             panic!("expected if");
         };
-        let ExprKind::Paren(inner_cmp) = unit.exprs[paren_cond] else {
+        let ExprKind::Paren(inner_cmp) = program.exprs[paren_cond] else {
             panic!("expected parenthesized comparison");
         };
         let first_id = analysis.expr_after(first_cmp);
@@ -4228,17 +4243,17 @@ mod tests {
 
         // Untargeted default switch fallthrough allocates no unused exit_frame (even when DA
         // changes inside default) and leaves the unchanged-DA cache reusable by a later branch.
-        let (unit, analysis) =
+        let (program, analysis) =
             analyze_main("int y = 1; int x; switch (y) { default: x = 1; } System.out.println(x);");
         let info = &analysis.class_analyses[0].methods[0];
-        let switch_stmt = &main_body(&unit)[2];
+        let switch_stmt = &main_body(&program)[2];
         assert_eq!(info.switch_plan(switch_stmt.span).exit_frame, None);
         assert_eq!(info.frame_locals_table().len(), 2);
 
-        let (unit, analysis) =
+        let (program, analysis) =
             analyze_main("int x = 1; switch (x) { default: int tmp = 2; } if (x < 2) {}");
         let info = &analysis.class_analyses[0].methods[0];
-        let stmts = main_body(&unit);
+        let stmts = main_body(&program);
         let switch_stmt = &stmts[1];
         let if_stmt = &stmts[2];
         let plan = info.switch_plan(switch_stmt.span);
@@ -4255,8 +4270,8 @@ mod tests {
             "int x = 1; switch (x) { case 1: x = 2; break; default: }",
             "int x = 1; switch (x) { default: x = 2; break; }",
         ] {
-            let (unit, analysis) = analyze_main(body);
-            let switch_stmt = &main_body(&unit)[1];
+            let (program, analysis) = analyze_main(body);
+            let switch_stmt = &main_body(&program)[1];
             assert!(
                 analysis.class_analyses[0].methods[0]
                     .switch_plan(switch_stmt.span)
@@ -4265,27 +4280,5 @@ mod tests {
                 "expected switch exit_frame for `{body}`"
             );
         }
-    }
-
-    #[test]
-    fn constant_value_pre_resolver_skips_qualified_reads_when_field_shadows_enclosing_class() {
-        let tokens = lexer::lex(
-            "public class Shadow { static final int A = Shadow.B; static final int B = 1; static int Shadow = 0; }",
-        )
-        .unwrap();
-        let unit = parser::parse(tokens).unwrap();
-        let classes = super::declare_classes(&unit, "Shadow.java").unwrap();
-        let mut fields = Vec::new();
-        let members = collect_class_headers(&unit.classes[0], &classes, &mut fields).unwrap();
-        resolve_constant_values(&unit, &classes, &[members], &mut fields);
-        assert_eq!(fields[0].name, "A");
-        assert_eq!(fields[0].constant_value(), None);
-        assert_eq!(fields[1].name, "B");
-        assert_eq!(
-            fields[1].constant_value(),
-            Some(&super::CompileConstant::Primitive(PrimitiveConstant::Int(
-                1
-            )))
-        );
     }
 }

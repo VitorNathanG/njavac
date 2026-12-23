@@ -19,6 +19,7 @@ pub mod span;
 
 use codegen::ClassPlan;
 pub use codegen::CompiledClass;
+use diagnostic::{CompileResult, UnitDiagnostic};
 
 /// Compiler-owned stages exposed only through this unpublished workspace crate.
 /// Caller-owned work after `compile_observed` returns is deliberately excluded.
@@ -51,54 +52,100 @@ impl CompileObserver for NoopObserver {
     fn phase_finished(&mut self, _phase: CompilePhase) {}
 }
 
-/// Compile Java source text to the class files of its classes, at least one, in
-/// textual order.
-///
-/// The basename of `source_file`, after any leading `/` or `\` path prefix, must
-/// end in `.java`, and a `public` class must have that name without the suffix
-/// (JLS 25 §7.6). The basename is recorded in the emitted `SourceFile` attributes.
-pub fn compile(source: &str, source_file: &str) -> diagnostic::CompileResult<Vec<CompiledClass>> {
-    compile_observed(source, source_file, &mut NoopObserver)
+/// The text of one Java source file.
+#[derive(Clone, Copy, Debug)]
+pub struct SourceUnit<'a> {
+    pub source: &'a str,
+    /// The name of the file. Its basename, after any leading `/` or `\` path
+    /// prefix, must end in `.java`, and a `public` class must have that name
+    /// without the suffix (JLS 25 §7.6). The basename is recorded in the emitted
+    /// `SourceFile` attributes.
+    pub source_file: &'a str,
+}
+
+/// The result for one source unit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompiledUnit {
+    /// The classes, at least one, in textual order.
+    pub classes: Vec<CompiledClass>,
+}
+
+/// Compile one source file to its classes, at least one, in textual order.
+/// `source_file` is the name described in [`SourceUnit`].
+pub fn compile(source: &str, source_file: &str) -> CompileResult<Vec<CompiledClass>> {
+    let mut units = compile_units(&[SourceUnit {
+        source,
+        source_file,
+    }])
+    .map_err(|error| error.diagnostic)?;
+    Ok(units.pop().expect("one unit was compiled").classes)
+}
+
+/// Compile source units together, so that their classes can use each other in any
+/// order. The result has one entry per unit, in the order given.
+pub fn compile_units(units: &[SourceUnit<'_>]) -> Result<Vec<CompiledUnit>, UnitDiagnostic> {
+    compile_observed(units, &mut NoopObserver)
 }
 
 /// Compile through the production pipeline while notifying repository tooling
 /// at exact compiler-owned stage boundaries.
 pub fn compile_observed<O: CompileObserver>(
-    source: &str,
-    source_file: &str,
+    units: &[SourceUnit<'_>],
     observer: &mut O,
-) -> diagnostic::CompileResult<Vec<CompiledClass>> {
+) -> Result<Vec<CompiledUnit>, UnitDiagnostic> {
     observer.phase_started(CompilePhase::Lex);
-    let tokens = lexer::lex(source);
+    let tokens: Result<_, _> = units
+        .iter()
+        .enumerate()
+        .map(|(unit, input)| {
+            lexer::lex(input.source).map_err(|diagnostic| diagnostic.in_unit(unit))
+        })
+        .collect();
     observer.phase_finished(CompilePhase::Lex);
     let tokens = tokens?;
 
     observer.phase_started(CompilePhase::Parse);
-    let unit = parser::parse(tokens);
+    let program = parser::parse(tokens);
     observer.phase_finished(CompilePhase::Parse);
-    let unit = unit?;
+    let program = program?;
 
     observer.phase_started(CompilePhase::Sema);
-    let analysis = sema::analyze(&unit, source_file);
+    let analysis = {
+        let source_files: Vec<_> = units.iter().map(|unit| unit.source_file).collect();
+        sema::analyze(&program, &source_files)
+    };
     observer.phase_finished(CompilePhase::Sema);
     let analysis = analysis?;
 
     observer.phase_started(CompilePhase::CodegenPlan);
-    let plans = codegen::plan(&unit, &analysis);
+    let plans = codegen::plan(&program, &analysis);
     observer.phase_finished(CompilePhase::CodegenPlan);
     let plans = plans?;
 
     observer.phase_started(CompilePhase::ClassfileEmit);
-    let classes: diagnostic::CompileResult<_> =
-        plans.into_iter().map(ClassPlan::into_class).collect();
+    let compiled = emit(plans, units.len());
     observer.phase_finished(CompilePhase::ClassfileEmit);
-    let classes = classes?;
+    let compiled = compiled?;
 
     observer.phase_started(CompilePhase::Cleanup);
     drop(analysis);
-    drop(unit);
+    drop(program);
     observer.phase_finished(CompilePhase::Cleanup);
-    Ok(classes)
+    Ok(compiled)
+}
+
+/// Serialize the planned classes and group them by source unit.
+fn emit(plans: Vec<ClassPlan>, unit_count: usize) -> Result<Vec<CompiledUnit>, UnitDiagnostic> {
+    let mut compiled: Vec<_> = (0..unit_count)
+        .map(|_| CompiledUnit {
+            classes: Vec::new(),
+        })
+        .collect();
+    for plan in plans {
+        let unit = plan.unit();
+        compiled[unit].classes.push(plan.into_class()?);
+    }
+    Ok(compiled)
 }
 
 #[cfg(test)]
@@ -107,8 +154,9 @@ mod tests {
     mod classes;
     mod lines;
     mod objects;
+    mod units;
 
-    use super::{CompileObserver, CompilePhase, CompiledClass, compile_observed};
+    use super::{CompileObserver, CompilePhase, CompiledClass, SourceUnit, compile_observed};
     use crate::classfile::{self, DecodedFrame, decode_stack_map};
     use crate::codegen::{DecodedInsn, decode_instructions_with_pc};
     use crate::diagnostic::{CompileResult, Diagnostic, DiagnosticCode, ErrorKind};
@@ -137,8 +185,13 @@ mod tests {
 
     fn observed_err(source: &str, source_file: &str) -> (Diagnostic, Vec<CompilePhase>) {
         let mut recorder = Recorder::default();
-        let err = compile_observed(source, source_file, &mut recorder)
-            .expect_err("expected observed compilation failure");
+        let unit = SourceUnit {
+            source,
+            source_file,
+        };
+        let err = compile_observed(&[unit], &mut recorder)
+            .expect_err("expected observed compilation failure")
+            .diagnostic;
         assert_eq!(
             recorder.0.len() % 2,
             0,
@@ -180,7 +233,16 @@ mod tests {
     fn observer_reports_the_complete_successful_sequence() {
         let source = "public class X { public static void main(String[] args) {} }";
         let mut recorder = Recorder::default();
-        assert!(compile_observed(source, "X.java", &mut recorder).is_ok());
+        assert!(
+            compile_observed(
+                &[SourceUnit {
+                    source,
+                    source_file: "X.java"
+                }],
+                &mut recorder
+            )
+            .is_ok()
+        );
         assert_eq!(recorder.0.len(), 12);
         let phases: Vec<_> = recorder
             .0

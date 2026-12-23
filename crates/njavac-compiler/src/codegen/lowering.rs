@@ -9,8 +9,8 @@ mod variable;
 pub(super) use concat::concat_operand_spec;
 
 use crate::ast::{
-    ArrayInitArena, Class, ClassMember, CompilationUnit, ConstructorDecl, ExprArena, ExprId,
-    FieldDeclarator, MethodBody, MethodDecl, Stmt, StmtKind, Type, VarInit, Visibility,
+    ArrayInitArena, Class, ClassMember, ConstructorDecl, ExprArena, ExprId, FieldDeclarator,
+    MethodBody, MethodDecl, Program, Stmt, StmtKind, Type, VarInit, Visibility,
 };
 use crate::classfile::{
     BootstrapMethod, ClassfileError, CodeAttribute, ConstantPool, Method as CfMethod, TableKind,
@@ -83,8 +83,8 @@ pub(super) fn static_flag(is_static: bool) -> u16 {
 
 /// The class that is lowered, with its analysis.
 #[derive(Clone, Copy)]
-pub(super) struct ClassUnit<'a> {
-    pub(super) unit: &'a CompilationUnit,
+pub(super) struct ClassSource<'a> {
+    pub(super) program: &'a Program,
     pub(super) class: &'a Class,
     pub(super) analysis: &'a Analysis,
     pub(super) info: &'a ClassAnalysis,
@@ -95,7 +95,7 @@ pub(super) struct ClassUnit<'a> {
 /// declaration, emit the implicit constructor.
 pub(super) fn gen_constructor(
     lowering: &mut ClassLowering,
-    source: ClassUnit<'_>,
+    source: ClassSource<'_>,
     decl: Option<&ConstructorDecl>,
     info: &ConstructorInfo,
 ) -> CompileResult<CfMethod> {
@@ -177,7 +177,7 @@ fn stack_value_or_void(ty: Type) -> Option<StackValue> {
 /// Emit one method body.
 pub(super) fn gen_method(
     lowering: &mut ClassLowering,
-    source: ClassUnit<'_>,
+    source: ClassSource<'_>,
     method: &MethodDecl,
     header: &MethodHeader,
     info: &MethodInfo,
@@ -226,7 +226,7 @@ pub(super) fn gen_method(
 /// completely if no runtime initializer or `static {}` block emits instructions.
 pub(super) fn gen_clinit(
     lowering: &mut ClassLowering,
-    source: ClassUnit<'_>,
+    source: ClassSource<'_>,
     info: &MethodInfo,
 ) -> CompileResult<Option<CfMethod>> {
     let mut g = Gen::new(lowering, source, info, Type::Void);
@@ -345,7 +345,7 @@ struct InitializerLocals {
 impl<'a, 'm: 'a> Gen<'a, 'm> {
     fn new(
         lowering: &'a mut ClassLowering,
-        source: ClassUnit<'m>,
+        source: ClassSource<'m>,
         info: &'a MethodInfo,
         return_type: Type,
     ) -> Self {
@@ -356,8 +356,8 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
             class_info: source.info,
             analysis: source.analysis,
             info,
-            exprs: &source.unit.exprs,
-            array_inits: &source.unit.array_inits,
+            exprs: &source.program.exprs,
+            array_inits: &source.program.array_inits,
             emitter: Emitter::new(),
             control_stack: Vec::new(),
             codegen_reachable: true,

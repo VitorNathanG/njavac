@@ -1,6 +1,7 @@
 //! Docker-backed correctness, performance, phase, and allocation benchmark.
 
 mod correctness;
+mod fixture;
 mod measurement;
 mod model;
 mod phase;
@@ -9,11 +10,12 @@ mod resource;
 mod verify;
 
 use std::collections::HashMap;
-use std::ffi::{OsString, OsString as NativeString};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use correctness::correctness;
+use fixture::Fixture;
 use model::ReportDocument;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,10 +120,10 @@ impl Config {
                 "--verify-observer" => select_mode(&mut explicit_mode, Mode::VerifyObserver)?,
                 "--verify-boundaries" => select_mode(&mut explicit_mode, Mode::VerifyBoundaries)?,
                 "--help" | "-h" => return Ok(ParseOutcome::Help),
-                path if !path.starts_with('-') && path.ends_with(".java") => {
+                path if !path.starts_with('-') => {
                     if config.single.replace(PathBuf::from(path)).is_some() {
                         return Err(AppError::Usage(
-                            "only one positional .java fixture is allowed".to_string(),
+                            "only one positional fixture is allowed".to_string(),
                         ));
                     }
                 }
@@ -136,7 +138,7 @@ impl Config {
         };
         if config.single.is_some() && config.mode != Mode::Correctness {
             return Err(AppError::Usage(
-                "a positional .java fixture is accepted only in correctness mode".to_string(),
+                "a positional fixture is accepted only in correctness mode".to_string(),
             ));
         }
         if config.json_path.is_some() && config.mode != Mode::PerformanceReport {
@@ -233,56 +235,23 @@ fn derive_java(javac: &str) -> String {
     })
 }
 
-fn discover_fixtures(directory: &str) -> Result<Vec<PathBuf>, String> {
-    let mut fixtures = Vec::new();
-    collect_java(Path::new(directory), &mut fixtures)?;
-    fixtures.sort();
+fn discover_fixtures(directory: &str) -> Result<Vec<Fixture>, String> {
+    let fixtures = fixture::discover(Path::new(directory))?;
     if fixtures.is_empty() {
         return Err(format!("no .java fixtures under {directory}"));
     }
-    reject_duplicate_file_names(&fixtures)?;
+    reject_duplicate_names(&fixtures)?;
     Ok(fixtures)
 }
 
-fn collect_java(directory: &Path, output: &mut Vec<PathBuf>) -> Result<(), String> {
-    let entries = std::fs::read_dir(directory).map_err(|error| {
-        format!(
-            "cannot read fixture directory {}: {error}",
-            directory.display()
-        )
-    })?;
-    for entry in entries {
-        let entry = entry
-            .map_err(|error| format!("cannot read an entry in {}: {error}", directory.display()))?;
-        let file_type = entry
-            .file_type()
-            .map_err(|error| format!("cannot inspect {}: {error}", entry.path().display()))?;
-        let path = entry.path();
-        if file_type.is_dir() {
-            collect_java(&path, output)?;
-        } else if file_type.is_file()
-            && path
-                .extension()
-                .is_some_and(|extension| extension == "java")
-        {
-            output.push(path);
-        }
-    }
-    Ok(())
-}
-
-fn reject_duplicate_file_names(fixtures: &[PathBuf]) -> Result<(), String> {
-    let mut names: HashMap<NativeString, &Path> = HashMap::new();
+fn reject_duplicate_names(fixtures: &[Fixture]) -> Result<(), String> {
+    let mut names: HashMap<&str, &Path> = HashMap::new();
     for fixture in fixtures {
-        let stem = fixture
-            .file_stem()
-            .ok_or_else(|| format!("{} has no class basename", fixture.display()))?
-            .to_os_string();
-        if let Some(previous) = names.insert(stem, fixture) {
+        if let Some(previous) = names.insert(&fixture.name, &fixture.path) {
             return Err(format!(
-                "duplicate class basename in {} and {}",
+                "fixtures {} and {} have the same name",
                 previous.display(),
-                fixture.display(),
+                fixture.path.display(),
             ));
         }
     }
@@ -347,17 +316,7 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<(), AppError> {
     }
 
     let fixtures = match &config.single {
-        Some(fixture) => {
-            if !fixture.is_file() {
-                return Err(AppError::Usage(format!(
-                    "no such fixture file: {}",
-                    fixture.display(),
-                )));
-            }
-            let fixtures = vec![fixture.clone()];
-            reject_duplicate_file_names(&fixtures).map_err(AppError::Runtime)?;
-            fixtures
-        }
+        Some(path) => vec![Fixture::at(path).map_err(AppError::Usage)?],
         None => discover_fixtures(&config.fixtures_dir).map_err(AppError::Runtime)?,
     };
 
@@ -388,7 +347,9 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<(), AppError> {
         AppError::Runtime(format!("cannot create {}: {error}", out_dir.display()))
     })?;
     let context = report::collect_context(&config).map_err(AppError::Runtime)?;
-    let workload = measurement::load_workload(&fixtures).map_err(AppError::Runtime)?;
+    let workload = measurement::load_fixtures(&fixtures)
+        .and_then(measurement::Workload::new)
+        .map_err(AppError::Runtime)?;
     let measurements = measurement::run(&config, &workload, out_dir).map_err(AppError::Runtime)?;
     let document = ReportDocument::new(
         context.metadata,
@@ -403,14 +364,14 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<(), AppError> {
 
 fn verify_instrumentation(
     config: &Config,
-    fixtures: &[PathBuf],
+    fixtures: &[Fixture],
     verbose: bool,
 ) -> Result<String, String> {
-    let workload = measurement::load_workload(fixtures)?;
-    measurement::instrumented_preflight(&workload, verbose)?;
+    let loaded = measurement::load_fixtures(fixtures)?;
+    measurement::instrumented_preflight(&loaded, verbose)?;
     let output = Command::new(&config.alloc_helper)
         .arg("--verify-only")
-        .args(fixtures)
+        .args(fixtures.iter().map(|fixture| &fixture.path))
         .output()
         .map_err(|error| format!("cannot run allocation instrumentation verification: {error}"))?;
     if !output.status.success() {
@@ -474,7 +435,7 @@ fn verify_all_schedule(cpus: usize) -> VerifyAllSchedule {
     }
 }
 
-fn run_verify_all(config: &Config, fixtures: &[PathBuf]) -> Result<(), String> {
+fn run_verify_all(config: &Config, fixtures: &[Fixture]) -> Result<(), String> {
     let cpus = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1);
@@ -567,21 +528,22 @@ fn run_verify_all(config: &Config, fixtures: &[PathBuf]) -> Result<(), String> {
 fn print_help() {
     println!(
         "benchmark - controlled performance report and internal verification harness\n\n\
-         USAGE:\n  benchmark [OPTIONS] [FILE.java]\n\n\
-         MODES:\n  (default)                 controlled performance/resource report; no correctness gate\n  FILE.java                 focused behavioral correctness only; no report\n  --no-performance          complete live behavioral correctness only; no report\n  --verify-all              run correctness, observer, boundaries, and instrumentation in parallel\n  --verify-instrumentation  deterministic observer/helper equivalence check\n  --verify-observer         persistent JVM observer self-verification\n  --verify-boundaries       generated boundary-program verification (javac-matched and candidate-only)\n\n\
+         USAGE:\n  benchmark [OPTIONS] [FIXTURE]\n\n\
+         MODES:\n  (default)                 controlled performance/resource report; no correctness gate\n  FIXTURE                   focused behavioral correctness only; no report\n  --no-performance          complete live behavioral correctness only; no report\n  --verify-all              run correctness, observer, boundaries, and instrumentation in parallel\n  --verify-instrumentation  deterministic observer/helper equivalence check\n  --verify-observer         persistent JVM observer self-verification\n  --verify-boundaries       generated boundary-program verification (javac-matched and candidate-only)\n\n\
          PERFORMANCE CONTROLS (complete report mode only):\n  --samples N             measured samples (default: 5; positive)\n  --warmup N              untimed warm-ups (default: 2; may be zero)\n  --rounds N              hot and phase corpus rounds/sample (default: 100; positive)\n  --allocation-rounds N   allocation corpus rounds (default: 1; positive)\n  --json PATH             atomically publish a no-clobber JSON report\n\n\
          PATHS:\n  --fixtures DIR          fixture root (default: fixtures)\n  --out-dir DIR           parent of the temporary class output of the performance report (default: /tmp/njavac-benchmark)\n  --javac PATH            reference compiler of the performance report, also compared with --java by --verify-observer\n  --java PATH             reference JVM and compiler for correctness and verification (default: JAVA, or the java beside --javac)\n  --observer PATH         behavior observer source or compiled class directory (default: NJAVAC_OBSERVER or tools/Observe.java)\n  --njavac PATH           candidate compiler\n  --alloc-helper PATH     allocation helper\n\n\
-         INTERACTIONS AND STATUS:\n  --no-performance, --verify-all, --verify-instrumentation, --verify-observer, and --verify-boundaries are mutually exclusive.\n  FILE.java selects one fixture for live behavioral correctness (with or without --no-performance) and cannot be combined with any --verify-* mode.\n  --json and explicit performance controls require performance-report mode.\n  Usage errors exit 2; correctness, verification, measurement, and publication failures exit 1."
+         INTERACTIONS AND STATUS:\n  --no-performance, --verify-all, --verify-instrumentation, --verify-observer, and --verify-boundaries are mutually exclusive.\n  FIXTURE is a .java file, or a directory that contains a .java file with its own name and compiles as one program. It selects one fixture for live behavioral correctness (with or without --no-performance) and cannot be combined with any --verify-* mode.\n  --json and explicit performance controls require performance-report mode.\n  Usage errors exit 2; correctness, verification, measurement, and publication failures exit 1."
     );
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        AppError, Config, Mode, ParseOutcome, VerifyAllSchedule, reject_duplicate_file_names,
+        AppError, Config, Fixture, Mode, ParseOutcome, VerifyAllSchedule, reject_duplicate_names,
         verify_all_schedule,
     };
-    use std::path::PathBuf;
+    use crate::correctness::OwnedTempRoot;
+    use crate::fixture::discover;
 
     fn parse(arguments: &[&str]) -> Result<ParseOutcome, AppError> {
         Config::parse(arguments.iter().map(|argument| argument.to_string()))
@@ -645,14 +607,70 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_class_basenames_are_rejected() {
-        assert!(
-            reject_duplicate_file_names(&[
-                PathBuf::from("a/Same.java"),
-                PathBuf::from("b/Same.java"),
-            ])
-            .is_err()
+    fn a_directory_with_a_file_of_its_name_is_one_fixture() {
+        let temp = OwnedTempRoot::new("fixture").unwrap();
+        let root = temp.path();
+        for file in [
+            "group/One.java",
+            "group/Pair/Pair.java",
+            "group/Pair/Other.java",
+            "group/Pair/notes.txt",
+            "Two.java",
+        ] {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        let pair = Fixture {
+            path: root.join("group/Pair"),
+            name: "Pair".into(),
+            files: vec![
+                root.join("group/Pair/Other.java"),
+                root.join("group/Pair/Pair.java"),
+            ],
+        };
+        let one = Fixture {
+            path: root.join("group/One.java"),
+            name: "One".into(),
+            files: vec![root.join("group/One.java")],
+        };
+        let two = Fixture {
+            path: root.join("Two.java"),
+            name: "Two".into(),
+            files: vec![root.join("Two.java")],
+        };
+        assert_eq!(
+            discover(root).unwrap(),
+            [two.clone(), one.clone(), pair.clone()]
         );
+        for fixture in [one, two, pair] {
+            assert_eq!(Fixture::at(&fixture.path).unwrap(), fixture);
+        }
+
+        let refused = |path: &str| Fixture::at(&root.join(path)).unwrap_err();
+        assert!(refused("group").contains("is not a fixture"));
+        assert!(refused("group/Pair/Other.java").contains("belongs to the directory fixture"));
+        assert!(refused("group/Pair/notes.txt").contains("no such fixture"));
+
+        std::fs::create_dir(root.join("group/Pair/nested")).unwrap();
+        assert!(refused("group/Pair").contains("contains the directory"));
+        assert!(
+            discover(root)
+                .unwrap_err()
+                .contains("contains the directory")
+        );
+    }
+
+    #[test]
+    fn duplicate_fixture_names_are_rejected() {
+        let fixture = |path: &str| Fixture {
+            path: path.into(),
+            name: "Same".into(),
+            files: Vec::new(),
+        };
+        let error =
+            reject_duplicate_names(&[fixture("a/Same.java"), fixture("b/Same")]).unwrap_err();
+        assert_eq!(error, "fixtures a/Same.java and b/Same have the same name");
     }
 
     #[test]

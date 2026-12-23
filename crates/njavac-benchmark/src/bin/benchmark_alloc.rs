@@ -1,6 +1,9 @@
 //! Internal allocation-instrumented helper for the unified benchmark report.
 
 #[allow(dead_code)]
+#[path = "benchmark/fixture.rs"]
+mod fixture;
+#[allow(dead_code)]
 #[path = "benchmark/phase.rs"]
 mod phase;
 
@@ -9,8 +12,9 @@ use std::hint::black_box;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use njavac_compiler::{CompileObserver, CompilePhase, CompiledClass};
+use njavac_compiler::{CompileObserver, CompilePhase, CompiledUnit};
 
+use fixture::{Fixture, Sources};
 use phase::{PhaseName, PhaseValues, SequenceValidator};
 
 struct CountingAllocator;
@@ -151,10 +155,10 @@ impl AllocationObserver {
             .map_err(|error| error.to_string())
     }
 
-    fn drop_result(&mut self, classes: Vec<CompiledClass>) {
-        black_box(&classes);
+    fn drop_result(&mut self, compiled: Vec<CompiledUnit>) {
+        black_box(&compiled);
         let start = snapshot();
-        drop(classes);
+        drop(compiled);
         self.add_delta(PhaseName::ResultBytesDrop, start, snapshot());
     }
 
@@ -189,12 +193,6 @@ impl CompileObserver for AllocationObserver {
         let phase = PhaseName::from(phase);
         self.add_delta(phase, *self.starts.get(phase), snapshot());
     }
-}
-
-struct Fixture {
-    source: String,
-    source_file: String,
-    display_path: String,
 }
 
 fn main() {
@@ -280,7 +278,7 @@ fn run() -> Result<(), String> {
             return Err("at least one fixture path is required".to_string());
         }
         let fixtures = load_fixtures(&paths)?;
-        allocation_preflight(&fixtures)?;
+        allocation_preflight(&paths, &fixtures)?;
         println!(
             "allocation instrumentation verified for {} fixtures",
             fixtures.len()
@@ -297,21 +295,21 @@ fn run() -> Result<(), String> {
         return Err("at least one fixture path is required".to_string());
     }
     let fixtures = load_fixtures(&paths)?;
+    let programs: Vec<_> = fixtures
+        .iter()
+        .map(|sources| (sources, sources.units()))
+        .collect();
 
     let mut observer = AllocationObserver::new();
     let baseline = snapshot();
     PEAK_LIVE.store(baseline.live_bytes, Ordering::Relaxed);
 
     for _ in 0..rounds {
-        for fixture in &fixtures {
-            let classes = njavac_compiler::compile_observed(
-                &fixture.source,
-                &fixture.source_file,
-                &mut observer,
-            )
-            .map_err(|diagnostic| diagnostic.render(&fixture.display_path, &fixture.source))?;
+        for (sources, units) in &programs {
+            let compiled = njavac_compiler::compile_observed(units, &mut observer)
+                .map_err(|error| sources.render(&error))?;
             observer.complete_compile()?;
-            observer.drop_result(classes);
+            observer.drop_result(compiled);
         }
     }
 
@@ -355,39 +353,25 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
-fn load_fixtures(paths: &[PathBuf]) -> Result<Vec<Fixture>, String> {
+fn load_fixtures(paths: &[PathBuf]) -> Result<Vec<Sources>, String> {
     paths
         .iter()
-        .map(|path| {
-            let source = std::fs::read_to_string(path)
-                .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-            let source_file = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or_else(|| format!("{} has no UTF-8 filename", path.display()))?
-                .to_string();
-            Ok(Fixture {
-                source,
-                source_file,
-                display_path: path.display().to_string(),
-            })
-        })
+        .map(|path| Sources::load(&Fixture::at(path)?))
         .collect()
 }
 
-fn allocation_preflight(fixtures: &[Fixture]) -> Result<(), String> {
-    for fixture in fixtures {
-        let ordinary = njavac::compile(&fixture.source, &fixture.source_file)
-            .map_err(|diagnostic| diagnostic.render(&fixture.display_path, &fixture.source))?;
+fn allocation_preflight(paths: &[PathBuf], fixtures: &[Sources]) -> Result<(), String> {
+    for (path, sources) in paths.iter().zip(fixtures) {
+        let units = sources.units();
+        let ordinary = njavac::compile_units(&units).map_err(|error| sources.render(&error))?;
         let mut observer = AllocationObserver::new();
-        let observed =
-            njavac_compiler::compile_observed(&fixture.source, &fixture.source_file, &mut observer)
-                .map_err(|diagnostic| diagnostic.render(&fixture.display_path, &fixture.source))?;
+        let observed = njavac_compiler::compile_observed(&units, &mut observer)
+            .map_err(|error| sources.render(&error))?;
         observer.complete_compile()?;
         if observed != ordinary {
             return Err(format!(
                 "allocation-observed output differs from ordinary output for {}",
-                fixture.display_path,
+                path.display(),
             ));
         }
         observer.drop_result(observed);

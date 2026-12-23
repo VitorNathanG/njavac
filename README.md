@@ -10,11 +10,11 @@ All authoritative checks build and run through Docker so every comparison uses t
 
 ```bash
 make test                                  # full Docker-backed compiler validation (fmt, clippy, tests, correctness, observer, boundaries, instrumentation)
-make test FILE=fixtures/basics/Arith.java  # focused behavioral check for one fixture
+make test FILE=fixtures/basics/Arith.java  # focused behavioral check for one fixture (a file or a directory)
 make test TEST=pattern                     # focused Rust unit/integration test filter
 make fmt                                   # format all Rust through the pinned Docker toolchain
 make ci                                    # hermetic release CI build and full verification
-make inspect FILE=Probe.java               # compile one source with njavac and inspect via javap
+make inspect FILE=Probe.java               # compile one source, or a directory of sources, with njavac and inspect via javap
 make help                                  # list all Docker-backed targets
 ```
 

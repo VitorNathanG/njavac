@@ -75,7 +75,22 @@ pub struct Diagnostic {
     pub message: String,
 }
 
+/// A diagnostic about one of several source units, with spans in that unit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnitDiagnostic {
+    /// The position of the source unit among those given to the compiler.
+    pub unit: usize,
+    pub diagnostic: Diagnostic,
+}
+
 impl Diagnostic {
+    pub(crate) fn in_unit(self, unit: usize) -> UnitDiagnostic {
+        UnitDiagnostic {
+            unit,
+            diagnostic: self,
+        }
+    }
+
     pub fn error(code: DiagnosticCode, span: Span, message: impl Into<String>) -> Self {
         Self {
             span,

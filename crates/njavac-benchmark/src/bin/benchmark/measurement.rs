@@ -1,13 +1,14 @@
 use std::ffi::OsString;
 use std::hint::black_box;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use njavac_compiler::{CompileObserver, CompilePhase, CompiledClass};
+use njavac_compiler::{CompileObserver, CompilePhase, CompiledClass, CompiledUnit, SourceUnit};
 
 use super::Config;
 use super::correctness::OwnedTempRoot;
+use super::fixture::{Fixture, Sources};
 use super::model::{
     AllocationMetric, AllocationProfile, Measurements, PerformanceMeasurements, PhaseProfile,
     PhaseSample, ProcessScenario, ResourceSeries, ScalarSeries, WorkloadIdentity,
@@ -15,98 +16,124 @@ use super::model::{
 use super::phase::{PhaseName, PhaseValues, SequenceValidator};
 use super::resource::{self, InvocationContext};
 
-#[derive(Clone)]
-pub(super) struct Fixture {
-    pub path: PathBuf,
-    pub source: String,
-    pub source_file: String,
-    pub baseline_output: Vec<CompiledClass>,
+/// A fixture with its sources and the classes that `njavac` gives for them.
+pub(super) struct LoadedFixture {
+    fixture: Fixture,
+    sources: Sources,
+    baseline_output: Vec<CompiledUnit>,
 }
 
-impl Fixture {
+impl LoadedFixture {
+    fn baseline_classes(&self) -> impl Iterator<Item = &CompiledClass> {
+        self.baseline_output.iter().flat_map(|unit| &unit.classes)
+    }
+
     fn output_bytes(&self) -> u64 {
-        self.baseline_output
-            .iter()
+        self.baseline_classes()
             .map(|class| class.bytes.len() as u64)
             .sum()
     }
 }
 
 pub(super) struct Workload {
-    pub fixtures: Vec<Fixture>,
     pub identity: WorkloadIdentity,
+    fixtures: Vec<LoadedFixture>,
     startup_index: usize,
 }
 
-pub(super) fn load_workload(paths: &[PathBuf]) -> Result<Workload, String> {
-    let mut fixtures = Vec::with_capacity(paths.len());
-    let mut source_bytes = 0_u64;
-    let mut physical_lines = 0_u64;
-    let mut nonblank_lines = 0_u64;
-    let mut hash = 0xcbf29ce484222325_u64;
+/// The size of the sources of some fixtures.
+#[derive(Default)]
+struct SourceSize {
+    files: u64,
+    bytes: u64,
+    physical_lines: u64,
+}
 
-    for path in paths {
-        let source = std::fs::read_to_string(path)
-            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-        let source_file = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| format!("{} has no UTF-8 filename", path.display()))?
-            .to_string();
-        source_bytes = source_bytes
-            .checked_add(source.len() as u64)
-            .ok_or("source byte count overflow")?;
-        physical_lines = physical_lines
-            .checked_add(line_count(&source) as u64)
-            .ok_or("physical line count overflow")?;
-        nonblank_lines = nonblank_lines
-            .checked_add(
-                source
+impl SourceSize {
+    fn of<'a>(fixtures: impl IntoIterator<Item = &'a LoadedFixture>) -> Self {
+        let mut size = Self::default();
+        for unit in fixtures
+            .into_iter()
+            .flat_map(|fixture| fixture.sources.units())
+        {
+            size.files += 1;
+            size.bytes += unit.source.len() as u64;
+            size.physical_lines += line_count(unit.source) as u64;
+        }
+        size
+    }
+}
+
+pub(super) fn load_fixtures(fixtures: &[Fixture]) -> Result<Vec<LoadedFixture>, String> {
+    let load = |fixture: &Fixture| {
+        let sources = Sources::load(fixture)?;
+        let baseline_output =
+            njavac::compile_units(&sources.units()).map_err(|error| sources.render(&error))?;
+        Ok(LoadedFixture {
+            fixture: fixture.clone(),
+            sources,
+            baseline_output,
+        })
+    };
+    fixtures.iter().map(load).collect()
+}
+
+impl Workload {
+    /// The workload of a report, which needs a fixture of one file.
+    pub(super) fn new(fixtures: Vec<LoadedFixture>) -> Result<Self, String> {
+        let has_one_file = |loaded: &LoadedFixture| loaded.fixture.files.len() == 1;
+        let startup_index = fixtures
+            .iter()
+            .position(|loaded| {
+                has_one_file(loaded) && loaded.fixture.path.ends_with("basics/Empty.java")
+            })
+            .or_else(|| fixtures.iter().position(has_one_file))
+            .ok_or("no fixture of one file for the minimal input")?;
+
+        let mut nonblank_lines = 0_u64;
+        let mut hash = 0xcbf29ce484222325_u64;
+        for loaded in &fixtures {
+            for (path, unit) in loaded.fixture.files.iter().zip(loaded.sources.units()) {
+                nonblank_lines += unit
+                    .source
                     .lines()
                     .filter(|line| !line.trim().is_empty())
-                    .count() as u64,
-            )
-            .ok_or("nonblank line count overflow")?;
-        hash_bytes(&mut hash, path.to_string_lossy().as_bytes());
-        hash_bytes(&mut hash, &[0]);
-        hash_bytes(&mut hash, source.as_bytes());
-        hash_bytes(&mut hash, &[0xff]);
-        let baseline_output = njavac::compile(&source, &source_file)
-            .map_err(|diagnostic| diagnostic.render(&path.display().to_string(), &source))?;
-        fixtures.push(Fixture {
-            path: path.clone(),
-            source,
-            source_file,
-            baseline_output,
-        });
+                    .count() as u64;
+                hash_bytes(&mut hash, path.to_string_lossy().as_bytes());
+                hash_bytes(&mut hash, &[0]);
+                hash_bytes(&mut hash, unit.source.as_bytes());
+                hash_bytes(&mut hash, &[0xff]);
+            }
+        }
+
+        let startup = &fixtures[startup_index];
+        let size = SourceSize::of(&fixtures);
+        let minimal = SourceSize::of([startup]);
+        Ok(Self {
+            identity: WorkloadIdentity {
+                fingerprint: format!("fnv1a64:{hash:016x}"),
+                files: size.files,
+                source_bytes: size.bytes,
+                physical_lines: size.physical_lines,
+                nonblank_lines,
+                output_class_bytes: fixtures.iter().map(LoadedFixture::output_bytes).sum(),
+                minimal_input_fixture: startup.fixture.path.display().to_string(),
+                minimal_input_source_bytes: minimal.bytes,
+                minimal_input_physical_lines: minimal.physical_lines,
+                minimal_input_output_bytes: startup.output_bytes(),
+            },
+            fixtures,
+            startup_index,
+        })
     }
 
-    let output_class_bytes = fixtures.iter().try_fold(0_u64, |total, fixture| {
-        total
-            .checked_add(fixture.output_bytes())
-            .ok_or("class output byte count overflow")
-    })?;
-    let startup_index = fixtures
-        .iter()
-        .position(|fixture| fixture.path.ends_with("basics/Empty.java"))
-        .unwrap_or(0);
-    let startup = &fixtures[startup_index];
-    Ok(Workload {
-        identity: WorkloadIdentity {
-            fingerprint: format!("fnv1a64:{hash:016x}"),
-            files: fixtures.len() as u64,
-            source_bytes,
-            physical_lines,
-            nonblank_lines,
-            output_class_bytes,
-            minimal_input_fixture: startup.path.display().to_string(),
-            minimal_input_source_bytes: startup.source.len() as u64,
-            minimal_input_physical_lines: line_count(&startup.source) as u64,
-            minimal_input_output_bytes: startup.output_bytes(),
-        },
-        fixtures,
-        startup_index,
-    })
+    /// The input of each compilation, built before any measurement.
+    fn programs(&self) -> Vec<(&Sources, Vec<SourceUnit<'_>>)> {
+        self.fixtures
+            .iter()
+            .map(|loaded| (&loaded.sources, loaded.sources.units()))
+            .collect()
+    }
 }
 
 pub(super) fn run(
@@ -130,29 +157,28 @@ pub(super) fn run(
     })
 }
 
-pub(super) fn instrumented_preflight(workload: &Workload, verbose: bool) -> Result<(), String> {
-    for fixture in &workload.fixtures {
+pub(super) fn instrumented_preflight(
+    fixtures: &[LoadedFixture],
+    verbose: bool,
+) -> Result<(), String> {
+    for loaded in fixtures {
+        let units = loaded.sources.units();
         let ordinary =
-            njavac::compile(&fixture.source, &fixture.source_file).map_err(|diagnostic| {
-                diagnostic.render(&fixture.path.display().to_string(), &fixture.source)
-            })?;
-        if ordinary != fixture.baseline_output {
+            njavac::compile_units(&units).map_err(|error| loaded.sources.render(&error))?;
+        if ordinary != loaded.baseline_output {
             return Err(format!(
                 "ordinary compile preflight differs from the loaded baseline for {}",
-                fixture.path.display(),
+                loaded.fixture.path.display(),
             ));
         }
         let mut observer = TimingObserver::new();
-        let observed =
-            njavac_compiler::compile_observed(&fixture.source, &fixture.source_file, &mut observer)
-                .map_err(|diagnostic| {
-                    diagnostic.render(&fixture.path.display().to_string(), &fixture.source)
-                })?;
+        let observed = njavac_compiler::compile_observed(&units, &mut observer)
+            .map_err(|error| loaded.sources.render(&error))?;
         observer.complete_compile()?;
         if observed != ordinary {
             return Err(format!(
                 "timing-observed compile differs from ordinary compile for {}",
-                fixture.path.display(),
+                loaded.fixture.path.display(),
             ));
         }
         observer.drop_result(observed);
@@ -160,7 +186,7 @@ pub(super) fn instrumented_preflight(workload: &Workload, verbose: bool) -> Resu
     if verbose {
         println!(
             "  ordinary and timing-observed output match {} fixtures",
-            workload.fixtures.len()
+            fixtures.len()
         );
     }
     Ok(())
@@ -190,10 +216,11 @@ fn performance_measurements(
 fn process_scenario(
     cfg: &Config,
     scenario: &str,
-    fixtures: &[Fixture],
+    fixtures: &[LoadedFixture],
     out_dir: &Path,
 ) -> Result<ProcessScenario, String> {
-    println!("  {scenario} ({} files)", fixtures.len());
+    let size = SourceSize::of(fixtures);
+    println!("  {scenario} ({} files)", size.files);
 
     for warmup in 0..cfg.warmup {
         let iteration = format!("warm-up {}/{}", warmup + 1, cfg.warmup);
@@ -292,16 +319,10 @@ fn process_scenario(
     }
 
     Ok(ProcessScenario {
-        files: fixtures.len() as u64,
-        source_bytes: fixtures
-            .iter()
-            .map(|fixture| fixture.source.len() as u64)
-            .sum(),
-        physical_lines: fixtures
-            .iter()
-            .map(|fixture| line_count(&fixture.source) as u64)
-            .sum(),
-        output_bytes: fixtures.iter().map(Fixture::output_bytes).sum(),
+        files: size.files,
+        source_bytes: size.bytes,
+        physical_lines: size.physical_lines,
+        output_bytes: fixtures.iter().map(LoadedFixture::output_bytes).sum(),
         javac: ResourceSeries {
             samples: javac_samples,
         },
@@ -311,7 +332,7 @@ fn process_scenario(
     })
 }
 
-fn compiler_command(compiler: &str, out_dir: &Path, fixtures: &[Fixture]) -> Vec<OsString> {
+fn compiler_command(compiler: &str, out_dir: &Path, fixtures: &[LoadedFixture]) -> Vec<OsString> {
     let mut command = vec![
         OsString::from(compiler),
         OsString::from("-d"),
@@ -320,7 +341,8 @@ fn compiler_command(compiler: &str, out_dir: &Path, fixtures: &[Fixture]) -> Vec
     command.extend(
         fixtures
             .iter()
-            .map(|fixture| fixture.path.as_os_str().into()),
+            .flat_map(|loaded| &loaded.fixture.files)
+            .map(OsString::from),
     );
     command
 }
@@ -328,13 +350,13 @@ fn compiler_command(compiler: &str, out_dir: &Path, fixtures: &[Fixture]) -> Vec
 fn measure_compiler(
     compiler: &str,
     out_dir: &Path,
-    fixtures: &[Fixture],
+    fixtures: &[LoadedFixture],
     context: &InvocationContext,
 ) -> Result<super::model::ResourceSample, String> {
     let output = OwnedTempRoot::create_in(out_dir, "measure")?;
     let command = compiler_command(compiler, output.path(), fixtures);
     let sample = resource::measure(&command, context)?;
-    for class in fixtures.iter().flat_map(|fixture| &fixture.baseline_output) {
+    for class in fixtures.iter().flat_map(LoadedFixture::baseline_classes) {
         let path = output.path().join(format!("{}.class", class.binary_name));
         std::fs::read(&path).map_err(|error| {
             format!(
@@ -351,14 +373,15 @@ fn measure_compiler(
 }
 
 fn hot_series(cfg: &Config, workload: &Workload) -> Result<ScalarSeries, String> {
+    let programs = workload.programs();
     for _ in 0..cfg.warmup {
-        compile_round(workload)?;
+        compile_round(&programs)?;
     }
     let mut samples_ns = Vec::with_capacity(cfg.samples);
     for sample in 0..cfg.samples {
         let start = Instant::now();
         for _ in 0..cfg.rounds {
-            compile_round(workload)?;
+            compile_round(&programs)?;
         }
         samples_ns.push(duration_ns(start.elapsed()));
         println!("  hot sample {}/{} complete", sample + 1, cfg.samples);
@@ -366,13 +389,10 @@ fn hot_series(cfg: &Config, workload: &Workload) -> Result<ScalarSeries, String>
     Ok(ScalarSeries { samples_ns })
 }
 
-fn compile_round(workload: &Workload) -> Result<(), String> {
-    for fixture in &workload.fixtures {
-        let classes =
-            njavac::compile(&fixture.source, &fixture.source_file).map_err(|diagnostic| {
-                diagnostic.render(&fixture.path.display().to_string(), &fixture.source)
-            })?;
-        black_box(classes);
+fn compile_round(programs: &[(&Sources, Vec<SourceUnit<'_>>)]) -> Result<(), String> {
+    for (sources, units) in programs {
+        let compiled = njavac::compile_units(units).map_err(|error| sources.render(&error))?;
+        black_box(compiled);
     }
     Ok(())
 }
@@ -398,10 +418,10 @@ impl TimingObserver {
             .map_err(|error| error.to_string())
     }
 
-    fn drop_result(&mut self, classes: Vec<CompiledClass>) {
-        black_box(&classes);
+    fn drop_result(&mut self, compiled: Vec<CompiledUnit>) {
+        black_box(&compiled);
         let start = Instant::now();
-        drop(classes);
+        drop(compiled);
         self.elapsed.result_bytes_drop += start.elapsed();
     }
 
@@ -439,22 +459,17 @@ impl CompileObserver for TimingObserver {
 }
 
 fn phase_profile(cfg: &Config, workload: &Workload) -> Result<PhaseProfile, String> {
+    let programs = workload.programs();
     let mut samples = Vec::with_capacity(cfg.samples);
     for sample in 0..cfg.samples {
         let mut observer = TimingObserver::new();
         let start = Instant::now();
         for _ in 0..cfg.rounds {
-            for fixture in &workload.fixtures {
-                let classes = njavac_compiler::compile_observed(
-                    &fixture.source,
-                    &fixture.source_file,
-                    &mut observer,
-                )
-                .map_err(|diagnostic| {
-                    diagnostic.render(&fixture.path.display().to_string(), &fixture.source)
-                })?;
+            for (sources, units) in &programs {
+                let compiled = njavac_compiler::compile_observed(units, &mut observer)
+                    .map_err(|error| sources.render(&error))?;
                 observer.complete_compile()?;
-                observer.drop_result(classes);
+                observer.drop_result(compiled);
             }
         }
         let phases_ns = observer.durations_ns();
@@ -481,7 +496,7 @@ fn phase_profile(cfg: &Config, workload: &Workload) -> Result<PhaseProfile, Stri
 fn allocation_profile(cfg: &Config, workload: &Workload) -> Result<AllocationProfile, String> {
     let mut command = Command::new(&cfg.alloc_helper);
     command.arg(cfg.allocation_rounds.to_string());
-    command.args(workload.fixtures.iter().map(|fixture| &fixture.path));
+    command.args(workload.fixtures.iter().map(|loaded| &loaded.fixture.path));
     let output = command.output().map_err(|error| {
         format!(
             "cannot run allocation helper {}: {error}; command: {:?}",
@@ -496,16 +511,10 @@ fn allocation_profile(cfg: &Config, workload: &Workload) -> Result<AllocationPro
             String::from_utf8_lossy(&output.stderr).trim(),
         ));
     }
-    parse_allocation_profile(
-        &String::from_utf8_lossy(&output.stdout),
-        workload.fixtures.len(),
-    )
+    parse_allocation_profile(&String::from_utf8_lossy(&output.stdout))
 }
 
-fn parse_allocation_profile(
-    output: &str,
-    expected_fixtures: usize,
-) -> Result<AllocationProfile, String> {
+fn parse_allocation_profile(output: &str) -> Result<AllocationProfile, String> {
     let mut phases: PhaseValues<Option<AllocationMetric>> = PhaseValues::default();
     let mut baseline_live_bytes = None;
     let mut peak_live_growth_bytes = None;
@@ -548,7 +557,6 @@ fn parse_allocation_profile(
             _ => return Err(format!("invalid allocation-helper output: {line}")),
         }
     }
-    let _ = expected_fixtures;
     let phases =
         phases.try_map(|metric| metric.ok_or("allocation helper omitted a named phase"))?;
     let baseline_live_bytes =
@@ -625,8 +633,9 @@ fn duration_ns(duration: Duration) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Fixture, Workload, instrumented_preflight, parse_allocation_profile};
-    use crate::model::WorkloadIdentity;
+    use super::{
+        Fixture, OwnedTempRoot, instrumented_preflight, load_fixtures, parse_allocation_profile,
+    };
 
     const PHASES: &str = "phase\tlex\t1\t2\t2\nphase\tparse\t1\t2\t2\nphase\tsemantic_analysis\t1\t2\t2\nphase\tcodegen_planning\t1\t2\t2\nphase\tclassfile_serialization_and_plan_drop\t1\t2\t2\nphase\tanalysis_and_syntax_drop\t1\t2\t2\nphase\tresult_bytes_drop\t1\t2\t2\n";
 
@@ -635,48 +644,24 @@ mod tests {
         let valid = format!(
             "{PHASES}baseline_live\t10\npeak_live_growth\t20\nfinal_live\t10\ntotal\t14\t14\n"
         );
-        assert!(parse_allocation_profile(&valid, 2).is_ok());
+        assert!(parse_allocation_profile(&valid).is_ok());
         assert!(
-            parse_allocation_profile(&valid.replace("final_live\t10", "final_live\t11"), 2)
-                .is_err()
+            parse_allocation_profile(&valid.replace("final_live\t10", "final_live\t11")).is_err()
         );
+        assert!(parse_allocation_profile(&valid.replace("phase\tlex", "phase\tunknown")).is_err());
+        assert!(parse_allocation_profile(&valid.replace("phase\tparse\t1\t2\t2\n", "")).is_err());
+        assert!(parse_allocation_profile(&(valid.clone() + "baseline_live\t10\n")).is_err());
         assert!(
-            parse_allocation_profile(&valid.replace("phase\tlex", "phase\tunknown"), 2).is_err()
-        );
-        assert!(
-            parse_allocation_profile(&valid.replace("phase\tparse\t1\t2\t2\n", ""), 2).is_err()
-        );
-        assert!(parse_allocation_profile(&(valid.clone() + "baseline_live\t10\n"), 2).is_err());
-        assert!(
-            parse_allocation_profile(&valid.replace("total\t14\t14", "total\t14\t13"), 2).is_err()
+            parse_allocation_profile(&valid.replace("total\t14\t14", "total\t14\t13")).is_err()
         );
     }
 
     #[test]
     fn timing_observer_preflight_matches_ordinary_output() {
-        let source = "public class X { public static void main(String[] args) {} }\n";
-        let baseline_output = njavac::compile(source, "X.java").unwrap();
-        let workload = Workload {
-            fixtures: vec![Fixture {
-                path: "X.java".into(),
-                source: source.to_string(),
-                source_file: "X.java".to_string(),
-                baseline_output,
-            }],
-            identity: WorkloadIdentity {
-                fingerprint: "test".into(),
-                files: 1,
-                source_bytes: source.len() as u64,
-                physical_lines: 1,
-                nonblank_lines: 1,
-                output_class_bytes: 0,
-                minimal_input_fixture: "X.java".into(),
-                minimal_input_source_bytes: source.len() as u64,
-                minimal_input_physical_lines: 1,
-                minimal_input_output_bytes: 0,
-            },
-            startup_index: 0,
-        };
-        assert!(instrumented_preflight(&workload, false).is_ok());
+        let temp = OwnedTempRoot::new("preflight").unwrap();
+        let path = temp.path().join("X.java");
+        std::fs::write(&path, "public class X {}\n").unwrap();
+        let fixtures = load_fixtures(&[Fixture::at(&path).unwrap()]).unwrap();
+        assert!(instrumented_preflight(&fixtures, false).is_ok());
     }
 }

@@ -18,15 +18,15 @@ mod stack;
 
 use std::fmt;
 
-use crate::ast::{ClassMember, CompilationUnit};
+use crate::ast::{ClassMember, Program};
 use crate::classfile::{
     Attribute, ClassFile, ClassfileError, ConstantPool, ConstantValueEntry, Field,
 };
-use crate::diagnostic::{CompileResult, Diagnostic};
+use crate::diagnostic::{CompileResult, Diagnostic, UnitDiagnostic};
 use crate::sema::{Analysis, CompileConstant, PrimitiveConstant};
 use crate::span::Span;
 
-use lowering::ClassUnit;
+use lowering::ClassSource;
 
 #[cfg(test)]
 pub(crate) use test_decoder::{DecodedInsn, decode_instructions_with_pc};
@@ -73,6 +73,8 @@ pub struct CompiledClass {
 /// A complete class-file plan plus the constant pool built while lowering
 /// bytecode. Serialization completes structural interning and class-file layout.
 pub struct ClassPlan {
+    /// The position of the source unit that declares the class.
+    unit: usize,
     name: String,
     class_span: Span,
     class_file: ClassFile,
@@ -80,11 +82,19 @@ pub struct ClassPlan {
 }
 
 impl ClassPlan {
-    pub fn into_class(self) -> CompileResult<CompiledClass> {
+    pub fn unit(&self) -> usize {
+        self.unit
+    }
+
+    pub fn into_class(self) -> Result<CompiledClass, UnitDiagnostic> {
         let bytes = self
             .class_file
             .to_bytes(self.constant_pool)
-            .map_err(|err| CodegenError::Classfile(err).into_diagnostic(self.class_span))?;
+            .map_err(|err| {
+                CodegenError::Classfile(err)
+                    .into_diagnostic(self.class_span)
+                    .in_unit(self.unit)
+            })?;
         Ok(CompiledClass {
             binary_name: self.name,
             bytes,
@@ -92,32 +102,34 @@ impl ClassPlan {
     }
 }
 
-/// Build the typed bytecode and class-file model of each class, in textual
-/// order, without serializing them.
-pub fn plan(unit: &CompilationUnit, analysis: &Analysis) -> CompileResult<Vec<ClassPlan>> {
+/// Build the typed bytecode and class-file model of each class, in the order of
+/// the program, without serializing them.
+pub fn plan(program: &Program, analysis: &Analysis) -> Result<Vec<ClassPlan>, UnitDiagnostic> {
     assert_eq!(
-        unit.exprs.identity(),
+        program.exprs.identity(),
         analysis.arena_identity(),
         "analysis belongs to a different expression arena"
     );
     let class_analyses = analysis.class_analyses();
-    assert_eq!(unit.classes.len(), class_analyses.len());
-    unit.classes
+    assert_eq!(program.classes.len(), class_analyses.len());
+    program
+        .classes
         .iter()
         .zip(class_analyses)
         .map(|(class, info)| {
-            plan_class(ClassUnit {
-                unit,
+            plan_class(ClassSource {
+                program,
                 class,
                 analysis,
                 info,
             })
+            .map_err(|diagnostic| diagnostic.in_unit(class.unit))
         })
         .collect()
 }
 
-fn plan_class(source: ClassUnit<'_>) -> CompileResult<ClassPlan> {
-    let ClassUnit {
+fn plan_class(source: ClassSource<'_>) -> CompileResult<ClassPlan> {
+    let ClassSource {
         class,
         analysis,
         info,
@@ -233,7 +245,7 @@ fn plan_class(source: ClassUnit<'_>) -> CompileResult<ClassPlan> {
             .internal_name(analysis.classes()),
         fields,
         methods,
-        analysis.source_file(),
+        analysis.source_file(class),
     );
     if !bootstrap_methods.is_empty() {
         class_file
@@ -241,6 +253,7 @@ fn plan_class(source: ClassUnit<'_>) -> CompileResult<ClassPlan> {
             .push(Attribute::BootstrapMethods(bootstrap_methods));
     }
     Ok(ClassPlan {
+        unit: class.unit,
         name: class.name.clone(),
         class_span: class.name_span,
         class_file,
@@ -551,20 +564,17 @@ mod tests {
             .expect("main method has no Code attribute")
     }
 
-    fn single_plan(
-        unit: &crate::ast::CompilationUnit,
-        analysis: &crate::sema::Analysis,
-    ) -> ClassPlan {
-        let mut plans = plan(unit, analysis).unwrap();
+    fn single_plan(program: &crate::ast::Program, analysis: &crate::sema::Analysis) -> ClassPlan {
+        let mut plans = plan(program, analysis).unwrap();
         assert_eq!(plans.len(), 1);
         plans.pop().unwrap()
     }
 
     fn plan_class(source: &str) -> ClassPlan {
         let tokens = crate::lexer::lex(source).unwrap();
-        let unit = crate::parser::parse(tokens).unwrap();
-        let analysis = crate::sema::analyze(&unit, "X.java").unwrap();
-        single_plan(&unit, &analysis)
+        let program = crate::parser::parse(vec![tokens]).unwrap();
+        let analysis = crate::sema::analyze(&program, &["X.java"]).unwrap();
+        single_plan(&program, &analysis)
     }
 
     fn plan_source(source: &str) -> CodeAttribute {
@@ -1261,18 +1271,18 @@ mod tests {
 
         let source = "public class Overflow { public static void main(String[] args) {} }";
         let tokens = crate::lexer::lex(source).unwrap();
-        let unit = crate::parser::parse(tokens).unwrap();
-        let analysis = crate::sema::analyze(&unit, "Overflow.java").unwrap();
-        let mut class_plan = single_plan(&unit, &analysis);
+        let program = crate::parser::parse(vec![tokens]).unwrap();
+        let analysis = crate::sema::analyze(&program, &["Overflow.java"]).unwrap();
+        let mut class_plan = single_plan(&program, &analysis);
         let mut val = 0i32;
         while class_plan.constant_pool.count() < u16::MAX {
             class_plan.constant_pool.integer(val).unwrap();
             val += 1;
         }
-        let err = class_plan.into_class().unwrap_err();
+        let err = class_plan.into_class().unwrap_err().diagnostic;
         assert_eq!(err.code, DiagnosticCode::CodegenError);
         assert_eq!(err.kind(), ErrorKind::SyntaxError);
-        assert_eq!(err.span, unit.classes[0].name_span);
+        assert_eq!(err.span, program.classes[0].name_span);
         assert_eq!(err.message, "constant pool count exceeds 65535");
     }
 
@@ -1404,9 +1414,9 @@ mod tests {
     #[test]
     fn out_of_order_expr_ids_compile_without_stack_map() {
         use crate::ast::{
-            Class, ClassMember, CompilationUnit, ExprArena, ExprKind, LocalDecl, LocalDeclarator,
-            MethodBody, MethodDecl, MethodModifiers, Name, Param, PrimitiveType, ReturnTypeSyntax,
-            Stmt, StmtKind, Type, TypeBase, TypeSyntax,
+            Class, ClassMember, ExprArena, ExprKind, LocalDecl, LocalDeclarator, MethodBody,
+            MethodDecl, MethodModifiers, Name, Param, PrimitiveType, ReturnTypeSyntax, Stmt,
+            StmtKind, Type, TypeBase, TypeSyntax,
         };
         use crate::sema::PrimitiveConstant;
         use crate::span::Span;
@@ -1451,9 +1461,9 @@ mod tests {
         let init_expr = exprs.alloc(ExprKind::IntLit(1), 1);
         assert!(call_expr.index() < init_expr.index());
 
-        let unit = CompilationUnit {
-            span: Span::new(0, 90),
+        let program = crate::ast::Program {
             classes: vec![Class {
+                unit: 0,
                 span: Span::new(0, 90),
                 is_public: true,
                 name: "OutOfOrder".into(),
@@ -1522,7 +1532,7 @@ mod tests {
             array_inits: crate::ast::ArrayInitArena::default(),
         };
 
-        let analysis = crate::sema::analyze(&unit, "OutOfOrder.java").unwrap();
+        let analysis = crate::sema::analyze(&program, &["OutOfOrder.java"]).unwrap();
         assert_eq!(
             analysis.expr_type(init_expr),
             Type::Primitive(PrimitiveType::Int)
@@ -1533,7 +1543,7 @@ mod tests {
         );
         assert_eq!(analysis.call(call_expr).invocation().descriptor(), "(I)V");
 
-        let class_plan = single_plan(&unit, &analysis);
+        let class_plan = single_plan(&program, &analysis);
         let code = main_code(class_plan);
         assert!(stack_map(&code).is_none());
         assert_eq!(code.max_locals, 2);
@@ -1746,12 +1756,12 @@ public class X {
 }
 ";
         let tokens = crate::lexer::lex(src).unwrap();
-        let unit = crate::parser::parse(tokens).unwrap();
-        let analysis = crate::sema::analyze(&unit, "X.java").unwrap();
+        let program = crate::parser::parse(vec![tokens]).unwrap();
+        let analysis = crate::sema::analyze(&program, &["X.java"]).unwrap();
 
         // Check resolved PrintStream descriptors for every call in main in exact order.
         let mut descriptors = Vec::new();
-        for member in &unit.classes[0].members {
+        for member in &program.classes[0].members {
             if let crate::ast::ClassMember::Method(m) = member
                 && m.name.text == "main"
                 && let crate::ast::MethodBody::Block { stmts, .. } = &m.body
@@ -1783,7 +1793,7 @@ public class X {
             ]
         );
 
-        let class_plan = single_plan(&unit, &analysis);
+        let class_plan = single_plan(&program, &analysis);
         let const_value = |name: &str| {
             class_plan
                 .class_file
@@ -1823,8 +1833,8 @@ public class X {
         // Class with only ConstantValue and uninitialized reference fields omits <clinit>.
         let no_clinit_src = "public class NoClinit { static final String K = \"hi\"; static String s; static Object o; }";
         let t2 = crate::lexer::lex(no_clinit_src).unwrap();
-        let u2 = crate::parser::parse(t2).unwrap();
-        let a2 = crate::sema::analyze(&u2, "NoClinit.java").unwrap();
+        let u2 = crate::parser::parse(vec![t2]).unwrap();
+        let a2 = crate::sema::analyze(&u2, &["NoClinit.java"]).unwrap();
         let p2 = single_plan(&u2, &a2);
         assert!(p2.class_file.methods.iter().all(|m| m.name != "<clinit>"));
     }

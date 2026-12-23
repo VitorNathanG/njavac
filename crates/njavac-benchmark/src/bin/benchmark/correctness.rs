@@ -9,6 +9,7 @@ use njavac_observe::{
 };
 
 use super::Config;
+use super::fixture::Fixture;
 use super::resource::format_command;
 
 const PREVIEW_LIMIT: usize = 200;
@@ -233,16 +234,9 @@ impl<'a> LazyObserver<'a> {
     }
 }
 
-pub(super) fn class_name(fixture: &Path) -> Result<&str, String> {
-    fixture
-        .file_stem()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| format!("{} has no UTF-8 class basename", fixture.display()))
-}
-
 pub(super) fn correctness(
     cfg: &Config,
-    fixtures: &[PathBuf],
+    fixtures: &[Fixture],
     verbose: bool,
     max_workers: usize,
 ) -> Result<String, String> {
@@ -268,9 +262,9 @@ pub(super) fn correctness(
     let mut first_failure = None;
     let mut declared = BTreeMap::new();
     for (fixture, outcome) in fixtures.iter().zip(outcomes) {
-        let base = class_name(fixture)?;
+        let base = &fixture.name;
         let outcome = outcome.and_then(|classes| {
-            claim_class_names(&mut declared, fixture, &classes)?;
+            claim_class_names(&mut declared, &fixture.path, &classes)?;
             Ok(classes)
         });
         match outcome {
@@ -334,14 +328,15 @@ fn check_fixture(
     njavac: &str,
     temp_root: &Path,
     observer: &mut LazyObserver<'_>,
-    fixture: &Path,
+    fixture: &Fixture,
 ) -> Result<Result<ClassSet, String>, String> {
-    let base = class_name(fixture)?;
-    let candidate = match compile_candidate(njavac, temp_root, fixture, base) {
+    let base = &fixture.name;
+    let candidate = match compile_candidate(njavac, temp_root, fixture) {
         Ok(candidate) => candidate,
         Err(detail) => return Ok(Err(detail)),
     };
-    let reference = match observer.compile(base, &[fixture])? {
+    let sources: Vec<&Path> = fixture.files.iter().map(PathBuf::as_path).collect();
+    let reference = match observer.compile(base, &sources)? {
         Ok(reference) => reference,
         Err(diagnostics) => {
             return Ok(Err(format!(
@@ -360,31 +355,28 @@ fn check_fixture(
     })
 }
 
-/// Compile a fixture twice, in separate processes and directories, and require
-/// equal classes.
+/// Compile a fixture twice, in separate processes and directories, the second time
+/// with its files in reverse order, and require equal classes.
 fn compile_candidate(
     njavac: &str,
     temp_root: &Path,
-    fixture: &Path,
-    base: &str,
+    fixture: &Fixture,
 ) -> Result<ClassSet, String> {
-    let compile = |run: &str| {
-        let directory = temp_root.join(run).join(base);
+    let compile = |run: &str, files: &mut dyn Iterator<Item = &PathBuf>| {
+        let directory = temp_root.join(run).join(&fixture.name);
         std::fs::create_dir_all(&directory)
             .map_err(|error| format!("cannot create {}: {error}", directory.display()))?;
-        run_checked(
-            &[
-                OsString::from(njavac),
-                OsString::from("-d"),
-                directory.as_os_str().into(),
-                fixture.as_os_str().into(),
-            ],
-            "njavac compilation",
-        )?;
+        let mut command = vec![
+            OsString::from(njavac),
+            OsString::from("-d"),
+            directory.as_os_str().into(),
+        ];
+        command.extend(files.map(OsString::from));
+        run_checked(&command, "njavac compilation")?;
         read_classes(&directory)
     };
-    let first = compile("njavac")?;
-    let repeat = compile("njavac-repeat")?;
+    let first = compile("njavac", &mut fixture.files.iter())?;
+    let repeat = compile("njavac-repeat", &mut fixture.files.iter().rev())?;
     if let Some(difference) = first.name_difference(&repeat) {
         return Err(format!("non-deterministic njavac output: {difference}"));
     }

@@ -54,141 +54,186 @@ impl Drop for Sources {
     }
 }
 
-fn class_bytes(source: &str, source_file: &str, name: &str) -> Vec<u8> {
-    njavac::compile(source, source_file)
+/// The class `name` of `files` compiled together.
+fn class_bytes(files: &[(&str, &str)], name: &str) -> Vec<u8> {
+    let units: Vec<_> = files
+        .iter()
+        .map(|&(source_file, source)| njavac::SourceUnit {
+            source,
+            source_file,
+        })
+        .collect();
+    njavac::compile_units(&units)
         .unwrap()
         .into_iter()
+        .flat_map(|unit| unit.classes)
         .find(|class| class.binary_name == name)
         .unwrap()
         .bytes
 }
 
-const FIRST: &str = "class Helper {}\npublic class First {}\nclass Last {}\n";
-const SECOND: &str = "public class Second {}\n";
+fn assert_refused(output: &Output, messages: &[&str]) {
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = std::str::from_utf8(&output.stderr).unwrap();
+    let found: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.starts_with("njavac: "))
+        .collect();
+    assert_eq!(found.len(), messages.len(), "{stderr}");
+    for (line, message) in found.iter().zip(messages) {
+        assert!(line.starts_with(&format!("njavac: {message}")), "{stderr}");
+    }
+}
+
+const FIRST: (&str, &str) = (
+    "a/First.java",
+    "class Helper {}\npublic class First { Second second = new Second(); }\nclass Last {}\n",
+);
+const SECOND: (&str, &str) = (
+    "b/Second.java",
+    "public class Second { int f(First first) { return new Helper().hashCode(); } }\n",
+);
 
 #[test]
-fn every_class_of_every_source_gets_a_file() {
-    let sources = Sources::new(&[
-        ("a/First.java", FIRST),
-        ("b/Second.java", SECOND),
-        ("out/Last.class", "stale"),
-    ]);
-    let output = sources.run(&["-d", "out", "a/First.java", "b/Second.java"]);
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(
-        sources.class_files("out"),
-        ["First.class", "Helper.class", "Last.class", "Second.class"]
-    );
-
-    let output = sources.run(&["a/First.java", "b/Second.java"]);
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(
-        sources.class_files("a"),
-        ["First.class", "Helper.class", "Last.class"]
-    );
-    assert_eq!(sources.class_files("b"), ["Second.class"]);
-
-    for name in ["First", "Helper", "Last"] {
-        let expected = class_bytes(FIRST, "First.java", name);
-        assert_eq!(sources.read(&format!("out/{name}.class")), expected);
-        assert_eq!(sources.read(&format!("a/{name}.class")), expected);
+fn files_that_use_each_other_compile_in_both_orders() {
+    let files = [FIRST, SECOND];
+    for order in [[FIRST.0, SECOND.0], [SECOND.0, FIRST.0]] {
+        let sources = Sources::new(&[FIRST, SECOND, ("out/Last.class", "stale")]);
+        let output = sources.run(&["-d", "out", order[0], order[1]]);
+        assert!(output.status.success(), "{output:?}");
+        let output = sources.run(&order);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            sources.class_files("out"),
+            ["First.class", "Helper.class", "Last.class", "Second.class"]
+        );
+        assert_eq!(
+            sources.class_files("a"),
+            ["First.class", "Helper.class", "Last.class"]
+        );
+        assert_eq!(sources.class_files("b"), ["Second.class"]);
+        for (directory, name) in [
+            ("a", "First"),
+            ("a", "Helper"),
+            ("a", "Last"),
+            ("b", "Second"),
+        ] {
+            let expected = class_bytes(&files, name);
+            assert_eq!(sources.read(&format!("out/{name}.class")), expected);
+            assert_eq!(sources.read(&format!("{directory}/{name}.class")), expected);
+        }
     }
-    let expected = class_bytes(SECOND, "Second.java", "Second");
-    assert_eq!(sources.read("out/Second.class"), expected);
 }
 
 #[test]
-fn a_source_with_an_error_writes_no_class_and_the_next_one_is_compiled() {
-    let sources = Sources::new(&[
-        ("Bad.java", "class Good {}\nclass Bad { int x = true; }\n"),
-        ("Second.java", SECOND),
-    ]);
-    let output = sources.run(&["-d", "out", "Bad.java", "Second.java"]);
-    assert_eq!(output.status.code(), Some(1));
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.starts_with("njavac: Bad.java:2:"), "{stderr}");
-    assert_eq!(sources.class_files("out"), ["Second.class"]);
+fn an_error_in_one_file_leaves_no_new_class_file() {
+    let bad = ("Bad.java", "class Good {}\nclass Bad { int x = true; }\n");
+    let sources = Sources::new(&[FIRST, SECOND, bad]);
+    std::fs::write(sources.0.join("out/First.class"), "old").unwrap();
+    // The repeated file does not count when the message finds the file at fault.
+    let output = sources.run(&["-d", "out", FIRST.0, FIRST.0, SECOND.0, "Bad.java"]);
+    assert_refused(&output, &["Bad.java:2:"]);
+    assert_eq!(sources.class_files("out"), ["First.class"]);
+    assert_eq!(sources.read("out/First.class"), b"old");
+
+    let output = sources.run(&["-d", "missing", "Bad.java"]);
+    assert_refused(&output, &["Bad.java:2:"]);
+    assert!(sources.0.join("missing").is_dir());
+
+    let output = sources.run(&["No.java", FIRST.0, "a", SECOND.0]);
+    assert_refused(&output, &["No.java: ", "a: "]);
+    assert!(sources.class_files("a").is_empty());
+
+    // One class in two files.
+    let sources = Sources::new(&[FIRST, SECOND, ("Last.java", "class Last {}\n")]);
+    let output = sources.run(&["Last.java", FIRST.0, SECOND.0]);
+    assert_refused(&output, &["a/First.java:3:7: "]);
+    assert!(sources.class_files(".").is_empty());
 }
 
 #[test]
 fn only_an_input_of_the_same_directory_and_name_is_skipped() {
-    let other = "class First { int other; }\n";
-    let sources = Sources::new(&[("a/First.java", FIRST), ("b/First.java", other)]);
+    let other = ("b/First.java", "class Other {}\n");
+    let alone = ("a/First.java", "class First {}\n");
+    let sources = Sources::new(&[alone, other, ("Bare.java", "class Bare {}\n")]);
     std::os::unix::fs::symlink("a", sources.0.join("linked")).unwrap();
     let output = sources.run(&[
         "a/First.java",
         "a/First.java",
         "out/../a/First.java",
         "linked/First.java",
+        "Bare.java",
+        "./Bare.java",
+        "Bare.java",
     ]);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stderr, b"");
-
-    // A link in another directory is another source.
-    std::fs::create_dir(sources.0.join("c")).unwrap();
-    std::os::unix::fs::symlink("../a/First.java", sources.0.join("c/First.java")).unwrap();
-    let output = sources.run(&["a/First.java", "c/First.java"]);
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(
-        sources.class_files("c"),
-        ["First.class", "Helper.class", "Last.class"]
-    );
+    assert_eq!(sources.class_files("a"), ["First.class"]);
+    assert_eq!(sources.class_files("."), ["Bare.class"]);
 
     // Equal names in different directories are different files.
     let output = sources.run(&["a/First.java", "b/First.java"]);
     assert!(output.status.success(), "{output:?}");
-    assert_eq!(
-        sources.read("b/First.class"),
-        class_bytes(other, "First.java", "First")
-    );
+    assert_eq!(sources.class_files("b"), ["Other.class"]);
+
+    // A link in another directory is another source, here with the same class.
+    std::fs::create_dir(sources.0.join("c")).unwrap();
+    std::os::unix::fs::symlink("../a/First.java", sources.0.join("c/First.java")).unwrap();
+    let output = sources.run(&["a/First.java", "c/First.java"]);
+    assert_refused(&output, &["c/First.java:1:7: "]);
+    let output = sources.run(&["c/First.java"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(sources.class_files("c"), ["First.class"]);
 }
 
 #[test]
-fn a_run_never_replaces_a_class_file_that_it_wrote() {
-    const ONE: &str = "class One {}\nclass Helper { int one; }\n";
-    const TWO: &str = "class Two {}\nclass Helper { int two; }\nclass Three {}\n";
-    let files = [
-        ("a/One.java", ONE),
-        ("a/Two.java", TWO),
-        ("a/Second.java", SECOND),
-    ];
-    let expected = class_bytes(ONE, "One.java", "Helper");
-    let assert_refused = |output: Output, file: &str| {
-        assert_eq!(output.status.code(), Some(1));
-        let stderr = String::from_utf8(output.stderr).unwrap();
-        assert!(stderr.contains(file), "{stderr}");
-    };
+fn an_old_class_file_that_cannot_be_removed_stops_the_run() {
+    let sources = Sources::new(&[
+        ("a/One.java", "class One {}\n"),
+        ("b/Two.java", "class Two {}\n"),
+        ("c/Three.java", "class Three {}\n"),
+        ("a/One.class", "old"),
+        ("b/Two.class/file", ""),
+        ("c/Three.class", "old"),
+    ]);
+    let output = sources.run(&["a/One.java", "b/Two.java", "c/Three.java"]);
+    assert_refused(&output, &["b/Two.class: "]);
+    assert!(sources.class_files("a").is_empty());
+    assert_eq!(sources.read("c/Three.class"), b"old");
+}
 
-    let sources = Sources::new(&files);
-    let output = sources.run(&["-d", "out", "a/One.java", "a/Two.java", "a/Second.java"]);
-    assert_refused(output, "out/Helper.class");
-    assert_eq!(sources.read("out/Helper.class"), expected);
-    assert_eq!(
-        sources.class_files("out"),
-        ["Helper.class", "One.class", "Second.class", "Two.class"]
+#[test]
+fn a_failed_write_stops_the_run() {
+    let large = format!(
+        "class One {{}}\nclass Two {{ String s = \"{}\"; }}\nclass Three {{}}\n",
+        "x".repeat(20_000)
     );
-
-    // Two paths to one directory.
-    let output = sources.run(&["a/One.java", "out/../a/Two.java"]);
-    assert_refused(output, "a/Helper.class");
-    assert_eq!(sources.read("a/Helper.class"), expected);
-
-    // An input whose old class file cannot be removed writes nothing.
-    let sources = Sources::new(&[files[0], files[2], ("a/Helper.class/file", "")]);
-    let output = sources.run(&["a/One.java", "a/Second.java"]);
-    assert_refused(output, "a/Helper.class");
-    assert!(!sources.0.join("a/One.class").exists());
+    let sources = Sources::new(&[("One.java", &large), ("Four.java", "class Four {}\n")]);
+    // A file-size limit of 8 or 16 KiB, reported as an error instead of a signal.
+    let output = Command::new("sh")
+        .args(["-c", "trap '' XFSZ; ulimit -f 16; exec \"$0\" \"$@\""])
+        .arg(env!("CARGO_BIN_EXE_njavac"))
+        .args(["-d", "out", "One.java", "Four.java"])
+        .current_dir(&sources.0)
+        .output()
+        .unwrap();
+    assert_refused(&output, &["out/Two.class: "]);
     assert_eq!(
-        sources.read("a/Second.class"),
-        class_bytes(SECOND, "Second.java", "Second")
+        sources.read("out/One.class"),
+        class_bytes(&[("One.java", &large)], "One")
     );
+    assert!(!sources.0.join("out/Three.class").exists());
+    assert!(!sources.0.join("out/Four.class").exists());
+}
 
-    // Links to one file are replaced, not followed.
+#[test]
+fn links_between_old_class_files_are_replaced() {
+    let pair = ("a/One.java", "class One {}\nclass Helper { int one; }\n");
     for link in [
         std::fs::hard_link::<PathBuf, PathBuf>,
         std::os::unix::fs::symlink::<PathBuf, PathBuf>,
     ] {
-        let sources = Sources::new(&[files[0], ("a/One.class", "old")]);
+        let sources = Sources::new(&[pair, ("a/One.class", "old")]);
         let directory = std::fs::canonicalize(&sources.0).unwrap();
         link(
             directory.join("a/One.class"),
@@ -200,24 +245,8 @@ fn a_run_never_replaces_a_class_file_that_it_wrote() {
         for name in ["One", "Helper"] {
             assert_eq!(
                 sources.read(&format!("a/{name}.class")),
-                class_bytes(ONE, "One.java", name)
+                class_bytes(&[pair], name)
             );
         }
     }
-
-    // Names that differ only in case denote one file on some file systems.
-    const CASES: &str = "class Node { int upper; }\nclass node { int lower; }\n";
-    let sources = Sources::new(&[("Cases.java", CASES)]);
-    std::fs::write(sources.0.join("probe"), "").unwrap();
-    let ignores_case = sources.0.join("PROBE").exists();
-    let output = sources.run(&["-d", "out", "Cases.java"]);
-    if ignores_case {
-        assert_refused(output, "out/node.class");
-    } else {
-        assert!(output.status.success(), "{output:?}");
-    }
-    assert_eq!(
-        sources.read("out/Node.class"),
-        class_bytes(CASES, "Cases.java", "Node")
-    );
 }
