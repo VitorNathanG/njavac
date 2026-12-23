@@ -13,7 +13,7 @@
 //! Expression precedence (loosest to tightest):
 //!
 //!   `= op=` (right-assoc) < `?:` (right-assoc) < `||` < `&&` < `|` < `^` < `&`
-//!   < `== !=` < `< <= > >=` < `<< >> >>>` < `+ -` < `* / %`
+//!   < `== !=` < `< <= > >= instanceof` < `<< >> >>>` < `+ -` < `* / %`
 //!   < unary (`+`, `-`, `~`, `!`, prefix `++`/`--`, cast) < postfix (`++`/`--`)
 //!   < access and call suffixes (`[index]`, `.name`, `.name(args)`)
 mod expression;

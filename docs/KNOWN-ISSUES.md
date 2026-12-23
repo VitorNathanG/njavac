@@ -4,7 +4,7 @@ These are current active compiler, diagnostic, and verification limitations acce
 
 ## Unbounded native recursion depth across compiler stages
 
-Affected scope and observable limit: recursive descent in `parser` (including `TypeLookahead` generic arguments and record patterns), `sema` (including reverse-ordered `static final` `ConstantValue` chains), `codegen`, and boxed AST drop (`ast`) relies on the host thread stack without an explicit nesting cap. Valid or invalid inputs nested thousands of levels deep (such as deeply nested `do ... while (false);`, long flat additive chains in runtime arithmetic, long reverse-ordered `static final` chains, or nested generic/record lookahead prefixes) can abort the compiler process with a Rust stack overflow instead of returning a structured `Diagnostic`. Because one command compiles its files as one program, the abort leaves no class file for any of them.
+Affected scope and observable limit: recursive descent in `parser` (including `TypeLookahead` generic arguments and record patterns), `sema` (including reverse-ordered `static final` `ConstantValue` chains), `codegen`, and boxed AST drop (`ast`) relies on the host thread stack without an explicit nesting cap. Valid or invalid inputs nested thousands of levels deep (such as deeply nested `do ... while (false);`, long flat additive chains in runtime arithmetic, long reverse-ordered `static final` chains, or nested generic/record lookahead prefixes), and class files with such a chain of sealed types in a cast, can abort the compiler process with a Rust stack overflow instead of returning a structured `Diagnostic`. Because one command compiles its files as one program, the abort leaves no class file for any of them.
 
 Evidence: static inspection across `crates/njavac-compiler/src/{ast.rs,parser/,sema/,codegen/}`, plus the smallest aborting sizes measured in the pinned Linux container with an 8 MiB main-thread stack (to about 1%):
 
@@ -158,14 +158,14 @@ Mitigation: single-line statements report the correct line. Revisit when adding 
 
 Affected scope and observable limit: some refusals are correct but describe the problem in the wrong terms:
 - Messages print tokens as Rust `Debug` values, such as `expected Semicolon, found StringLit(JavaString([108, 105, 116]))` (Impact 2, Frequency 5).
-- Reference casts such as `(String) o` return `NJP0001`. They are valid Java outside the supported subset, yet the code reports a source error, and the documented refusal list does not name them (Impact 2, Frequency 4).
+- Invalid casts between a primitive type and a class that does not box it, such as `(Long) 1` or `(Runnable) 1`, return `NJS1001` instead of `NJS0001` (Impact 1, Frequency 1).
 - `switch (null) { default: ... }` returns `NJS0001` although the reference compiler accepts it (Impact 2, Frequency 1).
 - ``cannot assign `String` to `String` `` names both types alike if one is a source class `String` of the unnamed package (Impact 1, Frequency 1).
 - Errors of `this(...)` name the class with its package, and those of `new` as the source does (Impact 1, Frequency 1).
 
 Evidence: executed reproducers; `{:?}` formatting in `crates/njavac-compiler/src/parser.rs` and `crates/njavac-compiler/src/parser/`. Frequencies are estimates over compilations of supported programs, including failed ones.
 
-Mitigation: every case is refused before class-file emission. Revisit when implementing reference casts. Remove when tokens print in Java spelling and unsupported forms return `NJS1001` or `NJP1001` with the name of the missing feature.
+Mitigation: every case is refused before class-file emission. Revisit when adding multi-error recovery. Remove when tokens print in Java spelling and unsupported forms return `NJS1001` or `NJP1001` with the name of the missing feature.
 
 ## Array types above 255 dimensions refused in unreachable code
 
@@ -284,6 +284,14 @@ Evidence: static trace. Frequencies are estimates over supported compilations: t
 
 Mitigation: each call names a method that exists and accepts the arguments. Remove when parameter types keep whether they are parameterized.
 
+## Casts and comparisons between parameterizations not refused
+
+Affected scope and observable limit: the compiler does not keep the type arguments of a library value. JLS 25 §5.5 and §15.21.3 refuse a cast, `instanceof`, or `==` between types with provably distinct parameterizations of one generic class, such as from a value of the type `Comparable<String>` to `Integer`, or `==` of a `List<String>` and a `Set<Integer>`. They are accepted, and the program behaves as after a cast through `Object` (Impact 2, Frequency 1). `==` stays refused if one type is a subtype of a generic one.
+
+Evidence: `is_castable` in `crates/njavac-compiler/src/sema/subtyping.rs` compares erased types. The frequency is an estimate over supported programs.
+
+Mitigation: valid programs are not affected, and the JVM checks each cast. Revisit with generics. Remove when casting contexts compare type arguments.
+
 ## Interface methods added without recompiling the subtypes, as in `javac`
 
 Affected scope and observable limit: a class or interface of the class path declares or inherits a method that is not `public`, or is `static` in an interface, and one of its superinterfaces later gets a `default` method with the same signature. By JLS 25 §8.4.8 and §9.4.1 the subtypes do not inherit the new method, but a call through a class below selects it if it is the most specific. The call then runs that method, or fails with `IllegalAccessError`. The reference compiler selects the same method.
@@ -347,7 +355,6 @@ Affected scope and observable limit: the following targeted test and harness gua
 - Error position of a class-file limit exceeded inside `this(...)` arguments, which must be the call statement, in `crates/njavac-compiler/src/tests/objects.rs` (Impact 2, Frequency 0).
 - Refusals and constants of library classes in `crates/njavac-compiler/src/tests/library_rules.rs`: `~i` with an `Integer`, `s -= i` with a `StringBuilder` and an `Integer`, several trailing arguments of a variable-arity method, a `protected` superclass method that removes an interface method, a method type parameter that hides one of its class, and `byte` and `short` constants outside the range of their type (Impact 2 to 3, Frequency 0).
 - Damaged class files in `crates/njavac-compiler/src/tests/library_reader.rs`: surplus bytes in an attribute, a `long` in the last constant-pool slot, malformed Modified UTF-8, and a module descriptor with members or another module name (Impact 2 to 4, Frequency 0).
-- A cast to a qualified class type, which returns the same error as one to a simple name, in `crates/njavac-compiler/src/lib.rs` (Impact 1, Frequency 0).
 - The class file path of a class in a package in the performance report, in `crates/njavac-benchmark/src/bin/benchmark/measurement.rs`, which only a full report run reaches (Impact 2, Frequency 0).
 - Standard output and exit status of `njavac --help` in `crates/njavac/tests/cli.rs` (Impact 1, Frequency 0).
 

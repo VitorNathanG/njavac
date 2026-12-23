@@ -122,6 +122,7 @@ static MEMBERS: LazyLock<Library> = LazyLock::new(|| {
             .extends("java/lang/ShutBase")
             .implements(&["java/lang/Low"]),
         interface("java/lang/OtherLow").method(PUBLIC | ABSTRACT, "greet", "()I"),
+        interface("java/lang/Lower").implements(&["java/lang/Low", "java/lang/OtherLow"]),
         class("java/lang/Twice").implements(&["java/lang/Low", "java/lang/OtherLow"]),
         class("java/lang/AbstractGreeter").method(PUBLIC | ABSTRACT, "greet", "()I"),
         class("java/lang/TwiceByClass")
@@ -155,7 +156,8 @@ static MEMBERS: LazyLock<Library> = LazyLock::new(|| {
         interface("java/lang/Equal").method(PUBLIC | ABSTRACT, "equals", "(Ljava/lang/Object;)Z"),
         interface("java/lang/Same")
             .method(PUBLIC, "equals", "(Ljava/lang/Object;)Z")
-            .method(PUBLIC | ABSTRACT, "toString", "()Ljava/lang/String;"),
+            .method(PUBLIC | ABSTRACT, "toString", "()Ljava/lang/String;")
+            .method(PUBLIC | ABSTRACT, "clone", "()Ljava/lang/Object;"),
         class("java/lang/Plain").implements(&["java/lang/Equal", "java/lang/Same"]),
         class("java/lang/OwnEquals")
             .implements(&["java/lang/Equal", "java/lang/Same"])
@@ -218,11 +220,26 @@ pub(super) fn references_of(class: &DecodedFullClass) -> Vec<String> {
             0xb6 => "virtual",
             0xb7 => "special",
             0xb8 => "static",
+            0xb9 => "interface",
+            0xc0 => "checkcast",
+            0xc1 => "instanceof",
             _ => continue,
         };
         let index = u16::from_be_bytes([method.code[pc + 1], method.code[pc + 2]]);
+        if opcode >= 0xc0 {
+            found.push(format!("{name} {}", class.pool.class_name(index)));
+            continue;
+        }
+        let of_interface = matches!(class.pool.get(index), DecodedEntry::InterfaceMethodref(..));
+        let name = if of_interface && opcode != 0xb9 {
+            format!("{name} interface")
+        } else {
+            name.to_owned()
+        };
         let (owner, member, descriptor) = if opcode < 0xb6 {
             class.pool.fieldref(index)
+        } else if of_interface {
+            class.pool.interface_methodref(index)
         } else {
             class.pool.methodref(index)
         };
@@ -455,6 +472,32 @@ fn references_name_the_qualifying_type() {
             "int f(String s) { return s.compareTo(s); }",
             &["virtual java/lang/String.compareTo:(Ljava/lang/String;)I"],
         ),
+        // An interface has its members, those of its superinterfaces, and the public
+        // methods of `Object`, but no static method of a superinterface.
+        (
+            "int f(CharSequence s) { return s.length() + s.hashCode(); }",
+            &[
+                "interface java/lang/CharSequence.length:()I",
+                "interface java/lang/CharSequence.hashCode:()I",
+            ],
+        ),
+        (
+            "int f(Low l) { return l.greet() + l.BOTH + Low.BOTH + Low.hiddenStatic(); }",
+            &[
+                "interface java/lang/Low.greet:()I",
+                "getstatic java/lang/Low.BOTH:I",
+                "getstatic java/lang/Low.BOTH:I",
+                "static interface java/lang/Low.hiddenStatic:()I",
+            ],
+        ),
+        (
+            "boolean f(Same s) { s.clone(); return s.equals(s.toString()); }",
+            &[
+                "interface java/lang/Same.clone:()Ljava/lang/Object;",
+                "interface java/lang/Same.toString:()Ljava/lang/String;",
+                "interface java/lang/Same.equals:(Ljava/lang/Object;)Z",
+            ],
+        ),
         (
             "double f() { return Math.max(1, 2.5f); }",
             &["static java/lang/Math.max:(DD)D"],
@@ -625,6 +668,7 @@ fn members_that_cannot_be_selected_are_refused() {
                 "void f(Twice t) { t.¦greet(); }",
                 "void f(TwiceByClass t) { t.¦greet(); }",
                 "void f(TwiceReopened t) { t.¦greet(); }",
+                "void f(Lower l) { l.¦greet(); }",
             ],
         ),
         (
@@ -635,7 +679,10 @@ fn members_that_cannot_be_selected_are_refused() {
         (
             SemanticError,
             "method `clone` has protected access in `java.lang.Object`",
-            &["void f(Sub s) { s.¦clone(); }"],
+            &[
+                "void f(Sub s) { s.¦clone(); }",
+                "void f(Low l) { l.¦clone(); }",
+            ],
         ),
         (
             SemanticError,
@@ -683,7 +730,13 @@ fn members_that_cannot_be_selected_are_refused() {
             &[
                 "void f(Sub s) { s.¦hiddenStatic(); }",
                 "void f() { Sub.¦hiddenStatic(); }",
+                "void f() { Lower.¦hiddenStatic(); }",
             ],
+        ),
+        (
+            SemanticError,
+            "static method `hiddenStatic` of an interface can be called only through its name",
+            &["void f(Low l) { l.¦hiddenStatic(); }"],
         ),
         (
             SemanticError,
@@ -782,22 +835,9 @@ fn members_that_cannot_be_selected_are_refused() {
             &["void f(String s) { s.¦chars(); }"],
         ),
         (
-            UnsupportedSemantic,
-            "selecting `length` from an interface is unsupported",
-            &[
-                "int f(CharSequence s) { return s.¦length(); }",
-                "int f() { return CharSequence.¦length(); }",
-            ],
-        ),
-        (
-            UnsupportedSemantic,
-            "selecting `hashCode` from an interface is unsupported",
-            &["int f(CharSequence s) { return s.¦hashCode(); }"],
-        ),
-        (
-            UnsupportedSemantic,
-            "selecting `BOTH` from an interface is unsupported",
-            &["int f() { return Left.¦BOTH; }"],
+            SemanticError,
+            "cannot assign a value to final variable `BOTH`",
+            &["void f() { ¦Left.BOTH = 1; }"],
         ),
         (
             SemanticError,
@@ -1025,9 +1065,12 @@ fn reference_conversions_follow_the_class_files() {
                 "boolean f() { ¦return Integer.TYPE == Long.TYPE; }",
                 "boolean f(Comparable c, Integer i) { ¦return i == c; }",
                 "boolean f(Comparable[] c, Integer[] i) { ¦return i == c; }",
-                "boolean f(Integer i, Long l) { ¦return i == l; }",
-                "boolean f(String s, Integer i) { ¦return s == i; }",
             ],
+        ),
+        (
+            SemanticError,
+            "incomparable types: `Integer` and `Long`",
+            &["boolean f(Integer i, Long l) { ¦return i == l; }"],
         ),
         (
             UnsupportedSemantic,

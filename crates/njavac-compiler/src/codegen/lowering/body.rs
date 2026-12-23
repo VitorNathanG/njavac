@@ -634,7 +634,11 @@ impl<'a, 'm> Gen<'a, 'm> {
             ExprKind::Select { qualifier, .. } => *qualifier,
             other => panic!("call receiver without a qualifier: {other:?}"),
         };
-        let mut opcode = INVOKEVIRTUAL;
+        let mut opcode = if invocation.has_interface_owner() {
+            INVOKEINTERFACE
+        } else {
+            INVOKEVIRTUAL
+        };
         match call.receiver() {
             CallReceiver::None => opcode = INVOKESTATIC,
             CallReceiver::DiscardedQualifier => {
@@ -647,7 +651,7 @@ impl<'a, 'm> Gen<'a, 'm> {
         }
         self.gen_arguments(call, args)?;
         let method = self.methodref(invocation)?;
-        let receiver = (opcode == INVOKEVIRTUAL).then(|| StackValue::Class(invocation.owner()));
+        let receiver = (opcode != INVOKESTATIC).then(|| StackValue::Class(invocation.owner()));
         self.mark_line(self.exprs.line(expr));
         self.emitter.emit(Emission::invoke(
             opcode,
@@ -955,6 +959,13 @@ impl<'a, 'm> Gen<'a, 'm> {
                 let conversion = self.analysis.operand_conversion(expr);
                 self.gen_converted_operand(*inner, conversion)
             }
+            ExprKind::ReferenceCast { expr: inner, .. } => self.gen_reference_cast(expr, *inner),
+            ExprKind::InstanceOf { expr: inner, .. } => {
+                self.gen_value(*inner)?;
+                let index = self.class_index(self.analysis.tested_type(expr))?;
+                self.emitter.emit(Emission::instance_of(index))?;
+                Ok(())
+            }
             ExprKind::Binary { op, left, right } => self.gen_binary(expr, *op, *left, *right),
             ExprKind::Compare { .. } | ExprKind::Logical { .. } => self.gen_bool_value(expr),
             ExprKind::Conditional {
@@ -971,6 +982,17 @@ impl<'a, 'm> Gen<'a, 'm> {
             }
             other => panic!("not a value expression: {other:?}"),
         }
+    }
+
+    fn gen_reference_cast(&mut self, expr: ExprId, inner: ExprId) -> Result<(), CodegenError> {
+        self.gen_value(inner)?;
+        if self.analysis.is_checked_cast(expr) {
+            let target = self.analysis.expr_type(expr);
+            let index = self.class_index(target)?;
+            self.emitter
+                .emit(Emission::check_cast(index, stack_value(target)))?;
+        }
+        Ok(())
     }
 
     fn gen_conditional_value(

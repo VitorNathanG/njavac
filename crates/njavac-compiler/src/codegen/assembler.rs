@@ -10,9 +10,9 @@ use crate::sema::{FrameLocal, FrameLocalsId};
 
 use super::CodegenError;
 use super::instruction::{
-    CodePosition, Emission, EmissionTransfer, GOTO, GOTO_W, IINC, INVOKEDYNAMIC, Instruction,
-    InstructionAnchor, LOOKUPSWITCH, Label, LookupSwitchId, MULTIANEWARRAY, NEWARRAY, StackEffect,
-    TABLESWITCH, TableSwitchId, WIDE, is_cond_branch_opcode, negate_conditional,
+    CodePosition, Emission, EmissionTransfer, GOTO, GOTO_W, IINC, INVOKEDYNAMIC, INVOKEINTERFACE,
+    Instruction, InstructionAnchor, LOOKUPSWITCH, Label, LookupSwitchId, MULTIANEWARRAY, NEWARRAY,
+    StackEffect, TABLESWITCH, TableSwitchId, WIDE, is_cond_branch_opcode, negate_conditional,
 };
 use super::stack::{StackArrayType, StackTy, StackValue};
 
@@ -269,11 +269,11 @@ impl OperandStack {
 
     fn apply_checkcast(
         &mut self,
-        target: StackArrayType,
+        target: StackValue,
         anchor: InstructionAnchor,
     ) -> Result<(), CodegenError> {
         self.pop_ref(anchor);
-        self.push(StackValue::Array(target))
+        self.push(target)
     }
 
     fn check_depth(&self, pop_words: u16, push_words: u16) -> Result<(), CodegenError> {
@@ -701,6 +701,10 @@ impl<'c> Emitter<'c> {
             EmissionTransfer::CheckCast(target) => {
                 self.stack.apply_checkcast(target, anchor)?;
             }
+            EmissionTransfer::InstanceOf => {
+                self.stack.pop_ref(anchor);
+                self.stack.push(StackValue::Primitive(StackTy::Int))?;
+            }
         }
         let recorded = self.record(instruction);
         debug_assert_eq!(recorded, anchor);
@@ -875,7 +879,7 @@ impl<'c> Emitter<'c> {
                 | Instruction::Branch { .. },
             ) => 3,
             (false, Instruction::WideLocal { .. } | Instruction::MultiANewArray { .. }) => 4,
-            (false, Instruction::InvokeDynamic { .. }) => 5,
+            (false, Instruction::InvokeInterface { .. } | Instruction::InvokeDynamic { .. }) => 5,
             (false, Instruction::WideIinc { .. }) => 6,
             (false, Instruction::TableSwitch(id)) => {
                 let pad = 3 - (pc & 3);
@@ -1159,6 +1163,12 @@ impl<'c> Emitter<'c> {
                 } => {
                     code.push(opcode);
                     push_u16(&mut code, operand);
+                }
+                Instruction::InvokeInterface { index, count } => {
+                    code.push(INVOKEINTERFACE);
+                    push_u16(&mut code, index);
+                    code.push(count);
+                    code.push(0);
                 }
                 Instruction::InvokeDynamic { index } => {
                     code.push(INVOKEDYNAMIC);
@@ -2900,7 +2910,7 @@ mod tests {
         assert!(transfer(std::slice::from_ref(&object), length).is_err());
 
         let target = array_type(PrimitiveType::Int, 1);
-        let cast = move || Emission::check_cast(7, StackArrayType::new(target));
+        let cast = move || Emission::check_cast(7, StackValue::Array(StackArrayType::new(target)));
         for value in [StackValue::Null, object, strings] {
             assert_eq!(
                 transfer(&[value], cast),
@@ -2909,6 +2919,35 @@ mod tests {
         }
         assert!(transfer(&[int], cast).is_err());
         assert!(transfer(&[StackValue::UninitializedThis], cast).is_err());
+    }
+
+    #[test]
+    fn interface_calls_count_their_argument_words() {
+        let int = StackValue::Primitive(StackTy::Int);
+        let receiver = StackValue::Class(ClassType::Object);
+        let mut emitter = new_emitter();
+        for value in [
+            Instruction::Simple(ACONST_NULL),
+            Instruction::Simple(LCONST_0),
+            Instruction::Simple(ICONST_1),
+        ] {
+            emitter.emit(value).unwrap();
+        }
+        let parameters = vec![StackValue::Primitive(StackTy::Long), int];
+        emitter
+            .emit(Emission::invoke(
+                INVOKEINTERFACE,
+                0x0102,
+                Some(receiver),
+                parameters,
+                None,
+            ))
+            .unwrap();
+        emitter.emit(Instruction::Simple(RETURN)).unwrap();
+        assert_eq!(
+            emitter.finish(&[vec![]], EMPTY_LOCALS).unwrap().code,
+            [0x01, 0x09, 0x04, 0xb9, 1, 2, 4, 0, 0xb1]
+        );
     }
 
     #[test]
@@ -2953,7 +2992,7 @@ mod tests {
             Instruction::NewArray(PrimitiveArrayCode::Long).into(),
             Emission::new_reference_array(0x0102, StackArrayType::new(cube)),
             Emission::new_multi_array(0x0304, 1, StackArrayType::new(cube)),
-            Emission::check_cast(0x0506, StackArrayType::new(cube)),
+            Emission::check_cast(0x0506, StackValue::Array(StackArrayType::new(cube))),
         ];
         for (index, emission) in emissions.into_iter().enumerate() {
             if index < 3 {

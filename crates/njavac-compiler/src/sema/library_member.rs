@@ -5,7 +5,7 @@ use std::num::NonZeroU8;
 use super::CONSTRUCTOR_NAME;
 use super::analyzer::{OBJECT_METHODS, ObjectMethodCall};
 use super::constants::{CompileConstant, PrimitiveConstant};
-use crate::ast::{ArrayElement, ClassTable, ClassType, Name, PrimitiveType, Type};
+use crate::ast::{ArrayElement, ClassTable, ClassType, PrimitiveType, Type};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::java_string::JavaString;
 use crate::library::{
@@ -298,7 +298,7 @@ pub(super) fn find_methods<'t>(
 
 /// Whether the interface method `method` has the parameters of a `public` method of
 /// `Object`. A class then has that one instead, or one that a superclass declares
-/// (JLS 25 §8.4.8).
+/// (JLS 25 §8.4.8), and each interface has such a method anyway (§9.2).
 fn redeclares_object_method(
     classes: &ClassTable<'_>,
     method: &MethodRecord,
@@ -399,20 +399,4 @@ pub(super) fn throws_checked(
 
 pub(super) fn is_abstract(record: &ClassFileRecord) -> bool {
     record.flags & ACC_ABSTRACT != 0
-}
-
-/// Selecting a member of an interface is unsupported.
-pub(super) fn refuse_interface(
-    classes: &ClassTable<'_>,
-    class: LibraryClassId,
-    name: &Name,
-) -> SemaResult<()> {
-    if classes.library().record(class).is_interface() {
-        return Err(Diagnostic::unsupported_semantic(
-            name.span,
-            format!("selecting `{}` from an interface is unsupported", name.text),
-        )
-        .into());
-    }
-    Ok(())
 }

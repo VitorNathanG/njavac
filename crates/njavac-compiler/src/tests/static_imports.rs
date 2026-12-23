@@ -236,11 +236,6 @@ fn imported_fields_behave_like_those_of_their_class() {
         ),
         (
             UnsupportedSemantic,
-            "selecting `LIMIT` from an interface is unsupported",
-            &["import static java.util.Rules.*; class C { int f() { return ¦LIMIT; } }"],
-        ),
-        (
-            UnsupportedSemantic,
             "a switch over this type is unsupported",
             &["import static java.util.logging.Level.*; class C { \
                void f(Object o) { ¦switch (o) { case INFO: default: } } }"],
@@ -441,6 +436,12 @@ fn methods_of_several_imports_take_part_in_overload_selection() {
         "max(1, 2)",
         "static java/lang/Math.max:(II)I",
     );
+    // An interface gives its static methods, but not those of its superinterfaces.
+    selects(
+        "import static java.util.Rules.rule; import static java.util.SubRules.LIMIT;",
+        "rule(); int limit = LIMIT",
+        "static interface java/util/Rules.rule:()I",
+    );
     refuse(&[
         (
             SemanticError,
@@ -448,6 +449,11 @@ fn methods_of_several_imports_take_part_in_overload_selection() {
             &[
                 "import static p.F1.calc; import static q.F2.calc; class C { void f() { ¦calc(1); } }",
             ],
+        ),
+        (
+            SemanticError,
+            "`java.util.SubRules` has no accessible static member `rule`",
+            &["import static java.util.SubRules.¦rule; class C {}"],
         ),
         // The method of the subclass hides the other one only in that class.
         (
@@ -482,11 +488,6 @@ fn methods_of_several_imports_take_part_in_overload_selection() {
             SemanticError,
             "cannot find method `h` with 0 argument(s)",
             &["import static p.F1.*; class C { void f() { ¦h(); } }"],
-        ),
-        (
-            UnsupportedSemantic,
-            "selecting `rule` from an interface is unsupported",
-            &["import static java.util.Rules.rule; class C { void f() { ¦rule(); } }"],
         ),
     ]);
 }

@@ -516,7 +516,7 @@ mod test_decoder {
                     }
                     DecodedInsn::NewArray(element)
                 }
-                0xbb | 0xbd | 0xc0 => DecodedInsn::Class {
+                0xbb | 0xbd | 0xc0 | 0xc1 => DecodedInsn::Class {
                     op,
                     index: read_u16(code, &mut pc)?,
                 },
@@ -527,6 +527,15 @@ mod test_decoder {
                         return Err(format!("multianewarray without dimensions at pc {insn_pc}"));
                     }
                     DecodedInsn::MultiANewArray { index, dimensions }
+                }
+                // 5-byte invokeinterface: u2 CP index, argument words, and a zero byte.
+                0xb9 => {
+                    let _ = take_bytes(code, &mut pc, 2)?;
+                    let end = take_bytes(code, &mut pc, 2)?;
+                    if end[0] == 0 || end[1] != 0 {
+                        return Err(format!("malformed invokeinterface at pc {insn_pc}"));
+                    }
+                    DecodedInsn::Other(op)
                 }
                 // 5-byte invokedynamic: u2 CP index followed by two mandatory zero bytes.
                 INVOKEDYNAMIC => {

@@ -80,19 +80,24 @@ impl Gen<'_, '_> {
             self.emitter.emit(Instruction::NewArray(primitive.into()))?;
             return Ok(());
         }
-        let classes = self.analysis.classes();
-        let index = match component {
-            Type::Class(class) => self.lowering.cp.class(class.internal_name(classes))?,
-            Type::Array(array) => self.lowering.cp.class(&array.internal_name(classes))?,
-            Type::Void | Type::Null | Type::Primitive(_) => {
-                panic!("invalid reference array component {component:?}")
-            }
-        };
+        let index = self.class_index(component)?;
         self.emitter.emit(Emission::new_reference_array(
             index,
             StackArrayType::new(array),
         ))?;
         Ok(())
+    }
+
+    /// Intern a class, interface, or array type.
+    pub(super) fn class_index(&mut self, ty: Type) -> Result<u16, CodegenError> {
+        let classes = self.analysis.classes();
+        Ok(match ty {
+            Type::Class(class) => self.lowering.cp.class(class.internal_name(classes))?,
+            Type::Array(array) => self.lowering.cp.class(&array.internal_name(classes))?,
+            Type::Void | Type::Null | Type::Primitive(_) => {
+                panic!("{ty:?} is no class, interface, or array type")
+            }
+        })
     }
 
     pub(super) fn gen_array_read(
@@ -138,7 +143,8 @@ impl Gen<'_, '_> {
             StackValue::from_type(Type::object()),
         ))?;
         let class = self.lowering.cp.class(&name)?;
-        self.emitter.emit(Emission::check_cast(class, ty))?;
+        self.emitter
+            .emit(Emission::check_cast(class, StackValue::Array(ty)))?;
         Ok(())
     }
 

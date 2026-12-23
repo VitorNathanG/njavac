@@ -52,6 +52,8 @@ pub(crate) struct ClassFileRecord {
     pub(crate) fields: Vec<FieldRecord>,
     pub(crate) methods: Vec<MethodRecord>,
     pub(crate) inner_classes: Vec<InnerClassRecord>,
+    /// The permitted direct subclasses and subinterfaces. Only a sealed one has any.
+    pub(crate) permitted: Vec<String>,
     pub(crate) preview: bool,
 }
 
@@ -452,6 +454,7 @@ pub(super) fn read_class(file: &[u8], origin: Origin) -> Decoded<ClassFileRecord
         fields,
         methods,
         inner_classes: Vec::new(),
+        permitted: Vec::new(),
         preview: false,
     };
     attributes(&mut reader, &pool, |name, content| {
@@ -469,6 +472,7 @@ pub(super) fn read_class(file: &[u8], origin: Origin) -> Decoded<ClassFileRecord
                     });
                 }
             }
+            b"PermittedSubclasses" => class.permitted = pool.classes(content)?,
             b"RuntimeInvisibleAnnotations" => class.preview |= has_preview_mark(content, &pool)?,
             _ => return Ok(()),
         }

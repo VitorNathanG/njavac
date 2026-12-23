@@ -391,7 +391,10 @@ pub(super) fn eval_constant<'a>(
         }
         ExprKind::Unary { op, expr: inner } => fold_unary(*op, child_constant(*inner)),
         ExprKind::Paren(inner) => fold_paren(child_constant(*inner)),
-        ExprKind::Cast { ty, expr } => fold_cast(ty.as_primitive(), child_constant(*expr)),
+        ExprKind::Cast { ty, expr } => fold_cast(*ty, child_constant(*expr)),
+        ExprKind::ReferenceCast { expr, .. } => {
+            fold_reference_cast(result_ty, child_constant(*expr))
+        }
         ExprKind::Binary { op, left, right } => {
             // String `+` folds iteratively via `ConcatFact` in binary-chain passes.
             debug_assert!(
@@ -420,6 +423,7 @@ pub(super) fn eval_constant<'a>(
         | ExprKind::NewObject(_)
         | ExprKind::Index { .. }
         | ExprKind::NewArray(_)
+        | ExprKind::InstanceOf { .. }
         | ExprKind::Assign { .. }
         | ExprKind::CompoundAssign { .. }
         | ExprKind::Update { .. }
@@ -481,11 +485,19 @@ pub(super) fn fold_unary(op: UnaryOp, inner: &ConstantFact) -> ConstantFact {
     }
 }
 
-pub(super) fn fold_cast(target: Option<PrimitiveType>, inner: &ConstantFact) -> ConstantFact {
+/// Of the casts to a reference type, only one of a constant to `String` is constant
+/// (JLS 25 §15.29).
+pub(super) fn fold_reference_cast(target: Type, inner: &ConstantFact) -> ConstantFact {
+    match inner {
+        ConstantFact::Value(value @ CompileConstant::String(_)) if target.is_string() => {
+            ConstantFact::Value(value.clone())
+        }
+        _ => ConstantFact::NonConstant,
+    }
+}
+
+pub(super) fn fold_cast(target: PrimitiveType, inner: &ConstantFact) -> ConstantFact {
     use ConstantFact::{AbruptConstant, NonConstant, Value};
-    let Some(target) = target else {
-        return NonConstant;
-    };
     match inner {
         NonConstant => NonConstant,
         AbruptConstant => AbruptConstant,
@@ -967,15 +979,11 @@ mod tests {
             span: Span::new(2, 3),
         }));
         let cast_bool = alloc(ExprKind::Cast {
-            ty: Type::Primitive(PrimitiveType::Boolean),
+            ty: PrimitiveType::Boolean,
             expr: l,
         });
         let cast_int = alloc(ExprKind::Cast {
-            ty: Type::Primitive(PrimitiveType::Int),
-            expr: l,
-        });
-        let cast_string = alloc(ExprKind::Cast {
-            ty: Type::string(),
+            ty: PrimitiveType::Int,
             expr: l,
         });
         let add_expr = alloc(ExprKind::Binary {
@@ -1078,10 +1086,6 @@ mod tests {
             eval(plus, &p(PrimitiveConstant::Boolean(true)), &NonConstant),
             NonConstant
         );
-        // Non-primitive cast returns NonConstant without panicking.
-        for child in [NonConstant, AbruptConstant, p(PrimitiveConstant::Int(1))] {
-            assert_eq!(eval(cast_string, &child, &NonConstant), NonConstant);
-        }
 
         // NonConstant strictly dominates AbruptConstant in Binary and Compare on both sides.
         for bin in [add_expr, eq_expr] {
@@ -1547,17 +1551,14 @@ mod tests {
             (PrimitiveConstant::Double(70_000.0f64.to_bits()), 4464),
         ] {
             assert_eq!(
-                fold_cast(Some(PrimitiveType::Char), &p(src)),
+                fold_cast(PrimitiveType::Char, &p(src)),
                 p(PrimitiveConstant::Char(expected)),
                 "cast {src:?} to char"
             );
         }
         // Invalid boolean -> char cast stays panic-free and returns NonConstant.
         assert_eq!(
-            fold_cast(
-                Some(PrimitiveType::Char),
-                &p(PrimitiveConstant::Boolean(true))
-            ),
+            fold_cast(PrimitiveType::Char, &p(PrimitiveConstant::Boolean(true))),
             NonConstant
         );
 
@@ -1690,11 +1691,11 @@ mod tests {
             else_expr: right,
         });
         let bool_cast = alloc(ExprKind::Cast {
-            ty: Type::Primitive(PrimitiveType::Boolean),
+            ty: PrimitiveType::Boolean,
             expr: left,
         });
         let int_cast = alloc(ExprKind::Cast {
-            ty: Type::Primitive(PrimitiveType::Int),
+            ty: PrimitiveType::Int,
             expr: left,
         });
 

@@ -166,6 +166,7 @@ pub(super) const PUTFIELD: u8 = 0xb5;
 pub(super) const INVOKEVIRTUAL: u8 = 0xb6;
 pub(super) const INVOKESPECIAL: u8 = 0xb7;
 pub(super) const INVOKESTATIC: u8 = 0xb8;
+pub(super) const INVOKEINTERFACE: u8 = 0xb9;
 pub(super) const INVOKEDYNAMIC: u8 = 0xba;
 pub(super) const NEWARRAY: u8 = 0xbc;
 pub(super) const ARRAYLENGTH: u8 = 0xbe;
@@ -239,6 +240,7 @@ pub(super) enum ClassOp {
     New = 0xbb,
     ANewArray = 0xbd,
     CheckCast = 0xc0,
+    InstanceOf = 0xc1,
 }
 
 #[derive(Clone, Copy)]
@@ -300,18 +302,55 @@ pub(super) struct LookupSwitchId(pub(super) u32);
 #[derive(Clone, Copy)]
 pub(super) enum Instruction {
     Simple(u8),
-    U8 { opcode: u8, operand: u8 },
-    U16 { opcode: u8, operand: u16 },
-    Iinc { slot: u8, delta: i8 },
-    WideLocal { opcode: u8, slot: u16 },
-    WideIinc { slot: u16, delta: i16 },
-    Field { opcode: u8, index: u16 },
-    Invoke { opcode: u8, index: u16 },
-    InvokeDynamic { index: u16 },
+    U8 {
+        opcode: u8,
+        operand: u8,
+    },
+    U16 {
+        opcode: u8,
+        operand: u16,
+    },
+    Iinc {
+        slot: u8,
+        delta: i8,
+    },
+    WideLocal {
+        opcode: u8,
+        slot: u16,
+    },
+    WideIinc {
+        slot: u16,
+        delta: i16,
+    },
+    Field {
+        opcode: u8,
+        index: u16,
+    },
+    Invoke {
+        opcode: u8,
+        index: u16,
+    },
+    /// `count` is the number of argument words with the receiver.
+    InvokeInterface {
+        index: u16,
+        count: u8,
+    },
+    InvokeDynamic {
+        index: u16,
+    },
     NewArray(PrimitiveArrayCode),
-    Class { op: ClassOp, index: u16 },
-    MultiANewArray { index: u16, dimensions: u8 },
-    Branch { opcode: u8, target: Label },
+    Class {
+        op: ClassOp,
+        index: u16,
+    },
+    MultiANewArray {
+        index: u16,
+        dimensions: u8,
+    },
+    Branch {
+        opcode: u8,
+        target: Label,
+    },
     TableSwitch(TableSwitchId),
     LookupSwitch(LookupSwitchId),
 }
@@ -354,7 +393,10 @@ pub(super) enum EmissionTransfer {
         dimensions: u8,
         result: StackArrayType,
     },
-    CheckCast(StackArrayType),
+    /// Pop a reference and push the class or array value that it is checked to be.
+    CheckCast(StackValue),
+    /// Pop a reference and push an `int`.
+    InstanceOf,
 }
 
 impl Emission {
@@ -498,6 +540,12 @@ impl Emission {
                     "invokevirtual receiver must be a reference"
                 );
             }
+            INVOKEINTERFACE => {
+                assert!(
+                    matches!(receiver, Some(StackValue::Class(_))),
+                    "invokeinterface receiver must have a class or interface type"
+                );
+            }
             other => panic!("unsupported invocation opcode: {other:#x}"),
         }
         assert!(
@@ -508,8 +556,15 @@ impl Emission {
             result.as_ref().is_none_or(StackValue::is_declarable),
             "invocation result cannot be uninitialized or null"
         );
+        let instruction = if opcode == INVOKEINTERFACE {
+            let words = 1 + parameters.iter().map(StackValue::width).sum::<u16>();
+            let count = u8::try_from(words).expect("a method has at most 255 argument words");
+            Instruction::InvokeInterface { index, count }
+        } else {
+            Instruction::Invoke { opcode, index }
+        };
         Emission {
-            instruction: Instruction::Invoke { opcode, index },
+            instruction,
             transfer: EmissionTransfer::Invoke {
                 receiver,
                 parameters,
@@ -572,13 +627,29 @@ impl Emission {
         }
     }
 
-    pub(super) fn check_cast(index: u16, target: StackArrayType) -> Self {
+    /// `checkcast` to `target`, whose class is at `index`.
+    pub(super) fn check_cast(index: u16, target: StackValue) -> Self {
+        assert!(
+            target.is_typed_reference(),
+            "checkcast needs a class or array type"
+        );
         Emission {
             instruction: Instruction::Class {
                 op: ClassOp::CheckCast,
                 index,
             },
             transfer: EmissionTransfer::CheckCast(target),
+        }
+    }
+
+    /// `instanceof` of the class at `index`.
+    pub(super) fn instance_of(index: u16) -> Self {
+        Emission {
+            instruction: Instruction::Class {
+                op: ClassOp::InstanceOf,
+                index,
+            },
+            transfer: EmissionTransfer::InstanceOf,
         }
     }
 
@@ -669,6 +740,7 @@ impl Instruction {
             Instruction::Invoke { opcode, .. } => {
                 matches!(opcode, INVOKEVIRTUAL | INVOKESPECIAL | INVOKESTATIC)
             }
+            Instruction::InvokeInterface { count, .. } => count >= 1,
             Instruction::InvokeDynamic { .. }
             | Instruction::NewArray(_)
             | Instruction::Class { .. } => true,
@@ -693,6 +765,7 @@ impl Instruction {
             Instruction::NewArray(code) => Some(StackEffect::NewPrimitiveArray(code)),
             Instruction::Field { .. }
             | Instruction::Invoke { .. }
+            | Instruction::InvokeInterface { .. }
             | Instruction::InvokeDynamic { .. }
             | Instruction::Class { .. }
             | Instruction::MultiANewArray { .. }

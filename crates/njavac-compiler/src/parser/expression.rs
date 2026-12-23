@@ -1,7 +1,8 @@
-use super::{Parser, is_disallowed_ident, is_primitive_type};
+use super::statement::TypeLookahead;
+use super::{Parser, is_disallowed_ident, is_primitive_type, is_reserved_word};
 use crate::ast::{
     BinOp, CmpOp, ExprId, ExprKind, LogOp, Name, NewArrayExpr, NewArrayKind, NewObjectExpr,
-    TypeBase, UnaryOp, UpdateForm, UpdateOp,
+    TypeBase, TypeSyntax, UnaryOp, UpdateForm, UpdateOp,
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::lexer::TokenKind;
@@ -58,6 +59,10 @@ impl Parser {
                 break;
             }
             let line = self.bump().line;
+            let InfixOp::Value(op) = op else {
+                left = self.instance_of(left, line)?;
+                continue;
+            };
             let right = self.expression_bp(right_bp)?;
             let kind = op.apply(left, right);
             left = self.expr(kind, line);
@@ -65,8 +70,35 @@ impl Parser {
         Ok(left)
     }
 
+    // instance_of -> expression 'instanceof' type
+    // Kept apart from `expression_bp` so other operators do not pay for its frame.
+    #[inline(never)]
+    fn instance_of(&mut self, expr: ExprId, line: u32) -> CompileResult<ExprId> {
+        let pattern = |span| {
+            let message = "a pattern after `instanceof` is unsupported";
+            Err(Diagnostic::unsupported_syntax(span, message))
+        };
+        if matches!(self.peek(), TokenKind::Final) {
+            return pattern(self.span());
+        }
+        let ty = self.parse_type_syntax()?;
+        match self.peek() {
+            TokenKind::LParen => return pattern(self.span()),
+            TokenKind::Ident(name) if !is_reserved_word(name) => return pattern(self.span()),
+            _ => {}
+        }
+        if ty.dims == 0 && matches!(ty.base, TypeBase::Primitive(_)) {
+            return Err(Diagnostic::parse(
+                ty.span,
+                "the type after `instanceof` must be a class, interface, or array type",
+            ));
+        }
+        let ty = Box::new(ty);
+        Ok(self.expr(ExprKind::InstanceOf { expr, ty }, line))
+    }
+
     // unary -> '+' unary | '-' (MinMag | unary) | '~' unary | '!' unary
-    //        | '++' unary | '--' unary | '(' primitive ')' unary | postfix
+    //        | '++' unary | '--' unary | '(' type ')' unary | postfix
     fn unary(&mut self) -> CompileResult<ExprId> {
         let op = match self.peek() {
             TokenKind::Plus => UnaryOp::Plus,
@@ -108,10 +140,23 @@ impl Parser {
 
     fn cast(&mut self) -> CompileResult<ExprId> {
         let line = self.bump().line;
-        let ty = self.primitive_type()?.into();
-        self.expect(&TokenKind::RParen)?;
+        if matches!(self.peek_kind(1), TokenKind::RParen) && is_primitive_type(self.peek()) {
+            let ty = self.primitive_type()?;
+            self.expect(&TokenKind::RParen)?;
+            let expr = self.unary()?;
+            return Ok(self.expr(ExprKind::Cast { ty, expr }, line));
+        }
+        let ty = self.reference_cast_type()?;
         let expr = self.unary()?;
-        Ok(self.expr(ExprKind::Cast { ty, expr }, line))
+        Ok(self.expr(ExprKind::ReferenceCast { ty, expr }, line))
+    }
+
+    // Kept apart from `cast`, whose frame repeats for nested casts.
+    #[inline(never)]
+    fn reference_cast_type(&mut self) -> CompileResult<Box<TypeSyntax>> {
+        let ty = self.parse_type_syntax()?;
+        self.expect(&TokenKind::RParen)?;
+        Ok(Box::new(ty))
     }
 
     // postfix -> primary access_suffix* ('++' | '--')*
@@ -139,11 +184,11 @@ impl Parser {
         Ok(expr)
     }
 
-    /// A `(` begins a cast iff it is immediately followed by a primitive type
-    /// keyword and a `)` — reference casts are out of the subset, so this is
-    /// unambiguous against a parenthesized expression.
+    /// Whether the `(` at the current position begins a cast. A name in parentheses is
+    /// a type only if an operand without a sign follows (JLS 25 §15.16).
     fn is_cast(&self) -> bool {
         is_primitive_type(self.peek_kind(1)) && matches!(self.peek_kind(2), TokenKind::RParen)
+            || TypeLookahead::new(&self.tokens, self.pos + 1).match_reference_cast()
     }
 
     // primary -> literal | '(' expression ')' | name [args] | 'this' | creation
@@ -377,43 +422,53 @@ fn compound_op(k: &TokenKind) -> Option<BinOp> {
 
 #[derive(Clone, Copy)]
 enum InfixOp {
+    /// An operator between two expressions.
+    Value(ValueOp),
+    InstanceOf,
+}
+
+#[derive(Clone, Copy)]
+enum ValueOp {
     Binary(BinOp),
     Compare(CmpOp),
     Logical(LogOp),
 }
 
-impl InfixOp {
+impl ValueOp {
     fn apply(self, left: ExprId, right: ExprId) -> ExprKind {
         match self {
-            InfixOp::Binary(op) => ExprKind::Binary { op, left, right },
-            InfixOp::Compare(op) => ExprKind::Compare { op, left, right },
-            InfixOp::Logical(op) => ExprKind::Logical { op, left, right },
+            ValueOp::Binary(op) => ExprKind::Binary { op, left, right },
+            ValueOp::Compare(op) => ExprKind::Compare { op, left, right },
+            ValueOp::Logical(op) => ExprKind::Logical { op, left, right },
         }
     }
 }
 
 fn infix_binding_power(kind: &TokenKind) -> Option<(InfixOp, u8, u8)> {
     let (op, precedence) = match kind {
-        TokenKind::PipePipe => (InfixOp::Logical(LogOp::Or), 1),
-        TokenKind::AmpAmp => (InfixOp::Logical(LogOp::And), 2),
-        TokenKind::Pipe => (InfixOp::Binary(BinOp::Or), 3),
-        TokenKind::Caret => (InfixOp::Binary(BinOp::Xor), 4),
-        TokenKind::Amp => (InfixOp::Binary(BinOp::And), 5),
-        TokenKind::EqEq => (InfixOp::Compare(CmpOp::Eq), 6),
-        TokenKind::NotEq => (InfixOp::Compare(CmpOp::Ne), 6),
-        TokenKind::Lt => (InfixOp::Compare(CmpOp::Lt), 7),
-        TokenKind::Le => (InfixOp::Compare(CmpOp::Le), 7),
-        TokenKind::Gt => (InfixOp::Compare(CmpOp::Gt), 7),
-        TokenKind::Ge => (InfixOp::Compare(CmpOp::Ge), 7),
-        TokenKind::Shl => (InfixOp::Binary(BinOp::Shl), 8),
-        TokenKind::Shr => (InfixOp::Binary(BinOp::Shr), 8),
-        TokenKind::UShr => (InfixOp::Binary(BinOp::UShr), 8),
-        TokenKind::Plus => (InfixOp::Binary(BinOp::Add), 9),
-        TokenKind::Minus => (InfixOp::Binary(BinOp::Sub), 9),
-        TokenKind::Star => (InfixOp::Binary(BinOp::Mul), 10),
-        TokenKind::Slash => (InfixOp::Binary(BinOp::Div), 10),
-        TokenKind::Percent => (InfixOp::Binary(BinOp::Rem), 10),
+        TokenKind::PipePipe => (ValueOp::Logical(LogOp::Or), 1),
+        TokenKind::AmpAmp => (ValueOp::Logical(LogOp::And), 2),
+        TokenKind::Pipe => (ValueOp::Binary(BinOp::Or), 3),
+        TokenKind::Caret => (ValueOp::Binary(BinOp::Xor), 4),
+        TokenKind::Amp => (ValueOp::Binary(BinOp::And), 5),
+        TokenKind::EqEq => (ValueOp::Compare(CmpOp::Eq), 6),
+        TokenKind::NotEq => (ValueOp::Compare(CmpOp::Ne), 6),
+        TokenKind::Lt => (ValueOp::Compare(CmpOp::Lt), 7),
+        TokenKind::Le => (ValueOp::Compare(CmpOp::Le), 7),
+        TokenKind::Gt => (ValueOp::Compare(CmpOp::Gt), 7),
+        TokenKind::Ge => (ValueOp::Compare(CmpOp::Ge), 7),
+        TokenKind::Shl => (ValueOp::Binary(BinOp::Shl), 8),
+        TokenKind::Shr => (ValueOp::Binary(BinOp::Shr), 8),
+        TokenKind::UShr => (ValueOp::Binary(BinOp::UShr), 8),
+        TokenKind::Plus => (ValueOp::Binary(BinOp::Add), 9),
+        TokenKind::Minus => (ValueOp::Binary(BinOp::Sub), 9),
+        TokenKind::Star => (ValueOp::Binary(BinOp::Mul), 10),
+        TokenKind::Slash => (ValueOp::Binary(BinOp::Div), 10),
+        TokenKind::Percent => (ValueOp::Binary(BinOp::Rem), 10),
+        TokenKind::Ident(name) if name == "instanceof" => {
+            return Some((InfixOp::InstanceOf, 7, 8));
+        }
         _ => return None,
     };
-    Some((op, precedence, precedence + 1))
+    Some((InfixOp::Value(op), precedence, precedence + 1))
 }

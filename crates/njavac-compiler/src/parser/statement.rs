@@ -476,9 +476,9 @@ impl Parser {
     }
 }
 
-/// Linear-time, zero-allocation single-pass lookahead cursor shared by enhanced `for`
-/// header detection and Java 25 `switch` pattern label detection.
-struct TypeLookahead<'a> {
+/// Linear-time, zero-allocation single-pass lookahead cursor shared by the detection of
+/// enhanced `for` headers, `switch` pattern labels, and casts.
+pub(super) struct TypeLookahead<'a> {
     tokens: &'a [Token],
     pos: usize,
     /// Remaining virtual `>` tokens split out of `>>` or `>>>` while closing
@@ -488,7 +488,7 @@ struct TypeLookahead<'a> {
 }
 
 impl<'a> TypeLookahead<'a> {
-    fn new(tokens: &'a [Token], pos: usize) -> Self {
+    pub(super) fn new(tokens: &'a [Token], pos: usize) -> Self {
         Self {
             tokens,
             pos,
@@ -622,6 +622,26 @@ impl<'a> TypeLookahead<'a> {
         self.match_array_dims().is_some()
     }
 
+    /// Match the type and the `)` of a cast to a class, interface, or array type, and
+    /// the start of its operand (JLS 25 §15.16). Only the operand tells a name in
+    /// parentheses from an expression.
+    pub(super) fn match_reference_cast(&mut self) -> bool {
+        if !self.match_reference_type() || !matches!(self.peek(), Some(TokenKind::RParen)) {
+            return false;
+        }
+        self.bump();
+        self.peek().is_some_and(|token| {
+            can_start_java_expr(token)
+                && !matches!(
+                    token,
+                    TokenKind::Plus
+                        | TokenKind::Minus
+                        | TokenKind::PlusPlus
+                        | TokenKind::MinusMinus
+                )
+        })
+    }
+
     fn consume_var_ident(&mut self) -> Option<bool> {
         let TokenKind::Ident(var) = self.peek()? else {
             return None;
@@ -751,8 +771,8 @@ enum PatternContext {
     Component,
 }
 
-/// Closed JLS 25 expression first-set used to confirm a guarded `when` prefix
-/// starts a plausible expression rather than an empty or malformed terminator.
+/// Closed JLS 25 expression first-set used to confirm that a plausible expression
+/// follows a guarded `when` prefix or the parentheses of a cast.
 fn can_start_java_expr(tok: &TokenKind) -> bool {
     matches!(
         tok,

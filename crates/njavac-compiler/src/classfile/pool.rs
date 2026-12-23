@@ -39,6 +39,9 @@ enum FixedEntry {
     Fieldref(u16, u16),
     /// `CONSTANT_Methodref`: indices of owner `CONSTANT_Class` and `CONSTANT_NameAndType`.
     Methodref(u16, u16),
+    /// `CONSTANT_InterfaceMethodref`: indices of owner `CONSTANT_Class` and
+    /// `CONSTANT_NameAndType`.
+    InterfaceMethodref(u16, u16),
     /// `CONSTANT_MethodHandle`: reference kind and target `CONSTANT_Methodref`.
     MethodHandle(ReferenceKind, u16),
     /// `CONSTANT_InvokeDynamic`: `BootstrapMethods` attribute index and `CONSTANT_NameAndType`.
@@ -206,6 +209,18 @@ impl ConstantPool {
         self.intern_fixed(FixedEntry::Methodref(class, nat))
     }
 
+    /// A method of the interface `owner`.
+    pub fn interface_methodref(
+        &mut self,
+        owner: &str,
+        name: &str,
+        desc: &str,
+    ) -> Result<u16, ClassfileError> {
+        let class = self.class(owner)?;
+        let nat = self.name_and_type(name, desc)?;
+        self.intern_fixed(FixedEntry::InterfaceMethodref(class, nat))
+    }
+
     pub fn method_handle(
         &mut self,
         kind: ReferenceKind,
@@ -281,6 +296,11 @@ impl ConstantPool {
                     buf.u16(*class);
                     buf.u16(*nat);
                 }
+                Entry::Fixed(FixedEntry::InterfaceMethodref(class, nat)) => {
+                    buf.u8(11);
+                    buf.u16(*class);
+                    buf.u16(*nat);
+                }
                 Entry::Fixed(FixedEntry::NameAndType(name, desc)) => {
                     buf.u8(12);
                     buf.u16(*name);
@@ -322,6 +342,7 @@ mod tests {
         StringConst(u16),
         Fieldref(u16, u16),
         Methodref(u16, u16),
+        InterfaceMethodref(u16, u16),
         NameAndType(u16, u16),
         MethodHandle(u8, u16),
         InvokeDynamic(u16, u16),
@@ -360,6 +381,7 @@ mod tests {
                     8 => (DecodedEntry::StringConst(c.u16()), 1),
                     9 => (DecodedEntry::Fieldref(c.u16(), c.u16()), 1),
                     10 => (DecodedEntry::Methodref(c.u16(), c.u16()), 1),
+                    11 => (DecodedEntry::InterfaceMethodref(c.u16(), c.u16()), 1),
                     12 => (DecodedEntry::NameAndType(c.u16(), c.u16()), 1),
                     15 => (DecodedEntry::MethodHandle(c.u8(), c.u16()), 1),
                     18 => (DecodedEntry::InvokeDynamic(c.u16(), c.u16()), 1),
@@ -404,6 +426,14 @@ mod tests {
         pub(crate) fn methodref(&self, slot: u16) -> (&str, &str, &str) {
             let DecodedEntry::Methodref(owner, name_and_type) = *self.get(slot) else {
                 panic!("pool slot {slot} is not Methodref");
+            };
+            self.member(owner, name_and_type)
+        }
+
+        /// Owner, name, and descriptor of the `CONSTANT_InterfaceMethodref` at `slot`.
+        pub(crate) fn interface_methodref(&self, slot: u16) -> (&str, &str, &str) {
+            let DecodedEntry::InterfaceMethodref(owner, name_and_type) = *self.get(slot) else {
+                panic!("pool slot {slot} is not InterfaceMethodref");
             };
             self.member(owner, name_and_type)
         }

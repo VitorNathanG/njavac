@@ -54,6 +54,7 @@ pub(crate) struct ClassSpec {
     methods: Vec<Member>,
     /// Class, outer class, name, flags.
     inner: Vec<(String, Option<String>, Option<String>, u16)>,
+    permitted: Vec<String>,
     preview: bool,
     last_is_field: Option<bool>,
     pub(crate) major: u16,
@@ -72,6 +73,7 @@ impl ClassSpec {
             fields: Vec::new(),
             methods: Vec::new(),
             inner: Vec::new(),
+            permitted: Vec::new(),
             preview: false,
             last_is_field: None,
             major: 69,
@@ -99,6 +101,12 @@ impl ClassSpec {
         let owned = |text: Option<&str>| text.map(str::to_owned);
         self.inner
             .push((class.to_owned(), owned(outer), owned(name), flags));
+        self
+    }
+
+    /// Make the class sealed.
+    pub(crate) fn permits(mut self, names: &[&str]) -> Self {
+        self.permitted = names.iter().map(|&name| name.to_owned()).collect();
         self
     }
 
@@ -210,6 +218,11 @@ impl ClassSpec {
                 push(&mut content, *flags);
             }
             attributes.push(("InnerClasses", content));
+        }
+        if !self.permitted.is_empty() {
+            let mut content = Vec::new();
+            pool.push_classes(&mut content, &self.permitted);
+            attributes.push(("PermittedSubclasses", content));
         }
         pool.push_attributes(&mut body, &attributes);
         pool.file(self.major, &body)
@@ -1000,6 +1013,7 @@ pub(crate) fn standard_classes() -> Vec<ClassSpec> {
             .field(PUBLIC | STATIC | FINAL, "LIMIT", "I")
             .constant(Value::Int(3))
             .method(PUBLIC | STATIC, "rule", "()I"),
+        interface("java/util/SubRules").implements(&["java/util/Rules"]),
         class("logging/internal/Secret"),
         class("request/Vector"),
     ]

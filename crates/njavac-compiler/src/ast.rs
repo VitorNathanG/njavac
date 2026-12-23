@@ -1418,8 +1418,12 @@ pub enum ExprKind {
     Unary { op: UnaryOp, expr: ExprId },
     /// A parenthesized expression, preserved in the AST as parsed grouping.
     Paren(ExprId),
-    /// An explicit primitive cast `(Type) expr`.
-    Cast { ty: Type, expr: ExprId },
+    /// A cast `(Type) expr` to a primitive type.
+    Cast { ty: PrimitiveType, expr: ExprId },
+    /// A cast `(Type) expr` to a class, interface, or array type.
+    ReferenceCast { ty: Box<TypeSyntax>, expr: ExprId },
+    /// `expr instanceof Type`, which has the value `false` for `null`.
+    InstanceOf { expr: ExprId, ty: Box<TypeSyntax> },
     /// A binary arithmetic / bitwise / shift expression.
     Binary {
         op: BinOp,

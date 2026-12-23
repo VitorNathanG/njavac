@@ -5,7 +5,11 @@ use std::num::NonZeroU8;
 
 use super::primitive_widens_to;
 use crate::ast::{ArrayElement, ClassTable, ClassType, Type};
-use crate::library::{CLONEABLE, JAVA_LANG_STRING, LibraryClassId, LibraryError, SERIALIZABLE};
+use crate::fxhash::FxHashMap;
+use crate::library::{
+    ACC_FINAL, CLONEABLE, ClassFileRecord, JAVA_LANG_STRING, LibraryClassId, LibraryError,
+    SERIALIZABLE,
+};
 
 type Answer = Result<bool, LibraryError>;
 
@@ -120,8 +124,8 @@ pub(super) enum Support {
 }
 
 /// Whether `==` accepts two reference or `null` operands (JLS 25 §15.21.3): one type
-/// must convert to the other by casting. Generic types and unrelated types of the
-/// library are unsupported.
+/// must convert to the other by casting. If the wider type is generic, that depends on
+/// type arguments and is unsupported.
 pub(super) fn reference_comparison(
     classes: &ClassTable<'_>,
     a: Type,
@@ -130,21 +134,16 @@ pub(super) fn reference_comparison(
     if a == Type::Null || b == Type::Null {
         return Ok(Support::Valid);
     }
-    if !uses_library(a) && !uses_library(b) {
-        return Ok(if is_reference_comparable(classes, a, b)? {
-            Support::Valid
-        } else {
-            Support::Invalid
-        });
-    }
-    let target = if is_reference_subtype(classes, a, b)? {
+    let wider = if is_reference_subtype(classes, a, b)? {
         b
     } else if is_reference_subtype(classes, b, a)? {
         a
+    } else if is_castable(classes, a, b)? {
+        return Ok(Support::Valid);
     } else {
-        return Ok(Support::Unsupported);
+        return Ok(Support::Invalid);
     };
-    let is_generic = library_class(target).is_some_and(|class| {
+    let is_generic = library_class(wider).is_some_and(|class| {
         let signature = classes.library().record(class).signature.as_ref();
         signature.is_some_and(|it| !it.parameters.is_empty())
     });
@@ -155,25 +154,121 @@ pub(super) fn reference_comparison(
     })
 }
 
-/// [`reference_comparison`] of types without a class of the library.
-fn is_reference_comparable(classes: &ClassTable<'_>, a: Type, b: Type) -> Answer {
-    if is_reference_subtype(classes, a, b)? || is_reference_subtype(classes, b, a)? {
+/// Whether a cast converts a value of the class, interface, array, or `null` type
+/// `from` to `to` (JLS 25 §5.5). Type arguments are not known here, so they are not
+/// compared.
+pub(super) fn is_castable(classes: &ClassTable<'_>, from: Type, to: Type) -> Answer {
+    if is_reference_subtype(classes, from, to)? || is_reference_subtype(classes, to, from)? {
         return Ok(true);
     }
-    match (a, b) {
-        (Type::Array(a), Type::Array(b)) => {
-            is_reference_comparable(classes, a.component_type(), b.component_type())
+    match (from, to) {
+        (Type::Array(from), Type::Array(to)) => {
+            // Primitive component types have no subtypes, so they must be equal.
+            let (from, to) = (from.component_type(), to.component_type());
+            Ok(from == to || is_castable(classes, from, to)?)
         }
-        // A subclass of a class that is not final could implement the interfaces.
-        (
-            Type::Class(ClassType::Source(_)),
-            Type::Class(ClassType::Serializable | ClassType::CloneableSerializable),
-        )
-        | (
-            Type::Class(ClassType::Serializable | ClassType::CloneableSerializable),
-            Type::Class(ClassType::Source(_)),
-        ) => Ok(true),
+        (Type::Class(from), Type::Class(to)) => {
+            let mut disjointness = Disjointness {
+                classes,
+                known: FxHashMap::default(),
+            };
+            for &from in &declared_parts(classes, from)? {
+                for &to in &declared_parts(classes, to)? {
+                    if disjointness.are_disjoint(from, to)? {
+                        return Ok(false);
+                    }
+                }
+            }
+            Ok(true)
+        }
         _ => Ok(false),
+    }
+}
+
+/// The classes and interfaces that a value of type `class` has. Only the type of a
+/// conditional expression can be an intersection.
+fn declared_parts(
+    classes: &ClassTable<'_>,
+    class: ClassType,
+) -> Result<Vec<ClassType>, LibraryError> {
+    let names: &[&str] = match class {
+        ClassType::Serializable => &[SERIALIZABLE],
+        ClassType::CloneableSerializable => &[CLONEABLE, SERIALIZABLE],
+        _ => return Ok(vec![class]),
+    };
+    let library = classes.library();
+    let parts = names
+        .iter()
+        .map(|name| library.require(name).map(ClassType::Library));
+    parts.collect()
+}
+
+/// The answers of one question whether classes and interfaces are disjoint. Sealed
+/// hierarchies can reach the same pair on many paths.
+struct Disjointness<'c, 'l> {
+    classes: &'c ClassTable<'l>,
+    known: FxHashMap<(ClassType, ClassType), bool>,
+}
+
+impl Disjointness<'_, '_> {
+    /// Whether it is certain that no object belongs to both (JLS 25 §5.1.6.1).
+    fn are_disjoint(&mut self, a: ClassType, b: ClassType) -> Answer {
+        if let Some(&known) = self.known.get(&(a, b)) {
+            return Ok(known);
+        }
+        // A class file could permit its own supertype. The pair is not disjoint then.
+        self.known.insert((a, b), false);
+        let classes = self.classes;
+        if is_class_subtype(classes, a, b)? || is_class_subtype(classes, b, a)? {
+            return Ok(false);
+        }
+        let (record_a, record_b) = (class_record(classes, a)?, class_record(classes, b)?);
+        let is_interface =
+            |record: Option<&ClassFileRecord>| record.is_some_and(ClassFileRecord::is_interface);
+        let is_final =
+            |record: Option<&ClassFileRecord>| record.is_some_and(|it| it.flags & ACC_FINAL != 0);
+        let are_disjoint = !is_interface(record_a) && !is_interface(record_b)
+            || is_final(record_a)
+            || is_final(record_b)
+            || self.is_each_permitted_disjoint(record_a, b)?
+            || self.is_each_permitted_disjoint(record_b, a)?;
+        self.known.insert((a, b), are_disjoint);
+        Ok(are_disjoint)
+    }
+
+    /// Whether `sealed` is sealed and each of its permitted types is disjoint from
+    /// `other`. One that is missing or that the source declares is not.
+    fn is_each_permitted_disjoint(
+        &mut self,
+        sealed: Option<&ClassFileRecord>,
+        other: ClassType,
+    ) -> Answer {
+        let permitted = sealed.map_or(&[][..], |it| it.permitted.as_slice());
+        for name in permitted {
+            if self.classes.find(name).is_some() {
+                return Ok(false);
+            }
+            let Some(class) = self.classes.library().find(name)? else {
+                return Ok(false);
+            };
+            if !self.are_disjoint(ClassType::Library(class), other)? {
+                return Ok(false);
+            }
+        }
+        Ok(!permitted.is_empty())
+    }
+}
+
+/// The class file of a class, or `None` for one that the source declares.
+fn class_record<'c>(
+    classes: &'c ClassTable<'_>,
+    class: ClassType,
+) -> Result<Option<&'c ClassFileRecord>, LibraryError> {
+    let library = classes.library();
+    match class {
+        ClassType::Library(class) => Ok(Some(library.record(class))),
+        ClassType::String => Ok(Some(library.record(library.require(JAVA_LANG_STRING)?))),
+        _ => Ok(None),
     }
 }
 

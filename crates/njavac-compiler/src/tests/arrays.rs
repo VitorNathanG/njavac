@@ -106,8 +106,6 @@ fn array_syntax_negatives() {
         "int x = a[0]++.length;",
         "a[0]++.clone();",
         "int new = 1;",
-        "int[] x = (int[]) o;",
-        "String[] x = (String[]) o;",
         "a[];",
         "a[0;",
     ] {
@@ -587,7 +585,7 @@ fn describe(pool: &classfile::DecodedPool, insn: &DecodedInsn, operands: &[u8]) 
     match *insn {
         DecodedInsn::NewArray(element) => format!("newarray {element}"),
         DecodedInsn::Class { op: 0xbd, index } => format!("anewarray {}", pool.class_name(index)),
-        DecodedInsn::Class { index, .. } => format!("checkcast {}", pool.class_name(index)),
+        DecodedInsn::Class { op: 0xc0, index } => format!("checkcast {}", pool.class_name(index)),
         DecodedInsn::MultiANewArray { index, dimensions } => {
             format!("multianewarray {} {dimensions}", pool.class_name(index))
         }

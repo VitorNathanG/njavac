@@ -1,12 +1,12 @@
 use crate::ast::{
     BinOp, ClassId, ClassTable, ClassType, CmpOp, ExprArena, ExprId, ExprKind, LogOp, Name,
-    NewArrayExpr, NewArrayKind, NewObjectExpr, PrimitiveType, Type, UnaryOp,
+    NewArrayExpr, NewArrayKind, NewObjectExpr, PrimitiveType, Type, TypeSyntax, UnaryOp,
 };
 use std::borrow::Cow;
 use std::fmt;
 
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
-use crate::library::{ACC_STATIC, JAVA_LANG_STRING, LibraryClassId, LibraryError, MethodRecord};
+use crate::library::{ACC_STATIC, JAVA_LANG_STRING, LibraryError, MethodRecord};
 use crate::span::Span;
 
 use super::super::constants::{
@@ -14,12 +14,12 @@ use super::super::constants::{
     eval_constant,
 };
 use super::super::library_member::{
-    find_constructors, find_field, find_methods, is_abstract, parameter_types, refuse_interface,
-    result_type, throws_checked,
+    find_constructors, find_field, find_methods, is_abstract, parameter_types, result_type,
+    throws_checked,
 };
 use super::super::subtyping::{
-    Support, conditional_reference_type, could_box, is_interface, is_strict_applicable, is_wrapper,
-    reference_comparison, uses_library,
+    Support, conditional_reference_type, could_box, is_castable, is_interface,
+    is_reference_subtype, is_strict_applicable, is_wrapper, reference_comparison, uses_library,
 };
 use super::super::{
     BinaryExpressionFacts, CONSTRUCTOR_NAME, CallReceiver, CompoundAssignmentFacts,
@@ -254,20 +254,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         .into())
     }
 
-    /// The class file of a type whose members are selected. An interface is
-    /// unsupported there.
-    pub(super) fn library_class_of(
-        &self,
-        class: ClassType,
-        name: &Name,
-    ) -> SemaResult<Option<LibraryClassId>> {
-        let id = self.class.scope.library_class(class)?;
-        if let Some(id) = id {
-            refuse_interface(self.class.classes, id, name)?;
-        }
-        Ok(id)
-    }
-
     /// Resolve `name` as a field of a class that is not declared in source.
     fn resolve_library_field(
         &mut self,
@@ -275,7 +261,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         name: &Name,
         access: FieldAccess,
     ) -> SemaResult<LibraryFieldId> {
-        let Some(id) = self.library_class_of(class, name)? else {
+        let Some(id) = self.class.scope.library_class(class)? else {
             return Err(Diagnostic::semantic(
                 name.span,
                 format!("cannot find symbol `{}`", name.text),
@@ -436,7 +422,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             }
             ExprKind::Cast { ty, expr: inner } => {
                 let source = self.validate_expr_value(*inner, span, exprs)?;
-                let target = *ty;
+                let target = (*ty).into();
                 if could_box(self.class.classes, source, target) {
                     return Err(boxing_unsupported(span));
                 }
@@ -451,6 +437,16 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 ));
                 let (constant, flow) = self.record_expr_facts(expr, exprs, target, attribution);
                 self.finish_leaf_expr(expr, target, constant, flow, in_branch_ctx, false)
+            }
+            ExprKind::ReferenceCast { ty, expr: inner } => {
+                let ty = self.validate_reference_cast(expr, ty, *inner, span, exprs)?;
+                Ok((ty, None))
+            }
+            ExprKind::InstanceOf { expr: inner, ty } => {
+                let attribution = self.validate_instance_of(ty, *inner, span, exprs)?;
+                let ty: Type = PrimitiveType::Boolean.into();
+                let (constant, flow) = self.record_expr_facts(expr, exprs, ty, attribution);
+                self.finish_leaf_expr(expr, ty, constant, flow, in_branch_ctx, false)
             }
             ExprKind::Binary { .. } => self.validate_binary_chain(expr, span, exprs, in_branch_ctx),
             ExprKind::Compare { op, left, right } => {
@@ -484,6 +480,65 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 self.finish_leaf_expr(expr, return_type, constant, flow, in_branch_ctx, false)
             }
         }
+    }
+
+    /// Validate a cast to a class, interface, or array type (JLS 25 §15.16).
+    #[inline(never)]
+    fn validate_reference_cast(
+        &mut self,
+        expr: ExprId,
+        ty: &TypeSyntax,
+        inner: ExprId,
+        span: Span,
+        exprs: &ExprArena,
+    ) -> SemaResult<Type> {
+        let target = resolve_type(&ty.base, ty.dims, ty.span, self.class.scope)?;
+        let source = self.validate_expr_value(inner, span, exprs)?;
+        if could_box(self.class.classes, source, target) {
+            return Err(boxing_unsupported(span));
+        }
+        self.require_castable(source, target, span)?;
+        // The verifier gives `null` no class, so its cast is kept.
+        let is_checked =
+            source == Type::Null || !is_reference_subtype(self.class.classes, source, target)?;
+        let attribution = if is_checked {
+            DirectAttribution::CheckCast
+        } else {
+            DirectAttribution::Leaf
+        };
+        self.record_expr_facts(expr, exprs, target, attribution);
+        Ok(target)
+    }
+
+    /// Validate `inner instanceof ty` (JLS 25 §15.20.2).
+    #[inline(never)]
+    fn validate_instance_of(
+        &mut self,
+        ty: &TypeSyntax,
+        inner: ExprId,
+        span: Span,
+        exprs: &ExprArena,
+    ) -> SemaResult<DirectAttribution> {
+        let source = self.validate_expr_value(inner, span, exprs)?;
+        let target = resolve_type(&ty.base, ty.dims, ty.span, self.class.scope)?;
+        self.require_castable(source, target, span)?;
+        Ok(DirectAttribution::InstanceOf(target))
+    }
+
+    fn require_castable(&self, source: Type, target: Type, span: Span) -> SemaResult<()> {
+        let classes = self.class.classes;
+        if source.is_reference_or_null() && is_castable(classes, source, target)? {
+            return Ok(());
+        }
+        Err(Diagnostic::semantic(
+            span,
+            format!(
+                "incompatible types: `{}` cannot be converted to `{}`",
+                source.source_name(classes),
+                target.source_name(classes)
+            ),
+        )
+        .into())
     }
 
     /// Validate consecutive member selections and array accesses iteratively, so
@@ -1208,7 +1263,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                         header: &members.method_headers[id.index()],
                     }),
             );
-        } else if let Some(id) = self.library_class_of(class, name)? {
+        } else if let Some(id) = self.class.scope.library_class(class)? {
             let from = self.class.scope.unit.package();
             let methods = find_methods(self.class.classes, id, &name.text, argument_count, from)?;
             candidates = self.library_candidates(class, methods)?;
@@ -1299,9 +1354,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             scope.unit.package(),
         )?;
         methods.retain(|method| method.is_static());
-        if !methods.is_empty() {
-            refuse_interface(self.class.classes, class, name)?;
-        }
         self.library_candidates(owner, methods)
     }
 
@@ -1488,6 +1540,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         };
         let receiver = match (qualifier, chosen.is_static()) {
             (MethodQualifier::None | MethodQualifier::ClassName(_), true) => CallReceiver::None,
+            // JLS 25 §15.12.3
+            (MethodQualifier::Expression(ty), true) if is_interface(self.class.classes, ty) => {
+                return Err(Diagnostic::semantic(
+                    name.span,
+                    format!("static {callee} of an interface can be called only through its name"),
+                )
+                .into());
+            }
             (MethodQualifier::Expression(_), true) => CallReceiver::DiscardedQualifier,
             (MethodQualifier::Expression(_), false) => CallReceiver::Qualifier,
             (MethodQualifier::None, false) if self.early_construction => {
@@ -1529,7 +1589,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 ObjectMethodCall::Supported { return_type } => {
                     let params = method.params.to_vec();
                     let member = Cow::Borrowed(method.name);
-                    (ClassType::Object, member, params, return_type)
+                    // Each interface has the public methods of `Object` (JLS 25 §9.2).
+                    let owner = if is_interface(classes, Type::Class(class)) {
+                        class
+                    } else {
+                        ClassType::Object
+                    };
+                    (owner, member, params, return_type)
                 }
                 ObjectMethodCall::Unsupported => {
                     return Err(Diagnostic::unsupported_semantic(

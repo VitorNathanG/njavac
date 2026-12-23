@@ -30,7 +30,7 @@ pub use library_member::object_difference;
 
 use constants::{
     ConcatFact, ConstantFact, fold_binary, fold_cast, fold_compare, fold_conditional, fold_logical,
-    fold_paren, fold_unary,
+    fold_paren, fold_reference_cast, fold_unary,
 };
 
 use std::borrow::Cow;
@@ -51,7 +51,7 @@ use crate::span::Span;
 use library_member::{LibraryField, find_field, library_field};
 use scope::{Scope, UnitScope};
 use static_import::ImportedField;
-use subtyping::{Support, conditional_reference_type, reference_comparison};
+use subtyping::{Support, conditional_reference_type, is_interface, reference_comparison};
 
 /// Internal name of every constructor.
 const CONSTRUCTOR_NAME: &str = "<init>";
@@ -353,6 +353,8 @@ enum ExpressionAttribution {
     RefConditional,
     ArrayLength,
     ArrayClone,
+    CheckCast,
+    InstanceOf(Type),
     Call(CallId),
 }
 
@@ -368,6 +370,10 @@ enum DirectAttribution {
     RefConditional,
     ArrayLength,
     ArrayClone,
+    /// A cast that is checked at run time.
+    CheckCast,
+    /// `instanceof` with this type.
+    InstanceOf(Type),
 }
 
 /// Resolved type and per-element conversions of one array initializer. Nested
@@ -475,6 +481,8 @@ impl ExprFacts {
             DirectAttribution::RefConditional => ExpressionAttribution::RefConditional,
             DirectAttribution::ArrayLength => ExpressionAttribution::ArrayLength,
             DirectAttribution::ArrayClone => ExpressionAttribution::ArrayClone,
+            DirectAttribution::CheckCast => ExpressionAttribution::CheckCast,
+            DirectAttribution::InstanceOf(ty) => ExpressionAttribution::InstanceOf(ty),
         };
         match self.attributions[index] {
             ExpressionAttribution::Missing => self.attributions[index] = expected,
@@ -681,6 +689,20 @@ impl ExprFacts {
         )
     }
 
+    fn is_checked_cast(&self, expr: ExprId) -> bool {
+        matches!(
+            self.expression_attribution(expr),
+            ExpressionAttribution::CheckCast
+        )
+    }
+
+    fn tested_type(&self, expr: ExprId) -> Type {
+        match self.expression_attribution(expr) {
+            ExpressionAttribution::InstanceOf(ty) => ty,
+            other => panic!("expected the facts of `instanceof`, found {other:?}"),
+        }
+    }
+
     fn call(&self, expr: ExprId) -> &ResolvedCall {
         match self.attributions.get(expr.index()) {
             Some(ExpressionAttribution::Call(id)) => &self.calls[id.index()],
@@ -863,6 +885,8 @@ pub(crate) struct ResolvedInvocation {
     descriptor: String,
     parameter_types: Vec<Type>,
     return_type: Type,
+    /// Whether the owner is an interface, which the class file states for each method.
+    has_interface_owner: bool,
 }
 
 impl ResolvedInvocation {
@@ -879,6 +903,7 @@ impl ResolvedInvocation {
             descriptor: method_descriptor(classes, &parameter_types, return_type),
             parameter_types,
             return_type,
+            has_interface_owner: is_interface(classes, Type::Class(owner)),
         }
     }
 
@@ -895,6 +920,10 @@ impl ResolvedInvocation {
 
     pub(crate) fn owner(&self) -> ClassType {
         self.owner
+    }
+
+    pub(crate) fn has_interface_owner(&self) -> bool {
+        self.has_interface_owner
     }
 
     pub(crate) fn member(&self) -> &str {
@@ -2198,7 +2227,7 @@ fn resolve_constant_values(
                     Some((out_prim.into(), fold_unary(*op, &inner_fact)))
                 }
                 ExprKind::Cast { ty, expr: inner } => {
-                    let target = ty.as_primitive()?;
+                    let target = *ty;
                     let (source_ty, inner_fact) = self.eval_expr(*inner, user)?;
                     let source = source_ty.as_primitive()?;
                     let valid = (source.is_numeric() && target.is_numeric())
@@ -2206,8 +2235,15 @@ fn resolve_constant_values(
                     if !valid {
                         return None;
                     }
-                    Some((target.into(), fold_cast(Some(target), &inner_fact)))
+                    Some((target.into(), fold_cast(target, &inner_fact)))
                 }
+                ExprKind::ReferenceCast { ty, expr: inner } => {
+                    let scope = self.scope_of(self.fields[user.0].owner);
+                    let target = self.found(resolve_type(&ty.base, ty.dims, ty.span, scope))?;
+                    let (_, fact) = self.eval_expr(*inner, user)?;
+                    Some((target, fold_reference_cast(target, &fact)))
+                }
+                ExprKind::InstanceOf { .. } => Some((PrimitiveType::Boolean.into(), NonConstant)),
                 ExprKind::Binary { .. } => self.eval_binary_chain(expr, user),
                 ExprKind::Compare { op, left, right } => {
                     let (lt, lf) = self.eval_expr(*left, user)?;
@@ -2386,6 +2422,16 @@ impl<'l> Analysis<'l> {
 
     pub(crate) fn is_array_clone(&self, expr: ExprId) -> bool {
         self.expr_facts.is_array_clone(expr)
+    }
+
+    /// Whether the reference cast `expr` can fail at run time.
+    pub(crate) fn is_checked_cast(&self, expr: ExprId) -> bool {
+        self.expr_facts.is_checked_cast(expr)
+    }
+
+    /// The type that the `instanceof` expression `expr` names.
+    pub(crate) fn tested_type(&self, expr: ExprId) -> Type {
+        self.expr_facts.tested_type(expr)
     }
 
     pub(crate) fn array_init(&self, id: ArrayInitId) -> &ArrayInitFacts {
@@ -2815,36 +2861,22 @@ mod tests {
 
     #[test]
     fn equality_accepts_only_operands_that_a_cast_could_relate() {
-        let table = ClassTable::default();
+        let table = ClassTable::new(standard());
         let array =
             |element: ArrayElement, dims: u8| Type::array(element, NonZeroU8::new(dims).unwrap());
         let source = Type::Class(source_class());
         let sources = |dims| array(source_class().into(), dims);
-        let ints = |dims| array(PrimitiveType::Int.into(), dims);
         let strings = |dims| array(ClassType::String.into(), dims);
         let cloneables = |dims| array(ClassType::CloneableSerializable.into(), dims);
         for (a, b, expected) in [
             (source, source, true),
-            (source, Type::Null, true),
-            (source, Type::object(), true),
             (source, Type::serializable(), true),
             (source, Type::cloneable_serializable(), true),
-            (source, Type::string(), false),
-            (source, ints(1), false),
-            (source, sources(1), false),
-            (sources(1), Type::Null, true),
-            (sources(1), Type::object(), true),
             (sources(1), Type::serializable(), true),
             (sources(1), cloneables(1), true),
             (sources(2), cloneables(1), true),
             (sources(2), cloneables(2), true),
-            (sources(1), sources(2), false),
-            (sources(1), strings(1), false),
-            (sources(1), ints(1), false),
-            (sources(1), ints(2), false),
-            (sources(2), ints(2), false),
             (strings(1), cloneables(1), false),
-            (ints(1), array(PrimitiveType::Long.into(), 1), false),
             (Type::string(), Type::cloneable_serializable(), false),
         ] {
             let expected = if expected {

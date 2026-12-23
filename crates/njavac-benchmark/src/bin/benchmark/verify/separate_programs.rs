@@ -7,7 +7,7 @@ use crate::correctness::OwnedTempRoot;
 
 /// Files that only the reference compiler can compile. `p.Leaf` extends a class of another
 /// package, which extends one of its own.
-const HIERARCHY: [(&str, &str); 5] = [
+const HIERARCHY: [(&str, &str); 6] = [
     (
         "p/Base.java",
         r#"package p;
@@ -17,6 +17,7 @@ public class Base implements Shape {
     int near = 2;
     public Hidden hidden = new Hidden();
     public String m(int a) { return "base " + a; }
+    public static Side side() { return new Edge(); }
     public static String s(long a) { return "long"; }
     static String s(int a) { return "int"; }
     public static String take(Hidden a) { return "hidden " + (a == null); }
@@ -27,7 +28,26 @@ class Hidden { public int x = 7; public String toString() { return "shown"; } }
     ),
     (
         "p/Shape.java",
-        "package p; public interface Shape { int SIDES = 4; String NAME = \"shape\"; }\n",
+        r#"package p;
+public interface Shape {
+    int SIDES = 4;
+    String NAME = "shape";
+    String m(int a);
+    default long sum(long a, double b, int c) { return a + (long) b + c; }
+    static String origin() { return "origin"; }
+}
+"#,
+    ),
+    (
+        "p/Side.java",
+        r#"package p;
+public sealed interface Side extends Shape permits Edge {}
+final class Edge implements Side {
+    public String m(int a) { return "edge " + a; }
+    public long sum(long a, double b, int c) { return a - c; }
+    public String toString() { return "an edge"; }
+}
+"#,
     ),
     (
         "q/Middle.java",
@@ -109,6 +129,12 @@ class Main {
         System.out.println(hidden + " " + leaf.NAME + " " + kind(4) + kind(5) + kind(6));
         System.out.println(java.lang.Math.max(1, 2) + " " + p.Inside.all() + " " + r.Near.own());
         Nested.Item item = new Item().grow();
+        Shape shape = leaf;
+        Side side = Base.side();
+        System.out.println(shape.m(2) + shape.sum(1L << 40, 2.5, 3) + shape.SIDES + Shape.origin());
+        System.out.println(side.m(3) + side.sum(1L << 40, 2.5, 3) + side.NAME + side.toString());
+        System.out.println(side.equals(shape) + " " + (side == shape) + (shape instanceof Side));
+        System.out.println(((Base) shape).m(5) + (hidden instanceof Shape) + ((Shape) side).m(4));
         System.out.println(item.size + Item.K + p.Nested.Item.Deep.name() + Both + new Both().k + Nested.Both);
     }
 }

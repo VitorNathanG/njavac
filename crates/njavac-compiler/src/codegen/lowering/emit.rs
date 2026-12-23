@@ -271,11 +271,14 @@ impl<'m> Gen<'_, 'm> {
         &mut self,
         invocation: &ResolvedInvocation,
     ) -> Result<u16, CodegenError> {
-        Ok(self.lowering.cp.methodref(
-            invocation.owner().internal_name(self.analysis.classes()),
-            invocation.member(),
-            invocation.descriptor(),
-        )?)
+        let owner = invocation.owner().internal_name(self.analysis.classes());
+        let (member, descriptor) = (invocation.member(), invocation.descriptor());
+        let pool = &mut self.lowering.cp;
+        Ok(if invocation.has_interface_owner() {
+            pool.interface_methodref(owner, member, descriptor)?
+        } else {
+            pool.methodref(owner, member, descriptor)?
+        })
     }
 
     /// Call a constructor whose object and arguments are on the stack.

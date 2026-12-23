@@ -179,6 +179,30 @@ class CapUnbox {
 - Required `njavac` behavior: allow narrowing reference conversion followed by unboxing whenever the source reference type has a narrowing reference conversion (§5.1.6.1) to the primitive's wrapper class (JLS 25 §5.5 restricts the `null` type separately to casts to reference types, keeping `(int) null` and `(boolean) null` as compile-time errors, while separately allowing unboxing (§5.1.8) optionally preceded by a widening reference conversion (§5.1.5) for wrapper-bounded type variables or intersections and optionally followed by a widening primitive conversion (§5.1.2), such as `(long) integerObj` or `(long) t` where `t` has type `T` with `<T extends Integer>`; see the paired spec-gap note below regarding `Comparable<? super Number>`).
 - Current `njavac` status: affects Boxing, Unboxing, and Varargs; Generics in [Roadmap](ROADMAP.md).
 
+#### Cast Accepted From a Sealed Type That Reaches a Class on Two Paths (JLS 25 §5.1.6.1, §5.5, §15.20.2)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: JLS 25 §5.1.6.1 makes a sealed interface disjoint from another interface if all of its permitted direct subclasses and subinterfaces are, and a `final` class disjoint from each interface that it does not implement. `Shape` below is therefore disjoint from `Runnable`, and no narrowing reference conversion exists that `instanceof` or a cast could use.
+- Minimal reproducer (`SealedDiamond.java`):
+
+```java
+public class SealedDiamond {
+    sealed interface Shape permits Round, Flat {}
+    sealed interface Round extends Shape permits Disc {}
+    sealed interface Flat extends Shape permits Disc {}
+    static final class Disc implements Round, Flat {}
+
+    public static void main(String[] args) {
+        Shape shape = new Disc();
+        System.out.println(shape instanceof Runnable);
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0` and the program prints `false`. Without `Flat`, so that only one path leads to `Disc`, it fails with `error: incompatible types: Shape cannot be converted to Runnable`. Sealed interfaces of `java.lang.classfile`, such as `PseudoInstruction` and `Signature`, have the same form.
+- Required `njavac` behavior: reject the conversion with `NJS0001` on any number of paths.
+- Current `njavac` status: implemented for sealed library types in `crates/njavac-compiler/src/sema/subtyping.rs`; sealed source types are planned in [Roadmap](ROADMAP.md).
+
 ### Names, Imports, Access Control, Qualifying Types, and JPMS
 
 #### Member Class Accepted by Its Binary Name (JLS 25 §6.3, §7.3, §7.5.2)
@@ -869,7 +893,7 @@ public class BoolCastDa {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` accepts the invalid source (exit `0`) and emits bytecode that fails `java -Xverify:all BoolCastDa` with `java.lang.VerifyError: Bad local variable type` (`Type top (current frame, locals[2]) is not assignable to integer` at `@18: iload_2`). The same leak reproduces for `(Boolean)(r && false)`, `(boolean)(Boolean)(r && false)`, `(boolean)(Object)(r && false)`, `(boolean)(o instanceof String s && false)` (for `Object o`), `!(boolean)(r && false)`, `while`/`for`/`do`/`?:`/`switch`/`assert` message contexts, blank `final` DU violation (illegal reassignment in a dead branch: `final int x; x = 1; if ((boolean)(r && false)) { x = 2; }`), and cross-bug `if ((boolean)(true || 1 / 0 == 0))` / `if ((boolean)(true || (1 / 0 == 0)))`. Controls `(r && false)`, `(boolean) r`, and `(boolean)(r && false) == false` behave per spec.
 - Required `njavac` behavior: reject with `NJS0001` (`x` might not have been initialized, or blank `final` already assigned) per JLS 25 §16.1.7 and §16.1.10; under published Oracle JLS 25 §15.29 (`ShortCircuitDivZero`), unparenthesized `if ((boolean)(true || 1 / 0 == 0))` folds as constant `true`, while parenthesized `if ((boolean)(true || (1 / 0 == 0)))` stays non-constant and is rejected with `NJS0001`.
-- Current `njavac` status: primitive `(boolean)` casts are implemented in `njavac` across all currently supported boolean-flow and blank-`final` DU contexts (`if`, `while`, `for`, `do`, `!`, `&&`, `||`, `?:`, and blank `final` DU, including `!(boolean)(r && false)`, `if ((boolean)(true || (1 / 0 == 0)))`, and `final int x; x = 1; if ((boolean)(r && false)) { x = 2; }`); boxed `(Boolean)` casts remain queued under Boxing, Unboxing, and Varargs in [Roadmap](ROADMAP.md), and unimplemented expressions and statements (`(Object)` casts, `instanceof`, `switch` expressions/guards, and `assert`) remain queued under their respective roadmap rungs.
+- Current `njavac` status: primitive `(boolean)` casts are implemented in `njavac` across all currently supported boolean-flow and blank-`final` DU contexts (`if`, `while`, `for`, `do`, `!`, `&&`, `||`, `?:`, and blank `final` DU, including `!(boolean)(r && false)`, `if ((boolean)(true || (1 / 0 == 0)))`, and `final int x; x = 1; if ((boolean)(r && false)) { x = 2; }`); boxed `(Boolean)` casts remain queued under Boxing, Unboxing, and Varargs in [Roadmap](ROADMAP.md), and unimplemented expressions and statements (casts that box, `instanceof` patterns, `switch` expressions/guards, and `assert`) remain queued under their respective roadmap rungs.
 
 #### Dead-Branch Blank-`final` Assignment Inside `while` and `for` Fails to Clear Post-Loop Definite Unassignment (JLS 25 §16.2.7, §16.2.10, §16.2.12)
 

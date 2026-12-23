@@ -989,7 +989,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 (target, ResolvedVar::Field { id, access })
             }
             Some(ImportedField::Library { owner, record }) => {
-                self.library_class_of(owner, name)?;
                 let field = library_field(self.class.classes, owner, record, name.span)?;
                 let id = self.expr_facts.library_field_id(field);
                 let target = ActiveTarget::LibraryField(id);

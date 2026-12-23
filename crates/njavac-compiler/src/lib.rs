@@ -178,6 +178,7 @@ fn emit(plans: Vec<ClassPlan>, unit_count: usize) -> Result<Vec<CompiledUnit>, C
 mod tests {
     mod archives;
     mod arrays;
+    mod casts;
     mod class_path;
     mod classes;
     mod library_reader;
@@ -3654,14 +3655,11 @@ public class MethodOps {
             assert!(rendered.contains("NJS0001"));
         }
 
-        // NJP0001: null in decl positions, unbraced ref local, malformed ref brackets, casts.
+        // NJP0001: null in decl positions, unbraced ref local, malformed ref brackets.
         for whole in [
             "public class Negative { static void null() {} }".to_string(),
             wrap_main("if (true) String s = \"a\";"),
             wrap_main("String s[0] = null;"),
-            wrap_main("Object o = null; String s = (String) o;"),
-            wrap_main("String s = null; Object o = (Object) s;"),
-            wrap_main("String s = (String) null;"),
         ] {
             assert_code(&whole, DiagnosticCode::ParseError);
         }
