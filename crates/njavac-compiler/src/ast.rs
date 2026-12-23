@@ -1,7 +1,7 @@
 //! Abstract syntax tree for the supported Java subset.
 //!
-//! The subset is top-level classes holding constructors, methods, fields, and
-//! initializer blocks in textual declaration order. Bodies hold blocks, empty
+//! The subset is top-level classes with an optional superclass, holding constructors,
+//! methods, fields, and initializer blocks in textual declaration order. Bodies hold blocks, empty
 //! statements, multi-declarator local declarations (optionally `final`),
 //! `if`/`else`, `while`, `do-while`, basic `for`, labeled statements,
 //! `break`/`continue`, `return`, classic `switch`, constructor calls, and statement
@@ -17,15 +17,18 @@
 //! item, `while` or `do` condition, and expression carries a 1-based source line
 //! so codegen can build the `LineNumberTable` from source positions.
 
+use std::cell::OnceCell;
 use std::collections::hash_map::Entry;
 use std::num::NonZeroU8;
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::fxhash::FxHashMap;
 use crate::java_string::JavaString;
 use crate::library::{
-    JAVA_LANG_OBJECT, JAVA_LANG_STRING, Library, LibraryClassId, LibraryError, Supertype,
-    UsedClasses,
+    ACC_FINAL, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ClassFileRecord, FieldRecord,
+    JAVA_LANG_OBJECT, JAVA_LANG_STRING, Library, LibraryClassId, LibraryError, MethodRecord,
+    Supertype, UsedClasses,
 };
 use crate::span::Span;
 
@@ -93,6 +96,18 @@ pub enum Visibility {
     Protected,
     PackagePrivate,
     Private,
+}
+
+impl Visibility {
+    /// The flags that a class file has for it.
+    pub(crate) fn flags(self) -> u16 {
+        match self {
+            Visibility::Public => ACC_PUBLIC,
+            Visibility::Protected => ACC_PROTECTED,
+            Visibility::PackagePrivate => 0,
+            Visibility::Private => ACC_PRIVATE,
+        }
+    }
 }
 
 /// One parsed JLS member modifier keyword.
@@ -452,15 +467,17 @@ pub enum ReturnTypeSyntax {
     Type(TypeSyntax),
 }
 
-/// `[public] class Name { ... }`.
+/// `[public] [final] class Name [extends Superclass] { ... }`.
 #[derive(Debug)]
 pub struct Class {
     /// The position of its source unit, which its spans and lines refer to.
     pub unit: usize,
     pub span: Span,
     pub is_public: bool,
+    pub is_final: bool,
     pub name: String,
     pub name_span: Span,
+    pub superclass: Option<QualifiedName>,
     /// Source line of the `class` keyword, used by the implicit constructor.
     pub line: u32,
     /// Declared fields, constructors, methods, and initializer blocks in exact
@@ -469,6 +486,11 @@ pub struct Class {
 }
 
 impl Class {
+    /// The flags that the class file has for the modifiers.
+    pub fn flags(&self) -> u16 {
+        self.visibility().flags() | if self.is_final { ACC_FINAL } else { 0 }
+    }
+
     /// The access of the class, which its implicit constructor shares.
     pub fn visibility(&self) -> Visibility {
         if self.is_public {
@@ -657,8 +679,21 @@ pub struct ClassTable<'l> {
 struct ClassEntry {
     /// The binary name with slashes.
     name: String,
-    package_len: usize,
-    is_public: bool,
+    flags: u16,
+    /// Nothing as long as it is not resolved, and for `Object`.
+    superclass: OnceCell<ClassType>,
+    /// The declarations, made when they are first needed.
+    record: OnceCell<Arc<ClassFileRecord>>,
+    supertypes: OnceCell<Vec<Supertype>>,
+}
+
+/// The fields and the methods without the constructors that a source class declares, in
+/// textual order.
+#[derive(Debug)]
+pub(crate) struct SourceMembers {
+    pub(crate) class: ClassId,
+    pub(crate) fields: Vec<FieldRecord>,
+    pub(crate) methods: Vec<MethodRecord>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -710,10 +745,116 @@ impl<'l> ClassTable<'l> {
         &self.library
     }
 
-    /// The class itself and then each of its supertypes once, without `Object`.
-    pub(crate) fn supertypes(&self, id: LibraryClassId) -> Result<&[Supertype], LibraryError> {
-        self.library
-            .supertypes(id, &|name| self.find(name).is_some())
+    /// The class itself and then each of its supertypes once, without `Object`. The type
+    /// of a conditional expression that is no class has none.
+    pub(crate) fn supertypes(&self, class: ClassType) -> Result<&[Supertype], LibraryError> {
+        let find_source = |name: &str| {
+            let class = self.find(name)?;
+            Some(Arc::clone(self.source_record(class)))
+        };
+        match class {
+            ClassType::Library(class) => self.library.supertypes(class, &find_source),
+            ClassType::String => {
+                let class = self.library.require(JAVA_LANG_STRING)?;
+                self.library.supertypes(class, &find_source)
+            }
+            ClassType::Source(class) => {
+                let entry = &self.entries[class.index()];
+                if let Some(known) = entry.supertypes.get() {
+                    return Ok(known);
+                }
+                let library = self.library.library();
+                let found = library.supertypes(self.source_record(class), &find_source)?;
+                Ok(entry.supertypes.get_or_init(|| found))
+            }
+            ClassType::Object | ClassType::Serializable | ClassType::CloneableSerializable => {
+                Ok(&[])
+            }
+        }
+    }
+
+    /// The declarations of a class, or nothing for `Object` and for the type of a
+    /// conditional expression that is no class.
+    pub(crate) fn record(
+        &self,
+        class: ClassType,
+    ) -> Result<Option<&ClassFileRecord>, LibraryError> {
+        let library = &self.library;
+        Ok(match class {
+            ClassType::Library(class) => Some(library.record(class)),
+            ClassType::String => Some(library.record(library.require(JAVA_LANG_STRING)?)),
+            ClassType::Source(class) => Some(self.source_record(class)),
+            ClassType::Object | ClassType::Serializable | ClassType::CloneableSerializable => None,
+        })
+    }
+
+    /// The class with a binary name that a class file or a record has.
+    pub(crate) fn class_type(&self, name: &str) -> Result<ClassType, LibraryError> {
+        Ok(match name {
+            JAVA_LANG_OBJECT => ClassType::Object,
+            JAVA_LANG_STRING => ClassType::String,
+            _ => match self.find(name) {
+                Some(class) => ClassType::Source(class),
+                None => ClassType::Library(self.library.require(name)?),
+            },
+        })
+    }
+
+    /// The superclass, which is `Object` until it is set.
+    pub(crate) fn superclass(&self, class: ClassId) -> ClassType {
+        let superclass = self.entries[class.index()].superclass.get();
+        superclass.copied().unwrap_or(ClassType::Object)
+    }
+
+    /// Set the superclass of a class whose supertypes nobody has asked for.
+    pub(crate) fn set_superclass(&self, class: ClassId, superclass: ClassType) {
+        let entry = &self.entries[class.index()];
+        assert!(
+            entry.record.get().is_none(),
+            "the superclass is used already"
+        );
+        let superclass = entry.superclass.set(superclass);
+        superclass.expect("a class has one superclass");
+    }
+
+    pub(crate) fn source_record(&self, class: ClassId) -> &Arc<ClassFileRecord> {
+        let entry = &self.entries[class.index()];
+        entry.record.get_or_init(|| {
+            let superclass = self.superclass(class).internal_name(self).to_owned();
+            let record = ClassFileRecord::declared(entry.name.clone(), entry.flags, superclass);
+            Arc::new(record)
+        })
+    }
+
+    pub(crate) fn has_superclass(&self, class: ClassId) -> bool {
+        self.superclass(class) != ClassType::Object
+    }
+
+    /// Whether class files can have source classes as supertypes.
+    pub(crate) fn has_class_path(&self) -> bool {
+        self.library.library().has_class_path()
+    }
+
+    /// Add the members to the declarations of source classes. The supertypes that were
+    /// found before are forgotten, because they lack them.
+    pub(crate) fn set_members(&mut self, members: Vec<SourceMembers>) {
+        self.library.clear_supertypes();
+        for entry in &mut self.entries {
+            entry.supertypes.take();
+        }
+        for SourceMembers {
+            class,
+            fields,
+            methods,
+        } in members
+        {
+            self.source_record(class);
+            let record = self.entries[class.index()].record.get_mut();
+            let record = record.and_then(Arc::get_mut);
+            let record = record.expect("the table alone has the record");
+            record.fields = fields;
+            record.methods = methods;
+        }
     }
 
     /// Declare a named package, whose name has slashes. Return the class that has the
@@ -745,12 +886,13 @@ impl<'l> ClassTable<'l> {
         self.packages.get(package) == Some(&PackageKind::Declared)
     }
 
-    /// Declare a class of `package`, whose name has slashes and can be empty.
+    /// Declare a class of `package`, whose name has slashes and can be empty. `flags` are
+    /// those of its class file.
     pub fn declare(
         &mut self,
         package: &str,
         name: &str,
-        is_public: bool,
+        flags: u16,
     ) -> Result<ClassId, ClassTableError> {
         let index = u16::try_from(self.entries.len()).map_err(|_| ClassTableError::Full)?;
         let name = join_package(package, name);
@@ -763,8 +905,10 @@ impl<'l> ClassTable<'l> {
         let id = *entry.insert(ClassId(index.to_ne_bytes()));
         self.entries.push(ClassEntry {
             name,
-            package_len: package.len(),
-            is_public,
+            flags,
+            superclass: OnceCell::new(),
+            record: OnceCell::new(),
+            supertypes: OnceCell::new(),
         });
         Ok(id)
     }
@@ -795,12 +939,16 @@ impl<'l> ClassTable<'l> {
 
     /// The name of the package with slashes, empty for the unnamed one.
     pub fn package(&self, id: ClassId) -> &str {
-        let entry = &self.entries[id.index()];
-        &entry.name[..entry.package_len]
+        let name = self.internal_name(id);
+        name.rsplit_once('/').map_or("", |(package, _)| package)
     }
 
     pub fn is_public(&self, id: ClassId) -> bool {
-        self.entries[id.index()].is_public
+        self.entries[id.index()].flags & ACC_PUBLIC != 0
+    }
+
+    pub(crate) fn is_final(&self, id: ClassId) -> bool {
+        self.entries[id.index()].flags & ACC_FINAL != 0
     }
 }
 
@@ -1406,6 +1554,8 @@ pub enum ExprKind {
     Name(Name),
     /// The current object, `this`.
     This,
+    /// `super`, which is only the qualifier of a `Select`.
+    Super,
     /// A member selection on a name or any other primary (`ClassName.field`, `a[0].length`).
     Select { qualifier: ExprId, name: Name },
     /// An array element access `array[index]`.

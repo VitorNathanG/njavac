@@ -532,12 +532,12 @@ impl Emission {
             INVOKESTATIC => {
                 assert!(receiver.is_none(), "invokestatic must not have a receiver");
             }
-            INVOKEVIRTUAL => {
+            INVOKEVIRTUAL | INVOKESPECIAL => {
                 assert!(
                     receiver
                         .as_ref()
                         .is_some_and(StackValue::is_typed_reference),
-                    "invokevirtual receiver must be a reference"
+                    "invocation receiver must be a reference"
                 );
             }
             INVOKEINTERFACE => {

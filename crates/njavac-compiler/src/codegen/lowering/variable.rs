@@ -1,4 +1,4 @@
-use crate::ast::{ClassId, ClassType, ExprId, ExprKind, Type};
+use crate::ast::{ClassType, ExprId, ExprKind, Type};
 use crate::sema::{CompileConstant, FieldAccess, FieldId, LibraryFieldId, LocalId, ResolvedVar};
 
 use super::super::CodegenError;
@@ -12,7 +12,7 @@ pub(super) enum SelectedField {
     Source {
         id: FieldId,
         /// The class that the reference names.
-        owner: ClassId,
+        owner: ClassType,
     },
     Library(LibraryFieldId),
 }
@@ -152,7 +152,7 @@ impl Gen<'_, '_> {
         VariableTarget::Field {
             field,
             qualifier: match access {
-                FieldAccess::Direct => None,
+                FieldAccess::Direct | FieldAccess::Super => None,
                 FieldAccess::Expression => qualifier,
             },
         }

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use super::{
     ACC_ABSTRACT, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, ClassFileRecord, ErasedType,
-    JAVA_LANG_OBJECT, Kind, Library, LibraryError, MethodRecord, TypeUse,
+    JAVA_LANG_OBJECT, Kind, Library, LibraryError, MethodRecord, Origin, TypeUse,
 };
 
 /// A class or one of its supertypes.
@@ -20,14 +20,17 @@ pub(crate) struct Supertype {
 }
 
 /// The erasure of a type, and its spelling if it is parameterized.
-type KnownType = (ErasedType, Option<String>);
+pub(crate) type KnownType = (ErasedType, Option<String>);
+
+/// The source class with a binary name. It takes the place of one of the library.
+pub(crate) type FindSource<'f> = &'f dyn Fn(&str) -> Option<Arc<ClassFileRecord>>;
 
 /// The class and its supertypes, each once and before its own supertypes, without
-/// `Object`. A class that extends one for which `is_source` holds is unsupported.
+/// `Object`.
 pub(super) fn supertypes(
     library: &Library,
     class: &Arc<ClassFileRecord>,
-    is_source: &dyn Fn(&str) -> bool,
+    find_source: FindSource<'_>,
 ) -> Result<Vec<Supertype>, LibraryError> {
     struct Visit {
         record: Arc<ClassFileRecord>,
@@ -44,6 +47,7 @@ pub(super) fn supertypes(
             Some(_) if visit.next == 0 => Kind::Class,
             _ => Kind::Interface,
         };
+        let is_jdk = visit.record.origin == Origin::Jdk;
         let Some(name) = direct_supertypes(&visit.record)
             .nth(visit.next)
             .map(str::to_owned)
@@ -55,16 +59,13 @@ pub(super) fn supertypes(
         if name == JAVA_LANG_OBJECT && kind == Kind::Class {
             continue;
         }
-        if is_source(&name) {
-            let class = &visit.record.name;
-            return Err(library.error_of(
-                class,
-                format!(
-                    "{class}: the source files declare its supertype {name}, which is unsupported"
-                ),
-            ));
-        }
-        let record = library.require_kind(&name, kind)?;
+        // The JDK extends no class of a program, also if one has the same name.
+        let source = if is_jdk { None } else { find_source(&name) };
+        let record = match source {
+            Some(record) => record,
+            None => library.require(&name)?,
+        };
+        library.check_kind(&record, kind)?;
         if finished.iter().any(|it| it.name == name) {
             continue;
         }
@@ -116,7 +117,7 @@ pub(super) fn supertypes(
 }
 
 /// The superclass and then the superinterfaces.
-fn direct_supertypes(record: &ClassFileRecord) -> impl Iterator<Item = &str> {
+pub(crate) fn direct_supertypes(record: &ClassFileRecord) -> impl Iterator<Item = &str> {
     let interfaces = record.interfaces.iter().map(String::as_str);
     record.superclass.as_deref().into_iter().chain(interfaces)
 }
@@ -129,10 +130,9 @@ impl Supertype {
         declares: impl Fn(&ClassFileRecord) -> bool,
     ) -> Vec<usize> {
         let mut reached = vec![false; types.len()];
-        reached[0] = true;
         let mut found = Vec::new();
         for (position, ty) in types.iter().enumerate() {
-            if !reached[position] {
+            if position != 0 && !reached[position] {
                 continue;
             }
             if declares(&ty.record) {
@@ -148,7 +148,7 @@ impl Supertype {
     /// arguments of the class are put in place of its type parameters. The result is
     /// `None` for a type parameter of an enclosing class. The type parameters `hiding` of
     /// a method hide those of the class.
-    fn substitute(&self, ty: &TypeUse, hiding: &[String]) -> Option<KnownType> {
+    pub(crate) fn substitute(&self, ty: &TypeUse, hiding: &[String]) -> Option<KnownType> {
         let declared = || (ty.erased.clone(), ty.parameterized.clone());
         let Some((variable, dims)) = &ty.variable else {
             return Some(declared());
@@ -172,6 +172,8 @@ impl Supertype {
 #[derive(Clone, Copy)]
 pub(crate) struct Member<'t> {
     pub(crate) owner: usize,
+    /// The position among the methods of that type.
+    pub(crate) position: usize,
     pub(crate) method: &'t MethodRecord,
 }
 
@@ -181,12 +183,17 @@ pub(crate) struct Member<'t> {
 pub(crate) fn methods<'t>(types: &'t [Supertype], name: &str) -> Vec<Member<'t>> {
     let mut members: Vec<Member<'t>> = Vec::new();
     for (owner, ty) in types.iter().enumerate() {
-        for method in ty.record.methods.iter().filter(|it| it.name == name) {
+        let methods = ty.record.methods.iter().enumerate();
+        for (position, method) in methods.filter(|(_, it)| it.name == name) {
             let is_inherited = owner == 0 || !ty.record.is_interface() || {
                 method.flags & (ACC_STATIC | ACC_PRIVATE) == 0
             };
             if is_inherited {
-                members.push(Member { owner, method });
+                members.push(Member {
+                    owner,
+                    position,
+                    method,
+                });
             }
         }
     }
@@ -249,6 +256,19 @@ type Replaces = fn(&[Supertype], &Member<'_>, &Member<'_>) -> bool;
 /// Whether `other` overrides or hides `member` in a subtype of its class.
 fn overrides(types: &[Supertype], other: &Member<'_>, member: &Member<'_>) -> bool {
     is_supertype(types, member.owner, other.owner)
+        && is_overridable(types, member.owner, member.method.flags, other.owner)
+}
+
+/// Whether a method in the class at `subclass` can override or hide one with `flags` of
+/// the class at `owner`, whatever classes are between them (JLS 25 §8.4.8.1).
+pub(crate) fn is_overridable(
+    types: &[Supertype],
+    owner: usize,
+    flags: u16,
+    subclass: usize,
+) -> bool {
+    let is_same_package = || types[owner].record.package() == types[subclass].record.package();
+    flags & ACC_PRIVATE == 0 && (flags & (ACC_PUBLIC | ACC_PROTECTED) != 0 || is_same_package())
 }
 
 /// Whether `other` is an inherited method of a class that implements the interface method
@@ -262,10 +282,13 @@ fn implements(types: &[Supertype], other: &Member<'_>, member: &Member<'_>) -> b
         && is_inherited(types, other.owner, flags)
 }
 
-/// Whether the class at the start of `types` inherits a member with `flags`, which are
-/// not `private`, from the class at `owner`. One with package access is inherited only
+/// Whether the class at the start of `types` has a member with `flags` that the class at
+/// `owner` declares. A `private` one is not inherited, and one with package access only
 /// from subclass to subclass within the package (JLS 25 §8.2).
 pub(crate) fn is_inherited(types: &[Supertype], owner: usize, flags: u16) -> bool {
+    if flags & ACC_PRIVATE != 0 {
+        return owner == 0;
+    }
     // The superclasses are in order, and interfaces have no member with package access.
     let subclasses = types[..owner].iter().map(|it| &it.record);
     let mut subclasses = subclasses.filter(|it| !it.is_interface());
@@ -273,7 +296,8 @@ pub(crate) fn is_inherited(types: &[Supertype], owner: usize, flags: u16) -> boo
     flags & (ACC_PUBLIC | ACC_PROTECTED) != 0 || subclasses.all(|it| it.package() == package)
 }
 
-fn is_supertype(types: &[Supertype], supertype: usize, of: usize) -> bool {
+/// Whether the type at `supertype` is a proper supertype of the one at `of`.
+pub(crate) fn is_supertype(types: &[Supertype], supertype: usize, of: usize) -> bool {
     let mut reached = vec![false; types.len()];
     reached[of] = true;
     // Parents come after their subtypes, so one pass reaches every supertype.

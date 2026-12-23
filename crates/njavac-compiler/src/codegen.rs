@@ -18,11 +18,11 @@ mod stack;
 
 use std::fmt;
 
-use crate::ast::{ClassMember, ClassType, Program};
+use crate::ast::{ClassMember, Program};
 use crate::classfile::{
     Attribute, ClassFile, ClassfileError, ConstantPool, ConstantValueEntry, Field, InnerClass,
 };
-use crate::diagnostic::{CompileResult, Diagnostic, UnitDiagnostic};
+use crate::diagnostic::{CompileResult, Diagnostic, TOO_MANY_LOCALS, UnitDiagnostic};
 use crate::sema::{Analysis, CompileConstant, PrimitiveConstant};
 use crate::span::Span;
 
@@ -50,7 +50,7 @@ impl fmt::Display for CodegenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MaxStackOverflow => write!(f, "operand stack depth exceeds 65535 words"),
-            Self::TooManyLocals => write!(f, "method requires too many local slots"),
+            Self::TooManyLocals => f.write_str(TOO_MANY_LOCALS),
             Self::Classfile(err) => err.fmt(f),
         }
     }
@@ -157,9 +157,7 @@ fn plan_class(
     let class_fields = analysis.class_fields(info);
     let mut fields = Vec::with_capacity(class_fields.len());
     for field in class_fields {
-        let access_flags = lowering::visibility_flags(field.visibility)
-            | lowering::static_flag(field.is_static)
-            | if field.is_final() { 0x0010 } else { 0 };
+        let access_flags = field.flags();
         let mut descriptor = String::new();
         field
             .ty
@@ -245,6 +243,9 @@ fn plan_class(
         "analysis method count does not match the class"
     );
 
+    for bridge in &info.bridges {
+        methods.push(lowering::gen_bridge(&mut lowering, source, bridge)?);
+    }
     if let Some(clinit_info) = &info.clinit
         && let Some(clinit) = lowering::gen_clinit(&mut lowering, source, clinit_info)?
     {
@@ -254,9 +255,12 @@ fn plan_class(
     let (cp, bootstrap_methods) = lowering.into_parts();
     let acc_super = 0x0020;
     let mut class_file = ClassFile::new(
-        lowering::visibility_flags(class.visibility()) | acc_super,
+        class.flags() | acc_super,
         analysis.classes().internal_name(info.id).to_owned(),
-        ClassType::Object.internal_name(analysis.classes()),
+        analysis
+            .classes()
+            .superclass(info.id)
+            .internal_name(analysis.classes()),
         fields,
         methods,
         analysis.source_file(class),
@@ -1501,8 +1505,10 @@ mod tests {
                 unit: 0,
                 span: Span::new(0, 90),
                 is_public: true,
+                is_final: false,
                 name: "OutOfOrder".into(),
                 name_span: Span::new(0, 10),
+                superclass: None,
                 line: 1,
                 members: vec![ClassMember::Method(MethodDecl {
                     span: Span::new(0, 80),
@@ -1863,7 +1869,7 @@ public class X {
             Type::cloneable_serializable(),
             Type::Class(ClassType::Source(
                 crate::ast::ClassTable::default()
-                    .declare("", "C", false)
+                    .declare("", "C", 0)
                     .unwrap(),
             )),
             Type::array(ArrayElement::Class(ClassType::String), NonZeroU8::MIN),

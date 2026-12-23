@@ -1,4 +1,4 @@
-//! Names, fields, and methods of the library.
+//! What the declarations in class files mean for a program.
 
 use std::num::NonZeroU8;
 
@@ -9,10 +9,10 @@ use crate::ast::{ArrayElement, ClassTable, ClassType, PrimitiveType, Type};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::java_string::JavaString;
 use crate::library::{
-    ACC_ABSTRACT, ACC_FINAL, ACC_NATIVE, ACC_PROTECTED, ACC_PUBLIC, ACC_SYNTHETIC, ClassFileRecord,
-    ConstantRecord, Element, ErasedType, FieldRecord, InnerClassRecord, JAVA_LANG_OBJECT,
-    JAVA_LANG_STRING, Library, LibraryClassId, LibraryError, Member, MethodRecord, Origin,
-    Primitive, Supertype, TypeUse, is_inherited, methods,
+    ACC_ABSTRACT, ACC_FINAL, ACC_NATIVE, ACC_PROTECTED, ACC_PUBLIC, ACC_SYNTHETIC, Access,
+    ClassFileRecord, ConstantRecord, Element, ErasedType, FieldRecord, InnerClassRecord,
+    JAVA_LANG_OBJECT, JAVA_LANG_STRING, Library, LibraryError, MethodRecord, Origin, Primitive,
+    Supertype, TypeUse, is_inherited,
 };
 use crate::span::Span;
 
@@ -61,18 +61,8 @@ pub fn object_difference(library: &Library) -> Result<Option<String>, LibraryErr
     Ok(unknown.map(|method| format!("{} is unknown", method.name)))
 }
 
-fn class_type(classes: &ClassTable<'_>, name: &str) -> Result<ClassType, LibraryError> {
-    Ok(match name {
-        JAVA_LANG_OBJECT => ClassType::Object,
-        JAVA_LANG_STRING => ClassType::String,
-        _ => match classes.find(name) {
-            Some(class) => ClassType::Source(class),
-            None => ClassType::Library(classes.library().require(name)?),
-        },
-    })
-}
-
-fn to_type(classes: &ClassTable<'_>, erased: &ErasedType) -> Result<Type, LibraryError> {
+/// The type that `erased` describes, also if code cannot use it.
+pub(super) fn to_type(classes: &ClassTable<'_>, erased: &ErasedType) -> Result<Type, LibraryError> {
     let element = match &erased.element {
         Element::Primitive(primitive) => ArrayElement::Primitive(match primitive {
             Primitive::Boolean => PrimitiveType::Boolean,
@@ -84,7 +74,7 @@ fn to_type(classes: &ClassTable<'_>, erased: &ErasedType) -> Result<Type, Librar
             Primitive::Float => PrimitiveType::Float,
             Primitive::Double => PrimitiveType::Double,
         }),
-        Element::Class(name) => ArrayElement::Class(class_type(classes, name)?),
+        Element::Class(name) => ArrayElement::Class(classes.class_type(name)?),
     };
     Ok(NonZeroU8::new(erased.dims)
         .map_or_else(|| element.into(), |dims| Type::array(element, dims)))
@@ -104,7 +94,8 @@ fn is_supported_element(classes: &ClassTable<'_>, ty: &TypeUse) -> Result<bool, 
         // The JDK can have a hidden class with the name of a source class.
         Some(class) => !library.is_jdk_package(classes.package(class))?,
         None => {
-            library.require(name)?.origin == Origin::ClassPath || library.is_accessible(name, "")?
+            library.require(name)?.origin == Origin::ClassPath
+                || library.is_accessible(name, Access::outside(""))?
         }
     })
 }
@@ -128,53 +119,6 @@ pub(crate) struct LibraryField {
     pub(crate) is_static: bool,
     pub(crate) is_final: bool,
     pub(crate) constant: Option<CompileConstant>,
-}
-
-/// Whether the class at the start of `types` has the member with `flags` that the class at
-/// `owner` declares, and code in the package `from` can use it (JLS 25 §6.6.1, §8.2).
-fn is_usable(types: &[Supertype], owner: usize, flags: u16, from: &str) -> bool {
-    types[owner].record.permits(flags, from) && is_inherited(types, owner, flags)
-}
-
-/// The fields `name` of the class `class` that code in the package `from` can use. A
-/// field of a class hides those of its supertypes, also if it is not usable (JLS 25
-/// §8.3). The supertypes are needed only if the class does not declare one itself.
-pub(super) fn usable_fields<'t>(
-    classes: &'t ClassTable<'_>,
-    class: LibraryClassId,
-    name: &str,
-    from: &str,
-) -> Result<Vec<&'t FieldRecord>, LibraryError> {
-    let record = classes.library().record(class);
-    let mut own = record.fields.iter().filter(|it| it.name == name).peekable();
-    if own.peek().is_some() {
-        return Ok(own.filter(|it| record.permits(it.flags, from)).collect());
-    }
-    let types = classes.supertypes(class)?;
-    let positions = Supertype::declaring(types, |it| it.fields.iter().any(|it| it.name == name));
-    let fields = positions.into_iter().flat_map(|position| {
-        let fields = types[position].record.fields.iter();
-        fields.filter(move |it| it.name == name && is_usable(types, position, it.flags, from))
-    });
-    Ok(fields.collect())
-}
-
-/// Find the field `name` of `owner`, whose class file is `class`, for code in the package
-/// `from`.
-pub(super) fn find_field(
-    classes: &ClassTable<'_>,
-    owner: ClassType,
-    class: LibraryClassId,
-    name: &str,
-    from: &str,
-    span: Span,
-) -> SemaResult<LibraryField> {
-    let found = usable_fields(classes, class, name, from)?;
-    match found[..] {
-        [field] => library_field(classes, owner, field, span),
-        [] => Err(Diagnostic::semantic(span, format!("cannot find symbol `{name}`")).into()),
-        _ => Err(Diagnostic::semantic(span, format!("reference to `{name}` is ambiguous")).into()),
-    }
 }
 
 /// The field `field` as a member of `owner`.
@@ -207,27 +151,50 @@ pub(super) fn library_field(
     })
 }
 
-/// The member classes `name` of the class `class` that code in the package `from`
-/// can use. One that the class declares hides those of its supertypes, also if it is not
-/// usable (JLS 25 §8.5), and the supertypes are needed only if there is none.
+/// The member classes `name` of `class` that code with `access` can use. One that the class
+/// declares hides those of its supertypes, also if it is not usable (JLS 25 §8.5), and the
+/// supertypes are needed only if there is none.
 pub(super) fn member_classes<'t>(
     classes: &'t ClassTable<'_>,
-    class: LibraryClassId,
+    class: ClassType,
     name: &str,
-    from: &str,
+    access: Access<'_>,
 ) -> Result<Vec<&'t InnerClassRecord>, LibraryError> {
-    let record = classes.library().record(class);
-    if let Some(own) = declared_class(record, name) {
-        let is_usable = record.permits(own.flags, from);
+    // A source class declares no member classes.
+    if let ClassType::Source(class) = class {
+        if !classes.has_superclass(class) {
+            return Ok(Vec::new());
+        }
+    } else if let Some(record) = classes.record(class)?
+        && let Some(own) = declared_class(record, name)
+    {
+        let is_usable = access.permits_class(record, &record.name, own.flags);
         return Ok(is_usable.then_some(own).into_iter().collect());
     }
-    let types = classes.supertypes(class)?;
+    Ok(member_classes_among(
+        classes.supertypes(class)?,
+        name,
+        access,
+    ))
+}
+
+/// The member classes `name` of the class at the start of `types` that code with `access`
+/// can use.
+pub(super) fn member_classes_among<'t>(
+    types: &'t [Supertype],
+    name: &str,
+    access: Access<'_>,
+) -> Vec<&'t InnerClassRecord> {
     let mut found: Vec<&InnerClassRecord> = Vec::new();
     for position in Supertype::declaring(types, |it| declared_class(it, name).is_some()) {
-        let member = declared_class(&types[position].record, name);
-        found.extend(member.filter(|it| is_usable(types, position, it.flags, from)));
+        let record = &types[position].record;
+        let member = declared_class(record, name);
+        found.extend(member.filter(|it| {
+            is_inherited(types, position, it.flags)
+                && access.permits_class(record, &record.name, it.flags)
+        }));
     }
-    Ok(found)
+    found
 }
 
 /// The member class `name` that a class declares. One that a compiler added does not count.
@@ -264,42 +231,10 @@ fn constant(ty: Type, value: &ConstantRecord) -> Option<CompileConstant> {
     ))
 }
 
-/// The methods named `name` of the class whose supertypes are `types` that code in the
-/// package `from` can use.
-pub(super) fn usable_methods<'t>(
-    types: &'t [Supertype],
-    name: &str,
-    from: &str,
-) -> impl Iterator<Item = Member<'t>> {
-    let members = methods(types, name).into_iter();
-    members.filter(move |it| is_usable(types, it.owner, it.method.flags, from))
-}
-
-/// The methods named `name` of the class for `argument_count` arguments that code in the
-/// package `from` can use (JLS 25 §15.12.2.1).
-pub(super) fn find_methods<'t>(
-    classes: &'t ClassTable<'_>,
-    class: LibraryClassId,
-    name: &str,
-    argument_count: usize,
-    from: &str,
-) -> Result<Vec<&'t MethodRecord>, LibraryError> {
-    let types = classes.supertypes(class)?;
-    let mut found = Vec::new();
-    for Member { owner, method } in usable_methods(types, name, from) {
-        if is_potentially_applicable(method, argument_count)
-            && !(types[owner].record.is_interface() && redeclares_object_method(classes, method)?)
-        {
-            found.push(method);
-        }
-    }
-    Ok(found)
-}
-
 /// Whether the interface method `method` has the parameters of a `public` method of
 /// `Object`. A class then has that one instead, or one that a superclass declares
 /// (JLS 25 §8.4.8), and each interface has such a method anyway (§9.2).
-fn redeclares_object_method(
+pub(super) fn redeclares_object_method(
     classes: &ClassTable<'_>,
     method: &MethodRecord,
 ) -> Result<bool, LibraryError> {
@@ -314,24 +249,9 @@ fn redeclares_object_method(
     Ok(false)
 }
 
-/// The constructors of the class for `argument_count` arguments that code in the package
-/// `from` can use.
-pub(super) fn find_constructors<'t>(
-    classes: &'t ClassTable<'_>,
-    class: LibraryClassId,
-    argument_count: usize,
-    from: &str,
-) -> Vec<&'t MethodRecord> {
-    let record = classes.library().record(class);
-    let constructors = record.methods.iter().filter(|it| {
-        it.name == CONSTRUCTOR_NAME
-            && record.permits(it.flags, from)
-            && is_potentially_applicable(it, argument_count)
-    });
-    constructors.collect()
-}
-
-fn is_potentially_applicable(method: &MethodRecord, argument_count: usize) -> bool {
+/// Whether a call with `argument_count` arguments can have a method or constructor as its
+/// target, whatever the types are (JLS 25 §15.12.2.1).
+pub(super) fn is_potentially_applicable(method: &MethodRecord, argument_count: usize) -> bool {
     let arity = method.signature.parameters.len();
     arity == argument_count || (method.is_variable_arity() && argument_count + 1 >= arity)
 }
@@ -379,11 +299,7 @@ pub(super) fn throws_checked(
     method: &MethodRecord,
 ) -> Result<bool, LibraryError> {
     for exception in &method.exceptions {
-        let ClassType::Library(class) = class_type(classes, exception)? else {
-            // A source class extends `Object` only, so it is no exception.
-            return Ok(true);
-        };
-        let supertypes = classes.supertypes(class)?;
+        let supertypes = classes.supertypes(classes.class_type(exception)?)?;
         let is_unchecked = supertypes.iter().any(|it| {
             matches!(
                 it.record.name.as_str(),

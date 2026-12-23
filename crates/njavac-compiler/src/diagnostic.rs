@@ -136,6 +136,9 @@ impl From<LibraryError> for SemaError {
     }
 }
 
+/// The message for a method whose locals exceed the slots that the JVM has.
+pub(crate) const TOO_MANY_LOCALS: &str = "method requires too many local slots";
+
 impl Diagnostic {
     pub(crate) fn in_unit(self, unit: usize) -> UnitDiagnostic {
         UnitDiagnostic {

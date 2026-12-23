@@ -4,7 +4,7 @@ These are current active compiler, diagnostic, and verification limitations acce
 
 ## Unbounded native recursion depth across compiler stages
 
-Affected scope and observable limit: recursive descent in `parser` (including `TypeLookahead` generic arguments and record patterns), `sema` (including reverse-ordered `static final` `ConstantValue` chains), `codegen`, and boxed AST drop (`ast`) relies on the host thread stack without an explicit nesting cap. Valid or invalid inputs nested thousands of levels deep (such as deeply nested `do ... while (false);`, long flat additive chains in runtime arithmetic, long reverse-ordered `static final` chains, or nested generic/record lookahead prefixes), and class files with such a chain of sealed types in a cast, can abort the compiler process with a Rust stack overflow instead of returning a structured `Diagnostic`. Because one command compiles its files as one program, the abort leaves no class file for any of them.
+Affected scope and observable limit: recursive descent in `parser` (including `TypeLookahead` generic arguments and record patterns), `sema` (including reverse-ordered `static final` `ConstantValue` chains), `codegen`, and boxed AST drop (`ast`) relies on the host thread stack without an explicit nesting cap. Valid or invalid inputs nested thousands of levels deep (such as deeply nested `do ... while (false);`, long flat additive chains in runtime arithmetic, long reverse-ordered `static final` chains, source classes that each extend a member class qualified by the next one, or nested generic/record lookahead prefixes), and class files with such a chain of sealed types in a cast, can abort the compiler process with a Rust stack overflow instead of returning a structured `Diagnostic`. Because one command compiles its files as one program, the abort leaves no class file for any of them.
 
 Evidence: static inspection across `crates/njavac-compiler/src/{ast.rs,parser/,sema/,codegen/}`, plus the smallest aborting sizes measured in the pinned Linux container with an 8 MiB main-thread stack (to about 1%):
 
@@ -161,7 +161,7 @@ Affected scope and observable limit: some refusals are correct but describe the 
 - Invalid casts between a primitive type and a class that does not box it, such as `(Long) 1` or `(Runnable) 1`, return `NJS1001` instead of `NJS0001` (Impact 1, Frequency 1).
 - `switch (null) { default: ... }` returns `NJS0001` although the reference compiler accepts it (Impact 2, Frequency 1).
 - ``cannot assign `String` to `String` `` names both types alike if one is a source class `String` of the unnamed package (Impact 1, Frequency 1).
-- Errors of `this(...)` name the class with its package, and those of `new` as the source does (Impact 1, Frequency 1).
+- Errors of `this(...)`, `super(...)`, and implicit constructor calls name the class with its package, and those of `new` as the source does (Impact 1, Frequency 1).
 
 Evidence: executed reproducers; `{:?}` formatting in `crates/njavac-compiler/src/parser.rs` and `crates/njavac-compiler/src/parser/`. Frequencies are estimates over compilations of supported programs, including failed ones.
 
@@ -324,19 +324,19 @@ Evidence: executed reproducers for the missing superclasses, and static traces f
 
 Mitigation: no wrong class file is written in any of these cases. Remove each item when it is decided like by the reference compiler.
 
-## Deferred cleanups in constructor analysis and lowering
+## Rare superclasses
 
-Affected scope and observable limit: the following structures in `crates/njavac-compiler/src/` cost maintenance effort and do not change the emitted classes:
-- `ConstructorCall::Super` stores the verifier locals after `super()`, although they follow from the entry frame of the constructor (Impact 2, Frequency 2).
-- The frame table parameter of `Emitter::finish` and `resolve_frames` is generic only for the unit tests (Impact 1, Frequency 2).
-- `StackValue::is_initialized` and `class_name_at` have one caller each (Impact 1, Frequency 2).
-- `relocate_initializer_locals` copies the frames before it checks the slot limit, so a class about to be refused allocates them first (Impact 1, Frequency 1).
-- The message for too many local slots is written in both `codegen.rs` and `sema/analyzer.rs` (Impact 1, Frequency 0).
-- In `tests/objects.rs`, the `volatile final` row and the rows on constructor selection and cycles are in tests whose names do not describe them (Impact 1, Frequency 1).
+Affected scope and observable limit: the following uses of `extends` differ from the reference compiler or the specification, or are slow:
+- A bridge method that calls a library method with declared exceptions has no `Exceptions` attribute, unlike with the reference compiler. Only reflection shows it (Impact 2, Frequency 1).
+- If the `extends` clauses of classes need imports from each other so that none can be resolved first, the program can return `NJS1001`, or `NJS0001` for a name that is not found or for a cycle that does not exist, also if the clauses have a consistent result. The reference compiler can give such classes other superclasses in another order of the source files (Impact 3, Frequency 1).
+- A cycle through the class that qualifies a superclass name is not found if a class file contains that name: `b.B` can extend `p.L` from a class file, which extends `q.Own.In`, although `q.Own` extends `b.B`. The same applies if only the import of another class whose clause is resolved later gives the class that qualifies the name (Impact 3, Frequency 1).
+- The time to resolve the superclasses grows with the cube of the number of classes if all of them import static members on demand from each other: 30 such classes compile in 0.03 s and 100 in 1 s (Impact 4, Frequency 1).
+- A public class with a superclass that is not public is refused if the signature of an inherited public method names a class that is not on the class path. The reference compiler crashes on this program (Impact 3, Frequency 1).
+- The time grows faster than the square of the depth of a hierarchy: 1,000 classes that each extend the previous one take 2.2 s, and 3,000 take more than 30 s (Impact 7, Frequency 1).
 
-Evidence: static review of the constructor paths. Frequencies are estimates over maintenance tasks on this code.
+Evidence: executed comparisons with the reference compiler, and timed release builds. Frequencies are estimates over supported compilations.
 
-Mitigation: none needed for correctness. Revisit when changing constructor analysis or lowering, no later than inheritance. Remove each item once it is simplified.
+Mitigation: hierarchies in practice are far below 100 classes deep. For the imports, the qualified name of the superclass helps. Remove the first item with `throws` clauses, the imports when the specification decides such programs, the cycle when the dependencies of class files include such qualifiers, the time when an undecided clause is not searched again in the same round, the missing class when a bridge uses the descriptor alone, and the last when supertypes are found without comparing all pairs of names.
 
 ## Deferred test and harness guards (Frequency 0 today)
 

@@ -212,7 +212,10 @@ fn array_type_and_conversion_negatives() {
         ("int x = Negative.missing;", "cannot find symbol `missing`"),
         ("int x = 0x1.fp3;", NO_MEMBER),
         ("int x = a.foo;", NO_MEMBER),
-        ("int x = (c ? a : la).length;", NO_MEMBER),
+        (
+            "int x = (c ? a : la).length;",
+            "cannot find symbol `length`",
+        ),
         ("int x = \"a\".x;", "cannot find symbol `x`"),
         ("int x = null.x;", NO_MEMBER),
         ("int x = n.length;", NO_MEMBER),

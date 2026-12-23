@@ -1,10 +1,10 @@
 //! The classes of the library that one compilation uses.
 
 use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use super::hierarchy::{Supertype, supertypes};
-use super::{ClassFileRecord, InnerClassRecord, Library, LibraryError};
+use super::{ClassFileRecord, FindSource, InnerClassRecord, Library, LibraryError, Supertype};
 use crate::fxhash::FxHashMap;
 
 /// A class of the library, valid in the [`UsedClasses`] that issued it. Stored as
@@ -112,19 +112,26 @@ impl<'l> UsedClasses<'l> {
         &self.get(id).record
     }
 
-    /// The class itself and then each of its supertypes once, without `Object`. A class
-    /// that extends one for which `is_source` holds is unsupported.
+    /// The class itself and then each of its supertypes once, without `Object`.
     pub(crate) fn supertypes(
         &self,
         id: LibraryClassId,
-        is_source: &dyn Fn(&str) -> bool,
+        find_source: FindSource<'_>,
     ) -> Result<&[Supertype], LibraryError> {
         let class = self.get(id);
         if let Some(known) = class.supertypes.get() {
             return Ok(known);
         }
-        let found = supertypes(self.library, &class.record, is_source)?;
+        let found = self.library.supertypes(&class.record, find_source)?;
         Ok(class.supertypes.get_or_init(|| found))
+    }
+
+    /// Forget the supertypes that were found, which hold records of source classes.
+    pub(crate) fn clear_supertypes(&mut self) {
+        let blocks = self.blocks.iter_mut().filter_map(OnceCell::get_mut);
+        for class in blocks.flatten().filter_map(OnceCell::get_mut) {
+            class.supertypes.take();
+        }
     }
 
     /// A class that a class file names, so that its absence is a failure.
@@ -134,18 +141,18 @@ impl<'l> UsedClasses<'l> {
     }
 
     /// The entries for the used classes that are nested and for those that enclose
-    /// them, each once and after its enclosing one.
+    /// them, each once, after its enclosing one, and in an order that depends only on
+    /// their names.
     pub(crate) fn nested_classes(&self) -> Vec<&InnerClassRecord> {
-        let mut found: Vec<&InnerClassRecord> = Vec::new();
+        // Each key has the names of the enclosing classes and then that of the class.
+        let mut found: BTreeMap<Vec<&str>, &InnerClassRecord> = BTreeMap::new();
         for index in 0..self.len.get() {
             let record = self.record(LibraryClassId(index.to_ne_bytes()));
-            let mut chain = Vec::new();
+            let mut chain: Vec<&InnerClassRecord> = Vec::new();
             let mut next = record.own_inner_class();
-            while let Some(entry) = next {
-                let is_known = |it: &&InnerClassRecord| it.class == entry.class;
-                if found.iter().any(is_known) || chain.iter().any(is_known) {
-                    break;
-                }
+            while let Some(entry) =
+                next.filter(|it| chain.iter().all(|known| known.class != it.class))
+            {
                 chain.push(entry);
                 let outer = entry.outer.as_ref();
                 next = outer.and_then(|outer| {
@@ -153,9 +160,16 @@ impl<'l> UsedClasses<'l> {
                     entries.find(|it| it.class == *outer)
                 });
             }
-            found.extend(chain.into_iter().rev());
+            chain.reverse();
+            let names: Vec<&str> = chain.iter().map(|it| it.class.as_str()).collect();
+            for (position, entry) in chain.into_iter().enumerate() {
+                found.entry(names[..=position].to_vec()).or_insert(entry);
+            }
         }
-        found
+        // Damaged class files can place one class in two others.
+        let mut known = HashSet::new();
+        let entries = found.into_values();
+        entries.filter(|it| known.insert(&it.class)).collect()
     }
 
     pub(crate) fn library(&self) -> &'l Library {

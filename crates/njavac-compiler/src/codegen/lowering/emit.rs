@@ -7,7 +7,7 @@ use crate::sema::{CompileConstant, Conversion, PrimitiveConstant, ResolvedInvoca
 
 use super::super::instruction::*;
 use super::super::ops::*;
-use super::{Gen, parameter_values, stack_value};
+use super::{Gen, parameter_values, stack_value, stack_value_or_void};
 
 impl<'m> Gen<'_, 'm> {
     // -------- emitters --------
@@ -211,7 +211,7 @@ impl<'m> Gen<'_, 'm> {
             SelectedField::Source { id, owner } => {
                 let field = self.analysis.field(id);
                 FieldReference {
-                    owner: ClassType::Source(owner),
+                    owner,
                     name: &field.name,
                     ty: field.ty,
                     is_static: field.is_static,
@@ -279,6 +279,32 @@ impl<'m> Gen<'_, 'm> {
         } else {
             pool.methodref(owner, member, descriptor)?
         })
+    }
+
+    /// Call a method whose object and arguments are on the stack.
+    pub(super) fn emit_method_call(
+        &mut self,
+        opcode: u8,
+        invocation: &ResolvedInvocation,
+    ) -> Result<(), CodegenError> {
+        let method = self.methodref(invocation)?;
+        let receiver = (opcode != INVOKESTATIC).then(|| StackValue::Class(invocation.owner()));
+        self.emitter.emit(Emission::invoke(
+            opcode,
+            method,
+            receiver,
+            parameter_values(invocation),
+            stack_value_or_void(invocation.return_type()),
+        ))?;
+        Ok(())
+    }
+
+    /// Cast the reference on top of the stack.
+    pub(super) fn emit_check_cast(&mut self, target: Type) -> Result<(), CodegenError> {
+        let index = self.class_index(target)?;
+        self.emitter
+            .emit(Emission::check_cast(index, stack_value(target)))?;
+        Ok(())
     }
 
     /// Call a constructor whose object and arguments are on the stack.

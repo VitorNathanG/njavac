@@ -15,9 +15,7 @@ use super::super::instruction::*;
 use super::super::ops::*;
 use super::super::stack::{StackTy, StackValue};
 use super::variable::VariableTarget;
-use super::{
-    ContinueTarget, ControlLabels, Gen, parameter_values, stack_value, stack_value_or_void,
-};
+use super::{ContinueTarget, ControlLabels, Gen, stack_value};
 
 impl<'a, 'm> Gen<'a, 'm> {
     /// Emit one statement. Each reachable statement starts with an empty operand
@@ -646,21 +644,16 @@ impl<'a, 'm> Gen<'a, 'm> {
                 opcode = INVOKESTATIC;
             }
             CallReceiver::This => self.emit_this()?,
+            CallReceiver::Super => {
+                self.emit_this()?;
+                opcode = INVOKESPECIAL;
+            }
             CallReceiver::Qualifier => self.gen_value(qualifier())?,
             CallReceiver::NewObject => panic!("constructor call in a method call expression"),
         }
         self.gen_arguments(call, args)?;
-        let method = self.methodref(invocation)?;
-        let receiver = (opcode != INVOKESTATIC).then(|| StackValue::Class(invocation.owner()));
         self.mark_line(self.exprs.line(expr));
-        self.emitter.emit(Emission::invoke(
-            opcode,
-            method,
-            receiver,
-            parameter_values(invocation),
-            stack_value_or_void(invocation.return_type()),
-        ))?;
-        Ok(())
+        self.emit_method_call(opcode, invocation)
     }
 
     pub(super) fn gen_arguments(
@@ -933,6 +926,7 @@ impl<'a, 'm> Gen<'a, 'm> {
             }
             ExprKind::Name(_) | ExprKind::Select { .. } => self.gen_variable_read(expr),
             ExprKind::This => self.emit_this(),
+            ExprKind::Super => panic!("`super` is only a qualifier"),
             ExprKind::NewObject(new_object) => self.gen_new_object(expr, &new_object.args),
             ExprKind::Call { target, args } => self.gen_call(expr, *target, args),
             ExprKind::Unary { op, expr: inner } => match op {
@@ -987,10 +981,7 @@ impl<'a, 'm> Gen<'a, 'm> {
     fn gen_reference_cast(&mut self, expr: ExprId, inner: ExprId) -> Result<(), CodegenError> {
         self.gen_value(inner)?;
         if self.analysis.is_checked_cast(expr) {
-            let target = self.analysis.expr_type(expr);
-            let index = self.class_index(target)?;
-            self.emitter
-                .emit(Emission::check_cast(index, stack_value(target)))?;
+            self.emit_check_cast(self.analysis.expr_type(expr))?;
         }
         Ok(())
     }

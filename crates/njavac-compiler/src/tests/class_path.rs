@@ -380,18 +380,12 @@ fn a_missing_superclass_matters_only_where_it_is_needed() {
         let expected = (None, "p/Base: the class is missing".to_owned());
         assert_eq!(library_failure(&library, &source), expected);
     }
-    // The class file must not be combined with a superclass from the source.
+    // The source can have the superclass.
     let sources = [
         "class X { void f(p.A a) { a.m(); } }",
         "package p; public class Base {}",
     ];
-    match compile(&library, &sources) {
-        Err(CompileError::Library(error)) => {
-            assert_eq!(error.path, Some(root.0.join("d/p/A.class")));
-            assert!(error.reason.contains("p/Base"), "{error}");
-        }
-        other => panic!("{other:?}"),
-    }
+    assert!(compile(&library, &sources).is_ok());
 }
 
 #[test]
@@ -432,23 +426,24 @@ fn a_library_type_can_be_a_source_class() {
 }
 
 #[test]
-fn a_class_file_that_extends_a_source_class_is_not_taken_for_an_unrelated_one() {
+fn a_class_file_can_extend_a_source_class() {
     let root = Root::with(&[ClassSpec::new(PUBLIC, "p/Leaf")
         .extends("p/Base")
         .method(PUBLIC, "<init>", "()V")]);
     let library = root.library(&["d"]);
-    let base = "package p; public class Base {}";
-    for (dims, argument) in [("", "new p.Leaf()"), ("[]", "new p.Leaf[0]")] {
-        let source = format!(
-            "class X {{ void m(p.Base{dims} b) {{}} void m(Object o) {{}} void f() {{ m({argument}); }} }}"
-        );
-        match compile(&library, &[&source, base]) {
-            Err(CompileError::Library(error)) => {
-                assert!(error.reason.contains("p/Base"), "{error}");
-            }
-            other => panic!("{source}: {other:?}"),
-        }
-    }
+    let base = "package p; public class Base { public int x; public void n() {} }";
+    let source = "class X { void m(p.Base b) {} void m(Object o) {} \
+                  void m(p.Base[] b) {} void f(p.Leaf l) { m(l); m(new p.Leaf[l.x]); l.n(); } }";
+    let units = compile(&library, &[source, base]).unwrap();
+    assert_eq!(
+        references_of(&decode_full_class(&units[0].classes[0].bytes)),
+        [
+            "virtual X.m:(Lp/Base;)V",
+            "getfield p/Leaf.x:I",
+            "virtual X.m:([Lp/Base;)V",
+            "virtual p/Leaf.n:()V",
+        ]
+    );
 }
 
 #[test]

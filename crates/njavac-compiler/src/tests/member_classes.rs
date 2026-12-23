@@ -252,7 +252,7 @@ fn expressions_use_member_classes() {
             ),
             (
                 SemanticError,
-                "cannot find symbol `S`",
+                "field `S` has private access in `p.A`",
                 &[
                     "class C { Object f() { return p.A.¦S; } }",
                     "class C { int f(p.A a) { return a.¦S.k; } }",

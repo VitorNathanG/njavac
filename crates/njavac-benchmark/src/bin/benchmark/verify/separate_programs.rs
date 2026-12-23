@@ -7,7 +7,7 @@ use crate::correctness::OwnedTempRoot;
 
 /// Files that only the reference compiler can compile. `p.Leaf` extends a class of another
 /// package, which extends one of its own.
-const HIERARCHY: [(&str, &str); 6] = [
+const HIERARCHY: [(&str, &str); 7] = [
     (
         "p/Base.java",
         r#"package p;
@@ -76,10 +76,42 @@ abstract class Holder {
 }
 "#,
     ),
+    (
+        "q/Floor.java",
+        r#"package q;
+public abstract class Floor<T> extends r.Ground {
+    protected Floor(int height) { super(height * 2); }
+    public r.Ground top() { return this; }
+    protected abstract Object label(T value);
+    public String show(T value) { return label(value) + " at " + height + name(); }
+    protected static class Part { public int size = 6; public Part() {} }
+    public static class Text extends Floor<String> {
+        public Text(int height) { super(height); }
+        protected Object label(String value) { return "text " + value; }
+        public String text(String value) { return show(value); }
+    }
+}
+"#,
+    ),
 ];
 
+/// A class whose subclass is a class file while the class itself is in the source.
+const GROUND: (&str, &str) = (
+    "r/Ground.java",
+    r#"package r;
+public class Ground {
+    protected static final int LOW = 3;
+    protected int height;
+    protected Ground(int height) { this.height = height; }
+    public Ground top() { return null; }
+    protected String name() { return " ground " + near(); }
+    int near() { return 1; }
+}
+"#,
+);
+
 /// Files that both compilers compile.
-const PLAIN: [(&str, &str); 3] = [
+const PLAIN: [(&str, &str); 5] = [
     (
         "r/Counter.java",
         r#"package r;
@@ -102,10 +134,21 @@ public class Counter {
         "package p; public class Math { public static int max(int a, int b) { return -1; } }\n",
     ),
     ("Root.java", "class Root { static char letter = 'r'; }\n"),
+    (
+        "r/Tally.java",
+        r#"package r;
+public class Tally extends Counter {
+    protected int extra = 2;
+    protected Tally(int value) { super(value * 2); }
+    public Tally add(int by) { super.add(by + extra); return this; }
+}
+"#,
+    ),
+    GROUND,
 ];
 
 /// Files that use the others.
-const USERS: [(&str, &str); 3] = [
+const USERS: [(&str, &str); 5] = [
     (
         "Main.java",
         r#"import static r.Counter.half;
@@ -127,7 +170,7 @@ class Main {
         System.out.println(base.m(1) + " " + Leaf.s(1) + " " + Base.s(1) + " " + Base.take(null));
         Object hidden = leaf.hidden;
         System.out.println(hidden + " " + leaf.NAME + " " + kind(4) + kind(5) + kind(6));
-        System.out.println(java.lang.Math.max(1, 2) + " " + p.Inside.all() + " " + r.Near.own());
+        System.out.println(java.lang.Math.max(1, 2) + " " + p.Inside.all() + " " + r.Near.own() + r.Roof.all() + q.Score.all());
         Nested.Item item = new Item().grow();
         Shape shape = leaf;
         Side side = Base.side();
@@ -152,6 +195,42 @@ public class Inside {
         return base.near + " " + base.kept + " " + new q.Middle().kept + " " + base.hidden.x
             + " " + Base.s(1) + " " + Leaf.s(1) + " " + kind(5) + kind(6) + " " + Math.max(1, 2)
             + " " + Nested.Near.K + new Nested.Near().own + new Holder.Item().size;
+    }
+}
+"#,
+    ),
+    (
+        "r/Roof.java",
+        r#"package r;
+public class Roof extends q.Floor.Text {
+    int own = height + LOW;
+    Part part = new Part();
+    public Roof(int height) { super(height + 1); }
+    public Roof top() { height++; return this; }
+    protected String label(String value) { return super.label(value) + "!"; }
+    protected String name() { return " roof" + super.name(); }
+    int near() { return own; }
+    public static String all() {
+        Roof roof = new Roof(4);
+        Ground ground = roof;
+        q.Floor.Text floor = roof;
+        int kind = 0;
+        switch (roof.own) { case LOW + 10: kind = 5; }
+        boolean isTop = ground.top() == floor.top();
+        return roof.text("a") + ground.name() + isTop + (ground instanceof Roof) + kind + roof.part.size;
+    }
+}
+"#,
+    ),
+    (
+        "q/Score.java",
+        r#"package q;
+public class Score extends r.Tally {
+    public Score() { super(3); extra = 5; }
+    public Score add(int by) { super.add(by); return this; }
+    public static String all() {
+        r.Counter counter = new Score();
+        return " " + counter.add(1).value + new Score().add(2).extra;
     }
 }
 "#,
@@ -233,10 +312,11 @@ pub(super) fn verify_separate_programs(java: &str, njavac: &str) -> Result<(), S
             options,
             &["-d", "reference-users"],
             &paths(&USERS),
+            &[GROUND.0],
         ],
     )?;
     let users = &["-cp", class_path, "-d", "candidate-users"];
-    run(root, njavac, &[users, &paths(&USERS)])?;
+    run(root, njavac, &[users, &paths(&USERS), &[GROUND.0]])?;
 
     let execute = |class_path| {
         let options = &["-Xverify:all", "-cp", class_path, "Main"];

@@ -181,6 +181,7 @@ mod tests {
     mod casts;
     mod class_path;
     mod classes;
+    mod inheritance;
     mod library_reader;
     mod library_rules;
     mod lines;
@@ -730,6 +731,7 @@ mod tests {
         pool: classfile::DecodedPool,
         access_flags: u16,
         this_class: String,
+        super_class: String,
         fields: Vec<DecodedField>,
         methods: Vec<DecodedMethod>,
         source_file: Option<String>,
@@ -753,7 +755,7 @@ mod tests {
         let pool = classfile::DecodedPool::parse(&mut c);
         let access_flags = c.u16();
         let this_class = pool.class_name(c.u16()).to_string();
-        let _super_class = c.u16();
+        let super_class = pool.class_name(c.u16()).to_string();
         let interfaces_count = usize::from(c.u16());
         let _ = c.take(interfaces_count * 2);
 
@@ -869,6 +871,7 @@ mod tests {
             pool,
             access_flags,
             this_class,
+            super_class,
             fields,
             methods,
             source_file,
@@ -1458,7 +1461,7 @@ mod tests {
     fn blocks_scoping_and_final_syntax_boundaries_return_expected_codes() {
         for whole in [
             "public class final { public static void main(String[] args) {} }",
-            "public final class Negative { public static void main(String[] args) {} }",
+            "final public final class Negative { public static void main(String[] args) {} }",
             "public class Negative { public static void main(final final String[] args) {} }",
         ] {
             assert_code(whole, DiagnosticCode::ParseError);

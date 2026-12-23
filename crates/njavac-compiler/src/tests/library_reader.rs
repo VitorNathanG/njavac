@@ -2,7 +2,7 @@ use std::sync::Barrier;
 
 use super::{Recorder, compile, source_error};
 use crate::diagnostic::{CompileError, DiagnosticCode};
-use crate::library::{ConstantRecord, Library, LibraryError};
+use crate::library::{Access, ConstantRecord, Library, LibraryError};
 use crate::test_library::{
     ABSTRACT, ClassSpec, FINAL, INTERFACE, ImageFile, PRIVATE, PROTECTED, PUBLIC, Resource, STATIC,
     SYNTHETIC, Tables, Value, failing, library_of, library_of_file, library_of_image, resources,
@@ -913,7 +913,11 @@ fn access_follows_exports_and_flags() {
         ("java/lang/Closed$Public", true),
         ("java/lang/Open$1Local", false),
     ] {
-        assert_eq!(library.is_accessible(class, ""), Ok(expected), "{class}");
+        assert_eq!(
+            library.is_accessible(class, Access::outside("")),
+            Ok(expected),
+            "{class}"
+        );
     }
     assert_eq!(library.has_implicit_import("Open"), Ok(true));
     for name in ["Closed", "Open$Public", "Absent"] {
@@ -936,7 +940,11 @@ fn a_class_is_found_in_the_module_of_its_package() {
             library.is_visible_jdk_package(found.package()),
             Ok(is_visible)
         );
-        assert_eq!(library.is_accessible(class, ""), Ok(is_visible), "{class}");
+        assert_eq!(
+            library.is_accessible(class, Access::outside("")),
+            Ok(is_visible),
+            "{class}"
+        );
     }
     // Only packages are below the first two.
     for package in ["java", "logging", "java/none", "none", ""] {

@@ -239,7 +239,7 @@ impl Parser {
         Ok(expr)
     }
 
-    // named_primary -> 'this' | name [args]
+    // named_primary -> 'this' | 'super' | name [args], where '.' follows 'super'
     // Kept apart from `primary` so other operands do not pay for its frame.
     #[inline(never)]
     fn named_primary(&mut self, name: Name, line: u32) -> CompileResult<ExprId> {
@@ -247,10 +247,7 @@ impl Parser {
             return Ok(self.expr(ExprKind::This, line));
         }
         if name.text == "super" && matches!(self.peek(), TokenKind::Dot) {
-            return Err(Diagnostic::unsupported_syntax(
-                name.span,
-                "member access through `super` is unsupported",
-            ));
+            return Ok(self.expr(ExprKind::Super, line));
         }
         if is_disallowed_ident(&name.text) {
             return Err(Diagnostic::parse(

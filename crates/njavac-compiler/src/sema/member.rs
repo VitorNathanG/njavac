@@ -1,0 +1,295 @@
+//! The fields and methods that classes have, declared or inherited (JLS 25 §8.2).
+
+use super::library_member::{is_potentially_applicable, redeclares_object_method};
+use super::{ClassMembers, FieldId, FieldInfo, MethodHeader};
+use crate::ast::{ClassId, ClassTable, ClassType, Name};
+use crate::diagnostic::{Diagnostic, SemaResult};
+use crate::library::{
+    ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, ClassFileRecord, FieldRecord, LibraryError,
+    MethodRecord, Origin, Supertype, is_inherited, methods,
+};
+
+/// The classes of a program and the members that the source declares.
+#[derive(Clone, Copy)]
+pub(super) struct Members<'a> {
+    pub(super) classes: &'a ClassTable<'a>,
+    pub(super) declared: &'a [ClassMembers<'a>],
+    /// The fields of all source classes.
+    pub(super) fields: &'a [FieldInfo],
+}
+
+/// The declaration of a field.
+#[derive(Clone, Copy)]
+pub(super) enum FoundField<'a> {
+    Source(FieldId),
+    Library(&'a FieldRecord),
+}
+
+impl FoundField<'_> {
+    /// Each class file has one record.
+    pub(super) fn is_same(self, other: Self) -> bool {
+        match (self, other) {
+            (FoundField::Source(id), FoundField::Source(other)) => id == other,
+            (FoundField::Library(record), FoundField::Library(other)) => {
+                std::ptr::eq(record, other)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The declaration of a method or constructor.
+#[derive(Clone, Copy)]
+pub(super) enum FoundMethod<'a> {
+    Source(&'a MethodHeader),
+    Library(&'a MethodRecord),
+}
+
+impl FoundMethod<'_> {
+    pub(super) fn is_static(self) -> bool {
+        self.flags() & ACC_STATIC != 0
+    }
+
+    fn flags(self) -> u16 {
+        match self {
+            FoundMethod::Source(header) => header.flags(),
+            FoundMethod::Library(record) => record.flags,
+        }
+    }
+
+    fn accepts(self, argument_count: usize) -> bool {
+        match self {
+            FoundMethod::Source(header) => header.params.len() == argument_count,
+            FoundMethod::Library(record) => is_potentially_applicable(record, argument_count),
+        }
+    }
+}
+
+/// The members with one name that a class has and that some code can use.
+pub(super) struct Found<T> {
+    pub(super) usable: Vec<T>,
+    /// If there is none, a member that the code cannot use.
+    pub(super) denied: Option<Denied>,
+}
+
+impl<T> Found<T> {
+    pub(super) fn nothing() -> Self {
+        Self {
+            usable: Vec::new(),
+            denied: None,
+        }
+    }
+
+    /// Add a member that `class` declares.
+    pub(super) fn add(
+        &mut self,
+        class: &ClassFileRecord,
+        flags: u16,
+        member: T,
+        access: Access<'_>,
+    ) {
+        if access.permits(class, flags) {
+            self.usable.push(member);
+            self.denied = None;
+        } else if self.usable.is_empty() {
+            self.denied.get_or_insert_with(|| Denied {
+                access: access_name(flags),
+                class: class.name.replace('/', "."),
+            });
+        }
+    }
+}
+
+/// The access of a member that keeps code from using it, and the class that declares it.
+pub(super) struct Denied {
+    pub(super) access: &'static str,
+    pub(super) class: String,
+}
+
+fn access_name(flags: u16) -> &'static str {
+    if flags & ACC_PRIVATE != 0 {
+        "private"
+    } else if flags & ACC_PROTECTED != 0 {
+        "protected"
+    } else {
+        "package"
+    }
+}
+
+/// The positions of the types that declare the fields `name` of the class at the start of
+/// `types`, and those of the fields in them. A field of a class hides those of its
+/// supertypes, also if it is not usable (JLS 25 §8.3).
+fn recorded_fields(types: &[Supertype], name: &str) -> impl Iterator<Item = (usize, usize)> {
+    let owners = Supertype::declaring(types, |it| it.fields.iter().any(|it| it.name == name));
+    owners.into_iter().flat_map(move |owner| {
+        let fields = types[owner].record.fields.iter().enumerate();
+        let fields = fields.filter(move |(_, it)| it.name == name);
+        fields.map(move |(position, _)| (owner, position))
+    })
+}
+
+/// Whether a class with member classes has a field `name` that code with `access` can use.
+/// A source class that extends `Object` has no member classes.
+pub(super) fn has_recorded_field(
+    classes: &ClassTable<'_>,
+    class: ClassType,
+    name: &str,
+    access: Access<'_>,
+) -> Result<bool, LibraryError> {
+    let types = match class {
+        ClassType::Source(class) if !classes.has_superclass(class) => return Ok(false),
+        _ => classes.supertypes(class)?,
+    };
+    Ok(recorded_fields(types, name).any(|(owner, position)| {
+        let class = &types[owner].record;
+        let flags = class.fields[position].flags;
+        is_inherited(types, owner, flags) && access.permits(class, flags)
+    }))
+}
+
+impl<'a> Members<'a> {
+    pub(super) fn of(self, class: ClassId) -> &'a ClassMembers<'a> {
+        &self.declared[class.index()]
+    }
+
+    /// The source class that `record` describes, or nothing for one of the library.
+    fn source_class(self, record: &ClassFileRecord) -> Option<ClassId> {
+        let is_source = record.origin == Origin::Source;
+        is_source.then(|| {
+            self.classes
+                .find(&record.name)
+                .expect("the class is declared")
+        })
+    }
+
+    /// The fields `name` of `class` that code with `access` can use. The supertypes are
+    /// needed only if the class does not declare one itself.
+    pub(super) fn find_fields(
+        self,
+        class: ClassType,
+        name: &str,
+        access: Access<'_>,
+    ) -> Result<Found<FoundField<'a>>, LibraryError> {
+        let mut found = Found::nothing();
+        let own_field = match class {
+            ClassType::Source(id) => {
+                let own_field = self.of(id).field_by_name.get(name).copied();
+                if own_field.is_none() && !self.classes.has_superclass(id) {
+                    return Ok(found);
+                }
+                own_field
+            }
+            _ => None,
+        };
+        let Some(record) = self.classes.record(class)? else {
+            return Ok(found);
+        };
+        if let Some(field) = own_field {
+            let flags = self.fields[field.index()].flags();
+            found.add(record, flags, FoundField::Source(field), access);
+            return Ok(found);
+        } else if record.fields.iter().any(|it| it.name == name) {
+            for field in record.fields.iter().filter(|it| it.name == name) {
+                found.add(record, field.flags, FoundField::Library(field), access);
+            }
+            return Ok(found);
+        }
+        let types = self.classes.supertypes(class)?;
+        for (owner, position) in recorded_fields(types, name) {
+            let class = &types[owner].record;
+            let record = &class.fields[position];
+            let field = match self.source_class(class) {
+                Some(class) => FoundField::Source(self.of(class).field_at(position)),
+                None => FoundField::Library(record),
+            };
+            if is_inherited(types, owner, record.flags) {
+                found.add(class, record.flags, field, access);
+            }
+        }
+        Ok(found)
+    }
+
+    /// The field `name` of `class` that code with `access` can use.
+    pub(super) fn find_field(
+        self,
+        class: ClassType,
+        name: &Name,
+        access: Access<'_>,
+    ) -> SemaResult<Option<FoundField<'a>>> {
+        let found = self.find_fields(class, &name.text, access)?;
+        let message = match (&found.usable[..], found.denied) {
+            (&[field], _) => return Ok(Some(field)),
+            ([], None) => return Ok(None),
+            ([], Some(Denied { access, class })) => {
+                format!("field `{}` has {access} access in `{class}`", name.text)
+            }
+            _ => format!("reference to `{}` is ambiguous", name.text),
+        };
+        Err(Diagnostic::semantic(name.span, message).into())
+    }
+
+    /// The methods `name` of `class` for `argument_count` arguments, or for any number,
+    /// that code with `access` can use (JLS 25 §15.12.2.1).
+    pub(super) fn find_methods(
+        self,
+        class: ClassType,
+        name: &str,
+        argument_count: Option<usize>,
+        access: Access<'_>,
+    ) -> Result<Found<FoundMethod<'a>>, LibraryError> {
+        let accepts =
+            |method: FoundMethod<'_>| argument_count.is_none_or(|count| method.accepts(count));
+        let mut found = Found::nothing();
+        if let ClassType::Source(id) = class
+            && !self.classes.has_superclass(id)
+            && let Some(record) = self.classes.record(class)?
+        {
+            let members = self.of(id);
+            for method in members.methods_by_name.get(name).into_iter().flatten() {
+                let method = FoundMethod::Source(&members.method_headers[method.index()]);
+                if accepts(method) {
+                    found.add(record, method.flags(), method, access);
+                }
+            }
+            return Ok(found);
+        }
+        let types = self.classes.supertypes(class)?;
+        let members = methods(types, name);
+        found.usable.reserve_exact(members.len());
+        for member in members {
+            let class = &types[member.owner].record;
+            let flags = member.method.flags;
+            let method = match self.source_class(class) {
+                Some(class) => FoundMethod::Source(&self.of(class).method_headers[member.position]),
+                None => FoundMethod::Library(member.method),
+            };
+            if accepts(method)
+                && is_inherited(types, member.owner, flags)
+                && !(class.is_interface() && redeclares_object_method(self.classes, member.method)?)
+            {
+                found.add(class, flags, method, access);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Whether `class` has a static field or method `name` that code with `access` can use.
+    pub(super) fn has_static_member(
+        self,
+        class: ClassType,
+        name: &str,
+        access: Access<'_>,
+    ) -> Result<bool, LibraryError> {
+        let fields = self.find_fields(class, name, access)?;
+        let methods = self.find_methods(class, name, None, access)?;
+        Ok(fields.usable.into_iter().any(|it| self.is_static(it))
+            || methods.usable.into_iter().any(FoundMethod::is_static))
+    }
+
+    pub(super) fn is_static(self, field: FoundField<'_>) -> bool {
+        match field {
+            FoundField::Source(id) => self.fields[id.index()].is_static,
+            FoundField::Library(record) => record.is_static(),
+        }
+    }
+}

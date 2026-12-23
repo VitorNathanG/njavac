@@ -79,15 +79,18 @@ fn is_class_assignable(class: ClassType, expected: ClassType, classes: &ClassTab
     if class == expected || expected == ClassType::Object {
         return true;
     }
-    let ClassType::Library(expected) = expected else {
+    // `String` is final, and its record need not be read.
+    if class == ClassType::String && matches!(expected, ClassType::Source(_)) {
         return false;
-    };
-    let expected = classes.library().record(expected);
-    let is_subclass = |class| {
+    }
+    let is_interface = matches!(expected, ClassType::Library(expected)
+        if classes.library().record(expected).is_interface());
+    let is_subclass = || {
+        let expected = expected.internal_name(classes);
         let types = classes.supertypes(class);
-        types.is_ok_and(|types| types.iter().any(|it| it.record.name == expected.name))
+        types.is_ok_and(|types| types.iter().any(|it| it.record.name == expected))
     };
-    expected.is_interface() || matches!(class, ClassType::Library(class) if is_subclass(class))
+    is_interface || is_subclass()
 }
 
 /// Whether the verifier widens every array to `class`.
@@ -149,18 +152,12 @@ impl StackValue {
         matches!(self, StackValue::Class(_) | StackValue::Array(_))
     }
 
-    /// Whether this is neither an uninitialized `this` nor an object whose
-    /// constructor has not run.
-    pub(super) fn is_initialized(&self) -> bool {
-        !matches!(
-            self,
-            StackValue::UninitializedThis | StackValue::Uninitialized { .. }
-        )
-    }
-
     /// Whether a field, parameter, or result can declare this value's type.
     pub(super) fn is_declarable(&self) -> bool {
-        self.is_initialized() && *self != StackValue::Null
+        !matches!(
+            self,
+            StackValue::Null | StackValue::UninitializedThis | StackValue::Uninitialized { .. }
+        )
     }
 
     /// JVMS operand-stack assignability: exact equality, `Null` to any reference, and
@@ -195,7 +192,7 @@ mod tests {
     #[test]
     fn array_values_keep_the_verifier_name_of_their_type() {
         let mut classes = ClassTable::default();
-        let source = ClassType::Source(classes.declare("", "C", false).unwrap());
+        let source = ClassType::Source(classes.declare("", "C", 0).unwrap());
         for class in [
             source,
             ClassType::Object,
@@ -233,7 +230,7 @@ mod tests {
         let objects = array(ClassType::Object, 1);
         let strings = array(ClassType::String, 1);
         let mut classes = ClassTable::default();
-        let source_class = ClassType::Source(classes.declare("", "C", false).unwrap());
+        let source_class = ClassType::Source(classes.declare("", "C", 0).unwrap());
         let source = StackValue::Class(source_class);
         let sources = array(source_class, 1);
         let created = |site| StackValue::Uninitialized {

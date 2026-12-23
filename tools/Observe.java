@@ -807,10 +807,19 @@ public final class Observe {
         StringBuilder detail = new StringBuilder(t.getClass().getName());
         String message = t.getMessage();
         if (message != null && !message.isEmpty()) {
-            detail.append(": ").append(message);
+            detail.append(": ").append(withoutLoaderHash(message));
         }
         appendObservedFrames(detail, t);
         return detail.toString();
+    }
+
+    /**
+     * A {@link ClassCastException} names the loader of a class with its identity hash, which
+     * varies between runs.
+     */
+    private static String withoutLoaderHash(String message) {
+        String loader = "loader '" + OBSERVED_LOADER_NAME + "'";
+        return message.replaceAll(loader + " @[0-9a-f]+", loader);
     }
 
     /**

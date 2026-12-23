@@ -7,17 +7,13 @@ use super::primitive_widens_to;
 use crate::ast::{ArrayElement, ClassTable, ClassType, Type};
 use crate::fxhash::FxHashMap;
 use crate::library::{
-    ACC_FINAL, CLONEABLE, ClassFileRecord, JAVA_LANG_STRING, LibraryClassId, LibraryError,
+    ACC_FINAL, Access, CLONEABLE, ClassFileRecord, LibraryClassId, LibraryError, Origin,
     SERIALIZABLE,
 };
 
 type Answer = Result<bool, LibraryError>;
 
-fn has_library_supertype(
-    classes: &ClassTable<'_>,
-    class: LibraryClassId,
-    supertype: &str,
-) -> Answer {
+fn has_supertype(classes: &ClassTable<'_>, class: ClassType, supertype: &str) -> Answer {
     let supertypes = classes.supertypes(class)?;
     Ok(supertypes.iter().any(|it| it.record.name == supertype))
 }
@@ -27,33 +23,35 @@ fn is_class_subtype(classes: &ClassTable<'_>, sub: ClassType, sup: ClassType) ->
         return Ok(true);
     }
     match (sub, sup) {
-        (_, ClassType::Library(sup)) => {
-            let sup = classes.library().record(sup).name.as_str();
-            match sub {
-                ClassType::Library(sub) => has_library_supertype(classes, sub, sup),
-                ClassType::String => {
-                    let string = classes.library().require(JAVA_LANG_STRING)?;
-                    has_library_supertype(classes, string, sup)
-                }
-                ClassType::Serializable => Ok(sup == SERIALIZABLE),
-                ClassType::CloneableSerializable => Ok(sup == SERIALIZABLE || sup == CLONEABLE),
-                ClassType::Object | ClassType::Source(_) => Ok(false),
-            }
-        }
-        (ClassType::Library(sub), ClassType::Source(_)) => {
-            // This fails if a source class is among the supertypes.
-            classes.supertypes(sub)?;
+        // `String` is final.
+        (ClassType::Object, _) | (_, ClassType::Object | ClassType::String) => Ok(false),
+        (ClassType::Source(sub), _) if !classes.has_superclass(sub) => Ok(false),
+        // The JDK extends no class of a program.
+        (ClassType::String, ClassType::Source(_)) => Ok(false),
+        (ClassType::Library(sub), ClassType::Source(_))
+            if classes.library().record(sub).origin == Origin::Jdk =>
+        {
             Ok(false)
         }
-        (ClassType::Library(sub), ClassType::Serializable) => {
-            has_library_supertype(classes, sub, SERIALIZABLE)
-        }
-        (ClassType::Library(sub), ClassType::CloneableSerializable) => {
-            Ok(has_library_supertype(classes, sub, SERIALIZABLE)?
-                && has_library_supertype(classes, sub, CLONEABLE)?)
-        }
         (ClassType::String | ClassType::CloneableSerializable, ClassType::Serializable) => Ok(true),
-        _ => Ok(false),
+        (
+            ClassType::Serializable | ClassType::CloneableSerializable,
+            ClassType::Library(_) | ClassType::Source(_),
+        ) => {
+            let sup = sup.internal_name(classes);
+            Ok(sup == SERIALIZABLE || sub == ClassType::CloneableSerializable && sup == CLONEABLE)
+        }
+        (ClassType::String | ClassType::Serializable, ClassType::CloneableSerializable) => {
+            Ok(false)
+        }
+        (_, ClassType::Library(_) | ClassType::Source(_)) => {
+            has_supertype(classes, sub, sup.internal_name(classes))
+        }
+        (_, ClassType::Serializable) => has_supertype(classes, sub, SERIALIZABLE),
+        (_, ClassType::CloneableSerializable) => {
+            Ok(has_supertype(classes, sub, SERIALIZABLE)?
+                && has_supertype(classes, sub, CLONEABLE)?)
+        }
     }
 }
 
@@ -143,10 +141,8 @@ pub(super) fn reference_comparison(
     } else {
         return Ok(Support::Invalid);
     };
-    let is_generic = library_class(wider).is_some_and(|class| {
-        let signature = classes.library().record(class).signature.as_ref();
-        signature.is_some_and(|it| !it.parameters.is_empty())
-    });
+    let is_generic =
+        library_class(wider).is_some_and(|class| classes.library().record(class).is_generic());
     Ok(if is_generic {
         Support::Unsupported
     } else {
@@ -222,7 +218,7 @@ impl Disjointness<'_, '_> {
         if is_class_subtype(classes, a, b)? || is_class_subtype(classes, b, a)? {
             return Ok(false);
         }
-        let (record_a, record_b) = (class_record(classes, a)?, class_record(classes, b)?);
+        let (record_a, record_b) = (classes.record(a)?, classes.record(b)?);
         let is_interface =
             |record: Option<&ClassFileRecord>| record.is_some_and(ClassFileRecord::is_interface);
         let is_final =
@@ -256,19 +252,6 @@ impl Disjointness<'_, '_> {
             }
         }
         Ok(!permitted.is_empty())
-    }
-}
-
-/// The class file of a class, or `None` for one that the source declares.
-fn class_record<'c>(
-    classes: &'c ClassTable<'_>,
-    class: ClassType,
-) -> Result<Option<&'c ClassFileRecord>, LibraryError> {
-    let library = classes.library();
-    match class {
-        ClassType::Library(class) => Ok(Some(library.record(class))),
-        ClassType::String => Ok(Some(library.record(library.require(JAVA_LANG_STRING)?))),
-        _ => Ok(None),
     }
 }
 
@@ -352,19 +335,33 @@ pub(crate) fn conditional_reference_type(
         if is_reference_subtype(classes, y, x)? {
             break x;
         }
-        if has_library_type {
-            return Ok(None);
-        }
         match (x, y) {
             (Type::Array(ax), Type::Array(ay)) => {
                 (x, y) = (ax.component_type(), ay.component_type());
                 if x.as_primitive().is_some() || y.as_primitive().is_some() {
+                    if has_library_type {
+                        return Ok(None);
+                    }
                     break Type::cloneable_serializable();
                 }
                 shared_dims += 1;
             }
-            // A source class implements no interface.
-            (Type::Class(ClassType::Source(_)), _) | (_, Type::Class(ClassType::Source(_))) => {
+            (
+                Type::Class(x @ (ClassType::String | ClassType::Library(_) | ClassType::Source(_))),
+                Type::Class(y @ (ClassType::String | ClassType::Library(_) | ClassType::Source(_))),
+            ) => match common_superclass(classes, x, y)? {
+                Some(class) => break Type::Class(class),
+                None => return Ok(None),
+            },
+            _ if has_library_type => return Ok(None),
+            // Against an array or the common supertype of arrays.
+            (Type::Class(class @ ClassType::Source(_)), _)
+            | (_, Type::Class(class @ ClassType::Source(_))) => {
+                if is_class_subtype(classes, class, ClassType::Serializable)?
+                    || has_supertype(classes, class, CLONEABLE)?
+                {
+                    return Ok(None);
+                }
                 break Type::object();
             }
             // `String` against an array or another array's common supertype.
@@ -372,6 +369,56 @@ pub(crate) fn conditional_reference_type(
         }
     };
     Ok(Some(wrap_dims(merged, shared_dims)))
+}
+
+/// The least upper bound of two classes of which none is a subtype of the other, if it is
+/// a class without type parameters whose values this compiler lets pass (JLS 25 §4.10.4).
+fn common_superclass(
+    classes: &ClassTable<'_>,
+    a: ClassType,
+    b: ClassType,
+) -> Result<Option<ClassType>, LibraryError> {
+    if is_interface(classes, Type::Class(a)) || is_interface(classes, Type::Class(b)) {
+        return Ok(None);
+    }
+    let extends_object =
+        |class| matches!(class, ClassType::Source(class) if !classes.has_superclass(class));
+    if extends_object(a) || extends_object(b) {
+        return Ok(Some(ClassType::Object));
+    }
+    let others = classes.supertypes(b)?;
+    let mut superclass = None;
+    let mut interfaces = Vec::new();
+    for ty in classes.supertypes(a)? {
+        let record = &ty.record;
+        if !others.iter().any(|it| it.record.name == record.name) {
+            continue;
+        }
+        if record.is_interface() {
+            interfaces.push(record.name.as_str());
+        } else if superclass.is_none() {
+            // The superclasses are in order.
+            superclass = Some(record);
+        }
+    }
+    let class = match superclass {
+        Some(record) => classes.class_type(&record.name)?,
+        None => ClassType::Object,
+    };
+    for interface in interfaces {
+        if !has_supertype(classes, class, interface)? {
+            return Ok(None);
+        }
+    }
+    let is_supported = match superclass {
+        Some(record) if record.origin == Origin::Jdk => {
+            let library = classes.library().library();
+            library.is_accessible(&record.name, Access::outside(""))?
+        }
+        _ => true,
+    };
+    let is_generic = superclass.is_some_and(|it| it.is_generic());
+    Ok((is_supported && !is_generic).then_some(class))
 }
 
 /// Add `extra` array dimensions around a reference type.

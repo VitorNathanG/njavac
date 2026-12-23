@@ -1,6 +1,7 @@
 //! The compiled classes that a program can use: those of the JDK, read from its image,
 //! and those in the directories and archives of the class path.
 
+mod access;
 mod archive;
 mod class_file;
 mod class_path;
@@ -19,12 +20,15 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use class_path::{ClassPath, FoundClass};
 use image::Image;
 
+pub(crate) use access::{Access, Selection};
 pub(crate) use class_file::{
     ACC_ABSTRACT, ACC_FINAL, ACC_NATIVE, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC,
     ACC_SYNTHETIC, ClassFileRecord, ConstantRecord, FieldRecord, InnerClassRecord, MethodRecord,
     Origin,
 };
-pub(crate) use hierarchy::{Member, Supertype, is_inherited, methods};
+pub(crate) use hierarchy::{
+    FindSource, Supertype, direct_supertypes, is_inherited, is_overridable, is_supertype, methods,
+};
 #[cfg(test)]
 pub(crate) use inflate::{checksum, inflate};
 pub(crate) use signature::{Element, ErasedType, Primitive, TypeUse};
@@ -239,7 +243,7 @@ impl Library {
         })
     }
 
-    fn has_class_path(&self) -> bool {
+    pub(crate) fn has_class_path(&self) -> bool {
         !self.class_path.is_empty()
     }
 
@@ -291,26 +295,32 @@ impl Library {
         Ok(class.is_some_and(|class| class.is_public_top_level()))
     }
 
+    /// The class and its supertypes, without `Object`. `find_source` gives the classes
+    /// that take the place of those of the library.
+    pub(crate) fn supertypes(
+        &self,
+        class: &Arc<ClassFileRecord>,
+        find_source: FindSource<'_>,
+    ) -> Result<Vec<Supertype>, LibraryError> {
+        hierarchy::supertypes(self, class, find_source)
+    }
+
     /// A class that another class names, so that its absence is a failure.
     pub(crate) fn require(&self, name: &str) -> Result<Arc<ClassFileRecord>, LibraryError> {
         self.find(name)?.ok_or_else(|| self.missing_class(name))
     }
 
-    /// A direct supertype, which must be a class or an interface as `kind` says.
-    fn require_kind(&self, name: &str, kind: Kind) -> Result<Arc<ClassFileRecord>, LibraryError> {
-        let class = self.require(name)?;
-        match (kind, class.is_interface()) {
-            (Kind::Class, true) => {
-                Err(self.error_of(name, format!("{name}: a class extends the interface")))
-            }
+    /// Check that a direct supertype is a class or an interface as `kind` says.
+    fn check_kind(&self, class: &ClassFileRecord, kind: Kind) -> Result<(), LibraryError> {
+        let what = match (kind, class.is_interface()) {
+            (Kind::Class, true) => "a class extends the interface",
             (Kind::Class, false) if class.flags & ACC_FINAL != 0 => {
-                Err(self.error_of(name, format!("{name}: a class extends the final class")))
+                "a class extends the final class"
             }
-            (Kind::Interface, false) => {
-                Err(self.error_of(name, format!("{name}: a class is used as an interface")))
-            }
-            _ => Ok(class),
-        }
+            (Kind::Interface, false) => "a class is used as an interface",
+            _ => return Ok(()),
+        };
+        Err(self.error_of(&class.name, format!("{}: {what}", class.name)))
     }
 
     fn missing_class(&self, name: &str) -> LibraryError {
@@ -322,19 +332,26 @@ impl Library {
         }
     }
 
-    /// Whether code of the package `from`, outside any module, can use the members of a
-    /// value of `class`: a `public` class of a visible package. In a package of the class
-    /// path, a class that is not `private` is as good as a `public` one for code of the same
-    /// package. The classes that enclose it need not be accessible, because a subclass of
-    /// one of them can give the name (JLS 25 §6.6.1, §8.5).
-    pub(crate) fn is_accessible(&self, class: &str, from: &str) -> Result<bool, LibraryError> {
+    /// Whether code outside any module can use the members of a value of `class`, for which
+    /// the code has `access`. The JDK must export its package. The classes that enclose it
+    /// need not be accessible, because a subclass of one of them can give the name (JLS 25
+    /// §6.6.1, §8.5).
+    pub(crate) fn is_accessible(
+        &self,
+        class: &str,
+        access: Access<'_>,
+    ) -> Result<bool, LibraryError> {
         let record = self.require(class)?;
-        let flags = match record.own_inner_class() {
-            Some(InnerClassRecord { outer: None, .. }) => return Ok(false),
-            Some(entry) => entry.flags,
-            None => record.flags,
+        let is_permitted = match record.own_inner_class() {
+            Some(InnerClassRecord { outer: None, .. }) => false,
+            Some(InnerClassRecord {
+                outer: Some(outer),
+                flags,
+                ..
+            }) => access.permits_class(&record, outer, *flags),
+            None => access.permits(&record, record.flags),
         };
-        Ok(record.permits(flags, from)
+        Ok(is_permitted
             && (record.origin == Origin::ClassPath
                 || self.is_visible_jdk_package(record.package())?))
     }

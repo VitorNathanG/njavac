@@ -33,14 +33,18 @@ const MAX_TEXT_FACTOR: usize = 16;
 /// The deepest nesting that is read in signatures and annotations.
 pub(super) const MAX_NESTING: u32 = 255;
 
-/// Where a class file comes from.
+/// Where a class comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Origin {
     Jdk,
     ClassPath,
+    /// The source files that are compiled.
+    Source,
 }
 
-/// The declarations of one class file. Synthetic members are left out.
+/// The declarations of one class. Synthetic members are left out, except for `bridges`. The
+/// record of a source class has neither its constructors, its bridges, nor the values of
+/// its constants.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ClassFileRecord {
     pub(crate) origin: Origin,
@@ -51,6 +55,8 @@ pub(crate) struct ClassFileRecord {
     pub(crate) signature: Option<ClassSignature>,
     pub(crate) fields: Vec<FieldRecord>,
     pub(crate) methods: Vec<MethodRecord>,
+    /// The names and descriptors of the synthetic instance methods.
+    pub(crate) bridges: Vec<(String, String)>,
     pub(crate) inner_classes: Vec<InnerClassRecord>,
     /// The permitted direct subclasses and subinterfaces. Only a sealed one has any.
     pub(crate) permitted: Vec<String>,
@@ -78,14 +84,43 @@ pub(crate) struct MethodRecord {
 }
 
 impl FieldRecord {
+    /// A field that the source declares with a valid descriptor.
+    pub(crate) fn declared(flags: u16, name: String, descriptor: String) -> Self {
+        Self {
+            flags,
+            name,
+            ty: parse_field(&descriptor, None).expect("the descriptor is valid"),
+            descriptor,
+            constant: None,
+            preview: false,
+        }
+    }
+
     pub(crate) fn is_static(&self) -> bool {
         self.flags & ACC_STATIC != 0
     }
 }
 
 impl MethodRecord {
+    /// A method that the source declares with a valid descriptor.
+    pub(crate) fn declared(flags: u16, name: String, descriptor: String) -> Self {
+        let signature = parse_method(&descriptor, None, flags & ACC_STATIC != 0);
+        Self {
+            flags,
+            name,
+            signature: signature.expect("the descriptor is valid"),
+            descriptor,
+            exceptions: Vec::new(),
+            preview: false,
+        }
+    }
+
     pub(crate) fn is_static(&self) -> bool {
         self.flags & ACC_STATIC != 0
+    }
+
+    pub(crate) fn is_abstract(&self) -> bool {
+        self.flags & ACC_ABSTRACT != 0
     }
 
     pub(crate) fn is_variable_arity(&self) -> bool {
@@ -95,7 +130,7 @@ impl MethodRecord {
 
 /// An entry of the `InnerClasses` attribute. A local or anonymous class has no
 /// outer class or no name.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct InnerClassRecord {
     pub(crate) class: String,
     pub(crate) outer: Option<String>,
@@ -134,6 +169,35 @@ pub(crate) enum ConstantRecord {
 }
 
 impl ClassFileRecord {
+    /// A source class whose members are not known yet.
+    pub(crate) fn declared(name: String, flags: u16, superclass: String) -> Self {
+        Self {
+            origin: Origin::Source,
+            flags,
+            name,
+            superclass: Some(superclass),
+            interfaces: Vec::new(),
+            signature: None,
+            fields: Vec::new(),
+            methods: Vec::new(),
+            bridges: Vec::new(),
+            inner_classes: Vec::new(),
+            permitted: Vec::new(),
+            preview: false,
+        }
+    }
+
+    /// The access and other flags of the declaration, which for a nested class differ from
+    /// those of its class file.
+    pub(crate) fn declared_flags(&self) -> u16 {
+        self.own_inner_class().map_or(self.flags, |it| it.flags)
+    }
+
+    pub(crate) fn is_generic(&self) -> bool {
+        let signature = self.signature.as_ref();
+        signature.is_some_and(|it| !it.parameters.is_empty())
+    }
+
     pub(crate) fn is_interface(&self) -> bool {
         self.flags & ACC_INTERFACE != 0
     }
@@ -145,13 +209,6 @@ impl ClassFileRecord {
     /// The entry for this class, if it is not a top-level class.
     pub(crate) fn own_inner_class(&self) -> Option<&InnerClassRecord> {
         self.inner_classes.iter().find(|it| it.class == self.name)
-    }
-
-    /// Whether `flags`, those of this class or of a member that it declares, permit
-    /// access from the package `from` outside this class (JLS 25 §6.6.1).
-    pub(crate) fn permits(&self, flags: u16, from: &str) -> bool {
-        let is_own_package = self.origin == Origin::ClassPath && self.package() == from;
-        flags & ACC_PUBLIC != 0 || flags & ACC_PRIVATE == 0 && is_own_package
     }
 
     pub(crate) fn package(&self) -> &str {
@@ -375,7 +432,7 @@ fn open(file: &[u8], origin: Origin) -> Decoded<(Reader<'_>, Pool<'_>, u16)> {
         Origin::ClassPath if minor == PREVIEW_MINOR_VERSION => {
             return Err("the class file uses preview features, which are unsupported".into());
         }
-        Origin::Jdk | Origin::ClassPath => {}
+        Origin::Jdk | Origin::ClassPath | Origin::Source => {}
     }
     let pool = Pool::read(file, &mut reader)?;
     Ok((reader, pool, major))
@@ -443,7 +500,11 @@ pub(super) fn read_class(file: &[u8], origin: Origin) -> Decoded<ClassFileRecord
         return Err("the class file repeats a method".into());
     }
     fields.retain(|it| it.flags & ACC_SYNTHETIC == 0);
-    methods.retain(|it| it.flags & ACC_SYNTHETIC == 0);
+    let (synthetic, methods): (Vec<_>, Vec<_>) = methods
+        .into_iter()
+        .partition(|it| it.flags & ACC_SYNTHETIC != 0);
+    let bridges = synthetic.into_iter().filter(|it| !it.is_static());
+    let bridges = bridges.map(|it| (it.name, it.descriptor)).collect();
     let mut class = ClassFileRecord {
         origin,
         flags,
@@ -453,6 +514,7 @@ pub(super) fn read_class(file: &[u8], origin: Origin) -> Decoded<ClassFileRecord
         signature: None,
         fields,
         methods,
+        bridges,
         inner_classes: Vec::new(),
         permitted: Vec::new(),
         preview: false,

@@ -154,10 +154,6 @@ fn constructor_declarations_and_calls_are_checked() {
                 &["Negative(int a) {} Negative() { <String>this(1); }"],
             ),
             (
-                "illegal combination of modifiers: `final` and `volatile`",
-                &["volatile final int x = 1;"],
-            ),
-            (
                 "unexpected keyword in expression: `super`",
                 &["Negative() { int x = super(); }"],
             ),
@@ -212,6 +208,23 @@ fn constructor_declarations_and_calls_are_checked() {
                     "Negative() { super(1); }",
                     "Negative() { int x = 1; super(1); }",
                 ],
+            ),
+            (
+                "recursive constructor invocation",
+                &[
+                    "Negative() { this(); }",
+                    "Negative() { this(1); } Negative(int a) { this(); }",
+                    "Negative(String s) { this(); } Negative() { this(1); } Negative(int a) { this(); }",
+                    "Negative() {} Negative(int a) { this(1L); } Negative(long a) { this(1); }",
+                ],
+            ),
+            (
+                "no suitable overload found for constructor `Negative`",
+                &["Negative(int a) {} Negative() { this(\"a\"); }"],
+            ),
+            (
+                "cannot find constructor `Negative` with 2 argument(s)",
+                &["Negative(int a) {} Negative() { this(1, 2); }"],
             ),
             (
                 "constructor body has more than one constructor call",
@@ -269,10 +282,6 @@ fn constructor_declarations_and_calls_are_checked() {
             (
                 "variable-arity parameter is unsupported",
                 &["Negative(int... x) {}", "Negative(String... x) {}"],
-            ),
-            (
-                "member access through `super` is unsupported",
-                &["Negative() { super.toString(); }"],
             ),
             (
                 "qualified `super` is unsupported",
@@ -370,6 +379,28 @@ fn object_creation_selects_a_constructor() {
 }
 
 #[test]
+fn field_modifiers_are_checked() {
+    assert_rejections(
+        ParseError,
+        &[(
+            "illegal combination of modifiers: `final` and `volatile`",
+            &["volatile final int x = 1;"],
+        )],
+    );
+    assert_rejections(
+        UnsupportedSemantic,
+        &[(
+            "transient and volatile field modifiers are unsupported",
+            &[
+                "transient int x;",
+                "volatile int x;",
+                "transient final int x = 1;",
+            ],
+        )],
+    );
+}
+
+#[test]
 fn instance_initializers_cannot_read_later_fields_by_simple_name() {
     assert_rejections(
         SemanticError,
@@ -402,17 +433,6 @@ fn instance_initializers_cannot_read_later_fields_by_simple_name() {
                 ],
             ),
         ],
-    );
-    assert_rejections(
-        UnsupportedSemantic,
-        &[(
-            "transient and volatile field modifiers are unsupported",
-            &[
-                "transient int x;",
-                "volatile int x;",
-                "transient final int x = 1;",
-            ],
-        )],
     );
     for body in [
         "int x = this.y; int y = 1;",
@@ -922,23 +942,6 @@ fn constructor_call_arguments_cannot_use_the_current_object() {
             (
                 "method `toString` cannot be called before the constructor call returns",
                 &["Negative(String a) {} Negative() { this(toString()); }"],
-            ),
-            (
-                "recursive constructor invocation",
-                &[
-                    "Negative() { this(); }",
-                    "Negative() { this(1); } Negative(int a) { this(); }",
-                    "Negative(String s) { this(); } Negative() { this(1); } Negative(int a) { this(); }",
-                    "Negative() {} Negative(int a) { this(1L); } Negative(long a) { this(1); }",
-                ],
-            ),
-            (
-                "no suitable overload found for constructor `Negative`",
-                &["Negative(int a) {} Negative() { this(\"a\"); }"],
-            ),
-            (
-                "cannot find constructor `Negative` with 2 argument(s)",
-                &["Negative(int a) {} Negative() { this(1, 2); }"],
             ),
         ],
     );

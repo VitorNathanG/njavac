@@ -532,17 +532,17 @@ fn member_classes_imported_on_demand_obscure_a_package() {
 }
 
 #[test]
-fn imports_are_checked_in_their_order_before_the_headers() {
+fn imported_members_are_checked_after_all_classes_and_before_the_bodies() {
     refuse(&[
         (
             SemanticError,
-            "`p.F1` has no accessible static member `none`",
-            &["import static p.F1.¦none; import none.*; class C { int a; int a; }"],
+            "package `none` does not exist",
+            &["import static p.F1.none; import ¦none.*;"],
         ),
         (
             SemanticError,
-            "package `none` does not exist",
-            &["import ¦none.*; import static p.F1.none;"],
+            "`p.F1` has no accessible static member `none`",
+            &["import static p.F1.¦none; class C { void f() { int a; int a; } }"],
         ),
     ]);
 }

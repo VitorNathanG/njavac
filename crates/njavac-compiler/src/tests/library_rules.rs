@@ -589,13 +589,13 @@ fn members_that_cannot_be_selected_are_refused() {
     assert_refused(&[
         (
             SemanticError,
-            "cannot find symbol `closed`",
+            "field `closed` has private access in `java.lang.Sub`",
             &["int f(Sub s) { return s.¦closed; }"],
         ),
         // The field hides an accessible one of a superclass.
         (
             SemanticError,
-            "cannot find symbol `count`",
+            "field `count` has package access in `java.lang.Below`",
             &["long f(Below b) { return b.¦count; }"],
         ),
         (
@@ -673,7 +673,7 @@ fn members_that_cannot_be_selected_are_refused() {
         ),
         (
             SemanticError,
-            "cannot find method `greet` with 0 argument(s)",
+            "method `greet` has package access in `java.lang.NearBase`",
             &["void f(Near n) { n.¦greet(); }"],
         ),
         (
@@ -721,7 +721,7 @@ fn members_that_cannot_be_selected_are_refused() {
         ),
         (
             SemanticError,
-            "cannot find method `guarded` with 0 argument(s)",
+            "method `guarded` has protected access in `java.lang.Sub`",
             &["void f(Sub s) { s.¦guarded(); }"],
         ),
         (
@@ -781,7 +781,7 @@ fn members_that_cannot_be_selected_are_refused() {
         ),
         (
             SemanticError,
-            "cannot find constructor `Math` with 0 argument(s)",
+            "constructor `Math` has private access in `java.lang.Math`",
             &["void f() { new ¦Math(); }"],
         ),
         (
@@ -1077,7 +1077,6 @@ fn reference_conversions_follow_the_class_files() {
             "a conditional expression over unrelated library types is unsupported",
             &[
                 "Object f(boolean b, Integer i, Long l) { ¦return b ? i : l; }",
-                "Object f(boolean b, Integer i, C c) { ¦return b ? i : c; }",
                 "void f(boolean b, int[] i, long[] l, Half h) { Object ¦o = b ? b ? i : l : h; }",
             ],
         ),

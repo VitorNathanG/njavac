@@ -9,13 +9,14 @@ use crate::ast::{
     ExprId, ExprKind, ForInit, LocalDecl, MethodBody, MethodDecl, Name, Param, PrimitiveType, Stmt,
     StmtKind, SwitchGroup, SwitchLabel, Type, VarInit,
 };
-use crate::diagnostic::{Diagnostic, SemaResult};
+use crate::diagnostic::{Diagnostic, SemaResult, TOO_MANY_LOCALS};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::java_string::JavaString;
 use crate::span::Span;
 
 use super::constants::{BooleanFlow, CompileConstant, PrimitiveConstant};
 use super::library_member::library_field;
+use super::member::FoundField;
 use super::static_import::ImportedField;
 use super::subtyping::uses_library;
 use super::{
@@ -49,7 +50,7 @@ enum ActiveTarget {
     Local(ResolvedLocal),
     Field {
         id: FieldId,
-        /// Whether anything but `this` qualifies the field.
+        /// Whether anything but `this` qualifies the field, or another class declares it.
         qualified: bool,
     },
     /// A field of a library class. It is always initialized.
@@ -395,9 +396,11 @@ impl AnalyzedConstructor {
     }
 }
 
-/// Analyze a declared constructor, or the implicit one.
+/// Analyze a declared constructor, or the implicit one. `name_span` is that of its name or
+/// of the class.
 pub(super) fn analyze_constructor(
     decl: Option<&ConstructorDecl>,
+    name_span: Span,
     header: &MethodHeader,
     class: &ClassContext<'_>,
     instance_init: &InstanceInit,
@@ -433,26 +436,21 @@ pub(super) fn analyze_constructor(
     for stmt in prologue {
         jls_reachable = analyzer.validate_stmt(stmt, exprs, jls_reachable)?;
     }
+    let mut assigns_in_arguments = false;
     let (call, alternate) = match explicit_call {
         Some((_, _, span)) if !jls_reachable => return Err(unreachable_statement(span).into()),
         Some((ConstructorCallee::This, args, span)) => {
             let (target, call) = analyzer.validate_alternate_call(args, span, exprs)?;
             (ConstructorCall::This(call), Some((target, span)))
         }
-        Some((ConstructorCallee::Super, args, span)) if !args.is_empty() => {
-            return Err(Diagnostic::semantic(
-                span,
-                "the constructor of `java.lang.Object` takes no arguments",
-            )
-            .into());
-        }
         _ => {
-            let constructor = ResolvedInvocation::object_constructor(class.classes);
-            let call = ConstructorCall::Super {
-                call: ResolvedCall::new(CallReceiver::This, constructor, &[]),
-                initialized_frame: analyzer.finish_super_call(instance_init),
-            };
-            (call, None)
+            let (args, span) =
+                explicit_call.map_or((&[][..], name_span), |(_, args, span)| (args, span));
+            let unassigned = analyzer.flow.du.clone();
+            let call = analyzer.validate_super_call(args, span, exprs)?;
+            assigns_in_arguments = analyzer.assigns_blank_field(&unassigned);
+            analyzer.finish_super_call(instance_init);
+            (ConstructorCall::Super(call), None)
         }
     };
     for stmt in stmts {
@@ -467,14 +465,17 @@ pub(super) fn analyze_constructor(
     }
     analyzer.require_blank_fields_assigned(decl.map(|decl| decl.name_span))?;
     // Reported last, so that an invalid program is not refused as unsupported.
-    if let Some((_, _, span)) = explicit_call
-        && !prologue.is_empty()
-    {
-        return Err(Diagnostic::unsupported_semantic(
-            span,
-            "constructor call after another statement is unsupported",
-        )
-        .into());
+    if let Some((_, _, span)) = explicit_call {
+        let unsupported = if !prologue.is_empty() {
+            Some("constructor call after another statement is unsupported")
+        } else if assigns_in_arguments {
+            Some("assigning a final field in the arguments of a constructor call is unsupported")
+        } else {
+            None
+        };
+        if let Some(unsupported) = unsupported {
+            return Err(Diagnostic::unsupported_semantic(span, unsupported).into());
+        }
     }
     Ok(AnalyzedConstructor {
         body: analyzer.finish(entry),
@@ -503,6 +504,20 @@ pub(super) fn check_constructor_cycles(constructors: &[AnalyzedConstructor]) -> 
         }
     }
     Ok(())
+}
+
+fn unknown_symbol(name: &Name) -> Diagnostic {
+    Diagnostic::semantic(name.span, format!("cannot find symbol `{}`", name.text))
+}
+
+fn early_field_reference(name: &Name) -> Diagnostic {
+    Diagnostic::semantic(
+        name.span,
+        format!(
+            "field `{}` cannot be referenced before the constructor call returns",
+            name.text
+        ),
+    )
 }
 
 fn unreachable_statement(span: Span) -> Diagnostic {
@@ -823,10 +838,10 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         Ok(())
     }
 
-    /// The name of the analyzed class, as if it occurred at `span`.
-    fn class_name_at(&self, span: Span) -> Name {
+    /// The name of `class`, as if it occurred at `span`.
+    fn class_name_at(&self, class: ClassType, span: Span) -> Name {
         Name {
-            text: self.class.classes.source_name(self.class.this_class()),
+            text: Type::Class(class).source_name(self.class.classes),
             span,
         }
     }
@@ -839,15 +854,10 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         span: Span,
         exprs: &ExprArena,
     ) -> SemaResult<(ConstructorId, ResolvedCall)> {
-        let name = self.class_name_at(span);
-        let selected = self.select_constructor(
-            self.class.this_class(),
-            &name,
-            args,
-            CallReceiver::This,
-            span,
-            exprs,
-        )?;
+        let class = self.class.this_class();
+        let name = self.class_name_at(ClassType::Source(class), span);
+        let selected =
+            self.select_constructor(class, &name, args, CallReceiver::This, span, exprs)?;
         for field in self.class.own_fields() {
             self.require_field_unassigned(field.id, span)?;
         }
@@ -858,11 +868,48 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         Ok(selected)
     }
 
+    /// Validate `super(args)`, or the implicit call without arguments.
+    fn validate_super_call(
+        &mut self,
+        args: &[ExprId],
+        span: Span,
+        exprs: &ExprArena,
+    ) -> SemaResult<ResolvedCall> {
+        let class = self.class.classes.superclass(self.class.this_class());
+        let receiver = CallReceiver::This;
+        match class {
+            ClassType::Object if args.is_empty() => {
+                let constructor = ResolvedInvocation::object_constructor(self.class.classes);
+                Ok(ResolvedCall::new(receiver, constructor, &[]))
+            }
+            ClassType::Object => Err(Diagnostic::semantic(
+                span,
+                "the constructor of `java.lang.Object` takes no arguments",
+            )
+            .into()),
+            ClassType::Source(source) => {
+                let name = self.class_name_at(class, span);
+                let selected =
+                    self.select_constructor(source, &name, args, receiver, span, exprs)?;
+                Ok(selected.1)
+            }
+            _ => {
+                let name = self.class_name_at(class, span);
+                self.select_library_constructor(class, &name, args, receiver, span, exprs)
+            }
+        }
+    }
+
+    /// Whether a blank `final` field of `unassigned` is no longer definitely unassigned.
+    fn assigns_blank_field(&self, unassigned: &LocalBitSet) -> bool {
+        let mut fields = (0..self.blank_final_count).map(ActiveIndex);
+        fields.any(|it| unassigned.contains(it) && !self.flow.du.contains(it))
+    }
+
     /// Continue after the superclass constructor call and the instance
-    /// initializers. Return the verifier locals between the two.
-    fn finish_super_call(&mut self, instance_init: &InstanceInit) -> FrameLocalsId {
+    /// initializers.
+    fn finish_super_call(&mut self, instance_init: &InstanceInit) {
         self.finish_early_construction();
-        let initialized_frame = self.materialize_frame_locals();
         for index in (0..self.blank_final_count).map(ActiveIndex) {
             if instance_init.assigned.contains(index) {
                 self.flow.da.insert(index);
@@ -872,7 +919,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             }
         }
         self.bytecode_reachable = instance_init.completes;
-        initialized_frame
     }
 
     /// From here on, `this` is initialized.
@@ -920,9 +966,10 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             )
             .into());
         }
-        let next = self.next_slot.checked_add(ty.width()).ok_or_else(|| {
-            Diagnostic::codegen(name.span, "method requires too many local slots")
-        })?;
+        let next = self
+            .next_slot
+            .checked_add(ty.width())
+            .ok_or_else(|| Diagnostic::codegen(name.span, TOO_MANY_LOCALS))?;
         let id = LocalId(self.locals.len());
         let active = ActiveIndex(self.active_vars.len());
         debug_assert!(
@@ -959,43 +1006,69 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             .find_map(|scope| scope.symbols.get(text).copied())
     }
 
-    fn lookup_field(&self, text: &str) -> Option<FieldId> {
-        self.class.members.field_by_name.get(text).copied()
-    }
-
     fn is_variable_in_scope(&self, name: &Name) -> SemaResult<bool> {
         Ok(self.lookup_local(&name.text).is_some()
-            || self.lookup_field(&name.text).is_some()
+            || self.class.member_field(name)?.is_some()
             || self.class.imported_field(name)?.is_some())
     }
 
     /// Resolve `name` as an imported field.
     fn resolve_imported_field(&mut self, name: &Name) -> SemaResult<ActiveTarget> {
-        let access = FieldAccess::Direct;
-        let (target, var) = match self.class.imported_field(name)? {
-            Some(ImportedField::Source { id, owner }) => {
+        let Some(ImportedField { owner, field }) = self.class.imported_field(name)? else {
+            return Err(unknown_symbol(name).into());
+        };
+        self.record_field(field, owner, FieldAccess::Direct, name, true)
+    }
+
+    /// Record that `name` selects `field` as a member of `owner`. `is_qualified` tells
+    /// whether anything but `this` qualifies the name.
+    fn record_field(
+        &mut self,
+        field: FoundField<'c>,
+        owner: ClassType,
+        access: FieldAccess,
+        name: &Name,
+        is_qualified: bool,
+    ) -> SemaResult<ActiveTarget> {
+        let (target, var) = match field {
+            FoundField::Source(id) => {
                 let target = ActiveTarget::Field {
                     id,
-                    qualified: true,
+                    qualified: is_qualified || !self.class.is_own_field(field),
                 };
                 (target, ResolvedVar::Field { id, owner, access })
             }
-            Some(ImportedField::Library { owner, record }) => {
+            FoundField::Library(record) => {
                 let field = library_field(self.class.classes, owner, record, name.span)?;
                 let id = self.expr_facts.library_field_id(field);
                 let target = ActiveTarget::LibraryField(id);
                 (target, ResolvedVar::LibraryField { id, access })
             }
-            None => {
-                return Err(Diagnostic::semantic(
-                    name.span,
-                    format!("cannot find symbol `{}`", name.text),
-                )
-                .into());
-            }
         };
         self.record_var_resolution(name.span, var);
         Ok(target)
+    }
+
+    /// Resolve `name` as a field that the analyzed class declares or inherits, or as an
+    /// imported one. Only the target of a simple assignment can be a field that is not
+    /// initialized yet.
+    fn resolve_simple_field(
+        &mut self,
+        name: &Name,
+        is_simple_assign: bool,
+    ) -> SemaResult<ActiveTarget> {
+        let Some(field) = self.class.member_field(name)? else {
+            return self.resolve_imported_field(name);
+        };
+        self.check_unqualified_field_context(field, name, is_simple_assign)?;
+        if !is_simple_assign
+            && let FoundField::Source(id) = field
+            && self.class.is_own_field(field)
+        {
+            self.check_unqualified_field_order(id, name.span)?;
+        }
+        let owner = ClassType::Source(self.class.this_class());
+        self.record_field(field, owner, FieldAccess::Direct, name, false)
     }
 
     fn record_var_resolution(&mut self, span: Span, var: ResolvedVar) {
@@ -1008,51 +1081,54 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
 
     /// Check a field selected by simple name: an instance field needs `this`, and
     /// before the constructor call returns, it can only be the target of a simple
-    /// assignment.
+    /// assignment, if the class declares it itself.
     fn check_unqualified_field_context(
         &self,
-        id: FieldId,
-        span: Span,
+        field: FoundField<'_>,
+        name: &Name,
         is_simple_assign: bool,
     ) -> SemaResult<()> {
-        let field = &self.class.fields[id.index()];
-        if !field.is_static && !self.has_this {
+        if self.class.all.is_static(field) {
+            return Ok(());
+        }
+        if !self.has_this {
             return Err(Diagnostic::semantic(
-                span,
+                name.span,
                 format!(
                     "non-static field `{}` cannot be referenced from a static context",
-                    field.name
+                    name.text
                 ),
             )
             .into());
         }
         if is_simple_assign {
-            return self.check_early_assignment(id, span);
+            return self.check_early_assignment(field, name);
         }
-        if !field.is_static && self.early_construction {
-            return Err(Diagnostic::semantic(
-                span,
-                format!(
-                    "field `{}` cannot be referenced before the constructor call returns",
-                    field.name
-                ),
-            )
-            .into());
+        if self.early_construction {
+            return Err(early_field_reference(name).into());
         }
         Ok(())
     }
 
     /// Check a simple assignment to a field selected by simple name or through
-    /// `this`. Before the constructor call returns, it cannot assign an instance
-    /// field that has an initializer.
-    fn check_early_assignment(&self, id: FieldId, span: Span) -> SemaResult<()> {
-        let field = &self.class.fields[id.index()];
-        if self.early_construction && !field.is_static && field.init.is_some() {
+    /// `this`. Before the constructor call returns, it cannot assign an instance field
+    /// that is inherited or has an initializer.
+    fn check_early_assignment(&self, field: FoundField<'_>, name: &Name) -> SemaResult<()> {
+        if !self.early_construction || self.class.all.is_static(field) {
+            return Ok(());
+        }
+        let FoundField::Source(id) = field else {
+            return Err(early_field_reference(name).into());
+        };
+        if !self.class.is_own_field(field) {
+            return Err(early_field_reference(name).into());
+        }
+        if self.class.fields[id.index()].init.is_some() {
             return Err(Diagnostic::semantic(
-                span,
+                name.span,
                 format!(
                     "initialized field `{}` cannot be assigned before the constructor call returns",
-                    field.name
+                    name.text
                 ),
             )
             .into());
@@ -1104,14 +1180,12 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             };
             let can_be_enum_constant = match &exprs[exprs.unwrap_parens(*expr)] {
                 ExprKind::Select { .. } => true,
-                ExprKind::Name(name) => {
-                    self.lookup_local(&name.text).is_none()
-                        && self.lookup_field(&name.text).is_none()
-                        && matches!(
-                            self.class.imported_field(name)?,
-                            Some(ImportedField::Library { record, .. })
-                                if record.constant.is_none()
-                        )
+                ExprKind::Name(name) if self.lookup_local(&name.text).is_none() => {
+                    let field = match self.class.member_field(name)? {
+                        Some(field) => Some(field),
+                        None => self.class.imported_field(name)?.map(|it| it.field),
+                    };
+                    matches!(field, Some(FoundField::Library(record)) if record.constant.is_none())
                 }
                 _ => false,
             };
@@ -1128,22 +1202,9 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             self.require_local_assigned(local, name.span)?;
             return Ok(self.local_type(local.id));
         }
-        if let Some(fid) = self.lookup_field(&name.text) {
-            self.check_unqualified_field_context(fid, name.span, false)?;
-            self.check_unqualified_field_order(fid, name.span)?;
-            self.require_field_assigned(fid, name.span)?;
-            self.record_var_resolution(
-                name.span,
-                ResolvedVar::Field {
-                    id: fid,
-                    owner: self.class.this_class(),
-                    access: FieldAccess::Direct,
-                },
-            );
-            return Ok(self.class.fields[fid.index()].ty);
-        }
-        let field = self.resolve_imported_field(name)?;
-        Ok(self.target_type(field))
+        let target = self.resolve_simple_field(name, false)?;
+        self.require_target_assigned(target, name.span)?;
+        Ok(self.target_type(target))
     }
 
     fn target_type(&self, target: ActiveTarget) -> Type {
@@ -2508,6 +2569,7 @@ mod tests {
     use crate::ast::{
         ArrayElement, ArrayInitArena, ClassTable, ClassType, Name, PrimitiveType, Type,
     };
+    use crate::sema::member::Members;
     use crate::sema::scope::{Scope, UnitScope};
     use crate::sema::{ClassContext, ClassMembers, ExprFacts, Finality, FrameLocal};
     use crate::span::Span;
@@ -2523,13 +2585,14 @@ mod tests {
     ) -> ClassContext<'a> {
         static UNIT: LazyLock<UnitScope> = LazyLock::new(UnitScope::unnamed);
         ClassContext {
-            scope: Scope {
-                classes,
-                unit: &UNIT,
-            },
+            scope: Scope::outside(classes, &UNIT),
             classes,
             members: &members[0],
-            all_members: members,
+            all: Members {
+                classes,
+                declared: members,
+                fields: &[],
+            },
             fields: &[],
             array_inits,
         }
@@ -2644,9 +2707,7 @@ mod tests {
     fn exit_scope_invalidates_cached_frame_locals_only_when_assigned_locals_leave() {
         let array_inits = ArrayInitArena::default();
         let mut classes = ClassTable::default();
-        let members = [ClassMembers::empty(
-            classes.declare("", "Test", false).unwrap(),
-        )];
+        let members = [ClassMembers::empty(classes.declare("", "Test", 0).unwrap())];
         let ctx = empty_class_ctx(&classes, &members, &array_inits);
         let mut expr_facts = ExprFacts::new(0, 0);
         let mut analyzer = MethodAnalyzer::new_method(&ctx, Type::Void, false, &mut expr_facts);
@@ -2757,9 +2818,7 @@ mod tests {
     fn sequential_sibling_scopes_keep_local_bitsets_bounded_to_active_depth() {
         let array_inits = ArrayInitArena::default();
         let mut classes = ClassTable::default();
-        let members = [ClassMembers::empty(
-            classes.declare("", "Test", false).unwrap(),
-        )];
+        let members = [ClassMembers::empty(classes.declare("", "Test", 0).unwrap())];
         let ctx = empty_class_ctx(&classes, &members, &array_inits);
         let mut expr_facts = ExprFacts::new(0, 0);
         let mut analyzer = MethodAnalyzer::new_method(&ctx, Type::Void, false, &mut expr_facts);

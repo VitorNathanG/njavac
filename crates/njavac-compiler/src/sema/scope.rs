@@ -1,14 +1,16 @@
 //! What the class names of a source unit refer to.
 
-use super::library_member::{declared_class, member_classes, usable_fields};
+use super::library_member::{declared_class, member_classes, member_classes_among};
+use super::member::{Members, has_recorded_field};
 use super::static_import::StaticImport;
+use super::superclass::Header;
 use crate::ast::{
     Class, ClassId, ClassTable, ClassType, ExprArena, ExprId, ExprKind, Import, Name,
     QualifiedName, Type, Unit, join_package,
 };
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::fxhash::FxHashMap;
-use crate::library::{ACC_STATIC, InnerClassRecord, Library, LibraryClassId};
+use crate::library::{ACC_STATIC, Access, InnerClassRecord, Library, LibraryError, Selection};
 use crate::span::Span;
 
 const JAVA_LANG: &str = "java/lang";
@@ -18,22 +20,37 @@ const JAVA_LANG: &str = "java/lang";
 pub(super) struct UnitScope {
     /// Empty for the unnamed package.
     package: String,
-    /// The classes that are imported by name. One static import can give several, of which
-    /// the name is then ambiguous.
-    single: FxHashMap<String, Vec<ClassType>>,
+    /// The classes that are imported by name.
+    single: FxHashMap<String, SingleImport>,
     /// The packages whose classes are imported on demand.
     on_demand: Vec<String>,
-    /// The library classes whose member classes are imported on demand, static or not.
-    on_demand_classes: Vec<LibraryClassId>,
+    /// The classes whose member classes are imported on demand, static or not.
+    on_demand_classes: Vec<ClassType>,
     /// In textual order, each once.
     static_imports: Vec<StaticImport>,
 }
 
-/// The classes of a program as the names of one unit denote them.
-#[derive(Clone, Copy, Debug)]
+/// What the imports of one simple name give.
+#[derive(Debug)]
+struct SingleImport {
+    /// One static import can give several classes, of which the name is then ambiguous.
+    classes: Vec<ClassType>,
+    /// The name in the first import.
+    span: Span,
+}
+
+/// The classes of a program as the names in one place of a unit denote them.
+#[derive(Clone, Copy)]
 pub(super) struct Scope<'a> {
     pub(super) classes: &'a ClassTable<'a>,
     pub(super) unit: &'a UnitScope,
+    /// What a member needs so that the place can use it. The selection is `Own`.
+    pub(super) access: Access<'a>,
+    /// The class whose body has the place, unless it extends `Object`. Its inherited
+    /// member classes are in scope.
+    subclass: Option<ClassId>,
+    /// The `extends` clause that is the place, while the superclasses are resolved.
+    header: Option<Header<'a>>,
 }
 
 /// The class with a given name in a given package.
@@ -74,7 +91,8 @@ impl UnitScope {
         }
     }
 
-    /// Check the package and the imports of `unit` (JLS 25 §7.4.3, §7.5).
+    /// Check the package of `unit` and the names of classes in its imports (JLS 25 §7.4.3,
+    /// §7.5).
     pub(super) fn new(
         unit: &Unit,
         program_classes: &[Class],
@@ -103,10 +121,11 @@ impl UnitScope {
                 Import::Class(name) => scope.import_class(name, own_classes, classes)?,
                 Import::OnDemand(name) => scope.import_on_demand(name, classes)?,
                 Import::Member { class, name } => {
-                    scope.import_member(class, name, own_classes, program_classes, classes)?;
+                    let class = Scope::outside(classes, &scope).imported_class(class)?;
+                    scope.add_static_import(class, Some(name.text.clone()));
                 }
                 Import::MembersOnDemand(name) => {
-                    let class = scope.over(classes).imported_class(name)?;
+                    let class = Scope::outside(classes, &scope).imported_class(name)?;
                     scope.add_static_import(class, None);
                 }
             }
@@ -133,13 +152,6 @@ impl UnitScope {
         imports.filter(move |import| import.is_for(name, is_by_name))
     }
 
-    fn over<'a>(&'a self, classes: &'a ClassTable<'a>) -> Scope<'a> {
-        Scope {
-            classes,
-            unit: self,
-        }
-    }
-
     fn add_static_import(&mut self, class: ClassType, member: Option<String>) {
         let import = StaticImport { class, member };
         if !self.static_imports.contains(&import) {
@@ -147,38 +159,54 @@ impl UnitScope {
         }
     }
 
-    fn import_member(
+    /// Import the member classes that the static imports by name of `unit` give, once the
+    /// superclasses are known.
+    pub(super) fn import_static_classes(
         &mut self,
-        class_name: &QualifiedName,
-        name: &Name,
+        unit: &Unit,
         own_classes: &[Class],
-        program_classes: &[Class],
         classes: &ClassTable<'_>,
     ) -> SemaResult<()> {
-        let scope = self.over(classes);
-        let class = scope.imported_class(class_name)?;
-        let mut member_classes = Vec::new();
-        for member in scope.static_member_classes(class, &name.text)? {
-            member_classes.push(scope.member_type(member, &name.text, name.span)?);
+        for import in &unit.imports {
+            let Import::Member { class, name } = import else {
+                continue;
+            };
+            let scope = Scope::outside(classes, self);
+            let class = scope.imported_class(class)?;
+            let mut imported = Vec::new();
+            for member in scope.static_member_classes(class, &name.text)? {
+                imported.push(scope.member_type(&member, &name.text, name.span)?);
+            }
+            if !imported.is_empty() {
+                self.add_single(name, imported, own_classes, classes)?;
+            }
         }
-        if member_classes.is_empty()
-            && !scope.has_static_member(class, &name.text, program_classes)?
-        {
-            return Err(Diagnostic::semantic(
-                name.span,
-                format!(
-                    "`{}` has no accessible static member `{}`",
-                    Type::Class(class).source_name(classes),
-                    name.text
-                ),
-            )
-            .into());
+        Ok(())
+    }
+
+    /// Check that each static import by name of `unit` gives a member (JLS 25 §7.5.3).
+    pub(super) fn check_static_imports(&self, unit: &Unit, members: Members<'_>) -> SemaResult<()> {
+        for import in &unit.imports {
+            let Import::Member { class, name } = import else {
+                continue;
+            };
+            let scope = Scope::outside(members.classes, self);
+            let class = scope.imported_class(class)?;
+            if scope.static_member_classes(class, &name.text)?.is_empty()
+                && !members.has_static_member(class, &name.text, scope.access)?
+            {
+                return Err(Diagnostic::semantic(
+                    name.span,
+                    format!(
+                        "`{}` has no accessible static member `{}`",
+                        Type::Class(class).source_name(members.classes),
+                        name.text
+                    ),
+                )
+                .into());
+            }
         }
-        self.add_static_import(class, Some(name.text.clone()));
-        if member_classes.is_empty() {
-            return Ok(());
-        }
-        self.add_single(name, member_classes, own_classes, classes)
+        Ok(())
     }
 
     fn import_class(
@@ -187,7 +215,7 @@ impl UnitScope {
         own_classes: &[Class],
         classes: &ClassTable<'_>,
     ) -> SemaResult<()> {
-        let class = self.over(classes).imported_class(class_name)?;
+        let class = Scope::outside(classes, self).imported_class(class_name)?;
         self.add_single(&class_name.name, vec![class], own_classes, classes)
     }
 
@@ -209,17 +237,29 @@ impl UnitScope {
             .into());
         }
         let known = self.single.get(&name.text);
-        let is_same = |known: &Vec<ClassType>| {
-            known.len() == imported.len() && imported.iter().all(|it| known.contains(it))
-        };
-        if known.is_some_and(|known| !is_same(known)) {
+        if let Some(SingleImport { classes, span }) = known {
+            let is_same =
+                classes.len() == imported.len() && imported.iter().all(|it| classes.contains(it));
+            if is_same {
+                return Ok(());
+            }
+            // Static imports are resolved after the others.
+            let later = if span.start > name.span.start {
+                *span
+            } else {
+                name.span
+            };
             return Err(Diagnostic::semantic(
-                name.span,
+                later,
                 format!("this file imports another class `{}`", name.text),
             )
             .into());
         }
-        self.single.insert(name.text.clone(), imported);
+        let import = SingleImport {
+            classes: imported,
+            span: name.span,
+        };
+        self.single.insert(name.text.clone(), import);
         Ok(())
     }
 
@@ -228,7 +268,7 @@ impl UnitScope {
         name: &QualifiedName,
         classes: &ClassTable<'_>,
     ) -> SemaResult<()> {
-        let scope = self.over(classes);
+        let scope = Scope::outside(classes, self);
         let segments: &[&Name] = &name.segments().collect::<Vec<_>>();
         let package = package_name(segments.iter().copied());
         if scope.is_package(&package)? {
@@ -240,11 +280,8 @@ impl UnitScope {
         let Some((class, len)) = scope.find_by_package(segments)? else {
             return Err(missing_package(name, &package).into());
         };
-        // A source class has no member classes to import.
         let class = scope.declared_member(class, &segments[len..])?;
-        if let Some(class) = scope.library_class(class)?
-            && !self.on_demand_classes.contains(&class)
-        {
+        if !self.on_demand_classes.contains(&class) {
             self.on_demand_classes.push(class);
         }
         Ok(())
@@ -304,6 +341,55 @@ fn missing_package(name: &QualifiedName, package: &str) -> Diagnostic {
 }
 
 impl<'a> Scope<'a> {
+    /// The place outside the bodies of the classes.
+    pub(super) fn outside(classes: &'a ClassTable<'a>, unit: &'a UnitScope) -> Self {
+        Self {
+            classes,
+            unit,
+            access: Access::outside(&unit.package),
+            subclass: None,
+            header: None,
+        }
+    }
+
+    /// The clause `header` of a class of `unit`.
+    pub(super) fn in_header(
+        classes: &'a ClassTable<'a>,
+        unit: &'a UnitScope,
+        header: Header<'a>,
+    ) -> Self {
+        Self {
+            header: Some(header),
+            ..Self::outside(classes, unit)
+        }
+    }
+
+    /// The body of `class`, once the superclasses are known.
+    pub(super) fn body(
+        classes: &'a ClassTable<'a>,
+        unit: &'a UnitScope,
+        class: ClassId,
+    ) -> Result<Self, LibraryError> {
+        let has_superclass = classes.has_superclass(class);
+        let supertypes = if has_superclass {
+            classes.supertypes(ClassType::Source(class))?
+        } else {
+            &[]
+        };
+        Ok(Self {
+            classes,
+            unit,
+            access: Access {
+                package: &unit.package,
+                class: Some(classes.internal_name(class)),
+                supertypes,
+                selection: Selection::Own,
+            },
+            subclass: has_superclass.then_some(class),
+            header: None,
+        })
+    }
+
     /// The class that an import names (JLS 25 §7.5.1).
     fn imported_class(self, name: &QualifiedName) -> SemaResult<ClassType> {
         let segments: Vec<&Name> = name.segments().collect();
@@ -326,10 +412,14 @@ impl<'a> Scope<'a> {
     /// it, as in a canonical name (JLS 25 §6.7).
     fn declared_member(self, mut class: ClassType, names: &[&Name]) -> SemaResult<ClassType> {
         for name in names {
-            let member = self.library_class(class)?.and_then(|id| {
-                let record = self.classes.library().record(id);
+            // A source class declares no member classes.
+            let record = match class {
+                ClassType::Source(_) => None,
+                _ => self.classes.record(class)?,
+            };
+            let member = record.and_then(|record| {
                 let member = declared_class(record, &name.text);
-                member.filter(|it| record.permits(it.flags, self.unit.package()))
+                member.filter(|it| self.access.permits_class(record, &record.name, it.flags))
             });
             let member = member.ok_or_else(|| missing(name.span, &name.text))?;
             class = self.member_type(member, &name.text, name.span)?;
@@ -339,26 +429,42 @@ impl<'a> Scope<'a> {
 
     /// The member class `name` of `class` (JLS 25 §6.5.5.2).
     fn member_class(self, class: ClassType, name: &Name) -> SemaResult<Option<ClassType>> {
-        let Some(id) = self.library_class(class)? else {
-            return Ok(None);
-        };
-        match member_classes(self.classes, id, &name.text, self.unit.package())?[..] {
+        if let Some(header) = self.header {
+            header.require_qualifier(class)?;
+        }
+        match member_classes(self.classes, class, &name.text, self.access)?[..] {
             [] => Ok(None),
             [member] => self.member_type(member, &name.text, name.span).map(Some),
             _ => Err(ambiguous(name.span, &name.text)),
         }
     }
 
-    /// The static member classes `name` of `class`.
+    /// The member classes `name` that an import of the members of `class` gives.
+    fn imported_member_classes(
+        self,
+        class: ClassType,
+        name: &str,
+    ) -> SemaResult<Vec<InnerClassRecord>> {
+        // The names in an import are outside the body of each class.
+        let access = Access::outside(self.unit.package());
+        let known = match self.header {
+            Some(header) => header.known_supertypes(class)?,
+            None => None,
+        };
+        let found = match &known {
+            Some(types) => member_classes_among(types, name, access),
+            None => member_classes(self.classes, class, name, access)?,
+        };
+        Ok(found.into_iter().cloned().collect())
+    }
+
+    /// The static member classes `name` that an import of the members of `class` gives.
     fn static_member_classes(
         self,
         class: ClassType,
         name: &str,
-    ) -> SemaResult<Vec<&'a InnerClassRecord>> {
-        let Some(id) = self.library_class(class)? else {
-            return Ok(Vec::new());
-        };
-        let mut found = member_classes(self.classes, id, name, self.unit.package())?;
+    ) -> SemaResult<Vec<InnerClassRecord>> {
+        let mut found = self.imported_member_classes(class, name)?;
         found.retain(|it| it.flags & ACC_STATIC != 0);
         Ok(found)
     }
@@ -391,7 +497,7 @@ impl<'a> Scope<'a> {
         // A class of the class path can inherit from a package that no module exports.
         let is_accessible = library
             .library()
-            .is_accessible(&member.class, self.unit.package())?;
+            .is_accessible(&member.class, self.access)?;
         if !is_accessible {
             return Err(missing(span, name).into());
         }
@@ -449,7 +555,7 @@ impl<'a> Scope<'a> {
         let record = library.record(class);
         Ok(if record.own_inner_class().is_some() {
             PackageMember::Missing
-        } else if !record.permits(record.flags, &self.unit.package) {
+        } else if !self.access.permits(record, record.flags) {
             PackageMember::Inaccessible
         } else if record.preview {
             PackageMember::Preview
@@ -460,7 +566,29 @@ impl<'a> Scope<'a> {
 
     /// The class in scope with the simple name `name` (JLS 25 §6.4.1).
     fn find_simple(self, name: &str, span: Span) -> SemaResult<Option<ClassType>> {
-        match self.unit.single.get(name).map(Vec::as_slice) {
+        if let Some(class) = self.subclass {
+            let class = ClassType::Source(class);
+            match member_classes(self.classes, class, name, self.access)?[..] {
+                [] => {}
+                [member] => return self.member_type(member, name, span).map(Some),
+                _ => return Err(ambiguous(span, name)),
+            }
+        }
+        if let Some(header) = self.header
+            && !self.unit.single.contains_key(name)
+        {
+            // The classes of static imports by name are not collected yet.
+            let mut members = Vec::new();
+            for import in self.unit.static_imports(name, true) {
+                members.extend(self.static_member_classes(import.class, name)?);
+            }
+            if let Some(class) = self.only_member(&members, name, span)? {
+                return Ok(Some(class));
+            }
+            header.require_known_imports()?;
+        }
+        let single = self.unit.single.get(name);
+        match single.map(|it| it.classes.as_slice()) {
             Some(&[class]) => return Ok(Some(class)),
             Some(_) => return Err(ambiguous(span, name)),
             None => {}
@@ -478,28 +606,39 @@ impl<'a> Scope<'a> {
         }
         let mut members = Vec::new();
         for &class in &self.unit.on_demand_classes {
-            members.extend(member_classes(
-                self.classes,
-                class,
-                name,
-                self.unit.package(),
-            )?);
+            members.extend(self.imported_member_classes(class, name)?);
         }
         for import in self.unit.static_imports(name, false) {
             members.extend(self.static_member_classes(import.class, name)?);
         }
-        if let Some((member, others)) = members.split_first() {
-            let is_other = |it: &&InnerClassRecord| it.class != member.class;
-            if !matches!(found, PackageMember::Missing) || others.iter().any(is_other) {
-                return Err(ambiguous(span, name));
-            }
-            return self.member_type(member, name, span).map(Some);
+        if let Some(class) = self.only_member(&members, name, span)? {
+            return if matches!(found, PackageMember::Missing) {
+                Ok(Some(class))
+            } else {
+                Err(ambiguous(span, name))
+            };
         }
         match found {
             PackageMember::Missing | PackageMember::Inaccessible => Ok(None),
             PackageMember::Preview => Err(preview(span, name).into()),
             PackageMember::Class(class) => Ok(Some(class)),
         }
+    }
+
+    /// The class of `members`, which imports give for the name `name`.
+    fn only_member(
+        self,
+        members: &[InnerClassRecord],
+        name: &str,
+        span: Span,
+    ) -> SemaResult<Option<ClassType>> {
+        let Some((member, others)) = members.split_first() else {
+            return Ok(None);
+        };
+        if others.iter().any(|it| it.class != member.class) {
+            return Err(ambiguous(span, name));
+        }
+        self.member_type(member, name, span).map(Some)
     }
 
     /// The class that the shortest possible part of `segments` names, whose first
@@ -588,9 +727,7 @@ impl<'a> Scope<'a> {
         };
         let (mut class, mut len) = found.ok_or_else(|| missing(first.span, &dotted(&segments)))?;
         while let Some(name) = segments.get(len) {
-            if let Some(id) = self.library_class(class)?
-                && !usable_fields(self.classes, id, &name.text, self.unit.package())?.is_empty()
-            {
+            if has_recorded_field(self.classes, class, &name.text, self.access)? {
                 break;
             }
             let Some(member) = self.member_class(class, name)? else {

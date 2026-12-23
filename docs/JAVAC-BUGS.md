@@ -1117,6 +1117,144 @@ public class WhileAssignPat {
 
 ### Inheritance, Interfaces, and Nested Types
 
+#### Package-Access Method Not Overridden Across a Class of Another Package (JLS 25 §8.4.8.1)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: by JLS 25 §8.4.8.1, `C.m` overrides `A.m` if `A.m` has package access in the package of `C`, also if a class between the two is in another package and does not inherit `A.m`. A call of `A.m` on a `C` then runs `C.m` (§15.12.4.4).
+- Minimal reproducer (`p/A.java`, `q/B.java`, and `p/C.java`):
+
+```java
+package p;
+public class A {
+    Object m() { return "A"; }
+    public static Object call(A a) { return a.m(); }
+}
+```
+
+```java
+package q;
+public class B extends p.A {}
+```
+
+```java
+package p;
+public class C extends q.B {
+    String m() { return "C"; }
+    public static void main(String[] args) {
+        System.out.println(call(new C()));
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0` and emits no bridge method `Object m()` in `C`, so `java -Xverify:all p.C` prints `A`. With the result type `Object` in `C`, the program prints `C`. `javac` still checks the override: it rejects a `long m()` in `C`.
+- Required `njavac` behavior: emit the bridge method, so that the program prints `C`.
+- Current `njavac` status: prints `C`, verified by compiler tests.
+
+#### Superclass Depends on the Order of the Source Files (JLS 25 §6.4.1, §7.5.3)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: `import static b.A.Builder` imports the member class that `A` inherits from `Calendar` (JLS 25 §7.5.3). It shadows the class `b.Builder` of another file (§6.4.1), so `B` extends `Calendar.Builder`.
+- Minimal reproducer (`A.java`, `B.java`, and `Builder.java`, compiled in this order):
+
+```java
+package b;
+import static b.B.*;
+public class A extends java.util.GregorianCalendar {}
+```
+
+```java
+package b;
+import static b.A.Builder;
+public class B extends Builder {
+    public static void main(String[] args) {
+        Object o = new B();
+        System.out.println(o instanceof java.util.Calendar.Builder);
+    }
+}
+```
+
+```java
+package b;
+public class Builder {}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, `B` extends `b.Builder`, and the program prints `false`. With `B.java` first, it prints `true`. Without `Builder.java`, `javac` rejects the program in the order above.
+- Required `njavac` behavior: extend `Calendar.Builder` in every order.
+- Current `njavac` status: prints `true` in both orders, verified by compiler tests.
+
+#### Bridge Replaces an Unrelated Package-Access Method (JLS 25 §8.4.8.3)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: `X.put(Integer)` overrides `Mid.put(U)`, whose erasure is `put(Object)`. `Box.put(T)` has the same erasure, is accessible in `q.X`, and takes a `String` there, so `X.put(Integer)` does not override it. JLS 25 §8.4.8.3 makes this a compile-time error.
+- Minimal reproducer (`q/Box.java`, `p/Mid.java`, `p/Duo.java`, and `q/X.java`):
+
+```java
+package q;
+public class Box<T> {
+    void put(T t) {}
+}
+```
+
+```java
+package p;
+public class Mid<U> extends q.Box<String> {
+    public void put(U u) {}
+}
+```
+
+```java
+package p;
+public class Duo extends Mid<Integer> {}
+```
+
+```java
+package q;
+public class X extends p.Duo {
+    public void put(Integer i) {}
+    public static void main(String[] args) {
+        Box<String> box = new X();
+        box.put("s");
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`. The bridge method `put(Object)` of `X` replaces `Box.put`, so `java q.X` throws `java.lang.ClassCastException` in a program without casts.
+- Required `njavac` behavior: reject `X.put` with `NJS0001`.
+- Current `njavac` status: rejects `X` as required if the other classes are class files, verified by compiler tests. Generic source classes are unsupported.
+
+#### Inaccessible Static Method Skipped in Favor of the One It Hides (JLS 25 §8.4.8, §15.12.2.1)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: a class does not inherit a method that it hides (JLS 25 §8.4.8), so `p.B` has only its own `m`, which is `protected` and not accessible in `q.Main` (§6.6.2). No member of `p.B` is potentially applicable (§15.12.2.1).
+- Minimal reproducer (`q/A.java`, `p/B.java`, and `q/Main.java`):
+
+```java
+package q;
+public class A {
+    protected static String m() { return "A"; }
+}
+```
+
+```java
+package p;
+public class B extends q.A {
+    protected static String m() { return "B"; }
+}
+```
+
+```java
+package q;
+public class Main {
+    public static void main(String[] args) {
+        System.out.println(p.B.m());
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0` and emits `invokestatic p/B.m`, and `java q.Main` throws `java.lang.IllegalAccessError`.
+- Required `njavac` behavior: reject the call with `NJS0001`.
+- Current `njavac` status: rejects the call as required, verified by compiler tests.
+
 #### Inherited Superclass Method Bypasses Erasure-Clash Checks Against Generic Interface `default` Method (JLS 25 §8.4.8.1, §8.4.8.3)
 
 - OpenJDK JBS: None confirmed.

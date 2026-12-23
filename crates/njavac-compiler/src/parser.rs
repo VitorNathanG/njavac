@@ -239,11 +239,25 @@ impl Parser {
         }
     }
 
-    // `[public] class Name { <members> }`
+    // class -> { `public` | `final` } `class` Name [ `extends` name ] `{` member* `}`
     fn class(&mut self) -> CompileResult<Class> {
         let start = self.span();
-        let is_public = matches!(self.peek(), TokenKind::Public);
-        if is_public {
+        let (mut is_public, mut is_final) = (false, false);
+        loop {
+            let flag = match self.peek() {
+                TokenKind::Public => &mut is_public,
+                TokenKind::Final => &mut is_final,
+                TokenKind::Ident(name) if name == "abstract" => {
+                    return Err(Diagnostic::unsupported_syntax(
+                        self.span(),
+                        "abstract class declaration is unsupported",
+                    ));
+                }
+                _ => break,
+            };
+            if std::mem::replace(flag, true) {
+                return Err(Diagnostic::parse(self.span(), "repeated class modifier"));
+            }
             self.bump();
         }
         let line = self.line();
@@ -253,6 +267,18 @@ impl Parser {
             return Err(Diagnostic::parse(
                 name_span,
                 format!("`{name}` cannot be used as a class name"),
+            ));
+        }
+        let superclass = if self.is_at_word("extends") {
+            self.bump();
+            Some(self.type_name()?)
+        } else {
+            None
+        };
+        if self.is_at_word("implements") {
+            return Err(Diagnostic::unsupported_syntax(
+                self.span(),
+                "implements clause is unsupported",
             ));
         }
         self.expect(&TokenKind::LBrace)?;
@@ -270,8 +296,10 @@ impl Parser {
             unit: self.unit,
             span,
             is_public,
+            is_final,
             name,
             name_span,
+            superclass,
             line,
             members,
         })
@@ -526,10 +554,15 @@ impl Parser {
 
     /// Parse a primitive keyword or a type name.
     fn parse_type_base(&mut self) -> CompileResult<TypeBase> {
-        let start = self.span();
         if is_primitive_type(self.peek()) {
             return Ok(TypeBase::Primitive(self.primitive_type()?));
         }
+        self.type_name().map(TypeBase::Named)
+    }
+
+    /// Parse the name of a class or interface.
+    fn type_name(&mut self) -> CompileResult<QualifiedName> {
+        let start = self.span();
         if !matches!(self.peek(), TokenKind::Ident(_)) {
             return Err(Diagnostic::parse(
                 self.span(),
@@ -545,7 +578,7 @@ impl Parser {
                 "parameterized type is unsupported",
             ));
         }
-        Ok(TypeBase::Named(name))
+        Ok(name)
     }
 
     /// Consume zero or more `[]` pairs and return their count, which saturates

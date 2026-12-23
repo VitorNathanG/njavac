@@ -9,17 +9,18 @@ mod variable;
 pub(super) use concat::concat_operand_spec;
 
 use crate::ast::{
-    ArrayInitArena, Class, ClassMember, ConstructorDecl, ExprArena, ExprId, FieldDeclarator,
-    MethodBody, MethodDecl, Program, Stmt, StmtKind, Type, VarInit, Visibility,
+    ArrayInitArena, Class, ClassMember, ClassType, ConstructorDecl, ExprArena, ExprId,
+    FieldDeclarator, MethodBody, MethodDecl, Program, Stmt, StmtKind, Type, VarInit,
 };
 use crate::classfile::{
     BootstrapMethod, ClassfileError, CodeAttribute, ConstantPool, Method as CfMethod, TableKind,
 };
 use crate::diagnostic::CompileResult;
 use crate::fxhash::FxHashMap;
+use crate::library::ACC_STATIC;
 use crate::sema::{
-    Analysis, ClassAnalysis, ConstructorCall, ConstructorInfo, FieldInfo, FrameLocal,
-    FrameLocalsId, MethodHeader, MethodInfo, ResolvedCall, ResolvedInvocation,
+    Analysis, Bridge, CallReceiver, ClassAnalysis, ConstructorCall, ConstructorInfo, FieldInfo,
+    FrameLocal, FrameLocalsId, MethodHeader, MethodInfo, ResolvedCall, ResolvedInvocation,
 };
 use crate::span::Span;
 
@@ -67,19 +68,6 @@ impl ClassLowering {
     pub(super) fn into_parts(self) -> (ConstantPool, Vec<BootstrapMethod>) {
         (self.cp, self.bootstrap_methods)
     }
-}
-
-pub(super) fn visibility_flags(visibility: Visibility) -> u16 {
-    match visibility {
-        Visibility::Public => 0x0001,
-        Visibility::Private => 0x0002,
-        Visibility::Protected => 0x0004,
-        Visibility::PackagePrivate => 0x0000,
-    }
-}
-
-pub(super) fn static_flag(is_static: bool) -> u16 {
-    if is_static { 0x0008 } else { 0 }
 }
 
 /// The class that is lowered, with its analysis.
@@ -145,14 +133,11 @@ pub(super) fn gen_constructor(
     g.mark_line(first_line);
     let paren_line = explicit_call.as_ref().map(|call| call.paren_line);
     let (args, call_span) = explicit_call.map_or((&[][..], span), |call| (call.args, call.span));
-    let (ConstructorCall::This(call) | ConstructorCall::Super { call, .. }) = &info.call;
+    let (ConstructorCall::This(call) | ConstructorCall::Super(call)) = &info.call;
     g.gen_constructor_call(call, args, paren_line)
         .map_err(|err| err.into_diagnostic(call_span))?;
-    if let ConstructorCall::Super {
-        initialized_frame, ..
-    } = info.call
-    {
-        g.gen_instance_init(&info.header.params, initialized_frame, span)?;
+    if matches!(info.call, ConstructorCall::Super(_)) {
+        g.gen_instance_init(&info.header.params, span)?;
     }
     for stmt in stmts {
         g.gen_stmt(stmt)?;
@@ -165,7 +150,7 @@ pub(super) fn gen_constructor(
     }
     let code = g.finish(span)?;
     Ok(CfMethod::with_code(
-        visibility_flags(info.header.visibility),
+        info.header.flags(),
         info.header.name.clone(),
         info.header.descriptor.clone(),
         code,
@@ -225,14 +210,60 @@ pub(super) fn gen_method(
     }
 
     let code = g.finish(method.name.span)?;
-    let access_flags = visibility_flags(header.visibility)
-        | static_flag(header.is_static)
-        | if header.is_final { 0x0010 } else { 0 };
-
     Ok(CfMethod::with_code(
-        access_flags,
+        header.flags(),
         header.name.clone(),
         header.descriptor.clone(),
+        code,
+    ))
+}
+
+/// Emit a method that calls the target of `bridge` with its own arguments. Its only line is
+/// that of the class.
+pub(super) fn gen_bridge(
+    lowering: &mut ClassLowering,
+    source: ClassSource<'_>,
+    bridge: &Bridge,
+) -> CompileResult<CfMethod> {
+    const ACC_BRIDGE: u16 = 0x0040;
+    const ACC_SYNTHETIC: u16 = 0x1000;
+    let Bridge { method, target, .. } = bridge;
+    let slots = method.parameter_types().iter().map(|ty| ty.width());
+    let body = MethodInfo::without_locals(1 + slots.sum::<u16>());
+    let mut g = Gen::new(lowering, source, &body, method.return_type());
+    g.mark_line(source.class.line);
+    let emit = |g: &mut Gen<'_, '_>| {
+        g.emit_this()?;
+        let mut slot = 1;
+        for (&ty, &expected) in method
+            .parameter_types()
+            .iter()
+            .zip(target.parameter_types())
+        {
+            g.emit_load(slot, ty)?;
+            if ty != expected {
+                g.emit_check_cast(expected)?;
+            }
+            slot += ty.width();
+        }
+        let opcode = match bridge.receiver {
+            CallReceiver::Super => INVOKESPECIAL,
+            _ => INVOKEVIRTUAL,
+        };
+        g.emit_method_call(opcode, target)?;
+        if method.return_type().is_void() {
+            g.emit_op(RETURN)
+        } else {
+            g.emit_return_value(method.return_type())
+        }
+    };
+    let span = source.class.name_span;
+    emit(&mut g).map_err(|err| err.into_diagnostic(span))?;
+    let code = g.finish(span)?;
+    Ok(CfMethod::with_code(
+        bridge.access | ACC_BRIDGE | ACC_SYNTHETIC,
+        method.member().to_owned(),
+        method.descriptor().to_owned(),
         code,
     ))
 }
@@ -294,10 +325,7 @@ pub(super) fn gen_clinit(
 
     let code = g.finish(class.name_span)?;
     Ok(Some(CfMethod::with_code(
-        static_flag(true),
-        "<clinit>",
-        "()V",
-        code,
+        ACC_STATIC, "<clinit>", "()V", code,
     )))
 }
 
@@ -373,7 +401,7 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
             info,
             exprs: &source.program.exprs,
             array_inits: &source.program.array_inits,
-            emitter: Emitter::new(source.analysis.classes()),
+            emitter: Emitter::new(source.analysis.classes(), ClassType::Source(source.info.id)),
             control_stack: Vec::new(),
             codegen_reachable: true,
             this_is_initialized: true,
@@ -424,27 +452,26 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
     }
 
     /// Relocate the locals of the instance initializers past the `parameters` of
-    /// this constructor, whose locals after the superclass constructor call are
-    /// `initialized`.
+    /// this constructor, which are its only locals.
     fn relocate_initializer_locals(
         &mut self,
         parameters: &[Type],
-        initialized: FrameLocalsId,
     ) -> Result<InitializerLocals, CodegenError> {
         let init_info = &self.class_info.instance_init;
-        let frames = self.info.frame_locals_table();
-        let constructor_locals = &frames[initialized.index()];
         let parameter_slots = parameters.iter().map(|ty| ty.width()).sum();
-        self.initializer_frames = init_info
-            .frame_locals_table()
-            .iter()
-            .map(|locals| [constructor_locals, &locals[1..]].concat())
-            .collect();
         let max_locals = init_info
             .max_locals
             .checked_add(parameter_slots)
             .ok_or(CodegenError::TooManyLocals)?;
         self.max_locals = self.max_locals.max(max_locals);
+        let frames = self.info.frame_locals_table();
+        // The initializers start with `this`, which is initialized.
+        let parameters = &frames[self.info.entry_frame_locals_id().index()][1..];
+        self.initializer_frames = init_info
+            .frame_locals_table()
+            .iter()
+            .map(|locals| [&locals[..1], parameters, &locals[1..]].concat())
+            .collect();
         Ok(InitializerLocals {
             parameter_slots,
             first_frame: frames.len(),
@@ -468,7 +495,7 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
             g.gen_var_init(init, field.init_conversion(), field.ty)?;
             g.emit_put_field(SelectedField::Source {
                 id: field.id,
-                owner: field.owner,
+                owner: ClassType::Source(field.owner),
             })
         };
         store(self).map_err(|err| err.into_diagnostic(decl.span))
@@ -491,16 +518,10 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
 
 impl<'a, 'm: 'a> Gen<'a, 'm> {
     /// Emit the instance field initializers and initializer blocks in textual
-    /// order. `initialized` is the constructor's local state after the superclass
-    /// constructor call.
-    fn gen_instance_init(
-        &mut self,
-        parameters: &[Type],
-        initialized: FrameLocalsId,
-        span: Span,
-    ) -> CompileResult<()> {
+    /// order, in a constructor with `parameters`.
+    fn gen_instance_init(&mut self, parameters: &[Type], span: Span) -> CompileResult<()> {
         let relocated = self
-            .relocate_initializer_locals(parameters, initialized)
+            .relocate_initializer_locals(parameters)
             .map_err(|err| err.into_diagnostic(span))?;
         self.initializer_locals = Some(relocated);
         let constructor_info = std::mem::replace(&mut self.info, &self.class_info.instance_init);
