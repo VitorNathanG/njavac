@@ -8,7 +8,7 @@ JLS 25 and JVMS 25 are normative; confirmed reference GraalVM CE `25.0.2` `javac
 
 ```mermaid
 flowchart TD
-    Classpath["Static Imports and Class Paths of .class Files and JARs"] --> Inheritance["Inheritance, Interfaces, Bridges, PolymorphicSignature"]
+    Classpath["Class Paths of .class Files and JARs"] --> Inheritance["Inheritance, Interfaces, Bridges, PolymorphicSignature"]
     Inheritance --> Corpus["Corpus Differential Testing (make corpus)"]
     Corpus --> Desugar["Typed-AST Desugar Seam + Post-Desugar Slots and Frames"]
     Desugar --> Exceptions["Exceptions, T.class, finally, try-with-resources, assert, synchronized"]
@@ -27,15 +27,15 @@ flowchart TD
 
 Execute one cohesive milestone per cycle in strict JLS/JVMS dependency order. Every milestone compiles, passes `java.lang.classfile` structural verification and JVM `-Xverify:all`, and executes with observable behavioral verification under `make test` and `make ci`.
 
-### Static Imports and Class Paths
+### Class Paths
 
-- Scope and semantics: read class files from directories and JAR archives; implement `import static` (single and on-demand, rejecting duplicate conflicting single-static imports even when unused per `JDK-8398191`), with fields, methods, and constants imported by simple name; reject clashes of a package and a top-level class across compilations (per [Known `javac` Bugs](JAVAC-BUGS.md)); and name member classes of library classes in types, imports, and expressions (JLS 25 §6.5).
+- Scope and semantics: read class files from directories and JAR archives; reject clashes of a package and a top-level class across compilations (per [Known `javac` Bugs](JAVAC-BUGS.md)); and name member classes of library classes in types, imports, and expressions (JLS 25 §6.5), rejecting conflicting single-static imports of member classes even when unused per `JDK-8398191`.
 - Compiler impact:
   - Extend the `library` module with a directory loader and a minimal ZIP and DEFLATE reader for JAR files (an external crate needs explicit approval), and add `-cp`/`-classpath`/`--class-path` to the command.
   - Decode the further attributes that later items need: `EnclosingMethod`, `Deprecated`, `MethodParameters`, `NestHost`, `NestMembers`, `Record`, `PermittedSubclasses`, and annotations beyond the preview mark `jdk.internal.javac.PreviewFeature` (`@Deprecated`, `@SafeVarargs`, `@FunctionalInterface`, and `PreviewFeature(reflective = true)`).
   - Handle Docker stage boundaries cleanly: unit tests with synthetic class files and JAR files run in `test` (no JDK), while `-cp` integration checks run through compiled binaries (`njavac`, `benchmark`, `make test`, `make ci`, with `-cp` forwarding wired into `correctness.rs`, the reference compile request, `SetClassLoader`, and `ClassHierarchyResolver` of `Observe.java`) inside `dev` and `acceptance`.
 - Deliberate boundaries until Inheritance and Interfaces lands: reject `protected` access to another package, and refuse calls of interface methods (`NJS1001`).
-- Exit criteria: observable fixtures call precompiled `-cp` class files and JAR libraries across named packages, and use fields, methods, and constants through static imports without running the `<clinit>` of a class whose constant is used; negative tests reject ambiguous and conflicting static imports, and access to members, constructors, and types of the class path that are not `public` (`NJS0001`).
+- Exit criteria: observable fixtures call precompiled `-cp` class files and JAR libraries across named packages; negative tests reject conflicting static imports of member classes, and access to members, constructors, and types of the class path that are not `public` (`NJS0001`).
 
 ### Inheritance, Interfaces, Polymorphism, Bridges, and `@PolymorphicSignature`
 

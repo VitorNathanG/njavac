@@ -213,6 +213,13 @@ impl Parser {
                 format!("unexpected keyword in expression: `{}`", name.text),
             ));
         }
+        if name.text == "yield" && matches!(self.peek(), TokenKind::LParen) {
+            // JLS 25 §3.8, §15.12
+            return Err(Diagnostic::parse(
+                name.span,
+                "a method `yield` can be called only with a qualifier",
+            ));
+        }
         let target = self.expr(ExprKind::Name(name), line);
         self.optional_call(target)
     }

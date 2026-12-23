@@ -970,6 +970,25 @@ pub(crate) fn standard_classes() -> Vec<ClassSpec> {
             .constant(Value::Int(7))
             .field(PUBLIC | STATIC | FINAL, "INFO", "Ljava/util/logging/Level;")
             .method(PUBLIC, "intValue", "()I"),
+        // A class with static members, one that inherits, hides, and adds some, and an
+        // interface with members.
+        class("java/util/Calendar")
+            .field(PUBLIC | STATIC, "zone", "I")
+            .field(PUBLIC | STATIC, "count", "I")
+            .method(PUBLIC | STATIC, "at", "(I)I")
+            .method(PUBLIC | STATIC, "of", "(I)I")
+            .inner(PUBLIC | STATIC, "java/util/Calendar$Level", Some("java/util/Calendar"), Some("Level"))
+            .inner(STATIC, "java/util/Calendar$Node", Some("java/util/Calendar"), Some("Node")),
+        class("java/util/GregorianCalendar")
+            .extends("java/util/Calendar")
+            .field(PUBLIC, "count", "I")
+            .method(PUBLIC | STATIC, "of", "(I)I")
+            .method(PUBLIC | STATIC, "calc", "(Ljava/lang/Object;)I")
+            .signed("<T:Ljava/lang/Object;>(TT;)I"),
+        interface("java/util/Rules")
+            .field(PUBLIC | STATIC | FINAL, "LIMIT", "I")
+            .constant(Value::Int(3))
+            .method(PUBLIC | STATIC, "rule", "()I"),
         class("logging/internal/Secret"),
         class("request/Vector"),
     ]

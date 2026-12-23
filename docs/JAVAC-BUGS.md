@@ -227,7 +227,60 @@ public class U {}
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac -Xlint:all` compiles all three files with exit `0` and zero warnings (mixing single-type and single-static imports or referencing `Inner` is rejected).
 - Required `njavac` behavior: reject duplicate-simple-name single-static-import declarations referencing distinct types with `NJS0001`.
-- Current `njavac` status: affects Static Imports and Class Paths in [Roadmap](ROADMAP.md).
+- Current `njavac` status: refuses the nested classes of the reproducer with `NJP1001`, and the import by name of a member class of the library with `NJS1001`; affects Class Paths and the nested classes in [Roadmap](ROADMAP.md).
+
+#### Applicable Method Imported by Name Hides Better Overloads Imported on Demand (JLS 25 §6.4.1, §15.12.1, §15.12.2.5)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: JLS 25 §6.4.1 lets a single-static-import declaration that imports a method `n` with signature `s` shadow only the static methods `n` with the same signature that static-import-on-demand declarations import. The other methods `n` stay in scope, so §15.12.1 searches them and §15.12.2.5 chooses the most specific one.
+- Minimal reproducer (`p/A.java`, `q/B.java`, `ImportedOverloads.java`):
+
+```java
+// p/A.java
+package p;
+public class A { public static String g(long value) { return "A.g(long)"; } }
+```
+
+```java
+// q/B.java
+package q;
+public class B { public static String g(int value) { return "B.g(int)"; } }
+```
+
+```java
+// ImportedOverloads.java
+import static p.A.g;
+import static q.B.*;
+public class ImportedOverloads {
+    public static void main(String[] args) {
+        System.out.println(g(1));
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac -Xlint:all` exits `0`, and `java -Xverify:all ImportedOverloads` prints `A.g(long)`. With two imports by name, or two on demand, it prints `B.g(int)`. If the method imported by name is not applicable, as with `g(1)` and an `A.g(String)`, `javac` rejects the call although `B.g(int)` is in scope.
+- Required `njavac` behavior: select among all imported methods that no equal signature shadows, so that the program prints `B.g(int)`.
+- Current `njavac` status: selects `B.g(int)`, verified by compiler tests.
+
+#### Imports of a Static Method and of the One It Hides Not Ambiguous (JLS 25 §15.12.2.5)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: JLS 25 §7.5.3 imports the accessible static members named `n` of each class, so `Timestamp.from(Instant)` and `Date.from(Instant)` are both in scope. The first hides the second only as a member of `Timestamp` (§8.4.8.2). Their signatures are equal and both have a body, so neither is preferred by §15.12.2.5 and the call is ambiguous.
+- Minimal reproducer (`ImportedHidden.java`):
+
+```java
+import static java.sql.Timestamp.from;
+import static java.util.Date.from;
+public class ImportedHidden {
+    public static void main(String[] args) {
+        System.out.println(from(null) == null);
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac -Xlint:all` exits `0`, and the program calls `Timestamp.from`.
+- Required `njavac` behavior: reject the call with `NJS0001`.
+- Current `njavac` status: rejects the call as required, verified by compiler tests.
 
 #### Order-Dependent Separate Compilation Allows Package and Class Name Clash (JLS 25 §7.1)
 
@@ -249,7 +302,7 @@ public class b { public static int X = 1; }
 
 - Observed pinned GraalVM CE `25.0.2` behavior: compiling `a/b/c.java` into `out` and then compiling `a/b.java` in a separate `javac -d out -cp out` invocation from separate source roots or subdirectory paths outside default `-sourcepath .` (so neither invocation resolves the other source file through `-sourcepath`) both exit `0` with zero warnings under `-Xlint:all`, leaving both `out/a/b.class` and `out/a/b/c.class` present (breaking downstream references to `a.b.c.Y` with `cannot find symbol`, `location: class b`). Reversing the order (`a/b.java` first, then `a/b/c.java`), compiling `a/b/c.java` from a shared source root containing `a/b.java` on default `-sourcepath .`, or compiling both files together fails with `error: package a.b clashes with class of same name` (and `error: class b clashes with package of same name` on simultaneous compilation).
 - Required `njavac` behavior: reject package/class name clashes regardless of compilation order (`NJS0001`).
-- Current `njavac` status: affects Static Imports and Class Paths in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Class Paths in [Roadmap](ROADMAP.md).
 
 #### Inherited Static Member Referenced by Simple Name From a Nested Class Emits Declaring Class (JLS 25 §13.1)
 

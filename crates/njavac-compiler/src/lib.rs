@@ -183,6 +183,7 @@ mod tests {
     mod lines;
     mod objects;
     mod packages;
+    mod static_imports;
     mod units;
 
     use super::{CompileObserver, CompilePhase, CompiledClass, SourceUnit, compile_observed};

@@ -20,6 +20,7 @@ mod constants;
 mod library_member;
 mod schubfach;
 mod scope;
+mod static_import;
 pub(crate) mod subtyping;
 
 pub(crate) use constants::{
@@ -47,8 +48,9 @@ use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::java_string::JavaString;
 use crate::library::{Library, LibraryError};
 use crate::span::Span;
-use library_member::{LibraryField, find_field};
+use library_member::{LibraryField, find_field, library_field};
 use scope::{Scope, UnitScope};
+use static_import::ImportedField;
 use subtyping::{Support, conditional_reference_type, reference_comparison};
 
 /// Internal name of every constructor.
@@ -1424,6 +1426,13 @@ impl<'a> ClassContext<'a> {
         &self.fields[self.members.fields.clone()]
     }
 
+    /// The field that an import gives the simple name `name`, which is not that of a
+    /// local variable or of a field of the analyzed class.
+    fn imported_field(&self, name: &Name) -> SemaResult<Option<ImportedField<'a>>> {
+        let scope = self.scope;
+        scope.imported_field(self.all_members, self.fields, name)
+    }
+
     fn is_own_package(&self, class: ClassId) -> bool {
         self.classes.package(class) == self.classes.package(self.this_class())
     }
@@ -1875,7 +1884,7 @@ fn resolve_constant_values(
         failure: Option<LibraryError>,
     }
 
-    impl Resolver<'_> {
+    impl<'a> Resolver<'a> {
         /// The answer of the library, or `None` after a failure.
         fn answer<T>(&mut self, answer: Result<T, LibraryError>) -> Option<T> {
             answer
@@ -1902,16 +1911,33 @@ fn resolve_constant_values(
         /// `user`.
         fn qualifier_class(&mut self, qualifier: ExprId, user: ClassId) -> Option<ClassType> {
             let root = select_chain_root(self.exprs, qualifier)?;
-            if self.find_field(user, &root.text).is_some() {
+            if self.find_field(user, &root.text).is_some()
+                || self.imported_field(root, user)?.is_some()
+            {
                 // The field obscures the class or package.
                 return None;
             }
-            let scope = Scope {
-                classes: self.classes,
-                unit: &self.scopes[self.source_classes[user.index()].unit],
-            };
+            let scope = self.scope_of(user);
             let (class, part) = self.found(scope.resolve_qualifier(self.exprs, qualifier))?;
             (part == qualifier).then_some(class)
+        }
+
+        fn scope_of(&self, class: ClassId) -> Scope<'a> {
+            Scope {
+                classes: self.classes,
+                unit: &self.scopes[self.source_classes[class.index()].unit],
+            }
+        }
+
+        /// The field that an import gives `name` in a field initializer of `user`, or
+        /// `None` after an error.
+        fn imported_field(
+            &mut self,
+            name: &Name,
+            user: ClassId,
+        ) -> Option<Option<ImportedField<'a>>> {
+            let scope = self.scope_of(user);
+            self.found(scope.imported_field(self.all_members, self.fields, name))
         }
 
         fn library_field(&mut self, owner: ClassType, name: &Name) -> Option<LibraryField> {
@@ -2094,7 +2120,19 @@ fn resolve_constant_values(
                 }
                 ExprKind::Name(name) => {
                     let user_field = &self.fields[user.0];
-                    let fid = self.find_field(user_field.owner, &name.text)?;
+                    let Some(fid) = self.find_field(user_field.owner, &name.text) else {
+                        return match self.imported_field(name, user_field.owner)?? {
+                            ImportedField::Source(id) => {
+                                let fact = self.resolve_field(id).map_or(NonConstant, Value);
+                                Some((self.fields[id.0].ty, fact))
+                            }
+                            ImportedField::Library { owner, record, .. } => {
+                                let field = library_field(self.classes, owner, record, name.span);
+                                let field = self.found(field)?;
+                                Some((field.ty, field.constant.map_or(NonConstant, Value)))
+                            }
+                        };
+                    };
                     let target = &self.fields[fid.0];
                     if target.is_static == user_field.is_static
                         && target.member_order >= user_field.member_order

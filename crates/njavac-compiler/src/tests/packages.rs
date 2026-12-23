@@ -77,11 +77,6 @@ fn a_unit_is_a_package_then_imports_then_classes() {
         ),
         (
             UnsupportedSyntax,
-            "`import static` is unsupported",
-            &["import ¦static p.F1.s;", "import ¦static p.F1.*;"],
-        ),
-        (
-            UnsupportedSyntax,
             "`import module` is unsupported",
             &["import ¦module java.base;"],
         ),

@@ -101,14 +101,6 @@ Evidence: differential runs over 29,941 generated programs with random line brea
 
 Mitigation: apart from a `StackOverflowError` on method entry, a statement or clause written on one line, at or below line 65,535, reports its exact line. Revisit when exceptions are implemented. Remove an item, or the paragraph on line 65,535 or `StackOverflowError`, when `njavac` reports the reference line for that case and a unit row or fixture covers it.
 
-## Unqualified calls to a method named `yield` accepted
-
-Affected scope and observable limit: `yield(4)` and `yield(4);` compile when the class declares a method named `yield`. JLS 25 §3.8 excludes `yield` from `UnqualifiedMethodIdentifier`, so both forms are invalid; only a qualified call such as `ClassName.yield(4)` or `this.yield(4)` is legal, and it works. The same applies when the call is followed by a suffix, as in `yield(4)[0]` and `yield(4).length`.
-
-Evidence: executed differential reproducers for the value and statement forms; `named_primary` in `crates/njavac-compiler/src/parser/expression.rs` accepts any non-reserved name before `(`. Impact 4: an invalid program compiles and runs the named method, and the same source would change meaning once `switch` expressions exist. Frequency 1 (estimate over supported compilations): requires a method named `yield` called without a qualifier.
-
-Mitigation: none; the emitted call targets the declared method. Revisit no later than `switch` expressions. Remove when both forms return `NJP0001` and the qualified form is covered by a positive test.
-
 ## Forward compound assignment in an initializer refused as in `javac`
 
 Affected scope and observable limit: `static int x = (y += 1); static int y;` returns `NJS0001`, and so does the same form with instance fields and in initializer blocks. JLS 25 §8.3.3 exempts a simple name on the left-hand side of an assignment expression, and §15.26 counts compound assignment as one. The reference compiler exempts only simple assignment and also refuses the program.
@@ -169,7 +161,6 @@ Affected scope and observable limit: some refusals are correct but describe the 
 - Reference casts such as `(String) o` return `NJP0001`. They are valid Java outside the supported subset, yet the code reports a source error, and the documented refusal list does not name them (Impact 2, Frequency 4).
 - `switch (null) { default: ... }` returns `NJS0001` although the reference compiler accepts it (Impact 2, Frequency 1).
 - ``cannot assign `String` to `String` `` names both types alike if one is a source class `String` of the unnamed package (Impact 1, Frequency 1).
-- A member class that is not accessible, such as `java.util.HashMap.Node`, returns `NJS1001` like an accessible one, although the program is invalid (Impact 2, Frequency 1).
 - Errors of `this(...)` name the class with its package, and those of `new` as the source does (Impact 1, Frequency 1).
 
 Evidence: executed reproducers; `{:?}` formatting in `crates/njavac-compiler/src/parser.rs` and `crates/njavac-compiler/src/parser/`. Frequencies are estimates over compilations of supported programs, including failed ones.

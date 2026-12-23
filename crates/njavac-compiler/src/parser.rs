@@ -1,6 +1,6 @@
 //! Recursive-descent parser: tokens -> AST.
 //!
-//! Parses the supported subset: package and type import declarations, and top-level
+//! Parses the supported subset: package and import declarations, and top-level
 //! classes holding constructors, methods, fields, initializer blocks, and empty `;`
 //! declarations. Method and initializer
 //! bodies contain blocks, empty statements, multi-declarator primitive,
@@ -173,41 +173,51 @@ impl Parser {
         matches!(self.peek(), TokenKind::Ident(name) if name == word)
     }
 
-    // import -> `import` name `.` ( name | `*` ) `;`
+    // import -> `import` [ `static` ] name `.` ( name | `*` ) `;`
     fn import(&mut self) -> CompileResult<Import> {
         self.bump();
-        let kind = match (self.peek(), self.peek_kind(1)) {
-            (TokenKind::Static, _) => Some("static"),
-            (TokenKind::Ident(word), TokenKind::Ident(_)) if word == "module" => Some("module"),
-            _ => None,
-        };
-        if let Some(kind) = kind {
+        let is_static = matches!(self.peek(), TokenKind::Static);
+        if is_static {
+            self.bump();
+        } else if self.is_at_word("module") && matches!(self.peek_kind(1), TokenKind::Ident(_)) {
             return Err(Diagnostic::unsupported_syntax(
                 self.span(),
-                format!("`import {kind}` is unsupported"),
+                "`import module` is unsupported",
             ));
         }
-        let mut qualifier = vec![self.expect_name()?];
-        loop {
-            self.expect(&TokenKind::Dot)?;
-            let is_on_demand = matches!(self.peek(), TokenKind::Star);
-            if is_on_demand {
-                self.bump();
-            } else {
-                qualifier.push(self.expect_name()?);
+        let mut names = vec![self.expect_name()?];
+        self.expect(&TokenKind::Dot)?;
+        while !matches!(self.peek(), TokenKind::Star) {
+            names.push(self.expect_name()?);
+            if !matches!(self.peek(), TokenKind::Dot) {
+                break;
             }
-            if is_on_demand || !matches!(self.peek(), TokenKind::Dot) {
-                let name = qualifier.pop().expect("the name has an identifier");
-                if !is_on_demand {
-                    check_type_name(&name)?;
-                }
-                self.expect(&TokenKind::Semicolon)?;
-                return Ok(Import {
-                    name: QualifiedName { qualifier, name },
-                    is_on_demand,
-                });
-            }
+            self.bump();
         }
+        let is_on_demand = matches!(self.peek(), TokenKind::Star);
+        if is_on_demand {
+            self.bump();
+        }
+        let mut last_name = || names.pop().expect("the import has enough names");
+        let member = (is_static && !is_on_demand).then(&mut last_name);
+        let name = last_name();
+        if is_static || !is_on_demand {
+            check_type_name(&name)?;
+        }
+        self.expect(&TokenKind::Semicolon)?;
+        let name = QualifiedName {
+            qualifier: names,
+            name,
+        };
+        Ok(match (member, is_static) {
+            (Some(member), _) => Import::Member {
+                class: name,
+                name: member,
+            },
+            (None, true) => Import::MembersOnDemand(name),
+            (None, false) if is_on_demand => Import::OnDemand(name),
+            (None, false) => Import::Class(name),
+        })
     }
 
     /// The rest of a name that starts with `first`. The dots of `C...` are no part

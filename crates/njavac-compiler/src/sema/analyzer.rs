@@ -15,6 +15,8 @@ use crate::java_string::JavaString;
 use crate::span::Span;
 
 use super::constants::{BooleanFlow, CompileConstant, PrimitiveConstant};
+use super::library_member::library_field;
+use super::static_import::ImportedField;
 use super::subtyping::uses_library;
 use super::{
     ArrayInitFacts, CallReceiver, ClassContext, ConstructorCall, ConstructorId, ConstructorInfo,
@@ -969,8 +971,40 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         self.class.members.field_by_name.get(text).copied()
     }
 
-    fn is_variable_in_scope(&self, text: &str) -> bool {
-        self.lookup_local(text).is_some() || self.lookup_field(text).is_some()
+    fn is_variable_in_scope(&self, name: &Name) -> SemaResult<bool> {
+        Ok(self.lookup_local(&name.text).is_some()
+            || self.lookup_field(&name.text).is_some()
+            || self.class.imported_field(name)?.is_some())
+    }
+
+    /// Resolve `name` as an imported field.
+    fn resolve_imported_field(&mut self, name: &Name) -> SemaResult<ActiveTarget> {
+        let access = FieldAccess::Direct;
+        let (target, var) = match self.class.imported_field(name)? {
+            Some(ImportedField::Source(id)) => {
+                let target = ActiveTarget::Field {
+                    id,
+                    qualified: true,
+                };
+                (target, ResolvedVar::Field { id, access })
+            }
+            Some(ImportedField::Library { owner, record }) => {
+                self.library_class_of(owner, name)?;
+                let field = library_field(self.class.classes, owner, record, name.span)?;
+                let id = self.expr_facts.library_field_id(field);
+                let target = ActiveTarget::LibraryField(id);
+                (target, ResolvedVar::LibraryField { id, access })
+            }
+            None => {
+                return Err(Diagnostic::semantic(
+                    name.span,
+                    format!("cannot find symbol `{}`", name.text),
+                )
+                .into());
+            }
+        };
+        self.record_var_resolution(name.span, var);
+        Ok(target)
     }
 
     fn record_var_resolution(&mut self, span: Span, var: ResolvedVar) {
@@ -1052,6 +1086,51 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         Ok(())
     }
 
+    /// Whether a `switch` can be valid in a way that the compiler does not decide: its
+    /// selector has a type of the library, or a label can name an enum constant of a
+    /// subclass of the selector's type (JLS 25 §14.11.1).
+    fn is_unsupported_selector(
+        &self,
+        ty: Type,
+        groups: &[SwitchGroup],
+        exprs: &ExprArena,
+    ) -> SemaResult<bool> {
+        if uses_library(ty) {
+            return Ok(true);
+        }
+        let has_subclasses = matches!(
+            ty,
+            Type::Class(
+                ClassType::Object | ClassType::Serializable | ClassType::CloneableSerializable
+            )
+        );
+        if !has_subclasses {
+            return Ok(false);
+        }
+        for label in groups.iter().flat_map(|group| &group.labels) {
+            let SwitchLabel::Case { expr, .. } = label else {
+                continue;
+            };
+            let can_be_enum_constant = match &exprs[exprs.unwrap_parens(*expr)] {
+                ExprKind::Select { .. } => true,
+                ExprKind::Name(name) => {
+                    self.lookup_local(&name.text).is_none()
+                        && self.lookup_field(&name.text).is_none()
+                        && matches!(
+                            self.class.imported_field(name)?,
+                            Some(ImportedField::Library { record, .. })
+                                if record.constant.is_none()
+                        )
+                }
+                _ => false,
+            };
+            if can_be_enum_constant {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn read_name(&mut self, name: &Name) -> SemaResult<Type> {
         if let Some(local) = self.lookup_local(&name.text) {
             self.record_var_resolution(name.span, ResolvedVar::Local(local.id));
@@ -1071,7 +1150,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             );
             return Ok(self.class.fields[fid.index()].ty);
         }
-        Err(Diagnostic::semantic(name.span, format!("cannot find symbol `{}`", name.text)).into())
+        let field = self.resolve_imported_field(name)?;
+        Ok(self.target_type(field))
     }
 
     fn target_type(&self, target: ActiveTarget) -> Type {
@@ -2146,7 +2226,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 let selector_ty = self.validate_expr_value(*selector, stmt.span, exprs)?;
                 let selector_kind = if selector_ty.is_string() {
                     SwitchSelector::String
-                } else if is_unsupported_selector(selector_ty, groups, exprs) {
+                } else if self.is_unsupported_selector(selector_ty, groups, exprs)? {
                     return Err(Diagnostic::unsupported_semantic(
                         stmt.span,
                         "a switch over this type is unsupported",
@@ -2425,24 +2505,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             }
         }
     }
-}
-
-/// Whether a `switch` can be valid in a way that the compiler does not decide: its
-/// selector has a type of the library, or a label can name an enum constant of a
-/// subclass of the selector's type (JLS 25 §14.11.1).
-fn is_unsupported_selector(ty: Type, groups: &[SwitchGroup], exprs: &ExprArena) -> bool {
-    if uses_library(ty) {
-        return true;
-    }
-    let has_subclasses = matches!(
-        ty,
-        Type::Class(ClassType::Object | ClassType::Serializable | ClassType::CloneableSerializable)
-    );
-    has_subclasses
-        && groups.iter().flat_map(|group| &group.labels).any(|label| {
-            matches!(label, SwitchLabel::Case { expr, .. }
-                if matches!(exprs[exprs.unwrap_parens(*expr)], ExprKind::Select { .. }))
-        })
 }
 
 #[cfg(test)]

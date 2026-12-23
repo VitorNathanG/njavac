@@ -5,13 +5,14 @@ use std::num::NonZeroU8;
 use super::analyzer::{OBJECT_METHODS, ObjectMethodCall};
 use super::constants::{CompileConstant, PrimitiveConstant};
 use super::{CONSTRUCTOR_NAME, FieldAccess};
-use crate::ast::{ArrayElement, ClassTable, ClassType, PrimitiveType, Type};
+use crate::ast::{ArrayElement, ClassTable, ClassType, Name, PrimitiveType, Type};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::java_string::JavaString;
 use crate::library::{
-    ACC_ABSTRACT, ACC_FINAL, ACC_NATIVE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, ClassFileRecord,
-    ConstantRecord, Element, ErasedType, FieldRecord, JAVA_LANG_OBJECT, JAVA_LANG_STRING, Library,
-    LibraryClassId, LibraryError, Member, MethodRecord, Primitive, Supertype, TypeUse, methods,
+    ACC_ABSTRACT, ACC_FINAL, ACC_NATIVE, ACC_PROTECTED, ACC_PUBLIC, ClassFileRecord,
+    ConstantRecord, Element, ErasedType, FieldRecord, InnerClassRecord, JAVA_LANG_OBJECT,
+    JAVA_LANG_STRING, Library, LibraryClassId, LibraryError, Member, MethodRecord, Primitive,
+    Supertype, TypeUse, methods,
 };
 use crate::span::Span;
 
@@ -114,6 +115,18 @@ pub(crate) struct LibraryField {
     pub(crate) constant: Option<CompileConstant>,
 }
 
+/// The `public` fields named `name` of the class whose supertypes are `types`. A field of
+/// a class hides those of its supertypes, also if it is not `public` (JLS 25 §8.3).
+pub(super) fn visible_fields<'t>(
+    types: &'t [Supertype],
+    name: &str,
+) -> impl Iterator<Item = &'t FieldRecord> {
+    Supertype::declaring(types, |it| it.fields.iter().any(|it| it.name == name))
+        .into_iter()
+        .flat_map(|position| &types[position].record.fields)
+        .filter(move |it| it.name == name && it.flags & ACC_PUBLIC != 0)
+}
+
 /// Find the field `name` of `owner`, whose class file is `class`.
 pub(super) fn find_field(
     classes: &ClassTable<'_>,
@@ -124,34 +137,30 @@ pub(super) fn find_field(
     span: Span,
 ) -> SemaResult<LibraryField> {
     let types = classes.library().supertypes(class)?;
-    let mut found: Vec<&FieldRecord> = Vec::new();
-    for position in Supertype::declaring(types, |it| it.fields.iter().any(|it| it.name == name)) {
-        let fields = types[position].record.fields.iter();
-        found.extend(fields.filter(|it| it.name == name && it.flags & ACC_PUBLIC != 0));
+    let found: Vec<&FieldRecord> = visible_fields(types, name).collect();
+    match found[..] {
+        [field] => library_field(classes, owner, field, span),
+        [] if access == FieldAccess::Direct && member_class(types, name).is_some() => Err(
+            Diagnostic::unsupported_semantic(span, format!("member class `{name}` is unsupported"))
+                .into(),
+        ),
+        [] => Err(Diagnostic::semantic(span, format!("cannot find symbol `{name}`")).into()),
+        _ => Err(Diagnostic::semantic(span, format!("reference to `{name}` is ambiguous")).into()),
     }
-    let field = match found[..] {
-        [field] => field,
-        [] if access == FieldAccess::Direct && names_member_class(types, name) => {
-            return Err(Diagnostic::unsupported_semantic(
-                span,
-                format!("member class `{name}` is unsupported"),
-            )
-            .into());
-        }
-        [] => {
-            return Err(Diagnostic::semantic(span, format!("cannot find symbol `{name}`")).into());
-        }
-        _ => {
-            return Err(
-                Diagnostic::semantic(span, format!("reference to `{name}` is ambiguous")).into(),
-            );
-        }
-    };
+}
+
+/// The field `field` as a member of `owner`.
+pub(super) fn library_field(
+    classes: &ClassTable<'_>,
+    owner: ClassType,
+    field: &FieldRecord,
+    span: Span,
+) -> SemaResult<LibraryField> {
     let ty = used_type(classes, &field.ty)?.filter(|_| !field.preview);
     let Some(ty) = ty else {
         return Err(Diagnostic::unsupported_semantic(
             span,
-            format!("the type of field `{name}` is unsupported"),
+            format!("the type of field `{}` is unsupported", field.name),
         )
         .into());
     };
@@ -160,7 +169,7 @@ pub(super) fn find_field(
         owner,
         name: field.name.clone(),
         ty,
-        is_static: field.flags & ACC_STATIC != 0,
+        is_static: field.is_static(),
         is_final,
         constant: field
             .constant
@@ -170,13 +179,19 @@ pub(super) fn find_field(
     })
 }
 
-/// Whether one of `types` declares the member class `name`.
-pub(super) fn names_member_class(types: &[Supertype], name: &str) -> bool {
-    types.iter().any(|ty| {
-        ty.record.inner_classes.iter().any(|it| {
-            it.outer.as_ref() == Some(&ty.record.name) && it.name.as_deref() == Some(name)
+/// The `public` member class `name` of the class whose supertypes are `types`.
+pub(super) fn member_class<'t>(types: &'t [Supertype], name: &str) -> Option<&'t InnerClassRecord> {
+    // One that is not `public` also hides those of the supertypes (JLS 25 §8.5).
+    Supertype::declaring(types, |record| declared_class(record, name).is_some())
+        .into_iter()
+        .find_map(|position| {
+            declared_class(&types[position].record, name).filter(|it| it.flags & ACC_PUBLIC != 0)
         })
-    })
+}
+
+fn declared_class<'t>(record: &'t ClassFileRecord, name: &str) -> Option<&'t InnerClassRecord> {
+    let mut entries = record.inner_classes.iter();
+    entries.find(|it| it.outer.as_ref() == Some(&record.name) && it.name.as_deref() == Some(name))
 }
 
 /// The value of a `ConstantValue` as a constant of type `ty`.
@@ -198,6 +213,17 @@ fn constant(ty: Type, value: &ConstantRecord) -> Option<CompileConstant> {
     Some(CompileConstant::Primitive(
         primitive.convert(ty.as_primitive()?),
     ))
+}
+
+/// The `public` methods named `name` of the class whose supertypes are `types`.
+pub(super) fn public_methods<'t>(
+    types: &'t [Supertype],
+    name: &str,
+) -> impl Iterator<Item = &'t MethodRecord> {
+    let members = methods(types, name).into_iter();
+    members
+        .map(|it| it.method)
+        .filter(|method| method.flags & ACC_PUBLIC != 0)
 }
 
 /// The `public` methods named `name` of the class, for `argument_count` arguments
@@ -316,4 +342,20 @@ pub(super) fn throws_checked(
 
 pub(super) fn is_abstract(record: &ClassFileRecord) -> bool {
     record.flags & ACC_ABSTRACT != 0
+}
+
+/// Selecting a member of an interface is unsupported.
+pub(super) fn refuse_interface(
+    classes: &ClassTable<'_>,
+    class: LibraryClassId,
+    name: &Name,
+) -> SemaResult<()> {
+    if classes.library().record(class).is_interface() {
+        return Err(Diagnostic::unsupported_semantic(
+            name.span,
+            format!("selecting `{}` from an interface is unsupported", name.text),
+        )
+        .into());
+    }
+    Ok(())
 }

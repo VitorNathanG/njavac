@@ -52,12 +52,16 @@ impl QualifiedName {
     }
 }
 
-/// `import a.b.C;` or, on demand, `import a.b.*;`.
 #[derive(Debug)]
-pub struct Import {
-    /// The class, or what comes before `.*`.
-    pub name: QualifiedName,
-    pub is_on_demand: bool,
+pub enum Import {
+    /// `import a.b.C;`
+    Class(QualifiedName),
+    /// `import a.b.*;`, where `a.b` is a package or a class.
+    OnDemand(QualifiedName),
+    /// `import static a.b.C.name;`
+    Member { class: QualifiedName, name: Name },
+    /// `import static a.b.C.*;`
+    MembersOnDemand(QualifiedName),
 }
 
 /// What one source unit declares.

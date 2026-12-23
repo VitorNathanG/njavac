@@ -14,8 +14,8 @@ use super::super::constants::{
     eval_constant,
 };
 use super::super::library_member::{
-    find_constructors, find_field, find_methods, is_abstract, parameter_types, result_type,
-    throws_checked,
+    find_constructors, find_field, find_methods, is_abstract, parameter_types, refuse_interface,
+    result_type, throws_checked,
 };
 use super::super::subtyping::{
     Support, conditional_reference_type, could_box, is_interface, is_strict_applicable, is_wrapper,
@@ -152,10 +152,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                         qualified: false,
                     });
                 }
-                Err(
-                    Diagnostic::semantic(name.span, format!("cannot find symbol `{}`", name.text))
-                        .into(),
-                )
+                self.resolve_imported_field(name)
             }
             ExprKind::Select { qualifier, name } => {
                 self.resolve_select_target(*qualifier, name, span, exprs, is_simple_assign)
@@ -234,7 +231,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         exprs: &ExprArena,
     ) -> SemaResult<Option<(ClassType, ExprId)>> {
         match select_chain_root(exprs, chain) {
-            Some(root) if !self.is_variable_in_scope(&root.text) => {
+            Some(root) if !self.is_variable_in_scope(root)? => {
                 self.class.scope.resolve_qualifier(exprs, chain).map(Some)
             }
             _ => Ok(None),
@@ -259,25 +256,16 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
 
     /// The class file of a type whose members are selected. An interface is
     /// unsupported there.
-    fn library_class_of(
+    pub(super) fn library_class_of(
         &self,
         class: ClassType,
         name: &Name,
     ) -> SemaResult<Option<LibraryClassId>> {
-        let classes = self.class.classes;
-        let id = match class {
-            ClassType::String => classes.library().require(JAVA_LANG_STRING)?,
-            ClassType::Library(id) => id,
-            _ => return Ok(None),
-        };
-        if classes.library().record(id).is_interface() {
-            return Err(Diagnostic::unsupported_semantic(
-                name.span,
-                format!("selecting `{}` from an interface is unsupported", name.text),
-            )
-            .into());
+        let id = self.class.scope.library_class(class)?;
+        if let Some(id) = id {
+            refuse_interface(self.class.classes, id, name)?;
         }
-        Ok(Some(id))
+        Ok(id)
     }
 
     /// Resolve `name` as a field of a class that is not declared in source.
@@ -1235,6 +1223,80 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok(candidates)
     }
 
+    /// Whether the analyzed class has a method `name`, which shadows the imported ones
+    /// (JLS 25 §15.12.1).
+    fn has_own_method(&self, name: &str) -> bool {
+        self.class.members.methods_by_name.contains_key(name)
+            || OBJECT_METHODS.iter().any(|method| method.name == name)
+    }
+
+    /// The imported static methods that a call of `name` with `argument_count` arguments
+    /// can select (JLS 25 §15.12.2.1). One that is imported by name shadows those on
+    /// demand with its signature (§6.4.1). Outside `resolve_method_call`, whose stack
+    /// frame repeats for nested calls.
+    #[inline(never)]
+    fn imported_candidates(
+        &self,
+        name: &Name,
+        argument_count: usize,
+    ) -> SemaResult<Vec<MethodCandidate<'c>>> {
+        let mut candidates: Vec<MethodCandidate<'c>> = Vec::new();
+        for is_by_name in [true, false] {
+            let by_name = candidates.len();
+            for import in self.class.scope.unit.static_imports(&name.text, is_by_name) {
+                for method in self.static_methods(import.class, name, argument_count)? {
+                    let is_repeated = candidates.iter().any(|known| known.is_same(&method));
+                    let is_shadowed = candidates[..by_name].iter().any(|known| {
+                        !known.is_undecidable()
+                            && !method.is_undecidable()
+                            && known.params() == method.params()
+                    });
+                    if !is_repeated && !is_shadowed {
+                        candidates.push(method);
+                    }
+                }
+            }
+        }
+        Ok(candidates)
+    }
+
+    /// The static methods `name` of `owner` that the unit can import.
+    fn static_methods(
+        &self,
+        owner: ClassType,
+        name: &Name,
+        argument_count: usize,
+    ) -> SemaResult<Vec<MethodCandidate<'c>>> {
+        let scope = self.class.scope;
+        if let ClassType::Source(class) = owner {
+            let members = self.class.members_of(class);
+            let declared = members.methods_by_name.get(name.text.as_str());
+            return Ok(declared
+                .into_iter()
+                .flatten()
+                .map(|id| &members.method_headers[id.index()])
+                .filter(|header| {
+                    header.is_static
+                        && header.params.len() == argument_count
+                        && scope.can_import(class, header.visibility)
+                })
+                .map(|header| MethodCandidate::Declared {
+                    owner: class,
+                    header,
+                })
+                .collect());
+        }
+        let Some(class) = scope.library_class(owner)? else {
+            return Ok(Vec::new());
+        };
+        let mut methods = find_methods(self.class.classes, class, &name.text, argument_count)?;
+        methods.retain(|method| method.is_static());
+        if !methods.is_empty() {
+            refuse_interface(self.class.classes, class, name)?;
+        }
+        self.library_candidates(owner, methods)
+    }
+
     fn library_candidates(
         &self,
         owner: ClassType,
@@ -1352,12 +1414,19 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 )
                 .into())
             }
-            Err(OverloadError::SameParameters) => Err(unsupported("a repeated declaration").into()),
-            Err(OverloadError::Ambiguous) => Err(Diagnostic::semantic(
-                callee.name.span,
-                format!("reference to {callee} is ambiguous"),
-            )
-            .into()),
+            // Imports can give equal signatures of different classes.
+            Err(OverloadError::SameParameters(first, second))
+                if candidates[first].owner() == candidates[second].owner() =>
+            {
+                Err(unsupported("a repeated declaration").into())
+            }
+            Err(OverloadError::SameParameters(..) | OverloadError::Ambiguous) => {
+                Err(Diagnostic::semantic(
+                    callee.name.span,
+                    format!("reference to {callee} is ambiguous"),
+                )
+                .into())
+            }
         }
     }
 
@@ -1378,7 +1447,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             // The members of an array are those of `Object`, apart from its own.
             MethodQualifier::Expression(_) => ClassType::Object,
         };
-        let candidates = self.method_candidates(class, name, args.len())?;
+        let is_imported = matches!(qualifier, MethodQualifier::None)
+            && self.class.scope.unit.has_static_imports()
+            && !self.has_own_method(&name.text);
+        let candidates = if is_imported {
+            self.imported_candidates(name, args.len())?
+        } else {
+            self.method_candidates(class, name, args.len())?
+        };
         let callee = Callee {
             kind: "method",
             class: match class {
@@ -1963,6 +2039,30 @@ impl MethodCandidate<'_> {
         }
     }
 
+    fn owner(&self) -> ClassType {
+        match self {
+            MethodCandidate::Declared { owner, .. } => ClassType::Source(*owner),
+            MethodCandidate::Library { owner, .. } => *owner,
+            MethodCandidate::Inherited(_) => ClassType::Object,
+        }
+    }
+
+    /// Whether both are one method, perhaps selected from different classes. Each class
+    /// file has one record.
+    fn is_same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                MethodCandidate::Declared { header, .. },
+                MethodCandidate::Declared { header: other, .. },
+            ) => std::ptr::eq(*header, *other),
+            (
+                MethodCandidate::Library { method, .. },
+                MethodCandidate::Library { method: other, .. },
+            ) => std::ptr::eq(*method, *other),
+            _ => false,
+        }
+    }
+
     fn is_undecidable(&self) -> bool {
         matches!(self, MethodCandidate::Library { params: None, .. })
     }
@@ -2108,8 +2208,9 @@ pub(in crate::sema) static OBJECT_METHODS: [ObjectMethod; 11] = [
 
 enum OverloadError {
     NoneApplicable,
-    /// Two of the most specific candidates have the same parameter types.
-    SameParameters,
+    /// The candidates at these positions are the most specific ones and have the same
+    /// parameter types.
+    SameParameters(usize, usize),
     Ambiguous,
 }
 
@@ -2144,8 +2245,8 @@ fn select_strict_overload(
             is_most_specific &=
                 converts(candidates[position].params(), candidates[other].params())?;
         }
-        if is_most_specific && most_specific.replace(position).is_some() {
-            return Ok(Err(OverloadError::SameParameters));
+        if is_most_specific && let Some(first) = most_specific.replace(position) {
+            return Ok(Err(OverloadError::SameParameters(first, position)));
         }
     }
     Ok(most_specific.ok_or(OverloadError::Ambiguous))

@@ -61,6 +61,12 @@ pub(crate) struct MethodRecord {
     pub(crate) preview: bool,
 }
 
+impl FieldRecord {
+    pub(crate) fn is_static(&self) -> bool {
+        self.flags & ACC_STATIC != 0
+    }
+}
+
 impl MethodRecord {
     pub(crate) fn is_static(&self) -> bool {
         self.flags & ACC_STATIC != 0
