@@ -179,6 +179,19 @@ impl OperandStack {
         self.push(top)
     }
 
+    /// Pop `value` and the object of `owner` below it. A constructor may store into
+    /// a field of `this` before `this` is initialized.
+    fn put_field(&mut self, owner: ClassType, value: &StackValue, anchor: InstructionAnchor) {
+        self.pop(value, anchor);
+        let object = self.pop_raw(anchor);
+        assert!(
+            object == StackValue::UninitializedThis
+                || object.is_assignable_to(&StackValue::Class(owner)),
+            "field of {owner:?} stored into {object:?} at instruction {}",
+            anchor.0
+        );
+    }
+
     /// Pop `parameters` and the uninitialized object of `class` below them, then
     /// replace every remaining copy of that object.
     fn construct(
@@ -193,7 +206,9 @@ impl OperandStack {
         let object = self.pop_raw(anchor);
         let is_constructible = match object {
             StackValue::Uninitialized { class: created, .. } => created == class,
-            StackValue::UninitializedThis => class == ClassType::Object,
+            StackValue::UninitializedThis => {
+                matches!(class, ClassType::Object | ClassType::Source(_))
+            }
             _ => false,
         };
         assert!(
@@ -344,9 +359,10 @@ impl OperandStack {
                     "{op_name} requires a category-{expected_width} value at instruction {}",
                     anchor.0
                 );
+                // An assignment to a static field through `this` discards `this`.
                 assert!(
-                    actual.is_initialized(),
-                    "{op_name} discards an uninitialized object at instruction {}",
+                    !matches!(actual, StackValue::Uninitialized { .. }),
+                    "{op_name} discards a created object before its constructor call at instruction {}",
                     anchor.0
                 );
                 Ok(())
@@ -637,6 +653,9 @@ impl Emitter {
             } => {
                 self.stack
                     .apply_invoke(receiver.as_ref(), &parameters, result, anchor)?;
+            }
+            EmissionTransfer::PutField { owner, value } => {
+                self.stack.put_field(owner, &value, anchor);
             }
             EmissionTransfer::NewObject(class) => {
                 self.stack.push(StackValue::Uninitialized {
@@ -948,7 +967,7 @@ impl Emitter {
         &self,
         pcs: &[u16],
         widened: &[bool],
-        sema_locals: &[Vec<FrameLocal>],
+        sema_locals: &[impl AsRef<[FrameLocal]>],
         entry_locals_id: FrameLocalsId,
         classes: &ClassTable,
     ) -> Option<StackMapTable> {
@@ -1001,7 +1020,7 @@ impl Emitter {
         let entry_locals = intern_locals(
             &mut locals_table,
             &mut locals_map,
-            verification_locals(&sema_locals[entry_locals_id.index()], classes),
+            verification_locals(sema_locals[entry_locals_id.index()].as_ref(), classes),
         );
         let mut stack_table: Vec<Vec<VerificationType>> = std::iter::once(Vec::new())
             .chain(
@@ -1022,7 +1041,7 @@ impl Emitter {
                 let idx = intern_locals(
                     &mut locals_table,
                     &mut locals_map,
-                    verification_locals(&sema_locals[entry.locals.index()], classes),
+                    verification_locals(sema_locals[entry.locals.index()].as_ref(), classes),
                 );
                 sema_id_to_table[entry.locals.index()] = Some(idx);
                 idx
@@ -1198,7 +1217,7 @@ impl Emitter {
 
     pub(super) fn finish(
         self,
-        sema_locals: &[Vec<FrameLocal>],
+        sema_locals: &[impl AsRef<[FrameLocal]>],
         entry_locals_id: FrameLocalsId,
         classes: &ClassTable,
     ) -> Result<AssembledCode, ClassfileError> {
@@ -1379,9 +1398,7 @@ fn verification_stack(
             StackValue::Array(array) => VerificationType::Object(array.internal_name(classes)),
             StackValue::Null => VerificationType::Null,
             StackValue::Uninitialized { site, .. } => VerificationType::Uninitialized(pcs[site.0]),
-            StackValue::UninitializedThis => {
-                panic!("uninitialized this cannot enter an operand stack of a frame")
-            }
+            StackValue::UninitializedThis => VerificationType::UninitializedThis,
         })
         .collect()
 }

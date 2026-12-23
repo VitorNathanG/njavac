@@ -33,7 +33,9 @@ Affected scope and observable limit: `sema` materializes a dense physical-slot `
 - Tens of thousands of uninitialized locals followed by thousands of sibling `{ int k = 0; while (b) {} }` blocks retain hundreds of millions of equivalent entries before assembly interning.
 - Thousands of distinct sequential `int vN = 0; L: { break L; }` pairs retain quadratic prefixes even after interning (for 8,200 pairs, ~33.6M `FrameLocal` entries in `sema` plus ~67.3M `VerificationType` entries across `locals_map` and `locals_table`, ~2.42 GB estimated).
 
-Evidence: static complexity trace of `crates/njavac-compiler/src/sema/analyzer.rs` (`materialize_state`, `push_loop`, `finalize_loop`), `crates/njavac-compiler/src/sema.rs`, and `crates/njavac-compiler/src/codegen/assembler.rs`. Impact 7: high memory consumption or out-of-memory failure on extreme valid methods. Frequency 1 (estimate over supported compilations): requires tens of thousands of sparse locals with thousands of sibling loops, or thousands of distinct prefix-extending branch targets in one method.
+While `codegen` emits a constructor that calls the superclass constructor, it holds one more copy of the frames of the instance initializers, moved past the constructor's parameters.
+
+Evidence: static complexity trace of `crates/njavac-compiler/src/sema/analyzer.rs` (`materialize_state`, `push_loop`, `finalize_loop`), `crates/njavac-compiler/src/sema.rs`, `crates/njavac-compiler/src/codegen/assembler.rs`, and `relocate_initializer_locals` in `crates/njavac-compiler/src/codegen/lowering.rs`. Impact 7: high memory consumption or out-of-memory failure on extreme valid methods. Frequency 1 (estimate over supported compilations): requires tens of thousands of sparse locals with thousands of sibling loops, or thousands of distinct prefix-extending branch targets in one method.
 
 Mitigation: unchanged DA states reuse cached `FrameLocalsId` within scopes; ordinary methods stay compact. Revisit after language completeness when refactoring verifier-frame representation. Remove when equivalent states are shared before dense expansion, assembler stops duplicating unique vectors, and monotone append prefixes avoid quadratic retention, verified by a scaled entry-count test.
 
@@ -107,13 +109,29 @@ Evidence: executed differential reproducers for the value and statement forms; `
 
 Mitigation: none; the emitted call targets the declared method. Revisit no later than `switch` expressions. Remove when both forms return `NJP0001` and the qualified form is covered by a positive test.
 
-## Forward compound assignment in a field initializer refused as in `javac`
+## Forward compound assignment in an initializer refused as in `javac`
 
-Affected scope and observable limit: `static int x = (y += 1); static int y;` returns `NJS0001`, and so does the same form with instance fields. JLS 25 §8.3.3 exempts a simple name on the left-hand side of an assignment expression, and §15.26 counts compound assignment as one. The reference compiler exempts only simple assignment and also refuses the program.
+Affected scope and observable limit: `static int x = (y += 1); static int y;` returns `NJS0001`, and so does the same form with instance fields and in initializer blocks. JLS 25 §8.3.3 exempts a simple name on the left-hand side of an assignment expression, and §15.26 counts compound assignment as one. The reference compiler exempts only simple assignment and also refuses the program.
 
-Evidence: executed differential reproducers for static and instance fields; `check_unqualified_field_order` in `crates/njavac-compiler/src/sema/analyzer.rs` applies to every target that is also read. Impact 4: a program that a literal reading permits is refused by both compilers. Frequency 1 (estimate over supported compilations): requires a compound assignment to a field declared later.
+Evidence: executed differential reproducers for static fields, instance fields, and an instance initializer block; `check_unqualified_field_order` in `crates/njavac-compiler/src/sema/analyzer.rs` applies to every target that is also read. Impact 4: a program that a literal reading permits is refused by both compilers. Frequency 1 (estimate over supported compilations): requires a compound assignment to a field declared later.
 
 Mitigation: `ClassName.y += 1` and `this.y += 1` compile. `njavac` deliberately follows the reference compiler. Remove when the reference compiler accepts the form and `njavac` does too.
+
+## Blank `final` instance fields checked at `return` as in `javac`
+
+Affected scope and observable limit: JLS 25 §8.3.1.2 requires a blank `final` instance field to be definitely assigned and not definitely unassigned at the end of every constructor, and chapter 16 counts every variable as both assigned and unassigned after a `return`. Read literally, `final int x; C(boolean b) { if (b) return; x = 1; }` is legal and `C() { x = 1; return; }` is not. `njavac` and the reference compiler require the assignment before each `return` instead, so they refuse the first with `NJS0001` and accept the second. They do not check that the field is not definitely unassigned. They therefore also accept a constructor whose end is unreachable, such as `C() { while (true) {} }`, and one that follows a loop whose condition is never false, as in `static boolean f() { return true; } { while (f() || true) {} } C() {}`.
+
+Evidence: executed differential reproducers; `require_blank_fields_assigned` in `crates/njavac-compiler/src/sema/analyzer.rs` runs at each `return` and at the end of the constructor. Impact 4: both compilers refuse a program that a literal reading permits. Frequency 1 (estimate over supported compilations): the refusal requires a constructor that returns early and leaves a blank `final` field unassigned, which is usually a mistake.
+
+Mitigation: assigning the field before the `return` compiles. `njavac` deliberately follows the reference compiler, so a constructor that returns has assigned the field. Remove when both compilers follow the literal rule for all four forms, or when JLS adopts the rule of the reference compiler.
+
+## Assignment through `this` to an initialized field in `this(...)` arguments refused as in `javac`
+
+Affected scope and observable limit: `int x = 1; C(int a) {} C() { this(this.x = 5); }` returns `NJS0001`. JLS 25 §6.5.6.1 forbids the simple name `x` there because the field has an initializer, but §15.8.3 states no such condition for `this.x`. The reference compiler refuses both forms.
+
+Evidence: executed differential reproducers; `check_early_assignment` in `crates/njavac-compiler/src/sema/analyzer.rs` applies to both forms. Impact 4: a program that a literal reading permits is refused by both compilers. Frequency 1 (estimate over supported compilations): requires an assignment in the arguments of `this(...)` to a field that also has an initializer.
+
+Mitigation: the initializer overwrites the field, so the assignment could affect only code that reads the field before its initializer runs. `njavac` deliberately follows the reference compiler. Remove when the reference compiler accepts the form and `njavac` does too.
 
 ## `NullPointerException` text for a `String` `switch` on `null`
 
@@ -222,6 +240,30 @@ Evidence: each case reproduced against pinned GraalVM CE `25.0.2`. Frequencies a
 
 Mitigation: `njavac` output is correct in every case. Revisit when a differential run reports one of these shapes. Remove each item once the catalog records it with its reproducer.
 
+## Field scan at every `return`
+
+Affected scope and observable limit: `sema` visits every field of the class at each `return`, even in a method, where no blank `final` field is tracked. The work is the number of `return` statements times the number of fields.
+
+Evidence: static complexity trace of `require_blank_fields_assigned` in `crates/njavac-compiler/src/sema/analyzer.rs`; the cost was not measured. Impact 2: longer compile time only. Frequency 1 (estimate over supported compilations): noticeable only in classes with tens of thousands of fields and `return` statements.
+
+Mitigation: each visit is one table lookup. Remove when the check visits only the tracked blank `final` fields.
+
+## Deferred cleanups in constructor analysis and lowering
+
+Affected scope and observable limit: the following structures in `crates/njavac-compiler/src/` cost maintenance effort and do not change the emitted classes:
+- `ConstructorCall::Super` stores the verifier locals after `super()`, although they follow from the entry frame of the constructor (Impact 2, Frequency 2).
+- `AnalyzedConstructorCall` repeats the variants of `ConstructorCall` to add the two values that the cycle check needs (Impact 2, Frequency 2).
+- `gen_constructor` holds the explicit constructor call in a tuple with two adjacent `u32` line numbers, which can be swapped without a compile error (Impact 2, Frequency 1).
+- The frame table parameter of `Emitter::finish` and `resolve_frames` is generic only for the unit tests (Impact 1, Frequency 2).
+- `StackValue::is_initialized` and `class_name_at` have one caller each (Impact 1, Frequency 2).
+- `relocate_initializer_locals` copies the frames before it checks the slot limit, so a class about to be refused allocates them first (Impact 1, Frequency 1).
+- The message for too many local slots is written in both `codegen.rs` and `sema/analyzer.rs` (Impact 1, Frequency 0).
+- In `tests/objects.rs`, the `volatile final` row and the rows on constructor selection and cycles are in tests whose names do not describe them (Impact 1, Frequency 1).
+
+Evidence: static review of the constructor paths. Frequencies are estimates over maintenance tasks on this code.
+
+Mitigation: none needed for correctness. Revisit when changing constructor analysis or lowering, no later than inheritance. Remove each item once it is simplified.
+
 ## Deferred test and harness guards (Frequency 0 today)
 
 Affected scope and observable limit: the following targeted test and harness guards are deferred until post-completeness hardening because the current compiler and harness implementations behave correctly today and only a future regression could trigger them:
@@ -234,7 +276,9 @@ Affected scope and observable limit: the following targeted test and harness gua
 - `String` `switch` temporary-slot reclamation guard declaring a switch-body local at the 65,534 `tmp_slot` ceiling in `crates/njavac-compiler/src/lib.rs` (Impact 5, Frequency 0).
 - `CompilePhase::CodegenPlan` phase/span guard for single oversized constant concatenation pieces exceeding 65,535 Modified UTF-8 bytes in `crates/njavac-compiler/src/lib.rs` (Impact 2, Frequency 0).
 - Direct unit tests for `Emission::invoke_dynamic` (`Null`/`UninitializedThis`/`Uninitialized` assertions and zero-arg `MaxStackOverflow`) in `crates/njavac-compiler/src/codegen/assembler.rs` and `ClassLowering::intern_bootstrap_method` 65,535/65,536 table bounds in `crates/njavac-compiler/src/codegen/lowering.rs` (Impact 2, Frequency 0).
+- Constructor and initializer rows in `crates/njavac-compiler/src/tests/objects.rs`: accept `final int x; C() { x = 1; return; }`, accept `this(o.f())` for an instance method of another object, accept `this(1); if (false) x = 2;` for a blank `final` field, and refuse the forward references `final int A = B; final int B = 1;` and `final int A = A + 1;` (Impact 4, Frequency 0).
+- Error position of a class-file limit exceeded inside `this(...)` arguments, which must be the call statement, in `crates/njavac-compiler/src/tests/objects.rs` (Impact 2, Frequency 0).
 
 Evidence: static audit across compiler, fixture, and benchmark test suites. Impact 2 to 7 depending on the future regression class. Frequency 0 (over current verification runs): all corresponding production paths currently pass and match their contracts.
 
-Mitigation: all corresponding production implementations were independently verified sound by static audit and Docker gates (`make ci`). Revisit during post-completeness hardening or whenever touching the corresponding `for` reachability, switch lookahead, static-field branch lowering, `String` concatenation or `switch` lowering, `invokedynamic` assembly, boundary decoder, or benchmark harness code. Remove each item once its focused test is added.
+Mitigation: all corresponding production implementations were independently verified sound by static audit and Docker gates (`make ci`). Revisit during post-completeness hardening or whenever touching the corresponding `for` reachability, switch lookahead, static-field branch lowering, `String` concatenation or `switch` lowering, `invokedynamic` assembly, constructor or initializer analysis, boundary decoder, or benchmark harness code. Remove each item once its focused test is added.

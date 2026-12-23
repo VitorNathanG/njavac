@@ -131,7 +131,7 @@ fn static_contexts_have_no_current_object() {
 }
 
 #[test]
-fn constructor_declarations_and_super_calls_are_checked() {
+fn constructor_declarations_and_calls_are_checked() {
     assert_rejections(
         ParseError,
         &[
@@ -149,6 +149,14 @@ fn constructor_declarations_and_super_calls_are_checked() {
                 &["Negative() { super() }"],
             ),
             ("expected identifier, found LParen", &["Other() {}"]),
+            (
+                "unexpected token in expression: Lt",
+                &["Negative(int a) {} Negative() { <String>this(1); }"],
+            ),
+            (
+                "illegal combination of modifiers: `final` and `volatile`",
+                &["volatile final int x = 1;"],
+            ),
             (
                 "unexpected keyword in expression: `super`",
                 &["Negative() { int x = super(); }"],
@@ -187,7 +195,15 @@ fn constructor_declarations_and_super_calls_are_checked() {
                 "unreachable statement",
                 &[
                     "Negative() { return; int x; }",
+                    "Negative() { while (true) {} super(); }",
+                ],
+            ),
+            (
+                "return before the constructor call",
+                &[
                     "Negative() { return; super(); }",
+                    "Negative(boolean b) { if (b) return; super(); }",
+                    "Negative(int a) {} Negative(boolean b) { if (b) return; this(1); }",
                 ],
             ),
             (
@@ -198,15 +214,22 @@ fn constructor_declarations_and_super_calls_are_checked() {
                 ],
             ),
             (
-                "constructor calls `super()` more than once",
+                "constructor body has more than one constructor call",
                 &[
                     "Negative() { super(); super(); }",
                     "Negative() { int x = 1; super(); super(); }",
+                    "Negative(int a) {} Negative() { this(1); this(1); }",
+                    "Negative(int a) {} Negative() { this(1); super(); }",
+                    "Negative(int a) {} Negative() { super(); this(1); }",
                 ],
             ),
             (
-                "`super()` must be a statement of a constructor body",
+                "a constructor call must be a statement of a constructor body",
                 &[
+                    "Negative(int a) {} Negative() { { this(1); } }",
+                    "Negative(int a) {} void f() { this(1); }",
+                    "Negative(int a) {} { this(1); }",
+                    "{ super(); }",
                     "Negative() { { super(); } }",
                     "Negative() { if (true) super(); }",
                     "void f() { super(); }",
@@ -222,8 +245,11 @@ fn constructor_declarations_and_super_calls_are_checked() {
     assert_rejections(
         UnsupportedSemantic,
         &[(
-            "`super()` after another statement is unsupported",
+            "constructor call after another statement is unsupported",
             &[
+                "Negative(int a) {} Negative() { int x = 1; this(x); }",
+                "final int x; Negative(int a) { x = a; } Negative() { int a = 1; this(a); a = x; return; }",
+                "final int x; Negative() { x = 1; super(); int y = x; }",
                 "Negative() { int x = 1; super(); }",
                 "Negative() { ; super(); }",
             ],
@@ -232,10 +258,6 @@ fn constructor_declarations_and_super_calls_are_checked() {
     assert_rejections(
         UnsupportedSyntax,
         &[
-            (
-                "constructor call `this(...)` is unsupported",
-                &["Negative() { this(1); } Negative(int x) {}"],
-            ),
             (
                 "throws clause is unsupported",
                 &["Negative() throws Exception {}"],
@@ -248,7 +270,6 @@ fn constructor_declarations_and_super_calls_are_checked() {
                 "variable-arity parameter is unsupported",
                 &["Negative(int... x) {}"],
             ),
-            ("instance initializer block is unsupported", &["{ }"]),
             (
                 "member access through `super` is unsupported",
                 &["Negative() { super.toString(); }"],
@@ -387,22 +408,27 @@ fn instance_initializers_cannot_read_later_fields_by_simple_name() {
             ),
             (
                 "illegal forward reference to instance field `b`",
-                &["int a = b, b = 1;"],
+                &[
+                    "int a = b, b = 1;",
+                    "int a = b; final int b = 1;",
+                    "{ int a = b; } int b;",
+                    "{ b++; } int b;",
+                    "{ b = b + 1; } int b;",
+                    "{ b += 1; } int b;",
+                ],
             ),
         ],
     );
     assert_rejections(
         UnsupportedSemantic,
-        &[
-            (
-                "final instance fields are unsupported",
-                &["final int x = 1;", "final int x; Negative() { x = 1; }"],
-            ),
-            (
-                "transient and volatile field modifiers are unsupported",
-                &["transient int x;", "volatile int x;"],
-            ),
-        ],
+        &[(
+            "transient and volatile field modifiers are unsupported",
+            &[
+                "transient int x;",
+                "volatile int x;",
+                "transient final int x = 1;",
+            ],
+        )],
     );
     for body in [
         "int x = this.y; int y = 1;",
@@ -410,6 +436,7 @@ fn instance_initializers_cannot_read_later_fields_by_simple_name() {
         "int x = (this.y += 1); int y;",
         "int x = y; static int y = 1;",
         "int x = f(); int f() { return y; } int y = 1;",
+        "{ b = 1; this.b++; int a = this.b; } int b;",
     ] {
         compile_body(body);
     }
@@ -858,7 +885,376 @@ fn an_oversized_constructor_is_reported_at_its_name_or_at_the_class() {
 }
 
 #[test]
-fn a_constructor_accepts_254_parameter_slots() {
+fn initializer_locals_follow_254_parameter_slots() {
     let parameters: Vec<String> = (0..254).map(|i| format!("int p{i}")).collect();
-    compile_body(&format!("C({}) {{}}", parameters.join(", ")));
+    let class = compile_body(&format!(
+        "{{ int a = 0, b = 0; b++; }} C({}) {{}}",
+        parameters.join(", ")
+    ));
+    let constructor = &class.methods[0];
+    assert_eq!(constructor.max_locals, 257);
+    // `b` takes slot 256, so its increment needs the wide form.
+    let increment = [0xc4, 0x84, 0x01, 0x00, 0x00, 0x01];
+    assert!(
+        constructor
+            .code
+            .windows(increment.len())
+            .any(|bytes| bytes == increment)
+    );
+}
+
+#[test]
+fn constructor_call_arguments_cannot_use_the_current_object() {
+    assert_rejections(
+        SemanticError,
+        &[
+            (
+                "`this` cannot be referenced before the constructor call returns",
+                &[
+                    "Negative(Object a) {} Negative() { this(this); }",
+                    "int x; Negative(int a) {} Negative() { this(this.x); }",
+                    "int x; Negative(int a) {} Negative() { this(this.x += 1); }",
+                    "static int s; Negative(int a) {} Negative() { this(this.s); }",
+                    "final int K = 1; Negative(int a) {} Negative() { this(this.K); }",
+                    "int x; Negative(int a) {} Negative() { this(new Negative(this.x).x); }",
+                ],
+            ),
+            (
+                "field `x` cannot be referenced before the constructor call returns",
+                &[
+                    "int x; Negative(int a) {} Negative() { this(x); }",
+                    "int x; Negative(int a) {} Negative() { this(x++); }",
+                    "int x; Negative(int a) {} Negative() { this((x = 5) + x); }",
+                    "int x; Negative(int a) {} Negative() { this((this.x = 5) + x); }",
+                    "int[] x; Negative(int a) {} Negative() { this(x[0] = 1); }",
+                    "final int x = 1; Negative(int a) {} Negative() { this(x); }",
+                    "int x; Negative(int a) {} Negative() { int y = 1; this(x); }",
+                    "int x; Negative(int a) {} Negative() { int y = x; this(y); }",
+                ],
+            ),
+            (
+                "initialized field `x` cannot be assigned before the constructor call returns",
+                &[
+                    "int x = 1; Negative(int a) {} Negative() { this(x = 5); }",
+                    "int x = 1; Negative(int a) {} Negative() { this((this).x = 5); }",
+                ],
+            ),
+            (
+                "method `f` cannot be called before the constructor call returns",
+                &["int f() { return 1; } Negative(int a) {} Negative() { this(f()); }"],
+            ),
+            (
+                "method `toString` cannot be called before the constructor call returns",
+                &["Negative(String a) {} Negative() { this(toString()); }"],
+            ),
+            (
+                "recursive constructor invocation",
+                &[
+                    "Negative() { this(); }",
+                    "Negative() { this(1); } Negative(int a) { this(); }",
+                    "Negative(String s) { this(); } Negative() { this(1); } Negative(int a) { this(); }",
+                    "Negative() {} Negative(int a) { this(1L); } Negative(long a) { this(1); }",
+                ],
+            ),
+            (
+                "no suitable overload found for constructor `Negative`",
+                &["Negative(int a) {} Negative() { this(\"a\"); }"],
+            ),
+            (
+                "cannot find constructor `Negative` with 2 argument(s)",
+                &["Negative(int a) {} Negative() { this(1, 2); }"],
+            ),
+        ],
+    );
+    for body in [
+        "static int s = 1; static int f() { return s; } C(int a) {} C() { this(s++ + f() + C.s + (this.s = 2)); }",
+        "int x = 1; C(int a) {} C() { this(new C(3).x = new C(4).x); }",
+        "int x; C(int a) {} C() { this(((x) = 1) + ((this).x = 2) + ((this.x) = 3)); }",
+        "C(int a, int b) {} C(int a) { this(a, a = 2); } C(long a) { this(1); } C(char a) { this(1); }",
+    ] {
+        compile_body(body);
+    }
+}
+
+#[test]
+fn initializer_blocks_must_complete_and_own_their_scope() {
+    assert_rejections(
+        SemanticError,
+        &[
+            (
+                "return outside method",
+                &["{ return; }", "{ if (true) return; }"],
+            ),
+            (
+                "initializer must be able to complete normally",
+                &["{ while (true) {} }", "{ L: { while (true) {} } }"],
+            ),
+            (
+                "cannot find symbol `a`",
+                &["{ int b = a; } Negative(int a) {}"],
+            ),
+            ("cannot find symbol `t`", &["{ int t = 1; } int x = t;"]),
+            ("duplicate local `a`", &["{ int a; int a; }"]),
+        ],
+    );
+    assert_rejections(
+        ParseError,
+        &[(
+            "invalid modifiers on initializer block",
+            &["final { }", "private { }"],
+        )],
+    );
+    compile_body("{ int a = 1; } { int a = 2; L: { break L; } } C(int a) {}");
+}
+
+#[test]
+fn blank_final_fields_are_assigned_exactly_once() {
+    assert_rejections(
+        SemanticError,
+        &[
+            (
+                "variable `x` might not have been initialized",
+                &[
+                    "final int x;",
+                    "final int x; Negative() {}",
+                    "static boolean b; final int x; { if (b) x = 1; } Negative() {}",
+                    "final int x; Negative(int a) { x = a; } Negative() {}",
+                    "final int x; Negative(boolean b) { if (b) x = 1; }",
+                    "final int x; Negative(boolean b) { if (b) return; x = 1; }",
+                    "final int x; Negative(int n) { while (true) { if (n > 3) return; } }",
+                    "final int x; Negative() { int y = x; x = 1; }",
+                    "final int x; Negative() { int y = this.x; x = 1; }",
+                    "final int x; Negative() { int y = (this).x; x = 1; }",
+                    "final int x; Negative() { x++; }",
+                    "final int x; int y = x; Negative() { x = 1; }",
+                    "{ int y = this.x; } final int x; Negative() { x = 1; }",
+                    "final int x; Negative(int x) { x = x; }",
+                ],
+            ),
+            (
+                "variable `x` might already have been assigned",
+                &[
+                    "final int x; { x = 1; } Negative() { x = 2; }",
+                    "static boolean b; final int x; { if (b) x = 1; } Negative() { x = 2; }",
+                    "final int x; Negative(int a) { x = a; } Negative() { int a = 1; this(a); x = 2; }",
+                    "final int x; Negative() { this.x = 1; x = 2; }",
+                    "final int x; Negative() { x = 1; x += 2; }",
+                    "final int x; Negative(int a) { x = a; } Negative() { this(1); x = 2; }",
+                    "final int x; Negative(int a) { x = a; } Negative() { this(x = 5); }",
+                    "final int x; Negative(int a) { x = a; } Negative() { this(true ? 1 : (x = 5)); }",
+                    "final int x; Negative(boolean b) { if (b && (x = 1) > 0) {} else x = 2; }",
+                ],
+            ),
+            (
+                "variable `x` might be assigned in loop",
+                &["final int x; { for (int i = 0; i < 2; i++) { x = i; } }"],
+            ),
+            (
+                "cannot assign a value to final variable `x`",
+                &[
+                    "final int x = 1; Negative() { x = 2; }",
+                    "final int x = 1; Negative() { this.x = 2; }",
+                    "static int f() { return 1; } { x = 2; } final int x = f();",
+                    "final int x = 1; void f(Negative o) { o.x = 2; }",
+                    "final String x = \"a\"; Negative() { x += \"b\"; }",
+                    "final int x; { x = 1; } void f() { x = 2; }",
+                    "final int x; { x = 1; } void f() { this.x = 2; }",
+                    "final int x; Negative(Negative o) { x = 1; o.x = 1; }",
+                    "static final int x; static { x = 1; } Negative() { this.x = 2; }",
+                ],
+            ),
+        ],
+    );
+    for body in [
+        "final int x; C(boolean b) { x = 1; if (b) return; int y = x + this.x; }",
+        "final int x; C(boolean b) { if (false) return; if (b) x = 1; else this.x = 2; }",
+        "final int x; C(int a) { x = a; } C() { this(1); int y = x + this.x; }",
+        "final int x; C(int a) { x = a; } C(C o) { this(o.x); }",
+        "final int x, y; { (this).x = 1; } C() { (this.y) = x; }",
+        "int y = (x = 5); final int x;",
+        "final int x; C() { while (true) {} }",
+        "static boolean f() { return true; } final int x; { while (f() || true) {} } C() {}",
+        "final int x; C() { f(); x = 1; } int f() { return x; }",
+        "final int[] x = {1}; C() { x[0] = 2; }",
+    ] {
+        compile_body(body);
+    }
+}
+
+#[test]
+fn a_constant_instance_field_is_a_constant_only_by_simple_name() {
+    assert_rejections(
+        SemanticError,
+        &[
+            (
+                "cannot assign `int` to `byte`",
+                &["final int K = 3; byte b = this.K;"],
+            ),
+            (
+                "local `x` might not have been initialized",
+                &["final boolean B = true; int f() { int x; if (this.B) x = 1; return x; }"],
+            ),
+            (
+                "non-static field `K` cannot be referenced from a static context",
+                &["final int K = 3; static int s = K;"],
+            ),
+            (
+                "non-static field `K` cannot be referenced through the class name",
+                &["final int K = 3; int f() { return Negative.K; }"],
+            ),
+        ],
+    );
+    let class = compile_body(
+        "final byte K = 5; final int A = S; static final int S = 3; final int v = f(); \
+         byte b = A; int f() { return K; } int g(C c) { return c.K; } \
+         int h(int x) { switch (x) { case K: return 1; default: return 2; } }",
+    );
+    let constants: Vec<_> = class
+        .fields
+        .iter()
+        .map(|field| {
+            (
+                field.name.as_str(),
+                field.access_flags,
+                field.constant_value.is_some(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        constants,
+        [
+            ("K", 0x0010, true),
+            ("A", 0x0010, true),
+            ("S", 0x0018, true),
+            ("v", 0x0010, false),
+            ("b", 0, false),
+        ]
+    );
+    let constructor = method(&class, "<init>", "()V");
+    assert_eq!(count_opcode(constructor, PUTFIELD), 4);
+    assert_eq!(method(&class, "f", "()I").code, [0x08, 0xac]);
+    // The qualifier is loaded and checked for null, then the constant is loaded.
+    let through_expression = &method(&class, "g", "(LC;)I").code;
+    assert_eq!(through_expression[..2], [0x2b, 0xb8]);
+    assert_eq!(through_expression[4..], [0x57, 0x08, 0xac]);
+    assert_eq!(
+        class.pool.methodref(u16::from_be_bytes([
+            through_expression[2],
+            through_expression[3]
+        ])),
+        (
+            "java/util/Objects",
+            "requireNonNull",
+            "(Ljava/lang/Object;)Ljava/lang/Object;"
+        )
+    );
+}
+
+#[test]
+fn frames_in_constructor_call_arguments_hold_uninitialized_this() {
+    let class = compile_body(
+        "int x; int y = 1; C(int a, int b) {} \
+         C(long p, boolean c) { this(c ? 1 : 2, x = c ? 3 : 4); if (c) y = 2; }",
+    );
+    let constructor = method(&class, "<init>", "(JZ)V");
+    // Only the constructor that calls `super()` runs the initializer.
+    assert_eq!(count_opcode(constructor, PUTFIELD), 2);
+    assert_eq!(count_opcode(method(&class, "<init>", "(II)V"), PUTFIELD), 1);
+    let this = || VerificationType::UninitializedThis;
+    let int = || VerificationType::Integer;
+    let locals = |this| vec![this, VerificationType::Long, int()];
+    assert_eq!(
+        constructor.frames.as_deref().expect("argument frames"),
+        [
+            DecodedFrame::SameLocals1(9, this()),
+            DecodedFrame::Full(0, locals(this()), vec![this(), int()]),
+            DecodedFrame::Full(8, locals(this()), vec![this(), int(), this()]),
+            DecodedFrame::Full(0, locals(this()), vec![this(), int(), this(), int()]),
+            DecodedFrame::Full(15, locals(VerificationType::Object("C".into())), vec![]),
+        ]
+    );
+}
+
+#[test]
+fn initializer_block_locals_follow_the_parameters_of_each_constructor() {
+    let class = compile_body(
+        "static boolean b; int x; { long t = 1; int gap; int u = 2; if (b) u = 3; x = u; } \
+         C() {} C(long p, int q) { int r = q; }",
+    );
+    let object = || VerificationType::Object("C".into());
+    let (long, int) = (|| VerificationType::Long, || VerificationType::Integer);
+    let top = || VerificationType::Top;
+    for (descriptor, max_locals, locals) in [
+        ("()V", 5, vec![object(), long(), top(), int()]),
+        (
+            "(JI)V",
+            8,
+            vec![object(), long(), int(), long(), top(), int()],
+        ),
+    ] {
+        let constructor = method(&class, "<init>", descriptor);
+        assert_eq!(constructor.max_locals, max_locals, "{descriptor}");
+        assert!(
+            matches!(
+                constructor.frames.as_deref(),
+                Some([DecodedFrame::Full(_, actual, stack)])
+                    if *actual == locals && stack.is_empty()
+            ),
+            "{descriptor}: {:?}",
+            constructor.frames
+        );
+    }
+}
+
+#[test]
+fn a_widened_branch_in_an_initializer_keeps_the_parameters_in_its_frames() {
+    let class = compile_body(&format!(
+        "static boolean b; int x; {{ int t = 1; if (b) {{ {} }} x = t; }} C(int p) {{}}",
+        "x++; ".repeat(4_000)
+    ));
+    let locals = vec![
+        VerificationType::Object("C".into()),
+        VerificationType::Integer,
+        VerificationType::Integer,
+    ];
+    let frames = method(&class, "<init>", "(I)V").frames.as_deref();
+    // The first frame follows the inverted branch, the second is its far target.
+    assert!(
+        matches!(
+            frames,
+            Some([DecodedFrame::Full(_, actual, stack), DecodedFrame::SameExtended(_)])
+                if *actual == locals && stack.is_empty()
+        ),
+        "{frames:?}"
+    );
+}
+
+#[test]
+fn a_constructor_stops_after_an_initializer_whose_code_cannot_complete() {
+    let class = compile_body(
+        "static boolean f() { return true; } int x; { while (f() || true) {} } int y = 1; \
+         C() { x = 2; } C(int a) { this(); x = 3; }",
+    );
+    let looping = method(&class, "<init>", "()V");
+    assert_eq!(count_opcode(looping, PUTFIELD), 0);
+    assert_eq!(count_opcode(looping, RETURN), 0);
+    let delegating = method(&class, "<init>", "(I)V");
+    assert_eq!(count_opcode(delegating, PUTFIELD), 1);
+    assert_eq!(count_opcode(delegating, RETURN), 1);
+}
+
+#[test]
+fn initializer_locals_and_parameters_share_the_slot_limit() {
+    let source = |count: usize| {
+        let locals: String = (0..count).map(|i| format!("long t{i};")).collect();
+        format!("public class Negative {{ {{ {locals} }} Negative(long a) {{}} }}")
+    };
+    compile(&source(32_766), "Negative.java").expect("65,535 slots");
+    let source = source(32_767);
+    let err = compile(&source, "Negative.java").expect_err("65,537 slots");
+    assert!(source[err.span.start..].starts_with("Negative(long a)"));
+    assert_eq!(
+        (err.code, err.message.as_str()),
+        (CodegenError, "method requires too many local slots")
+    );
 }

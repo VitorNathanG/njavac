@@ -1,12 +1,12 @@
 //! Recursive-descent parser: tokens -> AST.
 //!
 //! Parses the supported subset: one `public class` holding constructors, methods,
-//! fields, `static {}` initializer blocks, and empty `;` class-body
+//! fields, initializer blocks, and empty `;` class-body
 //! declarations. Method and initializer bodies contain blocks, empty statements,
 //! multi-declarator primitive, reference, and array local declarations (optionally
 //! `final`), `if`/`else`, `while`, `do-while`, basic `for`, labeled statements,
-//! `break`/`continue`, `return`, classic `switch`, `super()`, and statement
-//! expressions (method calls, object creation, assignments, compound
+//! `break`/`continue`, `return`, classic `switch`, `this()` and `super()` calls,
+//! and statement expressions (method calls, object creation, assignments, compound
 //! assignments, and `++`/`--`).
 //!
 //! Expression precedence (loosest to tightest):
@@ -20,10 +20,10 @@ mod statement;
 
 use crate::ast::{
     ArrayInit, ArrayInitArena, ArrayInitId, Class, ClassMember, CompilationUnit, ConstructorDecl,
-    ExprArena, ExprId, ExprKind, FieldDecl, FieldDeclarator, FieldModifiers, MethodBody,
-    MethodDecl, MethodModifiers, Modifier, ModifierKind, Name, Param, PrimitiveType,
-    ReturnTypeSyntax, StaticInitBlock, TypeBase, TypeSyntax, VarInit, Visibility,
-    validate_constructor_modifiers, validate_no_duplicate_or_conflicting_access,
+    ExprArena, ExprId, ExprKind, FieldDecl, FieldDeclarator, FieldModifiers, InitializerBlock,
+    MethodBody, MethodDecl, MethodModifiers, Modifier, ModifierKind, Name, Param, PrimitiveType,
+    ReturnTypeSyntax, TypeBase, TypeSyntax, VarInit, Visibility, validate_constructor_modifiers,
+    validate_no_duplicate_or_conflicting_access,
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::lexer::{Token, TokenKind};
@@ -195,21 +195,19 @@ impl Parser {
 
         match self.peek() {
             TokenKind::LBrace => {
-                if modifiers.is_empty() {
-                    return Err(Diagnostic::unsupported_syntax(
-                        self.span(),
-                        "instance initializer block is unsupported",
-                    ));
-                }
-                if modifiers.len() != 1 || modifiers[0].kind != ModifierKind::Static {
-                    return Err(Diagnostic::parse(
-                        modifiers[0].span,
-                        "invalid modifiers on initializer block",
-                    ));
-                }
+                let member = match modifiers.as_slice() {
+                    [] => ClassMember::InstanceInit,
+                    [modifier] if modifier.kind == ModifierKind::Static => ClassMember::StaticInit,
+                    [modifier, ..] => {
+                        return Err(Diagnostic::parse(
+                            modifier.span,
+                            "invalid modifiers on initializer block",
+                        ));
+                    }
+                };
                 let (body, close_line) = self.parse_braced_body()?;
                 let span = start.join(self.previous_span());
-                return Ok(ClassMember::StaticInit(StaticInitBlock {
+                return Ok(member(InitializerBlock {
                     span,
                     close_line,
                     body,

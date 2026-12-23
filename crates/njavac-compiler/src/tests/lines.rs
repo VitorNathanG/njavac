@@ -306,7 +306,7 @@ fn static_field_initializers_mark_calls_and_conditionals() {
 }
 
 #[test]
-fn constructors_mark_their_brace_or_super_call_and_then_each_initializer() {
+fn constructors_mark_their_brace_or_constructor_call_and_then_each_initializer() {
     for (members, expected) in [
         ("L ( int a ) { f = a ; }", "5:{ 2a b7 | 6:f 1b b3 | 10:} b1"),
         (
@@ -320,6 +320,14 @@ fn constructors_mark_their_brace_or_super_call_and_then_each_initializer() {
         (
             "private int x = e ? g ( 1 ) : 1 / f ; L ( ) { }",
             "18:{ 2a b7 | 0:private 2a | 4:e b2 99 | 7:( 04 b8 a7 | 12:/ 04 b2 6c b5 | 19:} b1",
+        ),
+        (
+            "L ( ) { } { f = 1 ; { int t = g ( 2 ) ; } }",
+            "3:{ 2a b7 | 6:f 04 b3 | 12:t 05 | 15:( b8 3c | 4:} b1",
+        ),
+        (
+            "L ( int a ) { this ( e ? 1 : g ( a ) , 2 ) ; f = 3 ; } L ( int a , int b ) { }",
+            "6:this 2a | 8:e b2 99 | 10:1 04 a7 | 13:( 1b b8 05 | 7:( b7 | 20:f 06 b3 | 24:} b1",
         ),
     ] {
         assert_eq!(

@@ -368,6 +368,7 @@ mod tests {
             3 => VerificationType::Double,
             4 => VerificationType::Long,
             5 => VerificationType::Null,
+            6 => VerificationType::UninitializedThis,
             7 => VerificationType::Object(pool.class_name(c.u16()).to_string()),
             8 => VerificationType::Uninitialized(c.u16()),
             other => panic!("unexpected verification type tag {other}"),

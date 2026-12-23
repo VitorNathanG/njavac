@@ -71,18 +71,32 @@ impl Gen<'_, '_> {
         self.emit_op(POP)
     }
 
+    /// Evaluate a reference expression and throw `NullPointerException` if it is
+    /// null.
+    fn gen_null_check(&mut self, expr: ExprId) -> Result<(), CodegenError> {
+        self.gen_value(expr)?;
+        self.mark_line(self.exprs.line(expr));
+        self.emit_null_check()
+    }
+
     /// Read the variable that a name or member selection denotes.
     pub(super) fn gen_variable_read(&mut self, expr: ExprId) -> Result<(), CodegenError> {
         let target = self.resolve_variable_target(expr);
-        self.gen_target_operands(target)?;
         match target {
             VariableTarget::Local(id) => self.emit_load_local(id),
-            VariableTarget::Field { id, .. } => {
+            VariableTarget::Field { id, qualifier } => {
                 let analysis = self.analysis;
-                match analysis.field(id).constant_value() {
-                    Some(constant) => self.load_compile_const(constant),
-                    None => self.emit_get_field(id),
+                let field = analysis.field(id);
+                let Some(constant) = field.constant_value() else {
+                    self.gen_target_operands(target)?;
+                    return self.emit_get_field(id);
+                };
+                match qualifier {
+                    None => {}
+                    Some(qualifier) if field.is_static => self.gen_discarded_object(qualifier)?,
+                    Some(qualifier) => self.gen_null_check(qualifier)?,
                 }
+                self.load_compile_const(constant)
             }
             VariableTarget::ArrayElement { .. } => {
                 panic!("array element read as a named variable")

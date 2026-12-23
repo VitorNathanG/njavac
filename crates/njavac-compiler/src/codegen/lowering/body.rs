@@ -62,8 +62,8 @@ impl<'a, 'm> Gen<'a, 'm> {
                     .map_err(|err| err.into_diagnostic(stmt.span))?;
                 Ok(())
             }
-            StmtKind::SuperCall { .. } => {
-                unreachable!("validated `super()` is the first statement of a constructor")
+            StmtKind::ConstructorCall { .. } => {
+                unreachable!("validated constructor call is the first statement of a constructor")
             }
             StmtKind::Return { expr } => {
                 self.mark_line(stmt.line);
@@ -437,25 +437,7 @@ impl<'a, 'm> Gen<'a, 'm> {
             self.mark_line(line);
         }
         if matches!(plan.dispatch, SwitchDispatch::StringEmpty) {
-            let require_non_null = self
-                .lowering
-                .cp
-                .methodref(
-                    "java/util/Objects",
-                    "requireNonNull",
-                    "(Ljava/lang/Object;)Ljava/lang/Object;",
-                )
-                .map_err(|err| CodegenError::from(err).into_diagnostic(stmt_span))?;
-            let object_ref = StackValue::Class(ClassType::Object);
-            self.emitter
-                .emit(Emission::invoke(
-                    INVOKESTATIC,
-                    require_non_null,
-                    None,
-                    vec![object_ref],
-                    Some(object_ref),
-                ))
-                .and_then(|_| self.emit_op(POP))
+            self.emit_null_check()
                 .map_err(|err| err.into_diagnostic(stmt_span))?;
 
             self.control_stack
@@ -685,7 +667,11 @@ impl<'a, 'm> Gen<'a, 'm> {
         Ok(())
     }
 
-    fn gen_arguments(&mut self, call: &ResolvedCall, args: &[ExprId]) -> Result<(), CodegenError> {
+    pub(super) fn gen_arguments(
+        &mut self,
+        call: &ResolvedCall,
+        args: &[ExprId],
+    ) -> Result<(), CodegenError> {
         let conversions = call.argument_conversions();
         assert_eq!(args.len(), conversions.len(), "resolved call arity changed");
         let parameters = call.invocation().parameter_types();
@@ -714,6 +700,7 @@ impl<'a, 'm> Gen<'a, 'm> {
     }
 
     fn emit_iinc(&mut self, slot: u16, delta: i32) -> Result<bool, CodegenError> {
+        let slot = self.body_slot(slot);
         if slot <= 0xff && (-128..=127).contains(&delta) {
             self.emitter.emit(Instruction::Iinc {
                 slot: slot as u8,

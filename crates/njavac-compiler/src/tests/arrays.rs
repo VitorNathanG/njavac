@@ -504,12 +504,12 @@ fn array_dimension_and_descriptor_limits() {
             DiagnosticCode::CodegenError,
         ),
         (
-            member(&format!("final int y = 0; static int{deep} x;")),
+            member(&format!("transient int y; static int{deep} x;")),
             DiagnosticCode::UnsupportedSemantic,
         ),
         // Within one member, unsupported modifiers come before its types.
         (
-            member(&format!("final int{deep} x;")),
+            member(&format!("transient int{deep} x;")),
             DiagnosticCode::UnsupportedSemantic,
         ),
         (

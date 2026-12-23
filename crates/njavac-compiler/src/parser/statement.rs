@@ -2,8 +2,8 @@ use super::{
     Parser, is_disallowed_ident, is_primitive_type, is_reserved_word, is_valid_type_ident,
 };
 use crate::ast::{
-    ExprKind, ForCond, ForExpr, ForInit, ForStmt, LocalDecl, LocalDeclarator, Name, Stmt, StmtKind,
-    SwitchGroup, SwitchLabel,
+    ConstructorCallee, ExprKind, ForCond, ForExpr, ForInit, ForStmt, LocalDecl, LocalDeclarator,
+    Name, Stmt, StmtKind, SwitchGroup, SwitchLabel,
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::lexer::{Token, TokenKind};
@@ -70,21 +70,23 @@ impl Parser {
                 ));
             }
             TokenKind::Ident(name)
-                if name == "this" && matches!(self.peek_kind(1), TokenKind::LParen) =>
+                if matches!(name.as_str(), "this" | "super")
+                    && matches!(self.peek_kind(1), TokenKind::LParen) =>
             {
-                return Err(Diagnostic::unsupported_syntax(
-                    self.span(),
-                    "constructor call `this(...)` is unsupported",
-                ));
-            }
-            TokenKind::Ident(name)
-                if name == "super" && matches!(self.peek_kind(1), TokenKind::LParen) =>
-            {
+                let callee = if name == "this" {
+                    ConstructorCallee::This
+                } else {
+                    ConstructorCallee::Super
+                };
                 self.bump();
                 let paren_line = self.line();
                 let args = self.arguments()?;
                 self.expect(&TokenKind::Semicolon)?;
-                StmtKind::SuperCall { args, paren_line }
+                StmtKind::ConstructorCall {
+                    callee,
+                    args,
+                    paren_line,
+                }
             }
             _ if self.starts_local_decl() => {
                 if !allow_local_decl {

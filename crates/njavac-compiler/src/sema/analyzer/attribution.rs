@@ -13,8 +13,8 @@ use super::super::constants::{
     eval_constant,
 };
 use super::super::{
-    BinaryExpressionFacts, CallReceiver, CompoundAssignmentFacts, ConditionalFacts, Conversion,
-    DirectAttribution, ExprFacts, FieldAccess, FieldId, InvocationOwner, MethodHeader,
+    BinaryExpressionFacts, CallReceiver, CompoundAssignmentFacts, ConditionalFacts, ConstructorId,
+    Conversion, DirectAttribution, ExprFacts, FieldAccess, FieldId, InvocationOwner, MethodHeader,
     ResolvedCall, ResolvedInvocation, ResolvedVar, ValueConversion, binary_promote,
     conditional_numeric_type, is_assignment_convertible, is_implicit_constant_narrowing,
     is_integral, is_numeric, is_reference_comparable, is_reference_subtype, is_strict_applicable,
@@ -118,7 +118,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     return Ok(ActiveTarget::Local(local));
                 }
                 if let Some(fid) = self.lookup_field(&name.text) {
-                    self.check_unqualified_field_context(fid, name.span)?;
+                    self.check_unqualified_field_context(fid, name.span, is_simple_assign)?;
                     if !is_simple_assign {
                         self.check_unqualified_field_order(fid, name.span)?;
                     }
@@ -140,7 +140,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 ))
             }
             ExprKind::Select { qualifier, name } => {
-                self.resolve_select_target(*qualifier, name, span, exprs)
+                self.resolve_select_target(*qualifier, name, span, exprs, is_simple_assign)
             }
             ExprKind::Index { array, index } => {
                 let array_ty = self.validate_expr_value(*array, span, exprs)?;
@@ -160,6 +160,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         name: &Name,
         span: Span,
         exprs: &ExprArena,
+        is_simple_assign: bool,
     ) -> CompileResult<ActiveTarget> {
         if let Some(root) = select_chain_root(exprs, qualifier)
             && !self.is_variable_in_scope(&root.text)
@@ -188,12 +189,22 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 });
             }
         }
-        let receiver = self.validate_expr_value(qualifier, span, exprs)?;
+        let is_this = is_this(exprs, qualifier);
+        let early_construction = self.early_construction;
+        // The target of a simple assignment may name `this` before the
+        // constructor call returns. No frame is recorded for such a qualifier.
+        self.early_construction &= !(is_this && is_simple_assign);
+        let receiver = self.validate_expr_value(qualifier, span, exprs);
+        self.early_construction = early_construction;
+        let receiver = receiver?;
         if let Type::Class(ClassType::Source(_)) = receiver {
             let id = self.resolve_member_field(name, FieldAccess::Expression)?;
+            if is_this {
+                self.check_early_assignment(id, name.span)?;
+            }
             return Ok(ActiveTarget::Field {
                 id,
-                qualified: true,
+                qualified: !is_this,
             });
         }
         let message = if receiver.is_array() && name.text == "length" {
@@ -276,6 +287,12 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     return Err(Diagnostic::semantic(
                         span,
                         "`this` cannot be referenced from a static context",
+                    ));
+                }
+                if self.early_construction {
+                    return Err(Diagnostic::semantic(
+                        span,
+                        "`this` cannot be referenced before the constructor call returns",
                     ));
                 }
                 let ty = self.this_type();
@@ -404,10 +421,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         };
         for &step in steps.iter().rev() {
             ty = match &exprs[step] {
-                ExprKind::Select { name, .. }
+                ExprKind::Select { qualifier, name }
                     if matches!(ty, Type::Class(ClassType::Source(_))) =>
                 {
                     let id = self.resolve_member_field(name, FieldAccess::Expression)?;
+                    if is_this(exprs, *qualifier) {
+                        self.require_field_assigned(id, name.span)?;
+                    }
                     let field_ty = self.class.fields[id.index()].ty;
                     self.record_expr_facts(step, exprs, field_ty, DirectAttribution::Leaf);
                     field_ty
@@ -1129,6 +1149,12 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             (MethodQualifier::None | MethodQualifier::ClassName, true) => CallReceiver::None,
             (MethodQualifier::Expression(_), true) => CallReceiver::DiscardedQualifier,
             (MethodQualifier::Expression(_), false) => CallReceiver::Qualifier,
+            (MethodQualifier::None, false) if self.early_construction => {
+                return Err(Diagnostic::semantic(
+                    name.span,
+                    format!("{callee} cannot be called before the constructor call returns"),
+                ));
+            }
             (MethodQualifier::None, false) if self.has_this => CallReceiver::This,
             (MethodQualifier::None | MethodQualifier::ClassName, false) => {
                 return Err(Diagnostic::semantic(
@@ -1175,6 +1201,43 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
     }
 
+    /// Validate the arguments and select a constructor of the source class. Return
+    /// its identifier and the call.
+    pub(super) fn select_constructor(
+        &mut self,
+        name: &Name,
+        args: &[ExprId],
+        receiver: CallReceiver,
+        span: Span,
+        exprs: &ExprArena,
+    ) -> CompileResult<(ConstructorId, ResolvedCall)> {
+        let class = self.class;
+        let candidates = class
+            .constructor_headers
+            .iter()
+            .map(MethodCandidate::Declared)
+            .collect();
+        let callee = Callee {
+            kind: "constructor",
+            name,
+        };
+        let (chosen, arg_types) =
+            self.select_candidate(candidates, callee, args, span, exprs, false)?;
+        let index = class
+            .constructor_headers
+            .iter()
+            .position(|header| header.params == chosen.params())
+            .expect("selected constructor is declared");
+        let call = ResolvedCall::declared(
+            class.classes,
+            class.this_class,
+            receiver,
+            &class.constructor_headers[index],
+            &arg_types,
+        );
+        Ok((ConstructorId(index), call))
+    }
+
     fn validate_new_object(
         &mut self,
         expr: ExprId,
@@ -1185,34 +1248,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let name = &new_object.class;
         let class_type = resolve_class(&name.text, name.span, self.class.classes)?;
         let (call, class_type) = match class_type {
-            ClassType::Source(id) => {
-                let class = self.class;
-                let candidates = class
-                    .constructor_headers
-                    .iter()
-                    .map(MethodCandidate::Declared)
-                    .collect();
-                let (chosen, arg_types) = self.select_candidate(
-                    candidates,
-                    Callee {
-                        kind: "constructor",
-                        name,
-                    },
+            ClassType::Source(_) => {
+                let (_, call) = self.select_constructor(
+                    name,
                     &new_object.args,
+                    CallReceiver::NewObject,
                     span,
                     exprs,
-                    false,
                 )?;
-                let MethodCandidate::Declared(header) = chosen else {
-                    unreachable!("constructors are not inherited")
-                };
-                let call = ResolvedCall::declared(
-                    class.classes,
-                    id,
-                    CallReceiver::NewObject,
-                    header,
-                    &arg_types,
-                );
                 (call, class_type)
             }
             ClassType::Object if new_object.args.is_empty() => {
@@ -1786,6 +1829,11 @@ fn print_member(name: &str) -> Option<&'static str> {
         "print" => Some("print"),
         _ => None,
     }
+}
+
+/// Whether an expression is `this`, parenthesized or not.
+fn is_this(exprs: &ExprArena, expr: ExprId) -> bool {
+    matches!(exprs[exprs.unwrap_parens(expr)], ExprKind::This)
 }
 
 /// The leftmost name of a purely dotted chain such as `a.b.c`.

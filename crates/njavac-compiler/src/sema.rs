@@ -4,11 +4,11 @@
 //! Enforces JLS 25 §7.6 public-class filename matching, collects class field
 //! and method headers in textual order (validating duplicate members, `Object`
 //! hiding/override rules, and the JVMS 25 §4.3.3 255 parameter-slot limit),
-//! pre-resolves acyclic `static final` `ConstantValue` expressions, validates
-//! `<clinit>` initialization (JLS 25 §8.3.3 forward references and §16.8 blank
-//! `static final` DA/DU isolated from physical local slots), analyzes the
-//! instance field initializers once for all constructors, and analyzes each
-//! constructor and method body.
+//! pre-resolves acyclic `final` `ConstantValue` expressions, validates field
+//! initialization (JLS 25 §8.3.3 forward references and §16.8 and §16.9 blank
+//! `final` DA/DU isolated from physical local slots), analyzes the instance
+//! field initializers and initializer blocks once for all constructors, and
+//! analyzes each constructor and method body.
 //!
 //! Attribution records each expression's static type, selected operand
 //! conversions and promoted types, constant values, boolean flows, resolved
@@ -45,7 +45,7 @@ use crate::span::Span;
 /// Internal name of every constructor.
 const CONSTRUCTOR_NAME: &str = "<init>";
 
-/// Stable identity of one local declaration within a method or `<clinit>`.
+/// Stable identity of one local declaration within one analyzed body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LocalId(usize);
 
@@ -69,8 +69,12 @@ impl MethodId {
     }
 }
 
+/// Stable identity of one constructor of the class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ConstructorId(usize);
+
 /// Monotonic textual declaration order shared across field declarators
-/// and `static {}` blocks for JLS 25 §8.3.3 forward-reference validation.
+/// and initializer blocks for JLS 25 §8.3.3 forward-reference validation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct MemberOrder(usize);
 
@@ -168,16 +172,16 @@ pub(crate) enum FrameLocal {
     Class(ClassType),
     /// An array type after erasure.
     Array(ArrayType),
-    /// `this` in a constructor before its superclass constructor returns.
+    /// `this` in a constructor before the constructor it calls returns.
     UninitializedThis,
 }
 
-/// Typed index into a method's verifier-local snapshot table.
+/// Typed index into the verifier-local snapshots of an analyzed or emitted body.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct FrameLocalsId(u32);
 
 impl FrameLocalsId {
-    fn new(index: usize) -> Self {
+    pub(crate) fn new(index: usize) -> Self {
         Self(u32::try_from(index).expect("frame locals table index exceeds u32"))
     }
 
@@ -795,8 +799,9 @@ pub(super) fn java_string_hash(value: &JavaString) -> i32 {
         .fold(0i32, |h, &u| h.wrapping_mul(31).wrapping_add(i32::from(u)))
 }
 
-/// Analysis result for one method or `<clinit>`: ordered locals, variable
-/// resolutions, return conversions, and lazily materialized verifier snapshots.
+/// Analysis result for one body (a method, a constructor, the instance
+/// initializers, or `<clinit>`): ordered locals, variable resolutions, return
+/// conversions, and lazily materialized verifier snapshots.
 pub struct MethodInfo {
     /// Parameters followed by locals in declaration order.
     pub locals: Vec<LocalInfo>,
@@ -1061,18 +1066,29 @@ impl MethodInfo {
     }
 }
 
-/// Analysis result for one constructor. The entry frame of `body` holds
-/// uninitialized `this`; every other frame holds the initialized object.
+/// Analysis result for one constructor. Frames of `body` hold uninitialized
+/// `this` until the called constructor returns.
 pub(crate) struct ConstructorInfo {
     pub(crate) header: MethodHeader,
     pub(crate) body: MethodInfo,
-    /// Verifier locals right after the superclass constructor returns.
-    pub(crate) initialized_frame: FrameLocalsId,
+    pub(crate) call: ConstructorCall,
+}
+
+/// The constructor that a constructor calls first.
+pub(crate) enum ConstructorCall {
+    /// The superclass constructor. The instance initializers run after it.
+    Super {
+        /// Verifier locals right after the superclass constructor returns.
+        initialized_frame: FrameLocalsId,
+    },
+    /// Another constructor of the same class.
+    This(ResolvedCall),
 }
 
 /// Whole-program analysis result: validated source basename, class table,
 /// compilation-unit expression facts, field metadata, method headers, per-body
-/// analysis, and the optional analyses of static and instance initialization.
+/// analysis, the analysis of instance initialization, and the optional one of
+/// static initialization.
 pub struct Analysis {
     arena_identity: (usize, usize),
     source_file: String,
@@ -1083,8 +1099,9 @@ pub struct Analysis {
     pub fields: Vec<FieldInfo>,
     /// The declared constructors in textual order, or the implicit one.
     pub(crate) constructors: Vec<ConstructorInfo>,
-    /// The instance field initializers, if any. Their only local is `this`.
-    pub(crate) instance_init: Option<MethodInfo>,
+    /// The instance field initializers and initializer blocks, analyzed with
+    /// `this` as their only local on entry.
+    pub(crate) instance_init: MethodInfo,
     pub method_headers: Vec<MethodHeader>,
     pub(crate) methods: Vec<MethodInfo>,
     pub(crate) clinit: Option<MethodInfo>,
@@ -1121,10 +1138,10 @@ pub fn analyze(unit: &CompilationUnit, source_file: &str) -> CompileResult<Analy
         constructor_headers,
         method_headers,
         methods_by_name,
-        static_init_orders,
+        initializer_block_orders,
     } = collect_class_headers(unit, &classes)?;
 
-    // Pre-resolve acyclic ConstantValue expressions on NonBlankFinal static fields.
+    // Pre-resolve acyclic constant expressions on NonBlankFinal fields.
     resolve_constant_values(unit, &mut fields, &field_by_name);
 
     let mut expr_facts = ExprFacts::new(unit.exprs.len(), unit.array_inits.len());
@@ -1143,28 +1160,29 @@ pub fn analyze(unit: &CompilationUnit, source_file: &str) -> CompileResult<Analy
     let needs_clinit_analysis = fields
         .iter()
         .any(|f| f.is_static && (f.init.is_some() || f.finality == Finality::BlankFinal))
-        || !static_init_orders.is_empty();
+        || unit
+            .class
+            .members
+            .iter()
+            .any(|member| matches!(member, ClassMember::StaticInit(_)));
     let clinit = if needs_clinit_analysis {
         Some(analyzer::analyze_clinit(
             unit,
             &class_ctx,
-            &static_init_orders,
+            &initializer_block_orders,
             &mut expr_facts,
             &mut field_init_conversions,
         )?)
     } else {
         None
     };
-    let instance_init = if fields.iter().any(|f| !f.is_static && f.init.is_some()) {
-        Some(analyzer::analyze_instance_init(
-            unit,
-            &class_ctx,
-            &mut expr_facts,
-            &mut field_init_conversions,
-        )?)
-    } else {
-        None
-    };
+    let instance_init = analyzer::analyze_instance_init(
+        unit,
+        &class_ctx,
+        &initializer_block_orders,
+        &mut expr_facts,
+        &mut field_init_conversions,
+    )?;
 
     let mut constructor_bodies = Vec::with_capacity(constructor_headers.len());
     let mut methods = Vec::with_capacity(method_headers.len());
@@ -1173,10 +1191,10 @@ pub fn analyze(unit: &CompilationUnit, source_file: &str) -> CompileResult<Analy
             ClassMember::Constructor(constructor) => {
                 let header = &constructor_headers[constructor_bodies.len()];
                 constructor_bodies.push(analyzer::analyze_constructor(
-                    &constructor.params,
-                    &constructor.body,
+                    Some(constructor),
                     header,
                     &class_ctx,
+                    &instance_init,
                     &unit.exprs,
                     &mut expr_facts,
                 )?);
@@ -1191,30 +1209,27 @@ pub fn analyze(unit: &CompilationUnit, source_file: &str) -> CompileResult<Analy
                     &mut expr_facts,
                 )?);
             }
-            ClassMember::Field(_) | ClassMember::StaticInit(_) => {}
+            ClassMember::Field(_) | ClassMember::StaticInit(_) | ClassMember::InstanceInit(_) => {}
         }
     }
     if constructor_bodies.is_empty() {
         constructor_bodies.push(analyzer::analyze_constructor(
-            &[],
-            &[],
+            None,
             &constructor_headers[0],
             &class_ctx,
+            &instance_init,
             &unit.exprs,
             &mut expr_facts,
         )?);
     }
+    analyzer::check_constructor_cycles(&constructor_bodies)?;
     for (field, conv) in fields.iter_mut().zip(field_init_conversions) {
         field.init_conversion = conv;
     }
     let constructors = constructor_headers
         .into_iter()
         .zip(constructor_bodies)
-        .map(|(header, (body, initialized_frame))| ConstructorInfo {
-            header,
-            body,
-            initialized_frame,
-        })
+        .map(|(header, analyzed)| analyzed.into_info(header))
         .collect();
 
     Ok(Analysis {
@@ -1226,7 +1241,7 @@ pub fn analyze(unit: &CompilationUnit, source_file: &str) -> CompileResult<Analy
         expr_facts,
         fields,
         constructors,
-        instance_init,
+        instance_init: instance_init.into_body(),
         method_headers,
         methods,
         clinit,
@@ -1257,7 +1272,8 @@ struct CollectedClass<'a> {
     constructor_headers: Vec<MethodHeader>,
     method_headers: Vec<MethodHeader>,
     methods_by_name: FxHashMap<&'a str, Vec<MethodId>>,
-    static_init_orders: Vec<MemberOrder>,
+    /// The order of each initializer block, static or not.
+    initializer_block_orders: Vec<MemberOrder>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -1400,7 +1416,7 @@ fn collect_class_headers<'a>(
                     ));
                 }
             }
-            ClassMember::StaticInit(_) => {}
+            ClassMember::StaticInit(_) | ClassMember::InstanceInit(_) => {}
         }
     }
 
@@ -1415,7 +1431,7 @@ fn collect_class_headers<'a>(
                 !method.modifiers.is_static(),
                 method.name.span,
             )?,
-            ClassMember::Field(_) | ClassMember::StaticInit(_) => {}
+            ClassMember::Field(_) | ClassMember::StaticInit(_) | ClassMember::InstanceInit(_) => {}
         }
     }
 
@@ -1425,19 +1441,12 @@ fn collect_class_headers<'a>(
     let mut constructor_headers = Vec::new();
     let mut method_headers = Vec::new();
     let mut methods_by_name: FxHashMap<&str, Vec<MethodId>> = FxHashMap::default();
-    let mut static_init_orders = Vec::new();
+    let mut initializer_block_orders = Vec::new();
     let mut next_order = 0usize;
 
     for member in &unit.class.members {
         match member {
             ClassMember::Field(field) => {
-                let is_static = field.modifiers.is_static();
-                if !is_static && field.modifiers.is_final() {
-                    return Err(Diagnostic::unsupported_semantic(
-                        field.span,
-                        "final instance fields are unsupported",
-                    ));
-                }
                 if field.modifiers.is_transient() || field.modifiers.is_volatile() {
                     return Err(Diagnostic::unsupported_semantic(
                         field.span,
@@ -1456,7 +1465,7 @@ fn collect_class_headers<'a>(
                     };
                     fields.push(FieldInfo {
                         id,
-                        is_static,
+                        is_static: field.modifiers.is_static(),
                         name: decl.name.text.clone(),
                         declaration: decl.name.span,
                         visibility: field.modifiers.visibility(),
@@ -1538,8 +1547,8 @@ fn collect_class_headers<'a>(
                     .or_default()
                     .push(id);
             }
-            ClassMember::StaticInit(_) => {
-                static_init_orders.push(MemberOrder(next_order));
+            ClassMember::StaticInit(_) | ClassMember::InstanceInit(_) => {
+                initializer_block_orders.push(MemberOrder(next_order));
                 next_order += 1;
             }
         }
@@ -1555,7 +1564,7 @@ fn collect_class_headers<'a>(
         constructor_headers,
         method_headers,
         methods_by_name,
-        static_init_orders,
+        initializer_block_orders,
     })
 }
 
@@ -1786,10 +1795,9 @@ enum ConstResolveState {
     Resolved(Option<CompileConstant>),
 }
 
-/// Typed, acyclic three-state `ConstantValue` pre-resolver for
-/// `NonBlankFinal` static fields (JLS 25 §4.12.4, §15.29). Never mutates
-/// `ExprFacts` and defers all error diagnostics to `<clinit>` and method body
-/// analysis.
+/// Typed, acyclic three-state constant pre-resolver for `NonBlankFinal` fields
+/// (JLS 25 §4.12.4, §15.29). Never mutates `ExprFacts` and defers all error
+/// diagnostics to initializer and method body analysis.
 fn resolve_constant_values(
     unit: &CompilationUnit,
     fields: &mut [FieldInfo],
@@ -1808,7 +1816,7 @@ fn resolve_constant_values(
         fn eval_binary_chain(
             &mut self,
             root: ExprId,
-            current_order: MemberOrder,
+            user: FieldId,
         ) -> Option<(Type, ConstantFact)> {
             enum Work {
                 Eval(ExprId),
@@ -1835,7 +1843,7 @@ fn resolve_constant_values(
                             work.push(Work::Eval(*left));
                         }
                         _ => {
-                            let (ty, fact) = self.eval_expr(expr, current_order)?;
+                            let (ty, fact) = self.eval_expr(expr, user)?;
                             values.push((ty, ConcatFact::Fact(fact)));
                         }
                     },
@@ -1910,7 +1918,7 @@ fn resolve_constant_values(
                 return None;
             };
             self.states[id.0] = ConstResolveState::Evaluating;
-            let resolved = match self.eval_expr(init, field.member_order) {
+            let resolved = match self.eval_expr(init, id) {
                 Some((expr_ty, ConstantFact::Value(c))) => match (field.ty, c) {
                     (Type::Primitive(target_prim), CompileConstant::Primitive(prim_val)) => {
                         if is_assignment_convertible(field.ty, expr_ty)
@@ -1934,11 +1942,7 @@ fn resolve_constant_values(
             resolved
         }
 
-        fn eval_expr(
-            &mut self,
-            expr: ExprId,
-            current_order: MemberOrder,
-        ) -> Option<(Type, ConstantFact)> {
+        fn eval_expr(&mut self, expr: ExprId, user: FieldId) -> Option<(Type, ConstantFact)> {
             use ConstantFact::{NonConstant, Value};
             match &self.exprs[expr] {
                 ExprKind::IntLit(v) => Some((
@@ -1976,7 +1980,10 @@ fn resolve_constant_values(
                 ExprKind::Name(name) => {
                     let &fid = self.field_by_name.get(name.text.as_str())?;
                     let target = &self.fields[fid.0];
-                    if target.member_order >= current_order {
+                    let user_field = &self.fields[user.0];
+                    if target.is_static == user_field.is_static
+                        && target.member_order >= user_field.member_order
+                    {
                         return Some((target.ty, NonConstant));
                     }
                     let fact = self.resolve_field(fid).map_or(NonConstant, Value);
@@ -1998,11 +2005,11 @@ fn resolve_constant_values(
                     Some((ty, fact))
                 }
                 ExprKind::Paren(inner) => {
-                    let (ty, fact) = self.eval_expr(*inner, current_order)?;
+                    let (ty, fact) = self.eval_expr(*inner, user)?;
                     Some((ty, fold_paren(&fact)))
                 }
                 ExprKind::Unary { op, expr: inner } => {
-                    let (inner_ty, inner_fact) = self.eval_expr(*inner, current_order)?;
+                    let (inner_ty, inner_fact) = self.eval_expr(*inner, user)?;
                     let inner_prim = inner_ty.as_primitive()?;
                     let out_prim = match op {
                         UnaryOp::Not => {
@@ -2028,7 +2035,7 @@ fn resolve_constant_values(
                 }
                 ExprKind::Cast { ty, expr: inner } => {
                     let target = ty.as_primitive()?;
-                    let (source_ty, inner_fact) = self.eval_expr(*inner, current_order)?;
+                    let (source_ty, inner_fact) = self.eval_expr(*inner, user)?;
                     let source = source_ty.as_primitive()?;
                     let valid = (source.is_numeric() && target.is_numeric())
                         || (source == PrimitiveType::Boolean && target == PrimitiveType::Boolean);
@@ -2037,10 +2044,10 @@ fn resolve_constant_values(
                     }
                     Some((target.into(), fold_cast(Some(target), &inner_fact)))
                 }
-                ExprKind::Binary { .. } => self.eval_binary_chain(expr, current_order),
+                ExprKind::Binary { .. } => self.eval_binary_chain(expr, user),
                 ExprKind::Compare { op, left, right } => {
-                    let (lt, lf) = self.eval_expr(*left, current_order)?;
-                    let (rt, rf) = self.eval_expr(*right, current_order)?;
+                    let (lt, lf) = self.eval_expr(*left, user)?;
+                    let (rt, rf) = self.eval_expr(*right, user)?;
                     let valid = if matches!(op, CmpOp::Eq | CmpOp::Ne) {
                         (lt.is_boolean() && rt.is_boolean())
                             || (is_numeric(lt) && is_numeric(rt))
@@ -2058,8 +2065,8 @@ fn resolve_constant_values(
                 ExprKind::Logical { op, left, right } => {
                     // Traverse both operands unconditionally so cycles in
                     // unevaluated arms still poison to NonConstant.
-                    let (lt, lf) = self.eval_expr(*left, current_order)?;
-                    let (rt, rf) = self.eval_expr(*right, current_order)?;
+                    let (lt, lf) = self.eval_expr(*left, user)?;
+                    let (rt, rf) = self.eval_expr(*right, user)?;
                     if !lt.is_boolean() || !rt.is_boolean() {
                         return None;
                     }
@@ -2072,9 +2079,9 @@ fn resolve_constant_values(
                 } => {
                     // Traverse all three subexpressions unconditionally so cycles
                     // in unevaluated arms poison to NonConstant.
-                    let (ct, cf) = self.eval_expr(*cond, current_order)?;
-                    let (tt, tf) = self.eval_expr(*then_expr, current_order)?;
-                    let (et, ef) = self.eval_expr(*else_expr, current_order)?;
+                    let (ct, cf) = self.eval_expr(*cond, user)?;
+                    let (tt, tf) = self.eval_expr(*then_expr, user)?;
+                    let (et, ef) = self.eval_expr(*else_expr, user)?;
                     if !ct.is_boolean() {
                         return None;
                     }

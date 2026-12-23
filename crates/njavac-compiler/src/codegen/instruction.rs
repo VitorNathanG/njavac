@@ -329,12 +329,17 @@ pub(super) enum EmissionTransfer {
     Push(StackValue),
     Pop(StackValue),
     Return(StackValue),
-    /// Pop the parameters and the receiver, then push the result. Instance field
-    /// instructions have this transfer too.
+    /// Pop the parameters and the receiver, then push the result. `getfield` has
+    /// this transfer too.
     Invoke {
         receiver: Option<StackValue>,
         parameters: Vec<StackValue>,
         result: Option<StackValue>,
+    },
+    /// Pop the value and the object of `owner` that it is stored into.
+    PutField {
+        owner: ClassType,
+        value: StackValue,
     },
     /// Push the uninitialized object that this `new` creates.
     NewObject(ClassType),
@@ -434,9 +439,9 @@ impl Emission {
         }
     }
 
-    pub(super) fn put_field(index: u16, owner: ClassType, expected: StackValue) -> Self {
+    pub(super) fn put_field(index: u16, owner: ClassType, value: StackValue) -> Self {
         assert!(
-            expected.is_declarable(),
+            value.is_declarable(),
             "field value cannot be uninitialized or null"
         );
         Emission {
@@ -444,11 +449,7 @@ impl Emission {
                 opcode: PUTFIELD,
                 index,
             },
-            transfer: EmissionTransfer::Invoke {
-                receiver: Some(StackValue::Class(owner)),
-                parameters: vec![expected],
-                result: None,
-            },
+            transfer: EmissionTransfer::PutField { owner, value },
         }
     }
 

@@ -17,7 +17,7 @@ pub enum VerificationType {
     Double,  // tag 3
     Long,    // tag 4
     Null,    // tag 5
-    /// `this` before the superclass constructor call.
+    /// `this` in a constructor before the constructor it calls returns.
     UninitializedThis, // tag 6
     Object(String), // tag 7 + u2 Class index
     /// An object whose `new` instruction is at this offset.

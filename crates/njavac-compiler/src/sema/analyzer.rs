@@ -3,9 +3,9 @@ mod attribution;
 use std::collections::BTreeMap;
 
 use crate::ast::{
-    ArrayInitId, ClassMember, ClassType, CompilationUnit, ExprArena, ExprId, ExprKind, ForInit,
-    LocalDecl, MethodBody, MethodDecl, Name, Param, PrimitiveType, Stmt, StmtKind, SwitchLabel,
-    Type, VarInit,
+    ArrayInitId, ClassMember, ClassType, CompilationUnit, ConstructorCallee, ConstructorDecl,
+    ExprArena, ExprId, ExprKind, ForInit, LocalDecl, MethodBody, MethodDecl, Name, Param,
+    PrimitiveType, Stmt, StmtKind, SwitchLabel, Type, VarInit,
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::fxhash::{FxHashMap, FxHashSet};
@@ -14,21 +14,22 @@ use crate::span::Span;
 
 use super::constants::{BooleanFlow, CompileConstant, PrimitiveConstant};
 use super::{
-    ArrayInitFacts, ClassContext, ExprFacts, FieldAccess, FieldId, Finality, FrameLocal,
-    FrameLocalsId, LocalId, LocalInfo, LoopFrames, MemberOrder, MethodHeader, MethodInfo,
-    ResolvedVar, StmtFrames, SwitchDispatch, SwitchPlan, SwitchPlanId, ValueConversion,
-    fits_integral_target, java_string_hash, resolve_declared_type,
+    ArrayInitFacts, CallReceiver, ClassContext, ConstructorCall, ConstructorId, ConstructorInfo,
+    ExprFacts, FieldAccess, FieldId, Finality, FrameLocal, FrameLocalsId, LocalId, LocalInfo,
+    LoopFrames, MemberOrder, MethodHeader, MethodInfo, ResolvedCall, ResolvedVar, StmtFrames,
+    SwitchDispatch, SwitchPlan, SwitchPlanId, ValueConversion, fits_integral_target,
+    java_string_hash, resolve_declared_type,
 };
 
 /// Dense active-scope index for DA/DU tracking. Indices `0..blank_final_count`
-/// hold blank `static final` fields during `<clinit>` analysis (zero physical
+/// hold the blank `final` fields that the analyzed body can assign (zero physical
 /// JVM local slots); indices `blank_final_count..` hold active physical locals.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 struct ActiveIndex(usize);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ActiveVar {
-    BlankStaticField(FieldId),
+    BlankField(FieldId),
     Local(LocalId),
 }
 
@@ -43,6 +44,7 @@ enum ActiveTarget {
     Local(ResolvedLocal),
     Field {
         id: FieldId,
+        /// Whether anything but `this` qualifies the field.
         qualified: bool,
     },
     /// An array element of this type: never `final` and always initialized.
@@ -51,15 +53,9 @@ enum ActiveTarget {
 
 enum AnalyzerMode {
     /// A method, or a constructor, whose return type is `void`.
-    Method {
-        return_type: Type,
-    },
-    Clinit {
-        current_order: MemberOrder,
-    },
-    InstanceInit {
-        current_order: MemberOrder,
-    },
+    Method { return_type: Type },
+    /// A field initializer or an initializer block.
+    Initializer { current_order: MemberOrder },
 }
 
 /// Deterministic set of `ActiveIndex`es backed by canonical `u64` words with no
@@ -326,171 +322,186 @@ struct ControlTarget<'m> {
 pub(super) fn analyze_clinit(
     unit: &CompilationUnit,
     class: &ClassContext<'_>,
-    static_init_orders: &[MemberOrder],
+    initializer_block_orders: &[MemberOrder],
     expr_facts: &mut ExprFacts,
     field_init_conversions: &mut [Option<ValueConversion>],
 ) -> CompileResult<MethodInfo> {
-    assert_eq!(
-        expr_facts.len(),
-        unit.exprs.len(),
-        "expression fact table length does not match expression arena"
-    );
-    assert_eq!(field_init_conversions.len(), class.fields.len());
-
-    let mut analyzer = MethodAnalyzer::new_clinit(class, expr_facts);
+    let mut analyzer = MethodAnalyzer::new_initializer(class, true, expr_facts);
     let entry_frame_locals = analyzer.materialize_frame_locals();
-
-    let mut field_idx = 0usize;
-    let mut static_init_idx = 0usize;
-    for member in &unit.class.members {
-        match member {
-            ClassMember::Field(field_decl) => {
-                for decl in &field_decl.declarators {
-                    let field_info = &class.fields[field_idx];
-                    field_idx += 1;
-                    if !field_info.is_static {
-                        continue;
-                    }
-                    analyzer.mode = AnalyzerMode::Clinit {
-                        current_order: field_info.member_order,
-                    };
-                    if let Some(init) = decl.init {
-                        let is_const_value = field_info.finality == Finality::NonBlankFinal
-                            && field_info.constant_value.is_some();
-                        let prev_reachable = analyzer.bytecode_reachable;
-                        if is_const_value {
-                            analyzer.bytecode_reachable = false;
-                        }
-                        let conv =
-                            analyzer.validate_var_init(init, field_info.ty, decl.span, &unit.exprs);
-                        if is_const_value {
-                            analyzer.bytecode_reachable = prev_reachable;
-                        }
-                        field_init_conversions[field_info.id.index()] = Some(conv?);
-                    }
-                }
-            }
-            ClassMember::StaticInit(block) => {
-                let order = static_init_orders[static_init_idx];
-                static_init_idx += 1;
-                analyzer.mode = AnalyzerMode::Clinit {
-                    current_order: order,
-                };
-                analyzer.enter_scope();
-                let mut jls_reachable = true;
-                for stmt in &block.body {
-                    jls_reachable = analyzer.validate_stmt(stmt, &unit.exprs, jls_reachable)?;
-                }
-                analyzer.exit_scope();
-                if !jls_reachable {
-                    return Err(Diagnostic::semantic(
-                        block.span,
-                        "initializer must be able to complete normally",
-                    ));
-                }
-            }
-            ClassMember::Constructor(_) | ClassMember::Method(_) => {}
-        }
-    }
-
-    for field in class.fields {
-        if let Some(active) = analyzer.blank_final_active[field.id.index()]
-            && !analyzer.flow.da.contains(active)
-        {
-            return Err(Diagnostic::semantic(
-                field.declaration,
-                format!("variable `{}` might not have been initialized", field.name),
-            ));
-        }
-    }
-
+    analyzer.validate_initializers(unit, initializer_block_orders, field_init_conversions)?;
+    analyzer.require_blank_fields_assigned(None)?;
     Ok(analyzer.finish(entry_frame_locals))
 }
 
-/// Analyze the instance field initializers in textual order. Their only local is
-/// the initialized `this`, so every constructor can share the result.
+/// The analyzed instance initializers of a class.
+pub(super) struct InstanceInit {
+    body: MethodInfo,
+    /// The blank `final` instance fields that are definitely assigned afterwards.
+    assigned: LocalBitSet,
+    /// The blank `final` instance fields that are definitely unassigned afterwards.
+    unassigned: LocalBitSet,
+    /// Whether the emitted code can complete.
+    completes: bool,
+}
+
+impl InstanceInit {
+    pub(super) fn into_body(self) -> MethodInfo {
+        self.body
+    }
+}
+
+/// Analyze the instance field initializers and initializer blocks in textual
+/// order. On entry their only local is the initialized `this`.
 pub(super) fn analyze_instance_init(
     unit: &CompilationUnit,
     class: &ClassContext<'_>,
+    initializer_block_orders: &[MemberOrder],
     expr_facts: &mut ExprFacts,
     field_init_conversions: &mut [Option<ValueConversion>],
-) -> CompileResult<MethodInfo> {
-    let mut analyzer = MethodAnalyzer::new_method(class, Type::Void, true, expr_facts);
+) -> CompileResult<InstanceInit> {
+    let mut analyzer = MethodAnalyzer::new_initializer(class, false, expr_facts);
     let entry_frame_locals = analyzer.materialize_frame_locals();
-    let declarators = unit.class.members.iter().flat_map(|member| match member {
-        ClassMember::Field(field) => field.declarators.as_slice(),
-        ClassMember::Constructor(_) | ClassMember::Method(_) | ClassMember::StaticInit(_) => &[],
-    });
-    for (field, declarator) in class.fields.iter().zip(declarators) {
-        if field.is_static {
-            continue;
-        }
-        if let Some(init) = declarator.init {
-            analyzer.mode = AnalyzerMode::InstanceInit {
-                current_order: field.member_order,
-            };
-            let conversion =
-                analyzer.validate_var_init(init, field.ty, declarator.span, &unit.exprs)?;
-            field_init_conversions[field.id.index()] = Some(conversion);
-        }
-    }
-    Ok(analyzer.finish(entry_frame_locals))
+    analyzer.validate_initializers(unit, initializer_block_orders, field_init_conversions)?;
+    Ok(InstanceInit {
+        assigned: analyzer.flow.da.clone(),
+        unassigned: analyzer.flow.du.clone(),
+        completes: analyzer.bytecode_reachable,
+        body: analyzer.finish(entry_frame_locals),
+    })
 }
 
-/// Analyze a constructor body and return it with the verifier locals that follow
-/// the superclass constructor call.
+/// The analysis of one constructor, before it is joined with its header.
+pub(super) struct AnalyzedConstructor {
+    body: MethodInfo,
+    call: AnalyzedConstructorCall,
+}
+
+enum AnalyzedConstructorCall {
+    Super {
+        initialized_frame: FrameLocalsId,
+    },
+    This {
+        target: ConstructorId,
+        span: Span,
+        call: ResolvedCall,
+    },
+}
+
+impl AnalyzedConstructor {
+    pub(super) fn into_info(self, header: MethodHeader) -> ConstructorInfo {
+        ConstructorInfo {
+            header,
+            body: self.body,
+            call: match self.call {
+                AnalyzedConstructorCall::Super { initialized_frame } => {
+                    ConstructorCall::Super { initialized_frame }
+                }
+                AnalyzedConstructorCall::This { call, .. } => ConstructorCall::This(call),
+            },
+        }
+    }
+}
+
+/// Analyze a declared constructor, or the implicit one.
 pub(super) fn analyze_constructor(
-    params: &[Param],
-    body: &[Stmt],
+    decl: Option<&ConstructorDecl>,
     header: &MethodHeader,
     class: &ClassContext<'_>,
+    instance_init: &InstanceInit,
     exprs: &ExprArena,
     expr_facts: &mut ExprFacts,
-) -> CompileResult<(MethodInfo, FrameLocalsId)> {
+) -> CompileResult<AnalyzedConstructor> {
+    let (params, stmts) = decl.map_or((&[][..], &[][..]), |decl| {
+        (decl.params.as_slice(), decl.body.as_slice())
+    });
     let mut analyzer = MethodAnalyzer::new_method(class, Type::Void, true, expr_facts);
+    analyzer.track_blank_finals(false);
+    analyzer.early_construction = true;
     analyzer.declare_params(params, &header.params)?;
-    let initialized = analyzer.materialize_frame_locals();
-    let mut entry_locals = analyzer.frame_locals[initialized.index()].clone();
-    entry_locals[0] = FrameLocal::UninitializedThis;
-    let entry = FrameLocalsId::new(analyzer.frame_locals.len());
-    analyzer.frame_locals.push(entry_locals);
+    let entry = analyzer.materialize_frame_locals();
 
-    let mut has_super_call = false;
-    // Reported last, so that an invalid program is not refused as unsupported.
-    let mut late_super_call = None;
+    let call_index = stmts
+        .iter()
+        .position(|stmt| matches!(stmt.kind, StmtKind::ConstructorCall { .. }));
+    let (prologue, stmts) = stmts.split_at(call_index.unwrap_or(0));
+    let (explicit_call, stmts) = match stmts.split_first() {
+        Some((
+            Stmt {
+                span,
+                kind: StmtKind::ConstructorCall { callee, args, .. },
+                ..
+            },
+            rest,
+        )) => (Some((*callee, args, *span)), rest),
+        _ => (None, stmts),
+    };
+
     let mut jls_reachable = true;
-    for (index, stmt) in body.iter().enumerate() {
-        let StmtKind::SuperCall { args, .. } = &stmt.kind else {
-            jls_reachable = analyzer.validate_stmt(stmt, exprs, jls_reachable)?;
-            continue;
-        };
-        if !jls_reachable {
-            return Err(unreachable_statement(stmt.span));
+    for stmt in prologue {
+        jls_reachable = analyzer.validate_stmt(stmt, exprs, jls_reachable)?;
+    }
+    let call = match explicit_call {
+        Some((_, _, span)) if !jls_reachable => return Err(unreachable_statement(span)),
+        Some((ConstructorCallee::This, args, span)) => {
+            let (target, call) = analyzer.validate_alternate_call(args, span, exprs)?;
+            AnalyzedConstructorCall::This { target, span, call }
         }
-        if has_super_call {
+        Some((ConstructorCallee::Super, args, span)) if !args.is_empty() => {
             return Err(Diagnostic::semantic(
-                stmt.span,
-                "constructor calls `super()` more than once",
-            ));
-        }
-        if !args.is_empty() {
-            return Err(Diagnostic::semantic(
-                stmt.span,
+                span,
                 "the constructor of `java.lang.Object` takes no arguments",
             ));
         }
-        has_super_call = true;
-        if index > 0 {
-            late_super_call = Some(stmt.span);
+        _ => AnalyzedConstructorCall::Super {
+            initialized_frame: analyzer.finish_super_call(instance_init),
+        },
+    };
+    for stmt in stmts {
+        if jls_reachable && matches!(stmt.kind, StmtKind::ConstructorCall { .. }) {
+            return Err(Diagnostic::semantic(
+                stmt.span,
+                "constructor body has more than one constructor call",
+            ));
         }
+        jls_reachable = analyzer.validate_stmt(stmt, exprs, jls_reachable)?;
     }
-    if let Some(span) = late_super_call {
+    analyzer.require_blank_fields_assigned(decl.map(|decl| decl.name_span))?;
+    // Reported last, so that an invalid program is not refused as unsupported.
+    if let Some((_, _, span)) = explicit_call
+        && !prologue.is_empty()
+    {
         return Err(Diagnostic::unsupported_semantic(
             span,
-            "`super()` after another statement is unsupported",
+            "constructor call after another statement is unsupported",
         ));
     }
-    Ok((analyzer.finish(entry), initialized))
+    Ok(AnalyzedConstructor {
+        body: analyzer.finish(entry),
+        call,
+    })
+}
+
+/// Reject a constructor that reaches itself through `this(...)` calls (JLS 25
+/// §8.8.7.1).
+pub(super) fn check_constructor_cycles(constructors: &[AnalyzedConstructor]) -> CompileResult<()> {
+    let mut first_reached_from = vec![None; constructors.len()];
+    for start in 0..constructors.len() {
+        let mut current = start;
+        while let AnalyzedConstructorCall::This { target, span, .. } = constructors[current].call {
+            match first_reached_from[current] {
+                None => first_reached_from[current] = Some(start),
+                Some(origin) if origin == start => {
+                    return Err(Diagnostic::semantic(
+                        span,
+                        "recursive constructor invocation",
+                    ));
+                }
+                Some(_) => break,
+            }
+            current = target.0;
+        }
+    }
+    Ok(())
 }
 
 fn unreachable_statement(span: Span) -> Diagnostic {
@@ -540,6 +551,9 @@ struct MethodAnalyzer<'a, 'c, 'm> {
     mode: AnalyzerMode,
     /// Whether the body runs on an object, which takes local slot 0.
     has_this: bool,
+    /// Whether the analyzed code runs before the constructor call returns, when
+    /// `this` is uninitialized.
+    early_construction: bool,
     locals: Vec<LocalInfo>,
     resolutions: FxHashMap<Span, ResolvedVar>,
     return_conversions: FxHashMap<Span, ValueConversion>,
@@ -604,6 +618,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             class,
             mode: AnalyzerMode::Method { return_type },
             has_this,
+            early_construction: false,
             locals: Vec::new(),
             resolutions: FxHashMap::default(),
             return_conversions: FxHashMap::default(),
@@ -663,47 +678,192 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         Type::Class(ClassType::Source(self.class.this_class))
     }
 
-    fn new_clinit(class: &'c ClassContext<'c>, expr_facts: &'a mut ExprFacts) -> Self {
-        let mut active_vars = Vec::new();
-        let mut blank_final_active = vec![None; class.fields.len()];
-        let mut flow = DaDuState::entry();
-        for field in class.fields {
-            if field.finality == Finality::BlankFinal {
-                let active = ActiveIndex(active_vars.len());
-                active_vars.push(ActiveVar::BlankStaticField(field.id));
-                blank_final_active[field.id.index()] = Some(active);
-                flow.du.insert(active);
+    /// An analyzer for the static or the instance initializers.
+    fn new_initializer(
+        class: &'c ClassContext<'c>,
+        is_static: bool,
+        expr_facts: &'a mut ExprFacts,
+    ) -> Self {
+        let mut analyzer = Self::new_method(class, Type::Void, !is_static, expr_facts);
+        analyzer.track_blank_finals(is_static);
+        analyzer
+    }
+
+    /// Track the assignment of every static or every instance blank `final`
+    /// field, before any local is declared. All of them start unassigned.
+    fn track_blank_finals(&mut self, is_static: bool) {
+        debug_assert!(self.active_vars.is_empty());
+        for field in self.class.fields {
+            if field.finality == Finality::BlankFinal && field.is_static == is_static {
+                let active = ActiveIndex(self.active_vars.len());
+                self.active_vars.push(ActiveVar::BlankField(field.id));
+                self.blank_final_active[field.id.index()] = Some(active);
+                self.flow.du.insert(active);
             }
         }
-        let blank_final_count = active_vars.len();
-        Self {
-            class,
-            mode: AnalyzerMode::Clinit {
-                current_order: MemberOrder(0),
-            },
-            has_this: false,
-            locals: Vec::new(),
-            resolutions: FxHashMap::default(),
-            return_conversions: FxHashMap::default(),
-            stmt_frames: FxHashMap::default(),
-            switch_plans: Vec::new(),
-            scopes: vec![Scope {
-                symbols: FxHashMap::default(),
-                allocator_base: 0,
-                active_base: blank_final_count,
-            }],
-            active_vars,
-            blank_final_count,
-            blank_final_active,
-            control_stack: Vec::new(),
-            active_loops: Vec::new(),
-            flow,
-            bytecode_reachable: true,
-            frame_locals: Vec::with_capacity(1),
-            expr_facts,
-            next_slot: 0,
-            max_locals: 0,
+        self.blank_final_count = self.active_vars.len();
+        self.scopes[0].active_base = self.blank_final_count;
+    }
+
+    /// Validate the field initializers and initializer blocks of one kind in
+    /// textual order.
+    fn validate_initializers(
+        &mut self,
+        unit: &'m CompilationUnit,
+        initializer_block_orders: &[MemberOrder],
+        field_init_conversions: &mut [Option<ValueConversion>],
+    ) -> CompileResult<()> {
+        assert_eq!(
+            self.expr_facts.len(),
+            unit.exprs.len(),
+            "expression fact table length does not match expression arena"
+        );
+        assert_eq!(field_init_conversions.len(), self.class.fields.len());
+
+        let is_static = !self.has_this;
+        let mut fields = self.class.fields.iter();
+        let mut block_orders = initializer_block_orders.iter();
+        for member in &unit.class.members {
+            match member {
+                ClassMember::Field(field_decl) => {
+                    for (decl, field) in field_decl.declarators.iter().zip(&mut fields) {
+                        if field.is_static != is_static {
+                            continue;
+                        }
+                        let Some(init) = decl.init else {
+                            continue;
+                        };
+                        self.mode = AnalyzerMode::Initializer {
+                            current_order: field.member_order,
+                        };
+                        let previously_reachable = self.bytecode_reachable;
+                        if is_static && field.constant_value.is_some() {
+                            // The class file initializes the field without code.
+                            self.bytecode_reachable = false;
+                        }
+                        let conversion =
+                            self.validate_var_init(init, field.ty, decl.span, &unit.exprs)?;
+                        self.bytecode_reachable = previously_reachable;
+                        field_init_conversions[field.id.index()] = Some(conversion);
+                    }
+                }
+                ClassMember::StaticInit(block) | ClassMember::InstanceInit(block) => {
+                    let &current_order = block_orders.next().expect("initializer block order");
+                    if matches!(member, ClassMember::StaticInit(_)) != is_static {
+                        continue;
+                    }
+                    self.mode = AnalyzerMode::Initializer { current_order };
+                    self.enter_scope();
+                    let mut jls_reachable = true;
+                    for stmt in &block.body {
+                        jls_reachable = self.validate_stmt(stmt, &unit.exprs, jls_reachable)?;
+                    }
+                    self.exit_scope();
+                    if !jls_reachable {
+                        return Err(Diagnostic::semantic(
+                            block.span,
+                            "initializer must be able to complete normally",
+                        ));
+                    }
+                }
+                ClassMember::Constructor(_) | ClassMember::Method(_) => {}
+            }
         }
+        Ok(())
+    }
+
+    /// Require that every tracked blank `final` field is assigned where a body
+    /// ends. Without a `span`, report the field.
+    fn require_blank_fields_assigned(&self, span: Option<Span>) -> CompileResult<()> {
+        for field in self.class.fields {
+            self.require_field_assigned(field.id, span.unwrap_or(field.declaration))?;
+        }
+        Ok(())
+    }
+
+    /// Require that a field is definitely assigned if it is a tracked blank
+    /// `final` field.
+    fn require_field_assigned(&self, id: FieldId, span: Span) -> CompileResult<()> {
+        if let Some(active) = self.blank_final_active[id.index()]
+            && !self.flow.da.contains(active)
+        {
+            return Err(Diagnostic::semantic(
+                span,
+                format!(
+                    "variable `{}` might not have been initialized",
+                    self.class.fields[id.index()].name
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Require that a field is definitely unassigned if it is a tracked blank
+    /// `final` field.
+    fn require_field_unassigned(&self, id: FieldId, span: Span) -> CompileResult<()> {
+        if let Some(active) = self.blank_final_active[id.index()]
+            && !self.flow.du.contains(active)
+        {
+            return Err(Diagnostic::semantic(
+                span,
+                format!(
+                    "variable `{}` might already have been assigned",
+                    self.class.fields[id.index()].name
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The name of the source class, as if it occurred at `span`.
+    fn class_name_at(&self, span: Span) -> Name {
+        Name {
+            text: self.class.class_name().to_owned(),
+            span,
+        }
+    }
+
+    /// Validate `this(args)`, which assigns every blank `final` instance field.
+    /// Return the identifier of the called constructor and the call.
+    fn validate_alternate_call(
+        &mut self,
+        args: &[ExprId],
+        span: Span,
+        exprs: &ExprArena,
+    ) -> CompileResult<(ConstructorId, ResolvedCall)> {
+        let name = self.class_name_at(span);
+        let selected = self.select_constructor(&name, args, CallReceiver::This, span, exprs)?;
+        for field in self.class.fields {
+            self.require_field_unassigned(field.id, span)?;
+        }
+        for index in 0..self.blank_final_count {
+            self.mark_blank_field_assigned(ActiveIndex(index));
+        }
+        self.finish_early_construction();
+        Ok(selected)
+    }
+
+    /// Continue after the superclass constructor call and the instance
+    /// initializers. Return the verifier locals between the two.
+    fn finish_super_call(&mut self, instance_init: &InstanceInit) -> FrameLocalsId {
+        self.finish_early_construction();
+        let initialized_frame = self.materialize_frame_locals();
+        for index in (0..self.blank_final_count).map(ActiveIndex) {
+            if instance_init.assigned.contains(index) {
+                self.flow.da.insert(index);
+            }
+            if !instance_init.unassigned.contains(index) {
+                self.flow.du.remove(index);
+            }
+        }
+        self.bytecode_reachable = instance_init.completes;
+        initialized_frame
+    }
+
+    /// From here on, `this` is initialized.
+    fn finish_early_construction(&mut self) {
+        self.early_construction = false;
+        self.flow.frame_locals = None;
     }
 
     fn vacuous(&self) -> DaDuState {
@@ -804,8 +964,15 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         );
     }
 
-    /// Check a field selected by simple name: an instance field needs `this`.
-    fn check_unqualified_field_context(&self, id: FieldId, span: Span) -> CompileResult<()> {
+    /// Check a field selected by simple name: an instance field needs `this`, and
+    /// before the constructor call returns, it can only be the target of a simple
+    /// assignment.
+    fn check_unqualified_field_context(
+        &self,
+        id: FieldId,
+        span: Span,
+        is_simple_assign: bool,
+    ) -> CompileResult<()> {
         let field = &self.class.fields[id.index()];
         if !field.is_static && !self.has_this {
             return Err(Diagnostic::semantic(
@@ -816,21 +983,46 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 ),
             ));
         }
+        if is_simple_assign {
+            return self.check_early_assignment(id, span);
+        }
+        if !field.is_static && self.early_construction {
+            return Err(Diagnostic::semantic(
+                span,
+                format!(
+                    "field `{}` cannot be referenced before the constructor call returns",
+                    field.name
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Check a simple assignment to a field selected by simple name or through
+    /// `this`. Before the constructor call returns, it cannot assign an instance
+    /// field that has an initializer.
+    fn check_early_assignment(&self, id: FieldId, span: Span) -> CompileResult<()> {
+        let field = &self.class.fields[id.index()];
+        if self.early_construction && !field.is_static && field.init.is_some() {
+            return Err(Diagnostic::semantic(
+                span,
+                format!(
+                    "initialized field `{}` cannot be assigned before the constructor call returns",
+                    field.name
+                ),
+            ));
+        }
         Ok(())
     }
 
     fn check_unqualified_field_order(&self, id: FieldId, span: Span) -> CompileResult<()> {
         let field = &self.class.fields[id.index()];
-        let (kind, current_order) = match self.mode {
-            AnalyzerMode::Clinit { current_order } if field.is_static => ("static", current_order),
-            AnalyzerMode::InstanceInit { current_order } if !field.is_static => {
-                ("instance", current_order)
-            }
-            AnalyzerMode::Method { .. }
-            | AnalyzerMode::Clinit { .. }
-            | AnalyzerMode::InstanceInit { .. } => return Ok(()),
-        };
-        if field.member_order >= current_order {
+        let is_static = !self.has_this;
+        if let AnalyzerMode::Initializer { current_order } = self.mode
+            && field.is_static == is_static
+            && field.member_order >= current_order
+        {
+            let kind = if is_static { "static" } else { "instance" };
             return Err(Diagnostic::semantic(
                 span,
                 format!("illegal forward reference to {kind} field `{}`", field.name),
@@ -846,19 +1038,9 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             return Ok(self.local_type(local.id));
         }
         if let Some(fid) = self.lookup_field(&name.text) {
-            self.check_unqualified_field_context(fid, name.span)?;
+            self.check_unqualified_field_context(fid, name.span, false)?;
             self.check_unqualified_field_order(fid, name.span)?;
-            if let Some(active) = self.blank_final_active[fid.index()]
-                && !self.flow.da.contains(active)
-            {
-                return Err(Diagnostic::semantic(
-                    name.span,
-                    format!(
-                        "variable `{}` might not have been initialized",
-                        self.class.fields[fid.index()].name
-                    ),
-                ));
-            }
+            self.require_field_assigned(fid, name.span)?;
             self.record_var_resolution(
                 name.span,
                 ResolvedVar::Field {
@@ -895,15 +1077,14 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     }
 
     /// Build verifier locals from definite assignment and physical slot positions,
-    /// ignoring `BlankStaticField` bits. Unassigned interior slots become `Top`;
+    /// ignoring `BlankField` bits. Unassigned interior slots become `Top`;
     /// trailing `Top` entries are omitted. A category-2 local advances two slots
-    /// but contributes one verifier entry. `this` takes slot 0 and counts as
-    /// initialized.
+    /// but contributes one verifier entry. `this` takes slot 0.
     fn build_frame_locals_for(&self, da: &LocalBitSet) -> Vec<FrameLocal> {
         let last_assigned_slot = da
             .iter()
             .filter_map(|active| match self.active_vars[active.0] {
-                ActiveVar::BlankStaticField(_) => None,
+                ActiveVar::BlankField(_) => None,
                 ActiveVar::Local(id) => {
                     let local = &self.locals[id.0];
                     Some(usize::from(local.slot) + usize::from(local.ty.width()))
@@ -914,7 +1095,11 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             .max(usize::from(self.has_this));
         let mut starts: Vec<Option<FrameLocal>> = vec![None; last_assigned_slot];
         if self.has_this {
-            starts[0] = Some(frame_local(self.this_type()));
+            starts[0] = Some(if self.early_construction {
+                FrameLocal::UninitializedThis
+            } else {
+                frame_local(self.this_type())
+            });
         }
         for active in da.iter() {
             let ActiveVar::Local(id) = self.active_vars[active.0] else {
@@ -1108,7 +1293,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     Finality::Mutable => false,
                     Finality::NonBlankFinal => true,
                     Finality::BlankFinal => {
-                        qualified || !matches!(self.mode, AnalyzerMode::Clinit { .. })
+                        qualified || self.blank_final_active[id.index()].is_none()
                     }
                 };
                 if forbidden {
@@ -1142,20 +1327,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             ActiveTarget::Field {
                 id,
                 qualified: false,
-            } => {
-                if let Some(active) = self.blank_final_active[id.index()]
-                    && !self.flow.da.contains(active)
-                {
-                    return Err(Diagnostic::semantic(
-                        span,
-                        format!(
-                            "variable `{}` might not have been initialized",
-                            self.class.fields[id.index()].name
-                        ),
-                    ));
-                }
-                Ok(())
-            }
+            } => self.require_field_assigned(id, span),
             ActiveTarget::Field {
                 qualified: true, ..
             }
@@ -1186,20 +1358,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             ActiveTarget::Field {
                 id,
                 qualified: false,
-            } => {
-                if let Some(active) = self.blank_final_active[id.index()]
-                    && !self.flow.du.contains(active)
-                {
-                    return Err(Diagnostic::semantic(
-                        span,
-                        format!(
-                            "variable `{}` might already have been assigned",
-                            self.class.fields[id.index()].name
-                        ),
-                    ));
-                }
-                Ok(())
-            }
+            } => self.require_field_unassigned(id, span),
             ActiveTarget::Field {
                 qualified: true, ..
             }
@@ -1408,7 +1567,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         for (active, span) in loop_state.blank_final_assigns {
             if !close.du_back_edge.contains(active) {
                 let var_name = match self.active_vars[active.0] {
-                    ActiveVar::BlankStaticField(fid) => &self.class.fields[fid.index()].name,
+                    ActiveVar::BlankField(fid) => &self.class.fields[fid.index()].name,
                     ActiveVar::Local(local_id) => &self.locals[local_id.0].name,
                 };
                 return Err(Diagnostic::semantic(
@@ -1539,17 +1698,20 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 self.validate_stmt_expr(*expr, stmt.span, exprs)?;
                 Ok(true)
             }
-            StmtKind::SuperCall { .. } => Err(Diagnostic::semantic(
+            StmtKind::ConstructorCall { .. } => Err(Diagnostic::semantic(
                 stmt.span,
-                "`super()` must be a statement of a constructor body",
+                "a constructor call must be a statement of a constructor body",
             )),
             StmtKind::Return { expr } => {
                 match &self.mode {
-                    AnalyzerMode::Clinit { .. } => {
+                    AnalyzerMode::Initializer { .. } => {
                         return Err(Diagnostic::semantic(stmt.span, "return outside method"));
                     }
-                    AnalyzerMode::InstanceInit { .. } => {
-                        unreachable!("a field initializer contains no statements")
+                    AnalyzerMode::Method { .. } if self.early_construction => {
+                        return Err(Diagnostic::semantic(
+                            stmt.span,
+                            "return before the constructor call",
+                        ));
                     }
                     AnalyzerMode::Method { return_type } => {
                         let return_type = *return_type;
@@ -1586,6 +1748,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         }
                     }
                 }
+                self.require_blank_fields_assigned(Some(stmt.span))?;
                 self.flow = self.vacuous();
                 self.bytecode_reachable = false;
                 Ok(false)

@@ -1,6 +1,6 @@
 use super::super::CodegenError;
 use super::super::stack::{StackTy, StackValue};
-use crate::ast::{BinOp, PrimitiveType, Type};
+use crate::ast::{BinOp, ClassType, PrimitiveType, Type};
 use crate::java_string::JavaString;
 use crate::sema::{
     CompileConstant, Conversion, FieldId, InvocationOwner, PrimitiveConstant, ResolvedInvocation,
@@ -129,7 +129,26 @@ impl Gen<'_, '_> {
         Ok(())
     }
 
+    /// Pop a reference and throw `NullPointerException` if it is null.
+    pub(super) fn emit_null_check(&mut self) -> Result<(), CodegenError> {
+        let method = self.lowering.cp.methodref(
+            "java/util/Objects",
+            "requireNonNull",
+            "(Ljava/lang/Object;)Ljava/lang/Object;",
+        )?;
+        let object = StackValue::Class(ClassType::Object);
+        self.emitter.emit(Emission::invoke(
+            INVOKESTATIC,
+            method,
+            None,
+            vec![object],
+            Some(object),
+        ))?;
+        self.emit_op(POP)
+    }
+
     pub(super) fn emit_load(&mut self, slot: u16, ty: Type) -> Result<(), CodegenError> {
+        let slot = self.body_slot(slot);
         if let Some(prim) = ty.as_primitive() {
             let (short0, indexed) = load_ops(prim);
             self.emitter
@@ -143,6 +162,7 @@ impl Gen<'_, '_> {
     }
 
     pub(super) fn emit_store(&mut self, slot: u16, ty: Type) -> Result<(), CodegenError> {
+        let slot = self.body_slot(slot);
         if let Some(prim) = ty.as_primitive() {
             let (short0, indexed) = store_ops(prim);
             self.emitter
@@ -164,9 +184,16 @@ impl Gen<'_, '_> {
         }
     }
 
-    /// Load the initialized current object.
+    /// Load the current object, which a constructor may not have initialized yet.
     pub(super) fn emit_this(&mut self) -> Result<(), CodegenError> {
-        self.emit_load(0, Type::Class(self.analysis.this_class()))
+        let value = if self.this_is_initialized {
+            stack_value(Type::Class(self.analysis.this_class()))
+        } else {
+            StackValue::UninitializedThis
+        };
+        self.emitter
+            .emit(Emission::push(Instruction::Simple(ALOAD_0), value))?;
+        Ok(())
     }
 
     pub(super) fn load_compile_const(

@@ -34,6 +34,7 @@ pub(crate) use test_decoder::{DecodedInsn, decode_instructions_with_pc};
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CodegenError {
     MaxStackOverflow,
+    TooManyLocals,
     Classfile(ClassfileError),
 }
 
@@ -47,6 +48,7 @@ impl fmt::Display for CodegenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MaxStackOverflow => write!(f, "operand stack depth exceeds 65535 words"),
+            Self::TooManyLocals => write!(f, "method requires too many local slots"),
             Self::Classfile(err) => err.fmt(f),
         }
     }
@@ -164,7 +166,7 @@ pub fn plan(unit: &CompilationUnit, analysis: &Analysis) -> CompileResult<ClassP
                     info,
                 )?);
             }
-            ClassMember::Field(_) | ClassMember::StaticInit(_) => {}
+            ClassMember::Field(_) | ClassMember::StaticInit(_) | ClassMember::InstanceInit(_) => {}
         }
     }
     assert!(

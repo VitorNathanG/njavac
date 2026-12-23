@@ -75,7 +75,7 @@ pub(super) enum StackValue {
     PrintStream,
     Array(StackArrayType),
     Null,
-    /// `this` before the superclass constructor call.
+    /// `this` in a constructor before the constructor it calls returns.
     UninitializedThis,
     /// An object of `class` created by the `new` instruction at `site`, before its
     /// constructor call.
@@ -126,8 +126,8 @@ impl StackValue {
         )
     }
 
-    /// Whether an instruction other than a constructor call or a stack copy may
-    /// use this value.
+    /// Whether this is neither an uninitialized `this` nor an object whose
+    /// constructor has not run.
     pub(super) fn is_initialized(&self) -> bool {
         !matches!(
             self,

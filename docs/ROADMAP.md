@@ -8,8 +8,7 @@ JLS 25 and JVMS 25 are normative; confirmed reference GraalVM CE `25.0.2` `javac
 
 ```mermaid
 flowchart TD
-    SingleClassOOP["this(...) Chaining, Instance Initializer Blocks, final Instance Fields"] --> MultiClass["Multi-Class Emission, Multi-File Session, Multi-Class Observer, Benchmark Isolation"]
-    MultiClass --> Classpath["Binary .class/JAR/jimage Reader, Packages, Imports, Full JLS 6.5"]
+    MultiClass["Multi-Class Emission, Multi-File Session, Multi-Class Observer, Benchmark Isolation"] --> Classpath["Binary .class/JAR/jimage Reader, Packages, Imports, Full JLS 6.5"]
     Classpath --> Inheritance["Inheritance, Interfaces, Bridges, PolymorphicSignature"]
     Inheritance --> Corpus["Corpus Differential Testing (make corpus)"]
     Corpus --> Desugar["Typed-AST Desugar Seam + Post-Desugar Slots and Frames"]
@@ -28,15 +27,6 @@ flowchart TD
 ## Ordered Near-Horizon Language Rungs
 
 Execute one cohesive milestone per cycle in strict JLS/JVMS dependency order. Every milestone compiles, passes `java.lang.classfile` structural verification and JVM `-Xverify:all`, and executes with observable behavioral verification under `make test` and `make ci`.
-
-### Constructor Chaining, Instance Initializer Blocks, and `final` Instance Fields
-
-- Scope and semantics:
-  - Explicit `this(...)` chaining with JLS 8.8.7.1 cycle detection, rejecting `this` and instance-member access in its arguments. Pre-invocation statements (JEP 513) stay refused with `NJS1001` until Flexible Constructor Bodies land.
-  - `{ ... }` instance initializer blocks, run in textual order with the field initializers immediately after `super(...)` and never after `this(...)`. JLS 8.6 forbids `return` in them and requires that they can complete normally (JLS 14.22). JLS 8.3.3 forward-reference rules apply to them as to field initializers.
-  - `final` instance fields: JLS 16.9 definite assignment and unassignment of blank ones across initializers and constructors, JLS 15.29 folding restricted to the simple name `CONST`, JLS 13.1 substitution without folding for `this.CONST` and `expr().CONST`, and the JLS 15.11.1 receiver null check on `expr().CONST`. A constant field emits `ConstantValue` on `field_info`, for JLS 4.12.4 and 13.1 separate compilation, and also `putfield` in `<init>`, because JVMS 4.7.2 requires the JVM to ignore `ConstantValue` on non-`ACC_STATIC` fields.
-- Compiler impact: emit `VerificationType::UninitializedThis` in frames that a branch in the arguments of `this(...)` needs (removing the panic in `assembler.rs`). Field initializers are analyzed once with a single local state and emitted in every constructor; initializer blocks declare locals, so their slots and frames must be relocated past the parameters of each constructor.
-- Exit criteria: observable fixtures verify `this(...)` delegation, branches in its arguments (`this(c ? 1 : 2)` proving that `UninitializedThis` frames pass `java.lang.classfile` and `-Xverify:all`), initializers running once through `this(...) -> super()`, initializer blocks with locals and branches in a class whose constructors have different parameters, simple-name folding (`byte b = K;`), and `nullObj.INSTANCE_CONST` throwing `NullPointerException`; a unit test verifies that a constant instance field emits both `ConstantValue` and `PUTFIELD` (paired with runtime reflection verification once `T.class` and `throws` land in Exceptions); negative tests reject cyclic `this(...)`, `this(this)`, `this(this.x)`, illegal forward or self references in blocks, `{ return; }`, `{ while (true) {} }`, `byte b = this.CONST;`, `int x; if (this.BOOL_CONST) { x = 1; } System.out.println(x);`, unassigned blank `final` instance fields, and pre-invocation statements (`NJS1001`).
 
 ### Multi-Class Emission, Multi-File Compilation Session, Multi-Class Observer, and Benchmark Isolation
 

@@ -9,8 +9,8 @@ mod variable;
 pub(super) use concat::concat_operand_spec;
 
 use crate::ast::{
-    ArrayInitArena, ClassMember, CompilationUnit, ConstructorDecl, ExprArena, FieldDeclarator,
-    MethodBody, MethodDecl, Stmt, StmtKind, Type, VarInit, Visibility,
+    ArrayInitArena, ClassMember, CompilationUnit, ConstructorDecl, ExprArena, ExprId,
+    FieldDeclarator, MethodBody, MethodDecl, Stmt, StmtKind, Type, VarInit, Visibility,
 };
 use crate::classfile::{
     BootstrapMethod, ClassfileError, CodeAttribute, ConstantPool, Method as CfMethod, TableKind,
@@ -18,8 +18,8 @@ use crate::classfile::{
 use crate::diagnostic::CompileResult;
 use crate::fxhash::FxHashMap;
 use crate::sema::{
-    Analysis, ConstructorInfo, FieldInfo, FrameLocalsId, MethodHeader, MethodInfo,
-    ResolvedInvocation,
+    Analysis, ConstructorCall, ConstructorInfo, FieldInfo, FrameLocal, FrameLocalsId, MethodHeader,
+    MethodInfo, ResolvedCall, ResolvedInvocation,
 };
 use crate::span::Span;
 
@@ -81,9 +81,9 @@ pub(super) fn static_flag(is_static: bool) -> u16 {
     if is_static { 0x0008 } else { 0 }
 }
 
-/// Emit one constructor: the superclass constructor call, every instance field
-/// initializer in textual order, then the declared body. Without a declaration,
-/// emit the implicit constructor.
+/// Emit one constructor: the constructor call, the instance initializers unless
+/// it calls a constructor of the same class, then the declared body. Without a
+/// declaration, emit the implicit constructor.
 pub(super) fn gen_constructor(
     lowering: &mut ClassLowering,
     unit: &CompilationUnit,
@@ -94,28 +94,43 @@ pub(super) fn gen_constructor(
     let class = &unit.class;
     let span = decl.map_or(class.name_span, |decl| decl.name_span);
     let body = decl.map_or(&[][..], |decl| &decl.body);
-    let (super_call, stmts) = match body.split_first() {
+    let (explicit_call, stmts) = match body.split_first() {
         Some((
             Stmt {
-                kind: StmtKind::SuperCall { paren_line, .. },
+                kind:
+                    StmtKind::ConstructorCall {
+                        args, paren_line, ..
+                    },
                 line,
-                ..
+                span,
             },
             rest,
-        )) => (Some((*line, *paren_line)), rest),
+        )) => (Some((*line, *paren_line, args.as_slice(), *span)), rest),
         _ => (None, body),
     };
     let mut g = Gen::new(lowering, unit, analysis, &info.body, Type::Void);
+    g.this_is_initialized = false;
 
-    let first_line = match (super_call, decl) {
-        (Some((line, _)), _) => line,
+    let first_line = match (explicit_call, decl) {
+        (Some((line, ..)), _) => line,
         (None, Some(decl)) => decl.open_line,
         (None, None) => class.line,
     };
     g.mark_line(first_line);
-    g.gen_super_call(super_call.map(|(_, paren_line)| paren_line))
-        .map_err(|err| err.into_diagnostic(span))?;
-    g.gen_instance_init(unit, info.initialized_frame)?;
+    let paren_line = explicit_call.map(|(_, paren_line, ..)| paren_line);
+    match (&info.call, explicit_call) {
+        (ConstructorCall::This(call), Some((_, _, args, call_span))) => g
+            .gen_constructor_call(Some((call, args)), paren_line)
+            .map_err(|err| err.into_diagnostic(call_span))?,
+        (ConstructorCall::This(_), None) => {
+            unreachable!("`this(...)` is an explicit constructor call")
+        }
+        (&ConstructorCall::Super { initialized_frame }, _) => {
+            g.gen_constructor_call(None, paren_line)
+                .map_err(|err| err.into_diagnostic(span))?;
+            g.gen_instance_init(unit, &info.header.params, initialized_frame, span)?;
+        }
+    }
     for stmt in stmts {
         g.gen_stmt(stmt)?;
     }
@@ -241,7 +256,8 @@ pub(super) fn gen_clinit(
                     last_contributing_line = Some(block.close_line);
                 }
             }
-            ClassMember::Constructor(_) | ClassMember::Method(_) => {}
+            ClassMember::InstanceInit(_) | ClassMember::Constructor(_) | ClassMember::Method(_) => {
+            }
         }
     }
     assert_eq!(field_idx, analysis.fields.len());
@@ -299,17 +315,24 @@ struct Gen<'a, 'm> {
     emitter: Emitter,
     control_stack: Vec<ControlLabels<'m>>,
     codegen_reachable: bool,
-    shared_locals: Option<SharedLocals>,
+    /// Whether the constructor call has returned; true outside constructors.
+    this_is_initialized: bool,
+    /// Set while a constructor emits the instance initializers.
+    initializer_locals: Option<InitializerLocals>,
+    /// Verifier locals of the instance initializers in this constructor. Their
+    /// identifiers follow those of `info`.
+    initializer_frames: Vec<Vec<FrameLocal>>,
+    max_locals: u16,
 }
 
-/// Verifier locals while a constructor emits the shared field initializers,
-/// whose analysis knows a single local state.
+/// How a constructor relocates the locals of the shared instance initializers,
+/// whose analysis knows no parameters.
 #[derive(Clone, Copy)]
-struct SharedLocals {
-    /// The single local state of the initializers, in their own analysis.
-    initializer: FrameLocalsId,
-    /// The state of the constructor at the same place, in its analysis.
-    constructor: FrameLocalsId,
+struct InitializerLocals {
+    /// The slots that the constructor's parameters take.
+    parameter_slots: u16,
+    /// The identifier of the first relocated frame.
+    first_frame: usize,
 }
 
 impl<'a> Gen<'a, '_> {
@@ -330,73 +353,89 @@ impl<'a> Gen<'a, '_> {
             emitter: Emitter::new(),
             control_stack: Vec::new(),
             codegen_reachable: true,
-            shared_locals: None,
+            this_is_initialized: true,
+            initializer_locals: None,
+            initializer_frames: Vec::new(),
+            max_locals: info.max_locals,
         }
     }
 
     /// Assemble the body, reporting an error at `span`.
     fn finish(self, span: Span) -> CompileResult<CodeAttribute> {
         debug_assert!(self.control_stack.is_empty());
+        let frame_locals: Vec<&[FrameLocal]> = self
+            .info
+            .frame_locals_table()
+            .iter()
+            .chain(&self.initializer_frames)
+            .map(Vec::as_slice)
+            .collect();
         let assembled = self
             .emitter
             .finish(
-                self.info.frame_locals_table(),
+                &frame_locals,
                 self.info.entry_frame_locals_id(),
                 self.analysis.classes(),
             )
             .map_err(|err| CodegenError::from(err).into_diagnostic(span))?;
         Ok(CodeAttribute::new(
             assembled.max_stack,
-            self.info.max_locals,
+            self.max_locals,
             assembled.code,
             assembled.line_numbers,
             assembled.stack_map,
         ))
     }
 
-    fn gen_super_call(&mut self, call_line: Option<u32>) -> Result<(), CodegenError> {
-        self.emitter.emit(Emission::push(
-            Instruction::Simple(ALOAD_0),
-            StackValue::UninitializedThis,
-        ))?;
-        if let Some(line) = call_line {
+    /// Call the constructor that initializes `this`: the one that `alternate`
+    /// calls with its arguments, or else the superclass constructor.
+    fn gen_constructor_call(
+        &mut self,
+        alternate: Option<(&ResolvedCall, &[ExprId])>,
+        paren_line: Option<u32>,
+    ) -> Result<(), CodegenError> {
+        self.emit_this()?;
+        let constructor = match alternate {
+            Some((call, args)) => {
+                self.gen_arguments(call, args)?;
+                call.invocation()
+            }
+            None => self.analysis.super_constructor(),
+        };
+        if let Some(line) = paren_line {
             self.mark_line(line);
         }
-        self.emit_constructor_call(self.analysis.super_constructor())
+        self.emit_constructor_call(constructor)?;
+        self.this_is_initialized = true;
+        Ok(())
     }
 
-    /// Emit the instance field initializers in textual order. `initialized` is the
-    /// constructor's local state after the superclass constructor call.
-    fn gen_instance_init(
+    /// Relocate the locals of the instance initializers past the `parameters` of
+    /// this constructor, whose locals after the superclass constructor call are
+    /// `initialized`.
+    fn relocate_initializer_locals(
         &mut self,
-        unit: &'a CompilationUnit,
+        parameters: &[Type],
         initialized: FrameLocalsId,
-    ) -> CompileResult<()> {
-        let analysis = self.analysis;
-        let Some(init_info) = &analysis.instance_init else {
-            return Ok(());
-        };
-        let constructor_info = std::mem::replace(&mut self.info, init_info);
-        self.shared_locals = Some(SharedLocals {
-            initializer: init_info.entry_frame_locals_id(),
-            constructor: initialized,
-        });
-        let mut fields = analysis.fields.iter();
-        for member in &unit.class.members {
-            let ClassMember::Field(field_decl) = member else {
-                continue;
-            };
-            for (decl, field) in field_decl.declarators.iter().zip(&mut fields) {
-                if !field.is_static
-                    && let Some(init) = decl.init
-                {
-                    self.gen_field_init(field, decl, field_decl.line, init)?;
-                }
-            }
-        }
-        self.shared_locals = None;
-        self.info = constructor_info;
-        Ok(())
+    ) -> Result<InitializerLocals, CodegenError> {
+        let init_info = &self.analysis.instance_init;
+        let frames = self.info.frame_locals_table();
+        let constructor_locals = &frames[initialized.index()];
+        let parameter_slots = parameters.iter().map(|ty| ty.width()).sum();
+        self.initializer_frames = init_info
+            .frame_locals_table()
+            .iter()
+            .map(|locals| [constructor_locals, &locals[1..]].concat())
+            .collect();
+        let max_locals = init_info
+            .max_locals
+            .checked_add(parameter_slots)
+            .ok_or(CodegenError::TooManyLocals)?;
+        self.max_locals = self.max_locals.max(max_locals);
+        Ok(InitializerLocals {
+            parameter_slots,
+            first_frame: frames.len(),
+        })
     }
 
     /// Emit the initialization of one field, starting at `line`.
@@ -419,18 +458,64 @@ impl<'a> Gen<'a, '_> {
         store(self).map_err(|err| err.into_diagnostic(decl.span))
     }
 
-    /// The verifier locals of a frame, in the analysis of the emitted body.
+    /// The verifier locals of a frame, in the table of the emitted body.
     fn frame_locals(&self, locals: FrameLocalsId) -> FrameLocalsId {
-        match self.shared_locals {
+        match self.initializer_locals {
             None => locals,
-            Some(shared) => {
-                assert_eq!(
-                    locals, shared.initializer,
-                    "a field initializer has more than one local state"
-                );
-                shared.constructor
+            Some(relocated) => FrameLocalsId::new(relocated.first_frame + locals.index()),
+        }
+    }
+
+    /// The slot in the emitted body of a slot of the analyzed one.
+    fn body_slot(&self, slot: u16) -> u16 {
+        self.initializer_locals
+            .map_or(slot, |relocated| slot + relocated.parameter_slots)
+    }
+}
+
+impl<'a, 'm> Gen<'a, 'm> {
+    /// Emit the instance field initializers and initializer blocks in textual
+    /// order. `initialized` is the constructor's local state after the superclass
+    /// constructor call.
+    fn gen_instance_init(
+        &mut self,
+        unit: &'m CompilationUnit,
+        parameters: &[Type],
+        initialized: FrameLocalsId,
+        span: Span,
+    ) -> CompileResult<()> {
+        let relocated = self
+            .relocate_initializer_locals(parameters, initialized)
+            .map_err(|err| err.into_diagnostic(span))?;
+        self.initializer_locals = Some(relocated);
+        let analysis = self.analysis;
+        let constructor_info = std::mem::replace(&mut self.info, &analysis.instance_init);
+        let mut fields = analysis.fields.iter();
+        for member in &unit.class.members {
+            match member {
+                ClassMember::Field(field_decl) => {
+                    for (decl, field) in field_decl.declarators.iter().zip(&mut fields) {
+                        if !field.is_static
+                            && let Some(init) = decl.init
+                            && self.codegen_reachable
+                        {
+                            self.gen_field_init(field, decl, field_decl.line, init)?;
+                        }
+                    }
+                }
+                ClassMember::InstanceInit(block) => {
+                    for stmt in &block.body {
+                        self.gen_stmt(stmt)?;
+                    }
+                }
+                ClassMember::StaticInit(_)
+                | ClassMember::Constructor(_)
+                | ClassMember::Method(_) => {}
             }
         }
+        self.info = constructor_info;
+        self.initializer_locals = None;
+        Ok(())
     }
 }
 

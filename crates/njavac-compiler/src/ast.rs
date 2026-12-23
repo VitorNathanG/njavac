@@ -1,11 +1,11 @@
 //! Abstract syntax tree for the supported Java subset.
 //!
 //! The subset is one public class holding constructors, methods, fields, and
-//! `static {}` initializer blocks in textual declaration order. Bodies hold
+//! initializer blocks in textual declaration order. Bodies hold
 //! blocks, empty statements, multi-declarator primitive, `Object`, `String`, and
 //! array local declarations (optionally `final`), `if`/`else`, `while`,
 //! `do-while`, basic `for`, labeled statements, `break`/`continue`, `return`,
-//! classic `switch`, `super()`, and statement expressions (calls, object
+//! classic `switch`, constructor calls, and statement expressions (calls, object
 //! creation, assignments, compound assignments, and `++`/`--`). Expressions are
 //! typed across the eight primitives, `Object`, `String`, the source class,
 //! their arrays, and `null`, with arithmetic, bitwise, shift, comparison,
@@ -415,7 +415,7 @@ pub struct Class {
     pub name_span: Span,
     /// Source line of the `class` keyword, used by the implicit constructor.
     pub line: u32,
-    /// Declared fields, constructors, methods, and `static {}` blocks in exact
+    /// Declared fields, constructors, methods, and initializer blocks in exact
     /// textual order.
     pub members: Vec<ClassMember>,
 }
@@ -426,7 +426,8 @@ pub enum ClassMember {
     Field(FieldDecl),
     Constructor(ConstructorDecl),
     Method(MethodDecl),
-    StaticInit(StaticInitBlock),
+    StaticInit(InitializerBlock),
+    InstanceInit(InitializerBlock),
 }
 
 /// One declarator inside a `FieldDecl` (`name []* [= init]`).
@@ -490,9 +491,9 @@ pub struct ConstructorDecl {
     pub close_line: u32,
 }
 
-/// A `static { stmt* }` class initializer block.
+/// An initializer block `{ stmt* }`, static or not.
 #[derive(Debug)]
-pub struct StaticInitBlock {
+pub struct InitializerBlock {
     pub span: Span,
     pub close_line: u32,
     pub body: Vec<Stmt>,
@@ -990,11 +991,22 @@ pub enum StmtKind {
         selector: ExprId,
         groups: Vec<SwitchGroup>,
     },
-    /// `super(args);`. `paren_line` is the line of the `(`.
-    SuperCall { args: Vec<ExprId>, paren_line: u32 },
+    /// `this(args);` or `super(args);`. `paren_line` is the line of the `(`.
+    ConstructorCall {
+        callee: ConstructorCallee,
+        args: Vec<ExprId>,
+        paren_line: u32,
+    },
     /// A statement expression (`Call`, `NewObject`, `Assign`, `CompoundAssign`, or
     /// `Update`).
     Expr(ExprId),
+}
+
+/// The keyword that starts a constructor call.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ConstructorCallee {
+    This,
+    Super,
 }
 
 impl StmtKind {
