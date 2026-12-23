@@ -25,7 +25,8 @@ impl StaticImport {
 }
 
 pub(super) enum ImportedField<'a> {
-    Source(FieldId),
+    /// A field of a source class, which is imported as a member of `owner`.
+    Source { id: FieldId, owner: ClassId },
     /// A field that the class file of `owner` or of one of its supertypes declares.
     Library {
         owner: ClassType,
@@ -37,7 +38,9 @@ impl ImportedField<'_> {
     /// Each class file has one record.
     fn is_same(&self, other: &Self) -> bool {
         match (self, other) {
-            (ImportedField::Source(id), ImportedField::Source(other)) => id == other,
+            (ImportedField::Source { id, .. }, ImportedField::Source { id: other, .. }) => {
+                id == other
+            }
             (
                 ImportedField::Library { record, .. },
                 ImportedField::Library { record: other, .. },
@@ -148,7 +151,11 @@ impl<'a> Scope<'a> {
                 let info = &fields[field.index()];
                 info.is_static && self.can_import(id, info.visibility)
             });
-            return Ok(field.map(ImportedField::Source).into_iter().collect());
+            let field = field.map(|field| ImportedField::Source {
+                id: field,
+                owner: id,
+            });
+            return Ok(field.into_iter().collect());
         }
         let Some(class) = self.library_class(owner)? else {
             return Ok(Vec::new());

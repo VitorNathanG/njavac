@@ -91,6 +91,15 @@ pub(super) struct ClassSource<'a> {
     pub(super) info: &'a ClassAnalysis,
 }
 
+/// A `this(...)` or `super(...)` statement.
+struct ExplicitCall<'a> {
+    line: u32,
+    /// The line of the opening parenthesis.
+    paren_line: u32,
+    args: &'a [ExprId],
+    span: Span,
+}
+
 /// Emit one constructor: the constructor call, the instance initializers unless
 /// it calls a constructor of the same class, then the declared body. Without a
 /// declaration, emit the implicit constructor.
@@ -114,31 +123,36 @@ pub(super) fn gen_constructor(
                 span,
             },
             rest,
-        )) => (Some((*line, *paren_line, args.as_slice(), *span)), rest),
+        )) => {
+            let call = ExplicitCall {
+                line: *line,
+                paren_line: *paren_line,
+                args,
+                span: *span,
+            };
+            (Some(call), rest)
+        }
         _ => (None, body),
     };
     let mut g = Gen::new(lowering, source, &info.body, Type::Void);
     g.this_is_initialized = false;
 
-    let first_line = match (explicit_call, decl) {
-        (Some((line, ..)), _) => line,
+    let first_line = match (&explicit_call, decl) {
+        (Some(call), _) => call.line,
         (None, Some(decl)) => decl.open_line,
         (None, None) => class.line,
     };
     g.mark_line(first_line);
-    let paren_line = explicit_call.map(|(_, paren_line, ..)| paren_line);
-    match (&info.call, explicit_call) {
-        (ConstructorCall::This(call), Some((_, _, args, call_span))) => g
-            .gen_constructor_call(Some((call, args)), paren_line)
-            .map_err(|err| err.into_diagnostic(call_span))?,
-        (ConstructorCall::This(_), None) => {
-            unreachable!("`this(...)` is an explicit constructor call")
-        }
-        (&ConstructorCall::Super { initialized_frame }, _) => {
-            g.gen_constructor_call(None, paren_line)
-                .map_err(|err| err.into_diagnostic(span))?;
-            g.gen_instance_init(&info.header.params, initialized_frame, span)?;
-        }
+    let paren_line = explicit_call.as_ref().map(|call| call.paren_line);
+    let (args, call_span) = explicit_call.map_or((&[][..], span), |call| (call.args, call.span));
+    let (ConstructorCall::This(call) | ConstructorCall::Super { call, .. }) = &info.call;
+    g.gen_constructor_call(call, args, paren_line)
+        .map_err(|err| err.into_diagnostic(call_span))?;
+    if let ConstructorCall::Super {
+        initialized_frame, ..
+    } = info.call
+    {
+        g.gen_instance_init(&info.header.params, initialized_frame, span)?;
     }
     for stmt in stmts {
         g.gen_stmt(stmt)?;
@@ -392,25 +406,19 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
         ))
     }
 
-    /// Call the constructor that initializes `this`: the one that `alternate`
-    /// calls with its arguments, or else the superclass constructor.
+    /// Call the constructor that initializes `this`.
     fn gen_constructor_call(
         &mut self,
-        alternate: Option<(&ResolvedCall, &[ExprId])>,
+        call: &ResolvedCall,
+        args: &[ExprId],
         paren_line: Option<u32>,
     ) -> Result<(), CodegenError> {
         self.emit_this()?;
-        let constructor = match alternate {
-            Some((call, args)) => {
-                self.gen_arguments(call, args)?;
-                call.invocation()
-            }
-            None => self.analysis.super_constructor(),
-        };
+        self.gen_arguments(call, args)?;
         if let Some(line) = paren_line {
             self.mark_line(line);
         }
-        self.emit_constructor_call(constructor)?;
+        self.emit_constructor_call(call.invocation())?;
         self.this_is_initialized = true;
         Ok(())
     }
@@ -458,7 +466,10 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
                 g.emit_this()?;
             }
             g.gen_var_init(init, field.init_conversion(), field.ty)?;
-            g.emit_put_field(SelectedField::Source(field.id))
+            g.emit_put_field(SelectedField::Source {
+                id: field.id,
+                owner: field.owner,
+            })
         };
         store(self).map_err(|err| err.into_diagnostic(decl.span))
     }

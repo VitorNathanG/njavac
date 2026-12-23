@@ -95,6 +95,8 @@ pub(crate) enum ResolvedVar {
     Local(LocalId),
     Field {
         id: FieldId,
+        /// The class that the reference in the class file names (JLS 25 §13.1).
+        owner: ClassId,
         access: FieldAccess,
     },
     LibraryField {
@@ -1113,6 +1115,7 @@ pub(crate) struct ConstructorInfo {
 pub(crate) enum ConstructorCall {
     /// The superclass constructor. The instance initializers run after it.
     Super {
+        call: ResolvedCall,
         /// Verifier locals right after the superclass constructor returns.
         initialized_frame: FrameLocalsId,
     },
@@ -1121,13 +1124,12 @@ pub(crate) enum ConstructorCall {
 }
 
 /// Analysis of a program: the validated basename of each source unit, the class
-/// table, the superclass constructor, the facts of all expressions, the fields of
-/// all classes, and one analysis per class.
+/// table, the facts of all expressions, the fields of all classes, and one analysis per
+/// class.
 pub struct Analysis<'l> {
     arena_identity: (usize, usize),
     source_files: Vec<String>,
     classes: ClassTable<'l>,
-    super_constructor: ResolvedInvocation,
     expr_facts: ExprFacts,
     fields: Vec<FieldInfo>,
     /// One analysis per class in the order of the program.
@@ -1250,7 +1252,6 @@ pub fn analyze<'l>(
     Ok(Analysis {
         arena_identity: program.exprs.identity(),
         source_files,
-        super_constructor: ResolvedInvocation::object_constructor(&classes),
         classes,
         expr_facts,
         fields,
@@ -2164,7 +2165,7 @@ fn resolve_constant_values(
                     let user_field = &self.fields[user.0];
                     let Some(fid) = self.find_field(user_field.owner, &name.text) else {
                         return match self.imported_field(name, user_field.owner)?? {
-                            ImportedField::Source(id) => {
+                            ImportedField::Source { id, .. } => {
                                 let fact = self.resolve_field(id).map_or(NonConstant, Value);
                                 Some((self.fields[id.0].ty, fact))
                             }
@@ -2373,11 +2374,6 @@ impl<'l> Analysis<'l> {
     /// The fields of `class` in textual order.
     pub(crate) fn class_fields(&self, class: &ClassAnalysis) -> &[FieldInfo] {
         &self.fields[class.fields.clone()]
-    }
-
-    /// The constructor that `super()` invokes.
-    pub(crate) fn super_constructor(&self) -> &ResolvedInvocation {
-        &self.super_constructor
     }
 
     pub fn expr_type(&self, expr: ExprId) -> Type {
@@ -3004,7 +3000,11 @@ mod tests {
             &[super::ValueConversion::Reference]
         );
 
-        let super_constructor = analysis.super_constructor();
+        let constructor = &analysis.class_analyses[0].constructors[0];
+        let super::ConstructorCall::Super { call, .. } = &constructor.call else {
+            panic!("expected a superclass constructor call");
+        };
+        let super_constructor = call.invocation();
         assert_eq!(super_constructor.owner(), ClassType::Object);
         assert_eq!(super_constructor.member(), "<init>");
         assert_eq!(super_constructor.descriptor(), "()V");

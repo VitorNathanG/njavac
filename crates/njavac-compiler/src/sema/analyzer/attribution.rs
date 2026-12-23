@@ -47,6 +47,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 Some(ResolvedVar::Field {
                     id,
                     access: FieldAccess::Direct,
+                    ..
                 }) => self.class.fields[id.index()].constant_value.clone(),
                 Some(&ResolvedVar::LibraryField {
                     id,
@@ -144,6 +145,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                         name.span,
                         ResolvedVar::Field {
                             id: fid,
+                            owner: self.class.this_class(),
                             access: FieldAccess::Direct,
                         },
                     );
@@ -328,7 +330,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             )
             .into());
         }
-        self.record_var_resolution(name.span, ResolvedVar::Field { id, access });
+        let owner = class;
+        self.record_var_resolution(name.span, ResolvedVar::Field { id, owner, access });
         Ok(id)
     }
 

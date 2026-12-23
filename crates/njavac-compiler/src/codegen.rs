@@ -18,7 +18,7 @@ mod stack;
 
 use std::fmt;
 
-use crate::ast::{ClassMember, Program};
+use crate::ast::{ClassMember, ClassType, Program};
 use crate::classfile::{
     Attribute, ClassFile, ClassfileError, ConstantPool, ConstantValueEntry, Field, InnerClass,
 };
@@ -256,10 +256,7 @@ fn plan_class(
     let mut class_file = ClassFile::new(
         lowering::visibility_flags(class.visibility()) | acc_super,
         analysis.classes().internal_name(info.id).to_owned(),
-        analysis
-            .super_constructor()
-            .owner()
-            .internal_name(analysis.classes()),
+        ClassType::Object.internal_name(analysis.classes()),
         fields,
         methods,
         analysis.source_file(class),

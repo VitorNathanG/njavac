@@ -1,4 +1,4 @@
-use crate::ast::{ClassType, ExprId, ExprKind, Type};
+use crate::ast::{ClassId, ClassType, ExprId, ExprKind, Type};
 use crate::sema::{CompileConstant, FieldAccess, FieldId, LibraryFieldId, LocalId, ResolvedVar};
 
 use super::super::CodegenError;
@@ -9,7 +9,11 @@ use super::Gen;
 /// A field that an expression selects.
 #[derive(Clone, Copy)]
 pub(super) enum SelectedField {
-    Source(FieldId),
+    Source {
+        id: FieldId,
+        /// The class that the reference names.
+        owner: ClassId,
+    },
     Library(LibraryFieldId),
 }
 
@@ -140,7 +144,9 @@ impl Gen<'_, '_> {
         };
         let (field, access) = match self.info.var_resolution(name.span) {
             ResolvedVar::Local(id) => return VariableTarget::Local(id),
-            ResolvedVar::Field { id, access } => (SelectedField::Source(id), access),
+            ResolvedVar::Field { id, owner, access } => {
+                (SelectedField::Source { id, owner }, access)
+            }
             ResolvedVar::LibraryField { id, access } => (SelectedField::Library(id), access),
         };
         VariableTarget::Field {

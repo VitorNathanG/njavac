@@ -328,8 +328,6 @@ Mitigation: no wrong class file is written in any of these cases. Remove each it
 
 Affected scope and observable limit: the following structures in `crates/njavac-compiler/src/` cost maintenance effort and do not change the emitted classes:
 - `ConstructorCall::Super` stores the verifier locals after `super()`, although they follow from the entry frame of the constructor (Impact 2, Frequency 2).
-- `AnalyzedConstructorCall` repeats the variants of `ConstructorCall` to add the two values that the cycle check needs (Impact 2, Frequency 2).
-- `gen_constructor` holds the explicit constructor call in a tuple with two adjacent `u32` line numbers, which can be swapped without a compile error (Impact 2, Frequency 1).
 - The frame table parameter of `Emitter::finish` and `resolve_frames` is generic only for the unit tests (Impact 1, Frequency 2).
 - `StackValue::is_initialized` and `class_name_at` have one caller each (Impact 1, Frequency 2).
 - `relocate_initializer_locals` copies the frames before it checks the slot limit, so a class about to be refused allocates them first (Impact 1, Frequency 1).

@@ -208,10 +208,10 @@ impl<'m> Gen<'_, 'm> {
     /// What a selected field is in the class file.
     pub(super) fn field_reference(&self, field: SelectedField) -> FieldReference<'m> {
         match field {
-            SelectedField::Source(id) => {
+            SelectedField::Source { id, owner } => {
                 let field = self.analysis.field(id);
                 FieldReference {
-                    owner: ClassType::Source(field.owner),
+                    owner: ClassType::Source(owner),
                     name: &field.name,
                     ty: field.ty,
                     is_static: field.is_static,

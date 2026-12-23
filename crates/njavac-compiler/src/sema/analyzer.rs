@@ -21,9 +21,9 @@ use super::subtyping::uses_library;
 use super::{
     ArrayInitFacts, CallReceiver, ClassContext, ConstructorCall, ConstructorId, ConstructorInfo,
     ExprFacts, FieldAccess, FieldId, Finality, FrameLocal, FrameLocalsId, LibraryFieldId, LocalId,
-    LocalInfo, LoopFrames, MemberOrder, MethodHeader, MethodInfo, ResolvedCall, ResolvedVar,
-    StmtFrames, SwitchDispatch, SwitchPlan, SwitchPlanId, ValueConversion, fits_integral_target,
-    java_string_hash, resolve_declared_type,
+    LocalInfo, LoopFrames, MemberOrder, MethodHeader, MethodInfo, ResolvedCall, ResolvedInvocation,
+    ResolvedVar, StmtFrames, SwitchDispatch, SwitchPlan, SwitchPlanId, ValueConversion,
+    fits_integral_target, java_string_hash, resolve_declared_type,
 };
 
 /// Dense active-scope index for DA/DU tracking. Indices `0..blank_final_count`
@@ -380,18 +380,9 @@ pub(super) fn analyze_instance_init(
 /// The analysis of one constructor, before it is joined with its header.
 pub(super) struct AnalyzedConstructor {
     body: MethodInfo,
-    call: AnalyzedConstructorCall,
-}
-
-enum AnalyzedConstructorCall {
-    Super {
-        initialized_frame: FrameLocalsId,
-    },
-    This {
-        target: ConstructorId,
-        span: Span,
-        call: ResolvedCall,
-    },
+    call: ConstructorCall,
+    /// The constructor that `this(...)` calls, and the position of the call.
+    alternate: Option<(ConstructorId, Span)>,
 }
 
 impl AnalyzedConstructor {
@@ -399,12 +390,7 @@ impl AnalyzedConstructor {
         ConstructorInfo {
             header,
             body: self.body,
-            call: match self.call {
-                AnalyzedConstructorCall::Super { initialized_frame } => {
-                    ConstructorCall::Super { initialized_frame }
-                }
-                AnalyzedConstructorCall::This { call, .. } => ConstructorCall::This(call),
-            },
+            call: self.call,
         }
     }
 }
@@ -447,11 +433,11 @@ pub(super) fn analyze_constructor(
     for stmt in prologue {
         jls_reachable = analyzer.validate_stmt(stmt, exprs, jls_reachable)?;
     }
-    let call = match explicit_call {
+    let (call, alternate) = match explicit_call {
         Some((_, _, span)) if !jls_reachable => return Err(unreachable_statement(span).into()),
         Some((ConstructorCallee::This, args, span)) => {
             let (target, call) = analyzer.validate_alternate_call(args, span, exprs)?;
-            AnalyzedConstructorCall::This { target, span, call }
+            (ConstructorCall::This(call), Some((target, span)))
         }
         Some((ConstructorCallee::Super, args, span)) if !args.is_empty() => {
             return Err(Diagnostic::semantic(
@@ -460,9 +446,14 @@ pub(super) fn analyze_constructor(
             )
             .into());
         }
-        _ => AnalyzedConstructorCall::Super {
-            initialized_frame: analyzer.finish_super_call(instance_init),
-        },
+        _ => {
+            let constructor = ResolvedInvocation::object_constructor(class.classes);
+            let call = ConstructorCall::Super {
+                call: ResolvedCall::new(CallReceiver::This, constructor, &[]),
+                initialized_frame: analyzer.finish_super_call(instance_init),
+            };
+            (call, None)
+        }
     };
     for stmt in stmts {
         if jls_reachable && matches!(stmt.kind, StmtKind::ConstructorCall { .. }) {
@@ -488,6 +479,7 @@ pub(super) fn analyze_constructor(
     Ok(AnalyzedConstructor {
         body: analyzer.finish(entry),
         call,
+        alternate,
     })
 }
 
@@ -497,7 +489,7 @@ pub(super) fn check_constructor_cycles(constructors: &[AnalyzedConstructor]) -> 
     let mut first_reached_from = vec![None; constructors.len()];
     for start in 0..constructors.len() {
         let mut current = start;
-        while let AnalyzedConstructorCall::This { target, span, .. } = constructors[current].call {
+        while let Some((target, span)) = constructors[current].alternate {
             match first_reached_from[current] {
                 None => first_reached_from[current] = Some(start),
                 Some(origin) if origin == start => {
@@ -981,12 +973,12 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     fn resolve_imported_field(&mut self, name: &Name) -> SemaResult<ActiveTarget> {
         let access = FieldAccess::Direct;
         let (target, var) = match self.class.imported_field(name)? {
-            Some(ImportedField::Source(id)) => {
+            Some(ImportedField::Source { id, owner }) => {
                 let target = ActiveTarget::Field {
                     id,
                     qualified: true,
                 };
-                (target, ResolvedVar::Field { id, access })
+                (target, ResolvedVar::Field { id, owner, access })
             }
             Some(ImportedField::Library { owner, record }) => {
                 let field = library_field(self.class.classes, owner, record, name.span)?;
@@ -1144,6 +1136,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 name.span,
                 ResolvedVar::Field {
                     id: fid,
+                    owner: self.class.this_class(),
                     access: FieldAccess::Direct,
                 },
             );
