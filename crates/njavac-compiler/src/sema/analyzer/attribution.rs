@@ -6,7 +6,9 @@ use std::borrow::Cow;
 use std::fmt;
 
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
-use crate::library::{ACC_STATIC, Access, InnerClassRecord, LibraryError, MethodRecord, Selection};
+use crate::library::{
+    ACC_STATIC, Access, ClassFileRecord, InnerClassRecord, LibraryError, MethodRecord, Selection,
+};
 use crate::span::Span;
 
 use super::super::constants::{
@@ -19,7 +21,7 @@ use super::super::library_member::{
 use super::super::member::{Denied, Found, FoundMethod};
 use super::super::subtyping::{
     Support, conditional_reference_type, could_box, is_castable, is_interface,
-    is_reference_subtype, is_strict_applicable, is_wrapper, reference_comparison, uses_library,
+    is_reference_subtype, is_strict_applicable, is_wrapper, reference_comparison,
 };
 use super::super::{
     BinaryExpressionFacts, CONSTRUCTOR_NAME, CallReceiver, CompoundAssignmentFacts,
@@ -1064,15 +1066,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let source_ty = self.validate_expr_value(value, span, exprs)?;
         let attribution = if target_ty.as_primitive().is_none() {
             let classes = self.class.classes;
-            let is_unsupported = if op == BinOp::Add && uses_library(target_ty) {
-                is_wrapper(classes, target_ty) || is_interface(classes, target_ty)
-            } else {
-                is_wrapper(classes, target_ty) || is_wrapper(classes, source_ty)
-            };
+            let is_unsupported = is_wrapper(classes, target_ty) && !source_ty.is_string();
             if op == BinOp::Add
                 && (target_ty.is_string()
                     || (source_ty.is_string()
-                        && !uses_library(target_ty)
                         && is_strict_applicable(classes, source_ty, target_ty)?))
             {
                 DirectAttribution::StringConcat
@@ -1549,13 +1546,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             )
             .into());
         }
-        if receiver == CallReceiver::NewObject && is_abstract(record) {
-            return Err(Diagnostic::semantic(
-                name.span,
-                format!("`{}` is abstract and cannot be instantiated", name.text),
-            )
-            .into());
-        }
+        require_instantiable(record, name, receiver)?;
         let constructors = record
             .methods
             .iter()
@@ -1627,6 +1618,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let owner = ClassType::Source(class);
         let record = self.class.classes.record(owner)?;
         let record = record.expect("a source class has a record");
+        require_instantiable(record, name, receiver)?;
         let mut found = Found::nothing();
         let access = self.constructor_access(receiver);
         for header in headers.iter().filter(|it| it.params.len() == args.len()) {
@@ -2131,7 +2123,11 @@ impl MethodCandidate<'_> {
     }
 
     fn is_abstract(&self) -> bool {
-        matches!(self, MethodCandidate::Library { method, .. } if method.is_abstract())
+        match self {
+            MethodCandidate::Declared { header, .. } => header.is_abstract,
+            MethodCandidate::Library { method, .. } => method.is_abstract(),
+            MethodCandidate::Inherited(_) => false,
+        }
     }
 
     fn is_void(&self) -> bool {
@@ -2319,4 +2315,17 @@ fn unreported_exception(callee: Callee<'_>) -> Diagnostic {
 /// Whether an expression is `this`, parenthesized or not.
 fn is_this(exprs: &ExprArena, expr: ExprId) -> bool {
     matches!(exprs[exprs.unwrap_parens(expr)], ExprKind::This)
+}
+
+/// Check that `new` does not create an instance of an abstract class (JLS 25 §15.9.1).
+fn require_instantiable(
+    class: &ClassFileRecord,
+    name: &Name,
+    receiver: CallReceiver,
+) -> SemaResult<()> {
+    if receiver == CallReceiver::NewObject && is_abstract(class) {
+        let message = format!("`{}` is abstract and cannot be instantiated", name.text);
+        return Err(Diagnostic::semantic(name.span, message).into());
+    }
+    Ok(())
 }

@@ -5,7 +5,7 @@ use super::library_member::{is_abstract, redeclares_object_method, to_type};
 use super::member::Members;
 use super::subtyping::is_reference_subtype;
 use super::{CONSTRUCTOR_NAME, CallReceiver, MethodHeader, ResolvedInvocation};
-use crate::ast::{Class, ClassId, ClassMember, ClassTable, ClassType, Type};
+use crate::ast::{Class, ClassId, ClassMember, ClassTable, ClassType, Extensibility, Type};
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::fxhash::FxHashSet;
 use crate::library::{
@@ -212,7 +212,8 @@ fn access_rank(flags: u16) -> u8 {
     }
 }
 
-/// Check that the class at the start of `types` has no abstract method (JLS 25 §8.1.1.1).
+/// Check that the class at the start of `types` has no abstract method, unless it is
+/// abstract itself (JLS 25 §8.1.1.1).
 /// A superclass that is not abstract has none.
 fn check_abstract_methods(
     class: &Class,
@@ -221,7 +222,7 @@ fn check_abstract_methods(
     types: &[Supertype],
 ) -> SemaResult<()> {
     let superclass = classes.record(classes.superclass(id))?;
-    if !superclass.is_some_and(is_abstract) {
+    if class.extensibility == Extensibility::Abstract || !superclass.is_some_and(is_abstract) {
         return Ok(());
     }
     let mut names: FxHashSet<&str> = FxHashSet::default();
@@ -296,7 +297,8 @@ fn lacks_bridge(types: &[Supertype], owner: usize, method: &MethodRecord) -> boo
     let is_override = |position: usize, it: &MethodRecord| {
         it.name == method.name
             && it.descriptor != method.descriptor
-            && it.flags & (ACC_STATIC | ACC_PRIVATE | ACC_ABSTRACT) == 0
+            && it.flags & (ACC_STATIC | ACC_PRIVATE) == 0
+            && (!it.is_abstract() || types[position].record.origin == Origin::Source)
             && it.signature.parameters.len() == method.signature.parameters.len()
             && (!is_interface || it.flags & ACC_PUBLIC != 0)
             && (is_interface
@@ -315,8 +317,8 @@ fn lacks_bridge(types: &[Supertype], owner: usize, method: &MethodRecord) -> boo
     }) else {
         return false;
     };
-    // The check of a source class adds its bridges.
-    if types[overriding].record.origin == Origin::Source {
+    // The check of a source class adds the bridges for its own supertypes.
+    if types[overriding].record.origin == Origin::Source && is_supertype(types, owner, overriding) {
         return false;
     }
     let is_same =

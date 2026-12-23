@@ -26,7 +26,7 @@ use std::sync::Arc;
 use crate::fxhash::FxHashMap;
 use crate::java_string::JavaString;
 use crate::library::{
-    ACC_FINAL, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ClassFileRecord, FieldRecord,
+    ACC_ABSTRACT, ACC_FINAL, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ClassFileRecord, FieldRecord,
     JAVA_LANG_OBJECT, JAVA_LANG_STRING, Library, LibraryClassId, LibraryError, MethodRecord,
     Supertype, UsedClasses,
 };
@@ -249,9 +249,8 @@ impl FieldModifiers {
     }
 }
 
-/// Validated modifiers for a method declared in a concrete class (`native` and
-/// `strictfp` are modeled by `MethodBody` so illegal concrete-class pairings
-/// are unrepresentable).
+/// Validated modifiers of a method. `MethodBody` stands for `abstract`, `native`, and
+/// `strictfp`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct MethodModifiers {
     visibility: Visibility,
@@ -260,21 +259,30 @@ pub struct MethodModifiers {
     is_synchronized: bool,
 }
 
+/// What the modifiers say about the body of a method.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MethodKind {
+    Block { is_strictfp: bool },
+    Native,
+    Abstract,
+}
+
 impl MethodModifiers {
-    /// Validate concrete-class method modifiers against body presence, returning
-    /// `(MethodModifiers, is_strictfp)` where `is_strictfp` is guaranteed `false`
-    /// when `has_body` is `false` (`native`).
+    /// Validate the modifiers of a method in a class against each other and the presence
+    /// of a body (JLS 25 §8.4.3, §8.4.7).
     pub fn validate(
         modifiers: &[Modifier],
         has_body: bool,
+        class: Extensibility,
         fallback_span: Span,
-    ) -> Result<(Self, bool), (Span, String)> {
+    ) -> Result<(Self, MethodKind), (Span, String)> {
         let mut visibility = None;
         let mut is_static = false;
         let mut is_final = false;
         let mut is_native = false;
         let mut is_synchronized = false;
         let mut is_strictfp = false;
+        let mut abstract_span = None;
 
         for &m in modifiers {
             match m.kind {
@@ -289,10 +297,13 @@ impl MethodModifiers {
                 ModifierKind::Synchronized => set_flag(&mut is_synchronized, m)?,
                 ModifierKind::Strictfp => set_flag(&mut is_strictfp, m)?,
                 ModifierKind::Abstract => {
-                    return Err((
-                        m.span,
-                        "abstract method is not allowed in a non-abstract class".to_string(),
-                    ));
+                    if class != Extensibility::Abstract {
+                        return Err((
+                            m.span,
+                            "abstract method is not allowed in a non-abstract class".to_string(),
+                        ));
+                    }
+                    abstract_span = Some(m.span);
                 }
                 ModifierKind::Transient | ModifierKind::Volatile => {
                     return Err((
@@ -303,6 +314,24 @@ impl MethodModifiers {
             }
         }
 
+        if let Some(span) = abstract_span {
+            let other = modifiers.iter().find(|it| {
+                !matches!(
+                    it.kind,
+                    ModifierKind::Public | ModifierKind::Protected | ModifierKind::Abstract
+                )
+            });
+            if let Some(other) = other {
+                let message = format!(
+                    "illegal combination of modifiers: `abstract` and `{}`",
+                    other.kind.as_str()
+                );
+                return Err((other.span, message));
+            }
+            if has_body {
+                return Err((span, "abstract methods cannot have a body".to_string()));
+            }
+        }
         if is_native && is_strictfp {
             let span = modifiers
                 .iter()
@@ -320,10 +349,10 @@ impl MethodModifiers {
                 .map_or(fallback_span, |m| m.span);
             return Err((span, "native methods cannot have a body".to_string()));
         }
-        if !has_body && !is_native {
+        if !has_body && !is_native && abstract_span.is_none() {
             return Err((
                 fallback_span,
-                "missing method body, or declare native".to_string(),
+                "missing method body, or declare `abstract` or `native`".to_string(),
             ));
         }
 
@@ -334,7 +363,11 @@ impl MethodModifiers {
                 is_final,
                 is_synchronized,
             },
-            is_strictfp,
+            match (has_body, is_native) {
+                (true, _) => MethodKind::Block { is_strictfp },
+                (false, true) => MethodKind::Native,
+                (false, false) => MethodKind::Abstract,
+            },
         ))
     }
 
@@ -467,14 +500,22 @@ pub enum ReturnTypeSyntax {
     Type(TypeSyntax),
 }
 
-/// `[public] [final] class Name [extends Superclass] { ... }`.
+/// Whether a class can have subclasses and instances of its own.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Extensibility {
+    Open,
+    Abstract,
+    Final,
+}
+
+/// `[public] [abstract | final] class Name [extends Superclass] { ... }`.
 #[derive(Debug)]
 pub struct Class {
     /// The position of its source unit, which its spans and lines refer to.
     pub unit: usize,
     pub span: Span,
     pub is_public: bool,
-    pub is_final: bool,
+    pub extensibility: Extensibility,
     pub name: String,
     pub name_span: Span,
     pub superclass: Option<QualifiedName>,
@@ -488,7 +529,12 @@ pub struct Class {
 impl Class {
     /// The flags that the class file has for the modifiers.
     pub fn flags(&self) -> u16 {
-        self.visibility().flags() | if self.is_final { ACC_FINAL } else { 0 }
+        let extensibility = match self.extensibility {
+            Extensibility::Open => 0,
+            Extensibility::Abstract => ACC_ABSTRACT,
+            Extensibility::Final => ACC_FINAL,
+        };
+        self.visibility().flags() | extensibility
     }
 
     /// The access of the class, which its implicit constructor shares.
@@ -536,7 +582,7 @@ pub struct FieldDecl {
     pub declarators: Vec<FieldDeclarator>,
 }
 
-/// Concrete-class method body (`Block` or bodyless `Native`).
+/// A method body, or the reason why there is none.
 #[derive(Debug)]
 pub enum MethodBody {
     Block {
@@ -546,6 +592,7 @@ pub enum MethodBody {
         close_line: u32,
     },
     Native,
+    Abstract,
 }
 
 /// A method declaration inside a class body.

@@ -697,14 +697,27 @@ fn verify_member_probes(
     let int_result = utf8_index(probes.members, "(I)I")?;
     let long_type = utf8_index(probes.members, "J")?;
     let no_parameters = utf8_index(probes.members, "()V")?;
-    let mut without_code = probes.members.to_vec();
-    let code_name = without_code
-        .windows(7)
-        .position(|bytes| bytes == b"\x01\0\x04Code")
-        .ok_or("classfile missing Utf8 Code")?;
-    without_code[code_name + 3..code_name + 7].copy_from_slice(b"None");
+    let without_code = |class: &[u8]| {
+        let mut class = class.to_vec();
+        let code_name = class
+            .windows(7)
+            .position(|bytes| bytes == b"\x01\0\x04Code")
+            .ok_or("classfile missing Utf8 Code")?;
+        class[code_name + 3..code_name + 7].copy_from_slice(b"None");
+        Ok::<_, String>(class)
+    };
     let final_method = mutate_member_flags(probes.members, "m", "(I)V", |flags| flags | 0x0010)?;
+    let abstract_method = mutate_member_flags(probes.members, "m", "(I)V", |flags| flags | 0x0400)?;
+    let abstract_method_with_code =
+        mutate_class_access_flags(&abstract_method, |flags| flags | 0x0400)?;
     for (name, reference, candidate, label, expected_detail) in [
+        (
+            MEMBERS_NAME,
+            probes.members,
+            abstract_method_with_code,
+            "abstract-method-with-code",
+            "invalid abstract method m(I)V (flags=0x0400, hasCode=true)",
+        ),
         (
             REF_NAME,
             probes.reference,
@@ -782,11 +795,18 @@ fn verify_member_probes(
             "invalid <init>(I)I constructor shape (flags=0x0000, hasCode=true)",
         ),
         (
+            REF_NAME,
+            probes.reference,
+            without_code(probes.reference)?,
+            "init-without-code",
+            "invalid <init>()V constructor shape (flags=0x0001, hasCode=false)",
+        ),
+        (
             MEMBERS_NAME,
             probes.members,
-            without_code,
-            "init-without-code",
-            "invalid <init>(I)V constructor shape (flags=0x0000, hasCode=false)",
+            without_code(probes.members)?,
+            "method-without-code",
+            "method m(I)V has no code",
         ),
         (
             MEMBERS_NAME,
@@ -870,14 +890,14 @@ fn verify_class_shape_and_clinit_probes(
         "declaration mismatch: class extends java/lang/Object (expected flags=0x0021, got flags=0x0020)",
     )?;
 
-    let abstract_class = mutate_class_access_flags(probes.reference, |flags| flags | 0x0400)?;
+    let final_abstract_class = mutate_class_access_flags(probes.reference, |flags| flags | 0x0410)?;
     assert_structural_rejection(
         observer,
         REF_NAME,
         probes.reference,
-        &abstract_class,
-        "class-abstract",
-        "class must be concrete (flags=0x0421)",
+        &final_abstract_class,
+        "class-abstract-final",
+        "abstract class must not be final (flags=0x0431)",
     )?;
 
     let clinit_ok =

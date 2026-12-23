@@ -1505,7 +1505,7 @@ mod tests {
                 unit: 0,
                 span: Span::new(0, 90),
                 is_public: true,
-                is_final: false,
+                extensibility: crate::ast::Extensibility::Open,
                 name: "OutOfOrder".into(),
                 name_span: Span::new(0, 10),
                 superclass: None,

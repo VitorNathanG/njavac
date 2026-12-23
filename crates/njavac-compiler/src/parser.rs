@@ -21,10 +21,10 @@ mod statement;
 
 use crate::ast::{
     ArrayInit, ArrayInitArena, ArrayInitId, Class, ClassMember, ConstructorDecl, ExprArena, ExprId,
-    ExprKind, FieldDecl, FieldDeclarator, FieldModifiers, Import, InitializerBlock, MethodBody,
-    MethodDecl, MethodModifiers, Modifier, ModifierKind, Name, Param, PrimitiveType, Program,
-    QualifiedName, ReturnTypeSyntax, TypeBase, TypeSyntax, Unit, VarInit, Visibility,
-    validate_constructor_modifiers, validate_no_duplicate_or_conflicting_access,
+    ExprKind, Extensibility, FieldDecl, FieldDeclarator, FieldModifiers, Import, InitializerBlock,
+    MethodBody, MethodDecl, MethodKind, MethodModifiers, Modifier, ModifierKind, Name, Param,
+    PrimitiveType, Program, QualifiedName, ReturnTypeSyntax, TypeBase, TypeSyntax, Unit, VarInit,
+    Visibility, validate_constructor_modifiers, validate_no_duplicate_or_conflicting_access,
 };
 use crate::diagnostic::{CompileResult, Diagnostic, UnitDiagnostic};
 use crate::lexer::{Token, TokenKind};
@@ -239,27 +239,33 @@ impl Parser {
         }
     }
 
-    // class -> { `public` | `final` } `class` Name [ `extends` name ] `{` member* `}`
+    // class -> { `public` | `abstract` | `final` } `class` Name [ `extends` name ] `{` member* `}`
     fn class(&mut self) -> CompileResult<Class> {
         let start = self.span();
-        let (mut is_public, mut is_final) = (false, false);
+        let (mut is_public, mut is_final, mut is_abstract) = (false, false, false);
         loop {
             let flag = match self.peek() {
                 TokenKind::Public => &mut is_public,
                 TokenKind::Final => &mut is_final,
-                TokenKind::Ident(name) if name == "abstract" => {
-                    return Err(Diagnostic::unsupported_syntax(
-                        self.span(),
-                        "abstract class declaration is unsupported",
-                    ));
-                }
+                TokenKind::Ident(name) if name == "abstract" => &mut is_abstract,
                 _ => break,
             };
             if std::mem::replace(flag, true) {
                 return Err(Diagnostic::parse(self.span(), "repeated class modifier"));
             }
+            if is_abstract && is_final {
+                return Err(Diagnostic::parse(
+                    self.span(),
+                    "illegal combination of modifiers: `abstract` and `final`",
+                ));
+            }
             self.bump();
         }
+        let extensibility = match (is_abstract, is_final) {
+            (true, _) => Extensibility::Abstract,
+            (false, true) => Extensibility::Final,
+            (false, false) => Extensibility::Open,
+        };
         let line = self.line();
         self.expect(&TokenKind::Class)?;
         let (name, name_span) = self.expect_ident_spanned()?;
@@ -286,7 +292,7 @@ impl Parser {
         let mut members = Vec::new();
         self.skip_semicolons();
         while !matches!(self.peek(), TokenKind::RBrace) {
-            members.push(self.class_member(&name)?);
+            members.push(self.class_member(&name, extensibility)?);
             self.skip_semicolons();
         }
         self.expect(&TokenKind::RBrace)?;
@@ -296,7 +302,7 @@ impl Parser {
             unit: self.unit,
             span,
             is_public,
-            is_final,
+            extensibility,
             name,
             name_span,
             superclass,
@@ -315,7 +321,11 @@ impl Parser {
         modifiers
     }
 
-    fn class_member(&mut self, class_name: &str) -> CompileResult<ClassMember> {
+    fn class_member(
+        &mut self,
+        class_name: &str,
+        class: Extensibility,
+    ) -> CompileResult<ClassMember> {
         let start = self.span();
         let line = self.line();
         let modifiers = self.scan_member_modifiers();
@@ -417,21 +427,25 @@ impl Parser {
                     ));
                 }
             };
-            let (method_mods, is_strictfp) =
-                MethodModifiers::validate(&modifiers, has_body, name.span)
+            let (method_mods, kind) =
+                MethodModifiers::validate(&modifiers, has_body, class, name.span)
                     .map_err(|(s, m)| Diagnostic::parse(s, m))?;
 
-            let body = if has_body {
-                let (stmts, close_line) = self.parse_braced_body()?;
-                MethodBody::Block {
-                    is_strictfp,
-                    stmts,
-                    close_line,
+            let body = match kind {
+                MethodKind::Block { is_strictfp } => {
+                    let (stmts, close_line) = self.parse_braced_body()?;
+                    MethodBody::Block {
+                        is_strictfp,
+                        stmts,
+                        close_line,
+                    }
                 }
-            } else {
-                self.bump();
-                MethodBody::Native
+                MethodKind::Native => MethodBody::Native,
+                MethodKind::Abstract => MethodBody::Abstract,
             };
+            if !has_body {
+                self.bump();
+            }
             let span = start.join(self.previous_span());
             return Ok(ClassMember::Method(MethodDecl {
                 span,

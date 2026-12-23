@@ -52,7 +52,8 @@ use crate::diagnostic::{CompileError, Diagnostic, SemaError, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::java_string::JavaString;
 use crate::library::{
-    ACC_FINAL, ACC_STATIC, Access, FieldRecord, Library, LibraryError, MethodRecord, Selection,
+    ACC_ABSTRACT, ACC_FINAL, ACC_STATIC, Access, FieldRecord, Library, LibraryError, MethodRecord,
+    Selection,
 };
 use crate::span::Span;
 use library_member::{LibraryField, library_field};
@@ -185,12 +186,13 @@ fn member_flags(visibility: Visibility, is_static: bool, is_final: bool) -> u16 
 }
 
 /// Resolved header for one method or constructor. A constructor is named
-/// `<init>`, returns `void`, and is neither static nor final.
+/// `<init>`, returns `void`, and is neither static, final, nor abstract.
 pub struct MethodHeader {
     pub(crate) name: String,
     pub(crate) visibility: Visibility,
     pub(crate) is_static: bool,
     pub(crate) is_final: bool,
+    pub(crate) is_abstract: bool,
     pub(crate) params: Vec<Type>,
     pub(crate) return_type: Type,
     pub(crate) descriptor: String,
@@ -199,7 +201,8 @@ pub struct MethodHeader {
 impl MethodHeader {
     /// The access flags in the class file.
     pub(crate) fn flags(&self) -> u16 {
-        member_flags(self.visibility, self.is_static, self.is_final)
+        let abstract_flag = if self.is_abstract { ACC_ABSTRACT } else { 0 };
+        member_flags(self.visibility, self.is_static, self.is_final) | abstract_flag
     }
 }
 
@@ -1722,6 +1725,7 @@ fn constructor_header(
         visibility,
         is_static: false,
         is_final: false,
+        is_abstract: false,
         descriptor: method_descriptor(classes, &params, Type::Void),
         params,
         return_type: Type::Void,
@@ -1874,7 +1878,8 @@ fn collect_class_headers<'a>(
                     }
                     MethodBody::Block {
                         is_strictfp: false, ..
-                    } => {}
+                    }
+                    | MethodBody::Abstract => {}
                 }
 
                 let return_type = match &method.return_type {
@@ -1891,6 +1896,7 @@ fn collect_class_headers<'a>(
                     visibility: method.modifiers.visibility(),
                     is_static: method.modifiers.is_static(),
                     is_final: method.modifiers.is_final(),
+                    is_abstract: matches!(method.body, MethodBody::Abstract),
                     params,
                     return_type,
                     descriptor,
@@ -3507,6 +3513,7 @@ mod tests {
                 visibility: Visibility::Public,
                 is_static: true,
                 is_final: false,
+                is_abstract: false,
                 params: Vec::new(),
                 return_type: Type::Void,
                 descriptor: "()V".into(),

@@ -1005,7 +1005,6 @@ fn boxing_is_refused_as_unsupported() {
                 "void f(Integer i) { ¦i += 1; }",
                 "void f(Integer i) { ¦i -= 1; }",
                 "void f(Boolean b) { ¦b &= true; }",
-                "void f(CharSequence s) { ¦s += \"a\"; }",
             ],
         ),
     ]);
@@ -1046,6 +1045,11 @@ fn reference_conversions_follow_the_class_files() {
                 "void f(StringBuilder s) { ¦s -= 1; }",
                 "void f(StringBuilder s) { ¦s += \"b\"; }",
                 "void f(Integer[] a) { ¦a += \"b\"; }",
+                "void f(CharSequence s, Object o) { ¦s += o; }",
+                "void f(CharSequence s) { ¦s += 1; }",
+                "void f(CharSequence s) { ¦s -= \"a\"; }",
+                "void f(Object o, Integer i) { ¦o += i; }",
+                "void f(Integer i) { ¦i += \"a\"; }",
             ],
         ),
         (

@@ -264,11 +264,6 @@ fn a_class_header_is_checked() {
             ),
             (
                 UnsupportedSyntax,
-                "abstract class declaration is unsupported",
-                &["¦abstract class X {}"],
-            ),
-            (
-                UnsupportedSyntax,
                 "implements clause is unsupported",
                 &["class X ¦implements Runnable {}"],
             ),
@@ -280,7 +275,10 @@ fn a_class_header_is_checked() {
             (
                 ParseError,
                 "repeated class modifier",
-                &["final ¦final class X {}"],
+                &[
+                    "final ¦final class X {}",
+                    "abstract public ¦abstract class X {}",
+                ],
             ),
         ],
     );
@@ -848,6 +846,13 @@ fn bridges_call_the_method_with_the_other_descriptor() {
             "public class X extends Y { public void own() {} } class Y { public int m() { return 1; } public void own() {} public final void last() {} public static void s() {} protected void p() {} }".to_owned(),
             &["1 m()I -> special Y.m()I"],
         ),
+        (
+            "public abstract class X extends Y { public abstract String own(); } abstract class Y { public int m() { return 1; } public abstract Object own(); public abstract void far(); }".to_owned(),
+            &[
+                "1 own()Ljava/lang/Object; -> virtual X.own()Ljava/lang/String;",
+                "1 m()I -> special Y.m()I",
+            ],
+        ),
         // The public class between the two has the bridge.
         ("public class X extends p.Z {} | package p; public class Z extends Y {} class Y { public int m() { return 1; } }".to_owned(), &[]),
         // The class that declares `m` overrides it in spite of the package between them.
@@ -907,7 +912,11 @@ fn class_files_without_a_needed_bridge_are_refused() {
             (
                 UnsupportedSemantic,
                 "inheriting the method `make` that overrides that of `p.Made` without a bridge is unsupported",
-                &["class ¦X extends p.Late {}"],
+                &[
+                    "class ¦X extends p.Late {}",
+                    // No check of the source class sees the interface.
+                    "class ¦X extends p.Late {} | package p; public class Text { public String make() { return null; } }",
+                ],
             ),
         ],
     );
@@ -919,10 +928,13 @@ fn class_files_without_a_needed_bridge_are_refused() {
     let between = "class X extends p.Above {} | package p; public class New extends Old { public String make() { return null; } }";
     let class = &accept(&library, between)[1];
     assert_ne!(method(class, "make", OBJECT).access_flags & SYNTHETIC, 0);
-    let own =
-        "class X extends p.New { public String make() { return null; } } class Y extends X {}";
-    let class = &accept(&library, own)[0];
-    assert_ne!(method(class, "make", OBJECT).access_flags & SYNTHETIC, 0);
+    for own in [
+        "class X extends p.New { public String make() { return null; } } class Y extends X {}",
+        "abstract class X extends p.New { public abstract String make(); }",
+    ] {
+        let class = &accept(&library, own)[0];
+        assert_ne!(method(class, "make", OBJECT).access_flags & SYNTHETIC, 0);
+    }
 }
 
 #[test]
@@ -1272,5 +1284,150 @@ fn a_bridge_replaces_no_other_method() {
                 "package q; public class X extends p.Duo { public void ¦put(Integer i) {} }",
             ],
         )],
+    );
+}
+
+#[test]
+fn abstract_classes_and_methods_have_their_flags_and_no_code() {
+    let (_root, library) = class_files();
+    let classes = accept(
+        &library,
+        "public abstract class X { public abstract void a(); protected abstract int b(int i, long[] j); abstract String c(); void d() { a(); } }",
+    );
+    let class = &classes[0];
+    // Without ACC_FINAL, and with ACC_SUPER.
+    assert_eq!(class.access_flags, PUBLIC | ABSTRACT | 0x0020);
+    for (name, descriptor, flags) in [
+        ("a", "()V", PUBLIC | ABSTRACT),
+        ("b", "(I[J)I", PROTECTED | ABSTRACT),
+        ("c", "()Ljava/lang/String;", ABSTRACT),
+    ] {
+        let method = method(class, name, descriptor);
+        assert_eq!(method.access_flags, flags, "{name}");
+        assert!(method.code.is_empty(), "{name}");
+    }
+    assert!(!method(class, "d", "()V").code.is_empty());
+}
+
+#[test]
+fn abstract_methods_need_an_implementation() {
+    let (_root, library) = class_files();
+    for program in [
+        "abstract class Y { void m() {} } abstract class X extends Y { abstract void m(); } class Z extends X { void m() {} }",
+        "abstract class X extends p.Task {} class Y extends X { public void run() {} protected Object step() { return null; } }",
+        "abstract class Y { static int n() { return 1; } } class X { int i = Y.n(); Y[] a = new Y[2]; }",
+    ] {
+        accept(&library, program);
+    }
+    refuse(
+        &library,
+        &[
+            (
+                SemanticError,
+                "class `X` does not implement the abstract method `m` of `Y`",
+                &[
+                    "abstract class Y { abstract void m(); } class ¦X extends Y {}",
+                    "abstract class Y { abstract void m(); } class ¦X extends Y { void m(int i) {} }",
+                    "class Z { void m() {} } abstract class Y extends Z { abstract void m(); } class ¦X extends Y {}",
+                    "abstract class Y { abstract void m(); } abstract class Z extends Y {} class ¦X extends Z {}",
+                ],
+            ),
+            (
+                SemanticError,
+                "class `X` does not implement the abstract method `m` of `a.Y`",
+                &[
+                    "package b; class ¦X extends a.Y { void m() {} } | package a; public abstract class Y { abstract void m(); }",
+                ],
+            ),
+            // `Z.m` overrides no method of another package.
+            (
+                SemanticError,
+                "class `X` does not implement the abstract method `m` of `a.Y`",
+                &[
+                    "package a; public class ¦X extends b.Z {} | package b; public abstract class Z extends a.Y { public void m() {} } | package a; public abstract class Y { abstract void m(); }",
+                ],
+            ),
+            (
+                SemanticError,
+                "`Y` is abstract and cannot be instantiated",
+                &["abstract class Y { static Y y = new ¦Y(); }"],
+            ),
+            (
+                SemanticError,
+                "abstract method `m` cannot be called through `super`",
+                &[
+                    "abstract class Y { abstract void m(); } class X extends Y { void m() { super.¦m(); } }",
+                ],
+            ),
+            (
+                SemanticError,
+                "method `m` has weaker access than the method of `Y`",
+                &[
+                    "class Y { public void m() {} } abstract class X extends Y { abstract void ¦m(); }",
+                ],
+            ),
+            (
+                SemanticError,
+                "method `m` cannot override the final method of `Y`",
+                &[
+                    "class Y { final void m() {} } abstract class X extends Y { abstract void ¦m(); }",
+                ],
+            ),
+            (
+                ParseError,
+                "illegal combination of modifiers: `abstract` and `final`",
+                &["abstract ¦final class X {}", "final ¦abstract class X {}"],
+            ),
+            (
+                ParseError,
+                "illegal combination of modifiers: `abstract` and `private`",
+                &["abstract class X { ¦private abstract void m(); }"],
+            ),
+            (
+                ParseError,
+                "illegal combination of modifiers: `abstract` and `static`",
+                &["abstract class X { abstract ¦static void m(); }"],
+            ),
+            (
+                ParseError,
+                "illegal combination of modifiers: `abstract` and `final`",
+                &["abstract class X { ¦final abstract void m(); }"],
+            ),
+            (
+                ParseError,
+                "illegal combination of modifiers: `abstract` and `native`",
+                &["abstract class X { abstract ¦native void m(); }"],
+            ),
+            (
+                ParseError,
+                "illegal combination of modifiers: `abstract` and `synchronized`",
+                &["abstract class X { abstract ¦synchronized void m(); }"],
+            ),
+            (
+                ParseError,
+                "illegal combination of modifiers: `abstract` and `strictfp`",
+                &["abstract class X { abstract ¦strictfp void m(); }"],
+            ),
+            (
+                ParseError,
+                "abstract methods cannot have a body",
+                &["abstract class X { ¦abstract void m() {} }"],
+            ),
+            (
+                ParseError,
+                "missing method body, or declare `abstract` or `native`",
+                &["abstract class X { void ¦m(); }"],
+            ),
+            (
+                ParseError,
+                "abstract method is not allowed in a non-abstract class",
+                &["class X { ¦abstract void m(); }"],
+            ),
+            (
+                ParseError,
+                "modifier `abstract` not allowed on constructor",
+                &["abstract class X { ¦abstract X(); }"],
+            ),
+        ],
     );
 }

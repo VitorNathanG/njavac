@@ -174,7 +174,7 @@ fn stack_value_or_void(ty: Type) -> Option<StackValue> {
     StackValue::from_type(ty)
 }
 
-/// Emit one method body.
+/// Emit one method.
 pub(super) fn gen_method(
     lowering: &mut ClassLowering,
     source: ClassSource<'_>,
@@ -182,11 +182,18 @@ pub(super) fn gen_method(
     header: &MethodHeader,
     info: &MethodInfo,
 ) -> CompileResult<CfMethod> {
-    let MethodBody::Block {
-        stmts, close_line, ..
-    } = &method.body
-    else {
-        unreachable!("non-block method reached codegen");
+    let (stmts, close_line) = match &method.body {
+        MethodBody::Block {
+            stmts, close_line, ..
+        } => (stmts, close_line),
+        MethodBody::Abstract => {
+            return Ok(CfMethod::new(
+                header.flags(),
+                header.name.clone(),
+                header.descriptor.clone(),
+            ));
+        }
+        MethodBody::Native => unreachable!("native method reached codegen"),
     };
     let mut g = Gen::new(lowering, source, info, header.return_type);
 

@@ -965,7 +965,7 @@ public class ConcatSupertypeVerify {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac -Xlint:all` exits `0` with zero warnings on non-generic left-hand-side types, emits intermediate `invokedynamic` chunks returning `Ljava/lang/Object;` feeding a combining call expecting `(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;`, and `java -Xverify:all ConcatSupertypeVerify` fails with `java.lang.VerifyError: Bad type on operand stack` (`Type 'java/lang/Object' (current frame, stack[1]) is not assignable to 'java/lang/String'`). Also reproduces on `Comparable<?>`, `CharSequence`, `Serializable`, generic `<T>` (with an `[unchecked]` cast warning), and chunked `long` chains; controls with 198 `s` operands, a `String` left-hand side, or `o = o + ...` pass.
 - Required `njavac` behavior: emit `Ljava/lang/String;` as the return descriptor for every intermediate concatenation chunk (passing `-Xverify:all` and printing `200`).
-- Current `njavac` status: implemented for `Object += String` and for elements of `Object[]` and of the `Serializable` array that a `?:` can produce (every concatenation chunk emits `Ljava/lang/String;` as its return descriptor, verified by compiler tests and the live `-Xverify:all` `ChunkedObjectCompoundConcat` and `ChunkedObjectArrayConcat` boundary checks); the remaining proper supertypes of `String` and compatible type variables inherit the same chunked lowering when Inheritance, Interfaces, Polymorphism, Bridges, and `@PolymorphicSignature` and Generics land in [Roadmap](ROADMAP.md).
+- Current `njavac` status: implemented for `+=` with a target of any supertype of `String` and for elements of `Object[]` and of the `Serializable` array that a `?:` can produce (every concatenation chunk emits `Ljava/lang/String;` as its return descriptor, verified by compiler tests and the live `-Xverify:all` `ChunkedObjectCompoundConcat` and `ChunkedObjectArrayConcat` boundary checks); type variables follow with Generics in [Roadmap](ROADMAP.md).
 
 #### Boolean `switch` Expression With `try`/`finally` `yield` Allows Blank-`final` Double-Assignment and Breaks Definite Assignment (JLS 25 §4.12.4, §16.1.6, §16.2.15)
 
@@ -1149,6 +1149,38 @@ public class C extends q.B {
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0` and emits no bridge method `Object m()` in `C`, so `java -Xverify:all p.C` prints `A`. With the result type `Object` in `C`, the program prints `C`. `javac` still checks the override: it rejects a `long m()` in `C`.
 - Required `njavac` behavior: emit the bridge method, so that the program prints `C`.
 - Current `njavac` status: prints `C`, verified by compiler tests.
+
+#### Abstract Package-Access Method Implemented by a Class of Another Package (JLS 25 §8.1.1.1, §8.4.8.1)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: a class that is not `abstract` is an error if a superclass has an `abstract` method with package access that nothing overrides (JLS 25 §8.1.1.1). A method of another package does not override it (§8.4.8.1).
+- Minimal reproducer (`p/A.java`, `q/B.java`, and `p/C.java`):
+
+```java
+package p;
+public abstract class A {
+    abstract void m();
+    public static void call(A a) { a.m(); }
+}
+```
+
+```java
+package q;
+public abstract class B extends p.A {
+    public void m() {}
+}
+```
+
+```java
+package p;
+public class C extends q.B {
+    public static void main(String[] args) { call(new C()); }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and `java -Xverify:all p.C` throws `AbstractMethodError` in `A.call`.
+- Required `njavac` behavior: return `NJS0001` for `C`.
+- Current `njavac` status: returns `NJS0001`, verified by compiler tests.
 
 #### Superclass Depends on the Order of the Source Files (JLS 25 §6.4.1, §7.5.3)
 

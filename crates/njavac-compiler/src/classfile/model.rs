@@ -260,6 +260,16 @@ pub struct Method {
 }
 
 impl Method {
+    /// A method without a body.
+    pub fn new(access_flags: u16, name: impl Into<String>, descriptor: impl Into<String>) -> Self {
+        Method {
+            access_flags,
+            name: name.into(),
+            descriptor: descriptor.into(),
+            attributes: Vec::new(),
+        }
+    }
+
     pub fn with_code(
         access_flags: u16,
         name: impl Into<String>,

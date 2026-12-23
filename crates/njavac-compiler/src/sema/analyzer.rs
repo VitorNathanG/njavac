@@ -536,16 +536,19 @@ pub(super) fn analyze_method(
         exprs.len(),
         "expression fact table length does not match expression arena"
     );
-    let MethodBody::Block { stmts, .. } = &method.body else {
-        unreachable!("non-block method reached analyzer");
-    };
     let mut analyzer =
         MethodAnalyzer::new_method(class, header.return_type, !header.is_static, expr_facts);
     analyzer.declare_params(&method.params, &header.params)?;
     let entry_frame_locals = analyzer.materialize_frame_locals();
     let mut jls_reachable = true;
-    for stmt in stmts {
-        jls_reachable = analyzer.validate_stmt(stmt, exprs, jls_reachable)?;
+    match &method.body {
+        MethodBody::Block { stmts, .. } => {
+            for stmt in stmts {
+                jls_reachable = analyzer.validate_stmt(stmt, exprs, jls_reachable)?;
+            }
+        }
+        MethodBody::Abstract => return Ok(analyzer.finish(entry_frame_locals)),
+        MethodBody::Native => unreachable!("native method reached analyzer"),
     }
     if !header.return_type.is_void() && jls_reachable {
         return Err(Diagnostic::semantic(method.span, "missing return statement").into());

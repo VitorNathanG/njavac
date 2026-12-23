@@ -95,6 +95,7 @@ public final class Observe {
     private static final int ACC_PRIVATE = 0x0002;
     private static final int ACC_PROTECTED = 0x0004;
     private static final int ACC_STATIC = 0x0008;
+    private static final int ACC_FINAL = 0x0010;
     private static final int ACC_VARARGS = 0x0080;
     private static final int ACC_NATIVE = 0x0100;
     private static final int ACC_INTERFACE = 0x0200;
@@ -405,8 +406,12 @@ public final class Observe {
 
     private static String validateClassShape(ClassModel model, boolean isEntry) {
         int classFlags = model.flags().flagsMask();
-        if ((classFlags & (ACC_INTERFACE | ACC_ABSTRACT)) != 0) {
-            return String.format("class must be concrete (flags=0x%04x)", classFlags);
+        if ((classFlags & ACC_INTERFACE) != 0) {
+            return String.format("class must not be an interface (flags=0x%04x)", classFlags);
+        }
+        boolean isAbstractClass = (classFlags & ACC_ABSTRACT) != 0;
+        if (isAbstractClass && (classFlags & ACC_FINAL) != 0) {
+            return String.format("abstract class must not be final (flags=0x%04x)", classFlags);
         }
 
         Set<String> constructors = new HashSet<>();
@@ -418,6 +423,16 @@ public final class Observe {
             String desc = method.methodType().stringValue();
             int flags = method.flags().flagsMask();
             boolean hasCode = method.code().isPresent();
+            boolean isAbstract = (flags & ACC_ABSTRACT) != 0;
+
+            if (isAbstract
+                    && (hasCode
+                            || !isAbstractClass
+                            || (flags & (ACC_PRIVATE | ACC_STATIC | ACC_FINAL)) != 0)) {
+                return String.format(
+                        "invalid abstract method %s%s (flags=0x%04x, hasCode=%b)",
+                        methodName, desc, flags, hasCode);
+            }
 
             if (isEntry
                     && "main".equals(methodName)
@@ -446,7 +461,7 @@ public final class Observe {
                     return "duplicate main([Ljava/lang/String;)V method";
                 }
                 if ((flags & (ACC_PUBLIC | ACC_STATIC)) != (ACC_PUBLIC | ACC_STATIC)
-                        || (flags & (ACC_ABSTRACT | ACC_NATIVE | ACC_VARARGS)) != 0
+                        || (flags & (ACC_NATIVE | ACC_VARARGS)) != 0
                         || !hasCode) {
                     return String.format(
                             "invalid main([Ljava/lang/String;)V method shape (flags=0x%04x, hasCode=%b)",
@@ -459,12 +474,14 @@ public final class Observe {
                 }
                 if (!"()V".equals(desc)
                         || (flags & ACC_STATIC) == 0
-                        || (flags & (ACC_ABSTRACT | ACC_NATIVE)) != 0
+                        || (flags & ACC_NATIVE) != 0
                         || !hasCode) {
                     return String.format(
                             "invalid <clinit> method shape (desc=%s, flags=0x%04x, hasCode=%b)",
                             desc, flags, hasCode);
                 }
+            } else if (!hasCode && !isAbstract && (flags & ACC_NATIVE) == 0) {
+                return "method " + methodName + desc + " has no code";
             }
         }
 
