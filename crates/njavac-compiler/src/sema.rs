@@ -1,9 +1,9 @@
 //! Semantic analysis: validation, name/slot resolution, DA/DU, constant
 //! pre-resolution, overload selection, and expression typing.
 //!
-//! Declares the classes in the order of the program (JLS 25 §7.6), collects the field,
-//! constructor, and method headers of all of them in that order (validating
-//! duplicate members, `Object` hiding/override rules, and the JVMS 25 §4.3.3 255
+//! Declares the classes in the order of the program (JLS 25 §7.6), resolves the package
+//! and the imports of each unit (JLS 25 §7.4, §7.5), collects the field, constructor,
+//! and method headers of all classes in that order (validating duplicate members, `Object` hiding/override rules, and the JVMS 25 §4.3.3 255
 //! parameter-slot limit), pre-resolves acyclic `final` `ConstantValue`
 //! expressions, validates field initialization (JLS 25 §8.3.3 forward references
 //! and §16.8 and §16.9 blank `final` DA/DU isolated from physical local slots),
@@ -19,6 +19,7 @@ mod analyzer;
 mod constants;
 mod library_member;
 mod schubfach;
+mod scope;
 pub(crate) mod subtyping;
 
 pub(crate) use constants::{
@@ -37,16 +38,17 @@ use std::ops::Range;
 
 use crate::ast::{
     ArrayElement, ArrayInitArena, ArrayInitId, ArrayType, BinOp, Class, ClassId, ClassMember,
-    ClassTable, ClassTableError, ClassType, CmpOp, ExprArena, ExprId, ExprKind, MethodBody,
-    MethodDecl, Name, Param, PrimitiveType, Program, ReturnTypeSyntax, Type, TypeBase, TypeSyntax,
-    UnaryOp, VarInit, Visibility,
+    ClassTable, ClassTableError, ClassType, CmpOp, ExprArena, ExprId, ExprKind, MethodBody, Name,
+    Param, PrimitiveType, Program, ReturnTypeSyntax, Type, TypeBase, TypeSyntax, UnaryOp, Unit,
+    VarInit, Visibility, join_package,
 };
 use crate::diagnostic::{CompileError, Diagnostic, SemaError, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::java_string::JavaString;
 use crate::library::{Library, LibraryError};
 use crate::span::Span;
-use library_member::{LibraryField, find_field, find_implicit_import};
+use library_member::{LibraryField, find_field};
+use scope::{Scope, UnitScope};
 use subtyping::{Support, conditional_reference_type, reference_comparison};
 
 /// Internal name of every constructor.
@@ -1116,6 +1118,17 @@ pub(crate) struct ClassAnalysis {
     pub(crate) clinit: Option<MethodInfo>,
 }
 
+/// The leftmost name of a purely dotted chain such as `a.b.c`.
+fn select_chain_root(exprs: &ExprArena, mut expr: ExprId) -> Option<&Name> {
+    loop {
+        match &exprs[expr] {
+            ExprKind::Name(name) => return Some(name),
+            ExprKind::Select { qualifier, .. } => expr = *qualifier,
+            _ => return None,
+        }
+    }
+}
+
 /// Extract the filename component after the last `/` or `\` separator.
 fn source_basename(source_file: &str) -> &str {
     match source_file.rfind(['/', '\\']) {
@@ -1124,9 +1137,9 @@ fn source_basename(source_file: &str) -> &str {
     }
 }
 
-/// Analyze a parsed program, given the path of each source unit: the class names
-/// (JLS 25 §7.6), the member headers of every class, the constant fields, then the
-/// bodies of every class.
+/// Analyze a parsed program, given the path of each source unit: the packages and
+/// classes (JLS 25 §7.1, §7.6), the imports of every unit, the member headers of every
+/// class, the constant fields, then the bodies of every class.
 pub fn analyze<'l>(
     program: &Program,
     source_files: &[&str],
@@ -1137,17 +1150,26 @@ pub fn analyze<'l>(
         .map(|path| source_basename(path).to_owned())
         .collect();
     let classes = declare_classes(program, &source_files, library)?;
+    let mut scopes = Vec::with_capacity(program.units.len());
+    for (position, unit) in program.units.iter().enumerate() {
+        let scope = UnitScope::new(unit, &program.classes, &classes);
+        scopes.push(scope.map_err(|error| error.in_unit(position))?);
+    }
     let mut fields = Vec::new();
     let mut all_members = Vec::with_capacity(program.classes.len());
     for class in &program.classes {
+        let scope = Scope {
+            classes: &classes,
+            unit: &scopes[class.unit],
+        };
         all_members.push(
-            collect_class_headers(class, &classes, &mut fields)
+            collect_class_headers(class, scope, &mut fields)
                 .map_err(|error| error.in_unit(class.unit))?,
         );
     }
 
     // Pre-resolve acyclic constant expressions on NonBlankFinal fields.
-    resolve_constant_values(program, &classes, &all_members, &mut fields)?;
+    resolve_constant_values(program, &classes, &scopes, &all_members, &mut fields)?;
 
     let mut expr_facts = ExprFacts::new(program.exprs.len(), program.array_inits.len());
     let mut field_init_conversions = vec![None; fields.len()];
@@ -1156,6 +1178,10 @@ pub fn analyze<'l>(
         let bodies = analyze_class_bodies(
             class,
             &ClassContext {
+                scope: Scope {
+                    classes: &classes,
+                    unit: &scopes[class.unit],
+                },
                 classes: &classes,
                 members,
                 all_members: &all_members,
@@ -1201,36 +1227,82 @@ pub fn analyze<'l>(
     })
 }
 
-/// Declare the classes of source units with the names `source_files`. Only a
-/// `public` class must have the name of its unit.
+/// Declare the packages and classes of source units with the names `source_files`.
+/// Only a `public` class must have the name of its unit.
 fn declare_classes<'l>(
     program: &Program,
     source_files: &[String],
     library: &'l Library,
 ) -> Result<ClassTable<'l>, CompileError> {
     let mut classes = ClassTable::new(library);
-    for class in &program.classes {
-        declare_class(class, &source_files[class.unit], &mut classes)
-            .map_err(|error| error.in_unit(class.unit))?;
+    for (position, unit) in program.units.iter().enumerate() {
+        declare_unit(
+            unit,
+            &program.classes[unit.classes.clone()],
+            &source_files[position],
+            &mut classes,
+        )
+        .map_err(|error| error.in_unit(position))?;
     }
     Ok(classes)
 }
 
-fn declare_class(class: &Class, source_file: &str, classes: &mut ClassTable<'_>) -> SemaResult<()> {
+fn declare_unit(
+    unit: &Unit,
+    unit_classes: &[Class],
+    source_file: &str,
+    classes: &mut ClassTable<'_>,
+) -> SemaResult<()> {
     let Some(expected_name) = source_file.strip_suffix(".java") else {
+        let span = unit_classes
+            .first()
+            .map_or(Span::new(0, 0), |class| class.name_span);
         return Err(Diagnostic::semantic(
-            class.name_span,
+            span,
             format!("the name of source file `{source_file}` does not end in `.java`"),
         )
         .into());
     };
-    classes.declare(&class.name).map_err(|error| match error {
-        ClassTableError::Full => Diagnostic::unsupported_semantic(
-            class.name_span,
-            "more than 65536 classes in one compilation are unsupported",
-        ),
-        ClassTableError::Duplicate => {
-            Diagnostic::semantic(class.name_span, format!("duplicate class `{}`", class.name))
+    let mut package = String::new();
+    if let Some(name) = &unit.package {
+        package = scope::package_name(name.segments());
+        classes.declare_package(&package).map_err(|class| {
+            Diagnostic::semantic(
+                name.span(),
+                format!(
+                    "a package has the name of class `{}`",
+                    classes.source_name(class)
+                ),
+            )
+        })?;
+    }
+    for class in unit_classes {
+        declare_class(class, &package, expected_name, classes)?;
+    }
+    Ok(())
+}
+
+fn declare_class(
+    class: &Class,
+    package: &str,
+    expected_name: &str,
+    classes: &mut ClassTable<'_>,
+) -> SemaResult<()> {
+    let declared = classes.declare(package, &class.name, class.is_public);
+    declared.map_err(|error| {
+        let name = join_package(package, &class.name).replace('/', ".");
+        match error {
+            ClassTableError::Full => Diagnostic::unsupported_semantic(
+                class.name_span,
+                "more than 65536 classes in one compilation are unsupported",
+            ),
+            ClassTableError::Duplicate => {
+                Diagnostic::semantic(class.name_span, format!("duplicate class `{name}`"))
+            }
+            ClassTableError::Package => Diagnostic::semantic(
+                class.name_span,
+                format!("class `{name}` has the name of a package"),
+            ),
         }
     })?;
     if class.is_public && class.name != expected_name {
@@ -1329,6 +1401,7 @@ fn analyze_class_bodies(
 
 /// What the analysis of the bodies of one class can refer to.
 pub(super) struct ClassContext<'a> {
+    scope: Scope<'a>,
     pub(super) classes: &'a ClassTable<'a>,
     /// The members of the analyzed class.
     pub(super) members: &'a ClassMembers<'a>,
@@ -1343,10 +1416,6 @@ impl<'a> ClassContext<'a> {
         self.members.id
     }
 
-    fn class_name(&self) -> &'a str {
-        self.classes.name(self.this_class())
-    }
-
     fn members_of(&self, class: ClassId) -> &'a ClassMembers<'a> {
         &self.all_members[class.index()]
     }
@@ -1355,9 +1424,35 @@ impl<'a> ClassContext<'a> {
         &self.fields[self.members.fields.clone()]
     }
 
-    /// Whether the analyzed class can use a member of `owner` (JLS 25 §6.6.1).
-    fn is_accessible(&self, owner: ClassId, visibility: Visibility) -> bool {
-        visibility != Visibility::Private || owner == self.this_class()
+    fn is_own_package(&self, class: ClassId) -> bool {
+        self.classes.package(class) == self.classes.package(self.this_class())
+    }
+
+    /// The access that keeps the analyzed class from using a member of `owner`
+    /// (JLS 25 §6.6.1).
+    fn denied_access(&self, owner: ClassId, visibility: Visibility) -> Option<&'static str> {
+        let (is_accessible, name) = match visibility {
+            Visibility::Public => (true, "public"),
+            Visibility::Protected => (self.is_own_package(owner), "protected"),
+            Visibility::PackagePrivate => (self.is_own_package(owner), "package"),
+            Visibility::Private => (owner == self.this_class(), "private"),
+        };
+        (!is_accessible).then_some(name)
+    }
+
+    /// Whether the analyzed class can use the members of a value of type `ty`.
+    fn is_accessible_type(&self, ty: Type) -> bool {
+        let class = match ty {
+            Type::Class(class) => Some(class),
+            Type::Array(array) => match array.element() {
+                ArrayElement::Class(class) => Some(class),
+                ArrayElement::Primitive(_) => None,
+            },
+            _ => None,
+        };
+        class
+            .and_then(ClassType::as_source)
+            .is_none_or(|class| self.classes.is_public(class) || self.is_own_package(class))
     }
 }
 
@@ -1373,36 +1468,6 @@ pub(super) struct ClassMembers<'a> {
     methods_by_name: FxHashMap<&'a str, Vec<MethodId>>,
     /// The order of each initializer block, static or not.
     initializer_block_orders: Vec<MemberOrder>,
-}
-
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum ParamSigBase<'a> {
-    Primitive(PrimitiveType),
-    Named(&'a str),
-}
-
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct ParamSigKey<'a> {
-    base: ParamSigBase<'a>,
-    dims: usize,
-}
-
-fn param_sig_key(ty: &TypeSyntax) -> ParamSigKey<'_> {
-    let base = match &ty.base {
-        TypeBase::Primitive(p) => ParamSigBase::Primitive(*p),
-        TypeBase::Named(name) => ParamSigBase::Named(name.text.as_str()),
-    };
-    ParamSigKey {
-        base,
-        dims: ty.dims,
-    }
-}
-
-fn param_signature(params: &[Param]) -> Vec<ParamSigKey<'_>> {
-    params
-        .iter()
-        .map(|param| param_sig_key(&param.ty))
-        .collect()
 }
 
 fn check_duplicate_params(params: &[Param]) -> SemaResult<()> {
@@ -1437,10 +1502,10 @@ fn check_parameter_slots(params: &[Param], has_this: bool, span: Span) -> SemaRe
     Ok(())
 }
 
-fn resolve_params(params: &[Param], classes: &ClassTable<'_>) -> SemaResult<Vec<Type>> {
+fn resolve_params(params: &[Param], scope: Scope<'_>) -> SemaResult<Vec<Type>> {
     params
         .iter()
-        .map(|param| resolve_declared_type(&param.ty, 0, classes))
+        .map(|param| resolve_declared_type(&param.ty, 0, scope))
         .collect()
 }
 
@@ -1490,17 +1555,15 @@ impl ClassMembers<'_> {
 /// those of the program.
 fn collect_class_headers<'a>(
     class: &'a Class,
-    classes: &ClassTable<'_>,
+    scope: Scope<'_>,
     fields: &mut Vec<FieldInfo>,
 ) -> SemaResult<ClassMembers<'a>> {
-    let class_id = classes.find(&class.name).expect("class is declared");
+    let classes = scope.classes;
+    let class_id = scope.own_class(&class.name);
     let first_field = fields.len();
 
-    // Whole-class semantic header checks (NJS0001): duplicate fields, duplicate
-    // parameters, java.lang.Object hiding/override rules, duplicate signatures.
+    // Duplicate names (NJS0001), which need no types.
     let mut seen_fields: FxHashSet<&str> = FxHashSet::default();
-    let mut seen_signatures: FxHashSet<(&str, Vec<ParamSigKey<'_>>)> = FxHashSet::default();
-    let mut seen_constructors: FxHashSet<Vec<ParamSigKey<'_>>> = FxHashSet::default();
 
     for member in &class.members {
         match member {
@@ -1517,27 +1580,8 @@ fn collect_class_headers<'a>(
             }
             ClassMember::Constructor(constructor) => {
                 check_duplicate_params(&constructor.params)?;
-                if !seen_constructors.insert(param_signature(&constructor.params)) {
-                    return Err(Diagnostic::semantic(
-                        constructor.name_span,
-                        "duplicate constructor signature",
-                    )
-                    .into());
-                }
             }
-            ClassMember::Method(method) => {
-                check_duplicate_params(&method.params)?;
-                validate_object_method_rules(method, classes)?;
-
-                let sig_key = (method.name.text.as_str(), param_signature(&method.params));
-                if !seen_signatures.insert(sig_key) {
-                    return Err(Diagnostic::semantic(
-                        method.name.span,
-                        format!("duplicate method signature `{}`", method.name.text),
-                    )
-                    .into());
-                }
-            }
+            ClassMember::Method(method) => check_duplicate_params(&method.params)?,
             ClassMember::StaticInit(_) | ClassMember::InstanceInit(_) => {}
         }
     }
@@ -1576,7 +1620,7 @@ fn collect_class_headers<'a>(
                     .into());
                 }
                 for decl in &field.declarators {
-                    let ty = resolve_declared_type(&field.ty, decl.extra_dims, classes)?;
+                    let ty = resolve_declared_type(&field.ty, decl.extra_dims, scope)?;
                     let id = FieldId(fields.len());
                     let member_order = MemberOrder(next_order);
                     next_order += 1;
@@ -1603,7 +1647,7 @@ fn collect_class_headers<'a>(
                 }
             }
             ClassMember::Constructor(constructor) => {
-                let params = resolve_params(&constructor.params, classes)?;
+                let params = resolve_params(&constructor.params, scope)?;
                 constructor_headers.push(constructor_header(
                     classes,
                     constructor.visibility,
@@ -1642,21 +1686,10 @@ fn collect_class_headers<'a>(
 
                 let return_type = match &method.return_type {
                     ReturnTypeSyntax::Void(_) => Type::Void,
-                    ReturnTypeSyntax::Type(ty) => resolve_declared_type(ty, 0, classes)?,
+                    ReturnTypeSyntax::Type(ty) => resolve_declared_type(ty, 0, scope)?,
                 };
 
-                if method.name.text == "clone"
-                    && method.params.is_empty()
-                    && !return_type.is_object()
-                {
-                    return Err(Diagnostic::unsupported_semantic(
-                        method.name.span,
-                        "`clone` with a return type other than `Object` is unsupported",
-                    )
-                    .into());
-                }
-
-                let params = resolve_params(&method.params, classes)?;
+                let params = resolve_params(&method.params, scope)?;
                 let descriptor = method_descriptor(classes, &params, return_type);
 
                 let id = MethodId(method_headers.len());
@@ -1681,6 +1714,8 @@ fn collect_class_headers<'a>(
         }
     }
 
+    check_signatures(class, &constructor_headers, &method_headers)?;
+
     if constructor_headers.is_empty() {
         // JLS 25 §8.8.9.
         constructor_headers.push(constructor_header(classes, class.visibility(), Vec::new()));
@@ -1697,237 +1732,118 @@ fn collect_class_headers<'a>(
     })
 }
 
-/// Resolve a declaration's type together with the bracket pairs after its name.
-fn resolve_declared_type(
-    ty: &TypeSyntax,
-    extra_dims: u32,
-    classes: &ClassTable<'_>,
-) -> SemaResult<Type> {
-    let dims = ty.dims.saturating_add(extra_dims as usize);
-    resolve_type(&ty.base, dims, ty.span, classes)
+/// Check that no two constructors or methods have equal signatures (JLS 25 §8.4.2,
+/// §8.8.2), and the rules on the methods of `Object`. The headers are in the order of
+/// their declarations.
+fn check_signatures(
+    class: &Class,
+    constructors: &[MethodHeader],
+    methods: &[MethodHeader],
+) -> SemaResult<()> {
+    let mut constructors = constructors.iter();
+    let mut methods = methods.iter();
+    let mut seen_constructors: FxHashSet<&[Type]> = FxHashSet::default();
+    let mut seen_methods: FxHashSet<(&str, &[Type])> = FxHashSet::default();
+    for member in &class.members {
+        match member {
+            ClassMember::Constructor(constructor) => {
+                let header = constructors.next().expect("each constructor has a header");
+                if !seen_constructors.insert(&header.params) {
+                    return Err(Diagnostic::semantic(
+                        constructor.name_span,
+                        "duplicate constructor signature",
+                    )
+                    .into());
+                }
+            }
+            ClassMember::Method(method) => {
+                let header = methods.next().expect("each method has a header");
+                validate_object_method_rules(header, method.name.span)?;
+                if !seen_methods.insert((&header.name, &header.params)) {
+                    return Err(Diagnostic::semantic(
+                        method.name.span,
+                        format!("duplicate method signature `{}`", header.name),
+                    )
+                    .into());
+                }
+            }
+            ClassMember::Field(_) | ClassMember::StaticInit(_) | ClassMember::InstanceInit(_) => {}
+        }
+    }
+    Ok(())
 }
 
-/// Resolve the simple name of a class.
-fn resolve_class(name: &str, span: Span, classes: &ClassTable<'_>) -> SemaResult<ClassType> {
-    match (classes.find(name), name) {
-        (None, "Object") => Ok(ClassType::Object),
-        (None, "String") => Ok(ClassType::String),
-        (Some(_), "Object" | "String") => Err(Diagnostic::unsupported_semantic(
-            span,
-            format!("source class `{name}` hides `java.lang.{name}`, which is unsupported"),
-        )
-        .into()),
-        (Some(id), _) => Ok(ClassType::Source(id)),
-        (None, _) => match find_implicit_import(classes, name, span)? {
-            Some(id) => Ok(ClassType::Library(id)),
-            None => Err(Diagnostic::semantic(span, format!("cannot find symbol `{name}`")).into()),
-        },
-    }
+/// Resolve a declaration's type together with the bracket pairs after its name.
+fn resolve_declared_type(ty: &TypeSyntax, extra_dims: u32, scope: Scope<'_>) -> SemaResult<Type> {
+    let dims = ty.dims.saturating_add(extra_dims as usize);
+    resolve_type(&ty.base, dims, ty.span, scope)
 }
 
 /// Resolve a base type with `dims` array dimensions. An unsupported base is
 /// reported before the JVMS 25 §4.3.2 limit of 255 dimensions.
-fn resolve_type(
-    base: &TypeBase,
-    dims: usize,
-    span: Span,
-    classes: &ClassTable<'_>,
-) -> SemaResult<Type> {
+fn resolve_type(base: &TypeBase, dims: usize, span: Span, scope: Scope<'_>) -> SemaResult<Type> {
     let element = match base {
         TypeBase::Primitive(ty) => ArrayElement::from(*ty),
-        TypeBase::Named(name) => resolve_class(&name.text, span, classes)?.into(),
+        TypeBase::Named(name) => scope.resolve_class(name, span)?.into(),
     };
     let dims = u8::try_from(dims)
         .map_err(|_| Diagnostic::codegen(span, "array type exceeds JVM 255-dimension limit"))?;
     Ok(NonZeroU8::new(dims).map_or_else(|| element.into(), |dims| Type::array(element, dims)))
 }
 
-#[derive(Clone, Copy)]
-enum ObjectMethodKind {
-    FinalMethod,
-    ToString,
-    HashCode,
-    Equals,
-    Clone,
-    Finalize,
-}
-
-fn match_object_method(method: &MethodDecl, classes: &ClassTable<'_>) -> Option<ObjectMethodKind> {
-    let is_prim = |ty: &TypeSyntax, p: PrimitiveType| {
-        ty.dims == 0 && matches!(ty.base, TypeBase::Primitive(actual) if actual == p)
+/// Check a method that hides or overrides one of `Object` (JLS 25 §8.4.3.3, §8.4.8).
+fn validate_object_method_rules(method: &MethodHeader, span: Span) -> SemaResult<()> {
+    const INT: Type = Type::Primitive(PrimitiveType::Int);
+    const LONG: Type = Type::Primitive(PrimitiveType::Long);
+    let name = method.name.as_str();
+    let error = |message| Err(Diagnostic::semantic(span, message).into());
+    let result = method.return_type;
+    // The parameters as a message writes them, whether the method is `protected` in
+    // `Object`, and whether its result fits. A `final` method has nothing to compare.
+    let overridden = match (name, method.params.as_slice()) {
+        ("getClass" | "notify" | "notifyAll" | "wait", []) | ("wait", [LONG] | [LONG, INT]) => None,
+        ("toString", []) => Some(("", false, result.is_string())),
+        ("hashCode", []) => Some(("", false, result == INT)),
+        ("equals", [parameter]) if parameter.is_object() => {
+            Some(("Object", false, result.is_boolean()))
+        }
+        ("clone", []) => Some(("", true, result.is_reference())),
+        ("finalize", []) => Some(("", true, result.is_void())),
+        _ => return Ok(()),
     };
-    match (method.name.text.as_str(), method.params.as_slice()) {
-        ("toString", []) => Some(ObjectMethodKind::ToString),
-        ("hashCode", []) => Some(ObjectMethodKind::HashCode),
-        ("clone", []) => Some(ObjectMethodKind::Clone),
-        ("finalize", []) => Some(ObjectMethodKind::Finalize),
-        ("getClass", []) | ("notify", []) | ("notifyAll", []) | ("wait", []) => {
-            Some(ObjectMethodKind::FinalMethod)
-        }
-        ("wait", [p0]) if is_prim(&p0.ty, PrimitiveType::Long) => {
-            Some(ObjectMethodKind::FinalMethod)
-        }
-        ("wait", [p0, p1])
-            if is_prim(&p0.ty, PrimitiveType::Long) && is_prim(&p1.ty, PrimitiveType::Int) =>
-        {
-            Some(ObjectMethodKind::FinalMethod)
-        }
-        ("equals", [p0])
-            if classes.find("Object").is_none()
-                && p0.ty.dims == 0
-                && matches!(&p0.ty.base, TypeBase::Named(n) if n.text == "Object") =>
-        {
-            Some(ObjectMethodKind::Equals)
-        }
-        _ => None,
+    if method.is_static {
+        return error(format!(
+            "static method `{name}` cannot hide instance method in java.lang.Object"
+        ));
     }
-}
-
-fn validate_object_method_rules(method: &MethodDecl, classes: &ClassTable<'_>) -> SemaResult<()> {
-    let Some(kind) = match_object_method(method, classes) else {
-        return Ok(());
+    let Some((parameters, is_protected, fits)) = overridden else {
+        return error(format!(
+            "cannot override final method `{name}` in java.lang.Object"
+        ));
     };
-    if method.modifiers.is_static() {
-        return Err(Diagnostic::semantic(
-            method.name.span,
-            format!(
-                "static method `{}` cannot hide instance method in java.lang.Object",
-                method.name.text
-            ),
+    let is_visible = match method.visibility {
+        Visibility::Public => true,
+        Visibility::Protected => is_protected,
+        Visibility::PackagePrivate | Visibility::Private => false,
+    };
+    if !is_visible {
+        return error(format!(
+            "attempting to assign weaker access privileges for `{name}`"
+        ));
+    }
+    if !fits {
+        return error(format!(
+            "return type is not compatible with `java.lang.Object.{name}({parameters})`"
+        ));
+    }
+    if name == "clone" && !result.is_object() {
+        return Err(Diagnostic::unsupported_semantic(
+            span,
+            "`clone` with a return type other than `Object` is unsupported",
         )
         .into());
     }
-
-    let vis = method.modifiers.visibility();
-    match kind {
-        ObjectMethodKind::FinalMethod => Err(Diagnostic::semantic(
-            method.name.span,
-            format!(
-                "cannot override final method `{}` in java.lang.Object",
-                method.name.text
-            ),
-        )
-        .into()),
-        ObjectMethodKind::ToString => {
-            if vis != Visibility::Public {
-                return Err(Diagnostic::semantic(
-                    method.name.span,
-                    "attempting to assign weaker access privileges for `toString`",
-                )
-                .into());
-            }
-            let valid_return = classes.find("String").is_none()
-                && matches!(
-                    &method.return_type,
-                    ReturnTypeSyntax::Type(TypeSyntax {
-                        base: TypeBase::Named(n),
-                        dims: 0,
-                        ..
-                    }) if n.text == "String"
-                );
-            if !valid_return {
-                return Err(Diagnostic::semantic(
-                    method.name.span,
-                    "return type is not compatible with `java.lang.Object.toString()`",
-                )
-                .into());
-            }
-            Ok(())
-        }
-        ObjectMethodKind::HashCode => {
-            if vis != Visibility::Public {
-                return Err(Diagnostic::semantic(
-                    method.name.span,
-                    "attempting to assign weaker access privileges for `hashCode`",
-                )
-                .into());
-            }
-            let valid_return = matches!(
-                &method.return_type,
-                ReturnTypeSyntax::Type(TypeSyntax {
-                    base: TypeBase::Primitive(PrimitiveType::Int),
-                    dims: 0,
-                    ..
-                })
-            );
-            if !valid_return {
-                return Err(Diagnostic::semantic(
-                    method.name.span,
-                    "return type is not compatible with `java.lang.Object.hashCode()`",
-                )
-                .into());
-            }
-            Ok(())
-        }
-        ObjectMethodKind::Equals => {
-            if vis != Visibility::Public {
-                return Err(Diagnostic::semantic(
-                    method.name.span,
-                    "attempting to assign weaker access privileges for `equals`",
-                )
-                .into());
-            }
-            let valid_return = matches!(
-                &method.return_type,
-                ReturnTypeSyntax::Type(TypeSyntax {
-                    base: TypeBase::Primitive(PrimitiveType::Boolean),
-                    dims: 0,
-                    ..
-                })
-            );
-            if !valid_return {
-                return Err(Diagnostic::semantic(
-                    method.name.span,
-                    "return type is not compatible with `java.lang.Object.equals(Object)`",
-                )
-                .into());
-            }
-            Ok(())
-        }
-        ObjectMethodKind::Finalize => {
-            if !matches!(vis, Visibility::Public | Visibility::Protected) {
-                return Err(Diagnostic::semantic(
-                    method.name.span,
-                    "attempting to assign weaker access privileges for `finalize`",
-                )
-                .into());
-            }
-            if !matches!(&method.return_type, ReturnTypeSyntax::Void(_)) {
-                return Err(Diagnostic::semantic(
-                    method.name.span,
-                    "return type is not compatible with `java.lang.Object.finalize()`",
-                )
-                .into());
-            }
-            Ok(())
-        }
-        ObjectMethodKind::Clone => {
-            if !matches!(vis, Visibility::Public | Visibility::Protected) {
-                return Err(Diagnostic::semantic(
-                    method.name.span,
-                    "attempting to assign weaker access privileges for `clone`",
-                )
-                .into());
-            }
-            let invalid_return = matches!(
-                &method.return_type,
-                ReturnTypeSyntax::Void(_)
-                    | ReturnTypeSyntax::Type(TypeSyntax {
-                        base: TypeBase::Primitive(_),
-                        dims: 0,
-                        ..
-                    })
-            );
-            if invalid_return {
-                return Err(Diagnostic::semantic(
-                    method.name.span,
-                    "return type is not compatible with `java.lang.Object.clone()`",
-                )
-                .into());
-            }
-            Ok(())
-        }
-    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -1943,11 +1859,14 @@ enum ConstResolveState {
 fn resolve_constant_values(
     program: &Program,
     classes: &ClassTable<'_>,
+    scopes: &[UnitScope],
     all_members: &[ClassMembers<'_>],
     fields: &mut [FieldInfo],
 ) -> Result<(), LibraryError> {
     struct Resolver<'a> {
         classes: &'a ClassTable<'a>,
+        source_classes: &'a [Class],
+        scopes: &'a [UnitScope],
         all_members: &'a [ClassMembers<'a>],
         exprs: &'a ExprArena,
         fields: &'a [FieldInfo],
@@ -1969,28 +1888,39 @@ fn resolve_constant_values(
             self.answer(comparison) == Some(Support::Valid)
         }
 
-        /// A field selected through a class name of the library. Errors of the source
-        /// are left to the analysis of the initializer.
-        fn library_field(&mut self, class: &str, name: &Name) -> Option<LibraryField> {
-            let field = resolve_class(class, name.span, self.classes).and_then(|owner| {
-                let ClassType::Library(id) = owner else {
-                    return Ok(None);
-                };
-                find_field(
-                    self.classes,
-                    owner,
-                    id,
-                    &name.text,
-                    FieldAccess::Direct,
-                    name.span,
-                )
-                .map(Some)
-            });
-            match field {
-                Ok(field) => field,
+        /// The result, or `None` after an error. Errors of the source are left to the
+        /// analysis of the initializer.
+        fn found<T>(&mut self, result: SemaResult<T>) -> Option<T> {
+            match result {
+                Ok(found) => Some(found),
                 Err(SemaError::Source(_)) => None,
                 Err(SemaError::Library(error)) => self.answer(Err(*error)),
             }
+        }
+
+        /// The class that the dotted name `qualifier` denotes in a field initializer of
+        /// `user`.
+        fn qualifier_class(&mut self, qualifier: ExprId, user: ClassId) -> Option<ClassType> {
+            let root = select_chain_root(self.exprs, qualifier)?;
+            if self.find_field(user, &root.text).is_some() {
+                // The field obscures the class or package.
+                return None;
+            }
+            let scope = Scope {
+                classes: self.classes,
+                unit: &self.scopes[self.source_classes[user.index()].unit],
+            };
+            let (class, part) = self.found(scope.resolve_qualifier(self.exprs, qualifier))?;
+            (part == qualifier).then_some(class)
+        }
+
+        fn library_field(&mut self, owner: ClassType, name: &Name) -> Option<LibraryField> {
+            let ClassType::Library(id) = owner else {
+                return None;
+            };
+            let access = FieldAccess::Direct;
+            let field = find_field(self.classes, owner, id, &name.text, access, name.span);
+            self.found(field)
         }
 
         fn find_field(&self, class: ClassId, name: &str) -> Option<FieldId> {
@@ -2175,16 +2105,9 @@ fn resolve_constant_values(
                     Some((target.ty, fact))
                 }
                 ExprKind::Select { qualifier, name } => {
-                    let ExprKind::Name(cls) = &self.exprs[*qualifier] else {
-                        return None;
-                    };
-                    let user_class = self.fields[user.0].owner;
-                    if self.find_field(user_class, &cls.text).is_some() {
-                        // The field hides the class.
-                        return None;
-                    }
-                    let Some(class) = self.classes.find(&cls.text) else {
-                        let field = self.library_field(&cls.text, name)?;
+                    let owner = self.qualifier_class(*qualifier, self.fields[user.0].owner)?;
+                    let ClassType::Source(class) = owner else {
+                        let field = self.library_field(owner, name)?;
                         let constant = field.constant.filter(|_| field.is_static);
                         return Some((field.ty, constant.map_or(NonConstant, Value)));
                     };
@@ -2307,6 +2230,8 @@ fn resolve_constant_values(
 
     let mut resolver = Resolver {
         classes,
+        source_classes: &program.classes,
+        scopes,
         all_members,
         exprs: &program.exprs,
         fields,
@@ -2648,7 +2573,7 @@ mod tests {
     }
 
     fn source_class() -> ClassType {
-        ClassType::Source(ClassTable::default().declare("C").unwrap())
+        ClassType::Source(ClassTable::default().declare("", "C", false).unwrap())
     }
 
     #[test]
@@ -3394,13 +3319,18 @@ mod tests {
         let (method_two, header_two) = mk_method("m2", m2_first, PrimitiveType::Int, m2_call);
         let headers = vec![header_one, header_two];
         let mut classes = ClassTable::new(standard());
-        let this_class = classes.declare("X").unwrap();
+        let this_class = classes.declare("", "X", false).unwrap();
         let members = [ClassMembers {
             method_headers: headers,
             ..ClassMembers::empty(this_class)
         }];
         let headers = &members[0].method_headers;
+        let unit = super::UnitScope::unnamed();
         let class_ctx = super::ClassContext {
+            scope: super::Scope {
+                classes: &classes,
+                unit: &unit,
+            },
             classes: &classes,
             members: &members[0],
             all_members: &members,

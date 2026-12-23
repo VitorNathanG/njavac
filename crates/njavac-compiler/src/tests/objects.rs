@@ -268,7 +268,7 @@ fn constructor_declarations_and_calls_are_checked() {
             ),
             (
                 "variable-arity parameter is unsupported",
-                &["Negative(int... x) {}"],
+                &["Negative(int... x) {}", "Negative(String... x) {}"],
             ),
             (
                 "member access through `super` is unsupported",
@@ -350,11 +350,8 @@ fn object_creation_selects_a_constructor() {
                 &["void f() { new Negative() {}; }"],
             ),
             (
-                "qualified or parameterized type is unsupported",
-                &[
-                    "void f() { new Negative<>(); }",
-                    "void f() { new java.lang.Object(); }",
-                ],
+                "parameterized type is unsupported",
+                &["void f() { new Negative<>(); }"],
             ),
             (
                 "qualified object creation is unsupported",
@@ -724,10 +721,7 @@ fn overrides_keep_the_result_and_the_access_of_object_methods() {
         &[
             (
                 "attempting to assign weaker access privileges for `toString`",
-                &[
-                    "protected String toString() { return null; }",
-                    "synchronized String toString() { return null; }",
-                ],
+                &["protected String toString() { return null; }"],
             ),
             (
                 "attempting to assign weaker access privileges for `clone`",

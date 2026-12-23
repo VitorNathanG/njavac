@@ -323,10 +323,12 @@ pub(crate) fn reject_library_names<'n>(
     Ok(())
 }
 
-/// Record the classes of `fixture`. The performance report compiles all fixtures
-/// with one command, where two classes cannot have the same name, and where a
-/// class with a name of `java.lang` hides it from every fixture.
-fn claim_class_names<'a>(
+/// Record the classes of `fixture` and the first names of their packages. The
+/// performance report compiles all fixtures with one command, where two classes cannot
+/// have the same name, where the classes of a package see each other, where a class can
+/// obscure a package, and where a class with a name of `java.lang` hides it from every
+/// fixture.
+pub(super) fn claim_class_names<'a>(
     declared: &mut BTreeMap<String, &'a Path>,
     fixture: &'a Path,
     classes: &ClassSet,
@@ -337,10 +339,14 @@ fn claim_class_names<'a>(
                 "class {name} hides java.lang.{name} in other fixtures"
             ));
         }
-        if let Some(other) = declared.get(name) {
-            return Err(format!("{} also declares class {name}", other.display()));
+        let (first, kind) = match name.split_once('.') {
+            Some((package, _)) => (package, "package"),
+            None => (name, "class"),
+        };
+        let owner = declared.entry(first.to_owned()).or_insert(fixture);
+        if *owner != fixture {
+            return Err(format!("{} also declares {kind} {first}", owner.display()));
         }
-        declared.insert(name.to_owned(), fixture);
     }
     Ok(())
 }

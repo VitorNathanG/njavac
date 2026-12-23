@@ -6,7 +6,7 @@ Acceptance by `njavac` alone does not establish support. Known overly broad acce
 
 ## Compilation-Unit Shape and Members
 
-A supported source file declares one or more top-level classes, each `public` or without a modifier, with bare `;` allowed around them (JLS 25 §7.3, §7.6). A class contains zero or more bare `;` empty member declarations (JLS 25 §8.1.6), fields, methods, constructors, and `static { ... }` and `{ ... }` initializer blocks in any textual order:
+A supported source file declares any number of top-level classes, each `public` or without a modifier, with bare `;` allowed around them, after an optional `package` declaration and `import` declarations (JLS 25 §7.3, §7.6; [Packages and Imports](#packages-and-imports)). A class contains zero or more bare `;` empty member declarations (JLS 25 §8.1.6), fields, methods, constructors, and `static { ... }` and `{ ... }` initializer blocks in any textual order:
 
 ```java
 public class Example {
@@ -41,13 +41,13 @@ class Helper {
 }
 ```
 
-- Each class becomes one class file. All files belong to the unnamed package. Classes have no explicit `extends`, `implements`, type parameters, annotations, packages, imports, modules, nested types, or extra class modifiers.
+- Each class becomes one class file. Classes have no explicit `extends`, `implements`, type parameters, annotations, nested types, or extra class modifiers.
 - After stripping any leading `/` or `\` path prefix from `source_file`, the basename must end in `.java`, and a `public` class must have that name without the suffix (JLS 25 §7.6; `NJS0001` on mismatch), so a file has at most one. The basename is emitted in `SourceFile`.
-- Files are compiled together as one program. The scope of a class is every file (JLS 25 §6.3): classes use each other whatever the order of the files and of the text, as described in [Several Classes](#several-classes). Two classes with the same name in one program return `NJS0001` (JLS 25 §7.6), and more than 65,536 classes return `NJS1001`.
+- Files are compiled together as one program. The scope of a class is every file of its package (JLS 25 §6.3): classes use each other whatever the order of the files and of the text, as described in [Several Classes](#several-classes). Two classes with the same name in one package return `NJS0001` (JLS 25 §7.6), and more than 65,536 classes return `NJS1001`.
 - `main` is optional (empty classes and utility classes compile cleanly) and may be overloaded with other supported signatures (`static int main(int x)`, `static void main(Object o)`, or `static void main(int[] a)` alongside `public static void main(String[] args)`).
 - Constructors follow the parameter types and the parameter-slot limit of instance methods.
-- Methods support `public`, `private`, `protected`, package-private, and `final` modifiers (`NJP0001` on duplicate/conflicting/illegal modifiers), `0..N` primitive, `Object`, `String`, source-class, library-class, and array parameters (within the JVMS 25 §4.3.3 255 parameter-slot limit, of which `this` takes one, returning `NJC0001` above it), `void`, primitive, `Object`, `String`, source-class, library-class, and array return types, direct and mutual recursion, and the calls described in [Objects](#objects). A source class named `Object` or `String` hides the one of `java.lang` in every class of the program, and its name returns `NJS1001` in types and in `new`.
-- Intra-class header validation enforces duplicate field names, duplicate parameter names, JLS 25 §8.4.2 duplicate method and constructor signatures, and all eleven `java.lang.Object` static-hiding and instance-override rules (`NJS0001`, except `static equals(Object)` in a program that declares a class `Object`, which returns `NJS1001`; non-`Object` overloads such as `static boolean equals(String)` are accepted). The class may override `toString()`, `equals(Object)`, `hashCode()`, `finalize()`, and `clone()` with an instance method that keeps the inherited return type and at least its access.
+- Methods support `public`, `private`, `protected`, package-private, and `final` modifiers (`NJP0001` on duplicate/conflicting/illegal modifiers), `0..N` primitive, `Object`, `String`, source-class, library-class, and array parameters (within the JVMS 25 §4.3.3 255 parameter-slot limit, of which `this` takes one, returning `NJC0001` above it), `void`, primitive, `Object`, `String`, source-class, library-class, and array return types, direct and mutual recursion, and the calls described in [Objects](#objects). A source class named `Object` or `String` is an ordinary class that hides the one of `java.lang` in its package.
+- Intra-class header validation enforces duplicate field names, duplicate parameter names, JLS 25 §8.4.2 duplicate method and constructor signatures, and all eleven `java.lang.Object` static-hiding and instance-override rules (`NJS0001`; non-`Object` overloads such as `static boolean equals(String)` are accepted). The class may override `toString()`, `equals(Object)`, `hashCode()`, `finalize()`, and `clone()` with an instance method that keeps the inherited return type and at least its access.
 - Overload selection implements JLS 25 §15.12.2 strict invocation (exact match, JLS 25 §5.1.2 primitive widening excluding implicit constant narrowing, and reference subtyping: `null` converts to every reference type, `String`, source classes, and arrays to `Object`, arrays to `Cloneable` and `java.io.Serializable`, and arrays covariantly to arrays, selecting the unique most-specific candidate or returning `NJS0001` on zero matches or ambiguity).
 - Static fields support `public`, `private`, `protected`, package-private, and `final` modifiers across all eight primitive types, `Object`, `String`, source classes, library classes, and arrays, single or multiple declarators, unqualified reads/writes and qualified `ClassName.field` reads/writes (including parenthesized targets per JLS 25 §15.8.5), default zero/`false`/`null` values, and shadowing by locals and parameters (JLS 25 §6.4.1, §6.5.2).
 - `static final` primitive and `String` constant fields whose initializer is a well-typed acyclic JLS 25 §15.29 constant expression emit a JVMS 25 §4.7.2 `ConstantValue` attribute and are never initialized in `<clinit>`. `static final` `Object` and array fields, `null` or nullable-conditional `String` fields, cyclic `static final` fields (including cycles through unevaluated `&&`/`||`/`?:` arms), and other non-constant `static final` fields omit `ConstantValue` and initialize at runtime in `<clinit>`.
@@ -64,21 +64,46 @@ class Helper {
 - A `final` instance field of primitive or `String` type with a constant initializer is a constant expression by its simple name only. `this.K` and `e.K` evaluate the expression before `.`, throw `NullPointerException` if it is `null`, and yield the constant. The field carries a `ConstantValue` attribute and is also stored by each constructor that runs the initializers.
 - `this` is a value and a qualifier in constructors, instance methods, instance field initializers, and instance initializer blocks. In a static context, `this`, an instance field, and an instance method return `NJS0001`.
 - Members can be selected through any expression of the class type. An instance member checks the receiver for `null` after the arguments of a call and after the right-hand side of a simple assignment, and before the right-hand side of a compound assignment. The receiver of a compound assignment, `++`, or `--` is evaluated once. A static member evaluates the expression, discards it, and never checks it for `null`.
-- A name before `.` denotes a variable if one is in scope, and the class otherwise. A `static final` constant is a constant expression as `K` or `ClassName.K`, not through another expression: `byte b = this.K;` returns `NJS0001` for an `int` constant.
-- The methods of `Object` take part in overload resolution. `toString()`, `equals(Object)`, and `hashCode()` can be called on every reference expression, including arrays, except one whose type is a library interface ([Classes of `java.lang`](#classes-of-javalang)).
+- A name before `.` denotes a variable if one is in scope, else a class if one is in scope, and a package otherwise (JLS 25 §6.5.2). A `static final` constant is a constant expression as `K` or `ClassName.K`, not through another expression: `byte b = this.K;` returns `NJS0001` for an `int` constant.
+- The methods of `Object` take part in overload resolution. `toString()`, `equals(Object)`, and `hashCode()` can be called on every reference expression, including arrays, except one whose type is a library interface ([Library Classes](#library-classes)).
 - A source class converts to itself and to `Object`, and `null` converts to it.
 
 ## Several Classes
 
-- A class can create the other classes of the program, call their methods, and read and write their fields. A `private` member or constructor of another class returns `NJS0001`, and does not take part in overload selection (JLS 25 §6.6.1, §15.12.2.1).
+- A class can create the other classes of the program, call their methods, and read and write their fields. A `private` member or constructor of another class, and one that is not `public` of a class in another package, returns `NJS0001`, and does not take part in overload selection (JLS 25 §6.6.1, §15.12.2.1).
 - `clone()` and `finalize()` of `Object` are accessible only through the class that contains the call, unless the other class declares them (JLS 25 §6.6.2).
 - A `final` field of another class cannot be assigned. The rules on forward references and on `this(...)` arguments restrict only members of the class that contains the code.
 - `B.K` is a constant expression if `K` is a constant `static` field of `B`. Its value replaces the field, so reading it does not initialize `B` (JLS 25 §12.4.1, §13.1). The value of `e.K` also replaces the field, but `e` is evaluated, which can initialize `B`, and `e.K` is not a constant expression.
 - Two different source classes do not convert to each other, and comparing them with `==` returns `NJS0001`. The type of a conditional over both is `Object`, and over their arrays an array of `Object`.
 
-## Classes of `java.lang`
+## Packages and Imports
 
-A simple type name that no source class declares denotes the public top-level class or interface of `java.lang` with that name (JLS 25 §7.3). Its class file is read from the JDK 25 given to the command. These library classes can be used wherever this document allows a source class as a type, and any source class hides its namesake. An unknown type name returns `NJS0001`.
+```java
+package shop.orders;
+
+import java.util.*;
+import shop.stock.Item;
+
+public class Order {
+    public final Date created = new Date(0L);
+    Item item = new shop.stock.Item();
+
+    static int year() {
+        return java.time.Year.MIN_VALUE;
+    }
+}
+```
+
+- A file has an optional `package` declaration, then `import T;` and `import p.*;` declarations. It can have no class at all. `import static` and `import module` return `NJP1001`.
+- A simple class name denotes, in this order, a class of the file or one that it imports by name, a class of the package, and an accessible class of `java.lang` or of the packages imported on demand. If two of the last have the class, its use returns `NJS0001` (JLS 25 §6.4.1, §6.5.5.1).
+- An import by name of a class that does not exist or is not accessible, of a second class with one simple name, or of another class than the one the file declares with this name returns `NJS0001`, also if it is not used. So does the import on demand of a package that does not exist (§7.5).
+- A qualified class name such as `java.util.Date` is allowed wherever a class name is, and `a.b.C.K` is a constant expression if `C.K` is. A variable `a`, or a class `a` in scope, obscures the package `a` in expressions, and the class also in types (§6.4.2).
+- A top-level class without `public` can be named in its package only. A value of such a type can be passed, assigned, compared, and printed elsewhere, but selecting one of its members, or `length` or `clone()` of an array of it, returns `NJS0001` (§6.6.1).
+- The packages of the JDK are those that a module exports to every other one, in all modules except `jdk.incubator.vector`. A file cannot declare one of them (§7.4.3). A class and a package with the same full name return `NJS0001`, except in the unnamed package (§7.1; see [Known Issues](KNOWN-ISSUES.md) for clashes with the JDK).
+
+## Library Classes
+
+A library class is a public top-level class or interface of the JDK 25 given to the command, from whose image its class file is read. Those of `java.lang` are in scope without an import (JLS 25 §7.3). Library classes can be used wherever this document allows a source class as a type. An unknown type name returns `NJS0001`.
 
 ```java
 StringBuilder text = new StringBuilder("max ");
@@ -97,8 +122,7 @@ These valid programs return `NJS1001`:
 
 - boxing and unboxing in any place, such as `Object o = 1;`, `int x = Integer.valueOf(1);`, or `System.out.printf("%d", 5)`, and calls that pass separate arguments for a parameter of variable arity;
 - a call for which an accessible candidate has type parameters, or a parameter type with a type variable or a type argument other than `?`; a member whose result or field type mentions a type variable;
-- a member of an interface, such as `length()` or `hashCode()` on a `CharSequence`, and member classes in an expression, such as `Thread.State.NEW`;
-- names in an expression that start with a package, such as `java.lang.Math.PI`;
+- a member of an interface, such as `length()` or `hashCode()` on a `CharSequence`, and member classes in types, imports, and expressions, such as `Thread.State` and `Thread.State.NEW`;
 - preview classes and members;
 - `==`, `!=`, and `?:` over two types of which neither converts to the other, `==` and `!=` if the wider type has type parameters, as with two values of `Class`, `+=` with a target of an interface type, and `switch` over a library type.
 
@@ -111,7 +135,7 @@ Arrays of every primitive type, `Object`, `String`, source classes, and library 
 - Array initializers `{...}` are supported in field and local declarations (including `for` headers) and in `new T[]{...}`, nested to the declared depth and with an optional trailing comma. Each element converts as in an assignment, including constant narrowing into `byte[]`, `short[]`, and `char[]`.
 - `a[i]` is supported as a value and as the target of `=`, compound assignment, and prefix or postfix `++`/`--`. The array and index are evaluated once. The index follows the same type rule as a dimension expression. Plain assignment evaluates the right-hand side before the null and bounds checks (JLS 25 §15.26.1); compound assignment reads the element first (§15.26.2).
 - `.length` is an `int` that is neither assignable (`NJS0001`) nor a constant expression. `.clone()` returns the receiver's own array type.
-- Arrays convert to `Object`, `Cloneable`, and `java.io.Serializable`, and covariantly to other array types (`String[]` to `Object[]`, `int[][]` to `Object[]`). Storing an incompatible element throws `ArrayStoreException` at runtime. `==` and `!=` compare array references when a cast could relate the operand types (JLS 25 §15.21.3); for arrays of library classes, the narrower rule in [Classes of `java.lang`](#classes-of-javalang) applies.
+- Arrays convert to `Object`, `Cloneable`, and `java.io.Serializable`, and covariantly to other array types (`String[]` to `Object[]`, `int[][]` to `Object[]`). Storing an incompatible element throws `ArrayStoreException` at runtime. `==` and `!=` compare array references when a cast could relate the operand types (JLS 25 §15.21.3); for arrays of library classes, the narrower rule in [Library Classes](#library-classes) applies.
 - A reference `?:` whose arms have unrelated array types, none of a library class, takes their least upper bound (`int[]` and `long[]` give `Cloneable & Serializable`, and `int[][]` and `long[][]` give an array of it). `String` and an array give `Serializable`, and `int[][]` and `String[]` give an array of it, whose elements accept `+=` with a `String` operand. A constant condition that selects `null`, as in `(true ? null : a).length`, keeps the array type and throws `NullPointerException` at runtime.
 - An array type above 255 dimensions returns `NJC0001`, including in unreachable code.
 
@@ -156,13 +180,13 @@ Parentheses, primitive casts `(primitiveType) expr` (`boolean` casts only from `
 | Family | Operators | Operand rules |
 | --- | --- | --- |
 | Assignment | `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `\|=`, `^=`, `<<=`, `>>=`, `>>>=` | right-associative; local, field, or array-element target (optionally parenthesized); `+=` supports numeric operands, `String += <non-void>` (type `String`), and `Object += <String>` (type `Object`) |
-| Conditional | `?:` | right-associative; `boolean` condition, matching `boolean`, numeric (JLS 25 §15.25.2), or reference/null (JLS 25 §15.25.3) arms; narrower for [library classes](#classes-of-javalang) |
+| Conditional | `?:` | right-associative; `boolean` condition, matching `boolean`, numeric (JLS 25 §15.25.2), or reference/null (JLS 25 §15.25.3) arms; narrower for [library classes](#library-classes) |
 | Short-circuit OR | `\|\|` | `boolean` only |
 | Short-circuit AND | `&&` | `boolean` only |
 | Bitwise / logical OR | `\|` | both integral or both `boolean` |
 | Bitwise / logical XOR | `^` | both integral or both `boolean` |
 | Bitwise / logical AND | `&` | both integral or both `boolean` |
-| Equality | `==`, `!=` | both numeric, both `boolean`, or reference/null operands that a cast could relate (JLS 25 §15.21.3); narrower for [library classes](#classes-of-javalang) |
+| Equality | `==`, `!=` | both numeric, both `boolean`, or reference/null operands that a cast could relate (JLS 25 §15.21.3); narrower for [library classes](#library-classes) |
 | Relational | `<`, `<=`, `>`, `>=` | numeric only |
 | Shift | `<<`, `>>`, `>>>` | integral only; result follows unary promotion of left operand |
 | Additive | `+`, `-` | numeric operands for `+` and `-`, plus left-associative `String` `+` concatenation when either operand has type `String` and the other is non-`void` (JLS 25 §15.18.1) |
@@ -186,8 +210,8 @@ Space, tab, form feed (`0x0C`), `LF`, `CR`, `CRLF`, optional trailing `SUB` (`0x
 
 ## Deliberate Refusals and Excluded Areas
 
-Deliberate subset refusals use `NJP1001` (unimplemented statement keywords `throw`, `try`, `synchronized`, `assert`; `super.member`, `ClassName.this`, `x.new T()`, anonymous class bodies, nested `class`/`interface`/`enum`/`record`, generic member declarations, qualified or parameterized member types, `throws` clauses, varargs `...`, `new` with a qualified or parameterized type; unnamed local variable declarations `int _ = ...;`; enhanced `for`; `switch` arrow rules `->`, comma-separated `case` constants, `case null` / `case null, default`, and Java 25 `switch` type/record/guarded pattern labels; expression-position `switch (...)`; and `@`; standalone `?`, `:`, `->`, `::`, and `...` return `NJP0001`) and `NJS1001` (`super()` or `this(...)` after another statement, a `clone()` override that returns another reference type than `Object`, `transient`/`volatile`/`synchronized`/`strictfp`/`native` members, types that name a source class `Object` or `String`, `getClass()`, `notify()`, and `notifyAll()`, `default`-only `switch` over a reference other than `String`, mixed primitive/reference or boolean/numeric `?:` arms, and the uses of library classes listed in [Classes of `java.lang`](#classes-of-javalang)). A member access or call on `null` (such as `null.toString()`), the `clone()` and `finalize()` of `Object` on a value of another class (protected access), and calls to `wait` and to the inherited `clone()` and `finalize()`, whose checked exceptions cannot be handled yet, return `NJS0001`; `NJC1001` is currently unused (reserved for unsupported backend shapes). Permanent JVMS hard limits return `NJC0001`, and other out-of-subset inputs fail closed with a deterministic `NJL0001`, `NJP0001`, or `NJS0001`.
+Deliberate subset refusals use `NJP1001` (unimplemented statement keywords `throw`, `try`, `synchronized`, `assert`; `super.member`, `ClassName.this`, `x.new T()`, anonymous class bodies, nested `class`/`interface`/`enum`/`record`, generic member declarations, parameterized member types, `throws` clauses, varargs `...`, `new` with a parameterized type; `import static` and `import module`; unnamed local variable declarations `int _ = ...;`; enhanced `for`; `switch` arrow rules `->`, comma-separated `case` constants, `case null` / `case null, default`, and Java 25 `switch` type/record/guarded pattern labels; expression-position `switch (...)`; and `@`; standalone `?`, `:`, `->`, `::`, and `...` return `NJP0001`) and `NJS1001` (`super()` or `this(...)` after another statement, a `clone()` override that returns another reference type than `Object`, `transient`/`volatile`/`synchronized`/`strictfp`/`native` members, `getClass()`, `notify()`, and `notifyAll()`, `default`-only `switch` over a reference other than `String`, mixed primitive/reference or boolean/numeric `?:` arms, and the uses of library classes listed in [Library Classes](#library-classes)). A member access or call on `null` (such as `null.toString()`), the `clone()` and `finalize()` of `Object` on a value of another class (protected access), and calls to `wait` and to the inherited `clone()` and `finalize()`, whose checked exceptions cannot be handled yet, return `NJS0001`; `NJC1001` is currently unused (reserved for unsupported backend shapes). Permanent JVMS hard limits return `NJC0001`, and other out-of-subset inputs fail closed with a deterministic `NJL0001`, `NJP0001`, or `NJS0001`.
 
-Java 25 language features beyond the surface above are not yet implemented and are planned in [Roadmap](ROADMAP.md): enhanced `for`, `switch` expressions, exceptions, synchronization, assertions, packages, imports, generics, annotation syntax and bytecode metadata, lambdas, records, enums, interfaces, sealed hierarchies, pattern matching, unnamed `_`, modules, and finalized Java 25 JEPs.
+Java 25 language features beyond the surface above are not yet implemented and are planned in [Roadmap](ROADMAP.md): enhanced `for`, `switch` expressions, exceptions, synchronization, assertions, static imports, class paths, generics, annotation syntax and bytecode metadata, lambdas, records, enums, interfaces, sealed hierarchies, pattern matching, unnamed `_`, modules, and finalized Java 25 JEPs.
 
 Permanently excluded from scope: JSR 269 annotation processing (`javax.annotation.processing`, `-processor`) and `--enable-preview` preview features.

@@ -1,5 +1,6 @@
 mod boundaries;
 mod bytecode;
+mod class_paths;
 mod class_sets;
 mod library_names;
 mod observer;

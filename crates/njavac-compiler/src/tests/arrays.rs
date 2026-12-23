@@ -115,9 +115,6 @@ fn array_syntax_negatives() {
     }
 
     for body in [
-        "Object x = new java.lang.String[1];",
-        "Object x = new var.Inner[1];",
-        "Object x = new var.Inner();",
         "Object x = new List<?>[1];",
         "int[] _ = {1, 2};",
         "switch (o) { case int[] e: break; }",
@@ -381,10 +378,6 @@ fn array_definite_assignment_and_forward_reference_negatives() {
 fn array_unsupported_semantics() {
     for (file, source) in [
         (
-            "String.java",
-            "public class String { static String[] a; }".to_string(),
-        ),
-        (
             "Negative.java",
             member("static int[] a; static final int N = true ? 1 : a;"),
         ),
@@ -408,7 +401,6 @@ fn array_unsupported_semantics() {
             with_locals("switch (a) { default: break; }"),
         ),
         ("Negative.java", with_locals("Object[] x = {1, \"x\"};")),
-        ("Negative.java", with_locals("Foo.out.println(a[0]);")),
     ] {
         let err = compile(&source, file).expect_err(&source);
         assert_eq!(
@@ -478,12 +470,16 @@ fn array_dimension_and_descriptor_limits() {
             wrap_main(&format!("Object o = true ? null : new int{deep}{{}};")),
             DiagnosticCode::CodegenError,
         ),
-        // Whole-class header checks run before member types resolve.
+        // Duplicate names are found before member types resolve, equal signatures after.
+        (
+            member(&format!("static int{deep} x; int x;")),
+            DiagnosticCode::SemanticError,
+        ),
         (
             member(&format!(
                 "static void f(int{deep} a) {{}} static void f(int a{deep}) {{}}"
             )),
-            DiagnosticCode::SemanticError,
+            DiagnosticCode::CodegenError,
         ),
         (
             member(&format!("static int{deep} x; int y;")),
@@ -524,11 +520,11 @@ fn array_dimension_and_descriptor_limits() {
     ] {
         assert_code(&member(&source), DiagnosticCode::CodegenError);
     }
-    // Duplicate signatures are reported before the parameter-slot limit.
+    // The limit on parameter slots is reported before equal signatures.
     let oversized = format!("static void f({}) {{}}", parameters("int", 256));
     assert_code(
         &member(&format!("{oversized} {oversized}")),
-        DiagnosticCode::SemanticError,
+        DiagnosticCode::CodegenError,
     );
     // The same shape with a shorter element descriptor stays below 65,535 bytes.
     assert_compiles(&member(&format!(

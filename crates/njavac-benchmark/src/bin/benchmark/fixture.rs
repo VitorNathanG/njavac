@@ -3,14 +3,14 @@ use std::path::{Path, PathBuf};
 
 use njavac::SourceUnit;
 
-/// One program: a source file, or all source files of one directory. A directory
+/// One program: a source file, or all source files below one directory. A directory
 /// is a fixture if it directly contains a source file with its own name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Fixture {
     pub path: PathBuf,
-    /// The class that declares `main`.
+    /// The class that declares `main`, in the unnamed package.
     pub name: String,
-    /// The source files in the order of their names.
+    /// The source files in the order of their paths.
     pub files: Vec<PathBuf>,
 }
 
@@ -28,16 +28,18 @@ impl Fixture {
         if !path.is_file() || !is_java(path) {
             return Err(format!("no such fixture: {}", path.display()));
         }
-        let parent = match path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent,
-            _ => Path::new("."),
-        };
-        if directory_name(parent, &read_directory(parent)?)?.is_some() {
-            return Err(format!(
-                "{} belongs to the directory fixture {}",
-                path.display(),
-                parent.display()
-            ));
+        for directory in path.ancestors().skip(1) {
+            let directory = match directory {
+                empty if empty.as_os_str().is_empty() => Path::new("."),
+                directory => directory,
+            };
+            if directory_name(directory, &read_directory(directory)?)?.is_some() {
+                return Err(format!(
+                    "{} belongs to the directory fixture {}",
+                    path.display(),
+                    directory.display()
+                ));
+            }
         }
         Self::file(path)
     }
@@ -58,17 +60,13 @@ impl Fixture {
         let Some(name) = directory_name(path, entries)? else {
             return Ok(None);
         };
-        if let Some(nested) = entries.directories.first() {
-            return Err(format!(
-                "directory fixture {} contains the directory {}",
-                path.display(),
-                nested.display()
-            ));
-        }
+        let mut files = Vec::new();
+        collect_sources(entries, &mut files)?;
+        files.sort();
         Ok(Some(Self {
             path: path.to_path_buf(),
             name,
-            files: entries.sources.clone(),
+            files,
         }))
     }
 }
@@ -92,6 +90,14 @@ fn collect(directory: &Path, fixtures: &mut Vec<Fixture>) -> Result<(), String> 
     }
     for path in &entries.sources {
         fixtures.push(Fixture::file(path)?);
+    }
+    Ok(())
+}
+
+fn collect_sources(entries: &Entries, files: &mut Vec<PathBuf>) -> Result<(), String> {
+    files.extend_from_slice(&entries.sources);
+    for directory in &entries.directories {
+        collect_sources(&read_directory(directory)?, files)?;
     }
     Ok(())
 }

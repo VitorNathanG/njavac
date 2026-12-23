@@ -832,7 +832,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     /// The name of the analyzed class, as if it occurred at `span`.
     fn class_name_at(&self, span: Span) -> Name {
         Name {
-            text: self.class.class_name().to_owned(),
+            text: self.class.classes.source_name(self.class.this_class()),
             span,
         }
     }
@@ -1404,7 +1404,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
 
     fn validate_local_decl(&mut self, decl: &LocalDecl, exprs: &ExprArena) -> SemaResult<()> {
         for item in &decl.declarators {
-            let target = resolve_declared_type(&decl.ty, item.extra_dims, self.class.classes)?;
+            let target = resolve_declared_type(&decl.ty, item.extra_dims, self.class.scope)?;
             let finality = match (decl.is_final, item.init.is_some()) {
                 (true, true) => Finality::NonBlankFinal,
                 (true, false) => Finality::BlankFinal,
@@ -2448,11 +2448,13 @@ fn is_unsupported_selector(ty: Type, groups: &[SwitchGroup], exprs: &ExprArena) 
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU8;
+    use std::sync::LazyLock;
 
     use super::{ActiveIndex, LocalBitSet, MethodAnalyzer};
     use crate::ast::{
         ArrayElement, ArrayInitArena, ClassTable, ClassType, Name, PrimitiveType, Type,
     };
+    use crate::sema::scope::{Scope, UnitScope};
     use crate::sema::{ClassContext, ClassMembers, ExprFacts, Finality, FrameLocal};
     use crate::span::Span;
 
@@ -2465,7 +2467,12 @@ mod tests {
         members: &'a [ClassMembers<'a>],
         array_inits: &'a ArrayInitArena,
     ) -> ClassContext<'a> {
+        static UNIT: LazyLock<UnitScope> = LazyLock::new(UnitScope::unnamed);
         ClassContext {
+            scope: Scope {
+                classes,
+                unit: &UNIT,
+            },
             classes,
             members: &members[0],
             all_members: members,
@@ -2583,7 +2590,9 @@ mod tests {
     fn exit_scope_invalidates_cached_frame_locals_only_when_assigned_locals_leave() {
         let array_inits = ArrayInitArena::default();
         let mut classes = ClassTable::default();
-        let members = [ClassMembers::empty(classes.declare("Test").unwrap())];
+        let members = [ClassMembers::empty(
+            classes.declare("", "Test", false).unwrap(),
+        )];
         let ctx = empty_class_ctx(&classes, &members, &array_inits);
         let mut expr_facts = ExprFacts::new(0, 0);
         let mut analyzer = MethodAnalyzer::new_method(&ctx, Type::Void, false, &mut expr_facts);
@@ -2694,7 +2703,9 @@ mod tests {
     fn sequential_sibling_scopes_keep_local_bitsets_bounded_to_active_depth() {
         let array_inits = ArrayInitArena::default();
         let mut classes = ClassTable::default();
-        let members = [ClassMembers::empty(classes.declare("Test").unwrap())];
+        let members = [ClassMembers::empty(
+            classes.declare("", "Test", false).unwrap(),
+        )];
         let ctx = empty_class_ctx(&classes, &members, &array_inits);
         let mut expr_facts = ExprFacts::new(0, 0);
         let mut analyzer = MethodAnalyzer::new_method(&ctx, Type::Void, false, &mut expr_facts);

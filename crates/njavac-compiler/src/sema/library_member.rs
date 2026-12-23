@@ -15,29 +15,6 @@ use crate::library::{
 };
 use crate::span::Span;
 
-/// The class of `java.lang` with the simple name `name` (JLS 25 §7.3).
-pub(super) fn find_implicit_import(
-    classes: &ClassTable<'_>,
-    name: &str,
-    span: Span,
-) -> SemaResult<Option<LibraryClassId>> {
-    let Some(class) = classes.library().find(&format!("java/lang/{name}"))? else {
-        return Ok(None);
-    };
-    let record = classes.library().record(class);
-    if !record.is_public_top_level() {
-        return Ok(None);
-    }
-    if record.preview {
-        return Err(Diagnostic::unsupported_semantic(
-            span,
-            format!("`{name}` is a preview class, which is unsupported"),
-        )
-        .into());
-    }
-    Ok(Some(class))
-}
-
 /// The first difference between the methods of `Object` that this compiler knows and
 /// those that the library declares.
 pub fn object_difference(library: &Library) -> Result<Option<String>, LibraryError> {
@@ -193,7 +170,8 @@ pub(super) fn find_field(
     })
 }
 
-fn names_member_class(types: &[Supertype], name: &str) -> bool {
+/// Whether one of `types` declares the member class `name`.
+pub(super) fn names_member_class(types: &[Supertype], name: &str) -> bool {
     types.iter().any(|ty| {
         ty.record.inner_classes.iter().any(|it| {
             it.outer.as_ref() == Some(&ty.record.name) && it.name.as_deref() == Some(name)

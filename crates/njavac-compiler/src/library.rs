@@ -9,7 +9,7 @@ mod used;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use image::Image;
 
@@ -27,7 +27,8 @@ pub(crate) const JAVA_LANG_STRING: &str = "java/lang/String";
 /// The interfaces of arrays (JLS 25 §4.10.3).
 pub(crate) const CLONEABLE: &str = "java/lang/Cloneable";
 pub(crate) const SERIALIZABLE: &str = "java/io/Serializable";
-const MODULE: &str = "java.base";
+/// The module that declares `java.lang`.
+const BASE_MODULE: &str = "java.base";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -52,16 +53,42 @@ impl fmt::Display for LibraryError {
     }
 }
 
-/// The classes of the module `java.base` of a JDK 25. Compilations, also in
-/// different threads, can share one value, which keeps the classes it has decoded.
+/// The classes of a JDK 25. Compilations, also in different threads, can share one
+/// value, which keeps what it has decoded.
 #[derive(Debug)]
 pub struct Library {
     source: Source,
     opened: OnceLock<Result<Opened, String>>,
-    classes: Mutex<HashMap<String, Lookup>>,
+    classes: Known<Option<Arc<ClassFileRecord>>>,
 }
 
-type Lookup = Result<Option<Arc<ClassFileRecord>>, String>;
+type Lookup<T> = Result<T, String>;
+
+/// The answers that were already found, by name.
+#[derive(Debug)]
+struct Known<T>(Mutex<HashMap<String, Lookup<T>>>);
+
+impl<T> Default for Known<T> {
+    fn default() -> Self {
+        Self(Mutex::default())
+    }
+}
+
+impl<T: Clone> Known<T> {
+    /// The answer for `name`, which `find` gives the first time. Threads that ask for
+    /// one name at the same time get equal answers.
+    fn get(&self, name: &str, find: impl FnOnce() -> Lookup<T>) -> Lookup<T> {
+        let known = self.lock().get(name).cloned();
+        known.unwrap_or_else(|| {
+            let found = find();
+            self.lock().entry(name.to_owned()).or_insert(found).clone()
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Lookup<T>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
 
 #[derive(Debug)]
 enum Source {
@@ -72,7 +99,61 @@ enum Source {
 #[derive(Debug)]
 struct Opened {
     image: Image,
-    exports: Vec<String>,
+    modules: Known<Arc<Module>>,
+    /// The module that has classes in each package.
+    packages: Known<Option<Arc<Module>>>,
+}
+
+#[derive(Debug)]
+struct Module {
+    name: String,
+    /// The packages that code outside any module can use.
+    visible: Vec<String>,
+}
+
+impl Opened {
+    fn module(&self, name: &str) -> Lookup<Arc<Module>> {
+        self.modules.get(name, || {
+            let descriptor = self
+                .image
+                .class_file(name, "", "module-info")?
+                .ok_or_else(|| format!("the image has no module {name}"))?;
+            let visible = class_file::read_visible_packages(&descriptor, name)
+                .map_err(|reason| format!("module {name}: {reason}"))?;
+            Ok(Arc::new(Module {
+                name: name.to_owned(),
+                visible,
+            }))
+        })
+    }
+
+    /// The module with classes in `package`, whose name has slashes.
+    fn module_of(&self, package: &str) -> Lookup<Option<Arc<Module>>> {
+        self.packages.get(package, || {
+            let module = self
+                .image
+                .module_of(&package.replace('/', "."))
+                .map_err(|reason| format!("package {package}: {reason}"))?;
+            module.map(|module| self.module(&module)).transpose()
+        })
+    }
+
+    fn read(&self, name: &str) -> Lookup<Option<Arc<ClassFileRecord>>> {
+        let Some((package, base)) = name.rsplit_once('/') else {
+            return Ok(None);
+        };
+        let Some(module) = self.module_of(package)? else {
+            return Ok(None);
+        };
+        let Some(bytes) = self.image.class_file(&module.name, package, base)? else {
+            return Ok(None);
+        };
+        let class = class_file::read_class(&bytes)?;
+        if class.name != name {
+            return Err(format!("the class file declares {}", class.name));
+        }
+        Ok(Some(Arc::new(class)))
+    }
 }
 
 impl Library {
@@ -90,7 +171,7 @@ impl Library {
         Self {
             source,
             opened: OnceLock::new(),
-            classes: Mutex::default(),
+            classes: Known::default(),
         }
     }
 
@@ -112,17 +193,21 @@ impl Library {
         LibraryError { path, reason }
     }
 
-    /// The class with the binary name `name`, with slashes, or `None` if the module
+    /// The class with the binary name `name`, with slashes, or `None` if the library
     /// has no such class.
     pub(crate) fn find(&self, name: &str) -> Result<Option<Arc<ClassFileRecord>>, LibraryError> {
         let opened = self.opened()?;
-        let known = self.lock().get(name).cloned();
-        // Threads that decode one class at the same time get equal records.
-        let found = known.unwrap_or_else(|| {
-            let found = read(&opened.image, name);
-            self.lock().entry(name.to_owned()).or_insert(found).clone()
-        });
-        found.map_err(|reason| self.error(format!("{name}: {reason}")))
+        self.classes
+            .get(name, || opened.read(name))
+            .map_err(|reason| self.error(format!("{name}: {reason}")))
+    }
+
+    /// Whether code outside any module can use the classes of `package`, whose name has
+    /// slashes (JLS 25 §7.4.3).
+    pub(crate) fn is_visible_package(&self, package: &str) -> Result<bool, LibraryError> {
+        let module = self.opened()?.module_of(package);
+        let module = module.map_err(|reason| self.error(reason))?;
+        Ok(module.is_some_and(|module| module.visible.iter().any(|it| it == package)))
     }
 
     /// Whether `java.lang` has a public top-level class with the simple name `name`
@@ -158,9 +243,9 @@ impl Library {
         self.error(format!("{name}: the class is missing"))
     }
 
-    /// Whether code in another module and package can use `class`: a `public`
-    /// top-level class of a package exported to every module, or a `public` member
-    /// class of an accessible class (JLS 25 §6.6.1).
+    /// Whether code outside any module can use `class`: a `public` top-level class of a
+    /// visible package, or a `public` member class of an accessible class (JLS 25
+    /// §6.6.1).
     pub(crate) fn is_accessible(&self, class: &str) -> Result<bool, LibraryError> {
         let mut record = self.require(class)?;
         let mut inner = vec![record.name.clone()];
@@ -178,37 +263,16 @@ impl Library {
             inner.push(outer.to_owned());
             record = self.require(outer)?;
         }
-        Ok(record.flags & ACC_PUBLIC != 0
-            && self
-                .opened()?
-                .exports
-                .iter()
-                .any(|it| it == record.package()))
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Lookup>> {
-        self.classes.lock().unwrap_or_else(PoisonError::into_inner)
+        Ok(record.flags & ACC_PUBLIC != 0 && self.is_visible_package(record.package())?)
     }
 }
 
 fn open(path: &Path) -> Result<Opened, String> {
-    let image = Image::open(path)?;
-    let module = image
-        .class_file(MODULE, "", "module-info")?
-        .ok_or_else(|| format!("the image has no module {MODULE}"))?;
-    let exports =
-        class_file::read_exports(&module, MODULE).map_err(|it| format!("module-info: {it}"))?;
-    Ok(Opened { image, exports })
-}
-
-fn read(image: &Image, name: &str) -> Lookup {
-    let (package, base) = name.rsplit_once('/').unwrap_or(("", name));
-    let Some(bytes) = image.class_file(MODULE, package, base)? else {
-        return Ok(None);
+    let opened = Opened {
+        image: Image::open(path)?,
+        modules: Known::default(),
+        packages: Known::default(),
     };
-    let class = class_file::read_class(&bytes)?;
-    if class.name != name {
-        return Err(format!("the class file declares {}", class.name));
-    }
-    Ok(Some(Arc::new(class)))
+    opened.module(BASE_MODULE)?;
+    Ok(opened)
 }

@@ -1,13 +1,13 @@
 use std::sync::LazyLock;
 
-use super::{decode_full_class, source_error};
+use super::{DecodedFullClass, decode_full_class, source_error};
 use crate::classfile::DecodedEntry;
 use crate::codegen::decode_instructions_with_pc;
 use crate::diagnostic::DiagnosticCode::{self, SemanticError, UnsupportedSemantic};
 use crate::library::Library;
 use crate::test_library::{
-    ABSTRACT, ClassSpec, FINAL, INTERFACE, NATIVE, PRIVATE, PROTECTED, PUBLIC, Resource, STATIC,
-    SYNTHETIC, Tables, VARARGS, Value, library_of, library_of_image, resources, standard_classes,
+    ABSTRACT, ClassSpec, FINAL, INTERFACE, NATIVE, PRIVATE, PROTECTED, PUBLIC, STATIC, SYNTHETIC,
+    VARARGS, Value, library_of, library_of_file, standard_classes,
 };
 
 /// The standard classes and some with the members that single rules need.
@@ -194,7 +194,11 @@ fn compile(source: &str) -> Result<Vec<u8>, crate::diagnostic::Diagnostic> {
 fn references(members: &str) -> Vec<String> {
     let source = format!("class C {{ {members} }}");
     let bytes = compile(&source).unwrap_or_else(|error| panic!("{members}: {}", error.message));
-    let class = decode_full_class(&bytes);
+    references_of(&decode_full_class(&bytes))
+}
+
+/// The members that the method `f` of `class` refers to.
+pub(super) fn references_of(class: &DecodedFullClass) -> Vec<String> {
     let method = class.methods.iter().find(|it| it.name == "f").unwrap();
     let mut found = Vec::new();
     for (pc, _) in decode_instructions_with_pc(&method.code).unwrap() {
@@ -484,12 +488,12 @@ fn names_follow_scopes_and_imports() {
         ),
         (SemanticError, "cannot find symbol `math`", &["¦math a;"]),
         (
-            UnsupportedSemantic,
-            "the qualified name that starts with `java` is unsupported",
+            SemanticError,
+            "cannot find symbol `java.x`",
             &[
-                "int f() { return ¦java.lang.Math.max(1, 2); }",
                 "int f() { return ¦java.x.y; }",
                 "void f() { ¦java.x.y = 1; }",
+                "void f() { ¦java.x.y(); }",
             ],
         ),
         (
@@ -830,12 +834,10 @@ fn nested_classes_in_the_constant_pool_are_listed() {
     ]);
     let library = library_of(&classes);
     let listed = |members: &str| -> Vec<(String, Option<String>, Option<String>, u16)> {
-        let source = format!("class C {{ {members} }}");
+        let source = format!("package p; class C {{ {members} }}");
         let mut classes = crate::compile(&source, "C.java", &library).unwrap();
-        let mut files = resources(&[]);
-        files.push(Resource::new("C", classes.pop().unwrap().bytes));
-        let compiled = library_of_image(&Tables::new(&files).encode());
-        let class = compiled.find("C").unwrap().unwrap();
+        let compiled = library_of_file("p/C", classes.pop().unwrap().bytes);
+        let class = compiled.find("p/C").unwrap().unwrap();
         let entries = class.inner_classes.iter();
         entries
             .map(|it| {

@@ -1,0 +1,382 @@
+//! What the class names of a source unit refer to.
+
+use super::library_member::names_member_class;
+use crate::ast::{
+    Class, ClassId, ClassTable, ClassType, ExprArena, ExprId, ExprKind, Import, Name,
+    QualifiedName, Unit, join_package,
+};
+use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
+use crate::fxhash::FxHashMap;
+use crate::span::Span;
+
+const JAVA_LANG: &str = "java/lang";
+
+/// The package of a unit and its imports. Packages have slashes.
+#[derive(Debug)]
+pub(super) struct UnitScope {
+    /// Empty for the unnamed package.
+    package: String,
+    single: FxHashMap<String, ClassType>,
+    /// The packages whose classes are imported on demand.
+    on_demand: Vec<String>,
+}
+
+/// The classes of a program as the names of one unit denote them.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Scope<'a> {
+    pub(super) classes: &'a ClassTable<'a>,
+    pub(super) unit: &'a UnitScope,
+}
+
+/// The class with a given name in a given package.
+#[derive(Clone, Copy)]
+enum PackageMember {
+    Missing,
+    /// Not `public`, and in another package.
+    Inaccessible,
+    Preview,
+    Class(ClassType),
+}
+
+/// The name of the package that `segments` form, with slashes.
+pub(super) fn package_name<'n>(segments: impl Iterator<Item = &'n Name>) -> String {
+    segments.fold(String::new(), |package, segment| {
+        join_package(&package, &segment.text)
+    })
+}
+
+fn dotted(segments: &[&Name]) -> String {
+    let texts: Vec<_> = segments.iter().map(|segment| &*segment.text).collect();
+    texts.join(".")
+}
+
+fn missing(span: Span, name: &str) -> Diagnostic {
+    Diagnostic::semantic(span, format!("cannot find symbol `{name}`"))
+}
+
+impl UnitScope {
+    /// A unit without a package and imports.
+    pub(super) fn unnamed() -> Self {
+        Self {
+            package: String::new(),
+            single: FxHashMap::default(),
+            on_demand: vec![JAVA_LANG.to_owned()],
+        }
+    }
+
+    /// Check the package and the imports of `unit` (JLS 25 §7.4.3, §7.5).
+    pub(super) fn new(
+        unit: &Unit,
+        program_classes: &[Class],
+        classes: &ClassTable<'_>,
+    ) -> SemaResult<Self> {
+        let mut scope = Self::unnamed();
+        if let Some(package) = &unit.package {
+            scope.package = package_name(package.segments());
+            if classes
+                .library()
+                .library()
+                .is_visible_package(&scope.package)?
+            {
+                return Err(Diagnostic::semantic(
+                    package.span(),
+                    format!(
+                        "package `{}` is already a package of the JDK",
+                        scope.package.replace('/', ".")
+                    ),
+                )
+                .into());
+            }
+        }
+        let own_classes = &program_classes[unit.classes.clone()];
+        for import in &unit.imports {
+            let segments: Vec<&Name> = import.name.segments().collect();
+            if import.is_on_demand {
+                scope.import_on_demand(import, &segments, classes)?;
+            } else {
+                scope.import_single(import, &segments, own_classes, classes)?;
+            }
+        }
+        Ok(scope)
+    }
+
+    fn import_single(
+        &mut self,
+        import: &Import,
+        segments: &[&Name],
+        own_classes: &[Class],
+        classes: &ClassTable<'_>,
+    ) -> SemaResult<()> {
+        let scope = Scope {
+            classes,
+            unit: self,
+        };
+        let class = match scope.find_by_package(segments)? {
+            Some((class, len)) if len == segments.len() => class,
+            Some((class, len)) => return Err(scope.member_class(class, segments[len], true)?),
+            None => {
+                let package = package_name(import.name.qualifier.iter());
+                return Err(if scope.is_package(&package)? {
+                    missing(import.name.name.span, &dotted(segments))
+                } else {
+                    missing_package(import, &package)
+                }
+                .into());
+            }
+        };
+        let name = &import.name.name;
+        let is_declared = own_classes.iter().any(|class| class.name == name.text);
+        if is_declared && classes.find_in(&self.package, &name.text) != class.as_source() {
+            return Err(Diagnostic::semantic(
+                name.span,
+                format!("this file declares another class `{}`", name.text),
+            )
+            .into());
+        }
+        let known = self.single.insert(name.text.clone(), class);
+        if known.is_some_and(|known| known != class) {
+            return Err(Diagnostic::semantic(
+                name.span,
+                format!("this file imports another class `{}`", name.text),
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    fn import_on_demand(
+        &mut self,
+        import: &Import,
+        segments: &[&Name],
+        classes: &ClassTable<'_>,
+    ) -> SemaResult<()> {
+        let scope = Scope {
+            classes,
+            unit: self,
+        };
+        let package = package_name(segments.iter().copied());
+        if scope.is_package(&package)? {
+            if !self.on_demand.contains(&package) {
+                self.on_demand.push(package);
+            }
+            return Ok(());
+        }
+        match scope.find_by_package(segments)? {
+            // A source class has no member classes to import.
+            Some((ClassType::Source(_), len)) if len == segments.len() => Ok(()),
+            Some((_, len)) if len == segments.len() => Err(Diagnostic::unsupported_semantic(
+                import.name.span(),
+                format!(
+                    "the import of the member classes of `{}` is unsupported",
+                    dotted(segments)
+                ),
+            )
+            .into()),
+            Some((class, len)) => Err(scope.member_class(class, segments[len], true)?),
+            None => Err(missing_package(import, &package).into()),
+        }
+    }
+}
+
+fn missing_package(import: &Import, package: &str) -> Diagnostic {
+    Diagnostic::semantic(
+        import.name.span(),
+        format!("package `{}` does not exist", package.replace('/', ".")),
+    )
+}
+
+impl Scope<'_> {
+    /// A class that the unit declares.
+    pub(super) fn own_class(self, name: &str) -> ClassId {
+        let class = self.classes.find_in(&self.unit.package, name);
+        class.expect("the class is declared")
+    }
+
+    /// Whether an import can name `package`.
+    fn is_package(self, package: &str) -> SemaResult<bool> {
+        Ok(self.classes.is_source_package(package)
+            || self
+                .classes
+                .library()
+                .library()
+                .is_visible_package(package)?)
+    }
+
+    /// The class `name` of `package`, which is a source package or a visible one.
+    fn class_of(self, package: &str, name: &str) -> SemaResult<PackageMember> {
+        if let Some(class) = self.classes.find_in(package, name) {
+            let is_accessible = self.classes.is_public(class) || package == self.unit.package;
+            return Ok(if is_accessible {
+                PackageMember::Class(ClassType::Source(class))
+            } else {
+                PackageMember::Inaccessible
+            });
+        }
+        if self.classes.is_source_package(package) {
+            return Ok(PackageMember::Missing);
+        }
+        match (package, name) {
+            (JAVA_LANG, "Object") => return Ok(PackageMember::Class(ClassType::Object)),
+            (JAVA_LANG, "String") => return Ok(PackageMember::Class(ClassType::String)),
+            _ => {}
+        }
+        let library = self.classes.library();
+        let Some(class) = library.find(&join_package(package, name))? else {
+            return Ok(PackageMember::Missing);
+        };
+        let record = library.record(class);
+        Ok(if record.own_inner_class().is_some() {
+            PackageMember::Missing
+        } else if !record.is_public_top_level() {
+            PackageMember::Inaccessible
+        } else if record.preview {
+            PackageMember::Preview
+        } else {
+            PackageMember::Class(ClassType::Library(class))
+        })
+    }
+
+    /// The class in scope with the simple name `name` (JLS 25 §6.4.1).
+    fn find_simple(self, name: &str, span: Span) -> SemaResult<Option<ClassType>> {
+        if let Some(&class) = self.unit.single.get(name) {
+            return Ok(Some(class));
+        }
+        if let Some(class) = self.classes.find_in(&self.unit.package, name) {
+            return Ok(Some(ClassType::Source(class)));
+        }
+        let mut found = PackageMember::Missing;
+        for package in &self.unit.on_demand {
+            match self.class_of(package, name)? {
+                PackageMember::Missing | PackageMember::Inaccessible => {}
+                class if matches!(found, PackageMember::Missing) => found = class,
+                _ => {
+                    return Err(Diagnostic::semantic(
+                        span,
+                        format!("reference to `{name}` is ambiguous"),
+                    )
+                    .into());
+                }
+            }
+        }
+        match found {
+            PackageMember::Missing | PackageMember::Inaccessible => Ok(None),
+            PackageMember::Preview => Err(preview(span, name).into()),
+            PackageMember::Class(class) => Ok(Some(class)),
+        }
+    }
+
+    /// The class that the shortest possible part of `segments` names, whose first
+    /// segment is a package, and the length of that part (JLS 25 §6.5.2, §6.5.4.2).
+    fn find_by_package(self, segments: &[&Name]) -> SemaResult<Option<(ClassType, usize)>> {
+        let (first, rest) = segments.split_first().expect("a name has an identifier");
+        let mut package = first.text.clone();
+        for (index, segment) in rest.iter().enumerate() {
+            let len = index + 2;
+            let found = if self.is_package(&package)? {
+                self.class_of(&package, &segment.text)?
+            } else {
+                PackageMember::Missing
+            };
+            match found {
+                PackageMember::Missing => package = join_package(&package, &segment.text),
+                PackageMember::Inaccessible => {
+                    return Err(Diagnostic::semantic(
+                        segment.span,
+                        format!(
+                            "class `{}` is not public in its package",
+                            dotted(&segments[..len])
+                        ),
+                    )
+                    .into());
+                }
+                PackageMember::Preview => {
+                    return Err(preview(segment.span, &dotted(&segments[..len])).into());
+                }
+                PackageMember::Class(class) => return Ok(Some((class, len))),
+            }
+        }
+        Ok(None)
+    }
+
+    /// The error for `name` as a member class of `class`. An import needs the class
+    /// that declares it, and other names can use a subclass.
+    fn member_class(self, class: ClassType, name: &Name, is_import: bool) -> SemaResult<SemaError> {
+        let library = self.classes.library();
+        let exists = match class {
+            ClassType::Library(id) => {
+                let types = library.supertypes(id)?;
+                let types = if is_import { &types[..1] } else { types };
+                names_member_class(types, &name.text)
+            }
+            _ => false,
+        };
+        Ok(if exists {
+            Diagnostic::unsupported_semantic(
+                name.span,
+                format!("member class `{}` is unsupported", name.text),
+            )
+        } else {
+            missing(name.span, &name.text)
+        }
+        .into())
+    }
+
+    /// Resolve the name of a class where only a type can occur. The span is that of the
+    /// whole type.
+    pub(super) fn resolve_class(self, name: &QualifiedName, span: Span) -> SemaResult<ClassType> {
+        let first = name.qualifier.first().unwrap_or(&name.name);
+        let simple = self.find_simple(&first.text, first.span)?;
+        if name.qualifier.is_empty() {
+            return simple.ok_or_else(|| missing(span, &first.text).into());
+        }
+        let segments: Vec<&Name> = name.segments().collect();
+        let found = match simple {
+            Some(class) => Some((class, 1)),
+            None => self.find_by_package(&segments)?,
+        };
+        match found {
+            Some((class, len)) if len == segments.len() => Ok(class),
+            Some((class, len)) => Err(self.member_class(class, segments[len], false)?),
+            None => Err(missing(span, &dotted(&segments)).into()),
+        }
+    }
+
+    /// The class that a part of the dotted name `chain` names, whose first identifier
+    /// is no variable, and the expression that is this part (JLS 25 §6.5.2).
+    pub(super) fn resolve_qualifier(
+        self,
+        exprs: &ExprArena,
+        chain: ExprId,
+    ) -> SemaResult<(ClassType, ExprId)> {
+        let mut root = chain;
+        while let ExprKind::Select { qualifier, .. } = &exprs[root] {
+            root = *qualifier;
+        }
+        let ExprKind::Name(first) = &exprs[root] else {
+            panic!("the chain has only names");
+        };
+        if let Some(class) = self.find_simple(&first.text, first.span)? {
+            return Ok((class, root));
+        }
+        let mut parts = Vec::new();
+        let mut part = chain;
+        while let ExprKind::Select { qualifier, name } = &exprs[part] {
+            parts.push((name, part));
+            part = *qualifier;
+        }
+        parts.push((first, root));
+        parts.reverse();
+        let segments: Vec<&Name> = parts.iter().map(|&(name, _)| name).collect();
+        match self.find_by_package(&segments)? {
+            Some((class, len)) => Ok((class, parts[len - 1].1)),
+            None => Err(missing(first.span, &dotted(&segments)).into()),
+        }
+    }
+}
+
+fn preview(span: Span, name: &str) -> Diagnostic {
+    Diagnostic::unsupported_semantic(
+        span,
+        format!("`{name}` is a preview class, which is unsupported"),
+    )
+}

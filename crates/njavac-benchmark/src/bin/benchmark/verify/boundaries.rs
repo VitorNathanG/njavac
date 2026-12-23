@@ -7,6 +7,7 @@ use njavac::{Library, SourceUnit};
 use njavac_observe::{ClassSet, Termination};
 
 use super::bytecode::check_bytecode;
+use super::class_paths::verify_class_paths;
 use super::library_names::verify_library_names;
 use super::{compile_reference, main_code_len};
 use crate::Config;
@@ -97,6 +98,7 @@ pub(crate) fn verify_boundaries(
     }
 
     verify_library_names(&cfg.library)?;
+    verify_class_paths(&cfg.njavac)?;
 
     let summary = format!("all {} cases pass", cases.len());
     if verbose {

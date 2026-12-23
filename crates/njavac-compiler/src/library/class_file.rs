@@ -551,9 +551,13 @@ fn skip_element_value(reader: &mut Reader<'_>, pool: &Pool<'_>, nesting: u32) ->
     Ok(())
 }
 
-/// The packages that the module named `module` exports to every module, from its
-/// `module-info.class`.
-pub(super) fn read_exports(file: &[u8], module: &str) -> Decoded<Vec<String>> {
+/// The flag of the attribute `ModuleResolution`, which only the JDK writes.
+const DO_NOT_RESOLVE_BY_DEFAULT: u16 = 0x0001;
+
+/// The packages that code outside any module can use of the module named `module`, from
+/// its `module-info.class`: those that it exports to every module, unless the module
+/// is only resolved on request.
+pub(super) fn read_visible_packages(file: &[u8], module: &str) -> Decoded<Vec<String>> {
     let (mut reader, pool) = open(file)?;
     let _flags = reader.u2()?;
     if pool.class(reader.u2()?)? != "module-info" {
@@ -566,9 +570,15 @@ pub(super) fn read_exports(file: &[u8], module: &str) -> Decoded<Vec<String>> {
         }
     }
     let mut exports = None;
+    let mut is_on_request = false;
     attributes(&mut reader, &pool, |name, content| {
-        if name != b"Module" {
-            return Ok(());
+        match name {
+            b"Module" => {}
+            b"ModuleResolution" => {
+                is_on_request = content.u2()? & DO_NOT_RESOLVE_BY_DEFAULT != 0;
+                return Ok(());
+            }
+            _ => return Ok(()),
         }
         let Constant::Module(name) = pool.get(content.u2()?) else {
             return malformed("module descriptor");
@@ -597,5 +607,9 @@ pub(super) fn read_exports(file: &[u8], module: &str) -> Decoded<Vec<String>> {
         Ok(())
     })?;
     reader.end("end")?;
-    exports.map_or_else(|| malformed("module descriptor"), Ok)
+    match exports {
+        Some(_) if is_on_request => Ok(Vec::new()),
+        Some(exports) => Ok(exports),
+        None => malformed("module descriptor"),
+    }
 }

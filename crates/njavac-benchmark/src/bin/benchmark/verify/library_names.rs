@@ -60,6 +60,62 @@ const UNKNOWN_NAMES: [&str; 50] = [
     "Strin",
 ];
 
+/// Files that are accepted, or refused with the code. They read packages whose names have
+/// no dot, one, and several, and packages of several modules.
+const FILES: [(&str, Option<DiagnosticCode>); 24] = [
+    ("import java.util.*; import java.sql.*;", None),
+    ("import java.util.logging.Level;", None),
+    ("import java.util.concurrent.atomic.*;", None),
+    ("import java.net.http.HttpClient;", None),
+    ("import java.sql.Date;", None),
+    ("import org.w3c.dom.Node;", None),
+    ("package java;", None),
+    ("package java.none;", None),
+    ("package jdk.internal.misc;", None),
+    ("package jdk.incubator.vector;", None),
+    ("import java.*;", Some(DiagnosticCode::SemanticError)),
+    ("import java.util;", Some(DiagnosticCode::SemanticError)),
+    (
+        "import java.util.None;",
+        Some(DiagnosticCode::SemanticError),
+    ),
+    (
+        "import java.util.concurrent.none.*;",
+        Some(DiagnosticCode::SemanticError),
+    ),
+    (
+        "import java.util.Map$Entry;",
+        Some(DiagnosticCode::SemanticError),
+    ),
+    (
+        "import java.util.JumboEnumSet;",
+        Some(DiagnosticCode::SemanticError),
+    ),
+    (
+        "import jdk.internal.misc.*;",
+        Some(DiagnosticCode::SemanticError),
+    ),
+    (
+        "import jdk.internal.misc.Unsafe;",
+        Some(DiagnosticCode::SemanticError),
+    ),
+    (
+        "import jdk.incubator.vector.*;",
+        Some(DiagnosticCode::SemanticError),
+    ),
+    ("import sun.net.www.*;", Some(DiagnosticCode::SemanticError)),
+    ("package java.util;", Some(DiagnosticCode::SemanticError)),
+    ("package java.sql;", Some(DiagnosticCode::SemanticError)),
+    (
+        "import java.util.Map.Entry;",
+        Some(DiagnosticCode::UnsupportedSemantic),
+    ),
+    (
+        "import java.lang.StableValue;",
+        Some(DiagnosticCode::UnsupportedSemantic),
+    ),
+];
+
 /// Statements that are refused with the code.
 const REFUSED: [(&str, DiagnosticCode); 5] = [
     ("StableValue s = null;", DiagnosticCode::UnsupportedSemantic),
@@ -80,17 +136,26 @@ const REFUSED: [(&str, DiagnosticCode); 5] = [
 
 fn check_refusal(library: &Library, body: &str, expected: DiagnosticCode) -> Result<(), String> {
     let source = format!("class Probe {{ public static void main(String[] args) {{ {body} }} }}\n");
+    check_file(library, &source, Some(expected))
+}
+
+fn check_file(
+    library: &Library,
+    source: &str,
+    expected: Option<DiagnosticCode>,
+) -> Result<(), String> {
     let unit = SourceUnit {
-        source: &source,
+        source,
         source_file: "Probe.java",
     };
     match njavac::compile(unit.source, unit.source_file, library) {
-        Err(CompileError::Source(error)) if error.diagnostic.code == expected => Ok(()),
+        Ok(_) if expected.is_none() => Ok(()),
+        Ok(_) => Err(format!("`{source}` was accepted")),
+        Err(CompileError::Source(error)) if Some(error.diagnostic.code) == expected => Ok(()),
         Err(error) => Err(format!(
-            "expected {expected} for `{body}`: {}",
+            "expected {expected:?} for `{source}`: {}",
             error.render(&[unit])
         )),
-        Ok(_) => Err(format!("`{body}` was accepted")),
     }
 }
 
@@ -104,6 +169,9 @@ pub(super) fn verify_library_names(library: &Library) -> Result<(), String> {
     for name in UNKNOWN_NAMES {
         let body = format!("{name} v = null;");
         check_refusal(library, &body, DiagnosticCode::SemanticError)?;
+    }
+    for (source, expected) in FILES {
+        check_file(library, source, expected)?;
     }
     for (body, expected) in REFUSED {
         check_refusal(library, body, expected)?;

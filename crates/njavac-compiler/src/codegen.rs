@@ -65,6 +65,7 @@ impl CodegenError {
 /// One class of the compiled source.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompiledClass {
+    /// The name with its package, separated by dots (JLS 25 §13.1).
     pub binary_name: String,
     /// The class file.
     pub bytes: Vec<u8>,
@@ -254,7 +255,7 @@ fn plan_class(
     let acc_super = 0x0020;
     let mut class_file = ClassFile::new(
         lowering::visibility_flags(class.visibility()) | acc_super,
-        class.name.clone(),
+        analysis.classes().internal_name(info.id).to_owned(),
         analysis
             .super_constructor()
             .owner()
@@ -271,7 +272,7 @@ fn plan_class(
     class_file.nested_classes = nested_classes;
     Ok(ClassPlan {
         unit: class.unit,
-        name: class.name.clone(),
+        name: analysis.classes().source_name(info.id),
         class_span: class.name_span,
         class_file,
         constant_pool: cp,
@@ -1438,8 +1439,8 @@ mod tests {
     fn out_of_order_expr_ids_compile_without_stack_map() {
         use crate::ast::{
             Class, ClassMember, ExprArena, ExprKind, LocalDecl, LocalDeclarator, MethodBody,
-            MethodDecl, MethodModifiers, Name, Param, PrimitiveType, ReturnTypeSyntax, Stmt,
-            StmtKind, Type, TypeBase, TypeSyntax,
+            MethodDecl, MethodModifiers, Name, Param, PrimitiveType, QualifiedName,
+            ReturnTypeSyntax, Stmt, StmtKind, Type, TypeBase, TypeSyntax,
         };
         use crate::sema::PrimitiveConstant;
         use crate::span::Span;
@@ -1485,6 +1486,11 @@ mod tests {
         assert!(call_expr.index() < init_expr.index());
 
         let program = crate::ast::Program {
+            units: vec![crate::ast::Unit {
+                package: None,
+                imports: Vec::new(),
+                classes: 0..1,
+            }],
             classes: vec![Class {
                 unit: 0,
                 span: Span::new(0, 90),
@@ -1508,9 +1514,12 @@ mod tests {
                             span: Span::new(11, 15),
                         },
                         ty: TypeSyntax {
-                            base: TypeBase::Named(Name {
-                                text: "String".into(),
-                                span: Span::new(6, 12),
+                            base: TypeBase::Named(QualifiedName {
+                                qualifier: Vec::new(),
+                                name: Name {
+                                    text: "String".into(),
+                                    span: Span::new(6, 12),
+                                },
                             }),
                             dims: 1,
                             span: Span::new(6, 14),
@@ -1847,7 +1856,9 @@ public class X {
             Type::serializable(),
             Type::cloneable_serializable(),
             Type::Class(ClassType::Source(
-                crate::ast::ClassTable::default().declare("C").unwrap(),
+                crate::ast::ClassTable::default()
+                    .declare("", "C", false)
+                    .unwrap(),
             )),
             Type::array(ArrayElement::Class(ClassType::String), NonZeroU8::MIN),
             Type::array(ArrayElement::Primitive(PrimitiveType::Char), NonZeroU8::MIN),

@@ -84,11 +84,11 @@ impl CompileError {
 /// The result for one source unit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompiledUnit {
-    /// The classes, at least one, in textual order.
+    /// The classes in textual order.
     pub classes: Vec<CompiledClass>,
 }
 
-/// Compile one source file to its classes, at least one, in textual order.
+/// Compile one source file to its classes in textual order.
 /// `source_file` is the name described in [`SourceUnit`].
 pub fn compile(
     source: &str,
@@ -182,6 +182,7 @@ mod tests {
     mod library_rules;
     mod lines;
     mod objects;
+    mod packages;
     mod units;
 
     use super::{CompileObserver, CompilePhase, CompiledClass, SourceUnit, compile_observed};
@@ -3143,21 +3144,6 @@ public class MethodOps {
 
     #[test]
     fn string_system_and_enclosing_class_shadowing_boundaries() {
-        // String and Object shadowing -> NJS1001.
-        for (file, src) in [
-            (
-                "String.java",
-                "public class String { public static void main(String[] args) {} }",
-            ),
-            (
-                "Object.java",
-                "public class Object { static boolean equals(Object o) { return false; } }",
-            ),
-        ] {
-            let err = compile(src, file).expect_err(src);
-            assert_eq!(err.code, DiagnosticCode::UnsupportedSemantic, "{src}");
-        }
-
         // System shadowing -> NJS0001; label and static method named System do not shadow.
         for (file, src) in [
             (
@@ -3286,10 +3272,8 @@ public class MethodOps {
             "static interface I {}",
             "static enum E {}",
             "static record R(int x) {}",
-            "static record.Inner x;",
-            "static var.Inner x;",
-            "static java.lang.String x;",
             "static List<String> x;",
+            "static java.util.List<String> x;",
             "static <T> void f() {}",
             "static void f() throws Exception {}",
             "static void f(int... x) {}",
@@ -3851,40 +3835,40 @@ public class MethodOps {
             assert_semantic_with_msg(&src, needle);
         }
 
-        // NJS1001: self-class shadowing, deferred ternary/calls/switch.
+        // A class that hides `Object` or `String` in its own file.
         for (file, src) in [
+            ("Object.java", "public class Object { static Object o; }"),
             (
                 "Object.java",
-                "public class Object { static Object o; }".to_string(),
-            ),
-            (
-                "Object.java",
-                "public class Object { static void m() { Object o = null; } }".to_string(),
+                "public class Object { static void m() { Object o = null; } }",
             ),
             (
                 "Object.java",
-                "public class Object { static Object m() { return null; } }".to_string(),
+                "public class Object { static Object m() { return null; } }",
             ),
             (
                 "Object.java",
-                "public class Object { static void m() { new Object(); } }".to_string(),
+                "public class Object { static void m() { new Object(); } }",
             ),
             (
                 "String.java",
-                "public class String { static void m() { new String(); } }".to_string(),
+                "public class String { static void m() { new String(); } }",
+            ),
+            ("String.java", "public class String { static String s; }"),
+            (
+                "String.java",
+                "public class String { static void m() { String s = null; } }",
             ),
             (
                 "String.java",
-                "public class String { static String s; }".to_string(),
+                "public class String { static String m() { return null; } }",
             ),
-            (
-                "String.java",
-                "public class String { static void m() { String s = null; } }".to_string(),
-            ),
-            (
-                "String.java",
-                "public class String { static String m() { return null; } }".to_string(),
-            ),
+        ] {
+            compile(src, file).unwrap_or_else(|err| panic!("{src}: {}", err.message));
+        }
+
+        // NJS1001: deferred ternary/calls/switch.
+        for (file, src) in [
             (
                 "Negative.java",
                 wrap_main("boolean c = true; Object o = c ? 1 : \"a\";"),

@@ -387,3 +387,11 @@ fn paths_need_not_be_utf_8() {
     assert!(stderr.ends_with(": the path is not UTF-8\n"), "{stderr}");
     assert!(sources.class_files(".").is_empty());
 }
+
+#[test]
+fn a_file_without_classes_gives_no_class_file() {
+    let sources = Sources::new(&[("Empty.java", ";\n"), PLAIN]);
+    let output = sources.run(&["-d", "out", "Empty.java", "Plain.java"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(sources.class_files("out"), ["Plain.class"]);
+}

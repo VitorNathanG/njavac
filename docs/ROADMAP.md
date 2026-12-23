@@ -8,7 +8,7 @@ JLS 25 and JVMS 25 are normative; confirmed reference GraalVM CE `25.0.2` `javac
 
 ```mermaid
 flowchart TD
-    Classpath["Binary .class/JAR/jimage Reader, Packages, Imports, Full JLS 6.5"] --> Inheritance["Inheritance, Interfaces, Bridges, PolymorphicSignature"]
+    Classpath["Static Imports and Class Paths of .class Files and JARs"] --> Inheritance["Inheritance, Interfaces, Bridges, PolymorphicSignature"]
     Inheritance --> Corpus["Corpus Differential Testing (make corpus)"]
     Corpus --> Desugar["Typed-AST Desugar Seam + Post-Desugar Slots and Frames"]
     Desugar --> Exceptions["Exceptions, T.class, finally, try-with-resources, assert, synchronized"]
@@ -27,15 +27,15 @@ flowchart TD
 
 Execute one cohesive milestone per cycle in strict JLS/JVMS dependency order. Every milestone compiles, passes `java.lang.classfile` structural verification and JVM `-Xverify:all`, and executes with observable behavioral verification under `make test` and `make ci`.
 
-### Binary `.class`/JAR/JDK `jimage` Reader, Packages, Imports, and Full JLS 6.5 Name Resolution
+### Static Imports and Class Paths
 
-- Scope and semantics: read class files from directories and JAR archives, and the exported packages of every module in the JDK image (today only the public top-level classes of `java.lang` can be named), implement `package` (writing class files to package subdirectories of the output directory), single-type `import`, `import p.*`, `import static` (single and on-demand, rejecting duplicate conflicting single-static imports even when unused per `JDK-8398191`), unnamed-package import rejection, package/top-level-type clash rejection across compilation orders (per [Known `javac` Bugs](JAVAC-BUGS.md)), and full JLS 6.5.2 ambiguous-name classification (`PackageName`/`TypeName`/`ExpressionName`), including member classes and constants imported by simple name.
+- Scope and semantics: read class files from directories and JAR archives; implement `import static` (single and on-demand, rejecting duplicate conflicting single-static imports even when unused per `JDK-8398191`), with fields, methods, and constants imported by simple name; reject clashes of a package and a top-level class across compilations (per [Known `javac` Bugs](JAVAC-BUGS.md)); and name member classes of library classes in types, imports, and expressions (JLS 25 §6.5).
 - Compiler impact:
   - Extend the `library` module with a directory loader and a minimal ZIP and DEFLATE reader for JAR files (an external crate needs explicit approval), and add `-cp`/`-classpath`/`--class-path` to the command.
   - Decode the further attributes that later items need: `EnclosingMethod`, `Deprecated`, `MethodParameters`, `NestHost`, `NestMembers`, `Record`, `PermittedSubclasses`, and annotations beyond the preview mark `jdk.internal.javac.PreviewFeature` (`@Deprecated`, `@SafeVarargs`, `@FunctionalInterface`, and `PreviewFeature(reflective = true)`).
   - Handle Docker stage boundaries cleanly: unit tests with synthetic class files and JAR files run in `test` (no JDK), while `-cp` integration checks run through compiled binaries (`njavac`, `benchmark`, `make test`, `make ci`, with `-cp` forwarding wired into `correctness.rs`, the reference compile request, `SetClassLoader`, and `ClassHierarchyResolver` of `Observe.java`) inside `dev` and `acceptance`.
-- Deliberate boundaries until Inheritance and Interfaces lands: reject cross-package `private`, package-private, and `protected` member and constructor access, non-public types of other packages, and packages that a module does not export to everyone, such as `jdk.internal.misc` (`NJS0001`), and refuse calls of interface methods (`NJS1001`).
-- Exit criteria: observable fixtures call precompiled `-cp` class files and JAR libraries across named packages and static and type imports, use a constant of an imported class without running its `<clinit>`, and compile source files in several packages; negative tests reject ambiguous imports, unnamed-package imports, preview APIs, packages that are not exported, and access across packages to members, constructors, and types that are not `public` (`NJS0001`).
+- Deliberate boundaries until Inheritance and Interfaces lands: reject `protected` access to another package, and refuse calls of interface methods (`NJS1001`).
+- Exit criteria: observable fixtures call precompiled `-cp` class files and JAR libraries across named packages, and use fields, methods, and constants through static imports without running the `<clinit>` of a class whose constant is used; negative tests reject ambiguous and conflicting static imports, and access to members, constructors, and types of the class path that are not `public` (`NJS0001`).
 
 ### Inheritance, Interfaces, Polymorphism, Bridges, and `@PolymorphicSignature`
 

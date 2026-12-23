@@ -372,23 +372,65 @@ impl Pool {
     }
 }
 
-/// A `module-info.class` that exports `java/lang` and `java/io` to every module and
-/// `named` to one module.
-pub(crate) fn module_info() -> Vec<u8> {
+/// A module of an image.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ModuleSpec {
+    pub(crate) name: &'static str,
+    /// The packages whose classes it has.
+    pub(crate) packages: &'static [&'static str],
+    /// The packages that it exports to every module.
+    pub(crate) exports: &'static [&'static str],
+    /// The value of a `ModuleResolution` attribute.
+    pub(crate) resolution: Option<u16>,
+}
+
+/// It also has the classes of every package that no module lists.
+const BASE: ModuleSpec = ModuleSpec {
+    name: "java.base",
+    packages: &[],
+    exports: &["java/lang", "java/io", "java/util"],
+    resolution: None,
+};
+
+/// The modules of [`standard`] and of the images with [`resources`].
+const MODULES: [ModuleSpec; 3] = [
+    BASE,
+    ModuleSpec {
+        name: "java.logging",
+        packages: &["java/util/logging", "logging/internal"],
+        exports: &["java/util/logging"],
+        // Only a warning.
+        resolution: Some(2),
+    },
+    ModuleSpec {
+        name: "on.request",
+        packages: &["request"],
+        exports: &["request"],
+        resolution: Some(1 | 8),
+    },
+];
+
+/// The `module-info.class` of a module, which also exports `named` to one module.
+pub(crate) fn module_info(spec: &ModuleSpec) -> Vec<u8> {
     let mut pool = Pool::default();
     let class = pool.class("module-info");
     let mut tagged_text = |tag, text: &str| {
         let name = pool.text(text);
         pool.tagged(tag, &name.to_be_bytes())
     };
-    let [this, other] = ["java.base", "other"].map(|name| tagged_text(19, name));
-    let packages = ["java/lang", "named", "java/io"].map(|name| tagged_text(20, name));
+    let [this, other] = [spec.name, "other"].map(|name| tagged_text(19, name));
+    let mut exports = vec![(tagged_text(20, "named"), Some(other))];
+    exports.extend(
+        spec.exports
+            .iter()
+            .map(|name| (tagged_text(20, name), None)),
+    );
     // The name, flags, and version of the module, and one required module.
     let mut module = Vec::new();
-    for value in [this, 0, 0, 1, other, 0, 0, 3] {
+    for value in [this, 0, 0, 1, other, 0, 0, length(exports.len())] {
         push(&mut module, value);
     }
-    for (package, target) in packages.into_iter().zip([None, Some(other), None]) {
+    for (package, target) in exports {
         push(&mut module, package);
         push(&mut module, 0);
         push(&mut module, u16::from(target.is_some()));
@@ -396,11 +438,15 @@ pub(crate) fn module_info() -> Vec<u8> {
     }
     // No opened packages, used services, and provided services.
     module.extend([0; 6]);
+    let mut attributes = vec![("Module", module)];
+    if let Some(flags) = spec.resolution {
+        attributes.push(("ModuleResolution", flags.to_be_bytes().to_vec()));
+    }
     let mut body = Vec::new();
     for value in [0x8000, class, 0, 0, 0, 0] {
         push(&mut body, value);
     }
-    pool.push_attributes(&mut body, &vec![("Module", module)]);
+    pool.push_attributes(&mut body, &attributes);
     pool.file(69, &body)
 }
 
@@ -413,11 +459,11 @@ fn hash(name: &str, seed: u32, table_len: usize) -> usize {
     (hash & 0x7fff_ffff) as usize % table_len
 }
 
-/// One entry of an image, a class file of a module.
+/// One entry of an image, a class file of a module or the modules of a package.
 #[derive(Clone, Debug)]
 pub(crate) struct Resource {
-    /// The binary name of the class.
-    pub(crate) class: String,
+    /// The module, parent, base, and extension.
+    parts: [String; 4],
     pub(crate) content: Vec<u8>,
     pub(crate) compressed: u64,
     /// The length that the index states.
@@ -425,17 +471,50 @@ pub(crate) struct Resource {
 }
 
 impl Resource {
-    pub(crate) fn new(class: &str, content: Vec<u8>) -> Self {
+    /// The class file of the class with the binary name `class`.
+    pub(crate) fn new(module: &str, class: &str, content: Vec<u8>) -> Self {
+        let (parent, base) = class.rsplit_once('/').unwrap_or(("", class));
+        Self::with_parts([module, parent, base, "class"], content)
+    }
+
+    /// The modules of a package, whose name has dots, each with whether it only has
+    /// packages below it. The strings of an image start with those of [`MODULES`].
+    pub(crate) fn package(name: &str, modules: &[(bool, &str)]) -> Self {
+        let mut content = Vec::new();
+        for &(is_empty, module) in modules {
+            content.extend(u32::from(is_empty).to_le_bytes());
+            let offset = Strings::default().known[module];
+            content.extend(u32::try_from(offset).unwrap().to_le_bytes());
+        }
+        Self::with_parts(["packages", "", name, ""], content)
+    }
+
+    fn with_parts(parts: [&str; 4], content: Vec<u8>) -> Self {
         Self {
-            class: class.to_owned(),
+            parts: parts.map(str::to_owned),
             stated_len: content.len() as u64,
             content,
             compressed: 0,
         }
     }
 
+    /// The same entry with other content.
+    pub(crate) fn with_content(&self, content: Vec<u8>) -> Self {
+        let [module, parent, base, extension] = &self.parts;
+        Self::with_parts([module, parent, base, extension], content)
+    }
+
     fn path(&self) -> String {
-        format!("/java.base/{}.class", self.class)
+        let [module, parent, base, extension] = &self.parts;
+        let mut path = format!("/{module}/");
+        if !parent.is_empty() {
+            path += &format!("{parent}/");
+        }
+        path += base;
+        if !extension.is_empty() {
+            path += &format!(".{extension}");
+        }
+        path
     }
 }
 
@@ -509,16 +588,14 @@ impl Tables {
                 continue;
             };
             let resource = &resources[index];
-            let (parent, base) = resource
-                .class
-                .rsplit_once('/')
-                .unwrap_or(("", &resource.class));
             offsets.push(u32::try_from(locations.len()).unwrap());
+            let [module, parent, base, extension] =
+                resource.parts.each_ref().map(|part| strings.offset(part));
             let values = [
-                strings.offset("java.base"),
-                strings.offset(parent),
-                strings.offset(base),
-                strings.offset("class"),
+                module,
+                parent,
+                base,
+                extension,
                 starts[index],
                 resource.compressed,
                 resource.stated_len,
@@ -576,10 +653,14 @@ struct Strings {
 
 impl Default for Strings {
     fn default() -> Self {
-        Self {
+        let mut strings = Self {
             bytes: vec![0],
             known: BTreeMap::from([(String::new(), 0)]),
+        };
+        for module in MODULES {
+            strings.offset(module.name);
         }
+        strings
     }
 }
 
@@ -627,15 +708,49 @@ pub(crate) fn library_of_image(image: &[u8]) -> Library {
     library
 }
 
-/// The class files with a `module-info.class`.
+/// The class files, those of the modules, and the packages.
 pub(crate) fn resources(classes: &[ClassSpec]) -> Vec<Resource> {
-    std::iter::once(Resource::new("module-info", module_info()))
-        .chain(
-            classes
-                .iter()
-                .map(|class| Resource::new(&class.name, class.encode())),
-        )
-        .collect()
+    let mut packages: BTreeMap<String, BTreeMap<&str, bool>> = BTreeMap::new();
+    let mut files = Vec::new();
+    for class in classes {
+        let package = class
+            .name
+            .rsplit_once('/')
+            .map_or("", |(package, _)| package);
+        let module = MODULES
+            .iter()
+            .find(|module| module.packages.contains(&package))
+            .unwrap_or(&BASE)
+            .name;
+        files.push(Resource::new(module, &class.name, class.encode()));
+        let package = package.replace('/', ".");
+        for (end, _) in package.match_indices('.') {
+            let enclosing = packages.entry(package[..end].to_owned()).or_default();
+            enclosing.entry(module).or_insert(true);
+        }
+        packages.entry(package).or_default().insert(module, false);
+    }
+    files.extend(
+        MODULES
+            .iter()
+            .map(|module| Resource::new(module.name, "module-info", module_info(module))),
+    );
+    files.extend(packages.iter().map(|(name, modules)| {
+        let modules: Vec<_> = modules
+            .iter()
+            .map(|(&name, &empty)| (empty, name))
+            .collect();
+        Resource::package(name, &modules)
+    }));
+    files
+}
+
+/// The library with only the class file `bytes` of the class with the binary name
+/// `name`.
+pub(crate) fn library_of_file(name: &str, bytes: Vec<u8>) -> Library {
+    let mut files = resources(&[ClassSpec::new(PUBLIC, name)]);
+    files[0] = files[0].with_content(bytes);
+    library_of_image(&Tables::new(&files).encode())
 }
 
 pub(crate) fn library_of(classes: &[ClassSpec]) -> Library {
@@ -836,5 +951,26 @@ pub(crate) fn standard_classes() -> Vec<ClassSpec> {
             .inner(PUBLIC | STATIC | FINAL, "java/lang/Thread$State", Some("java/lang/Thread"), Some("State")),
         interface("java/lang/StableValue").preview(),
         interface("hidden/Stream"),
+        class("java/util/ArrayList")
+            .method(PUBLIC, "<init>", "()V")
+            .method(PUBLIC, "size", "()I")
+            .inner(PRIVATE, "java/util/ArrayList$Itr", Some("java/util/ArrayList"), Some("Itr")),
+        class("java/util/Date")
+            .implements(&["java/io/Serializable", "java/lang/Cloneable"])
+            .method(PUBLIC, "<init>", "(J)V")
+            .method(PUBLIC, "getTime", "()J"),
+        interface("java/util/Map")
+            .inner(PUBLIC | STATIC, "java/util/Map$Entry", Some("java/util/Map"), Some("Entry")),
+        interface("java/util/Map$Entry")
+            .inner(PUBLIC | STATIC, "java/util/Map$Entry", Some("java/util/Map"), Some("Entry")),
+        class("java/util/TreeMap").implements(&["java/util/Map"]),
+        ClassSpec::new(0, "java/util/Hidden"),
+        class("java/util/logging/Level")
+            .field(PUBLIC | STATIC | FINAL, "LIMIT", "I")
+            .constant(Value::Int(7))
+            .field(PUBLIC | STATIC | FINAL, "INFO", "Ljava/util/logging/Level;")
+            .method(PUBLIC, "intValue", "()I"),
+        class("logging/internal/Secret"),
+        class("request/Vector"),
     ]
 }

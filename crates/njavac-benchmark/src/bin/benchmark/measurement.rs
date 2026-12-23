@@ -363,7 +363,8 @@ fn measure_compiler(
     let command = compiler_command(compiler, output.path(), fixtures);
     let sample = resource::measure(&command, context)?;
     for class in fixtures.iter().flat_map(LoadedFixture::baseline_classes) {
-        let path = output.path().join(format!("{}.class", class.binary_name));
+        let name = class.binary_name.replace('.', "/");
+        let path = output.path().join(format!("{name}.class"));
         std::fs::read(&path).map_err(|error| {
             format!(
                 "{} {} {} omitted {}: {error}; command: {}",

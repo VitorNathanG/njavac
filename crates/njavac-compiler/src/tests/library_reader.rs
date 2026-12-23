@@ -5,8 +5,8 @@ use crate::diagnostic::{CompileError, DiagnosticCode};
 use crate::library::{ConstantRecord, Element, Library, LibraryError};
 use crate::test_library::{
     ABSTRACT, ClassSpec, FINAL, INTERFACE, ImageFile, PRIVATE, PROTECTED, PUBLIC, Resource, STATIC,
-    SYNTHETIC, Tables, Value, failing, library_of, library_of_image, resources, standard,
-    standard_classes,
+    SYNTHETIC, Tables, Value, failing, library_of, library_of_file, library_of_image, resources,
+    standard, standard_classes,
 };
 use crate::{CompilePhase, CompiledUnit, SourceUnit, compile_observed};
 
@@ -161,13 +161,11 @@ fn a_class_file_keeps_its_declarations() {
 
 #[test]
 fn a_compiled_class_can_be_read_back() {
-    let source = "public class C { public static final double D = 1.5; long[] f; \
+    let source = "package p; public class C { public static final double D = 1.5; long[] f; \
         C(int a) {} static String m(Object[][] a, char b) { return null; } }";
     let bytes = compile(source, "C.java").unwrap();
-    let mut files = resources(&[]);
-    files.push(Resource::new("C", bytes));
-    let library = library_of_image(&Tables::new(&files).encode());
-    let class = library.find("C").unwrap().unwrap();
+    let library = library_of_file("p/C", bytes);
+    let class = library.find("p/C").unwrap().unwrap();
     assert_eq!(class.flags & (PUBLIC | FINAL), PUBLIC);
     let fields: Vec<_> = class
         .fields
@@ -232,14 +230,14 @@ fn a_malformed_image_is_a_library_failure() {
     };
     let with_resource = |change: &dyn Fn(&mut Resource)| {
         let mut files = resources(&[sample()]);
-        change(&mut files[1]);
+        change(&mut files[0]);
         Tables::new(&files).encode()
     };
     let with_class = |change: &dyn Fn(&mut ClassSpec)| {
         let mut class = sample();
         change(&mut class);
-        let mut files = resources(&[]);
-        files.push(Resource::new("java/lang/Sample", class.encode()));
+        let mut files = resources(&[sample()]);
+        files[0] = files[0].with_content(class.encode());
         Tables::new(&files).encode()
     };
     let rows: Vec<(Vec<u8>, &str)> = vec![
@@ -280,7 +278,7 @@ fn a_malformed_image_is_a_library_failure() {
                 it.strings.pop();
                 it.header[6] -= 1;
             }),
-            "java/lang/Sample: the image has a string without an end",
+            "java/lang/Sample: package java/lang: the image has a string without an end",
         ),
         (
             mutate(&|it| it.locations.fill(0xff)),
@@ -401,18 +399,18 @@ fn missing_files_and_modules_are_library_failures() {
         failure(&Library::new(std::env::temp_dir()), "java/lang/Math"),
         "the image is not a regular file"
     );
-    let no_module = Tables::new(&[Resource::new("java/lang/Sample", sample().encode())]);
+    let no_module = Tables::new(&resources(&[sample()])[..1]);
     assert_eq!(
         failure(&library_of_image(&no_module.encode()), "java/lang/Sample"),
         "the image has no module java.base"
     );
-    let not_a_module = Tables::new(&[Resource::new("module-info", sample().encode())]);
+    let not_a_module = Tables::new(&[Resource::new("java.base", "module-info", sample().encode())]);
     assert_eq!(
         failure(
             &library_of_image(&not_a_module.encode()),
             "java/lang/Sample"
         ),
-        "module-info: the class file has a malformed module descriptor"
+        "module java.base: the class file has a malformed module descriptor"
     );
     let expected = LibraryError {
         path: None,
@@ -435,22 +433,21 @@ fn no_cut_of_an_image_or_class_file_is_taken_for_an_absent_class() {
             Err(error) => assert!(error.path.is_some()),
         }
     }
-    for position in 0..files.len() {
+    // The class, the first module, and the package.
+    for position in [0, 1, files.len() - 1] {
         for len in 0..files[position].content.len() {
             let mut files = files.clone();
-            files[position] = Resource::new(
-                &files[position].class.clone(),
-                files[position].content[..len].to_vec(),
-            );
+            let content = files[position].content[..len].to_vec();
+            files[position] = files[position].with_content(content);
             let library = library_of_image(&Tables::new(&files).encode());
             let found = library.find("java/lang/Sample");
             assert!(found.is_err(), "{position} cut at {len}");
         }
     }
     // A damaged class file does not panic either.
-    for position in 0..files[1].content.len() {
+    for position in 0..files[0].content.len() {
         let mut files = files.clone();
-        files[1].content[position] = 0xff;
+        files[0].content[position] = 0xff;
         let found = library_of_image(&Tables::new(&files).encode()).find("java/lang/Sample");
         assert_ne!(found, Ok(None), "damaged at {position}");
     }
@@ -609,7 +606,7 @@ fn an_index_outside_the_constant_pool_is_a_library_failure() {
         (14, "string index"),
     ] {
         let mut files = resources(std::slice::from_ref(&class));
-        files[1].content[header + offset..][..2].fill(0xff);
+        files[0].content[header + offset..][..2].fill(0xff);
         let library = library_of_image(&Tables::new(&files).encode());
         assert_eq!(
             failure(&library, "java/lang/Sample"),
@@ -969,6 +966,87 @@ fn access_follows_exports_and_enclosing_classes() {
     for name in ["Closed", "Open$Public", "Absent"] {
         assert_eq!(library.has_implicit_import(name), Ok(false), "{name}");
     }
+}
+
+#[test]
+fn a_class_is_found_in_the_module_of_its_package() {
+    let library = standard();
+    for (class, is_visible) in [
+        ("java/util/Date", true),
+        ("java/util/logging/Level", true),
+        ("logging/internal/Secret", false),
+        ("request/Vector", false),
+        ("hidden/Stream", false),
+    ] {
+        let found = library.find(class).unwrap().unwrap();
+        assert_eq!(library.is_visible_package(found.package()), Ok(is_visible));
+        assert_eq!(library.is_accessible(class), Ok(is_visible), "{class}");
+    }
+    // Only packages are below the first two.
+    for package in ["java", "logging", "java/none", "none", ""] {
+        assert_eq!(library.is_visible_package(package), Ok(false), "{package}");
+    }
+    for class in ["Date", "java/Date", "none/Date", "java/util/logging/Date"] {
+        assert_eq!(library.find(class), Ok(None), "{class}");
+    }
+}
+
+#[test]
+fn a_malformed_package_is_a_library_failure() {
+    let with_modules = |content: &dyn Fn(Vec<u8>) -> Vec<u8>, modules: &[(bool, &str)]| {
+        let mut files = resources(&[sample()]);
+        let package = Resource::package("java.lang", modules);
+        let last = files.len() - 1;
+        files[last] = package.with_content(content(package.content.clone()));
+        library_of_image(&Tables::new(&files).encode())
+    };
+    let same = |content| content;
+    let base = (false, "java.base");
+    // The modules with only packages below the package do not count.
+    let library = with_modules(&same, &[(true, "java.logging"), base, (true, "on.request")]);
+    assert!(library.find("java/lang/Sample").unwrap().is_some());
+    let library = with_modules(&same, &[(true, "java.base")]);
+    assert_eq!(library.find("java/lang/Sample"), Ok(None));
+
+    let malformed = "the list of its modules is malformed";
+    let cut = |len: usize| move |content: Vec<u8>| content[..len].to_vec();
+    let far = |content: Vec<u8>| [&content[..4], &[0xff; 4]].concat();
+    for (library, reason) in [
+        (with_modules(&same, &[]), malformed),
+        (with_modules(&cut(7), &[base]), malformed),
+        (with_modules(&cut(12), &[base, base]), malformed),
+        (
+            with_modules(&same, &[base, (false, "java.logging")]),
+            "more than one module has classes in it",
+        ),
+        (
+            with_modules(&far, &[base]),
+            "the image has a wrong offset in its index",
+        ),
+    ] {
+        let expected = format!("package java/lang: {reason}");
+        let error = library.is_visible_package("java/lang").unwrap_err();
+        assert_eq!(error.reason, expected);
+        assert_eq!(
+            failure(&library, "java/lang/Sample"),
+            format!("java/lang/Sample: {expected}")
+        );
+    }
+    // A package of a module without a descriptor.
+    let files: Vec<_> = resources(&[ClassSpec::new(PUBLIC, "java/util/logging/Level")])
+        .into_iter()
+        .enumerate()
+        .filter(|&(index, _)| index != 2)
+        .map(|(_, file)| file)
+        .collect();
+    let library = library_of_image(&Tables::new(&files).encode());
+    assert_eq!(
+        library
+            .is_visible_package("java/util/logging")
+            .unwrap_err()
+            .reason,
+        "the image has no module java.logging"
+    );
 }
 
 #[test]

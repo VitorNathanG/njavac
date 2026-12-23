@@ -6,7 +6,7 @@ use crate::diagnostic::{CompileError, UnitDiagnostic};
 use crate::test_library::standard;
 use crate::{CompiledUnit, SourceUnit, compile_units};
 
-fn compile(files: &[(&str, &str)]) -> Result<Vec<CompiledUnit>, UnitDiagnostic> {
+pub(super) fn compile(files: &[(&str, &str)]) -> Result<Vec<CompiledUnit>, UnitDiagnostic> {
     let units: Vec<_> = files
         .iter()
         .map(|&(source_file, source)| SourceUnit {
@@ -22,7 +22,7 @@ fn compile(files: &[(&str, &str)]) -> Result<Vec<CompiledUnit>, UnitDiagnostic> 
 
 /// Check that the files `F0.java`, `F1.java`, and so on are refused at the `¦` in
 /// one of them.
-fn assert_refused(code: DiagnosticCode, message: &str, marked: &[&str]) {
+pub(super) fn assert_refused(code: DiagnosticCode, message: &str, marked: &[&str]) {
     let (unit, position) = marked
         .iter()
         .enumerate()
@@ -75,12 +75,6 @@ fn a_diagnostic_names_the_unit_that_it_is_about() {
             "class B { private int x; }",
         ],
     );
-    // Each file must declare a class.
-    assert_refused(
-        ParseError,
-        "expected Class, found Eof",
-        &["class A {}", ";;¦", "class B {}"],
-    );
     let err = compile(&[
         ("A.java", "class A {}"),
         ("b/B.jav", "class B {} class C {}"),
@@ -91,6 +85,9 @@ fn a_diagnostic_names_the_unit_that_it_is_about() {
         err.diagnostic.message,
         "the name of source file `B.jav` does not end in `.java`"
     );
+    // Also without a class.
+    let err = compile(&[("A.java", "class A {}"), ("B", ";")]).expect_err("suffix");
+    assert_eq!((err.unit, err.diagnostic.code), (1, SemanticError));
 }
 
 #[test]
@@ -180,14 +177,12 @@ fn classes_of_java_lang_are_hidden_in_every_unit() {
         ],
     );
     assert_refused(
-        UnsupportedSemantic,
-        "source class `String` hides `java.lang.String`, which is unsupported",
-        &["class A { ¦String s = \"a\"; }", "class String {}"],
-    );
-    assert_refused(
-        UnsupportedSemantic,
-        "source class `Object` hides `java.lang.Object`, which is unsupported",
-        &["class A { void f() { new ¦Object(); } }", "class Object {}"],
+        SemanticError,
+        "cannot find constructor `Object` with 1 argument(s)",
+        &[
+            "class A { void f() { new ¦Object(1); } }",
+            "class Object {}",
+        ],
     );
 }
 
@@ -205,6 +200,7 @@ fn the_result_is_grouped_by_unit() {
         ),
         ("One.java", "\n\nclass One { int f() { return 1; } }"),
         ("y/Two.java", "class Three {}"),
+        ("Empty.java", ""),
     ])
     .unwrap();
     let names: Vec<Vec<&str>> = units
@@ -216,7 +212,10 @@ fn the_result_is_grouped_by_unit() {
                 .collect()
         })
         .collect();
-    assert_eq!(names, [vec!["Z", "Two"], vec!["One"], vec!["Three"]]);
+    assert_eq!(
+        names,
+        [vec!["Z", "Two"], vec!["One"], vec!["Three"], vec![]]
+    );
     for (unit, position, file, line) in [
         (0, 1, "Two.java", 2),
         (1, 0, "One.java", 3),

@@ -1,7 +1,8 @@
 //! Recursive-descent parser: tokens -> AST.
 //!
-//! Parses the supported subset: top-level classes holding constructors, methods,
-//! fields, initializer blocks, and empty `;` declarations. Method and initializer
+//! Parses the supported subset: package and type import declarations, and top-level
+//! classes holding constructors, methods, fields, initializer blocks, and empty `;`
+//! declarations. Method and initializer
 //! bodies contain blocks, empty statements, multi-declarator primitive,
 //! reference, and array local declarations (optionally `final`), `if`/`else`,
 //! `while`, `do-while`, basic `for`, labeled statements, `break`/`continue`,
@@ -20,10 +21,10 @@ mod statement;
 
 use crate::ast::{
     ArrayInit, ArrayInitArena, ArrayInitId, Class, ClassMember, ConstructorDecl, ExprArena, ExprId,
-    ExprKind, FieldDecl, FieldDeclarator, FieldModifiers, InitializerBlock, MethodBody, MethodDecl,
-    MethodModifiers, Modifier, ModifierKind, Name, Param, PrimitiveType, Program, ReturnTypeSyntax,
-    TypeBase, TypeSyntax, VarInit, Visibility, validate_constructor_modifiers,
-    validate_no_duplicate_or_conflicting_access,
+    ExprKind, FieldDecl, FieldDeclarator, FieldModifiers, Import, InitializerBlock, MethodBody,
+    MethodDecl, MethodModifiers, Modifier, ModifierKind, Name, Param, PrimitiveType, Program,
+    QualifiedName, ReturnTypeSyntax, TypeBase, TypeSyntax, Unit, VarInit, Visibility,
+    validate_constructor_modifiers, validate_no_duplicate_or_conflicting_access,
 };
 use crate::diagnostic::{CompileResult, Diagnostic, UnitDiagnostic};
 use crate::lexer::{Token, TokenKind};
@@ -39,15 +40,16 @@ pub fn parse(units: Vec<Vec<Token>>) -> Result<Program, UnitDiagnostic> {
         array_inits: ArrayInitArena::default(),
     };
     let mut classes = Vec::new();
+    let mut parsed_units = Vec::with_capacity(units.len());
     for (unit, tokens) in units.into_iter().enumerate() {
         parser.unit = unit;
         parser.tokens = tokens;
         parser.pos = 0;
-        parser
-            .compilation_unit(&mut classes)
-            .map_err(|diagnostic| diagnostic.in_unit(unit))?;
+        let parsed = parser.compilation_unit(&mut classes);
+        parsed_units.push(parsed.map_err(|diagnostic| diagnostic.in_unit(unit))?);
     }
     Ok(Program {
+        units: parsed_units,
         classes,
         exprs: parser.exprs,
         array_inits: parser.array_inits,
@@ -139,16 +141,86 @@ impl Parser {
         }
     }
 
-    // compilation unit -> { `;` } class { class | `;` }
-    fn compilation_unit(&mut self, classes: &mut Vec<Class>) -> CompileResult<()> {
+    // compilation unit -> [ `package` name `;` ] { import } { class | `;` }
+    fn compilation_unit(&mut self, classes: &mut Vec<Class>) -> CompileResult<Unit> {
+        let package = if self.is_at_word("package") {
+            self.bump();
+            let first = self.expect_name()?;
+            let name = self.qualified_name(first)?;
+            self.expect(&TokenKind::Semicolon)?;
+            Some(name)
+        } else {
+            None
+        };
+        let mut imports = Vec::new();
+        while self.is_at_word("import") {
+            imports.push(self.import()?);
+        }
+        let first_class = classes.len();
         self.skip_semicolons();
-        loop {
+        while !matches!(self.peek(), TokenKind::Eof) {
             classes.push(self.class()?);
             self.skip_semicolons();
-            if matches!(self.peek(), TokenKind::Eof) {
-                return Ok(());
+        }
+        Ok(Unit {
+            package,
+            imports,
+            classes: first_class..classes.len(),
+        })
+    }
+
+    fn is_at_word(&self, word: &str) -> bool {
+        matches!(self.peek(), TokenKind::Ident(name) if name == word)
+    }
+
+    // import -> `import` name `.` ( name | `*` ) `;`
+    fn import(&mut self) -> CompileResult<Import> {
+        self.bump();
+        let kind = match (self.peek(), self.peek_kind(1)) {
+            (TokenKind::Static, _) => Some("static"),
+            (TokenKind::Ident(word), TokenKind::Ident(_)) if word == "module" => Some("module"),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            return Err(Diagnostic::unsupported_syntax(
+                self.span(),
+                format!("`import {kind}` is unsupported"),
+            ));
+        }
+        let mut qualifier = vec![self.expect_name()?];
+        loop {
+            self.expect(&TokenKind::Dot)?;
+            let is_on_demand = matches!(self.peek(), TokenKind::Star);
+            if is_on_demand {
+                self.bump();
+            } else {
+                qualifier.push(self.expect_name()?);
+            }
+            if is_on_demand || !matches!(self.peek(), TokenKind::Dot) {
+                let name = qualifier.pop().expect("the name has an identifier");
+                if !is_on_demand {
+                    check_type_name(&name)?;
+                }
+                self.expect(&TokenKind::Semicolon)?;
+                return Ok(Import {
+                    name: QualifiedName { qualifier, name },
+                    is_on_demand,
+                });
             }
         }
+    }
+
+    /// The rest of a name that starts with `first`. The dots of `C...` are no part
+    /// of it.
+    fn qualified_name(&mut self, first: Name) -> CompileResult<QualifiedName> {
+        let mut qualifier = Vec::new();
+        let mut name = first;
+        while matches!(self.peek(), TokenKind::Dot) && !matches!(self.peek_kind(1), TokenKind::Dot)
+        {
+            self.bump();
+            qualifier.push(std::mem::replace(&mut name, self.expect_name()?));
+        }
+        Ok(QualifiedName { qualifier, name })
     }
 
     fn skip_semicolons(&mut self) {
@@ -442,7 +514,7 @@ impl Parser {
         Ok(ty)
     }
 
-    /// Parse a primitive keyword or simple type name.
+    /// Parse a primitive keyword or a type name.
     fn parse_type_base(&mut self) -> CompileResult<TypeBase> {
         let start = self.span();
         if is_primitive_type(self.peek()) {
@@ -454,23 +526,13 @@ impl Parser {
                 format!("expected a type, found {:?}", self.peek()),
             ));
         }
-        let name = self.expect_name()?;
-        if matches!(self.peek(), TokenKind::Dot) {
-            return Err(Diagnostic::unsupported_syntax(
-                start.join(self.span()),
-                "qualified or parameterized type is unsupported",
-            ));
-        }
-        if !is_valid_type_ident(&name.text) {
-            return Err(Diagnostic::parse(
-                name.span,
-                format!("`{}` cannot be used as a type name", name.text),
-            ));
-        }
+        let first = self.expect_name()?;
+        let name = self.qualified_name(first)?;
+        check_type_name(&name.name)?;
         if matches!(self.peek(), TokenKind::Lt) {
             return Err(Diagnostic::unsupported_syntax(
                 start.join(self.span()),
-                "qualified or parameterized type is unsupported",
+                "parameterized type is unsupported",
             ));
         }
         Ok(TypeBase::Named(name))
@@ -596,6 +658,16 @@ impl Parser {
         let i = (self.pos + n).min(self.tokens.len() - 1);
         &self.tokens[i].kind
     }
+}
+
+fn check_type_name(name: &Name) -> CompileResult<()> {
+    if is_valid_type_ident(&name.text) {
+        return Ok(());
+    }
+    Err(Diagnostic::parse(
+        name.span,
+        format!("`{}` cannot be used as a type name", name.text),
+    ))
 }
 
 fn is_primitive_type(k: &TokenKind) -> bool {

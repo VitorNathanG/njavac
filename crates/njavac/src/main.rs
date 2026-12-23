@@ -10,7 +10,7 @@
 //! Classes of the JDK are read from `--system <jdk>`, else from `JAVA_HOME`.
 //! Any failure makes the process exit non-zero.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -115,17 +115,23 @@ fn read_inputs(paths: &[OsString]) -> Result<Vec<Input<'_>>, Vec<String>> {
 /// A path that is equal for two inputs with the same directory and file name. A
 /// link to a source file is another input: its classes go beside the link.
 fn identity(input: &Path) -> Option<PathBuf> {
-    let parent = match input.parent()? {
-        parent if parent.as_os_str().is_empty() => Path::new("."),
-        parent => parent,
-    };
-    Some(std::fs::canonicalize(parent).ok()?.join(input.file_name()?))
+    let directory = resolve(input.parent()?).ok()?;
+    Some(directory.join(input.file_name()?))
+}
+
+/// The real path of a directory. An empty one is the current directory.
+fn resolve(directory: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(if directory.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        directory
+    })
 }
 
 /// Compile the inputs together. Return the class files with their paths, under
-/// `out_dir` or beside the source of each. The error is an ordinary compile
-/// diagnostic or a failure of the library; internal invariant failures remain Rust
-/// panics.
+/// `out_dir` in the directory of the package or beside the source of each. The error is
+/// an ordinary compile diagnostic, a failure of the library, or a path that two classes
+/// share; internal invariant failures remain Rust panics.
 fn compile(
     inputs: &[Input<'_>],
     out_dir: Option<&Path>,
@@ -146,11 +152,38 @@ fn compile(
             .or_else(|| Path::new(input.path).parent())
             .unwrap_or_else(|| Path::new(""));
         for class in unit.classes {
-            let path = directory.join(format!("{}.class", class.binary_name));
+            // Only an output directory has a directory for each package.
+            let name = match (out_dir, class.binary_name.rsplit_once('.')) {
+                (Some(_), _) => class.binary_name.replace('.', "/"),
+                (None, Some((_, name))) => name.to_owned(),
+                (None, None) => class.binary_name,
+            };
+            let path = directory.join(format!("{name}.class"));
             files.push((path, class.bytes));
         }
     }
+    check_distinct(&files)?;
     Ok(files)
+}
+
+/// Refuse classes of different packages whose files would have one path. A directory
+/// that does not exist yet has only its own name.
+fn check_distinct(files: &[(PathBuf, Vec<u8>)]) -> Result<(), String> {
+    let mut directories = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    for (path, _) in files {
+        let directory = path.parent().unwrap_or(Path::new(""));
+        let resolved = directories
+            .entry(directory)
+            .or_insert_with(|| resolve(directory).unwrap_or_else(|_| directory.to_path_buf()));
+        if !seen.insert((resolved.clone(), path.file_name())) {
+            return Err(format!(
+                "{}: two classes of this command have this class file",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn remove_old_files(files: &[(PathBuf, Vec<u8>)]) -> Result<(), String> {
@@ -165,10 +198,18 @@ fn remove_old_files(files: &[(PathBuf, Vec<u8>)]) -> Result<(), String> {
     Ok(())
 }
 
-/// Create the files in order and stop at the first failure. Two paths can denote
-/// one file, so a file that already exists is not replaced.
+/// Create the files in order, with the directories of their packages, and stop at the
+/// first failure. Two paths can denote one file, so a file that already exists is not
+/// replaced.
 fn write_files(files: &[(PathBuf, Vec<u8>)]) -> Result<(), String> {
+    let mut directories = BTreeSet::new();
     for (path, bytes) in files {
+        if let Some(directory) = path.parent()
+            && directories.insert(directory)
+        {
+            std::fs::create_dir_all(directory)
+                .map_err(|e| format!("{}: {e}", directory.display()))?;
+        }
         std::fs::File::create_new(path)
             .and_then(|mut file| file.write_all(bytes))
             .map_err(|e| match e.kind() {

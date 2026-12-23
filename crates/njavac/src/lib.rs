@@ -30,8 +30,8 @@ pub fn library_of(home: Option<OsString>, missing: &str) -> Library {
     }
 }
 
-/// Compile one Java source file to the class files of its classes, at least one,
-/// in textual order. `source_file` is the name described in [`SourceUnit`].
+/// Compile one Java source file to the class files of its classes, in textual
+/// order. `source_file` is the name described in [`SourceUnit`].
 pub fn compile(
     source: &str,
     source_file: &str,

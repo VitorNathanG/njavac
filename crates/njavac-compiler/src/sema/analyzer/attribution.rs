@@ -14,8 +14,8 @@ use super::super::constants::{
     eval_constant,
 };
 use super::super::library_member::{
-    find_constructors, find_field, find_implicit_import, find_methods, is_abstract,
-    parameter_types, result_type, throws_checked,
+    find_constructors, find_field, find_methods, is_abstract, parameter_types, result_type,
+    throws_checked,
 };
 use super::super::subtyping::{
     Support, conditional_reference_type, could_box, is_interface, is_strict_applicable, is_wrapper,
@@ -26,7 +26,7 @@ use super::super::{
     ConditionalFacts, ConstructorId, Conversion, DirectAttribution, ExprFacts, FieldAccess,
     FieldId, LibraryFieldId, MethodHeader, ResolvedCall, ResolvedInvocation, ResolvedVar,
     ValueConversion, binary_promote, conditional_numeric_type, is_implicit_constant_narrowing,
-    is_integral, is_numeric, resolve_class, resolve_type, unary_promote,
+    is_integral, is_numeric, resolve_type, select_chain_root, unary_promote,
 };
 use super::{ActiveTarget, BoolFlowState, DaDuState, MethodAnalyzer, intersect};
 
@@ -177,25 +177,21 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         exprs: &ExprArena,
         is_simple_assign: bool,
     ) -> SemaResult<ActiveTarget> {
-        if let Some(root) = select_chain_root(exprs, qualifier)
-            && !self.is_variable_in_scope(&root.text)
+        if let Some((class, part)) = self.resolve_qualifier_class(qualifier, exprs)?
+            && part == qualifier
         {
-            let is_direct = matches!(exprs[qualifier], ExprKind::Name(_));
-            let class = self.resolve_qualifier_class(root, is_direct)?;
-            if is_direct {
-                return match class {
-                    ClassType::Source(class) => {
-                        let id = self.resolve_class_field(class, name)?;
-                        Ok(ActiveTarget::Field {
-                            id,
-                            qualified: true,
-                        })
-                    }
-                    _ => self
-                        .resolve_library_field(class, name, FieldAccess::Direct)
-                        .map(ActiveTarget::LibraryField),
-                };
-            }
+            return match class {
+                ClassType::Source(class) => {
+                    let id = self.resolve_class_field(class, name)?;
+                    Ok(ActiveTarget::Field {
+                        id,
+                        qualified: true,
+                    })
+                }
+                _ => self
+                    .resolve_library_field(class, name, FieldAccess::Direct)
+                    .map(ActiveTarget::LibraryField),
+            };
         }
         let is_this = is_this(exprs, qualifier);
         let early_construction = self.early_construction;
@@ -205,6 +201,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let receiver = self.validate_expr_value(qualifier, span, exprs);
         self.early_construction = early_construction;
         let receiver = receiver?;
+        self.require_accessible_type(receiver, name)?;
         if let Type::Class(ClassType::Source(class)) = receiver {
             let id = self.resolve_member_field(class, name, FieldAccess::Expression)?;
             if is_this {
@@ -228,31 +225,35 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Err(Diagnostic::semantic(name.span, message).into())
     }
 
-    /// Resolve the first identifier of a qualified name, which is no variable (JLS 25
-    /// §6.5.2). Unless the class name must end there, an unknown one can be a package.
-    fn resolve_qualifier_class(&self, name: &Name, is_direct: bool) -> SemaResult<ClassType> {
-        if let Some(class) = self.class.classes.find(&name.text) {
-            return Ok(ClassType::Source(class));
+    /// The class that the start of the dotted name `chain` names, and the expression that
+    /// is this start, or `None` if `chain` is no name or starts with a variable (JLS 25
+    /// §6.5.2).
+    fn resolve_qualifier_class(
+        &self,
+        chain: ExprId,
+        exprs: &ExprArena,
+    ) -> SemaResult<Option<(ClassType, ExprId)>> {
+        match select_chain_root(exprs, chain) {
+            Some(root) if !self.is_variable_in_scope(&root.text) => {
+                self.class.scope.resolve_qualifier(exprs, chain).map(Some)
+            }
+            _ => Ok(None),
         }
-        match name.text.as_str() {
-            "Object" => return Ok(ClassType::Object),
-            "String" => return Ok(ClassType::String),
-            _ => {}
+    }
+
+    /// Check that members of a value of type `ty` can be used (JLS 25 §6.6.1).
+    fn require_accessible_type(&self, ty: Type, name: &Name) -> SemaResult<()> {
+        if self.class.is_accessible_type(ty) {
+            return Ok(());
         }
-        if let Some(class) = find_implicit_import(self.class.classes, &name.text, name.span)? {
-            return Ok(ClassType::Library(class));
-        }
-        Err(if is_direct {
-            Diagnostic::semantic(name.span, format!("cannot find symbol `{}`", name.text))
-        } else {
-            Diagnostic::unsupported_semantic(
-                name.span,
-                format!(
-                    "the qualified name that starts with `{}` is unsupported",
-                    name.text
-                ),
-            )
-        }
+        Err(Diagnostic::semantic(
+            name.span,
+            format!(
+                "cannot select `{}` from a value of type `{}`, which is not public in its package",
+                name.text,
+                ty.source_name(self.class.classes)
+            ),
+        )
         .into())
     }
 
@@ -341,13 +342,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             .into());
         };
         let visibility = self.class.fields[id.index()].visibility;
-        if !self.class.is_accessible(class, visibility) {
+        if let Some(access) = self.class.denied_access(class, visibility) {
             return Err(Diagnostic::semantic(
                 name.span,
                 format!(
-                    "field `{}` has private access in `{}`",
+                    "field `{}` has {access} access in `{}`",
                     name.text,
-                    self.class.classes.name(class)
+                    self.class.classes.source_name(class)
                 ),
             )
             .into());
@@ -516,19 +517,23 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             base = *inner;
         }
 
-        let class_field = match (&exprs[base], steps.last().map(|&step| &exprs[step])) {
-            (ExprKind::Name(root), Some(ExprKind::Select { name, .. }))
-                if !self.is_variable_in_scope(&root.text) =>
-            {
-                // The class name ends at the first field that is not selected from.
-                let next = steps.iter().rev().nth(1).map(|&step| &exprs[step]);
-                let is_direct = !matches!(next, Some(ExprKind::Select { .. }));
-                let class = self.resolve_qualifier_class(root, is_direct)?;
-                Some((class, name))
-            }
+        // The last selection of the dotted name at the start is that of a field.
+        let selections = steps.iter().rev().map_while(|&step| match &exprs[step] {
+            ExprKind::Select { qualifier, .. } => Some(*qualifier),
             _ => None,
+        });
+        let class = match selections.last() {
+            Some(qualifier) => self.resolve_qualifier_class(qualifier, exprs)?,
+            None => None,
         };
-        let mut ty = if let Some((class, name)) = class_field {
+        let mut ty = if let Some((class, part)) = class {
+            while base != part {
+                base = steps.pop().expect("the class name is a part of the chain");
+            }
+            let step = steps.pop().expect("a field is selected from the class");
+            let ExprKind::Select { name, .. } = &exprs[step] else {
+                unreachable!("the chain of names has only selections")
+            };
             let ty = match class {
                 ClassType::Source(class) => {
                     let id = self.resolve_class_field(class, name)?;
@@ -539,13 +544,15 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     self.expr_facts.library_field(id).ty
                 }
             };
-            let step = steps.pop().expect("class field selection is a chain step");
             self.record_expr_facts(step, exprs, ty, DirectAttribution::Leaf);
             ty
         } else {
             self.validate_expr_value(base, span, exprs)?
         };
         for &step in steps.iter().rev() {
+            if let ExprKind::Select { name, .. } = &exprs[step] {
+                self.require_accessible_type(ty, name)?;
+            }
             ty = match (&exprs[step], ty) {
                 (ExprKind::Select { qualifier, name }, Type::Class(ClassType::Source(class))) => {
                     let id = self.resolve_member_field(class, name, FieldAccess::Expression)?;
@@ -623,12 +630,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             } => dim_exprs.len().saturating_add(*empty_dims as usize),
             NewArrayKind::Init { dims, .. } => *dims as usize,
         };
-        let ty = resolve_type(
-            &new_array.base,
-            dims,
-            new_array.base_span,
-            self.class.classes,
-        )?;
+        let ty = resolve_type(&new_array.base, dims, new_array.base_span, self.class.scope)?;
         match &new_array.kind {
             NewArrayKind::Dims { dim_exprs, .. } => {
                 for &dim in dim_exprs {
@@ -1254,16 +1256,16 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         &self,
         candidate: &MethodCandidate<'_>,
         class: Option<ClassId>,
-    ) -> Option<(&'static str, &'c str)> {
+    ) -> Option<(&'static str, String)> {
         match candidate {
             MethodCandidate::Library { .. } => None,
             MethodCandidate::Declared { owner, header } => {
-                (!self.class.is_accessible(*owner, header.visibility))
-                    .then(|| ("private", self.class.classes.name(*owner)))
+                let access = self.class.denied_access(*owner, header.visibility)?;
+                Some((access, self.class.classes.source_name(*owner)))
             }
             MethodCandidate::Inherited(method) => (method.is_protected
                 && class != Some(self.class.this_class()))
-            .then_some(("protected", "java.lang.Object")),
+            .then(|| ("protected", "java.lang.Object".to_owned())),
         }
     }
 
@@ -1304,8 +1306,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let mut denied = None;
         candidates.retain(|candidate| {
             let access = self.denied_access(candidate, callee.class);
-            denied = denied.or(access);
-            access.is_none()
+            let is_accessible = access.is_none();
+            denied = denied.take().or(access);
+            is_accessible
         });
         if candidates.is_empty() {
             let message = match denied {
@@ -1558,8 +1561,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         span: Span,
         exprs: &ExprArena,
     ) -> SemaResult<Type> {
-        let name = &new_object.class;
-        let class_type = resolve_class(&name.text, name.span, self.class.classes)?;
+        let class = &new_object.class;
+        let class_type = self.class.scope.resolve_class(class, class.span())?;
+        let name = &class.name;
         let (call, class_type) = match class_type {
             ClassType::Source(class) => {
                 let (_, call) = self.select_constructor(
@@ -1623,25 +1627,22 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             other => panic!("parser produced an invalid call target: {other:?}"),
         };
 
-        if let Some(root) = select_chain_root(exprs, qualifier)
-            && !self.is_variable_in_scope(&root.text)
+        if let Some((class, part)) = self.resolve_qualifier_class(qualifier, exprs)?
+            && part == qualifier
         {
-            let is_direct = matches!(exprs[qualifier], ExprKind::Name(_));
-            let class = self.resolve_qualifier_class(root, is_direct)?;
-            if is_direct {
-                let call = self.resolve_method_call(
-                    MethodQualifier::ClassName(class),
-                    method_name,
-                    args,
-                    span,
-                    exprs,
-                    in_value_context,
-                )?;
-                return Ok(self.record_method_call(expr, call, exprs));
-            }
+            let call = self.resolve_method_call(
+                MethodQualifier::ClassName(class),
+                method_name,
+                args,
+                span,
+                exprs,
+                in_value_context,
+            )?;
+            return Ok(self.record_method_call(expr, call, exprs));
         }
 
         let receiver = self.validate_expr_value(qualifier, span, exprs)?;
+        self.require_accessible_type(receiver, method_name)?;
         if receiver.is_array() && method_name.text == "clone" && args.is_empty() {
             self.record_expr_facts(expr, exprs, receiver, DirectAttribution::ArrayClone);
             return Ok(receiver);
@@ -2160,15 +2161,4 @@ fn unreported_exception(callee: Callee<'_>) -> Diagnostic {
 /// Whether an expression is `this`, parenthesized or not.
 fn is_this(exprs: &ExprArena, expr: ExprId) -> bool {
     matches!(exprs[exprs.unwrap_parens(expr)], ExprKind::This)
-}
-
-/// The leftmost name of a purely dotted chain such as `a.b.c`.
-fn select_chain_root(exprs: &ExprArena, mut expr: ExprId) -> Option<&Name> {
-    loop {
-        match &exprs[expr] {
-            ExprKind::Name(name) => return Some(name),
-            ExprKind::Select { qualifier, .. } => expr = *qualifier,
-            _ => return None,
-        }
-    }
 }

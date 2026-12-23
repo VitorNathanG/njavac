@@ -2,9 +2,7 @@ use super::{DecodedFullClass, decode_full_class};
 use crate::CompiledClass;
 use crate::codegen::decode_instructions_with_pc;
 use crate::diagnostic::CompileResult;
-use crate::diagnostic::DiagnosticCode::{
-    self, CodegenError, ParseError, SemanticError, UnsupportedSemantic,
-};
+use crate::diagnostic::DiagnosticCode::{self, CodegenError, ParseError, SemanticError};
 use crate::test_library::{source_error, standard};
 
 const FILE: &str = "Main.java";
@@ -70,7 +68,6 @@ fn class_declarations_are_checked_in_textual_order() {
                 "class A {} class ¦A {} public class Other {}",
             ],
         ),
-        (ParseError, "expected Class, found Eof", &["¦", ";;¦"]),
         (
             ParseError,
             "expected Class, found RBrace",
@@ -82,6 +79,8 @@ fn class_declarations_are_checked_in_textual_order() {
         "class A {} class B {}",
         "class A {} public class Main {} class B {}",
         "; class A {};; class B {} ;",
+        "",
+        ";;",
     ] {
         compile_classes(source);
     }
@@ -344,17 +343,9 @@ fn source_classes_hide_the_implicitly_imported_ones_in_every_class() {
             &["class A { void f() { System.out.¦println(1); } } class System { static int out; }"],
         ),
         (
-            UnsupportedSemantic,
-            "source class `String` hides `java.lang.String`, which is unsupported",
-            &["class A { ¦String s; } class String {}"],
-        ),
-        (
-            UnsupportedSemantic,
-            "source class `Object` hides `java.lang.Object`, which is unsupported",
-            &[
-                "class A { void f() { new ¦Object(); } } class Object {}",
-                "class A { static boolean equals(¦Object o) { return true; } } class Object {}",
-            ],
+            SemanticError,
+            "cannot assign `String` to `String`",
+            &["class A { String ¦s = \"\"; } class String {}"],
         ),
         (
             SemanticError,
@@ -365,6 +356,12 @@ fn source_classes_hide_the_implicitly_imported_ones_in_every_class() {
     compile_classes(
         "class A { int f() { return Object.x + String.x; } } class Object { static int x; } class String { static int x; }",
     );
+    let class = compile_class(
+        "class A { static boolean equals(Object o) { return true; } String f() { new Object(); return new String(); } } class Object {} class String {}",
+        "A",
+    );
+    let descriptors: Vec<_> = class.methods.iter().map(|it| &*it.descriptor).collect();
+    assert_eq!(descriptors, ["()V", "(LObject;)Z", "()LString;"]);
 }
 
 /// The members and classes that the code of `method` names, in order.

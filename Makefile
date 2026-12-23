@@ -166,8 +166,8 @@ probe: dev-image  ## disassemble a .java or a directory with reference javac: ma
 	@test -n '$(subst ','\'',$(FILE))' || { echo "usage: make probe FILE=<file.java or directory>"; exit 2; }
 	@$(DEV_RUN_RO) sh -eu -c ' \
 	  d=$$(mktemp -d); trap "rm -rf \"$$d\"" EXIT; \
-	  if [ -d "$$1" ]; then set -- "$$1"/*.java; fi; \
-	  "$$JAVA_HOME/bin/javac" -d "$$d" "$$@" && "$$JAVA_HOME/bin/javap" -v -p "$$d"/*.class \
+	  if [ -d "$$1" ]; then IFS="$$(printf "\n\t")"; set -- $$(find "$$1" -name "*.java" | LC_ALL=C sort); fi; \
+	  "$$JAVA_HOME/bin/javac" -d "$$d" "$$@" && find "$$d" -name "*.class" -exec "$$JAVA_HOME/bin/javap" -v -p {} + \
 	' _ '$(subst ','\'',$(FILE))'
 
 inspect: dev-image  ## compile a .java or a directory with njavac and inspect via javap: make inspect FILE=Probe.java
@@ -180,8 +180,8 @@ inspect: dev-image  ## compile a .java or a directory with njavac and inspect vi
 	    && cp /target/dev/debug/njavac "$$logs/bin/") >"$$logs/inspect.log" 2>&1; then \
 	    cat "$$logs/inspect.log" >&2; exit 1; \
 	  fi; \
-	  if [ -d "$$1" ]; then set -- "$$1"/*.java; fi; \
-	  "$$logs/bin/njavac" -d "$$d" "$$@" && "$$JAVA_HOME/bin/javap" -v -p "$$d"/*.class \
+	  if [ -d "$$1" ]; then IFS="$$(printf "\n\t")"; set -- $$(find "$$1" -name "*.java" | LC_ALL=C sort); fi; \
+	  "$$logs/bin/njavac" -d "$$d" "$$@" && find "$$d" -name "*.class" -exec "$$JAVA_HOME/bin/javap" -v -p {} + \
 	' _ '$(subst ','\'',$(FILE))'
 
 benchmark-help: image  ## show benchmark modes, Make controls, and in-image binary help

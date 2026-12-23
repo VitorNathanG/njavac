@@ -13,6 +13,9 @@ const HASH_MULTIPLIER: u32 = 0x0100_0193;
 /// eight value bytes, and the end mark.
 const MAX_LOCATION_LEN: u64 = 7 * 9 + 1;
 
+/// Longer than every module name of a JDK.
+const MAX_MODULE_NAME_LEN: usize = 255;
+
 /// An open image. Only the entries that a lookup needs are read.
 #[derive(Debug)]
 pub(super) struct Image {
@@ -107,7 +110,7 @@ impl Image {
     }
 
     /// The content of `/<module>/<parent>/<base>.class`, where `parent` can be
-    /// empty. The index maps many absent names to the location of another resource.
+    /// empty.
     pub(super) fn class_file(
         &self,
         module: &str,
@@ -116,23 +119,54 @@ impl Image {
     ) -> Result<Option<Vec<u8>>, String> {
         let separator = if parent.is_empty() { "" } else { "/" };
         let name = format!("/{module}/{parent}{separator}{base}.class");
-        let redirect = self.word(HEADER_LEN, self.hash(&name, HASH_MULTIPLIER))? as i32;
+        self.resource(&name, [module, parent, base, "class"])
+    }
+
+    /// The module that has classes in `package`, whose name has dots. The entry of a
+    /// package also lists the modules that only have packages below it.
+    pub(super) fn module_of(&self, package: &str) -> Result<Option<String>, String> {
+        let name = format!("/packages/{package}");
+        let Some(content) = self.resource(&name, ["packages", "", package, ""])? else {
+            return Ok(None);
+        };
+        let (words, rest) = content.as_chunks::<4>();
+        let (entries, odd) = words.as_chunks::<2>();
+        if entries.is_empty() || !rest.is_empty() || !odd.is_empty() {
+            return Err("the list of its modules is malformed".into());
+        }
+        let mut modules = entries
+            .iter()
+            .map(|entry| entry.map(u32::from_le_bytes))
+            .filter(|&[is_empty, _]| is_empty == 0)
+            .map(|[_, module]| module);
+        let module = modules.next();
+        if modules.next().is_some() {
+            return Err("more than one module has classes in it".into());
+        }
+        module.map(|module| self.string(module.into())).transpose()
+    }
+
+    /// The content of the resource `name`, which the index stores as a module, parent,
+    /// base, and extension. It maps many absent names to the location of another
+    /// resource.
+    fn resource(&self, name: &str, parts: [&str; 4]) -> Result<Option<Vec<u8>>, String> {
+        let redirect = self.word(HEADER_LEN, self.hash(name, HASH_MULTIPLIER))? as i32;
         let index = match redirect {
             0 => return Ok(None),
-            1.. => self.hash(&name, redirect as u32),
+            1.. => self.hash(name, redirect as u32),
             ..0 => !redirect as u32,
         };
         if index >= self.table_len {
             return Err("the image has a wrong index entry".into());
         }
         let location = self.location(self.word(self.offsets, index)?)?;
-        let expected = [
-            (location.module, module),
-            (location.parent, parent),
-            (location.base, base),
-            (location.extension, "class"),
+        let offsets = [
+            location.module,
+            location.parent,
+            location.base,
+            location.extension,
         ];
-        for (offset, text) in expected {
+        for (offset, text) in offsets.into_iter().zip(parts) {
             if !self.string_equals(offset, text)? {
                 return Ok(None);
             }
@@ -209,6 +243,16 @@ impl Image {
         Ok(found
             .strip_suffix(&[0])
             .is_some_and(|found| found == text.as_bytes()))
+    }
+
+    /// The string at `offset`, which ends with a zero byte.
+    fn string(&self, offset: u64) -> Result<String, String> {
+        let mut buffer = [0; MAX_MODULE_NAME_LEN + 1];
+        let found = self.section(self.strings, offset, &mut buffer)?;
+        let end = found.iter().position(|&byte| byte == 0);
+        end.and_then(|end| std::str::from_utf8(&found[..end]).ok())
+            .map(str::to_owned)
+            .ok_or_else(|| "the image has a malformed module name".into())
     }
 
     /// Fill `buffer` from `offset` in `section`, or up to the end of the section.

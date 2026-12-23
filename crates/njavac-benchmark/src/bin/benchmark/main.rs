@@ -547,7 +547,10 @@ mod tests {
         AppError, Config, Fixture, Mode, ParseOutcome, VerifyAllSchedule, reject_duplicate_names,
         verify_all_schedule,
     };
-    use crate::correctness::OwnedTempRoot;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    use crate::correctness::{OwnedTempRoot, claim_class_names};
     use crate::fixture::discover;
 
     fn parse(arguments: &[&str]) -> Result<ParseOutcome, AppError> {
@@ -619,6 +622,8 @@ mod tests {
             "group/One.java",
             "group/Pair/Pair.java",
             "group/Pair/Other.java",
+            "group/Pair/a/b/Pair.java",
+            "group/Pair/a/Third.java",
             "group/Pair/notes.txt",
             "Two.java",
         ] {
@@ -632,6 +637,8 @@ mod tests {
             files: vec![
                 root.join("group/Pair/Other.java"),
                 root.join("group/Pair/Pair.java"),
+                root.join("group/Pair/a/Third.java"),
+                root.join("group/Pair/a/b/Pair.java"),
             ],
         };
         let one = Fixture {
@@ -654,16 +661,27 @@ mod tests {
 
         let refused = |path: &str| Fixture::at(&root.join(path)).unwrap_err();
         assert!(refused("group").contains("is not a fixture"));
-        assert!(refused("group/Pair/Other.java").contains("belongs to the directory fixture"));
+        for file in ["group/Pair/Other.java", "group/Pair/a/b/Pair.java"] {
+            assert!(refused(file).contains("belongs to the directory fixture"));
+        }
         assert!(refused("group/Pair/notes.txt").contains("no such fixture"));
+    }
 
-        std::fs::create_dir(root.join("group/Pair/nested")).unwrap();
-        assert!(refused("group/Pair").contains("contains the directory"));
-        assert!(
-            discover(root)
-                .unwrap_err()
-                .contains("contains the directory")
-        );
+    #[test]
+    fn fixtures_share_no_class_and_no_package() {
+        let claim = |programs: &[(&'static str, &[&str])]| {
+            let mut declared = BTreeMap::new();
+            programs.iter().try_for_each(|&(fixture, names)| {
+                let classes = names.iter().map(|&name| (name, [])).collect();
+                claim_class_names(&mut declared, Path::new(fixture), &classes)
+            })
+        };
+        let first: (_, &[&str]) = ("First", &["First", "a.X", "a.b.X", "a"]);
+        assert_eq!(claim(&[first, ("Second", &["Second", "b.X", "X"])]), Ok(()));
+        for other in ["First", "a.Y", "a.c.X", "a"] {
+            let error = claim(&[first, ("Second", &[other])]).unwrap_err();
+            assert!(error.starts_with("First also declares "), "{error}");
+        }
     }
 
     #[test]

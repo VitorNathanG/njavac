@@ -19,6 +19,7 @@
 
 use std::collections::hash_map::Entry;
 use std::num::NonZeroU8;
+use std::ops::Range;
 
 use crate::fxhash::FxHashMap;
 use crate::java_string::JavaString;
@@ -32,11 +33,47 @@ pub struct Name {
     pub span: Span,
 }
 
+/// A name of one or more identifiers, such as `a.b.C`.
+#[derive(Debug)]
+pub struct QualifiedName {
+    /// The identifiers before the last one.
+    pub qualifier: Vec<Name>,
+    pub name: Name,
+}
+
+impl QualifiedName {
+    pub fn span(&self) -> Span {
+        let first = self.qualifier.first().unwrap_or(&self.name);
+        first.span.join(self.name.span)
+    }
+
+    pub fn segments(&self) -> impl Iterator<Item = &Name> {
+        self.qualifier.iter().chain([&self.name])
+    }
+}
+
+/// `import a.b.C;` or, on demand, `import a.b.*;`.
+#[derive(Debug)]
+pub struct Import {
+    /// The class, or what comes before `.*`.
+    pub name: QualifiedName,
+    pub is_on_demand: bool,
+}
+
+/// What one source unit declares.
+#[derive(Debug)]
+pub struct Unit {
+    pub package: Option<QualifiedName>,
+    pub imports: Vec<Import>,
+    /// The positions of its classes among those of the program.
+    pub classes: Range<usize>,
+}
+
 /// The source units that are compiled together.
 #[derive(Debug)]
 pub struct Program {
-    /// The top-level classes, at least one of each unit, in the order of the units
-    /// and then of the text.
+    pub units: Vec<Unit>,
+    /// The top-level classes in the order of the units and then of the text.
     pub classes: Vec<Class>,
     pub exprs: ExprArena,
     pub array_inits: ArrayInitArena,
@@ -380,7 +417,7 @@ fn set_flag(flag: &mut bool, m: Modifier) -> Result<(), (Span, String)> {
 #[derive(Debug)]
 pub enum TypeBase {
     Primitive(PrimitiveType),
-    Named(Name),
+    Named(QualifiedName),
 }
 
 /// Unresolved syntactic type with array dimension count (`dims == 0` for non-arrays).
@@ -602,9 +639,35 @@ impl ClassId {
 /// program, and those it uses from the library.
 #[derive(Debug)]
 pub struct ClassTable<'l> {
-    names: Vec<String>,
+    entries: Vec<ClassEntry>,
     by_name: FxHashMap<String, ClassId>,
+    /// The packages of the source units, and those that contain them.
+    packages: FxHashMap<String, PackageKind>,
     library: UsedClasses<'l>,
+}
+
+#[derive(Debug)]
+struct ClassEntry {
+    /// The binary name with slashes.
+    name: String,
+    package_len: usize,
+    is_public: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PackageKind {
+    Declared,
+    /// Only packages below it are declared.
+    Enclosing,
+}
+
+/// The binary name with slashes of the class or package `name` in `package`.
+pub fn join_package(package: &str, name: &str) -> String {
+    if package.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{package}/{name}")
+    }
 }
 
 #[cfg(test)]
@@ -622,13 +685,16 @@ impl Default for ClassTable<'static> {
 pub enum ClassTableError {
     Full,
     Duplicate,
+    /// A source package has the name of the class (JLS 25 §7.1).
+    Package,
 }
 
 impl<'l> ClassTable<'l> {
     pub fn new(library: &'l Library) -> Self {
         Self {
-            names: Vec::new(),
+            entries: Vec::new(),
             by_name: FxHashMap::default(),
+            packages: FxHashMap::default(),
             library: UsedClasses::new(library),
         }
     }
@@ -637,23 +703,91 @@ impl<'l> ClassTable<'l> {
         &self.library
     }
 
-    pub fn declare(&mut self, name: &str) -> Result<ClassId, ClassTableError> {
-        let index = u16::try_from(self.names.len()).map_err(|_| ClassTableError::Full)?;
-        let Entry::Vacant(entry) = self.by_name.entry(name.to_owned()) else {
+    /// Declare a named package, whose name has slashes. Return the class that has the
+    /// name of the package or of one that contains it, if there is one (JLS 25 §7.1).
+    pub fn declare_package(&mut self, package: &str) -> Result<(), ClassId> {
+        for (end, _) in package.match_indices('/') {
+            let enclosing = &package[..end];
+            self.check_package_name(enclosing)?;
+            self.packages
+                .entry(enclosing.to_owned())
+                .or_insert(PackageKind::Enclosing);
+        }
+        self.check_package_name(package)?;
+        self.packages
+            .insert(package.to_owned(), PackageKind::Declared);
+        Ok(())
+    }
+
+    /// A class of the unnamed package can have the name of a package.
+    fn check_package_name(&self, package: &str) -> Result<(), ClassId> {
+        match self.find(package) {
+            Some(class) if package.contains('/') => Err(class),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether a source unit declares `package`, whose name has slashes.
+    pub fn is_source_package(&self, package: &str) -> bool {
+        self.packages.get(package) == Some(&PackageKind::Declared)
+    }
+
+    /// Declare a class of `package`, whose name has slashes and can be empty.
+    pub fn declare(
+        &mut self,
+        package: &str,
+        name: &str,
+        is_public: bool,
+    ) -> Result<ClassId, ClassTableError> {
+        let index = u16::try_from(self.entries.len()).map_err(|_| ClassTableError::Full)?;
+        let name = join_package(package, name);
+        if !package.is_empty() && self.packages.contains_key(&name) {
+            return Err(ClassTableError::Package);
+        }
+        let Entry::Vacant(entry) = self.by_name.entry(name.clone()) else {
             return Err(ClassTableError::Duplicate);
         };
         let id = *entry.insert(ClassId(index.to_ne_bytes()));
-        self.names.push(name.to_owned());
+        self.entries.push(ClassEntry {
+            name,
+            package_len: package.len(),
+            is_public,
+        });
         Ok(id)
     }
 
-    /// The source class whose simple name is `name`.
+    /// The source class with the binary name `name`, which has slashes.
     pub fn find(&self, name: &str) -> Option<ClassId> {
         self.by_name.get(name).copied()
     }
 
-    pub fn name(&self, id: ClassId) -> &str {
-        &self.names[id.index()]
+    /// The source class `name` of `package`, whose name has slashes.
+    pub fn find_in(&self, package: &str, name: &str) -> Option<ClassId> {
+        if package.is_empty() {
+            self.find(name)
+        } else {
+            self.find(&join_package(package, name))
+        }
+    }
+
+    /// The binary name with slashes.
+    pub fn internal_name(&self, id: ClassId) -> &str {
+        &self.entries[id.index()].name
+    }
+
+    /// The name with the package, as in source.
+    pub fn source_name(&self, id: ClassId) -> String {
+        self.internal_name(id).replace('/', ".")
+    }
+
+    /// The name of the package with slashes, empty for the unnamed one.
+    pub fn package(&self, id: ClassId) -> &str {
+        let entry = &self.entries[id.index()];
+        &entry.name[..entry.package_len]
+    }
+
+    pub fn is_public(&self, id: ClassId) -> bool {
+        self.entries[id.index()].is_public
     }
 }
 
@@ -674,6 +808,13 @@ pub enum ClassType {
 }
 
 impl ClassType {
+    pub fn as_source(self) -> Option<ClassId> {
+        match self {
+            ClassType::Source(id) => Some(id),
+            _ => None,
+        }
+    }
+
     /// The class that descriptors and frames use for this type. Both conditional
     /// result types erase to `Object`.
     pub fn erased(self) -> Self {
@@ -689,7 +830,7 @@ impl ClassType {
     pub fn internal_name<'t>(self, classes: &'t ClassTable<'_>) -> &'t str {
         match self {
             ClassType::String => JAVA_LANG_STRING,
-            ClassType::Source(id) => classes.name(id),
+            ClassType::Source(id) => classes.internal_name(id),
             ClassType::Library(id) => &classes.library.record(id).name,
             ClassType::Object | ClassType::Serializable | ClassType::CloneableSerializable => {
                 JAVA_LANG_OBJECT
@@ -701,7 +842,7 @@ impl ClassType {
         match self {
             ClassType::Object => "Object".to_owned(),
             ClassType::String => "String".to_owned(),
-            ClassType::Source(id) => classes.name(id).to_owned(),
+            ClassType::Source(id) => classes.source_name(id),
             ClassType::Library(id) => {
                 let name = &classes.library.record(id).name;
                 let name = name.strip_prefix("java/lang/").unwrap_or(name);
@@ -1182,7 +1323,7 @@ pub enum VarInit {
 /// An object creation expression `new C(args)`.
 #[derive(Debug)]
 pub struct NewObjectExpr {
-    pub class: Name,
+    pub class: QualifiedName,
     pub args: Vec<ExprId>,
 }
 

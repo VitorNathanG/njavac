@@ -382,6 +382,11 @@ impl Parser {
             kind if is_primitive_type(kind) => true,
             TokenKind::Ident(name) if !is_disallowed_ident(name) => {
                 let mut offset = 1;
+                while matches!(self.peek_kind(offset), TokenKind::Dot)
+                    && matches!(self.peek_kind(offset + 1), TokenKind::Ident(_))
+                {
+                    offset += 2;
+                }
                 while matches!(self.peek_kind(offset), TokenKind::LBracket)
                     && matches!(self.peek_kind(offset + 1), TokenKind::RBracket)
                 {

@@ -168,7 +168,9 @@ Affected scope and observable limit: some refusals are correct but describe the 
 - Messages print tokens as Rust `Debug` values, such as `expected Semicolon, found StringLit(JavaString([108, 105, 116]))` (Impact 2, Frequency 5).
 - Reference casts such as `(String) o` return `NJP0001`. They are valid Java outside the supported subset, yet the code reports a source error, and the documented refusal list does not name them (Impact 2, Frequency 4).
 - `switch (null) { default: ... }` returns `NJS0001` although the reference compiler accepts it (Impact 2, Frequency 1).
-- `main(String... args)` returns `NJP1001` with a message about qualified or parameterized types instead of varargs (Impact 1, Frequency 2).
+- ``cannot assign `String` to `String` `` names both types alike if one is a source class `String` of the unnamed package (Impact 1, Frequency 1).
+- A member class that is not accessible, such as `java.util.HashMap.Node`, returns `NJS1001` like an accessible one, although the program is invalid (Impact 2, Frequency 1).
+- Errors of `this(...)` name the class with its package, and those of `new` as the source does (Impact 1, Frequency 1).
 
 Evidence: executed reproducers; `{:?}` formatting in `crates/njavac-compiler/src/parser.rs` and `crates/njavac-compiler/src/parser/`. Frequencies are estimates over compilations of supported programs, including failed ones.
 
@@ -239,13 +241,32 @@ Evidence: static complexity trace of `require_blank_fields_assigned` in `crates/
 
 Mitigation: each visit is one table lookup. Remove when the check visits only the tracked blank `final` fields.
 
+## Name clashes with the JDK, and packages without classes
+
+Affected scope and observable limit: three programs on the edge of the package rules of JLS 25 §7 compile:
+- A source class whose full name is that of a JDK package, such as a class `util` in a package `java`, although §7.1 forbids it. The reference compiler accepts it too (Impact 4, Frequency 1).
+- A source package whose full name is that of a JDK class, such as `package java.lang.String;`, although §7.1 forbids it. The reference compiler refuses it (Impact 4, Frequency 1).
+- An import on demand of a package that only files without classes declare. The package is observable under §7.4.3, but the reference compiler refuses the import (Impact 2, Frequency 1).
+
+Evidence: executed reproducers with both compilers. Frequencies are estimates over supported compilations.
+
+Mitigation: the class files are valid, and a name that both can mean denotes the source class. The JVM loads no application class of a package below `java`, so such a program cannot run in any case. Revisit when class paths are read, which adds more packages that can clash. Remove when both clashes return `NJS0001` and the import is decided.
+
+## Quadratic memory for dotted names
+
+Affected scope and observable limit: for a name such as `a.b.c.d` that starts with no class or variable, every prefix is looked up as a package, and the answer is kept with the prefix. A name of 20,000 segments needs about 400 MB.
+
+Evidence: static trace of `find_by_package` in `crates/njavac-compiler/src/sema/scope.rs`; the size is an estimate. Impact 7: excessive memory in one compilation. Frequency 1 (estimate over supported compilations): only a crafted source has such a name.
+
+Mitigation: names of ordinary length cost one table lookup per segment. Remove when packages that do not exist are no longer kept.
+
 ## Damaged or crafted JDK images
 
 Affected scope and observable limit: the reader in `crates/njavac-compiler/src/library/` detects cut and malformed files, but does not check every rule on the relation between valid parts of an image. It accepts a `Signature` whose parameters or supertypes do not match the class file, so a diagnostic for such an image can name the source instead of the JDK (Impact 3, Frequency 1). A crafted image can also cost much time or memory: many methods with one name are compared in pairs, and long type parameter lists expand to several hundred times their size (Impact 7, Frequency 1).
 
 Evidence: static trace; time and memory are estimates. Frequencies are estimates over supported compilations. All classes of `java.base` in the pinned JDK are read correctly, except `jdk/internal/module/SystemModulesMap`, whose class file has another major version and is refused.
 
-Mitigation: the user chooses the JDK, and no intact JDK 25 triggers these cases. Revisit when class files and JARs of a class path are read, because they come from more sources. Remove when signatures are checked against the class file and the work per class is bounded.
+Mitigation: the user chooses the JDK, and none of these cases is known in an intact one. Revisit when class files and JARs of a class path are read, because they come from more sources. Remove when signatures are checked against the class file and the work per class is bounded.
 
 ## Deferred cleanups in constructor analysis and lowering
 
@@ -278,6 +299,8 @@ Affected scope and observable limit: the following targeted test and harness gua
 - Error position of a class-file limit exceeded inside `this(...)` arguments, which must be the call statement, in `crates/njavac-compiler/src/tests/objects.rs` (Impact 2, Frequency 0).
 - Refusals and constants of library classes in `crates/njavac-compiler/src/tests/library_rules.rs`: `~i` with an `Integer`, `s -= i` with a `StringBuilder` and an `Integer`, several trailing arguments of a variable-arity method, a `protected` superclass method that removes an interface method, a method type parameter that hides one of its class, and `byte` and `short` constants outside the range of their type (Impact 2 to 3, Frequency 0).
 - Damaged class files in `crates/njavac-compiler/src/tests/library_reader.rs`: surplus bytes in an attribute, a `long` in the last constant-pool slot, malformed Modified UTF-8, and a module descriptor with members or another module name (Impact 2 to 4, Frequency 0).
+- A cast to a qualified class type, which returns the same error as one to a simple name, in `crates/njavac-compiler/src/lib.rs` (Impact 1, Frequency 0).
+- The class file path of a class in a package in the performance report, in `crates/njavac-benchmark/src/bin/benchmark/measurement.rs`, which only a full report run reaches (Impact 2, Frequency 0).
 - Standard output and exit status of `njavac --help` in `crates/njavac/tests/cli.rs` (Impact 1, Frequency 0).
 
 Evidence: static audit across compiler, fixture, and benchmark test suites. Impact 2 to 7 depending on the future regression class. Frequency 0 (over current verification runs): all corresponding production paths currently pass and match their contracts.
