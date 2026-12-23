@@ -648,7 +648,7 @@ fn inherited_object_methods_take_part_in_overload_resolution() {
                 ],
             ),
             (
-                "`finalize` has protected access in `java.lang.Object`",
+                "method `finalize` has protected access in `java.lang.Object`",
                 &[
                     "void f(Object o) { o.finalize(); }",
                     "void f(int[] o) { o.finalize(); }",

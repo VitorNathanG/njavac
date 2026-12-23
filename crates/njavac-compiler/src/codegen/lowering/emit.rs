@@ -187,7 +187,7 @@ impl Gen<'_, '_> {
     /// Load the current object, which a constructor may not have initialized yet.
     pub(super) fn emit_this(&mut self) -> Result<(), CodegenError> {
         let value = if self.this_is_initialized {
-            stack_value(Type::Class(self.analysis.this_class()))
+            stack_value(Type::Class(ClassType::Source(self.class_info.id)))
         } else {
             StackValue::UninitializedThis
         };
@@ -212,7 +212,7 @@ impl Gen<'_, '_> {
         let classes = self.analysis.classes();
         let mut descriptor = String::new();
         field.ty.write_descriptor(classes, &mut descriptor);
-        let owner = self.analysis.this_class().internal_name(classes);
+        let owner = classes.name(field.owner);
         let index = self.lowering.cp.fieldref(owner, &field.name, &descriptor)?;
         Ok((index, stack_value(field.ty)))
     }
@@ -220,10 +220,11 @@ impl Gen<'_, '_> {
     /// Read a field. An instance field takes its object from the stack.
     pub(super) fn emit_get_field(&mut self, id: FieldId) -> Result<(), CodegenError> {
         let (index, value) = self.fieldref(id)?;
-        self.emitter.emit(if self.analysis.field(id).is_static {
+        let field = self.analysis.field(id);
+        self.emitter.emit(if field.is_static {
             Emission::get_static(index, value)
         } else {
-            Emission::get_field(index, self.analysis.this_class(), value)
+            Emission::get_field(index, ClassType::Source(field.owner), value)
         })?;
         Ok(())
     }
@@ -231,10 +232,11 @@ impl Gen<'_, '_> {
     /// Store into a field. An instance field takes its object from below the value.
     pub(super) fn emit_put_field(&mut self, id: FieldId) -> Result<(), CodegenError> {
         let (index, value) = self.fieldref(id)?;
-        self.emitter.emit(if self.analysis.field(id).is_static {
+        let field = self.analysis.field(id);
+        self.emitter.emit(if field.is_static {
             Emission::put_static(index, value)
         } else {
-            Emission::put_field(index, self.analysis.this_class(), value)
+            Emission::put_field(index, ClassType::Source(field.owner), value)
         })?;
         Ok(())
     }

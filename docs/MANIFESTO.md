@@ -26,7 +26,7 @@ Inside `njavac-compiler`, lowering is direct and predictable from typed AST to s
 
 - `lexer`: tokenizes supported source text, tracks byte spans and 1-based line numbers, and decodes supported literals.
 - `parser`: builds one `CompilationUnit` and an append-only `ExprArena` preserving syntax needed downstream.
-- `sema`: enforces JLS 25 §7.6 public-class filename matching, builds the class table that gives each source class an identifier, collects field, method, and constructor headers, pre-resolves constant `final` fields, validates field initialization (JLS 25 §8.3.3 forward references and §16.8 and §16.9 blank `final` DA/DU), analyzes the instance field initializers and initializer blocks once for all constructors, resolves locals, fields, method and constructor overloads (including the inherited `Object` methods), and `System.out.println`/`print` overloads (with JLS 25 §6.5.2 shadowing), assigns types and local slots, folds compile-time constants, tracks definite assignment, and records verifier-local snapshots.
+- `sema`: checks the class names and the name of a `public` class (JLS 25 §7.6), builds the class table that gives each source class an identifier, collects the field, method, and constructor headers of all classes before it analyzes any body, pre-resolves constant `final` fields, validates field initialization (JLS 25 §8.3.3 forward references and §16.8 and §16.9 blank `final` DA/DU), analyzes the instance field initializers and initializer blocks once for all constructors, resolves locals, fields, method and constructor overloads (including the inherited `Object` methods), and `System.out.println`/`print` overloads (with JLS 25 §6.5.2 shadowing), assigns types and local slots, folds compile-time constants, tracks definite assignment, and records verifier-local snapshots.
 - `codegen`: lowers attributed fields, constructors (each one that calls the superclass constructor gets its own copy of the instance initializers, with their local slots after its parameters), methods, and optional `<clinit>()V` to symbolic instructions, resolves labels and branch widths, tracks typed operand stacks and high water, including objects whose constructor has not run yet, writes class names from the class table, assembles `LineNumberTable` and `StackMapTable` metadata, and plans the `ClassFile` (`CompilePhase::CodegenPlan`).
 - `classfile`: manages deterministic constant-pool interning and serializes class bytes (`CompilePhase::ClassfileEmit`) without making Java semantic decisions.
 
@@ -35,10 +35,10 @@ Inside `njavac-compiler`, lowering is direct and predictable from typed AST to s
 The facade entry point in `crates/njavac/src/lib.rs` is:
 
 ```rust
-pub fn compile(source: &str, source_file: &str) -> diagnostic::CompileResult<Vec<u8>>
+pub fn compile(source: &str, source_file: &str) -> diagnostic::CompileResult<Vec<CompiledClass>>
 ```
 
-`source_file` is validated against the parsed `public class` name per JLS 25 §7.6 (stripping any leading `/` or `\` path prefix, returning `NJS0001` on mismatch), and its validated basename populates the emitted `SourceFile` attribute; `this_class` comes from the parsed `public class` declaration.
+The result has one `CompiledClass { binary_name, bytes }` for each class of the source, at least one, in textual order. After any leading `/` or `\` path prefix, `source_file` must end in `.java`, and a `public` class must have that name without the suffix (JLS 25 §7.6; `NJS0001` otherwise). The basename populates the emitted `SourceFile` attributes.
 
 The CLI binary accepts:
 
@@ -46,7 +46,7 @@ The CLI binary accepts:
 njavac [-d <directory>] <file.java> [<file.java> ...]
 ```
 
-Each input file is currently compiled independently with no cross-file resolution (multi-file compilation and classpath resolution are planned in [Roadmap](ROADMAP.md)). Output `.class` filenames are derived from the input basename (stripping `.java`) and placed in `-d` or beside the source. Exit status is `0` when every file succeeds, `1` if any file has an I/O error or returned diagnostic (continuing to later inputs after per-file failures), and `2` on invalid CLI syntax.
+Each input file is currently compiled independently with no cross-file resolution (multi-file compilation and classpath resolution are planned in [Roadmap](ROADMAP.md)). An input with the real directory and the file name of an earlier one is skipped. Every class is written to `<ClassName>.class` in `-d` or beside the source, after all inputs are compiled. The class files of earlier runs with these names are removed first, and a run never replaces a class file that it wrote: an input whose class would do so fails there, and keeps the files that it has already written. Exit status is `0` when every file succeeds, `1` if any file has an I/O error, a returned diagnostic, or a refused class file (continuing with the other inputs), and `2` on invalid CLI syntax.
 
 ## Diagnostics Versus Panics
 

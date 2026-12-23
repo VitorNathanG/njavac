@@ -58,7 +58,6 @@ fn array_syntax_negatives() {
         "static void f(int a[0]) {}",
         "static int f()[0] { return null; }",
         "static int[] f() { return {1}; }",
-        "} class Other {",
     ] {
         assert_code(&member(source), DiagnosticCode::ParseError);
     }
@@ -237,7 +236,7 @@ fn array_type_and_conversion_negatives() {
         ("(c ? \"a\" : new int[0]).clone();", PROTECTED),
         ("o.clone();", PROTECTED),
         ("s.clone();", PROTECTED),
-        ("o.clone(1);", PROTECTED),
+        ("o.clone(1);", NO_METHOD),
         ("Object x = a.notify();", VOID),
         ("Object x = a.notifyAll();", VOID),
         ("a.equals(v());", VOID),

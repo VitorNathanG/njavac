@@ -240,7 +240,7 @@ fn discover_fixtures(directory: &str) -> Result<Vec<PathBuf>, String> {
     if fixtures.is_empty() {
         return Err(format!("no .java fixtures under {directory}"));
     }
-    reject_duplicate_class_names(&fixtures)?;
+    reject_duplicate_file_names(&fixtures)?;
     Ok(fixtures)
 }
 
@@ -271,7 +271,7 @@ fn collect_java(directory: &Path, output: &mut Vec<PathBuf>) -> Result<(), Strin
     Ok(())
 }
 
-fn reject_duplicate_class_names(fixtures: &[PathBuf]) -> Result<(), String> {
+fn reject_duplicate_file_names(fixtures: &[PathBuf]) -> Result<(), String> {
     let mut names: HashMap<NativeString, &Path> = HashMap::new();
     for fixture in fixtures {
         let stem = fixture
@@ -355,7 +355,7 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<(), AppError> {
                 )));
             }
             let fixtures = vec![fixture.clone()];
-            reject_duplicate_class_names(&fixtures).map_err(AppError::Runtime)?;
+            reject_duplicate_file_names(&fixtures).map_err(AppError::Runtime)?;
             fixtures
         }
         None => discover_fixtures(&config.fixtures_dir).map_err(AppError::Runtime)?,
@@ -383,17 +383,13 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<(), AppError> {
     if let Some(path) = config.json_path.as_deref() {
         report::preflight_destination(path).map_err(AppError::Runtime)?;
     }
-    let javac_dir = PathBuf::from(&config.out_dir).join("javac");
-    let njavac_dir = PathBuf::from(&config.out_dir).join("njavac");
-    for directory in [&javac_dir, &njavac_dir] {
-        std::fs::create_dir_all(directory).map_err(|error| {
-            AppError::Runtime(format!("cannot create {}: {error}", directory.display()))
-        })?;
-    }
+    let out_dir = Path::new(&config.out_dir);
+    std::fs::create_dir_all(out_dir).map_err(|error| {
+        AppError::Runtime(format!("cannot create {}: {error}", out_dir.display()))
+    })?;
     let context = report::collect_context(&config).map_err(AppError::Runtime)?;
     let workload = measurement::load_workload(&fixtures).map_err(AppError::Runtime)?;
-    let measurements =
-        measurement::run(&config, &workload, &javac_dir, &njavac_dir).map_err(AppError::Runtime)?;
+    let measurements = measurement::run(&config, &workload, out_dir).map_err(AppError::Runtime)?;
     let document = ReportDocument::new(
         context.metadata,
         context.provenance,
@@ -574,7 +570,7 @@ fn print_help() {
          USAGE:\n  benchmark [OPTIONS] [FILE.java]\n\n\
          MODES:\n  (default)                 controlled performance/resource report; no correctness gate\n  FILE.java                 focused behavioral correctness only; no report\n  --no-performance          complete live behavioral correctness only; no report\n  --verify-all              run correctness, observer, boundaries, and instrumentation in parallel\n  --verify-instrumentation  deterministic observer/helper equivalence check\n  --verify-observer         persistent JVM observer self-verification\n  --verify-boundaries       generated boundary-program verification (javac-matched and candidate-only)\n\n\
          PERFORMANCE CONTROLS (complete report mode only):\n  --samples N             measured samples (default: 5; positive)\n  --warmup N              untimed warm-ups (default: 2; may be zero)\n  --rounds N              hot and phase corpus rounds/sample (default: 100; positive)\n  --allocation-rounds N   allocation corpus rounds (default: 1; positive)\n  --json PATH             atomically publish a no-clobber JSON report\n\n\
-         PATHS:\n  --fixtures DIR          fixture root (default: fixtures)\n  --out-dir DIR           class output root of the performance report (default: /tmp/njavac-benchmark)\n  --javac PATH            reference compiler of the performance report, also compared with --java by --verify-observer\n  --java PATH             reference JVM and compiler for correctness and verification (default: JAVA, or the java beside --javac)\n  --observer PATH         behavior observer source or compiled class directory (default: NJAVAC_OBSERVER or tools/Observe.java)\n  --njavac PATH           candidate compiler\n  --alloc-helper PATH     allocation helper\n\n\
+         PATHS:\n  --fixtures DIR          fixture root (default: fixtures)\n  --out-dir DIR           parent of the temporary class output of the performance report (default: /tmp/njavac-benchmark)\n  --javac PATH            reference compiler of the performance report, also compared with --java by --verify-observer\n  --java PATH             reference JVM and compiler for correctness and verification (default: JAVA, or the java beside --javac)\n  --observer PATH         behavior observer source or compiled class directory (default: NJAVAC_OBSERVER or tools/Observe.java)\n  --njavac PATH           candidate compiler\n  --alloc-helper PATH     allocation helper\n\n\
          INTERACTIONS AND STATUS:\n  --no-performance, --verify-all, --verify-instrumentation, --verify-observer, and --verify-boundaries are mutually exclusive.\n  FILE.java selects one fixture for live behavioral correctness (with or without --no-performance) and cannot be combined with any --verify-* mode.\n  --json and explicit performance controls require performance-report mode.\n  Usage errors exit 2; correctness, verification, measurement, and publication failures exit 1."
     );
 }
@@ -582,7 +578,7 @@ fn print_help() {
 #[cfg(test)]
 mod tests {
     use super::{
-        AppError, Config, Mode, ParseOutcome, VerifyAllSchedule, reject_duplicate_class_names,
+        AppError, Config, Mode, ParseOutcome, VerifyAllSchedule, reject_duplicate_file_names,
         verify_all_schedule,
     };
     use std::path::PathBuf;
@@ -651,7 +647,7 @@ mod tests {
     #[test]
     fn duplicate_class_basenames_are_rejected() {
         assert!(
-            reject_duplicate_class_names(&[
+            reject_duplicate_file_names(&[
                 PathBuf::from("a/Same.java"),
                 PathBuf::from("b/Same.java"),
             ])

@@ -1,12 +1,12 @@
 //! Recursive-descent parser: tokens -> AST.
 //!
-//! Parses the supported subset: one `public class` holding constructors, methods,
-//! fields, initializer blocks, and empty `;` class-body
-//! declarations. Method and initializer bodies contain blocks, empty statements,
-//! multi-declarator primitive, reference, and array local declarations (optionally
-//! `final`), `if`/`else`, `while`, `do-while`, basic `for`, labeled statements,
-//! `break`/`continue`, `return`, classic `switch`, `this()` and `super()` calls,
-//! and statement expressions (method calls, object creation, assignments, compound
+//! Parses the supported subset: top-level classes holding constructors, methods,
+//! fields, initializer blocks, and empty `;` declarations. Method and initializer
+//! bodies contain blocks, empty statements, multi-declarator primitive,
+//! reference, and array local declarations (optionally `final`), `if`/`else`,
+//! `while`, `do-while`, basic `for`, labeled statements, `break`/`continue`,
+//! `return`, classic `switch`, `this()` and `super()` calls, and statement
+//! expressions (method calls, object creation, assignments, compound
 //! assignments, and `++`/`--`).
 //!
 //! Expression precedence (loosest to tightest):
@@ -123,28 +123,35 @@ impl Parser {
         }
     }
 
-    // compilation unit -> public class
+    // compilation unit -> { `;` } class { class | `;` }
     fn compilation_unit(mut self) -> CompileResult<CompilationUnit> {
-        let class = self.class()?;
-        // Everything after the top-level class must be end of input.
-        if !matches!(self.peek(), TokenKind::Eof) {
-            return Err(Diagnostic::parse(
-                self.span(),
-                format!("unexpected trailing token: {:?}", self.peek()),
-            ));
+        let mut classes = Vec::new();
+        self.skip_semicolons();
+        while classes.is_empty() || !matches!(self.peek(), TokenKind::Eof) {
+            classes.push(self.class()?);
+            self.skip_semicolons();
         }
         Ok(CompilationUnit {
-            span: class.span,
-            class,
+            span: classes[0].span.join(classes[classes.len() - 1].span),
+            classes,
             exprs: self.exprs,
             array_inits: self.array_inits,
         })
     }
 
-    // `public class Name { <members> }`
+    fn skip_semicolons(&mut self) {
+        while matches!(self.peek(), TokenKind::Semicolon) {
+            self.bump();
+        }
+    }
+
+    // `[public] class Name { <members> }`
     fn class(&mut self) -> CompileResult<Class> {
         let start = self.span();
-        self.expect(&TokenKind::Public)?;
+        let is_public = matches!(self.peek(), TokenKind::Public);
+        if is_public {
+            self.bump();
+        }
         let line = self.line();
         self.expect(&TokenKind::Class)?;
         let (name, name_span) = self.expect_ident_spanned()?;
@@ -157,18 +164,17 @@ impl Parser {
         self.expect(&TokenKind::LBrace)?;
 
         let mut members = Vec::new();
+        self.skip_semicolons();
         while !matches!(self.peek(), TokenKind::RBrace) {
-            if matches!(self.peek(), TokenKind::Semicolon) {
-                self.bump();
-                continue;
-            }
             members.push(self.class_member(&name)?);
+            self.skip_semicolons();
         }
         self.expect(&TokenKind::RBrace)?;
 
         let span = start.join(self.previous_span());
         Ok(Class {
             span,
+            is_public,
             name,
             name_span,
             line,

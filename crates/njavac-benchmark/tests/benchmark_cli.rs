@@ -25,17 +25,19 @@ fn test_directory(name: &str) -> PathBuf {
     path
 }
 
+fn compile_one(source: &str, source_file: &str) -> Vec<u8> {
+    let mut classes = njavac::compile(source, source_file).unwrap();
+    assert_eq!(classes.len(), 1);
+    classes.remove(0).bytes
+}
+
 fn prepare(name: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
     let directory = test_directory(name);
     let source = directory.join("Empty.java");
     let source_text = "public class Empty { public static void main(String[] args) {} }\n";
     std::fs::write(&source, source_text).unwrap();
     let class_file = directory.join("Empty.class");
-    std::fs::write(
-        &class_file,
-        njavac::compile(source_text, "Empty.java").unwrap(),
-    )
-    .unwrap();
+    std::fs::write(&class_file, compile_one(source_text, "Empty.java")).unwrap();
     let observer = directory.join("Observer.java");
     std::fs::write(&observer, "// fake observer placeholder\n").unwrap();
     (directory, source, class_file, observer)
@@ -48,6 +50,78 @@ fn script(directory: &Path, name: &str, body: &str) -> PathBuf {
     permissions.set_mode(0o755);
     std::fs::set_permissions(&path, permissions).unwrap();
     path
+}
+
+#[test]
+fn a_report_measures_every_class_in_new_directories() {
+    let directory = test_directory("report");
+    let source =
+        "public class Empty { public static void main(String[] args) {} }\nclass Extra {}\n";
+    write_tree(&directory.join("fixtures"), &[("Empty.java", source)]);
+    let out_dir = directory.join("out");
+    write_tree(&out_dir, &[("Extra.class", "foreign")]);
+    let classes = njavac::compile(source, "Empty.java").unwrap();
+    for class in &classes {
+        let path = directory.join(format!("{}.class", class.binary_name));
+        std::fs::write(path, &class.bytes).unwrap();
+    }
+    // Each run must start with an empty directory.
+    let compiler = |name: &str, files: &str| {
+        let body = format!(
+            "if [ \"$1\" = -version ]; then echo scripted; exit; fi\n[ -z \"$(ls -A \"$2\")\" ] || exit 8\ncd {} && cp {files} \"$2\"",
+            quote(&directory),
+        );
+        script(&directory, name, &body)
+    };
+    let complete = compiler("complete", "Empty.class Extra.class");
+    let partial = compiler("partial", "Empty.class");
+    let report = directory.join("report.json");
+    let run = |javac: &Path, njavac: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_benchmark"))
+            .args(["--samples", "2", "--warmup", "1", "--rounds", "20"])
+            .arg("--fixtures")
+            .arg(directory.join("fixtures"))
+            .arg("--javac")
+            .arg(javac)
+            .arg("--njavac")
+            .arg(njavac)
+            .arg("--alloc-helper")
+            .arg(env!("CARGO_BIN_EXE_benchmark_alloc"))
+            .arg("--out-dir")
+            .arg(&out_dir)
+            .arg("--json")
+            .arg(&report)
+            .env("NJAVAC_BENCHMARK_ALLOW_HOST", "1")
+            .output()
+            .unwrap()
+    };
+
+    for (javac, njavac) in [(&partial, &complete), (&complete, &partial)] {
+        let output = run(javac, njavac);
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("omitted") && stderr.contains("Extra.class"),
+            "{stderr}"
+        );
+        assert!(!report.exists());
+    }
+
+    let output = run(&complete, &complete);
+    assert!(output.status.success(), "{output:?}");
+    let bytes: usize = classes.iter().map(|class| class.bytes.len()).sum();
+    let json = std::fs::read_to_string(&report).unwrap();
+    assert!(
+        json.contains(&format!("\"output_class_bytes\": {bytes},")),
+        "{json}"
+    );
+
+    assert_eq!(
+        std::fs::read(out_dir.join("Extra.class")).unwrap(),
+        b"foreign"
+    );
+    assert_eq!(out_dir.read_dir().unwrap().count(), 1);
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 fn quote(path: &Path) -> String {
@@ -192,11 +266,10 @@ fn encode_frame(out: &mut Vec<u8>, bytes: &[u8]) {
 fn live_focused_correctness_produces_no_report() {
     let (directory, source, class_file, observer) = prepare("focused-live");
     let ref_bytes = std::fs::read(&class_file).unwrap();
-    let cand_bytes = njavac::compile(
+    let cand_bytes = compile_one(
         "public class Empty { public static void main(String[] args) { int k = 1; } }\n",
         "Empty.java",
-    )
-    .unwrap();
+    );
     assert_ne!(ref_bytes, cand_bytes);
     let cand_file = directory.join("EmptyCand.class");
     std::fs::write(&cand_file, &cand_bytes).unwrap();
@@ -288,7 +361,7 @@ fn correctness_reports_the_failure_of_each_fixture_in_order() {
     type Files = &'static [(&'static str, &'static str)];
     // Each fixture with the files of its first compilation, those of the second one if
     // they differ, and its result.
-    let cases: [(&str, Files, Option<Files>, &str); 15] = [
+    let cases: [(&str, Files, Option<Files>, &str); 17] = [
         (
             "Pass",
             &[("Pass.class", "main"), ("Other.class", "other")],
@@ -385,10 +458,22 @@ fn correctness_reports_the_failure_of_each_fixture_in_order() {
             "FAIL  Load  (candidate class failed verification or loading: termination=LoadFailed, detail=\"structural: load-sentinel\"",
         ),
         (
-            "Zero",
-            &[("Zero.class", "main"), ("Other.class", "other")],
+            "Shared",
+            &[("Shared.class", "main"), ("Other.class", "other")],
             None,
-            "PASS  Zero  (9 bytes;",
+            "Pass.java also declares class Other)",
+        ),
+        (
+            "Hiding",
+            &[("Hiding.class", "main"), ("System.class", "other")],
+            None,
+            "FAIL  Hiding  (class System hides java.lang.System in other fixtures)",
+        ),
+        (
+            "Zero",
+            &[("Zero.class", "main")],
+            None,
+            "PASS  Zero  (4 bytes;",
         ),
     ];
     let returned = encode_observation(0, "");
@@ -414,10 +499,11 @@ fn correctness_reports_the_failure_of_each_fixture_in_order() {
             &trees.join("njavac-repeat").join(name),
             repeat.unwrap_or(first),
         );
-        replies = if *name == "NoReference" {
-            replies.refused(name, "reference-sentinel\n")
-        } else {
-            replies.compiled(name, &[(name, b"main"), ("Other", b"other")])
+        replies = match *name {
+            "NoReference" => replies.refused(name, "reference-sentinel\n"),
+            "Hiding" => replies.compiled(name, &[(name, b"main"), ("System", b"other")]),
+            "Zero" => replies.compiled(name, &[(name, b"main")]),
+            _ => replies.compiled(name, &[(name, b"main"), ("Other", b"other")]),
         };
     }
     let njavac = script(
@@ -460,7 +546,7 @@ fn correctness_reports_the_failure_of_each_fixture_in_order() {
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("13/15 fixtures failed correctness. First failure: Refused: ")
+        stderr.contains("15/17 fixtures failed correctness. First failure: Refused: ")
             && stderr.contains("njavac-sentinel"),
         "{stderr}"
     );
@@ -693,7 +779,7 @@ fn verify_modes_enforce_cwd_independence_lazy_spawn_and_verify_all_aggregation()
     std::fs::create_dir_all(&fixtures_dir).unwrap();
     let fixture_source = "public class Empty { public static void main(String[] args) {} }\n";
     std::fs::write(fixtures_dir.join("Empty.java"), fixture_source).unwrap();
-    let class_bytes = njavac::compile(fixture_source, "Empty.java").unwrap();
+    let class_bytes = compile_one(fixture_source, "Empty.java");
     let class_file = directory.join("Empty.class");
     std::fs::write(&class_file, &class_bytes).unwrap();
     let copy_njavac = copy_compiler(&directory, "copy-njavac", &class_file);

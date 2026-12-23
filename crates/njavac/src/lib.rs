@@ -12,10 +12,16 @@ pub mod span {
     pub use njavac_compiler::span::Span;
 }
 
-/// Compile Java source text to one `.class` byte vector.
+pub use njavac_compiler::CompiledClass;
+
+/// Compile one Java source file to the class files of its classes, at least one,
+/// in textual order.
 ///
-/// This is the fixed single-source contract. Compiler implementation modules and
-/// repository instrumentation belong to unpublished workspace crates.
-pub fn compile(source: &str, source_file: &str) -> diagnostic::CompileResult<Vec<u8>> {
+/// The file name in `source_file`, after any leading path, must end in `.java`, and
+/// a `public` class must have that name without the suffix.
+///
+/// Compiler implementation modules and repository instrumentation belong to
+/// unpublished workspace crates.
+pub fn compile(source: &str, source_file: &str) -> diagnostic::CompileResult<Vec<CompiledClass>> {
     njavac_compiler::compile(source, source_file)
 }

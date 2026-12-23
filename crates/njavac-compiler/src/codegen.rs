@@ -1,4 +1,4 @@
-//! Code generation: typed AST -> class bytes, via the `classfile` backend.
+//! Code generation: typed AST -> the bytes of each class, via the `classfile` backend.
 //!
 //! This stage consumes attributed semantic facts (types, conversions, constants,
 //! boolean outcome flows, and verifier-local snapshots) and lowers each method
@@ -25,6 +25,8 @@ use crate::classfile::{
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::sema::{Analysis, CompileConstant, PrimitiveConstant};
 use crate::span::Span;
+
+use lowering::ClassUnit;
 
 #[cfg(test)]
 pub(crate) use test_decoder::{DecodedInsn, decode_instructions_with_pc};
@@ -60,34 +62,72 @@ impl CodegenError {
     }
 }
 
+/// One class of the compiled source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompiledClass {
+    pub binary_name: String,
+    /// The class file.
+    pub bytes: Vec<u8>,
+}
+
 /// A complete class-file plan plus the constant pool built while lowering
 /// bytecode. Serialization completes structural interning and class-file layout.
 pub struct ClassPlan {
+    name: String,
     class_span: Span,
     class_file: ClassFile,
     constant_pool: ConstantPool,
 }
 
 impl ClassPlan {
-    pub fn to_bytes(self) -> CompileResult<Vec<u8>> {
-        self.class_file
+    pub fn into_class(self) -> CompileResult<CompiledClass> {
+        let bytes = self
+            .class_file
             .to_bytes(self.constant_pool)
-            .map_err(|err| CodegenError::Classfile(err).into_diagnostic(self.class_span))
+            .map_err(|err| CodegenError::Classfile(err).into_diagnostic(self.class_span))?;
+        Ok(CompiledClass {
+            binary_name: self.name,
+            bytes,
+        })
     }
 }
 
-/// Build the typed bytecode and class-file model without serializing it.
-pub fn plan(unit: &CompilationUnit, analysis: &Analysis) -> CompileResult<ClassPlan> {
+/// Build the typed bytecode and class-file model of each class, in textual
+/// order, without serializing them.
+pub fn plan(unit: &CompilationUnit, analysis: &Analysis) -> CompileResult<Vec<ClassPlan>> {
     assert_eq!(
         unit.exprs.identity(),
         analysis.arena_identity(),
         "analysis belongs to a different expression arena"
     );
-    let mut lowering = lowering::ClassLowering::new();
-    let class = &unit.class;
+    let class_analyses = analysis.class_analyses();
+    assert_eq!(unit.classes.len(), class_analyses.len());
+    unit.classes
+        .iter()
+        .zip(class_analyses)
+        .map(|(class, info)| {
+            plan_class(ClassUnit {
+                unit,
+                class,
+                analysis,
+                info,
+            })
+        })
+        .collect()
+}
 
-    let mut fields = Vec::with_capacity(analysis.fields.len());
-    for field in &analysis.fields {
+fn plan_class(source: ClassUnit<'_>) -> CompileResult<ClassPlan> {
+    let ClassUnit {
+        class,
+        analysis,
+        info,
+        ..
+    } = source;
+    let mut lowering = lowering::ClassLowering::new();
+
+    let class_fields = analysis.class_fields(info);
+    let mut fields = Vec::with_capacity(class_fields.len());
+    for field in class_fields {
         let access_flags = lowering::visibility_flags(field.visibility)
             | lowering::static_flag(field.is_static)
             | if field.is_final() { 0x0010 } else { 0 };
@@ -124,46 +164,43 @@ pub fn plan(unit: &CompilationUnit, analysis: &Analysis) -> CompileResult<ClassP
         fields.push(cf_field);
     }
 
-    let mut methods = Vec::with_capacity(analysis.constructors.len() + analysis.methods.len() + 1);
-    let mut constructors = analysis.constructors.iter();
+    let mut methods = Vec::with_capacity(info.constructors.len() + info.methods.len() + 1);
+    let mut constructors = info.constructors.iter();
     let has_implicit_constructor = !class
         .members
         .iter()
         .any(|member| matches!(member, ClassMember::Constructor(_)));
     if has_implicit_constructor {
-        let info = constructors.next().expect("implicit constructor analysis");
+        let constructor = constructors.next().expect("implicit constructor analysis");
         methods.push(lowering::gen_constructor(
             &mut lowering,
-            unit,
+            source,
             None,
-            analysis,
-            info,
+            constructor,
         )?);
     }
     let mut method_idx = 0usize;
     for member in &class.members {
         match member {
-            ClassMember::Constructor(constructor) => {
-                let info = constructors.next().expect("declared constructor analysis");
+            ClassMember::Constructor(decl) => {
+                let constructor = constructors.next().expect("declared constructor analysis");
                 methods.push(lowering::gen_constructor(
                     &mut lowering,
-                    unit,
-                    Some(constructor),
-                    analysis,
-                    info,
+                    source,
+                    Some(decl),
+                    constructor,
                 )?);
             }
             ClassMember::Method(m) => {
-                let header = &analysis.method_headers[method_idx];
-                let info = &analysis.methods[method_idx];
+                let header = &info.method_headers[method_idx];
+                let body = &info.methods[method_idx];
                 method_idx += 1;
                 methods.push(lowering::gen_method(
                     &mut lowering,
-                    unit,
+                    source,
                     m,
                     header,
-                    analysis,
-                    info,
+                    body,
                 )?);
             }
             ClassMember::Field(_) | ClassMember::StaticInit(_) | ClassMember::InstanceInit(_) => {}
@@ -171,23 +208,24 @@ pub fn plan(unit: &CompilationUnit, analysis: &Analysis) -> CompileResult<ClassP
     }
     assert!(
         constructors.next().is_none(),
-        "analysis constructor count does not match the compilation unit"
+        "analysis constructor count does not match the class"
     );
     assert_eq!(
         method_idx,
-        analysis.methods.len(),
-        "analysis method count does not match the compilation unit"
+        info.methods.len(),
+        "analysis method count does not match the class"
     );
 
-    if let Some(clinit_info) = &analysis.clinit
-        && let Some(clinit) = lowering::gen_clinit(&mut lowering, unit, analysis, clinit_info)?
+    if let Some(clinit_info) = &info.clinit
+        && let Some(clinit) = lowering::gen_clinit(&mut lowering, source, clinit_info)?
     {
         methods.push(clinit);
     }
 
     let (cp, bootstrap_methods) = lowering.into_parts();
+    let acc_super = 0x0020;
     let mut class_file = ClassFile::new(
-        0x0021, // ACC_PUBLIC | ACC_SUPER
+        lowering::visibility_flags(class.visibility()) | acc_super,
         class.name.clone(),
         analysis
             .super_constructor()
@@ -203,15 +241,11 @@ pub fn plan(unit: &CompilationUnit, analysis: &Analysis) -> CompileResult<ClassP
             .push(Attribute::BootstrapMethods(bootstrap_methods));
     }
     Ok(ClassPlan {
+        name: class.name.clone(),
         class_span: class.name_span,
         class_file,
         constant_pool: cp,
     })
-}
-
-/// Compile one parsed+analyzed class into `.class` bytes.
-pub fn generate(unit: &CompilationUnit, analysis: &Analysis) -> CompileResult<Vec<u8>> {
-    plan(unit, analysis)?.to_bytes()
 }
 
 #[cfg(test)]
@@ -517,11 +551,20 @@ mod tests {
             .expect("main method has no Code attribute")
     }
 
+    fn single_plan(
+        unit: &crate::ast::CompilationUnit,
+        analysis: &crate::sema::Analysis,
+    ) -> ClassPlan {
+        let mut plans = plan(unit, analysis).unwrap();
+        assert_eq!(plans.len(), 1);
+        plans.pop().unwrap()
+    }
+
     fn plan_class(source: &str) -> ClassPlan {
         let tokens = crate::lexer::lex(source).unwrap();
         let unit = crate::parser::parse(tokens).unwrap();
         let analysis = crate::sema::analyze(&unit, "X.java").unwrap();
-        plan(&unit, &analysis).unwrap()
+        single_plan(&unit, &analysis)
     }
 
     fn plan_source(source: &str) -> CodeAttribute {
@@ -1220,16 +1263,16 @@ mod tests {
         let tokens = crate::lexer::lex(source).unwrap();
         let unit = crate::parser::parse(tokens).unwrap();
         let analysis = crate::sema::analyze(&unit, "Overflow.java").unwrap();
-        let mut class_plan = plan(&unit, &analysis).unwrap();
+        let mut class_plan = single_plan(&unit, &analysis);
         let mut val = 0i32;
         while class_plan.constant_pool.count() < u16::MAX {
             class_plan.constant_pool.integer(val).unwrap();
             val += 1;
         }
-        let err = class_plan.to_bytes().unwrap_err();
+        let err = class_plan.into_class().unwrap_err();
         assert_eq!(err.code, DiagnosticCode::CodegenError);
         assert_eq!(err.kind(), ErrorKind::SyntaxError);
-        assert_eq!(err.span, unit.class.name_span);
+        assert_eq!(err.span, unit.classes[0].name_span);
         assert_eq!(err.message, "constant pool count exceeds 65535");
     }
 
@@ -1410,8 +1453,9 @@ mod tests {
 
         let unit = CompilationUnit {
             span: Span::new(0, 90),
-            class: Class {
+            classes: vec![Class {
                 span: Span::new(0, 90),
+                is_public: true,
                 name: "OutOfOrder".into(),
                 name_span: Span::new(0, 10),
                 line: 1,
@@ -1473,7 +1517,7 @@ mod tests {
                         close_line: 4,
                     },
                 })],
-            },
+            }],
             exprs,
             array_inits: crate::ast::ArrayInitArena::default(),
         };
@@ -1489,7 +1533,7 @@ mod tests {
         );
         assert_eq!(analysis.call(call_expr).invocation().descriptor(), "(I)V");
 
-        let class_plan = plan(&unit, &analysis).unwrap();
+        let class_plan = single_plan(&unit, &analysis);
         let code = main_code(class_plan);
         assert!(stack_map(&code).is_none());
         assert_eq!(code.max_locals, 2);
@@ -1707,7 +1751,7 @@ public class X {
 
         // Check resolved PrintStream descriptors for every call in main in exact order.
         let mut descriptors = Vec::new();
-        for member in &unit.class.members {
+        for member in &unit.classes[0].members {
             if let crate::ast::ClassMember::Method(m) = member
                 && m.name.text == "main"
                 && let crate::ast::MethodBody::Block { stmts, .. } = &m.body
@@ -1739,7 +1783,7 @@ public class X {
             ]
         );
 
-        let class_plan = plan(&unit, &analysis).unwrap();
+        let class_plan = single_plan(&unit, &analysis);
         let const_value = |name: &str| {
             class_plan
                 .class_file
@@ -1781,7 +1825,7 @@ public class X {
         let t2 = crate::lexer::lex(no_clinit_src).unwrap();
         let u2 = crate::parser::parse(t2).unwrap();
         let a2 = crate::sema::analyze(&u2, "NoClinit.java").unwrap();
-        let p2 = plan(&u2, &a2).unwrap();
+        let p2 = single_plan(&u2, &a2);
         assert!(p2.class_file.methods.iter().all(|m| m.name != "<clinit>"));
     }
 
@@ -1816,7 +1860,7 @@ public class X {
             Type::serializable(),
             Type::cloneable_serializable(),
             Type::Class(ClassType::Source(
-                crate::ast::ClassTable::default().declare("C"),
+                crate::ast::ClassTable::default().declare("C").unwrap(),
             )),
             Type::array(ArrayElement::Class(ClassType::String), NonZeroU8::MIN),
             Type::array(ArrayElement::Primitive(PrimitiveType::Char), NonZeroU8::MIN),
@@ -1948,7 +1992,7 @@ public class X {
             "args concat in main must reuse the exact InvokeDynamic entry for (String, String, Object)String"
         );
         // Every reference operand arrives as a String; only `null` stays an Object.
-        let dedup_bytes = dedup_plan.to_bytes().unwrap();
+        let dedup_bytes = dedup_plan.into_class().unwrap().bytes;
         let mut c = Cursor::new(&dedup_bytes);
         assert_eq!(c.u32(), 0xCAFEBABE);
         let _ = c.take(4);
@@ -2025,7 +2069,7 @@ public class X {
         assert_eq!(triple_bsm_counts, vec![2, 2]);
         let triple_indys = method_indys(&triple_plan, "main");
         assert_eq!(triple_indys.len(), 2);
-        let triple_bytes = triple_plan.to_bytes().unwrap();
+        let triple_bytes = triple_plan.into_class().unwrap().bytes;
         let mut tc = Cursor::new(&triple_bytes);
         let _ = tc.take(8);
         let tpool = DecodedPool::parse(&mut tc);
@@ -2065,7 +2109,7 @@ public class X {
         assert_eq!(zero_bsm.len(), 2);
         assert_eq!(zero_bsm[0].arguments.len(), 201);
         assert_eq!(zero_bsm[1].arguments.len(), 2);
-        let zero_bytes = zero_arg_plan.to_bytes().unwrap();
+        let zero_bytes = zero_arg_plan.into_class().unwrap().bytes;
         let mut zc = Cursor::new(&zero_bytes);
         let _ = zc.take(8);
         let zpool = DecodedPool::parse(&mut zc);
@@ -2162,7 +2206,7 @@ public class X {
         );
 
         // Decode serialized StackMapTable to verify exact APPEND(1) / CHOP(1) without FULL_FRAME or Top padding.
-        let dense_bytes = dense_plan.to_bytes().unwrap();
+        let dense_bytes = dense_plan.into_class().unwrap().bytes;
         let mut c = Cursor::new(&dense_bytes);
         let _ = c.take(8);
         let pool = DecodedPool::parse(&mut c);
@@ -2262,7 +2306,7 @@ public class X {
                 stack_map(code).is_none(),
                 "unexpected StackMapTable for `{empty_body}`"
             );
-            let bytes = p.to_bytes().unwrap();
+            let bytes = p.into_class().unwrap().bytes;
             let mut cur = Cursor::new(&bytes);
             let _ = cur.take(8);
             let pool = DecodedPool::parse(&mut cur);

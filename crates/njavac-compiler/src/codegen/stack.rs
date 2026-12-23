@@ -168,7 +168,7 @@ mod tests {
     #[test]
     fn array_values_keep_the_verifier_name_of_their_type() {
         let mut classes = ClassTable::default();
-        let source = ClassType::Source(classes.declare("C"));
+        let source = ClassType::Source(classes.declare("C").unwrap());
         for class in [
             source,
             ClassType::Object,
@@ -206,7 +206,7 @@ mod tests {
         let objects = array(ClassType::Object, 1);
         let strings = array(ClassType::String, 1);
         let mut classes = ClassTable::default();
-        let source_class = ClassType::Source(classes.declare("C"));
+        let source_class = ClassType::Source(classes.declare("C").unwrap());
         let source = StackValue::Class(source_class);
         let sources = array(source_class, 1);
         let created = |site| StackValue::Uninitialized {

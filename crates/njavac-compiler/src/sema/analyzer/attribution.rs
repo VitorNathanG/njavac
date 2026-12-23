@@ -1,6 +1,6 @@
 use crate::ast::{
-    BinOp, ClassType, CmpOp, ExprArena, ExprId, ExprKind, LogOp, Name, NewArrayExpr, NewArrayKind,
-    NewObjectExpr, PrimitiveType, Type, UnaryOp,
+    BinOp, ClassId, ClassType, CmpOp, ExprArena, ExprId, ExprKind, LogOp, Name, NewArrayExpr,
+    NewArrayKind, NewObjectExpr, PrimitiveType, Type, UnaryOp,
 };
 use std::fmt;
 use std::num::NonZeroU8;
@@ -166,7 +166,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             && !self.is_variable_in_scope(&root.text)
         {
             let is_direct = matches!(exprs[qualifier], ExprKind::Name(_));
-            if root.text != self.class.class_name() {
+            let Some(class) = self.class.classes.find(&root.text) else {
                 if is_direct
                     && root.text == "System"
                     && matches!(name.text.as_str(), "out" | "in" | "err")
@@ -180,9 +180,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     name.span,
                     "external qualified field assignment is unsupported",
                 ));
-            }
+            };
             if is_direct {
-                let id = self.resolve_class_field(name)?;
+                let id = self.resolve_class_field(class, name)?;
                 return Ok(ActiveTarget::Field {
                     id,
                     qualified: true,
@@ -197,8 +197,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let receiver = self.validate_expr_value(qualifier, span, exprs);
         self.early_construction = early_construction;
         let receiver = receiver?;
-        if let Type::Class(ClassType::Source(_)) = receiver {
-            let id = self.resolve_member_field(name, FieldAccess::Expression)?;
+        if let Type::Class(ClassType::Source(class)) = receiver {
+            let id = self.resolve_member_field(class, name, FieldAccess::Expression)?;
             if is_this {
                 self.check_early_assignment(id, name.span)?;
             }
@@ -215,9 +215,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Err(Diagnostic::semantic(name.span, message))
     }
 
-    /// Resolve `name` as a field selected through the name of the source class.
-    fn resolve_class_field(&mut self, name: &Name) -> CompileResult<FieldId> {
-        let id = self.resolve_member_field(name, FieldAccess::Direct)?;
+    /// Resolve `name` as a field selected through the name of `class`.
+    fn resolve_class_field(&mut self, class: ClassId, name: &Name) -> CompileResult<FieldId> {
+        let id = self.resolve_member_field(class, name, FieldAccess::Direct)?;
         if !self.class.fields[id.index()].is_static {
             return Err(Diagnostic::semantic(
                 name.span,
@@ -230,14 +230,31 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok(id)
     }
 
-    /// Resolve `name` as a member of the source class.
-    fn resolve_member_field(&mut self, name: &Name, access: FieldAccess) -> CompileResult<FieldId> {
-        let Some(id) = self.lookup_field(&name.text) else {
+    /// Resolve `name` as a member of `class`.
+    fn resolve_member_field(
+        &mut self,
+        class: ClassId,
+        name: &Name,
+        access: FieldAccess,
+    ) -> CompileResult<FieldId> {
+        let members = self.class.members_of(class);
+        let Some(&id) = members.field_by_name.get(name.text.as_str()) else {
             return Err(Diagnostic::semantic(
                 name.span,
                 format!("cannot find symbol `{}`", name.text),
             ));
         };
+        let visibility = self.class.fields[id.index()].visibility;
+        if !self.class.is_accessible(class, visibility) {
+            return Err(Diagnostic::semantic(
+                name.span,
+                format!(
+                    "field `{}` has private access in `{}`",
+                    name.text,
+                    self.class.classes.name(class)
+                ),
+            ));
+        }
         self.record_var_resolution(name.span, ResolvedVar::Field { id, access });
         Ok(id)
     }
@@ -400,18 +417,18 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             (ExprKind::Name(root), Some(ExprKind::Select { name, .. }))
                 if !self.is_variable_in_scope(&root.text) =>
             {
-                if root.text != self.class.class_name() {
+                let Some(class) = self.class.classes.find(&root.text) else {
                     return Err(Diagnostic::unsupported_semantic(
                         name.span,
                         "external qualified field access is unsupported",
                     ));
-                }
-                Some(name)
+                };
+                Some((class, name))
             }
             _ => None,
         };
-        let mut ty = if let Some(name) = class_field {
-            let id = self.resolve_class_field(name)?;
+        let mut ty = if let Some((class, name)) = class_field {
+            let id = self.resolve_class_field(class, name)?;
             let ty = self.class.fields[id.index()].ty;
             let step = steps.pop().expect("class field selection is a chain step");
             self.record_expr_facts(step, exprs, ty, DirectAttribution::Leaf);
@@ -420,11 +437,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             self.validate_expr_value(base, span, exprs)?
         };
         for &step in steps.iter().rev() {
-            ty = match &exprs[step] {
-                ExprKind::Select { qualifier, name }
-                    if matches!(ty, Type::Class(ClassType::Source(_))) =>
-                {
-                    let id = self.resolve_member_field(name, FieldAccess::Expression)?;
+            ty = match (&exprs[step], ty) {
+                (ExprKind::Select { qualifier, name }, Type::Class(ClassType::Source(class))) => {
+                    let id = self.resolve_member_field(class, name, FieldAccess::Expression)?;
                     if is_this(exprs, *qualifier) {
                         self.require_field_assigned(id, name.span)?;
                     }
@@ -432,7 +447,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     self.record_expr_facts(step, exprs, field_ty, DirectAttribution::Leaf);
                     field_ty
                 }
-                ExprKind::Select { name, .. } => {
+                (ExprKind::Select { name, .. }, _) => {
                     if !ty.is_array() || name.text != "length" {
                         return Err(Diagnostic::semantic(
                             name.span,
@@ -443,7 +458,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     self.record_expr_facts(step, exprs, length, DirectAttribution::ArrayLength);
                     length
                 }
-                ExprKind::Index { index, .. } => self.apply_index(step, ty, *index, span, exprs)?,
+                (ExprKind::Index { index, .. }, _) => {
+                    self.apply_index(step, ty, *index, span, exprs)?
+                }
                 _ => unreachable!("chain steps are selections and array accesses"),
             };
         }
@@ -1039,25 +1056,17 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         ))
     }
 
-    /// The methods named `name` that a call can select.
-    fn method_candidates(
-        &self,
-        qualifier: MethodQualifier,
-        name: &str,
-    ) -> Vec<MethodCandidate<'c>> {
-        let is_source_class = matches!(
-            qualifier,
-            MethodQualifier::None
-                | MethodQualifier::ClassName
-                | MethodQualifier::Expression(Type::Class(ClassType::Source(_)))
-        );
+    /// The methods named `name` that are members of the source class `class`, or
+    /// of `java.lang.Object` without one.
+    fn method_candidates(&self, class: Option<ClassId>, name: &str) -> Vec<MethodCandidate<'c>> {
         let mut candidates = Vec::new();
-        if is_source_class {
-            let class = self.class;
-            let declared = class.methods_by_name.get(name).into_iter().flatten();
-            candidates.extend(
-                declared.map(|id| MethodCandidate::Declared(&class.method_headers[id.index()])),
-            );
+        if let Some(class) = class {
+            let members = self.class.members_of(class);
+            let declared = members.methods_by_name.get(name).into_iter().flatten();
+            candidates.extend(declared.map(|id| MethodCandidate::Declared {
+                owner: class,
+                header: &members.method_headers[id.index()],
+            }));
         }
         let declared_count = candidates.len();
         for method in OBJECT_METHODS.iter().filter(|method| method.name == name) {
@@ -1071,7 +1080,26 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         candidates
     }
 
-    /// Validate the arguments and select the most specific applicable candidate.
+    /// The access that keeps the analyzed class from selecting `candidate`
+    /// through a value of `class`, with the class that restricts it.
+    fn denied_access(
+        &self,
+        candidate: &MethodCandidate<'_>,
+        class: Option<ClassId>,
+    ) -> Option<(&'static str, &'c str)> {
+        match candidate {
+            MethodCandidate::Declared { owner, header } => {
+                (!self.class.is_accessible(*owner, header.visibility))
+                    .then(|| ("private", self.class.classes.name(*owner)))
+            }
+            MethodCandidate::Inherited(method) => (method.is_protected
+                && class != Some(self.class.this_class()))
+            .then_some(("protected", "java.lang.Object")),
+        }
+    }
+
+    /// Validate the arguments and select the most specific applicable candidate
+    /// that is accessible.
     fn select_candidate<'k>(
         &mut self,
         candidates: Vec<MethodCandidate<'k>>,
@@ -1083,11 +1111,18 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     ) -> CompileResult<(MethodCandidate<'k>, Vec<Type>)> {
         let mut arity_matches = candidates;
         arity_matches.retain(|candidate| candidate.params().len() == args.len());
+        let mut denied = None;
+        arity_matches.retain(|candidate| {
+            let access = self.denied_access(candidate, callee.class);
+            denied = denied.or(access);
+            access.is_none()
+        });
         if arity_matches.is_empty() {
-            return Err(Diagnostic::semantic(
-                callee.name.span,
-                format!("cannot find {callee} with {} argument(s)", args.len()),
-            ));
+            let message = match denied {
+                Some((access, owner)) => format!("{callee} has {access} access in `{owner}`"),
+                None => format!("cannot find {callee} with {} argument(s)", args.len()),
+            };
+            return Err(Diagnostic::semantic(callee.name.span, message));
         }
         if in_value_context && arity_matches.iter().all(MethodCandidate::is_void) {
             return Err(Diagnostic::semantic(
@@ -1123,30 +1158,25 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         exprs: &ExprArena,
         in_value_context: bool,
     ) -> CompileResult<ResolvedCall> {
-        if let MethodQualifier::Expression(receiver) = qualifier
-            && !matches!(receiver, Type::Class(ClassType::Source(_)))
-            // An array declares a public `clone`.
-            && !(receiver.is_array() && name.text == "clone")
-            && OBJECT_METHODS
-                .iter()
-                .any(|method| method.is_protected && method.name == name.text)
-        {
-            return Err(Diagnostic::semantic(
-                name.span,
-                format!("`{}` has protected access in `java.lang.Object`", name.text),
-            ));
-        }
-        let candidates = self.method_candidates(qualifier, &name.text);
+        let class = match qualifier {
+            MethodQualifier::None => Some(self.class.this_class()),
+            MethodQualifier::ClassName(class)
+            | MethodQualifier::Expression(Type::Class(ClassType::Source(class))) => Some(class),
+            MethodQualifier::Expression(_) => None,
+        };
+        let candidates = self.method_candidates(class, &name.text);
         let callee = Callee {
             kind: "method",
+            class,
             name,
         };
         let (chosen, arg_types) =
             self.select_candidate(candidates, callee, args, span, exprs, in_value_context)?;
 
-        let is_static = matches!(chosen, MethodCandidate::Declared(header) if header.is_static);
+        let is_static =
+            matches!(chosen, MethodCandidate::Declared { header, .. } if header.is_static);
         let receiver = match (qualifier, is_static) {
-            (MethodQualifier::None | MethodQualifier::ClassName, true) => CallReceiver::None,
+            (MethodQualifier::None | MethodQualifier::ClassName(_), true) => CallReceiver::None,
             (MethodQualifier::Expression(_), true) => CallReceiver::DiscardedQualifier,
             (MethodQualifier::Expression(_), false) => CallReceiver::Qualifier,
             (MethodQualifier::None, false) if self.early_construction => {
@@ -1156,7 +1186,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 ));
             }
             (MethodQualifier::None, false) if self.has_this => CallReceiver::This,
-            (MethodQualifier::None | MethodQualifier::ClassName, false) => {
+            (MethodQualifier::None | MethodQualifier::ClassName(_), false) => {
                 return Err(Diagnostic::semantic(
                     name.span,
                     format!("non-static {callee} cannot be referenced from a static context"),
@@ -1164,9 +1194,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             }
         };
         match chosen {
-            MethodCandidate::Declared(header) => Ok(ResolvedCall::declared(
+            MethodCandidate::Declared { owner, header } => Ok(ResolvedCall::declared(
                 self.class.classes,
-                self.class.this_class,
+                owner,
                 receiver,
                 header,
                 &arg_types,
@@ -1201,38 +1231,41 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
     }
 
-    /// Validate the arguments and select a constructor of the source class. Return
-    /// its identifier and the call.
+    /// Validate the arguments and select a constructor of `class`. Return its
+    /// identifier and the call.
     pub(super) fn select_constructor(
         &mut self,
+        class: ClassId,
         name: &Name,
         args: &[ExprId],
         receiver: CallReceiver,
         span: Span,
         exprs: &ExprArena,
     ) -> CompileResult<(ConstructorId, ResolvedCall)> {
-        let class = self.class;
-        let candidates = class
-            .constructor_headers
+        let headers = &self.class.members_of(class).constructor_headers;
+        let candidates = headers
             .iter()
-            .map(MethodCandidate::Declared)
+            .map(|header| MethodCandidate::Declared {
+                owner: class,
+                header,
+            })
             .collect();
         let callee = Callee {
             kind: "constructor",
+            class: Some(class),
             name,
         };
         let (chosen, arg_types) =
             self.select_candidate(candidates, callee, args, span, exprs, false)?;
-        let index = class
-            .constructor_headers
+        let index = headers
             .iter()
             .position(|header| header.params == chosen.params())
             .expect("selected constructor is declared");
         let call = ResolvedCall::declared(
-            class.classes,
-            class.this_class,
+            self.class.classes,
+            class,
             receiver,
-            &class.constructor_headers[index],
+            &headers[index],
             &arg_types,
         );
         Ok((ConstructorId(index), call))
@@ -1248,8 +1281,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let name = &new_object.class;
         let class_type = resolve_class(&name.text, name.span, self.class.classes)?;
         let (call, class_type) = match class_type {
-            ClassType::Source(_) => {
+            ClassType::Source(class) => {
                 let (_, call) = self.select_constructor(
+                    class,
                     name,
                     &new_object.args,
                     CallReceiver::NewObject,
@@ -1309,7 +1343,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if let Some(root) = select_chain_root(exprs, qualifier)
             && !self.is_variable_in_scope(&root.text)
         {
-            if root.text != self.class.class_name() {
+            let Some(class) = self.class.classes.find(&root.text) else {
                 if root.text == "System"
                     && let ExprKind::Select {
                         qualifier: system,
@@ -1327,10 +1361,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     method_name.span,
                     "only System.out.println/print(...) external calls are supported",
                 ));
-            }
+            };
             if matches!(exprs[qualifier], ExprKind::Name(_)) {
                 let call = self.resolve_method_call(
-                    MethodQualifier::ClassName,
+                    MethodQualifier::ClassName(class),
                     method_name,
                     args,
                     span,
@@ -1658,6 +1692,8 @@ fn is_object_method_of_string(name: &str) -> bool {
 #[derive(Clone, Copy)]
 struct Callee<'n> {
     kind: &'static str,
+    /// The source class whose member is called.
+    class: Option<ClassId>,
     name: &'n Name,
 }
 
@@ -1672,8 +1708,8 @@ impl fmt::Display for Callee<'_> {
 enum MethodQualifier {
     /// A simple method name.
     None,
-    /// The name of the source class.
-    ClassName,
+    /// The name of a source class.
+    ClassName(ClassId),
     /// An expression of this type.
     Expression(Type),
 }
@@ -1681,21 +1717,24 @@ enum MethodQualifier {
 /// A method that overload resolution can select.
 #[derive(Clone, Copy)]
 enum MethodCandidate<'c> {
-    Declared(&'c MethodHeader),
+    Declared {
+        owner: ClassId,
+        header: &'c MethodHeader,
+    },
     Inherited(&'static ObjectMethod),
 }
 
 impl<'c> MethodCandidate<'c> {
     fn params(&self) -> &'c [Type] {
         match self {
-            MethodCandidate::Declared(header) => &header.params,
+            MethodCandidate::Declared { header, .. } => &header.params,
             MethodCandidate::Inherited(method) => method.params,
         }
     }
 
     fn is_void(&self) -> bool {
         match self {
-            MethodCandidate::Declared(header) => header.return_type.is_void(),
+            MethodCandidate::Declared { header, .. } => header.return_type.is_void(),
             MethodCandidate::Inherited(method) => method.is_void,
         }
     }
@@ -1706,8 +1745,8 @@ struct ObjectMethod {
     name: &'static str,
     params: &'static [Type],
     is_void: bool,
-    /// Whether the method is `protected`. Then it is a member of the source class
-    /// but inaccessible through any other type.
+    /// Whether the method is `protected`. Then a class can call it only through
+    /// its own type.
     is_protected: bool,
     call: ObjectMethodCall,
 }

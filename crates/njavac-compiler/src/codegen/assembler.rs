@@ -3095,7 +3095,7 @@ mod tests {
     #[test]
     fn verifier_merge_matches_assignability_and_conditional_types() {
         let mut classes = ClassTable::default();
-        let source = classes.declare("C");
+        let source = classes.declare("C").unwrap();
         let universe = reference_universe(source);
         let verifier = |ty: Type| {
             VerificationType::Object(match ty {

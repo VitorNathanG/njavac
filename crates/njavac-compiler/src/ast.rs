@@ -1,13 +1,13 @@
 //! Abstract syntax tree for the supported Java subset.
 //!
-//! The subset is one public class holding constructors, methods, fields, and
+//! The subset is top-level classes holding constructors, methods, fields, and
 //! initializer blocks in textual declaration order. Bodies hold
 //! blocks, empty statements, multi-declarator primitive, `Object`, `String`, and
 //! array local declarations (optionally `final`), `if`/`else`, `while`,
 //! `do-while`, basic `for`, labeled statements, `break`/`continue`, `return`,
 //! classic `switch`, constructor calls, and statement expressions (calls, object
 //! creation, assignments, compound assignments, and `++`/`--`). Expressions are
-//! typed across the eight primitives, `Object`, `String`, the source class,
+//! typed across the eight primitives, `Object`, `String`, the source classes,
 //! their arrays, and `null`, with arithmetic, bitwise, shift, comparison,
 //! logical, conditional (`?:`), assignment, update, call, member selection,
 //! object creation, array creation and access, and conversion operators.
@@ -17,8 +17,10 @@
 //! item, `while` or `do` condition, and expression carries a 1-based source line
 //! so codegen can build the `LineNumberTable` from source positions.
 
+use std::collections::hash_map::Entry;
 use std::num::NonZeroU8;
 
+use crate::fxhash::FxHashMap;
 use crate::java_string::JavaString;
 use crate::span::Span;
 
@@ -32,11 +34,11 @@ pub struct Name {
     pub span: Span,
 }
 
-/// A whole compilation unit: exactly one top-level class.
+/// A whole compilation unit: its top-level classes, at least one, in textual order.
 #[derive(Debug)]
 pub struct CompilationUnit {
     pub span: Span,
-    pub class: Class,
+    pub classes: Vec<Class>,
     pub exprs: ExprArena,
     pub array_inits: ArrayInitArena,
 }
@@ -407,10 +409,11 @@ pub enum ReturnTypeSyntax {
     Type(TypeSyntax),
 }
 
-/// `public class Name { ... }`.
+/// `[public] class Name { ... }`.
 #[derive(Debug)]
 pub struct Class {
     pub span: Span,
+    pub is_public: bool,
     pub name: String,
     pub name_span: Span,
     /// Source line of the `class` keyword, used by the implicit constructor.
@@ -418,6 +421,17 @@ pub struct Class {
     /// Declared fields, constructors, methods, and initializer blocks in exact
     /// textual order.
     pub members: Vec<ClassMember>,
+}
+
+impl Class {
+    /// The access of the class, which its implicit constructor shares.
+    pub fn visibility(&self) -> Visibility {
+        if self.is_public {
+            Visibility::Public
+        } else {
+            Visibility::PackagePrivate
+        }
+    }
 }
 
 /// One member inside a class body, stored in exact textual order.
@@ -578,7 +592,7 @@ impl PrimitiveType {
 pub struct ClassId([u8; 2]);
 
 impl ClassId {
-    fn index(self) -> usize {
+    pub(crate) fn index(self) -> usize {
         usize::from(u16::from_ne_bytes(self.0))
     }
 }
@@ -587,21 +601,30 @@ impl ClassId {
 #[derive(Default, Debug)]
 pub struct ClassTable {
     names: Vec<String>,
+    by_name: FxHashMap<String, ClassId>,
+}
+
+/// Why a class cannot be added to a [`ClassTable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClassTableError {
+    Full,
+    Duplicate,
 }
 
 impl ClassTable {
-    pub fn declare(&mut self, name: &str) -> ClassId {
-        let index = u16::try_from(self.names.len()).expect("source class count fits in u16");
+    pub fn declare(&mut self, name: &str) -> Result<ClassId, ClassTableError> {
+        let index = u16::try_from(self.names.len()).map_err(|_| ClassTableError::Full)?;
+        let Entry::Vacant(entry) = self.by_name.entry(name.to_owned()) else {
+            return Err(ClassTableError::Duplicate);
+        };
+        let id = *entry.insert(ClassId(index.to_ne_bytes()));
         self.names.push(name.to_owned());
-        ClassId(index.to_ne_bytes())
+        Ok(id)
     }
 
     /// The class whose simple name is `name`.
     pub fn find(&self, name: &str) -> Option<ClassId> {
-        let index = self.names.iter().position(|declared| declared == name)?;
-        u16::try_from(index)
-            .ok()
-            .map(|index| ClassId(index.to_ne_bytes()))
+        self.by_name.get(name).copied()
     }
 
     pub fn name(&self, id: ClassId) -> &str {

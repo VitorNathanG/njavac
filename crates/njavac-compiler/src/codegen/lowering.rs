@@ -9,7 +9,7 @@ mod variable;
 pub(super) use concat::concat_operand_spec;
 
 use crate::ast::{
-    ArrayInitArena, ClassMember, CompilationUnit, ConstructorDecl, ExprArena, ExprId,
+    ArrayInitArena, Class, ClassMember, CompilationUnit, ConstructorDecl, ExprArena, ExprId,
     FieldDeclarator, MethodBody, MethodDecl, Stmt, StmtKind, Type, VarInit, Visibility,
 };
 use crate::classfile::{
@@ -18,8 +18,8 @@ use crate::classfile::{
 use crate::diagnostic::CompileResult;
 use crate::fxhash::FxHashMap;
 use crate::sema::{
-    Analysis, ConstructorCall, ConstructorInfo, FieldInfo, FrameLocal, FrameLocalsId, MethodHeader,
-    MethodInfo, ResolvedCall, ResolvedInvocation,
+    Analysis, ClassAnalysis, ConstructorCall, ConstructorInfo, FieldInfo, FrameLocal,
+    FrameLocalsId, MethodHeader, MethodInfo, ResolvedCall, ResolvedInvocation,
 };
 use crate::span::Span;
 
@@ -81,17 +81,25 @@ pub(super) fn static_flag(is_static: bool) -> u16 {
     if is_static { 0x0008 } else { 0 }
 }
 
+/// The class that is lowered, with its analysis.
+#[derive(Clone, Copy)]
+pub(super) struct ClassUnit<'a> {
+    pub(super) unit: &'a CompilationUnit,
+    pub(super) class: &'a Class,
+    pub(super) analysis: &'a Analysis,
+    pub(super) info: &'a ClassAnalysis,
+}
+
 /// Emit one constructor: the constructor call, the instance initializers unless
 /// it calls a constructor of the same class, then the declared body. Without a
 /// declaration, emit the implicit constructor.
 pub(super) fn gen_constructor(
     lowering: &mut ClassLowering,
-    unit: &CompilationUnit,
+    source: ClassUnit<'_>,
     decl: Option<&ConstructorDecl>,
-    analysis: &Analysis,
     info: &ConstructorInfo,
 ) -> CompileResult<CfMethod> {
-    let class = &unit.class;
+    let class = source.class;
     let span = decl.map_or(class.name_span, |decl| decl.name_span);
     let body = decl.map_or(&[][..], |decl| &decl.body);
     let (explicit_call, stmts) = match body.split_first() {
@@ -108,7 +116,7 @@ pub(super) fn gen_constructor(
         )) => (Some((*line, *paren_line, args.as_slice(), *span)), rest),
         _ => (None, body),
     };
-    let mut g = Gen::new(lowering, unit, analysis, &info.body, Type::Void);
+    let mut g = Gen::new(lowering, source, &info.body, Type::Void);
     g.this_is_initialized = false;
 
     let first_line = match (explicit_call, decl) {
@@ -128,7 +136,7 @@ pub(super) fn gen_constructor(
         (&ConstructorCall::Super { initialized_frame }, _) => {
             g.gen_constructor_call(None, paren_line)
                 .map_err(|err| err.into_diagnostic(span))?;
-            g.gen_instance_init(unit, &info.header.params, initialized_frame, span)?;
+            g.gen_instance_init(&info.header.params, initialized_frame, span)?;
         }
     }
     for stmt in stmts {
@@ -169,10 +177,9 @@ fn stack_value_or_void(ty: Type) -> Option<StackValue> {
 /// Emit one method body.
 pub(super) fn gen_method(
     lowering: &mut ClassLowering,
-    unit: &CompilationUnit,
+    source: ClassUnit<'_>,
     method: &MethodDecl,
     header: &MethodHeader,
-    analysis: &Analysis,
     info: &MethodInfo,
 ) -> CompileResult<CfMethod> {
     let MethodBody::Block {
@@ -181,7 +188,7 @@ pub(super) fn gen_method(
     else {
         unreachable!("non-block method reached codegen");
     };
-    let mut g = Gen::new(lowering, unit, analysis, info, header.return_type);
+    let mut g = Gen::new(lowering, source, info, header.return_type);
 
     for stmt in stmts {
         g.gen_stmt(stmt)?;
@@ -219,21 +226,19 @@ pub(super) fn gen_method(
 /// completely if no runtime initializer or `static {}` block emits instructions.
 pub(super) fn gen_clinit(
     lowering: &mut ClassLowering,
-    unit: &CompilationUnit,
-    analysis: &Analysis,
+    source: ClassUnit<'_>,
     info: &MethodInfo,
 ) -> CompileResult<Option<CfMethod>> {
-    let mut g = Gen::new(lowering, unit, analysis, info, Type::Void);
+    let mut g = Gen::new(lowering, source, info, Type::Void);
 
-    let mut field_idx = 0usize;
+    let class = source.class;
+    let mut fields = source.analysis.class_fields(source.info).iter();
     let mut last_contributing_line: Option<u32> = None;
 
-    for member in &unit.class.members {
+    for member in &class.members {
         match member {
             ClassMember::Field(field_decl) => {
-                for decl in &field_decl.declarators {
-                    let field_info = &analysis.fields[field_idx];
-                    field_idx += 1;
+                for (decl, field_info) in field_decl.declarators.iter().zip(&mut fields) {
                     if field_info.is_static
                         && let Some(init) = decl.init
                         && field_info.constant_value().is_none()
@@ -260,7 +265,7 @@ pub(super) fn gen_clinit(
             }
         }
     }
-    assert_eq!(field_idx, analysis.fields.len());
+    assert!(fields.next().is_none());
 
     if g.emitter.instruction_count() == 0 {
         return Ok(None);
@@ -269,10 +274,10 @@ pub(super) fn gen_clinit(
     if g.codegen_reachable {
         g.mark_line(last_contributing_line.expect("non-empty clinit has no contributing line"));
         g.emit_op(RETURN)
-            .map_err(|err| err.into_diagnostic(unit.class.name_span))?;
+            .map_err(|err| err.into_diagnostic(class.name_span))?;
     }
 
-    let code = g.finish(unit.class.name_span)?;
+    let code = g.finish(class.name_span)?;
     Ok(Some(CfMethod::with_code(
         static_flag(true),
         "<clinit>",
@@ -308,10 +313,12 @@ enum ControlLabels<'m> {
 struct Gen<'a, 'm> {
     lowering: &'a mut ClassLowering,
     return_type: Type,
-    analysis: &'a Analysis,
+    class: &'m Class,
+    class_info: &'m ClassAnalysis,
+    analysis: &'m Analysis,
     info: &'a MethodInfo,
-    exprs: &'a ExprArena,
-    array_inits: &'a ArrayInitArena,
+    exprs: &'m ExprArena,
+    array_inits: &'m ArrayInitArena,
     emitter: Emitter,
     control_stack: Vec<ControlLabels<'m>>,
     codegen_reachable: bool,
@@ -335,21 +342,22 @@ struct InitializerLocals {
     first_frame: usize,
 }
 
-impl<'a> Gen<'a, '_> {
+impl<'a, 'm: 'a> Gen<'a, 'm> {
     fn new(
         lowering: &'a mut ClassLowering,
-        unit: &'a CompilationUnit,
-        analysis: &'a Analysis,
+        source: ClassUnit<'m>,
         info: &'a MethodInfo,
         return_type: Type,
     ) -> Self {
         Self {
             lowering,
             return_type,
-            analysis,
+            class: source.class,
+            class_info: source.info,
+            analysis: source.analysis,
             info,
-            exprs: &unit.exprs,
-            array_inits: &unit.array_inits,
+            exprs: &source.unit.exprs,
+            array_inits: &source.unit.array_inits,
             emitter: Emitter::new(),
             control_stack: Vec::new(),
             codegen_reachable: true,
@@ -418,7 +426,7 @@ impl<'a> Gen<'a, '_> {
         parameters: &[Type],
         initialized: FrameLocalsId,
     ) -> Result<InitializerLocals, CodegenError> {
-        let init_info = &self.analysis.instance_init;
+        let init_info = &self.class_info.instance_init;
         let frames = self.info.frame_locals_table();
         let constructor_locals = &frames[initialized.index()];
         let parameter_slots = parameters.iter().map(|ty| ty.width()).sum();
@@ -473,13 +481,12 @@ impl<'a> Gen<'a, '_> {
     }
 }
 
-impl<'a, 'm> Gen<'a, 'm> {
+impl<'a, 'm: 'a> Gen<'a, 'm> {
     /// Emit the instance field initializers and initializer blocks in textual
     /// order. `initialized` is the constructor's local state after the superclass
     /// constructor call.
     fn gen_instance_init(
         &mut self,
-        unit: &'m CompilationUnit,
         parameters: &[Type],
         initialized: FrameLocalsId,
         span: Span,
@@ -488,10 +495,9 @@ impl<'a, 'm> Gen<'a, 'm> {
             .relocate_initializer_locals(parameters, initialized)
             .map_err(|err| err.into_diagnostic(span))?;
         self.initializer_locals = Some(relocated);
-        let analysis = self.analysis;
-        let constructor_info = std::mem::replace(&mut self.info, &analysis.instance_init);
-        let mut fields = analysis.fields.iter();
-        for member in &unit.class.members {
+        let constructor_info = std::mem::replace(&mut self.info, &self.class_info.instance_init);
+        let mut fields = self.analysis.class_fields(self.class_info).iter();
+        for member in &self.class.members {
             match member {
                 ClassMember::Field(field_decl) => {
                     for (decl, field) in field_decl.declarators.iter().zip(&mut fields) {

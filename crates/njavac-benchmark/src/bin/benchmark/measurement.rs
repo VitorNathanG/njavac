@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use njavac_compiler::{CompileObserver, CompilePhase};
+use njavac_compiler::{CompileObserver, CompilePhase, CompiledClass};
 
 use super::Config;
-use super::correctness::remove_if_exists;
+use super::correctness::OwnedTempRoot;
 use super::model::{
     AllocationMetric, AllocationProfile, Measurements, PerformanceMeasurements, PhaseProfile,
     PhaseSample, ProcessScenario, ResourceSeries, ScalarSeries, WorkloadIdentity,
@@ -20,8 +20,16 @@ pub(super) struct Fixture {
     pub path: PathBuf,
     pub source: String,
     pub source_file: String,
-    pub class_name: String,
-    pub baseline_output: Vec<u8>,
+    pub baseline_output: Vec<CompiledClass>,
+}
+
+impl Fixture {
+    fn output_bytes(&self) -> u64 {
+        self.baseline_output
+            .iter()
+            .map(|class| class.bytes.len() as u64)
+            .sum()
+    }
 }
 
 pub(super) struct Workload {
@@ -44,11 +52,6 @@ pub(super) fn load_workload(paths: &[PathBuf]) -> Result<Workload, String> {
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(|| format!("{} has no UTF-8 filename", path.display()))?
-            .to_string();
-        let class_name = path
-            .file_stem()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| format!("{} has no UTF-8 class basename", path.display()))?
             .to_string();
         source_bytes = source_bytes
             .checked_add(source.len() as u64)
@@ -74,14 +77,13 @@ pub(super) fn load_workload(paths: &[PathBuf]) -> Result<Workload, String> {
             path: path.clone(),
             source,
             source_file,
-            class_name,
             baseline_output,
         });
     }
 
     let output_class_bytes = fixtures.iter().try_fold(0_u64, |total, fixture| {
         total
-            .checked_add(fixture.baseline_output.len() as u64)
+            .checked_add(fixture.output_bytes())
             .ok_or("class output byte count overflow")
     })?;
     let startup_index = fixtures
@@ -100,7 +102,7 @@ pub(super) fn load_workload(paths: &[PathBuf]) -> Result<Workload, String> {
             minimal_input_fixture: startup.path.display().to_string(),
             minimal_input_source_bytes: startup.source.len() as u64,
             minimal_input_physical_lines: line_count(&startup.source) as u64,
-            minimal_input_output_bytes: startup.baseline_output.len() as u64,
+            minimal_input_output_bytes: startup.output_bytes(),
         },
         fixtures,
         startup_index,
@@ -110,11 +112,10 @@ pub(super) fn load_workload(paths: &[PathBuf]) -> Result<Workload, String> {
 pub(super) fn run(
     cfg: &Config,
     workload: &Workload,
-    javac_dir: &Path,
-    njavac_dir: &Path,
+    out_dir: &Path,
 ) -> Result<Measurements, String> {
     println!("performance measurement (uninstrumented)");
-    let performance = performance_measurements(cfg, workload, javac_dir, njavac_dir)?;
+    let performance = performance_measurements(cfg, workload, out_dir)?;
 
     println!("\nphase attribution (instrumented production pipeline)");
     let phase_profile = phase_profile(cfg, workload)?;
@@ -168,23 +169,16 @@ pub(super) fn instrumented_preflight(workload: &Workload, verbose: bool) -> Resu
 fn performance_measurements(
     cfg: &Config,
     workload: &Workload,
-    javac_dir: &Path,
-    njavac_dir: &Path,
+    out_dir: &Path,
 ) -> Result<PerformanceMeasurements, String> {
     let minimal_input_fresh_process_compile = process_scenario(
         cfg,
         "minimal-input fresh-process compile",
         std::slice::from_ref(&workload.fixtures[workload.startup_index]),
-        javac_dir,
-        njavac_dir,
+        out_dir,
     )?;
-    let whole_corpus_cli_compile = process_scenario(
-        cfg,
-        "whole-corpus CLI compile",
-        &workload.fixtures,
-        javac_dir,
-        njavac_dir,
-    )?;
+    let whole_corpus_cli_compile =
+        process_scenario(cfg, "whole-corpus CLI compile", &workload.fixtures, out_dir)?;
     let hot_in_process_corpus_compile = hot_series(cfg, workload)?;
     Ok(PerformanceMeasurements {
         minimal_input_fresh_process_compile,
@@ -197,19 +191,16 @@ fn process_scenario(
     cfg: &Config,
     scenario: &str,
     fixtures: &[Fixture],
-    javac_dir: &Path,
-    njavac_dir: &Path,
+    out_dir: &Path,
 ) -> Result<ProcessScenario, String> {
     println!("  {scenario} ({} files)", fixtures.len());
-    let javac_command = compiler_command(&cfg.javac, javac_dir, fixtures);
-    let njavac_command = compiler_command(&cfg.njavac, njavac_dir, fixtures);
 
     for warmup in 0..cfg.warmup {
         let iteration = format!("warm-up {}/{}", warmup + 1, cfg.warmup);
         if warmup % 2 == 0 {
             measure_compiler(
-                &javac_command,
-                javac_dir,
+                &cfg.javac,
+                out_dir,
                 fixtures,
                 &InvocationContext {
                     compiler: "javac".into(),
@@ -218,8 +209,8 @@ fn process_scenario(
                 },
             )?;
             measure_compiler(
-                &njavac_command,
-                njavac_dir,
+                &cfg.njavac,
+                out_dir,
                 fixtures,
                 &InvocationContext {
                     compiler: "njavac".into(),
@@ -229,8 +220,8 @@ fn process_scenario(
             )?;
         } else {
             measure_compiler(
-                &njavac_command,
-                njavac_dir,
+                &cfg.njavac,
+                out_dir,
                 fixtures,
                 &InvocationContext {
                     compiler: "njavac".into(),
@@ -239,8 +230,8 @@ fn process_scenario(
                 },
             )?;
             measure_compiler(
-                &javac_command,
-                javac_dir,
+                &cfg.javac,
+                out_dir,
                 fixtures,
                 &InvocationContext {
                     compiler: "javac".into(),
@@ -257,8 +248,8 @@ fn process_scenario(
         let iteration = format!("sample {}/{}", sample + 1, cfg.samples);
         if sample % 2 == 0 {
             javac_samples.push(measure_compiler(
-                &javac_command,
-                javac_dir,
+                &cfg.javac,
+                out_dir,
                 fixtures,
                 &InvocationContext {
                     compiler: "javac".into(),
@@ -267,8 +258,8 @@ fn process_scenario(
                 },
             )?);
             njavac_samples.push(measure_compiler(
-                &njavac_command,
-                njavac_dir,
+                &cfg.njavac,
+                out_dir,
                 fixtures,
                 &InvocationContext {
                     compiler: "njavac".into(),
@@ -278,8 +269,8 @@ fn process_scenario(
             )?);
         } else {
             njavac_samples.push(measure_compiler(
-                &njavac_command,
-                njavac_dir,
+                &cfg.njavac,
+                out_dir,
                 fixtures,
                 &InvocationContext {
                     compiler: "njavac".into(),
@@ -288,8 +279,8 @@ fn process_scenario(
                 },
             )?);
             javac_samples.push(measure_compiler(
-                &javac_command,
-                javac_dir,
+                &cfg.javac,
+                out_dir,
                 fixtures,
                 &InvocationContext {
                     compiler: "javac".into(),
@@ -310,10 +301,7 @@ fn process_scenario(
             .iter()
             .map(|fixture| line_count(&fixture.source) as u64)
             .sum(),
-        output_bytes: fixtures
-            .iter()
-            .map(|fixture| fixture.baseline_output.len() as u64)
-            .sum(),
+        output_bytes: fixtures.iter().map(Fixture::output_bytes).sum(),
         javac: ResourceSeries {
             samples: javac_samples,
         },
@@ -338,17 +326,16 @@ fn compiler_command(compiler: &str, out_dir: &Path, fixtures: &[Fixture]) -> Vec
 }
 
 fn measure_compiler(
-    command: &[OsString],
+    compiler: &str,
     out_dir: &Path,
     fixtures: &[Fixture],
     context: &InvocationContext,
 ) -> Result<super::model::ResourceSample, String> {
-    for fixture in fixtures {
-        remove_if_exists(&out_dir.join(format!("{}.class", fixture.class_name)))?;
-    }
-    let sample = resource::measure(command, context)?;
-    for fixture in fixtures {
-        let path = out_dir.join(format!("{}.class", fixture.class_name));
+    let output = OwnedTempRoot::create_in(out_dir, "measure")?;
+    let command = compiler_command(compiler, output.path(), fixtures);
+    let sample = resource::measure(&command, context)?;
+    for class in fixtures.iter().flat_map(|fixture| &fixture.baseline_output) {
+        let path = output.path().join(format!("{}.class", class.binary_name));
         std::fs::read(&path).map_err(|error| {
             format!(
                 "{} {} {} omitted {}: {error}; command: {}",
@@ -356,7 +343,7 @@ fn measure_compiler(
                 context.scenario,
                 context.iteration,
                 path.display(),
-                resource::format_command(command),
+                resource::format_command(&command),
             )
         })?;
     }
@@ -381,11 +368,11 @@ fn hot_series(cfg: &Config, workload: &Workload) -> Result<ScalarSeries, String>
 
 fn compile_round(workload: &Workload) -> Result<(), String> {
     for fixture in &workload.fixtures {
-        let bytes =
+        let classes =
             njavac::compile(&fixture.source, &fixture.source_file).map_err(|diagnostic| {
                 diagnostic.render(&fixture.path.display().to_string(), &fixture.source)
             })?;
-        black_box(bytes);
+        black_box(classes);
     }
     Ok(())
 }
@@ -411,10 +398,10 @@ impl TimingObserver {
             .map_err(|error| error.to_string())
     }
 
-    fn drop_result(&mut self, bytes: Vec<u8>) {
-        black_box(&bytes);
+    fn drop_result(&mut self, classes: Vec<CompiledClass>) {
+        black_box(&classes);
         let start = Instant::now();
-        drop(bytes);
+        drop(classes);
         self.elapsed.result_bytes_drop += start.elapsed();
     }
 
@@ -458,7 +445,7 @@ fn phase_profile(cfg: &Config, workload: &Workload) -> Result<PhaseProfile, Stri
         let start = Instant::now();
         for _ in 0..cfg.rounds {
             for fixture in &workload.fixtures {
-                let bytes = njavac_compiler::compile_observed(
+                let classes = njavac_compiler::compile_observed(
                     &fixture.source,
                     &fixture.source_file,
                     &mut observer,
@@ -467,7 +454,7 @@ fn phase_profile(cfg: &Config, workload: &Workload) -> Result<PhaseProfile, Stri
                     diagnostic.render(&fixture.path.display().to_string(), &fixture.source)
                 })?;
                 observer.complete_compile()?;
-                observer.drop_result(bytes);
+                observer.drop_result(classes);
             }
         }
         let phases_ns = observer.durations_ns();
@@ -674,7 +661,6 @@ mod tests {
                 path: "X.java".into(),
                 source: source.to_string(),
                 source_file: "X.java".to_string(),
-                class_name: "X".to_string(),
                 baseline_output,
             }],
             identity: WorkloadIdentity {

@@ -1,14 +1,14 @@
 //! Semantic analysis: validation, name/slot resolution, DA/DU, constant
 //! pre-resolution, overload selection, and expression typing.
 //!
-//! Enforces JLS 25 §7.6 public-class filename matching, collects class field
-//! and method headers in textual order (validating duplicate members, `Object`
-//! hiding/override rules, and the JVMS 25 §4.3.3 255 parameter-slot limit),
-//! pre-resolves acyclic `final` `ConstantValue` expressions, validates field
-//! initialization (JLS 25 §8.3.3 forward references and §16.8 and §16.9 blank
-//! `final` DA/DU isolated from physical local slots), analyzes the instance
-//! field initializers and initializer blocks once for all constructors, and
-//! analyzes each constructor and method body.
+//! Declares the classes of the file (JLS 25 §7.6), collects the field,
+//! constructor, and method headers of all of them in textual order (validating
+//! duplicate members, `Object` hiding/override rules, and the JVMS 25 §4.3.3 255
+//! parameter-slot limit), pre-resolves acyclic `final` `ConstantValue`
+//! expressions, validates field initialization (JLS 25 §8.3.3 forward references
+//! and §16.8 and §16.9 blank `final` DA/DU isolated from physical local slots),
+//! analyzes the instance field initializers and initializer blocks once for all
+//! constructors, and analyzes each constructor and method body.
 //!
 //! Attribution records each expression's static type, selected operand
 //! conversions and promoted types, constant values, boolean flows, resolved
@@ -30,12 +30,13 @@ use constants::{
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::num::NonZeroU8;
+use std::ops::Range;
 
 use crate::ast::{
-    ArrayElement, ArrayInitArena, ArrayInitId, ArrayType, BinOp, ClassId, ClassMember, ClassTable,
-    ClassType, CmpOp, CompilationUnit, ExprArena, ExprId, ExprKind, MethodBody, MethodDecl, Name,
-    Param, PrimitiveType, ReturnTypeSyntax, Type, TypeBase, TypeSyntax, UnaryOp, VarInit,
-    Visibility,
+    ArrayElement, ArrayInitArena, ArrayInitId, ArrayType, BinOp, Class, ClassId, ClassMember,
+    ClassTable, ClassTableError, ClassType, CmpOp, CompilationUnit, ExprArena, ExprId, ExprKind,
+    MethodBody, MethodDecl, Name, Param, PrimitiveType, ReturnTypeSyntax, Type, TypeBase,
+    TypeSyntax, UnaryOp, VarInit, Visibility,
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::fxhash::{FxHashMap, FxHashSet};
@@ -49,7 +50,7 @@ const CONSTRUCTOR_NAME: &str = "<init>";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LocalId(usize);
 
-/// Stable identity of one field declared in the class.
+/// Stable identity of one field declared in the compilation unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FieldId(usize);
 
@@ -59,7 +60,7 @@ impl FieldId {
     }
 }
 
-/// Stable identity of one declared method in the class.
+/// Stable identity of one method declared in its class.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MethodId(usize);
 
@@ -69,12 +70,12 @@ impl MethodId {
     }
 }
 
-/// Stable identity of one constructor of the class.
+/// Stable identity of one constructor of its class.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ConstructorId(usize);
 
-/// Monotonic textual declaration order shared across field declarators
-/// and initializer blocks for JLS 25 §8.3.3 forward-reference validation.
+/// Monotonic textual declaration order shared across the field declarators
+/// and initializer blocks of one class for JLS 25 §8.3.3 forward-reference validation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct MemberOrder(usize);
 
@@ -105,6 +106,7 @@ pub(crate) enum Finality {
 /// Semantic information recorded for one field declaration.
 pub struct FieldInfo {
     pub(crate) id: FieldId,
+    pub(crate) owner: ClassId,
     pub(crate) is_static: bool,
     pub(crate) name: String,
     pub(crate) declaration: Span,
@@ -1085,24 +1087,31 @@ pub(crate) enum ConstructorCall {
     This(ResolvedCall),
 }
 
-/// Whole-program analysis result: validated source basename, class table,
-/// compilation-unit expression facts, field metadata, method headers, per-body
-/// analysis, the analysis of instance initialization, and the optional one of
-/// static initialization.
+/// Analysis of a compilation unit: the validated source basename, the class
+/// table, the superclass constructor, the facts of all expressions, the fields of
+/// all classes, and one analysis per class.
 pub struct Analysis {
     arena_identity: (usize, usize),
     source_file: String,
     classes: ClassTable,
-    this_class: ClassId,
     super_constructor: ResolvedInvocation,
     expr_facts: ExprFacts,
-    pub fields: Vec<FieldInfo>,
+    fields: Vec<FieldInfo>,
+    /// One analysis per class in textual order.
+    class_analyses: Vec<ClassAnalysis>,
+}
+
+/// Semantic facts of one class.
+pub(crate) struct ClassAnalysis {
+    pub(crate) id: ClassId,
+    /// The positions of its fields among those of the compilation unit.
+    fields: Range<usize>,
     /// The declared constructors in textual order, or the implicit one.
     pub(crate) constructors: Vec<ConstructorInfo>,
     /// The instance field initializers and initializer blocks, analyzed with
     /// `this` as their only local on entry.
     pub(crate) instance_init: MethodInfo,
-    pub method_headers: Vec<MethodHeader>,
+    pub(crate) method_headers: Vec<MethodHeader>,
     pub(crate) methods: Vec<MethodInfo>,
     pub(crate) clinit: Option<MethodInfo>,
 }
@@ -1115,121 +1124,58 @@ fn source_basename(source_file: &str) -> &str {
     }
 }
 
-/// Analyze a parsed compilation unit, validating JLS 25 §7.6 filename matching,
-/// class members, `ConstantValue` pre-resolution, static and instance
-/// initialization, constructors, and methods.
+/// Analyze a parsed compilation unit: the class names (JLS 25 §7.6), the member
+/// headers of every class, the constant fields, then the bodies of every class.
 pub fn analyze(unit: &CompilationUnit, source_file: &str) -> CompileResult<Analysis> {
     let basename = source_basename(source_file);
-    if basename.strip_suffix(".java") != Some(unit.class.name.as_str()) {
-        return Err(Diagnostic::semantic(
-            unit.class.name_span,
-            format!(
-                "class `{}` is public, should be declared in a file named `{}.java`",
-                unit.class.name, unit.class.name
-            ),
-        ));
+    let classes = declare_classes(unit, basename)?;
+    let mut fields = Vec::new();
+    let mut all_members = Vec::with_capacity(unit.classes.len());
+    for class in &unit.classes {
+        all_members.push(collect_class_headers(class, &classes, &mut fields)?);
     }
 
-    let mut classes = ClassTable::default();
-    let this_class = classes.declare(&unit.class.name);
-    let CollectedClass {
-        mut fields,
-        field_by_name,
-        constructor_headers,
-        method_headers,
-        methods_by_name,
-        initializer_block_orders,
-    } = collect_class_headers(unit, &classes)?;
-
     // Pre-resolve acyclic constant expressions on NonBlankFinal fields.
-    resolve_constant_values(unit, &mut fields, &field_by_name);
+    resolve_constant_values(unit, &classes, &all_members, &mut fields);
 
     let mut expr_facts = ExprFacts::new(unit.exprs.len(), unit.array_inits.len());
     let mut field_init_conversions = vec![None; fields.len()];
-
-    let class_ctx = ClassContext {
-        classes: &classes,
-        this_class,
-        array_inits: &unit.array_inits,
-        fields: &fields,
-        field_by_name: &field_by_name,
-        constructor_headers: &constructor_headers,
-        method_headers: &method_headers,
-        methods_by_name: &methods_by_name,
-    };
-    let needs_clinit_analysis = fields
-        .iter()
-        .any(|f| f.is_static && (f.init.is_some() || f.finality == Finality::BlankFinal))
-        || unit
-            .class
-            .members
-            .iter()
-            .any(|member| matches!(member, ClassMember::StaticInit(_)));
-    let clinit = if needs_clinit_analysis {
-        Some(analyzer::analyze_clinit(
-            unit,
-            &class_ctx,
-            &initializer_block_orders,
-            &mut expr_facts,
-            &mut field_init_conversions,
-        )?)
-    } else {
-        None
-    };
-    let instance_init = analyzer::analyze_instance_init(
-        unit,
-        &class_ctx,
-        &initializer_block_orders,
-        &mut expr_facts,
-        &mut field_init_conversions,
-    )?;
-
-    let mut constructor_bodies = Vec::with_capacity(constructor_headers.len());
-    let mut methods = Vec::with_capacity(method_headers.len());
-    for member in &unit.class.members {
-        match member {
-            ClassMember::Constructor(constructor) => {
-                let header = &constructor_headers[constructor_bodies.len()];
-                constructor_bodies.push(analyzer::analyze_constructor(
-                    Some(constructor),
-                    header,
-                    &class_ctx,
-                    &instance_init,
-                    &unit.exprs,
-                    &mut expr_facts,
-                )?);
-            }
-            ClassMember::Method(method) => {
-                let header = &method_headers[methods.len()];
-                methods.push(analyzer::analyze_method(
-                    method,
-                    header,
-                    &class_ctx,
-                    &unit.exprs,
-                    &mut expr_facts,
-                )?);
-            }
-            ClassMember::Field(_) | ClassMember::StaticInit(_) | ClassMember::InstanceInit(_) => {}
-        }
-    }
-    if constructor_bodies.is_empty() {
-        constructor_bodies.push(analyzer::analyze_constructor(
-            None,
-            &constructor_headers[0],
-            &class_ctx,
-            &instance_init,
+    let mut class_bodies = Vec::with_capacity(unit.classes.len());
+    for (class, members) in unit.classes.iter().zip(&all_members) {
+        class_bodies.push(analyze_class_bodies(
+            class,
+            &ClassContext {
+                classes: &classes,
+                members,
+                all_members: &all_members,
+                array_inits: &unit.array_inits,
+                fields: &fields,
+            },
             &unit.exprs,
             &mut expr_facts,
+            &mut field_init_conversions,
         )?);
     }
-    analyzer::check_constructor_cycles(&constructor_bodies)?;
     for (field, conv) in fields.iter_mut().zip(field_init_conversions) {
         field.init_conversion = conv;
     }
-    let constructors = constructor_headers
+    let class_analyses = all_members
         .into_iter()
-        .zip(constructor_bodies)
-        .map(|(header, analyzed)| analyzed.into_info(header))
+        .zip(class_bodies)
+        .map(|(members, bodies)| ClassAnalysis {
+            id: members.id,
+            fields: members.fields,
+            constructors: members
+                .constructor_headers
+                .into_iter()
+                .zip(bodies.constructors)
+                .map(|(header, analyzed)| analyzed.into_info(header))
+                .collect(),
+            instance_init: bodies.instance_init.into_body(),
+            method_headers: members.method_headers,
+            methods: bodies.methods,
+            clinit: bodies.clinit,
+        })
         .collect();
 
     Ok(Analysis {
@@ -1237,38 +1183,168 @@ pub fn analyze(unit: &CompilationUnit, source_file: &str) -> CompileResult<Analy
         source_file: basename.to_owned(),
         super_constructor: ResolvedInvocation::object_constructor(&classes),
         classes,
-        this_class,
         expr_facts,
         fields,
-        constructors,
-        instance_init: instance_init.into_body(),
-        method_headers,
-        methods,
-        clinit,
+        class_analyses,
     })
 }
 
+/// Declare the classes of a file named `file_name`. Only a `public` class must
+/// have the name of the file.
+fn declare_classes(unit: &CompilationUnit, file_name: &str) -> CompileResult<ClassTable> {
+    let Some(expected_name) = file_name.strip_suffix(".java") else {
+        let first = unit.classes.first().expect("compilation unit has a class");
+        return Err(Diagnostic::semantic(
+            first.name_span,
+            format!("the name of source file `{file_name}` does not end in `.java`"),
+        ));
+    };
+    let mut classes = ClassTable::default();
+    for class in &unit.classes {
+        classes.declare(&class.name).map_err(|error| match error {
+            ClassTableError::Full => Diagnostic::unsupported_semantic(
+                class.name_span,
+                "more than 65536 classes in one file are unsupported",
+            ),
+            ClassTableError::Duplicate => {
+                Diagnostic::semantic(class.name_span, format!("duplicate class `{}`", class.name))
+            }
+        })?;
+        if class.is_public && class.name != expected_name {
+            return Err(Diagnostic::semantic(
+                class.name_span,
+                format!(
+                    "class `{}` is public, should be declared in a file named `{}.java`",
+                    class.name, class.name
+                ),
+            ));
+        }
+    }
+    Ok(classes)
+}
+
+struct ClassBodies {
+    clinit: Option<MethodInfo>,
+    instance_init: analyzer::InstanceInit,
+    /// The declared constructors in textual order, or the implicit one.
+    constructors: Vec<analyzer::AnalyzedConstructor>,
+    methods: Vec<MethodInfo>,
+}
+
+fn analyze_class_bodies(
+    class: &Class,
+    context: &ClassContext<'_>,
+    exprs: &ExprArena,
+    expr_facts: &mut ExprFacts,
+    field_init_conversions: &mut [Option<ValueConversion>],
+) -> CompileResult<ClassBodies> {
+    let members = context.members;
+    let needs_clinit_analysis = context
+        .own_fields()
+        .iter()
+        .any(|f| f.is_static && (f.init.is_some() || f.finality == Finality::BlankFinal))
+        || class
+            .members
+            .iter()
+            .any(|member| matches!(member, ClassMember::StaticInit(_)));
+    let clinit = if needs_clinit_analysis {
+        Some(analyzer::analyze_clinit(
+            class,
+            context,
+            exprs,
+            expr_facts,
+            field_init_conversions,
+        )?)
+    } else {
+        None
+    };
+    let instance_init =
+        analyzer::analyze_instance_init(class, context, exprs, expr_facts, field_init_conversions)?;
+
+    let mut constructors = Vec::with_capacity(members.constructor_headers.len());
+    let mut methods = Vec::with_capacity(members.method_headers.len());
+    for member in &class.members {
+        match member {
+            ClassMember::Constructor(constructor) => {
+                let header = &members.constructor_headers[constructors.len()];
+                constructors.push(analyzer::analyze_constructor(
+                    Some(constructor),
+                    header,
+                    context,
+                    &instance_init,
+                    exprs,
+                    expr_facts,
+                )?);
+            }
+            ClassMember::Method(method) => {
+                let header = &members.method_headers[methods.len()];
+                methods.push(analyzer::analyze_method(
+                    method, header, context, exprs, expr_facts,
+                )?);
+            }
+            ClassMember::Field(_) | ClassMember::StaticInit(_) | ClassMember::InstanceInit(_) => {}
+        }
+    }
+    if constructors.is_empty() {
+        constructors.push(analyzer::analyze_constructor(
+            None,
+            &members.constructor_headers[0],
+            context,
+            &instance_init,
+            exprs,
+            expr_facts,
+        )?);
+    }
+    analyzer::check_constructor_cycles(&constructors)?;
+    Ok(ClassBodies {
+        clinit,
+        instance_init,
+        constructors,
+        methods,
+    })
+}
+
+/// What the analysis of the bodies of one class can refer to.
 pub(super) struct ClassContext<'a> {
     pub(super) classes: &'a ClassTable,
-    pub(super) this_class: ClassId,
+    /// The members of the analyzed class.
+    pub(super) members: &'a ClassMembers<'a>,
+    all_members: &'a [ClassMembers<'a>],
     pub(super) array_inits: &'a ArrayInitArena,
+    /// The fields of every class.
     pub(super) fields: &'a [FieldInfo],
-    pub(super) field_by_name: &'a FxHashMap<&'a str, FieldId>,
-    /// The declared constructors, or the implicit one.
-    pub(super) constructor_headers: &'a [MethodHeader],
-    pub(super) method_headers: &'a [MethodHeader],
-    pub(super) methods_by_name: &'a FxHashMap<&'a str, Vec<MethodId>>,
 }
 
 impl<'a> ClassContext<'a> {
+    fn this_class(&self) -> ClassId {
+        self.members.id
+    }
+
     fn class_name(&self) -> &'a str {
-        self.classes.name(self.this_class)
+        self.classes.name(self.this_class())
+    }
+
+    fn members_of(&self, class: ClassId) -> &'a ClassMembers<'a> {
+        &self.all_members[class.index()]
+    }
+
+    fn own_fields(&self) -> &'a [FieldInfo] {
+        &self.fields[self.members.fields.clone()]
+    }
+
+    /// Whether the analyzed class can use a member of `owner` (JLS 25 §6.6.1).
+    fn is_accessible(&self, owner: ClassId, visibility: Visibility) -> bool {
+        visibility != Visibility::Private || owner == self.this_class()
     }
 }
 
-struct CollectedClass<'a> {
-    fields: Vec<FieldInfo>,
+/// The resolved headers of the members that one class declares.
+pub(super) struct ClassMembers<'a> {
+    id: ClassId,
+    /// The positions of its fields among those of the compilation unit.
+    fields: Range<usize>,
     field_by_name: FxHashMap<&'a str, FieldId>,
+    /// The declared constructors, or the implicit one.
     constructor_headers: Vec<MethodHeader>,
     method_headers: Vec<MethodHeader>,
     methods_by_name: FxHashMap<&'a str, Vec<MethodId>>,
@@ -1371,11 +1447,31 @@ fn constructor_header(
     }
 }
 
+#[cfg(test)]
+impl ClassMembers<'_> {
+    /// A class without members, not even a constructor.
+    fn empty(id: ClassId) -> Self {
+        Self {
+            id,
+            fields: 0..0,
+            field_by_name: FxHashMap::default(),
+            constructor_headers: Vec::new(),
+            method_headers: Vec::new(),
+            methods_by_name: FxHashMap::default(),
+            initializer_block_orders: Vec::new(),
+        }
+    }
+}
+
+/// Check the member headers of `class` and resolve them, adding its fields to
+/// those of the compilation unit.
 fn collect_class_headers<'a>(
-    unit: &'a CompilationUnit,
+    class: &'a Class,
     classes: &ClassTable,
-) -> CompileResult<CollectedClass<'a>> {
-    let class_name = unit.class.name.as_str();
+    fields: &mut Vec<FieldInfo>,
+) -> CompileResult<ClassMembers<'a>> {
+    let class_id = classes.find(&class.name).expect("class is declared");
+    let first_field = fields.len();
 
     // Whole-class semantic header checks (NJS0001): duplicate fields, duplicate
     // parameters, java.lang.Object hiding/override rules, duplicate signatures.
@@ -1383,7 +1479,7 @@ fn collect_class_headers<'a>(
     let mut seen_signatures: FxHashSet<(&str, Vec<ParamSigKey<'_>>)> = FxHashSet::default();
     let mut seen_constructors: FxHashSet<Vec<ParamSigKey<'_>>> = FxHashSet::default();
 
-    for member in &unit.class.members {
+    for member in &class.members {
         match member {
             ClassMember::Field(field) => {
                 for decl in &field.declarators {
@@ -1406,7 +1502,7 @@ fn collect_class_headers<'a>(
             }
             ClassMember::Method(method) => {
                 check_duplicate_params(&method.params)?;
-                validate_object_method_rules(method, class_name)?;
+                validate_object_method_rules(method, classes)?;
 
                 let sig_key = (method.name.text.as_str(), param_signature(&method.params));
                 if !seen_signatures.insert(sig_key) {
@@ -1421,7 +1517,7 @@ fn collect_class_headers<'a>(
     }
 
     // Parameter-slot hard-limit check (JVMS 25 §4.3.3, NJC0001) before unsupported-feature checks.
-    for member in &unit.class.members {
+    for member in &class.members {
         match member {
             ClassMember::Constructor(constructor) => {
                 check_parameter_slots(&constructor.params, true, constructor.name_span)?;
@@ -1436,7 +1532,6 @@ fn collect_class_headers<'a>(
     }
 
     // Unsupported-feature checks (NJS1001), type resolution, and member collection.
-    let mut fields = Vec::new();
     let mut field_by_name: FxHashMap<&str, FieldId> = FxHashMap::default();
     let mut constructor_headers = Vec::new();
     let mut method_headers = Vec::new();
@@ -1444,7 +1539,7 @@ fn collect_class_headers<'a>(
     let mut initializer_block_orders = Vec::new();
     let mut next_order = 0usize;
 
-    for member in &unit.class.members {
+    for member in &class.members {
         match member {
             ClassMember::Field(field) => {
                 if field.modifiers.is_transient() || field.modifiers.is_volatile() {
@@ -1465,6 +1560,7 @@ fn collect_class_headers<'a>(
                     };
                     fields.push(FieldInfo {
                         id,
+                        owner: class_id,
                         is_static: field.modifiers.is_static(),
                         name: decl.name.text.clone(),
                         declaration: decl.name.span,
@@ -1555,11 +1651,13 @@ fn collect_class_headers<'a>(
     }
 
     if constructor_headers.is_empty() {
-        constructor_headers.push(constructor_header(classes, Visibility::Public, Vec::new()));
+        // JLS 25 §8.8.9.
+        constructor_headers.push(constructor_header(classes, class.visibility(), Vec::new()));
     }
 
-    Ok(CollectedClass {
-        fields,
+    Ok(ClassMembers {
+        id: class_id,
+        fields: first_field..fields.len(),
         field_by_name,
         constructor_headers,
         method_headers,
@@ -1622,7 +1720,7 @@ enum ObjectMethodKind {
     Finalize,
 }
 
-fn match_object_method(method: &MethodDecl, class_name: &str) -> Option<ObjectMethodKind> {
+fn match_object_method(method: &MethodDecl, classes: &ClassTable) -> Option<ObjectMethodKind> {
     let is_prim = |ty: &TypeSyntax, p: PrimitiveType| {
         ty.dims == 0 && matches!(ty.base, TypeBase::Primitive(actual) if actual == p)
     };
@@ -1643,7 +1741,7 @@ fn match_object_method(method: &MethodDecl, class_name: &str) -> Option<ObjectMe
             Some(ObjectMethodKind::FinalMethod)
         }
         ("equals", [p0])
-            if class_name != "Object"
+            if classes.find("Object").is_none()
                 && p0.ty.dims == 0
                 && matches!(&p0.ty.base, TypeBase::Named(n) if n.text == "Object") =>
         {
@@ -1653,8 +1751,8 @@ fn match_object_method(method: &MethodDecl, class_name: &str) -> Option<ObjectMe
     }
 }
 
-fn validate_object_method_rules(method: &MethodDecl, class_name: &str) -> CompileResult<()> {
-    let Some(kind) = match_object_method(method, class_name) else {
+fn validate_object_method_rules(method: &MethodDecl, classes: &ClassTable) -> CompileResult<()> {
+    let Some(kind) = match_object_method(method, classes) else {
         return Ok(());
     };
     if method.modifiers.is_static() {
@@ -1683,7 +1781,7 @@ fn validate_object_method_rules(method: &MethodDecl, class_name: &str) -> Compil
                     "attempting to assign weaker access privileges for `toString`",
                 ));
             }
-            let valid_return = class_name != "String"
+            let valid_return = classes.find("String").is_none()
                 && matches!(
                     &method.return_type,
                     ReturnTypeSyntax::Type(TypeSyntax {
@@ -1800,19 +1898,24 @@ enum ConstResolveState {
 /// diagnostics to initializer and method body analysis.
 fn resolve_constant_values(
     unit: &CompilationUnit,
+    classes: &ClassTable,
+    all_members: &[ClassMembers<'_>],
     fields: &mut [FieldInfo],
-    field_by_name: &FxHashMap<&str, FieldId>,
 ) {
     struct Resolver<'a> {
-        class_name: &'a str,
-        class_name_shadowed: bool,
+        classes: &'a ClassTable,
+        all_members: &'a [ClassMembers<'a>],
         exprs: &'a ExprArena,
         fields: &'a [FieldInfo],
-        field_by_name: &'a FxHashMap<&'a str, FieldId>,
         states: Vec<ConstResolveState>,
     }
 
     impl Resolver<'_> {
+        fn find_field(&self, class: ClassId, name: &str) -> Option<FieldId> {
+            let members = &self.all_members[class.index()];
+            members.field_by_name.get(name).copied()
+        }
+
         fn eval_binary_chain(
             &mut self,
             root: ExprId,
@@ -1978,9 +2081,9 @@ fn resolve_constant_values(
                     Some((Type::string(), Value(CompileConstant::String(s.clone()))))
                 }
                 ExprKind::Name(name) => {
-                    let &fid = self.field_by_name.get(name.text.as_str())?;
-                    let target = &self.fields[fid.0];
                     let user_field = &self.fields[user.0];
+                    let fid = self.find_field(user_field.owner, &name.text)?;
+                    let target = &self.fields[fid.0];
                     if target.is_static == user_field.is_static
                         && target.member_order >= user_field.member_order
                     {
@@ -1990,16 +2093,15 @@ fn resolve_constant_values(
                     Some((target.ty, fact))
                 }
                 ExprKind::Select { qualifier, name } => {
-                    if self.class_name_shadowed {
-                        return None;
-                    }
                     let ExprKind::Name(cls) = &self.exprs[*qualifier] else {
                         return None;
                     };
-                    if cls.text != self.class_name {
+                    let user_class = self.fields[user.0].owner;
+                    if self.find_field(user_class, &cls.text).is_some() {
+                        // The field hides the class.
                         return None;
                     }
-                    let &fid = self.field_by_name.get(name.text.as_str())?;
+                    let fid = self.find_field(self.classes.find(&cls.text)?, &name.text)?;
                     let ty = self.fields[fid.0].ty;
                     let fact = self.resolve_field(fid).map_or(NonConstant, Value);
                     Some((ty, fact))
@@ -2116,11 +2218,10 @@ fn resolve_constant_values(
     }
 
     let mut resolver = Resolver {
-        class_name: &unit.class.name,
-        class_name_shadowed: field_by_name.contains_key(unit.class.name.as_str()),
+        classes,
+        all_members,
         exprs: &unit.exprs,
         fields,
-        field_by_name,
         states: vec![ConstResolveState::Unresolved; fields.len()],
     };
 
@@ -2154,9 +2255,13 @@ impl Analysis {
         &self.classes
     }
 
-    /// The class of `this`.
-    pub(crate) fn this_class(&self) -> ClassType {
-        ClassType::Source(self.this_class)
+    pub(crate) fn class_analyses(&self) -> &[ClassAnalysis] {
+        &self.class_analyses
+    }
+
+    /// The fields of `class` in textual order.
+    pub(crate) fn class_fields(&self, class: &ClassAnalysis) -> &[FieldInfo] {
+        &self.fields[class.fields.clone()]
     }
 
     /// The constructor that `super()` invokes.
@@ -2511,7 +2616,7 @@ mod tests {
     };
 
     use super::{
-        BoolFrames, CollectedClass, Conversion, ExprFrames, ExpressionAttribution, FrameLocal,
+        BoolFrames, ClassMembers, Conversion, ExprFrames, ExpressionAttribution, FrameLocal,
         FrameLocalsId, MethodHeader, PrimitiveConstant, analyze, collect_class_headers,
         is_reference_subtype, lub_reference, resolve_constant_values,
     };
@@ -2539,7 +2644,7 @@ mod tests {
     }
 
     fn main_body(unit: &crate::ast::CompilationUnit) -> &[Stmt] {
-        unit.class
+        unit.classes[0]
             .members
             .iter()
             .find_map(|m| match m {
@@ -2573,7 +2678,7 @@ mod tests {
     }
 
     fn source_class() -> ClassType {
-        ClassType::Source(ClassTable::default().declare("C"))
+        ClassType::Source(ClassTable::default().declare("C").unwrap())
     }
 
     #[test]
@@ -2820,7 +2925,7 @@ mod tests {
         let tokens = crate::lexer::lex(source).unwrap();
         let unit = crate::parser::parse(tokens).unwrap();
         let analysis = analyze(&unit, "X.java").unwrap();
-        let info = &analysis.methods[0];
+        let info = &analysis.class_analyses[0].methods[0];
         let body = main_body(&unit);
 
         let StmtKind::LocalDecl(decl) = &body[0].kind else {
@@ -2965,7 +3070,7 @@ mod tests {
         }
 
         let (unit, analysis) = analyze_main(&body);
-        let info = &analysis.methods[0];
+        let info = &analysis.class_analyses[0].methods[0];
         let stmts = main_body(&unit);
         assert_eq!(stmts.len(), 1_002);
         assert_eq!(info.frame_locals.len(), 1);
@@ -3008,7 +3113,7 @@ mod tests {
             boolean c = true;
             if (c) { int thenLocal = 4; } else { int elseLocal = 5; }";
         let (_, analysis) = analyze_main(body);
-        let info = &analysis.methods[0];
+        let info = &analysis.class_analyses[0].methods[0];
 
         assert_eq!(info.locals[0].name, "args");
         assert_eq!(info.locals[0].slot, 0);
@@ -3081,7 +3186,12 @@ mod tests {
         assert!(analysis.expr_facts.bool_frames.is_empty());
         assert_eq!(analysis.expr_when_true(cond), analysis.expr_after(cond));
         assert_eq!(analysis.expr_when_false(cond), analysis.expr_after(cond));
-        assert_eq!(analysis.methods[0].frame_locals_table().len(), 2);
+        assert_eq!(
+            analysis.class_analyses[0].methods[0]
+                .frame_locals_table()
+                .len(),
+            2
+        );
 
         // Unmaterialized strict-intersection equal-da ternary compresses to ExprFrames::Same
         // with exactly five pairwise distinct entries in frame_locals_table.
@@ -3098,7 +3208,7 @@ mod tests {
         assert!(analysis.expr_facts.bool_frames.is_empty());
         assert_eq!(analysis.expr_when_true(cond), analysis.expr_after(cond));
         assert_eq!(analysis.expr_when_false(cond), analysis.expr_after(cond));
-        let table = analysis.methods[0].frame_locals_table();
+        let table = analysis.class_analyses[0].methods[0].frame_locals_table();
         assert_eq!(table.len(), 5);
         for i in 0..table.len() {
             for j in (i + 1)..table.len() {
@@ -3145,7 +3255,12 @@ mod tests {
         assert_ne!(wt, after);
         assert_ne!(wf, after);
         assert_eq!(after, analysis.expr_after(c_expr));
-        assert_eq!(analysis.methods[0].frame_locals_table().len(), 4);
+        assert_eq!(
+            analysis.class_analyses[0].methods[0]
+                .frame_locals_table()
+                .len(),
+            4
+        );
     }
 
     #[test]
@@ -3186,7 +3301,7 @@ mod tests {
         let _ = writeln!(body, "if (v0 < v4) {{}}");
 
         let (unit, analysis) = analyze_main(&body);
-        let info = &analysis.methods[0];
+        let info = &analysis.class_analyses[0].methods[0];
         let StmtKind::If { cond, .. } = main_body(&unit).last().unwrap().kind else {
             panic!("expected if");
         };
@@ -3197,7 +3312,6 @@ mod tests {
     #[test]
     fn shared_multi_method_expr_facts_handles_out_of_order_and_interleaved_expr_ids() {
         use crate::ast::{ExprArena, Name, Visibility};
-        use crate::fxhash::FxHashMap;
         use crate::span::Span;
 
         let alloc_println = |arena: &mut ExprArena, arg: crate::ast::ExprId, base: usize| {
@@ -3306,18 +3420,18 @@ mod tests {
         let (method_one, header_one) = mk_method("m1", m1_first, PrimitiveType::Long, m1_call);
         let (method_two, header_two) = mk_method("m2", m2_first, PrimitiveType::Int, m2_call);
         let headers = vec![header_one, header_two];
-        let empty_fields = FxHashMap::default();
-        let empty_methods = FxHashMap::default();
         let mut classes = ClassTable::default();
-        let this_class = classes.declare("X");
+        let this_class = classes.declare("X").unwrap();
+        let members = [ClassMembers {
+            method_headers: headers,
+            ..ClassMembers::empty(this_class)
+        }];
+        let headers = &members[0].method_headers;
         let class_ctx = super::ClassContext {
             classes: &classes,
-            this_class,
-            constructor_headers: &[],
+            members: &members[0],
+            all_members: &members,
             fields: &[],
-            field_by_name: &empty_fields,
-            method_headers: &headers,
-            methods_by_name: &empty_methods,
             array_inits: &crate::ast::ArrayInitArena::default(),
         };
 
@@ -3580,7 +3694,7 @@ mod tests {
         ] {
             let body = format!("{preamble} {shape}");
             let (_, analysis) = analyze_main(&body);
-            let info = &analysis.methods[0];
+            let info = &analysis.class_analyses[0].methods[0];
             assert_eq!(
                 info.frame_locals_table().len(),
                 1,
@@ -3595,7 +3709,7 @@ mod tests {
         let (_, analysis) = analyze_main(
             "int i0 = 1; int i1 = 2; boolean flag = true; boolean out; if (false) { out = i0 < i1; flag &= i0 < i1; System.out.println(i0 < i1); if (i0 < i1) { out = true; } while (i0 < i1) { if (i0 < i1) { out = true; } } for (int j = 0; j < 2; j += (i0 < i1 ? 1 : 2)) { if (i0 < i1) { out = true; } } do { if (i0 < i1) { out = true; } } while (i0 < i1); L: { if (i0 < i1) { break L; } } switch (i0) { case 1: if (i0 < i1) { out = true; } break; } if (i0 < i1) { out = true; } }",
         );
-        let info = &analysis.methods[0];
+        let info = &analysis.class_analyses[0].methods[0];
         assert_eq!(info.frame_locals_table().len(), 1);
         assert!(info.stmt_frames.is_empty());
         assert!(info.switch_plans.is_empty());
@@ -3650,7 +3764,7 @@ mod tests {
             let prefix = "int i0 = 1; int i1 = 2; boolean flag = false; boolean out;";
             let (_, base_analysis) = analyze_main(&format!("{prefix} {div}"));
             let (_, analysis) = analyze_main(&format!("{prefix} {div} {tail}"));
-            let info = &analysis.methods[0];
+            let info = &analysis.class_analyses[0].methods[0];
             assert_eq!(
                 info.stmt_frames.len(),
                 expected_stmt_frames,
@@ -3663,7 +3777,9 @@ mod tests {
             );
             assert_eq!(
                 info.frame_locals_table().len(),
-                base_analysis.methods[0].frame_locals_table().len(),
+                base_analysis.class_analyses[0].methods[0]
+                    .frame_locals_table()
+                    .len(),
                 "trailing snapshots allocated after diverging `{div}`"
             );
             if expected_switch_plans == 1 {
@@ -3685,15 +3801,23 @@ mod tests {
         let (_, dead_upd_for) =
             analyze_main("int u; for (int i = 0; i < 3; u = 1, i += (u < 2 ? 1 : 2)) { break; }");
         assert_eq!(
-            dead_upd_for.methods[0].frame_locals_table().len(),
-            base_for.methods[0].frame_locals_table().len()
+            dead_upd_for.class_analyses[0].methods[0]
+                .frame_locals_table()
+                .len(),
+            base_for.class_analyses[0].methods[0]
+                .frame_locals_table()
+                .len()
         );
         let (_, base_do) = analyze_main("int u; boolean p = true; do { break; } while (false);");
         let (_, dead_cond_do) =
             analyze_main("int u; boolean p = true; do { break; } while (p && (u = 2) > 0);");
         assert_eq!(
-            dead_cond_do.methods[0].frame_locals_table().len(),
-            base_do.methods[0].frame_locals_table().len()
+            dead_cond_do.class_analyses[0].methods[0]
+                .frame_locals_table()
+                .len(),
+            base_do.class_analyses[0].methods[0]
+                .frame_locals_table()
+                .len()
         );
         assert!(dead_cond_do.expr_facts.bool_frames.is_empty());
 
@@ -3704,7 +3828,7 @@ mod tests {
         ] {
             let (_, analysis) = analyze_main(body);
             assert!(
-                analysis.methods[0].stmt_frames.is_empty(),
+                analysis.class_analyses[0].methods[0].stmt_frames.is_empty(),
                 "Always(false) loop `{body}` allocated stmt_frames"
             );
         }
@@ -3744,7 +3868,7 @@ mod tests {
                 .iter()
                 .find(|s| s.kind.is_loop())
                 .expect("expected loop statement");
-            let frames = analysis.methods[0].loop_frames(loop_stmt.span);
+            let frames = analysis.class_analyses[0].methods[0].loop_frames(loop_stmt.span);
             assert_eq!(
                 frames.head.is_some(),
                 expect_head,
@@ -3757,7 +3881,9 @@ mod tests {
                 "exit frame for `{body}`"
             );
             assert_eq!(
-                analysis.methods[0].frame_locals_table().len(),
+                analysis.class_analyses[0].methods[0]
+                    .frame_locals_table()
+                    .len(),
                 expected_table_len,
                 "unexpected snapshot count for `{body}`"
             );
@@ -3774,7 +3900,7 @@ mod tests {
                 .iter()
                 .find(|s| matches!(s.kind, StmtKind::Switch { .. }))
                 .expect("expected switch statement");
-            let plan = analysis.methods[0].switch_plan(sw_stmt.span);
+            let plan = analysis.class_analyses[0].methods[0].switch_plan(sw_stmt.span);
             assert!(
                 matches!(plan.dispatch, super::SwitchDispatch::StringEmpty),
                 "expected StringEmpty dispatch for `{body}`"
@@ -3784,7 +3910,9 @@ mod tests {
                 "unexpected exit_frame for `{body}`"
             );
             assert_eq!(
-                analysis.methods[0].frame_locals_table().len(),
+                analysis.class_analyses[0].methods[0]
+                    .frame_locals_table()
+                    .len(),
                 1,
                 "unexpected snapshot count for `{body}`"
             );
@@ -3906,7 +4034,7 @@ mod tests {
 
         let inspect_if = |body: &str| -> IfSnapshots {
             let (unit, analysis) = analyze_main(body);
-            let info = &analysis.methods[0];
+            let info = &analysis.class_analyses[0].methods[0];
             let if_stmt = main_body(&unit)
                 .iter()
                 .find(|stmt| matches!(stmt.kind, StmtKind::If { .. }))
@@ -3937,8 +4065,13 @@ mod tests {
 
         // CodeFree allocates zero extra snapshots.
         let (_, analysis) = analyze_main("int x = 1; int y; if (true) { y = 1; }");
-        assert_eq!(analysis.methods[0].frame_locals_table().len(), 1);
-        assert!(analysis.methods[0].stmt_frames.is_empty());
+        assert_eq!(
+            analysis.class_analyses[0].methods[0]
+                .frame_locals_table()
+                .len(),
+            1
+        );
+        assert!(analysis.class_analyses[0].methods[0].stmt_frames.is_empty());
 
         // Always(true) and Always(false) materialize cond, omit stmt_frames, and propagate taken-arm locals.
         for body in [
@@ -3946,7 +4079,7 @@ mod tests {
             "int x = 1; int y; if ((x < 2) && false) {} else { y = 1; } System.out.println(x < 3);",
         ] {
             let (unit, analysis) = analyze_main(body);
-            let info = &analysis.methods[0];
+            let info = &analysis.class_analyses[0].methods[0];
             let stmts = main_body(&unit);
             let StmtKind::If { cond, .. } = stmts[2].kind else {
                 panic!("expected if");
@@ -4085,21 +4218,26 @@ mod tests {
         let first_id = analysis.expr_after(first_cmp);
         assert_eq!(analysis.expr_after(inner_cmp), first_id);
         assert_eq!(analysis.expr_after(paren_cond), first_id);
-        assert_eq!(analysis.methods[0].frame_locals_table().len(), 2);
+        assert_eq!(
+            analysis.class_analyses[0].methods[0]
+                .frame_locals_table()
+                .len(),
+            2
+        );
         assert!(analysis.expr_facts.bool_frames.is_empty());
 
         // Untargeted default switch fallthrough allocates no unused exit_frame (even when DA
         // changes inside default) and leaves the unchanged-DA cache reusable by a later branch.
         let (unit, analysis) =
             analyze_main("int y = 1; int x; switch (y) { default: x = 1; } System.out.println(x);");
-        let info = &analysis.methods[0];
+        let info = &analysis.class_analyses[0].methods[0];
         let switch_stmt = &main_body(&unit)[2];
         assert_eq!(info.switch_plan(switch_stmt.span).exit_frame, None);
         assert_eq!(info.frame_locals_table().len(), 2);
 
         let (unit, analysis) =
             analyze_main("int x = 1; switch (x) { default: int tmp = 2; } if (x < 2) {}");
-        let info = &analysis.methods[0];
+        let info = &analysis.class_analyses[0].methods[0];
         let stmts = main_body(&unit);
         let switch_stmt = &stmts[1];
         let if_stmt = &stmts[2];
@@ -4120,7 +4258,7 @@ mod tests {
             let (unit, analysis) = analyze_main(body);
             let switch_stmt = &main_body(&unit)[1];
             assert!(
-                analysis.methods[0]
+                analysis.class_analyses[0].methods[0]
                     .switch_plan(switch_stmt.span)
                     .exit_frame
                     .is_some(),
@@ -4136,12 +4274,10 @@ mod tests {
         )
         .unwrap();
         let unit = parser::parse(tokens).unwrap();
-        let CollectedClass {
-            mut fields,
-            field_by_name,
-            ..
-        } = collect_class_headers(&unit, &ClassTable::default()).unwrap();
-        resolve_constant_values(&unit, &mut fields, &field_by_name);
+        let classes = super::declare_classes(&unit, "Shadow.java").unwrap();
+        let mut fields = Vec::new();
+        let members = collect_class_headers(&unit.classes[0], &classes, &mut fields).unwrap();
+        resolve_constant_values(&unit, &classes, &[members], &mut fields);
         assert_eq!(fields[0].name, "A");
         assert_eq!(fields[0].constant_value(), None);
         assert_eq!(fields[1].name, "B");

@@ -114,12 +114,24 @@ pub(crate) fn verify_boundaries(
     Ok(summary)
 }
 
-fn compile_candidate_case(case: &BoundaryCase) -> Result<Vec<u8>, String> {
+/// Compile the one class of a boundary case.
+fn compile_case(case: &BoundaryCase) -> Result<Vec<u8>, String> {
     let source_file = format!("{}.java", case.class_name);
-    let candidate = njavac::compile(&case.source, &source_file)
+    let classes = njavac::compile(&case.source, &source_file)
         .map_err(|diagnostic| diagnostic.render(&source_file, &case.source))?;
-    let repeat = njavac::compile(&case.source, &source_file)
-        .map_err(|diagnostic| diagnostic.render(&source_file, &case.source))?;
+    match <[njavac::CompiledClass; 1]>::try_from(classes) {
+        Ok([class]) => Ok(class.bytes),
+        Err(classes) => Err(format!(
+            "{}: expected one class, found {}",
+            case.class_name,
+            classes.len()
+        )),
+    }
+}
+
+fn compile_candidate_case(case: &BoundaryCase) -> Result<Vec<u8>, String> {
+    let candidate = compile_case(case)?;
+    let repeat = compile_case(case)?;
     if let Some(offset) = first_byte_diff(&candidate, &repeat) {
         return Err(format!(
             "{}: non-deterministic njavac output (first diff at byte {offset}; lengths {} vs {})",
@@ -1796,7 +1808,7 @@ fn widened_creation_arguments() -> BoundaryCase {
 
 #[cfg(test)]
 mod tests {
-    use super::{BoundaryOracle, boundary_cases};
+    use super::{BoundaryOracle, boundary_cases, compile_case};
     use crate::verify::{
         find_main_code, parse_bootstrap_arg_counts, parse_main_code_attrs, read_u8, read_u16,
         read_u32, skip,
@@ -2435,9 +2447,8 @@ mod tests {
                 case.class_name
             );
 
-            let source_file = format!("{}.java", case.class_name);
-            let first = njavac::compile(&case.source, &source_file).unwrap();
-            let second = njavac::compile(&case.source, &source_file).unwrap();
+            let first = compile_case(case).unwrap();
+            let second = compile_case(case).unwrap();
             assert_eq!(first, second, "{} was non-deterministic", case.class_name);
 
             let decoded = decode_class(&first).unwrap();

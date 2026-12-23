@@ -4,7 +4,7 @@ These are current active compiler, diagnostic, and verification limitations acce
 
 ## Unbounded native recursion depth across compiler stages
 
-Affected scope and observable limit: recursive descent in `parser` (including `TypeLookahead` generic arguments and record patterns), `sema` (including reverse-ordered `static final` `ConstantValue` chains), `codegen`, and boxed AST drop (`ast`) relies on the host thread stack without an explicit nesting cap. Valid or invalid inputs nested thousands of levels deep (such as deeply nested `do ... while (false);`, long flat additive chains in runtime arithmetic, long reverse-ordered `static final` chains, or nested generic/record lookahead prefixes) can abort the compiler process with a Rust stack overflow instead of returning a structured `Diagnostic`. Because one process compiles every input file, the abort also skips the remaining files on the command line.
+Affected scope and observable limit: recursive descent in `parser` (including `TypeLookahead` generic arguments and record patterns), `sema` (including reverse-ordered `static final` `ConstantValue` chains), `codegen`, and boxed AST drop (`ast`) relies on the host thread stack without an explicit nesting cap. Valid or invalid inputs nested thousands of levels deep (such as deeply nested `do ... while (false);`, long flat additive chains in runtime arithmetic, long reverse-ordered `static final` chains, or nested generic/record lookahead prefixes) can abort the compiler process with a Rust stack overflow instead of returning a structured `Diagnostic`. Because one process compiles every input file before it writes any class file, the abort leaves no class file for any input on the command line.
 
 Evidence: static inspection across `crates/njavac-compiler/src/{ast.rs,parser/,sema/,codegen/}`, plus the smallest aborting sizes measured in the pinned Linux container with an 8 MiB main-thread stack (to about 1%):
 
@@ -141,14 +141,6 @@ Evidence: executed differential reproducer; `String` `switch` lowering in `crate
 
 Mitigation: none needed for program results. Whether JVM-generated messages that depend on local layout belong to the compatibility contract is undecided. Remove when a `switch` with only a `default` group no longer adds a frame and that question is decided, either by calling `hashCode()` on a copy or by excluding such text from the contract.
 
-## Top-level `;` declarations rejected
-
-Affected scope and observable limit: a `;` before or after the class, as in `public class X { };`, returns `NJP0001`. JLS 25 §7.6 allows it. Bare `;` members inside the class body are accepted.
-
-Evidence: executed differential reproducers for both positions; `compilation_unit` in `crates/njavac-compiler/src/parser.rs` parses one class and then requires end of input. Impact 4: a valid file is refused, with an accurate position and a one-character workaround. Frequency 2 (estimate over supported compilations): `};` is a habit carried over from C++ and C#.
-
-Mitigation: deterministic structured refusal. Revisit when multiple top-level declarations are implemented. Remove when `compilation_unit` skips top-level `;` and a positive fixture covers both positions.
-
 ## CLI panic on non-UTF-8 arguments
 
 Affected scope and observable limit: a file name, parent directory, or `-d` value that is not valid UTF-8 makes the CLI panic with exit status 101 before compiling any input. The documented exit statuses are 1 for a per-file failure and 2 for an invalid command line.
@@ -217,7 +209,7 @@ Mitigation: programs within the limits behave identically, except for the line t
 
 ## Unbounded memory in constant `String` folding
 
-Affected scope and observable limit: constant concatenations are built in full before the 65,535-byte limit is checked. Repeated doubling (`S1 = S0 + S0; S2 = S1 + S1; ...`) of a 2-character constant exhausts a 1.5 GB container at 28 doublings, so the operating system kills the process instead of `njavac` returning `NJC0001`. Remaining input files are not compiled. The source is already invalid from the 15th doubling, except inside dead or comparison-folded contexts.
+Affected scope and observable limit: constant concatenations are built in full before the 65,535-byte limit is checked. Repeated doubling (`S1 = S0 + S0; S2 = S1 + S1; ...`) of a 2-character constant exhausts a 1.5 GB container at 28 doublings, so the operating system kills the process instead of `njavac` returning `NJC0001`. No class file is written for any input of the command. The source is already invalid from the 15th doubling, except inside dead or comparison-folded contexts.
 
 Evidence: executed reproducer; `PendingStringConcat::materialize` in `crates/njavac-compiler/src/sema/constants.rs` has no length bound. Impact 9: the compiler process is killed without a diagnostic. Frequency 1 (estimate over supported compilations): requires deliberately exponential constants.
 

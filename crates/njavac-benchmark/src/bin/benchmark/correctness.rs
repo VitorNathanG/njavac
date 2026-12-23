@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -21,9 +22,13 @@ pub(super) struct OwnedTempRoot {
 
 impl OwnedTempRoot {
     pub(super) fn new(label: &str) -> Result<Self, String> {
+        Self::create_in(&std::env::temp_dir(), label)
+    }
+
+    pub(super) fn create_in(parent: &Path, label: &str) -> Result<Self, String> {
         loop {
             let serial = TEMP_SERIAL.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
+            let path = parent.join(format!(
                 "njavac-verify-{label}-{}-{serial}",
                 std::process::id(),
             ));
@@ -235,14 +240,6 @@ pub(super) fn class_name(fixture: &Path) -> Result<&str, String> {
         .ok_or_else(|| format!("{} has no UTF-8 class basename", fixture.display()))
 }
 
-pub(super) fn remove_if_exists(path: &Path) -> Result<(), String> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!("cannot remove {}: {error}", path.display())),
-    }
-}
-
 pub(super) fn correctness(
     cfg: &Config,
     fixtures: &[PathBuf],
@@ -269,11 +266,17 @@ pub(super) fn correctness(
 
     let mut failures = 0;
     let mut first_failure = None;
+    let mut declared = BTreeMap::new();
     for (fixture, outcome) in fixtures.iter().zip(outcomes) {
         let base = class_name(fixture)?;
+        let outcome = outcome.and_then(|classes| {
+            claim_class_names(&mut declared, fixture, &classes)?;
+            Ok(classes)
+        });
         match outcome {
-            Ok(size) => {
+            Ok(classes) => {
                 if verbose {
+                    let size: usize = classes.iter().map(|(_, bytes)| bytes.len()).sum();
                     println!("  PASS  {base}  ({size} bytes; verifier and behavior match)");
                 }
             }
@@ -303,15 +306,36 @@ pub(super) fn correctness(
     ))
 }
 
-/// Compile and observe one fixture. The inner result is the size of the
-/// candidate classes, or the first failure of this fixture. The outer error is
-/// a broken observer.
+/// Record the classes of `fixture`. The performance report compiles all fixtures
+/// with one command, where two classes cannot have the same name, and where a
+/// class with a name of `java.lang` hides it from every fixture.
+fn claim_class_names<'a>(
+    declared: &mut BTreeMap<String, &'a Path>,
+    fixture: &'a Path,
+    classes: &ClassSet,
+) -> Result<(), String> {
+    for (name, _) in classes.iter() {
+        if matches!(name, "Object" | "String" | "System") {
+            return Err(format!(
+                "class {name} hides java.lang.{name} in other fixtures"
+            ));
+        }
+        if let Some(other) = declared.get(name) {
+            return Err(format!("{} also declares class {name}", other.display()));
+        }
+        declared.insert(name.to_owned(), fixture);
+    }
+    Ok(())
+}
+
+/// Compile and observe one fixture. The inner result is the candidate classes, or
+/// the first failure of this fixture. The outer error is a broken observer.
 fn check_fixture(
     njavac: &str,
     temp_root: &Path,
     observer: &mut LazyObserver<'_>,
     fixture: &Path,
-) -> Result<Result<usize, String>, String> {
+) -> Result<Result<ClassSet, String>, String> {
     let base = class_name(fixture)?;
     let candidate = match compile_candidate(njavac, temp_root, fixture, base) {
         Ok(candidate) => candidate,
@@ -332,7 +356,7 @@ fn check_fixture(
     let pair = observer.observe_pair(base, &reference, &candidate)?;
     Ok(match behavior_problem(&pair) {
         Some(detail) => Err(detail),
-        None => Ok(candidate.iter().map(|(_, bytes)| bytes.len()).sum()),
+        None => Ok(candidate),
     })
 }
 
@@ -530,7 +554,7 @@ fn run_checked(command: &[OsString], context: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        behavior_problem, first_byte_diff, observation_problem, remove_if_exists, run_chunked,
+        behavior_problem, first_byte_diff, observation_problem, run_chunked,
         run_chunked_with_workers, split_balanced,
     };
     use njavac_observe::{Observation, ObservationPair, OutputEvidence, Termination};
@@ -700,16 +724,6 @@ mod tests {
         assert_eq!(first_byte_diff(b"abc", b"abc"), None);
         assert_eq!(first_byte_diff(b"abc", b"axc"), Some(1));
         assert_eq!(first_byte_diff(b"abc", b"abcd"), Some(3));
-    }
-
-    #[test]
-    fn removal_ignores_only_not_found() {
-        let path = std::env::temp_dir().join(format!("njavac-remove-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&path);
-        assert!(remove_if_exists(&path).is_ok());
-        std::fs::create_dir(&path).unwrap();
-        assert!(remove_if_exists(&path).is_err());
-        std::fs::remove_dir_all(&path).unwrap();
     }
 
     #[test]

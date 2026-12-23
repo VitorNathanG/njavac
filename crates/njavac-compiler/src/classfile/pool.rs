@@ -384,11 +384,23 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing pool slot {slot}"))
         }
 
+        /// Owner, name, and descriptor of the `CONSTANT_Fieldref` at `slot`.
+        pub(crate) fn fieldref(&self, slot: u16) -> (&str, &str, &str) {
+            let DecodedEntry::Fieldref(owner, name_and_type) = *self.get(slot) else {
+                panic!("pool slot {slot} is not Fieldref");
+            };
+            self.member(owner, name_and_type)
+        }
+
         /// Owner, name, and descriptor of the `CONSTANT_Methodref` at `slot`.
         pub(crate) fn methodref(&self, slot: u16) -> (&str, &str, &str) {
             let DecodedEntry::Methodref(owner, name_and_type) = *self.get(slot) else {
                 panic!("pool slot {slot} is not Methodref");
             };
+            self.member(owner, name_and_type)
+        }
+
+        fn member(&self, owner: u16, name_and_type: u16) -> (&str, &str, &str) {
             let DecodedEntry::NameAndType(name, descriptor) = *self.get(name_and_type) else {
                 panic!("pool slot {name_and_type} is not NameAndType");
             };

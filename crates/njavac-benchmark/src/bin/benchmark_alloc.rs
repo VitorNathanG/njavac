@@ -9,7 +9,7 @@ use std::hint::black_box;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use njavac_compiler::{CompileObserver, CompilePhase};
+use njavac_compiler::{CompileObserver, CompilePhase, CompiledClass};
 
 use phase::{PhaseName, PhaseValues, SequenceValidator};
 
@@ -151,10 +151,10 @@ impl AllocationObserver {
             .map_err(|error| error.to_string())
     }
 
-    fn drop_result(&mut self, bytes: Vec<u8>) {
-        black_box(&bytes);
+    fn drop_result(&mut self, classes: Vec<CompiledClass>) {
+        black_box(&classes);
         let start = snapshot();
-        drop(bytes);
+        drop(classes);
         self.add_delta(PhaseName::ResultBytesDrop, start, snapshot());
     }
 
@@ -304,14 +304,14 @@ fn run() -> Result<(), String> {
 
     for _ in 0..rounds {
         for fixture in &fixtures {
-            let bytes = njavac_compiler::compile_observed(
+            let classes = njavac_compiler::compile_observed(
                 &fixture.source,
                 &fixture.source_file,
                 &mut observer,
             )
             .map_err(|diagnostic| diagnostic.render(&fixture.display_path, &fixture.source))?;
             observer.complete_compile()?;
-            observer.drop_result(bytes);
+            observer.drop_result(classes);
         }
     }
 

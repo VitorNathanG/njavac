@@ -1775,7 +1775,10 @@ mod tests {
 
     fn sample_class() -> Vec<u8> {
         let source = "public class Probe { public static void main(String[] args) { int x = 1; if (x > 0) { System.out.println(x); } } }\n";
-        njavac::compile(source, "Probe.java").unwrap()
+        njavac::compile(source, "Probe.java")
+            .unwrap()
+            .remove(0)
+            .bytes
     }
 
     #[test]

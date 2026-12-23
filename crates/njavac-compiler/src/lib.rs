@@ -2,7 +2,7 @@
 
 //! Internal implementation of the njavac Java 25 compiler.
 //!
-//! Pipeline: source text -> lexer -> parser -> sema -> codegen -> class bytes.
+//! Pipeline: source text -> lexer -> parser -> sema -> codegen -> the bytes of each class.
 //! For the documented supported language, the complete pipeline must preserve
 //! Java behavior and emit deterministic, verifier-valid class files.
 
@@ -16,6 +16,9 @@ pub mod lexer;
 pub mod parser;
 pub mod sema;
 pub mod span;
+
+use codegen::ClassPlan;
+pub use codegen::CompiledClass;
 
 /// Compiler-owned stages exposed only through this unpublished workspace crate.
 /// Caller-owned work after `compile_observed` returns is deliberately excluded.
@@ -48,12 +51,13 @@ impl CompileObserver for NoopObserver {
     fn phase_finished(&mut self, _phase: CompilePhase) {}
 }
 
-/// Compile Java source text to `.class` bytes.
+/// Compile Java source text to the class files of its classes, at least one, in
+/// textual order.
 ///
-/// `source_file` is validated against the public class name per JLS 25 §7.6
-/// (stripping any leading `/` or `\` path prefix) and its basename is recorded
-/// in the emitted `SourceFile` attribute.
-pub fn compile(source: &str, source_file: &str) -> diagnostic::CompileResult<Vec<u8>> {
+/// The basename of `source_file`, after any leading `/` or `\` path prefix, must
+/// end in `.java`, and a `public` class must have that name without the suffix
+/// (JLS 25 §7.6). The basename is recorded in the emitted `SourceFile` attributes.
+pub fn compile(source: &str, source_file: &str) -> diagnostic::CompileResult<Vec<CompiledClass>> {
     compile_observed(source, source_file, &mut NoopObserver)
 }
 
@@ -63,7 +67,7 @@ pub fn compile_observed<O: CompileObserver>(
     source: &str,
     source_file: &str,
     observer: &mut O,
-) -> diagnostic::CompileResult<Vec<u8>> {
+) -> diagnostic::CompileResult<Vec<CompiledClass>> {
     observer.phase_started(CompilePhase::Lex);
     let tokens = lexer::lex(source);
     observer.phase_finished(CompilePhase::Lex);
@@ -80,32 +84,43 @@ pub fn compile_observed<O: CompileObserver>(
     let analysis = analysis?;
 
     observer.phase_started(CompilePhase::CodegenPlan);
-    let plan = codegen::plan(&unit, &analysis);
+    let plans = codegen::plan(&unit, &analysis);
     observer.phase_finished(CompilePhase::CodegenPlan);
-    let plan = plan?;
+    let plans = plans?;
 
     observer.phase_started(CompilePhase::ClassfileEmit);
-    let bytes = plan.to_bytes();
+    let classes: diagnostic::CompileResult<_> =
+        plans.into_iter().map(ClassPlan::into_class).collect();
     observer.phase_finished(CompilePhase::ClassfileEmit);
-    let bytes = bytes?;
+    let classes = classes?;
 
     observer.phase_started(CompilePhase::Cleanup);
     drop(analysis);
     drop(unit);
     observer.phase_finished(CompilePhase::Cleanup);
-    Ok(bytes)
+    Ok(classes)
 }
 
 #[cfg(test)]
 mod tests {
     mod arrays;
+    mod classes;
     mod lines;
     mod objects;
 
-    use super::{CompileObserver, CompilePhase, compile, compile_observed};
+    use super::{CompileObserver, CompilePhase, CompiledClass, compile_observed};
     use crate::classfile::{self, DecodedFrame, decode_stack_map};
     use crate::codegen::{DecodedInsn, decode_instructions_with_pc};
-    use crate::diagnostic::{Diagnostic, DiagnosticCode, ErrorKind};
+    use crate::diagnostic::{CompileResult, Diagnostic, DiagnosticCode, ErrorKind};
+
+    /// Compile source text that declares one class.
+    fn compile(source: &str, source_file: &str) -> CompileResult<Vec<u8>> {
+        let classes: [CompiledClass; 1] = super::compile(source, source_file)?
+            .try_into()
+            .expect("source declares one class");
+        let [class] = classes;
+        Ok(class.bytes)
+    }
 
     #[derive(Default)]
     struct Recorder(Vec<(bool, CompilePhase)>);
@@ -613,6 +628,7 @@ mod tests {
 
     struct DecodedFullClass {
         pool: classfile::DecodedPool,
+        access_flags: u16,
         this_class: String,
         fields: Vec<DecodedField>,
         methods: Vec<DecodedMethod>,
@@ -635,7 +651,7 @@ mod tests {
         let _minor = c.u16();
         assert_eq!(c.u16(), 69);
         let pool = classfile::DecodedPool::parse(&mut c);
-        let _access = c.u16();
+        let access_flags = c.u16();
         let this_class = pool.class_name(c.u16()).to_string();
         let _super_class = c.u16();
         let interfaces_count = usize::from(c.u16());
@@ -751,6 +767,7 @@ mod tests {
         assert_eq!(c.pos, bytes.len());
         DecodedFullClass {
             pool,
+            access_flags,
             this_class,
             fields,
             methods,

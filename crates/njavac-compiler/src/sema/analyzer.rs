@@ -3,9 +3,9 @@ mod attribution;
 use std::collections::BTreeMap;
 
 use crate::ast::{
-    ArrayInitId, ClassMember, ClassType, CompilationUnit, ConstructorCallee, ConstructorDecl,
-    ExprArena, ExprId, ExprKind, ForInit, LocalDecl, MethodBody, MethodDecl, Name, Param,
-    PrimitiveType, Stmt, StmtKind, SwitchLabel, Type, VarInit,
+    ArrayInitId, Class, ClassMember, ClassType, ConstructorCallee, ConstructorDecl, ExprArena,
+    ExprId, ExprKind, ForInit, LocalDecl, MethodBody, MethodDecl, Name, Param, PrimitiveType, Stmt,
+    StmtKind, SwitchLabel, Type, VarInit,
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::fxhash::{FxHashMap, FxHashSet};
@@ -320,15 +320,15 @@ struct ControlTarget<'m> {
 }
 
 pub(super) fn analyze_clinit(
-    unit: &CompilationUnit,
+    decl: &Class,
     class: &ClassContext<'_>,
-    initializer_block_orders: &[MemberOrder],
+    exprs: &ExprArena,
     expr_facts: &mut ExprFacts,
     field_init_conversions: &mut [Option<ValueConversion>],
 ) -> CompileResult<MethodInfo> {
     let mut analyzer = MethodAnalyzer::new_initializer(class, true, expr_facts);
     let entry_frame_locals = analyzer.materialize_frame_locals();
-    analyzer.validate_initializers(unit, initializer_block_orders, field_init_conversions)?;
+    analyzer.validate_initializers(decl, exprs, field_init_conversions)?;
     analyzer.require_blank_fields_assigned(None)?;
     Ok(analyzer.finish(entry_frame_locals))
 }
@@ -353,15 +353,15 @@ impl InstanceInit {
 /// Analyze the instance field initializers and initializer blocks in textual
 /// order. On entry their only local is the initialized `this`.
 pub(super) fn analyze_instance_init(
-    unit: &CompilationUnit,
+    decl: &Class,
     class: &ClassContext<'_>,
-    initializer_block_orders: &[MemberOrder],
+    exprs: &ExprArena,
     expr_facts: &mut ExprFacts,
     field_init_conversions: &mut [Option<ValueConversion>],
 ) -> CompileResult<InstanceInit> {
     let mut analyzer = MethodAnalyzer::new_initializer(class, false, expr_facts);
     let entry_frame_locals = analyzer.materialize_frame_locals();
-    analyzer.validate_initializers(unit, initializer_block_orders, field_init_conversions)?;
+    analyzer.validate_initializers(decl, exprs, field_init_conversions)?;
     Ok(InstanceInit {
         assigned: analyzer.flow.da.clone(),
         unassigned: analyzer.flow.du.clone(),
@@ -562,6 +562,7 @@ struct MethodAnalyzer<'a, 'c, 'm> {
     scopes: Vec<Scope>,
     active_vars: Vec<ActiveVar>,
     blank_final_count: usize,
+    /// The active index of each field of the analyzed class that is tracked.
     blank_final_active: Vec<Option<ActiveIndex>>,
     control_stack: Vec<ControlTarget<'m>>,
     active_loops: Vec<usize>,
@@ -631,7 +632,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             }],
             active_vars: Vec::new(),
             blank_final_count: 0,
-            blank_final_active: vec![None; class.fields.len()],
+            blank_final_active: vec![None; class.members.fields.len()],
             control_stack: Vec::new(),
             active_loops: Vec::new(),
             flow: DaDuState::entry(),
@@ -675,7 +676,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
 
     /// The type of `this`.
     fn this_type(&self) -> Type {
-        Type::Class(ClassType::Source(self.class.this_class))
+        Type::Class(ClassType::Source(self.class.this_class()))
     }
 
     /// An analyzer for the static or the instance initializers.
@@ -693,11 +694,12 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     /// field, before any local is declared. All of them start unassigned.
     fn track_blank_finals(&mut self, is_static: bool) {
         debug_assert!(self.active_vars.is_empty());
-        for field in self.class.fields {
+        for field in self.class.own_fields() {
             if field.finality == Finality::BlankFinal && field.is_static == is_static {
                 let active = ActiveIndex(self.active_vars.len());
                 self.active_vars.push(ActiveVar::BlankField(field.id));
-                self.blank_final_active[field.id.index()] = Some(active);
+                let position = field.id.index() - self.class.members.fields.start;
+                self.blank_final_active[position] = Some(active);
                 self.flow.du.insert(active);
             }
         }
@@ -709,21 +711,21 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     /// textual order.
     fn validate_initializers(
         &mut self,
-        unit: &'m CompilationUnit,
-        initializer_block_orders: &[MemberOrder],
+        class: &'m Class,
+        exprs: &ExprArena,
         field_init_conversions: &mut [Option<ValueConversion>],
     ) -> CompileResult<()> {
         assert_eq!(
             self.expr_facts.len(),
-            unit.exprs.len(),
+            exprs.len(),
             "expression fact table length does not match expression arena"
         );
         assert_eq!(field_init_conversions.len(), self.class.fields.len());
 
         let is_static = !self.has_this;
-        let mut fields = self.class.fields.iter();
-        let mut block_orders = initializer_block_orders.iter();
-        for member in &unit.class.members {
+        let mut fields = self.class.own_fields().iter();
+        let mut block_orders = self.class.members.initializer_block_orders.iter();
+        for member in &class.members {
             match member {
                 ClassMember::Field(field_decl) => {
                     for (decl, field) in field_decl.declarators.iter().zip(&mut fields) {
@@ -742,7 +744,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                             self.bytecode_reachable = false;
                         }
                         let conversion =
-                            self.validate_var_init(init, field.ty, decl.span, &unit.exprs)?;
+                            self.validate_var_init(init, field.ty, decl.span, exprs)?;
                         self.bytecode_reachable = previously_reachable;
                         field_init_conversions[field.id.index()] = Some(conversion);
                     }
@@ -756,7 +758,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     self.enter_scope();
                     let mut jls_reachable = true;
                     for stmt in &block.body {
-                        jls_reachable = self.validate_stmt(stmt, &unit.exprs, jls_reachable)?;
+                        jls_reachable = self.validate_stmt(stmt, exprs, jls_reachable)?;
                     }
                     self.exit_scope();
                     if !jls_reachable {
@@ -775,16 +777,21 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     /// Require that every tracked blank `final` field is assigned where a body
     /// ends. Without a `span`, report the field.
     fn require_blank_fields_assigned(&self, span: Option<Span>) -> CompileResult<()> {
-        for field in self.class.fields {
+        for field in self.class.own_fields() {
             self.require_field_assigned(field.id, span.unwrap_or(field.declaration))?;
         }
         Ok(())
     }
 
+    fn tracked_blank_final(&self, id: FieldId) -> Option<ActiveIndex> {
+        let position = id.index().checked_sub(self.class.members.fields.start)?;
+        self.blank_final_active.get(position).copied().flatten()
+    }
+
     /// Require that a field is definitely assigned if it is a tracked blank
     /// `final` field.
     fn require_field_assigned(&self, id: FieldId, span: Span) -> CompileResult<()> {
-        if let Some(active) = self.blank_final_active[id.index()]
+        if let Some(active) = self.tracked_blank_final(id)
             && !self.flow.da.contains(active)
         {
             return Err(Diagnostic::semantic(
@@ -801,7 +808,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     /// Require that a field is definitely unassigned if it is a tracked blank
     /// `final` field.
     fn require_field_unassigned(&self, id: FieldId, span: Span) -> CompileResult<()> {
-        if let Some(active) = self.blank_final_active[id.index()]
+        if let Some(active) = self.tracked_blank_final(id)
             && !self.flow.du.contains(active)
         {
             return Err(Diagnostic::semantic(
@@ -815,7 +822,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         Ok(())
     }
 
-    /// The name of the source class, as if it occurred at `span`.
+    /// The name of the analyzed class, as if it occurred at `span`.
     fn class_name_at(&self, span: Span) -> Name {
         Name {
             text: self.class.class_name().to_owned(),
@@ -832,8 +839,15 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         exprs: &ExprArena,
     ) -> CompileResult<(ConstructorId, ResolvedCall)> {
         let name = self.class_name_at(span);
-        let selected = self.select_constructor(&name, args, CallReceiver::This, span, exprs)?;
-        for field in self.class.fields {
+        let selected = self.select_constructor(
+            self.class.this_class(),
+            &name,
+            args,
+            CallReceiver::This,
+            span,
+            exprs,
+        )?;
+        for field in self.class.own_fields() {
             self.require_field_unassigned(field.id, span)?;
         }
         for index in 0..self.blank_final_count {
@@ -949,7 +963,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     }
 
     fn lookup_field(&self, text: &str) -> Option<FieldId> {
-        self.class.field_by_name.get(text).copied()
+        self.class.members.field_by_name.get(text).copied()
     }
 
     fn is_variable_in_scope(&self, text: &str) -> bool {
@@ -1225,7 +1239,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 id,
                 qualified: false,
             } => {
-                if let Some(active) = self.blank_final_active[id.index()] {
+                if let Some(active) = self.tracked_blank_final(id) {
                     self.mark_blank_field_assigned(active);
                 }
             }
@@ -1248,7 +1262,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 id,
                 qualified: false,
             } => {
-                let Some(active) = self.blank_final_active[id.index()] else {
+                let Some(active) = self.tracked_blank_final(id) else {
                     return;
                 };
                 active
@@ -1292,9 +1306,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 let forbidden = match field.finality {
                     Finality::Mutable => false,
                     Finality::NonBlankFinal => true,
-                    Finality::BlankFinal => {
-                        qualified || self.blank_final_active[id.index()].is_none()
-                    }
+                    Finality::BlankFinal => qualified || self.tracked_blank_final(id).is_none(),
                 };
                 if forbidden {
                     return Err(Diagnostic::semantic(
@@ -2377,8 +2389,7 @@ mod tests {
     use crate::ast::{
         ArrayElement, ArrayInitArena, ClassTable, ClassType, Name, PrimitiveType, Type,
     };
-    use crate::fxhash::FxHashMap;
-    use crate::sema::{ClassContext, ExprFacts, Finality, FrameLocal};
+    use crate::sema::{ClassContext, ClassMembers, ExprFacts, Finality, FrameLocal};
     use crate::span::Span;
 
     fn string_array() -> Type {
@@ -2386,20 +2397,15 @@ mod tests {
     }
 
     fn empty_class_ctx<'a>(
-        classes: &'a mut ClassTable,
+        classes: &'a ClassTable,
+        members: &'a [ClassMembers<'a>],
         array_inits: &'a ArrayInitArena,
-        field_by_name: &'a FxHashMap<&'a str, super::FieldId>,
-        methods_by_name: &'a FxHashMap<&'a str, Vec<crate::sema::MethodId>>,
     ) -> ClassContext<'a> {
-        let this_class = classes.declare("Test");
         ClassContext {
             classes,
-            this_class,
+            members: &members[0],
+            all_members: members,
             fields: &[],
-            field_by_name,
-            constructor_headers: &[],
-            method_headers: &[],
-            methods_by_name,
             array_inits,
         }
     }
@@ -2511,11 +2517,10 @@ mod tests {
 
     #[test]
     fn exit_scope_invalidates_cached_frame_locals_only_when_assigned_locals_leave() {
-        let fields = FxHashMap::default();
-        let methods = FxHashMap::default();
         let array_inits = ArrayInitArena::default();
         let mut classes = ClassTable::default();
-        let ctx = empty_class_ctx(&mut classes, &array_inits, &fields, &methods);
+        let members = [ClassMembers::empty(classes.declare("Test").unwrap())];
+        let ctx = empty_class_ctx(&classes, &members, &array_inits);
         let mut expr_facts = ExprFacts::new(0, 0);
         let mut analyzer = MethodAnalyzer::new_method(&ctx, Type::Void, false, &mut expr_facts);
         let name = |text: &str, start: usize| Name {
@@ -2623,11 +2628,10 @@ mod tests {
 
     #[test]
     fn sequential_sibling_scopes_keep_local_bitsets_bounded_to_active_depth() {
-        let fields = FxHashMap::default();
-        let methods = FxHashMap::default();
         let array_inits = ArrayInitArena::default();
         let mut classes = ClassTable::default();
-        let ctx = empty_class_ctx(&mut classes, &array_inits, &fields, &methods);
+        let members = [ClassMembers::empty(classes.declare("Test").unwrap())];
+        let ctx = empty_class_ctx(&classes, &members, &array_inits);
         let mut expr_facts = ExprFacts::new(0, 0);
         let mut analyzer = MethodAnalyzer::new_method(&ctx, Type::Void, false, &mut expr_facts);
         let args = analyzer

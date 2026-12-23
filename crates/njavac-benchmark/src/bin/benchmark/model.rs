@@ -744,7 +744,7 @@ fn metric_contract() -> Vec<MetricDefinition> {
         ("workload.minimal_input_fixture", Diagnostic, "path", "fixture selected for the minimal-input process scenario"),
         ("workload.minimal_input_source_bytes", Diagnostic, "bytes", "minimal-input fixture UTF-8 byte length"),
         ("workload.minimal_input_physical_lines", Diagnostic, "count", "minimal-input fixture physical line count"),
-        ("workload.minimal_input_output_bytes", Diagnostic, "bytes", "minimal-input fixture expected class length"),
+        ("workload.minimal_input_output_bytes", Diagnostic, "bytes", "sum of the minimal-input fixture class-file lengths"),
         ("configuration.*", Diagnostic, "count", "effective warm-up, sample, or corpus-round control"),
         ("measurements.performance.{minimal_input_fresh_process_compile,whole_corpus_cli_compile}.{files,physical_lines}", Diagnostic, "count", "scenario workload quantities"),
         ("measurements.performance.{minimal_input_fresh_process_compile,whole_corpus_cli_compile}.{source_bytes,output_bytes}", Diagnostic, "bytes", "scenario workload quantities"),
