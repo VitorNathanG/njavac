@@ -8,12 +8,12 @@ public class InheritanceAbstract {
     }
 
     public static void main(String[] args) {
-        Figure[] shapes = {new Trapezoid(3), new Circle(2), new Unit()};
+        Figure[] shapes = {new Trapezoid(3), new Disc(2), new Unit()};
         System.out.println(total(shapes));
         for (int i = 0; i < shapes.length; i++) {
             System.out.println(shapes[i].describe() + " " + shapes[i].copy().area());
         }
-        Round round = new Circle(5);
+        Round round = new Disc(5);
         System.out.println(round.copy().radius() + " " + ((Figure) round).copy().describe());
         System.out.println(shapes[0] instanceof Round);
         System.out.println(shapes[1] instanceof Round);
@@ -53,10 +53,10 @@ abstract class Round extends Figure {
     }
 }
 
-class Circle extends Round {
+class Disc extends Round {
     private final int radius;
 
-    Circle(int radius) {
+    Disc(int radius) {
         super("circle");
         this.radius = radius;
     }
@@ -65,8 +65,8 @@ class Circle extends Round {
         return radius;
     }
 
-    Circle copy() {
-        return new Circle(radius + 1);
+    Disc copy() {
+        return new Disc(radius + 1);
     }
 }
 
