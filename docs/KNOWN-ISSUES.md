@@ -241,7 +241,7 @@ Affected scope and observable limit: three programs on the edge of the package r
 
 Evidence: executed reproducers with both compilers. Frequencies are estimates over supported compilations.
 
-Mitigation: the class files are valid, and a name that both can mean denotes the source class. The JVM loads no application class of a package below `java`, so such a program cannot run in any case. Revisit when class paths are read, which adds more packages that can clash. Remove when both clashes return `NJS0001` and the import is decided.
+Mitigation: the class files are valid, and a name that both can mean denotes the source class. The JVM loads no application class of a package below `java`, so such a program cannot run in any case. Remove when both clashes return `NJS0001` and the import is decided.
 
 ## Quadratic memory for dotted names
 
@@ -251,13 +251,48 @@ Evidence: static trace of `find_by_package` in `crates/njavac-compiler/src/sema/
 
 Mitigation: names of ordinary length cost one table lookup per segment. Remove when packages that do not exist are no longer kept.
 
-## Damaged or crafted JDK images
+## Damaged or crafted class files
 
-Affected scope and observable limit: the reader in `crates/njavac-compiler/src/library/` detects cut and malformed files, but does not check every rule on the relation between valid parts of an image. It accepts a `Signature` whose parameters or supertypes do not match the class file, so a diagnostic for such an image can name the source instead of the JDK (Impact 3, Frequency 1). A crafted image can also cost much time or memory: many methods with one name are compared in pairs, and long type parameter lists expand to several hundred times their size (Impact 7, Frequency 1).
+Affected scope and observable limit: the reader in `crates/njavac-compiler/src/library/` detects cut and malformed files, but does not check every rule on the relation between valid parts of an image or class file. It accepts a `Signature` whose parameters or supertypes do not match the class file, so a diagnostic can name the source instead of the file (Impact 3, Frequency 1). A `Signature` that breaks the grammar makes the class unusable, although the JVM ignores it (Impact 5, Frequency 1). A crafted file can also cost much time or memory: many methods with one name are compared in pairs, and long type parameter lists expand to several hundred times their size (Impact 7, Frequency 1).
 
 Evidence: static trace; time and memory are estimates. Frequencies are estimates over supported compilations. All classes of `java.base` in the pinned JDK are read correctly, except `jdk/internal/module/SystemModulesMap`, whose class file has another major version and is refused.
 
-Mitigation: the user chooses the JDK, and none of these cases is known in an intact one. Revisit when class files and JARs of a class path are read, because they come from more sources. Remove when signatures are checked against the class file and the work per class is bounded.
+Mitigation: the user chooses the JDK and the class path, and none of these cases is known in the output of a compiler. Remove when signatures are checked against the class file and the work per class is bounded.
+
+## `throws` with a type parameter read as its bound
+
+Affected scope and observable limit: for `class A<X extends Exception> { void m() throws X }` and `class B extends A<RuntimeException>`, both read from class files, the valid call `new B().m()` returns `NJS0001`, because the method counts as throwing `Exception` (JLS 25 §8.2, §11.2).
+
+Evidence: executed reproducer with both compilers. Impact 4: a valid program is refused. Frequency 2 (estimate over supported compilations): few classes have a type parameter for an exception.
+
+Mitigation: the call is refused, so no wrong class file is written. Remove when the thrown type variables of a signature are replaced by the type arguments.
+
+## Raw and `?` parameter types not distinguished
+
+Affected scope and observable limit: overload selection treats the parameter types `List` and `List<?>` of library methods as one type, although only `List<?>` converts to `List` without an unchecked conversion (JLS 25 §4.10.2, §5.1.9). For methods that differ in this way, an ambiguous call can be accepted, and one through two static imports on demand can be refused as ambiguous (Impact 4, Frequency 1). An import by name also shadows the method with the other type that is imported on demand, although their signatures differ (§6.4.1; Impact 5, Frequency 1).
+
+Evidence: static trace. Frequencies are estimates over supported compilations: two classes, or one class for the first case, must declare such a pair.
+
+Mitigation: each call names a method that exists and accepts the arguments. Remove when parameter types keep whether they are parameterized.
+
+## Interface methods added without recompiling the subtypes, as in `javac`
+
+Affected scope and observable limit: a class or interface of the class path declares or inherits a method that is not `public`, or is `static` in an interface, and one of its superinterfaces later gets a `default` method with the same signature. By JLS 25 §8.4.8 and §9.4.1 the subtypes do not inherit the new method, but a call through a class below selects it if it is the most specific. The call then runs that method, or fails with `IllegalAccessError`. The reference compiler selects the same method.
+
+Evidence: two executed reproducers with equal results of both compilers. Impact 5: the program calls a method that the specification does not select, or fails where it runs. Frequency 1 (estimate over supported compilations): the library must consist of class files that no longer compile together.
+
+Mitigation: the library can be compiled again, which reports its error. Remove when inheritance is decided at each supertype.
+
+## Rare class paths
+
+Affected scope and observable limit: three uses of a class path differ from the reference compiler:
+- On a file system that ignores case, the directory `p` also answers for a package `P`, so `import P.*;` is accepted. A class found there is refused, because its file declares another name (Impact 3, Frequency 1). A source class `a.Order` is refused as a clash if the class path has a package `a.order` (Impact 5, Frequency 2).
+- If a class has a superclass whose own superclass is missing, a field that the first superclass declares is refused with the missing class as the reason (Impact 4, Frequency 1). In the opposite direction, a string concatenation, a `?:`, and an unused static import on demand are accepted although a superclass is missing (Impact 1, Frequency 1).
+- A `native` method with the single parameter `Object...` in a class of the class path is treated like the signature polymorphic ones of the JDK (JLS 25 §15.12.3) and refused (Impact 4, Frequency 1).
+
+Evidence: executed reproducers for the missing superclasses, and static traces for the others. Frequencies are estimates over supported compilations.
+
+Mitigation: no wrong class file is written in any of these cases. Remove each item when it is decided like by the reference compiler.
 
 ## Deferred cleanups in constructor analysis and lowering
 

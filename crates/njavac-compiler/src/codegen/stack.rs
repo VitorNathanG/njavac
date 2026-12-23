@@ -82,21 +82,12 @@ fn is_class_assignable(class: ClassType, expected: ClassType, classes: &ClassTab
     let ClassType::Library(expected) = expected else {
         return false;
     };
-    let library = classes.library();
-    if library.record(expected).is_interface() {
-        return true;
-    }
-    let mut superclass = match class {
-        ClassType::Library(class) => library.superclass(class),
-        _ => None,
+    let expected = classes.library().record(expected);
+    let is_subclass = |class| {
+        let types = classes.supertypes(class);
+        types.is_ok_and(|types| types.iter().any(|it| it.record.name == expected.name))
     };
-    while let Some(class) = superclass {
-        if class == expected {
-            return true;
-        }
-        superclass = library.superclass(class);
-    }
-    false
+    expected.is_interface() || matches!(class, ClassType::Library(class) if is_subclass(class))
 }
 
 /// Whether the verifier widens every array to `class`.

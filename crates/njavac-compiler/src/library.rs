@@ -1,6 +1,8 @@
-//! The classes of the JDK that a program can use, read from its image.
+//! The compiled classes that a program can use: those of the JDK, read from its image,
+//! and those in the directories of the class path.
 
 mod class_file;
+mod class_path;
 mod hierarchy;
 mod image;
 mod signature;
@@ -11,14 +13,15 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
+use class_path::ClassPath;
 use image::Image;
 
 pub(crate) use class_file::{
     ACC_ABSTRACT, ACC_FINAL, ACC_NATIVE, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC,
-    ClassFileRecord, ConstantRecord, FieldRecord, InnerClassRecord, MethodRecord,
+    ClassFileRecord, ConstantRecord, FieldRecord, InnerClassRecord, MethodRecord, Origin,
 };
-pub(crate) use hierarchy::{Member, Supertype, methods};
-pub(crate) use signature::{Element, ErasedType, Primitive, TypeParameter, TypeUse};
+pub(crate) use hierarchy::{Member, Supertype, is_inherited, methods};
+pub(crate) use signature::{Element, ErasedType, Primitive, TypeUse};
 pub use used::LibraryClassId;
 pub(crate) use used::UsedClasses;
 
@@ -36,10 +39,10 @@ enum Kind {
     Interface,
 }
 
-/// Why the library could not give an answer. This is no error of the source.
+/// Why the library could not give an answer. It has no position in the source.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LibraryError {
-    /// The image, or `None` if none was given.
+    /// The image, class file, or directory, or `None` if the failure is not in one.
     pub path: Option<PathBuf>,
     pub reason: String,
 }
@@ -53,31 +56,32 @@ impl fmt::Display for LibraryError {
     }
 }
 
-/// The classes of a JDK 25. Compilations, also in different threads, can share one
-/// value, which keeps what it has decoded.
+/// The classes of a JDK 25 and of a class path. Compilations, also in different threads,
+/// can share one value, which keeps what it has decoded.
 #[derive(Debug)]
 pub struct Library {
     source: Source,
     opened: OnceLock<Result<Opened, String>>,
-    classes: Known<Option<Arc<ClassFileRecord>>>,
+    class_path: ClassPath,
+    classes: Known<Option<Arc<ClassFileRecord>>, LibraryError>,
 }
 
-type Lookup<T> = Result<T, String>;
+type Lookup<T, E = String> = Result<T, E>;
 
 /// The answers that were already found, by name.
 #[derive(Debug)]
-struct Known<T>(Mutex<HashMap<String, Lookup<T>>>);
+struct Known<T, E = String>(Mutex<HashMap<String, Lookup<T, E>>>);
 
-impl<T> Default for Known<T> {
+impl<T, E> Default for Known<T, E> {
     fn default() -> Self {
         Self(Mutex::default())
     }
 }
 
-impl<T: Clone> Known<T> {
+impl<T: Clone, E: Clone> Known<T, E> {
     /// The answer for `name`, which `find` gives the first time. Threads that ask for
     /// one name at the same time get equal answers.
-    fn get(&self, name: &str, find: impl FnOnce() -> Lookup<T>) -> Lookup<T> {
+    fn get(&self, name: &str, find: impl FnOnce() -> Lookup<T, E>) -> Lookup<T, E> {
         let known = self.lock().get(name).cloned();
         known.unwrap_or_else(|| {
             let found = find();
@@ -85,7 +89,7 @@ impl<T: Clone> Known<T> {
         })
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, Lookup<T>>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Lookup<T, E>>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -107,8 +111,9 @@ struct Opened {
 #[derive(Debug)]
 struct Module {
     name: String,
-    /// The packages that code outside any module can use.
-    visible: Vec<String>,
+    /// The packages that code outside any module can use, or `None` if the module is
+    /// only resolved on request.
+    visible: Option<Vec<String>>,
 }
 
 impl Opened {
@@ -148,7 +153,7 @@ impl Opened {
         let Some(bytes) = self.image.class_file(&module.name, package, base)? else {
             return Ok(None);
         };
-        let class = class_file::read_class(&bytes)?;
+        let class = class_file::read_class(&bytes, Origin::Jdk)?;
         if class.name != name {
             return Err(format!("the class file declares {}", class.name));
         }
@@ -171,7 +176,19 @@ impl Library {
         Self {
             source,
             opened: OnceLock::new(),
+            class_path: ClassPath::default(),
             classes: Known::default(),
+        }
+    }
+
+    /// Add the classes in `directories`, of which the first one that has a class
+    /// counts. Each directory is read when a name of a package is first looked up.
+    #[must_use]
+    pub fn with_class_path(self, directories: Vec<PathBuf>) -> Self {
+        Self {
+            class_path: ClassPath::new(directories),
+            classes: Known::default(),
+            ..self
         }
     }
 
@@ -193,21 +210,67 @@ impl Library {
         LibraryError { path, reason }
     }
 
+    /// A failure that the class file of `class` causes.
+    fn error_of(&self, class: &str, reason: String) -> LibraryError {
+        match self.class_path_file(class) {
+            Ok(Some(path)) => LibraryError {
+                path: Some(path),
+                reason,
+            },
+            _ => self.error(reason),
+        }
+    }
+
     /// The class with the binary name `name`, with slashes, or `None` if the library
     /// has no such class.
     pub(crate) fn find(&self, name: &str) -> Result<Option<Arc<ClassFileRecord>>, LibraryError> {
-        let opened = self.opened()?;
-        self.classes
-            .get(name, || opened.read(name))
-            .map_err(|reason| self.error(format!("{name}: {reason}")))
+        self.classes.get(name, || {
+            if let Some(path) = self.class_path_file(name)? {
+                return Ok(Some(Arc::new(class_path::read(&path, name)?)));
+            }
+            let found = self.opened()?.read(name);
+            found.map_err(|reason| self.error(format!("{name}: {reason}")))
+        })
     }
 
-    /// Whether code outside any module can use the classes of `package`, whose name has
-    /// slashes (JLS 25 §7.4.3).
-    pub(crate) fn is_visible_package(&self, package: &str) -> Result<bool, LibraryError> {
+    fn has_class_path(&self) -> bool {
+        !self.class_path.is_empty()
+    }
+
+    /// The class file on the class path for the class with the binary name `name`. The
+    /// loader of an application takes the classes in a package of the JDK from the JDK
+    /// alone, so the class path has none there. This asks the JDK only if there is a file.
+    pub(crate) fn class_path_file(&self, name: &str) -> Result<Option<PathBuf>, LibraryError> {
+        let (package, base) = name.rsplit_once('/').unwrap_or(("", name));
+        let file = self.class_path.file(package, base)?;
+        Ok(match file {
+            Some(_) if self.is_jdk_package(package)? => None,
+            file => file,
+        })
+    }
+
+    /// Whether the JDK alone has the classes of `package`.
+    pub(crate) fn is_jdk_package(&self, package: &str) -> Result<bool, LibraryError> {
+        let has_classes = |module: Arc<Module>| module.visible.is_some();
+        Ok(!package.is_empty() && self.module_of(package)?.is_some_and(has_classes))
+    }
+
+    fn module_of(&self, package: &str) -> Result<Option<Arc<Module>>, LibraryError> {
         let module = self.opened()?.module_of(package);
-        let module = module.map_err(|reason| self.error(reason))?;
-        Ok(module.is_some_and(|module| module.visible.iter().any(|it| it == package)))
+        module.map_err(|reason| self.error(reason))
+    }
+
+    /// Whether code outside any module can use the classes that the JDK has in `package`,
+    /// whose name has slashes (JLS 25 §7.4.3).
+    pub(crate) fn is_visible_jdk_package(&self, package: &str) -> Result<bool, LibraryError> {
+        let module = self.module_of(package)?;
+        let visible = module.as_ref().and_then(|module| module.visible.as_ref());
+        Ok(visible.is_some_and(|visible| visible.iter().any(|it| it == package)))
+    }
+
+    /// Whether the class path has classes in `package`, whose name has slashes.
+    pub(crate) fn is_class_path_package(&self, package: &str) -> Result<bool, LibraryError> {
+        Ok(self.class_path.has_package(package)? && !self.is_jdk_package(package)?)
     }
 
     /// Whether `java.lang` has a public top-level class with the simple name `name`
@@ -227,43 +290,51 @@ impl Library {
         let class = self.require(name)?;
         match (kind, class.is_interface()) {
             (Kind::Class, true) => {
-                Err(self.error(format!("{name}: a class extends the interface")))
+                Err(self.error_of(name, format!("{name}: a class extends the interface")))
             }
             (Kind::Class, false) if class.flags & ACC_FINAL != 0 => {
-                Err(self.error(format!("{name}: a class extends the final class")))
+                Err(self.error_of(name, format!("{name}: a class extends the final class")))
             }
             (Kind::Interface, false) => {
-                Err(self.error(format!("{name}: a class is used as an interface")))
+                Err(self.error_of(name, format!("{name}: a class is used as an interface")))
             }
             _ => Ok(class),
         }
     }
 
     fn missing_class(&self, name: &str) -> LibraryError {
-        self.error(format!("{name}: the class is missing"))
+        let reason = format!("{name}: the class is missing");
+        if self.has_class_path() {
+            LibraryError { path: None, reason }
+        } else {
+            self.error(reason)
+        }
     }
 
-    /// Whether code outside any module can use `class`: a `public` top-level class of a
-    /// visible package, or a `public` member class of an accessible class (JLS 25
-    /// §6.6.1).
-    pub(crate) fn is_accessible(&self, class: &str) -> Result<bool, LibraryError> {
+    /// Whether code of the package `from`, outside any module, can use `class`: a
+    /// `public` top-level class of a visible package, or a `public` member class of an
+    /// accessible class (JLS 25 §6.6.1). In a package of the class path, a class that is
+    /// not `private` is as good as a `public` one for code of the same package.
+    pub(crate) fn is_accessible(&self, class: &str, from: &str) -> Result<bool, LibraryError> {
         let mut record = self.require(class)?;
         let mut inner = vec![record.name.clone()];
         while let Some(entry) = record.own_inner_class() {
             let Some(outer) = entry
                 .outer
                 .as_deref()
-                .filter(|_| entry.flags & ACC_PUBLIC != 0)
+                .filter(|_| record.permits(entry.flags, from))
             else {
                 return Ok(false);
             };
             if inner.iter().any(|it| it == outer) {
-                return Err(self.error(format!("{outer}: the class encloses itself")));
+                return Err(self.error_of(outer, format!("{outer}: the class encloses itself")));
             }
             inner.push(outer.to_owned());
             record = self.require(outer)?;
         }
-        Ok(record.flags & ACC_PUBLIC != 0 && self.is_visible_package(record.package())?)
+        Ok(record.permits(record.flags, from)
+            && (record.origin == Origin::ClassPath
+                || self.is_visible_jdk_package(record.package())?))
     }
 }
 

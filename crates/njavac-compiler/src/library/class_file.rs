@@ -21,15 +21,29 @@ pub(crate) const ACC_SYNTHETIC: u16 = 0x1000;
 const MAGIC: u32 = 0xcafe_babe;
 /// The major version of the class files of JDK 25.
 const MAJOR_VERSION: u16 = 69;
+/// The oldest version, major and minor, that the reference compiler reads.
+const FIRST_VERSION: (u16, u16) = (45, 3);
+/// The minor version of a class file that uses preview features (JVMS 25 §4.1).
+const PREVIEW_MINOR_VERSION: u16 = 65535;
+/// The major version from which the flags of an interface must include `ACC_ABSTRACT`.
+const STRICT_INTERFACE_VERSION: u16 = 50;
 const PREVIEW_MARK: &str = "Ljdk/internal/javac/PreviewFeature;";
 /// How many times the size of a class file its decoded strings can have in total.
 const MAX_TEXT_FACTOR: usize = 16;
 /// The deepest nesting that is read in signatures and annotations.
 pub(super) const MAX_NESTING: u32 = 255;
 
+/// Where a class file comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Origin {
+    Jdk,
+    ClassPath,
+}
+
 /// The declarations of one class file. Synthetic members are left out.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ClassFileRecord {
+    pub(crate) origin: Origin,
     pub(crate) flags: u16,
     pub(crate) name: String,
     pub(crate) superclass: Option<String>,
@@ -129,6 +143,13 @@ impl ClassFileRecord {
     /// The entry for this class, if it is not a top-level class.
     pub(crate) fn own_inner_class(&self) -> Option<&InnerClassRecord> {
         self.inner_classes.iter().find(|it| it.class == self.name)
+    }
+
+    /// Whether `flags`, those of this class or of a member that it declares, permit
+    /// access from the package `from` outside this class (JLS 25 §6.6.1).
+    pub(crate) fn permits(&self, flags: u16, from: &str) -> bool {
+        let is_own_package = self.origin == Origin::ClassPath && self.package() == from;
+        flags & ACC_PUBLIC != 0 || flags & ACC_PRIVATE == 0 && is_own_package
     }
 
     pub(crate) fn package(&self) -> &str {
@@ -330,20 +351,32 @@ fn decode_modified_utf8(bytes: &[u8]) -> Decoded<Vec<u16>> {
 }
 
 /// Read the header up to the constant pool.
-fn open(file: &[u8]) -> Decoded<(Reader<'_>, Pool<'_>)> {
+fn open(file: &[u8], origin: Origin) -> Decoded<(Reader<'_>, Pool<'_>, u16)> {
     let mut reader = Reader { bytes: file };
     if reader.u4()? != MAGIC {
         return malformed("header");
     }
-    let _minor = reader.u2()?;
+    let minor = reader.u2()?;
     let major = reader.u2()?;
-    if major != MAJOR_VERSION {
-        return Err(format!(
-            "the class file has major version {major}, but a JDK 25 with version {MAJOR_VERSION} is needed"
-        ));
+    match origin {
+        Origin::Jdk if major != MAJOR_VERSION => {
+            return Err(format!(
+                "the class file has major version {major}, but a JDK 25 with version {MAJOR_VERSION} is needed"
+            ));
+        }
+        Origin::ClassPath if major > MAJOR_VERSION || (major, minor) < FIRST_VERSION => {
+            return Err(format!(
+                "the class file has version {major}.{minor}, but only {}.{} to {MAJOR_VERSION}.0 are supported",
+                FIRST_VERSION.0, FIRST_VERSION.1
+            ));
+        }
+        Origin::ClassPath if minor == PREVIEW_MINOR_VERSION => {
+            return Err("the class file uses preview features, which are unsupported".into());
+        }
+        Origin::Jdk | Origin::ClassPath => {}
     }
     let pool = Pool::read(file, &mut reader)?;
-    Ok((reader, pool))
+    Ok((reader, pool, major))
 }
 
 /// Call `visit` with the name and content of each attribute.
@@ -364,9 +397,12 @@ fn has_duplicate<'r>(mut members: impl Iterator<Item = (&'r str, &'r str)>) -> b
     !members.all(|member| seen.insert(member))
 }
 
-pub(super) fn read_class(file: &[u8]) -> Decoded<ClassFileRecord> {
-    let (mut reader, pool) = open(file)?;
-    let flags = reader.u2()?;
+pub(super) fn read_class(file: &[u8], origin: Origin) -> Decoded<ClassFileRecord> {
+    let (mut reader, pool, major) = open(file, origin)?;
+    let mut flags = reader.u2()?;
+    if flags & ACC_INTERFACE != 0 && major < STRICT_INTERFACE_VERSION {
+        flags |= ACC_ABSTRACT;
+    }
     let name = pool.class(reader.u2()?)?;
     let superclass = pool.optional(reader.u2()?, Pool::class)?;
     let is_interface = flags & ACC_INTERFACE != 0;
@@ -407,6 +443,7 @@ pub(super) fn read_class(file: &[u8]) -> Decoded<ClassFileRecord> {
     fields.retain(|it| it.flags & ACC_SYNTHETIC == 0);
     methods.retain(|it| it.flags & ACC_SYNTHETIC == 0);
     let mut class = ClassFileRecord {
+        origin,
         flags,
         name,
         superclass,
@@ -442,7 +479,7 @@ pub(super) fn read_class(file: &[u8]) -> Decoded<ClassFileRecord> {
 }
 
 fn read_field<'a>(reader: &mut Reader<'a>, pool: &Pool<'a>) -> Decoded<FieldRecord> {
-    let flags = reader.u2()?;
+    let mut flags = reader.u2()?;
     let name = pool.text(reader.u2()?)?;
     let descriptor = pool.text(reader.u2()?)?;
     let mut signature = None;
@@ -451,6 +488,8 @@ fn read_field<'a>(reader: &mut Reader<'a>, pool: &Pool<'a>) -> Decoded<FieldReco
     attributes(reader, pool, |name, content| {
         match name {
             b"Signature" => signature = Some(pool.text(content.u2()?)?),
+            // Before version 49 this attribute was used instead of the flag.
+            b"Synthetic" => flags |= ACC_SYNTHETIC,
             b"ConstantValue" => constant = Some(read_constant(content.u2()?, pool, &descriptor)?),
             b"RuntimeInvisibleAnnotations" => preview |= has_preview_mark(content, pool)?,
             _ => return Ok(()),
@@ -481,7 +520,7 @@ fn read_constant(index: u16, pool: &Pool<'_>, descriptor: &str) -> Decoded<Const
 }
 
 fn read_method<'a>(reader: &mut Reader<'a>, pool: &Pool<'a>) -> Decoded<MethodRecord> {
-    let flags = reader.u2()?;
+    let mut flags = reader.u2()?;
     let name = pool.text(reader.u2()?)?;
     let descriptor = pool.text(reader.u2()?)?;
     let mut signature = None;
@@ -490,6 +529,7 @@ fn read_method<'a>(reader: &mut Reader<'a>, pool: &Pool<'a>) -> Decoded<MethodRe
     attributes(reader, pool, |name, content| {
         match name {
             b"Signature" => signature = Some(pool.text(content.u2()?)?),
+            b"Synthetic" => flags |= ACC_SYNTHETIC,
             b"Exceptions" => exceptions = pool.classes(content)?,
             b"RuntimeInvisibleAnnotations" => preview |= has_preview_mark(content, pool)?,
             _ => return Ok(()),
@@ -561,10 +601,10 @@ fn skip_element_value(reader: &mut Reader<'_>, pool: &Pool<'_>, nesting: u32) ->
 const DO_NOT_RESOLVE_BY_DEFAULT: u16 = 0x0001;
 
 /// The packages that code outside any module can use of the module named `module`, from
-/// its `module-info.class`: those that it exports to every module, unless the module
-/// is only resolved on request.
-pub(super) fn read_visible_packages(file: &[u8], module: &str) -> Decoded<Vec<String>> {
-    let (mut reader, pool) = open(file)?;
+/// its `module-info.class`: those that it exports to every module. `None` stands for a
+/// module that is only resolved on request.
+pub(super) fn read_visible_packages(file: &[u8], module: &str) -> Decoded<Option<Vec<String>>> {
+    let (mut reader, pool, _) = open(file, Origin::Jdk)?;
     let _flags = reader.u2()?;
     if pool.class(reader.u2()?)? != "module-info" {
         return malformed("module descriptor");
@@ -614,8 +654,7 @@ pub(super) fn read_visible_packages(file: &[u8], module: &str) -> Decoded<Vec<St
     })?;
     reader.end("end")?;
     match exports {
-        Some(_) if is_on_request => Ok(Vec::new()),
-        Some(exports) => Ok(exports),
+        Some(exports) => Ok((!is_on_request).then_some(exports)),
         None => malformed("module descriptor"),
     }
 }

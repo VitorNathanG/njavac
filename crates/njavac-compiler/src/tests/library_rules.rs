@@ -127,6 +127,12 @@ static MEMBERS: LazyLock<Library> = LazyLock::new(|| {
         class("java/lang/TwiceByClass")
             .extends("java/lang/AbstractGreeter")
             .implements(&["java/lang/Low"]),
+        class("java/lang/Reopened")
+            .extends("java/lang/OpenBase")
+            .method(PUBLIC | ABSTRACT, "greet", "()I"),
+        class("java/lang/TwiceReopened")
+            .extends("java/lang/Reopened")
+            .implements(&["java/lang/Low"]),
         class("java/lang/Maker")
             .implements(&["java/lang/Cloneable", "java/io/Serializable"])
             .method(PUBLIC, "<init>", "(I)V")
@@ -379,10 +385,6 @@ fn references_name_the_qualifying_type() {
             "int f(String s) { return (true ? null : s).length(); }",
             &["virtual java/lang/String.length:()I"],
         ),
-        (
-            "void f(Deepest d) { d.put(null); }",
-            &["virtual java/lang/Deepest.put:([Ljava/lang/Object;)V"],
-        ),
         // A public method of a superclass removes the one of an interface, and a
         // private one does not.
         (
@@ -607,6 +609,11 @@ fn members_that_cannot_be_selected_are_refused() {
         ),
         (
             UnsupportedSemantic,
+            "a generic or inaccessible type in a call of method `put` is unsupported",
+            &["void f(Deepest d) { d.¦put(null); }"],
+        ),
+        (
+            UnsupportedSemantic,
             "a generic or inaccessible type in a call of method `secrets` is unsupported",
             &["void f(Sub s) { s.¦secrets(null); }"],
         ),
@@ -621,6 +628,7 @@ fn members_that_cannot_be_selected_are_refused() {
             &[
                 "void f(Twice t) { t.¦greet(); }",
                 "void f(TwiceByClass t) { t.¦greet(); }",
+                "void f(TwiceReopened t) { t.¦greet(); }",
             ],
         ),
         (

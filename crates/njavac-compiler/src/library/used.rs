@@ -4,7 +4,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::sync::Arc;
 
 use super::hierarchy::{Supertype, supertypes};
-use super::{ClassFileRecord, InnerClassRecord, JAVA_LANG_OBJECT, Kind, Library, LibraryError};
+use super::{ClassFileRecord, InnerClassRecord, Library, LibraryError};
 use crate::fxhash::FxHashMap;
 
 /// A class of the library, valid in the [`UsedClasses`] that issued it. Stored as
@@ -21,7 +21,6 @@ impl LibraryClassId {
 #[derive(Debug)]
 struct UsedClass {
     record: Arc<ClassFileRecord>,
-    superclass: Option<LibraryClassId>,
     supertypes: OnceCell<Vec<Supertype>>,
 }
 
@@ -57,43 +56,26 @@ impl<'l> UsedClasses<'l> {
     }
 
     /// The class with the binary name `name`, or `None` if the library has none.
-    /// Its superclasses up to `Object`, which is not read, are added before it.
     pub(crate) fn find(&self, name: &str) -> Result<Option<LibraryClassId>, LibraryError> {
         if let Some(&id) = self.by_name.borrow().get(name) {
             return Ok(Some(id));
         }
-        let Some(record) = self.library.find(name)? else {
-            return Ok(None);
-        };
-        let mut pending = vec![record];
-        let mut superclass = None;
-        while let Some(name) = pending.last().and_then(|it| it.superclass.as_deref()) {
-            if name == JAVA_LANG_OBJECT {
-                break;
-            }
-            let record = self.library.require_kind(name, Kind::Class)?;
-            superclass = self.by_name.borrow().get(name).copied();
-            if superclass.is_some() {
-                break;
-            }
-            if pending.iter().any(|it| it.name == name) {
-                return Err(self
-                    .library
-                    .error(format!("{name}: the class extends itself")));
-            }
-            pending.push(record);
-        }
-        while let Some(record) = pending.pop() {
-            superclass = Some(self.add(record, superclass)?);
-        }
-        Ok(superclass)
+        let record = self.library.find(name)?;
+        record.map(|record| self.add(record)).transpose()
     }
 
-    fn add(
+    /// The class with the binary name `name` if it is on the class path.
+    pub(crate) fn find_on_class_path(
         &self,
-        record: Arc<ClassFileRecord>,
-        superclass: Option<LibraryClassId>,
-    ) -> Result<LibraryClassId, LibraryError> {
+        name: &str,
+    ) -> Result<Option<LibraryClassId>, LibraryError> {
+        if self.library.class_path_file(name)?.is_none() {
+            return Ok(None);
+        }
+        self.find(name)
+    }
+
+    fn add(&self, record: Arc<ClassFileRecord>) -> Result<LibraryClassId, LibraryError> {
         let index = self.len.get();
         let Some(next) = index.checked_add(1) else {
             return Err(self
@@ -112,7 +94,6 @@ impl<'l> UsedClasses<'l> {
         entries[position]
             .set(UsedClass {
                 record,
-                superclass,
                 supertypes: OnceCell::new(),
             })
             .expect("each index is used once");
@@ -131,18 +112,18 @@ impl<'l> UsedClasses<'l> {
         &self.get(id).record
     }
 
-    /// The superclass, or `None` if it is `Object`.
-    pub(crate) fn superclass(&self, id: LibraryClassId) -> Option<LibraryClassId> {
-        self.get(id).superclass
-    }
-
-    /// The class itself and then each of its supertypes once, without `Object`.
-    pub(crate) fn supertypes(&self, id: LibraryClassId) -> Result<&[Supertype], LibraryError> {
+    /// The class itself and then each of its supertypes once, without `Object`. A class
+    /// that extends one for which `is_source` holds is unsupported.
+    pub(crate) fn supertypes(
+        &self,
+        id: LibraryClassId,
+        is_source: &dyn Fn(&str) -> bool,
+    ) -> Result<&[Supertype], LibraryError> {
         let class = self.get(id);
         if let Some(known) = class.supertypes.get() {
             return Ok(known);
         }
-        let found = supertypes(self.library, &class.record)?;
+        let found = supertypes(self.library, &class.record, is_source)?;
         Ok(class.supertypes.get_or_init(|| found))
     }
 

@@ -171,10 +171,18 @@ impl ClassSpec {
         for members in [&self.fields, &self.methods] {
             push(&mut body, length(members.len()));
             for member in members {
-                push(&mut body, member.flags);
+                // Before version 49 an attribute marks a synthetic member.
+                let has_mark = self.major < 49 && member.flags & SYNTHETIC != 0;
+                push(
+                    &mut body,
+                    member.flags & !if has_mark { SYNTHETIC } else { 0 },
+                );
                 push(&mut body, pool.text(&member.name));
                 push(&mut body, pool.text(&member.descriptor));
                 let mut attributes = pool.common(member.signature.as_deref(), member.preview, 0);
+                if has_mark {
+                    attributes.push(("Synthetic", Vec::new()));
+                }
                 if let Some(value) = &member.constant {
                     let index = pool.value(value);
                     attributes.push(("ConstantValue", index.to_be_bytes().to_vec()));

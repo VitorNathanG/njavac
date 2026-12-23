@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use super::{
     ACC_ABSTRACT, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, ClassFileRecord, ErasedType,
-    JAVA_LANG_OBJECT, Kind, Library, LibraryError, MethodRecord, TypeParameter, TypeUse,
+    JAVA_LANG_OBJECT, Kind, Library, LibraryError, MethodRecord, TypeUse,
 };
 
 /// A class or one of its supertypes.
@@ -14,15 +14,20 @@ pub(crate) struct Supertype {
     /// The positions of the superclass and superinterfaces in the list. They are
     /// greater than that of this type.
     parents: Vec<usize>,
-    /// The erasure of the type argument for each type parameter.
-    arguments: Vec<(String, ErasedType)>,
+    /// The type argument for each type parameter, or `None` if it is not known. A raw
+    /// type has none.
+    arguments: Vec<(String, Option<KnownType>)>,
 }
 
+/// The erasure of a type, and its spelling if it is parameterized.
+type KnownType = (ErasedType, Option<String>);
+
 /// The class and its supertypes, each once and before its own supertypes, without
-/// `Object`.
+/// `Object`. A class that extends one for which `is_source` holds is unsupported.
 pub(super) fn supertypes(
     library: &Library,
     class: &Arc<ClassFileRecord>,
+    is_source: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<Supertype>, LibraryError> {
     struct Visit {
         record: Arc<ClassFileRecord>,
@@ -50,12 +55,21 @@ pub(super) fn supertypes(
         if name == JAVA_LANG_OBJECT && kind == Kind::Class {
             continue;
         }
+        if is_source(&name) {
+            let class = &visit.record.name;
+            return Err(library.error_of(
+                class,
+                format!(
+                    "{class}: the source files declare its supertype {name}, which is unsupported"
+                ),
+            ));
+        }
         let record = library.require_kind(&name, kind)?;
         if finished.iter().any(|it| it.name == name) {
             continue;
         }
         if open.iter().any(|it| it.record.name == name) {
-            return Err(library.error(format!("{name}: the class is its own supertype")));
+            return Err(library.error_of(&name, format!("{name}: the class is its own supertype")));
         }
         open.push(Visit { record, next: 0 });
     }
@@ -73,13 +87,9 @@ pub(super) fn supertypes(
     for position in 0..types.len() {
         let record = Arc::clone(&types[position].record);
         let declared = record.signature.as_ref();
-        if !substituted[position] {
-            types[position].arguments = declared
-                .iter()
-                .flat_map(|it| &it.parameters)
-                .map(|it| (it.name.clone(), it.erasure.clone()))
-                .collect();
-        }
+        // The supertypes of a raw type are raw too (JLS 25 §4.8). The source cannot name
+        // type arguments, so the first type is raw if it has parameters.
+        let is_raw = !substituted[position] && declared.is_some_and(|it| !it.parameters.is_empty());
         for (nth, name) in direct_supertypes(&record).enumerate() {
             let Some(parent) = types.iter().position(|it| it.record.name == name) else {
                 continue;
@@ -90,10 +100,13 @@ pub(super) fn supertypes(
                 .map_or(&[][..], Vec::as_slice);
             let parameters = types[parent].record.signature.as_ref();
             let parameters = parameters.map_or(&[][..], |it| it.parameters.as_slice());
-            if !substituted[parent] && !arguments.is_empty() && arguments.len() == parameters.len()
+            if !is_raw
+                && !substituted[parent]
+                && !arguments.is_empty()
+                && arguments.len() == parameters.len()
             {
                 types[parent].arguments = std::iter::zip(parameters, arguments)
-                    .map(|(it, argument)| (it.name.clone(), types[position].erase(argument, &[])))
+                    .map(|(it, argument)| (it.clone(), types[position].substitute(argument, &[])))
                     .collect();
                 substituted[parent] = true;
             }
@@ -131,26 +144,27 @@ impl Supertype {
         found
     }
 
-    /// The erasure of a type used in this class, after its type arguments are put in
-    /// place of its type parameters. The type parameters `hiding` of a method hide
-    /// those of the class.
-    fn erase(&self, ty: &TypeUse, hiding: &[TypeParameter]) -> ErasedType {
-        let variable = ty.variable.as_ref();
-        let variable = variable.filter(|(name, _)| hiding.iter().all(|it| it.name != *name));
-        let argument = variable.and_then(|(variable, dims)| {
-            let (_, argument) = self.arguments.iter().find(|(name, _)| name == variable)?;
-            Some(ErasedType {
-                element: argument.element.clone(),
-                dims: argument.dims.checked_add(*dims)?,
-            })
-        });
-        argument.unwrap_or_else(|| ty.erased.clone())
-    }
-
-    fn parameters(&self, method: &MethodRecord) -> Vec<ErasedType> {
-        let hiding = &method.signature.type_parameters;
-        let parameters = method.signature.parameters.iter();
-        parameters.map(|it| self.erase(it, hiding)).collect()
+    /// The type of a method parameter or type argument in this class, after the type
+    /// arguments of the class are put in place of its type parameters. The result is
+    /// `None` for a type parameter of an enclosing class. The type parameters `hiding` of
+    /// a method hide those of the class.
+    fn substitute(&self, ty: &TypeUse, hiding: &[String]) -> Option<KnownType> {
+        let declared = || (ty.erased.clone(), ty.parameterized.clone());
+        let Some((variable, dims)) = &ty.variable else {
+            return Some(declared());
+        };
+        if hiding.contains(variable) {
+            return Some(declared());
+        }
+        if let Some((_, argument)) = self.arguments.iter().find(|(name, _)| name == variable) {
+            let (erased, spelling) = argument.clone()?;
+            let dims = erased.dims.checked_add(*dims)?;
+            return Some((ErasedType { dims, ..erased }, spelling));
+        }
+        // Without arguments a type parameter of the class itself is that of a raw type.
+        let signature = self.record.signature.as_ref();
+        let is_own = signature.is_some_and(|it| it.parameters.contains(variable));
+        is_own.then(declared)
     }
 }
 
@@ -163,7 +177,7 @@ pub(crate) struct Member<'t> {
 
 /// The methods named `name` of the class whose supertypes are `types`, without those
 /// that another one overrides or hides (JLS 25 §8.4.8), and without static methods of
-/// superinterfaces.
+/// superinterfaces. A method is kept if it is not certain that another one replaces it.
 pub(crate) fn methods<'t>(types: &'t [Supertype], name: &str) -> Vec<Member<'t>> {
     let mut members: Vec<Member<'t>> = Vec::new();
     for (owner, ty) in types.iter().enumerate() {
@@ -178,36 +192,85 @@ pub(crate) fn methods<'t>(types: &'t [Supertype], name: &str) -> Vec<Member<'t>>
     }
     // The methods of one class do not override each other.
     if members.iter().any(|it| it.owner != members[0].owner) {
-        let parameters: Vec<_> = members
+        let parameters: Vec<Option<Vec<KnownType>>> = members
             .iter()
-            .map(|it| types[it.owner].parameters(it.method))
-            .collect();
-        let is_replaced = |position: usize| {
-            let member = &members[position];
-            std::iter::zip(&members, &parameters).any(|(other, others)| {
-                other.owner != member.owner
-                    && *others == parameters[position]
-                    && replaces(types, other, member)
+            .map(|it| {
+                let signature = &it.method.signature;
+                let parameters = signature.parameters.iter();
+                let hiding = &signature.type_parameters;
+                parameters
+                    .map(|ty| types[it.owner].substitute(ty, hiding))
+                    .collect()
             })
+            .collect();
+        // Whether the signature of `other` is certainly a subsignature of that of the
+        // member at `position` (JLS 25 §8.4.2).
+        let is_subsignature = |other: usize, position: usize| {
+            let signature = &members[other].method.signature;
+            let is_generic = !signature.type_parameters.is_empty()
+                || signature.parameters.iter().any(|it| it.mentions_variable);
+            if is_generic {
+                return false;
+            }
+            let (Some(others), Some(own)) = (&parameters[other], &parameters[position]) else {
+                return false;
+            };
+            let declared = |it: usize| {
+                let parameters = members[it].method.signature.parameters.iter();
+                parameters.map(|ty| &ty.erased)
+            };
+            let is_erased = || others.iter().all(|(_, spelling)| spelling.is_none());
+            others.iter().map(|it| &it.0).eq(own.iter().map(|it| &it.0))
+                // With equal descriptors too, both name the same method in a class file.
+                && (others == own || is_erased() || declared(other).eq(declared(position)))
         };
-        let kept = (0..members.len()).filter(|&it| !is_replaced(it));
-        return kept.map(|it| members[it]).collect();
+        let without = |candidates: &[usize], replaces: Replaces| -> Vec<usize> {
+            let is_replaced = |position: usize| {
+                candidates.iter().any(|&other| {
+                    members[other].owner != members[position].owner
+                        && is_subsignature(other, position)
+                        && replaces(types, &members[other], &members[position])
+                })
+            };
+            let candidates = candidates.iter().copied();
+            candidates.filter(|&it| !is_replaced(it)).collect()
+        };
+        // An overridden method is not inherited, so it implements nothing.
+        let all: Vec<_> = (0..members.len()).collect();
+        let kept = without(&without(&all, overrides), implements);
+        return kept.into_iter().map(|it| members[it]).collect();
     }
     members
 }
 
-/// Whether `other` removes `member`, which has the same parameters.
-fn replaces(types: &[Supertype], other: &Member<'_>, member: &Member<'_>) -> bool {
-    if is_supertype(types, member.owner, other.owner) {
-        return true;
-    }
+/// Whether the first member takes the place of the second, which has the same parameters.
+type Replaces = fn(&[Supertype], &Member<'_>, &Member<'_>) -> bool;
+
+/// Whether `other` overrides or hides `member` in a subtype of its class.
+fn overrides(types: &[Supertype], other: &Member<'_>, member: &Member<'_>) -> bool {
+    is_supertype(types, member.owner, other.owner)
+}
+
+/// Whether `other` is an inherited method of a class that implements the interface method
+/// `member`.
+fn implements(types: &[Supertype], other: &Member<'_>, member: &Member<'_>) -> bool {
     let class = &types[other.owner].record;
     let flags = other.method.flags;
-    let has_package_access = flags & (ACC_PUBLIC | ACC_PROTECTED | ACC_PRIVATE) == 0;
     types[member.owner].record.is_interface()
         && !class.is_interface()
         && flags & (ACC_ABSTRACT | ACC_PRIVATE) == 0
-        && (!has_package_access || class.package() == types[0].record.package())
+        && is_inherited(types, other.owner, flags)
+}
+
+/// Whether the class at the start of `types` inherits a member with `flags`, which are
+/// not `private`, from the class at `owner`. One with package access is inherited only
+/// from subclass to subclass within the package (JLS 25 §8.2).
+pub(crate) fn is_inherited(types: &[Supertype], owner: usize, flags: u16) -> bool {
+    // The superclasses are in order, and interfaces have no member with package access.
+    let subclasses = types[..owner].iter().map(|it| &it.record);
+    let mut subclasses = subclasses.filter(|it| !it.is_interface());
+    let package = types[owner].record.package();
+    flags & (ACC_PUBLIC | ACC_PROTECTED) != 0 || subclasses.all(|it| it.package() == package)
 }
 
 fn is_supertype(types: &[Supertype], supertype: usize, of: usize) -> bool {

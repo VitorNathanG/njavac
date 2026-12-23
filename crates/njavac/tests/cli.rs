@@ -32,12 +32,17 @@ impl Sources {
     }
 
     fn run_with_home<A: AsRef<OsStr>>(&self, home: Option<&OsStr>, args: &[A]) -> Output {
+        self.command(home).args(args).output().unwrap()
+    }
+
+    fn command(&self, home: Option<&OsStr>) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_njavac"));
         match home {
             Some(home) => command.env("JAVA_HOME", home),
             None => command.env_remove("JAVA_HOME"),
         };
-        command.current_dir(&self.0).args(args).output().unwrap()
+        command.current_dir(&self.0).env_remove("CLASSPATH");
+        command
     }
 
     fn read(&self, name: &str) -> Vec<u8> {
@@ -279,7 +284,7 @@ fn assert_usage(output: &Output, message: &str) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains(message), "{stderr}");
     assert!(
-        stderr.contains("usage: njavac [--system <jdk>] [-d <dir>] <file.java>"),
+        stderr.contains("usage: njavac [--system <jdk>] [-cp <path>] [-d <dir>] <file.java>"),
         "{stderr}"
     );
 }
@@ -340,6 +345,12 @@ fn wrong_arguments_are_usage_errors() {
             "--system needs a directory",
         ),
         (&["Plain.java", "-d"], "-d needs a directory"),
+        (
+            &["--class-path", "a", "Plain.java", "-classpath"],
+            "a class path is missing",
+        ),
+        (&["--class-pathx=a"], "unknown option: --class-pathx=a"),
+        (&["-cp=a"], "unknown option: -cp=a"),
         (&["-"], "unknown option: -"),
         (&["--source", "Plain.java"], "unknown option: --source"),
         (&[], "no source files"),
@@ -381,6 +392,10 @@ fn paths_need_not_be_utf_8() {
         );
     }
 
+    let output = sources.run(&[unusual("--class-path="), plain.clone()]);
+    assert!(output.status.success(), "{output:?}");
+    std::fs::remove_file(sources.0.join("Plain.class")).unwrap();
+
     let output = sources.run(&[plain, unusual("Source")]);
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -394,4 +409,70 @@ fn a_file_without_classes_gives_no_class_file() {
     let output = sources.run(&["-d", "out", "Empty.java", "Plain.java"]);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(sources.class_files("out"), ["Plain.class"]);
+}
+
+#[test]
+fn the_last_class_path_wins_over_the_environment() {
+    let sources = Sources::new(&[
+        ("a/Used.java", "class Used { int a; }\n"),
+        ("b/Used.java", "class Used { int b; }\n"),
+        (
+            "A.java",
+            "class A { int f(Used used) { return used.a; } }\n",
+        ),
+        (
+            "B.java",
+            "class B { int f(Used used) { return used.b; } }\n",
+        ),
+        ("some.jar", "PK\u{3}\u{4}"),
+        ("text", "no archive"),
+    ]);
+    for source in ["a/Used.java", "b/Used.java"] {
+        assert!(sources.run(&[source]).status.success());
+    }
+    let run = |variable: Option<&str>, args: &[&str]| {
+        let mut command = sources.command(None);
+        if let Some(variable) = variable {
+            command.env("CLASSPATH", variable);
+        }
+        command.args(args).args(["-d", "out"]).output().unwrap()
+    };
+    for (variable, args) in [
+        (None, &["-cp", "a", "A.java"][..]),
+        (None, &["A.java", "-classpath", "b", "--class-path", "a"]),
+        (None, &["--class-path=a", "A.java"]),
+        (None, &["-cp", "text:absent:a:b", "A.java"]),
+        (Some("a"), &["A.java"]),
+        (Some("a"), &["-cp", "b", "B.java"]),
+        (Some("some.jar"), &["-cp", "b", "B.java"]),
+    ] {
+        let output = run(variable, args);
+        assert!(output.status.success(), "{variable:?} {args:?}: {output:?}");
+    }
+
+    // An empty entry, also of an empty path, is the current directory.
+    std::fs::copy(sources.0.join("a/Used.class"), sources.0.join("Used.class")).unwrap();
+    for (variable, args) in [
+        (None, &["A.java"][..]),
+        (Some(""), &["A.java"]),
+        (Some("b"), &["-cp", "", "A.java"]),
+        (None, &["-cp", "absent:", "A.java"]),
+    ] {
+        let output = run(variable, args);
+        assert!(output.status.success(), "{variable:?} {args:?}: {output:?}");
+    }
+    // Neither the current directory nor the variable adds to the option.
+    let output = run(Some("a"), &["-cp", "b", "A.java"]);
+    assert_refused(&output, &["A.java:1:"]);
+    for path in ["some.jar", "a:some.jar", "a/*", "*"] {
+        let message = "JAR files on the class path are unsupported";
+        for output in [
+            run(None, &["-cp", path, "A.java"]),
+            run(Some(path), &["A.java"]),
+        ] {
+            assert_eq!(output.status.code(), Some(1));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(message), "{stderr}");
+        }
+    }
 }

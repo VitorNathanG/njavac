@@ -14,7 +14,7 @@ fn has_library_supertype(
     class: LibraryClassId,
     supertype: &str,
 ) -> Answer {
-    let supertypes = classes.library().supertypes(class)?;
+    let supertypes = classes.supertypes(class)?;
     Ok(supertypes.iter().any(|it| it.record.name == supertype))
 }
 
@@ -35,6 +35,11 @@ fn is_class_subtype(classes: &ClassTable<'_>, sub: ClassType, sup: ClassType) ->
                 ClassType::CloneableSerializable => Ok(sup == SERIALIZABLE || sup == CLONEABLE),
                 ClassType::Object | ClassType::Source(_) => Ok(false),
             }
+        }
+        (ClassType::Library(sub), ClassType::Source(_)) => {
+            // This fails if a source class is among the supertypes.
+            classes.supertypes(sub)?;
+            Ok(false)
         }
         (ClassType::Library(sub), ClassType::Serializable) => {
             has_library_supertype(classes, sub, SERIALIZABLE)

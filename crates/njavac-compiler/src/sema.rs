@@ -1450,7 +1450,7 @@ impl<'a> ClassContext<'a> {
     }
 
     /// Whether the analyzed class can use the members of a value of type `ty`.
-    fn is_accessible_type(&self, ty: Type) -> bool {
+    fn is_accessible_type(&self, ty: Type) -> Result<bool, LibraryError> {
         let class = match ty {
             Type::Class(class) => Some(class),
             Type::Array(array) => match array.element() {
@@ -1459,9 +1459,17 @@ impl<'a> ClassContext<'a> {
             },
             _ => None,
         };
-        class
-            .and_then(ClassType::as_source)
-            .is_none_or(|class| self.classes.is_public(class) || self.is_own_package(class))
+        match class {
+            Some(ClassType::Source(class)) => {
+                Ok(self.classes.is_public(class) || self.is_own_package(class))
+            }
+            Some(ClassType::Library(class)) => {
+                let name = &self.classes.library().record(class).name;
+                let library = self.classes.library().library();
+                library.is_accessible(name, self.scope.unit.package())
+            }
+            _ => Ok(true),
+        }
     }
 }
 
@@ -1940,12 +1948,18 @@ fn resolve_constant_values(
             self.found(scope.imported_field(self.all_members, self.fields, name))
         }
 
-        fn library_field(&mut self, owner: ClassType, name: &Name) -> Option<LibraryField> {
+        fn library_field(
+            &mut self,
+            owner: ClassType,
+            name: &Name,
+            user: ClassId,
+        ) -> Option<LibraryField> {
             let ClassType::Library(id) = owner else {
                 return None;
             };
             let access = FieldAccess::Direct;
-            let field = find_field(self.classes, owner, id, &name.text, access, name.span);
+            let from = self.classes.package(user);
+            let field = find_field(self.classes, owner, id, &name.text, access, from, name.span);
             self.found(field)
         }
 
@@ -2145,7 +2159,8 @@ fn resolve_constant_values(
                 ExprKind::Select { qualifier, name } => {
                     let owner = self.qualifier_class(*qualifier, self.fields[user.0].owner)?;
                     let ClassType::Source(class) = owner else {
-                        let field = self.library_field(owner, name)?;
+                        let user = self.fields[user.0].owner;
+                        let field = self.library_field(owner, name, user)?;
                         let constant = field.constant.filter(|_| field.is_static);
                         return Some((field.ty, constant.map_or(NonConstant, Value)));
                     };

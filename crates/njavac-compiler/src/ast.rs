@@ -23,7 +23,10 @@ use std::ops::Range;
 
 use crate::fxhash::FxHashMap;
 use crate::java_string::JavaString;
-use crate::library::{JAVA_LANG_OBJECT, JAVA_LANG_STRING, Library, LibraryClassId, UsedClasses};
+use crate::library::{
+    JAVA_LANG_OBJECT, JAVA_LANG_STRING, Library, LibraryClassId, LibraryError, Supertype,
+    UsedClasses,
+};
 use crate::span::Span;
 
 /// One source-level name occurrence.
@@ -705,6 +708,12 @@ impl<'l> ClassTable<'l> {
 
     pub(crate) fn library(&self) -> &UsedClasses<'l> {
         &self.library
+    }
+
+    /// The class itself and then each of its supertypes once, without `Object`.
+    pub(crate) fn supertypes(&self, id: LibraryClassId) -> Result<&[Supertype], LibraryError> {
+        self.library
+            .supertypes(id, &|name| self.find(name).is_some())
     }
 
     /// Declare a named package, whose name has slashes. Return the class that has the

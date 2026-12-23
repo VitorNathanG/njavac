@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use super::JAVA_LANG_OBJECT;
 use super::class_file::MAX_NESTING;
-use crate::fxhash::FxHashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Primitive {
@@ -43,26 +42,23 @@ pub(crate) struct TypeUse {
     pub(crate) mentions_variable: bool,
     /// Whether the type has a type argument other than `?`.
     pub(crate) has_type_argument: bool,
+    /// The spelling of the element type in the signature if it has type arguments, also
+    /// if they are `?`.
+    pub(crate) parameterized: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ClassSignature {
-    /// The type parameters.
-    pub(crate) parameters: Vec<TypeParameter>,
+    /// The names of the type parameters.
+    pub(crate) parameters: Vec<String>,
     /// The type arguments of the superclass and then of each superinterface.
     pub(crate) supertype_arguments: Vec<Vec<TypeUse>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct TypeParameter {
-    pub(crate) name: String,
-    /// The erasure of the parameter, which is that of its first bound (JLS 25 §4.6).
-    pub(crate) erasure: ErasedType,
-}
-
-#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct MethodSignature {
-    pub(crate) type_parameters: Vec<TypeParameter>,
+    /// The names of the type parameters.
+    pub(crate) type_parameters: Vec<String>,
     pub(crate) parameters: Vec<TypeUse>,
     /// `None` for `void`.
     pub(crate) result: Option<TypeUse>,
@@ -134,7 +130,7 @@ impl<'a> Parser<'a> {
         Ok(name)
     }
 
-    /// A type, in which a type variable has the erasure `Object` for now.
+    /// A type, in which a type variable has the erasure `Object`.
     fn ty(&mut self, nesting: u32) -> Decoded<TypeUse> {
         if nesting > MAX_NESTING {
             return malformed();
@@ -154,9 +150,13 @@ impl<'a> Parser<'a> {
             variable: None,
             mentions_variable: false,
             has_type_argument: false,
+            parameterized: None,
         };
         if self.eat('L') {
+            let start = self.text;
             let name = self.class(&mut ty, nesting)?;
+            let spelling = &start[..start.len() - self.text.len()];
+            ty.parameterized = spelling.contains('<').then(|| spelling.to_owned());
             ty.erased.element = Element::Class(name.into());
         } else if self.is_signature() && self.eat('T') {
             ty.variable = Some((self.name()?.to_owned(), dims));
@@ -223,8 +223,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Type parameters, if there are any, each with its first bound.
-    fn type_parameters(&mut self) -> Decoded<Vec<(String, TypeUse)>> {
+    /// The names of the type parameters, if there are any.
+    fn type_parameters(&mut self) -> Decoded<Vec<String>> {
         let mut parameters = Vec::new();
         if !self.eat('<') {
             return Ok(parameters);
@@ -233,26 +233,16 @@ impl<'a> Parser<'a> {
             let name = self.name()?.to_owned();
             self.expect(':')?;
             // An empty class bound is followed by the interface bounds, if any.
-            let mut first = match self.text.as_bytes().first() {
-                Some(b'L' | b'T') => Some(self.ty(0)?),
-                _ => None,
-            };
+            if self.text.starts_with(['L', 'T']) {
+                self.ty(0)?;
+            }
             while self.eat(':') {
                 if !self.text.starts_with(['L', 'T']) {
                     return malformed();
                 }
-                let bound = self.ty(0)?;
-                first.get_or_insert(bound);
+                self.ty(0)?;
             }
-            let bound = match first {
-                Some(bound) => bound,
-                None => Parser {
-                    text: "Ljava/lang/Object;",
-                    form: Form::Descriptor,
-                }
-                .ty(0)?,
-            };
-            parameters.push((name, bound));
+            parameters.push(name);
             if self.eat('>') {
                 return Ok(parameters);
             }
@@ -260,52 +250,12 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// The erasure of each parameter. A bound can be another parameter.
-fn erase_parameters(declared: Vec<(String, TypeUse)>) -> Decoded<Vec<TypeParameter>> {
-    let mut positions = FxHashMap::default();
-    for (position, (name, _)) in declared.iter().enumerate() {
-        positions.entry(name.as_str()).or_insert(position);
-    }
-    let next = |position: usize| {
-        let (variable, _) = declared[position].1.variable.as_ref()?;
-        positions.get(variable.as_str()).copied()
-    };
-    // The parameter at the end of the chain of bounds of each one.
-    let mut ends: Vec<Option<usize>> = vec![None; declared.len()];
-    for start in 0..declared.len() {
-        let mut chain = Vec::new();
-        let mut position = start;
-        let end = loop {
-            if let Some(end) = ends[position] {
-                break end;
-            }
-            if chain.len() == declared.len() {
-                return malformed();
-            }
-            chain.push(position);
-            match next(position) {
-                Some(bound) => position = bound,
-                None => break position,
-            }
-        };
-        chain.into_iter().for_each(|it| ends[it] = Some(end));
-    }
-    let erasures: Vec<_> = ends
-        .into_iter()
-        .flatten()
-        .map(|end| declared[end].1.erased.clone())
-        .collect();
-    Ok(std::iter::zip(declared, erasures)
-        .map(|((name, _), erasure)| TypeParameter { name, erasure })
-        .collect())
-}
-
 pub(super) fn parse_class(signature: &str) -> Decoded<ClassSignature> {
     let mut parser = Parser {
         text: signature,
         form: Form::Signature,
     };
-    let parameters = erase_parameters(parser.type_parameters()?)?;
+    let parameters = parser.type_parameters()?;
     let mut supertype_arguments = Vec::new();
     loop {
         parser.expect('L')?;
@@ -331,21 +281,6 @@ pub(super) fn parse_class(signature: &str) -> Decoded<ClassSignature> {
             parser.name()?;
         }
         parser.expect(';')?;
-        for argument in &mut arguments {
-            let Some((variable, dims)) = &argument.variable else {
-                continue;
-            };
-            // A variable of an enclosing declaration keeps the erasure `Object`.
-            if let Some(parameter) = parameters.iter().find(|it| it.name == *variable) {
-                let Some(dims) = parameter.erasure.dims.checked_add(*dims) else {
-                    return malformed();
-                };
-                argument.erased = ErasedType {
-                    element: parameter.erasure.element.clone(),
-                    dims,
-                };
-            }
-        }
         supertype_arguments.push(arguments);
         if parser.text.is_empty() {
             return Ok(ClassSignature {
@@ -426,7 +361,7 @@ fn with_erasure(generic: TypeUse, erased: ErasedType) -> Decoded<TypeUse> {
 fn method(text: &str, form: Form) -> Decoded<MethodSignature> {
     let mut parser = Parser { text, form };
     let type_parameters = if parser.is_signature() {
-        erase_parameters(parser.type_parameters()?)?
+        parser.type_parameters()?
     } else {
         Vec::new()
     };

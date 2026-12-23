@@ -240,7 +240,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
 
     /// Check that members of a value of type `ty` can be used (JLS 25 §6.6.1).
     fn require_accessible_type(&self, ty: Type, name: &Name) -> SemaResult<()> {
-        if self.class.is_accessible_type(ty) {
+        if self.class.is_accessible_type(ty)? {
             return Ok(());
         }
         Err(Diagnostic::semantic(
@@ -282,7 +282,16 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             )
             .into());
         };
-        let field = find_field(self.class.classes, class, id, &name.text, access, name.span)?;
+        let from = self.class.scope.unit.package();
+        let field = find_field(
+            self.class.classes,
+            class,
+            id,
+            &name.text,
+            access,
+            from,
+            name.span,
+        )?;
         if access == FieldAccess::Direct && !field.is_static {
             return Err(Diagnostic::semantic(
                 name.span,
@@ -1208,14 +1217,15 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     }),
             );
         } else if let Some(id) = self.library_class_of(class, name)? {
-            let methods = find_methods(self.class.classes, id, &name.text, argument_count)?;
+            let from = self.class.scope.unit.package();
+            let methods = find_methods(self.class.classes, id, &name.text, argument_count, from)?;
             candidates = self.library_candidates(class, methods)?;
         }
         let declared_count = candidates.len();
         for method in OBJECT_METHODS.iter() {
             let is_overridden = candidates[..declared_count]
                 .iter()
-                .any(|declared| declared.params() == method.params);
+                .any(|it| !it.is_undecidable() && it.params() == method.params);
             if method.name == name.text && method.params.len() == argument_count && !is_overridden {
                 candidates.push(MethodCandidate::Inherited(method));
             }
@@ -1289,7 +1299,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let Some(class) = scope.library_class(owner)? else {
             return Ok(Vec::new());
         };
-        let mut methods = find_methods(self.class.classes, class, &name.text, argument_count)?;
+        let mut methods = find_methods(
+            self.class.classes,
+            class,
+            &name.text,
+            argument_count,
+            scope.unit.package(),
+        )?;
         methods.retain(|method| method.is_static());
         if !methods.is_empty() {
             refuse_interface(self.class.classes, class, name)?;
@@ -1561,7 +1577,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             )
             .into());
         }
-        let constructors = find_constructors(classes, id, args.len());
+        let constructors =
+            find_constructors(classes, id, args.len(), self.class.scope.unit.package());
         let candidates = self.library_candidates(class, constructors)?;
         let callee = Callee {
             kind: "constructor",

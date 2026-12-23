@@ -2,27 +2,33 @@
 
 //! njavac CLI — compile Java sources to `.class` files, javac-style.
 //!
-//!   njavac [--system <jdk>] [-d <dir>] <file.java> [<file.java> ...]
+//!   njavac [--system <jdk>] [-cp <path>] [-d <dir>] <file.java> [<file.java> ...]
 //!
 //! One invocation compiles its source files together, each once even if it is
 //! given several times. Every class gets its own file under `-d <dir>` or beside
 //! its source. If a source cannot be read or compiled, no class file is written.
-//! Classes of the JDK are read from `--system <jdk>`, else from `JAVA_HOME`.
+//! Classes of the JDK are read from `--system <jdk>`, else from `JAVA_HOME`. Other
+//! compiled classes are read from the directories in `-cp <path>`, else in `CLASSPATH`,
+//! else from the current directory. Source files are not searched there.
 //! Any failure makes the process exit non-zero.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
-use std::io::{ErrorKind, Write};
+use std::ffi::{OsStr, OsString};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use njavac::{Library, SourceUnit};
 
-const USAGE: &str = "usage: njavac [--system <jdk>] [-d <dir>] <file.java> [<file.java> ...]";
+const USAGE: &str =
+    "usage: njavac [--system <jdk>] [-cp <path>] [-d <dir>] <file.java> [<file.java> ...]";
+const CLASS_PATH: &str = "--class-path";
 
 fn main() -> ExitCode {
     let mut out_dir: Option<PathBuf> = None;
     let mut system: Option<OsString> = None;
+    let mut class_path: Option<OsString> = None;
     let mut inputs: Vec<OsString> = Vec::new();
 
     let mut args = std::env::args_os().skip(1);
@@ -36,12 +42,20 @@ fn main() -> ExitCode {
                 let value = args.next().filter(|value| !value.is_empty());
                 system = Some(value.unwrap_or_else(|| usage("--system needs a directory")));
             }
+            Some("-cp" | "-classpath" | CLASS_PATH) => {
+                let value = args.next();
+                class_path = Some(value.unwrap_or_else(|| usage("a class path is missing")));
+            }
             Some("-h" | "--help") => {
                 println!("{USAGE}");
                 return ExitCode::SUCCESS;
             }
             _ if arg.as_encoded_bytes().starts_with(b"-") => {
-                usage(&format!("unknown option: {}", arg.display()))
+                let option = arg.as_bytes().strip_prefix(CLASS_PATH.as_bytes());
+                match option.and_then(|value| value.strip_prefix(b"=")) {
+                    Some(value) => class_path = Some(OsStr::from_bytes(value).to_owned()),
+                    None => usage(&format!("unknown option: {}", arg.display())),
+                }
             }
             _ => inputs.push(arg),
         }
@@ -57,10 +71,19 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    let class_path = class_path.or_else(|| std::env::var_os("CLASSPATH"));
+    let directories = match class_directories(&class_path.unwrap_or_default()) {
+        Ok(directories) => directories,
+        Err(message) => {
+            eprintln!("njavac: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
     let library = njavac::library_of(
         system.or_else(|| std::env::var_os("JAVA_HOME")),
         "no JDK is given: use --system or set JAVA_HOME",
-    );
+    )
+    .with_class_path(directories);
     let result = read_inputs(&inputs).and_then(|inputs| {
         build(&inputs, out_dir.as_deref(), &library).map_err(|message| vec![message])
     });
@@ -73,6 +96,34 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// The directories of a class path. An empty entry is the current directory, and so is an
+/// empty path. Other files than JAR files are ignored, like entries that do not exist.
+fn class_directories(class_path: &OsStr) -> Result<Vec<PathBuf>, String> {
+    let mut directories = Vec::new();
+    for entry in std::env::split_paths(class_path) {
+        if entry.file_name() == Some(OsStr::new("*")) || is_archive(&entry) {
+            return Err(format!(
+                "{}: JAR files on the class path are unsupported",
+                entry.display()
+            ));
+        }
+        if entry.as_os_str().is_empty() {
+            directories.push(PathBuf::from("."));
+        } else if entry.is_dir() {
+            directories.push(entry);
+        }
+    }
+    Ok(directories)
+}
+
+/// Whether `path` is a file that starts like a ZIP archive.
+fn is_archive(path: &Path) -> bool {
+    let mut start = [0; 2];
+    path.is_file()
+        && std::fs::File::open(path).is_ok_and(|mut file| file.read_exact(&mut start).is_ok())
+        && start == *b"PK"
 }
 
 fn build(inputs: &[Input<'_>], out_dir: Option<&Path>, library: &Library) -> Result<(), String> {

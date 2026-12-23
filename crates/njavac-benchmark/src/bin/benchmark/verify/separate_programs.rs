@@ -1,0 +1,191 @@
+//! Programs whose parts are compiled by separate commands.
+
+use std::path::Path;
+use std::process::Command;
+
+use crate::correctness::OwnedTempRoot;
+
+/// Files that only the reference compiler can compile. `p.Leaf` extends a class of another
+/// package, which extends one of its own.
+const HIERARCHY: [(&str, &str); 4] = [
+    (
+        "p/Base.java",
+        r#"package p;
+public class Base implements Shape {
+    static final int NEAR = 5;
+    protected int kept = 1;
+    int near = 2;
+    public Hidden hidden = new Hidden();
+    public String m(int a) { return "base " + a; }
+    public static String s(long a) { return "long"; }
+    static String s(int a) { return "int"; }
+    public static String take(Hidden a) { return "hidden " + (a == null); }
+    public static String take(Object a) { return "object"; }
+}
+class Hidden { public int x = 7; public String toString() { return "shown"; } }
+"#,
+    ),
+    (
+        "p/Shape.java",
+        "package p; public interface Shape { int SIDES = 4; String NAME = \"shape\"; }\n",
+    ),
+    (
+        "q/Middle.java",
+        "package q; public class Middle extends p.Base { public String m(int a) { return \"middle \" + a; } }\n",
+    ),
+    (
+        "p/Leaf.java",
+        "package p; public class Leaf extends q.Middle {}\n",
+    ),
+];
+
+/// Files that both compilers compile.
+const PLAIN: [(&str, &str); 3] = [
+    (
+        "r/Counter.java",
+        r#"package r;
+public class Counter {
+    public static final String LABEL = "count";
+    public static final long BIG = 1L << 40;
+    public static int made;
+    public int value;
+    static { System.out.println("Counter is initialized"); }
+    public Counter(int value) { this.value = value; made++; }
+    public Counter add(int by) { value += by; return this; }
+    public static double half(double a) { return a / 2; }
+    public static int[] pair(int a) { return new int[] { a, a + 1 }; }
+    static int own() { return 8; }
+}
+"#,
+    ),
+    (
+        "p/Math.java",
+        "package p; public class Math { public static int max(int a, int b) { return -1; } }\n",
+    ),
+    ("Root.java", "class Root { static char letter = 'r'; }\n"),
+];
+
+/// Files that use the others.
+const USERS: [(&str, &str); 3] = [
+    (
+        "Main.java",
+        r#"import static r.Counter.half;
+import p.*;
+import r.Counter;
+class Main {
+    static int kind(int a) {
+        switch (a) { case Leaf.SIDES: return 1; case Leaf.SIDES + 1: return 2; default: return 3; }
+    }
+    public static void main(String[] args) {
+        System.out.println(Counter.LABEL + Counter.BIG);
+        Counter counter = new Counter(3).add(4);
+        System.out.println(counter.value + " " + Counter.made + " " + half(5));
+        System.out.println(Counter.pair(6)[1] + " " + Root.letter);
+        Leaf leaf = new Leaf();
+        Base base = leaf;
+        System.out.println(base.m(1) + " " + Leaf.s(1) + " " + Base.s(1) + " " + Base.take(null));
+        Object hidden = leaf.hidden;
+        System.out.println(hidden + " " + leaf.NAME + " " + kind(4) + kind(5) + kind(6));
+        System.out.println(java.lang.Math.max(1, 2) + " " + p.Inside.all() + " " + r.Near.own());
+    }
+}
+"#,
+    ),
+    (
+        "p/Inside.java",
+        r#"package p;
+import static p.Base.NEAR;
+public class Inside {
+    static final int NEXT = Base.NEAR + 1;
+    static int kind(int a) { switch (a) { case NEAR: return 1; case NEXT: return 2; default: return 3; } }
+    public static String all() {
+        Base base = new Base();
+        return base.near + " " + base.kept + " " + new q.Middle().kept + " " + base.hidden.x
+            + " " + Base.s(1) + " " + Leaf.s(1) + " " + kind(5) + kind(6) + " " + Math.max(1, 2);
+    }
+}
+"#,
+    ),
+    (
+        "r/Near.java",
+        "package r; public class Near { public static int own() { return Counter.own(); } }\n",
+    ),
+];
+
+fn paths<const N: usize>(files: &[(&'static str, &str); N]) -> [&'static str; N] {
+    files.map(|(path, _)| path)
+}
+
+/// Run a command in `directory` and return its output if it succeeds without messages.
+fn run(directory: &Path, program: &str, arguments: &[&[&str]]) -> Result<String, String> {
+    let arguments = arguments.concat();
+    let output = Command::new(program)
+        .args(&arguments)
+        .current_dir(directory)
+        .env_remove("CLASSPATH")
+        .output()
+        .map_err(|error| format!("{program} could not start: {error}"))?;
+    if output.status.success() && output.stderr.is_empty() {
+        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+    }
+    Err(format!(
+        "{program} {arguments:?}: {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    ))
+}
+
+/// Compile a program in two parts with each compiler, and compare what it prints. Each
+/// compiler reads class files of the other one.
+pub(super) fn verify_separate_programs(java: &str, njavac: &str) -> Result<(), String> {
+    const REFERENCE: &[&str] = &["-m", "jdk.compiler/com.sun.tools.javac.Main", "-proc:none"];
+    let temp = OwnedTempRoot::new("separate-programs")?;
+    let root = temp.path();
+    for (path, source) in [&HIERARCHY[..], &PLAIN, &USERS].concat() {
+        let path = root.join(path);
+        path.parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&path, source))
+            .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    }
+    run(
+        root,
+        java,
+        &[
+            REFERENCE,
+            &["-d", "reference"],
+            &paths(&HIERARCHY),
+            &paths(&PLAIN),
+        ],
+    )?;
+    run(root, njavac, &[&["-d", "candidate"], &paths(&PLAIN)])?;
+
+    let class_path = "candidate:reference";
+    // The reference compiler would also look for sources in the current directory.
+    let options = &["-implicit:none", "-sourcepath", "none", "-cp", class_path];
+    run(
+        root,
+        java,
+        &[
+            REFERENCE,
+            options,
+            &["-d", "reference-users"],
+            &paths(&USERS),
+        ],
+    )?;
+    let users = &["-cp", class_path, "-d", "candidate-users"];
+    run(root, njavac, &[users, &paths(&USERS)])?;
+
+    let execute = |class_path| {
+        let options = &["-Xverify:all", "-cp", class_path, "Main"];
+        run(root, java, &[options])
+    };
+    let expected = execute("reference-users:reference")?;
+    let found = execute("candidate-users:candidate:reference")?;
+    if found != expected {
+        return Err(format!(
+            "a program of two parts printed {found:?} instead of {expected:?}"
+        ));
+    }
+    Ok(())
+}

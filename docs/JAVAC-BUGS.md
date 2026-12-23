@@ -227,7 +227,7 @@ public class U {}
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac -Xlint:all` compiles all three files with exit `0` and zero warnings (mixing single-type and single-static imports or referencing `Inner` is rejected).
 - Required `njavac` behavior: reject duplicate-simple-name single-static-import declarations referencing distinct types with `NJS0001`.
-- Current `njavac` status: refuses the nested classes of the reproducer with `NJP1001`, and the import by name of a member class of the library with `NJS1001`; affects Class Paths and the nested classes in [Roadmap](ROADMAP.md).
+- Current `njavac` status: refuses the nested classes of the reproducer with `NJP1001`, and the import by name of a member class of the library with `NJS1001`; affects JAR Files and Member Classes of the Library and the nested classes in [Roadmap](ROADMAP.md).
 
 #### Applicable Method Imported by Name Hides Better Overloads Imported on Demand (JLS 25 §6.4.1, §15.12.1, §15.12.2.5)
 
@@ -302,7 +302,7 @@ public class b { public static int X = 1; }
 
 - Observed pinned GraalVM CE `25.0.2` behavior: compiling `a/b/c.java` into `out` and then compiling `a/b.java` in a separate `javac -d out -cp out` invocation from separate source roots or subdirectory paths outside default `-sourcepath .` (so neither invocation resolves the other source file through `-sourcepath`) both exit `0` with zero warnings under `-Xlint:all`, leaving both `out/a/b.class` and `out/a/b/c.class` present (breaking downstream references to `a.b.c.Y` with `cannot find symbol`, `location: class b`). Reversing the order (`a/b.java` first, then `a/b/c.java`), compiling `a/b/c.java` from a shared source root containing `a/b.java` on default `-sourcepath .`, or compiling both files together fails with `error: package a.b clashes with class of same name` (and `error: class b clashes with package of same name` on simultaneous compilation).
 - Required `njavac` behavior: reject package/class name clashes regardless of compilation order (`NJS0001`).
-- Current `njavac` status: affects Class Paths in [Roadmap](ROADMAP.md).
+- Current `njavac` status: conforms for classes in the directories of the class path.
 
 #### Inherited Static Member Referenced by Simple Name From a Nested Class Emits Declaring Class (JLS 25 §13.1)
 

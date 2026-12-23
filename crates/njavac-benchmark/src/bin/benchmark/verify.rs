@@ -1,9 +1,10 @@
 mod boundaries;
 mod bytecode;
-mod class_paths;
 mod class_sets;
 mod library_names;
 mod observer;
+mod output_paths;
+mod separate_programs;
 
 pub(super) use boundaries::verify_boundaries;
 pub(super) use observer::verify_observer;

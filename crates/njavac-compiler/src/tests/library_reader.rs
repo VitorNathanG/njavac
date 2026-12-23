@@ -2,7 +2,7 @@ use std::sync::Barrier;
 
 use super::{Recorder, compile, source_error};
 use crate::diagnostic::{CompileError, DiagnosticCode};
-use crate::library::{ConstantRecord, Element, Library, LibraryError};
+use crate::library::{ConstantRecord, Library, LibraryError};
 use crate::test_library::{
     ABSTRACT, ClassSpec, FINAL, INTERFACE, ImageFile, PRIVATE, PROTECTED, PUBLIC, Resource, STATIC,
     SYNTHETIC, Tables, Value, failing, library_of, library_of_file, library_of_image, resources,
@@ -62,18 +62,7 @@ fn a_class_file_keeps_its_declarations() {
     );
     assert!(!class.preview);
     let signature = class.signature.as_ref().unwrap();
-    let erasures: Vec<_> = signature
-        .parameters
-        .iter()
-        .map(|it| (it.name.as_str(), format!("{:?}", it.erasure.element)))
-        .collect();
-    assert_eq!(
-        erasures,
-        [
-            ("T", "Class(\"java/lang/Throwable\")".to_owned()),
-            ("U", "Class(\"java/io/Serializable\")".to_owned())
-        ]
-    );
+    assert_eq!(signature.parameters, ["T", "U"]);
     let arguments: Vec<_> = signature
         .supertype_arguments
         .iter()
@@ -485,16 +474,7 @@ fn supertypes_are_followed_to_a_failure_or_an_end() {
                 class("java/lang/A", "java/lang/B"),
                 ClassSpec::new(PUBLIC | INTERFACE | ABSTRACT, "java/lang/B"),
             ],
-            "A a;",
-            "java/lang/B: a class extends the interface",
-        ),
-        // Also if the interface was used before.
-        (
-            vec![
-                class("java/lang/A", "java/lang/B"),
-                ClassSpec::new(PUBLIC | INTERFACE | ABSTRACT, "java/lang/B"),
-            ],
-            "B b; A a;",
+            "int f(A a) { return a.x; }",
             "java/lang/B: a class extends the interface",
         ),
         (
@@ -502,7 +482,7 @@ fn supertypes_are_followed_to_a_failure_or_an_end() {
                 class("java/lang/A", "java/lang/B"),
                 ClassSpec::new(PUBLIC | FINAL, "java/lang/B"),
             ],
-            "A a;",
+            "int f(A a) { return a.x; }",
             "java/lang/B: a class extends the final class",
         ),
         (
@@ -544,12 +524,12 @@ fn supertypes_are_followed_to_a_failure_or_an_end() {
                 class("java/lang/A", "java/lang/B"),
                 class("java/lang/B", "java/lang/A"),
             ],
-            "A a;",
-            "java/lang/A: the class extends itself",
+            "int f(A a) { return a.x; }",
+            "java/lang/A: the class is its own supertype",
         ),
         (
             vec![class("java/lang/A", "java/lang/Missing")],
-            "A a;",
+            "int f(A a) { return a.x; }",
             "java/lang/Missing: the class is missing",
         ),
         (
@@ -721,31 +701,6 @@ fn a_constant_has_the_kind_of_its_field() {
             }
         }
     }
-}
-
-#[test]
-fn chains_of_type_parameters_are_erased() {
-    // The bound of each parameter is the next one.
-    let signature = |last: &str| {
-        let chain: String = (0..5_000)
-            .map(|it| format!("a{it}:Ta{};", it + 1))
-            .collect();
-        format!("<{chain}a5000:{last}>Ljava/lang/Object;")
-    };
-    let class = ClassSpec::new(PUBLIC, "java/lang/Sample");
-    let library = library_of(&[class.clone().signed(&signature("Ljava/lang/Error;"))]);
-    let found = library.find("java/lang/Sample").unwrap().unwrap();
-    let parameters = &found.signature.as_ref().unwrap().parameters;
-    assert_eq!(parameters.len(), 5_001);
-    for parameter in parameters {
-        let expected = Element::Class("java/lang/Error".into());
-        assert_eq!(parameter.erasure.element, expected, "{}", parameter.name);
-    }
-    let cycle = library_of(&[class.signed(&signature("Ta7;"))]);
-    assert_eq!(
-        failure(&cycle, "java/lang/Sample"),
-        "java/lang/Sample: the class file has a malformed descriptor or signature"
-    );
 }
 
 #[test]
@@ -959,9 +914,9 @@ fn access_follows_exports_and_enclosing_classes() {
         ("java/lang/Closed$Public", false),
         ("java/lang/Open$1Local", false),
     ] {
-        assert_eq!(library.is_accessible(class), Ok(expected), "{class}");
+        assert_eq!(library.is_accessible(class, ""), Ok(expected), "{class}");
     }
-    assert!(library.is_accessible("java/lang/Loop").is_err());
+    assert!(library.is_accessible("java/lang/Loop", "").is_err());
     assert_eq!(library.has_implicit_import("Open"), Ok(true));
     for name in ["Closed", "Open$Public", "Absent"] {
         assert_eq!(library.has_implicit_import(name), Ok(false), "{name}");
@@ -979,12 +934,19 @@ fn a_class_is_found_in_the_module_of_its_package() {
         ("hidden/Stream", false),
     ] {
         let found = library.find(class).unwrap().unwrap();
-        assert_eq!(library.is_visible_package(found.package()), Ok(is_visible));
-        assert_eq!(library.is_accessible(class), Ok(is_visible), "{class}");
+        assert_eq!(
+            library.is_visible_jdk_package(found.package()),
+            Ok(is_visible)
+        );
+        assert_eq!(library.is_accessible(class, ""), Ok(is_visible), "{class}");
     }
     // Only packages are below the first two.
     for package in ["java", "logging", "java/none", "none", ""] {
-        assert_eq!(library.is_visible_package(package), Ok(false), "{package}");
+        assert_eq!(
+            library.is_visible_jdk_package(package),
+            Ok(false),
+            "{package}"
+        );
     }
     for class in ["Date", "java/Date", "none/Date", "java/util/logging/Date"] {
         assert_eq!(library.find(class), Ok(None), "{class}");
@@ -1025,7 +987,7 @@ fn a_malformed_package_is_a_library_failure() {
         ),
     ] {
         let expected = format!("package java/lang: {reason}");
-        let error = library.is_visible_package("java/lang").unwrap_err();
+        let error = library.is_visible_jdk_package("java/lang").unwrap_err();
         assert_eq!(error.reason, expected);
         assert_eq!(
             failure(&library, "java/lang/Sample"),
@@ -1042,7 +1004,7 @@ fn a_malformed_package_is_a_library_failure() {
     let library = library_of_image(&Tables::new(&files).encode());
     assert_eq!(
         library
-            .is_visible_package("java/util/logging")
+            .is_visible_jdk_package("java/util/logging")
             .unwrap_err()
             .reason,
         "the image has no module java.logging"

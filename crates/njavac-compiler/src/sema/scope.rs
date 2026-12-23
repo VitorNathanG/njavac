@@ -8,7 +8,7 @@ use crate::ast::{
 };
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::fxhash::FxHashMap;
-use crate::library::{ACC_STATIC, InnerClassRecord};
+use crate::library::{ACC_STATIC, InnerClassRecord, Library};
 use crate::span::Span;
 
 const JAVA_LANG: &str = "java/lang";
@@ -78,11 +78,9 @@ impl UnitScope {
         let mut scope = Self::unnamed();
         if let Some(package) = &unit.package {
             scope.package = package_name(package.segments());
-            if classes
-                .library()
-                .library()
-                .is_visible_package(&scope.package)?
-            {
+            let library = classes.library().library();
+            check_package_name(package, library)?;
+            if library.is_visible_jdk_package(&scope.package)? {
                 return Err(Diagnostic::semantic(
                     package.span(),
                     format!(
@@ -94,6 +92,7 @@ impl UnitScope {
             }
         }
         let own_classes = &program_classes[unit.classes.clone()];
+        check_class_names(&scope.package, own_classes, classes.library().library())?;
         for import in &unit.imports {
             match import {
                 Import::Class(name) => scope.import_class(name, own_classes, classes)?,
@@ -228,6 +227,47 @@ impl UnitScope {
     }
 }
 
+/// Refuse a named package if the class path has a class with the name of the package or of
+/// one that contains it (JLS 25 §7.1). A class of the unnamed package can have such a name.
+fn check_package_name(package: &QualifiedName, library: &Library) -> SemaResult<()> {
+    let segments: Vec<&Name> = package.segments().collect();
+    for len in 2..=segments.len() {
+        let name = package_name(segments[..len].iter().copied());
+        if library.class_path_file(&name)?.is_some() {
+            return Err(Diagnostic::semantic(
+                package.span(),
+                format!(
+                    "package `{}` has the name of a class on the class path",
+                    dotted(&segments[..len])
+                ),
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Refuse classes of a named package if the class path has a package with the name of one.
+fn check_class_names(package: &str, own_classes: &[Class], library: &Library) -> SemaResult<()> {
+    if package.is_empty() {
+        return Ok(());
+    }
+    for class in own_classes {
+        let name = join_package(package, &class.name);
+        if library.is_class_path_package(&name)? {
+            return Err(Diagnostic::semantic(
+                class.name_span,
+                format!(
+                    "class `{}` has the name of a package on the class path",
+                    name.replace('/', ".")
+                ),
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
 fn unsupported_member_class(name: &str, span: Span) -> Diagnostic {
     Diagnostic::unsupported_semantic(span, format!("member class `{name}` is unsupported"))
 }
@@ -268,8 +308,8 @@ impl<'a> Scope<'a> {
         let Some(id) = self.library_class(class)? else {
             return Ok(None);
         };
-        let types = self.classes.library().supertypes(id)?;
-        Ok(member_class(types, name).filter(|it| it.flags & ACC_STATIC != 0))
+        let types = self.classes.supertypes(id)?;
+        Ok(member_class(types, name, self.unit.package()).filter(|it| it.flags & ACC_STATIC != 0))
     }
 
     /// A class that the unit declares.
@@ -280,15 +320,15 @@ impl<'a> Scope<'a> {
 
     /// Whether an import can name `package`.
     fn is_package(self, package: &str) -> SemaResult<bool> {
+        let library = self.classes.library().library();
         Ok(self.classes.is_source_package(package)
-            || self
-                .classes
-                .library()
-                .library()
-                .is_visible_package(package)?)
+            || library.is_class_path_package(package)?
+            || library.is_visible_jdk_package(package)?)
     }
 
-    /// The class `name` of `package`, which is a source package or a visible one.
+    /// The class `name` of `package`, which is the unnamed package, one of the source or of
+    /// the class path, or a visible one of the JDK. The JDK adds no class to a package of
+    /// the source, nor to the unnamed one, so it is not asked for these.
     fn class_of(self, package: &str, name: &str) -> SemaResult<PackageMember> {
         if let Some(class) = self.classes.find_in(package, name) {
             let is_accessible = self.classes.is_public(class) || package == self.unit.package;
@@ -298,22 +338,29 @@ impl<'a> Scope<'a> {
                 PackageMember::Inaccessible
             });
         }
-        if self.classes.is_source_package(package) {
-            return Ok(PackageMember::Missing);
-        }
         match (package, name) {
             (JAVA_LANG, "Object") => return Ok(PackageMember::Class(ClassType::Object)),
             (JAVA_LANG, "String") => return Ok(PackageMember::Class(ClassType::String)),
             _ => {}
         }
         let library = self.classes.library();
-        let Some(class) = library.find(&join_package(package, name))? else {
+        // The package can also have classes in a module of the JDK that is not resolved.
+        let is_class_path_only = package.is_empty()
+            || self.classes.is_source_package(package)
+            || library.library().is_class_path_package(package)?;
+        let name = join_package(package, name);
+        let found = if is_class_path_only {
+            library.find_on_class_path(&name)?
+        } else {
+            library.find(&name)?
+        };
+        let Some(class) = found else {
             return Ok(PackageMember::Missing);
         };
         let record = library.record(class);
         Ok(if record.own_inner_class().is_some() {
             PackageMember::Missing
-        } else if !record.is_public_top_level() {
+        } else if !record.permits(record.flags, &self.unit.package) {
             PackageMember::Inaccessible
         } else if record.preview {
             PackageMember::Preview
@@ -327,8 +374,8 @@ impl<'a> Scope<'a> {
         if let Some(&class) = self.unit.single.get(name) {
             return Ok(Some(class));
         }
-        if let Some(class) = self.classes.find_in(&self.unit.package, name) {
-            return Ok(Some(ClassType::Source(class)));
+        if let PackageMember::Class(class) = self.class_of(&self.unit.package, name)? {
+            return Ok(Some(class));
         }
         let ambiguous = || {
             let message = format!("reference to `{name}` is ambiguous");
@@ -402,7 +449,8 @@ impl<'a> Scope<'a> {
         let library = self.classes.library();
         let exists = match class {
             ClassType::Library(id) => {
-                let found = member_class(library.supertypes(id)?, &name.text);
+                let types = self.classes.supertypes(id)?;
+                let found = member_class(types, &name.text, self.unit.package());
                 let owner = &library.record(id).name;
                 found.is_some_and(|it| !is_import || it.outer.as_ref() == Some(owner))
             }

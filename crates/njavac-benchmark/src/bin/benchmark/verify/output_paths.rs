@@ -55,7 +55,7 @@ fn snapshot(directory: &Path) -> Result<Snapshot, String> {
 
 /// Run `njavac`, which takes the JDK from the environment, for some of [`FILES`], and
 /// compare the class files that it writes.
-pub(super) fn verify_class_paths(njavac: &str) -> Result<(), String> {
+pub(super) fn verify_output_paths(njavac: &str) -> Result<(), String> {
     let with_output = &["-d", "out"];
     let runs = [
         Run {
@@ -103,7 +103,7 @@ pub(super) fn verify_class_paths(njavac: &str) -> Result<(), String> {
         expected,
     } in runs
     {
-        let temp = OwnedTempRoot::new("class-paths")?;
+        let temp = OwnedTempRoot::new("output-paths")?;
         for (name, content) in FILES {
             let path = temp.path().join(name);
             path.parent()

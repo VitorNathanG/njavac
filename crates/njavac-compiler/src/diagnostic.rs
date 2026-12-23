@@ -89,7 +89,7 @@ pub struct UnitDiagnostic {
 pub enum CompileError {
     /// The source is wrong or uses something unsupported.
     Source(UnitDiagnostic),
-    /// The library could not be read. This says nothing about the source.
+    /// The library could not be read, or is unsupported. This has no position in the source.
     Library(LibraryError),
 }
 

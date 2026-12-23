@@ -109,7 +109,7 @@ public class Order {
 
 ## Library Classes
 
-A library class is a public top-level class or interface of the JDK 25 given to the command, from whose image its class file is read. Those of `java.lang` are in scope without an import (JLS 25 §7.3). Library classes can be used wherever this document allows a source class as a type. An unknown type name returns `NJS0001`.
+A library class is a top-level class or interface with a class file: a public one in the image of the JDK 25 given to the command, or one in a directory of the class path. Those of `java.lang` are in scope without an import (JLS 25 §7.3). Library classes can be used wherever this document allows a source class as a type. An unknown type name returns `NJS0001`.
 
 ```java
 StringBuilder text = new StringBuilder("max ");
@@ -117,18 +117,29 @@ text.append(Math.max(Integer.MAX_VALUE, 'c')).append('!');
 System.out.println(text);
 ```
 
-- `C.f`, `C.m(...)`, and `new C(...)` select the static members and constructors of a library class, and `e.f` and `e.m(...)` the members of an expression of such a class or of `String`. The class of the expression can be in another package, such as `java.io.PrintStream` for `System.out`. Members that a class inherits from its superclasses and interfaces are included (JLS 25 §8.2). Only `public` members are accessible.
+- `C.f`, `C.m(...)`, and `new C(...)` select the static members and constructors of a library class, and `e.f` and `e.m(...)` the members of an expression of such a class or of `String`. The class of the expression can be in another package, such as `java.io.PrintStream` for `System.out`. Members that a class inherits from its superclasses and interfaces are included (JLS 25 §8.2). Only `public` members are accessible, and in the package of a class on the class path all but the `private` ones.
 - Overload selection is the strict phase described above, with the supertypes in the class files. A method of variable arity takes its array parameter.
 - `C.K` is a constant expression if `K` is a constant `static` field: it folds, and can be a `case` label (JLS 25 §15.29). `e.K` evaluates `e` and is not a constant expression.
 - A class file that refers to a nested library class, as for `Thread.currentThread().getState().name()`, lists it and its enclosing nested classes in `InnerClasses` (JVMS 25 §4.7.6).
 - A library class and `String` convert to their superclasses and interfaces, and arrays convert accordingly. `==` and `!=` accept two reference types if one converts to the other and the wider one has no type parameters. A reference `?:` accepts two types if one converts to the other.
 - A call of a method or constructor that declares a checked exception returns `NJS0001`, because such an exception can neither be caught nor declared yet. So do an assignment to a `final` field and `new` with an abstract class or an interface.
 
+The class path is a list of directories, in which the class `p.C` is `p/C.class`:
+
+- The first directory that has the file counts. A class of the source files wins over all of them. The packages of the JDK have no classes on the class path, as for the class loader of an application; this includes those that no module exports.
+- A class of the package of a file is in scope without an import and hides those imported on demand, such as those of `java.lang` (JLS 25 §6.4.1). A package exists if it has a class file for a class.
+- A member with package access is inherited only within the package: `p.C` does not have that of `p.A` if a class of another package is between them (§8.2). A value of an inaccessible class can be used like one of a source class.
+- A source package with the name of a class on the class path, and a source class in a named package with the name of a package there, return `NJS0001` (§7.1).
+- Class files have the versions 45.3 to 69.0 without preview features; the reference compiler accepts version 70 with a warning. The supertypes of a class are read where they matter, such as for a call. A file that cannot be read, declares another class, or names a missing supertype ends the compilation with the reason.
+- Source files are not searched on the class path, unlike by the reference compiler. JAR files, and a class whose supertype the source files declare, are unsupported.
+
 These valid programs return `NJS1001`:
 
 - boxing and unboxing in any place, such as `Object o = 1;`, `int x = Integer.valueOf(1);`, or `System.out.printf("%d", 5)`, and calls that pass separate arguments for a parameter of variable arity;
 - a call for which an accessible candidate has type parameters, or a parameter type with a type variable or a type argument other than `?`; a member whose result or field type mentions a type variable;
 - a member of an interface, such as `length()` or `hashCode()` on a `CharSequence`, also by a static import, and member classes in types, imports, and expressions, such as `Thread.State`, `Thread.State.NEW`, and a `State` that `import static java.lang.Thread.*;` gives;
+- a call of a method that a class inherits from two supertypes of which none overrides the other, unless a superclass implements it;
+- a call for which a class file has a method with type parameters or type variables of which it is not certain that another one overrides it, also through a raw supertype;
 - preview classes and members;
 - `==`, `!=`, and `?:` over two types of which neither converts to the other, `==` and `!=` if the wider type has type parameters, as with two values of `Class`, `+=` with a target of an interface type, and `switch` over a library type.
 
@@ -218,6 +229,6 @@ Space, tab, form feed (`0x0C`), `LF`, `CR`, `CRLF`, optional trailing `SUB` (`0x
 
 Deliberate subset refusals use `NJP1001` (unimplemented statement keywords `throw`, `try`, `synchronized`, `assert`; `super.member`, `ClassName.this`, `x.new T()`, anonymous class bodies, nested `class`/`interface`/`enum`/`record`, generic member declarations, parameterized member types, `throws` clauses, varargs `...`, `new` with a parameterized type; `import module`; unnamed local variable declarations `int _ = ...;`; enhanced `for`; `switch` arrow rules `->`, comma-separated `case` constants, `case null` / `case null, default`, and Java 25 `switch` type/record/guarded pattern labels; expression-position `switch (...)`; and `@`; standalone `?`, `:`, `->`, `::`, and `...` return `NJP0001`) and `NJS1001` (`super()` or `this(...)` after another statement, a `clone()` override that returns another reference type than `Object`, `transient`/`volatile`/`synchronized`/`strictfp`/`native` members, `getClass()`, `notify()`, and `notifyAll()`, `default`-only `switch` over a reference other than `String`, mixed primitive/reference or boolean/numeric `?:` arms, and the uses of library classes listed in [Library Classes](#library-classes)). A member access or call on `null` (such as `null.toString()`), the `clone()` and `finalize()` of `Object` on a value of another class (protected access), and calls to `wait` and to the inherited `clone()` and `finalize()`, whose checked exceptions cannot be handled yet, return `NJS0001`; `NJC1001` is currently unused (reserved for unsupported backend shapes). Permanent JVMS hard limits return `NJC0001`, and other out-of-subset inputs fail closed with a deterministic `NJL0001`, `NJP0001`, or `NJS0001`.
 
-Java 25 language features beyond the surface above are not yet implemented and are planned in [Roadmap](ROADMAP.md): enhanced `for`, `switch` expressions, exceptions, synchronization, assertions, class paths, generics, annotation syntax and bytecode metadata, lambdas, records, enums, interfaces, sealed hierarchies, pattern matching, unnamed `_`, modules, and finalized Java 25 JEPs.
+Java 25 language features beyond the surface above are not yet implemented and are planned in [Roadmap](ROADMAP.md): enhanced `for`, `switch` expressions, exceptions, synchronization, assertions, JAR files, generics, annotation syntax and bytecode metadata, lambdas, records, enums, interfaces, sealed hierarchies, pattern matching, unnamed `_`, modules, and finalized Java 25 JEPs.
 
 Permanently excluded from scope: JSR 269 annotation processing (`javax.annotation.processing`, `-processor`) and `--enable-preview` preview features.

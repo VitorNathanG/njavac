@@ -1,6 +1,6 @@
 //! The static members that a source unit imports (JLS 25 §7.5.3, §7.5.4).
 
-use super::library_member::{public_methods, visible_fields};
+use super::library_member::{usable_fields, usable_methods};
 use super::scope::Scope;
 use super::{ClassMembers, FieldId, FieldInfo};
 use crate::ast::{Class, ClassId, ClassMember, ClassType, Name, Visibility};
@@ -99,9 +99,11 @@ impl<'a> Scope<'a> {
         let Some(id) = self.library_class(class)? else {
             return Ok(false);
         };
-        let types = self.classes.library().supertypes(id)?;
-        Ok(visible_fields(types, name).any(FieldRecord::is_static)
-            || public_methods(types, name).any(|method| method.is_static()))
+        let from = self.unit.package();
+        let fields = usable_fields(self.classes, id, name, from)?;
+        let types = self.classes.supertypes(id)?;
+        Ok(fields.into_iter().any(FieldRecord::is_static)
+            || usable_methods(types, name, from).any(|it| it.method.is_static()))
     }
 
     /// The field that an import gives the simple name `name`. One by name shadows those
@@ -151,8 +153,9 @@ impl<'a> Scope<'a> {
         let Some(class) = self.library_class(owner)? else {
             return Ok(Vec::new());
         };
-        let types = self.classes.library().supertypes(class)?;
-        Ok(visible_fields(types, name)
+        let fields = usable_fields(self.classes, class, name, self.unit.package())?;
+        Ok(fields
+            .into_iter()
             .filter(|record| record.is_static())
             .map(|record| ImportedField::Library { owner, record })
             .collect())
