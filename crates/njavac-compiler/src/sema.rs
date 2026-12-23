@@ -17,18 +17,21 @@
 
 mod analyzer;
 mod constants;
+mod library_member;
 mod schubfach;
+pub(crate) mod subtyping;
 
 pub(crate) use constants::{
     BooleanFlow, CompileConstant, PrimitiveConstant, compile_constant_to_utf16,
 };
+pub use library_member::object_difference;
+
 use constants::{
     ConcatFact, ConstantFact, fold_binary, fold_cast, fold_compare, fold_conditional, fold_logical,
     fold_paren, fold_unary,
 };
 
 use std::borrow::Cow;
-use std::cmp::Ordering;
 use std::num::NonZeroU8;
 use std::ops::Range;
 
@@ -38,10 +41,13 @@ use crate::ast::{
     MethodDecl, Name, Param, PrimitiveType, Program, ReturnTypeSyntax, Type, TypeBase, TypeSyntax,
     UnaryOp, VarInit, Visibility,
 };
-use crate::diagnostic::{CompileResult, Diagnostic, UnitDiagnostic};
+use crate::diagnostic::{CompileError, Diagnostic, SemaError, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::java_string::JavaString;
+use crate::library::{Library, LibraryError};
 use crate::span::Span;
+use library_member::{LibraryField, find_field, find_implicit_import};
+use subtyping::{Support, conditional_reference_type, reference_comparison};
 
 /// Internal name of every constructor.
 const CONSTRUCTOR_NAME: &str = "<init>";
@@ -83,8 +89,19 @@ pub(crate) struct MemberOrder(usize);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ResolvedVar {
     Local(LocalId),
-    Field { id: FieldId, access: FieldAccess },
+    Field {
+        id: FieldId,
+        access: FieldAccess,
+    },
+    LibraryField {
+        id: LibraryFieldId,
+        access: FieldAccess,
+    },
 }
+
+/// Index of a selection of a library field in [`ExprFacts`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LibraryFieldId(u32);
 
 /// How source code selects a field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -308,8 +325,8 @@ impl ValueConversion {
             (Some(s), Some(t)) => ValueConversion::Primitive(Conversion::new(s, t)),
             (None, None) => {
                 assert!(
-                    is_reference_subtype(source, target),
-                    "reference conversion requires subtype: {source:?} -> {target:?}"
+                    source.is_reference_or_null() && target.is_reference(),
+                    "no reference conversion: {source:?} -> {target:?}"
                 );
                 ValueConversion::Reference
             }
@@ -379,6 +396,8 @@ struct ExprFacts {
     bool_frames: Vec<BoolFrames>,
     calls: Vec<ResolvedCall>,
     array_inits: Vec<Option<ArrayInitFacts>>,
+    library_fields: Vec<LibraryField>,
+    library_field_ids: FxHashMap<(ClassType, String), LibraryFieldId>,
 }
 
 impl ExprFacts {
@@ -394,6 +413,8 @@ impl ExprFacts {
             array_inits: std::iter::repeat_with(|| None)
                 .take(array_init_count)
                 .collect(),
+            library_fields: Vec::new(),
+            library_field_ids: FxHashMap::default(),
         }
     }
 
@@ -487,6 +508,20 @@ impl ExprFacts {
                 panic!("expression attribution changed between visits: {previous:?}");
             }
         }
+    }
+
+    /// The identifier of a field, the same for each selection from the same type.
+    fn library_field_id(&mut self, field: LibraryField) -> LibraryFieldId {
+        let key = (field.owner, field.name.clone());
+        *self.library_field_ids.entry(key).or_insert_with(|| {
+            let index = self.library_fields.len();
+            self.library_fields.push(field);
+            LibraryFieldId(u32::try_from(index).expect("a program has fewer selections"))
+        })
+    }
+
+    fn library_field(&self, id: LibraryFieldId) -> &LibraryField {
+        &self.library_fields[id.0 as usize]
     }
 
     fn record_array_init(&mut self, id: ArrayInitId, facts: ArrayInitFacts) {
@@ -817,26 +852,9 @@ pub struct MethodInfo {
     pub max_locals: u16,
 }
 
-/// A class that declares an invoked method. `PrintStream` is not a type that the
-/// language subset can name.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum InvocationOwner {
-    Class(ClassType),
-    PrintStream,
-}
-
-impl InvocationOwner {
-    pub(crate) fn internal_name(self, classes: &ClassTable) -> &str {
-        match self {
-            InvocationOwner::Class(class) => class.internal_name(classes),
-            InvocationOwner::PrintStream => "java/io/PrintStream",
-        }
-    }
-}
-
 #[derive(PartialEq, Eq, Debug)]
 pub(crate) struct ResolvedInvocation {
-    owner: InvocationOwner,
+    owner: ClassType,
     member: Cow<'static, str>,
     descriptor: String,
     parameter_types: Vec<Type>,
@@ -845,8 +863,8 @@ pub(crate) struct ResolvedInvocation {
 
 impl ResolvedInvocation {
     fn new(
-        classes: &ClassTable,
-        owner: InvocationOwner,
+        classes: &ClassTable<'_>,
+        owner: ClassType,
         member: impl Into<Cow<'static, str>>,
         parameter_types: Vec<Type>,
         return_type: Type,
@@ -861,17 +879,17 @@ impl ResolvedInvocation {
     }
 
     /// The constructor of `java.lang.Object`.
-    fn object_constructor(classes: &ClassTable) -> Self {
+    fn object_constructor(classes: &ClassTable<'_>) -> Self {
         Self::new(
             classes,
-            InvocationOwner::Class(ClassType::Object),
+            ClassType::Object,
             CONSTRUCTOR_NAME,
             Vec::new(),
             Type::Void,
         )
     }
 
-    pub(crate) fn owner(&self) -> InvocationOwner {
+    pub(crate) fn owner(&self) -> ClassType {
         self.owner
     }
 
@@ -905,8 +923,6 @@ pub(crate) enum CallReceiver {
     DiscardedQualifier,
     /// The object that a creation expression allocates.
     NewObject,
-    /// `java.lang.System.out`.
-    SystemOut,
 }
 
 /// Complete classfile-independent selection for one source invocation. The
@@ -938,25 +954,9 @@ impl ResolvedCall {
         }
     }
 
-    fn print_stream(
-        classes: &ClassTable,
-        member: &'static str,
-        arg_and_param: Option<(Type, Type)>,
-    ) -> Self {
-        let (argument, parameter) = arg_and_param.unzip();
-        let invocation = ResolvedInvocation::new(
-            classes,
-            InvocationOwner::PrintStream,
-            member,
-            parameter.into_iter().collect(),
-            Type::Void,
-        );
-        Self::new(CallReceiver::SystemOut, invocation, argument.as_slice())
-    }
-
     /// Select a method or constructor that `owner` declares.
     fn declared(
-        classes: &ClassTable,
+        classes: &ClassTable<'_>,
         owner: ClassId,
         receiver: CallReceiver,
         header: &MethodHeader,
@@ -964,7 +964,7 @@ impl ResolvedCall {
     ) -> Self {
         let invocation = ResolvedInvocation::new(
             classes,
-            InvocationOwner::Class(ClassType::Source(owner)),
+            ClassType::Source(owner),
             header.name.clone(),
             header.params.clone(),
             header.return_type,
@@ -996,7 +996,7 @@ impl MethodInfo {
     pub fn local_id(&self, name: &Name) -> LocalId {
         match self.var_resolution(name.span) {
             ResolvedVar::Local(id) => id,
-            ResolvedVar::Field { .. } => {
+            ResolvedVar::Field { .. } | ResolvedVar::LibraryField { .. } => {
                 panic!(
                     "occurrence `{}` at {:?} resolved to a field, not a local",
                     name.text, name.span
@@ -1090,10 +1090,10 @@ pub(crate) enum ConstructorCall {
 /// Analysis of a program: the validated basename of each source unit, the class
 /// table, the superclass constructor, the facts of all expressions, the fields of
 /// all classes, and one analysis per class.
-pub struct Analysis {
+pub struct Analysis<'l> {
     arena_identity: (usize, usize),
     source_files: Vec<String>,
-    classes: ClassTable,
+    classes: ClassTable<'l>,
     super_constructor: ResolvedInvocation,
     expr_facts: ExprFacts,
     fields: Vec<FieldInfo>,
@@ -1127,23 +1127,27 @@ fn source_basename(source_file: &str) -> &str {
 /// Analyze a parsed program, given the path of each source unit: the class names
 /// (JLS 25 §7.6), the member headers of every class, the constant fields, then the
 /// bodies of every class.
-pub fn analyze(program: &Program, source_files: &[&str]) -> Result<Analysis, UnitDiagnostic> {
+pub fn analyze<'l>(
+    program: &Program,
+    source_files: &[&str],
+    library: &'l Library,
+) -> Result<Analysis<'l>, CompileError> {
     let source_files: Vec<String> = source_files
         .iter()
         .map(|path| source_basename(path).to_owned())
         .collect();
-    let classes = declare_classes(program, &source_files)?;
+    let classes = declare_classes(program, &source_files, library)?;
     let mut fields = Vec::new();
     let mut all_members = Vec::with_capacity(program.classes.len());
     for class in &program.classes {
         all_members.push(
             collect_class_headers(class, &classes, &mut fields)
-                .map_err(|diagnostic| diagnostic.in_unit(class.unit))?,
+                .map_err(|error| error.in_unit(class.unit))?,
         );
     }
 
     // Pre-resolve acyclic constant expressions on NonBlankFinal fields.
-    resolve_constant_values(program, &classes, &all_members, &mut fields);
+    resolve_constant_values(program, &classes, &all_members, &mut fields)?;
 
     let mut expr_facts = ExprFacts::new(program.exprs.len(), program.array_inits.len());
     let mut field_init_conversions = vec![None; fields.len()];
@@ -1162,7 +1166,7 @@ pub fn analyze(program: &Program, source_files: &[&str]) -> Result<Analysis, Uni
             &mut expr_facts,
             &mut field_init_conversions,
         );
-        class_bodies.push(bodies.map_err(|diagnostic| diagnostic.in_unit(class.unit))?);
+        class_bodies.push(bodies.map_err(|error| error.in_unit(class.unit))?);
     }
     for (field, conv) in fields.iter_mut().zip(field_init_conversions) {
         field.init_conversion = conv;
@@ -1199,24 +1203,26 @@ pub fn analyze(program: &Program, source_files: &[&str]) -> Result<Analysis, Uni
 
 /// Declare the classes of source units with the names `source_files`. Only a
 /// `public` class must have the name of its unit.
-fn declare_classes(
+fn declare_classes<'l>(
     program: &Program,
     source_files: &[String],
-) -> Result<ClassTable, UnitDiagnostic> {
-    let mut classes = ClassTable::default();
+    library: &'l Library,
+) -> Result<ClassTable<'l>, CompileError> {
+    let mut classes = ClassTable::new(library);
     for class in &program.classes {
         declare_class(class, &source_files[class.unit], &mut classes)
-            .map_err(|diagnostic| diagnostic.in_unit(class.unit))?;
+            .map_err(|error| error.in_unit(class.unit))?;
     }
     Ok(classes)
 }
 
-fn declare_class(class: &Class, source_file: &str, classes: &mut ClassTable) -> CompileResult<()> {
+fn declare_class(class: &Class, source_file: &str, classes: &mut ClassTable<'_>) -> SemaResult<()> {
     let Some(expected_name) = source_file.strip_suffix(".java") else {
         return Err(Diagnostic::semantic(
             class.name_span,
             format!("the name of source file `{source_file}` does not end in `.java`"),
-        ));
+        )
+        .into());
     };
     classes.declare(&class.name).map_err(|error| match error {
         ClassTableError::Full => Diagnostic::unsupported_semantic(
@@ -1234,7 +1240,8 @@ fn declare_class(class: &Class, source_file: &str, classes: &mut ClassTable) -> 
                 "class `{}` is public, should be declared in a file named `{}.java`",
                 class.name, class.name
             ),
-        ));
+        )
+        .into());
     }
     Ok(())
 }
@@ -1253,7 +1260,7 @@ fn analyze_class_bodies(
     exprs: &ExprArena,
     expr_facts: &mut ExprFacts,
     field_init_conversions: &mut [Option<ValueConversion>],
-) -> CompileResult<ClassBodies> {
+) -> SemaResult<ClassBodies> {
     let members = context.members;
     let needs_clinit_analysis = context
         .own_fields()
@@ -1322,7 +1329,7 @@ fn analyze_class_bodies(
 
 /// What the analysis of the bodies of one class can refer to.
 pub(super) struct ClassContext<'a> {
-    pub(super) classes: &'a ClassTable,
+    pub(super) classes: &'a ClassTable<'a>,
     /// The members of the analyzed class.
     pub(super) members: &'a ClassMembers<'a>,
     all_members: &'a [ClassMembers<'a>],
@@ -1398,14 +1405,15 @@ fn param_signature(params: &[Param]) -> Vec<ParamSigKey<'_>> {
         .collect()
 }
 
-fn check_duplicate_params(params: &[Param]) -> CompileResult<()> {
+fn check_duplicate_params(params: &[Param]) -> SemaResult<()> {
     let mut seen: FxHashSet<&str> = FxHashSet::default();
     for param in params {
         if !seen.insert(param.name.text.as_str()) {
             return Err(Diagnostic::semantic(
                 param.name.span,
                 format!("duplicate parameter `{}`", param.name.text),
-            ));
+            )
+            .into());
         }
     }
     Ok(())
@@ -1413,7 +1421,7 @@ fn check_duplicate_params(params: &[Param]) -> CompileResult<()> {
 
 /// Enforce the JVMS 25 §4.3.3 limit of 255 parameter slots, of which `this` takes
 /// one.
-fn check_parameter_slots(params: &[Param], has_this: bool, span: Span) -> CompileResult<()> {
+fn check_parameter_slots(params: &[Param], has_this: bool, span: Span) -> SemaResult<()> {
     let mut slots = usize::from(has_this);
     for param in params {
         slots = slots.saturating_add(match (&param.ty.base, param.ty.dims) {
@@ -1422,22 +1430,21 @@ fn check_parameter_slots(params: &[Param], has_this: bool, span: Span) -> Compil
         });
     }
     if slots > 255 {
-        return Err(Diagnostic::codegen(
-            span,
-            "method requires more than 255 parameter slots",
-        ));
+        return Err(
+            Diagnostic::codegen(span, "method requires more than 255 parameter slots").into(),
+        );
     }
     Ok(())
 }
 
-fn resolve_params(params: &[Param], classes: &ClassTable) -> CompileResult<Vec<Type>> {
+fn resolve_params(params: &[Param], classes: &ClassTable<'_>) -> SemaResult<Vec<Type>> {
     params
         .iter()
         .map(|param| resolve_declared_type(&param.ty, 0, classes))
         .collect()
 }
 
-fn method_descriptor(classes: &ClassTable, params: &[Type], return_type: Type) -> String {
+fn method_descriptor(classes: &ClassTable<'_>, params: &[Type], return_type: Type) -> String {
     let mut descriptor = String::from("(");
     for param in params {
         param.write_descriptor(classes, &mut descriptor);
@@ -1448,7 +1455,7 @@ fn method_descriptor(classes: &ClassTable, params: &[Type], return_type: Type) -
 }
 
 fn constructor_header(
-    classes: &ClassTable,
+    classes: &ClassTable<'_>,
     visibility: Visibility,
     params: Vec<Type>,
 ) -> MethodHeader {
@@ -1483,9 +1490,9 @@ impl ClassMembers<'_> {
 /// those of the program.
 fn collect_class_headers<'a>(
     class: &'a Class,
-    classes: &ClassTable,
+    classes: &ClassTable<'_>,
     fields: &mut Vec<FieldInfo>,
-) -> CompileResult<ClassMembers<'a>> {
+) -> SemaResult<ClassMembers<'a>> {
     let class_id = classes.find(&class.name).expect("class is declared");
     let first_field = fields.len();
 
@@ -1503,7 +1510,8 @@ fn collect_class_headers<'a>(
                         return Err(Diagnostic::semantic(
                             decl.name.span,
                             format!("duplicate field `{}`", decl.name.text),
-                        ));
+                        )
+                        .into());
                     }
                 }
             }
@@ -1513,7 +1521,8 @@ fn collect_class_headers<'a>(
                     return Err(Diagnostic::semantic(
                         constructor.name_span,
                         "duplicate constructor signature",
-                    ));
+                    )
+                    .into());
                 }
             }
             ClassMember::Method(method) => {
@@ -1525,7 +1534,8 @@ fn collect_class_headers<'a>(
                     return Err(Diagnostic::semantic(
                         method.name.span,
                         format!("duplicate method signature `{}`", method.name.text),
-                    ));
+                    )
+                    .into());
                 }
             }
             ClassMember::StaticInit(_) | ClassMember::InstanceInit(_) => {}
@@ -1562,7 +1572,8 @@ fn collect_class_headers<'a>(
                     return Err(Diagnostic::unsupported_semantic(
                         field.span,
                         "transient and volatile field modifiers are unsupported",
-                    ));
+                    )
+                    .into());
                 }
                 for decl in &field.declarators {
                     let ty = resolve_declared_type(&field.ty, decl.extra_dims, classes)?;
@@ -1604,14 +1615,16 @@ fn collect_class_headers<'a>(
                     return Err(Diagnostic::unsupported_semantic(
                         method.span,
                         "synchronized methods are unsupported",
-                    ));
+                    )
+                    .into());
                 }
                 match &method.body {
                     MethodBody::Native => {
                         return Err(Diagnostic::unsupported_semantic(
                             method.span,
                             "native methods are unsupported",
-                        ));
+                        )
+                        .into());
                     }
                     MethodBody::Block {
                         is_strictfp: true, ..
@@ -1619,7 +1632,8 @@ fn collect_class_headers<'a>(
                         return Err(Diagnostic::unsupported_semantic(
                             method.span,
                             "strictfp methods are unsupported",
-                        ));
+                        )
+                        .into());
                     }
                     MethodBody::Block {
                         is_strictfp: false, ..
@@ -1638,7 +1652,8 @@ fn collect_class_headers<'a>(
                     return Err(Diagnostic::unsupported_semantic(
                         method.name.span,
                         "`clone` with a return type other than `Object` is unsupported",
-                    ));
+                    )
+                    .into());
                 }
 
                 let params = resolve_params(&method.params, classes)?;
@@ -1686,26 +1701,27 @@ fn collect_class_headers<'a>(
 fn resolve_declared_type(
     ty: &TypeSyntax,
     extra_dims: u32,
-    classes: &ClassTable,
-) -> CompileResult<Type> {
+    classes: &ClassTable<'_>,
+) -> SemaResult<Type> {
     let dims = ty.dims.saturating_add(extra_dims as usize);
     resolve_type(&ty.base, dims, ty.span, classes)
 }
 
 /// Resolve the simple name of a class.
-fn resolve_class(name: &str, span: Span, classes: &ClassTable) -> CompileResult<ClassType> {
+fn resolve_class(name: &str, span: Span, classes: &ClassTable<'_>) -> SemaResult<ClassType> {
     match (classes.find(name), name) {
         (None, "Object") => Ok(ClassType::Object),
         (None, "String") => Ok(ClassType::String),
         (Some(_), "Object" | "String") => Err(Diagnostic::unsupported_semantic(
             span,
             format!("source class `{name}` hides `java.lang.{name}`, which is unsupported"),
-        )),
+        )
+        .into()),
         (Some(id), _) => Ok(ClassType::Source(id)),
-        (None, _) => Err(Diagnostic::unsupported_semantic(
-            span,
-            format!("reference type `{name}` is unsupported here"),
-        )),
+        (None, _) => match find_implicit_import(classes, name, span)? {
+            Some(id) => Ok(ClassType::Library(id)),
+            None => Err(Diagnostic::semantic(span, format!("cannot find symbol `{name}`")).into()),
+        },
     }
 }
 
@@ -1715,8 +1731,8 @@ fn resolve_type(
     base: &TypeBase,
     dims: usize,
     span: Span,
-    classes: &ClassTable,
-) -> CompileResult<Type> {
+    classes: &ClassTable<'_>,
+) -> SemaResult<Type> {
     let element = match base {
         TypeBase::Primitive(ty) => ArrayElement::from(*ty),
         TypeBase::Named(name) => resolve_class(&name.text, span, classes)?.into(),
@@ -1736,7 +1752,7 @@ enum ObjectMethodKind {
     Finalize,
 }
 
-fn match_object_method(method: &MethodDecl, classes: &ClassTable) -> Option<ObjectMethodKind> {
+fn match_object_method(method: &MethodDecl, classes: &ClassTable<'_>) -> Option<ObjectMethodKind> {
     let is_prim = |ty: &TypeSyntax, p: PrimitiveType| {
         ty.dims == 0 && matches!(ty.base, TypeBase::Primitive(actual) if actual == p)
     };
@@ -1767,7 +1783,7 @@ fn match_object_method(method: &MethodDecl, classes: &ClassTable) -> Option<Obje
     }
 }
 
-fn validate_object_method_rules(method: &MethodDecl, classes: &ClassTable) -> CompileResult<()> {
+fn validate_object_method_rules(method: &MethodDecl, classes: &ClassTable<'_>) -> SemaResult<()> {
     let Some(kind) = match_object_method(method, classes) else {
         return Ok(());
     };
@@ -1778,7 +1794,8 @@ fn validate_object_method_rules(method: &MethodDecl, classes: &ClassTable) -> Co
                 "static method `{}` cannot hide instance method in java.lang.Object",
                 method.name.text
             ),
-        ));
+        )
+        .into());
     }
 
     let vis = method.modifiers.visibility();
@@ -1789,13 +1806,15 @@ fn validate_object_method_rules(method: &MethodDecl, classes: &ClassTable) -> Co
                 "cannot override final method `{}` in java.lang.Object",
                 method.name.text
             ),
-        )),
+        )
+        .into()),
         ObjectMethodKind::ToString => {
             if vis != Visibility::Public {
                 return Err(Diagnostic::semantic(
                     method.name.span,
                     "attempting to assign weaker access privileges for `toString`",
-                ));
+                )
+                .into());
             }
             let valid_return = classes.find("String").is_none()
                 && matches!(
@@ -1810,7 +1829,8 @@ fn validate_object_method_rules(method: &MethodDecl, classes: &ClassTable) -> Co
                 return Err(Diagnostic::semantic(
                     method.name.span,
                     "return type is not compatible with `java.lang.Object.toString()`",
-                ));
+                )
+                .into());
             }
             Ok(())
         }
@@ -1819,7 +1839,8 @@ fn validate_object_method_rules(method: &MethodDecl, classes: &ClassTable) -> Co
                 return Err(Diagnostic::semantic(
                     method.name.span,
                     "attempting to assign weaker access privileges for `hashCode`",
-                ));
+                )
+                .into());
             }
             let valid_return = matches!(
                 &method.return_type,
@@ -1833,7 +1854,8 @@ fn validate_object_method_rules(method: &MethodDecl, classes: &ClassTable) -> Co
                 return Err(Diagnostic::semantic(
                     method.name.span,
                     "return type is not compatible with `java.lang.Object.hashCode()`",
-                ));
+                )
+                .into());
             }
             Ok(())
         }
@@ -1842,7 +1864,8 @@ fn validate_object_method_rules(method: &MethodDecl, classes: &ClassTable) -> Co
                 return Err(Diagnostic::semantic(
                     method.name.span,
                     "attempting to assign weaker access privileges for `equals`",
-                ));
+                )
+                .into());
             }
             let valid_return = matches!(
                 &method.return_type,
@@ -1856,7 +1879,8 @@ fn validate_object_method_rules(method: &MethodDecl, classes: &ClassTable) -> Co
                 return Err(Diagnostic::semantic(
                     method.name.span,
                     "return type is not compatible with `java.lang.Object.equals(Object)`",
-                ));
+                )
+                .into());
             }
             Ok(())
         }
@@ -1865,13 +1889,15 @@ fn validate_object_method_rules(method: &MethodDecl, classes: &ClassTable) -> Co
                 return Err(Diagnostic::semantic(
                     method.name.span,
                     "attempting to assign weaker access privileges for `finalize`",
-                ));
+                )
+                .into());
             }
             if !matches!(&method.return_type, ReturnTypeSyntax::Void(_)) {
                 return Err(Diagnostic::semantic(
                     method.name.span,
                     "return type is not compatible with `java.lang.Object.finalize()`",
-                ));
+                )
+                .into());
             }
             Ok(())
         }
@@ -1880,7 +1906,8 @@ fn validate_object_method_rules(method: &MethodDecl, classes: &ClassTable) -> Co
                 return Err(Diagnostic::semantic(
                     method.name.span,
                     "attempting to assign weaker access privileges for `clone`",
-                ));
+                )
+                .into());
             }
             let invalid_return = matches!(
                 &method.return_type,
@@ -1895,7 +1922,8 @@ fn validate_object_method_rules(method: &MethodDecl, classes: &ClassTable) -> Co
                 return Err(Diagnostic::semantic(
                     method.name.span,
                     "return type is not compatible with `java.lang.Object.clone()`",
-                ));
+                )
+                .into());
             }
             Ok(())
         }
@@ -1914,19 +1942,57 @@ enum ConstResolveState {
 /// diagnostics to initializer and method body analysis.
 fn resolve_constant_values(
     program: &Program,
-    classes: &ClassTable,
+    classes: &ClassTable<'_>,
     all_members: &[ClassMembers<'_>],
     fields: &mut [FieldInfo],
-) {
+) -> Result<(), LibraryError> {
     struct Resolver<'a> {
-        classes: &'a ClassTable,
+        classes: &'a ClassTable<'a>,
         all_members: &'a [ClassMembers<'a>],
         exprs: &'a ExprArena,
         fields: &'a [FieldInfo],
         states: Vec<ConstResolveState>,
+        /// The first failure of the library. It ends the compilation.
+        failure: Option<LibraryError>,
     }
 
     impl Resolver<'_> {
+        /// The answer of the library, or `None` after a failure.
+        fn answer<T>(&mut self, answer: Result<T, LibraryError>) -> Option<T> {
+            answer
+                .map_err(|error| self.failure.get_or_insert(error))
+                .ok()
+        }
+
+        fn is_comparable(&mut self, a: Type, b: Type) -> bool {
+            let comparison = reference_comparison(self.classes, a, b);
+            self.answer(comparison) == Some(Support::Valid)
+        }
+
+        /// A field selected through a class name of the library. Errors of the source
+        /// are left to the analysis of the initializer.
+        fn library_field(&mut self, class: &str, name: &Name) -> Option<LibraryField> {
+            let field = resolve_class(class, name.span, self.classes).and_then(|owner| {
+                let ClassType::Library(id) = owner else {
+                    return Ok(None);
+                };
+                find_field(
+                    self.classes,
+                    owner,
+                    id,
+                    &name.text,
+                    FieldAccess::Direct,
+                    name.span,
+                )
+                .map(Some)
+            });
+            match field {
+                Ok(field) => field,
+                Err(SemaError::Source(_)) => None,
+                Err(SemaError::Library(error)) => self.answer(Err(*error)),
+            }
+        }
+
         fn find_field(&self, class: ClassId, name: &str) -> Option<FieldId> {
             let members = &self.all_members[class.index()];
             members.field_by_name.get(name).copied()
@@ -2040,7 +2106,7 @@ fn resolve_constant_values(
             let resolved = match self.eval_expr(init, id) {
                 Some((expr_ty, ConstantFact::Value(c))) => match (field.ty, c) {
                     (Type::Primitive(target_prim), CompileConstant::Primitive(prim_val)) => {
-                        if is_assignment_convertible(field.ty, expr_ty)
+                        if primitive_converts(field.ty, expr_ty)
                             || is_implicit_constant_narrowing(field.ty, expr_ty, Some(prim_val))
                         {
                             Some(CompileConstant::Primitive(prim_val.convert(target_prim)))
@@ -2117,7 +2183,12 @@ fn resolve_constant_values(
                         // The field hides the class.
                         return None;
                     }
-                    let fid = self.find_field(self.classes.find(&cls.text)?, &name.text)?;
+                    let Some(class) = self.classes.find(&cls.text) else {
+                        let field = self.library_field(&cls.text, name)?;
+                        let constant = field.constant.filter(|_| field.is_static);
+                        return Some((field.ty, constant.map_or(NonConstant, Value)));
+                    };
+                    let fid = self.find_field(class, &name.text)?;
                     let ty = self.fields[fid.0].ty;
                     let fact = self.resolve_field(fid).map_or(NonConstant, Value);
                     Some((ty, fact))
@@ -2171,7 +2242,7 @@ fn resolve_constant_values(
                             || (is_numeric(lt) && is_numeric(rt))
                             || (lt.is_reference_or_null()
                                 && rt.is_reference_or_null()
-                                && is_reference_comparable(lt, rt))
+                                && self.is_comparable(lt, rt))
                     } else {
                         is_numeric(lt) && is_numeric(rt)
                     };
@@ -2214,7 +2285,8 @@ fn resolve_constant_values(
                         )
                         .into()
                     } else if tt.is_reference_or_null() && et.is_reference_or_null() {
-                        lub_reference(tt, et)
+                        let ty = conditional_reference_type(self.classes, tt, et);
+                        self.answer(ty)??
                     } else {
                         return None;
                     };
@@ -2239,6 +2311,7 @@ fn resolve_constant_values(
         exprs: &program.exprs,
         fields,
         states: vec![ConstResolveState::Unresolved; fields.len()],
+        failure: None,
     };
 
     for (idx, field) in fields.iter().enumerate() {
@@ -2246,15 +2319,19 @@ fn resolve_constant_values(
             let _ = resolver.resolve_field(FieldId(idx));
         }
     }
+    if let Some(error) = resolver.failure {
+        return Err(error);
+    }
     let states = resolver.states;
     for (field, state) in fields.iter_mut().zip(states) {
         if let ConstResolveState::Resolved(val) = state {
             field.constant_value = val;
         }
     }
+    Ok(())
 }
 
-impl Analysis {
+impl<'l> Analysis<'l> {
     pub(crate) fn arena_identity(&self) -> (usize, usize) {
         self.arena_identity
     }
@@ -2268,7 +2345,11 @@ impl Analysis {
         &self.fields[id.0]
     }
 
-    pub(crate) fn classes(&self) -> &ClassTable {
+    pub(crate) fn library_field(&self, id: LibraryFieldId) -> &LibraryField {
+        self.expr_facts.library_field(id)
+    }
+
+    pub(crate) fn classes(&self) -> &ClassTable<'l> {
         &self.classes
     }
 
@@ -2378,134 +2459,6 @@ fn primitive_widens_to(source: PrimitiveType, target: PrimitiveType) -> bool {
         )
 }
 
-fn is_class_subtype(sub: ClassType, sup: ClassType) -> bool {
-    sub == sup
-        || sup == ClassType::Object
-        || (sup == ClassType::Serializable
-            && matches!(sub, ClassType::String | ClassType::CloneableSerializable))
-}
-
-/// Whether every array is a subtype of `sup`: it is an `Object`, `Cloneable`,
-/// and `Serializable`.
-fn is_array_supertype(sup: ClassType) -> bool {
-    match sup {
-        ClassType::Object | ClassType::Serializable | ClassType::CloneableSerializable => true,
-        ClassType::String | ClassType::Source(_) => false,
-    }
-}
-
-/// Reference subtyping (JLS 25 §4.10.2, §4.10.3) over `null`, the supported
-/// classes, and their arrays.
-fn is_reference_subtype(sub: Type, sup: Type) -> bool {
-    match (sub, sup) {
-        (Type::Null, _) => sup.is_reference_or_null(),
-        (Type::Class(sub), Type::Class(sup)) => is_class_subtype(sub, sup),
-        (Type::Array(_), Type::Class(sup)) => is_array_supertype(sup),
-        (Type::Array(sub_array), Type::Array(sup_array)) => {
-            if sub_array == sup_array {
-                return true;
-            }
-            let ArrayElement::Class(sup_class) = sup_array.element() else {
-                return false;
-            };
-            match sub_array.dims().cmp(&sup_array.dims()) {
-                Ordering::Less => false,
-                Ordering::Equal => matches!(sub_array.element(),
-                    ArrayElement::Class(sub_class) if is_class_subtype(sub_class, sup_class)),
-                Ordering::Greater => is_array_supertype(sup_class),
-            }
-        }
-        _ => false,
-    }
-}
-
-/// Whether `==` accepts two reference or `null` operands (JLS 25 §15.21.3): one
-/// type must convert to the other by casting.
-fn is_reference_comparable(a: Type, b: Type) -> bool {
-    if is_reference_subtype(a, b) || is_reference_subtype(b, a) {
-        return true;
-    }
-    match (a, b) {
-        (Type::Array(a), Type::Array(b)) => {
-            is_reference_comparable(a.component_type(), b.component_type())
-        }
-        // A subclass of a class that is not final could implement the interfaces.
-        (
-            Type::Class(ClassType::Source(_)),
-            Type::Class(ClassType::Serializable | ClassType::CloneableSerializable),
-        )
-        | (
-            Type::Class(ClassType::Serializable | ClassType::CloneableSerializable),
-            Type::Class(ClassType::Source(_)),
-        ) => true,
-        _ => false,
-    }
-}
-
-/// JLS 25 §15.12.2 strict invocation applicability / parameter specificity.
-fn is_strict_applicable(arg: Type, param: Type) -> bool {
-    match (arg, param) {
-        (Type::Primitive(a), Type::Primitive(p)) => primitive_widens_to(a, p),
-        (a, p) if a.is_reference_or_null() && p.is_reference_or_null() => {
-            is_reference_subtype(a, p)
-        }
-        _ => false,
-    }
-}
-
-/// Type of a reference conditional (JLS 25 §15.25.3). Array operands merge one
-/// dimension at a time, so `int[][]` and `long[][]` yield an array whose
-/// component is `Object & Cloneable & Serializable`.
-pub(crate) fn lub_reference(a: Type, b: Type) -> Type {
-    if a == Type::Null {
-        return b;
-    }
-    if b == Type::Null {
-        return a;
-    }
-    let (mut x, mut y) = (a, b);
-    let mut shared_dims = 0u8;
-    let merged = loop {
-        if is_reference_subtype(x, y) {
-            break y;
-        }
-        if is_reference_subtype(y, x) {
-            break x;
-        }
-        match (x, y) {
-            (Type::Array(ax), Type::Array(ay)) => {
-                (x, y) = (ax.component_type(), ay.component_type());
-                if x.as_primitive().is_some() || y.as_primitive().is_some() {
-                    break Type::cloneable_serializable();
-                }
-                shared_dims += 1;
-            }
-            // A source class implements no interface.
-            (Type::Class(ClassType::Source(_)), _) | (_, Type::Class(ClassType::Source(_))) => {
-                break Type::object();
-            }
-            // `String` against an array or another array's common supertype.
-            _ => break Type::serializable(),
-        }
-    };
-    wrap_dims(merged, shared_dims)
-}
-
-/// Add `extra` array dimensions around a reference type.
-fn wrap_dims(ty: Type, extra: u8) -> Type {
-    let (element, dims) = match ty {
-        Type::Class(class) => (class.into(), 0),
-        Type::Array(array) => (array.element(), array.dims()),
-        Type::Void | Type::Null | Type::Primitive(_) => {
-            panic!("cannot add array dimensions to {ty:?}")
-        }
-    };
-    let total = dims
-        .checked_add(extra)
-        .expect("merged array type exceeds the dimensions of its operands");
-    NonZeroU8::new(total).map_or(ty, |dims| Type::array(element, dims))
-}
-
 fn is_numeric(ty: Type) -> bool {
     ty.as_primitive().is_some_and(PrimitiveType::is_numeric)
 }
@@ -2514,10 +2467,10 @@ fn is_integral(ty: Type) -> bool {
     ty.as_primitive().is_some_and(PrimitiveType::is_integral)
 }
 
-fn is_assignment_convertible(target: Type, source: Type) -> bool {
-    match (target, source) {
-        (Type::Primitive(t), Type::Primitive(s)) => primitive_widens_to(s, t),
-        (t, s) if t.is_reference() && s.is_reference_or_null() => is_reference_subtype(s, t),
+/// Whether a primitive value converts to another primitive type without a cast.
+fn primitive_converts(target: Type, source: Type) -> bool {
+    match (target.as_primitive(), source.as_primitive()) {
+        (Some(target), Some(source)) => primitive_widens_to(source, target),
         _ => false,
     }
 }
@@ -2632,10 +2585,12 @@ mod tests {
         Type, VarInit,
     };
 
+    use super::subtyping::{Support, conditional_reference_type};
     use super::{
         BoolFrames, ClassMembers, Conversion, ExprFrames, ExpressionAttribution, FrameLocal,
-        FrameLocalsId, MethodHeader, analyze, is_reference_subtype, lub_reference,
+        FrameLocalsId, MethodHeader, analyze,
     };
+    use crate::test_library::standard;
 
     fn primitive_conversion(
         conversion: super::ValueConversion,
@@ -2672,12 +2627,12 @@ mod tests {
             .expect("expected method with block body")
     }
 
-    fn analyze_main(body: &str) -> (crate::ast::Program, super::Analysis) {
+    fn analyze_main(body: &str) -> (crate::ast::Program, super::Analysis<'static>) {
         let source =
             format!("public class X {{ public static void main(String[] args) {{ {body} }} }}");
         let tokens = crate::lexer::lex(&source).unwrap();
         let program = crate::parser::parse(vec![tokens]).unwrap();
-        let analysis = analyze(&program, &["X.java"]).unwrap();
+        let analysis = analyze(&program, &["X.java"], standard()).unwrap();
         (program, analysis)
     }
 
@@ -2698,6 +2653,9 @@ mod tests {
 
     #[test]
     fn reference_subtyping_covers_the_closed_type_universe() {
+        let table = ClassTable::default();
+        let is_subtype =
+            |sub, sup| super::subtyping::is_reference_subtype(&table, sub, sup).unwrap();
         let [object, string, serializable, cloneable] = [
             Type::object(),
             Type::string(),
@@ -2725,22 +2683,19 @@ mod tests {
         ] {
             for sup in [object, string, serializable, cloneable, source] {
                 assert_eq!(
-                    is_reference_subtype(sub, sup),
+                    is_subtype(sub, sup),
                     supertypes.contains(&sup),
                     "{sub:?} <: {sup:?}"
                 );
             }
-            assert!(is_reference_subtype(Type::Null, sub));
-            assert!(!is_reference_subtype(sub, Type::Null));
-            assert!(!is_reference_subtype(sub, int));
-            assert!(!is_reference_subtype(int, sub));
-            assert!(!is_reference_subtype(
-                sub,
-                array(PrimitiveType::Int.into(), 1)
-            ));
+            assert!(is_subtype(Type::Null, sub));
+            assert!(!is_subtype(sub, Type::Null));
+            assert!(!is_subtype(sub, int));
+            assert!(!is_subtype(int, sub));
+            assert!(!is_subtype(sub, array(PrimitiveType::Int.into(), 1)));
         }
-        assert!(is_reference_subtype(Type::Null, Type::Null));
-        assert!(!is_reference_subtype(Type::Null, int));
+        assert!(is_subtype(Type::Null, Type::Null));
+        assert!(!is_subtype(Type::Null, int));
 
         let mut elements: Vec<ArrayElement> = classes.map(ArrayElement::Class).into();
         elements.extend([PrimitiveType::Int, PrimitiveType::Short].map(ArrayElement::Primitive));
@@ -2753,8 +2708,8 @@ mod tests {
         for &sub in &elements {
             for sub_dims in 1..=3 {
                 let sub_ty = array(sub, sub_dims);
-                assert!(is_reference_subtype(Type::Null, sub_ty));
-                assert!(!is_reference_subtype(sub_ty, Type::Null));
+                assert!(is_subtype(Type::Null, sub_ty));
+                assert!(!is_subtype(sub_ty, Type::Null));
                 for (class, expected) in [
                     (object, true),
                     (string, false),
@@ -2762,7 +2717,7 @@ mod tests {
                     (cloneable, true),
                     (source, false),
                 ] {
-                    assert_eq!(is_reference_subtype(sub_ty, class), expected, "{sub_ty:?}");
+                    assert_eq!(is_subtype(sub_ty, class), expected, "{sub_ty:?}");
                 }
                 for &sup in &elements {
                     for sup_dims in 1..=3 {
@@ -2792,7 +2747,7 @@ mod tests {
                         };
                         let sup_ty = array(sup, sup_dims);
                         assert_eq!(
-                            is_reference_subtype(sub_ty, sup_ty),
+                            is_subtype(sub_ty, sup_ty),
                             expected,
                             "{sub_ty:?} <: {sup_ty:?}"
                         );
@@ -2804,6 +2759,7 @@ mod tests {
 
     #[test]
     fn conditional_types_of_reference_operands_match_hand_written_results() {
+        let table = ClassTable::default();
         let array =
             |element: ArrayElement, dims: u8| Type::array(element, NonZeroU8::new(dims).unwrap());
         let ints = |dims| array(PrimitiveType::Int.into(), dims);
@@ -2873,13 +2829,16 @@ mod tests {
             (sources(2), ints(2), cloneables(1)),
             (sources(3), strings(2), serializables(2)),
         ] {
-            assert_eq!(lub_reference(a, b), expected, "{a:?} with {b:?}");
-            assert_eq!(lub_reference(b, a), expected, "{b:?} with {a:?}");
+            for (x, y) in [(a, b), (b, a)] {
+                let found = conditional_reference_type(&table, x, y).unwrap();
+                assert_eq!(found, Some(expected), "{x:?} with {y:?}");
+            }
         }
     }
 
     #[test]
     fn equality_accepts_only_operands_that_a_cast_could_relate() {
+        let table = ClassTable::default();
         let array =
             |element: ArrayElement, dims: u8| Type::array(element, NonZeroU8::new(dims).unwrap());
         let source = Type::Class(source_class());
@@ -2911,16 +2870,15 @@ mod tests {
             (ints(1), array(PrimitiveType::Long.into(), 1), false),
             (Type::string(), Type::cloneable_serializable(), false),
         ] {
-            assert_eq!(
-                super::is_reference_comparable(a, b),
-                expected,
-                "{a:?} == {b:?}"
-            );
-            assert_eq!(
-                super::is_reference_comparable(b, a),
-                expected,
-                "{b:?} == {a:?}"
-            );
+            let expected = if expected {
+                Support::Valid
+            } else {
+                Support::Invalid
+            };
+            for (x, y) in [(a, b), (b, a)] {
+                let found = super::subtyping::reference_comparison(&table, x, y).unwrap();
+                assert_eq!(found, expected, "{x:?} == {y:?}");
+            }
         }
     }
 
@@ -2939,7 +2897,7 @@ mod tests {
         let source = "public class X { public static void main(String[] args) { byte b = 1; long l = 2L; double d = b + l; b += l; l <<= l; if (b < d) {} System.out.println(b); System.out.println(\"text\"); } }";
         let tokens = crate::lexer::lex(source).unwrap();
         let program = crate::parser::parse(vec![tokens]).unwrap();
-        let analysis = analyze(&program, &["X.java"]).unwrap();
+        let analysis = analyze(&program, &["X.java"], standard()).unwrap();
         let info = &analysis.class_analyses[0].methods[0];
         let body = main_body(&program);
 
@@ -3005,9 +2963,12 @@ mod tests {
             panic!("expected call statement");
         };
         let call = analysis.call(*call_expr);
-        assert_eq!(call.receiver(), super::CallReceiver::SystemOut);
+        assert_eq!(call.receiver(), super::CallReceiver::Qualifier);
         let invocation = call.invocation();
-        assert_eq!(invocation.owner(), super::InvocationOwner::PrintStream);
+        assert_eq!(
+            invocation.owner().internal_name(analysis.classes()),
+            "java/io/PrintStream"
+        );
         assert_eq!(invocation.member(), "println");
         assert_eq!(invocation.descriptor(), "(I)V");
         assert_eq!(
@@ -3035,10 +2996,7 @@ mod tests {
         );
 
         let super_constructor = analysis.super_constructor();
-        assert_eq!(
-            super_constructor.owner(),
-            super::InvocationOwner::Class(ClassType::Object)
-        );
+        assert_eq!(super_constructor.owner(), ClassType::Object);
         assert_eq!(super_constructor.member(), "<init>");
         assert_eq!(super_constructor.descriptor(), "()V");
         assert!(super_constructor.parameter_types().is_empty());
@@ -3435,7 +3393,7 @@ mod tests {
         let (method_one, header_one) = mk_method("m1", m1_first, PrimitiveType::Long, m1_call);
         let (method_two, header_two) = mk_method("m2", m2_first, PrimitiveType::Int, m2_call);
         let headers = vec![header_one, header_two];
-        let mut classes = ClassTable::default();
+        let mut classes = ClassTable::new(standard());
         let this_class = classes.declare("X").unwrap();
         let members = [ClassMembers {
             method_headers: headers,
@@ -3480,6 +3438,19 @@ mod tests {
         assert_eq!(shared_facts.call(m2_call).invocation().descriptor(), "(D)V");
     }
 
+    /// A call with one argument that needs no conversion.
+    fn call_with(argument: PrimitiveType) -> super::ResolvedCall {
+        let argument = Type::Primitive(argument);
+        let invocation = super::ResolvedInvocation::new(
+            &ClassTable::default(),
+            ClassType::Object,
+            "println",
+            vec![argument],
+            Type::Void,
+        );
+        super::ResolvedCall::new(super::CallReceiver::None, invocation, &[argument])
+    }
+
     fn revisit_fixture() -> (crate::ast::ExprId, super::ExprFacts) {
         let mut exprs = crate::ast::ExprArena::default();
         let expr = exprs.alloc(ExprKind::IntLit(0), 1);
@@ -3492,13 +3463,7 @@ mod tests {
         let call_expr = exprs.alloc(ExprKind::IntLit(0), 1);
         let leaf_expr = exprs.alloc(ExprKind::IntLit(1), 1);
         let mut facts = super::ExprFacts::new(exprs.len(), 0);
-        let int_call = || {
-            super::ResolvedCall::print_stream(
-                &ClassTable::default(),
-                "println",
-                Some((PrimitiveType::Int.into(), PrimitiveType::Int.into())),
-            )
-        };
+        let int_call = || call_with(PrimitiveType::Int);
 
         for _ in 0..2 {
             facts.record_call(
@@ -3550,22 +3515,14 @@ mod tests {
         facts.record_call(
             expr,
             Type::Void,
-            super::ResolvedCall::print_stream(
-                &ClassTable::default(),
-                "println",
-                Some((PrimitiveType::Int.into(), PrimitiveType::Int.into())),
-            ),
+            call_with(PrimitiveType::Int),
             super::ConstantFact::NonConstant,
             super::BooleanFlow::Dynamic,
         );
         facts.record_call(
             expr,
             Type::Void,
-            super::ResolvedCall::print_stream(
-                &ClassTable::default(),
-                "println",
-                Some((PrimitiveType::Long.into(), PrimitiveType::Long.into())),
-            ),
+            call_with(PrimitiveType::Long),
             super::ConstantFact::NonConstant,
             super::BooleanFlow::Dynamic,
         );
@@ -3578,11 +3535,7 @@ mod tests {
         facts.record_call(
             expr,
             Type::Void,
-            super::ResolvedCall::print_stream(
-                &ClassTable::default(),
-                "println",
-                Some((PrimitiveType::Int.into(), PrimitiveType::Int.into())),
-            ),
+            call_with(PrimitiveType::Int),
             super::ConstantFact::NonConstant,
             super::BooleanFlow::Dynamic,
         );
@@ -3609,11 +3562,7 @@ mod tests {
         facts.record_call(
             expr,
             Type::Void,
-            super::ResolvedCall::print_stream(
-                &ClassTable::default(),
-                "println",
-                Some((PrimitiveType::Int.into(), PrimitiveType::Int.into())),
-            ),
+            call_with(PrimitiveType::Int),
             super::ConstantFact::NonConstant,
             super::BooleanFlow::Dynamic,
         );
@@ -3966,7 +3915,7 @@ mod tests {
         );
         let tokens = crate::lexer::lex(&long_src).unwrap();
         let program = crate::parser::parse(vec![tokens]).unwrap();
-        let analysis = analyze(&program, &["Main.java"]).unwrap();
+        let analysis = analyze(&program, &["Main.java"], standard()).unwrap();
         let expected_long = format!("H{}T", "a".repeat(1_998));
         assert_eq!(
             analysis.fields[0].constant_value,

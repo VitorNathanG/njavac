@@ -114,7 +114,7 @@ ifneq ($(strip $(FILE)),)
 else ifneq ($(strip $(TEST)),)
 	@$(DEV_RUN_RO) sh -eu -c ' \
 	  exec 9>/target/.dev.lock; flock 9; \
-	  exec cargo test --locked --workspace --lib --bins --tests --target-dir /target/dev -- "$$1" \
+	  exec env -u JAVA_HOME cargo test --locked --workspace --lib --bins --tests --target-dir /target/dev -- "$$1" \
 	' _ '$(subst ','\'',$(TEST))'
 else
 	@$(DEV_RUN_RO) sh -eu -c ' \
@@ -135,7 +135,7 @@ else
 	  [ "$$fail" -eq 0 ] || exit 1; \
 	  obs_dir=$$(cat "$$logs/obs_dir"); \
 	  (exec 9>/target/.dev.lock && flock 9 \
-	    && cargo test --locked --workspace --lib --bins --tests --target-dir /target/dev) >"$$logs/test.log" 2>&1 & p_test=$$!; \
+	    && env -u JAVA_HOME cargo test --locked --workspace --lib --bins --tests --target-dir /target/dev) >"$$logs/test.log" 2>&1 & p_test=$$!; \
 	  ("$$logs/bin/benchmark" \
 	    --njavac "$$logs/bin/njavac" \
 	    --alloc-helper "$$logs/bin/benchmark_alloc" \

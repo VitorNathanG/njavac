@@ -2,7 +2,6 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use njavac::SourceUnit;
-use njavac::diagnostic::UnitDiagnostic;
 
 /// One program: a source file, or all source files of one directory. A directory
 /// is a fixture if it directly contains a source file with its own name.
@@ -178,10 +177,5 @@ impl Sources {
                 source_file: &file.path,
             })
             .collect()
-    }
-
-    pub(super) fn render(&self, error: &UnitDiagnostic) -> String {
-        let file = &self.0[error.unit];
-        error.diagnostic.render(&file.path, &file.text)
     }
 }

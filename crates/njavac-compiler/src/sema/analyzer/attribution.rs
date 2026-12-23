@@ -1,24 +1,32 @@
 use crate::ast::{
-    BinOp, ClassId, ClassType, CmpOp, ExprArena, ExprId, ExprKind, LogOp, Name, NewArrayExpr,
-    NewArrayKind, NewObjectExpr, PrimitiveType, Type, UnaryOp,
+    BinOp, ClassId, ClassTable, ClassType, CmpOp, ExprArena, ExprId, ExprKind, LogOp, Name,
+    NewArrayExpr, NewArrayKind, NewObjectExpr, PrimitiveType, Type, UnaryOp,
 };
+use std::borrow::Cow;
 use std::fmt;
-use std::num::NonZeroU8;
 
-use crate::diagnostic::{CompileResult, Diagnostic};
+use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
+use crate::library::{JAVA_LANG_STRING, LibraryClassId, LibraryError, MethodRecord};
 use crate::span::Span;
 
 use super::super::constants::{
     BooleanFlow, CompileConstant, ConcatFact, ConstantFact, PrimitiveConstant, eval_boolean_flow,
     eval_constant,
 };
+use super::super::library_member::{
+    find_constructors, find_field, find_implicit_import, find_methods, is_abstract,
+    parameter_types, result_type, throws_checked,
+};
+use super::super::subtyping::{
+    Support, conditional_reference_type, could_box, is_interface, is_strict_applicable, is_wrapper,
+    reference_comparison, uses_library,
+};
 use super::super::{
-    BinaryExpressionFacts, CallReceiver, CompoundAssignmentFacts, ConditionalFacts, ConstructorId,
-    Conversion, DirectAttribution, ExprFacts, FieldAccess, FieldId, InvocationOwner, MethodHeader,
-    ResolvedCall, ResolvedInvocation, ResolvedVar, ValueConversion, binary_promote,
-    conditional_numeric_type, is_assignment_convertible, is_implicit_constant_narrowing,
-    is_integral, is_numeric, is_reference_comparable, is_reference_subtype, is_strict_applicable,
-    lub_reference, resolve_class, resolve_type, unary_promote,
+    BinaryExpressionFacts, CONSTRUCTOR_NAME, CallReceiver, CompoundAssignmentFacts,
+    ConditionalFacts, ConstructorId, Conversion, DirectAttribution, ExprFacts, FieldAccess,
+    FieldId, LibraryFieldId, MethodHeader, ResolvedCall, ResolvedInvocation, ResolvedVar,
+    ValueConversion, binary_promote, conditional_numeric_type, is_implicit_constant_narrowing,
+    is_integral, is_numeric, resolve_class, resolve_type, unary_promote,
 };
 use super::{ActiveTarget, BoolFlowState, DaDuState, MethodAnalyzer, intersect};
 
@@ -40,11 +48,21 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     id,
                     access: FieldAccess::Direct,
                 }) => self.class.fields[id.index()].constant_value.clone(),
+                Some(&ResolvedVar::LibraryField {
+                    id,
+                    access: FieldAccess::Direct,
+                }) => self.expr_facts.library_field(id).constant.clone(),
                 // JLS 25 §15.29 admits only simple names and `TypeName.Identifier`.
-                Some(ResolvedVar::Field {
-                    access: FieldAccess::Expression,
-                    ..
-                })
+                Some(
+                    ResolvedVar::Field {
+                        access: FieldAccess::Expression,
+                        ..
+                    }
+                    | ResolvedVar::LibraryField {
+                        access: FieldAccess::Expression,
+                        ..
+                    },
+                )
                 | None => None,
             },
         );
@@ -86,7 +104,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         expr: ExprId,
         span: Span,
         exprs: &ExprArena,
-    ) -> CompileResult<Type> {
+    ) -> SemaResult<Type> {
         let (ty, _) = self.validate_expr(expr, span, exprs, false)?;
         Ok(ty)
     }
@@ -109,7 +127,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         span: Span,
         exprs: &ExprArena,
         is_simple_assign: bool,
-    ) -> CompileResult<ActiveTarget> {
+    ) -> SemaResult<ActiveTarget> {
         let inner = exprs.unwrap_parens(target);
         match &exprs[inner] {
             ExprKind::Name(name) => {
@@ -134,10 +152,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                         qualified: false,
                     });
                 }
-                Err(Diagnostic::semantic(
-                    name.span,
-                    format!("cannot find symbol `{}`", name.text),
-                ))
+                Err(
+                    Diagnostic::semantic(name.span, format!("cannot find symbol `{}`", name.text))
+                        .into(),
+                )
             }
             ExprKind::Select { qualifier, name } => {
                 self.resolve_select_target(*qualifier, name, span, exprs, is_simple_assign)
@@ -147,10 +165,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 let element = self.apply_index(inner, array_ty, *index, span, exprs)?;
                 Ok(ActiveTarget::ArrayElement(element))
             }
-            _ => Err(Diagnostic::semantic(
-                span,
-                "left-hand side must be a variable",
-            )),
+            _ => Err(Diagnostic::semantic(span, "left-hand side must be a variable").into()),
         }
     }
 
@@ -161,32 +176,25 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         span: Span,
         exprs: &ExprArena,
         is_simple_assign: bool,
-    ) -> CompileResult<ActiveTarget> {
+    ) -> SemaResult<ActiveTarget> {
         if let Some(root) = select_chain_root(exprs, qualifier)
             && !self.is_variable_in_scope(&root.text)
         {
             let is_direct = matches!(exprs[qualifier], ExprKind::Name(_));
-            let Some(class) = self.class.classes.find(&root.text) else {
-                if is_direct
-                    && root.text == "System"
-                    && matches!(name.text.as_str(), "out" | "in" | "err")
-                {
-                    return Err(Diagnostic::semantic(
-                        name.span,
-                        format!("cannot assign a value to final variable `{}`", name.text),
-                    ));
-                }
-                return Err(Diagnostic::unsupported_semantic(
-                    name.span,
-                    "external qualified field assignment is unsupported",
-                ));
-            };
+            let class = self.resolve_qualifier_class(root, is_direct)?;
             if is_direct {
-                let id = self.resolve_class_field(class, name)?;
-                return Ok(ActiveTarget::Field {
-                    id,
-                    qualified: true,
-                });
+                return match class {
+                    ClassType::Source(class) => {
+                        let id = self.resolve_class_field(class, name)?;
+                        Ok(ActiveTarget::Field {
+                            id,
+                            qualified: true,
+                        })
+                    }
+                    _ => self
+                        .resolve_library_field(class, name, FieldAccess::Direct)
+                        .map(ActiveTarget::LibraryField),
+                };
             }
         }
         let is_this = is_this(exprs, qualifier);
@@ -207,16 +215,102 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 qualified: !is_this,
             });
         }
+        if let Type::Class(class @ (ClassType::String | ClassType::Library(_))) = receiver {
+            return self
+                .resolve_library_field(class, name, FieldAccess::Expression)
+                .map(ActiveTarget::LibraryField);
+        }
         let message = if receiver.is_array() && name.text == "length" {
             "cannot assign a value to final variable `length`".to_owned()
         } else {
             format!("cannot assign to member `{}`", name.text)
         };
-        Err(Diagnostic::semantic(name.span, message))
+        Err(Diagnostic::semantic(name.span, message).into())
+    }
+
+    /// Resolve the first identifier of a qualified name, which is no variable (JLS 25
+    /// §6.5.2). Unless the class name must end there, an unknown one can be a package.
+    fn resolve_qualifier_class(&self, name: &Name, is_direct: bool) -> SemaResult<ClassType> {
+        if let Some(class) = self.class.classes.find(&name.text) {
+            return Ok(ClassType::Source(class));
+        }
+        match name.text.as_str() {
+            "Object" => return Ok(ClassType::Object),
+            "String" => return Ok(ClassType::String),
+            _ => {}
+        }
+        if let Some(class) = find_implicit_import(self.class.classes, &name.text, name.span)? {
+            return Ok(ClassType::Library(class));
+        }
+        Err(if is_direct {
+            Diagnostic::semantic(name.span, format!("cannot find symbol `{}`", name.text))
+        } else {
+            Diagnostic::unsupported_semantic(
+                name.span,
+                format!(
+                    "the qualified name that starts with `{}` is unsupported",
+                    name.text
+                ),
+            )
+        }
+        .into())
+    }
+
+    /// The class file of a type whose members are selected. An interface is
+    /// unsupported there.
+    fn library_class_of(
+        &self,
+        class: ClassType,
+        name: &Name,
+    ) -> SemaResult<Option<LibraryClassId>> {
+        let classes = self.class.classes;
+        let id = match class {
+            ClassType::String => classes.library().require(JAVA_LANG_STRING)?,
+            ClassType::Library(id) => id,
+            _ => return Ok(None),
+        };
+        if classes.library().record(id).is_interface() {
+            return Err(Diagnostic::unsupported_semantic(
+                name.span,
+                format!("selecting `{}` from an interface is unsupported", name.text),
+            )
+            .into());
+        }
+        Ok(Some(id))
+    }
+
+    /// Resolve `name` as a field of a class that is not declared in source.
+    fn resolve_library_field(
+        &mut self,
+        class: ClassType,
+        name: &Name,
+        access: FieldAccess,
+    ) -> SemaResult<LibraryFieldId> {
+        let Some(id) = self.library_class_of(class, name)? else {
+            return Err(Diagnostic::semantic(
+                name.span,
+                format!("cannot find symbol `{}`", name.text),
+            )
+            .into());
+        };
+        let field = find_field(self.class.classes, class, id, &name.text, access, name.span)?;
+        if access == FieldAccess::Direct && !field.is_static {
+            return Err(Diagnostic::semantic(
+                name.span,
+                format!(
+                    "non-static field `{}` cannot be referenced through the class name",
+                    name.text
+                ),
+            )
+            .into());
+        }
+        let id = self.expr_facts.library_field_id(field);
+        self.record_var_resolution(name.span, ResolvedVar::LibraryField { id, access });
+        Ok(id)
     }
 
     /// Resolve `name` as a field selected through the name of `class`.
-    fn resolve_class_field(&mut self, class: ClassId, name: &Name) -> CompileResult<FieldId> {
+    fn resolve_class_field(&mut self, class: ClassId, name: &Name) -> SemaResult<FieldId> {
         let id = self.resolve_member_field(class, name, FieldAccess::Direct)?;
         if !self.class.fields[id.index()].is_static {
             return Err(Diagnostic::semantic(
@@ -225,7 +319,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     "non-static field `{}` cannot be referenced through the class name",
                     name.text
                 ),
-            ));
+            )
+            .into());
         }
         Ok(id)
     }
@@ -236,13 +331,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         class: ClassId,
         name: &Name,
         access: FieldAccess,
-    ) -> CompileResult<FieldId> {
+    ) -> SemaResult<FieldId> {
         let members = self.class.members_of(class);
         let Some(&id) = members.field_by_name.get(name.text.as_str()) else {
             return Err(Diagnostic::semantic(
                 name.span,
                 format!("cannot find symbol `{}`", name.text),
-            ));
+            )
+            .into());
         };
         let visibility = self.class.fields[id.index()].visibility;
         if !self.class.is_accessible(class, visibility) {
@@ -253,7 +349,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     name.text,
                     self.class.classes.name(class)
                 ),
-            ));
+            )
+            .into());
         }
         self.record_var_resolution(name.span, ResolvedVar::Field { id, access });
         Ok(id)
@@ -265,7 +362,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         span: Span,
         exprs: &ExprArena,
         in_branch_ctx: bool,
-    ) -> CompileResult<(Type, Option<BoolFlowState>)> {
+    ) -> SemaResult<(Type, Option<BoolFlowState>)> {
         match &exprs[expr] {
             ExprKind::IntLit(_)
             | ExprKind::LongLit(_)
@@ -304,13 +401,15 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     return Err(Diagnostic::semantic(
                         span,
                         "`this` cannot be referenced from a static context",
-                    ));
+                    )
+                    .into());
                 }
                 if self.early_construction {
                     return Err(Diagnostic::semantic(
                         span,
                         "`this` cannot be referenced before the constructor call returns",
-                    ));
+                    )
+                    .into());
                 }
                 let ty = self.this_type();
                 self.record_expr_facts(expr, exprs, ty, DirectAttribution::Leaf);
@@ -348,10 +447,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             ExprKind::Cast { ty, expr: inner } => {
                 let source = self.validate_expr_value(*inner, span, exprs)?;
                 let target = *ty;
+                if could_box(self.class.classes, source, target) {
+                    return Err(boxing_unsupported(span));
+                }
                 if !((is_numeric(source) && is_numeric(target))
                     || (source.is_boolean() && target.is_boolean()))
                 {
-                    return Err(Diagnostic::semantic(span, "invalid primitive cast"));
+                    return Err(Diagnostic::semantic(span, "invalid primitive cast").into());
                 }
                 let attribution = DirectAttribution::Operand(Conversion::new(
                     source.primitive(),
@@ -384,7 +486,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     return Err(Diagnostic::semantic(
                         span,
                         "void expression cannot be used as a value",
-                    ));
+                    )
+                    .into());
                 }
                 let constant = self.expr_facts.constant_fact(expr).clone();
                 let flow = self.expr_facts.boolean_flow(expr);
@@ -401,7 +504,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         span: Span,
         exprs: &ExprArena,
         in_branch_ctx: bool,
-    ) -> CompileResult<(Type, Option<BoolFlowState>)> {
+    ) -> SemaResult<(Type, Option<BoolFlowState>)> {
         let mut steps = Vec::new();
         let mut base = root;
         while let ExprKind::Select {
@@ -417,19 +520,25 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             (ExprKind::Name(root), Some(ExprKind::Select { name, .. }))
                 if !self.is_variable_in_scope(&root.text) =>
             {
-                let Some(class) = self.class.classes.find(&root.text) else {
-                    return Err(Diagnostic::unsupported_semantic(
-                        name.span,
-                        "external qualified field access is unsupported",
-                    ));
-                };
+                // The class name ends at the first field that is not selected from.
+                let next = steps.iter().rev().nth(1).map(|&step| &exprs[step]);
+                let is_direct = !matches!(next, Some(ExprKind::Select { .. }));
+                let class = self.resolve_qualifier_class(root, is_direct)?;
                 Some((class, name))
             }
             _ => None,
         };
         let mut ty = if let Some((class, name)) = class_field {
-            let id = self.resolve_class_field(class, name)?;
-            let ty = self.class.fields[id.index()].ty;
+            let ty = match class {
+                ClassType::Source(class) => {
+                    let id = self.resolve_class_field(class, name)?;
+                    self.class.fields[id.index()].ty
+                }
+                _ => {
+                    let id = self.resolve_library_field(class, name, FieldAccess::Direct)?;
+                    self.expr_facts.library_field(id).ty
+                }
+            };
             let step = steps.pop().expect("class field selection is a chain step");
             self.record_expr_facts(step, exprs, ty, DirectAttribution::Leaf);
             ty
@@ -447,12 +556,22 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     self.record_expr_facts(step, exprs, field_ty, DirectAttribution::Leaf);
                     field_ty
                 }
+                (
+                    ExprKind::Select { name, .. },
+                    Type::Class(class @ (ClassType::String | ClassType::Library(_))),
+                ) => {
+                    let id = self.resolve_library_field(class, name, FieldAccess::Expression)?;
+                    let field_ty = self.expr_facts.library_field(id).ty;
+                    self.record_expr_facts(step, exprs, field_ty, DirectAttribution::Leaf);
+                    field_ty
+                }
                 (ExprKind::Select { name, .. }, _) => {
                     if !ty.is_array() || name.text != "length" {
                         return Err(Diagnostic::semantic(
                             name.span,
                             format!("cannot access member `{}`", name.text),
-                        ));
+                        )
+                        .into());
                     }
                     let length = PrimitiveType::Int.into();
                     self.record_expr_facts(step, exprs, length, DirectAttribution::ArrayLength);
@@ -479,9 +598,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         index: ExprId,
         span: Span,
         exprs: &ExprArena,
-    ) -> CompileResult<Type> {
+    ) -> SemaResult<Type> {
         let Some(array) = array_ty.as_array() else {
-            return Err(Diagnostic::semantic(span, "array required for indexing"));
+            return Err(Diagnostic::semantic(span, "array required for indexing").into());
         };
         let index_ty = self.validate_expr_value(index, span, exprs)?;
         self.require_int_promotable(index_ty, span, "array index")?;
@@ -496,7 +615,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         new_array: &NewArrayExpr,
         span: Span,
         exprs: &ExprArena,
-    ) -> CompileResult<Type> {
+    ) -> SemaResult<Type> {
         let dims = match &new_array.kind {
             NewArrayKind::Dims {
                 dim_exprs,
@@ -529,7 +648,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         inner: ExprId,
         span: Span,
         exprs: &ExprArena,
-    ) -> CompileResult<(Type, Option<BoolFlowState>)> {
+    ) -> SemaResult<(Type, Option<BoolFlowState>)> {
         let (inner_ty, inner_bool) = self.validate_expr(inner, span, exprs, true)?;
         self.require_boolean(inner_ty, span, "unary `!`")?;
         let inner_bool = inner_bool.expect("boolean operand must yield BoolFlowState");
@@ -556,7 +675,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         inner: ExprId,
         span: Span,
         exprs: &ExprArena,
-    ) -> CompileResult<(Type, Option<BoolFlowState>)> {
+    ) -> SemaResult<(Type, Option<BoolFlowState>)> {
         let inner_ty = self.validate_expr_value(inner, span, exprs)?;
         match op {
             UnaryOp::Plus => self.require_numeric(inner_ty, span, "unary `+`")?,
@@ -581,7 +700,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         span: Span,
         exprs: &ExprArena,
         in_branch_ctx: bool,
-    ) -> CompileResult<(Type, Option<BoolFlowState>)> {
+    ) -> SemaResult<(Type, Option<BoolFlowState>)> {
         enum Work {
             Eval(ExprId),
             FinishParen(ExprId),
@@ -735,7 +854,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         span: Span,
         exprs: &ExprArena,
         in_branch_ctx: bool,
-    ) -> CompileResult<(Type, Option<BoolFlowState>)> {
+    ) -> SemaResult<(Type, Option<BoolFlowState>)> {
         let ExprKind::Logical { op, left, right } = exprs[expr] else {
             unreachable!()
         };
@@ -808,7 +927,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         span: Span,
         exprs: &ExprArena,
         in_branch_ctx: bool,
-    ) -> CompileResult<(Type, Option<BoolFlowState>)> {
+    ) -> SemaResult<(Type, Option<BoolFlowState>)> {
         let ExprKind::Conditional {
             cond,
             then_expr,
@@ -894,7 +1013,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
 
         if then_ty.is_reference_or_null() && else_ty.is_reference_or_null() {
-            let ty = lub_reference(then_ty, else_ty);
+            let ty = conditional_reference_type(self.class.classes, then_ty, else_ty)?;
+            let Some(ty) = ty else {
+                return Err(Diagnostic::unsupported_semantic(
+                    span,
+                    "a conditional expression over unrelated library types is unsupported",
+                )
+                .into());
+            };
             self.flow = intersect(then_after, &else_after, Some(&post_cond));
             self.record_expr_facts(expr, exprs, ty, DirectAttribution::RefConditional);
             if self.bytecode_reachable && cond_flow == BooleanFlow::Dynamic {
@@ -907,7 +1033,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Err(Diagnostic::unsupported_semantic(
             span,
             "conditional expression requires matching boolean, numeric, or reference arms",
-        ))
+        )
+        .into())
     }
 
     fn validate_assign(
@@ -916,7 +1043,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         span: Span,
         exprs: &ExprArena,
         in_branch_ctx: bool,
-    ) -> CompileResult<(Type, Option<BoolFlowState>)> {
+    ) -> SemaResult<(Type, Option<BoolFlowState>)> {
         let ExprKind::Assign { target, value } = exprs[expr] else {
             unreachable!()
         };
@@ -943,7 +1070,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         span: Span,
         exprs: &ExprArena,
         in_branch_ctx: bool,
-    ) -> CompileResult<(Type, Option<BoolFlowState>)> {
+    ) -> SemaResult<(Type, Option<BoolFlowState>)> {
         let ExprKind::CompoundAssign { op, target, value } = exprs[expr] else {
             unreachable!()
         };
@@ -953,16 +1080,29 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let target_ty = self.target_type(var);
         let source_ty = self.validate_expr_value(value, span, exprs)?;
         let attribution = if target_ty.as_primitive().is_none() {
+            let classes = self.class.classes;
+            let is_unsupported = if op == BinOp::Add && uses_library(target_ty) {
+                is_wrapper(classes, target_ty) || is_interface(classes, target_ty)
+            } else {
+                is_wrapper(classes, target_ty) || is_wrapper(classes, source_ty)
+            };
             if op == BinOp::Add
                 && (target_ty.is_string()
-                    || (source_ty.is_string() && is_reference_subtype(source_ty, target_ty)))
+                    || (source_ty.is_string()
+                        && !uses_library(target_ty)
+                        && is_strict_applicable(classes, source_ty, target_ty)?))
             {
                 DirectAttribution::StringConcat
-            } else {
-                return Err(Diagnostic::semantic(
+            } else if is_unsupported {
+                return Err(Diagnostic::unsupported_semantic(
                     span,
-                    "invalid compound assignment operands",
-                ));
+                    "this compound assignment to a library type is unsupported",
+                )
+                .into());
+            } else {
+                return Err(
+                    Diagnostic::semantic(span, "invalid compound assignment operands").into(),
+                );
             }
         } else {
             DirectAttribution::Compound(self.require_compound(op, target_ty, source_ty, span)?)
@@ -980,7 +1120,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         target: ExprId,
         span: Span,
         exprs: &ExprArena,
-    ) -> CompileResult<(Type, Option<BoolFlowState>)> {
+    ) -> SemaResult<(Type, Option<BoolFlowState>)> {
         let var = self.resolve_target(target, span, exprs, false)?;
         self.require_target_writable(var, span)?;
         self.require_target_assigned(var, span)?;
@@ -1029,7 +1169,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         flow: BooleanFlow,
         in_branch_ctx: bool,
         always_materialize: bool,
-    ) -> CompileResult<(Type, Option<BoolFlowState>)> {
+    ) -> SemaResult<(Type, Option<BoolFlowState>)> {
         if !ty.is_boolean() {
             return Ok((ty, None));
         }
@@ -1056,28 +1196,56 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         ))
     }
 
-    /// The methods named `name` that are members of the source class `class`, or
-    /// of `java.lang.Object` without one.
-    fn method_candidates(&self, class: Option<ClassId>, name: &str) -> Vec<MethodCandidate<'c>> {
+    /// The methods named `name` that a call with `argument_count` arguments on
+    /// `class` can select (JLS 25 §15.12.2.1), apart from their accessibility.
+    fn method_candidates(
+        &self,
+        class: ClassType,
+        name: &Name,
+        argument_count: usize,
+    ) -> SemaResult<Vec<MethodCandidate<'c>>> {
         let mut candidates = Vec::new();
-        if let Some(class) = class {
+        if let ClassType::Source(class) = class {
             let members = self.class.members_of(class);
-            let declared = members.methods_by_name.get(name).into_iter().flatten();
-            candidates.extend(declared.map(|id| MethodCandidate::Declared {
-                owner: class,
-                header: &members.method_headers[id.index()],
-            }));
+            let declared = members.methods_by_name.get(name.text.as_str());
+            candidates.extend(
+                declared
+                    .into_iter()
+                    .flatten()
+                    .map(|id| MethodCandidate::Declared {
+                        owner: class,
+                        header: &members.method_headers[id.index()],
+                    }),
+            );
+        } else if let Some(id) = self.library_class_of(class, name)? {
+            let methods = find_methods(self.class.classes, id, &name.text, argument_count)?;
+            candidates = self.library_candidates(class, methods)?;
         }
         let declared_count = candidates.len();
-        for method in OBJECT_METHODS.iter().filter(|method| method.name == name) {
+        for method in OBJECT_METHODS.iter() {
             let is_overridden = candidates[..declared_count]
                 .iter()
                 .any(|declared| declared.params() == method.params);
-            if !is_overridden {
+            if method.name == name.text && method.params.len() == argument_count && !is_overridden {
                 candidates.push(MethodCandidate::Inherited(method));
             }
         }
-        candidates
+        Ok(candidates)
+    }
+
+    fn library_candidates(
+        &self,
+        owner: ClassType,
+        methods: Vec<&'c MethodRecord>,
+    ) -> SemaResult<Vec<MethodCandidate<'c>>> {
+        let candidates = methods.into_iter().map(|method| {
+            Ok(MethodCandidate::Library {
+                owner,
+                method,
+                params: parameter_types(self.class.classes, method)?,
+            })
+        });
+        candidates.collect()
     }
 
     /// The access that keeps the analyzed class from selecting `candidate`
@@ -1088,6 +1256,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         class: Option<ClassId>,
     ) -> Option<(&'static str, &'c str)> {
         match candidate {
+            MethodCandidate::Library { .. } => None,
             MethodCandidate::Declared { owner, header } => {
                 (!self.class.is_accessible(*owner, header.visibility))
                     .then(|| ("private", self.class.classes.name(*owner)))
@@ -1100,52 +1269,92 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
 
     /// Validate the arguments and select the most specific applicable candidate
     /// that is accessible.
-    fn select_candidate<'k>(
+    fn select_candidate(
         &mut self,
-        candidates: Vec<MethodCandidate<'k>>,
+        candidates: Vec<MethodCandidate<'c>>,
         callee: Callee<'_>,
         args: &[ExprId],
         span: Span,
         exprs: &ExprArena,
         in_value_context: bool,
-    ) -> CompileResult<(MethodCandidate<'k>, Vec<Type>)> {
-        let mut arity_matches = candidates;
-        arity_matches.retain(|candidate| candidate.params().len() == args.len());
-        let mut denied = None;
-        arity_matches.retain(|candidate| {
-            let access = self.denied_access(candidate, callee.class);
-            denied = denied.or(access);
-            access.is_none()
-        });
-        if arity_matches.is_empty() {
-            let message = match denied {
-                Some((access, owner)) => format!("{callee} has {access} access in `{owner}`"),
-                None => format!("cannot find {callee} with {} argument(s)", args.len()),
-            };
-            return Err(Diagnostic::semantic(callee.name.span, message));
+    ) -> SemaResult<(MethodCandidate<'c>, Vec<Type>)> {
+        let candidates = self.accessible_candidates(candidates, callee, args.len())?;
+        if in_value_context && candidates.iter().all(MethodCandidate::is_void) {
+            return Err(
+                Diagnostic::semantic(span, "void expression cannot be used as a value").into(),
+            );
         }
-        if in_value_context && arity_matches.iter().all(MethodCandidate::is_void) {
-            return Err(Diagnostic::semantic(
-                span,
-                "void expression cannot be used as a value",
-            ));
-        }
-
         let mut arg_types = Vec::with_capacity(args.len());
         for &arg in args {
             arg_types.push(self.validate_expr_value(arg, span, exprs)?);
         }
+        let chosen = self.select_overload(candidates, callee, &arg_types)?;
+        Ok((chosen, arg_types))
+    }
 
-        match select_strict_overload(&arity_matches, |candidate| candidate.params(), &arg_types) {
-            Ok(&chosen) => Ok((chosen, arg_types)),
-            Err(OverloadError::NoneApplicable) => Err(Diagnostic::semantic(
+    /// Outside `select_candidate`, whose stack frame repeats for nested calls.
+    #[inline(never)]
+    fn accessible_candidates(
+        &self,
+        mut candidates: Vec<MethodCandidate<'c>>,
+        callee: Callee<'_>,
+        argument_count: usize,
+    ) -> SemaResult<Vec<MethodCandidate<'c>>> {
+        candidates.retain(|candidate| candidate.accepts(argument_count));
+        let mut denied = None;
+        candidates.retain(|candidate| {
+            let access = self.denied_access(candidate, callee.class);
+            denied = denied.or(access);
+            access.is_none()
+        });
+        if candidates.is_empty() {
+            let message = match denied {
+                Some((access, owner)) => format!("{callee} has {access} access in `{owner}`"),
+                None => format!("cannot find {callee} with {argument_count} argument(s)"),
+            };
+            return Err(Diagnostic::semantic(callee.name.span, message).into());
+        }
+        Ok(candidates)
+    }
+
+    /// Outside `select_candidate`, whose stack frame repeats for nested calls.
+    #[inline(never)]
+    fn select_overload(
+        &self,
+        mut candidates: Vec<MethodCandidate<'c>>,
+        callee: Callee<'_>,
+        arg_types: &[Type],
+    ) -> SemaResult<MethodCandidate<'c>> {
+        let unsupported = |reason: &str| {
+            Diagnostic::unsupported_semantic(
                 callee.name.span,
-                format!("no suitable overload found for {callee}"),
-            )),
+                format!("{reason} in a call of {callee} is unsupported"),
+            )
+        };
+        if candidates.iter().any(MethodCandidate::is_undecidable) {
+            return Err(unsupported("a generic or inaccessible type").into());
+        }
+        let classes = self.class.classes;
+        match select_strict_overload(classes, &candidates, arg_types)? {
+            Ok(chosen) => Ok(candidates.swap_remove(chosen)),
+            Err(OverloadError::NoneApplicable) => {
+                for candidate in &candidates {
+                    if candidate.is_loosely_applicable(classes, arg_types)? {
+                        return Err(unsupported("boxing or variable arity").into());
+                    }
+                }
+                Err(Diagnostic::semantic(
+                    callee.name.span,
+                    format!("no suitable overload found for {callee}"),
+                )
+                .into())
+            }
+            Err(OverloadError::SameParameters) => Err(unsupported("a repeated declaration").into()),
             Err(OverloadError::Ambiguous) => Err(Diagnostic::semantic(
                 callee.name.span,
                 format!("reference to {callee} is ambiguous"),
-            )),
+            )
+            .into()),
         }
     }
 
@@ -1157,25 +1366,40 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         span: Span,
         exprs: &ExprArena,
         in_value_context: bool,
-    ) -> CompileResult<ResolvedCall> {
+    ) -> SemaResult<ResolvedCall> {
         let class = match qualifier {
-            MethodQualifier::None => Some(self.class.this_class()),
-            MethodQualifier::ClassName(class)
-            | MethodQualifier::Expression(Type::Class(ClassType::Source(class))) => Some(class),
-            MethodQualifier::Expression(_) => None,
+            MethodQualifier::None => ClassType::Source(self.class.this_class()),
+            MethodQualifier::ClassName(class) | MethodQualifier::Expression(Type::Class(class)) => {
+                class
+            }
+            // The members of an array are those of `Object`, apart from its own.
+            MethodQualifier::Expression(_) => ClassType::Object,
         };
-        let candidates = self.method_candidates(class, &name.text);
+        let candidates = self.method_candidates(class, name, args.len())?;
         let callee = Callee {
             kind: "method",
-            class,
+            class: match class {
+                ClassType::Source(class) => Some(class),
+                _ => None,
+            },
             name,
         };
         let (chosen, arg_types) =
             self.select_candidate(candidates, callee, args, span, exprs, in_value_context)?;
 
-        let is_static =
-            matches!(chosen, MethodCandidate::Declared { header, .. } if header.is_static);
-        let receiver = match (qualifier, is_static) {
+        let library_result = match &chosen {
+            MethodCandidate::Library { method, .. } => {
+                let result = result_type(self.class.classes, method)?;
+                Some(result.ok_or_else(|| {
+                    Diagnostic::unsupported_semantic(
+                        name.span,
+                        format!("the result or declaration of {callee} is unsupported"),
+                    )
+                })?)
+            }
+            _ => None,
+        };
+        let receiver = match (qualifier, chosen.is_static()) {
             (MethodQualifier::None | MethodQualifier::ClassName(_), true) => CallReceiver::None,
             (MethodQualifier::Expression(_), true) => CallReceiver::DiscardedQualifier,
             (MethodQualifier::Expression(_), false) => CallReceiver::Qualifier,
@@ -1183,52 +1407,111 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 return Err(Diagnostic::semantic(
                     name.span,
                     format!("{callee} cannot be called before the constructor call returns"),
-                ));
+                )
+                .into());
             }
             (MethodQualifier::None, false) if self.has_this => CallReceiver::This,
             (MethodQualifier::None | MethodQualifier::ClassName(_), false) => {
                 return Err(Diagnostic::semantic(
                     name.span,
                     format!("non-static {callee} cannot be referenced from a static context"),
-                ));
+                )
+                .into());
             }
         };
-        match chosen {
-            MethodCandidate::Declared { owner, header } => Ok(ResolvedCall::declared(
-                self.class.classes,
+        let classes = self.class.classes;
+        let (owner, member, params, return_type) = match chosen {
+            MethodCandidate::Declared { owner, header } => {
+                return Ok(ResolvedCall::declared(
+                    classes, owner, receiver, header, &arg_types,
+                ));
+            }
+            MethodCandidate::Library {
                 owner,
-                receiver,
-                header,
-                &arg_types,
-            )),
+                method,
+                params,
+            } => {
+                if throws_checked(classes, method)? {
+                    return Err(unreported_exception(callee).into());
+                }
+                let result = library_result.expect("the result of a library method is known");
+                let params = params.expect("a chosen method has known parameters");
+                (owner, Cow::Owned(method.name.clone()), params, result)
+            }
             MethodCandidate::Inherited(method) => match method.call {
                 ObjectMethodCall::Supported { return_type } => {
-                    // `String` overrides every supported method.
-                    let owner = match qualifier {
-                        MethodQualifier::Expression(receiver) if receiver.is_string() => {
-                            ClassType::String
-                        }
-                        _ => ClassType::Object,
-                    };
-                    let invocation = ResolvedInvocation::new(
-                        self.class.classes,
-                        InvocationOwner::Class(owner),
-                        method.name,
-                        method.params.to_vec(),
-                        return_type,
-                    );
-                    Ok(ResolvedCall::new(receiver, invocation, &arg_types))
+                    let params = method.params.to_vec();
+                    let member = Cow::Borrowed(method.name);
+                    (ClassType::Object, member, params, return_type)
                 }
-                ObjectMethodCall::Unsupported => Err(Diagnostic::unsupported_semantic(
-                    name.span,
-                    format!("`java.lang.Object` {callee} is unsupported"),
-                )),
-                ObjectMethodCall::Throws => Err(Diagnostic::semantic(
-                    name.span,
-                    format!("unreported checked exception thrown by {callee}"),
-                )),
+                ObjectMethodCall::Unsupported => {
+                    return Err(Diagnostic::unsupported_semantic(
+                        name.span,
+                        format!("`java.lang.Object` {callee} is unsupported"),
+                    )
+                    .into());
+                }
+                ObjectMethodCall::Throws => return Err(unreported_exception(callee).into()),
             },
+        };
+        let invocation = ResolvedInvocation::new(classes, owner, member, params, return_type);
+        Ok(ResolvedCall::new(receiver, invocation, &arg_types))
+    }
+
+    /// Select a constructor of a library class.
+    /// Outside `validate_new_object`, whose stack frame repeats for nested creations.
+    #[inline(never)]
+    fn select_library_constructor(
+        &mut self,
+        class: ClassType,
+        name: &Name,
+        args: &[ExprId],
+        span: Span,
+        exprs: &ExprArena,
+    ) -> SemaResult<ResolvedCall> {
+        let classes = self.class.classes;
+        let id = match class {
+            ClassType::Library(id) => id,
+            _ => classes.library().require(JAVA_LANG_STRING)?,
+        };
+        let record = classes.library().record(id);
+        if is_abstract(record) {
+            return Err(Diagnostic::semantic(
+                name.span,
+                format!("`{}` is abstract and cannot be instantiated", name.text),
+            )
+            .into());
         }
+        let constructors = find_constructors(classes, id, args.len());
+        let candidates = self.library_candidates(class, constructors)?;
+        let callee = Callee {
+            kind: "constructor",
+            class: None,
+            name,
+        };
+        let (chosen, arg_types) =
+            self.select_candidate(candidates, callee, args, span, exprs, false)?;
+        let MethodCandidate::Library { method, params, .. } = chosen else {
+            unreachable!("the candidates are constructors of a library class")
+        };
+        if method.preview {
+            return Err(Diagnostic::unsupported_semantic(
+                name.span,
+                format!("the preview {callee} is unsupported"),
+            )
+            .into());
+        }
+        if throws_checked(classes, method)? {
+            return Err(unreported_exception(callee).into());
+        }
+        let params = params.expect("a chosen constructor has known parameters");
+        let invocation =
+            ResolvedInvocation::new(classes, class, CONSTRUCTOR_NAME, params, Type::Void);
+        Ok(ResolvedCall::new(
+            CallReceiver::NewObject,
+            invocation,
+            &arg_types,
+        ))
     }
 
     /// Validate the arguments and select a constructor of `class`. Return its
@@ -1241,22 +1524,19 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         receiver: CallReceiver,
         span: Span,
         exprs: &ExprArena,
-    ) -> CompileResult<(ConstructorId, ResolvedCall)> {
+    ) -> SemaResult<(ConstructorId, ResolvedCall)> {
         let headers = &self.class.members_of(class).constructor_headers;
-        let candidates = headers
-            .iter()
-            .map(|header| MethodCandidate::Declared {
-                owner: class,
-                header,
-            })
-            .collect();
+        let candidates = headers.iter().map(|header| MethodCandidate::Declared {
+            owner: class,
+            header,
+        });
         let callee = Callee {
             kind: "constructor",
             class: Some(class),
             name,
         };
         let (chosen, arg_types) =
-            self.select_candidate(candidates, callee, args, span, exprs, false)?;
+            self.select_candidate(candidates.collect(), callee, args, span, exprs, false)?;
         let index = headers
             .iter()
             .position(|header| header.params == chosen.params())
@@ -1277,7 +1557,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         new_object: &NewObjectExpr,
         span: Span,
         exprs: &ExprArena,
-    ) -> CompileResult<Type> {
+    ) -> SemaResult<Type> {
         let name = &new_object.class;
         let class_type = resolve_class(&name.text, name.span, self.class.classes)?;
         let (call, class_type) = match class_type {
@@ -1301,13 +1581,16 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 return Err(Diagnostic::semantic(
                     name.span,
                     "the constructor of `java.lang.Object` takes no arguments",
-                ));
+                )
+                .into());
             }
-            ClassType::String | ClassType::Serializable | ClassType::CloneableSerializable => {
-                return Err(Diagnostic::unsupported_semantic(
-                    name.span,
-                    format!("creating an object of class `{}` is unsupported", name.text),
-                ));
+            ClassType::String | ClassType::Library(_) => {
+                let args = &new_object.args;
+                let call = self.select_library_constructor(class_type, name, args, span, exprs)?;
+                (call, class_type)
+            }
+            ClassType::Serializable | ClassType::CloneableSerializable => {
+                unreachable!("no name denotes a conditional result type")
             }
         };
         let ty = Type::Class(class_type);
@@ -1323,7 +1606,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         span: Span,
         exprs: &ExprArena,
         in_value_context: bool,
-    ) -> CompileResult<Type> {
+    ) -> SemaResult<Type> {
         let (qualifier, method_name) = match &exprs[target] {
             ExprKind::Name(method_name) => {
                 let call = self.resolve_method_call(
@@ -1343,26 +1626,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if let Some(root) = select_chain_root(exprs, qualifier)
             && !self.is_variable_in_scope(&root.text)
         {
-            let Some(class) = self.class.classes.find(&root.text) else {
-                if root.text == "System"
-                    && let ExprKind::Select {
-                        qualifier: system,
-                        name: field,
-                    } = &exprs[qualifier]
-                    && matches!(exprs[*system], ExprKind::Name(_))
-                    && field.text == "out"
-                    && let Some(member) = print_member(&method_name.text)
-                {
-                    let call =
-                        self.resolve_print_call(member, args, span, exprs, in_value_context)?;
-                    return Ok(self.record_method_call(expr, call, exprs));
-                }
-                return Err(Diagnostic::unsupported_semantic(
-                    method_name.span,
-                    "only System.out.println/print(...) external calls are supported",
-                ));
-            };
-            if matches!(exprs[qualifier], ExprKind::Name(_)) {
+            let is_direct = matches!(exprs[qualifier], ExprKind::Name(_));
+            let class = self.resolve_qualifier_class(root, is_direct)?;
+            if is_direct {
                 let call = self.resolve_method_call(
                     MethodQualifier::ClassName(class),
                     method_name,
@@ -1380,12 +1646,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             self.record_expr_facts(expr, exprs, receiver, DirectAttribution::ArrayClone);
             return Ok(receiver);
         }
-        if receiver.is_string() && !is_object_method_of_string(&method_name.text) {
-            return Err(Diagnostic::unsupported_semantic(
-                method_name.span,
-                format!("`String` method `{}` is unsupported", method_name.text),
-            ));
-        }
         if !receiver.is_reference() {
             return Err(Diagnostic::semantic(
                 method_name.span,
@@ -1394,7 +1654,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     method_name.text,
                     receiver.source_name(self.class.classes)
                 ),
-            ));
+            )
+            .into());
         }
         let call = self.resolve_method_call(
             MethodQualifier::Expression(receiver),
@@ -1407,73 +1668,18 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok(self.record_method_call(expr, call, exprs))
     }
 
-    fn resolve_print_call(
-        &mut self,
-        member: &'static str,
-        args: &[ExprId],
-        span: Span,
-        exprs: &ExprArena,
-        in_value_context: bool,
-    ) -> CompileResult<ResolvedCall> {
-        if args.len() > 1 || (args.is_empty() && member == "print") {
-            return Err(Diagnostic::semantic(
-                span,
-                format!("no suitable overload found for System.out.{member}"),
-            ));
-        }
-        if in_value_context {
-            return Err(Diagnostic::semantic(
-                span,
-                "void expression cannot be used as a value",
-            ));
-        }
-        let &[argument] = args else {
-            return Ok(ResolvedCall::print_stream(
-                self.class.classes,
-                "println",
-                None,
-            ));
-        };
-
-        let arg_ty = self.validate_expr_value(argument, span, exprs)?;
-        let candidates = [
-            Type::Primitive(PrimitiveType::Boolean),
-            Type::Primitive(PrimitiveType::Char),
-            Type::Primitive(PrimitiveType::Int),
-            Type::Primitive(PrimitiveType::Long),
-            Type::Primitive(PrimitiveType::Float),
-            Type::Primitive(PrimitiveType::Double),
-            Type::array(PrimitiveType::Char, NonZeroU8::MIN),
-            Type::string(),
-            Type::object(),
-        ];
-        match select_strict_overload(&candidates, std::slice::from_ref, &[arg_ty]) {
-            Ok(&chosen) => Ok(ResolvedCall::print_stream(
-                self.class.classes,
-                member,
-                Some((arg_ty, chosen)),
-            )),
-            Err(OverloadError::NoneApplicable) => Err(Diagnostic::semantic(
-                span,
-                format!("no suitable overload found for System.out.{member}"),
-            )),
-            Err(OverloadError::Ambiguous) => Err(Diagnostic::semantic(
-                span,
-                format!("reference to `{member}` is ambiguous"),
-            )),
-        }
-    }
-
     fn validate_binary(
         &self,
         op: BinOp,
         left: Type,
         right: Type,
         span: Span,
-    ) -> CompileResult<(Type, DirectAttribution)> {
+    ) -> SemaResult<(Type, DirectAttribution)> {
         if op == BinOp::Add && (left.is_string() || right.is_string()) {
             return Ok((Type::string(), DirectAttribution::StringConcat));
         }
+        self.reject_wrapper(left, span)?;
+        self.reject_wrapper(right, span)?;
         if matches!(op, BinOp::And | BinOp::Or | BinOp::Xor)
             && left.is_boolean()
             && right.is_boolean()
@@ -1525,11 +1731,19 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         left: Type,
         right: Type,
         span: Span,
-    ) -> CompileResult<DirectAttribution> {
+    ) -> SemaResult<DirectAttribution> {
         if matches!(op, CmpOp::Eq | CmpOp::Ne) {
             if left.is_reference_or_null() && right.is_reference_or_null() {
-                if is_reference_comparable(left, right) {
-                    return Ok(DirectAttribution::RefCompare);
+                match reference_comparison(self.class.classes, left, right)? {
+                    Support::Valid => return Ok(DirectAttribution::RefCompare),
+                    Support::Unsupported => {
+                        return Err(Diagnostic::unsupported_semantic(
+                            span,
+                            "this comparison of library types is unsupported",
+                        )
+                        .into());
+                    }
+                    Support::Invalid => {}
                 }
                 return Err(Diagnostic::semantic(
                     span,
@@ -1538,8 +1752,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                         left.source_name(self.class.classes),
                         right.source_name(self.class.classes)
                     ),
-                ));
+                )
+                .into());
             }
+            self.reject_wrapper(left, span)?;
+            self.reject_wrapper(right, span)?;
             if left.is_boolean() && right.is_boolean() {
                 return Ok(DirectAttribution::Binary(BinaryExpressionFacts {
                     left: Conversion::new(PrimitiveType::Boolean, PrimitiveType::Boolean),
@@ -1548,9 +1765,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 }));
             }
             if !(is_numeric(left) && is_numeric(right)) {
-                return Err(Diagnostic::semantic(span, "invalid equality operands"));
+                return Err(Diagnostic::semantic(span, "invalid equality operands").into());
             }
         } else {
+            self.reject_wrapper(left, span)?;
+            self.reject_wrapper(right, span)?;
             self.require_numeric(left, span, "relational operator")?;
             self.require_numeric(right, span, "relational operator")?;
         }
@@ -1568,8 +1787,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         source: Type,
         expr: ExprId,
         span: Span,
-    ) -> CompileResult<ValueConversion> {
-        if is_assignment_convertible(target, source) {
+    ) -> SemaResult<ValueConversion> {
+        if is_strict_applicable(self.class.classes, source, target)? {
             return Ok(ValueConversion::from_convertible(source, target));
         }
         if is_implicit_constant_narrowing(
@@ -1582,6 +1801,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 target.primitive(),
             )));
         }
+        if could_box(self.class.classes, source, target) {
+            return Err(boxing_unsupported(span));
+        }
         Err(Diagnostic::semantic(
             span,
             format!(
@@ -1589,7 +1811,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 source.source_name(self.class.classes),
                 target.source_name(self.class.classes)
             ),
-        ))
+        )
+        .into())
     }
 
     pub(super) fn require_compound(
@@ -1598,7 +1821,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         target: Type,
         source: Type,
         span: Span,
-    ) -> CompileResult<CompoundAssignmentFacts> {
+    ) -> SemaResult<CompoundAssignmentFacts> {
+        self.reject_wrapper(source, span)?;
         let valid = if op.is_shift() {
             is_integral(target) && is_integral(source)
         } else if matches!(op, BinOp::And | BinOp::Or | BinOp::Xor) {
@@ -1627,65 +1851,63 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 promoted_type: promoted,
             })
         } else {
-            Err(Diagnostic::semantic(
-                span,
-                "invalid compound assignment operands",
-            ))
+            Err(Diagnostic::semantic(span, "invalid compound assignment operands").into())
         }
     }
 
-    fn require_numeric(&self, ty: Type, span: Span, context: &str) -> CompileResult<()> {
+    /// Refuse an operand that only unboxing could make a primitive value.
+    fn reject_wrapper(&self, ty: Type, span: Span) -> SemaResult<()> {
+        if is_wrapper(self.class.classes, ty) {
+            Err(boxing_unsupported(span))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn require_numeric(&self, ty: Type, span: Span, context: &str) -> SemaResult<()> {
+        self.reject_wrapper(ty, span)?;
         if is_numeric(ty) {
             Ok(())
         } else {
-            Err(Diagnostic::semantic(
-                span,
-                format!("{context} requires numeric operands"),
-            ))
+            Err(Diagnostic::semantic(span, format!("{context} requires numeric operands")).into())
         }
     }
 
-    fn require_integral(&self, ty: Type, span: Span, context: &str) -> CompileResult<()> {
+    fn require_integral(&self, ty: Type, span: Span, context: &str) -> SemaResult<()> {
+        self.reject_wrapper(ty, span)?;
         if is_integral(ty) {
             Ok(())
         } else {
-            Err(Diagnostic::semantic(
-                span,
-                format!("{context} requires integral operands"),
-            ))
+            Err(Diagnostic::semantic(span, format!("{context} requires integral operands")).into())
         }
     }
 
     /// Require a type that unary numeric promotion turns into `int`.
-    fn require_int_promotable(&self, ty: Type, span: Span, context: &str) -> CompileResult<()> {
+    fn require_int_promotable(&self, ty: Type, span: Span, context: &str) -> SemaResult<()> {
+        self.reject_wrapper(ty, span)?;
         if is_integral(ty) && unary_promote(ty.primitive()) == PrimitiveType::Int {
             Ok(())
         } else {
             Err(Diagnostic::semantic(
                 span,
                 format!("{context} must have type byte, short, char, or int"),
-            ))
+            )
+            .into())
         }
     }
 
-    pub(super) fn require_boolean(&self, ty: Type, span: Span, context: &str) -> CompileResult<()> {
+    pub(super) fn require_boolean(&self, ty: Type, span: Span, context: &str) -> SemaResult<()> {
+        self.reject_wrapper(ty, span)?;
         if ty.is_boolean() {
             Ok(())
         } else {
-            Err(Diagnostic::semantic(
-                span,
-                format!("{context} requires boolean operands"),
-            ))
+            Err(Diagnostic::semantic(span, format!("{context} requires boolean operands")).into())
         }
     }
 }
 
-/// Whether calls of this method on a `String` resolve among the methods of
-/// `Object`. Every other name is refused, because `String` may declare more.
-fn is_object_method_of_string(name: &str) -> bool {
-    OBJECT_METHODS
-        .iter()
-        .any(|method| method.name == name && !matches!(method.call, ObjectMethodCall::Unsupported))
+fn boxing_unsupported(span: Span) -> SemaError {
+    Diagnostic::unsupported_semantic(span, "boxing and unboxing are unsupported").into()
 }
 
 /// The invoked member as diagnostics name it.
@@ -1708,50 +1930,109 @@ impl fmt::Display for Callee<'_> {
 enum MethodQualifier {
     /// A simple method name.
     None,
-    /// The name of a source class.
-    ClassName(ClassId),
+    /// The name of a class.
+    ClassName(ClassType),
     /// An expression of this type.
     Expression(Type),
 }
 
 /// A method that overload resolution can select.
-#[derive(Clone, Copy)]
 enum MethodCandidate<'c> {
     Declared {
         owner: ClassId,
         header: &'c MethodHeader,
     },
+    /// A method of a class file, selected from the type `owner`.
+    Library {
+        owner: ClassType,
+        method: &'c MethodRecord,
+        /// Nothing if a parameter is generic or inaccessible.
+        params: Option<Vec<Type>>,
+    },
     Inherited(&'static ObjectMethod),
 }
 
-impl<'c> MethodCandidate<'c> {
-    fn params(&self) -> &'c [Type] {
+impl MethodCandidate<'_> {
+    /// The parameter types, or none if they are undecidable.
+    fn params(&self) -> &[Type] {
         match self {
             MethodCandidate::Declared { header, .. } => &header.params,
+            MethodCandidate::Library { params, .. } => params.as_deref().unwrap_or_default(),
             MethodCandidate::Inherited(method) => method.params,
         }
+    }
+
+    fn is_undecidable(&self) -> bool {
+        matches!(self, MethodCandidate::Library { params: None, .. })
+    }
+
+    fn is_variable_arity(&self) -> bool {
+        matches!(self, MethodCandidate::Library { method, .. } if method.is_variable_arity())
+    }
+
+    /// Whether a call can have this number of arguments. The candidates of the
+    /// library were found by it.
+    fn accepts(&self, argument_count: usize) -> bool {
+        matches!(self, MethodCandidate::Library { .. }) || self.params().len() == argument_count
     }
 
     fn is_void(&self) -> bool {
         match self {
             MethodCandidate::Declared { header, .. } => header.return_type.is_void(),
+            MethodCandidate::Library { method, .. } => method.signature.result.is_none(),
             MethodCandidate::Inherited(method) => method.is_void,
         }
+    }
+
+    fn is_static(&self) -> bool {
+        match self {
+            MethodCandidate::Declared { header, .. } => header.is_static,
+            MethodCandidate::Library { method, .. } => method.is_static(),
+            MethodCandidate::Inherited(_) => false,
+        }
+    }
+
+    /// Whether boxing or variable arity could make this candidate applicable (JLS 25
+    /// §15.12.2.3, §15.12.2.4).
+    fn is_loosely_applicable(
+        &self,
+        classes: &ClassTable<'_>,
+        args: &[Type],
+    ) -> Result<bool, LibraryError> {
+        let converts = |params: &mut dyn Iterator<Item = Type>| {
+            for (&arg, param) in args.iter().zip(params) {
+                if !could_box(classes, arg, param) && !is_strict_applicable(classes, arg, param)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        let params = self.params();
+        if params.len() == args.len() && converts(&mut params.iter().copied())? {
+            return Ok(true);
+        }
+        let Some((Type::Array(last), fixed)) =
+            params.split_last().filter(|_| self.is_variable_arity())
+        else {
+            return Ok(false);
+        };
+        let repeated = std::iter::repeat(last.component_type());
+        converts(&mut fixed.iter().copied().chain(repeated))
     }
 }
 
 /// An instance method of `java.lang.Object`.
-struct ObjectMethod {
-    name: &'static str,
-    params: &'static [Type],
-    is_void: bool,
+pub(in crate::sema) struct ObjectMethod {
+    pub(in crate::sema) name: &'static str,
+    pub(in crate::sema) params: &'static [Type],
+    pub(in crate::sema) is_void: bool,
     /// Whether the method is `protected`. Then a class can call it only through
     /// its own type.
-    is_protected: bool,
-    call: ObjectMethodCall,
+    pub(in crate::sema) is_protected: bool,
+    pub(in crate::sema) call: ObjectMethodCall,
 }
 
-enum ObjectMethodCall {
+pub(in crate::sema) enum ObjectMethodCall {
     Supported {
         return_type: Type,
     },
@@ -1803,7 +2084,7 @@ impl ObjectMethod {
     }
 }
 
-static OBJECT_METHODS: [ObjectMethod; 11] = [
+pub(in crate::sema) static OBJECT_METHODS: [ObjectMethod; 11] = [
     ObjectMethod::supported("toString", &[], Type::Class(ClassType::String)),
     ObjectMethod::supported(
         "equals",
@@ -1826,48 +2107,54 @@ static OBJECT_METHODS: [ObjectMethod; 11] = [
 
 enum OverloadError {
     NoneApplicable,
+    /// Two of the most specific candidates have the same parameter types.
+    SameParameters,
     Ambiguous,
 }
 
-fn select_strict_overload<'a, T>(
-    candidates: &'a [T],
-    params: impl Fn(&T) -> &[Type],
+/// The position of the most specific candidate that is applicable by strict
+/// invocation (JLS 25 §15.12.2.2, §15.12.2.5).
+fn select_strict_overload(
+    classes: &ClassTable<'_>,
+    candidates: &[MethodCandidate<'_>],
     args: &[Type],
-) -> Result<&'a T, OverloadError> {
-    let applicable: Vec<&'a T> = candidates
-        .iter()
-        .filter(|c| {
-            let p = params(c);
-            p.len() == args.len()
-                && p.iter()
-                    .zip(args)
-                    .all(|(&param, &arg)| is_strict_applicable(arg, param))
-        })
-        .collect();
+) -> Result<Result<usize, OverloadError>, LibraryError> {
+    let converts = |from: &[Type], to: &[Type]| {
+        for (&from, &to) in from.iter().zip(to) {
+            if !is_strict_applicable(classes, from, to)? {
+                return Ok::<_, LibraryError>(false);
+            }
+        }
+        Ok(from.len() == to.len())
+    };
+    let mut applicable = Vec::new();
+    for (position, candidate) in candidates.iter().enumerate() {
+        if converts(args, candidate.params())? {
+            applicable.push(position);
+        }
+    }
     if applicable.is_empty() {
-        return Err(OverloadError::NoneApplicable);
+        return Ok(Err(OverloadError::NoneApplicable));
     }
-    let mut most_specific = applicable.iter().copied().filter(|cand| {
-        let cp = params(cand);
-        applicable.iter().all(|other| {
-            cp.iter()
-                .zip(params(other))
-                .all(|(&c, &o)| is_strict_applicable(c, o))
-        })
-    });
-    match (most_specific.next(), most_specific.next()) {
-        (Some(chosen), None) => Ok(chosen),
-        _ => Err(OverloadError::Ambiguous),
+    let mut most_specific = None;
+    for &position in &applicable {
+        let mut is_most_specific = true;
+        for &other in &applicable {
+            is_most_specific &=
+                converts(candidates[position].params(), candidates[other].params())?;
+        }
+        if is_most_specific && most_specific.replace(position).is_some() {
+            return Ok(Err(OverloadError::SameParameters));
+        }
     }
+    Ok(most_specific.ok_or(OverloadError::Ambiguous))
 }
 
-/// The supported `java.io.PrintStream` method with this name.
-fn print_member(name: &str) -> Option<&'static str> {
-    match name {
-        "println" => Some("println"),
-        "print" => Some("print"),
-        _ => None,
-    }
+fn unreported_exception(callee: Callee<'_>) -> Diagnostic {
+    Diagnostic::semantic(
+        callee.name.span,
+        format!("unreported checked exception thrown by {callee}"),
+    )
 }
 
 /// Whether an expression is `this`, parenthesized or not.

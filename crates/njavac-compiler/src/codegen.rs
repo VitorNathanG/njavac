@@ -20,7 +20,7 @@ use std::fmt;
 
 use crate::ast::{ClassMember, Program};
 use crate::classfile::{
-    Attribute, ClassFile, ClassfileError, ConstantPool, ConstantValueEntry, Field,
+    Attribute, ClassFile, ClassfileError, ConstantPool, ConstantValueEntry, Field, InnerClass,
 };
 use crate::diagnostic::{CompileResult, Diagnostic, UnitDiagnostic};
 use crate::sema::{Analysis, CompileConstant, PrimitiveConstant};
@@ -111,24 +111,40 @@ pub fn plan(program: &Program, analysis: &Analysis) -> Result<Vec<ClassPlan>, Un
         "analysis belongs to a different expression arena"
     );
     let class_analyses = analysis.class_analyses();
+    let nested_classes = analysis.classes().library().nested_classes();
+    let nested_classes: Vec<_> = nested_classes
+        .into_iter()
+        .map(|it| InnerClass {
+            class: it.class.clone(),
+            outer: it.outer.clone(),
+            name: it.name.clone(),
+            flags: it.flags,
+        })
+        .collect();
     assert_eq!(program.classes.len(), class_analyses.len());
     program
         .classes
         .iter()
         .zip(class_analyses)
         .map(|(class, info)| {
-            plan_class(ClassSource {
-                program,
-                class,
-                analysis,
-                info,
-            })
+            plan_class(
+                ClassSource {
+                    program,
+                    class,
+                    analysis,
+                    info,
+                },
+                nested_classes.clone(),
+            )
             .map_err(|diagnostic| diagnostic.in_unit(class.unit))
         })
         .collect()
 }
 
-fn plan_class(source: ClassSource<'_>) -> CompileResult<ClassPlan> {
+fn plan_class(
+    source: ClassSource<'_>,
+    nested_classes: Vec<InnerClass>,
+) -> CompileResult<ClassPlan> {
     let ClassSource {
         class,
         analysis,
@@ -252,6 +268,7 @@ fn plan_class(source: ClassSource<'_>) -> CompileResult<ClassPlan> {
             .attributes
             .push(Attribute::BootstrapMethods(bootstrap_methods));
     }
+    class_file.nested_classes = nested_classes;
     Ok(ClassPlan {
         unit: class.unit,
         name: class.name.clone(),
@@ -573,7 +590,8 @@ mod tests {
     fn plan_class(source: &str) -> ClassPlan {
         let tokens = crate::lexer::lex(source).unwrap();
         let program = crate::parser::parse(vec![tokens]).unwrap();
-        let analysis = crate::sema::analyze(&program, &["X.java"]).unwrap();
+        let analysis =
+            crate::sema::analyze(&program, &["X.java"], crate::test_library::standard()).unwrap();
         single_plan(&program, &analysis)
     }
 
@@ -1272,7 +1290,12 @@ mod tests {
         let source = "public class Overflow { public static void main(String[] args) {} }";
         let tokens = crate::lexer::lex(source).unwrap();
         let program = crate::parser::parse(vec![tokens]).unwrap();
-        let analysis = crate::sema::analyze(&program, &["Overflow.java"]).unwrap();
+        let analysis = crate::sema::analyze(
+            &program,
+            &["Overflow.java"],
+            crate::test_library::standard(),
+        )
+        .unwrap();
         let mut class_plan = single_plan(&program, &analysis);
         let mut val = 0i32;
         while class_plan.constant_pool.count() < u16::MAX {
@@ -1532,7 +1555,12 @@ mod tests {
             array_inits: crate::ast::ArrayInitArena::default(),
         };
 
-        let analysis = crate::sema::analyze(&program, &["OutOfOrder.java"]).unwrap();
+        let analysis = crate::sema::analyze(
+            &program,
+            &["OutOfOrder.java"],
+            crate::test_library::standard(),
+        )
+        .unwrap();
         assert_eq!(
             analysis.expr_type(init_expr),
             Type::Primitive(PrimitiveType::Int)
@@ -1719,7 +1747,7 @@ mod tests {
     }
 
     #[test]
-    fn print_stream_descriptors_and_string_constant_value_emission() {
+    fn string_constants_are_emitted_as_constant_values() {
         use crate::classfile::ConstantValueEntry;
         use crate::java_string::JavaString;
 
@@ -1734,64 +1762,12 @@ public class X {
     static final String NC_COND_NULL = true ? \"a\" : null;
     static final String NC_PAREN_ABRUPT = true ? \"ok\" : (1 / 0 == 0 ? \"a\" : \"b\");
     static final String NC_SELF_CYCLE = true ? \"ok\" : X.NC_SELF_CYCLE;
-    static String getStr() { return \"g\"; }
-    public static void main(String[] args) {
-        String s = \"s\";
-        Object o = s;
-        boolean c = args == null;
-        System.out.println(\"a\");
-        System.out.print(\"a\");
-        System.out.println(s);
-        System.out.print(s);
-        System.out.println(getStr());
-        System.out.print(c ? \"a\" : null);
-        System.out.print(c ? null : \"a\");
-        System.out.println(o);
-        System.out.println(c ? o : \"a\");
-        System.out.println(args);
-        System.out.print(o);
-        System.out.print(args);
-        System.out.println();
-    }
 }
 ";
         let tokens = crate::lexer::lex(src).unwrap();
         let program = crate::parser::parse(vec![tokens]).unwrap();
-        let analysis = crate::sema::analyze(&program, &["X.java"]).unwrap();
-
-        // Check resolved PrintStream descriptors for every call in main in exact order.
-        let mut descriptors = Vec::new();
-        for member in &program.classes[0].members {
-            if let crate::ast::ClassMember::Method(m) = member
-                && m.name.text == "main"
-                && let crate::ast::MethodBody::Block { stmts, .. } = &m.body
-            {
-                for stmt in stmts {
-                    if let crate::ast::StmtKind::Expr(expr) = stmt.kind {
-                        let inv = analysis.call(expr).invocation();
-                        descriptors.push((inv.member().to_owned(), inv.descriptor().to_owned()));
-                    }
-                }
-            }
-        }
-        assert_eq!(
-            descriptors,
-            vec![
-                ("println".into(), "(Ljava/lang/String;)V".into()),
-                ("print".into(), "(Ljava/lang/String;)V".into()),
-                ("println".into(), "(Ljava/lang/String;)V".into()),
-                ("print".into(), "(Ljava/lang/String;)V".into()),
-                ("println".into(), "(Ljava/lang/String;)V".into()),
-                ("print".into(), "(Ljava/lang/String;)V".into()),
-                ("print".into(), "(Ljava/lang/String;)V".into()),
-                ("println".into(), "(Ljava/lang/Object;)V".into()),
-                ("println".into(), "(Ljava/lang/Object;)V".into()),
-                ("println".into(), "(Ljava/lang/Object;)V".into()),
-                ("print".into(), "(Ljava/lang/Object;)V".into()),
-                ("print".into(), "(Ljava/lang/Object;)V".into()),
-                ("println".into(), "()V".into()),
-            ]
-        );
+        let analysis =
+            crate::sema::analyze(&program, &["X.java"], crate::test_library::standard()).unwrap();
 
         let class_plan = single_plan(&program, &analysis);
         let const_value = |name: &str| {
@@ -1834,7 +1810,8 @@ public class X {
         let no_clinit_src = "public class NoClinit { static final String K = \"hi\"; static String s; static Object o; }";
         let t2 = crate::lexer::lex(no_clinit_src).unwrap();
         let u2 = crate::parser::parse(vec![t2]).unwrap();
-        let a2 = crate::sema::analyze(&u2, &["NoClinit.java"]).unwrap();
+        let a2 =
+            crate::sema::analyze(&u2, &["NoClinit.java"], crate::test_library::standard()).unwrap();
         let p2 = single_plan(&u2, &a2);
         assert!(p2.class_file.methods.iter().all(|m| m.name != "<clinit>"));
     }

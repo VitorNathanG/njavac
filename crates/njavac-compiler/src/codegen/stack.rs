@@ -1,5 +1,7 @@
+use std::cmp::Ordering;
+
 use crate::ast::{ArrayElement, ArrayType, ClassTable, ClassType, PrimitiveType, Type};
-use crate::sema::InvocationOwner;
+use crate::library::{CLONEABLE, SERIALIZABLE};
 
 use super::instruction::InstructionAnchor;
 
@@ -40,7 +42,7 @@ impl StackArrayType {
         self.0.dims()
     }
 
-    pub(super) fn internal_name(self, classes: &ClassTable) -> String {
+    pub(super) fn internal_name(self, classes: &ClassTable<'_>) -> String {
         self.0.internal_name(classes)
     }
 
@@ -53,14 +55,59 @@ impl StackArrayType {
         self.0.component_type().as_primitive()
     }
 
-    /// JVMS 25 §4.10.1.2 covariance. Every array is an `Object`, and `Object` is
-    /// the only element class that has subclasses.
-    fn is_assignable_to(self, expected: Self) -> bool {
-        self == expected
-            || (expected.0.element() == ArrayElement::Class(ClassType::Object)
-                && (self.dims() > expected.dims()
-                    || (self.dims() == expected.dims()
-                        && matches!(self.0.element(), ArrayElement::Class(_)))))
+    /// JVMS 25 §4.10.1.2 covariance.
+    fn is_assignable_to(self, expected: Self, classes: &ClassTable<'_>) -> bool {
+        if self == expected {
+            return true;
+        }
+        let ArrayElement::Class(expected_class) = expected.0.element() else {
+            return false;
+        };
+        match (self.dims().cmp(&expected.dims()), self.0.element()) {
+            (Ordering::Equal, ArrayElement::Class(class)) => {
+                is_class_assignable(class, expected_class, classes)
+            }
+            (Ordering::Greater, _) => is_array_supertype(expected_class, classes),
+            (Ordering::Less | Ordering::Equal, _) => false,
+        }
+    }
+}
+
+/// Whether the verifier widens `class` to `expected` (JVMS 25 §4.10.1.2). It lets any
+/// class or interface widen to any interface.
+fn is_class_assignable(class: ClassType, expected: ClassType, classes: &ClassTable<'_>) -> bool {
+    if class == expected || expected == ClassType::Object {
+        return true;
+    }
+    let ClassType::Library(expected) = expected else {
+        return false;
+    };
+    let library = classes.library();
+    if library.record(expected).is_interface() {
+        return true;
+    }
+    let mut superclass = match class {
+        ClassType::Library(class) => library.superclass(class),
+        _ => None,
+    };
+    while let Some(class) = superclass {
+        if class == expected {
+            return true;
+        }
+        superclass = library.superclass(class);
+    }
+    false
+}
+
+/// Whether the verifier widens every array to `class`.
+fn is_array_supertype(class: ClassType, classes: &ClassTable<'_>) -> bool {
+    match class {
+        ClassType::Object => true,
+        ClassType::Library(class) => matches!(
+            classes.library().record(class).name.as_str(),
+            CLONEABLE | SERIALIZABLE
+        ),
+        _ => false,
     }
 }
 
@@ -71,8 +118,6 @@ pub(super) enum StackValue {
     Primitive(StackTy),
     /// A class type after erasure.
     Class(ClassType),
-    /// `java.io.PrintStream`, which is not a type of the language subset.
-    PrintStream,
     Array(StackArrayType),
     Null,
     /// `this` in a constructor before the constructor it calls returns.
@@ -83,15 +128,6 @@ pub(super) enum StackValue {
         site: InstructionAnchor,
         class: ClassType,
     },
-}
-
-impl From<InvocationOwner> for StackValue {
-    fn from(owner: InvocationOwner) -> Self {
-        match owner {
-            InvocationOwner::Class(class) => StackValue::Class(class.erased()),
-            InvocationOwner::PrintStream => StackValue::PrintStream,
-        }
-    }
 }
 
 impl StackValue {
@@ -110,7 +146,6 @@ impl StackValue {
             StackValue::Primitive(StackTy::Long | StackTy::Double) => 2,
             StackValue::Primitive(StackTy::Int | StackTy::Float)
             | StackValue::Class(_)
-            | StackValue::PrintStream
             | StackValue::Array(_)
             | StackValue::Null
             | StackValue::UninitializedThis
@@ -120,10 +155,7 @@ impl StackValue {
 
     /// Whether this is an initialized class or array reference with a known type.
     pub(super) fn is_typed_reference(&self) -> bool {
-        matches!(
-            self,
-            StackValue::Class(_) | StackValue::PrintStream | StackValue::Array(_)
-        )
+        matches!(self, StackValue::Class(_) | StackValue::Array(_))
     }
 
     /// Whether this is neither an uninitialized `this` nor an object whose
@@ -140,15 +172,19 @@ impl StackValue {
         self.is_initialized() && *self != StackValue::Null
     }
 
-    /// JVMS operand-stack assignability over the closed type universe: exact
-    /// equality, `Null` to any reference, any reference to `java/lang/Object`,
-    /// and array covariance. An uninitialized value matches only itself.
-    pub(super) fn is_assignable_to(&self, expected: &StackValue) -> bool {
-        match (self, expected) {
+    /// JVMS operand-stack assignability: exact equality, `Null` to any reference, and
+    /// reference widening. An uninitialized value matches only itself.
+    pub(super) fn is_assignable_to(&self, expected: &StackValue, classes: &ClassTable<'_>) -> bool {
+        match (*self, *expected) {
             (StackValue::Null, _) => expected.is_typed_reference() || *expected == StackValue::Null,
-            (_, StackValue::Class(ClassType::Object)) => self.is_typed_reference(),
+            (StackValue::Class(class), StackValue::Class(expected)) => {
+                is_class_assignable(class, expected, classes)
+            }
+            (StackValue::Array(_), StackValue::Class(expected)) => {
+                is_array_supertype(expected, classes)
+            }
             (StackValue::Array(actual), StackValue::Array(expected)) => {
-                actual.is_assignable_to(*expected)
+                actual.is_assignable_to(expected, classes)
             }
             _ => self == expected,
         }
@@ -252,15 +288,17 @@ mod tests {
             (&sources, &objects, true),
             (&sources, &strings, false),
             (&objects, &sources, false),
-            (&StackValue::PrintStream, &object, true),
-            (&StackValue::PrintStream, &string, false),
             (&created(1), &created(1), true),
             (&created(1), &created(2), false),
             (&created(1), &source, false),
             (&created(1), &object, false),
             (&StackValue::Null, &created(1), false),
         ] {
-            assert_eq!(from.is_assignable_to(to), expected, "{from:?} to {to:?}");
+            assert_eq!(
+                from.is_assignable_to(to, &classes),
+                expected,
+                "{from:?} to {to:?}"
+            );
         }
     }
 }

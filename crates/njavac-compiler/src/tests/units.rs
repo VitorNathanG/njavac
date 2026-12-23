@@ -2,7 +2,8 @@ use super::{DecodedFullClass, decode_full_class};
 use crate::diagnostic::DiagnosticCode::{
     self, CodegenError, LexicalError, ParseError, SemanticError, UnsupportedSemantic,
 };
-use crate::diagnostic::UnitDiagnostic;
+use crate::diagnostic::{CompileError, UnitDiagnostic};
+use crate::test_library::standard;
 use crate::{CompiledUnit, SourceUnit, compile_units};
 
 fn compile(files: &[(&str, &str)]) -> Result<Vec<CompiledUnit>, UnitDiagnostic> {
@@ -13,7 +14,10 @@ fn compile(files: &[(&str, &str)]) -> Result<Vec<CompiledUnit>, UnitDiagnostic> 
             source_file,
         })
         .collect();
-    compile_units(&units)
+    compile_units(&units, standard()).map_err(|error| match error {
+        CompileError::Source(error) => error,
+        CompileError::Library(error) => panic!("the library failed: {error}"),
+    })
 }
 
 /// Check that the files `F0.java`, `F1.java`, and so on are refused at the `¦` in

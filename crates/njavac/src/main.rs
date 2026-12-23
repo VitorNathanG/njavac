@@ -2,40 +2,48 @@
 
 //! njavac CLI — compile Java sources to `.class` files, javac-style.
 //!
-//!   njavac [-d <dir>] <file.java> [<file.java> ...]
+//!   njavac [--system <jdk>] [-d <dir>] <file.java> [<file.java> ...]
 //!
 //! One invocation compiles its source files together, each once even if it is
 //! given several times. Every class gets its own file under `-d <dir>` or beside
 //! its source. If a source cannot be read or compiled, no class file is written.
+//! Classes of the JDK are read from `--system <jdk>`, else from `JAVA_HOME`.
 //! Any failure makes the process exit non-zero.
 
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use njavac::SourceUnit;
+use njavac::{Library, SourceUnit};
+
+const USAGE: &str = "usage: njavac [--system <jdk>] [-d <dir>] <file.java> [<file.java> ...]";
 
 fn main() -> ExitCode {
     let mut out_dir: Option<PathBuf> = None;
-    let mut inputs: Vec<String> = Vec::new();
+    let mut system: Option<OsString> = None;
+    let mut inputs: Vec<OsString> = Vec::new();
 
-    let mut args = std::env::args().skip(1);
-    while let Some(a) = args.next() {
-        match a.as_str() {
-            "-d" => {
-                out_dir = Some(PathBuf::from(
-                    args.next().unwrap_or_else(|| usage("-d needs a directory")),
-                ))
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("-d") => {
+                let value = args.next().unwrap_or_else(|| usage("-d needs a directory"));
+                out_dir = Some(PathBuf::from(value));
             }
-            "-h" | "--help" => {
-                println!("usage: njavac [-d <dir>] <file.java> [<file.java> ...]");
+            Some("--system") => {
+                let value = args.next().filter(|value| !value.is_empty());
+                system = Some(value.unwrap_or_else(|| usage("--system needs a directory")));
+            }
+            Some("-h" | "--help") => {
+                println!("{USAGE}");
                 return ExitCode::SUCCESS;
             }
-            flag if flag.starts_with('-') && flag.len() > 1 => {
-                usage(&format!("unknown option: {flag}"))
+            _ if arg.as_encoded_bytes().starts_with(b"-") => {
+                usage(&format!("unknown option: {}", arg.display()))
             }
-            _ => inputs.push(a),
+            _ => inputs.push(arg),
         }
     }
 
@@ -49,8 +57,13 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let result = read_inputs(&inputs)
-        .and_then(|inputs| build(&inputs, out_dir.as_deref()).map_err(|message| vec![message]));
+    let library = njavac::library_of(
+        system.or_else(|| std::env::var_os("JAVA_HOME")),
+        "no JDK is given: use --system or set JAVA_HOME",
+    );
+    let result = read_inputs(&inputs).and_then(|inputs| {
+        build(&inputs, out_dir.as_deref(), &library).map_err(|message| vec![message])
+    });
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(messages) => {
@@ -62,8 +75,8 @@ fn main() -> ExitCode {
     }
 }
 
-fn build(inputs: &[Input<'_>], out_dir: Option<&Path>) -> Result<(), String> {
-    let files = compile(inputs, out_dir)?;
+fn build(inputs: &[Input<'_>], out_dir: Option<&Path>, library: &Library) -> Result<(), String> {
+    let files = compile(inputs, out_dir, library)?;
     remove_old_files(&files)?;
     write_files(&files)
 }
@@ -75,7 +88,7 @@ struct Input<'a> {
 }
 
 /// Read every input once, or give a message for each one that cannot be read.
-fn read_inputs(paths: &[String]) -> Result<Vec<Input<'_>>, Vec<String>> {
+fn read_inputs(paths: &[OsString]) -> Result<Vec<Input<'_>>, Vec<String>> {
     let mut seen = BTreeSet::new();
     let mut inputs = Vec::with_capacity(paths.len());
     let mut errors = Vec::new();
@@ -83,9 +96,13 @@ fn read_inputs(paths: &[String]) -> Result<Vec<Input<'_>>, Vec<String>> {
         if identity(Path::new(path)).is_some_and(|identity| !seen.insert(identity)) {
             continue;
         }
-        match std::fs::read_to_string(path) {
-            Ok(source) => inputs.push(Input { path, source }),
-            Err(e) => errors.push(format!("{path}: {e}")),
+        let source = match path.to_str() {
+            Some(path) => std::fs::read_to_string(path).map(|source| Input { path, source }),
+            None => Err(std::io::Error::other("the path is not UTF-8")),
+        };
+        match source {
+            Ok(input) => inputs.push(input),
+            Err(e) => errors.push(format!("{}: {e}", path.display())),
         }
     }
     if errors.is_empty() {
@@ -107,10 +124,12 @@ fn identity(input: &Path) -> Option<PathBuf> {
 
 /// Compile the inputs together. Return the class files with their paths, under
 /// `out_dir` or beside the source of each. The error is an ordinary compile
-/// diagnostic; internal invariant failures remain Rust panics.
+/// diagnostic or a failure of the library; internal invariant failures remain Rust
+/// panics.
 fn compile(
     inputs: &[Input<'_>],
     out_dir: Option<&Path>,
+    library: &Library,
 ) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
     let units: Vec<_> = inputs
         .iter()
@@ -119,10 +138,7 @@ fn compile(
             source_file: input.path,
         })
         .collect();
-    let compiled = njavac::compile_units(&units).map_err(|error| {
-        let input = &inputs[error.unit];
-        error.diagnostic.render(input.path, &input.source)
-    })?;
+    let compiled = njavac::compile_units(&units, library).map_err(|error| error.render(&units))?;
     let mut files = Vec::new();
     for (input, unit) in inputs.iter().zip(compiled) {
         // The parent of a bare filename is empty, which is the current directory.
@@ -168,7 +184,7 @@ fn write_files(files: &[(PathBuf, Vec<u8>)]) -> Result<(), String> {
 
 fn usage(msg: &str) -> ! {
     eprintln!("njavac: {msg}");
-    eprintln!("usage: njavac [-d <dir>] <file.java> [<file.java> ...]");
+    eprintln!("{USAGE}");
     std::process::exit(2);
 }
 

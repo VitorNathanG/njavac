@@ -13,13 +13,17 @@ pub mod diagnostic;
 mod fxhash;
 pub mod java_string;
 pub mod lexer;
+pub mod library;
 pub mod parser;
 pub mod sema;
 pub mod span;
+#[cfg(test)]
+mod test_library;
 
 use codegen::ClassPlan;
 pub use codegen::CompiledClass;
-use diagnostic::{CompileResult, UnitDiagnostic};
+use diagnostic::CompileError;
+use library::Library;
 
 /// Compiler-owned stages exposed only through this unpublished workspace crate.
 /// Caller-owned work after `compile_observed` returns is deliberately excluded.
@@ -63,6 +67,20 @@ pub struct SourceUnit<'a> {
     pub source_file: &'a str,
 }
 
+impl CompileError {
+    /// The message for a user, with the source line of an error in `units`, which are
+    /// the units that were compiled.
+    pub fn render(&self, units: &[SourceUnit<'_>]) -> String {
+        match self {
+            Self::Source(error) => {
+                let unit = &units[error.unit];
+                error.diagnostic.render(unit.source_file, unit.source)
+            }
+            Self::Library(error) => error.to_string(),
+        }
+    }
+}
+
 /// The result for one source unit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompiledUnit {
@@ -72,27 +90,35 @@ pub struct CompiledUnit {
 
 /// Compile one source file to its classes, at least one, in textual order.
 /// `source_file` is the name described in [`SourceUnit`].
-pub fn compile(source: &str, source_file: &str) -> CompileResult<Vec<CompiledClass>> {
-    let mut units = compile_units(&[SourceUnit {
+pub fn compile(
+    source: &str,
+    source_file: &str,
+    library: &Library,
+) -> Result<Vec<CompiledClass>, CompileError> {
+    let unit = SourceUnit {
         source,
         source_file,
-    }])
-    .map_err(|error| error.diagnostic)?;
+    };
+    let mut units = compile_units(&[unit], library)?;
     Ok(units.pop().expect("one unit was compiled").classes)
 }
 
 /// Compile source units together, so that their classes can use each other in any
 /// order. The result has one entry per unit, in the order given.
-pub fn compile_units(units: &[SourceUnit<'_>]) -> Result<Vec<CompiledUnit>, UnitDiagnostic> {
-    compile_observed(units, &mut NoopObserver)
+pub fn compile_units(
+    units: &[SourceUnit<'_>],
+    library: &Library,
+) -> Result<Vec<CompiledUnit>, CompileError> {
+    compile_observed(units, library, &mut NoopObserver)
 }
 
 /// Compile through the production pipeline while notifying repository tooling
 /// at exact compiler-owned stage boundaries.
 pub fn compile_observed<O: CompileObserver>(
     units: &[SourceUnit<'_>],
+    library: &Library,
     observer: &mut O,
-) -> Result<Vec<CompiledUnit>, UnitDiagnostic> {
+) -> Result<Vec<CompiledUnit>, CompileError> {
     observer.phase_started(CompilePhase::Lex);
     let tokens: Result<_, _> = units
         .iter()
@@ -112,7 +138,7 @@ pub fn compile_observed<O: CompileObserver>(
     observer.phase_started(CompilePhase::Sema);
     let analysis = {
         let source_files: Vec<_> = units.iter().map(|unit| unit.source_file).collect();
-        sema::analyze(&program, &source_files)
+        sema::analyze(&program, &source_files, library)
     };
     observer.phase_finished(CompilePhase::Sema);
     let analysis = analysis?;
@@ -135,7 +161,7 @@ pub fn compile_observed<O: CompileObserver>(
 }
 
 /// Serialize the planned classes and group them by source unit.
-fn emit(plans: Vec<ClassPlan>, unit_count: usize) -> Result<Vec<CompiledUnit>, UnitDiagnostic> {
+fn emit(plans: Vec<ClassPlan>, unit_count: usize) -> Result<Vec<CompiledUnit>, CompileError> {
     let mut compiled: Vec<_> = (0..unit_count)
         .map(|_| CompiledUnit {
             classes: Vec::new(),
@@ -152,6 +178,8 @@ fn emit(plans: Vec<ClassPlan>, unit_count: usize) -> Result<Vec<CompiledUnit>, U
 mod tests {
     mod arrays;
     mod classes;
+    mod library_reader;
+    mod library_rules;
     mod lines;
     mod objects;
     mod units;
@@ -160,10 +188,12 @@ mod tests {
     use crate::classfile::{self, DecodedFrame, decode_stack_map};
     use crate::codegen::{DecodedInsn, decode_instructions_with_pc};
     use crate::diagnostic::{CompileResult, Diagnostic, DiagnosticCode, ErrorKind};
+    use crate::test_library::{source_error, standard};
 
     /// Compile source text that declares one class.
     fn compile(source: &str, source_file: &str) -> CompileResult<Vec<u8>> {
-        let classes: [CompiledClass; 1] = super::compile(source, source_file)?
+        let classes: [CompiledClass; 1] = super::compile(source, source_file, standard())
+            .map_err(source_error)?
             .try_into()
             .expect("source declares one class");
         let [class] = classes;
@@ -189,9 +219,10 @@ mod tests {
             source,
             source_file,
         };
-        let err = compile_observed(&[unit], &mut recorder)
-            .expect_err("expected observed compilation failure")
-            .diagnostic;
+        let err = source_error(
+            compile_observed(&[unit], standard(), &mut recorder)
+                .expect_err("expected observed compilation failure"),
+        );
         assert_eq!(
             recorder.0.len() % 2,
             0,
@@ -239,6 +270,7 @@ mod tests {
                     source,
                     source_file: "X.java"
                 }],
+                standard(),
                 &mut recorder
             )
             .is_ok()
@@ -3138,27 +3170,7 @@ public class MethodOps {
             ),
             (
                 "Negative.java",
-                "public class Negative { public static void main(String[] System) { System.out.println(1); } }",
-            ),
-            (
-                "Negative.java",
                 "public class Negative { static int System = 1; public static void main(String[] args) { System.out.println(1); } }",
-            ),
-            (
-                "Negative.java",
-                "public class Negative { public static void main(String[] args) { int System = 1; System.out.println(); } }",
-            ),
-            (
-                "Negative.java",
-                "public class Negative { public static void main(String[] args) { int System = 1; System.out.println(args); } }",
-            ),
-            (
-                "System.java",
-                "public class System { public static void main(String[] args) { System.out.println(1); } }",
-            ),
-            (
-                "System.java",
-                "public class System { static void f() { System.out.print(1); } }",
             ),
         ] {
             let err = compile(src, file).expect_err(src);
@@ -3178,7 +3190,6 @@ public class MethodOps {
             "public class Negative { static int Negative = 0; static int x = 1; static void m() { int y = Negative.x; } }",
             "public class Negative { static int Negative = 0; static void g() {} static void m() { Negative.g(); } }",
             "public class Negative { static void g() {} static void m() { int Negative = 0; Negative.g(); } }",
-            "public class Negative { public static void main(String[] args) { int System = 1; System.out.print(1); } }",
             "public class Negative { static int x = 1; static void m() { int y = Negative.x.y; } }",
             "public class Negative { static int x = 1; static void m() { Negative.x.y(); } }",
             "public class Negative { public static void main(String[] args) { args.helper(args.length); } }",
@@ -3203,8 +3214,6 @@ public class MethodOps {
             "public class Negative { public static void main(String[] args) { do {} while (main(args)); } }",
             "public class Negative { public static void main(String[] args) { int x = (int) main(args); } }",
             "public class Negative { public static void main(String[] args) { boolean c = true; int x = c ? 1 : main(args); } }",
-            "public class Negative { public static void main(String[] args) { int x = System.out.println(); } }",
-            "public class Negative { public static void main(String[] args) { int x = System.out.println(args); } }",
             "public class Negative { public static void main(String[] args) { int x = System.out.println(args.length); } }",
             "public class Negative { static void helper() {} public static void main(String[] args) { helper(args.length); } }",
             "public class Negative { static void voidHelper(int x) {} public static void main(String[] args) { int x = voidHelper(args.length); } }",
@@ -3221,16 +3230,6 @@ public class MethodOps {
             "public class Negative { static final int K = 1; static void m(int K) { byte b = K; } }",
         ] {
             assert_code(src, DiagnosticCode::SemanticError);
-        }
-
-        // Valid unsupported reference / external boundaries -> NJS1001.
-        for body in [
-            "OtherClass.x = 1;",
-            "System.other = 1;",
-            "pkg.OtherClass.x = 1;",
-            "OtherClass.a.b = 1;",
-        ] {
-            assert_code(&wrap_main(body), DiagnosticCode::UnsupportedSemantic);
         }
 
         // Positive controls for unshadowed enclosing class, overloaded main(1), and Foo.K under param K.
@@ -3689,11 +3688,6 @@ public class MethodOps {
             ("Negative.java", wrap_main("String s = args;")),
             ("Negative.java", wrap_main("int x = null;")),
             ("Negative.java", wrap_main("String s = 1;")),
-            ("Negative.java", wrap_main("Object o = 1;")),
-            (
-                "Negative.java",
-                "public class Negative { static void f(Object o) {} static void m() { f(1); } }".to_string(),
-            ),
             ("Negative.java", wrap_main("boolean b = 1 == null;")),
             ("Negative.java", wrap_main("boolean b = \"a\" < \"b\";")),
             ("Negative.java", wrap_main("boolean b = null <= null;")),
@@ -3721,13 +3715,14 @@ public class MethodOps {
                 "public class Object { static Object clone() { return null; } }".to_string(),
             ),
             ("Negative.java", wrap_main("System.out.print();")),
+            ("Negative.java", wrap_main("System.out.out.println(7);")),
             ("Negative.java", wrap_main("String s = \"a\"; int x = s.x;")),
             ("Negative.java", wrap_main("Object o = \"a\"; int x = o.x;")),
             (
                 "Negative.java",
                 "public class Negative { static String s = \"a\"; static void m() { int x = Negative.s.x; } }".to_string(),
             ),
-            ("Negative.java", wrap_main("String s = \"a\"; Object c = s.CASE_INSENSITIVE_ORDER;")),
+            ("Negative.java", wrap_main("String s = \"a\"; s.CASE_INSENSITIVE_ORDER = null;")),
             ("Negative.java", wrap_main("String s = \"a\"; s.x = \"b\";")),
             ("Negative.java", wrap_main("Object o = \"a\"; o.x = 1;")),
             (
@@ -3858,7 +3853,10 @@ public class MethodOps {
 
         // NJS1001: self-class shadowing, deferred ternary/calls/switch.
         for (file, src) in [
-            ("Object.java", "public class Object { static Object o; }".to_string()),
+            (
+                "Object.java",
+                "public class Object { static Object o; }".to_string(),
+            ),
             (
                 "Object.java",
                 "public class Object { static void m() { Object o = null; } }".to_string(),
@@ -3875,8 +3873,10 @@ public class MethodOps {
                 "String.java",
                 "public class String { static void m() { new String(); } }".to_string(),
             ),
-            ("Negative.java", wrap_main("System.in.out.println(7);")),
-            ("String.java", "public class String { static String s; }".to_string()),
+            (
+                "String.java",
+                "public class String { static String s; }".to_string(),
+            ),
             (
                 "String.java",
                 "public class String { static void m() { String s = null; } }".to_string(),
@@ -3885,27 +3885,25 @@ public class MethodOps {
                 "String.java",
                 "public class String { static String m() { return null; } }".to_string(),
             ),
-            ("Negative.java", wrap_main("boolean c = true; Object o = c ? 1 : \"a\";")),
-            ("Negative.java", wrap_main("boolean c = true; Object o = c ? 1 : null;")),
-            ("Negative.java", wrap_main("Object o = \"a\"; o.getClass();")),
-            ("Negative.java", wrap_main("String s = \"a\"; s.length();")),
-            ("Negative.java", wrap_main("int n = \"a\".length();")),
-            ("Negative.java", wrap_main("String s = \"a\"; int n = (s).length();")),
             (
                 "Negative.java",
-                "public class Negative { static String getStr() { return \"a\"; } static void m() { int n = getStr().length(); } }".to_string(),
+                wrap_main("boolean c = true; Object o = c ? 1 : \"a\";"),
             ),
             (
                 "Negative.java",
-                "public class Negative { static String s = \"a\"; static void m() { s.length(); } }".to_string(),
+                wrap_main("boolean c = true; Object o = c ? 1 : null;"),
             ),
             (
                 "Negative.java",
-                "public class Negative { static String s = \"a\"; static void m() { Negative.s.length(); } }".to_string(),
+                wrap_main("Object o = \"a\"; o.getClass();"),
             ),
-            ("Negative.java", wrap_main("Object o = null; switch (o) { default: break; }")),
+            (
+                "Negative.java",
+                wrap_main("Object o = null; switch (o) { default: break; }"),
+            ),
         ] {
-            let err = compile(&src, file).expect_err(&format!("expected NJS1001 for {file}: {src}"));
+            let err =
+                compile(&src, file).expect_err(&format!("expected NJS1001 for {file}: {src}"));
             assert_eq!(
                 err.code,
                 DiagnosticCode::UnsupportedSemantic,

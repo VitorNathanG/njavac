@@ -1,23 +1,26 @@
 mod attribution;
 
+pub(super) use attribution::{OBJECT_METHODS, ObjectMethodCall};
+
 use std::collections::BTreeMap;
 
 use crate::ast::{
     ArrayInitId, Class, ClassMember, ClassType, ConstructorCallee, ConstructorDecl, ExprArena,
     ExprId, ExprKind, ForInit, LocalDecl, MethodBody, MethodDecl, Name, Param, PrimitiveType, Stmt,
-    StmtKind, SwitchLabel, Type, VarInit,
+    StmtKind, SwitchGroup, SwitchLabel, Type, VarInit,
 };
-use crate::diagnostic::{CompileResult, Diagnostic};
+use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::java_string::JavaString;
 use crate::span::Span;
 
 use super::constants::{BooleanFlow, CompileConstant, PrimitiveConstant};
+use super::subtyping::uses_library;
 use super::{
     ArrayInitFacts, CallReceiver, ClassContext, ConstructorCall, ConstructorId, ConstructorInfo,
-    ExprFacts, FieldAccess, FieldId, Finality, FrameLocal, FrameLocalsId, LocalId, LocalInfo,
-    LoopFrames, MemberOrder, MethodHeader, MethodInfo, ResolvedCall, ResolvedVar, StmtFrames,
-    SwitchDispatch, SwitchPlan, SwitchPlanId, ValueConversion, fits_integral_target,
+    ExprFacts, FieldAccess, FieldId, Finality, FrameLocal, FrameLocalsId, LibraryFieldId, LocalId,
+    LocalInfo, LoopFrames, MemberOrder, MethodHeader, MethodInfo, ResolvedCall, ResolvedVar,
+    StmtFrames, SwitchDispatch, SwitchPlan, SwitchPlanId, ValueConversion, fits_integral_target,
     java_string_hash, resolve_declared_type,
 };
 
@@ -47,6 +50,8 @@ enum ActiveTarget {
         /// Whether anything but `this` qualifies the field.
         qualified: bool,
     },
+    /// A field of a library class. It is always initialized.
+    LibraryField(LibraryFieldId),
     /// An array element of this type: never `final` and always initialized.
     ArrayElement(Type),
 }
@@ -325,7 +330,7 @@ pub(super) fn analyze_clinit(
     exprs: &ExprArena,
     expr_facts: &mut ExprFacts,
     field_init_conversions: &mut [Option<ValueConversion>],
-) -> CompileResult<MethodInfo> {
+) -> SemaResult<MethodInfo> {
     let mut analyzer = MethodAnalyzer::new_initializer(class, true, expr_facts);
     let entry_frame_locals = analyzer.materialize_frame_locals();
     analyzer.validate_initializers(decl, exprs, field_init_conversions)?;
@@ -358,7 +363,7 @@ pub(super) fn analyze_instance_init(
     exprs: &ExprArena,
     expr_facts: &mut ExprFacts,
     field_init_conversions: &mut [Option<ValueConversion>],
-) -> CompileResult<InstanceInit> {
+) -> SemaResult<InstanceInit> {
     let mut analyzer = MethodAnalyzer::new_initializer(class, false, expr_facts);
     let entry_frame_locals = analyzer.materialize_frame_locals();
     analyzer.validate_initializers(decl, exprs, field_init_conversions)?;
@@ -410,7 +415,7 @@ pub(super) fn analyze_constructor(
     instance_init: &InstanceInit,
     exprs: &ExprArena,
     expr_facts: &mut ExprFacts,
-) -> CompileResult<AnalyzedConstructor> {
+) -> SemaResult<AnalyzedConstructor> {
     let (params, stmts) = decl.map_or((&[][..], &[][..]), |decl| {
         (decl.params.as_slice(), decl.body.as_slice())
     });
@@ -441,7 +446,7 @@ pub(super) fn analyze_constructor(
         jls_reachable = analyzer.validate_stmt(stmt, exprs, jls_reachable)?;
     }
     let call = match explicit_call {
-        Some((_, _, span)) if !jls_reachable => return Err(unreachable_statement(span)),
+        Some((_, _, span)) if !jls_reachable => return Err(unreachable_statement(span).into()),
         Some((ConstructorCallee::This, args, span)) => {
             let (target, call) = analyzer.validate_alternate_call(args, span, exprs)?;
             AnalyzedConstructorCall::This { target, span, call }
@@ -450,7 +455,8 @@ pub(super) fn analyze_constructor(
             return Err(Diagnostic::semantic(
                 span,
                 "the constructor of `java.lang.Object` takes no arguments",
-            ));
+            )
+            .into());
         }
         _ => AnalyzedConstructorCall::Super {
             initialized_frame: analyzer.finish_super_call(instance_init),
@@ -461,7 +467,8 @@ pub(super) fn analyze_constructor(
             return Err(Diagnostic::semantic(
                 stmt.span,
                 "constructor body has more than one constructor call",
-            ));
+            )
+            .into());
         }
         jls_reachable = analyzer.validate_stmt(stmt, exprs, jls_reachable)?;
     }
@@ -473,7 +480,8 @@ pub(super) fn analyze_constructor(
         return Err(Diagnostic::unsupported_semantic(
             span,
             "constructor call after another statement is unsupported",
-        ));
+        )
+        .into());
     }
     Ok(AnalyzedConstructor {
         body: analyzer.finish(entry),
@@ -483,7 +491,7 @@ pub(super) fn analyze_constructor(
 
 /// Reject a constructor that reaches itself through `this(...)` calls (JLS 25
 /// §8.8.7.1).
-pub(super) fn check_constructor_cycles(constructors: &[AnalyzedConstructor]) -> CompileResult<()> {
+pub(super) fn check_constructor_cycles(constructors: &[AnalyzedConstructor]) -> SemaResult<()> {
     let mut first_reached_from = vec![None; constructors.len()];
     for start in 0..constructors.len() {
         let mut current = start;
@@ -491,10 +499,9 @@ pub(super) fn check_constructor_cycles(constructors: &[AnalyzedConstructor]) -> 
             match first_reached_from[current] {
                 None => first_reached_from[current] = Some(start),
                 Some(origin) if origin == start => {
-                    return Err(Diagnostic::semantic(
-                        span,
-                        "recursive constructor invocation",
-                    ));
+                    return Err(
+                        Diagnostic::semantic(span, "recursive constructor invocation").into(),
+                    );
                 }
                 Some(_) => break,
             }
@@ -514,7 +521,7 @@ pub(super) fn analyze_method(
     class: &ClassContext<'_>,
     exprs: &ExprArena,
     expr_facts: &mut ExprFacts,
-) -> CompileResult<MethodInfo> {
+) -> SemaResult<MethodInfo> {
     assert_eq!(
         expr_facts.len(),
         exprs.len(),
@@ -532,10 +539,7 @@ pub(super) fn analyze_method(
         jls_reachable = analyzer.validate_stmt(stmt, exprs, jls_reachable)?;
     }
     if !header.return_type.is_void() && jls_reachable {
-        return Err(Diagnostic::semantic(
-            method.span,
-            "missing return statement",
-        ));
+        return Err(Diagnostic::semantic(method.span, "missing return statement").into());
     }
     Ok(analyzer.finish(entry_frame_locals))
 }
@@ -661,7 +665,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
 
     /// Declare the parameters, which take the first free slots and are assigned
     /// on entry.
-    fn declare_params(&mut self, params: &[Param], types: &[Type]) -> CompileResult<()> {
+    fn declare_params(&mut self, params: &[Param], types: &[Type]) -> SemaResult<()> {
         for (param, &ty) in params.iter().zip(types) {
             let finality = if param.is_final {
                 Finality::NonBlankFinal
@@ -714,7 +718,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         class: &'m Class,
         exprs: &ExprArena,
         field_init_conversions: &mut [Option<ValueConversion>],
-    ) -> CompileResult<()> {
+    ) -> SemaResult<()> {
         assert_eq!(
             self.expr_facts.len(),
             exprs.len(),
@@ -765,7 +769,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         return Err(Diagnostic::semantic(
                             block.span,
                             "initializer must be able to complete normally",
-                        ));
+                        )
+                        .into());
                     }
                 }
                 ClassMember::Constructor(_) | ClassMember::Method(_) => {}
@@ -776,7 +781,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
 
     /// Require that every tracked blank `final` field is assigned where a body
     /// ends. Without a `span`, report the field.
-    fn require_blank_fields_assigned(&self, span: Option<Span>) -> CompileResult<()> {
+    fn require_blank_fields_assigned(&self, span: Option<Span>) -> SemaResult<()> {
         for field in self.class.own_fields() {
             self.require_field_assigned(field.id, span.unwrap_or(field.declaration))?;
         }
@@ -790,7 +795,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
 
     /// Require that a field is definitely assigned if it is a tracked blank
     /// `final` field.
-    fn require_field_assigned(&self, id: FieldId, span: Span) -> CompileResult<()> {
+    fn require_field_assigned(&self, id: FieldId, span: Span) -> SemaResult<()> {
         if let Some(active) = self.tracked_blank_final(id)
             && !self.flow.da.contains(active)
         {
@@ -800,14 +805,15 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     "variable `{}` might not have been initialized",
                     self.class.fields[id.index()].name
                 ),
-            ));
+            )
+            .into());
         }
         Ok(())
     }
 
     /// Require that a field is definitely unassigned if it is a tracked blank
     /// `final` field.
-    fn require_field_unassigned(&self, id: FieldId, span: Span) -> CompileResult<()> {
+    fn require_field_unassigned(&self, id: FieldId, span: Span) -> SemaResult<()> {
         if let Some(active) = self.tracked_blank_final(id)
             && !self.flow.du.contains(active)
         {
@@ -817,7 +823,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     "variable `{}` might already have been assigned",
                     self.class.fields[id.index()].name
                 ),
-            ));
+            )
+            .into());
         }
         Ok(())
     }
@@ -837,7 +844,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         args: &[ExprId],
         span: Span,
         exprs: &ExprArena,
-    ) -> CompileResult<(ConstructorId, ResolvedCall)> {
+    ) -> SemaResult<(ConstructorId, ResolvedCall)> {
         let name = self.class_name_at(span);
         let selected = self.select_constructor(
             self.class.this_class(),
@@ -907,12 +914,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         self.next_slot = scope.allocator_base;
     }
 
-    fn declare(
-        &mut self,
-        name: &Name,
-        ty: Type,
-        finality: Finality,
-    ) -> CompileResult<ResolvedLocal> {
+    fn declare(&mut self, name: &Name, ty: Type, finality: Finality) -> SemaResult<ResolvedLocal> {
         if self
             .scopes
             .iter()
@@ -921,7 +923,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             return Err(Diagnostic::semantic(
                 name.span,
                 format!("duplicate local `{}`", name.text),
-            ));
+            )
+            .into());
         }
         let next = self.next_slot.checked_add(ty.width()).ok_or_else(|| {
             Diagnostic::codegen(name.span, "method requires too many local slots")
@@ -986,7 +989,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         id: FieldId,
         span: Span,
         is_simple_assign: bool,
-    ) -> CompileResult<()> {
+    ) -> SemaResult<()> {
         let field = &self.class.fields[id.index()];
         if !field.is_static && !self.has_this {
             return Err(Diagnostic::semantic(
@@ -995,7 +998,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     "non-static field `{}` cannot be referenced from a static context",
                     field.name
                 ),
-            ));
+            )
+            .into());
         }
         if is_simple_assign {
             return self.check_early_assignment(id, span);
@@ -1007,7 +1011,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     "field `{}` cannot be referenced before the constructor call returns",
                     field.name
                 ),
-            ));
+            )
+            .into());
         }
         Ok(())
     }
@@ -1015,7 +1020,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     /// Check a simple assignment to a field selected by simple name or through
     /// `this`. Before the constructor call returns, it cannot assign an instance
     /// field that has an initializer.
-    fn check_early_assignment(&self, id: FieldId, span: Span) -> CompileResult<()> {
+    fn check_early_assignment(&self, id: FieldId, span: Span) -> SemaResult<()> {
         let field = &self.class.fields[id.index()];
         if self.early_construction && !field.is_static && field.init.is_some() {
             return Err(Diagnostic::semantic(
@@ -1024,12 +1029,13 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     "initialized field `{}` cannot be assigned before the constructor call returns",
                     field.name
                 ),
-            ));
+            )
+            .into());
         }
         Ok(())
     }
 
-    fn check_unqualified_field_order(&self, id: FieldId, span: Span) -> CompileResult<()> {
+    fn check_unqualified_field_order(&self, id: FieldId, span: Span) -> SemaResult<()> {
         let field = &self.class.fields[id.index()];
         let is_static = !self.has_this;
         if let AnalyzerMode::Initializer { current_order } = self.mode
@@ -1040,12 +1046,13 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             return Err(Diagnostic::semantic(
                 span,
                 format!("illegal forward reference to {kind} field `{}`", field.name),
-            ));
+            )
+            .into());
         }
         Ok(())
     }
 
-    fn read_name(&mut self, name: &Name) -> CompileResult<Type> {
+    fn read_name(&mut self, name: &Name) -> SemaResult<Type> {
         if let Some(local) = self.lookup_local(&name.text) {
             self.record_var_resolution(name.span, ResolvedVar::Local(local.id));
             self.require_local_assigned(local, name.span)?;
@@ -1064,16 +1071,14 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             );
             return Ok(self.class.fields[fid.index()].ty);
         }
-        Err(Diagnostic::semantic(
-            name.span,
-            format!("cannot find symbol `{}`", name.text),
-        ))
+        Err(Diagnostic::semantic(name.span, format!("cannot find symbol `{}`", name.text)).into())
     }
 
     fn target_type(&self, target: ActiveTarget) -> Type {
         match target {
             ActiveTarget::Local(local) => self.local_type(local.id),
             ActiveTarget::Field { id, .. } => self.class.fields[id.index()].ty,
+            ActiveTarget::LibraryField(id) => self.expr_facts.library_field(id).ty,
             ActiveTarget::ArrayElement(ty) => ty,
         }
     }
@@ -1246,6 +1251,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             ActiveTarget::Field {
                 qualified: true, ..
             }
+            | ActiveTarget::LibraryField(_)
             | ActiveTarget::ArrayElement(_) => {}
         }
     }
@@ -1270,6 +1276,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             ActiveTarget::Field {
                 qualified: true, ..
             }
+            | ActiveTarget::LibraryField(_)
             | ActiveTarget::ArrayElement(_) => return,
         };
         let Some(&loop_idx) = self.active_loops.last() else {
@@ -1287,7 +1294,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         loop_state.record_blank_final_assign(active, span);
     }
 
-    fn require_target_writable(&self, target: ActiveTarget, span: Span) -> CompileResult<()> {
+    fn require_target_writable(&self, target: ActiveTarget, span: Span) -> SemaResult<()> {
         match target {
             ActiveTarget::Local(local) => {
                 if self.locals[local.id.0].finality == Finality::NonBlankFinal {
@@ -1297,7 +1304,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                             "cannot assign a value to final variable `{}`",
                             self.locals[local.id.0].name
                         ),
-                    ));
+                    )
+                    .into());
                 }
                 Ok(())
             }
@@ -1312,7 +1320,19 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     return Err(Diagnostic::semantic(
                         span,
                         format!("cannot assign a value to final variable `{}`", field.name),
-                    ));
+                    )
+                    .into());
+                }
+                Ok(())
+            }
+            ActiveTarget::LibraryField(id) => {
+                let field = self.expr_facts.library_field(id);
+                if field.is_final {
+                    return Err(Diagnostic::semantic(
+                        span,
+                        format!("cannot assign a value to final variable `{}`", field.name),
+                    )
+                    .into());
                 }
                 Ok(())
             }
@@ -1320,7 +1340,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         }
     }
 
-    fn require_local_assigned(&self, local: ResolvedLocal, span: Span) -> CompileResult<()> {
+    fn require_local_assigned(&self, local: ResolvedLocal, span: Span) -> SemaResult<()> {
         if !self.flow.da.contains(local.active) {
             return Err(Diagnostic::semantic(
                 span,
@@ -1328,12 +1348,13 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     "local `{}` might not have been initialized",
                     self.locals[local.id.0].name
                 ),
-            ));
+            )
+            .into());
         }
         Ok(())
     }
 
-    fn require_target_assigned(&self, target: ActiveTarget, span: Span) -> CompileResult<()> {
+    fn require_target_assigned(&self, target: ActiveTarget, span: Span) -> SemaResult<()> {
         match target {
             ActiveTarget::Local(local) => self.require_local_assigned(local, span),
             ActiveTarget::Field {
@@ -1343,6 +1364,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             ActiveTarget::Field {
                 qualified: true, ..
             }
+            | ActiveTarget::LibraryField(_)
             | ActiveTarget::ArrayElement(_) => Ok(()),
         }
     }
@@ -1351,7 +1373,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         &self,
         target: ActiveTarget,
         span: Span,
-    ) -> CompileResult<()> {
+    ) -> SemaResult<()> {
         match target {
             ActiveTarget::Local(local) => {
                 if self.locals[local.id.0].finality == Finality::BlankFinal
@@ -1363,7 +1385,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                             "variable `{}` might already have been assigned",
                             self.locals[local.id.0].name
                         ),
-                    ));
+                    )
+                    .into());
                 }
                 Ok(())
             }
@@ -1374,11 +1397,12 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             ActiveTarget::Field {
                 qualified: true, ..
             }
+            | ActiveTarget::LibraryField(_)
             | ActiveTarget::ArrayElement(_) => Ok(()),
         }
     }
 
-    fn validate_local_decl(&mut self, decl: &LocalDecl, exprs: &ExprArena) -> CompileResult<()> {
+    fn validate_local_decl(&mut self, decl: &LocalDecl, exprs: &ExprArena) -> SemaResult<()> {
         for item in &decl.declarators {
             let target = resolve_declared_type(&decl.ty, item.extra_dims, self.class.classes)?;
             let finality = match (decl.is_final, item.init.is_some()) {
@@ -1419,7 +1443,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         target: Type,
         span: Span,
         exprs: &ExprArena,
-    ) -> CompileResult<ValueConversion> {
+    ) -> SemaResult<ValueConversion> {
         match init {
             VarInit::Expr(expr) => {
                 let source = self.validate_expr_value(expr, span, exprs)?;
@@ -1437,13 +1461,14 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         id: ArrayInitId,
         target: Type,
         exprs: &ExprArena,
-    ) -> CompileResult<()> {
+    ) -> SemaResult<()> {
         let init = &self.class.array_inits[id];
         let Some(array_type) = target.as_array() else {
             return Err(Diagnostic::semantic(
                 init.span,
                 "illegal initializer for a non-array type",
-            ));
+            )
+            .into());
         };
         let component = array_type.component_type();
         let mut element_conversions = Vec::with_capacity(init.elements.len());
@@ -1465,7 +1490,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         expr: ExprId,
         span: Span,
         exprs: &ExprArena,
-    ) -> CompileResult<()> {
+    ) -> SemaResult<()> {
         match &exprs[expr] {
             ExprKind::Call { target, args } => {
                 let _ = self.validate_call(expr, *target, args, span, exprs, false)?;
@@ -1478,7 +1503,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 let _ = self.validate_expr_value(expr, span, exprs)?;
                 Ok(())
             }
-            _ => Err(Diagnostic::semantic(span, "not a statement expression")),
+            _ => Err(Diagnostic::semantic(span, "not a statement expression").into()),
         }
     }
 
@@ -1566,7 +1591,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         self.bytecode_reachable = false;
     }
 
-    fn finalize_loop(&mut self, mut close: LoopClose) -> CompileResult<bool> {
+    fn finalize_loop(&mut self, mut close: LoopClose) -> SemaResult<bool> {
         let d = self.active_loops.len();
         let popped_loop_idx = self.active_loops.pop().expect("active_loops underflow");
         let target = self.control_stack.pop().expect("control_stack underflow");
@@ -1585,7 +1610,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 return Err(Diagnostic::semantic(
                     span,
                     format!("variable `{var_name}` might be assigned in loop"),
-                ));
+                )
+                .into());
             }
             if propagate_to_parent && let Some(&parent_idx) = self.active_loops.last() {
                 let ControlTargetKind::Loop(parent_loop) = &mut self.control_stack[parent_idx].kind
@@ -1677,7 +1703,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         stmt: &'m Stmt,
         exprs: &ExprArena,
         jls_reachable: bool,
-    ) -> CompileResult<bool> {
+    ) -> SemaResult<bool> {
         self.validate_stmt_with_label(stmt, exprs, jls_reachable, None)
     }
 
@@ -1687,9 +1713,9 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         exprs: &ExprArena,
         jls_reachable: bool,
         immediate_label: Option<&'m str>,
-    ) -> CompileResult<bool> {
+    ) -> SemaResult<bool> {
         if !jls_reachable {
-            return Err(unreachable_statement(stmt.span));
+            return Err(unreachable_statement(stmt.span).into());
         }
         match &stmt.kind {
             StmtKind::Empty => Ok(true),
@@ -1713,17 +1739,19 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             StmtKind::ConstructorCall { .. } => Err(Diagnostic::semantic(
                 stmt.span,
                 "a constructor call must be a statement of a constructor body",
-            )),
+            )
+            .into()),
             StmtKind::Return { expr } => {
                 match &self.mode {
                     AnalyzerMode::Initializer { .. } => {
-                        return Err(Diagnostic::semantic(stmt.span, "return outside method"));
+                        return Err(Diagnostic::semantic(stmt.span, "return outside method").into());
                     }
                     AnalyzerMode::Method { .. } if self.early_construction => {
                         return Err(Diagnostic::semantic(
                             stmt.span,
                             "return before the constructor call",
-                        ));
+                        )
+                        .into());
                     }
                     AnalyzerMode::Method { return_type } => {
                         let return_type = *return_type;
@@ -1733,13 +1761,15 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                                 return Err(Diagnostic::semantic(
                                     stmt.span,
                                     "cannot return a value from a void method",
-                                ));
+                                )
+                                .into());
                             }
                             (false, None) => {
                                 return Err(Diagnostic::semantic(
                                     stmt.span,
                                     "missing return value",
-                                ));
+                                )
+                                .into());
                             }
                             (false, Some(expr_id)) => {
                                 let source =
@@ -1811,7 +1841,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     return Err(Diagnostic::semantic(
                         label.span,
                         format!("duplicate label `{}`", label.text),
-                    ));
+                    ).into());
                 }
                 let incoming_reachable = self.bytecode_reachable;
                 let pre_label = self.flow.clone();
@@ -1915,12 +1945,12 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                             return Err(Diagnostic::semantic(
                                 name.span,
                                 format!("not a loop label: `{}`", name.text),
-                            ));
+                            ).into());
                         } else {
                             return Err(Diagnostic::semantic(
                                 name.span,
                                 format!("undefined label `{}`", name.text),
-                            ));
+                            ).into());
                         }
                     }
                 };
@@ -2116,6 +2146,12 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 let selector_ty = self.validate_expr_value(*selector, stmt.span, exprs)?;
                 let selector_kind = if selector_ty.is_string() {
                     SwitchSelector::String
+                } else if is_unsupported_selector(selector_ty, groups, exprs) {
+                    return Err(Diagnostic::unsupported_semantic(
+                        stmt.span,
+                        "a switch over this type is unsupported",
+                    )
+                    .into());
                 } else if selector_ty.is_reference() {
                     let mut default_count = 0usize;
                     for group in groups {
@@ -2125,7 +2161,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                                     return Err(Diagnostic::semantic(
                                         *span,
                                         "incompatible switch case label for reference selector",
-                                    ));
+                                    )
+                                    .into());
                                 }
                                 SwitchLabel::Default { span } => {
                                     default_count += 1;
@@ -2133,7 +2170,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                                         return Err(Diagnostic::semantic(
                                             *span,
                                             "duplicate default label",
-                                        ));
+                                        )
+                                        .into());
                                     }
                                 }
                             }
@@ -2143,12 +2181,14 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         return Err(Diagnostic::semantic(
                             stmt.span,
                             "the switch statement does not cover all possible input values",
-                        ));
+                        )
+                        .into());
                     }
                     return Err(Diagnostic::unsupported_semantic(
                         stmt.span,
                         "reference-type switch is unsupported",
-                    ));
+                    )
+                    .into());
                 } else if let Some(selector_prim) = selector_ty.as_primitive().filter(|p| {
                     matches!(
                         p,
@@ -2163,7 +2203,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     return Err(Diagnostic::semantic(
                         stmt.span,
                         "switch selector must have type byte, short, char, int, or String",
-                    ));
+                    )
+                    .into());
                 };
 
                 let has_string_cases = matches!(selector_kind, SwitchSelector::String)
@@ -2220,7 +2261,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                                             return Err(Diagnostic::semantic(
                                                 *span,
                                                 "switch case label must be an integral constant expression",
-                                            ));
+                                            ).into());
                                         }
                                         let Some(val) = self
                                             .expr_facts
@@ -2230,19 +2271,21 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                                             return Err(Diagnostic::semantic(
                                                 *span,
                                                 "switch case label must be a constant expression",
-                                            ));
+                                            )
+                                            .into());
                                         };
                                         if !fits_integral_target(selector_prim, val) {
                                             return Err(Diagnostic::semantic(
                                                 *span,
                                                 "switch case constant is out of range for selector type",
-                                            ));
+                                            ).into());
                                         }
                                         if seen_int_cases.insert(val, group_idx).is_some() {
                                             return Err(Diagnostic::semantic(
                                                 *span,
                                                 format!("duplicate case label `{val}`"),
-                                            ));
+                                            )
+                                            .into());
                                         }
                                     }
                                     SwitchSelector::String => {
@@ -2250,7 +2293,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                                             return Err(Diagnostic::semantic(
                                                 *span,
                                                 "switch case label must be a String constant expression",
-                                            ));
+                                            ).into());
                                         }
                                         let Some(CompileConstant::String(val)) =
                                             self.expr_facts.expr_constant(*expr)
@@ -2258,14 +2301,16 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                                             return Err(Diagnostic::semantic(
                                                 *span,
                                                 "switch case label must be a constant expression",
-                                            ));
+                                            )
+                                            .into());
                                         };
                                         let val = val.clone();
                                         if !seen_string_cases.insert(val.clone()) {
                                             return Err(Diagnostic::semantic(
                                                 *span,
                                                 "duplicate case label",
-                                            ));
+                                            )
+                                            .into());
                                         }
                                         let hash = java_string_hash(&val);
                                         seen_string_buckets
@@ -2280,7 +2325,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                                     return Err(Diagnostic::semantic(
                                         *span,
                                         "duplicate default label",
-                                    ));
+                                    )
+                                    .into());
                                 }
                                 default_group = Some(group_idx);
                             }
@@ -2379,6 +2425,24 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             }
         }
     }
+}
+
+/// Whether a `switch` can be valid in a way that the compiler does not decide: its
+/// selector has a type of the library, or a label can name an enum constant of a
+/// subclass of the selector's type (JLS 25 §14.11.1).
+fn is_unsupported_selector(ty: Type, groups: &[SwitchGroup], exprs: &ExprArena) -> bool {
+    if uses_library(ty) {
+        return true;
+    }
+    let has_subclasses = matches!(
+        ty,
+        Type::Class(ClassType::Object | ClassType::Serializable | ClassType::CloneableSerializable)
+    );
+    has_subclasses
+        && groups.iter().flat_map(|group| &group.labels).any(|label| {
+            matches!(label, SwitchLabel::Case { expr, .. }
+                if matches!(exprs[exprs.unwrap_parens(*expr)], ExprKind::Select { .. }))
+        })
 }
 
 #[cfg(test)]

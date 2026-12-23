@@ -15,6 +15,7 @@ pub enum TableKind {
     StackMapStack,
     BootstrapMethods,
     BootstrapArguments,
+    InnerClasses,
 }
 
 impl TableKind {
@@ -32,6 +33,7 @@ impl TableKind {
             Self::StackMapStack => "StackMapTable stack",
             Self::BootstrapMethods => "BootstrapMethods",
             Self::BootstrapArguments => "BootstrapMethods arguments",
+            Self::InnerClasses => "InnerClasses",
         }
     }
 }
@@ -45,6 +47,7 @@ pub enum AttributeKind {
     StackMapTable,
     SourceFile,
     BootstrapMethods,
+    InnerClasses,
 }
 
 impl AttributeKind {
@@ -56,6 +59,7 @@ impl AttributeKind {
             Self::StackMapTable => "StackMapTable",
             Self::SourceFile => "SourceFile",
             Self::BootstrapMethods => "BootstrapMethods",
+            Self::InnerClasses => "InnerClasses",
         }
     }
 }

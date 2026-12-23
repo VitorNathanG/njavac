@@ -12,6 +12,7 @@ use std::hint::black_box;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use njavac::Library;
 use njavac_compiler::{CompileObserver, CompilePhase, CompiledUnit};
 
 use fixture::{Fixture, Sources};
@@ -270,6 +271,10 @@ fn accounting_selftest() -> Result<(), String> {
 }
 
 fn run() -> Result<(), String> {
+    let library = njavac::library_of(
+        std::env::var_os("JAVA_HOME"),
+        "no JDK is given: set JAVA_HOME",
+    );
     let mut args = std::env::args().skip(1);
     let first = args.next().ok_or("missing allocation rounds")?;
     if first == "--verify-only" {
@@ -278,7 +283,7 @@ fn run() -> Result<(), String> {
             return Err("at least one fixture path is required".to_string());
         }
         let fixtures = load_fixtures(&paths)?;
-        allocation_preflight(&paths, &fixtures)?;
+        allocation_preflight(&paths, &fixtures, &library)?;
         println!(
             "allocation instrumentation verified for {} fixtures",
             fixtures.len()
@@ -295,19 +300,18 @@ fn run() -> Result<(), String> {
         return Err("at least one fixture path is required".to_string());
     }
     let fixtures = load_fixtures(&paths)?;
-    let programs: Vec<_> = fixtures
-        .iter()
-        .map(|sources| (sources, sources.units()))
-        .collect();
+    // The library keeps the classes that it decodes, which are no part of a compilation.
+    allocation_preflight(&paths, &fixtures, &library)?;
+    let programs: Vec<_> = fixtures.iter().map(Sources::units).collect();
 
     let mut observer = AllocationObserver::new();
     let baseline = snapshot();
     PEAK_LIVE.store(baseline.live_bytes, Ordering::Relaxed);
 
     for _ in 0..rounds {
-        for (sources, units) in &programs {
-            let compiled = njavac_compiler::compile_observed(units, &mut observer)
-                .map_err(|error| sources.render(&error))?;
+        for units in &programs {
+            let compiled = njavac_compiler::compile_observed(units, &library, &mut observer)
+                .map_err(|error| error.render(units))?;
             observer.complete_compile()?;
             observer.drop_result(compiled);
         }
@@ -360,13 +364,18 @@ fn load_fixtures(paths: &[PathBuf]) -> Result<Vec<Sources>, String> {
         .collect()
 }
 
-fn allocation_preflight(paths: &[PathBuf], fixtures: &[Sources]) -> Result<(), String> {
+fn allocation_preflight(
+    paths: &[PathBuf],
+    fixtures: &[Sources],
+    library: &Library,
+) -> Result<(), String> {
     for (path, sources) in paths.iter().zip(fixtures) {
         let units = sources.units();
-        let ordinary = njavac::compile_units(&units).map_err(|error| sources.render(&error))?;
+        let ordinary =
+            njavac::compile_units(&units, library).map_err(|error| error.render(&units))?;
         let mut observer = AllocationObserver::new();
-        let observed = njavac_compiler::compile_observed(&units, &mut observer)
-            .map_err(|error| sources.render(&error))?;
+        let observed = njavac_compiler::compile_observed(&units, library, &mut observer)
+            .map_err(|error| error.render(&units))?;
         observer.complete_compile()?;
         if observed != ordinary {
             return Err(format!(

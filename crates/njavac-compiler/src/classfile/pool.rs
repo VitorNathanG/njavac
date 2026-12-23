@@ -176,6 +176,14 @@ impl ConstantPool {
         self.intern_fixed(FixedEntry::Class(name))
     }
 
+    /// Whether the pool has a `CONSTANT_Class` for `internal_name`.
+    pub(super) fn has_class(&self, internal_name: &str) -> bool {
+        modified_utf8::encode_str(internal_name).is_ok_and(|name| {
+            let name = self.utf8_index.get(&name[..]);
+            name.is_some_and(|&name| self.fixed_index.contains_key(&FixedEntry::Class(name)))
+        })
+    }
+
     pub fn string_utf16(&mut self, units: &[u16]) -> Result<u16, ClassfileError> {
         let value = self.utf8_utf16(units)?;
         self.intern_fixed(FixedEntry::StringConst(value))

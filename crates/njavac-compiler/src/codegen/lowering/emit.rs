@@ -1,16 +1,15 @@
 use super::super::CodegenError;
 use super::super::stack::{StackTy, StackValue};
+use super::variable::{FieldReference, SelectedField};
 use crate::ast::{BinOp, ClassType, PrimitiveType, Type};
 use crate::java_string::JavaString;
-use crate::sema::{
-    CompileConstant, Conversion, FieldId, InvocationOwner, PrimitiveConstant, ResolvedInvocation,
-};
+use crate::sema::{CompileConstant, Conversion, PrimitiveConstant, ResolvedInvocation};
 
 use super::super::instruction::*;
 use super::super::ops::*;
 use super::{Gen, parameter_values, stack_value};
 
-impl Gen<'_, '_> {
+impl<'m> Gen<'_, 'm> {
     // -------- emitters --------
 
     /// Load an already-converted constant onto the stack.
@@ -206,37 +205,63 @@ impl Gen<'_, '_> {
         }
     }
 
-    /// Intern a field and return its pool index and value.
-    fn fieldref(&mut self, id: FieldId) -> Result<(u16, StackValue), CodegenError> {
-        let field = self.analysis.field(id);
+    /// What a selected field is in the class file.
+    pub(super) fn field_reference(&self, field: SelectedField) -> FieldReference<'m> {
+        match field {
+            SelectedField::Source(id) => {
+                let field = self.analysis.field(id);
+                FieldReference {
+                    owner: ClassType::Source(field.owner),
+                    name: &field.name,
+                    ty: field.ty,
+                    is_static: field.is_static,
+                    constant: field.constant_value(),
+                }
+            }
+            SelectedField::Library(id) => {
+                let field = self.analysis.library_field(id);
+                FieldReference {
+                    owner: field.owner,
+                    name: &field.name,
+                    ty: field.ty,
+                    is_static: field.is_static,
+                    constant: field.constant.as_ref(),
+                }
+            }
+        }
+    }
+
+    /// Intern a field and return its pool index.
+    fn fieldref(&mut self, field: FieldReference<'_>) -> Result<u16, CodegenError> {
         let classes = self.analysis.classes();
         let mut descriptor = String::new();
         field.ty.write_descriptor(classes, &mut descriptor);
-        let owner = classes.name(field.owner);
-        let index = self.lowering.cp.fieldref(owner, &field.name, &descriptor)?;
-        Ok((index, stack_value(field.ty)))
+        let owner = field.owner.internal_name(classes);
+        Ok(self.lowering.cp.fieldref(owner, field.name, &descriptor)?)
     }
 
     /// Read a field. An instance field takes its object from the stack.
-    pub(super) fn emit_get_field(&mut self, id: FieldId) -> Result<(), CodegenError> {
-        let (index, value) = self.fieldref(id)?;
-        let field = self.analysis.field(id);
+    pub(super) fn emit_get_field(&mut self, field: SelectedField) -> Result<(), CodegenError> {
+        let field = self.field_reference(field);
+        let index = self.fieldref(field)?;
+        let value = stack_value(field.ty);
         self.emitter.emit(if field.is_static {
             Emission::get_static(index, value)
         } else {
-            Emission::get_field(index, ClassType::Source(field.owner), value)
+            Emission::get_field(index, field.owner, value)
         })?;
         Ok(())
     }
 
     /// Store into a field. An instance field takes its object from below the value.
-    pub(super) fn emit_put_field(&mut self, id: FieldId) -> Result<(), CodegenError> {
-        let (index, value) = self.fieldref(id)?;
-        let field = self.analysis.field(id);
+    pub(super) fn emit_put_field(&mut self, field: SelectedField) -> Result<(), CodegenError> {
+        let field = self.field_reference(field);
+        let index = self.fieldref(field)?;
+        let value = stack_value(field.ty);
         self.emitter.emit(if field.is_static {
             Emission::put_static(index, value)
         } else {
-            Emission::put_field(index, ClassType::Source(field.owner), value)
+            Emission::put_field(index, field.owner, value)
         })?;
         Ok(())
     }
@@ -258,9 +283,7 @@ impl Gen<'_, '_> {
         &mut self,
         constructor: &ResolvedInvocation,
     ) -> Result<(), CodegenError> {
-        let InvocationOwner::Class(class) = constructor.owner() else {
-            panic!("constructor of a class outside the language subset")
-        };
+        let class = constructor.owner();
         let index = self.methodref(constructor)?;
         let parameters = parameter_values(constructor);
         self.emitter

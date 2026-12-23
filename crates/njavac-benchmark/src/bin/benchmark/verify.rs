@@ -1,5 +1,7 @@
 mod boundaries;
+mod bytecode;
 mod class_sets;
+mod library_names;
 mod observer;
 
 pub(super) use boundaries::verify_boundaries;
@@ -75,13 +77,9 @@ fn skip_attrs(bytes: &[u8], pos: &mut usize) -> Result<(), String> {
 struct MainCode<'a> {
     cp_end: usize,
     utf8s: Vec<Option<&'a [u8]>>,
-    #[cfg(test)]
     this_class_index: u16,
-    #[cfg(test)]
     class_name_indices: Vec<Option<u16>>,
-    #[cfg(test)]
     name_and_types: Vec<Option<(u16, u16)>>,
-    #[cfg(test)]
     invoke_dynamics: Vec<Option<(u16, u16)>>,
     code_attr_len_offset: usize,
     code_attr_end: usize,
@@ -93,11 +91,8 @@ struct MainCode<'a> {
 struct ParsedConstantPool<'a> {
     cp_end: usize,
     utf8s: Vec<Option<&'a [u8]>>,
-    #[cfg(test)]
     class_name_indices: Vec<Option<u16>>,
-    #[cfg(test)]
     name_and_types: Vec<Option<(u16, u16)>>,
-    #[cfg(test)]
     invoke_dynamics: Vec<Option<(u16, u16)>>,
 }
 
@@ -111,11 +106,8 @@ fn parse_constant_pool(bytes: &[u8]) -> Result<ParsedConstantPool<'_>, String> {
         return Err("constant_pool_count must be nonzero".to_string());
     }
     let mut utf8s: Vec<Option<&[u8]>> = vec![None; cp_count];
-    #[cfg(test)]
     let mut class_name_indices: Vec<Option<u16>> = vec![None; cp_count];
-    #[cfg(test)]
     let mut name_and_types: Vec<Option<(u16, u16)>> = vec![None; cp_count];
-    #[cfg(test)]
     let mut invoke_dynamics: Vec<Option<(u16, u16)>> = vec![None; cp_count];
     let mut index = 1usize;
     while index < cp_count {
@@ -130,20 +122,12 @@ fn parse_constant_pool(bytes: &[u8]) -> Result<ParsedConstantPool<'_>, String> {
             12 => {
                 let name_idx = read_u16(bytes, &mut pos)?;
                 let desc_idx = read_u16(bytes, &mut pos)?;
-                #[cfg(test)]
-                {
-                    name_and_types[index] = Some((name_idx, desc_idx));
-                }
-                let _ = (name_idx, desc_idx);
+                name_and_types[index] = Some((name_idx, desc_idx));
             }
             18 => {
                 let bsm_idx = read_u16(bytes, &mut pos)?;
                 let nat_idx = read_u16(bytes, &mut pos)?;
-                #[cfg(test)]
-                {
-                    invoke_dynamics[index] = Some((bsm_idx, nat_idx));
-                }
-                let _ = (bsm_idx, nat_idx);
+                invoke_dynamics[index] = Some((bsm_idx, nat_idx));
             }
             5 | 6 => {
                 skip(bytes, &mut pos, 8)?;
@@ -151,11 +135,7 @@ fn parse_constant_pool(bytes: &[u8]) -> Result<ParsedConstantPool<'_>, String> {
             }
             7 => {
                 let name_index = read_u16(bytes, &mut pos)?;
-                #[cfg(test)]
-                {
-                    class_name_indices[index] = Some(name_index);
-                }
-                let _ = name_index;
+                class_name_indices[index] = Some(name_index);
             }
             8 | 16 | 19 | 20 => skip(bytes, &mut pos, 2)?,
             15 => skip(bytes, &mut pos, 3)?,
@@ -169,11 +149,8 @@ fn parse_constant_pool(bytes: &[u8]) -> Result<ParsedConstantPool<'_>, String> {
     Ok(ParsedConstantPool {
         cp_end: pos,
         utf8s,
-        #[cfg(test)]
         class_name_indices,
-        #[cfg(test)]
         name_and_types,
-        #[cfg(test)]
         invoke_dynamics,
     })
 }
@@ -201,15 +178,11 @@ fn find_main_code(bytes: &[u8]) -> Result<MainCode<'_>, String> {
     let ParsedConstantPool {
         cp_end,
         utf8s,
-        #[cfg(test)]
         class_name_indices,
-        #[cfg(test)]
         name_and_types,
-        #[cfg(test)]
         invoke_dynamics,
     } = parse_constant_pool(bytes)?;
     let (mut pos, this_class_index, methods) = skip_to_methods(bytes, cp_end)?;
-    let _ = this_class_index;
     for _ in 0..methods {
         skip(bytes, &mut pos, 2)?; // access_flags
         let name_index = usize::from(read_u16(bytes, &mut pos)?);
@@ -239,13 +212,9 @@ fn find_main_code(bytes: &[u8]) -> Result<MainCode<'_>, String> {
                 return Ok(MainCode {
                     cp_end,
                     utf8s,
-                    #[cfg(test)]
                     this_class_index,
-                    #[cfg(test)]
                     class_name_indices,
-                    #[cfg(test)]
                     name_and_types,
-                    #[cfg(test)]
                     invoke_dynamics,
                     code_attr_len_offset: attr_len_offset,
                     code_attr_end: attr_end,
@@ -264,7 +233,6 @@ fn main_code_len(bytes: &[u8]) -> Result<usize, String> {
     Ok(find_main_code(bytes)?.code_len)
 }
 
-#[cfg(test)]
 fn parse_bootstrap_arg_counts(
     bytes: &[u8],
     cp_end: usize,

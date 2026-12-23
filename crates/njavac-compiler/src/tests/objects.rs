@@ -362,19 +362,6 @@ fn object_creation_selects_a_constructor() {
             ),
         ],
     );
-    assert_rejections(
-        UnsupportedSemantic,
-        &[
-            (
-                "creating an object of class `String` is unsupported",
-                &["void f() { new String(); }"],
-            ),
-            (
-                "reference type `negative` is unsupported here",
-                &["void f() { new negative(); }", "negative c;"],
-            ),
-        ],
-    );
     for body in [
         "C(C a) {} C(Object a) {} void f() { new C(null); }",
         "C(int a) {} C(long a) {} C(double a) {} void f(byte b) { new C(b); new C(1L); new C(1f); }",
@@ -690,7 +677,10 @@ fn inherited_object_methods_take_part_in_overload_resolution() {
         &[
             (
                 "`java.lang.Object` method `notify` is unsupported",
-                &["void f(Negative c) { c.notify(); }"],
+                &[
+                    "void f(Negative c) { c.notify(); }",
+                    "void f(String o) { o.notify(); }",
+                ],
             ),
             (
                 "`java.lang.Object` method `getClass` is unsupported",
@@ -699,14 +689,6 @@ fn inherited_object_methods_take_part_in_overload_resolution() {
             (
                 "`java.lang.Object` method `notifyAll` is unsupported",
                 &["void f(Object o) { o.notifyAll(); }"],
-            ),
-            (
-                "`String` method `notify` is unsupported",
-                &["void f(String o) { o.notify(); }"],
-            ),
-            (
-                "`String` method `length` is unsupported",
-                &["void f(String o) { o.length(); }"],
             ),
         ],
     );

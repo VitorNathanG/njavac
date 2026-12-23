@@ -4,6 +4,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use njavac::Library;
 use njavac_compiler::{CompileObserver, CompilePhase, CompiledClass, CompiledUnit, SourceUnit};
 
 use super::Config;
@@ -64,11 +65,15 @@ impl SourceSize {
     }
 }
 
-pub(super) fn load_fixtures(fixtures: &[Fixture]) -> Result<Vec<LoadedFixture>, String> {
+pub(super) fn load_fixtures(
+    fixtures: &[Fixture],
+    library: &Library,
+) -> Result<Vec<LoadedFixture>, String> {
     let load = |fixture: &Fixture| {
         let sources = Sources::load(fixture)?;
+        let units = sources.units();
         let baseline_output =
-            njavac::compile_units(&sources.units()).map_err(|error| sources.render(&error))?;
+            njavac::compile_units(&units, library).map_err(|error| error.render(&units))?;
         Ok(LoadedFixture {
             fixture: fixture.clone(),
             sources,
@@ -128,10 +133,10 @@ impl Workload {
     }
 
     /// The input of each compilation, built before any measurement.
-    fn programs(&self) -> Vec<(&Sources, Vec<SourceUnit<'_>>)> {
+    fn programs(&self) -> Vec<Vec<SourceUnit<'_>>> {
         self.fixtures
             .iter()
-            .map(|loaded| (&loaded.sources, loaded.sources.units()))
+            .map(|loaded| loaded.sources.units())
             .collect()
     }
 }
@@ -159,12 +164,13 @@ pub(super) fn run(
 
 pub(super) fn instrumented_preflight(
     fixtures: &[LoadedFixture],
+    library: &Library,
     verbose: bool,
 ) -> Result<(), String> {
     for loaded in fixtures {
         let units = loaded.sources.units();
         let ordinary =
-            njavac::compile_units(&units).map_err(|error| loaded.sources.render(&error))?;
+            njavac::compile_units(&units, library).map_err(|error| error.render(&units))?;
         if ordinary != loaded.baseline_output {
             return Err(format!(
                 "ordinary compile preflight differs from the loaded baseline for {}",
@@ -172,8 +178,8 @@ pub(super) fn instrumented_preflight(
             ));
         }
         let mut observer = TimingObserver::new();
-        let observed = njavac_compiler::compile_observed(&units, &mut observer)
-            .map_err(|error| loaded.sources.render(&error))?;
+        let observed = njavac_compiler::compile_observed(&units, library, &mut observer)
+            .map_err(|error| error.render(&units))?;
         observer.complete_compile()?;
         if observed != ordinary {
             return Err(format!(
@@ -375,13 +381,13 @@ fn measure_compiler(
 fn hot_series(cfg: &Config, workload: &Workload) -> Result<ScalarSeries, String> {
     let programs = workload.programs();
     for _ in 0..cfg.warmup {
-        compile_round(&programs)?;
+        compile_round(&programs, &cfg.library)?;
     }
     let mut samples_ns = Vec::with_capacity(cfg.samples);
     for sample in 0..cfg.samples {
         let start = Instant::now();
         for _ in 0..cfg.rounds {
-            compile_round(&programs)?;
+            compile_round(&programs, &cfg.library)?;
         }
         samples_ns.push(duration_ns(start.elapsed()));
         println!("  hot sample {}/{} complete", sample + 1, cfg.samples);
@@ -389,9 +395,10 @@ fn hot_series(cfg: &Config, workload: &Workload) -> Result<ScalarSeries, String>
     Ok(ScalarSeries { samples_ns })
 }
 
-fn compile_round(programs: &[(&Sources, Vec<SourceUnit<'_>>)]) -> Result<(), String> {
-    for (sources, units) in programs {
-        let compiled = njavac::compile_units(units).map_err(|error| sources.render(&error))?;
+fn compile_round(programs: &[Vec<SourceUnit<'_>>], library: &Library) -> Result<(), String> {
+    for units in programs {
+        let compiled =
+            njavac::compile_units(units, library).map_err(|error| error.render(units))?;
         black_box(compiled);
     }
     Ok(())
@@ -465,9 +472,10 @@ fn phase_profile(cfg: &Config, workload: &Workload) -> Result<PhaseProfile, Stri
         let mut observer = TimingObserver::new();
         let start = Instant::now();
         for _ in 0..cfg.rounds {
-            for (sources, units) in &programs {
-                let compiled = njavac_compiler::compile_observed(units, &mut observer)
-                    .map_err(|error| sources.render(&error))?;
+            for units in &programs {
+                let compiled =
+                    njavac_compiler::compile_observed(units, &cfg.library, &mut observer)
+                        .map_err(|error| error.render(units))?;
                 observer.complete_compile()?;
                 observer.drop_result(compiled);
             }
@@ -634,7 +642,8 @@ fn duration_ns(duration: Duration) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        Fixture, OwnedTempRoot, instrumented_preflight, load_fixtures, parse_allocation_profile,
+        Fixture, Library, OwnedTempRoot, instrumented_preflight, load_fixtures,
+        parse_allocation_profile,
     };
 
     const PHASES: &str = "phase\tlex\t1\t2\t2\nphase\tparse\t1\t2\t2\nphase\tsemantic_analysis\t1\t2\t2\nphase\tcodegen_planning\t1\t2\t2\nphase\tclassfile_serialization_and_plan_drop\t1\t2\t2\nphase\tanalysis_and_syntax_drop\t1\t2\t2\nphase\tresult_bytes_drop\t1\t2\t2\n";
@@ -658,10 +667,11 @@ mod tests {
 
     #[test]
     fn timing_observer_preflight_matches_ordinary_output() {
+        let library = Library::missing("the program needs none");
         let temp = OwnedTempRoot::new("preflight").unwrap();
         let path = temp.path().join("X.java");
         std::fs::write(&path, "public class X {}\n").unwrap();
-        let fixtures = load_fixtures(&[Fixture::at(&path).unwrap()]).unwrap();
-        assert!(instrumented_preflight(&fixtures, false).is_ok());
+        let fixtures = load_fixtures(&[Fixture::at(&path).unwrap()], &library).unwrap();
+        assert!(instrumented_preflight(&fixtures, &library, false).is_ok());
     }
 }

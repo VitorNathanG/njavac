@@ -1,11 +1,12 @@
 use std::rc::Rc;
 
-use crate::ast::{ClassTable, ClassType, JAVA_LANG_OBJECT, PrimitiveType};
+use crate::ast::{ClassTable, ClassType, PrimitiveType};
 use crate::classfile::{
     ClassfileError, LocalsId, StackFrame, StackId, StackMapTable, VerificationType,
 };
 use crate::fxhash::FxHashMap;
-use crate::sema::{FrameLocal, FrameLocalsId, InvocationOwner};
+use crate::library::JAVA_LANG_OBJECT;
+use crate::sema::{FrameLocal, FrameLocalsId};
 
 use super::CodegenError;
 use super::instruction::{
@@ -83,10 +84,26 @@ impl OperandStack {
             .unwrap_or_else(|| panic!("operand-stack underflow at instruction {}", anchor.0))
     }
 
-    fn check_pop(&self, depth: usize, expected: &StackValue, anchor: InstructionAnchor) {
+    fn check_pop(
+        &self,
+        depth: usize,
+        expected: &StackValue,
+        classes: &ClassTable<'_>,
+        anchor: InstructionAnchor,
+    ) {
         let actual = self.value_at(depth, anchor);
         assert!(
-            actual.is_assignable_to(expected),
+            actual.is_assignable_to(expected, classes),
+            "operand-stack type mismatch at instruction {}: expected {expected:?}, got {actual:?}",
+            anchor.0
+        );
+    }
+
+    fn check_primitive(&self, depth: usize, expected: StackTy, anchor: InstructionAnchor) {
+        let expected = StackValue::Primitive(expected);
+        let actual = self.value_at(depth, anchor);
+        assert!(
+            *actual == expected,
             "operand-stack type mismatch at instruction {}: expected {expected:?}, got {actual:?}",
             anchor.0
         );
@@ -181,12 +198,18 @@ impl OperandStack {
 
     /// Pop `value` and the object of `owner` below it. A constructor may store into
     /// a field of `this` before `this` is initialized.
-    fn put_field(&mut self, owner: ClassType, value: &StackValue, anchor: InstructionAnchor) {
-        self.pop(value, anchor);
+    fn put_field(
+        &mut self,
+        owner: ClassType,
+        value: &StackValue,
+        classes: &ClassTable<'_>,
+        anchor: InstructionAnchor,
+    ) {
+        self.pop(value, classes, anchor);
         let object = self.pop_raw(anchor);
         assert!(
             object == StackValue::UninitializedThis
-                || object.is_assignable_to(&StackValue::Class(owner)),
+                || object.is_assignable_to(&StackValue::Class(owner), classes),
             "field of {owner:?} stored into {object:?} at instruction {}",
             anchor.0
         );
@@ -198,10 +221,11 @@ impl OperandStack {
         &mut self,
         class: ClassType,
         parameters: &[StackValue],
+        classes: &ClassTable<'_>,
         anchor: InstructionAnchor,
     ) {
         for parameter in parameters.iter().rev() {
-            self.pop(parameter, anchor);
+            self.pop(parameter, classes, anchor);
         }
         let object = self.pop_raw(anchor);
         let is_constructible = match object {
@@ -234,9 +258,8 @@ impl OperandStack {
         result: StackArrayType,
         anchor: InstructionAnchor,
     ) -> Result<(), CodegenError> {
-        let count = StackValue::Primitive(StackTy::Int);
         for depth in 0..usize::from(dimensions) {
-            self.check_pop(depth, &count, anchor);
+            self.check_primitive(depth, StackTy::Int, anchor);
         }
         for _ in 0..dimensions {
             self.pop_raw(anchor);
@@ -292,17 +315,14 @@ impl OperandStack {
         actual
     }
 
-    fn pop(&mut self, expected: &StackValue, anchor: InstructionAnchor) {
-        let actual = self.pop_raw(anchor);
-        assert!(
-            actual.is_assignable_to(expected),
-            "operand-stack type mismatch at instruction {}: expected {expected:?}, got {actual:?}",
-            anchor.0
-        );
+    fn pop(&mut self, expected: &StackValue, classes: &ClassTable<'_>, anchor: InstructionAnchor) {
+        self.check_pop(0, expected, classes, anchor);
+        self.pop_raw(anchor);
     }
 
     fn pop_primitive(&mut self, expected: StackTy, anchor: InstructionAnchor) {
-        self.pop(&StackValue::Primitive(expected), anchor);
+        self.check_primitive(0, expected, anchor);
+        self.pop_raw(anchor);
     }
 
     fn pop_ref(&mut self, anchor: InstructionAnchor) {
@@ -310,7 +330,7 @@ impl OperandStack {
         self.pop_raw(anchor);
     }
 
-    fn widen_top(&mut self, target: StackValue) {
+    fn widen_top(&mut self, target: StackValue, classes: &ClassTable<'_>) {
         let top = self
             .overflow
             .last_mut()
@@ -318,7 +338,7 @@ impl OperandStack {
             .or(self.first.as_mut())
             .expect("operand-stack underflow when widening stack top");
         assert!(
-            top.is_assignable_to(&target) && top.width() == target.width(),
+            top.is_assignable_to(&target, classes) && top.width() == target.width(),
             "cannot widen operand-stack top {top:?} to {target:?}"
         );
         *top = target;
@@ -412,15 +432,15 @@ impl OperandStack {
                 self.push(StackValue::Primitive(StackTy::Int))
             }
             StackEffect::PrimitiveArrayLoad(element) => {
-                self.check_pop(0, &StackValue::Primitive(StackTy::Int), anchor);
+                self.check_primitive(0, StackTy::Int, anchor);
                 self.check_primitive_array(1, element, anchor);
                 self.pop_raw(anchor);
                 self.pop_raw(anchor);
                 self.push(StackValue::Primitive(element.stack()))
             }
             StackEffect::PrimitiveArrayStore(element) => {
-                self.check_pop(0, &StackValue::Primitive(element.stack()), anchor);
-                self.check_pop(1, &StackValue::Primitive(StackTy::Int), anchor);
+                self.check_primitive(0, element.stack(), anchor);
+                self.check_primitive(1, StackTy::Int, anchor);
                 self.check_primitive_array(2, element, anchor);
                 self.pop_raw(anchor);
                 self.pop_raw(anchor);
@@ -428,7 +448,7 @@ impl OperandStack {
                 Ok(())
             }
             StackEffect::ReferenceArrayLoad => {
-                self.check_pop(0, &StackValue::Primitive(StackTy::Int), anchor);
+                self.check_primitive(0, StackTy::Int, anchor);
                 let array = self.check_reference_array(1, anchor);
                 self.pop_raw(anchor);
                 self.pop_raw(anchor);
@@ -436,7 +456,7 @@ impl OperandStack {
             }
             StackEffect::ReferenceArrayStore => {
                 self.check_ref(0, anchor);
-                self.check_pop(1, &StackValue::Primitive(StackTy::Int), anchor);
+                self.check_primitive(1, StackTy::Int, anchor);
                 self.check_reference_array(2, anchor);
                 self.pop_raw(anchor);
                 self.pop_raw(anchor);
@@ -446,9 +466,9 @@ impl OperandStack {
             StackEffect::Unary { input, output } => {
                 let input_value = StackValue::Primitive(input);
                 let output_value = StackValue::Primitive(output);
-                self.check_pop(0, &input_value, anchor);
+                self.check_primitive(0, input, anchor);
                 self.check_depth(input_value.width(), output_value.width())?;
-                self.pop(&input_value, anchor);
+                self.pop_primitive(input, anchor);
                 self.push(output_value)
             }
             StackEffect::Binary { input, output } => {
@@ -489,17 +509,18 @@ impl OperandStack {
         receiver: Option<&StackValue>,
         parameters: &[StackValue],
         result: Option<StackValue>,
+        classes: &ClassTable<'_>,
         anchor: InstructionAnchor,
     ) -> Result<(), CodegenError> {
         let mut pop_words = 0u16;
         for (depth, param) in parameters.iter().rev().enumerate() {
-            self.check_pop(depth, param, anchor);
+            self.check_pop(depth, param, classes, anchor);
             pop_words = pop_words
                 .checked_add(param.width())
                 .expect("invocation popped words overflow");
         }
         if let Some(receiver) = receiver {
-            self.check_pop(parameters.len(), receiver, anchor);
+            self.check_pop(parameters.len(), receiver, classes, anchor);
             pop_words = pop_words
                 .checked_add(receiver.width())
                 .expect("invocation popped words overflow");
@@ -507,10 +528,10 @@ impl OperandStack {
         let push_words = result.as_ref().map_or(0, StackValue::width);
         self.check_depth(pop_words, push_words)?;
         for param in parameters.iter().rev() {
-            self.pop(param, anchor);
+            self.pop(param, classes, anchor);
         }
         if let Some(receiver) = receiver {
-            self.pop(receiver, anchor);
+            self.pop(receiver, classes, anchor);
         }
         if let Some(result) = result {
             self.push(result)?;
@@ -562,7 +583,8 @@ struct LookupSwitchData {
 /// Symbolic per-method bytecode state. This is the single path for instruction
 /// recording, pending-line consumption, and stack accounting; `finish` owns
 /// per-branch relaxation, final layout, frame resolution, and encoding.
-pub(super) struct Emitter {
+pub(super) struct Emitter<'c> {
+    classes: &'c ClassTable<'c>,
     instructions: Vec<Instruction>,
     labels: Vec<LabelBinding>,
     table_switches: Vec<TableSwitchData>,
@@ -579,9 +601,10 @@ pub(super) struct Emitter {
     frame_stack_ids: FxHashMap<Rc<OperandStack>, StackId>,
 }
 
-impl Emitter {
-    pub(super) fn new() -> Self {
+impl<'c> Emitter<'c> {
+    pub(super) fn new(classes: &'c ClassTable<'c>) -> Self {
         Emitter {
+            classes,
             instructions: Vec::with_capacity(32),
             labels: Vec::new(),
             table_switches: Vec::new(),
@@ -636,10 +659,10 @@ impl Emitter {
                 self.stack.push(value)?;
             }
             EmissionTransfer::Pop(expected) => {
-                self.stack.pop(&expected, anchor);
+                self.stack.pop(&expected, self.classes, anchor);
             }
             EmissionTransfer::Return(expected) => {
-                self.stack.pop(&expected, anchor);
+                self.stack.pop(&expected, self.classes, anchor);
                 assert!(
                     self.stack.is_empty(),
                     "value return with non-empty operand stack at instruction {}",
@@ -651,11 +674,16 @@ impl Emitter {
                 parameters,
                 result,
             } => {
-                self.stack
-                    .apply_invoke(receiver.as_ref(), &parameters, result, anchor)?;
+                self.stack.apply_invoke(
+                    receiver.as_ref(),
+                    &parameters,
+                    result,
+                    self.classes,
+                    anchor,
+                )?;
             }
             EmissionTransfer::PutField { owner, value } => {
-                self.stack.put_field(owner, &value, anchor);
+                self.stack.put_field(owner, &value, self.classes, anchor);
             }
             EmissionTransfer::NewObject(class) => {
                 self.stack.push(StackValue::Uninitialized {
@@ -664,7 +692,8 @@ impl Emitter {
                 })?;
             }
             EmissionTransfer::Construct { class, parameters } => {
-                self.stack.construct(class, &parameters, anchor);
+                self.stack
+                    .construct(class, &parameters, self.classes, anchor);
             }
             EmissionTransfer::CreateArray { dimensions, result } => {
                 self.stack.create_array(dimensions, result, anchor)?;
@@ -801,7 +830,7 @@ impl Emitter {
     }
 
     pub(super) fn widen_stack_top(&mut self, target: StackValue) {
-        self.stack.widen_top(target);
+        self.stack.widen_top(target, self.classes);
     }
 
     pub(super) fn set_pending_line(&mut self, line: u32) {
@@ -969,8 +998,8 @@ impl Emitter {
         widened: &[bool],
         sema_locals: &[impl AsRef<[FrameLocal]>],
         entry_locals_id: FrameLocalsId,
-        classes: &ClassTable,
     ) -> Option<StackMapTable> {
+        let classes = self.classes;
         let mut referenced_labels = vec![false; self.labels.len()];
         for &instruction in &self.instructions {
             self.for_each_target(instruction, |target| {
@@ -982,6 +1011,8 @@ impl Emitter {
             pc: u16,
             locals: FrameLocalsId,
             stack: StackId,
+            /// Whether a label requests the frame, not a widened branch.
+            is_label: bool,
         }
 
         let mut active = Vec::with_capacity(self.label_frames.len());
@@ -991,6 +1022,7 @@ impl Emitter {
                     pc: pcs[self.label_position(req.label).0],
                     locals: req.locals,
                     stack: req.stack,
+                    is_label: true,
                 });
             }
         }
@@ -1005,6 +1037,7 @@ impl Emitter {
                         pc: pcs[req.branch.0 + 1],
                         locals: req.locals,
                         stack: req.stack,
+                        is_label: false,
                     });
                 }
             }
@@ -1022,14 +1055,14 @@ impl Emitter {
             &mut locals_map,
             verification_locals(sema_locals[entry_locals_id.index()].as_ref(), classes),
         );
-        let mut stack_table: Vec<Vec<VerificationType>> = std::iter::once(Vec::new())
+        let stack_table: Vec<Vec<VerificationType>> = std::iter::once(Vec::new())
             .chain(
                 self.frame_stacks
                     .iter()
                     .map(|stack| verification_stack(stack, pcs, classes)),
             )
             .collect();
-        let mut merged_stack_ids: Option<FxHashMap<Vec<VerificationType>, StackId>> = None;
+
         let mut sema_id_to_table = vec![None; sema_locals.len()];
         sema_id_to_table[entry_locals_id.index()] = Some(entry_locals);
 
@@ -1051,21 +1084,18 @@ impl Emitter {
                 .last_mut()
                 .filter(|previous| previous.offset == offset)
             {
-                if previous.stack != entry.stack {
-                    let merged = meet_stack(
-                        &stack_table[previous.stack.0],
-                        &stack_table[entry.stack.0],
-                        offset,
-                    );
-                    let ids = merged_stack_ids.get_or_insert_with(|| {
-                        let known = stack_table.iter().enumerate();
-                        known.map(|(i, s)| (s.clone(), StackId(i))).collect()
-                    });
-                    previous.stack = *ids.entry(merged).or_insert_with_key(|merged| {
-                        stack_table.push(merged.clone());
-                        StackId(stack_table.len() - 1)
-                    });
-                }
+                // Code that reaches one offset through several labels only widens the
+                // stack from label to label, so the last label has the final types.
+                let (from, to) = if entry.is_label {
+                    (previous.stack, entry.stack)
+                } else {
+                    (entry.stack, previous.stack)
+                };
+                assert!(
+                    self.is_stack_assignable(from, to),
+                    "conflicting operand stacks requested at pc {offset}"
+                );
+                previous.stack = to;
                 if previous.locals != locals_idx {
                     let merged = meet_locals(
                         &locals_table[previous.locals.0],
@@ -1087,6 +1117,21 @@ impl Emitter {
             stack_table,
             frames,
         })
+    }
+
+    fn is_stack_assignable(&self, from: StackId, to: StackId) -> bool {
+        if from == to {
+            return true;
+        }
+        if from == StackId::EMPTY || to == StackId::EMPTY {
+            return false;
+        }
+        let (from, to) = (&self.frame_stacks[from.0 - 1], &self.frame_stacks[to.0 - 1]);
+        from.len() == to.len()
+            && from
+                .iter()
+                .zip(to.iter())
+                .all(|(from, to)| from.is_assignable_to(to, self.classes))
     }
 
     fn encode(&self, pcs: &[u16], widened: &[bool]) -> Vec<u8> {
@@ -1219,7 +1264,6 @@ impl Emitter {
         self,
         sema_locals: &[impl AsRef<[FrameLocal]>],
         entry_locals_id: FrameLocalsId,
-        classes: &ClassTable,
     ) -> Result<AssembledCode, ClassfileError> {
         self.assert_stack_empty();
         assert!(
@@ -1232,7 +1276,7 @@ impl Emitter {
         );
         let (widened, pcs) = self.relax_branches()?;
         let line_numbers = self.resolve_lines(&pcs);
-        let stack_map = self.resolve_frames(&pcs, &widened, sema_locals, entry_locals_id, classes);
+        let stack_map = self.resolve_frames(&pcs, &widened, sema_locals, entry_locals_id);
         let code = self.encode(&pcs, &widened);
         Ok(AssembledCode {
             code,
@@ -1304,26 +1348,6 @@ fn common_supertype(a: &str, b: &str) -> String {
     }
 }
 
-fn meet_stack(
-    a: &[VerificationType],
-    b: &[VerificationType],
-    offset: u16,
-) -> Vec<VerificationType> {
-    assert_eq!(
-        a.len(),
-        b.len(),
-        "conflicting operand-stack depths requested at pc {offset}: {a:?} vs {b:?}"
-    );
-    a.iter()
-        .zip(b.iter())
-        .map(|(x, y)| {
-            meet_verification_type(x, y).unwrap_or_else(|| {
-                panic!("conflicting operand stacks requested at pc {offset}: {a:?} vs {b:?}")
-            })
-        })
-        .collect()
-}
-
 /// Lattice meet of two verifier-local states aligned by physical JVM local slot.
 /// Category-2 `Long` and `Double` entries expand across two physical slots so a
 /// `[Top, Top]` versus `[Long]` join preserves higher-numbered local slots.
@@ -1355,7 +1379,7 @@ fn meet_locals(a: &[VerificationType], b: &[VerificationType]) -> Vec<Verificati
     out
 }
 
-fn verification_locals(locals: &[FrameLocal], classes: &ClassTable) -> Vec<VerificationType> {
+fn verification_locals(locals: &[FrameLocal], classes: &ClassTable<'_>) -> Vec<VerificationType> {
     locals
         .iter()
         .map(|local| match local {
@@ -1378,7 +1402,7 @@ fn verification_locals(locals: &[FrameLocal], classes: &ClassTable) -> Vec<Verif
 fn verification_stack(
     stack: &OperandStack,
     pcs: &[u16],
-    classes: &ClassTable,
+    classes: &ClassTable<'_>,
 ) -> Vec<VerificationType> {
     stack
         .iter()
@@ -1390,11 +1414,6 @@ fn verification_stack(
             StackValue::Class(class) => {
                 VerificationType::Object(class.internal_name(classes).to_owned())
             }
-            StackValue::PrintStream => VerificationType::Object(
-                InvocationOwner::PrintStream
-                    .internal_name(classes)
-                    .to_owned(),
-            ),
             StackValue::Array(array) => VerificationType::Object(array.internal_name(classes)),
             StackValue::Null => VerificationType::Null,
             StackValue::Uninitialized { site, .. } => VerificationType::Uninitialized(pcs[site.0]),
@@ -1420,13 +1439,19 @@ mod tests {
         ISTORE, ISTORE_0, LALOAD, LASTORE, LCONST_0, LDC2_W, LNEG, LRETURN, LSHL, POP, POP2,
         PrimitiveArrayCode, RETURN, SALOAD, SASTORE,
     };
+    use crate::sema::subtyping::conditional_reference_type;
+    use crate::test_library::standard;
 
     const EMPTY_LOCALS: FrameLocalsId = FrameLocalsId::for_test(0);
 
+    fn new_emitter() -> Emitter<'static> {
+        Emitter::new(Box::leak(Box::default()))
+    }
+
     #[test]
     fn typed_stack_tracks_category_two_invocation_values() {
-        let receiver = StackValue::PrintStream;
-        let mut emitter = Emitter::new();
+        let receiver = StackValue::Class(ClassType::String);
+        let mut emitter = new_emitter();
         emitter.emit(Emission::get_static(1, receiver)).unwrap();
         emitter.emit(Instruction::Simple(LCONST_0)).unwrap();
         emitter
@@ -1453,8 +1478,8 @@ mod tests {
 
     #[test]
     fn frame_requests_snapshot_restored_stack_state() {
-        let receiver = StackValue::PrintStream;
-        let mut emitter = Emitter::new();
+        let receiver = StackValue::Class(ClassType::String);
+        let mut emitter = new_emitter();
         emitter.emit(Emission::get_static(1, receiver)).unwrap();
         let base = emitter.stack_snapshot();
         emitter.emit(Instruction::Simple(ICONST_1)).unwrap();
@@ -1469,7 +1494,7 @@ mod tests {
         );
         assert_eq!(
             stack,
-            vec![VerificationType::Object("java/io/PrintStream".into())]
+            vec![VerificationType::Object("java/lang/String".into())]
         );
     }
 
@@ -1578,7 +1603,7 @@ mod tests {
     fn unreferenced_label_at_same_pc_does_not_conflict_with_referenced_label() {
         let sema_locals = vec![vec![], vec![FrameLocal::Integer]];
         let int_locals = FrameLocalsId::for_test(1);
-        let mut emitter = Emitter::new();
+        let mut emitter = new_emitter();
         let referenced = emitter.new_label();
         let unreferenced = emitter.new_label();
         emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
@@ -1597,9 +1622,7 @@ mod tests {
         emitter.restore_stack(after_ref);
         emitter.emit(Instruction::Simple(RETURN)).unwrap();
 
-        let assembled = emitter
-            .finish(&sema_locals, EMPTY_LOCALS, &ClassTable::default())
-            .unwrap();
+        let assembled = emitter.finish(&sema_locals, EMPTY_LOCALS).unwrap();
         let stack_map = assembled.stack_map.expect("expected stack map");
         assert_eq!(stack_map.frames.len(), 1);
         assert_eq!(stack_map.frames[0].stack, StackId::EMPTY);
@@ -1611,7 +1634,7 @@ mod tests {
 
     #[test]
     fn long_shift_keeps_one_category_two_value() {
-        let mut emitter = Emitter::new();
+        let mut emitter = new_emitter();
         emitter.emit(Instruction::Simple(LCONST_0)).unwrap();
         emitter.emit(Instruction::Simple(ICONST_1)).unwrap();
         emitter.emit(Instruction::Simple(LSHL)).unwrap();
@@ -1627,6 +1650,7 @@ mod tests {
     #[test]
     fn inline_stack_spills_without_reordering_values() {
         let anchor = InstructionAnchor(0);
+        let classes = ClassTable::default();
         let mut stack = OperandStack::new();
         let reference = StackValue::Class(ClassType::String);
         stack.push(StackValue::Primitive(StackTy::Int)).unwrap();
@@ -1641,9 +1665,9 @@ mod tests {
                 reference,
             ]
         );
-        stack.pop(&reference, anchor);
-        stack.pop(&StackValue::Primitive(StackTy::Long), anchor);
-        stack.pop(&StackValue::Primitive(StackTy::Int), anchor);
+        stack.pop(&reference, &classes, anchor);
+        stack.pop(&StackValue::Primitive(StackTy::Long), &classes, anchor);
+        stack.pop(&StackValue::Primitive(StackTy::Int), &classes, anchor);
         assert!(stack.is_empty());
         assert_eq!(stack.words, 0);
     }
@@ -1651,7 +1675,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "operand-stack type mismatch")]
     fn typed_stack_rejects_wrong_store_family() {
-        let mut emitter = Emitter::new();
+        let mut emitter = new_emitter();
         emitter.emit(Instruction::Simple(FCONST_0)).unwrap();
         let _ = emitter.emit(Instruction::U8 {
             opcode: ISTORE,
@@ -1742,8 +1766,8 @@ mod tests {
         }
     }
 
-    fn fill_emitter_words(words: u16) -> Emitter {
-        let mut emitter = Emitter::new();
+    fn fill_emitter_words(words: u16) -> Emitter<'static> {
+        let mut emitter = new_emitter();
         for _ in 0..(words / 2) {
             emitter.emit(Instruction::Simple(LCONST_0)).unwrap();
         }
@@ -1977,7 +2001,7 @@ mod tests {
         assert_eq!(static_overflow.pending_line, Some(51));
 
         // Multi-arg INVOKESTATIC pops in reverse order and checks stack atomically.
-        let mut multi = Emitter::new();
+        let mut multi = new_emitter();
         multi.emit(Instruction::Simple(ICONST_0)).unwrap();
         multi.emit(Instruction::Simple(LCONST_0)).unwrap();
         multi.emit(Instruction::Simple(FCONST_0)).unwrap();
@@ -2018,7 +2042,7 @@ mod tests {
             (FCONST_0, FRETURN),
             (DCONST_0, DRETURN),
         ] {
-            let mut em = Emitter::new();
+            let mut em = new_emitter();
             em.emit(Instruction::Simple(push_op)).unwrap();
             em.emit(Instruction::Simple(ret_op)).unwrap();
             assert!(em.stack.is_empty());
@@ -2050,7 +2074,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "value return with non-empty operand stack")]
     fn value_return_panics_with_non_empty_operand_stack() {
-        let mut emitter = Emitter::new();
+        let mut emitter = new_emitter();
         emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
         emitter.emit(Instruction::Simple(ICONST_1)).unwrap();
         let _ = emitter.emit(Instruction::Simple(IRETURN));
@@ -2059,7 +2083,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "pop requires a category-1 value")]
     fn pop_panics_on_category_two_value() {
-        let mut emitter = Emitter::new();
+        let mut emitter = new_emitter();
         emitter.emit(Instruction::Simple(LCONST_0)).unwrap();
         let _ = emitter.emit(Instruction::Simple(POP));
     }
@@ -2067,20 +2091,18 @@ mod tests {
     #[test]
     #[should_panic(expected = "pop2 requires a category-2 value")]
     fn pop2_panics_on_category_one_value() {
-        let mut emitter = Emitter::new();
+        let mut emitter = new_emitter();
         emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
         let _ = emitter.emit(Instruction::Simple(POP2));
     }
 
     #[test]
     fn set_pending_line_over_65535_clears_earlier_pending_line() {
-        let mut emitter = Emitter::new();
+        let mut emitter = new_emitter();
         emitter.set_pending_line(65_535);
         emitter.set_pending_line(65_536);
         emitter.emit(Instruction::Simple(RETURN)).unwrap();
-        let assembled = emitter
-            .finish(&[vec![]], EMPTY_LOCALS, &ClassTable::default())
-            .unwrap();
+        let assembled = emitter.finish(&[vec![]], EMPTY_LOCALS).unwrap();
         assert!(assembled.line_numbers.is_empty());
     }
 
@@ -2090,7 +2112,7 @@ mod tests {
 
         // Forward conditional: +32_767 stays narrow (0 fallthrough frames); +32_768 widens (+32_770 GOTO_W, 1 fallthrough).
         for (pad_bytes, expect_widened) in [(32_764usize, false), (32_765usize, true)] {
-            let mut emitter = Emitter::new();
+            let mut emitter = new_emitter();
             let target = emitter.new_label();
             emitter.set_pending_line(10);
             emitter.emit(Instruction::Simple(ICONST_0)).unwrap(); // pc 0 (1B)
@@ -2103,9 +2125,7 @@ mod tests {
             emitter.set_pending_line(20);
             emitter.emit(Instruction::Simple(RETURN)).unwrap();
 
-            let assembled = emitter
-                .finish(&sema_locals, EMPTY_LOCALS, &ClassTable::default())
-                .unwrap();
+            let assembled = emitter.finish(&sema_locals, EMPTY_LOCALS).unwrap();
             let frames = assembled.stack_map.expect("expected stack map").frames;
             if expect_widened {
                 assert_eq!(assembled.code[1], IFNE);
@@ -2141,7 +2161,7 @@ mod tests {
 
         // Forward GOTO: +32_767 stays narrow; +32_768 widens to GOTO_W (+32_770) without fallthrough frames.
         for (pad_bytes, expect_widened) in [(32_764usize, false), (32_765usize, true)] {
-            let mut emitter = Emitter::new();
+            let mut emitter = new_emitter();
             let target = emitter.new_label();
             emitter.set_pending_line(10);
             emitter.emit_goto(target).unwrap();
@@ -2151,9 +2171,7 @@ mod tests {
             emitter.set_pending_line(20);
             emitter.emit(Instruction::Simple(RETURN)).unwrap();
 
-            let assembled = emitter
-                .finish(&sema_locals, EMPTY_LOCALS, &ClassTable::default())
-                .unwrap();
+            let assembled = emitter.finish(&sema_locals, EMPTY_LOCALS).unwrap();
             let frames = assembled.stack_map.expect("expected stack map").frames;
             assert_eq!(frames.len(), 1);
             if expect_widened {
@@ -2182,7 +2200,7 @@ mod tests {
 
         // Backward conditional: -32_768 stays narrow (0 fallthrough frames); -32_769 widens (-32_772 GOTO_W, 1 fallthrough).
         for (pad_bytes, expect_widened) in [(32_767usize, false), (32_768usize, true)] {
-            let mut emitter = Emitter::new();
+            let mut emitter = new_emitter();
             let loop_head = emitter.new_label();
             emitter.place_label_with_frame(loop_head, EMPTY_LOCALS);
             emit_stack_neutral_bytes(&mut emitter, pad_bytes);
@@ -2193,9 +2211,7 @@ mod tests {
                 .unwrap();
             emitter.emit(Instruction::Simple(RETURN)).unwrap();
 
-            let assembled = emitter
-                .finish(&sema_locals, EMPTY_LOCALS, &ClassTable::default())
-                .unwrap();
+            let assembled = emitter.finish(&sema_locals, EMPTY_LOCALS).unwrap();
             let frames = assembled.stack_map.expect("expected stack map").frames;
             if expect_widened {
                 assert_eq!(assembled.code[branch_pc], IFNE);
@@ -2235,15 +2251,13 @@ mod tests {
 
         // Backward GOTO: -32_768 stays narrow; -32_769 widens to GOTO_W (-32_769).
         for (pad_bytes, expect_widened) in [(32_768usize, false), (32_769usize, true)] {
-            let mut emitter = Emitter::new();
+            let mut emitter = new_emitter();
             let loop_head = emitter.new_label();
             emitter.place_label_with_frame(loop_head, EMPTY_LOCALS);
             emit_stack_neutral_bytes(&mut emitter, pad_bytes);
             emitter.emit_goto(loop_head).unwrap();
 
-            let assembled = emitter
-                .finish(&sema_locals, EMPTY_LOCALS, &ClassTable::default())
-                .unwrap();
+            let assembled = emitter.finish(&sema_locals, EMPTY_LOCALS).unwrap();
             let frames = assembled.stack_map.expect("expected stack map").frames;
             assert_eq!(frames.len(), 1);
             assert_eq!(frames[0].offset, 0);
@@ -2278,7 +2292,7 @@ mod tests {
         // Cascading forward: A at pc 1 (+32_767 narrow), B at pc 5 (+32_768 narrow).
         // The first relaxation pass widens B (+5), shifting label_a to +32_772;
         // the next pass widens A (+5).
-        let mut fwd = Emitter::new();
+        let mut fwd = new_emitter();
         let label_a = fwd.new_label();
         let label_b = fwd.new_label();
         fwd.emit(Instruction::Simple(ICONST_0)).unwrap(); // pc 0
@@ -2291,9 +2305,7 @@ mod tests {
         fwd.place_label_with_frame(label_b, EMPTY_LOCALS); // narrow 32_773
         fwd.emit(Instruction::Simple(RETURN)).unwrap();
 
-        let assembled = fwd
-            .finish(&sema_locals, EMPTY_LOCALS, &ClassTable::default())
-            .unwrap();
+        let assembled = fwd.finish(&sema_locals, EMPTY_LOCALS).unwrap();
         let code = &assembled.code;
         // A widened at pc 1 (IFNE +8; GOTO_W at pc 4 -> 32_778, offset +32_774).
         assert_eq!(code[1], IFNE);
@@ -2322,7 +2334,7 @@ mod tests {
 
         // Cascading backward: B starts at exact -32_768 (narrow), intervening forward A widens (+5),
         // pushing B to -32_773 and forcing the next relaxation pass to widen B.
-        let mut bwd = Emitter::new();
+        let mut bwd = new_emitter();
         let label_head = bwd.new_label();
         let label_far = bwd.new_label();
         bwd.place_label_with_frame(label_head, EMPTY_LOCALS); // pc 0
@@ -2335,9 +2347,7 @@ mod tests {
         bwd.place_label_with_frame(label_far, EMPTY_LOCALS); // narrow pc 32_771 (delta_0(A) = +32_770)
         bwd.emit(Instruction::Simple(RETURN)).unwrap();
 
-        let assembled = bwd
-            .finish(&sema_locals, EMPTY_LOCALS, &ClassTable::default())
-            .unwrap();
+        let assembled = bwd.finish(&sema_locals, EMPTY_LOCALS).unwrap();
         let code = &assembled.code;
         // A widened at pc 1 (+5), B widened at pc 32_773 (+5): label_far moves to 32_781.
         // A's GOTO_W at pc 4 has offset 32_781 - 4 = +32_777.
@@ -2378,7 +2388,7 @@ mod tests {
         let long_int = FrameLocalsId::for_test(1);
         let double_int = FrameLocalsId::for_test(2);
 
-        let mut emitter = Emitter::new();
+        let mut emitter = new_emitter();
         let long_target = emitter.new_label();
         let colliding_ref = emitter.new_label();
         let colliding_unref = emitter.new_label();
@@ -2416,9 +2426,7 @@ mod tests {
         emitter.emit(Instruction::Simple(RETURN)).unwrap();
         emitter.place_label_with_frame(end_unref, EMPTY_LOCALS);
 
-        let assembled = emitter
-            .finish(&sema_locals, EMPTY_LOCALS, &ClassTable::default())
-            .unwrap();
+        let assembled = emitter.finish(&sema_locals, EMPTY_LOCALS).unwrap();
         let smt = assembled.stack_map.expect("expected stack map");
         // Frames: colliding_ref/widened fallthrough (pc 13), long_target, short_target -> 3 frames total.
         // Zero fallthrough frame for the two narrow conditionals; end_unref dropped.
@@ -2440,37 +2448,31 @@ mod tests {
         let sema_locals = vec![vec![]];
 
         // Straight-line exact 65_535 succeeds; 65_536 fails with exact len.
-        let mut ok_narrow = Emitter::new();
+        let mut ok_narrow = new_emitter();
         emit_stack_neutral_bytes(&mut ok_narrow, 65_534);
         ok_narrow.emit(Instruction::Simple(RETURN)).unwrap();
-        let assembled = ok_narrow
-            .finish(&[vec![]], EMPTY_LOCALS, &ClassTable::default())
-            .unwrap();
+        let assembled = ok_narrow.finish(&[vec![]], EMPTY_LOCALS).unwrap();
         assert_eq!(assembled.code.len(), 65_535);
 
-        let mut over_narrow = Emitter::new();
+        let mut over_narrow = new_emitter();
         emit_stack_neutral_bytes(&mut over_narrow, 65_535);
         over_narrow.emit(Instruction::Simple(RETURN)).unwrap();
         assert_eq!(
-            over_narrow
-                .finish(&[vec![]], EMPTY_LOCALS, &ClassTable::default())
-                .err(),
+            over_narrow.finish(&[vec![]], EMPTY_LOCALS).err(),
             Some(ClassfileError::CodeTooLarge { len: 65_536 })
         );
 
         // Multi-instruction overflow reports the full accumulated byte length, not an early loop stop.
-        let mut over_multi = Emitter::new();
+        let mut over_multi = new_emitter();
         emit_stack_neutral_bytes(&mut over_multi, 65_541);
         over_multi.emit(Instruction::Simple(RETURN)).unwrap();
         assert_eq!(
-            over_multi
-                .finish(&[vec![]], EMPTY_LOCALS, &ClassTable::default())
-                .err(),
+            over_multi.finish(&[vec![]], EMPTY_LOCALS).err(),
             Some(ClassfileError::CodeTooLarge { len: 65_542 })
         );
 
         // Post-widening exact 65_535 (narrow 65_530 + 5) succeeds.
-        let mut ok_widened = Emitter::new();
+        let mut ok_widened = new_emitter();
         let target_ok = ok_widened.new_label();
         ok_widened.emit(Instruction::Simple(ICONST_0)).unwrap(); // 1B
         ok_widened
@@ -2479,9 +2481,7 @@ mod tests {
         emit_stack_neutral_bytes(&mut ok_widened, 65_525); // 1 + 3 + 65_525 + 1 = 65_530 narrow
         ok_widened.place_label_with_frame(target_ok, EMPTY_LOCALS);
         ok_widened.emit(Instruction::Simple(RETURN)).unwrap();
-        let assembled = ok_widened
-            .finish(&sema_locals, EMPTY_LOCALS, &ClassTable::default())
-            .unwrap();
+        let assembled = ok_widened.finish(&sema_locals, EMPTY_LOCALS).unwrap();
         assert_eq!(assembled.code.len(), 65_535);
         let ok_widened_pcs: Vec<u16> = assembled
             .stack_map
@@ -2493,7 +2493,7 @@ mod tests {
         assert_eq!(ok_widened_pcs, vec![9, 65_534]);
 
         // Post-widening exact 65_536 (narrow 65_531 + 5) fails with exact len 65_536.
-        let mut over_widened = Emitter::new();
+        let mut over_widened = new_emitter();
         let target_over = over_widened.new_label();
         over_widened.emit(Instruction::Simple(ICONST_0)).unwrap(); // 1B
         over_widened
@@ -2503,9 +2503,7 @@ mod tests {
         over_widened.place_label_with_frame(target_over, EMPTY_LOCALS);
         over_widened.emit(Instruction::Simple(RETURN)).unwrap();
         assert_eq!(
-            over_widened
-                .finish(&sema_locals, EMPTY_LOCALS, &ClassTable::default())
-                .err(),
+            over_widened.finish(&sema_locals, EMPTY_LOCALS).err(),
             Some(ClassfileError::CodeTooLarge { len: 65_536 })
         );
     }
@@ -2513,40 +2511,40 @@ mod tests {
     #[test]
     #[should_panic(expected = "assembled method must contain at least one instruction")]
     fn empty_emitter_finish_panics() {
-        let _ = Emitter::new().finish(&[vec![]], EMPTY_LOCALS, &ClassTable::default());
+        let _ = new_emitter().finish(&[vec![]], EMPTY_LOCALS);
     }
 
     #[test]
     #[should_panic(expected = "conditional branch cannot be the final instruction")]
     fn trailing_conditional_branch_panics() {
         let sema_locals = vec![vec![]];
-        let mut emitter = Emitter::new();
+        let mut emitter = new_emitter();
         let target = emitter.new_label();
         emitter.place_label_with_frame(target, EMPTY_LOCALS);
         emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
         emitter
             .emit_cond_branch(IFEQ, target, EMPTY_LOCALS)
             .unwrap();
-        let _ = emitter.finish(&sema_locals, EMPTY_LOCALS, &ClassTable::default());
+        let _ = emitter.finish(&sema_locals, EMPTY_LOCALS);
     }
 
     #[test]
     #[should_panic(expected = "branch target cannot land at end of code")]
     fn referenced_end_label_panics_before_code_too_large() {
         let sema_locals = vec![vec![]];
-        let mut emitter = Emitter::new();
+        let mut emitter = new_emitter();
         let end = emitter.new_label();
         emitter.emit_goto(end).unwrap();
         // Oversized body (> 65_535 bytes) proves upfront invariant panic takes precedence over CodeTooLarge.
         emit_stack_neutral_bytes(&mut emitter, 66_000);
         emitter.place_label_with_frame(end, EMPTY_LOCALS);
-        let _ = emitter.finish(&sema_locals, EMPTY_LOCALS, &ClassTable::default());
+        let _ = emitter.finish(&sema_locals, EMPTY_LOCALS);
     }
 
     #[test]
     #[should_panic(expected = "expected conditional branch opcode")]
     fn emit_cond_branch_rejects_goto() {
-        let mut emitter = Emitter::new();
+        let mut emitter = new_emitter();
         let target = emitter.new_label();
         let _ = emitter.emit_cond_branch(GOTO, target, EMPTY_LOCALS);
     }
@@ -2554,8 +2552,8 @@ mod tests {
     #[test]
     fn dup_and_dup2_preserve_types_hit_exact_ceilings_and_overflow_atomically() {
         // DUP preserves Float and Reference; DUP2 preserves Double.
-        let mut typed = Emitter::new();
-        let receiver = StackValue::PrintStream;
+        let mut typed = new_emitter();
+        let receiver = StackValue::Class(ClassType::String);
         typed.emit(Instruction::Simple(FCONST_0)).unwrap();
         typed.emit(Instruction::Simple(DUP)).unwrap();
         typed.emit(Emission::get_static(1, receiver)).unwrap();
@@ -2605,14 +2603,14 @@ mod tests {
     #[test]
     #[should_panic(expected = "operand-stack underflow")]
     fn dup_panics_on_empty_stack() {
-        let mut emitter = Emitter::new();
+        let mut emitter = new_emitter();
         let _ = emitter.emit(Instruction::Simple(DUP));
     }
 
     #[test]
     #[should_panic(expected = "operand-stack underflow")]
     fn dup2_panics_on_empty_stack() {
-        let mut emitter = Emitter::new();
+        let mut emitter = new_emitter();
         let _ = emitter.emit(Instruction::Simple(DUP2));
     }
 
@@ -2644,8 +2642,8 @@ mod tests {
 
     /// A `words`-word stack whose only single-word values are the lowest one (for
     /// an odd count) and the given `tops`.
-    fn emitter_with_tops(words: u16, tops: &[u8]) -> Emitter {
-        let mut emitter = Emitter::new();
+    fn emitter_with_tops(words: u16, tops: &[u8]) -> Emitter<'static> {
+        let mut emitter = new_emitter();
         let top_words: u16 = tops
             .iter()
             .map(|&op| if op == LCONST_0 { 2 } else { 1 })
@@ -2686,7 +2684,7 @@ mod tests {
         for &(opcode, operands, expected) in values {
             // Deeper values move the result across the inline slots into the overflow vector.
             for below in 0..4u16 {
-                let mut emitter = Emitter::new();
+                let mut emitter = new_emitter();
                 for _ in 0..below {
                     emitter.emit(Instruction::Simple(DCONST_0)).unwrap();
                 }
@@ -2777,7 +2775,7 @@ mod tests {
     ) -> Result<Vec<StackValue>, String> {
         let operands = operands.to_vec();
         caught(move || {
-            let mut emitter = Emitter::new();
+            let mut emitter = new_emitter();
             for value in operands {
                 emitter.stack.push(value).unwrap();
             }
@@ -2950,7 +2948,7 @@ mod tests {
             "{message}"
         );
 
-        let mut emitter = Emitter::new();
+        let mut emitter = new_emitter();
         let emissions: [Emission; 4] = [
             Instruction::NewArray(PrimitiveArrayCode::Long).into(),
             Emission::new_reference_array(0x0102, StackArrayType::new(cube)),
@@ -2968,10 +2966,7 @@ mod tests {
         }
         emitter.emit(Instruction::Simple(RETURN)).unwrap();
         assert_eq!(
-            emitter
-                .finish(&[vec![]], EMPTY_LOCALS, &ClassTable::default())
-                .unwrap()
-                .code,
+            emitter.finish(&[vec![]], EMPTY_LOCALS).unwrap().code,
             [
                 0x04, 0xbc, 11, 0x57, 0x04, 0xbd, 1, 2, 0x57, 0x04, 0xc5, 3, 4, 1, 0xc0, 5, 6,
                 0x57, 0xb1
@@ -2987,7 +2982,7 @@ mod tests {
         let object_array = VerificationType::Object("[Ljava/lang/Object;".into());
 
         // Many branches over one unchanged stack need one entry besides the empty stack.
-        let mut shared = Emitter::new();
+        let mut shared = new_emitter();
         shared.stack.push(strings).unwrap();
         for _ in 0..50 {
             let label = shared.new_label();
@@ -2999,7 +2994,7 @@ mod tests {
         shared.emit(Instruction::Simple(POP)).unwrap();
         shared.emit(Instruction::Simple(RETURN)).unwrap();
         let map = shared
-            .finish(&[vec![]], EMPTY_LOCALS, &ClassTable::default())
+            .finish(&[vec![]], EMPTY_LOCALS)
             .unwrap()
             .stack_map
             .unwrap();
@@ -3008,18 +3003,9 @@ mod tests {
         assert!(map.stack_table[StackId::EMPTY.0].is_empty());
 
         // Two labels at one position, each reached with a different stack.
-        let merge_at_one_position = |stacks: [StackValue; 2], seen: Option<StackValue>| {
-            let mut emitter = Emitter::new();
+        let last_of_two_stacks = |stacks: [StackValue; 2]| {
+            let mut emitter = new_emitter();
             let labels = [emitter.new_label(), emitter.new_label()];
-            if let Some(value) = seen {
-                let label = emitter.new_label();
-                emitter.stack.push(value).unwrap();
-                emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
-                emitter.emit_cond_branch(IFEQ, label, EMPTY_LOCALS).unwrap();
-                emit_stack_neutral_bytes(&mut emitter, 3);
-                emitter.place_label_with_frame(label, EMPTY_LOCALS);
-                emitter.emit(Instruction::Simple(POP)).unwrap();
-            }
             for (label, value) in labels.into_iter().zip(stacks) {
                 emitter.stack.push(value).unwrap();
                 emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
@@ -3033,27 +3019,19 @@ mod tests {
             }
             emitter.emit(Instruction::Simple(RETURN)).unwrap();
             let map = emitter
-                .finish(&[vec![]], EMPTY_LOCALS, &ClassTable::default())
+                .finish(&[vec![]], EMPTY_LOCALS)
                 .unwrap()
                 .stack_map
                 .unwrap();
-            let merged = map.frames.last().unwrap().stack;
-            (map.stack_table[merged.0].clone(), map.stack_table.len())
+            let last = map.frames.last().unwrap().stack;
+            (map.stack_table[last.0].clone(), map.stack_table.len())
         };
         assert_eq!(
-            merge_at_one_position([strings, ints2], None),
-            (vec![object_array.clone()], 4)
-        );
-        assert_eq!(
-            merge_at_one_position([strings, ints2], Some(objects)),
-            (vec![object_array.clone()], 4)
-        );
-        assert_eq!(
-            merge_at_one_position([strings, objects], None),
+            last_of_two_stacks([ints2, objects]),
             (vec![object_array], 3)
         );
         assert_eq!(
-            merge_at_one_position([strings, strings], None),
+            last_of_two_stacks([strings, strings]),
             (
                 vec![VerificationType::Object("[Ljava/lang/String;".into())],
                 2
@@ -3109,7 +3087,9 @@ mod tests {
                 let merged = meet_verification_type(&verifier(a), &verifier(b));
                 assert_eq!(
                     merged,
-                    Some(verifier(crate::sema::lub_reference(a, b))),
+                    conditional_reference_type(&classes, a, b)
+                        .unwrap()
+                        .map(verifier),
                     "{a:?} with {b:?}"
                 );
                 let (from, to) = (
@@ -3117,7 +3097,7 @@ mod tests {
                     StackValue::from_type(b).unwrap(),
                 );
                 assert_eq!(
-                    from.is_assignable_to(&to),
+                    from.is_assignable_to(&to, &classes),
                     merged == Some(verifier(b)),
                     "{a:?} to {b:?}"
                 );
@@ -3156,7 +3136,7 @@ mod tests {
         // PCs 4, 1, 6, 3 covering all four pc % 4 residues (0, 1, 2, 3).
         for (prefix_bytes, expected_res) in [(3usize, 0usize), (0, 1), (5, 2), (2, 3)] {
             for is_table in [true, false] {
-                let mut emitter = Emitter::new();
+                let mut emitter = new_emitter();
                 if prefix_bytes > 0 {
                     emit_stack_neutral_bytes(&mut emitter, prefix_bytes);
                 }
@@ -3184,9 +3164,7 @@ mod tests {
                 emitter.place_label_with_frame(def, EMPTY_LOCALS);
                 emitter.emit(Instruction::Simple(RETURN)).unwrap();
 
-                let assembled = emitter
-                    .finish(&sema_locals, EMPTY_LOCALS, &ClassTable::default())
-                    .unwrap();
+                let assembled = emitter.finish(&sema_locals, EMPTY_LOCALS).unwrap();
                 let code = &assembled.code;
                 let expected_op = if is_table { TABLESWITCH } else { LOOKUPSWITCH };
                 assert_eq!(code[switch_pc], expected_op);
@@ -3227,7 +3205,7 @@ mod tests {
         for is_table in [true, false] {
             // Padding shrinkage (3 -> 0): preceding GOTO (+2) and conditional (+5) widen
             // by +7 total, shifting the switch from narrow pc 12 (pad 3) to widened pc 19 (pad 0).
-            let mut shrink = Emitter::new();
+            let mut shrink = new_emitter();
             let far1 = shrink.new_label();
             let far2 = shrink.new_label();
             let def = shrink.new_label();
@@ -3252,9 +3230,7 @@ mod tests {
             shrink.place_label_with_frame(def, EMPTY_LOCALS);
             shrink.emit(Instruction::Simple(RETURN)).unwrap();
 
-            let assembled = shrink
-                .finish(&sema_locals, EMPTY_LOCALS, &ClassTable::default())
-                .unwrap();
+            let assembled = shrink.finish(&sema_locals, EMPTY_LOCALS).unwrap();
             let code = &assembled.code;
             let expected_op = if is_table { TABLESWITCH } else { LOOKUPSWITCH };
             assert_eq!(code[0], GOTO_W);
@@ -3274,7 +3250,7 @@ mod tests {
 
             // Forward padding growth (0 -> 3) cascading a spanning narrow GOTO at exact +32_767
             // across 32_767 into GOTO_W.
-            let mut fwd_grow = Emitter::new();
+            let mut fwd_grow = new_emitter();
             let far = fwd_grow.new_label();
             let outer_target = fwd_grow.new_label();
             let def = fwd_grow.new_label();
@@ -3302,9 +3278,7 @@ mod tests {
             fwd_grow.place_label_with_frame(def, EMPTY_LOCALS);
             fwd_grow.emit(Instruction::Simple(RETURN)).unwrap();
 
-            let assembled = fwd_grow
-                .finish(&sema_locals, EMPTY_LOCALS, &ClassTable::default())
-                .unwrap();
+            let assembled = fwd_grow.finish(&sema_locals, EMPTY_LOCALS).unwrap();
             let code = &assembled.code;
             // far widened at pc 1 (+5), so outer sits at pc 9 and MUST have cascaded to GOTO_W.
             assert_eq!(code[1], IFNE);
@@ -3319,7 +3293,7 @@ mod tests {
 
             // Backward padding growth (0 -> 3) cascading a spanning narrow backward GOTO at exact
             // -32_768 across -32_768 into GOTO_W.
-            let mut bwd_grow = Emitter::new();
+            let mut bwd_grow = new_emitter();
             let far = bwd_grow.new_label();
             let loop_head = bwd_grow.new_label();
             let def = bwd_grow.new_label();
@@ -3345,9 +3319,7 @@ mod tests {
             bwd_grow.place_label_with_frame(def, EMPTY_LOCALS);
             bwd_grow.emit(Instruction::Simple(RETURN)).unwrap();
 
-            let assembled = bwd_grow
-                .finish(&sema_locals, EMPTY_LOCALS, &ClassTable::default())
-                .unwrap();
+            let assembled = bwd_grow.finish(&sema_locals, EMPTY_LOCALS).unwrap();
             let code = &assembled.code;
             assert_eq!(code[1], IFNE);
             assert_eq!(code[16], expected_op);
@@ -3363,7 +3335,7 @@ mod tests {
     fn switch_payload_exceeding_u16_max_returns_code_too_large() {
         let sema_locals = vec![vec![]];
         for is_table in [true, false] {
-            let mut emitter = Emitter::new();
+            let mut emitter = new_emitter();
             let def = emitter.new_label();
             let case0 = emitter.new_label();
             emit_stack_neutral_bytes(&mut emitter, 65_519);
@@ -3377,7 +3349,7 @@ mod tests {
             emitter.place_label_with_frame(def, EMPTY_LOCALS);
             emitter.emit(Instruction::Simple(RETURN)).unwrap();
             assert!(matches!(
-                emitter.finish(&sema_locals, EMPTY_LOCALS, &ClassTable::default()),
+                emitter.finish(&sema_locals, EMPTY_LOCALS),
                 Err(ClassfileError::CodeTooLarge { len }) if len > 65_535
             ));
         }
@@ -3389,37 +3361,35 @@ mod tests {
         let arr_vt = VerificationType::Object("[Ljava/lang/String;".into());
         let obj_vt = VerificationType::Object(JAVA_LANG_OBJECT.into());
 
-        assert_eq!(
-            meet_stack(
-                &[
-                    VerificationType::Null,
-                    str_vt.clone(),
-                    str_vt.clone(),
-                    VerificationType::Null
-                ],
-                &[
-                    str_vt.clone(),
-                    VerificationType::Null,
-                    arr_vt.clone(),
-                    VerificationType::Null
-                ],
-                0,
+        for (left, right, expected) in [
+            (VerificationType::Null, str_vt.clone(), str_vt.clone()),
+            (str_vt.clone(), VerificationType::Null, str_vt.clone()),
+            (str_vt, arr_vt, obj_vt),
+            (
+                VerificationType::Null,
+                VerificationType::Null,
+                VerificationType::Null,
             ),
-            vec![str_vt.clone(), str_vt, obj_vt, VerificationType::Null]
-        );
+        ] {
+            assert_eq!(meet_verification_type(&left, &right), Some(expected));
+        }
 
+        let classes = ClassTable::default();
         let str_sv = StackValue::Class(ClassType::String);
         let obj_sv = StackValue::Class(ClassType::Object);
-        assert!(StackValue::Null.is_assignable_to(&str_sv));
-        assert!(StackValue::Null.is_assignable_to(&obj_sv));
-        assert!(StackValue::Null.is_assignable_to(&StackValue::Null));
-        assert!(str_sv.is_assignable_to(&obj_sv));
-        assert!(!obj_sv.is_assignable_to(&str_sv));
-        assert!(!str_sv.is_assignable_to(&StackValue::Null));
-        assert!(!StackValue::UninitializedThis.is_assignable_to(&obj_sv));
-        assert!(StackValue::UninitializedThis.is_assignable_to(&StackValue::UninitializedThis));
+        assert!(StackValue::Null.is_assignable_to(&str_sv, &classes));
+        assert!(StackValue::Null.is_assignable_to(&obj_sv, &classes));
+        assert!(StackValue::Null.is_assignable_to(&StackValue::Null, &classes));
+        assert!(str_sv.is_assignable_to(&obj_sv, &classes));
+        assert!(!obj_sv.is_assignable_to(&str_sv, &classes));
+        assert!(!str_sv.is_assignable_to(&StackValue::Null, &classes));
+        assert!(!StackValue::UninitializedThis.is_assignable_to(&obj_sv, &classes));
+        assert!(
+            StackValue::UninitializedThis
+                .is_assignable_to(&StackValue::UninitializedThis, &classes)
+        );
 
-        let mut emitter = Emitter::new();
+        let mut emitter = new_emitter();
         emitter
             .emit(Instruction::Simple(
                 crate::codegen::instruction::ACONST_NULL,
@@ -3431,20 +3401,75 @@ mod tests {
         assert_eq!(emitter.stack.peek_from_top(0), Some(&obj_sv));
     }
 
+    /// The final frame of a method where the code after a widened branch is reached
+    /// through labels with these stacks, in this order.
+    fn frame_of_labels_at_one_offset(
+        classes: &'static ClassTable<'static>,
+        widened: StackValue,
+        stacks: [StackValue; 2],
+    ) -> Vec<VerificationType> {
+        let mut emitter = Emitter::new(classes);
+        let labels = stacks.map(|_| emitter.new_label());
+        for (label, value) in labels.into_iter().zip(stacks) {
+            emitter.stack.push(value).unwrap();
+            emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
+            emitter.emit_cond_branch(IFEQ, label, EMPTY_LOCALS).unwrap();
+            emitter.emit(Instruction::Simple(POP)).unwrap();
+        }
+        let far = emitter.new_label();
+        emitter.stack.push(widened).unwrap();
+        emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
+        emitter.emit_cond_branch(IFEQ, far, EMPTY_LOCALS).unwrap();
+        for (label, value) in labels.into_iter().zip(stacks) {
+            emitter.stack.pop_raw(InstructionAnchor(0));
+            emitter.stack.push(value).unwrap();
+            emitter.place_label_with_frame(label, EMPTY_LOCALS);
+        }
+        emit_stack_neutral_bytes(&mut emitter, 32_770);
+        emitter.place_label_with_frame(far, EMPTY_LOCALS);
+        emitter.emit(Instruction::Simple(POP)).unwrap();
+        emitter.emit(Instruction::Simple(RETURN)).unwrap();
+        let map = emitter
+            .finish(&[vec![]], EMPTY_LOCALS)
+            .unwrap()
+            .stack_map
+            .unwrap();
+        assert_eq!(map.frames.len(), 2);
+        map.stack_table[map.frames[0].stack.0].clone()
+    }
+
+    /// A table with `RuntimeException` and its superclass `Exception`.
+    fn exceptions() -> (&'static ClassTable<'static>, [StackValue; 2]) {
+        let classes: &ClassTable<'_> = Box::leak(Box::new(ClassTable::new(standard())));
+        let values = ["java/lang/RuntimeException", "java/lang/Exception"].map(|name| {
+            let class = classes.library().require(name).unwrap();
+            StackValue::Class(ClassType::Library(class))
+        });
+        (classes, values)
+    }
+
+    #[test]
+    fn the_last_label_at_an_offset_has_the_final_stack() {
+        let (classes, [sub, sup]) = exceptions();
+        for widened in [sub, sup] {
+            assert_eq!(
+                frame_of_labels_at_one_offset(classes, widened, [sub, sup]),
+                [VerificationType::Object("java/lang/Exception".into())]
+            );
+        }
+    }
+
     #[test]
     #[should_panic(expected = "conflicting operand stacks requested")]
-    fn meet_stack_panics_on_incompatible_primitive_and_reference() {
-        let _ = meet_stack(
-            &[VerificationType::Integer],
-            &[VerificationType::Object("java/lang/String".into())],
-            12,
-        );
+    fn a_label_cannot_narrow_the_stack_of_an_earlier_one() {
+        let (classes, [sub, sup]) = exceptions();
+        frame_of_labels_at_one_offset(classes, sub, [sup, sub]);
     }
 
     #[test]
     #[should_panic(expected = "cannot widen operand-stack top")]
     fn widen_stack_top_panics_on_narrowing_reference() {
-        let mut emitter = Emitter::new();
+        let mut emitter = new_emitter();
         emitter
             .emit(Emission::push(
                 Instruction::Simple(crate::codegen::instruction::ALOAD_0),

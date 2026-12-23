@@ -17,6 +17,7 @@ use std::process::Command;
 use correctness::correctness;
 use fixture::Fixture;
 use model::ReportDocument;
+use njavac::Library;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -28,8 +29,8 @@ enum Mode {
     VerifyBoundaries,
 }
 
-#[derive(Clone)]
 struct Config {
+    library: Library,
     samples: usize,
     warmup: usize,
     rounds: usize,
@@ -61,6 +62,10 @@ impl Config {
     fn defaults() -> Self {
         let javac = std::env::var("JAVAC").unwrap_or_else(|_| "javac".into());
         Self {
+            library: njavac::library_of(
+                std::env::var_os("JAVA_HOME"),
+                "no JDK is given: set JAVA_HOME",
+            ),
             samples: 5,
             warmup: 2,
             rounds: 100,
@@ -347,7 +352,7 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<(), AppError> {
         AppError::Runtime(format!("cannot create {}: {error}", out_dir.display()))
     })?;
     let context = report::collect_context(&config).map_err(AppError::Runtime)?;
-    let workload = measurement::load_fixtures(&fixtures)
+    let workload = measurement::load_fixtures(&fixtures, &config.library)
         .and_then(measurement::Workload::new)
         .map_err(AppError::Runtime)?;
     let measurements = measurement::run(&config, &workload, out_dir).map_err(AppError::Runtime)?;
@@ -367,8 +372,8 @@ fn verify_instrumentation(
     fixtures: &[Fixture],
     verbose: bool,
 ) -> Result<String, String> {
-    let loaded = measurement::load_fixtures(fixtures)?;
-    measurement::instrumented_preflight(&loaded, verbose)?;
+    let loaded = measurement::load_fixtures(fixtures, &config.library)?;
+    measurement::instrumented_preflight(&loaded, &config.library, verbose)?;
     let output = Command::new(&config.alloc_helper)
         .arg("--verify-only")
         .args(fixtures.iter().map(|fixture| &fixture.path))

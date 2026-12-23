@@ -181,6 +181,25 @@ class CapUnbox {
 
 ### Names, Imports, Access Control, Qualifying Types, and JPMS
 
+#### Member Class of `java.lang` Accepted by Its Binary Name (JLS 25 §6.3, §7.3)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: JLS 25 §7.3 imports the `public` top-level classes and interfaces of `java.lang`, and §6.3 gives a member class no scope outside its class. `Thread$State` is the binary name of the member `State` of `Thread` (§13.1), not the simple name of a class in scope.
+- Minimal reproducer (`BinaryNameOfMember.java`):
+
+```java
+class BinaryNameOfMember {
+    Thread$State state = Thread.currentThread().getState();
+    public static void main(String[] args) {
+        System.out.println(new BinaryNameOfMember().state);
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and `java -Xverify:all BinaryNameOfMember` prints `RUNNABLE`.
+- Required `njavac` behavior: reject `Thread$State` with `NJS0001` (`cannot find symbol`).
+- Current `njavac` status: rejects the program as required.
+
 #### Two Unused Single-Static-Import Declarations for Distinct Types With the Same Simple Name Accepted (JLS 25 §7.5.3)
 
 - OpenJDK JBS: `JDK-8398191`.
@@ -751,7 +770,7 @@ public class NullCondLength {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `4` with `java.lang.AssertionError: Invalid pool entry` at `Type.poolTag(Type.java:129)`. The crash also occurs with `(false ? a : null).length`, `.clone()`, `(true ? null : s).length()`, `.toString()`, `.equals(...)`, or `.hashCode()` on a `String`, a field access or call on the enclosing class such as `(true ? null : c).f`, nested conditionals, and conditions that `javac` folds although they are not constant expressions, such as `true || c`. Loading an element of an array of references, as in `(true ? null : strings)[0]` and `(true ? null : int2d)[0][0] = 5`, fails with a bare `AssertionError`. Controls with a runtime condition, with one-dimensional primitive indexing, with a plain store to a reference element, or with the conditional stored in a local first compile cleanly.
 - Required `njavac` behavior: accept these expressions with the type of the other operand and throw `NullPointerException` at run time.
-- Current `njavac` status: implemented for `.length`, `.clone()`, indexing, members of source classes, and `toString`, `equals`, and `hashCode` on a `String` (verified by compiler tests and the live `-Xverify:all` `JlsFirstNullCondArrayLength`, `JlsFirstNullCondArrayClone`, `JlsFirstNullCondRefArrayIndex`, `JlsFirstNullCondField`, `JlsFirstNullCondFieldStore`, `JlsFirstNullCondFieldUpdate`, `JlsFirstNullCondCall`, `JlsFirstNullCondStringCall`, and `JlsFirstNullCondStringToString` boundary checks); other `String` methods affect Binary `.class`/JAR/JDK `jimage` Reader, Packages, Imports, and Full JLS 6.5 Name Resolution in [Roadmap](ROADMAP.md).
+- Current `njavac` status: implemented for `.length`, `.clone()`, indexing, members of source classes, and members of `String` and other library classes (verified by compiler tests and the live `-Xverify:all` `JlsFirstNullCondArrayLength`, `JlsFirstNullCondArrayClone`, `JlsFirstNullCondRefArrayIndex`, `JlsFirstNullCondField`, `JlsFirstNullCondFieldStore`, `JlsFirstNullCondFieldUpdate`, `JlsFirstNullCondCall`, `JlsFirstNullCondStringCall`, and `JlsFirstNullCondStringToString` boundary checks).
 
 ### String Concatenation, Definite Assignment, Exceptions, and Loops
 

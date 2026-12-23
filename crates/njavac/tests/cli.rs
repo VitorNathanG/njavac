@@ -1,3 +1,5 @@
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -24,13 +26,18 @@ impl Sources {
         Self(directory)
     }
 
-    /// Run the command in this directory.
-    fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_njavac"))
-            .current_dir(&self.0)
-            .args(args)
-            .output()
-            .unwrap()
+    /// Run the command in this directory without a JDK.
+    fn run<A: AsRef<OsStr>>(&self, args: &[A]) -> Output {
+        self.run_with_home(None, args)
+    }
+
+    fn run_with_home<A: AsRef<OsStr>>(&self, home: Option<&OsStr>, args: &[A]) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_njavac"));
+        match home {
+            Some(home) => command.env("JAVA_HOME", home),
+            None => command.env_remove("JAVA_HOME"),
+        };
+        command.current_dir(&self.0).args(args).output().unwrap()
     }
 
     fn read(&self, name: &str) -> Vec<u8> {
@@ -40,7 +47,7 @@ impl Sources {
     fn class_files(&self, directory: &str) -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(self.0.join(directory))
             .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .filter(|name| Path::new(name).extension().is_some_and(|e| e == "class"))
             .collect();
         names.sort();
@@ -63,7 +70,7 @@ fn class_bytes(files: &[(&str, &str)], name: &str) -> Vec<u8> {
             source_file,
         })
         .collect();
-    njavac::compile_units(&units)
+    njavac::compile_units(&units, &njavac::library_of(None, NO_JDK))
         .unwrap()
         .into_iter()
         .flat_map(|unit| unit.classes)
@@ -214,6 +221,7 @@ fn a_failed_write_stops_the_run() {
         .args(["-c", "trap '' XFSZ; ulimit -f 16; exec \"$0\" \"$@\""])
         .arg(env!("CARGO_BIN_EXE_njavac"))
         .args(["-d", "out", "One.java", "Four.java"])
+        .env_remove("JAVA_HOME")
         .current_dir(&sources.0)
         .output()
         .unwrap();
@@ -249,4 +257,133 @@ fn links_between_old_class_files_are_replaced() {
             );
         }
     }
+}
+
+/// A program that needs a class of the JDK, and one that needs none.
+const USER: (&str, &str) = ("User.java", "class User { Math math; }\n");
+const PLAIN: (&str, &str) = (
+    "Plain.java",
+    "class Plain { Object f(String s) { return s + 1; } }\n",
+);
+const NO_JDK: &str = "no JDK is given: use --system or set JAVA_HOME";
+
+/// A name that is not UTF-8.
+fn unusual(name: &str) -> OsString {
+    let mut bytes = name.as_bytes().to_vec();
+    bytes.push(0xff);
+    OsString::from_vec(bytes)
+}
+
+fn assert_usage(output: &Output, message: &str) {
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(message), "{stderr}");
+    assert!(
+        stderr.contains("usage: njavac [--system <jdk>] [-d <dir>] <file.java>"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn only_a_program_that_uses_the_jdk_needs_one() {
+    let sources = Sources::new(&[USER, PLAIN, ("out/User.class", "old"), ("empty/x", "")]);
+    for home in [None, Some(OsStr::new("")), Some(OsStr::new("absent"))] {
+        let output = sources.run_with_home(home, &["-d", "out", "Plain.java"]);
+        assert!(output.status.success(), "{output:?}");
+        let message = match home {
+            Some(home) if !home.is_empty() => "absent/lib/modules: ",
+            _ => NO_JDK,
+        };
+        let output = sources.run_with_home(home, &["-d", "out", "Plain.java", "User.java"]);
+        assert_refused(&output, &[message]);
+        assert_eq!(sources.class_files("out"), ["Plain.class", "User.class"]);
+        assert_eq!(sources.read("out/User.class"), b"old");
+        let output = sources.run_with_home(home, &["-d", "empty", "Plain.java", "User.java"]);
+        assert_refused(&output, &[message]);
+        assert!(sources.class_files("empty").is_empty());
+    }
+}
+
+#[test]
+fn the_last_system_option_wins_over_the_environment() {
+    let sources = Sources::new(&[USER, ("text/lib/modules", &"no image ".repeat(20))]);
+    let home = Some(OsStr::new("home"));
+    for (args, message) in [
+        (
+            &["--system", "first", "User.java"][..],
+            "first/lib/modules: ",
+        ),
+        (
+            &["--system", "first", "User.java", "--system", "last"],
+            "last/lib/modules: ",
+        ),
+        (
+            &["--system", "text", "User.java"],
+            "text/lib/modules: the file is not a JDK image",
+        ),
+        (&["User.java"], "home/lib/modules: "),
+    ] {
+        assert_refused(&sources.run_with_home(home, args), &[message]);
+    }
+}
+
+#[test]
+fn wrong_arguments_are_usage_errors() {
+    let sources = Sources::new(&[PLAIN]);
+    for (args, message) in [
+        (
+            &["Plain.java", "--system"][..],
+            "--system needs a directory",
+        ),
+        (
+            &["--system", "", "Plain.java"],
+            "--system needs a directory",
+        ),
+        (&["Plain.java", "-d"], "-d needs a directory"),
+        (&["-"], "unknown option: -"),
+        (&["--source", "Plain.java"], "unknown option: --source"),
+        (&[], "no source files"),
+    ] {
+        assert_usage(&sources.run(args), message);
+    }
+    assert_usage(&sources.run(&[unusual("-x")]), "unknown option: -x");
+    assert!(sources.class_files(".").is_empty());
+}
+
+#[test]
+fn paths_need_not_be_utf_8() {
+    let sources = Sources::new(&[PLAIN, USER]);
+    let plain = OsString::from("Plain.java");
+    let user = OsString::from("User.java");
+    let system = OsString::from("--system");
+    let home = unusual("home");
+
+    let args = [
+        system.clone(),
+        home.clone(),
+        "-d".into(),
+        unusual("out"),
+        plain.clone(),
+    ];
+    let output = sources.run_with_home(Some(&home), &args);
+    assert!(output.status.success(), "{output:?}");
+    assert!(sources.0.join(unusual("out")).join("Plain.class").is_file());
+
+    for output in [
+        sources.run(&[system, home.clone(), user.clone()]),
+        sources.run_with_home(Some(&home), &[user]),
+    ] {
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.starts_with("njavac: home\u{fffd}/lib/modules: "),
+            "{stderr}"
+        );
+    }
+
+    let output = sources.run(&[plain, unusual("Source")]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.ends_with(": the path is not UTF-8\n"), "{stderr}");
+    assert!(sources.class_files(".").is_empty());
 }

@@ -85,6 +85,17 @@ pub struct BootstrapMethod {
     pub arguments: Vec<BootstrapArg>,
 }
 
+/// A class that is no member of a package, as an entry of a JVMS 25 §4.7.6
+/// `InnerClasses` attribute. A local or anonymous class has no outer class, and an
+/// anonymous class has no name.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct InnerClass {
+    pub class: String,
+    pub outer: Option<String>,
+    pub name: Option<String>,
+    pub flags: u16,
+}
+
 /// One owned class-file attribute. Vector order is serialization order.
 pub enum Attribute {
     ConstantValue(ConstantValueEntry),
@@ -93,6 +104,7 @@ pub enum Attribute {
     StackMapTable(StackMapTable),
     SourceFile(String),
     BootstrapMethods(Vec<BootstrapMethod>),
+    InnerClasses(Vec<InnerClass>),
 }
 
 impl Attribute {
@@ -104,6 +116,7 @@ impl Attribute {
             Self::StackMapTable(_) => AttributeKind::StackMapTable,
             Self::SourceFile(_) => AttributeKind::SourceFile,
             Self::BootstrapMethods(_) => AttributeKind::BootstrapMethods,
+            Self::InnerClasses(_) => AttributeKind::InnerClasses,
         }
     }
 }
@@ -269,6 +282,9 @@ pub struct ClassFile {
     pub fields: Vec<Field>,
     pub methods: Vec<Method>,
     pub attributes: Vec<Attribute>,
+    /// The nested classes that the class can name, each after the one that encloses
+    /// it. Serialization lists those that the constant pool names.
+    pub nested_classes: Vec<InnerClass>,
 }
 
 impl ClassFile {
@@ -287,6 +303,7 @@ impl ClassFile {
             fields,
             methods,
             attributes: vec![Attribute::SourceFile(source_file.into())],
+            nested_classes: Vec::new(),
         }
     }
 }

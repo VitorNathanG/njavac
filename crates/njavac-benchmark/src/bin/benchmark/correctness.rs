@@ -4,13 +4,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use njavac::Library;
 use njavac_observe::{
     ClassSet, Observation, ObservationPair, ObserveWorker, OutputEvidence, Termination,
 };
 
-use super::Config;
 use super::fixture::Fixture;
 use super::resource::format_command;
+use super::{Config, Mode};
 
 const PREVIEW_LIMIT: usize = 200;
 
@@ -265,6 +266,9 @@ pub(super) fn correctness(
         let base = &fixture.name;
         let outcome = outcome.and_then(|classes| {
             claim_class_names(&mut declared, &fixture.path, &classes)?;
+            if cfg.mode == Mode::VerifyAll {
+                reject_library_names(&cfg.library, classes.iter().map(|(name, _)| name))?;
+            }
             Ok(classes)
         });
         match outcome {
@@ -298,6 +302,25 @@ pub(super) fn correctness(
         "{failures}/{} fixtures failed correctness. First failure: {first_failure}",
         fixtures.len()
     ))
+}
+
+/// Refuse a class that hides one of `java.lang` from the other fixtures, which one
+/// command of the performance report compiles together.
+pub(crate) fn reject_library_names<'n>(
+    library: &Library,
+    names: impl IntoIterator<Item = &'n str>,
+) -> Result<(), String> {
+    for name in names {
+        if library
+            .has_implicit_import(name)
+            .map_err(|error| error.to_string())?
+        {
+            return Err(format!(
+                "class {name} hides java.lang.{name} in other fixtures"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Record the classes of `fixture`. The performance report compiles all fixtures

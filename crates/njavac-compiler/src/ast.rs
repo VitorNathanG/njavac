@@ -1,16 +1,16 @@
 //! Abstract syntax tree for the supported Java subset.
 //!
 //! The subset is top-level classes holding constructors, methods, fields, and
-//! initializer blocks in textual declaration order. Bodies hold
-//! blocks, empty statements, multi-declarator primitive, `Object`, `String`, and
-//! array local declarations (optionally `final`), `if`/`else`, `while`,
-//! `do-while`, basic `for`, labeled statements, `break`/`continue`, `return`,
-//! classic `switch`, constructor calls, and statement expressions (calls, object
-//! creation, assignments, compound assignments, and `++`/`--`). Expressions are
-//! typed across the eight primitives, `Object`, `String`, the source classes,
-//! their arrays, and `null`, with arithmetic, bitwise, shift, comparison,
-//! logical, conditional (`?:`), assignment, update, call, member selection,
-//! object creation, array creation and access, and conversion operators.
+//! initializer blocks in textual declaration order. Bodies hold blocks, empty
+//! statements, multi-declarator local declarations (optionally `final`),
+//! `if`/`else`, `while`, `do-while`, basic `for`, labeled statements,
+//! `break`/`continue`, `return`, classic `switch`, constructor calls, and statement
+//! expressions (calls, object creation, assignments, compound assignments, and
+//! `++`/`--`). Expressions are typed across the eight primitives, `Object`,
+//! `String`, the source classes, the classes of the library, their arrays, and
+//! `null`, with arithmetic, bitwise, shift, comparison, logical, conditional (`?:`),
+//! assignment, update, call, member selection, object creation, array creation and
+//! access, and conversion operators.
 //!
 //! Expressions live in a program-owned arena and refer to children by
 //! stable `ExprId`. Every statement, declarator, `for` initializer or update
@@ -22,10 +22,8 @@ use std::num::NonZeroU8;
 
 use crate::fxhash::FxHashMap;
 use crate::java_string::JavaString;
+use crate::library::{JAVA_LANG_OBJECT, JAVA_LANG_STRING, Library, LibraryClassId, UsedClasses};
 use crate::span::Span;
-
-pub const JAVA_LANG_STRING: &str = "java/lang/String";
-pub const JAVA_LANG_OBJECT: &str = "java/lang/Object";
 
 /// One source-level name occurrence.
 #[derive(Debug)]
@@ -600,11 +598,23 @@ impl ClassId {
     }
 }
 
-/// Names of the classes declared in source, in the order of the program.
-#[derive(Default, Debug)]
-pub struct ClassTable {
+/// The classes of one compilation: those declared in source, in the order of the
+/// program, and those it uses from the library.
+#[derive(Debug)]
+pub struct ClassTable<'l> {
     names: Vec<String>,
     by_name: FxHashMap<String, ClassId>,
+    library: UsedClasses<'l>,
+}
+
+#[cfg(test)]
+impl Default for ClassTable<'static> {
+    /// A table without a library.
+    fn default() -> Self {
+        static MISSING: std::sync::LazyLock<Library> =
+            std::sync::LazyLock::new(|| Library::missing("this test has no library"));
+        Self::new(&MISSING)
+    }
 }
 
 /// Why a class cannot be added to a [`ClassTable`].
@@ -614,7 +624,19 @@ pub enum ClassTableError {
     Duplicate,
 }
 
-impl ClassTable {
+impl<'l> ClassTable<'l> {
+    pub fn new(library: &'l Library) -> Self {
+        Self {
+            names: Vec::new(),
+            by_name: FxHashMap::default(),
+            library: UsedClasses::new(library),
+        }
+    }
+
+    pub(crate) fn library(&self) -> &UsedClasses<'l> {
+        &self.library
+    }
+
     pub fn declare(&mut self, name: &str) -> Result<ClassId, ClassTableError> {
         let index = u16::try_from(self.names.len()).map_err(|_| ClassTableError::Full)?;
         let Entry::Vacant(entry) = self.by_name.entry(name.to_owned()) else {
@@ -625,7 +647,7 @@ impl ClassTable {
         Ok(id)
     }
 
-    /// The class whose simple name is `name`.
+    /// The source class whose simple name is `name`.
     pub fn find(&self, name: &str) -> Option<ClassId> {
         self.by_name.get(name).copied()
     }
@@ -642,6 +664,8 @@ pub enum ClassType {
     String,
     /// A class declared in source.
     Source(ClassId),
+    /// A class or interface of the library other than `Object` and `String`.
+    Library(LibraryClassId),
     /// `java.io.Serializable`, produced only by reference conditional typing.
     Serializable,
     /// `Object & Cloneable & Serializable`, produced only by reference
@@ -650,39 +674,45 @@ pub enum ClassType {
 }
 
 impl ClassType {
-    /// The class the verifier uses for this type. It treats interfaces as
-    /// `Object`, so both conditional result types erase to it.
+    /// The class that descriptors and frames use for this type. Both conditional
+    /// result types erase to `Object`.
     pub fn erased(self) -> Self {
         match self {
             ClassType::Object | ClassType::Serializable | ClassType::CloneableSerializable => {
                 ClassType::Object
             }
-            class @ (ClassType::String | ClassType::Source(_)) => class,
+            class @ (ClassType::String | ClassType::Source(_) | ClassType::Library(_)) => class,
         }
     }
 
     /// JVM internal name after erasure.
-    pub fn internal_name(self, classes: &ClassTable) -> &str {
+    pub fn internal_name<'t>(self, classes: &'t ClassTable<'_>) -> &'t str {
         match self {
             ClassType::String => JAVA_LANG_STRING,
             ClassType::Source(id) => classes.name(id),
+            ClassType::Library(id) => &classes.library.record(id).name,
             ClassType::Object | ClassType::Serializable | ClassType::CloneableSerializable => {
                 JAVA_LANG_OBJECT
             }
         }
     }
 
-    fn source_name(self, classes: &ClassTable) -> &str {
+    fn source_name(self, classes: &ClassTable<'_>) -> String {
         match self {
-            ClassType::Object => "Object",
-            ClassType::String => "String",
-            ClassType::Source(id) => classes.name(id),
-            ClassType::Serializable => "Serializable",
-            ClassType::CloneableSerializable => "Cloneable & Serializable",
+            ClassType::Object => "Object".to_owned(),
+            ClassType::String => "String".to_owned(),
+            ClassType::Source(id) => classes.name(id).to_owned(),
+            ClassType::Library(id) => {
+                let name = &classes.library.record(id).name;
+                let name = name.strip_prefix("java/lang/").unwrap_or(name);
+                name.replace(['/', '$'], ".")
+            }
+            ClassType::Serializable => "Serializable".to_owned(),
+            ClassType::CloneableSerializable => "Cloneable & Serializable".to_owned(),
         }
     }
 
-    fn write_descriptor(self, classes: &ClassTable, out: &mut String) {
+    fn write_descriptor(self, classes: &ClassTable<'_>, out: &mut String) {
         out.push('L');
         out.push_str(self.internal_name(classes));
         out.push(';');
@@ -733,7 +763,7 @@ impl ArrayType {
         Self::new(element, self.dims)
     }
 
-    pub fn write_descriptor(self, classes: &ClassTable, out: &mut String) {
+    pub fn write_descriptor(self, classes: &ClassTable<'_>, out: &mut String) {
         for _ in 0..self.dims.get() {
             out.push('[');
         }
@@ -744,7 +774,7 @@ impl ArrayType {
     }
 
     /// The array descriptor, which is also its `CONSTANT_Class` and verifier name.
-    pub fn internal_name(self, classes: &ClassTable) -> String {
+    pub fn internal_name(self, classes: &ClassTable<'_>) -> String {
         let mut descriptor = String::new();
         self.write_descriptor(classes, &mut descriptor);
         descriptor
@@ -841,7 +871,7 @@ impl Type {
         }
     }
 
-    pub fn write_descriptor(self, classes: &ClassTable, out: &mut String) {
+    pub fn write_descriptor(self, classes: &ClassTable<'_>, out: &mut String) {
         match self {
             Type::Void => out.push('V'),
             Type::Primitive(ty) => out.push_str(ty.descriptor_str()),
@@ -852,12 +882,12 @@ impl Type {
     }
 
     /// The type as a diagnostic writes it.
-    pub fn source_name(self, classes: &ClassTable) -> String {
+    pub fn source_name(self, classes: &ClassTable<'_>) -> String {
         match self {
             Type::Void => "void".to_owned(),
             Type::Null => "null".to_owned(),
             Type::Primitive(ty) => ty.source_name().to_owned(),
-            Type::Class(class) => class.source_name(classes).to_owned(),
+            Type::Class(class) => class.source_name(classes),
             Type::Array(array) => {
                 let element = Type::from(array.element()).source_name(classes);
                 let dims = "[]".repeat(usize::from(array.dims()));

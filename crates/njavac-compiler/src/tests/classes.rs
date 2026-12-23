@@ -1,11 +1,17 @@
 use super::{DecodedFullClass, decode_full_class};
+use crate::CompiledClass;
 use crate::codegen::decode_instructions_with_pc;
-use crate::compile;
+use crate::diagnostic::CompileResult;
 use crate::diagnostic::DiagnosticCode::{
     self, CodegenError, ParseError, SemanticError, UnsupportedSemantic,
 };
+use crate::test_library::{source_error, standard};
 
 const FILE: &str = "Main.java";
+
+fn compile(source: &str, source_file: &str) -> CompileResult<Vec<CompiledClass>> {
+    crate::compile(source, source_file, standard()).map_err(source_error)
+}
 
 /// Check that each program is refused at its `¦`, with the code and message of
 /// its row.

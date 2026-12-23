@@ -10,18 +10,18 @@ Evidence: static inspection across `crates/njavac-compiler/src/{ast.rs,parser/,s
 
 | Shape | Release | Debug |
 | --- | --- | --- |
-| Concatenation in nested call arguments `q(q("s" + 1) + 1)` | 2,350 | 330 |
-| Plain nested calls `q(q(s))` | 2,900 | 570 |
-| Nested array creations `new int[]{new int[]{1}[0]}[0]` | 3,400 | 450 |
-| `else if` chain, nested blocks | 3,775 | 370 |
-| Chained `?:` | 4,325 | 650 |
-| Flat `a.clone().clone()` chain | 4,525 | 740 |
-| Flat `&&` chain | 5,500 | 720 |
-| Nested object creations `new X(new X(null))` | 5,950 | 775 |
-| Nested indexing `a[a[0]]` | 6,500 | 850 |
-| Nested parenthesized `(a - (a - ...))` | 9,200 | 1,150 |
-| Flat `a + a + ...` | 15,400 | 5,450 |
-| Nested array initializer braces `{{...}}` | 37,600 | 4,925 |
+| Concatenation in nested call arguments `q(q("s" + 1) + 1)` | 2,230 | 309 |
+| Plain nested calls `q(q(s))` | 2,685 | 521 |
+| Nested array creations `new int[]{new int[]{1}[0]}[0]` | 3,180 | 408 |
+| `else if` chain, nested blocks | 3,765 | 349 |
+| Chained `?:` | 4,350 | 616 |
+| Nested object creations `new X(new X(null))` | 4,350 | 678 |
+| Flat `a.clone().clone()` chain | 4,500 | 773 |
+| Flat `&&` chain | 5,465 | 689 |
+| Nested indexing `a[a[0]]` | 6,020 | 729 |
+| Nested parenthesized `(a - (a - ...))` | 9,240 | 1,153 |
+| Flat `a + a + ...` | 15,970 | 5,463 |
+| Nested array initializer braces `{{...}}` | 37,520 | 4,936 |
 
 Impact 9: compiler process aborts instead of emitting a diagnostic or compiling valid deep source. Frequency 1 (estimate over supported compilations): reachable today only on synthetically extreme nesting depths.
 
@@ -141,13 +141,13 @@ Evidence: executed differential reproducer; `String` `switch` lowering in `crate
 
 Mitigation: none needed for program results. Whether JVM-generated messages that depend on local layout belong to the compatibility contract is undecided. Remove when a `switch` with only a `default` group no longer adds a frame and that question is decided, either by calling `hashCode()` on a copy or by excluding such text from the contract.
 
-## CLI panic on non-UTF-8 arguments
+## Source paths that are not UTF-8 refused
 
-Affected scope and observable limit: a file name, parent directory, or `-d` value that is not valid UTF-8 makes the CLI panic with exit status 101 before compiling any input. The documented exit statuses are 1 for a failure and 2 for an invalid command line.
+Affected scope and observable limit: a source path that is not valid UTF-8 is reported like a file that cannot be read, so nothing is compiled. The reference compiler accepts such a path. The values of `-d`, `--system`, and `JAVA_HOME` can have any bytes.
 
-Evidence: executed reproducer with an `X\xFF.java` argument; `std::env::args()` in `crates/njavac/src/main.rs` panics on such arguments. Impact 4: nothing is compiled, including valid files on the same command line. Frequency 1 (estimate over supported compilations): requires a non-UTF-8 path.
+Evidence: a CLI test covers the refusal; `read_inputs` in `crates/njavac/src/main.rs` needs a UTF-8 path because `SourceUnit::source_file` is a string. Impact 4: valid files on the same command line are not compiled either. Frequency 1 (estimate over supported compilations): requires a non-UTF-8 path.
 
-Mitigation: a relative path from inside the affected directory avoids the panic when the file name itself is valid UTF-8. Revisit when completing `javac` CLI support. Remove when the CLI reads `args_os`, keeps paths as `PathBuf`, and a CLI test covers a non-UTF-8 argument.
+Mitigation: a relative path from inside the affected directory works when the file name itself is valid UTF-8. Revisit when completing `javac` CLI support. Remove when such a path compiles.
 
 ## Imprecise diagnostic positions
 
@@ -166,14 +166,13 @@ Mitigation: single-line statements report the correct line. Revisit when adding 
 
 Affected scope and observable limit: some refusals are correct but describe the problem in the wrong terms:
 - Messages print tokens as Rust `Debug` values, such as `expected Semicolon, found StringLit(JavaString([108, 105, 116]))` (Impact 2, Frequency 5).
-- Boxing into `Object` (`Object o = 5;`, a primitive argument for an `Object` parameter, as in `c.equals(1)`, `Object[] a = {1, "x"};`, or `a[0] = 5;`) and unboxing casts such as `(int) a[0]` return `NJS0001`, and reference casts such as `(String) o` return `NJP0001`. All are valid Java outside the supported subset, yet the codes report a source error, and the documented refusal list names none of them (Impact 2, Frequency 4).
-- A static field selected through a `String` value, such as `"a".CASE_INSENSITIVE_ORDER`, returns `NJS0001` although it is valid Java outside the supported subset (Impact 2, Frequency 1).
+- Reference casts such as `(String) o` return `NJP0001`. They are valid Java outside the supported subset, yet the code reports a source error, and the documented refusal list does not name them (Impact 2, Frequency 4).
 - `switch (null) { default: ... }` returns `NJS0001` although the reference compiler accepts it (Impact 2, Frequency 1).
 - `main(String... args)` returns `NJP1001` with a message about qualified or parameterized types instead of varargs (Impact 1, Frequency 2).
 
 Evidence: executed reproducers; `{:?}` formatting in `crates/njavac-compiler/src/parser.rs` and `crates/njavac-compiler/src/parser/`. Frequencies are estimates over compilations of supported programs, including failed ones.
 
-Mitigation: every case is refused before class-file emission. Revisit when implementing boxing and reference casts. Remove when tokens print in Java spelling and unsupported forms return `NJS1001` or `NJP1001` with the name of the missing feature.
+Mitigation: every case is refused before class-file emission. Revisit when implementing reference casts. Remove when tokens print in Java spelling and unsupported forms return `NJS1001` or `NJP1001` with the name of the missing feature.
 
 ## Array types above 255 dimensions refused in unreachable code
 
@@ -187,7 +186,7 @@ Mitigation: deterministic refusal via `NJC0001`; the reference compiler also ref
 
 Affected scope and observable limit: `c ? new int[1][] : new long[1][]` compiles, with an array of `Object & Cloneable & Serializable` as its type. Read literally, JLS 25 §4.10.4 and §4.9 require a compile-time error, because the candidate bounds are `Cloneable[]` and `Serializable[]` and neither is a subtype of the other. [Known `javac` Bugs](JAVAC-BUGS.md) records the specification gap.
 
-Evidence: executed differential reproducer; `lub_reference` in `crates/njavac-compiler/src/sema.rs` peels shared dimensions as the reference compiler does. Impact 2: a program that a literal reading forbids compiles, with the same behavior as under the reference compiler. Frequency 1 (estimate over supported compilations): requires multi-dimensional arrays of different primitive or class element types in one `?:`.
+Evidence: executed differential reproducer; `conditional_reference_type` in `crates/njavac-compiler/src/sema/subtyping.rs` peels shared dimensions as the reference compiler does. Impact 2: a program that a literal reading forbids compiles, with the same behavior as under the reference compiler. Frequency 1 (estimate over supported compilations): requires multi-dimensional arrays of different primitive or class element types in one `?:`.
 
 Mitigation: results match the reference compiler. Whether to keep this or to return `NJS0001` is undecided; refusing would reject programs the reference compiler accepts. Remove when the choice is ratified.
 
@@ -240,6 +239,14 @@ Evidence: static complexity trace of `require_blank_fields_assigned` in `crates/
 
 Mitigation: each visit is one table lookup. Remove when the check visits only the tracked blank `final` fields.
 
+## Damaged or crafted JDK images
+
+Affected scope and observable limit: the reader in `crates/njavac-compiler/src/library/` detects cut and malformed files, but does not check every rule on the relation between valid parts of an image. It accepts a `Signature` whose parameters or supertypes do not match the class file, so a diagnostic for such an image can name the source instead of the JDK (Impact 3, Frequency 1). A crafted image can also cost much time or memory: many methods with one name are compared in pairs, and long type parameter lists expand to several hundred times their size (Impact 7, Frequency 1).
+
+Evidence: static trace; time and memory are estimates. Frequencies are estimates over supported compilations. All classes of `java.base` in the pinned JDK are read correctly, except `jdk/internal/module/SystemModulesMap`, whose class file has another major version and is refused.
+
+Mitigation: the user chooses the JDK, and no intact JDK 25 triggers these cases. Revisit when class files and JARs of a class path are read, because they come from more sources. Remove when signatures are checked against the class file and the work per class is bounded.
+
 ## Deferred cleanups in constructor analysis and lowering
 
 Affected scope and observable limit: the following structures in `crates/njavac-compiler/src/` cost maintenance effort and do not change the emitted classes:
@@ -262,13 +269,16 @@ Affected scope and observable limit: the following targeted test and harness gua
 - Mixed fallthrough-plus-continue branching `for` update reachability in `fixtures/control-flow/ForLoops.java` (Impact 7, Frequency 0).
 - Mixed-block guarded-pattern precedence (`case 1: break; case String s when flag -> {}`), non-`when` identifier rejection (`case String s where flag:`), and prefix-stop (`case String s when !:`) probes in `crates/njavac-compiler/src/lib.rs` (Impact 4, Frequency 0).
 - Taken-jump `else` branch on bare qualified `StaticFieldsAndClinit.boolField` (exercising `gen_if`'s `expr_when_false` lookup on `Select`) in `fixtures/static-members/StaticFieldsAndClinit.java` (Impact 3, Frequency 0).
-- Additional negative and offline boundary guards: `static void x;`, standalone `...` expression, and `<clinit>`/`f` presence assertions on `OverMembers` in `crates/njavac-compiler/src/lib.rs`, plus offline `WIDE` (`0xc4`) inspection on `MaxParamSlots` in `crates/njavac-benchmark/src/bin/benchmark/verify/boundaries.rs` (Impact 2 to 3, Frequency 0).
+- Additional negative and boundary guards: `static void x;`, standalone `...` expression, and `<clinit>`/`f` presence assertions on `OverMembers` in `crates/njavac-compiler/src/lib.rs`, plus `WIDE` (`0xc4`) inspection on `MaxParamSlots` in `crates/njavac-benchmark/src/bin/benchmark/verify/bytecode.rs` (Impact 2 to 3, Frequency 0).
 - Multi-byte Modified UTF-8 constant spill and `PendingConst::Merged` byte-accounting guards in `crates/njavac-compiler/src/codegen.rs` (Impact 5, Frequency 0).
 - `String` `switch` temporary-slot reclamation guard declaring a switch-body local at the 65,534 `tmp_slot` ceiling in `crates/njavac-compiler/src/lib.rs` (Impact 5, Frequency 0).
 - `CompilePhase::CodegenPlan` phase/span guard for single oversized constant concatenation pieces exceeding 65,535 Modified UTF-8 bytes in `crates/njavac-compiler/src/lib.rs` (Impact 2, Frequency 0).
 - Direct unit tests for `Emission::invoke_dynamic` (`Null`/`UninitializedThis`/`Uninitialized` assertions and zero-arg `MaxStackOverflow`) in `crates/njavac-compiler/src/codegen/assembler.rs` and `ClassLowering::intern_bootstrap_method` 65,535/65,536 table bounds in `crates/njavac-compiler/src/codegen/lowering.rs` (Impact 2, Frequency 0).
 - Constructor and initializer rows in `crates/njavac-compiler/src/tests/objects.rs`: accept `final int x; C() { x = 1; return; }`, accept `this(o.f())` for an instance method of another object, accept `this(1); if (false) x = 2;` for a blank `final` field, and refuse the forward references `final int A = B; final int B = 1;` and `final int A = A + 1;` (Impact 4, Frequency 0).
 - Error position of a class-file limit exceeded inside `this(...)` arguments, which must be the call statement, in `crates/njavac-compiler/src/tests/objects.rs` (Impact 2, Frequency 0).
+- Refusals and constants of library classes in `crates/njavac-compiler/src/tests/library_rules.rs`: `~i` with an `Integer`, `s -= i` with a `StringBuilder` and an `Integer`, several trailing arguments of a variable-arity method, a `protected` superclass method that removes an interface method, a method type parameter that hides one of its class, and `byte` and `short` constants outside the range of their type (Impact 2 to 3, Frequency 0).
+- Damaged class files in `crates/njavac-compiler/src/tests/library_reader.rs`: surplus bytes in an attribute, a `long` in the last constant-pool slot, malformed Modified UTF-8, and a module descriptor with members or another module name (Impact 2 to 4, Frequency 0).
+- Standard output and exit status of `njavac --help` in `crates/njavac/tests/cli.rs` (Impact 1, Frequency 0).
 
 Evidence: static audit across compiler, fixture, and benchmark test suites. Impact 2 to 7 depending on the future regression class. Frequency 0 (over current verification runs): all corresponding production paths currently pass and match their contracts.
 

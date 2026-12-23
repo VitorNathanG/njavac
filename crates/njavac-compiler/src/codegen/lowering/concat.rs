@@ -1,8 +1,9 @@
-use crate::ast::{BinOp, ClassType, ExprId, ExprKind, JAVA_LANG_STRING, PrimitiveType, Type};
+use crate::ast::{BinOp, ClassType, ExprId, ExprKind, PrimitiveType, Type};
 use crate::classfile::{
     BootstrapArg, BootstrapMethod, ClassfileError, ReferenceKind, modified_utf8_len,
 };
 use crate::java_string::JavaString;
+use crate::library::JAVA_LANG_STRING;
 use crate::sema::compile_constant_to_utf16;
 
 use super::super::CodegenError;

@@ -1,11 +1,12 @@
 use crate::ast::{
-    BinOp, ClassType, ExprId, ExprKind, ForExpr, ForInit, JAVA_LANG_STRING, LocalDecl,
-    PrimitiveType, Stmt, StmtKind, SwitchGroup, Type, UnaryOp, UpdateForm, UpdateOp,
+    BinOp, ClassType, ExprId, ExprKind, ForExpr, ForInit, LocalDecl, PrimitiveType, Stmt, StmtKind,
+    SwitchGroup, Type, UnaryOp, UpdateForm, UpdateOp,
 };
 use crate::diagnostic::CompileResult;
+use crate::library::JAVA_LANG_STRING;
 use crate::sema::{
-    BooleanFlow, CallReceiver, CompileConstant, Conversion, FrameLocalsId, InvocationOwner,
-    LocalId, PrimitiveConstant, ResolvedCall, SwitchDispatch, ValueConversion,
+    BooleanFlow, CallReceiver, CompileConstant, Conversion, FrameLocalsId, LocalId,
+    PrimitiveConstant, ResolvedCall, SwitchDispatch, ValueConversion,
 };
 use crate::span::Span;
 
@@ -642,20 +643,11 @@ impl<'a, 'm> Gen<'a, 'm> {
             }
             CallReceiver::This => self.emit_this()?,
             CallReceiver::Qualifier => self.gen_value(qualifier())?,
-            CallReceiver::SystemOut => {
-                let field = self.lowering.cp.fieldref(
-                    "java/lang/System",
-                    "out",
-                    "Ljava/io/PrintStream;",
-                )?;
-                self.emitter
-                    .emit(Emission::get_static(field, StackValue::PrintStream))?;
-            }
             CallReceiver::NewObject => panic!("constructor call in a method call expression"),
         }
         self.gen_arguments(call, args)?;
         let method = self.methodref(invocation)?;
-        let receiver = (opcode == INVOKEVIRTUAL).then(|| invocation.owner().into());
+        let receiver = (opcode == INVOKEVIRTUAL).then(|| StackValue::Class(invocation.owner()));
         self.mark_line(self.exprs.line(expr));
         self.emitter.emit(Emission::invoke(
             opcode,
@@ -686,9 +678,7 @@ impl<'a, 'm> Gen<'a, 'm> {
     fn gen_new_object(&mut self, expr: ExprId, args: &[ExprId]) -> Result<(), CodegenError> {
         let call = self.analysis.call(expr);
         let constructor = call.invocation();
-        let InvocationOwner::Class(class) = constructor.owner() else {
-            panic!("created object of a class outside the language subset")
-        };
+        let class = constructor.owner();
         let index = self
             .lowering
             .cp

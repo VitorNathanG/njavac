@@ -1,5 +1,6 @@
 use std::fmt;
 
+use crate::library::LibraryError;
 use crate::span::Span;
 
 pub type CompileResult<T> = Result<T, Diagnostic>;
@@ -81,6 +82,58 @@ pub struct UnitDiagnostic {
     /// The position of the source unit among those given to the compiler.
     pub unit: usize,
     pub diagnostic: Diagnostic,
+}
+
+/// Why a compilation failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompileError {
+    /// The source is wrong or uses something unsupported.
+    Source(UnitDiagnostic),
+    /// The library could not be read. This says nothing about the source.
+    Library(LibraryError),
+}
+
+impl From<UnitDiagnostic> for CompileError {
+    fn from(value: UnitDiagnostic) -> Self {
+        Self::Source(value)
+    }
+}
+
+impl From<LibraryError> for CompileError {
+    fn from(value: LibraryError) -> Self {
+        Self::Library(value)
+    }
+}
+
+/// Why the analysis of one source unit failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SemaError {
+    Source(Diagnostic),
+    /// Boxed to keep the results of recursive functions small.
+    Library(Box<LibraryError>),
+}
+
+pub(crate) type SemaResult<T> = Result<T, SemaError>;
+
+impl SemaError {
+    pub(crate) fn in_unit(self, unit: usize) -> CompileError {
+        match self {
+            Self::Source(diagnostic) => CompileError::Source(diagnostic.in_unit(unit)),
+            Self::Library(error) => CompileError::Library(*error),
+        }
+    }
+}
+
+impl From<Diagnostic> for SemaError {
+    fn from(value: Diagnostic) -> Self {
+        Self::Source(value)
+    }
+}
+
+impl From<LibraryError> for SemaError {
+    fn from(value: LibraryError) -> Self {
+        Self::Library(Box::new(value))
+    }
 }
 
 impl Diagnostic {

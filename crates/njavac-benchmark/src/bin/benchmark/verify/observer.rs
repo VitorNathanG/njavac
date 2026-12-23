@@ -75,10 +75,7 @@ pub(crate) fn verify_observer(
         TRUNC_NAME,
         "byte[] out = new byte[1048577]; out[1048576] = 2; System.out.write(out, 0, out.length);",
     );
-    let struct_src = probe_source(
-        STRUCT_NAME,
-        "int x = args.length; if (x > 0) { System.out.println(x); }",
-    );
+    let struct_src = probe_source(STRUCT_NAME, "int x = args.length; if (x > 0) { x = 2; }");
     let table_src = probe_source(
         TABLE_NAME,
         "int x = 2147483647; switch (x) { \
@@ -1769,16 +1766,22 @@ fn mutate_replace_stack_map(
 
 #[cfg(test)]
 mod tests {
+    use njavac::Library;
+
     use super::{
         ClassLayout, mutate_append_line_table, mutate_missing_phantom_long, write_u16, write_u32,
     };
 
     fn sample_class() -> Vec<u8> {
-        let source = "public class Probe { public static void main(String[] args) { int x = 1; if (x > 0) { System.out.println(x); } } }\n";
-        njavac::compile(source, "Probe.java")
-            .unwrap()
-            .remove(0)
-            .bytes
+        let source = "public class Probe { public static void main(String[] args) { int x = 1; if (x > 0) { x = 2; } } }\n";
+        njavac::compile(
+            source,
+            "Probe.java",
+            &Library::missing("the program needs none"),
+        )
+        .unwrap()
+        .remove(0)
+        .bytes
     }
 
     #[test]

@@ -25,8 +25,12 @@ fn test_directory(name: &str) -> PathBuf {
     path
 }
 
+fn no_library() -> njavac::Library {
+    njavac::Library::missing("the program needs none")
+}
+
 fn compile_one(source: &str, source_file: &str) -> Vec<u8> {
-    let mut classes = njavac::compile(source, source_file).unwrap();
+    let mut classes = njavac::compile(source, source_file, &no_library()).unwrap();
     assert_eq!(classes.len(), 1);
     classes.remove(0).bytes
 }
@@ -73,7 +77,7 @@ fn a_report_measures_every_class_in_new_directories() {
         source,
         source_file,
     });
-    let classes: Vec<_> = njavac::compile_units(&units)
+    let classes: Vec<_> = njavac::compile_units(&units, &no_library())
         .unwrap()
         .into_iter()
         .flat_map(|unit| unit.classes)
@@ -910,6 +914,31 @@ fn verify_modes_enforce_cwd_independence_lazy_spawn_and_verify_all_aggregation()
         assert!(!stderr.contains("panicked"), "{mode_flag}: {stderr}");
     }
 
+    // The reference is compiled first, so only then is a missing JDK the failure.
+    let accepting_java = Replies::new(&directory, "accepting")
+        .compiled("default", &[("Any", b"class")])
+        .java(
+            &directory,
+            "accepting-java",
+            &source_worker(&observer),
+            None,
+        );
+    let output = Command::new(env!("CARGO_BIN_EXE_benchmark"))
+        .arg("--verify-boundaries")
+        .args(["--njavac", "/nonexistent/njavac"])
+        .args(["--alloc-helper", "/nonexistent/benchmark_alloc"])
+        .args(["--javac", "/usr/bin/true"])
+        .arg("--java")
+        .arg(&accepting_java)
+        .arg("--observer")
+        .arg(&observer)
+        .env_remove("JAVA_HOME")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("no JDK is given"), "{stderr}");
+
     let fixtures_dir = directory.join("fixtures");
     std::fs::create_dir_all(&fixtures_dir).unwrap();
     let fixture_source = "public class Empty { public static void main(String[] args) {} }\n";
@@ -948,6 +977,34 @@ fn verify_modes_enforce_cwd_independence_lazy_spawn_and_verify_all_aggregation()
             "{mode}: {stderr}"
         );
     }
+
+    // A fixture that passes is checked for a name of `java.lang`, which needs a JDK.
+    let matching_java = Replies::new(&directory, "matching")
+        .compiled("default", &[("Empty", &class_bytes)])
+        .java(&directory, "matching-java", &source_worker(&observer), None);
+    let output = Command::new(env!("CARGO_BIN_EXE_benchmark"))
+        .arg("--verify-all")
+        .arg("--fixtures")
+        .arg(&fixtures_dir)
+        .args(["--javac", "/usr/bin/true"])
+        .arg("--njavac")
+        .arg(&copy_njavac)
+        .arg("--alloc-helper")
+        .arg(env!("CARGO_BIN_EXE_benchmark_alloc"))
+        .arg("--java")
+        .arg(&matching_java)
+        .arg("--observer")
+        .arg(&observer)
+        .env_remove("JAVA_HOME")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let failure = stderr.lines().find(|line| line.contains("correctness: "));
+    assert!(
+        failure.is_some_and(|line| line.contains("Empty: no JDK is given")),
+        "{stderr}"
+    );
 
     let mut alt_bytes = class_bytes.clone();
     *alt_bytes.last_mut().unwrap() ^= 0xff;

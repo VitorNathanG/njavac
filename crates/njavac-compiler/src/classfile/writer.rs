@@ -1,7 +1,7 @@
 use super::buffer::ByteBuf;
 use super::error::{AttributeKind, ClassfileError, TableKind};
 use super::model::{
-    Attribute, BootstrapArg, ClassFile, ConstantValueEntry, LocalsId, StackMapTable,
+    Attribute, BootstrapArg, ClassFile, ConstantValueEntry, InnerClass, LocalsId, StackMapTable,
     VerificationType,
 };
 use super::pool::ConstantPool;
@@ -42,10 +42,24 @@ impl ClassFile {
             )?;
         }
 
-        let class_attr_count =
-            checked_u16_count(TableKind::ClassAttributes, self.attributes.len())?;
+        checked_u16_count(TableKind::ClassAttributes, self.attributes.len())?;
         validate_bootstrap_methods(&self.attributes, &cp);
-        write_attributes_with_count(&mut body, class_attr_count, &self.attributes, &mut cp)?;
+        // The nested classes in the pool are known after everything else is written.
+        let mut attributes = ByteBuf::with_capacity(64);
+        let mut attribute_count = self.attributes.len();
+        for attribute in &self.attributes {
+            write_attribute(&mut attributes, attribute, &mut cp)?;
+        }
+        let named = self.named_nested_classes(&cp);
+        if !named.is_empty() {
+            write_attribute(&mut attributes, &Attribute::InnerClasses(named), &mut cp)?;
+            attribute_count += 1;
+        }
+        body.u16(checked_u16_count(
+            TableKind::ClassAttributes,
+            attribute_count,
+        )?);
+        body.bytes(attributes.as_slice());
 
         let mut buf = ByteBuf::with_capacity(body.len() + 512);
         buf.u32(0xCAFEBABE);
@@ -54,6 +68,21 @@ impl ClassFile {
         cp.serialize(&mut buf);
         buf.bytes(body.as_slice());
         Ok(buf.into_vec())
+    }
+
+    /// The nested classes that `cp` names, and those that enclose them, which their
+    /// entries name.
+    fn named_nested_classes(&self, cp: &ConstantPool) -> Vec<InnerClass> {
+        let mut named: Vec<&InnerClass> = Vec::new();
+        for nested in self.nested_classes.iter().rev() {
+            let encloses_named = named
+                .iter()
+                .any(|it| it.outer.as_ref() == Some(&nested.class));
+            if encloses_named || cp.has_class(&nested.class) {
+                named.push(nested);
+            }
+        }
+        named.into_iter().rev().cloned().collect()
     }
 }
 
@@ -110,14 +139,23 @@ fn write_attributes_with_count(
 ) -> Result<(), ClassfileError> {
     buf.u16(count);
     for attribute in attributes {
-        let kind = attribute.kind();
-        buf.u16(cp.utf8(kind.as_str())?);
-        let length_at = buf.reserve_u32();
-        let body_start = buf.len();
-        write_attribute_body(buf, attribute, cp)?;
-        let body_len = checked_u32_len(kind, buf.len() - body_start)?;
-        buf.patch_u32(length_at, body_len);
+        write_attribute(buf, attribute, cp)?;
     }
+    Ok(())
+}
+
+fn write_attribute(
+    buf: &mut ByteBuf,
+    attribute: &Attribute,
+    cp: &mut ConstantPool,
+) -> Result<(), ClassfileError> {
+    let kind = attribute.kind();
+    buf.u16(cp.utf8(kind.as_str())?);
+    let length_at = buf.reserve_u32();
+    let body_start = buf.len();
+    write_attribute_body(buf, attribute, cp)?;
+    let body_len = checked_u32_len(kind, buf.len() - body_start)?;
+    buf.patch_u32(length_at, body_len);
     Ok(())
 }
 
@@ -165,6 +203,15 @@ fn write_attribute_body(
         }
         Attribute::StackMapTable(stack_map) => {
             write_stack_map_body(buf, stack_map, cp)?;
+        }
+        Attribute::InnerClasses(classes) => {
+            buf.u16(checked_u16_count(TableKind::InnerClasses, classes.len())?);
+            for nested in classes {
+                buf.u16(cp.class(&nested.class)?);
+                buf.u16(nested.outer.as_ref().map_or(Ok(0), |it| cp.class(it))?);
+                buf.u16(nested.name.as_ref().map_or(Ok(0), |it| cp.utf8(it))?);
+                buf.u16(nested.flags);
+            }
         }
         Attribute::SourceFile(source_file) => buf.u16(cp.utf8(source_file)?),
         Attribute::BootstrapMethods(methods) => {
@@ -877,6 +924,7 @@ mod tests {
             TableKind::StackMapStack,
             TableKind::BootstrapMethods,
             TableKind::BootstrapArguments,
+            TableKind::InnerClasses,
         ] {
             assert_eq!(checked_u16_count(kind, 65_535), Ok(65_535));
             assert_eq!(
@@ -905,6 +953,7 @@ mod tests {
             access_flags: 0x0021,
             this_class: "Sample".into(),
             super_class: "java/lang/Object".into(),
+            nested_classes: Vec::new(),
             fields: (0..65_536).map(|_| Field::new(0x0008, "", "I")).collect(),
             methods: Vec::new(),
             attributes: Vec::new(),
@@ -921,6 +970,7 @@ mod tests {
             access_flags: 0x0021,
             this_class: "Sample".into(),
             super_class: "java/lang/Object".into(),
+            nested_classes: Vec::new(),
             fields: vec![Field {
                 access_flags: 0x0018,
                 name: "x".into(),
@@ -945,6 +995,7 @@ mod tests {
             access_flags: 0x0021,
             this_class: "Sample".into(),
             super_class: "java/lang/Object".into(),
+            nested_classes: Vec::new(),
             fields: (0..65_535).map(|_| Field::new(0x0008, "f", "I")).collect(),
             methods: Vec::new(),
             attributes: Vec::new(),
@@ -955,6 +1006,7 @@ mod tests {
             access_flags: 0x0021,
             this_class: "Sample".into(),
             super_class: "java/lang/Object".into(),
+            nested_classes: Vec::new(),
             fields: Vec::new(),
             methods: (0..65_536)
                 .map(|_| Method {
@@ -978,6 +1030,7 @@ mod tests {
             access_flags: 0x0021,
             this_class: "Sample".into(),
             super_class: "java/lang/Object".into(),
+            nested_classes: Vec::new(),
             fields: Vec::new(),
             methods: Vec::new(),
             attributes: (0..65_536)
@@ -1161,6 +1214,7 @@ mod tests {
             AttributeKind::StackMapTable,
             AttributeKind::SourceFile,
             AttributeKind::BootstrapMethods,
+            AttributeKind::InnerClasses,
         ] {
             assert_eq!(checked_u32_len(kind, u32::MAX as usize), Ok(u32::MAX));
             if let Ok(over) = usize::try_from(u64::from(u32::MAX) + 1) {
@@ -1566,6 +1620,7 @@ mod tests {
             access_flags: 0x0021,
             this_class: "Sample".into(),
             super_class: "java/lang/Object".into(),
+            nested_classes: Vec::new(),
             fields: vec![Field {
                 access_flags: 0x0018,
                 name: "x".into(),
@@ -1588,6 +1643,7 @@ mod tests {
             access_flags: 0x0021,
             this_class: "Sample".into(),
             super_class: "java/lang/Object".into(),
+            nested_classes: Vec::new(),
             fields: vec![Field {
                 access_flags: 0x0018,
                 name: "x".into(),
@@ -1892,6 +1948,7 @@ mod tests {
             access_flags: 0x0021,
             this_class: "Sample".into(),
             super_class: "java/lang/Object".into(),
+            nested_classes: Vec::new(),
             fields: Vec::new(),
             methods: Vec::new(),
             attributes: (0..65_536)

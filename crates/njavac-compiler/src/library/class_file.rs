@@ -1,0 +1,601 @@
+//! Decoding of the declarations in a class file (JVMS 25 §4).
+
+use super::signature::{
+    ClassSignature, MethodSignature, TypeUse, parse_class, parse_field, parse_method,
+};
+use std::cell::Cell;
+use std::collections::HashSet;
+
+use super::{CLONEABLE, JAVA_LANG_OBJECT, JAVA_LANG_STRING, SERIALIZABLE};
+
+pub(crate) const ACC_PUBLIC: u16 = 0x0001;
+pub(crate) const ACC_PRIVATE: u16 = 0x0002;
+pub(crate) const ACC_PROTECTED: u16 = 0x0004;
+pub(crate) const ACC_STATIC: u16 = 0x0008;
+pub(crate) const ACC_FINAL: u16 = 0x0010;
+pub(crate) const ACC_VARARGS: u16 = 0x0080;
+pub(crate) const ACC_NATIVE: u16 = 0x0100;
+pub(crate) const ACC_INTERFACE: u16 = 0x0200;
+pub(crate) const ACC_ABSTRACT: u16 = 0x0400;
+pub(crate) const ACC_SYNTHETIC: u16 = 0x1000;
+const MAGIC: u32 = 0xcafe_babe;
+/// The major version of the class files of JDK 25.
+const MAJOR_VERSION: u16 = 69;
+const PREVIEW_MARK: &str = "Ljdk/internal/javac/PreviewFeature;";
+/// How many times the size of a class file its decoded strings can have in total.
+const MAX_TEXT_FACTOR: usize = 16;
+/// The deepest nesting that is read in signatures and annotations.
+pub(super) const MAX_NESTING: u32 = 255;
+
+/// The declarations of one class file. Synthetic members are left out.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ClassFileRecord {
+    pub(crate) flags: u16,
+    pub(crate) name: String,
+    pub(crate) superclass: Option<String>,
+    pub(crate) interfaces: Vec<String>,
+    pub(crate) signature: Option<ClassSignature>,
+    pub(crate) fields: Vec<FieldRecord>,
+    pub(crate) methods: Vec<MethodRecord>,
+    pub(crate) inner_classes: Vec<InnerClassRecord>,
+    pub(crate) preview: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct FieldRecord {
+    pub(crate) flags: u16,
+    pub(crate) name: String,
+    pub(crate) descriptor: String,
+    pub(crate) ty: TypeUse,
+    pub(crate) constant: Option<ConstantRecord>,
+    pub(crate) preview: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct MethodRecord {
+    pub(crate) flags: u16,
+    pub(crate) name: String,
+    pub(crate) descriptor: String,
+    pub(crate) signature: MethodSignature,
+    pub(crate) exceptions: Vec<String>,
+    pub(crate) preview: bool,
+}
+
+impl MethodRecord {
+    pub(crate) fn is_static(&self) -> bool {
+        self.flags & ACC_STATIC != 0
+    }
+
+    pub(crate) fn is_variable_arity(&self) -> bool {
+        self.flags & ACC_VARARGS != 0
+    }
+}
+
+/// An entry of the `InnerClasses` attribute. A local or anonymous class has no
+/// outer class or no name.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct InnerClassRecord {
+    pub(crate) class: String,
+    pub(crate) outer: Option<String>,
+    pub(crate) name: Option<String>,
+    pub(crate) flags: u16,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Constant {
+    /// Entry zero, the second slot of a `long` or `double`, and the kinds of which
+    /// only the length matters.
+    Other,
+    Utf8 {
+        start: usize,
+        len: usize,
+    },
+    Integer(i32),
+    Float(u32),
+    Long(i64),
+    Double(u64),
+    Class(u16),
+    String(u16),
+    Module(u16),
+    Package(u16),
+}
+
+/// The value of a `ConstantValue` attribute. The bits of floating-point values are
+/// kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ConstantRecord {
+    Integer(i32),
+    Float(u32),
+    Long(i64),
+    Double(u64),
+    String(Vec<u16>),
+}
+
+impl ClassFileRecord {
+    pub(crate) fn is_interface(&self) -> bool {
+        self.flags & ACC_INTERFACE != 0
+    }
+
+    pub(crate) fn is_public_top_level(&self) -> bool {
+        self.flags & ACC_PUBLIC != 0 && self.own_inner_class().is_none()
+    }
+
+    /// The entry for this class, if it is not a top-level class.
+    pub(crate) fn own_inner_class(&self) -> Option<&InnerClassRecord> {
+        self.inner_classes.iter().find(|it| it.class == self.name)
+    }
+
+    pub(crate) fn package(&self) -> &str {
+        self.name
+            .rsplit_once('/')
+            .map_or("", |(package, _)| package)
+    }
+}
+
+type Decoded<T> = Result<T, String>;
+
+fn malformed<T>(what: &str) -> Decoded<T> {
+    Err(format!("the class file has a malformed {what}"))
+}
+
+/// The part of a class file that is still to be read.
+#[derive(Clone)]
+struct Reader<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, len: usize) -> Decoded<&'a [u8]> {
+        let Some((part, rest)) = self.bytes.split_at_checked(len) else {
+            return Err("the class file is cut off".into());
+        };
+        self.bytes = rest;
+        Ok(part)
+    }
+
+    fn array<const N: usize>(&mut self) -> Decoded<[u8; N]> {
+        Ok(self.take(N)?.try_into().expect("the length is N"))
+    }
+
+    fn u1(&mut self) -> Decoded<u8> {
+        Ok(self.array::<1>()?[0])
+    }
+
+    fn u2(&mut self) -> Decoded<u16> {
+        self.array().map(u16::from_be_bytes)
+    }
+
+    fn u4(&mut self) -> Decoded<u32> {
+        self.array().map(u32::from_be_bytes)
+    }
+
+    /// The content of the next attribute, table, or other part with a length.
+    fn sized(&mut self) -> Decoded<Reader<'a>> {
+        let len = usize::try_from(self.u4()?).or_else(|_| malformed("length"))?;
+        Ok(Reader {
+            bytes: self.take(len)?,
+        })
+    }
+
+    fn end(&self, what: &str) -> Decoded<()> {
+        if self.bytes.is_empty() {
+            Ok(())
+        } else {
+            malformed(what)
+        }
+    }
+}
+
+struct Pool<'a> {
+    file: &'a [u8],
+    entries: Vec<Constant>,
+    /// The bytes of text that can still be decoded.
+    text_budget: Cell<usize>,
+}
+
+impl<'a> Pool<'a> {
+    fn read(file: &'a [u8], reader: &mut Reader<'a>) -> Decoded<Self> {
+        let count = usize::from(reader.u2()?);
+        let mut entries = Vec::with_capacity(count.min(reader.bytes.len()));
+        entries.push(Constant::Other);
+        while entries.len() < count {
+            let entry = match reader.u1()? {
+                1 => {
+                    let len = usize::from(reader.u2()?);
+                    let start = file.len() - reader.bytes.len();
+                    reader.take(len)?;
+                    Constant::Utf8 { start, len }
+                }
+                3 => Constant::Integer(i32::from_be_bytes(reader.array()?)),
+                4 => Constant::Float(reader.u4()?),
+                5 => Constant::Long(i64::from_be_bytes(reader.array()?)),
+                6 => Constant::Double(u64::from_be_bytes(reader.array()?)),
+                7 => Constant::Class(reader.u2()?),
+                8 => Constant::String(reader.u2()?),
+                19 => Constant::Module(reader.u2()?),
+                20 => Constant::Package(reader.u2()?),
+                16 => {
+                    reader.take(2)?;
+                    Constant::Other
+                }
+                15 => {
+                    reader.take(3)?;
+                    Constant::Other
+                }
+                9..=12 | 17 | 18 => {
+                    reader.take(4)?;
+                    Constant::Other
+                }
+                _ => return malformed("constant pool"),
+            };
+            entries.push(entry);
+            if matches!(entry, Constant::Long(_) | Constant::Double(_)) {
+                entries.push(Constant::Other);
+            }
+        }
+        if entries.len() != count {
+            return malformed("constant pool");
+        }
+        Ok(Self {
+            file,
+            entries,
+            text_budget: Cell::new(MAX_TEXT_FACTOR * file.len()),
+        })
+    }
+
+    fn get(&self, index: u16) -> Constant {
+        self.entries
+            .get(usize::from(index))
+            .copied()
+            .unwrap_or(Constant::Other)
+    }
+
+    fn utf8_bytes(&self, index: u16) -> Decoded<&'a [u8]> {
+        match self.get(index) {
+            Constant::Utf8 { start, len } => Ok(&self.file[start..start + len]),
+            _ => malformed("string index"),
+        }
+    }
+
+    /// The bytes of a string that is to be copied. Entries can share a string, so the
+    /// copies could otherwise take much more memory than the file.
+    fn copied_bytes(&self, index: u16) -> Decoded<&'a [u8]> {
+        let bytes = self.utf8_bytes(index)?;
+        let Some(rest) = self.text_budget.get().checked_sub(bytes.len()) else {
+            return Err("the class file repeats its strings too often".into());
+        };
+        self.text_budget.set(rest);
+        Ok(bytes)
+    }
+
+    fn units(&self, index: u16) -> Decoded<Vec<u16>> {
+        decode_modified_utf8(self.copied_bytes(index)?)
+    }
+
+    fn text(&self, index: u16) -> Decoded<String> {
+        let bytes = self.copied_bytes(index)?;
+        if bytes.is_ascii() && !bytes.contains(&0) {
+            return Ok(bytes.iter().copied().map(char::from).collect());
+        }
+        String::from_utf16(&decode_modified_utf8(bytes)?).or_else(|_| malformed("name"))
+    }
+
+    fn class(&self, index: u16) -> Decoded<String> {
+        match self.get(index) {
+            Constant::Class(name) => self.text(name),
+            _ => malformed("class index"),
+        }
+    }
+
+    fn optional<T>(
+        &self,
+        index: u16,
+        read: impl Fn(&Self, u16) -> Decoded<T>,
+    ) -> Decoded<Option<T>> {
+        (index != 0).then(|| read(self, index)).transpose()
+    }
+
+    fn classes(&self, reader: &mut Reader<'_>) -> Decoded<Vec<String>> {
+        let count = reader.u2()?;
+        (0..count).map(|_| self.class(reader.u2()?)).collect()
+    }
+}
+
+/// Decode Modified UTF-8 (JVMS 25 §4.4.7).
+fn decode_modified_utf8(bytes: &[u8]) -> Decoded<Vec<u16>> {
+    let continuation = |byte: Option<&u8>| match byte {
+        Some(&byte) if byte & 0xc0 == 0x80 => Ok(u16::from(byte & 0x3f)),
+        _ => malformed("string"),
+    };
+    let mut units = Vec::with_capacity(bytes.len());
+    let mut bytes = bytes.iter();
+    while let Some(&first) = bytes.next() {
+        units.push(match first {
+            0x01..=0x7f => u16::from(first),
+            0xc0..=0xdf => u16::from(first & 0x1f) << 6 | continuation(bytes.next())?,
+            0xe0..=0xef => {
+                let high = continuation(bytes.next())?;
+                u16::from(first & 0x0f) << 12 | high << 6 | continuation(bytes.next())?
+            }
+            _ => return malformed("string"),
+        });
+    }
+    Ok(units)
+}
+
+/// Read the header up to the constant pool.
+fn open(file: &[u8]) -> Decoded<(Reader<'_>, Pool<'_>)> {
+    let mut reader = Reader { bytes: file };
+    if reader.u4()? != MAGIC {
+        return malformed("header");
+    }
+    let _minor = reader.u2()?;
+    let major = reader.u2()?;
+    if major != MAJOR_VERSION {
+        return Err(format!(
+            "the class file has major version {major}, but a JDK 25 with version {MAJOR_VERSION} is needed"
+        ));
+    }
+    let pool = Pool::read(file, &mut reader)?;
+    Ok((reader, pool))
+}
+
+/// Call `visit` with the name and content of each attribute.
+fn attributes<'a>(
+    reader: &mut Reader<'a>,
+    pool: &Pool<'a>,
+    mut visit: impl FnMut(&'a [u8], &mut Reader<'a>) -> Decoded<()>,
+) -> Decoded<()> {
+    for _ in 0..reader.u2()? {
+        let name = pool.utf8_bytes(reader.u2()?)?;
+        visit(name, &mut reader.sized()?)?;
+    }
+    Ok(())
+}
+
+fn has_duplicate<'r>(mut members: impl Iterator<Item = (&'r str, &'r str)>) -> bool {
+    let mut seen = HashSet::new();
+    !members.all(|member| seen.insert(member))
+}
+
+pub(super) fn read_class(file: &[u8]) -> Decoded<ClassFileRecord> {
+    let (mut reader, pool) = open(file)?;
+    let flags = reader.u2()?;
+    let name = pool.class(reader.u2()?)?;
+    let superclass = pool.optional(reader.u2()?, Pool::class)?;
+    let is_interface = flags & ACC_INTERFACE != 0;
+    if flags & ACC_ABSTRACT == 0 && is_interface
+        || flags & (ACC_ABSTRACT | ACC_FINAL) == ACC_ABSTRACT | ACC_FINAL
+    {
+        return malformed("kind");
+    }
+    match name.as_str() {
+        JAVA_LANG_OBJECT | JAVA_LANG_STRING if is_interface => return malformed("kind"),
+        CLONEABLE | SERIALIZABLE if !is_interface => return malformed("kind"),
+        _ => {}
+    }
+    let is_expected = match superclass.as_deref() {
+        None => name == JAVA_LANG_OBJECT,
+        Some(JAVA_LANG_OBJECT) => name != JAVA_LANG_OBJECT,
+        Some(JAVA_LANG_STRING) => false,
+        Some(_) => !is_interface && name != JAVA_LANG_STRING,
+    };
+    if !is_expected {
+        return malformed("superclass");
+    }
+    let interfaces = pool.classes(&mut reader)?;
+    let mut fields = Vec::new();
+    for _ in 0..reader.u2()? {
+        fields.push(read_field(&mut reader, &pool)?);
+    }
+    if has_duplicate(fields.iter().map(|it| (&*it.name, &*it.descriptor))) {
+        return Err("the class file repeats a field".into());
+    }
+    let mut methods = Vec::new();
+    for _ in 0..reader.u2()? {
+        methods.push(read_method(&mut reader, &pool)?);
+    }
+    if has_duplicate(methods.iter().map(|it| (&*it.name, &*it.descriptor))) {
+        return Err("the class file repeats a method".into());
+    }
+    fields.retain(|it| it.flags & ACC_SYNTHETIC == 0);
+    methods.retain(|it| it.flags & ACC_SYNTHETIC == 0);
+    let mut class = ClassFileRecord {
+        flags,
+        name,
+        superclass,
+        interfaces,
+        signature: None,
+        fields,
+        methods,
+        inner_classes: Vec::new(),
+        preview: false,
+    };
+    attributes(&mut reader, &pool, |name, content| {
+        match name {
+            b"Signature" => {
+                class.signature = Some(parse_class(&pool.text(content.u2()?)?)?);
+            }
+            b"InnerClasses" => {
+                for _ in 0..content.u2()? {
+                    class.inner_classes.push(InnerClassRecord {
+                        class: pool.class(content.u2()?)?,
+                        outer: pool.optional(content.u2()?, Pool::class)?,
+                        name: pool.optional(content.u2()?, Pool::text)?,
+                        flags: content.u2()?,
+                    });
+                }
+            }
+            b"RuntimeInvisibleAnnotations" => class.preview |= has_preview_mark(content, &pool)?,
+            _ => return Ok(()),
+        }
+        content.end("attribute")
+    })?;
+    reader.end("end")?;
+    Ok(class)
+}
+
+fn read_field<'a>(reader: &mut Reader<'a>, pool: &Pool<'a>) -> Decoded<FieldRecord> {
+    let flags = reader.u2()?;
+    let name = pool.text(reader.u2()?)?;
+    let descriptor = pool.text(reader.u2()?)?;
+    let mut signature = None;
+    let mut constant = None;
+    let mut preview = false;
+    attributes(reader, pool, |name, content| {
+        match name {
+            b"Signature" => signature = Some(pool.text(content.u2()?)?),
+            b"ConstantValue" => constant = Some(read_constant(content.u2()?, pool, &descriptor)?),
+            b"RuntimeInvisibleAnnotations" => preview |= has_preview_mark(content, pool)?,
+            _ => return Ok(()),
+        }
+        content.end("attribute")
+    })?;
+    Ok(FieldRecord {
+        flags,
+        name,
+        ty: parse_field(&descriptor, signature.as_deref())?,
+        descriptor,
+        constant,
+        preview,
+    })
+}
+
+/// The constant at `index`, of the kind that a field with `descriptor` has
+/// (JVMS 25 §4.7.2).
+fn read_constant(index: u16, pool: &Pool<'_>, descriptor: &str) -> Decoded<ConstantRecord> {
+    Ok(match (descriptor, pool.get(index)) {
+        ("Z" | "B" | "S" | "C" | "I", Constant::Integer(value)) => ConstantRecord::Integer(value),
+        ("F", Constant::Float(bits)) => ConstantRecord::Float(bits),
+        ("J", Constant::Long(value)) => ConstantRecord::Long(value),
+        ("D", Constant::Double(bits)) => ConstantRecord::Double(bits),
+        ("Ljava/lang/String;", Constant::String(text)) => ConstantRecord::String(pool.units(text)?),
+        _ => return malformed("constant value"),
+    })
+}
+
+fn read_method<'a>(reader: &mut Reader<'a>, pool: &Pool<'a>) -> Decoded<MethodRecord> {
+    let flags = reader.u2()?;
+    let name = pool.text(reader.u2()?)?;
+    let descriptor = pool.text(reader.u2()?)?;
+    let mut signature = None;
+    let mut exceptions = Vec::new();
+    let mut preview = false;
+    attributes(reader, pool, |name, content| {
+        match name {
+            b"Signature" => signature = Some(pool.text(content.u2()?)?),
+            b"Exceptions" => exceptions = pool.classes(content)?,
+            b"RuntimeInvisibleAnnotations" => preview |= has_preview_mark(content, pool)?,
+            _ => return Ok(()),
+        }
+        content.end("attribute")
+    })?;
+    let is_static = flags & ACC_STATIC != 0;
+    let signature = parse_method(&descriptor, signature.as_deref(), is_static)?;
+    if name == "<init>" && (is_static || signature.result.is_some()) {
+        return malformed("constructor");
+    }
+    Ok(MethodRecord {
+        flags,
+        name,
+        signature,
+        descriptor,
+        exceptions,
+        preview,
+    })
+}
+
+fn has_preview_mark(reader: &mut Reader<'_>, pool: &Pool<'_>) -> Decoded<bool> {
+    let mut found = false;
+    for _ in 0..reader.u2()? {
+        found |= skip_annotation(reader, pool, 0)? == PREVIEW_MARK.as_bytes();
+    }
+    Ok(found)
+}
+
+/// Pass over an annotation and return the descriptor of its type.
+fn skip_annotation<'a>(
+    reader: &mut Reader<'_>,
+    pool: &Pool<'a>,
+    nesting: u32,
+) -> Decoded<&'a [u8]> {
+    let name = pool.utf8_bytes(reader.u2()?)?;
+    for _ in 0..reader.u2()? {
+        reader.take(2)?;
+        skip_element_value(reader, pool, nesting + 1)?;
+    }
+    Ok(name)
+}
+
+fn skip_element_value(reader: &mut Reader<'_>, pool: &Pool<'_>, nesting: u32) -> Decoded<()> {
+    if nesting > MAX_NESTING {
+        return malformed("annotation");
+    }
+    match reader.u1()? {
+        b'B' | b'C' | b'D' | b'F' | b'I' | b'J' | b'S' | b'Z' | b's' | b'c' => {
+            reader.take(2)?;
+        }
+        b'e' => {
+            reader.take(4)?;
+        }
+        b'@' => {
+            skip_annotation(reader, pool, nesting)?;
+        }
+        b'[' => {
+            for _ in 0..reader.u2()? {
+                skip_element_value(reader, pool, nesting + 1)?;
+            }
+        }
+        _ => return malformed("annotation"),
+    }
+    Ok(())
+}
+
+/// The packages that the module named `module` exports to every module, from its
+/// `module-info.class`.
+pub(super) fn read_exports(file: &[u8], module: &str) -> Decoded<Vec<String>> {
+    let (mut reader, pool) = open(file)?;
+    let _flags = reader.u2()?;
+    if pool.class(reader.u2()?)? != "module-info" {
+        return malformed("module descriptor");
+    }
+    // The superclass, and the counts of interfaces, fields, and methods.
+    for _ in 0..4 {
+        if reader.u2()? != 0 {
+            return malformed("module descriptor");
+        }
+    }
+    let mut exports = None;
+    attributes(&mut reader, &pool, |name, content| {
+        if name != b"Module" {
+            return Ok(());
+        }
+        let Constant::Module(name) = pool.get(content.u2()?) else {
+            return malformed("module descriptor");
+        };
+        if pool.text(name)? != module {
+            return malformed("module descriptor");
+        }
+        // The flags and version of the module.
+        content.take(4)?;
+        for _ in 0..content.u2()? {
+            content.take(6)?;
+        }
+        let mut packages = Vec::new();
+        for _ in 0..content.u2()? {
+            let Constant::Package(package) = pool.get(content.u2()?) else {
+                return malformed("module descriptor");
+            };
+            content.take(2)?;
+            let targets = content.u2()?;
+            content.take(2 * usize::from(targets))?;
+            if targets == 0 {
+                packages.push(pool.text(package)?);
+            }
+        }
+        exports = Some(packages);
+        Ok(())
+    })?;
+    reader.end("end")?;
+    exports.map_or_else(|| malformed("module descriptor"), Ok)
+}

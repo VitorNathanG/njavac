@@ -23,6 +23,7 @@ use crate::sema::{
 };
 use crate::span::Span;
 
+use self::variable::SelectedField;
 use super::CodegenError;
 use super::assembler::Emitter;
 use super::instruction::*;
@@ -86,7 +87,7 @@ pub(super) fn static_flag(is_static: bool) -> u16 {
 pub(super) struct ClassSource<'a> {
     pub(super) program: &'a Program,
     pub(super) class: &'a Class,
-    pub(super) analysis: &'a Analysis,
+    pub(super) analysis: &'a Analysis<'a>,
     pub(super) info: &'a ClassAnalysis,
 }
 
@@ -315,11 +316,11 @@ struct Gen<'a, 'm> {
     return_type: Type,
     class: &'m Class,
     class_info: &'m ClassAnalysis,
-    analysis: &'m Analysis,
+    analysis: &'m Analysis<'m>,
     info: &'a MethodInfo,
     exprs: &'m ExprArena,
     array_inits: &'m ArrayInitArena,
-    emitter: Emitter,
+    emitter: Emitter<'m>,
     control_stack: Vec<ControlLabels<'m>>,
     codegen_reachable: bool,
     /// Whether the constructor call has returned; true outside constructors.
@@ -358,7 +359,7 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
             info,
             exprs: &source.program.exprs,
             array_inits: &source.program.array_inits,
-            emitter: Emitter::new(),
+            emitter: Emitter::new(source.analysis.classes()),
             control_stack: Vec::new(),
             codegen_reachable: true,
             this_is_initialized: true,
@@ -380,11 +381,7 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
             .collect();
         let assembled = self
             .emitter
-            .finish(
-                &frame_locals,
-                self.info.entry_frame_locals_id(),
-                self.analysis.classes(),
-            )
+            .finish(&frame_locals, self.info.entry_frame_locals_id())
             .map_err(|err| CodegenError::from(err).into_diagnostic(span))?;
         Ok(CodeAttribute::new(
             assembled.max_stack,
@@ -461,7 +458,7 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
                 g.emit_this()?;
             }
             g.gen_var_init(init, field.init_conversion(), field.ty)?;
-            g.emit_put_field(field.id)
+            g.emit_put_field(SelectedField::Source(field.id))
         };
         store(self).map_err(|err| err.into_diagnostic(decl.span))
     }

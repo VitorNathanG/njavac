@@ -1,0 +1,840 @@
+//! Class files and images of a small library, for tests without a JDK.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::diagnostic::{CompileError, Diagnostic};
+use crate::library::{JAVA_LANG_OBJECT, Library};
+
+pub(crate) const PUBLIC: u16 = 0x0001;
+pub(crate) const PRIVATE: u16 = 0x0002;
+pub(crate) const PROTECTED: u16 = 0x0004;
+pub(crate) const STATIC: u16 = 0x0008;
+pub(crate) const FINAL: u16 = 0x0010;
+pub(crate) const VARARGS: u16 = 0x0080;
+pub(crate) const NATIVE: u16 = 0x0100;
+pub(crate) const INTERFACE: u16 = 0x0200;
+pub(crate) const ABSTRACT: u16 = 0x0400;
+pub(crate) const SYNTHETIC: u16 = 0x1000;
+const PUBLIC_INTERFACE: u16 = PUBLIC | INTERFACE | ABSTRACT;
+
+/// The value of a `ConstantValue` attribute.
+#[derive(Clone, Debug)]
+pub(crate) enum Value {
+    Int(i32),
+    Float(f32),
+    Long(i64),
+    Double(f64),
+    Text(Vec<u16>),
+}
+
+#[derive(Clone, Debug)]
+struct Member {
+    flags: u16,
+    name: String,
+    descriptor: String,
+    signature: Option<String>,
+    constant: Option<Value>,
+    exceptions: Vec<String>,
+    preview: bool,
+}
+
+/// The declarations of a class file. Methods that describe a member change the one
+/// that was added last, or the class if there is none.
+#[derive(Clone, Debug)]
+pub(crate) struct ClassSpec {
+    flags: u16,
+    pub(crate) name: String,
+    pub(crate) superclass: Option<String>,
+    interfaces: Vec<String>,
+    signature: Option<String>,
+    fields: Vec<Member>,
+    methods: Vec<Member>,
+    /// Class, outer class, name, flags.
+    inner: Vec<(String, Option<String>, Option<String>, u16)>,
+    preview: bool,
+    last_is_field: Option<bool>,
+    pub(crate) major: u16,
+    /// The depth of the arrays in an annotation of the class.
+    pub(crate) annotation_nesting: usize,
+}
+
+impl ClassSpec {
+    pub(crate) fn new(flags: u16, name: &str) -> Self {
+        Self {
+            flags,
+            name: name.to_owned(),
+            superclass: (name != JAVA_LANG_OBJECT).then(|| JAVA_LANG_OBJECT.to_owned()),
+            interfaces: Vec::new(),
+            signature: None,
+            fields: Vec::new(),
+            methods: Vec::new(),
+            inner: Vec::new(),
+            preview: false,
+            last_is_field: None,
+            major: 69,
+            annotation_nesting: 0,
+        }
+    }
+
+    pub(crate) fn extends(mut self, name: &str) -> Self {
+        self.superclass = Some(name.to_owned());
+        self
+    }
+
+    pub(crate) fn implements(mut self, names: &[&str]) -> Self {
+        self.interfaces = names.iter().map(|&name| name.to_owned()).collect();
+        self
+    }
+
+    pub(crate) fn inner(
+        mut self,
+        flags: u16,
+        class: &str,
+        outer: Option<&str>,
+        name: Option<&str>,
+    ) -> Self {
+        let owned = |text: Option<&str>| text.map(str::to_owned);
+        self.inner
+            .push((class.to_owned(), owned(outer), owned(name), flags));
+        self
+    }
+
+    fn member(flags: u16, name: &str, descriptor: &str) -> Member {
+        Member {
+            flags,
+            name: name.to_owned(),
+            descriptor: descriptor.to_owned(),
+            signature: None,
+            constant: None,
+            exceptions: Vec::new(),
+            preview: false,
+        }
+    }
+
+    pub(crate) fn field(mut self, flags: u16, name: &str, descriptor: &str) -> Self {
+        self.fields.push(Self::member(flags, name, descriptor));
+        self.last_is_field = Some(true);
+        self
+    }
+
+    pub(crate) fn method(mut self, flags: u16, name: &str, descriptor: &str) -> Self {
+        self.methods.push(Self::member(flags, name, descriptor));
+        self.last_is_field = Some(false);
+        self
+    }
+
+    fn last(&mut self) -> Option<&mut Member> {
+        match self.last_is_field? {
+            true => self.fields.last_mut(),
+            false => self.methods.last_mut(),
+        }
+    }
+
+    pub(crate) fn signed(mut self, signature: &str) -> Self {
+        let signature = Some(signature.to_owned());
+        match self.last() {
+            Some(member) => member.signature = signature,
+            None => self.signature = signature,
+        }
+        self
+    }
+
+    pub(crate) fn preview(mut self) -> Self {
+        match self.last() {
+            Some(member) => member.preview = true,
+            None => self.preview = true,
+        }
+        self
+    }
+
+    pub(crate) fn constant(mut self, value: Value) -> Self {
+        self.last().expect("a field was added").constant = Some(value);
+        self
+    }
+
+    pub(crate) fn throws(mut self, names: &[&str]) -> Self {
+        self.last().expect("a method was added").exceptions =
+            names.iter().map(|&name| name.to_owned()).collect();
+        self
+    }
+
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut pool = Pool::default();
+        let mut body = Vec::new();
+        push(&mut body, self.flags);
+        push(&mut body, pool.class(&self.name));
+        push(&mut body, pool.optional_class(self.superclass.as_deref()));
+        pool.push_classes(&mut body, &self.interfaces);
+        for members in [&self.fields, &self.methods] {
+            push(&mut body, length(members.len()));
+            for member in members {
+                push(&mut body, member.flags);
+                push(&mut body, pool.text(&member.name));
+                push(&mut body, pool.text(&member.descriptor));
+                let mut attributes = pool.common(member.signature.as_deref(), member.preview, 0);
+                if let Some(value) = &member.constant {
+                    let index = pool.value(value);
+                    attributes.push(("ConstantValue", index.to_be_bytes().to_vec()));
+                }
+                if !member.exceptions.is_empty() {
+                    let mut content = Vec::new();
+                    pool.push_classes(&mut content, &member.exceptions);
+                    attributes.push(("Exceptions", content));
+                }
+                pool.push_attributes(&mut body, &attributes);
+            }
+        }
+        let mut attributes = pool.common(
+            self.signature.as_deref(),
+            self.preview,
+            self.annotation_nesting,
+        );
+        if !self.inner.is_empty() {
+            let mut content = length(self.inner.len()).to_be_bytes().to_vec();
+            for (class, outer, name, flags) in &self.inner {
+                push(&mut content, pool.class(class));
+                push(&mut content, pool.optional_class(outer.as_deref()));
+                let name = name.as_deref().map_or(0, |name| pool.text(name));
+                push(&mut content, name);
+                push(&mut content, *flags);
+            }
+            attributes.push(("InnerClasses", content));
+        }
+        pool.push_attributes(&mut body, &attributes);
+        pool.file(self.major, &body)
+    }
+}
+
+fn length(len: usize) -> u16 {
+    u16::try_from(len).expect("the table fits")
+}
+
+fn push(bytes: &mut Vec<u8>, value: u16) {
+    bytes.extend_from_slice(&value.to_be_bytes());
+}
+
+type Attributes = Vec<(&'static str, Vec<u8>)>;
+
+/// A constant pool that starts with one entry of every kind.
+struct Pool {
+    bytes: Vec<u8>,
+    count: u16,
+    known: BTreeMap<Vec<u8>, u16>,
+}
+
+impl Default for Pool {
+    fn default() -> Self {
+        let mut pool = Self {
+            bytes: Vec::new(),
+            count: 1,
+            known: BTreeMap::new(),
+        };
+        for (tag, len) in [
+            (3, 4),
+            (4, 4),
+            (5, 8),
+            (6, 8),
+            (9, 4),
+            (10, 4),
+            (11, 4),
+            (12, 4),
+            (15, 3),
+            (16, 2),
+            (17, 4),
+            (18, 4),
+            (19, 2),
+            (20, 2),
+        ] {
+            let mut entry = vec![tag];
+            entry.resize(1 + len, 0);
+            pool.entry(entry);
+        }
+        pool
+    }
+}
+
+impl Pool {
+    fn entry(&mut self, entry: Vec<u8>) -> u16 {
+        if let Some(&index) = self.known.get(&entry) {
+            return index;
+        }
+        let index = self.count;
+        self.count += if matches!(entry[0], 5 | 6) { 2 } else { 1 };
+        self.bytes.extend_from_slice(&entry);
+        self.known.insert(entry, index);
+        index
+    }
+
+    fn tagged(&mut self, tag: u8, content: &[u8]) -> u16 {
+        self.entry([&[tag], content].concat())
+    }
+
+    fn units(&mut self, units: &[u16]) -> u16 {
+        let mut text = Vec::new();
+        for &unit in units {
+            let low = 0x80 | (unit & 0x3f) as u8;
+            match unit {
+                0x01..=0x7f => text.push(unit as u8),
+                0 | 0x80..=0x7ff => text.extend([0xc0 | (unit >> 6) as u8, low]),
+                _ => {
+                    let middle = 0x80 | (unit >> 6 & 0x3f) as u8;
+                    text.extend([0xe0 | (unit >> 12) as u8, middle, low]);
+                }
+            }
+        }
+        let mut content = length(text.len()).to_be_bytes().to_vec();
+        content.extend_from_slice(&text);
+        self.tagged(1, &content)
+    }
+
+    fn text(&mut self, text: &str) -> u16 {
+        self.units(&text.encode_utf16().collect::<Vec<_>>())
+    }
+
+    fn class(&mut self, name: &str) -> u16 {
+        let name = self.text(name);
+        self.tagged(7, &name.to_be_bytes())
+    }
+
+    fn optional_class(&mut self, name: Option<&str>) -> u16 {
+        name.map_or(0, |name| self.class(name))
+    }
+
+    fn push_classes(&mut self, bytes: &mut Vec<u8>, names: &[String]) {
+        push(bytes, length(names.len()));
+        for name in names {
+            push(bytes, self.class(name));
+        }
+    }
+
+    fn value(&mut self, value: &Value) -> u16 {
+        match value {
+            Value::Int(value) => self.tagged(3, &value.to_be_bytes()),
+            Value::Float(value) => self.tagged(4, &value.to_be_bytes()),
+            Value::Long(value) => self.tagged(5, &value.to_be_bytes()),
+            Value::Double(value) => self.tagged(6, &value.to_be_bytes()),
+            Value::Text(units) => {
+                let text = self.units(units);
+                self.tagged(8, &text.to_be_bytes())
+            }
+        }
+    }
+
+    /// The attributes that every declaration can have. One that readers do not know
+    /// is always there, and the preview mark follows another annotation, which has
+    /// an element of each kind.
+    fn common(&mut self, signature: Option<&str>, preview: bool, nesting: usize) -> Attributes {
+        let mut attributes = vec![("Unknown", vec![1, 2, 3])];
+        if let Some(signature) = signature {
+            let index = self.text(signature);
+            attributes.push(("Signature", index.to_be_bytes().to_vec()));
+        }
+        let other = self.text("Lother/Mark;").to_be_bytes();
+        let mut marks = [&other[..], &[0, 5]].concat();
+        marks.extend([0, 0, b'I', 0, 1]);
+        marks.extend([0, 0, b'e', 0, 1, 0, 1]);
+        marks.extend([0, 0, b'@', other[0], other[1], 0, 0]);
+        marks.extend([0, 0, b'[', 0, 2, b's', 0, 1, b'c', 0, 1]);
+        marks.extend([0, 0]);
+        marks.extend([b'[', 0, 1].repeat(nesting));
+        marks.extend([b's', 0, 1]);
+        if preview {
+            let mark = self.text("Ljdk/internal/javac/PreviewFeature;");
+            marks.extend(mark.to_be_bytes());
+            marks.extend([0, 0]);
+        }
+        let count = 1 + u16::from(preview);
+        let content = [&count.to_be_bytes()[..], &marks].concat();
+        attributes.push(("RuntimeInvisibleAnnotations", content));
+        attributes
+    }
+
+    fn push_attributes(&mut self, bytes: &mut Vec<u8>, attributes: &Attributes) {
+        push(bytes, length(attributes.len()));
+        for (name, content) in attributes {
+            push(bytes, self.text(name));
+            bytes.extend(u32::try_from(content.len()).unwrap().to_be_bytes());
+            bytes.extend_from_slice(content);
+        }
+    }
+
+    fn file(&self, major: u16, body: &[u8]) -> Vec<u8> {
+        let mut file = 0xcafe_babe_u32.to_be_bytes().to_vec();
+        push(&mut file, 0);
+        push(&mut file, major);
+        push(&mut file, self.count);
+        file.extend_from_slice(&self.bytes);
+        file.extend_from_slice(body);
+        file
+    }
+}
+
+/// A `module-info.class` that exports `java/lang` and `java/io` to every module and
+/// `named` to one module.
+pub(crate) fn module_info() -> Vec<u8> {
+    let mut pool = Pool::default();
+    let class = pool.class("module-info");
+    let mut tagged_text = |tag, text: &str| {
+        let name = pool.text(text);
+        pool.tagged(tag, &name.to_be_bytes())
+    };
+    let [this, other] = ["java.base", "other"].map(|name| tagged_text(19, name));
+    let packages = ["java/lang", "named", "java/io"].map(|name| tagged_text(20, name));
+    // The name, flags, and version of the module, and one required module.
+    let mut module = Vec::new();
+    for value in [this, 0, 0, 1, other, 0, 0, 3] {
+        push(&mut module, value);
+    }
+    for (package, target) in packages.into_iter().zip([None, Some(other), None]) {
+        push(&mut module, package);
+        push(&mut module, 0);
+        push(&mut module, u16::from(target.is_some()));
+        target.into_iter().for_each(|it| push(&mut module, it));
+    }
+    // No opened packages, used services, and provided services.
+    module.extend([0; 6]);
+    let mut body = Vec::new();
+    for value in [0x8000, class, 0, 0, 0, 0] {
+        push(&mut body, value);
+    }
+    pool.push_attributes(&mut body, &vec![("Module", module)]);
+    pool.file(69, &body)
+}
+
+const FIRST_SEED: u32 = 0x0100_0193;
+
+fn hash(name: &str, seed: u32, table_len: usize) -> usize {
+    let hash = name.bytes().fold(seed, |hash, byte| {
+        hash.wrapping_mul(FIRST_SEED) ^ u32::from(byte)
+    });
+    (hash & 0x7fff_ffff) as usize % table_len
+}
+
+/// One entry of an image, a class file of a module.
+#[derive(Clone, Debug)]
+pub(crate) struct Resource {
+    /// The binary name of the class.
+    pub(crate) class: String,
+    pub(crate) content: Vec<u8>,
+    pub(crate) compressed: u64,
+    /// The length that the index states.
+    pub(crate) stated_len: u64,
+}
+
+impl Resource {
+    pub(crate) fn new(class: &str, content: Vec<u8>) -> Self {
+        Self {
+            class: class.to_owned(),
+            stated_len: content.len() as u64,
+            content,
+            compressed: 0,
+        }
+    }
+
+    fn path(&self) -> String {
+        format!("/java.base/{}.class", self.class)
+    }
+}
+
+/// The tables of an image.
+#[derive(Clone, Debug)]
+pub(crate) struct Tables {
+    pub(crate) header: [u32; 7],
+    pub(crate) redirects: Vec<i32>,
+    pub(crate) offsets: Vec<u32>,
+    pub(crate) locations: Vec<u8>,
+    pub(crate) strings: Vec<u8>,
+    resources: Vec<u8>,
+}
+
+impl Tables {
+    pub(crate) fn new(resources: &[Resource]) -> Self {
+        // The hash keeps the parity of a name, so an even length can make a search for a
+        // seed endless.
+        let table_len = resources.len() | 1;
+        let mut buckets = vec![Vec::new(); table_len];
+        for (index, resource) in resources.iter().enumerate() {
+            buckets[hash(&resource.path(), FIRST_SEED, table_len)].push(index);
+        }
+        let mut order: Vec<usize> = (0..table_len).collect();
+        order.sort_by_key(|&bucket| std::cmp::Reverse(buckets[bucket].len()));
+        let mut slots: Vec<Option<usize>> = vec![None; table_len];
+        let mut redirects = vec![0; table_len];
+        for bucket in order {
+            match buckets[bucket].as_slice() {
+                [] => {}
+                &[only] => {
+                    let free = slots.iter().position(Option::is_none).unwrap();
+                    slots[free] = Some(only);
+                    redirects[bucket] = -1 - i32::try_from(free).unwrap();
+                }
+                several => {
+                    let place = |seed: i32| {
+                        let mut taken = slots.clone();
+                        several
+                            .iter()
+                            .all(|&index| {
+                                let path = resources[index].path();
+                                taken[hash(&path, seed as u32, table_len)]
+                                    .replace(index)
+                                    .is_none()
+                            })
+                            .then_some((seed, taken))
+                    };
+                    let (seed, taken) = (1..100_000)
+                        .find_map(place)
+                        .expect("a seed separates the names");
+                    slots = taken;
+                    redirects[bucket] = seed;
+                }
+            }
+        }
+
+        let mut strings = Strings::default();
+        let mut offsets = Vec::new();
+        // An unused index entry leads to the empty location at the start.
+        let mut locations = vec![0];
+        let mut starts = Vec::new();
+        let mut contents = Vec::new();
+        for resource in resources {
+            starts.push(contents.len() as u64);
+            contents.extend_from_slice(&resource.content);
+        }
+        for slot in slots {
+            let Some(index) = slot else {
+                offsets.push(0);
+                continue;
+            };
+            let resource = &resources[index];
+            let (parent, base) = resource
+                .class
+                .rsplit_once('/')
+                .unwrap_or(("", &resource.class));
+            offsets.push(u32::try_from(locations.len()).unwrap());
+            let values = [
+                strings.offset("java.base"),
+                strings.offset(parent),
+                strings.offset(base),
+                strings.offset("class"),
+                starts[index],
+                resource.compressed,
+                resource.stated_len,
+            ];
+            for (kind, value) in (1u8..).zip(values).filter(|&(_, value)| value != 0) {
+                let bytes = value.to_be_bytes();
+                let len = 8 - value.leading_zeros() as usize / 8;
+                locations.push(kind << 3 | (len - 1) as u8);
+                locations.extend_from_slice(&bytes[8 - len..]);
+            }
+            locations.push(0);
+        }
+        let count = u32::try_from(resources.len()).unwrap();
+        let table_len = u32::try_from(table_len).unwrap();
+        Self {
+            header: [
+                0xcafe_dada,
+                1 << 16,
+                0,
+                count,
+                table_len,
+                u32::try_from(locations.len()).unwrap(),
+                u32::try_from(strings.bytes.len()).unwrap(),
+            ],
+            redirects,
+            offsets,
+            locations,
+            strings: strings.bytes,
+            resources: contents,
+        }
+    }
+
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let words = self.header.iter().copied();
+        let words = words.chain(self.redirects.iter().map(|&it| it as u32));
+        for word in words.chain(self.offsets.iter().copied()) {
+            bytes.extend(word.to_le_bytes());
+        }
+        [&bytes[..], &self.locations, &self.strings, &self.resources].concat()
+    }
+
+    /// The redirect that a lookup of `class` reads.
+    pub(crate) fn redirect(&mut self, class: &str) -> &mut i32 {
+        let path = format!("/java.base/{class}.class");
+        let len = self.redirects.len();
+        &mut self.redirects[hash(&path, FIRST_SEED, len)]
+    }
+}
+
+struct Strings {
+    bytes: Vec<u8>,
+    known: BTreeMap<String, u64>,
+}
+
+impl Default for Strings {
+    fn default() -> Self {
+        Self {
+            bytes: vec![0],
+            known: BTreeMap::from([(String::new(), 0)]),
+        }
+    }
+}
+
+impl Strings {
+    fn offset(&mut self, text: &str) -> u64 {
+        if let Some(&offset) = self.known.get(text) {
+            return offset;
+        }
+        let offset = self.bytes.len() as u64;
+        self.bytes.extend_from_slice(text.as_bytes());
+        self.bytes.push(0);
+        self.known.insert(text.to_owned(), offset);
+        offset
+    }
+}
+
+/// The file of an image, deleted when dropped.
+pub(crate) struct ImageFile(pub(crate) PathBuf);
+
+impl ImageFile {
+    pub(crate) fn new(image: &[u8]) -> Self {
+        static SERIAL: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "njavac-test-image-{}-{}",
+            std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&path, image).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for ImageFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// A library that has opened `image`, whose file is already deleted.
+pub(crate) fn library_of_image(image: &[u8]) -> Library {
+    let file = ImageFile::new(image);
+    let library = Library::new(&file.0);
+    // The first lookup opens the image, and its result is kept.
+    let _ = library.find("no/Class");
+    library
+}
+
+/// The class files with a `module-info.class`.
+pub(crate) fn resources(classes: &[ClassSpec]) -> Vec<Resource> {
+    std::iter::once(Resource::new("module-info", module_info()))
+        .chain(
+            classes
+                .iter()
+                .map(|class| Resource::new(&class.name, class.encode())),
+        )
+        .collect()
+}
+
+pub(crate) fn library_of(classes: &[ClassSpec]) -> Library {
+    library_of_image(&Tables::new(&resources(classes)).encode())
+}
+
+/// A library that fails whenever it is read.
+pub(crate) fn failing() -> &'static Library {
+    static LIBRARY: LazyLock<Library> = LazyLock::new(|| Library::missing("no JDK"));
+    &LIBRARY
+}
+
+/// The library with [`standard_classes`].
+pub(crate) fn standard() -> &'static Library {
+    static LIBRARY: LazyLock<Library> = LazyLock::new(|| library_of(&standard_classes()));
+    &LIBRARY
+}
+
+/// The diagnostic of a compilation that must not fail for lack of the library.
+pub(crate) fn source_error(error: CompileError) -> Diagnostic {
+    match error {
+        CompileError::Source(error) => error.diagnostic,
+        CompileError::Library(error) => panic!("the library failed: {error}"),
+    }
+}
+
+/// Some classes of the JDK, with a part of their members.
+pub(crate) fn standard_classes() -> Vec<ClassSpec> {
+    let interface = |name: &str| ClassSpec::new(PUBLIC_INTERFACE, name);
+    let class = |name: &str| ClassSpec::new(PUBLIC, name);
+    let mut print_stream = class("java/io/PrintStream")
+        .extends("java/io/FilterOutputStream")
+        .implements(&["java/lang/Appendable", "java/io/Closeable"])
+        .method(PUBLIC, "println", "()V");
+    for ty in ["Z", "C", "I", "J", "F", "D", "[C"] {
+        for name in ["print", "println"] {
+            print_stream = print_stream.method(PUBLIC, name, &format!("({ty})V"));
+        }
+    }
+    for ty in ["Ljava/lang/String;", "Ljava/lang/Object;"] {
+        for name in ["print", "println"] {
+            print_stream = print_stream.method(PUBLIC, name, &format!("({ty})V"));
+        }
+    }
+    print_stream = print_stream
+        .method(PUBLIC, "write", "(I)V")
+        .method(PUBLIC, "flush", "()V")
+        .method(
+            PUBLIC | VARARGS,
+            "printf",
+            "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/io/PrintStream;",
+        );
+    let wrapper = |name: &str| {
+        ClassSpec::new(PUBLIC | FINAL, name)
+            .extends("java/lang/Number")
+            .implements(&["java/lang/Comparable"])
+            .signed(&format!(
+                "Ljava/lang/Number;Ljava/lang/Comparable<L{name};>;"
+            ))
+            .method(PUBLIC, "compareTo", &format!("(L{name};)I"))
+            .method(PUBLIC, "intValue", "()I")
+            .method(PUBLIC, "longValue", "()J")
+    };
+    vec![
+        interface("java/io/Serializable"),
+        interface("java/lang/Cloneable"),
+        interface("java/lang/AutoCloseable")
+            .method(PUBLIC | ABSTRACT, "close", "()V")
+            .throws(&["java/lang/Exception"]),
+        interface("java/io/Closeable")
+            .implements(&["java/lang/AutoCloseable"])
+            .method(PUBLIC | ABSTRACT, "close", "()V")
+            .throws(&["java/io/IOException"]),
+        interface("java/lang/Appendable"),
+        interface("java/lang/Runnable").method(PUBLIC | ABSTRACT, "run", "()V"),
+        interface("java/lang/CharSequence")
+            .method(PUBLIC | ABSTRACT, "length", "()I")
+            .method(PUBLIC, "isEmpty", "()Z"),
+        interface("java/lang/Comparable")
+            .signed("<T:Ljava/lang/Object;>Ljava/lang/Object;")
+            .method(PUBLIC | ABSTRACT, "compareTo", "(Ljava/lang/Object;)I")
+            .signed("(TT;)I"),
+        class("java/lang/Throwable").implements(&["java/io/Serializable"]),
+        class("java/lang/Exception").extends("java/lang/Throwable"),
+        class("java/lang/Error").extends("java/lang/Throwable"),
+        class("java/lang/InterruptedException").extends("java/lang/Exception"),
+        class("java/io/IOException").extends("java/lang/Exception"),
+        class("java/lang/RuntimeException")
+            .extends("java/lang/Exception")
+            .method(PUBLIC, "<init>", "()V")
+            .method(PUBLIC, "<init>", "(Ljava/lang/String;)V")
+            .method(PROTECTED, "<init>", "(I)V"),
+        class("java/lang/ArithmeticException").extends("java/lang/RuntimeException"),
+        ClassSpec::new(PUBLIC | ABSTRACT, "java/io/OutputStream")
+            .implements(&["java/io/Closeable"])
+            .method(PUBLIC, "write", "([B)V")
+            .throws(&["java/io/IOException"]),
+        class("java/io/FilterOutputStream").extends("java/io/OutputStream"),
+        print_stream,
+        ClassSpec::new(PUBLIC | FINAL, "java/lang/System")
+            .field(PUBLIC | STATIC | FINAL, "out", "Ljava/io/PrintStream;")
+            .field(PUBLIC | STATIC | FINAL, "err", "Ljava/io/PrintStream;")
+            .method(PRIVATE, "<init>", "()V")
+            .method(PUBLIC | STATIC, "nanoTime", "()J"),
+        ClassSpec::new(PUBLIC | FINAL, "java/lang/String")
+            .implements(&[
+                "java/io/Serializable",
+                "java/lang/Comparable",
+                "java/lang/CharSequence",
+            ])
+            .signed("Ljava/lang/Object;Ljava/io/Serializable;Ljava/lang/Comparable<Ljava/lang/String;>;Ljava/lang/CharSequence;")
+            .field(PUBLIC | STATIC | FINAL, "CASE_INSENSITIVE_ORDER", "Ljava/lang/Comparable;")
+            .signed("Ljava/lang/Comparable<Ljava/lang/String;>;")
+            .method(PUBLIC, "<init>", "()V")
+            .method(PUBLIC, "<init>", "(Ljava/lang/String;)V")
+            .method(PUBLIC, "<init>", "([C)V")
+            .method(PUBLIC, "length", "()I")
+            .method(PUBLIC, "isEmpty", "()Z")
+            .method(PUBLIC, "charAt", "(I)C")
+            .method(PUBLIC, "equals", "(Ljava/lang/Object;)Z")
+            .method(PUBLIC, "hashCode", "()I")
+            .method(PUBLIC, "toString", "()Ljava/lang/String;")
+            .method(PUBLIC, "compareTo", "(Ljava/lang/String;)I")
+            .method(PUBLIC | SYNTHETIC, "compareTo", "(Ljava/lang/Object;)I")
+            .method(PUBLIC, "contentEquals", "(Ljava/lang/CharSequence;)Z")
+            .method(PUBLIC, "chars", "()Lhidden/Stream;")
+            .method(
+                PUBLIC | STATIC | VARARGS,
+                "format",
+                "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;",
+            )
+            .method(PUBLIC | VARARGS, "formatted", "([Ljava/lang/Object;)Ljava/lang/String;")
+            .method(PUBLIC | STATIC, "valueOf", "(I)Ljava/lang/String;")
+            .method(PUBLIC | STATIC, "valueOf", "(Ljava/lang/Object;)Ljava/lang/String;"),
+        ClassSpec::new(PUBLIC | ABSTRACT, "java/lang/Number")
+            .implements(&["java/io/Serializable"])
+            .method(PUBLIC, "<init>", "()V")
+            .method(PUBLIC | ABSTRACT, "intValue", "()I")
+            .method(PUBLIC, "byteValue", "()B"),
+        wrapper("java/lang/Integer")
+            .field(PUBLIC | STATIC | FINAL, "MAX_VALUE", "I")
+            .constant(Value::Int(i32::MAX))
+            .field(PUBLIC | STATIC | FINAL, "TYPE", "Ljava/lang/Class;")
+            .signed("Ljava/lang/Class<Ljava/lang/Integer;>;")
+            .method(PUBLIC | STATIC, "valueOf", "(I)Ljava/lang/Integer;")
+            .method(PUBLIC | STATIC, "parseInt", "(Ljava/lang/String;)I")
+            .throws(&["java/lang/ArithmeticException"]),
+        wrapper("java/lang/Long")
+            .field(PUBLIC | STATIC | FINAL, "TYPE", "Ljava/lang/Class;")
+            .signed("Ljava/lang/Class<Ljava/lang/Long;>;")
+            .method(PUBLIC | STATIC, "valueOf", "(J)Ljava/lang/Long;"),
+        wrapper("java/lang/Byte"),
+        wrapper("java/lang/Short"),
+        wrapper("java/lang/Character"),
+        wrapper("java/lang/Float"),
+        wrapper("java/lang/Double"),
+        ClassSpec::new(PUBLIC | FINAL, "java/lang/Boolean")
+            .implements(&["java/io/Serializable", "java/lang/Comparable"])
+            .field(PUBLIC | STATIC | FINAL, "TRUE", "Ljava/lang/Boolean;"),
+        ClassSpec::new(PUBLIC | FINAL, "java/lang/Class")
+            .implements(&["java/io/Serializable"])
+            .signed("<T:Ljava/lang/Object;>Ljava/lang/Object;Ljava/io/Serializable;")
+            .method(PUBLIC, "getName", "()Ljava/lang/String;"),
+        ClassSpec::new(PUBLIC | FINAL, "java/lang/Math")
+            .field(PUBLIC | STATIC | FINAL, "PI", "D")
+            .constant(Value::Double(3.5))
+            .method(PRIVATE, "<init>", "()V")
+            .method(PUBLIC | STATIC, "max", "(II)I")
+            .method(PUBLIC | STATIC, "max", "(JJ)J")
+            .method(PUBLIC | STATIC, "max", "(DD)D"),
+        ClassSpec::new(ABSTRACT, "java/lang/AbstractStringBuilder")
+            .implements(&["java/lang/Appendable", "java/lang/CharSequence"])
+            .method(PUBLIC, "length", "()I")
+            .method(PUBLIC, "setLength", "(I)V"),
+        ClassSpec::new(PUBLIC | FINAL, "java/lang/StringBuilder")
+            .extends("java/lang/AbstractStringBuilder")
+            .implements(&["java/io/Serializable", "java/lang/Comparable", "java/lang/CharSequence"])
+            .signed("Ljava/lang/AbstractStringBuilder;Ljava/io/Serializable;Ljava/lang/Comparable<Ljava/lang/StringBuilder;>;Ljava/lang/CharSequence;")
+            .method(PUBLIC, "<init>", "()V")
+            .method(PUBLIC, "<init>", "(Ljava/lang/String;)V")
+            .method(PUBLIC, "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;")
+            .method(PUBLIC, "append", "(I)Ljava/lang/StringBuilder;")
+            .method(PUBLIC, "compareTo", "(Ljava/lang/StringBuilder;)I")
+            .method(PUBLIC | SYNTHETIC, "length", "()I")
+            .method(PUBLIC, "toString", "()Ljava/lang/String;"),
+        class("java/lang/Thread")
+            .implements(&["java/lang/Runnable"])
+            .inner(PUBLIC | STATIC | FINAL, "java/lang/Thread$State", Some("java/lang/Thread"), Some("State"))
+            .field(PUBLIC | STATIC | FINAL, "MIN_PRIORITY", "I")
+            .constant(Value::Int(1))
+            .method(PUBLIC, "<init>", "()V")
+            .method(PUBLIC | STATIC, "currentThread", "()Ljava/lang/Thread;")
+            .method(PUBLIC | STATIC, "sleep", "(J)V")
+            .throws(&["java/lang/InterruptedException"])
+            .method(PUBLIC, "getState", "()Ljava/lang/Thread$State;")
+            .method(PUBLIC, "run", "()V"),
+        ClassSpec::new(PUBLIC | FINAL, "java/lang/Thread$State")
+            .inner(PUBLIC | STATIC | FINAL, "java/lang/Thread$State", Some("java/lang/Thread"), Some("State")),
+        interface("java/lang/StableValue").preview(),
+        interface("hidden/Stream"),
+    ]
+}
