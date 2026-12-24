@@ -13,6 +13,20 @@ impl JavaString {
     pub fn units(&self) -> &[u16] {
         &self.0
     }
+
+    /// The length of the string in the Modified UTF-8 of a class file, in bytes.
+    pub(crate) fn modified_utf8_len(&self) -> usize {
+        self.0.iter().copied().map(modified_utf8_unit_len).sum()
+    }
+}
+
+/// The bytes of one UTF-16 code unit in Modified UTF-8 (JVMS 25 §4.4.7).
+pub(crate) fn modified_utf8_unit_len(unit: u16) -> usize {
+    match unit {
+        1..=0x7f => 1,
+        0 | 0x80..=0x7ff => 2,
+        _ => 3,
+    }
 }
 
 impl From<&str> for JavaString {

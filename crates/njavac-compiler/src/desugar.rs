@@ -3,8 +3,13 @@
 //! This stage applies the rules of the Java language about which methods a class file has
 //! and what they contain: implicit constructors, instance initializers in constructors,
 //! `<clinit>`, and bridge methods. A body is a list of steps over the syntax tree and its
-//! analysis, so that the next stage emits all methods in one way. It knows no instructions,
-//! local slots, or reachability of bytecode, and reports no errors.
+//! analysis, so that the next stage emits all methods in one way. The next stage also asks
+//! this one for the calls that compute a string concatenation when it reaches it. This stage
+//! knows no instructions, local slots, or reachability of bytecode, and reports no errors.
+
+mod concat;
+
+pub(crate) use concat::{ConcatCall, concat_calls};
 
 use crate::ast::{
     Class, ClassMember, ConstructorDecl, ExprId, FieldDecl, InitializerBlock, MethodBody,

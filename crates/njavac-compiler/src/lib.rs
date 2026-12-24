@@ -188,6 +188,7 @@ mod tests {
     mod casts;
     mod class_path;
     mod classes;
+    mod concat;
     mod desugar;
     mod inheritance;
     mod interface_methods;

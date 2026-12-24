@@ -1788,9 +1788,7 @@ public class X {
     }
 
     #[test]
-    fn concat_invokedynamic_bsm_dedup_escaping_spills_erasure_and_chunking() {
-        use std::fmt::Write as _;
-
+    fn concat_descriptors_constant_values_and_shared_bootstrap_methods() {
         use super::instruction::INVOKEDYNAMIC;
         use super::lowering::concat_operand_spec;
         use super::stack::StackValue;
@@ -1827,20 +1825,12 @@ public class X {
         ] {
             assert_eq!(
                 concat_operand_spec(converted),
-                (
-                    "Ljava/lang/String;",
-                    StackValue::Class(ClassType::String),
-                    1,
-                )
+                ("Ljava/lang/String;", StackValue::Class(ClassType::String))
             );
         }
         assert_eq!(
             concat_operand_spec(Type::Null),
-            (
-                "Ljava/lang/Object;",
-                StackValue::Class(ClassType::Object),
-                1,
-            )
+            ("Ljava/lang/Object;", StackValue::Class(ClassType::Object))
         );
 
         let field_cv = |cp: &ClassPlan, name: &str| -> Option<ConstantValueEntry> {
@@ -1961,51 +1951,6 @@ public class X {
             b"(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Object;)Ljava/lang/String;"
         ));
 
-        // Exact 65,535-byte constant + x emits 1 invokedynamic with recipe "\u0002\u0001".
-        let a65535 = "a".repeat(65_535);
-        let exact65k_src = format!(
-            "public class X {{ static final String A = \"{a65535}\"; public static void main(String[] args) {{ String x = \"z\"; String r = A + x; System.out.println(r); }} }}"
-        );
-        let exact65k_plan = plan_class(&exact65k_src);
-        let exact_bsm = exact65k_plan
-            .class_file
-            .attributes
-            .iter()
-            .find_map(|a| match a {
-                Attribute::BootstrapMethods(m) => Some(m.clone()),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(exact_bsm.len(), 1);
-        assert_eq!(
-            exact_bsm[0].arguments[0],
-            BootstrapArg::String(JavaString::from_units(vec![0x0002, 0x0001]))
-        );
-        let exact_indys: Vec<u16> = decode_instructions_with_pc(&main_code(exact65k_plan).code)
-            .unwrap()
-            .into_iter()
-            .filter_map(|(_, insn)| match insn {
-                DecodedInsn::InvokeDynamic(idx) => Some(idx),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(exact_indys.len(), 1);
-
-        // Multi-piece oversized recipe spill: a40k + x + b40k fits in 1 invokedynamic.
-        let a40k = "a".repeat(40_000);
-        let b40k = "b".repeat(40_000);
-        let spill_src = format!(
-            "public class X {{ static final String A = \"{a40k}\"; static final String B = \"{b40k}\"; public static void main(String[] args) {{ String x = \"z\"; String r = A + x + B; System.out.println(r); }} }}"
-        );
-        let spill_code = plan_source(&spill_src);
-        assert_eq!(
-            decode_opcodes(&spill_code.code)
-                .into_iter()
-                .filter(|&(_, op)| op == INVOKEDYNAMIC)
-                .count(),
-            1
-        );
-
         // Three right-associated 65,534-byte constant pieces before x fill the
         // recipe to 65,535 bytes and flush a zero-arg chunk before the third piece.
         let a65534 = "a".repeat(65_534);
@@ -2047,75 +1992,6 @@ public class X {
             indy_desc(&tpool, triple_indys[1]),
             "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"
         );
-
-        // 202 right-associated 40,000-byte constant pieces before x flush a valid zero-arg ()Ljava/lang/String; chunk.
-        let mut nested = String::from("x");
-        for _ in 0..202 {
-            nested = format!("C + ({nested})");
-        }
-        let zero_arg_src = format!(
-            "public class X {{ static final String C = \"{a40k}\"; public static void main(String[] args) {{ String x = \"z\"; String r = {nested}; System.out.println(r); }} }}"
-        );
-        let zero_arg_plan = plan_class(&zero_arg_src);
-        let zero_bsm = zero_arg_plan
-            .class_file
-            .attributes
-            .iter()
-            .find_map(|a| match a {
-                Attribute::BootstrapMethods(m) => Some(m.clone()),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(zero_bsm.len(), 2);
-        assert_eq!(zero_bsm[0].arguments.len(), 201);
-        assert_eq!(zero_bsm[1].arguments.len(), 2);
-        let zero_bytes = zero_arg_plan.into_class().unwrap().bytes;
-        let mut zc = Cursor::new(&zero_bytes);
-        let _ = zc.take(8);
-        let zpool = DecodedPool::parse(&mut zc);
-        assert!(zpool.contains_utf8(b"()Ljava/lang/String;"));
-        assert!(zpool.contains_utf8(b"(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"));
-
-        // Exact chunking boundaries: 200 vs 201 int, 100 vs 101 long, 1 int + 99/100 long, and 201 \u0001 pieces.
-        let count_indys = |body: &str| {
-            decode_opcodes(&plan_main(body).code)
-                .into_iter()
-                .filter(|&(_, op)| op == INVOKEDYNAMIC)
-                .count()
-        };
-        let make_chain = |decl: &str, prefix: &str, var: &str, n: usize| {
-            let mut s = format!("{decl} String r = {prefix}");
-            for _ in 0..n {
-                let _ = write!(s, " + {var}");
-            }
-            s.push(';');
-            s
-        };
-        assert_eq!(count_indys(&make_chain("int a = 1;", "\"\"", "a", 200)), 1);
-        assert_eq!(count_indys(&make_chain("int a = 1;", "\"\"", "a", 201)), 2);
-        assert_eq!(
-            count_indys(&make_chain("long l = 1L;", "\"\"", "l", 100)),
-            1
-        );
-        assert_eq!(
-            count_indys(&make_chain("long l = 1L;", "\"\"", "l", 101)),
-            2
-        );
-        assert_eq!(
-            count_indys(&make_chain("int i = 1; long l = 1L;", "\"\" + i", "l", 99)),
-            1
-        );
-        assert_eq!(
-            count_indys(&make_chain("int i = 1; long l = 1L;", "\"\" + i", "l", 100)),
-            2
-        );
-
-        let mut bsm_cap = String::from("String x = \"a\"; String r = \"\\u0001\"");
-        for _ in 0..200 {
-            bsm_cap.push_str(" + x + \"\\u0001\"");
-        }
-        bsm_cap.push(';');
-        assert_eq!(count_indys(&bsm_cap), 2);
     }
 
     #[test]
