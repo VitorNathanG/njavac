@@ -352,6 +352,22 @@ Evidence: executed comparisons with the reference compiler, and timed release bu
 
 Mitigation: hierarchies in practice are far below 100 classes deep. For the imports, a single-type import of the supertype helps. Remove the order of the errors when generic interfaces are supported. Remove the entry on initialization when the two specifications agree. Remove the first item with `throws` clauses, the second when a program needs that bridge, the `abstract` class that nobody can implement and the three kinds of invalid types with the first real program that needs the check, the abstract method when the check passes class files that are not `abstract`, the two methods with one signature or erasure and the two entries on `default` methods of class files when the check of superclasses from class files includes interfaces, the entries on type arguments, type variables, and type parameters with generic types, the JDK class when classes are compared with their origin, the imports when the specification decides such programs, the cycle when the dependencies of class files include such qualifiers, the time when an undecided clause is not searched again in the same round, the missing class when a bridge uses the descriptor alone, and the last when supertypes are found without comparing all pairs of names.
 
+## Unnamed hanging program and dot files in the harness
+
+Affected scope and observable limit: if `njavac` does not end on a fixture or corpus program, the harness ends after 300 seconds with exit status 124 and names neither the program nor the time limit (Impact 3, Frequency 1). A regular file such as `._A.java` below `fixtures/` or `corpus/` counts as a program, and stops the run if it is not UTF-8 (Impact 2, Frequency 1).
+
+Evidence: static audit of the harness. Frequency 1 over verification runs: only a compiler that hangs, or a file that macOS adds on a foreign file system.
+
+Mitigation: both fail the gate. `FILE=...` narrows the search for the program. Revisit when a program gets a process of its own with a deadline.
+
+## Corpus cases without the name of their catalog entry
+
+Affected scope and observable limit: `SuperOfAbstract`, `OverriddenByAbstract`, `PackageAccessOverride`, `AbstractPackageAccess`, `InaccessibleStatic`, and `SuperclassOrder` below `corpus/divergences` have names that do not occur in [Known `javac` Bugs](JAVAC-BUGS.md), so a reader must search for the bug that a failing case shows (Impact 2, Frequency 2).
+
+Evidence: comparison of the names with the catalog. Frequency 2 over maintenance tasks: only changes of the reference compiler or of these rules.
+
+Mitigation: each program is a few lines long and shows one rule. Remove when the catalog entries use the names of the cases.
+
 ## Deferred test and harness guards (Frequency 0 today)
 
 Affected scope and observable limit: the following targeted test and harness guards are deferred until post-completeness hardening because the current compiler and harness implementations behave correctly today and only a future regression could trigger them:
@@ -368,6 +384,8 @@ Affected scope and observable limit: the following targeted test and harness gua
 - Refusals and constants of library classes in `crates/njavac-compiler/src/tests/library_rules.rs`: `~i` with an `Integer`, `s -= i` with a `StringBuilder` and an `Integer`, several trailing arguments of a variable-arity method, a `protected` superclass method that removes an interface method, a method type parameter that hides one of its class, and `byte` and `short` constants outside the range of their type (Impact 2 to 3, Frequency 0).
 - Damaged class files in `crates/njavac-compiler/src/tests/library_reader.rs`: surplus bytes in an attribute, a `long` in the last constant-pool slot, malformed Modified UTF-8, and a module descriptor with members or another module name (Impact 2 to 4, Frequency 0).
 - The class file path of a class in a package in the performance report, in `crates/njavac-benchmark/src/bin/benchmark/measurement.rs`, which only a full report run reaches (Impact 2, Frequency 0).
+- A program below `corpus/divergences` also passes if the checks of the observer, which are stricter than the JVM in some rules, refuse the classes of the reference compiler. The result line shows the reason (Impact 4, Frequency 0).
+- A reference compilation with a warning before its first error, whose position must be that of the error, in `crates/njavac-benchmark/src/bin/benchmark/verify/class_sets.rs` (Impact 4, Frequency 0).
 - Standard output and exit status of `njavac --help` in `crates/njavac/tests/cli.rs` (Impact 1, Frequency 0).
 
 Evidence: static audit across compiler, fixture, and benchmark test suites. Impact 2 to 7 depending on the future regression class. Frequency 0 (over current verification runs): all corresponding production paths currently pass and match their contracts.

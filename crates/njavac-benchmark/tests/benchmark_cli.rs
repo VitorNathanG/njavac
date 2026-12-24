@@ -266,8 +266,14 @@ impl Replies {
     }
 
     fn refused(self, fixture: &str, diagnostics: &str) -> Self {
+        self.refused_at(fixture, diagnostics, "", 0)
+    }
+
+    fn refused_at(self, fixture: &str, diagnostics: &str, file: &str, line: i32) -> Self {
         let mut reply = 0i32.to_be_bytes().to_vec();
         encode_frame(&mut reply, diagnostics.as_bytes());
+        encode_frame(&mut reply, file.as_bytes());
+        reply.extend(line.to_be_bytes());
         std::fs::write(self.0.join("compile").join(fixture), reply).unwrap();
         self
     }
@@ -726,6 +732,172 @@ fn correctness_reports_the_failure_of_each_fixture_in_order() {
 }
 
 #[test]
+fn the_corpus_reports_each_unexpected_result_of_a_compiler() {
+    let directory = test_directory("corpus");
+    let observer = directory.join("Observe.java");
+    std::fs::write(&observer, "// placeholder observer\n").unwrap();
+    let marked = "x // error: NJS0001\n";
+    // Each program below `refused` with the commands of its compilation, and its result.
+    let error = |line: u32| format!("echo \"njavac: $3:{line}:1: error[NJS0001]: scripted\" >&2");
+    let refused = [
+        ("Right", format!("{}; exit 1", error(1)), "PASS"),
+        (
+            "OtherLine",
+            format!("{}; exit 1", error(2)),
+            "at corpus/refused/OtherLine.java:2 instead of",
+        ),
+        (
+            "Panic",
+            format!("{}; exit 101", error(1)),
+            "njavac ended with exit status: 101",
+        ),
+        (
+            "Signal",
+            "kill -9 $$".to_owned(),
+            "njavac ended with signal: 9",
+        ),
+        (
+            "Twice",
+            format!("{0}; {0}; exit 1", error(1)),
+            "njavac gave no single diagnostic",
+        ),
+        (
+            "Silent",
+            "exit 1".to_owned(),
+            "njavac gave no single diagnostic",
+        ),
+        (
+            "Leftover",
+            format!("{}; touch \"$2/A.class\"; exit 1", error(1)),
+            "njavac left output",
+        ),
+        (
+            "Accepted",
+            "printf main > \"$2/Accepted.class\"".to_owned(),
+            "njavac accepts the program",
+        ),
+        (
+            "ReferenceCrash",
+            format!("{}; exit 1", error(1)),
+            "without a first error at",
+        ),
+        (
+            "ReferenceLine",
+            format!("{}; exit 1", error(1)),
+            "without a first error at",
+        ),
+        (
+            "ReferenceAccepts",
+            format!("{}; exit 1", error(1)),
+            "the reference compiler accepts the program",
+        ),
+    ];
+    let mut replies = Replies::new(&directory, "corpus")
+        .compiled("default", &[("Any", b"class")])
+        .refused("ReferenceCrash", "stack trace");
+    for (name, ..) in &refused {
+        write_tree(
+            &directory,
+            &[(&format!("corpus/refused/{name}.java"), marked)],
+        );
+        let line = match *name {
+            "ReferenceCrash" | "ReferenceAccepts" => continue,
+            "ReferenceLine" => 2,
+            _ => 1,
+        };
+        let file = format!("corpus/refused/{name}.java");
+        replies = replies.refused_at(name, "reason", &file, line);
+    }
+    // `encode_observation` has no output, so these programs state none.
+    let threw = encode_observation(1, "java.lang.Error");
+    std::fs::write(
+        directory.join("corpus-replies/candidate/Fixed"),
+        encode_observation(0, ""),
+    )
+    .unwrap();
+    std::fs::write(directory.join("corpus-replies/candidate/Broken"), &threw).unwrap();
+    let replies = replies.refused_at("Differs", "reason", "corpus/divergences/Differs.java", 1);
+    write_tree(
+        &directory,
+        &[
+            ("corpus/unsupported/Valid.java", marked),
+            ("corpus/divergences/Differs.java", "x // javac: error\n"),
+            ("corpus/divergences/Differs.out", ""),
+            ("corpus/divergences/Fixed.java", ""),
+            ("corpus/divergences/Fixed.out", ""),
+            ("corpus/divergences/Broken.java", ""),
+            ("corpus/divergences/Broken.out", ""),
+            ("corpus/divergences/Random.java", ""),
+            ("corpus/divergences/Random.out", ""),
+        ],
+    );
+    let mut arms = String::new();
+    for (name, commands, _) in &refused {
+        writeln!(arms, "{name}) {commands};;").unwrap();
+    }
+    let njavac = script(
+        &directory,
+        "njavac",
+        &format!(
+            "name=$(basename \"$3\" .java)\ncase $name in\n{arms}Valid) {}; exit 1;;\nRandom) printf \"$2\" > \"$2/Random.class\";;\n*) printf main > \"$2/$name.class\";;\nesac",
+            error(1)
+        ),
+    );
+    let java = replies.java(&directory, "java", &source_worker(&observer), None);
+    let run = |arguments: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_benchmark"))
+            .current_dir(&directory)
+            .arg("--corpus")
+            .args(arguments)
+            .args(["--javac", "/usr/bin/true"])
+            .arg("--njavac")
+            .arg(&njavac)
+            .arg("--java")
+            .arg(&java)
+            .arg("--observer")
+            .arg(&observer)
+            .output()
+            .unwrap()
+    };
+    let output = run(&[]);
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let divergences = [
+        ("divergences/Broken", "java.lang.Error"),
+        ("divergences/Differs", "PASS"),
+        (
+            "divergences/Fixed",
+            "the reference compiler gives the stated output, too",
+        ),
+        ("divergences/Random", "non-deterministic njavac output"),
+        ("unsupported/Valid", "PASS"),
+    ];
+    let expected = refused
+        .iter()
+        .map(|(name, _, result)| (format!("refused/{name}"), *result))
+        .chain(divergences.map(|(name, result)| (name.to_owned(), result)));
+    for (name, result) in expected {
+        let place = format!("  corpus/{name}.java  (");
+        let line = stdout.lines().find(|line| line.contains(&place));
+        let line = line.unwrap_or_else(|| panic!("no result of {name}: {stdout}"));
+        assert!(line.contains(result), "{line}");
+        assert_eq!(line.starts_with("  PASS"), result == "PASS", "{line}");
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("13/16 programs failed. First failure: corpus/divergences/Broken.java: "),
+        "{stderr}"
+    );
+
+    assert!(run(&["corpus/refused/Right.java"]).status.success());
+    assert!(run(&["./corpus/unsupported/"]).status.success());
+    let missing = run(&["corpus/refused/Missing.java"]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("no case of the corpus"));
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn resource_child_and_allocation_helper_protocols_work_end_to_end() {
     if cfg!(all(
         target_os = "linux",
@@ -967,6 +1139,7 @@ fn verify_modes_enforce_cwd_independence_lazy_spawn_and_verify_all_aggregation()
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stdout.contains("FAIL  correctness"), "{stdout}");
+    assert!(stdout.contains("FAIL  corpus"), "{stdout}");
     assert!(stdout.contains("FAIL  verify-observer"), "{stdout}");
     assert!(stdout.contains("FAIL  verify-boundaries"), "{stdout}");
     assert!(stdout.contains("PASS  verify-instrumentation"), "{stdout}");

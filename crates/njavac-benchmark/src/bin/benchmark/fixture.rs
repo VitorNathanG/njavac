@@ -8,7 +8,7 @@ use njavac::SourceUnit;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Fixture {
     pub path: PathBuf,
-    /// The class that declares `main`, in the unnamed package.
+    /// The simple name of the main source file, and of the class that is run.
     pub name: String,
     /// The source files in the order of their paths.
     pub files: Vec<PathBuf>,

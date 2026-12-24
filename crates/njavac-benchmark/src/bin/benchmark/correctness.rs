@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use njavac::Library;
 use njavac_observe::{
-    ClassSet, Observation, ObservationPair, ObserveWorker, OutputEvidence, Termination,
+    ClassSet, Observation, ObservationPair, ObserveWorker, OutputEvidence, Refusal, Termination,
 };
 
 use super::fixture::Fixture;
@@ -178,13 +178,12 @@ impl<'a> LazyObserver<'a> {
         Ok(self.worker.as_mut().expect("observer initialized"))
     }
 
-    /// Compile `sources` together with the reference compiler. The inner error holds the
-    /// diagnostics of a refused compilation.
+    /// Compile `sources` together with the reference compiler.
     pub(super) fn compile(
         &mut self,
         name: &str,
         sources: &[&Path],
-    ) -> Result<Result<ClassSet, String>, String> {
+    ) -> Result<Result<ClassSet, Refusal>, String> {
         self.worker_mut(name)?
             .compile(sources)
             .map_err(|error| format!("reference compiler failed for {name}: {error}"))
@@ -367,10 +366,10 @@ fn check_fixture(
     let sources: Vec<&Path> = fixture.files.iter().map(PathBuf::as_path).collect();
     let reference = match observer.compile(base, &sources)? {
         Ok(reference) => reference,
-        Err(diagnostics) => {
+        Err(refusal) => {
             return Ok(Err(format!(
                 "reference compilation refused: {}",
-                diagnostics.trim()
+                refusal.diagnostics.trim()
             )));
         }
     };
@@ -386,7 +385,7 @@ fn check_fixture(
 
 /// Compile a fixture twice, in separate processes and directories, the second time
 /// with its files in reverse order, and require equal classes.
-fn compile_candidate(
+pub(super) fn compile_candidate(
     njavac: &str,
     temp_root: &Path,
     fixture: &Fixture,

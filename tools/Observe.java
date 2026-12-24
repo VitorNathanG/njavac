@@ -6,7 +6,9 @@
 // reference set, and the candidate set, and returns two observations (reference then
 // candidate). Opcode 1 (OBSERVE_CANDIDATE) sends the entry name and the candidate set,
 // and returns one observation. Opcode 2 (COMPILE) sends an int count and framed source
-// paths, and returns int 1 and a class set, or int 0 and framed UTF-8 diagnostics.
+// paths, and returns int 1 and a class set, or int 0, framed UTF-8 diagnostics,
+// and the framed file name and int line of the first error. A first error without a
+// position, and a crash of the compiler, have an empty name and line 0.
 //
 // The candidate must have the classes of the reference, with the same access flags,
 // supertypes, fields, and methods; a static initializer is exempt because reflection
@@ -66,6 +68,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Function;
 import java.util.stream.Collectors;
+import javax.tools.Diagnostic;
+import javax.tools.DiagnosticCollector;
 import javax.tools.FileObject;
 import javax.tools.ForwardingJavaFileManager;
 import javax.tools.JavaCompiler;
@@ -935,11 +939,31 @@ public final class Observe {
     }
 
     private static void compileReference(String[] sources, DataOutputStream out) throws IOException {
-        StringWriter diagnostics = new StringWriter();
-        TreeMap<String, ByteArrayOutputStream> classes = compile(sources, diagnostics);
+        StringWriter text = new StringWriter();
+        DiagnosticCollector<JavaFileObject> diagnostics = new DiagnosticCollector<>();
+        TreeMap<String, ByteArrayOutputStream> classes = compile(sources, text, diagnostics);
         if (classes == null) {
+            String file = "";
+            int line = 0;
+            boolean crashed = !text.toString().isEmpty();
+            boolean foundError = false;
+            for (var diagnostic : diagnostics.getDiagnostics()) {
+                text.append(diagnostic.toString()).append('\n');
+                if (foundError || diagnostic.getKind() != Diagnostic.Kind.ERROR) {
+                    continue;
+                }
+                foundError = true;
+                if (!crashed
+                        && diagnostic.getSource() != null
+                        && diagnostic.getLineNumber() != Diagnostic.NOPOS) {
+                    file = diagnostic.getSource().getName();
+                    line = Math.toIntExact(diagnostic.getLineNumber());
+                }
+            }
             out.writeInt(0);
-            writeFrame(out, diagnostics.toString().getBytes(StandardCharsets.UTF_8));
+            writeFrame(out, text.toString().getBytes(StandardCharsets.UTF_8));
+            writeFrame(out, file.getBytes(StandardCharsets.UTF_8));
+            out.writeInt(line);
             return;
         }
         out.writeInt(1);
@@ -950,16 +974,19 @@ public final class Observe {
         }
     }
 
-    /** Returns null, with the reason in {@code diagnostics}, if the compilation fails. */
+    /** Returns null if the compilation fails, with the reason in {@code diagnostics} or, for a
+     *  crash of the compiler, in {@code text}. */
     private static TreeMap<String, ByteArrayOutputStream> compile(
-            String[] sources, StringWriter diagnostics) {
+            String[] sources,
+            StringWriter text,
+            DiagnosticCollector<JavaFileObject> diagnostics) {
         JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
         try (MemoryFileManager files =
                 new MemoryFileManager(compiler.getStandardFileManager(null, null, null))) {
             boolean compiled = compiler.getTask(
-                            diagnostics,
+                            text,
                             files,
-                            null,
+                            diagnostics,
                             List.of("-proc:none"),
                             null,
                             files.sources(sources))
@@ -968,7 +995,7 @@ public final class Observe {
                 return files.classes;
             }
         } catch (Throwable t) {
-            diagnostics.append(throwableDetail(t));
+            text.append(throwableDetail(t));
         }
         return null;
     }

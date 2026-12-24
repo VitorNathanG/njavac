@@ -1,5 +1,6 @@
 //! Docker-backed correctness, performance, phase, and allocation benchmark.
 
+mod corpus;
 mod correctness;
 mod fixture;
 mod measurement;
@@ -23,6 +24,7 @@ use njavac::Library;
 enum Mode {
     PerformanceReport,
     Correctness,
+    Corpus,
     VerifyAll,
     VerifyInstrumentation,
     VerifyObserver,
@@ -118,6 +120,7 @@ impl Config {
                     config.json_path = Some(PathBuf::from(next_value(&mut args, &argument)?));
                 }
                 "--no-performance" => select_mode(&mut explicit_mode, Mode::Correctness)?,
+                "--corpus" => select_mode(&mut explicit_mode, Mode::Corpus)?,
                 "--verify-all" => select_mode(&mut explicit_mode, Mode::VerifyAll)?,
                 "--verify-instrumentation" => {
                     select_mode(&mut explicit_mode, Mode::VerifyInstrumentation)?;
@@ -141,9 +144,9 @@ impl Config {
             None if config.single.is_some() => Mode::Correctness,
             None => Mode::PerformanceReport,
         };
-        if config.single.is_some() && config.mode != Mode::Correctness {
+        if config.single.is_some() && !matches!(config.mode, Mode::Correctness | Mode::Corpus) {
             return Err(AppError::Usage(
-                "a positional fixture is accepted only in correctness mode".to_string(),
+                "a positional path is accepted only in correctness and corpus mode".to_string(),
             ));
         }
         if config.json_path.is_some() && config.mode != Mode::PerformanceReport {
@@ -167,7 +170,7 @@ impl Config {
                 self.javac = resource::resolve_executable(&self.javac)?;
                 self.alloc_helper = resource::resolve_executable(&self.alloc_helper)?;
             }
-            Mode::Correctness => {
+            Mode::Correctness | Mode::Corpus => {
                 self.njavac = resource::resolve_executable(&self.njavac)?;
                 self.javac = resource::resolve_executable(&self.javac)?;
                 self.resolve_observer_tools()?;
@@ -203,7 +206,7 @@ impl Config {
 fn select_mode(slot: &mut Option<Mode>, mode: Mode) -> Result<(), AppError> {
     if slot.is_some_and(|existing| existing != mode) {
         return Err(AppError::Usage(
-            "--no-performance, --verify-all, --verify-instrumentation, --verify-observer, and --verify-boundaries are mutually exclusive"
+            "--no-performance, --corpus, --verify-all, --verify-instrumentation, --verify-observer, and --verify-boundaries are mutually exclusive"
                 .to_string(),
         ));
     }
@@ -312,6 +315,11 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<(), AppError> {
         }
         Mode::VerifyBoundaries => {
             verify::verify_boundaries(&config, true, 4).map_err(AppError::Runtime)?;
+            return Ok(());
+        }
+        Mode::Corpus => {
+            corpus::verify_corpus(&config, config.single.as_deref(), true, 4)
+                .map_err(AppError::Runtime)?;
             return Ok(());
         }
         Mode::PerformanceReport
@@ -444,18 +452,20 @@ fn run_verify_all(config: &Config, fixtures: &[Fixture]) -> Result<(), String> {
     let cpus = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1);
-    let run_corr = |workers| correctness(config, fixtures, false, workers);
+    // The corpus follows with the same workers, so that no more observers run at a time.
+    let run_corr = |workers| {
+        [
+            correctness(config, fixtures, false, workers),
+            corpus::verify_corpus(config, None, false, workers),
+        ]
+    };
     let run_obs = |workers| verify::verify_observer(config, false, workers);
     let run_bnd = |workers| verify::verify_boundaries(config, false, workers);
     let run_inst = || verify_instrumentation(config, fixtures, false);
 
-    let results = match verify_all_schedule(cpus) {
-        VerifyAllSchedule::Sequential => [
-            ("correctness", run_corr(1)),
-            ("verify-observer", run_obs(1)),
-            ("verify-boundaries", run_bnd(1)),
-            ("verify-instrumentation", run_inst()),
-        ],
+    let ([correct, corpus], observer, boundaries, instrumentation) = match verify_all_schedule(cpus)
+    {
+        VerifyAllSchedule::Sequential => (run_corr(1), run_obs(1), run_bnd(1), run_inst()),
         VerifyAllSchedule::TwoWave {
             correctness: corr_workers,
             boundaries: bnd_workers,
@@ -474,12 +484,7 @@ fn run_verify_all(config: &Config, fixtures: &[Fixture]) -> Result<(), String> {
                 )
             });
             let obs_res = run_obs(obs_workers);
-            [
-                ("correctness", corr_res),
-                ("verify-observer", obs_res),
-                ("verify-boundaries", bnd_res),
-                ("verify-instrumentation", inst_res),
-            ]
+            (corr_res, obs_res, bnd_res, inst_res)
         }
         VerifyAllSchedule::Concurrent {
             correctness: corr_workers,
@@ -490,31 +495,25 @@ fn run_verify_all(config: &Config, fixtures: &[Fixture]) -> Result<(), String> {
             let obs = scope.spawn(|| run_obs(obs_workers));
             let bnd = scope.spawn(|| run_bnd(bnd_workers));
             let inst = scope.spawn(run_inst);
-            [
-                (
-                    "correctness",
-                    corr.join()
-                        .expect("correctness verification thread panicked"),
-                ),
-                (
-                    "verify-observer",
-                    obs.join().expect("observer verification thread panicked"),
-                ),
-                (
-                    "verify-boundaries",
-                    bnd.join().expect("boundary verification thread panicked"),
-                ),
-                (
-                    "verify-instrumentation",
-                    inst.join()
-                        .expect("instrumentation verification thread panicked"),
-                ),
-            ]
+            (
+                corr.join()
+                    .expect("correctness verification thread panicked"),
+                obs.join().expect("observer verification thread panicked"),
+                bnd.join().expect("boundary verification thread panicked"),
+                inst.join()
+                    .expect("instrumentation verification thread panicked"),
+            )
         }),
     };
 
     let mut failed = Vec::new();
-    for (name, result) in results {
+    for (name, result) in [
+        ("correctness", correct),
+        ("corpus", corpus),
+        ("verify-observer", observer),
+        ("verify-boundaries", boundaries),
+        ("verify-instrumentation", instrumentation),
+    ] {
         match result {
             Ok(summary) => println!("  PASS  {name}  ({summary})"),
             Err(error) => {
@@ -534,10 +533,10 @@ fn print_help() {
     println!(
         "benchmark - controlled performance report and internal verification harness\n\n\
          USAGE:\n  benchmark [OPTIONS] [FIXTURE]\n\n\
-         MODES:\n  (default)                 controlled performance/resource report; no correctness gate\n  FIXTURE                   focused behavioral correctness only; no report\n  --no-performance          complete live behavioral correctness only; no report\n  --verify-all              run correctness, observer, boundaries, and instrumentation in parallel\n  --verify-instrumentation  deterministic observer/helper equivalence check\n  --verify-observer         persistent JVM observer self-verification\n  --verify-boundaries       generated boundary-program verification (javac-matched and candidate-only)\n\n\
+         MODES:\n  (default)                 controlled performance/resource report; no correctness gate\n  FIXTURE                   focused behavioral correctness only; no report\n  --no-performance          complete live behavioral correctness only; no report\n  --corpus [PATH]           programs that the compilers refuse or treat differently, from the directory corpus\n  --verify-all              run correctness, corpus, observer, boundaries, and instrumentation in parallel\n  --verify-instrumentation  deterministic observer/helper equivalence check\n  --verify-observer         persistent JVM observer self-verification\n  --verify-boundaries       generated boundary-program verification (javac-matched and candidate-only)\n\n\
          PERFORMANCE CONTROLS (complete report mode only):\n  --samples N             measured samples (default: 5; positive)\n  --warmup N              untimed warm-ups (default: 2; may be zero)\n  --rounds N              hot and phase corpus rounds/sample (default: 100; positive)\n  --allocation-rounds N   allocation corpus rounds (default: 1; positive)\n  --json PATH             atomically publish a no-clobber JSON report\n\n\
          PATHS:\n  --fixtures DIR          fixture root (default: fixtures)\n  --out-dir DIR           parent of the temporary class output of the performance report (default: /tmp/njavac-benchmark)\n  --javac PATH            reference compiler of the performance report, also compared with --java by --verify-observer\n  --java PATH             reference JVM and compiler for correctness and verification (default: JAVA, or the java beside --javac)\n  --observer PATH         behavior observer source or compiled class directory (default: NJAVAC_OBSERVER or tools/Observe.java)\n  --njavac PATH           candidate compiler\n  --alloc-helper PATH     allocation helper\n\n\
-         INTERACTIONS AND STATUS:\n  --no-performance, --verify-all, --verify-instrumentation, --verify-observer, and --verify-boundaries are mutually exclusive.\n  FIXTURE is a .java file, or a directory that contains a .java file with its own name and compiles as one program. It selects one fixture for live behavioral correctness (with or without --no-performance) and cannot be combined with any --verify-* mode.\n  --json and explicit performance controls require performance-report mode.\n  Usage errors exit 2; correctness, verification, measurement, and publication failures exit 1."
+         INTERACTIONS AND STATUS:\n  --no-performance, --corpus, --verify-all, --verify-instrumentation, --verify-observer, and --verify-boundaries are mutually exclusive.\n  FIXTURE is a .java file, or a directory that contains a .java file with its own name and compiles as one program. It selects one fixture for live behavioral correctness (with or without --no-performance) and cannot be combined with any --verify-* mode.\n  --json and explicit performance controls require performance-report mode.\n  Usage errors exit 2; correctness, verification, measurement, and publication failures exit 1."
     );
 }
 
@@ -570,6 +569,8 @@ mod tests {
             vec!["--verify-all", "--verify-observer"],
             vec!["--verify-all", "--verify-boundaries"],
             vec!["--verify-all", "A.java"],
+            vec!["--corpus", "--no-performance"],
+            vec!["--corpus", "--json", "x.json"],
             vec!["--verify-all", "--json", "x.json"],
             vec!["--verify-all", "--samples", "1"],
             vec!["--no-performance", "--verify-instrumentation"],
@@ -610,6 +611,10 @@ mod tests {
         assert!(matches!(
             parse(&["--verify-boundaries", "--njavac", "/x", "--alloc-helper", "/y"]),
             Ok(ParseOutcome::Run(cfg)) if cfg.mode == Mode::VerifyBoundaries
+        ));
+        assert!(matches!(
+            parse(&["--corpus", "corpus/refused"]),
+            Ok(ParseOutcome::Run(cfg)) if cfg.mode == Mode::Corpus && cfg.single.is_some()
         ));
         assert!(matches!(parse(&["--help"]), Ok(ParseOutcome::Help)));
     }

@@ -25,7 +25,7 @@ fn compile_reference(
     let file = write_source(directory, name, source)?;
     observer
         .compile(name, &[&file])?
-        .map_err(|diagnostics| format!("{name}: reference compilation refused: {diagnostics}"))
+        .map_err(|refusal| format!("{name}: reference compilation refused: {refusal}"))
 }
 
 fn write_source(directory: &Path, name: &str, source: &str) -> Result<PathBuf, String> {

@@ -3,6 +3,7 @@
 # Rust 1.95.0 and GraalVM CE 25.0.2 container toolchains.
 #
 #   make test [FILE=fixtures/x/F.java or a directory] [TEST=pat]  # full compiler validation (or focused fixture/test)
+#   make corpus [FILE=corpus/x]                    # programs that the compilers refuse or treat differently
 #   make fmt                                       # format all Rust with the pinned toolchain
 #   make ci                                        # hermetic release CI build and full verification
 #   make probe       FILE=Probe.java               # disassemble a source, or a directory of sources, with reference javac via javap
@@ -36,12 +37,14 @@ BENCH_POWER_MODE ?= unknown
 HOST_UID  := $(shell id -u)
 HOST_GID  := $(shell id -g)
 FILE      ?=
+# A compiler that hangs must fail the gate.
+HARNESS_SECONDS = 300
 TEST      ?=
 
 EFFECTIVE_GOALS := $(if $(MAKECMDGOALS),$(MAKECMDGOALS),help)
 
 ifneq ($(strip $(FILE)),)
-$(foreach t,$(filter-out test probe inspect,$(EFFECTIVE_GOALS)),$(error $(t) does not accept FILE; use make test FILE=$(FILE)))
+$(foreach t,$(filter-out test corpus probe inspect,$(EFFECTIVE_GOALS)),$(error $(t) does not accept FILE; use make test FILE=$(FILE)))
 ifneq ($(filter -%,$(FILE)),)
 $(error FILE must be a file or directory path, not an option: $(FILE))
 endif
@@ -76,7 +79,30 @@ COMPILE_OBSERVE_SH = obs_ver="$$("$$JAVA_HOME/bin/javac" -fullversion 2>&1)"; \
 	fi; \
 	printf "%s" "$$obs_dir" > "$$logs/obs_dir"
 
-.PHONY: help dev-image image test fmt ci probe inspect benchmark benchmark-help clean-cache
+# Build the harness and run it in the mode $(1), for FILE if there is one.
+define RUN_HARNESS
+	@$(DEV_RUN_RO) sh -eu -c ' \
+	  logs=$$(mktemp -d); trap "rm -rf \"$$logs\"" EXIT; \
+	  ($(COMPILE_OBSERVE_SH)) >"$$logs/observe.log" 2>&1 & p_obs=$$!; \
+	  (exec 9>/target/.dev.lock && flock 9 \
+	    && cargo build --locked --bin njavac --bin benchmark --target-dir /target/dev \
+	    && mkdir -p "$$logs/bin" \
+	    && cp /target/dev/debug/njavac /target/dev/debug/benchmark "$$logs/bin/") >"$$logs/build.log" 2>&1 & p_build=$$!; \
+	  fail=0; \
+	  for pair in "observe:$$p_obs" "build:$$p_build"; do \
+	    name="$${pair%%:*}"; pid="$${pair##*:}"; \
+	    if ! wait "$$pid"; then echo "=== FAIL $$name ===" >&2; cat "$$logs/$$name.log" >&2; fail=1; fi; \
+	  done; \
+	  [ "$$fail" -eq 0 ] || exit 1; \
+	  obs_dir=$$(cat "$$logs/obs_dir"); \
+	  timeout $(HARNESS_SECONDS) "$$logs/bin/benchmark" \
+	    --njavac "$$logs/bin/njavac" \
+	    --observer "$$obs_dir" \
+	    "$$1" $${2:+"$$2"} \
+	' _ $(1) '$(subst ','\'',$(FILE))'
+endef
+
+.PHONY: help dev-image image test corpus fmt ci probe inspect benchmark benchmark-help clean-cache
 
 help:  ## show this help
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | sed -E 's/:.*## /\t/' | sort
@@ -92,25 +118,7 @@ image:
 
 test: dev-image  ## run full compiler validation in Docker (supports FILE= or TEST= for focused runs)
 ifneq ($(strip $(FILE)),)
-	@$(DEV_RUN_RO) sh -eu -c ' \
-	  logs=$$(mktemp -d); trap "rm -rf \"$$logs\"" EXIT; \
-	  ($(COMPILE_OBSERVE_SH)) >"$$logs/observe.log" 2>&1 & p_obs=$$!; \
-	  (exec 9>/target/.dev.lock && flock 9 \
-	    && cargo build --locked --bin njavac --bin benchmark --target-dir /target/dev \
-	    && mkdir -p "$$logs/bin" \
-	    && cp /target/dev/debug/njavac /target/dev/debug/benchmark "$$logs/bin/") >"$$logs/build.log" 2>&1 & p_build=$$!; \
-	  fail=0; \
-	  for pair in "observe:$$p_obs" "build:$$p_build"; do \
-	    name="$${pair%%:*}"; pid="$${pair##*:}"; \
-	    if ! wait "$$pid"; then echo "=== FAIL $$name ===" >&2; cat "$$logs/$$name.log" >&2; fail=1; fi; \
-	  done; \
-	  [ "$$fail" -eq 0 ] || exit 1; \
-	  obs_dir=$$(cat "$$logs/obs_dir"); \
-	  "$$logs/bin/benchmark" \
-	    --njavac "$$logs/bin/njavac" \
-	    --observer "$$obs_dir" \
-	    --no-performance "$$1" \
-	' _ '$(subst ','\'',$(FILE))'
+	$(call RUN_HARNESS,--no-performance)
 else ifneq ($(strip $(TEST)),)
 	@$(DEV_RUN_RO) sh -eu -c ' \
 	  exec 9>/target/.dev.lock; flock 9; \
@@ -136,7 +144,7 @@ else
 	  obs_dir=$$(cat "$$logs/obs_dir"); \
 	  (exec 9>/target/.dev.lock && flock 9 \
 	    && env -u JAVA_HOME cargo test --locked --workspace --lib --bins --tests --target-dir /target/dev) >"$$logs/test.log" 2>&1 & p_test=$$!; \
-	  ("$$logs/bin/benchmark" \
+	  (timeout $(HARNESS_SECONDS) "$$logs/bin/benchmark" \
 	    --njavac "$$logs/bin/njavac" \
 	    --alloc-helper "$$logs/bin/benchmark_alloc" \
 	    --observer "$$obs_dir" \
@@ -149,6 +157,9 @@ else
 	  cat "$$logs/verify.log" \
 	'
 endif
+
+corpus: dev-image  ## run the programs that the compilers refuse or treat differently (supports FILE=)
+	$(call RUN_HARNESS,--corpus)
 
 fmt: dev-image  ## format all Rust with the pinned Docker toolchain
 	docker run --rm \

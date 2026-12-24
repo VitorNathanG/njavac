@@ -453,25 +453,34 @@ fn verify_reference_compilation(
     directory: &Path,
     program: &ClassSet,
 ) -> Result<(), String> {
-    for (source, expected) in [
-        ("class SetLeak { SetBase b; }", "cannot find symbol"),
-        ("class SetLeak { Observe o; }", "cannot find symbol"),
+    for (source, expected, line) in [
+        ("class SetLeak { SetBase b; }", "cannot find symbol", 1),
+        ("class SetLeak { Observe o; }", "cannot find symbol", 1),
         (
-            "class SetLeak {} class SetBad { int x = \"\"; }",
+            "class SetLeak {}\nclass SetBad {\nint x = \"\";\nint y = \"\"; }",
             "incompatible types",
+            3,
         ),
     ] {
         let file = write_source(directory, "SetLeak", source)?;
         let result = observer.compile("SetLeak", &[&file])?;
         require(
-            matches!(&result, Err(diagnostics) if diagnostics.contains(expected)),
+            matches!(&result, Err(refusal) if refusal.diagnostics.contains(expected)
+                && refusal.position.as_ref().is_some_and(|it| it.file == file && it.line == line)),
             || format!("{source:?} was not refused with {expected:?}: {result:?}"),
         )?;
     }
     let result = observer.compile("SetNoSuffix", &[&directory.join("SetNoSuffix")])?;
     require(
-        matches!(&result, Err(diagnostics) if diagnostics.contains("IllegalArgumentException")),
+        matches!(&result, Err(refusal) if refusal.position.is_none()
+            && refusal.diagnostics.contains("IllegalArgumentException")),
         || format!("exception of the reference compiler was not reported: {result:?}"),
+    )?;
+    let result = observer.compile("SetMissing", &[&directory.join("SetMissing.java")])?;
+    require(
+        matches!(&result, Err(refusal) if refusal.position.is_none()
+            && refusal.diagnostics.contains("SetMissing.java")),
+        || format!("missing source file was not refused without a position: {result:?}"),
     )?;
     let repeated = compile_reference(observer, directory, ENTRY, PROGRAM)?;
     require(repeated == *program, || {

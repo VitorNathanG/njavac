@@ -97,6 +97,7 @@ WORKDIR /work
 # Marks this as the controlled harness so `benchmark` will produce timings.
 ENV NJAVAC_IN_CONTAINER=1
 COPY fixtures ./fixtures
+COPY corpus ./corpus
 COPY --from=observe-classes /opt/njavac/tools /opt/njavac/tools
 ENV NJAVAC_OBSERVER=/opt/njavac/tools
 COPY --from=rust-build /out/njavac    /usr/local/bin/njavac
@@ -110,3 +111,5 @@ COPY --from=rust-format-check /fmt.ok /tmp/fmt.ok
 COPY --from=rust-clippy /clippy.ok /tmp/clippy.ok
 COPY --from=test /test.ok /tmp/test.ok
 RUN rm -f /tmp/fmt.ok /tmp/clippy.ok /tmp/test.ok
+# A compiler that hangs must fail the gate.
+ENTRYPOINT ["timeout", "300", "benchmark", "--njavac", "/usr/local/bin/njavac", "--alloc-helper", "/usr/local/bin/benchmark_alloc"]

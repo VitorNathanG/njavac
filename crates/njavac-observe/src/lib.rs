@@ -12,6 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::fmt;
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -62,6 +63,27 @@ impl<N: Into<String>, B: Into<Vec<u8>>> FromIterator<(N, B)> for ClassSet {
                 .collect(),
         )
     }
+}
+
+/// A failed compilation of the reference compiler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub diagnostics: String,
+    /// The place of the first error. A crash of the compiler has none.
+    pub position: Option<SourcePosition>,
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.diagnostics)
+    }
+}
+
+/// A line of a source file, counted from one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourcePosition {
+    pub file: PathBuf,
+    pub line: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,9 +185,8 @@ impl ObserveWorker {
         })
     }
 
-    /// Compile `sources` together with the reference compiler. The inner error
-    /// holds the diagnostics of a refused compilation.
-    pub fn compile(&mut self, sources: &[&Path]) -> std::io::Result<Result<ClassSet, String>> {
+    /// Compile `sources` together with the reference compiler.
+    pub fn compile(&mut self, sources: &[&Path]) -> std::io::Result<Result<ClassSet, Refusal>> {
         let sources: Option<Vec<&str>> = sources.iter().map(|source| source.to_str()).collect();
         let sources = sources.ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "non-utf8 source path")
@@ -411,15 +432,25 @@ fn read_class_set(r: &mut impl Read) -> std::io::Result<ClassSet> {
     Ok(ClassSet(classes))
 }
 
-fn read_compilation(r: &mut impl Read) -> std::io::Result<Result<ClassSet, String>> {
+fn read_compilation(r: &mut impl Read) -> std::io::Result<Result<ClassSet, Refusal>> {
     let invalid = |message| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
     match read_i32(r)? {
         1 => Ok(Ok(read_class_set(r)?)),
-        0 => match String::from_utf8(read_frame(r)?) {
-            Ok(diagnostics) if diagnostics.is_empty() => Ok(Err("no diagnostics".to_string())),
-            Ok(diagnostics) => Ok(Err(diagnostics)),
-            Err(_) => Err(invalid("non-utf8 diagnostics")),
-        },
+        0 => {
+            let mut text =
+                || String::from_utf8(read_frame(r)?).map_err(|_| invalid("non-utf8 diagnostics"));
+            let mut diagnostics = text()?;
+            let file = PathBuf::from(text()?);
+            if diagnostics.is_empty() {
+                diagnostics.push_str("no diagnostics");
+            }
+            let line = usize::try_from(read_i32(r)?).map_err(|_| invalid("negative line"))?;
+            let position = (line != 0).then_some(SourcePosition { file, line });
+            Ok(Err(Refusal {
+                diagnostics,
+                position,
+            }))
+        }
         _ => Err(invalid("unknown compilation status")),
     }
 }
@@ -638,17 +669,32 @@ mod tests {
         let reply = |status: i32, body: &[u8]| [&status.to_be_bytes(), body].concat();
         let read = |bytes: Vec<u8>| read_compilation(&mut bytes.as_slice());
         assert_eq!(read(reply(1, &set)).unwrap(), Ok(classes));
-        let mut diagnostics = Vec::new();
-        frame(b"error", &mut diagnostics);
+        let refusal = |diagnostics: &str, file: &str, line: i32| {
+            let mut body = Vec::new();
+            frame(diagnostics.as_bytes(), &mut body);
+            frame(file.as_bytes(), &mut body);
+            body.extend(line.to_be_bytes());
+            read(reply(0, &body)).map(Result::unwrap_err)
+        };
         assert_eq!(
-            read(reply(0, &diagnostics)).unwrap(),
-            Err("error".to_string())
+            refusal("error", "A.java", 7).unwrap(),
+            Refusal {
+                diagnostics: "error".to_string(),
+                position: Some(SourcePosition {
+                    file: "A.java".into(),
+                    line: 7,
+                }),
+            }
         );
+        assert_eq!(
+            refusal("", "", 0).unwrap(),
+            Refusal {
+                diagnostics: "no diagnostics".to_string(),
+                position: None,
+            }
+        );
+        assert!(refusal("error", "A.java", -1).is_err());
         let empty = 0i32.to_be_bytes();
-        assert_eq!(
-            read(reply(0, &empty)).unwrap(),
-            Err("no diagnostics".to_string())
-        );
 
         let mut duplicate = 2i32.to_be_bytes().to_vec();
         for bytes in [b"A", b"a", b"A", b"a"] {
