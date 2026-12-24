@@ -3,12 +3,13 @@ mod body;
 mod concat;
 mod condition;
 mod emit;
+mod exceptions;
 mod variable;
 
 #[cfg(test)]
 pub(super) use concat::concat_operand_spec;
 
-use crate::ast::{ArrayInitArena, ClassType, ExprArena, ExprId, Program, Type, VarInit};
+use crate::ast::{ArrayInitArena, ClassType, ExprArena, ExprId, Program, Stmt, Type, VarInit};
 use crate::classfile::{
     Attribute, BootstrapMethod, ClassfileError, CodeAttribute, ConstantPool, Method as CfMethod,
     TableKind,
@@ -23,7 +24,7 @@ use crate::span::Span;
 
 use self::variable::SelectedField;
 use super::CodegenError;
-use super::assembler::Emitter;
+use super::assembler::{Emitter, TryRange};
 use super::instruction::*;
 use super::stack::StackValue;
 
@@ -189,10 +190,11 @@ fn gen_body(
         }
         g.emit_op(RETURN).map_err(into_diagnostic)?;
     }
-    g.finish(body.span).map(Some)
+    g.finish().map(Some)
 }
 
-enum ControlLabels<'m> {
+/// A statement around the current position that a jump can target or leave.
+enum ControlScope<'m> {
     Labeled {
         name: &'m str,
         break_label: Label,
@@ -205,12 +207,27 @@ enum ControlLabels<'m> {
     Switch {
         break_label: Label,
     },
+    /// The block of a `try` statement.
+    Try {
+        range: TryRange,
+        /// The statements of the `finally` clause. None for a statement with `catch` clauses.
+        finally: Option<&'m [Stmt]>,
+    },
+}
+
+/// The target of a `break` or `continue`.
+struct JumpTarget {
+    label: Label,
+    /// The number of control scopes that the jump does not leave.
+    depth: usize,
 }
 
 /// Per-method lowering state. The emitter owns the operand stack, the local slots with
 /// their verifier types, and the reachability of the current position.
 struct Gen<'a, 'm> {
     lowering: &'a mut ClassLowering,
+    /// The position of errors that concern the whole method.
+    span: Span,
     return_type: Type,
     instance_initializers: &'m [Initializer<'m>],
     /// The analysis of the instance initializers.
@@ -220,7 +237,7 @@ struct Gen<'a, 'm> {
     exprs: &'m ExprArena,
     array_inits: &'m ArrayInitArena,
     emitter: Emitter<'m>,
-    control_stack: Vec<ControlLabels<'m>>,
+    control_stack: Vec<ControlScope<'m>>,
     /// The slot of each local of `info` whose declaration was reached.
     slots: Vec<Option<u16>>,
 }
@@ -243,6 +260,7 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
         slots.resize(slots.len().max(info.locals.len()), None);
         Self {
             lowering,
+            span: body.span,
             return_type: body.return_type,
             instance_initializers: &source.lowered.instance_initializers,
             instance_init: &source.lowered.info.instance_init,
@@ -256,13 +274,13 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
         }
     }
 
-    /// Assemble the body, reporting an error at `span`.
-    fn finish(self, span: Span) -> CompileResult<CodeAttribute> {
+    /// Assemble the body.
+    fn finish(self) -> CompileResult<CodeAttribute> {
         debug_assert!(self.control_stack.is_empty());
         let assembled = self
             .emitter
             .finish()
-            .map_err(|err| CodegenError::from(err).into_diagnostic(span))?;
+            .map_err(|err| CodegenError::from(err).into_diagnostic(self.span))?;
         let mut code = CodeAttribute::new(
             assembled.max_stack,
             assembled.max_locals,
@@ -400,33 +418,41 @@ impl<'m> Gen<'_, 'm> {
         Ok(())
     }
 
-    /// The label behind the statement that a `break` ends.
-    fn break_label(&self, name: Option<&str>) -> Label {
-        let mut targets = self.control_stack.iter().rev();
-        let target = targets.find_map(|entry| match (entry, name) {
+    /// The end of the statement that a `break` ends.
+    fn break_target(&self, name: Option<&str>) -> JumpTarget {
+        self.jump_target(|scope| match (scope, name) {
             (
-                ControlLabels::Loop { break_label, .. } | ControlLabels::Switch { break_label },
+                ControlScope::Loop { break_label, .. } | ControlScope::Switch { break_label },
                 None,
             ) => Some(*break_label),
-            (ControlLabels::Labeled { name, break_label }, Some(target)) if *name == target => {
+            (ControlScope::Labeled { name, break_label }, Some(target)) if *name == target => {
                 Some(*break_label)
             }
             _ => None,
-        });
-        target.expect("validated break lost its target")
+        })
     }
 
-    /// The label at the end of the body of the loop that a `continue` continues.
-    fn continue_label(&self, name: Option<&str>) -> Label {
-        let mut targets = self.control_stack.iter().rev();
-        let target = targets.find_map(|entry| match entry {
-            ControlLabels::Loop {
+    /// The end of the body of the loop that a `continue` continues.
+    fn continue_target(&self, name: Option<&str>) -> JumpTarget {
+        self.jump_target(|scope| match scope {
+            ControlScope::Loop {
                 immediate_label,
                 continue_label,
                 ..
             } if name.is_none() || *immediate_label == name => Some(*continue_label),
             _ => None,
+        })
+    }
+
+    /// The innermost scope for which `label` returns the label of the target.
+    fn jump_target(&self, label: impl Fn(&ControlScope<'m>) -> Option<Label>) -> JumpTarget {
+        let mut scopes = self.control_stack.iter().enumerate().rev();
+        let target = scopes.find_map(|(index, scope)| {
+            label(scope).map(|label| JumpTarget {
+                label,
+                depth: index + 1,
+            })
         });
-        target.expect("validated continue lost its loop")
+        target.expect("a validated jump has a target")
     }
 }

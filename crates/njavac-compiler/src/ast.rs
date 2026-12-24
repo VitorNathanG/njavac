@@ -4,7 +4,7 @@
 //! constructors, methods, fields, and initializer blocks in textual declaration order. Bodies hold blocks, empty
 //! statements, multi-declarator local declarations (optionally `final`),
 //! `if`/`else`, `while`, `do-while`, basic `for`, labeled statements,
-//! `break`/`continue`, `return`, `throw`, `try` with `catch`, classic `switch`, constructor calls, and
+//! `break`/`continue`, `return`, `throw`, `try` with `catch` and `finally`, classic `switch`, constructor calls, and
 //! statement expressions (calls, object creation, assignments, compound assignments, and
 //! `++`/`--`). Expressions are typed across the eight primitives, `Object`,
 //! `String`, the source classes, the classes of the library, their arrays, and
@@ -1562,6 +1562,12 @@ pub enum StmtKind {
     Try {
         block: Vec<Stmt>,
         catches: Vec<CatchClause>,
+    },
+    /// `try { stmt* } finally { stmt* }`. If the source also has `catch` clauses, the block holds
+    /// a `Try` with them.
+    TryFinally {
+        block: Vec<Stmt>,
+        finally: Vec<Stmt>,
     },
     /// `return [expr];`
     Return { expr: Option<ExprId> },

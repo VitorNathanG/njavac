@@ -191,6 +191,7 @@ mod tests {
     mod concat;
     mod desugar;
     mod exceptions;
+    mod finally_clauses;
     mod inheritance;
     mod interface_methods;
     mod interfaces;
@@ -739,7 +740,7 @@ mod tests {
         descriptor: String,
         exceptions: Option<Vec<String>>,
         code: Vec<u8>,
-        /// The start, end, handler, and class of each row of the exception table.
+        /// The start, end, handler, and class or `any` of each row of the exception table.
         handlers: Vec<(u16, u16, u16, String)>,
         max_stack: u16,
         max_locals: u16,
@@ -839,7 +840,10 @@ mod tests {
                     code = Some(cc.take(code_len).to_vec());
                     for _ in 0..cc.u16() {
                         let (start, end, handler) = (cc.u16(), cc.u16(), cc.u16());
-                        let class = pool.class_name(cc.u16()).to_string();
+                        let class = match cc.u16() {
+                            0 => "any".to_owned(),
+                            class => pool.class_name(class).to_string(),
+                        };
                         handlers.push((start, end, handler, class));
                     }
                     let sub_attrs = usize::from(cc.u16());

@@ -40,6 +40,8 @@ pub(crate) use test_decoder::{DecodedInsn, decode_instructions_with_pc};
 enum CodegenError {
     MaxStackOverflow,
     TooManyLocals,
+    /// More instructions than the code of a method has bytes.
+    TooManyInstructions,
     Classfile(ClassfileError),
 }
 
@@ -54,6 +56,7 @@ impl fmt::Display for CodegenError {
         match self {
             Self::MaxStackOverflow => write!(f, "operand stack depth exceeds 65535 words"),
             Self::TooManyLocals => write!(f, "method requires too many local slots"),
+            Self::TooManyInstructions => write!(f, "method code exceeds 65535 bytes"),
             Self::Classfile(err) => err.fmt(f),
         }
     }

@@ -183,10 +183,13 @@ impl<'m> Gen<'_, 'm> {
     }
 
     pub(super) fn emit_throw(&mut self) -> Result<(), CodegenError> {
-        let throwable = self.analysis.classes().class_type(JAVA_LANG_THROWABLE);
-        let throwable = throwable.expect("the analysis has found `Throwable`");
-        self.emitter.emit(Emission::throw(throwable))?;
+        self.emitter.emit(Emission::throw(self.throwable()))?;
         Ok(())
+    }
+
+    pub(super) fn throwable(&self) -> ClassType {
+        let throwable = self.analysis.classes().class_type(JAVA_LANG_THROWABLE);
+        throwable.expect("the analysis has found `Throwable`")
     }
 
     /// Load the current object, which a constructor may not have initialized yet.

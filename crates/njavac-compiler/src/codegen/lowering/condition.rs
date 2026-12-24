@@ -300,14 +300,22 @@ fn for_init_emits_code(init: &ForInit) -> bool {
     }
 }
 
-/// Whether lowering `stmt` emits at least one bytecode instruction. Used to
-/// omit trailing `goto` jumps around empty or dead `else` arms while keeping
-/// runtime side-effecting conditions such as `else { if ((1 / 0 == 0) && false) {} }`.
+/// Whether lowering the statements of a block emits at least one bytecode instruction.
+pub(super) fn block_emits_code(stmts: &[Stmt], analysis: &Analysis) -> bool {
+    stmts.iter().any(|it| stmt_emits_code(it, analysis))
+}
+
+/// Whether lowering `stmt` emits at least one bytecode instruction. A condition with side
+/// effects counts, as in `if ((1 / 0 == 0) && false) {}`. A `finally` clause for which this
+/// returns false is not emitted.
 fn stmt_emits_code(stmt: &Stmt, analysis: &Analysis) -> bool {
     match &stmt.kind {
         StmtKind::Empty => false,
         StmtKind::Block(stmts) | StmtKind::Try { block: stmts, .. } => {
-            stmts.iter().any(|inner| stmt_emits_code(inner, analysis))
+            block_emits_code(stmts, analysis)
+        }
+        StmtKind::TryFinally { block, finally } => {
+            block_emits_code(block, analysis) || block_emits_code(finally, analysis)
         }
         StmtKind::LocalDecl(decl) => decl.declarators.iter().any(|item| item.init.is_some()),
         StmtKind::If {

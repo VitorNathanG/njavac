@@ -1,6 +1,6 @@
 use crate::ast::{
-    BinOp, CatchClause, ClassType, ExprId, ExprKind, ForExpr, ForInit, LocalDecl, PrimitiveType,
-    Stmt, StmtKind, SwitchGroup, Type, UnaryOp, UpdateForm, UpdateOp,
+    BinOp, ClassType, ExprId, ExprKind, ForExpr, ForInit, LocalDecl, PrimitiveType, Stmt, StmtKind,
+    SwitchGroup, Type, UnaryOp, UpdateForm, UpdateOp,
 };
 use crate::diagnostic::CompileResult;
 use crate::library::JAVA_LANG_STRING;
@@ -11,12 +11,11 @@ use crate::sema::{
 use crate::span::Span;
 
 use super::super::CodegenError;
-use super::super::assembler::TryRange;
 use super::super::instruction::*;
 use super::super::ops::*;
 use super::super::stack::{StackTy, StackValue};
 use super::variable::VariableTarget;
-use super::{ControlLabels, Gen, stack_value};
+use super::{ControlScope, Gen, stack_value};
 
 impl<'a, 'm> Gen<'a, 'm> {
     /// Emit one statement. Each reachable statement starts with an empty operand
@@ -64,23 +63,7 @@ impl<'a, 'm> Gen<'a, 'm> {
             StmtKind::ConstructorCall { .. } => {
                 unreachable!("validated constructor call is the first statement of a constructor")
             }
-            StmtKind::Return { expr } => {
-                self.mark_line(stmt.line);
-                match expr {
-                    None => {
-                        self.emit_op(RETURN)
-                            .map_err(|err| err.into_diagnostic(stmt.span))?;
-                    }
-                    Some(expr_id) => {
-                        let conversion = self.info.return_conversion(*expr_id);
-                        let ret_ty = self.return_type;
-                        self.gen_converted_value(*expr_id, conversion, ret_ty)
-                            .and_then(|()| self.emit_return_value(ret_ty))
-                            .map_err(|err| err.into_diagnostic(stmt.span))?;
-                    }
-                }
-                Ok(())
-            }
+            StmtKind::Return { expr } => self.gen_return(stmt.span, stmt.line, *expr),
             StmtKind::Throw { expr } => {
                 self.mark_line(stmt.line);
                 self.gen_value(*expr)
@@ -88,11 +71,14 @@ impl<'a, 'm> Gen<'a, 'm> {
                     .map_err(|err| err.into_diagnostic(stmt.span))
             }
             StmtKind::Try { block, catches } => self.gen_try(stmt.span, block, catches),
+            StmtKind::TryFinally { block, finally } => {
+                self.gen_try_finally(stmt.span, block, finally)
+            }
             StmtKind::Labeled { label, body } => {
                 let name = label.text.as_str();
                 let break_label = self.new_label();
                 self.control_stack
-                    .push(ControlLabels::Labeled { name, break_label });
+                    .push(ControlScope::Labeled { name, break_label });
                 let child_label = body.kind.is_loop().then_some(name);
                 self.gen_stmt_with_label(body, child_label)?;
                 self.control_stack.pop();
@@ -101,15 +87,13 @@ impl<'a, 'm> Gen<'a, 'm> {
             }
             StmtKind::Break { label } => {
                 self.mark_line(stmt.line);
-                let target = self.break_label(label.as_ref().map(|n| n.text.as_str()));
-                self.emit_goto(target)
-                    .map_err(|err| err.into_diagnostic(stmt.span))
+                let target = self.break_target(label.as_ref().map(|n| n.text.as_str()));
+                self.gen_jump(stmt.span, target)
             }
             StmtKind::Continue { label } => {
                 self.mark_line(stmt.line);
-                let target = self.continue_label(label.as_ref().map(|n| n.text.as_str()));
-                self.emit_goto(target)
-                    .map_err(|err| err.into_diagnostic(stmt.span))
+                let target = self.continue_target(label.as_ref().map(|n| n.text.as_str()));
+                self.gen_jump(stmt.span, target)
             }
             StmtKind::While {
                 cond,
@@ -159,51 +143,6 @@ impl<'a, 'm> Gen<'a, 'm> {
                 self.gen_switch(stmt.span, stmt.line, *selector, groups)
             }
         }
-    }
-
-    /// Emit a `try` statement. If its block has no code, no exception is thrown, and the
-    /// `catch` clauses have none either.
-    #[inline(never)]
-    fn gen_try(
-        &mut self,
-        span: Span,
-        block: &'m [Stmt],
-        catches: &'m [CatchClause],
-    ) -> CompileResult<()> {
-        let start = self.emitter.start_try();
-        self.gen_block(block)?;
-        let Some(range) = self.emitter.end_try(start) else {
-            return Ok(());
-        };
-        let end = self.new_label();
-        for clause in catches {
-            if self.emitter.is_reachable() {
-                self.emit_goto(end)
-                    .map_err(|err| err.into_diagnostic(span))?;
-            }
-            self.gen_catch(&range, clause)?;
-        }
-        self.place_label(end);
-        Ok(())
-    }
-
-    fn gen_catch(&mut self, range: &TryRange, clause: &'m CatchClause) -> CompileResult<()> {
-        let first_free = self.emitter.first_free_local();
-        let parameter = self.analysis.declared_local(clause.id);
-        let ty = self.info.local_by_id(parameter).ty;
-        let caught = self.info.caught_classes(clause.id);
-        self.mark_line(clause.line);
-        self.emitter
-            .start_handler(range, caught, stack_value(ty))
-            .and_then(|()| self.emitter.take_local(ty))
-            .and_then(|slot| {
-                self.slots[parameter.index()] = Some(slot);
-                self.emit_store(slot, ty)
-            })
-            .map_err(|err| err.into_diagnostic(clause.name.span))?;
-        self.gen_stmts(&clause.block)?;
-        self.emitter.free_locals_from(first_free);
-        Ok(())
     }
 
     /// Emit the statements of a scope.
@@ -287,7 +226,7 @@ impl<'a, 'm> Gen<'a, 'm> {
                 .map_err(|err| err.into_diagnostic(c_span))?;
         }
 
-        self.control_stack.push(ControlLabels::Loop {
+        self.control_stack.push(ControlScope::Loop {
             immediate_label,
             continue_label,
             break_label,
@@ -330,7 +269,7 @@ impl<'a, 'm> Gen<'a, 'm> {
         let break_label = self.new_label();
         self.place_label(loop_head);
 
-        self.control_stack.push(ControlLabels::Loop {
+        self.control_stack.push(ControlScope::Loop {
             immediate_label,
             continue_label,
             break_label,
@@ -432,7 +371,7 @@ impl<'a, 'm> Gen<'a, 'm> {
             self.emit_null_check()
                 .map_err(|err| err.into_diagnostic(stmt_span))?;
 
-            self.control_stack.push(ControlLabels::Switch {
+            self.control_stack.push(ControlScope::Switch {
                 break_label: end_label,
             });
             if let Some(default_idx) = plan.default_group {
@@ -539,7 +478,7 @@ impl<'a, 'm> Gen<'a, 'm> {
             SwitchDispatch::StringEmpty => unreachable!("handled above"),
         }
 
-        self.control_stack.push(ControlLabels::Switch {
+        self.control_stack.push(ControlScope::Switch {
             break_label: end_label,
         });
         for (idx, group) in groups.iter().enumerate() {

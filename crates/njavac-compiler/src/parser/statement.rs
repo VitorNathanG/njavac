@@ -125,9 +125,10 @@ impl Parser {
         Ok(StmtKind::Block(stmts))
     }
 
-    // `try <block> <catch>+`
+    // `try <block> (<catch>+ [finally <block>] | finally <block>)`
     fn try_statement(&mut self) -> CompileResult<StmtKind> {
         let start = self.span();
+        let line = self.line();
         self.bump();
         if matches!(self.peek(), TokenKind::LParen) {
             return Err(Diagnostic::unsupported_syntax(
@@ -141,10 +142,18 @@ impl Parser {
             catches.push(self.catch_clause()?);
         }
         if matches!(self.peek(), TokenKind::Ident(name) if name == "finally") {
-            return Err(Diagnostic::unsupported_syntax(
-                self.span(),
-                "`finally` is unsupported",
-            ));
+            let block = if catches.is_empty() {
+                block
+            } else {
+                vec![Stmt {
+                    kind: StmtKind::Try { block, catches },
+                    span: start.join(self.previous_span()),
+                    line,
+                }]
+            };
+            self.bump();
+            let (finally, _) = self.parse_braced_body()?;
+            return Ok(StmtKind::TryFinally { block, finally });
         }
         if catches.is_empty() {
             return Err(Diagnostic::parse(

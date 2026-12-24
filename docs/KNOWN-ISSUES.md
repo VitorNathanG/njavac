@@ -12,9 +12,10 @@ Evidence: static inspection across `crates/njavac-compiler/src/{ast.rs,parser/,s
 | --- | --- | --- |
 | Concatenation in nested call arguments `q(q("s" + 1) + 1)` | 2,230 | 309 |
 | Plain nested calls `q(q(s))` | 2,685 | 521 |
+| Nested `try` statements with `catch` and `finally` | 2,900 | 162 |
 | Nested array creations `new int[]{new int[]{1}[0]}[0]` | 3,180 | 408 |
 | `else if` chain, nested blocks | 3,765 | 349 |
-| Nested `try` statements | 4,240 | 334 |
+| Nested `try` statements with `catch` or `finally` | 3,960 | 320 |
 | Chained `?:` | 4,350 | 616 |
 | Nested object creations `new X(new X(null))` | 4,350 | 678 |
 | Flat `a.clone().clone()` chain | 4,500 | 773 |
@@ -23,6 +24,8 @@ Evidence: static inspection across `crates/njavac-compiler/src/{ast.rs,parser/,s
 | Nested parenthesized `(a - (a - ...))` | 9,240 | 1,153 |
 | Flat `a + a + ...` | 15,970 | 5,463 |
 | Nested array initializer braces `{{...}}` | 37,520 | 4,936 |
+
+A `finally` block whose jump runs the next outer `finally` block adds up the depth of all of them. `try` statements whose `finally` blocks hold a `return` in 20 nested blocks abort from about 980 nested statements on in a release build, and from about 116 in a debug build.
 
 Impact 9: compiler process aborts instead of emitting a diagnostic or compiling valid deep source. Frequency 1 (estimate over supported compilations): reachable today only on synthetically extreme nesting depths.
 
@@ -46,11 +49,11 @@ Mitigation: identical stacks are stored once, so branches over an unchanged stac
 
 ## Cubic target scanning for deeply nested multi-label outer transfers
 
-Affected scope and observable limit: `outer_transfers` in `sema/analyzer.rs` merges pending loop-escaping transfers by linear scan over the pending target list on every enclosing loop close, and label resolution scans `control_stack` linearly. A method with `T` distinct chained outer labels wrapping `D` nested loops whose innermost body transfers to all `T` labels performs `O(D * T^2)` target comparisons.
+Affected scope and observable limit: `merge_jump` in `sema/analyzer.rs` merges the jumps out of a loop or of a block with a `finally` clause by linear scan over their targets at the end of each enclosing loop or block, and label resolution scans `control_stack` linearly. A method with `T` distinct chained outer labels wrapping `D` nested loops or `finally` clauses whose innermost body transfers to all `T` labels performs `O(D * T^2)` target comparisons.
 
-Evidence: static trace of `merge_outer_transfer` and `finalize_loop` in `crates/njavac-compiler/src/sema/analyzer.rs`. Impact 7: superlinear semantic-analysis time on deeply nested multi-label fan-out shapes. Frequency 1 (estimate over supported compilations): requires large simultaneous label count and loop nesting depth.
+Evidence: static trace of `merge_jump` and `finalize_loop` in `crates/njavac-compiler/src/sema/analyzer.rs`. Impact 7: superlinear semantic-analysis time on deeply nested multi-label fan-out shapes. Frequency 1 (estimate over supported compilations): requires large simultaneous label count and loop nesting depth.
 
-Mitigation: normal methods have small loop nesting and few distinct outer jump targets. Revisit after language completeness when optimizing flow tables. Remove when `outer_transfers` merges use target-indexed lookup or deferred closure verified with a bounded work-counter test.
+Mitigation: normal methods have small loop nesting and few distinct outer jump targets. Revisit after language completeness when optimizing flow tables. Remove when `merge_jump` uses target-indexed lookup or deferred closure verified with a bounded work-counter test.
 
 ## Simultaneous branch widening rejecting methods fitting below 65,535 bytes across switch padding
 
@@ -100,11 +103,11 @@ Mitigation: `ClassName.y += 1` and `this.y += 1` compile. `njavac` deliberately 
 
 ## Blank `final` instance fields checked at `return` as in `javac`
 
-Affected scope and observable limit: JLS 25 §8.3.1.2 requires a blank `final` instance field to be definitely assigned and not definitely unassigned at the end of every constructor, and chapter 16 counts every variable as both assigned and unassigned after a `return`. Read literally, `final int x; C(boolean b) { if (b) return; x = 1; }` is legal and `C() { x = 1; return; }` is not. `njavac` and the reference compiler require the assignment before each `return` instead, so they refuse the first with `NJS0001` and accept the second. They do not check that the field is not definitely unassigned. They therefore also accept a constructor whose end is unreachable, such as `C() { while (true) {} }`, and one that follows a loop whose condition is never false, as in `static boolean f() { return true; } { while (f() || true) {} } C() {}`.
+Affected scope and observable limit: JLS 25 §8.3.1.2 requires a blank `final` instance field to be definitely assigned and not definitely unassigned at the end of every constructor, and chapter 16 counts every variable as both assigned and unassigned after a `return`. Read literally, `final int x; C(boolean b) { if (b) return; x = 1; }` is legal and `C() { x = 1; return; }` is not. `njavac` and the reference compiler require the assignment before each `return`, or in a `finally` block that runs after it, so they refuse the first with `NJS0001` and accept the second. They do not check that the field is not definitely unassigned. They therefore also accept a constructor whose end is unreachable, such as `C() { while (true) {} }`, and one that follows a loop whose condition is never false, as in `static boolean f() { return true; } { while (f() || true) {} } C() {}`.
 
-Evidence: executed differential reproducers; `require_blank_fields_assigned` in `crates/njavac-compiler/src/sema/analyzer.rs` runs at each `return` and at the end of the constructor. Impact 4: both compilers refuse a program that a literal reading permits. Frequency 1 (estimate over supported compilations): the refusal requires a constructor that returns early and leaves a blank `final` field unassigned, which is usually a mistake.
+Evidence: executed differential reproducers; `require_blank_fields_assigned` in `crates/njavac-compiler/src/sema/analyzer.rs` runs for each `return` and at the end of the constructor. Impact 4: both compilers refuse a program that a literal reading permits. Frequency 1 (estimate over supported compilations): the refusal requires a constructor that returns early and leaves a blank `final` field unassigned, which is usually a mistake.
 
-Mitigation: assigning the field before the `return` compiles. `njavac` deliberately follows the reference compiler, so a constructor that returns has assigned the field. Remove when both compilers follow the literal rule for all four forms, or when JLS adopts the rule of the reference compiler.
+Mitigation: assigning the field before the `return` or in such a `finally` block compiles. `njavac` deliberately follows the reference compiler, so a constructor that returns has assigned the field. Remove when both compilers follow the literal rule for all four forms, or when JLS adopts the rule of the reference compiler.
 
 ## Assignment through `this` to an initialized field in `this(...)` arguments refused as in `javac`
 
@@ -206,7 +209,7 @@ Affected scope and observable limit: `njavac` follows JLS 25 in the cases below,
 - `"\u005c\\u002f"`: `javac` accepts the literal, although under §3.3 the last backslash follows one raw backslash and cannot start a Unicode escape (Impact 2, Frequency 1).
 - `i + A + i + B` with a runtime `i` and constants `A` and `B` of 33,000 characters each: `javac` merges the literals into one recipe and refuses it as too long, although each constant fits JVMS 25 §4.4.7 (Impact 2, Frequency 1).
 - `((false ? s : "") + t) == ((false ? s : "") + t)` with a runtime `boolean t = true`: `javac` prints `true`, although §15.18.1 requires newly created strings (Impact 2, Frequency 1).
-- `final int a; try { if (false) { a = 1; return; } } catch (RuntimeException e) { a = 2; }`: `javac` accepts it, although `a` is not definitely unassigned before the `return` (§16.2.15). Without the `return` it refuses the program (Impact 2, Frequency 1).
+- `final int a; try { if (false) { a = 1; return; } } catch (RuntimeException e) { a = 2; }`: `javac` accepts it, although `a` is not definitely unassigned before the `return` (§16.2.15). Without the `return` it refuses the program. It is the same with a jump in a loop, as in `while (b) { if (false) { a = 1; if (b) continue; } } a = 2;` (Impact 2, Frequency 1).
 - A `SUB` character (`0x1A`) that is not the last input character: `javac` accepts it, although §3.5 ignores it only in last position (Impact 2, Frequency 1).
 - `while (b && false) { y = 3; } y = 7;` with a blank `final int y`: `javac` accepts the second assignment. The catalog entry on dead-branch assignments in loops records only the `if (false)` form (Impact 2, Frequency 1).
 

@@ -4,7 +4,7 @@ mod exceptions;
 pub(super) use attribution::{OBJECT_METHODS, ObjectMethodCall};
 
 use attribution::ResultUse;
-use exceptions::{Handler, TryBlock};
+use exceptions::{Handler, TryBlock, innermost_finally};
 
 use std::collections::BTreeMap;
 
@@ -174,6 +174,15 @@ impl DaDuState {
         self.da.truncate_above(active_base);
         self.du.truncate_above(active_base);
     }
+
+    /// The state after a `finally` block that runs from this state. `after` is the state after
+    /// the block if it runs from the start of the statement.
+    fn followed_by(mut self, after: &Self) -> Self {
+        self.da.insert_all(&after.da);
+        self.du.intersect_with(&after.du);
+        self.dep_from = self.dep_from.min(after.dep_from);
+        self
+    }
 }
 
 struct BoolFlowState {
@@ -202,16 +211,19 @@ fn merge_with_opt(base: DaDuState, opt: Option<DaDuState>) -> DaDuState {
     }
 }
 
-fn merge_outer_transfer(
-    transfers: &mut Vec<(usize, DaDuState)>,
-    target_idx: usize,
-    state: DaDuState,
-) {
-    if let Some((_, existing)) = transfers.iter_mut().find(|(idx, _)| *idx == target_idx) {
-        let prev = std::mem::replace(existing, DaDuState::entry());
-        *existing = intersect(prev, &state);
+/// A `break` or `continue` to an entry of the control stack.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Jump {
+    target: usize,
+    is_continue: bool,
+}
+
+/// Add a jump that leaves a statement with `state`.
+fn merge_jump(jumps: &mut Vec<(Jump, DaDuState)>, jump: Jump, state: DaDuState) {
+    if let Some((_, existing)) = jumps.iter_mut().find(|(it, _)| *it == jump) {
+        *existing = intersect(state, existing);
     } else {
-        transfers.push((target_idx, state));
+        jumps.push((jump, state));
     }
 }
 
@@ -225,9 +237,8 @@ struct LoopState<'m> {
     continue_state: Option<DaDuState>,
     /// First recorded assignment span per active outer blank-`final` variable (`< continue_active_base`).
     blank_final_assigns: BTreeMap<ActiveIndex, Span>,
-    /// Transfers (`break L` targeting `Labeled`, `continue L` targeting outer `Loop`) with
-    /// `target_idx < loop_control_idx`. Target index sets are disjoint between `Labeled` and `Loop`.
-    outer_transfers: Vec<(usize, DaDuState)>,
+    /// The jumps out of the loop to a target around it.
+    outer_jumps: Vec<(Jump, DaDuState)>,
 }
 
 impl LoopState<'_> {
@@ -1416,7 +1427,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 entry_dep,
                 continue_state: None,
                 blank_final_assigns: BTreeMap::new(),
-                outer_transfers: Vec::new(),
+                outer_jumps: Vec::new(),
             })),
             break_active_base,
             break_state: None,
@@ -1432,32 +1443,58 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         loop_state.continue_state.take()
     }
 
-    fn record_control_transfer(
-        &mut self,
-        target_idx: usize,
-        target_active_base: usize,
-        is_continue: bool,
-    ) {
-        let mut state = self.flow.clone();
-        state.truncate_above(target_active_base);
-        if let Some(&inner_loop_idx) = self.active_loops.last()
-            && target_idx < inner_loop_idx
-        {
-            let ControlTargetKind::Loop(inner_loop) = &mut self.control_stack[inner_loop_idx].kind
-            else {
+    /// Validate a `break` or `continue`.
+    fn validate_jump(&mut self, jump: Jump) {
+        let after = self.vacuous();
+        let state = std::mem::replace(&mut self.flow, after);
+        self.forward_jump(jump, state);
+    }
+
+    /// Bring a jump with `state` to its target, or to the end of the innermost loop or block
+    /// with a `finally` clause that it leaves.
+    fn forward_jump(&mut self, jump: Jump, mut state: DaDuState) {
+        let Jump {
+            target,
+            is_continue,
+        } = jump;
+        let finally = innermost_finally(&mut self.try_blocks).filter(|it| !it.contains(target));
+        let left_loop = self.active_loops.last().copied().filter(|&it| {
+            it > target && finally.as_ref().is_none_or(|finally| finally.contains(it))
+        });
+        if let Some(left_loop) = left_loop {
+            let ControlTargetKind::Loop(left_loop) = &mut self.control_stack[left_loop].kind else {
                 unreachable!()
             };
-            merge_outer_transfer(&mut inner_loop.outer_transfers, target_idx, state);
-        } else if is_continue {
-            let ControlTargetKind::Loop(target_loop) = &mut self.control_stack[target_idx].kind
-            else {
-                unreachable!()
-            };
-            merge_opt(&mut target_loop.continue_state, state);
+            merge_jump(&mut left_loop.outer_jumps, jump, state);
+        } else if let Some(finally) = finally {
+            merge_jump(&mut finally.jumps, jump, state);
         } else {
-            merge_opt(&mut self.control_stack[target_idx].break_state, state);
+            let target = &mut self.control_stack[target];
+            match &mut target.kind {
+                ControlTargetKind::Loop(target) if is_continue => {
+                    state.truncate_above(target.continue_active_base);
+                    merge_opt(&mut target.continue_state, state);
+                }
+                _ => {
+                    assert!(!is_continue, "only a loop can be continued");
+                    state.truncate_above(target.break_active_base);
+                    merge_opt(&mut target.break_state, state);
+                }
+            }
         }
-        self.flow = self.vacuous();
+    }
+
+    /// Validate a `return` that leaves the body with the state `flow`, or the innermost block
+    /// with a `finally` clause, which can still assign fields.
+    fn validate_return_state(&mut self, span: Span) -> SemaResult<()> {
+        let mut fields = (0..self.blank_final_count).map(ActiveIndex);
+        if fields.any(|it| !self.flow.da.contains(it))
+            && let Some(finally) = innermost_finally(&mut self.try_blocks)
+        {
+            finally.returns.push((span, self.flow.clone()));
+            return Ok(());
+        }
+        self.require_blank_fields_assigned(Some(span))
     }
 
     fn finalize_loop(&mut self, mut close: LoopClose) -> SemaResult<bool> {
@@ -1507,38 +1544,14 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             exit_state.dep_from = usize::MAX;
         }
         self.flow = exit_state;
-        for (target_idx, mut state) in loop_state.outer_transfers {
+        for (jump, mut state) in loop_state.outer_jumps {
             if state.dep_from <= d {
                 state.du.intersect_with(&close.du_back_edge);
             }
             if state.dep_from == d {
                 state.dep_from = usize::MAX;
             }
-            if let Some(&parent_idx) = self.active_loops.last()
-                && target_idx < parent_idx
-            {
-                let ControlTargetKind::Loop(parent_loop) = &mut self.control_stack[parent_idx].kind
-                else {
-                    unreachable!()
-                };
-                merge_outer_transfer(&mut parent_loop.outer_transfers, target_idx, state);
-            } else {
-                match &mut self.control_stack[target_idx] {
-                    ControlTarget {
-                        kind: ControlTargetKind::Labeled { .. },
-                        break_state,
-                        ..
-                    } => merge_opt(break_state, state),
-                    ControlTarget {
-                        kind: ControlTargetKind::Loop(outer_loop),
-                        ..
-                    } => merge_opt(&mut outer_loop.continue_state, state),
-                    ControlTarget {
-                        kind: ControlTargetKind::Switch,
-                        ..
-                    } => unreachable!("outer transfer cannot target Switch"),
-                }
-            }
+            self.forward_jump(jump, state);
         }
 
         Ok(has_jls_break)
@@ -1646,11 +1659,12 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         }
                     }
                 }
-                self.require_blank_fields_assigned(Some(stmt.span))?;
+                self.validate_return_state(stmt.span)?;
                 self.flow = self.vacuous();
                 Ok(false)
             }
             StmtKind::Try { block, catches } => self.validate_try(block, catches, exprs),
+            StmtKind::TryFinally { block, finally } => self.validate_finally(block, finally, exprs),
             StmtKind::Throw { expr } => {
                 self.validate_throw(*expr, stmt.span, exprs)?;
                 self.flow = self.vacuous();
@@ -1706,7 +1720,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 Ok(body_completes || has_jls_break)
             }
             StmtKind::Break { label } => {
-                let (target_idx, active_base) = match label {
+                let target = match label {
                     None => self
                         .control_stack
                         .iter()
@@ -1717,7 +1731,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                                 target.kind,
                                 ControlTargetKind::Loop(_) | ControlTargetKind::Switch
                             )
-                            .then_some((idx, target.break_active_base))
+                            .then_some(idx)
                         })
                         .ok_or_else(|| {
                             Diagnostic::semantic(stmt.span, "break outside switch or loop")
@@ -1731,7 +1745,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                             ControlTargetKind::Labeled { name: target_name }
                                 if target_name == name.text.as_str() =>
                             {
-                                Some((idx, target.break_active_base))
+                                Some(idx)
                             }
                             _ => None,
                         })
@@ -1742,21 +1756,21 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                             )
                         })?,
                 };
-                self.record_control_transfer(target_idx, active_base, false);
+                self.validate_jump(Jump {
+                    target,
+                    is_continue: false,
+                });
                 Ok(false)
             }
             StmtKind::Continue { label } => {
-                let (target_idx, active_base) = match label {
+                let target = match label {
                     None => self
                         .control_stack
                         .iter()
                         .enumerate()
                         .rev()
-                        .find_map(|(idx, target)| match &target.kind {
-                            ControlTargetKind::Loop(loop_state) => {
-                                Some((idx, loop_state.continue_active_base))
-                            }
-                            _ => None,
+                        .find_map(|(idx, target)| {
+                            matches!(target.kind, ControlTargetKind::Loop(_)).then_some(idx)
                         })
                         .ok_or_else(|| {
                             Diagnostic::semantic(stmt.span, "continue outside of loop")
@@ -1768,7 +1782,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                                     ControlTargetKind::Loop(loop_state)
                                         if loop_state.immediate_label == Some(name.text.as_str()) =>
                                     {
-                                        Some((idx, loop_state.continue_active_base))
+                                        Some(idx)
                                     }
                                     _ => None,
                                 },
@@ -1790,7 +1804,10 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         }
                     }
                 };
-                self.record_control_transfer(target_idx, active_base, true);
+                self.validate_jump(Jump {
+                    target,
+                    is_continue: true,
+                });
                 Ok(false)
             }
             StmtKind::While { cond, body, .. } => {

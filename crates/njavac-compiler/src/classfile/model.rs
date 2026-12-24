@@ -211,15 +211,16 @@ fn validate_constant_value(descriptor: &str, value: &ConstantValueEntry) {
     }
 }
 
-/// A handler for the exceptions of the class `catch_type`, an internal name, and its
-/// subclasses that the instructions of a range throw.
+/// A handler for the exceptions that the instructions of a range throw.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ExceptionHandler {
     pub start_pc: u16,
     /// The offset after the range, which is not empty.
     pub end_pc: u16,
     pub handler_pc: u16,
-    pub catch_type: String,
+    /// The internal name of the class whose instances and those of its subclasses are handled.
+    /// None for all exceptions.
+    pub catch_type: Option<String>,
 }
 
 /// The body of a `Code` attribute.

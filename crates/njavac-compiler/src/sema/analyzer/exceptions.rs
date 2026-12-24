@@ -2,21 +2,60 @@
 
 use crate::ast::{CatchClause, ClassType, ExprArena, ExprId, ExprKind, Stmt, Type};
 use crate::diagnostic::{Diagnostic, SemaResult};
+use crate::library::JAVA_LANG_THROWABLE;
 use crate::span::Span;
 
 use super::super::library_member::{is_checked, is_permitted, is_throwable};
 use super::super::subtyping::{common_superclass, is_class_subtype};
 use super::super::{Finality, LocalId, resolve_exception};
-use super::{LocalBitSet, MethodAnalyzer, Permitted, intersect};
+use super::{DaDuState, Jump, LocalBitSet, MethodAnalyzer, Permitted, intersect};
 
 /// A `try` block that is being analyzed.
 pub(super) struct TryBlock {
-    /// The classes that the `catch` clauses catch.
-    caught: Vec<ClassType>,
-    /// The checked exception classes that the block can throw.
-    thrown: Vec<ClassType>,
     /// The variables that the block assigns.
     pub(super) assigned: LocalBitSet,
+    clauses: Clauses,
+}
+
+/// What follows a `try` block.
+enum Clauses {
+    Catch {
+        /// The classes that the clauses catch.
+        caught: Vec<ClassType>,
+        /// The checked exception classes that the block can throw.
+        thrown: Vec<ClassType>,
+    },
+    Finally(Finally),
+}
+
+/// The ways out of a block with a `finally` clause. They only leave the statement if the
+/// `finally` block can complete normally, and with the assignments of that block.
+pub(super) struct Finally {
+    /// The number of control targets around the statement.
+    control_depth: usize,
+    pub(super) jumps: Vec<(Jump, DaDuState)>,
+    /// The `return` statements before which not every blank `final` field is assigned.
+    pub(super) returns: Vec<(Span, DaDuState)>,
+    /// The checked exceptions, each with the first expression that throws it and its name.
+    exceptions: Vec<(ClassType, Span, String)>,
+}
+
+impl Finally {
+    /// Whether the block contains the statement of the entry `target` of the control stack.
+    pub(super) fn contains(&self, target: usize) -> bool {
+        target >= self.control_depth
+    }
+}
+
+/// The innermost block with a `finally` clause.
+pub(super) fn innermost_finally(try_blocks: &mut [TryBlock]) -> Option<&mut Finally> {
+    try_blocks
+        .iter_mut()
+        .rev()
+        .find_map(|it| match &mut it.clauses {
+            Clauses::Finally(finally) => Some(finally),
+            Clauses::Catch { .. } => None,
+        })
 }
 
 /// A `catch` clause whose block is being analyzed.
@@ -82,11 +121,22 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
             return Ok(());
         }
         for block in self.try_blocks.iter_mut().rev() {
-            if !block.thrown.contains(&exception) {
-                block.thrown.push(exception);
-            }
-            for &caught in &block.caught {
-                if is_class_subtype(classes, exception, caught)? {
+            match &mut block.clauses {
+                Clauses::Catch { caught, thrown } => {
+                    if !thrown.contains(&exception) {
+                        thrown.push(exception);
+                    }
+                    for &caught in &*caught {
+                        if is_class_subtype(classes, exception, caught)? {
+                            return Ok(());
+                        }
+                    }
+                }
+                Clauses::Finally(finally) => {
+                    if !finally.exceptions.iter().any(|it| it.0 == exception) {
+                        let thrower = thrower.to_string();
+                        finally.exceptions.push((exception, span, thrower));
+                    }
                     return Ok(());
                 }
             }
@@ -108,7 +158,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         Err(Diagnostic::semantic(span, message).into())
     }
 
-    /// Validate a `try` statement. Return whether it can complete normally.
+    /// Validate a `try` statement with `catch` clauses. Return whether it can complete normally.
     #[inline(never)]
     pub(super) fn validate_try(
         &mut self,
@@ -117,30 +167,90 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         exprs: &ExprArena,
     ) -> SemaResult<bool> {
         let clauses = self.resolve_caught(catches)?;
-        let mut before_catch = self.flow.clone();
-        self.try_blocks.push(TryBlock {
+        let entered = Clauses::Catch {
             caught: clauses.concat(),
             thrown: Vec::new(),
-            assigned: LocalBitSet::default(),
-        });
-        let mut completes = self.validate_block(block, exprs)?;
-        let block = self.try_blocks.pop().expect("the block was entered");
+        };
+        let (mut completes, before_catch, left) = self.validate_try_block(block, entered, exprs)?;
+        let Clauses::Catch { thrown, .. } = left else {
+            unreachable!("the block has `catch` clauses");
+        };
 
-        // An exception can leave the block after any of its assignments.
-        before_catch.du.remove_all(&block.assigned);
-        if let Some(outer) = self.try_blocks.last_mut() {
-            outer.assigned.insert_all(&block.assigned);
-        }
-
-        let mut uncaught = block.thrown.clone();
+        let mut uncaught = thrown.clone();
         for (clause, caught) in catches.iter().zip(clauses) {
-            self.require_thrown(clause, &caught, &block.thrown)?;
+            self.require_thrown(clause, &caught, &thrown)?;
             let rethrown = self.take_caught(&mut uncaught, &caught)?;
             let after = std::mem::replace(&mut self.flow, before_catch.clone());
             completes |= self.validate_catch(clause, caught, rethrown, exprs)?;
             self.flow = intersect(after, &self.flow);
         }
         Ok(completes)
+    }
+
+    /// Validate a `try` statement with a `finally` clause. Return whether it can complete
+    /// normally.
+    #[inline(never)]
+    pub(super) fn validate_finally(
+        &mut self,
+        block: &'m [Stmt],
+        finally: &'m [Stmt],
+        exprs: &ExprArena,
+    ) -> SemaResult<bool> {
+        // The handler of the block names the class.
+        self.class.classes.class_type(JAVA_LANG_THROWABLE)?;
+        let entered = Clauses::Finally(Finally {
+            control_depth: self.control_stack.len(),
+            jumps: Vec::new(),
+            returns: Vec::new(),
+            exceptions: Vec::new(),
+        });
+        let (block_completes, before_finally, left) =
+            self.validate_try_block(block, entered, exprs)?;
+        let Clauses::Finally(left) = left else {
+            unreachable!("the block has a `finally` clause");
+        };
+        let after_block = std::mem::replace(&mut self.flow, before_finally);
+        if !self.validate_block(finally, exprs)? {
+            return Ok(false);
+        }
+
+        let after_finally = self.flow.clone();
+        for (exception, span, thrower) in left.exceptions {
+            self.check_exception(exception, span, &thrower)?;
+        }
+        for (jump, state) in left.jumps {
+            self.forward_jump(jump, state.followed_by(&after_finally));
+        }
+        for (span, state) in left.returns {
+            self.flow = state.followed_by(&after_finally);
+            self.validate_return_state(span)?;
+        }
+        self.flow = after_block.followed_by(&after_finally);
+        Ok(block_completes)
+    }
+
+    /// Validate the block of a `try` statement. Return whether it can complete normally, the
+    /// state before each clause, and the clauses with what the block can throw.
+    fn validate_try_block(
+        &mut self,
+        block: &'m [Stmt],
+        clauses: Clauses,
+        exprs: &ExprArena,
+    ) -> SemaResult<(bool, DaDuState, Clauses)> {
+        let mut before_clause = self.flow.clone();
+        self.try_blocks.push(TryBlock {
+            assigned: LocalBitSet::default(),
+            clauses,
+        });
+        let completes = self.validate_block(block, exprs)?;
+        let block = self.try_blocks.pop().expect("the block was entered");
+
+        // An exception can leave the block after any of its assignments.
+        before_clause.du.remove_all(&block.assigned);
+        if let Some(outer) = self.try_blocks.last_mut() {
+            outer.assigned.insert_all(&block.assigned);
+        }
+        Ok((completes, before_clause, block.clauses))
     }
 
     /// Validate the block of a `catch` clause for the classes `caught`.

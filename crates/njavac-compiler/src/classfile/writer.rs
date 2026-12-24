@@ -206,7 +206,8 @@ fn write_attribute_body(
                 buf.u16(handler.start_pc);
                 buf.u16(handler.end_pc);
                 buf.u16(handler.handler_pc);
-                buf.u16(cp.class(&handler.catch_type)?);
+                let catch_type = handler.catch_type.as_deref();
+                buf.u16(catch_type.map_or(Ok(0), |it| cp.class(it))?);
             }
             write_attributes(buf, TableKind::CodeAttributes, &code.attributes, cp)?;
         }

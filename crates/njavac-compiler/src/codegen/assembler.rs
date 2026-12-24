@@ -2,7 +2,7 @@ use std::rc::Rc;
 
 use crate::ast::{ClassTable, ClassType, PrimitiveType, Type};
 use crate::classfile::{
-    ClassfileError, ExceptionHandler, LocalsId, StackFrame, StackId, StackMapTable,
+    ClassfileError, ExceptionHandler, LocalsId, StackFrame, StackId, StackMapTable, TableKind,
     VerificationType,
 };
 use crate::fxhash::FxHashMap;
@@ -584,16 +584,20 @@ impl OperandStack {
     }
 }
 
-/// The state before the code of a `try` block.
-pub(super) struct TryStart {
-    position: CodePosition,
+/// The code that the handlers of a `try` statement protect.
+pub(super) struct TryRange {
+    /// The types of the local slots before the code.
     locals: LocalTypesId,
+    /// The start and end of each part. No part is empty.
+    parts: Vec<(CodePosition, CodePosition)>,
+    /// The start of the current part. None if the current code is not protected.
+    start: Option<CodePosition>,
 }
 
-/// The code of a `try` block, which is not empty.
-pub(super) struct TryRange {
-    start: TryStart,
-    end: CodePosition,
+impl TryRange {
+    pub(super) fn is_empty(&self) -> bool {
+        self.parts.is_empty()
+    }
 }
 
 /// A row of the exception table.
@@ -601,7 +605,8 @@ struct HandlerEntry {
     start: CodePosition,
     end: CodePosition,
     handler: Label,
-    catch_type: ClassType,
+    /// None for a handler of all exceptions.
+    catch_type: Option<ClassType>,
 }
 
 pub(super) struct AssembledCode {
@@ -908,43 +913,65 @@ impl<'c> Emitter<'c> {
     }
 
     /// Start the code of a `try` block.
-    pub(super) fn start_try(&mut self) -> TryStart {
+    pub(super) fn start_try(&mut self) -> TryRange {
         self.assert_stack_empty();
-        TryStart {
-            position: self.position(),
+        TryRange {
             locals: self.locals.id(),
+            parts: Vec::new(),
+            start: Some(self.position()),
         }
     }
 
-    /// End the code of a `try` block. Return None if it is empty.
-    pub(super) fn end_try(&self, start: TryStart) -> Option<TryRange> {
+    /// Leave the code from here on out of `range`.
+    pub(super) fn pause_try(&self, range: &mut TryRange) {
+        let start = range.start.take().expect("the code is protected");
         let end = self.position();
-        (start.position != end).then_some(TryRange { start, end })
+        if start != end {
+            range.parts.push((start, end));
+        }
     }
 
-    /// Start a handler for the exceptions of the classes `caught` that `range` throws. It has
-    /// the locals that exist before the range, which keep their types in it, and an `exception`
-    /// on the stack (JVMS 25 §4.10.1.6).
+    /// Continue `range` with the code from here on.
+    pub(super) fn resume_try(&self, range: &mut TryRange) {
+        let previous = range.start.replace(self.position());
+        assert!(previous.is_none(), "the code is already protected");
+    }
+
+    /// Start a handler for the exceptions of the classes `caught` that `range` throws, or for
+    /// all exceptions if `caught` is None. It has the locals that exist before the range, which
+    /// keep their types in it, and an `exception` on the stack (JVMS 25 §4.10.1.6).
     pub(super) fn start_handler(
         &mut self,
         range: &TryRange,
-        caught: &[ClassType],
+        caught: Option<&[ClassType]>,
         exception: StackValue,
     ) -> Result<(), CodegenError> {
         assert!(!self.is_reachable, "code runs into an exception handler");
+        assert!(range.start.is_none(), "a handler protects itself");
         self.assert_stack_empty();
         let handler = self.new_label();
-        self.labels[handler.0].locals = Some(range.start.locals);
+        self.labels[handler.0].locals = Some(range.locals);
         self.stack.push(exception)?;
         self.update_max_stack();
         self.place_label(handler);
-        for &catch_type in caught {
-            self.handlers.push(HandlerEntry {
-                start: range.start.position,
-                end: range.end,
+        let added = range.parts.len() * caught.map_or(1, <[ClassType]>::len);
+        let len = self.handlers.len() + added;
+        if len > usize::from(u16::MAX) {
+            let kind = TableKind::ExceptionTable;
+            return Err(ClassfileError::TableTooLarge { kind, len }.into());
+        }
+        let mut add_rows = |catch_type| {
+            let rows = range.parts.iter().map(|&(start, end)| HandlerEntry {
+                start,
+                end,
                 handler,
                 catch_type,
             });
+            self.handlers.extend(rows);
+        };
+        match caught {
+            Some(caught) => caught.iter().for_each(|&it| add_rows(Some(it))),
+            None => add_rows(None),
         }
         Ok(())
     }
@@ -1214,7 +1241,9 @@ impl<'c> Emitter<'c> {
                 start_pc: pcs[entry.start.0],
                 end_pc: pcs[entry.end.0],
                 handler_pc: pcs[self.label_position(entry.handler).0],
-                catch_type: entry.catch_type.internal_name(self.classes).to_owned(),
+                catch_type: entry
+                    .catch_type
+                    .map(|it| it.internal_name(self.classes).to_owned()),
             })
             .collect()
     }

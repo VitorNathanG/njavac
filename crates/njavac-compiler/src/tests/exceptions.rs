@@ -471,7 +471,7 @@ fn with_calls(members: &[&str]) -> Vec<String> {
     programs.collect()
 }
 
-fn accept_members(library: &Library, members: &[&str]) {
+pub(super) fn accept_members(library: &Library, members: &[&str]) {
     let programs = with_calls(members);
     accept_all(
         library,
@@ -479,7 +479,7 @@ fn accept_members(library: &Library, members: &[&str]) {
     );
 }
 
-fn refuse_members(library: &Library, message: &str, members: &[&str]) {
+pub(super) fn refuse_members(library: &Library, message: &str, members: &[&str]) {
     let programs = with_calls(members);
     let programs: Vec<_> = programs.iter().map(String::as_str).collect();
     refuse_all(library, message, &programs);
@@ -559,12 +559,19 @@ fn a_try_statement_has_clauses_with_one_parameter_each() {
         &["try¦;", "try { } catch (Error x)¦;"],
     );
     refused(
-        UnsupportedSyntax,
-        "`finally` is unsupported",
-        &[
-            "try { } ¦finally { }",
-            "try { } catch (Error x) { } ¦finally { }",
-        ],
+        ParseError,
+        "unexpected keyword in expression: `catch`",
+        &["try { } finally { } ¦catch (Error x) { }"],
+    );
+    refused(
+        ParseError,
+        "unexpected keyword in expression: `finally`",
+        &["¦finally { }", "try { } finally { } ¦finally { }"],
+    );
+    refused(
+        ParseError,
+        "expected LBrace, found Semicolon",
+        &["try { } finally¦;"],
     );
     refused(
         UnsupportedSyntax,
@@ -869,12 +876,12 @@ fn a_try_statement_completes_if_its_block_or_a_clause_does() {
 
 /// The exception table, `max_stack`, `max_locals`, and the locals and the stack of each frame
 /// of a method `m(int a, long l)` with `body`.
-fn handlers_of(body: &str) -> String {
+pub(super) fn handlers_of(body: &str) -> String {
     let member = format!("static int m(int a, long l) throws Throwable {{ {body} }}");
     handlers_in(&member, "m", "(IJ)I")
 }
 
-fn handlers_in(members: &str, name: &str, descriptor: &str) -> String {
+pub(super) fn handlers_in(members: &str, name: &str, descriptor: &str) -> String {
     let program =
         format!("class X {{ {members} static int i() {{ return 0; }} {CALLS} }} | {CLASSES}");
     let classes = accept(&jdk(), &program);
