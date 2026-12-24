@@ -242,13 +242,11 @@ impl Parser {
         })
     }
 
-    /// The rest of a name that starts with `first`. The dots of `C...` are no part
-    /// of it.
+    /// The rest of a name that starts with `first`.
     fn qualified_name(&mut self, first: Name) -> CompileResult<QualifiedName> {
         let mut qualifier = Vec::new();
         let mut name = first;
-        while matches!(self.peek(), TokenKind::Dot) && !matches!(self.peek_kind(1), TokenKind::Dot)
-        {
+        while matches!(self.peek(), TokenKind::Dot) {
             self.bump();
             qualifier.push(std::mem::replace(&mut name, self.expect_name()?));
         }
@@ -832,22 +830,28 @@ impl Parser {
                 false
             };
             let mut ty = self.parse_type_syntax()?;
-            if matches!(self.peek(), TokenKind::Dot)
-                && matches!(self.peek_kind(1), TokenKind::Dot)
-                && matches!(self.peek_kind(2), TokenKind::Dot)
-            {
-                return Err(Diagnostic::unsupported_syntax(
-                    self.span(),
-                    "variable-arity parameter is unsupported",
-                ));
+            let is_variable_arity = matches!(self.peek(), TokenKind::Ellipsis);
+            if is_variable_arity {
+                ty.add_dims(1, self.span());
+                self.bump();
             }
             let name = self.expect_name()?;
+            if is_variable_arity && !matches!(self.peek(), TokenKind::RParen) {
+                return Err(Diagnostic::parse(
+                    self.span(),
+                    format!(
+                        "expected `)` after a variable arity parameter, found {:?}",
+                        self.peek()
+                    ),
+                ));
+            }
             let extra_dims = self.parse_array_dims()?;
             ty.add_dims(extra_dims, self.previous_span());
             let span = start.join(self.previous_span());
             params.push(Param {
                 span,
                 is_final,
+                is_variable_arity,
                 name,
                 ty,
             });

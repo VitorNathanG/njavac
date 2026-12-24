@@ -35,6 +35,10 @@ public class BoxedArguments {
         return null;
     }
 
+    static String flags(long l, Object o, boolean b) {
+        return l + " " + o + " " + b;
+    }
+
     static int sum(int a, int b, int c) {
         return a + b + c;
     }
@@ -96,6 +100,8 @@ public class BoxedArguments {
         System.out.println(select(1.5));
         System.out.println(kind((1)));
         System.out.println(wide(five, 2.5, five, 7L, five));
+        Boolean set = true;
+        System.out.println(flags(1, args.length < five, set));
         System.out.println(sum(value(1), value(2), value(3)));
         try {
             sum(value(4), none(), value(5));

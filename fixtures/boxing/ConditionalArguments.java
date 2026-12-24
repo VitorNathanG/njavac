@@ -15,8 +15,8 @@ public class ConditionalArguments {
         return l + " " + s + " " + d + " " + c + " " + o;
     }
 
-    static String assigned(Object o, int i) {
-        return o + " " + i;
+    static String only(Object o) {
+        return " " + o;
     }
 
     public static void main(String[] args) {
@@ -34,8 +34,7 @@ public class ConditionalArguments {
         System.out.println(select(true ? "a" : 1));
         System.out.println(select(false ? "a" : 1));
         System.out.println(text(true ? "a" : null));
-        int x;
-        System.out.println(assigned(yes ? (x = 1) : "a" + (x = 2), x));
+        System.out.println(only(yes ? 1 : true) + only(no ? 1 : true));
 
         StringBuilder builder = new StringBuilder();
         builder.append(yes ? 1 : "a").append(yes ? 'c' : one).append(yes ? 'd' : null);

@@ -22,8 +22,7 @@ use super::super::constants::{
 };
 use super::super::inheritance::is_overridden_beside;
 use super::super::library_member::{
-    is_abstract, is_permitted, is_potentially_applicable, is_signature_polymorphic,
-    parameter_types, result_type,
+    is_abstract, is_permitted, is_signature_polymorphic, parameter_types, result_type,
 };
 use super::super::member::{Denied, Found, FoundMethod};
 use super::super::subtyping::{
@@ -31,10 +30,10 @@ use super::super::subtyping::{
     is_reference_subtype, is_strict_applicable, reference_comparison, unboxed_type,
 };
 use super::super::{
-    BinaryExpressionFacts, BoxConversion, CONSTRUCTOR_NAME, CallReceiver, CompoundAssignmentFacts,
-    ConditionalFacts, ConditionalKind, ConstructorId, Conversion, DirectAttribution,
-    EnclosingInstance, ExprFacts, FieldAccess, MethodHeader, ResolvedCall, ResolvedInvocation,
-    ResolvedVar, ValueConversion, binary_promote, conditional_numeric_type,
+    Arguments, BinaryExpressionFacts, BoxConversion, CONSTRUCTOR_NAME, CallReceiver,
+    CompoundAssignmentFacts, ConditionalFacts, ConditionalKind, ConstructorId, Conversion,
+    DirectAttribution, EnclosingInstance, ExprFacts, FieldAccess, MethodHeader, ResolvedCall,
+    ResolvedInvocation, ResolvedVar, ValueConversion, binary_promote, conditional_numeric_type,
     is_implicit_constant_narrowing, is_integral, is_numeric, primitive_widens_to, resolve_type,
     select_chain_root, unary_promote,
 };
@@ -1346,7 +1345,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// The type of a reference conditional expression with these operands (JLS 25 §15.25.3).
-    /// Converts the operands to it.
+    /// Converts the operands to it, except in an argument, whose type is not known yet.
     /// Outside `validate_conditional`, whose stack frame repeats for nested conditionals.
     #[inline(never)]
     fn reference_conditional_type(
@@ -1612,43 +1611,55 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         name: &Name,
         argument_count: usize,
     ) -> SemaResult<Vec<MethodCandidate<'c>>> {
-        let mut candidates: Vec<MethodCandidate<'c>> = Vec::new();
+        let mut found = Vec::new();
         for is_by_name in [true, false] {
-            let by_name = candidates.len();
             for import in self.scope.unit.static_imports(&name.text, is_by_name) {
-                for method in self.static_methods(import.class, name, argument_count)? {
-                    let is_repeated = candidates.iter().any(|known| known.is_same(&method));
-                    let is_shadowed = candidates[..by_name].iter().any(|known| {
-                        !known.is_undecidable()
-                            && !method.is_undecidable()
-                            && known.params() == method.params()
-                    });
-                    if !is_repeated && !is_shadowed {
-                        candidates.push(method);
-                    }
-                }
+                let methods = self.static_methods(import.class, name)?;
+                found.push((is_by_name, import.class, methods));
             }
         }
+        // Other methods can neither be selected nor shadow one that can. Their parameter
+        // types can be missing.
+        let methods = found.iter().flat_map(|(.., methods)| methods);
+        let selectable = methods.filter(|it| it.accepts(argument_count));
+        let parameter_counts: Vec<_> = selectable.map(|it| it.parameter_count()).collect();
+        let mut candidates: Vec<MethodCandidate<'c>> = Vec::new();
+        let mut by_name = 0;
+        for (is_by_name, owner, mut methods) in found {
+            methods.retain(|it| parameter_counts.contains(&it.parameter_count()));
+            let methods = self.candidates_of(owner, methods)?;
+            for method in methods {
+                let is_repeated = candidates.iter().any(|known| known.is_same(&method));
+                let is_shadowed = candidates[..by_name].iter().any(|known| {
+                    !is_by_name
+                        && !known.is_undecidable()
+                        && !method.is_undecidable()
+                        && known.params() == method.params()
+                });
+                if !is_repeated && !is_shadowed {
+                    candidates.push(method);
+                }
+            }
+            if is_by_name {
+                by_name = candidates.len();
+            }
+        }
+        candidates.retain(|it| it.is_potentially_applicable(argument_count));
         Ok(candidates)
     }
 
     /// The static methods `name` of `owner` that the unit can import.
-    fn static_methods(
-        &self,
-        owner: ClassType,
-        name: &Name,
-        argument_count: usize,
-    ) -> SemaResult<Vec<MethodCandidate<'c>>> {
+    fn static_methods(&self, owner: ClassType, name: &Name) -> SemaResult<Vec<FoundMethod<'c>>> {
         let access = Access::outside(self.scope.unit.package());
         let all = self.class.all;
-        let found = all.find_methods(owner, &name.text, Some(argument_count), access)?;
+        let found = all.find_methods(owner, &name.text, None, access)?;
         let mut methods = found.usable;
         methods.retain(|method| method.is_static());
-        self.candidates_of(owner, methods)
+        Ok(methods)
     }
 
-    /// Validate the arguments and select the most specific applicable candidate
-    /// that is accessible.
+    /// Validate the arguments, select the most specific applicable candidate that is
+    /// accessible, and convert the arguments for it.
     fn select_candidate(
         &mut self,
         candidates: Candidates<'c>,
@@ -1657,7 +1668,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         span: Span,
         exprs: &ExprArena,
         in_value_context: bool,
-    ) -> SemaResult<(Chosen<'c>, Vec<Type>)> {
+    ) -> SemaResult<(Chosen<'c>, ArgumentTypes)> {
         let candidates = usable_candidates(candidates, callee, args.len())?;
         if in_value_context && candidates.iter().all(MethodCandidate::is_void) {
             return Err(
@@ -1673,7 +1684,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             self.add_operands(position, arg, exprs, &mut operands);
         }
         let chosen = self.select_overload(candidates, callee, &operands)?;
-        self.convert_arguments(&chosen.method, args, &operands, &mut arg_types, exprs)?;
+        self.convert_arguments(&chosen, args, &operands, &mut arg_types, exprs)?;
+        let arg_types = ArgumentTypes {
+            types: arg_types,
+            is_variable_arity: chosen.phase == Phase::VariableArity,
+        };
         Ok((chosen, arg_types))
     }
 
@@ -1702,26 +1717,26 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         operands.push(Operand { position, expr, ty });
     }
 
-    /// Convert the arguments for the chosen `method`, and set `types` to their types after
+    /// Convert the arguments for the chosen method, and set `types` to their types after
     /// boxing and unboxing.
     /// Outside `select_candidate`, whose stack frame repeats for nested calls.
     #[inline(never)]
     fn convert_arguments(
         &mut self,
-        method: &MethodCandidate<'_>,
+        chosen: &Chosen<'_>,
         args: &[ExprId],
         operands: &[Operand],
         types: &mut [Type],
         exprs: &ExprArena,
     ) -> SemaResult<()> {
         let classes = self.class.classes;
-        let is_polymorphic = method.is_signature_polymorphic(classes)?;
+        let is_polymorphic = chosen.method.is_signature_polymorphic(classes)?;
         for operands in operands.chunk_by(|a, b| a.position == b.position) {
             let position = operands[0].position;
             let arg = args[position];
             let is_conditional = operands.len() > 1;
             let param = match (is_polymorphic, is_conditional) {
-                (false, _) => method.params()[position],
+                (false, _) => chosen.method.parameter_type(position, chosen.phase),
                 // The parameter has the type of the argument (JLS 25 §15.12.3).
                 (true, false) => continue,
                 // The type of a poly expression is its target type (§15.25.3): that of the
@@ -1795,40 +1810,52 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             return Ok(Chosen {
                 method: candidates.swap_remove(0),
                 others: Vec::new(),
+                phase: Phase::Strict,
             });
         }
-        let mut selected = most_specific(classes, &candidates, operands, is_strict_applicable)?;
-        if matches!(selected, Err(OverloadError::NoneApplicable)) {
-            selected = most_specific(classes, &candidates, operands, is_loosely_applicable)?;
+        let mut phase = Phase::Strict;
+        let mut selected = most_specific(classes, &candidates, operands, phase)?;
+        for next in [Phase::Loose, Phase::VariableArity] {
+            if !matches!(selected, Err(OverloadError::NoneApplicable)) {
+                break;
+            }
+            phase = next;
+            selected = most_specific(classes, &candidates, operands, phase)?;
         }
         match selected {
-            Ok(chosen) => Ok(Chosen {
-                method: candidates.swap_remove(chosen),
-                others: Vec::new(),
-            }),
-            Err(OverloadError::NoneApplicable) => {
-                for candidate in &candidates {
-                    if candidate.is_applicable_by_variable_arity(classes, operands)? {
-                        return Err(unsupported("variable arity").into());
-                    }
-                }
-                Err(Diagnostic::semantic(
-                    callee.name.span,
-                    format!("no suitable overload found for {callee}"),
-                )
-                .into())
+            Ok(chosen) => {
+                let method = candidates.swap_remove(chosen);
+                self.require_accessible_component(&method, phase, callee)?;
+                Ok(Chosen {
+                    method,
+                    others: Vec::new(),
+                    phase,
+                })
             }
+            Err(OverloadError::NoneApplicable) => Err(Diagnostic::semantic(
+                callee.name.span,
+                format!("no suitable overload found for {callee}"),
+            )
+            .into()),
             // Imports can give equal signatures of different classes.
             Err(OverloadError::SameParameters(first, second))
                 if candidates[first].owner() == candidates[second].owner() =>
             {
                 let parameters = candidates[first].params().to_vec();
-                candidates.retain(|it| it.params() == parameters);
+                candidates.retain(|it| {
+                    it.params() == parameters
+                        && (phase != Phase::VariableArity || it.is_variable_arity())
+                });
                 match preferred_candidate(classes, &candidates)? {
-                    Some(preferred) => Ok(Chosen {
-                        method: candidates.swap_remove(preferred),
-                        others: candidates,
-                    }),
+                    Some(preferred) => {
+                        let method = candidates.swap_remove(preferred);
+                        self.require_accessible_component(&method, phase, callee)?;
+                        Ok(Chosen {
+                            method,
+                            others: candidates,
+                            phase,
+                        })
+                    }
                     None => Err(unsupported("a repeated declaration").into()),
                 }
             }
@@ -2084,7 +2111,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let is_polymorphic = chosen.method.is_signature_polymorphic(classes)?;
         let (owner, member, params, return_type) = match chosen.method {
             MethodCandidate::Declared { owner, header } => {
-                let call = ResolvedCall::declared(classes, owner, receiver, header, &arg_types);
+                let call = ResolvedCall::declared(
+                    classes,
+                    owner,
+                    receiver,
+                    header,
+                    arg_types.passed_to(&header.params),
+                );
                 return self.through_accessor(host, call, is_static, is_super);
             }
             MethodCandidate::Library {
@@ -2095,7 +2128,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 let result = library_result.expect("the result of a library method is known");
                 let name = Cow::Owned(method.name.clone());
                 if is_polymorphic {
-                    let params = self.polymorphic_parameters(callee, &arg_types)?;
+                    let params = self.polymorphic_parameters(callee, &arg_types.types)?;
                     let result = result_use.of_polymorphic(result);
                     (owner, name, params, result)
                 } else {
@@ -2124,8 +2157,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 }
             },
         };
+        let arguments = arg_types.passed_to(&params);
         let invocation = ResolvedInvocation::new(classes, owner, member, params, return_type);
-        let call = ResolvedCall::new(receiver, invocation, &arg_types);
+        let call = ResolvedCall::new(receiver, invocation, arguments);
         self.through_accessor(host, call, is_static, is_super)
     }
 
@@ -2160,6 +2194,26 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok(params)
     }
 
+    /// Check that the class of the array that a call creates for `method` is accessible
+    /// (JLS 25 §15.9.3, §15.12.3).
+    fn require_accessible_component(
+        &self,
+        method: &MethodCandidate<'_>,
+        phase: Phase,
+        callee: Callee<'_>,
+    ) -> SemaResult<()> {
+        if phase != Phase::VariableArity {
+            return Ok(());
+        }
+        let component = variable_arity_type(method.params(), method.params().len() - 1);
+        if self.class.is_accessible_type(component)? {
+            return Ok(());
+        }
+        let component = component.source_name(self.class.classes);
+        let message = format!("the element type `{component}` for {callee} is not accessible");
+        Err(Diagnostic::semantic(callee.name.span, message).into())
+    }
+
     /// Select a constructor of a library class for `new` or `super(args)`.
     /// Outside `validate_new_object`, whose stack frame repeats for nested creations.
     #[inline(never)]
@@ -2179,7 +2233,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let constructors = record
             .methods
             .iter()
-            .filter(|it| it.name == CONSTRUCTOR_NAME && is_potentially_applicable(it, args.len()));
+            .filter(|it| it.name == CONSTRUCTOR_NAME && it.is_potentially_applicable(args.len()));
         let mut found = Found::nothing();
         let access = self.constructor_access(caller);
         for constructor in constructors {
@@ -2220,6 +2274,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             .into());
         }
         let params = params.expect("a chosen constructor has known parameters");
+        let arguments = arg_types.passed_to(&params);
         let invocation = ResolvedInvocation::with_outer(
             classes,
             class,
@@ -2228,7 +2283,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             params,
             Type::Void,
         );
-        Ok(ResolvedCall::new(caller.receiver(), invocation, &arg_types))
+        Ok(ResolvedCall::new(caller.receiver(), invocation, arguments))
     }
 
     /// Check that the analyzed code may throw the exceptions of a call (JLS 25 §11.2.1).
@@ -2269,7 +2324,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         require_instantiable(record, name, caller)?;
         let mut found = Found::nothing();
         let access = self.constructor_access(caller);
-        for header in headers.iter().filter(|it| it.params.len() == args.len()) {
+        for header in headers
+            .iter()
+            .filter(|it| it.is_potentially_applicable(args.len()))
+        {
             found.add(record, header.flags(), FoundMethod::Source(header), access);
         }
         let candidates = Candidates {
@@ -2298,7 +2356,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             owner,
             caller.receiver(),
             &headers[index],
-            &arg_types,
+            arg_types.passed_to(&headers[index].params),
         );
         Ok((ConstructorId(index), call))
     }
@@ -2340,7 +2398,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             }
             ClassType::Object if new_object.args.is_empty() => {
                 let invocation = ResolvedInvocation::object_constructor(self.class.classes);
-                ResolvedCall::new(CallReceiver::NewObject, invocation, &[])
+                ResolvedCall::new(
+                    CallReceiver::NewObject,
+                    invocation,
+                    Arguments::fixed(&[], &[]),
+                )
             }
             ClassType::Object => return Err(object_takes_no_arguments(name.span).into()),
             ClassType::String | ClassType::Library(_) => {
@@ -2824,7 +2886,85 @@ impl MethodCandidate<'_> {
     }
 
     fn is_variable_arity(&self) -> bool {
-        matches!(self, MethodCandidate::Library { method, .. } if method.is_variable_arity())
+        match self {
+            MethodCandidate::Declared { header, .. } => header.is_variable_arity,
+            MethodCandidate::Library { method, .. } => method.is_variable_arity(),
+            MethodCandidate::Inherited(_) => false,
+        }
+    }
+
+    fn is_potentially_applicable(&self, argument_count: usize) -> bool {
+        match self {
+            MethodCandidate::Declared { header, .. } => {
+                header.is_potentially_applicable(argument_count)
+            }
+            MethodCandidate::Library { method, .. } => {
+                method.is_potentially_applicable(argument_count)
+            }
+            MethodCandidate::Inherited(method) => method.params.len() == argument_count,
+        }
+    }
+
+    /// The type of the parameter for the argument at `position`.
+    fn parameter_type(&self, position: usize, phase: Phase) -> Type {
+        match phase {
+            Phase::Strict | Phase::Loose => self.params()[position],
+            Phase::VariableArity => variable_arity_type(self.params(), position),
+        }
+    }
+
+    /// Whether this candidate is applicable to the arguments in `phase`.
+    fn is_applicable(
+        &self,
+        classes: &ClassTable<'_>,
+        operands: &[Operand],
+        phase: Phase,
+    ) -> Result<bool, LibraryError> {
+        let count = argument_count(operands);
+        let fits = match phase {
+            Phase::Strict | Phase::Loose => count == self.params().len(),
+            Phase::VariableArity => {
+                self.is_variable_arity() && self.is_potentially_applicable(count)
+            }
+        };
+        if !fits {
+            return Ok(false);
+        }
+        for operand in operands {
+            let param = self.parameter_type(operand.position, phase);
+            let converts = match phase {
+                Phase::Strict => is_strict_applicable(classes, operand.ty, param)?,
+                Phase::Loose | Phase::VariableArity => {
+                    is_loosely_applicable(classes, operand.ty, param)?
+                }
+            };
+            if !converts {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether this candidate is more specific than `other`, or as specific, for `count`
+    /// arguments (JLS 25 §15.12.2.5). Both are applicable in `phase`.
+    fn is_more_specific(
+        &self,
+        classes: &ClassTable<'_>,
+        other: &Self,
+        mut count: usize,
+        phase: Phase,
+    ) -> Result<bool, LibraryError> {
+        if phase == Phase::VariableArity && other.params().len() == count + 1 {
+            count += 1;
+        }
+        for position in 0..count {
+            let from = self.parameter_type(position, phase);
+            let to = other.parameter_type(position, phase);
+            if !is_strict_applicable(classes, from, to)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn is_abstract(&self) -> bool {
@@ -2875,29 +3015,6 @@ impl MethodCandidate<'_> {
         let owner = classes.record(*owner)?;
         Ok(owner.is_some_and(|it| is_signature_polymorphic(it, method)))
     }
-
-    /// Whether this candidate is applicable by variable arity invocation (JLS 25 §15.12.2.4).
-    fn is_applicable_by_variable_arity(
-        &self,
-        classes: &ClassTable<'_>,
-        operands: &[Operand],
-    ) -> Result<bool, LibraryError> {
-        let Some((Type::Array(last), fixed)) = self
-            .params()
-            .split_last()
-            .filter(|_| self.is_variable_arity())
-        else {
-            return Ok(false);
-        };
-        for operand in operands {
-            let param = fixed.get(operand.position).copied();
-            let param = param.unwrap_or_else(|| last.component_type());
-            if !is_loosely_applicable(classes, operand.ty, param)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
 }
 
 /// An expression whose value an argument can have.
@@ -2907,6 +3024,11 @@ struct Operand {
     /// The operand, with parentheses around it.
     expr: ExprId,
     ty: Type,
+}
+
+/// The number of the arguments that have these operands. Each has at least one.
+fn argument_count(operands: &[Operand]) -> usize {
+    operands.last().map_or(0, |it| it.position + 1)
 }
 
 /// The type that a descriptor names for `ty`, with `Serializable` in place of the types
@@ -2959,6 +3081,52 @@ struct Chosen<'c> {
     method: MethodCandidate<'c>,
     /// The other abstract and default methods with its signature that the class inherits.
     others: Vec<MethodCandidate<'c>>,
+    phase: Phase,
+}
+
+/// How the arguments of a call are matched with the parameters of a method.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// One to one, without boxing and unboxing (JLS 25 §15.12.2.2).
+    Strict,
+    /// One to one (§15.12.2.3).
+    Loose,
+    /// The last parameter takes any number of arguments (§15.12.2.4).
+    VariableArity,
+}
+
+/// The types of the arguments of a call after boxing and unboxing.
+struct ArgumentTypes {
+    types: Vec<Type>,
+    is_variable_arity: bool,
+}
+
+impl ArgumentTypes {
+    /// The arguments for these parameters.
+    fn passed_to(self, parameters: &[Type]) -> Arguments {
+        if !self.is_variable_arity {
+            return Arguments::fixed(&self.types, parameters);
+        }
+        let types = self.types.iter().enumerate();
+        Arguments {
+            conversions: types
+                .map(|(position, &ty)| {
+                    let parameter = variable_arity_type(parameters, position);
+                    ValueConversion::from_convertible(ty, parameter)
+                })
+                .collect(),
+            is_variable_arity: true,
+        }
+    }
+}
+
+/// The type of the variable arity parameter for the argument at `position` (JLS 25 §15.12.2.4).
+fn variable_arity_type(parameters: &[Type], position: usize) -> Type {
+    match parameters.split_last() {
+        Some((_, fixed)) if position < fixed.len() => fixed[position],
+        Some((Type::Array(last), _)) => last.component_type(),
+        _ => unreachable!("a variable arity parameter is an array"),
+    }
 }
 
 impl Chosen<'_> {
@@ -3131,51 +3299,46 @@ enum OverloadError {
     Ambiguous,
 }
 
-/// The position of the most specific candidate to whose parameters `converts` permits to
-/// convert all operands (JLS 25 §15.12.2.5).
+/// The position of the most specific candidate that is applicable in `phase`, the only one
+/// than which no other is strictly more specific (JLS 25 §15.12.2.5). It need not be more
+/// specific than all others, as the relation is not transitive for variable arity.
 fn most_specific(
     classes: &ClassTable<'_>,
     candidates: &[MethodCandidate<'_>],
     operands: &[Operand],
-    converts: fn(&ClassTable<'_>, Type, Type) -> Result<bool, LibraryError>,
+    phase: Phase,
 ) -> Result<Result<usize, OverloadError>, LibraryError> {
-    let count = operands.last().map_or(0, |it| it.position + 1);
     let mut applicable = Vec::new();
-    'candidates: for (position, candidate) in candidates.iter().enumerate() {
-        let params = candidate.params();
-        if params.len() != count {
-            continue;
+    for (position, candidate) in candidates.iter().enumerate() {
+        if candidate.is_applicable(classes, operands, phase)? {
+            applicable.push(position);
         }
-        for operand in operands {
-            if !converts(classes, operand.ty, params[operand.position])? {
-                continue 'candidates;
-            }
-        }
-        applicable.push(position);
     }
     if applicable.is_empty() {
         return Ok(Err(OverloadError::NoneApplicable));
     }
-    let is_subtype = |from: &[Type], to: &[Type]| {
-        for (&from, &to) in from.iter().zip(to) {
-            if !is_strict_applicable(classes, from, to)? {
-                return Ok::<_, LibraryError>(false);
-            }
-        }
-        Ok(true)
-    };
-    let mut most_specific = None;
+    let count = argument_count(operands);
+    let mut best = Vec::new();
     for &position in &applicable {
-        let mut is_most_specific = true;
+        let candidate = &candidates[position];
+        let mut is_maximal = true;
         for &other in &applicable {
-            is_most_specific &=
-                is_subtype(candidates[position].params(), candidates[other].params())?;
+            let other = &candidates[other];
+            is_maximal &= candidate.is_more_specific(classes, other, count, phase)?
+                || !other.is_more_specific(classes, candidate, count, phase)?;
         }
-        if is_most_specific && let Some(first) = most_specific.replace(position) {
-            return Ok(Err(OverloadError::SameParameters(first, position)));
+        if is_maximal {
+            best.push(position);
         }
     }
-    Ok(most_specific.ok_or(OverloadError::Ambiguous))
+    let params = |position: usize| candidates[position].params();
+    Ok(match best[..] {
+        [position] => Ok(position),
+        [first, second, ..] if best.iter().all(|&it| params(it) == params(first)) => {
+            Err(OverloadError::SameParameters(first, second))
+        }
+        _ => Err(OverloadError::Ambiguous),
+    })
 }
 
 /// Whether an expression is `this` without a class name, parenthesized or not.

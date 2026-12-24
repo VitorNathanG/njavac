@@ -10,10 +10,19 @@ use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::sema::library_member::is_checked;
 use crate::sema::subtyping::is_class_subtype;
 use crate::sema::{
-    CONSTRUCTOR_NAME, CallReceiver, DirectAttribution, EnclosingInstance, ResolvedCall,
+    Arguments, CONSTRUCTOR_NAME, CallReceiver, DirectAttribution, EnclosingInstance, ResolvedCall,
     ResolvedInvocation, ValueConversion, constructor_header,
 };
 use crate::span::Span;
+
+/// The constructor that the one of an anonymous class calls.
+struct SuperclassConstructor {
+    params: Vec<Type>,
+    is_variable_arity: bool,
+    /// The arguments of the creation for these parameters.
+    arguments: Arguments,
+    exceptions: Vec<ClassType>,
+}
 
 impl MethodAnalyzer<'_, '_, '_> {
     /// Validate `new T(args) { ... }` or `e.new T(args) { ... }`, where the anonymous class is at
@@ -56,8 +65,13 @@ impl MethodAnalyzer<'_, '_, '_> {
             let outer = outer.expect("the superclass is an inner class");
             qualifier_type = Some(Type::Class(outer));
         }
-        let (params, mut conversions, mut thrown) =
-            self.select_anonymous_superclass(class, name, args, span, exprs)?;
+        let selected = self.select_anonymous_superclass(class, name, args, span, exprs)?;
+        let SuperclassConstructor {
+            params,
+            is_variable_arity,
+            mut arguments,
+            exceptions: mut thrown,
+        } = selected;
 
         let creation = AnonymousCreation {
             name,
@@ -76,21 +90,22 @@ impl MethodAnalyzer<'_, '_, '_> {
         let mut params = creation.params;
         if let Some(ty) = qualifier_type {
             params.insert(0, ty);
-            conversions.insert(0, ValueConversion::Reference);
+            arguments.conversions.insert(0, ValueConversion::Reference);
         }
         let header = constructor_header(
             classes,
             Visibility::PackagePrivate,
             classes.instance_outer(class),
             params,
+            is_variable_arity,
             self.throws_clause(thrown)?,
         );
         let this_class = self.class.this_class();
         let enclosing = self.implicit_instance(ClassType::Source(class), Some(this_class), name)?;
         let class_type = ClassType::Source(class);
         let receiver = CallReceiver::NewObject;
-        let call = ResolvedCall::declared(classes, class_type, receiver, &header, &header.params);
-        let call = call.with_conversions(conversions).with_enclosing(enclosing);
+        let call = ResolvedCall::declared(classes, class_type, receiver, &header, arguments);
+        let call = call.with_enclosing(enclosing);
         self.expr_facts.set_anonymous_constructor(class, header);
         let user = (this_class, !self.has_this);
         let captures = &mut self.expr_facts.captures;
@@ -101,8 +116,7 @@ impl MethodAnalyzer<'_, '_, '_> {
     }
 
     /// Select the superclass constructor that the constructor of the anonymous class `class`
-    /// calls. Return its parameters, the conversions of the arguments to them, and its
-    /// exceptions.
+    /// calls.
     fn select_anonymous_superclass(
         &mut self,
         class: ClassId,
@@ -110,14 +124,19 @@ impl MethodAnalyzer<'_, '_, '_> {
         args: &[ExprId],
         span: Span,
         exprs: &ExprArena,
-    ) -> SemaResult<(Vec<Type>, Vec<ValueConversion>, Vec<ClassType>)> {
+    ) -> SemaResult<SuperclassConstructor> {
         let classes = self.class.classes;
         let superclass = classes.superclass(class);
         let caller = ConstructorCaller::AnonymousClass(class);
-        let (call, exceptions) = match superclass {
+        let (call, is_variable_arity, exceptions) = match superclass {
             ClassType::Object => {
                 return match args {
-                    [] => Ok((Vec::new(), Vec::new(), Vec::new())),
+                    [] => Ok(SuperclassConstructor {
+                        params: Vec::new(),
+                        is_variable_arity: false,
+                        arguments: Arguments::fixed(&[], &[]),
+                        exceptions: Vec::new(),
+                    }),
                     _ if classes.parents(class).interfaces.is_empty() => {
                         Err(object_takes_no_arguments(name.span).into())
                     }
@@ -131,7 +150,8 @@ impl MethodAnalyzer<'_, '_, '_> {
                 let (id, call) =
                     self.select_constructor(source, name, args, caller, span, exprs)?;
                 let headers = &self.class.all.of(source).constructor_headers;
-                (call, &headers[id.0].exceptions)
+                let selected = &headers[id.0];
+                (call, selected.is_variable_arity, &selected.exceptions)
             }
             _ => {
                 let call =
@@ -142,13 +162,18 @@ impl MethodAnalyzer<'_, '_, '_> {
                     it.name == CONSTRUCTOR_NAME && it.descriptor == call.invocation().descriptor()
                 });
                 let selected = selected.expect("the class has the selected constructor");
-                (call, &selected.exceptions)
+                (call, selected.is_variable_arity(), &selected.exceptions)
             }
         };
         let exceptions = exceptions.iter().map(|it| classes.class_type(it));
         let exceptions = exceptions.collect::<Result<_, _>>()?;
         let params = call.invocation().parameter_types().to_vec();
-        Ok((params, call.argument_conversions, exceptions))
+        Ok(SuperclassConstructor {
+            params,
+            is_variable_arity,
+            arguments: call.arguments,
+            exceptions,
+        })
     }
 
     /// The checked exceptions among `thrown` without those that others include.
@@ -192,7 +217,8 @@ impl MethodAnalyzer<'_, '_, '_> {
             params,
             Type::Void,
         );
-        let call = ResolvedCall::new(CallReceiver::This, invocation, &creation.params);
+        let arguments = Arguments::fixed(&creation.params, &creation.params);
+        let call = ResolvedCall::new(CallReceiver::This, invocation, arguments);
         let enclosing = match creation.has_qualifier {
             true => Some(EnclosingInstance::Parameter),
             false => self.implicit_instance(superclass, classes.outer(class), creation.name)?,

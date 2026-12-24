@@ -915,30 +915,6 @@ fn nested_classes_in_the_constant_pool_are_listed() {
 }
 
 #[test]
-fn variable_arity_is_refused_as_unsupported() {
-    assert_refused(&[
-        (
-            UnsupportedSemantic,
-            "variable arity in a call of method `printf` is unsupported",
-            &[
-                "void f() { System.out.¦printf(\"%d\", 5); }",
-                "void f() { System.out.¦printf(\"%d\"); }",
-            ],
-        ),
-        (
-            UnsupportedSemantic,
-            "variable arity in a call of method `format` is unsupported",
-            &["void f() { String.¦format(\"%d\", 5); }"],
-        ),
-        (
-            UnsupportedSemantic,
-            "variable arity in a call of method `formatted` is unsupported",
-            &["void f() { \"%d\".¦formatted(5); }"],
-        ),
-    ]);
-}
-
-#[test]
 fn arguments_are_boxed_only_if_no_method_applies_without() {
     let called = |members: &str| references(members).pop().expect("a method is called");
     for (members, descriptor) in [
@@ -978,7 +954,6 @@ fn arguments_are_boxed_only_if_no_method_applies_without() {
                 "void g(byte b) {} void f() { ¦g(1); }",
                 "void g(short s) {} void f(Integer i) { ¦g(i); }",
                 "void g(int i) {} void f() { ¦g(null); }",
-                "void g(int i) {} void f(Object o) { ¦g(o); }",
                 "void g(int i) {} void f(boolean b, Integer i) { ¦g(b ? i : null); }",
                 "void g(Number n) {} void f(boolean b) { ¦g(b ? 1 : \"a\"); }",
             ],

@@ -1175,12 +1175,10 @@ mod tests {
         assert_code(&wrap_main("@"), DiagnosticCode::UnsupportedSyntax);
 
         // NJS1001 (UnsupportedSemantic)
-        for body in [
-            "System.out.printf(\"%d\", 1);",
-            "switch (args) { default: break; }",
-        ] {
-            assert_code(&wrap_main(body), DiagnosticCode::UnsupportedSemantic);
-        }
+        assert_code(
+            &wrap_main("switch (args) { default: break; }"),
+            DiagnosticCode::UnsupportedSemantic,
+        );
         // NJC0001 (CodegenError)
         let oversized_lit = format!("System.out.println(\"{}\");", "a".repeat(65_536));
         assert_code(&wrap_main(&oversized_lit), DiagnosticCode::CodegenError);
@@ -3391,7 +3389,6 @@ public class MethodOps {
             "static List<String> x;",
             "static java.util.List<String> x;",
             "static <T> void f() {}",
-            "static void f(int... x) {}",
         ] {
             assert_code(
                 &format!("public class Negative {{ {member} }}"),

@@ -1531,6 +1531,7 @@ mod tests {
                     params: vec![Param {
                         span: Span::new(6, 15),
                         is_final: false,
+                        is_variable_arity: false,
                         name: Name {
                             text: "args".into(),
                             span: Span::new(11, 15),
@@ -1705,7 +1706,7 @@ mod tests {
     fn reference_bytecode_null_stack_frames_and_null_branches() {
         use super::instruction::{IF_ACMPEQ, IF_ACMPNE, IFNONNULL, IFNULL};
 
-        // A null below a branch keeps the null type. A conditional has that of the parameter.
+        // A null below a branch keeps the null type. A conditional argument has the parameter type.
         for (src, expected_stacks) in [
             (
                 "public class X { static void take(String s, int n) {} public static void main(String[] args) { boolean c = args == null; take(null, c ? 1 : 2); } }",

@@ -391,6 +391,15 @@ fn a_missing_superclass_matters_only_where_it_is_needed() {
 }
 
 #[test]
+fn a_static_import_ignores_the_types_of_methods_with_another_arity() {
+    let root = Root::with(&[ClassSpec::new(PUBLIC, "p/Util")
+        .method(PUBLIC | STATIC, "m", "(I)V")
+        .method(PUBLIC | STATIC, "m", "(Lp/Gone;I)V")]);
+    let source = "import static p.Util.*; class X { void f() { m(1); } }";
+    assert!(compile(&root.library(&["d"]), &[source]).is_ok());
+}
+
+#[test]
 fn the_jdk_is_not_asked_for_classes_of_the_unnamed_package() {
     let root = Root::with(&[ClassSpec::new(PUBLIC, "Plain")]);
     let library = Library::missing("no JDK").with_class_path(vec![root.0.join("d")]);

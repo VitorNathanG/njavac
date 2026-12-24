@@ -53,21 +53,37 @@ impl Gen<'_, '_> {
         let analysis = self.analysis;
         let facts = analysis.array_init(id);
         let array = facts.array_type();
-        let component = array.component_type();
         let elements = &self.array_inits[id].elements;
-        let conversions = facts.element_conversions();
+        self.gen_array(
+            array,
+            elements,
+            facts.element_conversions(),
+            Self::gen_var_init,
+        )
+    }
+
+    /// Create an array of `elements`, each of which `gen_element` converts to the type of a
+    /// component.
+    pub(super) fn gen_array<T: Copy>(
+        &mut self,
+        array: ArrayType,
+        elements: &[T],
+        conversions: &[ValueConversion],
+        gen_element: fn(&mut Self, T, ValueConversion, Type) -> Result<(), CodegenError>,
+    ) -> Result<(), CodegenError> {
+        let component = array.component_type();
         assert_eq!(
             elements.len(),
             conversions.len(),
-            "array initializer length changed"
+            "the number of elements changed"
         );
-        let length = i32::try_from(elements.len()).expect("array initializer length exceeds i32");
+        let length = i32::try_from(elements.len()).expect("the number of elements exceeds i32");
         self.emit_int_const(length)?;
         self.emit_new_array(array)?;
         for (index, (&element, &conversion)) in (0..).zip(elements.iter().zip(conversions)) {
             self.emit_op(DUP)?;
             self.emit_int_const(index)?;
-            self.gen_var_init(element, conversion, component)?;
+            gen_element(self, element, conversion, component)?;
             self.emit_op(array_store_op(component))?;
         }
         Ok(())

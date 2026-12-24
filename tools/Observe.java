@@ -833,12 +833,18 @@ public final class Observe {
             boolean hasCode = method.code().isPresent();
             boolean isAbstract = (flags & ACC_ABSTRACT) != 0;
 
+            // The parameters for captured variables of a constructor follow the array.
+            if ((flags & ACC_VARARGS) != 0 && !desc.substring(0, desc.indexOf(')')).contains("[")) {
+                return String.format(
+                        "variable arity method %s%s without an array parameter", methodName, desc);
+            }
+
             if (isInterface && !"<clinit>".equals(methodName)) {
                 boolean isValid = hasCode
                         ? flags == (ACC_PUBLIC | ACC_BRIDGE | ACC_SYNTHETIC)
-                                || (flags & ~ACC_STATIC) == ACC_PUBLIC
-                                || (flags & ~ACC_STATIC) == ACC_PRIVATE
-                        : flags == (ACC_PUBLIC | ACC_ABSTRACT);
+                                || (flags & ~(ACC_STATIC | ACC_VARARGS)) == ACC_PUBLIC
+                                || (flags & ~(ACC_STATIC | ACC_VARARGS)) == ACC_PRIVATE
+                        : (flags & ~ACC_VARARGS) == (ACC_PUBLIC | ACC_ABSTRACT);
                 if (!isValid || "<init>".equals(methodName)) {
                     return String.format(
                             "invalid interface method %s%s (flags=0x%04x, hasCode=%b)",
@@ -867,8 +873,8 @@ public final class Observe {
                     return "duplicate <init>" + desc + " constructor";
                 }
                 if (!desc.endsWith(")V")
-                        || (flags & ~ACCESS_FLAGS) != 0
-                        || Integer.bitCount(flags) > 1
+                        || (flags & ~(ACCESS_FLAGS | ACC_VARARGS)) != 0
+                        || Integer.bitCount(flags & ACCESS_FLAGS) > 1
                         || !hasCode) {
                     return String.format(
                             "invalid <init>%s constructor shape (flags=0x%04x, hasCode=%b)",
@@ -882,7 +888,7 @@ public final class Observe {
                     return "duplicate main([Ljava/lang/String;)V method";
                 }
                 if ((flags & (ACC_PUBLIC | ACC_STATIC)) != (ACC_PUBLIC | ACC_STATIC)
-                        || (flags & (ACC_NATIVE | ACC_VARARGS)) != 0
+                        || (flags & ACC_NATIVE) != 0
                         || !hasCode) {
                     return String.format(
                             "invalid main([Ljava/lang/String;)V method shape (flags=0x%04x, hasCode=%b)",

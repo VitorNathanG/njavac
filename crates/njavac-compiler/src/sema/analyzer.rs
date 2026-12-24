@@ -34,7 +34,7 @@ use super::scope;
 use super::static_import::ImportedField;
 use super::subtyping::{unboxed_type, uses_library};
 use super::{
-    ASSERTIONS_DISABLED, ArrayInitFacts, CallReceiver, ClassContext, ClosedResource,
+    ASSERTIONS_DISABLED, Arguments, ArrayInitFacts, CallReceiver, ClassContext, ClosedResource,
     ConstructorCall, ConstructorId, ConstructorInfo, EnclosingInstance, ExprFacts, FieldAccess,
     FieldId, Finality, LibraryFieldId, LocalId, LocalInfo, MemberOrder, MethodHeader, MethodInfo,
     ResolvedCall, ResolvedInvocation, ResolvedVar, SwitchDispatch, SwitchPlan, ValueConversion,
@@ -947,7 +947,11 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         match class {
             ClassType::Object if args.is_empty() => {
                 let constructor = ResolvedInvocation::object_constructor(self.class.classes);
-                Ok(ResolvedCall::new(caller.receiver(), constructor, &[]))
+                Ok(ResolvedCall::new(
+                    caller.receiver(),
+                    constructor,
+                    Arguments::fixed(&[], &[]),
+                ))
             }
             ClassType::Object => Err(object_takes_no_arguments(span).into()),
             ClassType::Source(source) => {

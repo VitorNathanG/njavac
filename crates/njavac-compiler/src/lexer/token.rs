@@ -80,6 +80,7 @@ pub enum TokenKind {
     Semicolon,  // ;
     Comma,      // ,
     Dot,        // .
+    Ellipsis,   // ...
     Question,   // ?
     Colon,      // :
     ColonColon, // ::

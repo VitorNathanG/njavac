@@ -140,8 +140,10 @@ impl MethodRecord {
         self.flags & ACC_ABSTRACT != 0
     }
 
+    /// A class file can have the flag without an array as the last parameter.
     pub(crate) fn is_variable_arity(&self) -> bool {
-        self.flags & ACC_VARARGS != 0
+        let last = self.signature.parameters.last();
+        self.flags & ACC_VARARGS != 0 && last.is_some_and(|it| it.erased.dims != 0)
     }
 }
 

@@ -3,7 +3,7 @@ use std::sync::LazyLock;
 use super::inheritance::{accept, refuse};
 use super::library_rules::references_of;
 use crate::codegen::decode_instructions_with_pc;
-use crate::diagnostic::DiagnosticCode::{CodegenError, SemanticError, UnsupportedSemantic};
+use crate::diagnostic::DiagnosticCode::{CodegenError, SemanticError};
 use crate::library::Library;
 use crate::test_library::{
     ABSTRACT, ClassSpec, FINAL, NATIVE, PUBLIC, VARARGS, library_of, standard_classes,
@@ -29,6 +29,7 @@ static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
                 "objects",
                 &of_objects("Ljava/lang/Object;"),
             )
+            .method(PUBLIC | VARARGS, "flagged", "(I)V")
             .method(
                 PUBLIC | NATIVE | VARARGS,
                 "strings",
@@ -73,6 +74,8 @@ fn argument_types_become_parameter_types() {
         // Standalone conditional expressions.
         ("c ? 1 : l, c ? c : d", "JZ"),
         ("c ? i : j", "Ljava/lang/Integer;"),
+        // Only the first operand converts to `Object[]`.
+        ("c ? t : n", "Ljava/lang/Object;"),
         ("(c ? (d ? i : j) : (k))", "Ljava/lang/Integer;"),
         // Conditional expressions with a target type.
         ("c ? null : null, 1", "Ljava/lang/Object;I"),
@@ -204,11 +207,12 @@ fn a_call_has_at_most_255_slots() {
 fn other_calls_follow_the_ordinary_rules() {
     accept(
         &LIBRARY,
-        "class X { Object f(Natives n, Object[] o, String[] s) { n.strings(s); n.objects(s); return n.objects(o); } }",
+        "class X { Object f(Natives n, Object[] o, String[] s, VarHandle v) { n.strings(s); n.strings(); n.strings(\"a\", \"b\"); v.plain(1); n.objects(s); return n.objects(o, 1); } }"
+            .replace("class X", "import java.lang.invoke.*; class X")
+            .as_str(),
     );
     let row = |body: &str| program(&format!("{body} return s;"));
     accept(&LIBRARY, &row("n = (int) (c ? v.get() : v.get());"));
-    let arity = |name: &str| format!("variable arity in a call of method `{name}` is unsupported");
     refuse(
         &LIBRARY,
         &[
@@ -228,19 +232,18 @@ fn other_calls_follow_the_ordinary_rules() {
                 &[&row("MethodHandle m = null; m.¦invoke(1);")],
             ),
             (
-                UnsupportedSemantic,
-                &arity("objects"),
-                &[&row("Natives m = null; m.¦objects(n);")],
+                SemanticError,
+                "no suitable overload found for method `strings`",
+                &[
+                    &row("Natives m = null; m.¦strings(n);"),
+                    &row("Natives m = null; m.¦strings(s, n);"),
+                ],
             ),
+            // The class file has the flag for variable arity, but no array parameter.
             (
-                UnsupportedSemantic,
-                &arity("strings"),
-                &[&row("Natives m = null; m.¦strings(s, s);")],
-            ),
-            (
-                UnsupportedSemantic,
-                &arity("plain"),
-                &[&row("v.¦plain(n);")],
+                SemanticError,
+                "cannot find method `flagged` with 2 argument(s)",
+                &[&row("Natives m = null; m.¦flagged(1, 2);")],
             ),
         ],
     );

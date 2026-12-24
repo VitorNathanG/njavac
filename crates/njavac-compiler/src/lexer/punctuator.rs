@@ -15,7 +15,16 @@ impl Lexer<'_> {
             Some(b']') => TokenKind::RBracket,
             Some(b';') => TokenKind::Semicolon,
             Some(b',') => TokenKind::Comma,
-            Some(b'.') => TokenKind::Dot,
+            Some(b'.') => {
+                let dot = Some(u16::from(b'.'));
+                if self.peek() == dot && self.peek2() == dot {
+                    self.bump();
+                    self.bump();
+                    TokenKind::Ellipsis
+                } else {
+                    TokenKind::Dot
+                }
+            }
             Some(b'?') => TokenKind::Question,
             Some(b':') => {
                 if self.peek() == Some(u16::from(b':')) {

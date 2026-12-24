@@ -591,13 +591,31 @@ impl<'a, 'm> Gen<'a, 'm> {
         call: &ResolvedCall,
         args: &[ExprId],
     ) -> Result<(), CodegenError> {
-        let conversions = &call.argument_conversions()[passed..];
+        let conversions = &call.arguments().conversions()[passed..];
         assert_eq!(args.len(), conversions.len(), "resolved call arity changed");
-        let parameters = &call.invocation().parameter_types()[passed..];
+        let mut parameters = &call.invocation().parameter_types()[passed..];
+        let mut packed = None;
+        if call.arguments().is_variable_arity() {
+            let Some((&Type::Array(array), fixed)) = parameters.split_last() else {
+                unreachable!("a method of variable arity has an array parameter at the end");
+            };
+            parameters = fixed;
+            packed = Some(array);
+        }
+        let (args, packed_args) = args.split_at(parameters.len());
+        let (conversions, packed_conversions) = conversions.split_at(parameters.len());
         for (&argument, (&conversion, &parameter)) in
             args.iter().zip(conversions.iter().zip(parameters))
         {
             self.gen_converted_value(argument, conversion, parameter)?;
+        }
+        if let Some(array) = packed {
+            self.gen_array(
+                array,
+                packed_args,
+                packed_conversions,
+                Self::gen_converted_value,
+            )?;
         }
         self.emit_captured_arguments(call.invocation())
     }

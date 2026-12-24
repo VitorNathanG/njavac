@@ -1,7 +1,7 @@
 //! The fields and methods that classes have, declared or inherited (JLS 25 §8.2).
 
 use super::capture::{Environment, VisibleVariable};
-use super::library_member::{is_potentially_applicable, redeclares_object_method};
+use super::library_member::redeclares_object_method;
 use super::scope::Scope;
 use super::{ClassMembers, FieldId, FieldInfo, MethodHeader};
 use crate::ast::{ClassId, ClassTable, ClassType, Name};
@@ -68,10 +68,17 @@ impl FoundMethod<'_> {
         }
     }
 
-    fn accepts(self, argument_count: usize) -> bool {
+    pub(super) fn parameter_count(self) -> usize {
         match self {
-            FoundMethod::Source(header) => header.params.len() == argument_count,
-            FoundMethod::Library(record) => is_potentially_applicable(record, argument_count),
+            FoundMethod::Source(header) => header.params.len(),
+            FoundMethod::Library(record) => record.signature.parameters.len(),
+        }
+    }
+
+    pub(super) fn accepts(self, argument_count: usize) -> bool {
+        match self {
+            FoundMethod::Source(header) => header.is_potentially_applicable(argument_count),
+            FoundMethod::Library(record) => record.is_potentially_applicable(argument_count),
         }
     }
 }

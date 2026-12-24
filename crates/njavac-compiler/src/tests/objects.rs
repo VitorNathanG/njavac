@@ -270,16 +270,10 @@ fn constructor_declarations_and_calls_are_checked() {
     );
     assert_rejections(
         UnsupportedSyntax,
-        &[
-            (
-                "generic member declaration is unsupported",
-                &["<T> Negative() {}"],
-            ),
-            (
-                "variable-arity parameter is unsupported",
-                &["Negative(int... x) {}", "Negative(String... x) {}"],
-            ),
-        ],
+        &[(
+            "generic member declaration is unsupported",
+            &["<T> Negative() {}"],
+        )],
     );
 }
 

@@ -68,7 +68,7 @@ use crate::diagnostic::{CompileError, Diagnostic, SemaError, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::java_string::JavaString;
 use crate::library::{
-    ACC_ABSTRACT, ACC_FINAL, ACC_STATIC, ACC_SYNCHRONIZED, Access, Body, FieldRecord,
+    ACC_ABSTRACT, ACC_FINAL, ACC_STATIC, ACC_SYNCHRONIZED, ACC_VARARGS, Access, Body, FieldRecord,
     JAVA_LANG_CLASS, Library, LibraryError, MethodRecord, SERIALIZABLE, Selection, Supertype,
 };
 use crate::span::Span;
@@ -229,6 +229,7 @@ pub struct MethodHeader {
     pub(crate) is_final: bool,
     pub(crate) is_synchronized: bool,
     pub(crate) is_abstract: bool,
+    pub(crate) is_variable_arity: bool,
     /// The class of the enclosing instance that a constructor of an inner class takes before
     /// its declared parameters (JLS 25 §13.1).
     pub(crate) outer: Option<ClassId>,
@@ -252,6 +253,13 @@ impl MethodHeader {
             method_descriptor(classes, outer, declared, &self.captured, self.return_type);
     }
 
+    /// Whether a call with `argument_count` arguments can select this method or constructor,
+    /// whatever the types are (JLS 25 §15.12.2.1).
+    fn is_potentially_applicable(&self, argument_count: usize) -> bool {
+        let arity = self.params.len();
+        arity == argument_count || (self.is_variable_arity && argument_count + 1 >= arity)
+    }
+
     /// The access flags in the class file.
     pub(crate) fn flags(&self) -> u16 {
         let abstract_flag = if self.is_abstract { ACC_ABSTRACT } else { 0 };
@@ -260,8 +268,14 @@ impl MethodHeader {
         } else {
             0
         };
+        let variable_arity_flag = if self.is_variable_arity {
+            ACC_VARARGS
+        } else {
+            0
+        };
         member_flags(self.visibility, self.is_static, self.is_final)
             | synchronized_flag
+            | variable_arity_flag
             | abstract_flag
     }
 }
@@ -1063,6 +1077,38 @@ pub(crate) enum CallReceiver {
     NewObject,
 }
 
+/// How a call passes the values of its argument expressions.
+#[derive(PartialEq, Eq, Debug)]
+pub(crate) struct Arguments {
+    /// The conversions of the expressions, after boxing and unboxing.
+    conversions: Vec<ValueConversion>,
+    /// Whether the last parameter takes an array of the values that the other parameters do not
+    /// take (JLS 25 §15.12.4.2).
+    is_variable_arity: bool,
+}
+
+impl Arguments {
+    /// Arguments of `types` for the parameters of these types, one for each.
+    fn fixed(types: &[Type], parameters: &[Type]) -> Self {
+        assert_eq!(types.len(), parameters.len());
+        let types = types.iter().zip(parameters);
+        Self {
+            conversions: types
+                .map(|(&ty, &parameter)| ValueConversion::from_convertible(ty, parameter))
+                .collect(),
+            is_variable_arity: false,
+        }
+    }
+
+    pub(crate) fn conversions(&self) -> &[ValueConversion] {
+        &self.conversions
+    }
+
+    pub(crate) fn is_variable_arity(&self) -> bool {
+        self.is_variable_arity
+    }
+}
+
 /// Complete classfile-independent selection for one source invocation. The
 /// receiver and method facts are resolved once; source spelling never reaches
 /// lowering.
@@ -1074,27 +1120,23 @@ pub(crate) struct ResolvedCall {
     enclosing: Option<EnclosingInstance>,
     /// The accessor that performs the call.
     accessor: Option<AccessorId>,
-    argument_conversions: Vec<ValueConversion>,
+    arguments: Arguments,
 }
 
 impl ResolvedCall {
-    fn new(
-        receiver: CallReceiver,
-        invocation: ResolvedInvocation,
-        argument_types: &[Type],
-    ) -> Self {
-        assert_eq!(invocation.parameter_types.len(), argument_types.len());
-        let argument_conversions = argument_types
-            .iter()
-            .zip(&invocation.parameter_types)
-            .map(|(&argument, &parameter)| ValueConversion::from_convertible(argument, parameter))
-            .collect();
+    fn new(receiver: CallReceiver, invocation: ResolvedInvocation, arguments: Arguments) -> Self {
+        let parameter_count = invocation.parameter_types.len();
+        if arguments.is_variable_arity {
+            assert!(arguments.conversions.len() + 1 >= parameter_count);
+        } else {
+            assert_eq!(arguments.conversions.len(), parameter_count);
+        }
         Self {
             receiver,
             invocation,
             enclosing: None,
             accessor: None,
-            argument_conversions,
+            arguments,
         }
     }
 
@@ -1104,23 +1146,13 @@ impl ResolvedCall {
         Self { enclosing, ..self }
     }
 
-    /// The call with these conversions of its arguments, which are not of the types of the
-    /// parameters.
-    fn with_conversions(self, argument_conversions: Vec<ValueConversion>) -> Self {
-        assert_eq!(self.argument_conversions.len(), argument_conversions.len());
-        Self {
-            argument_conversions,
-            ..self
-        }
-    }
-
     /// Select a method or constructor that the source declares, as a member of `owner`.
     fn declared(
         classes: &ClassTable<'_>,
         owner: ClassType,
         receiver: CallReceiver,
         header: &MethodHeader,
-        argument_types: &[Type],
+        arguments: Arguments,
     ) -> Self {
         let invocation = ResolvedInvocation::with_outer(
             classes,
@@ -1130,7 +1162,7 @@ impl ResolvedCall {
             header.params.clone(),
             header.return_type,
         );
-        Self::new(receiver, invocation, argument_types)
+        Self::new(receiver, invocation, arguments)
     }
 
     pub(crate) fn receiver(&self) -> CallReceiver {
@@ -1149,8 +1181,8 @@ impl ResolvedCall {
         self.accessor
     }
 
-    pub(crate) fn argument_conversions(&self) -> &[ValueConversion] {
-        &self.argument_conversions
+    pub(crate) fn arguments(&self) -> &Arguments {
+        &self.arguments
     }
 }
 
@@ -2184,6 +2216,10 @@ fn too_many_parameters(span: Span) -> Diagnostic {
     Diagnostic::codegen(span, "method requires more than 255 parameter slots")
 }
 
+fn has_variable_arity(params: &[Param]) -> bool {
+    params.last().is_some_and(|it| it.is_variable_arity)
+}
+
 fn resolve_params(params: &[Param], scope: Scope<'_>) -> SemaResult<Vec<Type>> {
     params
         .iter()
@@ -2232,6 +2268,7 @@ fn constructor_header(
     visibility: Visibility,
     outer: Option<ClassId>,
     params: Vec<Type>,
+    is_variable_arity: bool,
     exceptions: Vec<String>,
 ) -> MethodHeader {
     MethodHeader {
@@ -2241,6 +2278,7 @@ fn constructor_header(
         is_final: false,
         is_synchronized: false,
         is_abstract: false,
+        is_variable_arity,
         descriptor: method_descriptor(
             classes,
             outer.map(ClassType::Source),
@@ -2375,6 +2413,7 @@ fn collect_class_headers<'a>(
                     constructor.visibility,
                     outer,
                     params,
+                    has_variable_arity(&constructor.params),
                     resolve_exceptions(&constructor.throws, scope)?,
                 ));
             }
@@ -2418,6 +2457,7 @@ fn collect_class_headers<'a>(
                     is_final: method.modifiers.is_final(),
                     is_synchronized: method.modifiers.is_synchronized(),
                     is_abstract: matches!(method.body, MethodBody::Abstract),
+                    is_variable_arity: has_variable_arity(&method.params),
                     outer: None,
                     params,
                     captured: Vec::new(),
@@ -2446,6 +2486,7 @@ fn collect_class_headers<'a>(
             class.visibility,
             outer,
             Vec::new(),
+            false,
             Vec::new(),
         ));
     }
@@ -3716,7 +3757,7 @@ mod tests {
         );
         assert_eq!(invocation.return_type(), Type::Void);
         primitive_conversion(
-            call.argument_conversions()[0],
+            call.arguments().conversions()[0],
             PrimitiveType::Byte,
             PrimitiveType::Int,
         );
@@ -3730,7 +3771,7 @@ mod tests {
             "(Ljava/lang/String;)V"
         );
         assert_eq!(
-            string_call.argument_conversions(),
+            string_call.arguments().conversions(),
             &[super::ValueConversion::Reference]
         );
 
@@ -3893,6 +3934,7 @@ mod tests {
                 is_final: false,
                 is_synchronized: false,
                 is_abstract: false,
+                is_variable_arity: false,
                 outer: None,
                 params: Vec::new(),
                 captured: Vec::new(),
@@ -3981,7 +4023,8 @@ mod tests {
             vec![argument],
             Type::Void,
         );
-        super::ResolvedCall::new(super::CallReceiver::None, invocation, &[argument])
+        let arguments = super::Arguments::fixed(&[argument], &[argument]);
+        super::ResolvedCall::new(super::CallReceiver::None, invocation, arguments)
     }
 
     fn revisit_fixture() -> (crate::ast::ExprId, super::ExprFacts) {

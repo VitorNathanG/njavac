@@ -760,6 +760,18 @@ fn verify_member_probes(
         mutate_class_access_flags(&abstract_method, |flags| flags | 0x0400)?;
     for (name, reference, candidate, label, expected_detail) in [
         (
+            MAIN_VARARGS_NAME,
+            probes.main_varargs,
+            mutate_member_flags(
+                probes.main_varargs,
+                "main",
+                "([Ljava/lang/String;)V",
+                |flags| flags & !0x0080,
+            )?,
+            "main-without-varargs",
+            "(expected flags=0x0089, got flags=0x0009)",
+        ),
+        (
             MEMBERS_NAME,
             probes.members,
             abstract_method_with_code,
@@ -872,6 +884,13 @@ fn verify_member_probes(
             "invalid <init>(J)V constructor shape",
         ),
         (
+            MEMBERS_NAME,
+            probes.members,
+            mutate_member_flags(probes.members, "<init>", "(J)V", |flags| flags | 0x0080)?,
+            "varargs-without-array",
+            "variable arity method <init>(J)V without an array parameter",
+        ),
+        (
             REF_NAME,
             probes.reference,
             mutate_member(probes.reference, "<init>", "()V", |header| {
@@ -923,7 +942,6 @@ fn verify_class_shape_and_clinit_probes(
     for (name, bytes, label) in [
         (MAIN_PKG_NAME, probes.main_pkg, "main-package-private"),
         (MAIN_INST_NAME, probes.main_inst, "main-non-static"),
-        (MAIN_VARARGS_NAME, probes.main_varargs, "main-varargs"),
     ] {
         assert_candidate_structural_rejection(
             observer,

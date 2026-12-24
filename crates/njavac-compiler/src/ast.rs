@@ -886,6 +886,8 @@ pub struct InitializerBlock {
 pub struct Param {
     pub span: Span,
     pub is_final: bool,
+    /// Whether `...` follows the type. `ty` has the dimension for it.
+    pub is_variable_arity: bool,
     pub name: Name,
     pub ty: TypeSyntax,
 }

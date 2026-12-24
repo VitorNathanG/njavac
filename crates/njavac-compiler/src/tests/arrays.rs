@@ -119,10 +119,6 @@ fn array_syntax_negatives() {
     ] {
         assert_code(&with_locals(body), DiagnosticCode::UnsupportedSyntax);
     }
-    assert_code(
-        &member("static void f(int[]... x) {}"),
-        DiagnosticCode::UnsupportedSyntax,
-    );
 }
 
 #[test]
@@ -418,6 +414,10 @@ fn array_dimension_and_descriptor_limits() {
             member(&format!("static int a{prefix};")),
             member(&format!("static void f(int{prefix} a) {{}}")),
             member(&format!("static void f(int a{prefix}) {{}}")),
+            member(&format!(
+                "static void f(int{}... a) {{}}",
+                brackets(total - 1)
+            )),
             member(&format!("static int{prefix} f() {{ return null; }}")),
             member(&format!("static int f(){prefix} {{ return null; }}")),
             wrap_main(&format!("int{prefix} a = null;")),

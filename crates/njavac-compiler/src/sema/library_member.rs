@@ -282,11 +282,13 @@ pub(super) fn redeclares_object_method(
     Ok(false)
 }
 
-/// Whether a call with `argument_count` arguments can have a method or constructor as its
-/// target, whatever the types are (JLS 25 §15.12.2.1).
-pub(super) fn is_potentially_applicable(method: &MethodRecord, argument_count: usize) -> bool {
-    let arity = method.signature.parameters.len();
-    arity == argument_count || (method.is_variable_arity() && argument_count + 1 >= arity)
+impl MethodRecord {
+    /// Whether a call with `argument_count` arguments can select this method or constructor,
+    /// whatever the types are (JLS 25 §15.12.2.1).
+    pub(super) fn is_potentially_applicable(&self, argument_count: usize) -> bool {
+        let arity = self.signature.parameters.len();
+        arity == argument_count || (self.is_variable_arity() && argument_count + 1 >= arity)
+    }
 }
 
 /// The parameter types, unless the method is generic or one of them is generic or an
