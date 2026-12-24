@@ -11,7 +11,7 @@ use crate::fxhash::FxHashMap;
 use crate::span::Span;
 
 /// Identity of a local variable or parameter that is in scope at a local or anonymous class. The
-/// order is that of the declarations, among the variables that one class can name.
+/// order is that of the declarations, among the variables whose values one class keeps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct VariableId(u32);
 
@@ -67,7 +67,7 @@ struct Use {
 /// A constructor call in the body of `user`, with `new` or from a subclass.
 struct Creation {
     user: ClassId,
-    /// Whether the call is in a static member.
+    /// Whether the member with the call is static.
     is_static: bool,
     created: ClassId,
     span: Span,
@@ -147,7 +147,7 @@ impl Captures {
         // Whether something is new.
         let capture = |captured: &mut Vec<BTreeSet<VariableId>>, id: VariableId, user| {
             let mut is_new = false;
-            for class in self.classes_between(classes, user, id) {
+            for class in self.keeping_classes(classes, user, id) {
                 is_new |= captured[class.index()].insert(id);
             }
             is_new
@@ -178,30 +178,32 @@ impl Captures {
         Ok(captured)
     }
 
-    /// `user` and the classes around it that are inside the class of the variable `id`.
-    fn classes_between(
+    /// The classes whose objects keep the variable `id` for code of `user`: that class and those
+    /// around it, inside the class of the variable, up to and including the first one whose
+    /// objects cannot use what the code around the class can.
+    fn keeping_classes(
         &self,
         classes: &ClassTable<'_>,
         user: ClassId,
         id: VariableId,
     ) -> impl Iterator<Item = ClassId> {
         let declaring = self.variable(id).class;
-        let enclosing = std::iter::successors(Some(user), |&it| classes.outer(it));
-        enclosing.take_while(move |&it| it != declaring)
+        let around = |&class: &ClassId| {
+            let outer = classes.outer(class);
+            outer.filter(|_| classes.continues_context(class))
+        };
+        std::iter::successors(Some(user), around).take_while(move |&it| it != declaring)
     }
 
     /// Whether the code of `creation` has the value of the variable `id`: as a local variable,
-    /// or in an object of its class, which gets it from an object or the code around.
+    /// or in an object of its class, which gets it from the code that creates it.
     fn has_value(&self, classes: &ClassTable<'_>, creation: &Creation, id: VariableId) -> bool {
-        let declaring = self.variable(id).class;
-        let mut between = self.classes_between(classes, creation.user, id).peekable();
-        if between.peek().is_some() && creation.is_static {
+        let mut keeping = self.keeping_classes(classes, creation.user, id).peekable();
+        if keeping.peek().is_some() && creation.is_static {
             return false;
         }
-        between.all(|class| {
-            !classes.is_interface(class)
-                && (classes.continues_context(class) || classes.outer(class) == Some(declaring))
-        })
+        // An interface has no objects of its own that could keep the value.
+        keeping.all(|class| !classes.is_interface(class))
     }
 
     fn missing_value(
@@ -211,7 +213,7 @@ impl Captures {
         id: VariableId,
     ) -> Diagnostic {
         let message = format!(
-            "calling a constructor of `{}` where the variable `{}`, which the class uses, cannot be referenced is unsupported",
+            "calling a constructor of `{}` where no object has the value of the variable `{}`, which the class uses, is unsupported",
             classes.source_name(creation.created),
             self.variable(id).name
         );

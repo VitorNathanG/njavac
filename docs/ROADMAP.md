@@ -33,9 +33,8 @@ Execute one cohesive milestone per cycle in strict JLS/JVMS dependency order. Ev
 
 ### Nested, Inner, Local, and Anonymous Classes with Nestmates
 
-- Creation of a local class, or a call of its constructor, where a variable that it uses cannot be referenced, such as in a `static` class inside another local class.
 - Harness: the comparison of class sets must not require the numbers in the names of anonymous classes to match, also where the helper class for the assertions of an interface takes one.
-- Exit criteria: corpus verifies the creation of local classes from other static contexts.
+- Exit criteria: corpus verifies fixtures whose anonymous classes have other numbers than under `javac`.
 
 ### Boxing, Unboxing, and Varargs
 

@@ -415,6 +415,45 @@ fn a_class_captures_what_its_objects_need() {
             "class A { static void f(long p) { class X extends l.Taken { long g() { return p; } } } }",
             &[("A$1X", "val$p:J (J)V")],
         ),
+        // A static class keeps the value, but not the classes around it.
+        (
+            "class A { static void f(int p) { class X { int g() { return p; } } class Y { static class Z { void h() { new X() {}; } } } } }",
+            &[
+                ("A$1Y", "()V"),
+                ("A$1Y$Z", "val$p:I (I)V"),
+                ("A$1Y$Z$1", "val$p:I (LA$1Y$Z;I)V"),
+            ],
+        ),
+        (
+            "class A { static void f(int p) { class X { int g() { return p; } } class Y { static class Z extends X { Z(long k) {} static class W { static Z m() { return null; } } } } } }",
+            &[("A$1Y$Z", "val$p:I (JI)V"), ("A$1Y$Z$W", "()V")],
+        ),
+        (
+            "class A { static void f(int p) { class X { int g() { return p; } } class Y { static class Z { class W { void h() { new X(); } } } Z z() { return new Z(); } } } }",
+            &[
+                ("A$1Y", "val$p:I (I)V"),
+                ("A$1Y$Z", "val$p:I (I)V"),
+                ("A$1Y$Z$W", "val$p:I (LA$1Y$Z;I)V"),
+            ],
+        ),
+        (
+            "class A { static void f(int p) { class X { int g() { return p; } } class Y { static class Z { static Z make() { return new Z(); } static class W { void h() { new X(); } } } } new Y.Z.W(); } }",
+            &[("A$1Y$Z", "()V"), ("A$1Y$Z$W", "val$p:I (I)V")],
+        ),
+        (
+            "class A { static void f(int p) { class X { int g() { return p; } } interface Y { class Z { void h() { new X(); } } } new Y.Z(); } }",
+            &[("A$1Y", ""), ("A$1Y$Z", "val$p:I (I)V")],
+        ),
+        // The code around an unused class in a static method needs nothing.
+        (
+            "class A { static void f(int p) { class X { int g() { return p; } } class Y { static class Z { void h() { new X(); } } static void k() { class W { void m() { new Z(); } } } } } }",
+            &[("A$1Y", "()V"), ("A$1Y$1W", "val$p:I (I)V")],
+        ),
+        // A qualifier gives the enclosing instance, but not the value.
+        (
+            "class A { void f(int p) { class X { class In { int g() { return p; } } } class Y { static class Z { void h(X x) { x.new In(); } } static class W extends X.In { W(X x) { x.super(); } } } } }",
+            &[("A$1Y$Z", "val$p:I (I)V"), ("A$1Y$W", "val$p:I (LA$1X;I)V")],
+        ),
         // A constant condition does not change the class.
         (
             "class A { static void f(int p) { class X { int g() { if (false) { return p; } return 1; } } } }",
@@ -646,6 +685,8 @@ fn an_object_of_a_local_class_needs_the_context_of_the_declaration() {
                     "class A { static void f() { class X {} class Y { static void g() { class ¦Z extends X {} } } } }",
                     "class A { static void f() { class X {} class Y { static void g() { class Z { void h() { new ¦X(); } } } } } }",
                     "class A { static void f() { class X {} interface Y { Object K = new ¦X(); } } }",
+                    "class A { static void f(int p) { class X { int g() { return p; } } class Y { static class Z { static X k = new ¦X(); } } } }",
+                    "class A { static void f(int p) { class X { int g() { return p; } } class Y { static class Z { static { new ¦X(); } } } } }",
                 ],
             ),
             (
@@ -657,18 +698,50 @@ fn an_object_of_a_local_class_needs_the_context_of_the_declaration() {
             ),
             (
                 UnsupportedSemantic,
-                "calling a constructor of `X` where the variable `p`, which the class uses, cannot be referenced is unsupported",
+                "calling a constructor of `X` where no object has the value of the variable `p`, which the class uses, is unsupported",
                 &[
-                    "class A { static void f(int p) { class X { int g() { return p; } } class Y { static class ¦Z extends X {} } } }",
                     "class A { static void f(int p) { class X { int g() { return p; } } interface Y { default void h() { ¦new X(); } } } }",
+                    "class A { static void f(int p) { class X { int g() { return p; } } interface Y { default void h() { class ¦Z extends X {} } } } }",
                 ],
             ),
             (
                 UnsupportedSemantic,
-                "calling a constructor of `X.In` where the variable `p`, which the class uses, cannot be referenced is unsupported",
+                "calling a constructor of `<anonymous Z>` where no object has the value of the variable `p`, which the class uses, is unsupported",
+                &[
+                    "class A { static void f(int p) { class X { int g() { return p; } } class Y { static class Z { void h() { new X(); } } static void k() { ¦new Z() {}; } } } }",
+                ],
+            ),
+            (
+                UnsupportedSemantic,
+                "calling a constructor of `Y.Z` where no object has the value of the variable `p`, which the class uses, is unsupported",
+                &[
+                    "class A { static void f(int p) { class X { int g() { return p; } } class Y { static class Z { void h() { new X(); } } static void k() { ¦new Z(); } } } }",
+                    "class A { static void f(int p) { class X { int g() { return p; } } class Y { static class Z { void h() { new X(); } } static Object ¦k = new Z(); } } }",
+                    "class A { static void f(int p) { class X { int g() { return p; } } class Y { static class Z { void h() { new X(); } } static { ¦new Z(); } } } }",
+                    "class A { static void f(int p) { class X { int g() { return p; } } class Y { static class Z { void h() { new X(); } static void k() { ¦new Z(); } } } } }",
+                    "class A { static void f(int p) { class X { int g() { return p; } } interface Y { class Z { void h() { new X(); } } Object ¦K = new Z(); } } }",
+                ],
+            ),
+            // The object that needs the value is created in the static method.
+            (
+                UnsupportedSemantic,
+                "calling a constructor of `W` where no object has the value of the variable `p`, which the class uses, is unsupported",
+                &[
+                    "class A { static void f(int p) { class X { int g() { return p; } } class Y { static class Z { void h() { new X(); } } static void k() { class W { void m() { new Z(); } } ¦new W(); } } } }",
+                ],
+            ),
+            (
+                UnsupportedSemantic,
+                "calling a constructor of `<anonymous In>` where no object has the value of the variable `p`, which the class uses, is unsupported",
+                &[
+                    "class A { void f(int p) { class X { class In { int g() { return p; } } } class Y { static void h(X x) { ¦x.new In() {}; } } } }",
+                ],
+            ),
+            (
+                UnsupportedSemantic,
+                "calling a constructor of `X.In` where no object has the value of the variable `p`, which the class uses, is unsupported",
                 &[
                     "class A { void f(int p) { class X { class In { int g() { return p; } } } class Y { static void h(X x) { ¦x.new In(); } } } }",
-                    "class A { void f(int p) { class X { class In { int g() { return p; } } } class Y { static void h(X x) { ¦x.new In() {}; } } } }",
                 ],
             ),
         ],

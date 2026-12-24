@@ -401,7 +401,7 @@ Mitigation: the programs behave the same otherwise. Remove when the analysis and
 
 ## Hidden parameters of local and anonymous classes
 
-Affected scope and observable limit: the constructors of a local or anonymous class take the captured variables in the order of their declarations, each class has its own copy of each variable that it or a class inside it uses, and a use in code that never runs counts. The reference compiler uses the order of the first uses, and reads some variables from the class around instead of copying them. So `Constructor.getParameterTypes()`, `Class.getDeclaredFields()`, and the default `serialVersionUID` of such a `Serializable` class can differ (Impact 3, Frequency 2). An object that the classes of one compiler serialized cannot be read with those of the other.
+Affected scope and observable limit: the constructors of a local or anonymous class, and of the classes in it, take the captured variables in the order of their declarations, each class has its own copy of each variable that it or a class inside it uses, up to a `static` class, and a use in code that never runs counts. The reference compiler uses the order of the first uses, and reads some variables from the class around instead of copying them. So `Constructor.getParameterTypes()`, `Class.getDeclaredFields()`, and the default `serialVersionUID` of such a `Serializable` class can differ (Impact 3, Frequency 2). An object that the classes of one compiler serialized cannot be read with those of the other.
 
 Evidence: compared generated programs with pinned GraalVM CE `25.0.2`. The harness compares the types of these parameters without their order, and refuses a program in which only one compiler copies a variable. The frequency is an estimate over supported programs: only reflection on constructors, or serialization of local classes without a declared `serialVersionUID`.
 
@@ -488,13 +488,21 @@ Evidence: compared class files with pinned GraalVM CE `25.0.2`. The frequency is
 
 Mitigation: the result is that of the reference compiler. Remove when the parameter is marked.
 
+## Captured value that no object has
+
+Affected scope and observable limit: a local class that uses a variable of a method cannot be created in a default method of a local interface in that method, nor can a `static` member there create a `static` class that needs the value: `static void f(int p) { class X { int g() { return p; } } interface I { default X x() { return new X(); } } }`. JLS 25 §15.9.2 permits both, and the program returns `NJS1001` (Impact 4, Frequency 1).
+
+Evidence: static trace, and executed programs with pinned GraalVM CE `25.0.2`, which writes wrong class files for them. The frequency is an estimate over supported programs.
+
+Mitigation: a parameter or field of the program can carry the value. Remove when the specification says which value counts there.
+
 ## Captured value of an object created in an object of another iteration
 
 Affected scope and observable limit: an inner class of a local class takes the value of a captured variable from the code that creates the object, not from its enclosing instance. The two differ if the enclosing instance comes from another iteration of a loop or another call, as in `((A) previous).new M()` or `e.super()`. Then the new object has the current value, and its enclosing instance the earlier one (Impact 2, Frequency 1). JLS 25 §8.1.3 does not say which value counts.
 
 Evidence: two programs printed the same with pinned GraalVM CE `25.0.2`. The frequency is an estimate over supported programs: such code must cast an object of a local class from an earlier iteration or call.
 
-Mitigation: both compilers agree. Remove when the specification settles the case.
+Mitigation: both compilers agree, except for such code in a `static` class, for which the reference compiler writes wrong class files. Remove when the specification settles the case.
 
 ## Blank `final` field read in a local or anonymous class before its assignment
 

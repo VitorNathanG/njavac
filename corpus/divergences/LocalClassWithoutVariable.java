@@ -6,7 +6,7 @@ public class LocalClassWithoutVariable {
             }
         }
         class Around {
-            static class Fixed extends Local { // error: NJS1001
+            static class Fixed extends Local {
             }
         }
         System.out.println(new Around.Fixed().read());

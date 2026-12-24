@@ -1589,7 +1589,7 @@ public class LocalClassWithoutVariable {
             }
         }
         class Around {
-            static class Fixed extends Local { // error: NJS1001
+            static class Fixed extends Local {
             }
         }
         System.out.println(new Around.Fixed().read());
@@ -1601,9 +1601,9 @@ public class LocalClassWithoutVariable {
 }
 ```
 
-- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`. The constructor of `Fixed` reads the field `val$captured` of an object that does not exist, so the program throws `VerifyError`. A class file with `x.new In()` in a `static` method, where `In` is an inner class of another local class and uses a variable, is not valid either.
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`. The constructor of `Fixed` reads the field `val$captured` of an object that does not exist, so the program throws `VerifyError`. A class file with `x.new In()` in a `static` method, where `In` is an inner class of another local class and uses a variable, is not valid either. If `Fixed` creates a `Local` in a method instead, the program prints `0`, and in a local interface with such code the field `val$captured` makes the class file invalid.
 - Required `njavac` behavior: accept the program and print `1`.
-- Current `njavac` status: returns `NJS1001` (`corpus/unsupported/LocalClassWithoutVariable.java`).
+- Current `njavac` status: implemented (`corpus/divergences/LocalClassWithoutVariable.java`, `corpus/divergences/CapturedInStaticClass.java`), except in the methods of an interface and where a `static` member creates an object that needs the value, which return `NJS1001` (`corpus/unsupported/CapturedValueInInterface.java`).
 
 #### `static` Class That Extends a Local Class With an Enclosing Instance Accepted (JLS 25 §8.8.7.1)
 
