@@ -709,6 +709,10 @@ fn an_anonymous_class_after_a_qualified_new_is_checked() {
                     "class A { class In {} Object f(A a) { return a.new In() { int g() { return ¦q; } }; } }",
                     "class A { class In { In(int x) {} } Object f(A a) { return a.new In(¦q) {}; } }",
                     "class A { class In {} Object f(A a) { return ¦q.new In() {}; } }",
+                    // The first error counts, although the class that has it needs no superclass.
+                    "class B { int g() { return ¦q; } } class A { class In {} Object f(A a) { return a.new In() { int g() { return r; } }; } }",
+                    "class B { int g() { return ¦q; } } class A { class In {} Object f(A a) { return r.new In() {}; } }",
+                    "class A { class In {} Object f(A a) { return a.new In() {}; } } class B { int g() { return ¦q; } }",
                     "class A { class In {} class B { Object g(A a) { return a.new In() {}; } int h() { return ¦q; } } }",
                 ],
             ),

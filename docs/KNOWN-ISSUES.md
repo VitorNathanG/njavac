@@ -510,11 +510,13 @@ Mitigation: JLS 25 §15.9.5.1 gives these parameters no modifier. Remove when a 
 
 ## Repeated analysis for anonymous classes after a qualified `new`
 
-Affected scope and observable limit: `e.new In() { ... }` finds the superclass while the code around it is analyzed, so the whole program is analyzed again. One more analysis is enough for most programs. Another one is needed for each level of such expressions in the bodies or the qualifiers of others, and wherever the code handles a checked exception that only the constructor of `In` or the body throws, or uses at once a member that only the body declares, as in `e.new In() { int x; }.x` (Impact 2, Frequency 2).
+Affected scope and observable limit: `e.new In() { ... }` finds the superclass while the code around it is analyzed, so the headers and constants of the program, and the bodies of each top-level class with such an expression, are analyzed again. One more analysis is enough for most programs. Another one is needed for each level of such expressions in the bodies or the qualifiers of others, and wherever the code handles a checked exception that only the constructor of `In` or the body throws, or uses at once a member that only the body declares, as in `e.new In() { int x; }.x` (Impact 2, Frequency 2).
+
+If a program has such an expression and an error, the search for the superclasses can stop at the error, and all code is then analyzed without it to report the first one (Impact 1, Frequency 2).
 
 Evidence: static trace of `analyze` in `crates/njavac-compiler/src/sema.rs`. The frequency is an estimate over supported programs: it needs many of these expressions that depend on each other.
 
-Mitigation: there is at most one analysis per such expression and one more, and a program without them has one. Remove when a program is measured in which the repetition matters.
+Mitigation: a program without an error has at most one analysis per such expression and one more, one with an error at most twice as many, and a program without these expressions has one. Remove when a program is measured in which the repetition matters.
 
 ## Parameter for the qualifier not marked as mandated
 

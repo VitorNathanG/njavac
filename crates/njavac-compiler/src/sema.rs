@@ -1353,9 +1353,34 @@ pub fn analyze<'l>(
         .iter()
         .map(|path| source_basename(path).to_owned())
         .collect();
+    let superclasses = QualifiedSuperclasses::unknown(&program.classes);
+    // An error can hide one that comes first in the source, so the search for the superclasses
+    // alone does not decide which error to report.
+    if !superclasses.is_complete()
+        && let Ok(analysis) = analyze_passes(program, &source_files, library, Bodies::Searched)
+    {
+        return Ok(analysis);
+    }
+    analyze_passes(program, &source_files, library, Bodies::All)
+}
+
+/// The bodies that a pass analyzes if it does not know all superclasses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Bodies {
+    All,
+    /// Those in which it can find a superclass.
+    Searched,
+}
+
+fn analyze_passes<'l>(
+    program: &Program,
+    source_files: &[String],
+    library: &'l Library,
+    scope_of_pass: Bodies,
+) -> Result<Analysis<'l>, CompileError> {
     let mut superclasses = QualifiedSuperclasses::unknown(&program.classes);
     loop {
-        match analyze_once(program, &source_files, library, &superclasses)? {
+        match analyze_once(program, source_files, library, &superclasses, scope_of_pass)? {
             Pass::Complete(analysis) => return Ok(*analysis),
             Pass::Incomplete(found) => {
                 superclasses = superclasses.with(&program.classes, found);
@@ -1377,6 +1402,7 @@ fn analyze_once<'l>(
     source_files: &[String],
     library: &'l Library,
     superclasses: &QualifiedSuperclasses,
+    scope_of_pass: Bodies,
 ) -> Result<Pass<'l>, CompileError> {
     let mut classes = declare_classes(program, source_files, library)?;
     let mut scopes = Vec::with_capacity(program.units.len());
@@ -1464,7 +1490,11 @@ fn analyze_once<'l>(
     for context in &contexts {
         resolve_constant_values(&program.exprs, context, &facts.captures)?;
     }
+    let analyzes_all = scope_of_pass == Bodies::All || superclasses.is_complete();
     for context in &contexts {
+        if !analyzes_all && !superclasses.leaves_out_inside(context.this_class().index()) {
+            continue;
+        }
         let analyzed = context.analyze_bodies(&program.exprs, &mut facts);
         if facts.superclasses.is_complete() {
             let unit = context.source_class().unit;

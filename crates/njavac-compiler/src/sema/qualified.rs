@@ -2,8 +2,8 @@
 //!
 //! The type of `e` decides which class `In` is, so only the analysis of the code around the
 //! expression finds it. The supertypes and members of all classes are known before that analysis
-//! begins. So the program is analyzed again when it has found some of these superclasses, and the
-//! classes for which none is known take no part until then.
+//! begins. So the analysis is repeated when it has found some of these superclasses, and the classes
+//! for which none is known take no part until then. Only the last pass needs the code of all others.
 
 use crate::ast::Class;
 
@@ -14,6 +14,8 @@ pub(super) struct QualifiedSuperclasses {
     superclasses: Vec<Option<String>>,
     /// Whether the superclass of the class, or of one around it, is not known.
     left_out: Vec<bool>,
+    /// Whether the class or one in its body is left out.
+    contains_left_out: Vec<bool>,
 }
 
 /// What a pass finds.
@@ -38,9 +40,16 @@ impl QualifiedSuperclasses {
             // The class around it is before it.
             left_out.push(is_unknown || class.outer.is_some_and(|outer| left_out[outer]));
         }
+        let mut contains_left_out = left_out.clone();
+        for (position, class) in classes.iter().enumerate().rev() {
+            if let Some(outer) = class.outer {
+                contains_left_out[outer] |= contains_left_out[position];
+            }
+        }
         Self {
             superclasses,
             left_out,
+            contains_left_out,
         }
     }
 
@@ -62,6 +71,16 @@ impl QualifiedSuperclasses {
     /// Whether the class at `position` takes no part in the pass.
     pub(super) fn leaves_out(&self, position: usize) -> bool {
         self.left_out[position]
+    }
+
+    /// Whether the class at `position` or one in its body takes no part in the pass.
+    pub(super) fn leaves_out_inside(&self, position: usize) -> bool {
+        self.contains_left_out[position]
+    }
+
+    /// Whether each class takes part in the pass, which is then the last one.
+    pub(super) fn is_complete(&self) -> bool {
+        !self.left_out.contains(&true)
     }
 }
 
