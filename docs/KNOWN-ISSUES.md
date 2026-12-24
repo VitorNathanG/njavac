@@ -14,8 +14,8 @@ Evidence: static inspection across `crates/njavac-compiler/src/{ast.rs,parser/,s
 | Plain nested calls `q(q(s))` | 2,685 | 521 |
 | Nested `try` statements with `catch` and `finally` | 2,900 | 162 |
 | Nested array creations `new int[]{new int[]{1}[0]}[0]` | 3,180 | 408 |
+| Nested `try` statements with `catch`, `finally`, or a resource; each resource of a list counts | 3,630 | 320 |
 | `else if` chain, nested blocks | 3,765 | 349 |
-| Nested `try` statements with `catch` or `finally` | 3,960 | 320 |
 | Chained `?:` | 4,350 | 616 |
 | Nested object creations `new X(new X(null))` | 4,350 | 678 |
 | Flat `a.clone().clone()` chain | 4,500 | 773 |
@@ -153,6 +153,7 @@ Affected scope and observable limit: some refusals are correct but describe the 
 - Invalid casts between a primitive type and a class that does not box it, such as `(Long) 1` or `(Runnable) 1`, return `NJS1001` instead of `NJS0001` (Impact 1, Frequency 1).
 - `switch (null) { default: ... }` returns `NJS0001` although the reference compiler accepts it (Impact 2, Frequency 1).
 - ``cannot assign `String` to `String` `` names both types alike if one is a source class `String` of the unnamed package (Impact 1, Frequency 1).
+- `try (Q _ = a, r = b) { }` returns `NJP1001` for the unnamed variable, although a resource with two variables is not valid Java (Impact 1, Frequency 1).
 - Errors of `this(...)`, `super(...)`, and implicit constructor calls name the class with its package, and those of `new` as the source does (Impact 1, Frequency 1).
 
 Evidence: executed reproducers; `{:?}` formatting in `crates/njavac-compiler/src/parser.rs` and `crates/njavac-compiler/src/parser/`. Frequencies are estimates over compilations of supported programs, including failed ones.
@@ -209,7 +210,7 @@ Affected scope and observable limit: `njavac` follows JLS 25 in the cases below,
 - `"\u005c\\u002f"`: `javac` accepts the literal, although under §3.3 the last backslash follows one raw backslash and cannot start a Unicode escape (Impact 2, Frequency 1).
 - `i + A + i + B` with a runtime `i` and constants `A` and `B` of 33,000 characters each: `javac` merges the literals into one recipe and refuses it as too long, although each constant fits JVMS 25 §4.4.7 (Impact 2, Frequency 1).
 - `((false ? s : "") + t) == ((false ? s : "") + t)` with a runtime `boolean t = true`: `javac` prints `true`, although §15.18.1 requires newly created strings (Impact 2, Frequency 1).
-- `final int a; try { if (false) { a = 1; return; } } catch (RuntimeException e) { a = 2; }`: `javac` accepts it, although `a` is not definitely unassigned before the `return` (§16.2.15). Without the `return` it refuses the program. It is the same with a jump in a loop, as in `while (b) { if (false) { a = 1; if (b) continue; } } a = 2;` (Impact 2, Frequency 1).
+- `final int a; try { if (false) { a = 1; return; } } catch (RuntimeException e) { a = 2; }`: `javac` accepts it, although `a` is not definitely unassigned before the `return` (§16.2.15). Without the `return` it refuses the program. It is the same with a jump in a loop, as in `while (b) { if (false) { a = 1; if (b) continue; } } a = 2;`, and without a jump in a `catch` clause before a `finally` clause that assigns `a`, as in `catch (RuntimeException e) { if (false) { a = 1; } } finally { a = 2; }` (Impact 2, Frequency 1).
 - A `SUB` character (`0x1A`) that is not the last input character: `javac` accepts it, although §3.5 ignores it only in last position (Impact 2, Frequency 1).
 - `while (b && false) { y = 3; } y = 7;` with a blank `final int y`: `javac` accepts the second assignment. The catalog entry on dead-branch assignments in loops records only the `if (false)` form (Impact 2, Frequency 1).
 

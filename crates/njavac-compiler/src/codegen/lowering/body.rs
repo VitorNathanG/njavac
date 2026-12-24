@@ -74,6 +74,7 @@ impl<'a, 'm> Gen<'a, 'm> {
             StmtKind::TryFinally { block, finally } => {
                 self.gen_try_finally(stmt.span, block, finally)
             }
+            StmtKind::TryResource(statement) => self.gen_try_resource(stmt.line, statement),
             StmtKind::Labeled { label, body } => {
                 let name = label.text.as_str();
                 let break_label = self.new_label();
@@ -164,7 +165,7 @@ impl<'a, 'm> Gen<'a, 'm> {
         Ok(())
     }
 
-    fn gen_local_decl(&mut self, decl: &LocalDecl) -> CompileResult<()> {
+    pub(super) fn gen_local_decl(&mut self, decl: &LocalDecl) -> CompileResult<()> {
         for item in &decl.declarators {
             // The initializer can already use the local.
             let id = self.analysis.declared_local(item.id);

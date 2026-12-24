@@ -271,7 +271,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         let parameter = self.declare(&clause.name, ty, finality)?;
         self.expr_facts.record_local(clause.id, parameter.id);
         self.caught_classes.insert(clause.id, caught);
-        self.mark_local_assigned(parameter);
+        self.initialize_local(parameter);
         self.handlers.push(Handler {
             clause,
             parameter: parameter.id,

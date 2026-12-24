@@ -3,7 +3,8 @@ use super::{
 };
 use crate::ast::{
     CatchClause, ConstructorCallee, ExprKind, ForCond, ForExpr, ForInit, ForStmt, LocalDecl,
-    LocalDeclId, LocalDeclarator, Name, Stmt, StmtKind, SwitchGroup, SwitchLabel,
+    LocalDeclId, LocalDeclarator, Name, Resource, Stmt, StmtKind, SwitchGroup, SwitchLabel,
+    TryResource,
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::lexer::{Token, TokenKind};
@@ -102,7 +103,9 @@ impl Parser {
                         "a local declaration is not allowed here",
                     ));
                 }
-                StmtKind::LocalDecl(self.local_decl_body()?)
+                let decl = self.local_decl_body(&[TokenKind::Semicolon])?;
+                self.expect(&TokenKind::Semicolon)?;
+                StmtKind::LocalDecl(decl)
             }
             TokenKind::Ident(_) if matches!(self.peek_kind(1), TokenKind::Colon) => {
                 let label = self.expect_name()?;
@@ -125,18 +128,32 @@ impl Parser {
         Ok(StmtKind::Block(stmts))
     }
 
-    // `try <block> (<catch>+ [finally <block>] | finally <block>)`
+    // `try <block> (<catch>+ [finally <block>] | finally <block>)`, or
+    // `try (<resource> {; <resource>} [;]) <block> <catch>* [finally <block>]`
     fn try_statement(&mut self) -> CompileResult<StmtKind> {
         let start = self.span();
         let line = self.line();
         self.bump();
-        if matches!(self.peek(), TokenKind::LParen) {
-            return Err(Diagnostic::unsupported_syntax(
-                self.span(),
-                "`try` with resources is unsupported",
-            ));
+        let resources = if matches!(self.peek(), TokenKind::LParen) {
+            self.resources()?
+        } else {
+            Vec::new()
+        };
+        let has_resources = !resources.is_empty();
+        let (mut block, close_line) = self.parse_braced_body()?;
+        for (id, resource, span) in resources.into_iter().rev() {
+            block = vec![Stmt {
+                kind: StmtKind::TryResource(Box::new(TryResource {
+                    id,
+                    resource,
+                    span,
+                    block,
+                    close_line,
+                })),
+                span: start.join(self.previous_span()),
+                line,
+            }];
         }
-        let (block, _) = self.parse_braced_body()?;
         let mut catches = Vec::new();
         while matches!(self.peek(), TokenKind::Ident(name) if name == "catch") {
             catches.push(self.catch_clause()?);
@@ -156,12 +173,68 @@ impl Parser {
             return Ok(StmtKind::TryFinally { block, finally });
         }
         if catches.is_empty() {
-            return Err(Diagnostic::parse(
-                start,
-                "`try` without `catch` or `finally`",
-            ));
+            return match block.pop() {
+                Some(statement) if has_resources => Ok(statement.kind),
+                _ => Err(Diagnostic::parse(
+                    start,
+                    "`try` without `catch`, `finally`, or a resource",
+                )),
+            };
         }
         Ok(StmtKind::Try { block, catches })
+    }
+
+    // `(<resource> {; <resource>} [;])`, with the identity and position of each resource
+    fn resources(&mut self) -> CompileResult<Vec<(LocalDeclId, Resource, Span)>> {
+        self.expect(&TokenKind::LParen)?;
+        let mut resources = Vec::new();
+        loop {
+            let start = self.span();
+            let (id, resource) = self.resource()?;
+            resources.push((id, resource, start.join(self.previous_span())));
+            if !matches!(self.peek(), TokenKind::Semicolon) {
+                break;
+            }
+            self.bump();
+            if matches!(self.peek(), TokenKind::RParen) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen)?;
+        Ok(resources)
+    }
+
+    // `[final] <ty> name = <expr>`, a name, or a field access
+    fn resource(&mut self) -> CompileResult<(LocalDeclId, Resource)> {
+        let start = self.span();
+        if self.starts_local_decl() {
+            let mut decl = self.local_decl_body(&[TokenKind::Semicolon, TokenKind::RParen])?;
+            decl.is_final = true;
+            let [declarator] = &decl.declarators[..] else {
+                return Err(Diagnostic::parse(
+                    start.join(self.previous_span()),
+                    "a resource declares only one variable",
+                ));
+            };
+            if declarator.init.is_none() {
+                return Err(Diagnostic::parse(
+                    declarator.span,
+                    "a resource must have an initializer",
+                ));
+            }
+            return Ok((declarator.id, Resource::Declaration(decl)));
+        }
+        let expr = self.expression()?;
+        if !matches!(
+            self.exprs[expr],
+            ExprKind::Name(_) | ExprKind::Select { .. }
+        ) {
+            return Err(Diagnostic::parse(
+                start.join(self.previous_span()),
+                "a resource must be a declaration, a variable, or a field",
+            ));
+        }
+        Ok((self.next_local_decl_id(), Resource::Variable(expr)))
     }
 
     // `catch ([final] <type_name> {| <type_name>} name) <block>`
@@ -269,7 +342,11 @@ impl Parser {
                 self.bump();
                 ForInit::None
             }
-            _ if self.starts_local_decl() => ForInit::LocalDecl(self.local_decl_body()?),
+            _ if self.starts_local_decl() => {
+                let decl = self.local_decl_body(&[TokenKind::Semicolon])?;
+                self.expect(&TokenKind::Semicolon)?;
+                ForInit::LocalDecl(decl)
+            }
             _ => {
                 let mut exprs = vec![self.for_expr()?];
                 while matches!(self.peek(), TokenKind::Comma) {
@@ -481,8 +558,8 @@ impl Parser {
         id
     }
 
-    // `[final] <ty> name []* [= init], ...;`
-    fn local_decl_body(&mut self) -> CompileResult<LocalDecl> {
+    // `[final] <ty> name []* [= init], ...` before one of the tokens `ends`
+    fn local_decl_body(&mut self, ends: &[TokenKind]) -> CompileResult<LocalDecl> {
         let is_final = if matches!(self.peek(), TokenKind::Final) {
             self.bump();
             true
@@ -522,8 +599,9 @@ impl Parser {
                 break;
             }
         }
-        self.expect(&TokenKind::Semicolon)?;
-        if let Some(span) = unnamed_span {
+        if let Some(span) = unnamed_span
+            && ends.contains(self.peek())
+        {
             return Err(Diagnostic::unsupported_syntax(
                 span,
                 "unnamed local variable (_) is unsupported",

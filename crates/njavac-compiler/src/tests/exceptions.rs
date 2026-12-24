@@ -10,8 +10,11 @@ use crate::library::Library;
 use crate::test_library::{ClassSpec, PUBLIC};
 
 /// `E` and `F` are checked, `F` is a subclass of `E`, `G` is an unrelated one, and `U` is unchecked.
+/// Closing `Q` throws no checked exception, and closing `R` throws `E`.
 const CLASSES: &str = "class E extends Exception {} class F extends E {} \
-     class G extends Exception {} class U extends RuntimeException {}";
+     class G extends Exception {} class U extends RuntimeException {} \
+     class Q implements AutoCloseable { Q q; final Q f = null; Q() {} Q(int a) {} public void close() {} } \
+     class R implements AutoCloseable { public void close() throws E {} }";
 
 fn accept_all(library: &Library, programs: &[&str]) {
     for program in programs {
@@ -507,7 +510,7 @@ fn a_try_statement_has_clauses_with_one_parameter_each() {
     };
     refused(
         ParseError,
-        "`try` without `catch` or `finally`",
+        "`try` without `catch`, `finally`, or a resource",
         &["¦try { }", "¦try { } m();"],
     );
     refused(
@@ -572,11 +575,6 @@ fn a_try_statement_has_clauses_with_one_parameter_each() {
         ParseError,
         "expected LBrace, found Semicolon",
         &["try { } finally¦;"],
-    );
-    refused(
-        UnsupportedSyntax,
-        "`try` with resources is unsupported",
-        &["try ¦(x) { }"],
     );
 }
 

@@ -203,6 +203,7 @@ mod tests {
     mod objects;
     mod packages;
     mod polymorphic_calls;
+    mod resources;
     mod source_interfaces;
     mod static_imports;
     mod units;

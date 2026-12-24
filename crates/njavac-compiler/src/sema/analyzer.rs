@@ -1,5 +1,6 @@
 mod attribution;
 mod exceptions;
+mod resources;
 
 pub(super) use attribution::{OBJECT_METHODS, ObjectMethodCall};
 
@@ -24,10 +25,11 @@ use super::member::FoundField;
 use super::static_import::ImportedField;
 use super::subtyping::uses_library;
 use super::{
-    ArrayInitFacts, CallReceiver, ClassContext, ConstructorCall, ConstructorId, ConstructorInfo,
-    ExprFacts, FieldAccess, FieldId, Finality, LibraryFieldId, LocalId, LocalInfo, MemberOrder,
-    MethodHeader, MethodInfo, ResolvedCall, ResolvedInvocation, ResolvedVar, SwitchDispatch,
-    SwitchPlan, ValueConversion, fits_integral_target, java_string_hash, resolve_declared_type,
+    ArrayInitFacts, CallReceiver, ClassContext, ClosedResource, ConstructorCall, ConstructorId,
+    ConstructorInfo, ExprFacts, FieldAccess, FieldId, Finality, LibraryFieldId, LocalId, LocalInfo,
+    MemberOrder, MethodHeader, MethodInfo, ResolvedCall, ResolvedInvocation, ResolvedVar,
+    SwitchDispatch, SwitchPlan, ValueConversion, fits_integral_target, java_string_hash,
+    resolve_declared_type,
 };
 
 /// Dense active-scope index for DA/DU tracking. Indices `0..blank_final_count`
@@ -235,18 +237,20 @@ struct LoopState<'m> {
     /// Single `dep_from` value shared by every non-vacuous state inside this loop.
     entry_dep: usize,
     continue_state: Option<DaDuState>,
-    /// First recorded assignment span per active outer blank-`final` variable (`< continue_active_base`).
-    blank_final_assigns: BTreeMap<ActiveIndex, Span>,
+    /// The first assignment of each variable around the loop (`< continue_active_base`) that is
+    /// blank `final`, or can still be effectively final. It must be unassigned again whenever
+    /// the loop repeats.
+    first_assigns: BTreeMap<ActiveIndex, Span>,
     /// The jumps out of the loop to a target around it.
     outer_jumps: Vec<(Jump, DaDuState)>,
 }
 
 impl LoopState<'_> {
-    fn record_blank_final_assign(&mut self, active: ActiveIndex, span: Span) {
+    fn record_first_assign(&mut self, active: ActiveIndex, span: Span) {
         if active.0 >= self.continue_active_base {
             return;
         }
-        self.blank_final_assigns.entry(active).or_insert(span);
+        self.first_assigns.entry(active).or_insert(span);
     }
 }
 
@@ -279,7 +283,7 @@ pub(super) fn analyze_clinit(
     let mut analyzer = MethodAnalyzer::new_initializer(class, true, expr_facts);
     analyzer.validate_initializers(decl, exprs, field_init_conversions)?;
     analyzer.require_blank_fields_assigned(None)?;
-    Ok(analyzer.finish())
+    analyzer.finish()
 }
 
 /// The analyzed instance initializers of a class.
@@ -311,7 +315,7 @@ pub(super) fn analyze_instance_init(
     Ok(InstanceInit {
         assigned: analyzer.flow.da.clone(),
         unassigned: analyzer.flow.du.clone(),
-        body: analyzer.finish(),
+        body: analyzer.finish()?,
     })
 }
 
@@ -415,6 +419,7 @@ pub(super) fn analyze_constructor(
         jls_reachable = analyzer.validate_stmt(stmt, exprs, jls_reachable)?;
     }
     analyzer.require_blank_fields_assigned(decl.map(|decl| decl.name_span))?;
+    let body = analyzer.finish()?;
     // Reported last, so that an invalid program is not refused as unsupported.
     if let Some((_, _, span)) = explicit_call {
         let unsupported = if !prologue.is_empty() {
@@ -429,7 +434,7 @@ pub(super) fn analyze_constructor(
         }
     }
     Ok(AnalyzedConstructor {
-        body: analyzer.finish(),
+        body,
         call,
         alternate,
     })
@@ -502,18 +507,30 @@ pub(super) fn analyze_method(
                 jls_reachable = analyzer.validate_stmt(stmt, exprs, jls_reachable)?;
             }
         }
-        MethodBody::Abstract => return Ok(analyzer.finish()),
+        MethodBody::Abstract => return analyzer.finish(),
         MethodBody::Native => unreachable!("native method reached analyzer"),
     }
     if !header.return_type.is_void() && jls_reachable {
         return Err(Diagnostic::semantic(method.span, "missing return statement").into());
     }
-    Ok(analyzer.finish())
+    analyzer.finish()
 }
 
 struct Scope {
     symbols: FxHashMap<String, ResolvedLocal>,
     active_base: usize,
+}
+
+/// How the code assigns a local. One that is not `final` is effectively final unless it has
+/// `Repeated` assignments (JLS 25 §4.12.4).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Assignments {
+    /// Only its initializer does, or it is a parameter.
+    Initializer,
+    /// It has no initializer, and is definitely unassigned before each assignment, or before each
+    /// compound one in code that never runs.
+    WhereUnassigned,
+    Repeated,
 }
 
 struct MethodAnalyzer<'a, 'c, 'm> {
@@ -529,6 +546,10 @@ struct MethodAnalyzer<'a, 'c, 'm> {
     /// the cast. It stays set, because an expression is the operand of one cast at most.
     cast_operand: Option<(ExprId, Type)>,
     locals: Vec<LocalInfo>,
+    /// The assignments of each local up to the current position.
+    assignments: Vec<Assignments>,
+    /// The uses of locals that must be effectively final.
+    effectively_final_uses: Vec<(LocalId, Span)>,
     return_conversions: FxHashMap<ExprId, ValueConversion>,
     switch_plans: FxHashMap<ExprId, SwitchPlan>,
     scopes: Vec<Scope>,
@@ -543,6 +564,7 @@ struct MethodAnalyzer<'a, 'c, 'm> {
     /// The `catch` clauses around the current position.
     handlers: Vec<Handler<'m>>,
     caught_classes: FxHashMap<LocalDeclId, Vec<ClassType>>,
+    closed_resources: FxHashMap<LocalDeclId, ClosedResource>,
     flow: DaDuState,
     expr_facts: &'a mut ExprFacts,
 }
@@ -563,6 +585,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             early_construction: false,
             cast_operand: None,
             locals: Vec::new(),
+            assignments: Vec::new(),
+            effectively_final_uses: Vec::new(),
             return_conversions: FxHashMap::default(),
             switch_plans: FxHashMap::default(),
             scopes: vec![Scope {
@@ -577,20 +601,23 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             try_blocks: Vec::new(),
             handlers: Vec::new(),
             caught_classes: FxHashMap::default(),
+            closed_resources: FxHashMap::default(),
             flow: DaDuState::entry(),
             expr_facts,
         }
     }
 
-    fn finish(self) -> MethodInfo {
+    fn finish(self) -> SemaResult<MethodInfo> {
         debug_assert!(self.control_stack.is_empty());
         debug_assert!(self.active_loops.is_empty());
-        MethodInfo {
+        self.require_effectively_final()?;
+        Ok(MethodInfo {
             locals: self.locals,
             return_conversions: self.return_conversions,
             switch_plans: self.switch_plans,
             caught_classes: self.caught_classes,
-        }
+            closed_resources: self.closed_resources,
+        })
     }
 
     /// Declare the parameters, which are assigned on entry.
@@ -602,7 +629,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 Finality::Mutable
             };
             let local = self.declare(&param.name, ty, finality)?;
-            self.mark_local_assigned(local);
+            self.initialize_local(local);
         }
         Ok(())
     }
@@ -895,6 +922,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             constant: None,
             init_conversion: None,
         });
+        self.assignments.push(Assignments::WhereUnassigned);
         self.active_vars.push(ActiveVar::Local(id));
         self.scopes
             .last_mut()
@@ -1121,6 +1149,16 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         self.locals[id.0].ty
     }
 
+    /// Assign the value of a parameter or of the initializer to a local.
+    fn initialize_local(&mut self, local: ResolvedLocal) {
+        self.assignments[local.id.0] = if self.flow.du.contains(local.active) {
+            Assignments::Initializer
+        } else {
+            Assignments::Repeated
+        };
+        self.mark_local_assigned(local);
+    }
+
     fn mark_local_assigned(&mut self, local: ResolvedLocal) {
         self.mark_assigned(local.active);
     }
@@ -1157,10 +1195,15 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         }
     }
 
-    fn record_blank_final_assign(&mut self, target: ActiveTarget, span: Span) {
+    /// Record an assignment to a variable that is blank `final` or not `final`, before the
+    /// variable counts as assigned.
+    fn record_assignment(&mut self, target: ActiveTarget, span: Span) {
         let active = match target {
             ActiveTarget::Local(local) => {
-                if self.locals[local.id.0].finality != Finality::BlankFinal {
+                let is_first = self.assignments[local.id.0] == Assignments::WhereUnassigned
+                    && self.flow.du.contains(local.active);
+                if self.locals[local.id.0].finality == Finality::Mutable && !is_first {
+                    self.assignments[local.id.0] = Assignments::Repeated;
                     return;
                 }
                 local.active
@@ -1192,7 +1235,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             unreachable!()
         };
         debug_assert_eq!(dep, loop_state.entry_dep);
-        loop_state.record_blank_final_assign(active, span);
+        loop_state.record_first_assign(active, span);
     }
 
     fn require_target_writable(&self, target: ActiveTarget, span: Span) -> SemaResult<()> {
@@ -1331,7 +1374,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 };
                 self.locals[local.id.0].init_conversion = Some(conversion);
                 self.locals[local.id.0].constant = constant;
-                self.mark_local_assigned(local);
+                self.initialize_local(local);
             }
         }
         Ok(())
@@ -1426,7 +1469,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 continue_active_base,
                 entry_dep,
                 continue_state: None,
-                blank_final_assigns: BTreeMap::new(),
+                first_assigns: BTreeMap::new(),
                 outer_jumps: Vec::new(),
             })),
             break_active_base,
@@ -1507,11 +1550,15 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         };
 
         let propagate_to_parent = loop_state.entry_dep < d;
-        for (active, span) in loop_state.blank_final_assigns {
+        for (active, span) in loop_state.first_assigns {
             if !close.du_back_edge.contains(active) {
                 let var_name = match self.active_vars[active.0] {
                     ActiveVar::BlankField(fid) => &self.class.fields[fid.index()].name,
-                    ActiveVar::Local(local_id) => &self.locals[local_id.0].name,
+                    ActiveVar::Local(id) if self.locals[id.0].finality == Finality::Mutable => {
+                        self.assignments[id.0] = Assignments::Repeated;
+                        continue;
+                    }
+                    ActiveVar::Local(id) => &self.locals[id.0].name,
                 };
                 return Err(Diagnostic::semantic(
                     span,
@@ -1524,7 +1571,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 else {
                     unreachable!()
                 };
-                parent_loop.record_blank_final_assign(active, span);
+                parent_loop.record_first_assign(active, span);
             }
         }
 
@@ -1665,6 +1712,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             }
             StmtKind::Try { block, catches } => self.validate_try(block, catches, exprs),
             StmtKind::TryFinally { block, finally } => self.validate_finally(block, finally, exprs),
+            StmtKind::TryResource(statement) => self.validate_try_resource(statement, exprs),
             StmtKind::Throw { expr } => {
                 self.validate_throw(*expr, stmt.span, exprs)?;
                 self.flow = self.vacuous();

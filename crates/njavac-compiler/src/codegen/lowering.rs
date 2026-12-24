@@ -4,12 +4,15 @@ mod concat;
 mod condition;
 mod emit;
 mod exceptions;
+mod resources;
 mod variable;
 
 #[cfg(test)]
 pub(super) use concat::concat_operand_spec;
 
-use crate::ast::{ArrayInitArena, ClassType, ExprArena, ExprId, Program, Stmt, Type, VarInit};
+use crate::ast::{
+    ArrayInitArena, ClassType, ExprArena, ExprId, LocalDeclId, Program, Stmt, Type, VarInit,
+};
 use crate::classfile::{
     Attribute, BootstrapMethod, ClassfileError, CodeAttribute, ConstantPool, Method as CfMethod,
     TableKind,
@@ -210,9 +213,27 @@ enum ControlScope<'m> {
     /// The block of a `try` statement.
     Try {
         range: TryRange,
-        /// The statements of the `finally` clause. None for a statement with `catch` clauses.
-        finally: Option<&'m [Stmt]>,
+        /// What runs on each way out. None for a statement with `catch` clauses.
+        cleanup: Option<Cleanup<'m>>,
     },
+}
+
+/// The code that runs on each way out of the block of a `try` statement.
+#[derive(Clone, Copy)]
+enum Cleanup<'m> {
+    /// The statements of the `finally` clause.
+    Finally(&'m [Stmt]),
+    Close(OpenResource),
+}
+
+/// A resource that a `try` statement closes.
+#[derive(Clone, Copy)]
+struct OpenResource {
+    id: LocalDeclId,
+    span: Span,
+    slot: u16,
+    /// The line of the closing brace of the block.
+    close_line: u32,
 }
 
 /// The target of a `break` or `continue`.

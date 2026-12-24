@@ -221,7 +221,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Check that members of a value of type `ty` can be used (JLS 25 §6.6.1).
-    fn require_accessible_type(&self, ty: Type, name: &Name) -> SemaResult<()> {
+    pub(super) fn require_accessible_type(&self, ty: Type, name: &Name) -> SemaResult<()> {
         if self.class.is_accessible_type(ty)? {
             return Ok(());
         }
@@ -1103,7 +1103,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let source_ty = self.validate_expr_value(value, span, exprs)?;
         let conversion = self.require_assignable(target_ty, source_ty, value, span)?;
         self.require_target_blank_final_unassigned(var, span)?;
-        self.record_blank_final_assign(var, span);
+        self.record_assignment(var, span);
         self.mark_target_assigned(var);
         let constant = self.record_expr_facts(
             expr,
@@ -1152,7 +1152,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             DirectAttribution::Compound(self.require_compound(op, target_ty, source_ty, span)?)
         };
         self.require_target_blank_final_unassigned(var, span)?;
-        self.record_blank_final_assign(var, span);
+        self.record_assignment(var, span);
         self.mark_target_assigned(var);
         let constant = self.record_expr_facts(expr, exprs, target_ty, attribution);
         Ok(self.finish_leaf_expr(target_ty, constant))
@@ -1173,7 +1173,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.require_target_blank_final_unassigned(var, span)?;
         let target_prim = target_ty.primitive();
         let conversion = Conversion::new(unary_promote(target_prim), target_prim);
-        self.record_blank_final_assign(var, span);
+        self.record_assignment(var, span);
         self.mark_target_assigned(var);
         self.record_expr_facts(
             expr,
@@ -1528,7 +1528,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Err(Diagnostic::unsupported_semantic(name.span, message).into())
     }
 
-    fn resolve_method_call(
+    pub(super) fn resolve_method_call(
         &mut self,
         qualifier: MethodQualifier,
         name: &Name,
@@ -2276,7 +2276,7 @@ fn abstract_super_call(callee: Callee<'_>) -> Diagnostic {
 
 /// How a call names the method's class or object.
 #[derive(Clone, Copy)]
-enum MethodQualifier {
+pub(super) enum MethodQualifier {
     /// A simple method name.
     None,
     /// `super`.

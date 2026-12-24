@@ -740,6 +740,14 @@ pub struct MethodInfo {
     switch_plans: FxHashMap<ExprId, SwitchPlan>,
     /// The classes that each `catch` clause catches, by its parameter.
     caught_classes: FxHashMap<LocalDeclId, Vec<ClassType>>,
+    closed_resources: FxHashMap<LocalDeclId, ClosedResource>,
+}
+
+/// How a `try` statement closes its resource.
+pub(crate) struct ClosedResource {
+    pub(crate) ty: Type,
+    /// The call of `close()`.
+    pub(crate) call: ResolvedCall,
 }
 
 #[derive(PartialEq, Eq, Debug)]
@@ -908,6 +916,10 @@ impl MethodInfo {
     /// The classes that the `catch` clause with `parameter` catches.
     pub(crate) fn caught_classes(&self, parameter: LocalDeclId) -> &[ClassType] {
         &self.caught_classes[&parameter]
+    }
+
+    pub(crate) fn closed_resource(&self, resource: LocalDeclId) -> &ClosedResource {
+        &self.closed_resources[&resource]
     }
 
     pub(crate) fn switch_plan(&self, selector: ExprId) -> &SwitchPlan {

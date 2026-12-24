@@ -1446,17 +1446,39 @@ pub struct LocalDeclarator {
     pub init: Option<VarInit>,
 }
 
-/// Parser-assigned identity of one [`LocalDeclarator`] or [`CatchClause`] of the program.
+/// Parser-assigned identity of one [`LocalDeclarator`], [`CatchClause`], or [`TryResource`] of
+/// the program. A resource that is a declaration has the identity of its declarator.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct LocalDeclId(pub u32);
 
-/// `[final] <ty> name []* [= init], ...;` shared by block local declarations and
-/// basic `for` headers.
+/// `[final] <ty> name []* [= init], ...` in a block, the header of a basic `for`, or a resource.
 #[derive(Debug)]
 pub struct LocalDecl {
     pub is_final: bool,
     pub ty: TypeSyntax,
     pub declarators: Vec<LocalDeclarator>,
+}
+
+/// A `try` statement with one resource and no clauses. Further resources of the source are
+/// statements of this kind in the block, and clauses belong to a statement around it.
+#[derive(Debug)]
+pub struct TryResource {
+    pub id: LocalDeclId,
+    pub resource: Resource,
+    /// The position of the resource.
+    pub span: Span,
+    pub block: Vec<Stmt>,
+    /// 1-based source line of the closing brace of the block in the source.
+    pub close_line: u32,
+}
+
+/// What a `try` statement closes.
+#[derive(Debug)]
+pub enum Resource {
+    /// A declaration of one variable, which is `final` and has an initializer.
+    Declaration(LocalDecl),
+    /// A name or a field access.
+    Variable(ExprId),
 }
 
 /// One expression in the `init` or `update` clause of a basic `for` header,
@@ -1569,6 +1591,8 @@ pub enum StmtKind {
         block: Vec<Stmt>,
         finally: Vec<Stmt>,
     },
+    /// `try (resource) { stmt* }`, boxed to keep `StmtKind` small.
+    TryResource(Box<TryResource>),
     /// `return [expr];`
     Return { expr: Option<ExprId> },
     /// `switch (selector) { group* }`

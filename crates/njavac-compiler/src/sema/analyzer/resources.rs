@@ -1,0 +1,113 @@
+//! Resources of `try` statements (JLS 25 §14.20.3) and effectively final variables (§4.12.4).
+
+use crate::ast::{ExprArena, ExprId, Name, Resource, TryResource, Type};
+use crate::diagnostic::{Diagnostic, SemaResult};
+use crate::library::{JAVA_LANG_AUTO_CLOSEABLE, JAVA_LANG_THROWABLE};
+use crate::span::Span;
+
+use super::super::subtyping::is_reference_subtype;
+use super::super::{ClosedResource, Finality, ResolvedVar};
+use super::attribution::{MethodQualifier, ResultUse};
+use super::{Assignments, MethodAnalyzer};
+
+impl<'m> MethodAnalyzer<'_, '_, 'm> {
+    /// Validate a `try` statement with a resource. Return whether it can complete normally.
+    #[inline(never)]
+    pub(super) fn validate_try_resource(
+        &mut self,
+        statement: &'m TryResource,
+        exprs: &ExprArena,
+    ) -> SemaResult<bool> {
+        // The handler of the block names the class.
+        self.class.classes.class_type(JAVA_LANG_THROWABLE)?;
+        self.enter_scope();
+        let ty = match &statement.resource {
+            Resource::Declaration(decl) => {
+                self.validate_local_decl(decl, exprs)?;
+                let local = self.expr_facts.declared_locals[statement.id.0 as usize];
+                self.local_type(local.expect("the resource is declared"))
+            }
+            Resource::Variable(expr) => self.validate_expr_value(*expr, statement.span, exprs)?,
+        };
+        self.validate_close(statement, ty, exprs)?;
+        if let Resource::Variable(expr) = statement.resource {
+            self.require_final_resource(expr, statement.span)?;
+        }
+        // Closing assigns nothing, so each way out of the block keeps its state.
+        let completes = self.validate_block(&statement.block, exprs)?;
+        self.exit_scope();
+        Ok(completes)
+    }
+
+    /// Resolve the implicit call of `close()` on a resource of type `ty`.
+    fn validate_close(
+        &mut self,
+        statement: &TryResource,
+        ty: Type,
+        exprs: &ExprArena,
+    ) -> SemaResult<()> {
+        let classes = self.class.classes;
+        let closeable = Type::Class(classes.class_type(JAVA_LANG_AUTO_CLOSEABLE)?);
+        if !ty.is_reference() || !is_reference_subtype(classes, ty, closeable)? {
+            let message = format!(
+                "a resource of type `{}` is not an `AutoCloseable`",
+                ty.source_name(classes)
+            );
+            return Err(Diagnostic::semantic(statement.span, message).into());
+        }
+        let name = Name {
+            text: "close".to_owned(),
+            span: statement.span,
+        };
+        self.require_accessible_type(ty, &name)?;
+        let call = self.resolve_method_call(
+            MethodQualifier::Expression(ty),
+            &name,
+            &[],
+            statement.span,
+            exprs,
+            ResultUse::Discarded,
+        )?;
+        let closed = ClosedResource { ty, call };
+        self.closed_resources.insert(statement.id, closed);
+        Ok(())
+    }
+
+    /// Require that the variable `expr`, which is a resource, is `final` or effectively final.
+    fn require_final_resource(&mut self, expr: ExprId, span: Span) -> SemaResult<()> {
+        let is_final_field = match self.expr_facts.variables[expr.index()] {
+            Some(ResolvedVar::Local(id)) => {
+                if self.locals[id.0].finality == Finality::Mutable {
+                    self.effectively_final_uses.push((id, span));
+                }
+                return Ok(());
+            }
+            Some(ResolvedVar::Field { id, .. }) => {
+                self.class.fields[id.index()].finality != Finality::Mutable
+            }
+            Some(ResolvedVar::LibraryField { id, .. }) => {
+                self.expr_facts.library_field(id).is_final
+            }
+            None => unreachable!("the resource is a variable"),
+        };
+        if is_final_field {
+            return Ok(());
+        }
+        let message = "a field that is a resource must be `final`";
+        Err(Diagnostic::semantic(span, message).into())
+    }
+
+    /// Check the uses of locals that must be effectively final, once each assignment is known.
+    pub(super) fn require_effectively_final(&self) -> SemaResult<()> {
+        for &(id, span) in &self.effectively_final_uses {
+            if self.assignments[id.0] == Assignments::Repeated {
+                let message = format!(
+                    "the resource `{}` is neither `final` nor effectively final",
+                    self.locals[id.0].name
+                );
+                return Err(Diagnostic::semantic(span, message).into());
+            }
+        }
+        Ok(())
+    }
+}

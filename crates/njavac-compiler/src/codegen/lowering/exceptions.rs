@@ -8,7 +8,7 @@ use super::super::CodegenError;
 use super::super::assembler::TryRange;
 use super::super::instruction::RETURN;
 use super::condition::block_emits_code;
-use super::{ControlScope, Gen, JumpTarget, stack_value};
+use super::{Cleanup, ControlScope, Gen, JumpTarget, stack_value};
 
 impl<'m> Gen<'_, 'm> {
     /// Emit a `try` statement with `catch` clauses. If no code of its block is protected, the
@@ -63,9 +63,10 @@ impl<'m> Gen<'_, 'm> {
         if !block_emits_code(finally, self.analysis) {
             return self.gen_block(block);
         }
-        let range = self.gen_try_block(block, Some(finally))?;
+        let cleanup = Cleanup::Finally(finally);
+        let range = self.gen_try_block(block, Some(cleanup))?;
         if self.emitter.is_reachable() {
-            self.gen_finally(finally)?;
+            self.gen_cleanup(cleanup)?;
         }
         if range.is_empty() {
             return Ok(());
@@ -81,7 +82,7 @@ impl<'m> Gen<'_, 'm> {
         let exception = self
             .start_handler(&range, None, throwable)
             .map_err(|err| err.into_diagnostic(span))?;
-        self.gen_finally(finally)?;
+        self.gen_cleanup(cleanup)?;
         if self.emitter.is_reachable() {
             self.emit_load(exception, throwable)
                 .and_then(|()| self.emit_throw())
@@ -93,14 +94,14 @@ impl<'m> Gen<'_, 'm> {
     }
 
     /// Emit the block of a `try` statement. Return the code that its handlers protect.
-    fn gen_try_block(
+    pub(super) fn gen_try_block(
         &mut self,
         block: &'m [Stmt],
-        finally: Option<&'m [Stmt]>,
+        cleanup: Option<Cleanup<'m>>,
     ) -> CompileResult<TryRange> {
         let range = self.emitter.start_try();
         self.control_stack
-            .push(ControlScope::Try { range, finally });
+            .push(ControlScope::Try { range, cleanup });
         self.gen_block(block)?;
         let Some(ControlScope::Try { mut range, .. }) = self.control_stack.pop() else {
             unreachable!("the block was entered");
@@ -110,25 +111,33 @@ impl<'m> Gen<'_, 'm> {
     }
 
     /// Start a handler and store the exception of type `ty` in a new local. Return its slot.
-    fn start_handler(
+    pub(super) fn start_handler(
         &mut self,
         range: &TryRange,
         caught: Option<&[ClassType]>,
         ty: Type,
     ) -> Result<u16, CodegenError> {
         self.emitter.start_handler(range, caught, stack_value(ty))?;
+        self.store_new_local(ty)
+    }
+
+    /// Store the value on the stack in a new local. Return its slot.
+    pub(super) fn store_new_local(&mut self, ty: Type) -> Result<u16, CodegenError> {
         let slot = self.emitter.take_local(ty)?;
         self.emit_store(slot, ty)?;
         Ok(slot)
     }
 
-    /// Emit a copy of a `finally` block. Copies of nested blocks multiply, so stop once the
-    /// method is too large.
-    fn gen_finally(&mut self, finally: &'m [Stmt]) -> CompileResult<()> {
+    /// Emit a copy of the code for a way out. Copies of nested `finally` blocks multiply, so stop
+    /// once the method is too large.
+    pub(super) fn gen_cleanup(&mut self, cleanup: Cleanup<'m>) -> CompileResult<()> {
         if self.emitter.instruction_count() > usize::from(u16::MAX) {
             return Err(CodegenError::TooManyInstructions.into_diagnostic(self.span));
         }
-        self.gen_block(finally)
+        match cleanup {
+            Cleanup::Finally(finally) => self.gen_block(finally),
+            Cleanup::Close(resource) => self.gen_close(resource),
+        }
     }
 
     /// Emit a `break` or `continue`.
@@ -142,7 +151,7 @@ impl<'m> Gen<'_, 'm> {
         Ok(())
     }
 
-    /// Emit a `return`. Its value is kept in a local while `finally` blocks run.
+    /// Emit a `return`. Its value is kept in a local while cleanups run.
     pub(super) fn gen_return(
         &mut self,
         span: Span,
@@ -157,9 +166,8 @@ impl<'m> Gen<'_, 'm> {
                 .map_err(|err| err.into_diagnostic(span))?;
         }
         let first_free = self.emitter.first_free_local();
-        let slot = if value.is_some() && self.leaves_finally(0) {
-            let slot = self.emitter.take_local(ty);
-            let slot = slot.and_then(|slot| self.emit_store(slot, ty).map(|()| slot));
+        let slot = if value.is_some() && self.runs_cleanup(0) {
+            let slot = self.store_new_local(ty);
             Some(slot.map_err(|err| err.into_diagnostic(span))?)
         } else {
             None
@@ -178,42 +186,42 @@ impl<'m> Gen<'_, 'm> {
         Ok(())
     }
 
-    /// Whether a jump out of the control scopes from `depth` on runs a `finally` block.
-    fn leaves_finally(&self, depth: usize) -> bool {
+    /// Whether a jump out of the control scopes from `depth` on runs a cleanup.
+    fn runs_cleanup(&self, depth: usize) -> bool {
         let mut left = self.control_stack[depth..].iter();
         left.any(|it| {
             matches!(
                 it,
                 ControlScope::Try {
-                    finally: Some(_),
+                    cleanup: Some(_),
                     ..
                 }
             )
         })
     }
 
-    /// Leave the control scopes from `depth` on and run their `finally` blocks, until one cannot
+    /// Leave the control scopes from `depth` on and run their cleanups, until one cannot
     /// complete. Return the scopes that were left, from the innermost on. If there is no
-    /// `finally` block, leave no scope.
+    /// cleanup, leave no scope.
     fn leave_scopes(&mut self, depth: usize) -> CompileResult<Vec<ControlScope<'m>>> {
         let mut left = Vec::new();
-        if !self.leaves_finally(depth) {
+        if !self.runs_cleanup(depth) {
             return Ok(left);
         }
         while self.control_stack.len() > depth && self.emitter.is_reachable() {
             let mut scope = self.control_stack.pop().expect("the stack is not empty");
-            let mut finally = None;
+            let mut cleanup = None;
             if let ControlScope::Try {
                 range,
-                finally: clause,
+                cleanup: of_scope,
             } = &mut scope
             {
                 self.emitter.pause_try(range);
-                finally = *clause;
+                cleanup = *of_scope;
             }
             left.push(scope);
-            if let Some(finally) = finally {
-                self.gen_finally(finally)?;
+            if let Some(cleanup) = cleanup {
+                self.gen_cleanup(cleanup)?;
             }
         }
         Ok(left)

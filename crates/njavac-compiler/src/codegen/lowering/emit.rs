@@ -304,6 +304,26 @@ impl<'m> Gen<'_, 'm> {
         Ok(())
     }
 
+    /// Call `Throwable.addSuppressed` with an object and an argument of the type `throwable`.
+    pub(super) fn emit_add_suppressed(
+        &mut self,
+        throwable: StackValue,
+    ) -> Result<(), CodegenError> {
+        let method = self.lowering.cp.methodref(
+            JAVA_LANG_THROWABLE,
+            "addSuppressed",
+            "(Ljava/lang/Throwable;)V",
+        )?;
+        self.emitter.emit(Emission::invoke(
+            INVOKEVIRTUAL,
+            method,
+            Some(throwable),
+            vec![throwable],
+            None,
+        ))?;
+        Ok(())
+    }
+
     /// Cast the reference on top of the stack.
     pub(super) fn emit_check_cast(&mut self, target: Type) -> Result<(), CodegenError> {
         let index = self.class_index(target)?;
