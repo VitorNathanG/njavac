@@ -104,14 +104,19 @@ impl FieldRecord {
 
 impl MethodRecord {
     /// A method that the source declares with a valid descriptor.
-    pub(crate) fn declared(flags: u16, name: String, descriptor: String) -> Self {
+    pub(crate) fn declared(
+        flags: u16,
+        name: String,
+        descriptor: String,
+        exceptions: Vec<String>,
+    ) -> Self {
         let signature = parse_method(&descriptor, None, flags & ACC_STATIC != 0);
         Self {
             flags,
             name,
             signature: signature.expect("the descriptor is valid"),
             descriptor,
-            exceptions: Vec::new(),
+            exceptions,
             preview: false,
         }
     }

@@ -443,3 +443,16 @@ fn a_member_class_needs_a_class_file_that_agrees() {
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn a_nested_exception_of_a_bridge_is_listed() {
+    let entry = |class: ClassSpec| class.inner(OPEN, "p/Risk$Fail", Some("p/Risk"), Some("Fail"));
+    let risk = ClassSpec::new(PUBLIC, "p/Risk")
+        .method(PUBLIC, "<init>", "()V")
+        .method(PUBLIC, "m", "()Ljava/lang/Object;")
+        .throws(&["p/Risk$Fail"]);
+    let fail = ClassSpec::new(PUBLIC, "p/Risk$Fail").extends("java/lang/Exception");
+    let (_root, library) = library_with(&[entry(risk), entry(fail)]);
+    let source = "package p; class C extends Risk { public String m() { return null; } }";
+    assert_eq!(listed(&library, source), ["p/Risk$Fail"]);
+}

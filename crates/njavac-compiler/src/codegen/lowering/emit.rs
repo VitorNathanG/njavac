@@ -3,6 +3,7 @@ use super::super::stack::{StackTy, StackValue};
 use super::variable::{FieldReference, SelectedField};
 use crate::ast::{BinOp, ClassType, PrimitiveType, Type};
 use crate::java_string::JavaString;
+use crate::library::JAVA_LANG_THROWABLE;
 use crate::sema::{CompileConstant, Conversion, PrimitiveConstant, ResolvedInvocation};
 
 use super::super::instruction::*;
@@ -179,6 +180,13 @@ impl<'m> Gen<'_, 'm> {
             self.emitter.emit(Emission::return_ref(stack_value(ty)))?;
             Ok(())
         }
+    }
+
+    pub(super) fn emit_throw(&mut self) -> Result<(), CodegenError> {
+        let throwable = self.analysis.classes().class_type(JAVA_LANG_THROWABLE);
+        let throwable = throwable.expect("the analysis has found `Throwable`");
+        self.emitter.emit(Emission::throw(throwable))?;
+        Ok(())
     }
 
     /// Load the current object, which a constructor may not have initialized yet.

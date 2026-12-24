@@ -854,11 +854,20 @@ pub(crate) fn standard_classes() -> Vec<ClassSpec> {
             .signed("<T:Ljava/lang/Object;>Ljava/lang/Object;")
             .method(PUBLIC | ABSTRACT, "compareTo", "(Ljava/lang/Object;)I")
             .signed("(TT;)I"),
-        class("java/lang/Throwable").implements(&["java/io/Serializable"]),
-        class("java/lang/Exception").extends("java/lang/Throwable"),
-        class("java/lang/Error").extends("java/lang/Throwable"),
+        class("java/lang/Throwable")
+            .implements(&["java/io/Serializable"])
+            .method(PUBLIC, "<init>", "()V"),
+        class("java/lang/Exception")
+            .extends("java/lang/Throwable")
+            .method(PUBLIC, "<init>", "()V"),
+        class("java/lang/Error")
+            .extends("java/lang/Throwable")
+            .method(PUBLIC, "<init>", "()V"),
         class("java/lang/InterruptedException").extends("java/lang/Exception"),
-        class("java/io/IOException").extends("java/lang/Exception"),
+        class("java/lang/CloneNotSupportedException").extends("java/lang/Exception"),
+        class("java/io/IOException")
+            .extends("java/lang/Exception")
+            .method(PUBLIC, "<init>", "()V"),
         class("java/lang/RuntimeException")
             .extends("java/lang/Exception")
             .method(PUBLIC, "<init>", "()V")

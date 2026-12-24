@@ -10,7 +10,8 @@ pub(super) use concat::concat_operand_spec;
 
 use crate::ast::{ArrayInitArena, ClassType, ExprArena, ExprId, Program, Type, VarInit};
 use crate::classfile::{
-    BootstrapMethod, ClassfileError, CodeAttribute, ConstantPool, Method as CfMethod, TableKind,
+    Attribute, BootstrapMethod, ClassfileError, CodeAttribute, ConstantPool, Method as CfMethod,
+    TableKind,
 };
 use crate::desugar::{Body, BodyKind, End, Initializer, LoweredClass, LoweredMethod, Step};
 use crate::diagnostic::CompileResult;
@@ -103,15 +104,27 @@ pub(super) fn gen_method(
     source: ClassSource<'_>,
     method: &LoweredMethod<'_>,
 ) -> CompileResult<Option<CfMethod>> {
-    let LoweredMethod {
-        access,
-        name,
-        descriptor,
-        ref body,
-    } = *method;
-    let Some(body) = body else {
-        return Ok(Some(CfMethod::new(access, name, descriptor)));
-    };
+    let mut emitted = CfMethod::new(method.access, method.name, method.descriptor);
+    if let Some(body) = &method.body {
+        let Some(code) = gen_body(lowering, source, method.name, body)? else {
+            return Ok(None);
+        };
+        emitted.attributes.push(Attribute::Code(code));
+    }
+    if !method.exceptions.is_empty() {
+        let exceptions = Attribute::Exceptions(method.exceptions.to_vec());
+        emitted.attributes.push(exceptions);
+    }
+    Ok(Some(emitted))
+}
+
+/// Emit the code of the method `name`. None if there is no code and it is not needed.
+fn gen_body(
+    lowering: &mut ClassLowering,
+    source: ClassSource<'_>,
+    name: &str,
+    body: &Body<'_>,
+) -> CompileResult<Option<CodeAttribute>> {
     let this = match body.kind {
         BodyKind::Static => None,
         BodyKind::Instance => Some(StackValue::Class(source.this_class())),
@@ -176,8 +189,7 @@ pub(super) fn gen_method(
         }
         g.emit_op(RETURN).map_err(into_diagnostic)?;
     }
-    let code = g.finish(body.span)?;
-    Ok(Some(CfMethod::with_code(access, name, descriptor, code)))
+    g.finish(body.span).map(Some)
 }
 
 enum ControlLabels<'m> {

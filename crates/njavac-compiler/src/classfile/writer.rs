@@ -219,6 +219,12 @@ fn write_attribute_body(
                 buf.u16(nested.flags);
             }
         }
+        Attribute::Exceptions(classes) => {
+            buf.u16(checked_u16_count(TableKind::Exceptions, classes.len())?);
+            for class in classes {
+                buf.u16(cp.class(class)?);
+            }
+        }
         Attribute::SourceFile(source_file) => buf.u16(cp.utf8(source_file)?),
         Attribute::BootstrapMethods(methods) => {
             buf.u16(checked_u16_count(
@@ -413,6 +419,17 @@ mod tests {
         Full(u16, Vec<VerificationType>, Vec<VerificationType>),
     }
 
+    fn method_with_code(
+        access_flags: u16,
+        name: &str,
+        descriptor: &str,
+        code: CodeAttribute,
+    ) -> Method {
+        let mut method = Method::new(access_flags, name, descriptor);
+        method.attributes.push(Attribute::Code(code));
+        method
+    }
+
     fn decode_vt(c: &mut Cursor<'_>, pool: &DecodedPool) -> VerificationType {
         match c.u8() {
             0 => VerificationType::Top,
@@ -573,7 +590,7 @@ mod tests {
         };
 
         let code = CodeAttribute::new(2, 9, vec![0xb1], vec![(0, 1)], Some(stack_map));
-        let main = Method::with_code(0x0009, "main", "([Ljava/lang/String;)V", code);
+        let main = method_with_code(0x0009, "main", "([Ljava/lang/String;)V", code);
         let cf = ClassFile::new(
             0x0021,
             "Sample",
@@ -688,7 +705,7 @@ mod tests {
     }
 
     fn minimal_method(name: &str) -> Method {
-        Method::with_code(
+        method_with_code(
             0x0009,
             name,
             "()V",
@@ -763,7 +780,7 @@ mod tests {
             Vec::new(),
             Some(stack_map),
         );
-        let main = Method::with_code(0x0009, "main", "([Ljava/lang/String;)V", code);
+        let main = method_with_code(0x0009, "main", "([Ljava/lang/String;)V", code);
         let cf = ClassFile::new(
             0x0021,
             "Sample",
@@ -791,7 +808,7 @@ mod tests {
             "Sample",
             "java/lang/Object",
             Vec::new(),
-            vec![Method::with_code(0x0009, "m", "()V", code)],
+            vec![method_with_code(0x0009, "m", "()V", code)],
             "Sample.java",
         );
         let bytes = cf.to_bytes(ConstantPool::new()).unwrap();
@@ -850,7 +867,7 @@ mod tests {
             };
             let code = CodeAttribute::new(1, 0, vec![0xb1], Vec::new(), Some(smt));
             minimal_class(
-                vec![Method::with_code(0x0009, "m", "()V", code)],
+                vec![method_with_code(0x0009, "m", "()V", code)],
                 "Sample.java",
             )
         };
@@ -891,7 +908,7 @@ mod tests {
         let mut max_code = vec![0x00u8; 65_534];
         max_code.push(0xb1);
         let ok_cf = minimal_class(
-            vec![Method::with_code(
+            vec![method_with_code(
                 0x0009,
                 "m",
                 "()V",
@@ -903,7 +920,7 @@ mod tests {
 
         let too_big_code = vec![0xb1u8; 65_536];
         let err_cf = minimal_class(
-            vec![Method::with_code(
+            vec![method_with_code(
                 0x0009,
                 "m",
                 "()V",
@@ -932,6 +949,7 @@ mod tests {
             TableKind::BootstrapMethods,
             TableKind::BootstrapArguments,
             TableKind::InnerClasses,
+            TableKind::Exceptions,
         ] {
             assert_eq!(checked_u16_count(kind, 65_535), Ok(65_535));
             assert_eq!(
@@ -941,7 +959,7 @@ mod tests {
         }
         let max_lines: Vec<(u16, u16)> = (0..65_535u16).map(|i| (0, i.saturating_add(1))).collect();
         let lnt_ok_cf = minimal_class(
-            vec![Method::with_code(
+            vec![method_with_code(
                 0x0009,
                 "m",
                 "()V",
@@ -1077,7 +1095,7 @@ mod tests {
         );
 
         let many_code_attrs = minimal_class(
-            vec![Method::with_code(
+            vec![method_with_code(
                 0x0009,
                 "m",
                 "()V",
@@ -1102,7 +1120,7 @@ mod tests {
         );
 
         let many_lines = minimal_class(
-            vec![Method::with_code(
+            vec![method_with_code(
                 0x0009,
                 "m",
                 "()V",
@@ -1119,7 +1137,7 @@ mod tests {
         );
 
         let many_frames = minimal_class(
-            vec![Method::with_code(
+            vec![method_with_code(
                 0x0009,
                 "m",
                 "()V",
@@ -1155,7 +1173,7 @@ mod tests {
         // Distinct empty entry_locals (LocalsId(0)) vs 65_536-entry frame locals (LocalsId(1))
         // forces FrameShape::Full.
         let many_locals = minimal_class(
-            vec![Method::with_code(
+            vec![method_with_code(
                 0x0009,
                 "m",
                 "()V",
@@ -1187,7 +1205,7 @@ mod tests {
         );
 
         let many_stack = minimal_class(
-            vec![Method::with_code(
+            vec![method_with_code(
                 0x0009,
                 "m",
                 "()V",
@@ -1227,6 +1245,7 @@ mod tests {
             AttributeKind::SourceFile,
             AttributeKind::BootstrapMethods,
             AttributeKind::InnerClasses,
+            AttributeKind::Exceptions,
         ] {
             assert_eq!(checked_u32_len(kind, u32::MAX as usize), Ok(u32::MAX));
             if let Ok(over) = usize::try_from(u64::from(u32::MAX) + 1) {
@@ -1248,7 +1267,7 @@ mod tests {
     #[should_panic(expected = "Code attribute must contain at least one instruction")]
     fn to_bytes_panics_on_directly_constructed_empty_code() {
         let cf = minimal_class(
-            vec![Method::with_code(
+            vec![method_with_code(
                 0x0009,
                 "m",
                 "()V",
@@ -1269,7 +1288,7 @@ mod tests {
     #[should_panic(expected = "StackMapTable must contain at least one frame")]
     fn to_bytes_panics_on_directly_constructed_empty_stack_map() {
         let cf = minimal_class(
-            vec![Method::with_code(
+            vec![method_with_code(
                 0x0009,
                 "m",
                 "()V",
@@ -1295,7 +1314,7 @@ mod tests {
     #[should_panic(expected = "StackMapTable frame offsets must be strictly increasing")]
     fn to_bytes_panics_on_duplicate_stack_map_offset() {
         let cf = minimal_class(
-            vec![Method::with_code(
+            vec![method_with_code(
                 0x0009,
                 "m",
                 "()V",
@@ -1332,7 +1351,7 @@ mod tests {
     #[should_panic(expected = "StackMapTable frame offsets must be strictly increasing")]
     fn to_bytes_panics_on_decreasing_stack_map_offset() {
         let cf = minimal_class(
-            vec![Method::with_code(
+            vec![method_with_code(
                 0x0009,
                 "m",
                 "()V",
@@ -1713,7 +1732,7 @@ mod tests {
                 },
             ],
         };
-        let main = Method::with_code(
+        let main = method_with_code(
             0x0009,
             "main",
             "([Ljava/lang/String;)V",

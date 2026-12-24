@@ -3,8 +3,8 @@
 //! superclass.
 
 use super::CallReceiver;
-use super::library_member::{is_checked, to_type};
-use super::overriding::{Bridge, invocation, overridden_result};
+use super::library_member::{to_type, unpermitted_exception};
+use super::overriding::{Bridge, invocation, overridden_result, used_exceptions};
 use super::subtyping::is_reference_subtype;
 use crate::ast::{ArrayElement, Class, ClassId, ClassKind, ClassTable, ClassType, Type};
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
@@ -405,16 +405,9 @@ impl Inheritance<'_> {
                 )));
             }
         }
-        for exception in &member.method.exceptions {
-            let exception = self.classes.class_type(exception)?;
-            if !is_checked(self.classes, exception)? {
-                continue;
-            }
-            let supertypes = self.classes.supertypes(exception)?;
-            let mut permitted = other.method.exceptions.iter();
-            if !permitted.any(|it| supertypes.iter().any(|ty| ty.record.name == *it)) {
-                return refuse("throws a checked exception that is not permitted by the method");
-            }
+        let permitted = &other.method.exceptions;
+        if unpermitted_exception(self.classes, &member.method.exceptions, permitted)?.is_some() {
+            return refuse("throws a checked exception that is not permitted by the method");
         }
         Ok(())
     }
@@ -661,6 +654,7 @@ impl Inheritance<'_> {
             target,
             casts_result,
             receiver: CallReceiver::Super,
+            exceptions: used_exceptions(self.classes, other.method)?,
         });
         Ok(())
     }

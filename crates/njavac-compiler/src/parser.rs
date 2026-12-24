@@ -475,7 +475,7 @@ impl Parser {
                 let extra_dims = self.parse_array_dims()?;
                 ty.add_dims(extra_dims, self.previous_span());
             }
-            self.refuse_throws_clause()?;
+            let throws = self.throws_clause()?;
             let (method_mods, kind) = if class == ClassKind::Interface {
                 MethodModifiers::of_interface(&modifiers)
             } else {
@@ -506,6 +506,7 @@ impl Parser {
                 return_type,
                 name,
                 params,
+                throws,
                 body,
             }));
         }
@@ -560,34 +561,39 @@ impl Parser {
         }))
     }
 
-    // constructor -> Name '(' params ')' '{' block_statement* '}'
+    // constructor -> Name '(' params ')' throws_clause '{' block_statement* '}'
     fn constructor(&mut self, visibility: Visibility) -> CompileResult<ConstructorDecl> {
         let name_span = self.span();
         self.bump();
         self.expect(&TokenKind::LParen)?;
         let params = self.params()?;
         self.expect(&TokenKind::RParen)?;
-        self.refuse_throws_clause()?;
+        let throws = self.throws_clause()?;
         let open_line = self.line();
         let (body, close_line) = self.parse_braced_body()?;
         Ok(ConstructorDecl {
             visibility,
             name_span,
             params,
+            throws,
             open_line,
             body,
             close_line,
         })
     }
 
-    fn refuse_throws_clause(&self) -> CompileResult<()> {
-        if matches!(self.peek(), TokenKind::Ident(s) if s == "throws") {
-            return Err(Diagnostic::unsupported_syntax(
-                self.span(),
-                "throws clause is unsupported",
-            ));
+    // throws_clause -> [ 'throws' type_name (',' type_name)* ]
+    fn throws_clause(&mut self) -> CompileResult<Vec<QualifiedName>> {
+        let mut classes = Vec::new();
+        if matches!(self.peek(), TokenKind::Ident(name) if name == "throws") {
+            self.bump();
+            classes.push(self.type_name()?);
+            while matches!(self.peek(), TokenKind::Comma) {
+                self.bump();
+                classes.push(self.type_name()?);
+            }
         }
-        Ok(())
+        Ok(classes)
     }
 
     fn parse_braced_body(&mut self) -> CompileResult<(Vec<crate::ast::Stmt>, u32)> {

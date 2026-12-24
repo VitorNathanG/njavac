@@ -170,6 +170,7 @@ pub(super) const INVOKEINTERFACE: u8 = 0xb9;
 pub(super) const INVOKEDYNAMIC: u8 = 0xba;
 pub(super) const NEWARRAY: u8 = 0xbc;
 pub(super) const ARRAYLENGTH: u8 = 0xbe;
+pub(super) const ATHROW: u8 = 0xbf;
 pub(super) const MULTIANEWARRAY: u8 = 0xc5;
 pub(super) const IRETURN: u8 = 0xac;
 pub(super) const LRETURN: u8 = 0xad;
@@ -432,6 +433,14 @@ impl Emission {
         Emission {
             instruction: Instruction::Simple(ARETURN),
             transfer: EmissionTransfer::Return(expected),
+        }
+    }
+
+    /// Throw a value of a type that is assignable to `throwable`.
+    pub(super) fn throw(throwable: ClassType) -> Self {
+        Emission {
+            instruction: Instruction::Simple(ATHROW),
+            transfer: EmissionTransfer::Return(StackValue::Class(throwable)),
         }
     }
 
@@ -878,7 +887,7 @@ fn fixed_stack_effect(opcode: u8) -> Option<StackEffect> {
         LCONST_0..=LCONST_1 => push(StackTy::Long),
         FCONST_0..=FCONST_2 => push(StackTy::Float),
         DCONST_0..=DCONST_1 => push(StackTy::Double),
-        LDC | LDC_W | LDC2_W | ALOAD | ASTORE | ARETURN => None,
+        LDC | LDC_W | LDC2_W | ALOAD | ASTORE | ARETURN | ATHROW => None,
         ILOAD => push(StackTy::Int),
         LLOAD => push(StackTy::Long),
         FLOAD => push(StackTy::Float),

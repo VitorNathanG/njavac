@@ -105,6 +105,8 @@ pub enum Attribute {
     SourceFile(String),
     BootstrapMethods(Vec<BootstrapMethod>),
     InnerClasses(Vec<InnerClass>),
+    /// The internal names of the exceptions that a method declares.
+    Exceptions(Vec<String>),
 }
 
 impl Attribute {
@@ -117,6 +119,7 @@ impl Attribute {
             Self::SourceFile(_) => AttributeKind::SourceFile,
             Self::BootstrapMethods(_) => AttributeKind::BootstrapMethods,
             Self::InnerClasses(_) => AttributeKind::InnerClasses,
+            Self::Exceptions(_) => AttributeKind::Exceptions,
         }
     }
 }
@@ -260,27 +263,13 @@ pub struct Method {
 }
 
 impl Method {
-    /// A method without a body.
+    /// A method without attributes.
     pub fn new(access_flags: u16, name: impl Into<String>, descriptor: impl Into<String>) -> Self {
         Method {
             access_flags,
             name: name.into(),
             descriptor: descriptor.into(),
             attributes: Vec::new(),
-        }
-    }
-
-    pub fn with_code(
-        access_flags: u16,
-        name: impl Into<String>,
-        descriptor: impl Into<String>,
-        code: CodeAttribute,
-    ) -> Self {
-        Method {
-            access_flags,
-            name: name.into(),
-            descriptor: descriptor.into(),
-            attributes: vec![Attribute::Code(code)],
         }
     }
 }

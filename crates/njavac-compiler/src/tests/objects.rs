@@ -272,10 +272,6 @@ fn constructor_declarations_and_calls_are_checked() {
         UnsupportedSyntax,
         &[
             (
-                "throws clause is unsupported",
-                &["Negative() throws Exception {}"],
-            ),
-            (
                 "generic member declaration is unsupported",
                 &["<T> Negative() {}"],
             ),

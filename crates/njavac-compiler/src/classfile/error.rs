@@ -17,6 +17,7 @@ pub enum TableKind {
     BootstrapMethods,
     BootstrapArguments,
     InnerClasses,
+    Exceptions,
 }
 
 impl TableKind {
@@ -36,6 +37,7 @@ impl TableKind {
             Self::BootstrapMethods => "BootstrapMethods",
             Self::BootstrapArguments => "BootstrapMethods arguments",
             Self::InnerClasses => "InnerClasses",
+            Self::Exceptions => "Exceptions",
         }
     }
 }
@@ -50,6 +52,7 @@ pub enum AttributeKind {
     SourceFile,
     BootstrapMethods,
     InnerClasses,
+    Exceptions,
 }
 
 impl AttributeKind {
@@ -62,6 +65,7 @@ impl AttributeKind {
             Self::SourceFile => "SourceFile",
             Self::BootstrapMethods => "BootstrapMethods",
             Self::InnerClasses => "InnerClasses",
+            Self::Exceptions => "Exceptions",
         }
     }
 }

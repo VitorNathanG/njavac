@@ -36,6 +36,8 @@ pub(crate) struct LoweredMethod<'a> {
     pub(crate) access: u16,
     pub(crate) name: &'a str,
     pub(crate) descriptor: &'a str,
+    /// The binary names of the exceptions that the method declares.
+    pub(crate) exceptions: &'a [String],
     /// None for an abstract method.
     pub(crate) body: Option<Body<'a>>,
 }
@@ -173,6 +175,7 @@ fn desugar_class<'a>(
             access: ACC_STATIC,
             name: "<clinit>",
             descriptor: "()V",
+            exceptions: &[],
             body: Some(Body {
                 kind: BodyKind::Static,
                 parameters: &[],
@@ -330,6 +333,7 @@ fn method<'a>(header: &'a MethodHeader, body: Option<Body<'a>>) -> LoweredMethod
         access: header.flags(),
         name: &header.name,
         descriptor: &header.descriptor,
+        exceptions: &header.exceptions,
         body,
     }
 }
@@ -340,6 +344,7 @@ fn bridge_method<'a>(class: &'a Class, bridge: &'a Bridge) -> LoweredMethod<'a> 
         access: bridge.access | ACC_BRIDGE | ACC_SYNTHETIC,
         name: bridge.method.member(),
         descriptor: bridge.method.descriptor(),
+        exceptions: &bridge.exceptions,
         body: Some(Body {
             kind: BodyKind::Instance,
             parameters: bridge.method.parameter_types(),

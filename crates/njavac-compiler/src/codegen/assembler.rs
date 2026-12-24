@@ -8,10 +8,10 @@ use crate::fxhash::FxHashMap;
 
 use super::CodegenError;
 use super::instruction::{
-    CodePosition, Emission, EmissionTransfer, GOTO, GOTO_W, IINC, INVOKEDYNAMIC, INVOKEINTERFACE,
-    IRETURN, Instruction, InstructionAnchor, LOOKUPSWITCH, Label, LookupSwitchId, MULTIANEWARRAY,
-    NEWARRAY, RETURN, StackEffect, TABLESWITCH, TableSwitchId, WIDE, is_cond_branch_opcode,
-    negate_conditional,
+    ATHROW, CodePosition, Emission, EmissionTransfer, GOTO, GOTO_W, IINC, INVOKEDYNAMIC,
+    INVOKEINTERFACE, IRETURN, Instruction, InstructionAnchor, LOOKUPSWITCH, Label, LookupSwitchId,
+    MULTIANEWARRAY, NEWARRAY, RETURN, StackEffect, TABLESWITCH, TableSwitchId, WIDE,
+    is_cond_branch_opcode, negate_conditional,
 };
 use super::locals::{LocalTypes, LocalTypesId, Locals};
 use super::stack::{StackArrayType, StackTy, StackValue};
@@ -757,7 +757,7 @@ impl<'c> Emitter<'c> {
                 }
                 false
             }
-            Instruction::Simple(opcode) => !(IRETURN..=RETURN).contains(&opcode),
+            Instruction::Simple(opcode) => !matches!(opcode, IRETURN..=RETURN | ATHROW),
             _ => true,
         };
     }

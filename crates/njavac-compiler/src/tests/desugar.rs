@@ -60,8 +60,10 @@ impl Printer<'_> {
             access,
             name,
             descriptor,
+            exceptions,
             body,
         } = method;
+        assert!(exceptions.is_empty());
         let head = format!("{access:#x} {name}{descriptor}");
         let Some(body) = body else {
             return head;

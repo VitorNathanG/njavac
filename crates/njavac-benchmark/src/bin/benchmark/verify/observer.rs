@@ -27,6 +27,7 @@ const MAIN_INST_NAME: &str = "ObserveMainInst";
 const MAIN_VARARGS_NAME: &str = "ObserveMainVarargs";
 const CLINIT_SHAPE_NAME: &str = "ObserveClinitShape";
 const MEMBERS_NAME: &str = "ObserveMembers";
+const CLAUSE_NAME: &str = "ObserveClause";
 const OVERLOAD_MAIN_NAME: &str = "ObserveOverloadMain";
 const DIRECT_EIIE_NAME: &str = "ObserveDirectEiie";
 const CLINIT_MISMATCH_NAME: &str = "ObserveClinitMismatch";
@@ -111,6 +112,14 @@ pub(crate) fn verify_observer(
     );
     let members_src = members_source("void m(int x) {}");
     let members_missing_src = members_source("");
+    let clause_source = |clause: &str| {
+        format!(
+            "public class {CLAUSE_NAME} {{ void m() throws {clause} {{}} \
+             public static void main(String[] args) {{}} }}"
+        )
+    };
+    let clause_src = clause_source("Error, RuntimeException");
+    let clause_swapped_src = clause_source("RuntimeException, Error");
     let overload_main_src = format!(
         "public class {OVERLOAD_MAIN_NAME} {{ static void main(int x) {{}} public static final void main(String[] args) {{ System.out.println(1); }} }}"
     );
@@ -176,6 +185,7 @@ pub(crate) fn verify_observer(
             (MAIN_VARARGS_NAME, &main_varargs_src),
             (CLINIT_SHAPE_NAME, &clinit_shape_src),
             (MEMBERS_NAME, &members_src),
+            (CLAUSE_NAME, &clause_src),
             (OVERLOAD_MAIN_NAME, &overload_main_src),
             (DIRECT_EIIE_NAME, &direct_eiie_src),
             (CLINIT_MISMATCH_NAME, &clinit_mismatch_a_src),
@@ -196,6 +206,7 @@ pub(crate) fn verify_observer(
             (LOOP_NAME, &loop_return_src),
             (TRUNC_NAME, &trunc_b_src),
             (MEMBERS_NAME, &members_missing_src),
+            (CLAUSE_NAME, &clause_swapped_src),
             (CLINIT_MISMATCH_NAME, &clinit_mismatch_b_src),
             (CLINIT_VS_MAIN_NAME, &clinit_vs_main_b_src),
             (CLINIT_VS_RETURN_NAME, &clinit_vs_return_b_src),
@@ -230,6 +241,8 @@ pub(crate) fn verify_observer(
         clinit_shape: &batch_a[CLINIT_SHAPE_NAME],
         members: &batch_a[MEMBERS_NAME],
         members_missing: &batch_b[MEMBERS_NAME],
+        clause: &batch_a[CLAUSE_NAME],
+        clause_swapped: &batch_b[CLAUSE_NAME],
         overload_main: &batch_a[OVERLOAD_MAIN_NAME],
         direct_eiie: &batch_a[DIRECT_EIIE_NAME],
         clinit_mismatch_a: &batch_a[CLINIT_MISMATCH_NAME],
@@ -440,6 +453,8 @@ struct CoreProbes<'a> {
     clinit_shape: &'a [u8],
     members: &'a [u8],
     members_missing: &'a [u8],
+    clause: &'a [u8],
+    clause_swapped: &'a [u8],
     overload_main: &'a [u8],
     direct_eiie: &'a [u8],
     clinit_mismatch_a: &'a [u8],
@@ -738,6 +753,14 @@ fn verify_member_probes(
             probes.members.to_vec(),
             "method-extra",
             "declaration mismatch: method m(I)V (expected flags=none, got flags=0x0000)",
+        ),
+        (
+            CLAUSE_NAME,
+            probes.clause,
+            probes.clause_swapped.to_vec(),
+            "method-exceptions",
+            "declaration mismatch: method m()V throws java/lang/Error, java/lang/RuntimeException \
+             (expected flags=0x0000, got flags=none)",
         ),
         (
             MEMBERS_NAME,

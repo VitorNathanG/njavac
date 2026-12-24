@@ -87,7 +87,7 @@ Exception class, method names, and program results are unaffected. The text that
 
 Evidence: differential runs over 29,941 generated programs with random line breaks. In the 21,999 programs without these forms, no line differed. In the others, every difference in line belonged to a clause that contains one. In 24 methods `njavac` also emits unreachable instructions that the reference compiler drops after folding a comparison with `null`; the lines of the remaining instructions were compared as well. In another 6,400 generated programs that use constructors, instance members, and `new`, 37 traces differed, each in a clause with one of these forms. Executed reproducers cover what the generator does not produce: line 65,535, `StackOverflowError` on method entry, folded loop conditions, and an empty `switch`. Impact 5: a frame names the wrong line of the right method. Frequency 1 (estimate over supported programs): needs an exception and one of these forms with a line break inside the statement or clause that contains it, a method that crosses line 65,535, or a stack overflow on method entry.
 
-Mitigation: apart from a `StackOverflowError` on method entry, a statement or clause written on one line, at or below line 65,535, reports its exact line. Revisit when exceptions are implemented. Remove an item, or the paragraph on line 65,535 or `StackOverflowError`, when `njavac` reports the reference line for that case and a unit row or fixture covers it.
+Mitigation: apart from a `StackOverflowError` on method entry, a statement or clause written on one line, at or below line 65,535, reports its exact line. Revisit when `try` is implemented. Remove an item, or the paragraph on line 65,535 or `StackOverflowError`, when `njavac` reports the reference line for that case and a unit row or fixture covers it.
 
 ## Forward compound assignment in an initializer refused as in `javac`
 
@@ -258,11 +258,11 @@ Mitigation: the user chooses the JDK and the class path, and none of these cases
 
 ## `throws` with a type parameter read as its bound
 
-Affected scope and observable limit: for `class A<X extends Exception> { void m() throws X }` and `class B extends A<RuntimeException>`, both read from class files, the valid call `new B().m()` returns `NJS0001`, because the method counts as throwing `Exception` (JLS 25 §8.2, §11.2). So does a class that implements an interface method with such an inherited one (§8.4.8.3).
+Affected scope and observable limit: for `class A<X extends Exception> { void m() throws X }` and `class B extends A<RuntimeException>`, both read from class files, the valid call `new B().m()` returns `NJS0001` where `Exception` is not permitted, because the method counts as throwing `Exception` (JLS 25 §8.2, §11.2). So does a class that implements an interface method with such an inherited one (§8.4.8.3). In the other direction, `class C extends B { public void m() throws Exception {} }` is accepted, although `B.m` throws only `RuntimeException`; a call through `C` still counts as throwing `Exception`.
 
-Evidence: executed reproducer with both compilers. Impact 4: a valid program is refused. Frequency 2 (estimate over supported compilations): few classes have a type parameter for an exception.
+Evidence: executed reproducer with both compilers. Impact 4: a valid program is refused. Frequency 2 (estimate over supported compilations): few classes have a type parameter for an exception. For the accepted override: Impact 2, Frequency 1.
 
-Mitigation: the call is refused, so no wrong class file is written. Remove when the thrown type variables of a signature are replaced by the type arguments.
+Mitigation: no wrong class file is written. Remove when the thrown type variables of a signature are replaced by the type arguments.
 
 ## Raw and `?` parameter types not distinguished
 
@@ -314,7 +314,7 @@ Mitigation: no wrong class file is written in any of these cases. Remove each it
 ## Rare supertypes
 
 Affected scope and observable limit: the following uses of `extends` and `implements` differ from the reference compiler or the specification, or are slow:
-- A bridge method that calls a library method with declared exceptions has no `Exceptions` attribute, unlike with the reference compiler. Only reflection shows it (Impact 2, Frequency 1).
+- A bridge method that overrides several methods with different `throws` clauses can name the exceptions of another one of them than with the reference compiler. Only reflection shows it (Impact 2, Frequency 1).
 - An `abstract` class that inherits an `abstract` method of a superclass and a `default` method with another result type has no bridge method, unlike with the reference compiler. Each class that implements the method has it, so only reflection shows the difference (Impact 1, Frequency 1).
 - If the `extends` and `implements` clauses of classes need imports from each other so that none can be resolved first, the program can return `NJS1001`, or `NJS0001` for a name that is not found or for a cycle that does not exist, also if the clauses have a consistent result. The reference compiler can give such classes other supertypes in another order of the source files (Impact 3, Frequency 1).
 - If a clause names an unsupported type and one that is an error, as in `implements Comparable, String`, the first one gives the error code (Impact 1, Frequency 1).
@@ -338,7 +338,7 @@ Affected scope and observable limit: the following uses of `extends` and `implem
 
 Evidence: executed comparisons with the reference compiler, and timed release builds. Frequencies are estimates over supported compilations.
 
-Mitigation: hierarchies in practice are far below 100 classes deep. For the imports, a single-type import of the supertype helps. Remove the order of the errors when generic interfaces are supported. Remove the entry on initialization when the two specifications agree. Remove the first item with `throws` clauses, the second when a program needs that bridge, the `abstract` class that nobody can implement and the three kinds of invalid types with the first real program that needs the check, the abstract method when the check passes class files that are not `abstract`, the two methods with one signature or erasure and the two entries on `default` methods of class files when the check of superclasses from class files includes interfaces, the entries on type arguments, type variables, and type parameters with generic types, the JDK class when classes are compared with their origin, the imports when the specification decides such programs, the cycle when the dependencies of class files include such qualifiers, the time when an undecided clause is not searched again in the same round, the missing class when a bridge uses the descriptor alone, and the last when supertypes are found without comparing all pairs of names.
+Mitigation: hierarchies in practice are far below 100 classes deep. For the imports, a single-type import of the supertype helps. Remove the order of the errors when generic interfaces are supported. Remove the entry on initialization when the two specifications agree. Remove the first item, or the second, when a program needs that bridge, the `abstract` class that nobody can implement and the three kinds of invalid types with the first real program that needs the check, the abstract method when the check passes class files that are not `abstract`, the two methods with one signature or erasure and the two entries on `default` methods of class files when the check of superclasses from class files includes interfaces, the entries on type arguments, type variables, and type parameters with generic types, the JDK class when classes are compared with their origin, the imports when the specification decides such programs, the cycle when the dependencies of class files include such qualifiers, the time when an undecided clause is not searched again in the same round, the missing class when a bridge uses the descriptor alone, and the last when supertypes are found without comparing all pairs of names.
 
 ## Unnamed hanging program and dot files in the harness
 

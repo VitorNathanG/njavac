@@ -709,6 +709,8 @@ pub struct MethodDecl {
     pub return_type: ReturnTypeSyntax,
     pub name: Name,
     pub params: Vec<Param>,
+    /// The classes of the `throws` clause.
+    pub throws: Vec<QualifiedName>,
     pub body: MethodBody,
 }
 
@@ -718,6 +720,8 @@ pub struct ConstructorDecl {
     pub visibility: Visibility,
     pub name_span: Span,
     pub params: Vec<Param>,
+    /// The classes of the `throws` clause.
+    pub throws: Vec<QualifiedName>,
     /// Source line of the body's opening brace, used by an implicit `super()`.
     pub open_line: u32,
     pub body: Vec<Stmt>,
@@ -1538,6 +1542,8 @@ pub enum StmtKind {
     Break { label: Option<Name> },
     /// `continue [label];`
     Continue { label: Option<Name> },
+    /// `throw expr;`
+    Throw { expr: ExprId },
     /// `return [expr];`
     Return { expr: Option<ExprId> },
     /// `switch (selector) { group* }`

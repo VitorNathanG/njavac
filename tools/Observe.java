@@ -11,7 +11,7 @@
 // position, and a crash of the compiler, have an empty name and line 0.
 //
 // The candidate must have the classes of the reference, with the same access flags,
-// supertypes, fields, and methods; a static initializer is exempt because reflection
+// supertypes, fields, and methods with their exceptions; a static initializer is exempt because reflection
 // cannot observe it. Candidate classes undergo structural and bytecode verification via
 // java.lang.classfile before loading. An observation is int status, stdout evidence,
 // stderr evidence, and framed UTF-8 detail. Stream evidence is framed bounded prefix,
@@ -32,6 +32,7 @@ import java.io.OutputStream;
 import java.io.PrintStream;
 import java.io.StringWriter;
 import java.lang.classfile.Attribute;
+import java.lang.classfile.Attributes;
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.ClassHierarchyResolver;
 import java.lang.classfile.ClassModel;
@@ -383,7 +384,7 @@ public final class Observe {
 
     /**
      * Access flags of the class, with its supertypes, and of every member except
-     * {@code <clinit>}.
+     * {@code <clinit>}. The key of a method has the exceptions that it declares.
      */
     private static TreeMap<String, Integer> declarationFlags(byte[] classBytes) {
         ClassModel model = ClassFile.of().parse(classBytes);
@@ -404,11 +405,19 @@ public final class Observe {
             String name = method.methodName().stringValue();
             if (!"<clinit>".equals(name)) {
                 flags.put(
-                        "method " + name + method.methodType().stringValue(),
+                        "method " + name + method.methodType().stringValue() + exceptions(method),
                         method.flags().flagsMask());
             }
         }
         return flags;
+    }
+
+    private static String exceptions(MethodModel method) {
+        return method.findAttribute(Attributes.exceptions())
+                .map(attribute -> attribute.exceptions().stream()
+                        .map(type -> type.asInternalName())
+                        .collect(Collectors.joining(", ", " throws ", "")))
+                .orElse("");
     }
 
     private static String validateInterfaceHeader(ClassModel model) {
@@ -865,11 +874,20 @@ public final class Observe {
             }
         }
         StringBuilder detail = new StringBuilder(t.getClass().getName());
-        String message = t.getMessage();
-        if (message != null && !message.isEmpty()) {
-            detail.append(": ").append(withoutLoaderHash(message));
+        // The class of the program can override both methods.
+        try {
+            String message = t.getMessage();
+            if (message != null && !message.isEmpty()) {
+                detail.append(": ").append(withoutLoaderHash(message));
+            }
+            appendObservedFrames(detail, t);
+            Throwable cause = t.getCause();
+            if (cause != null && depth < MAX_THROWABLE_DEPTH) {
+                detail.append(" caused by ").append(throwableDetail(cause, depth + 1));
+            }
+        } catch (Throwable failure) {
+            detail.append(" whose description fails with ").append(failure.getClass().getName());
         }
-        appendObservedFrames(detail, t);
         return detail.toString();
     }
 

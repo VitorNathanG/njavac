@@ -1040,7 +1040,7 @@ fn the_methods_of_object_are_compared_with_its_class_file() {
     };
     let copying = |class: ClassSpec| {
         let class = class.method(PROTECTED, "clone", "()Ljava/lang/Object;");
-        class.throws(&["java/lang/Exception"])
+        class.throws(&["java/lang/CloneNotSupportedException"])
     };
     let ending = |class: ClassSpec, flags: u16, exceptions: &[&str]| {
         class.method(flags, "finalize", "()V").throws(exceptions)

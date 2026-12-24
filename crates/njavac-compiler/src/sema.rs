@@ -46,8 +46,8 @@ use std::ops::Range;
 use crate::ast::{
     ArrayElement, ArrayInitArena, ArrayInitId, ArrayType, BinOp, Class, ClassId, ClassMember,
     ClassTable, ClassTableError, ClassType, CmpOp, ExprArena, ExprId, ExprKind, LocalDeclId,
-    MethodBody, Name, Param, PrimitiveType, Program, ReturnTypeSyntax, SourceMembers, Type,
-    TypeBase, TypeSyntax, UnaryOp, Unit, VarInit, Visibility, join_package,
+    MethodBody, Name, Param, PrimitiveType, Program, QualifiedName, ReturnTypeSyntax,
+    SourceMembers, Type, TypeBase, TypeSyntax, UnaryOp, Unit, VarInit, Visibility, join_package,
 };
 use crate::diagnostic::{CompileError, Diagnostic, SemaError, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
@@ -57,7 +57,8 @@ use crate::library::{
     Selection,
 };
 use crate::span::Span;
-use library_member::{LibraryField, library_field};
+use analyzer::OBJECT_METHODS;
+use library_member::{LibraryField, is_throwable, library_field, unpermitted_exception};
 use member::{FoundField, Members};
 use scope::{Scope, UnitScope};
 use static_import::ImportedField;
@@ -203,6 +204,8 @@ pub struct MethodHeader {
     pub(crate) params: Vec<Type>,
     pub(crate) return_type: Type,
     pub(crate) descriptor: String,
+    /// The binary names of the classes of the `throws` clause.
+    pub(crate) exceptions: Vec<String>,
 }
 
 impl MethodHeader {
@@ -1146,7 +1149,7 @@ fn recorded_members(
             });
             let methods = members.method_headers.iter().map(|header| {
                 let (name, descriptor) = (header.name.clone(), header.descriptor.clone());
-                MethodRecord::declared(header.flags(), name, descriptor)
+                MethodRecord::declared(header.flags(), name, descriptor, header.exceptions.clone())
             });
             SourceMembers {
                 class: members.id,
@@ -1474,6 +1477,21 @@ fn resolve_params(params: &[Param], scope: Scope<'_>) -> SemaResult<Vec<Type>> {
         .collect()
 }
 
+/// The binary names of the classes of a `throws` clause (JLS 25 §8.4.6).
+fn resolve_exceptions(throws: &[QualifiedName], scope: Scope<'_>) -> SemaResult<Vec<String>> {
+    let classes = scope.classes;
+    let mut exceptions = Vec::with_capacity(throws.len());
+    for name in throws {
+        let class = scope.resolve_class(name, name.span())?;
+        if !is_throwable(classes, Type::Class(class))? {
+            let message = format!("`{}` is not a subclass of `Throwable`", name.name.text);
+            return Err(Diagnostic::semantic(name.span(), message).into());
+        }
+        exceptions.push(class.internal_name(classes).to_owned());
+    }
+    Ok(exceptions)
+}
+
 fn method_descriptor(classes: &ClassTable<'_>, params: &[Type], return_type: Type) -> String {
     let mut descriptor = String::from("(");
     for param in params {
@@ -1488,6 +1506,7 @@ fn constructor_header(
     classes: &ClassTable<'_>,
     visibility: Visibility,
     params: Vec<Type>,
+    exceptions: Vec<String>,
 ) -> MethodHeader {
     MethodHeader {
         name: CONSTRUCTOR_NAME.to_owned(),
@@ -1498,6 +1517,7 @@ fn constructor_header(
         descriptor: method_descriptor(classes, &params, Type::Void),
         params,
         return_type: Type::Void,
+        exceptions,
     }
 }
 
@@ -1618,6 +1638,7 @@ fn collect_class_headers<'a>(
                     classes,
                     constructor.visibility,
                     params,
+                    resolve_exceptions(&constructor.throws, scope)?,
                 ));
             }
             ClassMember::Method(method) => {
@@ -1669,6 +1690,7 @@ fn collect_class_headers<'a>(
                     params,
                     return_type,
                     descriptor,
+                    exceptions: resolve_exceptions(&method.throws, scope)?,
                 });
                 methods_by_name
                     .entry(method.name.text.as_str())
@@ -1682,11 +1704,16 @@ fn collect_class_headers<'a>(
         }
     }
 
-    check_signatures(class, &constructor_headers, &method_headers)?;
+    check_signatures(classes, class, &constructor_headers, &method_headers)?;
 
     if constructor_headers.is_empty() && !class.is_interface() {
         // JLS 25 §8.8.9.
-        constructor_headers.push(constructor_header(classes, class.visibility(), Vec::new()));
+        constructor_headers.push(constructor_header(
+            classes,
+            class.visibility(),
+            Vec::new(),
+            Vec::new(),
+        ));
     }
 
     Ok(ClassMembers {
@@ -1704,6 +1731,7 @@ fn collect_class_headers<'a>(
 /// §8.8.2), and the rules on the methods of `Object`. The headers are in the order of
 /// their declarations.
 fn check_signatures(
+    classes: &ClassTable<'_>,
     class: &Class,
     constructors: &[MethodHeader],
     methods: &[MethodHeader],
@@ -1726,7 +1754,7 @@ fn check_signatures(
             }
             ClassMember::Method(method) => {
                 let header = methods.next().expect("each method has a header");
-                validate_object_method_rules(class, header, method.name.span)?;
+                validate_object_method_rules(classes, class, header, method.name.span)?;
                 if !seen_methods.insert((&header.name, &header.params)) {
                     return Err(Diagnostic::semantic(
                         method.name.span,
@@ -1761,6 +1789,7 @@ fn resolve_type(base: &TypeBase, dims: usize, span: Span, scope: Scope<'_>) -> S
 
 /// Check a method that hides or overrides one of `Object` (JLS 25 §8.4.3.3, §8.4.8, §9.2).
 fn validate_object_method_rules(
+    classes: &ClassTable<'_>,
     class: &Class,
     method: &MethodHeader,
     span: Span,
@@ -1816,6 +1845,14 @@ fn validate_object_method_rules(
     if !fits {
         return error(format!(
             "return type is not compatible with `java.lang.Object.{name}({parameters})`"
+        ));
+    }
+    let mut known = OBJECT_METHODS.iter();
+    let known = known.find(|it| it.name == name);
+    let permitted = known.expect("the method has a name of `Object`").exceptions;
+    if let Some(exception) = unpermitted_exception(classes, &method.exceptions, permitted)? {
+        return error(format!(
+            "`{exception}` is not permitted by the method `{name}` of `java.lang.Object`"
         ));
     }
     if name == "clone" && !result.is_object() {
@@ -3019,6 +3056,7 @@ mod tests {
                     span: Span::new(1, 5),
                 },
                 params: Vec::new(),
+                throws: Vec::new(),
                 body: MethodBody::Block {
                     is_strictfp: false,
                     stmts: vec![
@@ -3063,6 +3101,7 @@ mod tests {
                 params: Vec::new(),
                 return_type: Type::Void,
                 descriptor: "()V".into(),
+                exceptions: Vec::new(),
             };
             (decl, header)
         };

@@ -503,7 +503,7 @@ mod test_decoder {
                 | 0x60..=0x83
                 | 0x85..=0x98
                 | 0xac..=0xb1
-                | 0xbe => DecodedInsn::Other(op),
+                | 0xbe..=0xbf => DecodedInsn::Other(op),
                 other => return Err(format!("unexpected opcode 0x{other:02x} at pc {insn_pc}")),
             };
             out.push((insn_pc, insn));
@@ -1466,6 +1466,7 @@ mod tests {
                         span: Span::new(1, 5),
                     },
                     return_type: ReturnTypeSyntax::Void(Span::new(0, 1)),
+                    throws: Vec::new(),
                     params: vec![Param {
                         span: Span::new(6, 15),
                         is_final: false,

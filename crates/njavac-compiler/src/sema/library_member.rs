@@ -5,14 +5,15 @@ use std::num::NonZeroU8;
 use super::CONSTRUCTOR_NAME;
 use super::analyzer::{OBJECT_METHODS, ObjectMethodCall};
 use super::constants::{CompileConstant, PrimitiveConstant};
+use super::subtyping::is_reference_subtype;
 use crate::ast::{ArrayElement, ClassTable, ClassType, PrimitiveType, Type};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::java_string::JavaString;
 use crate::library::{
     ACC_ABSTRACT, ACC_FINAL, ACC_NATIVE, ACC_PROTECTED, ACC_PUBLIC, ACC_SYNTHETIC, Access,
     ClassFileRecord, ConstantRecord, Element, ErasedType, FieldRecord, InnerClassRecord,
-    JAVA_LANG_OBJECT, JAVA_LANG_STRING, Library, LibraryError, MethodRecord, Origin, Primitive,
-    Supertype, TypeUse, is_inherited,
+    JAVA_LANG_OBJECT, JAVA_LANG_STRING, JAVA_LANG_THROWABLE, Library, LibraryError, MethodRecord,
+    Origin, Primitive, Supertype, TypeUse, is_inherited,
 };
 use crate::span::Span;
 
@@ -45,14 +46,13 @@ pub fn object_difference(library: &Library) -> Result<Option<String>, LibraryErr
             ObjectMethodCall::Supported { return_type } => {
                 result_type(classes, method)? == Some(return_type)
             }
-            ObjectMethodCall::Unsupported | ObjectMethodCall::Throws => true,
+            ObjectMethodCall::Unsupported => true,
         };
-        let throws = matches!(expected.call, ObjectMethodCall::Throws);
         let is_equal = method.signature.result.is_none() == expected.is_void
             && (method.flags & ACC_PROTECTED != 0) == expected.is_protected
             && !method.is_static()
             && has_known_result
-            && throws_checked(classes, method)? == throws;
+            && method.exceptions == expected.exceptions;
         if !is_equal {
             return Ok(Some(format!("{} is declared differently", expected.name)));
         }
@@ -303,17 +303,37 @@ pub(super) fn result_type(
     }
 }
 
-/// Whether the method declares a checked exception (JLS 25 §11.1.1).
-pub(super) fn throws_checked(
+/// The name of the first checked exception of a method that another one, which declares the
+/// exceptions `permitted`, does not permit (JLS 25 §8.4.8.3).
+pub(super) fn unpermitted_exception(
     classes: &ClassTable<'_>,
-    method: &MethodRecord,
-) -> Result<bool, LibraryError> {
-    for exception in &method.exceptions {
-        if is_checked(classes, classes.class_type(exception)?)? {
-            return Ok(true);
+    exceptions: &[String],
+    permitted: &[impl AsRef<str>],
+) -> Result<Option<String>, LibraryError> {
+    for name in exceptions {
+        let exception = classes.class_type(name)?;
+        if is_checked(classes, exception)? && !is_permitted(classes, exception, permitted)? {
+            return Ok(Some(name.replace('/', ".")));
         }
     }
-    Ok(false)
+    Ok(None)
+}
+
+/// Whether one of the classes `permitted` is `exception` or a superclass.
+pub(super) fn is_permitted(
+    classes: &ClassTable<'_>,
+    exception: ClassType,
+    permitted: &[impl AsRef<str>],
+) -> Result<bool, LibraryError> {
+    let supertypes = classes.supertypes(exception)?;
+    let mut permitted = permitted.iter();
+    Ok(permitted.any(|name| supertypes.iter().any(|it| it.record.name == name.as_ref())))
+}
+
+/// Whether a value of type `ty` can be thrown (JLS 25 §14.18).
+pub(super) fn is_throwable(classes: &ClassTable<'_>, ty: Type) -> Result<bool, LibraryError> {
+    let throwable = classes.class_type(JAVA_LANG_THROWABLE)?;
+    Ok(ty.is_reference_or_null() && is_reference_subtype(classes, ty, Type::Class(throwable))?)
 }
 
 /// Whether `exception` is a checked exception class (JLS 25 §11.1.1).

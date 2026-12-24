@@ -190,6 +190,7 @@ mod tests {
     mod classes;
     mod concat;
     mod desugar;
+    mod exceptions;
     mod inheritance;
     mod interface_methods;
     mod interfaces;
@@ -736,6 +737,7 @@ mod tests {
         access_flags: u16,
         name: String,
         descriptor: String,
+        exceptions: Option<Vec<String>>,
         code: Vec<u8>,
         max_locals: u16,
         lines: Option<Vec<(u16, u16)>>,
@@ -814,6 +816,7 @@ mod tests {
             let name = pool.utf8(c.u16()).to_string();
             let descriptor = pool.utf8(c.u16()).to_string();
             let attrs = usize::from(c.u16());
+            let mut exceptions = None;
             let mut code = None;
             let mut max_locals = 0u16;
             let mut lines = None;
@@ -858,12 +861,20 @@ mod tests {
                         }
                     }
                     assert_eq!(cc.pos, attr_bytes.len());
+                } else if attr_name == "Exceptions" {
+                    let mut ec = classfile::Cursor::new(attr_bytes);
+                    let count = ec.u16();
+                    let names = (0..count).map(|_| pool.class_name(ec.u16()).to_string());
+                    let names = exceptions.replace(names.collect());
+                    assert!(names.is_none(), "duplicate Exceptions attribute on {name}");
+                    assert_eq!(ec.pos, attr_bytes.len());
                 }
             }
             methods.push(DecodedMethod {
                 access_flags,
                 name,
                 descriptor,
+                exceptions,
                 code: code.unwrap_or_default(),
                 max_locals,
                 lines,
@@ -1083,13 +1094,7 @@ mod tests {
         }
 
         // NJP1001 (UnsupportedSyntax): remaining unimplemented statements and `@`.
-        for body in [
-            "throw e;",
-            "try {}",
-            "synchronized (x) {}",
-            "assert true;",
-            "@",
-        ] {
+        for body in ["try {}", "synchronized (x) {}", "assert true;", "@"] {
             assert_code(&wrap_main(body), DiagnosticCode::UnsupportedSyntax);
         }
 
@@ -3316,7 +3321,6 @@ public class MethodOps {
             "static List<String> x;",
             "static java.util.List<String> x;",
             "static <T> void f() {}",
-            "static void f() throws Exception {}",
             "static void f(int... x) {}",
         ] {
             assert_code(

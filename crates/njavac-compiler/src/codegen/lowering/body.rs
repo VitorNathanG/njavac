@@ -80,6 +80,12 @@ impl<'a, 'm> Gen<'a, 'm> {
                 }
                 Ok(())
             }
+            StmtKind::Throw { expr } => {
+                self.mark_line(stmt.line);
+                self.gen_value(*expr)
+                    .and_then(|()| self.emit_throw())
+                    .map_err(|err| err.into_diagnostic(stmt.span))
+            }
             StmtKind::Labeled { label, body } => {
                 let name = label.text.as_str();
                 let break_label = self.new_label();

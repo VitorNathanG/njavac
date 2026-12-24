@@ -17,7 +17,7 @@ use crate::java_string::JavaString;
 use crate::span::Span;
 
 use super::constants::{CompileConstant, PrimitiveConstant};
-use super::library_member::library_field;
+use super::library_member::{is_checked, is_permitted, is_throwable, library_field};
 use super::member::FoundField;
 use super::static_import::ImportedField;
 use super::subtyping::uses_library;
@@ -286,6 +286,15 @@ pub(super) fn analyze_instance_init(
     })
 }
 
+/// The checked exceptions that a body may throw (JLS 25 §11.2.3).
+#[derive(Clone, Copy)]
+enum Permitted<'c> {
+    /// Subclasses of the classes of this clause.
+    Clause(&'c [String]),
+    /// What the clause of each of these constructors permits.
+    Constructors(&'c [MethodHeader]),
+}
+
 /// The analysis of one constructor, before it is joined with its header.
 pub(super) struct AnalyzedConstructor {
     body: MethodInfo,
@@ -318,7 +327,13 @@ pub(super) fn analyze_constructor(
     let (params, stmts) = decl.map_or((&[][..], &[][..]), |decl| {
         (decl.params.as_slice(), decl.body.as_slice())
     });
-    let mut analyzer = MethodAnalyzer::new_method(class, Type::Void, true, expr_facts);
+    let mut analyzer = MethodAnalyzer::new_method(
+        class,
+        Type::Void,
+        Permitted::Clause(&header.exceptions),
+        true,
+        expr_facts,
+    );
     analyzer.track_blank_finals(false);
     analyzer.early_construction = true;
     analyzer.declare_params(params, &header.params)?;
@@ -443,8 +458,13 @@ pub(super) fn analyze_method(
         exprs.len(),
         "expression fact table length does not match expression arena"
     );
-    let mut analyzer =
-        MethodAnalyzer::new_method(class, header.return_type, !header.is_static, expr_facts);
+    let mut analyzer = MethodAnalyzer::new_method(
+        class,
+        header.return_type,
+        Permitted::Clause(&header.exceptions),
+        !header.is_static,
+        expr_facts,
+    );
     analyzer.declare_params(&method.params, &header.params)?;
     let mut jls_reachable = true;
     match &method.body {
@@ -470,6 +490,7 @@ struct Scope {
 struct MethodAnalyzer<'a, 'c, 'm> {
     class: &'c ClassContext<'c>,
     mode: AnalyzerMode,
+    permitted: Permitted<'c>,
     /// Whether the body runs on an object.
     has_this: bool,
     /// Whether the analyzed code runs before the constructor call returns, when
@@ -496,12 +517,14 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     fn new_method(
         class: &'c ClassContext<'c>,
         return_type: Type,
+        permitted: Permitted<'c>,
         has_this: bool,
         expr_facts: &'a mut ExprFacts,
     ) -> Self {
         Self {
             class,
             mode: AnalyzerMode::Method { return_type },
+            permitted,
             has_this,
             early_construction: false,
             cast_operand: None,
@@ -557,7 +580,12 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         is_static: bool,
         expr_facts: &'a mut ExprFacts,
     ) -> Self {
-        let mut analyzer = Self::new_method(class, Type::Void, !is_static, expr_facts);
+        let permitted = if is_static {
+            Permitted::Clause(&[])
+        } else {
+            Permitted::Constructors(&class.members.constructor_headers)
+        };
+        let mut analyzer = Self::new_method(class, Type::Void, permitted, !is_static, expr_facts);
         analyzer.track_blank_finals(is_static);
         analyzer
     }
@@ -1338,6 +1366,47 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         }
     }
 
+    /// Outside `validate_stmt_with_label`, whose stack frame repeats for nested statements.
+    #[inline(never)]
+    fn validate_throw(&mut self, expr: ExprId, span: Span, exprs: &ExprArena) -> SemaResult<()> {
+        let ty = self.validate_expr_value(expr, span, exprs)?;
+        if !is_throwable(self.class.classes, ty)? {
+            return Err(Diagnostic::semantic(span, "the thrown value is not a `Throwable`").into());
+        }
+        match ty {
+            Type::Class(class) => self.check_exception(class, span, &"`throw`"),
+            _ => Ok(()),
+        }
+    }
+
+    /// Check that the analyzed code may throw `exception` (JLS 25 §11.2.3).
+    fn check_exception(
+        &self,
+        exception: ClassType,
+        span: Span,
+        thrower: &dyn std::fmt::Display,
+    ) -> SemaResult<()> {
+        let classes = self.class.classes;
+        if !is_checked(classes, exception)? {
+            return Ok(());
+        }
+        let is_reported = match self.permitted {
+            Permitted::Clause(clause) => is_permitted(classes, exception, clause)?,
+            Permitted::Constructors(headers) => {
+                let mut is_reported = true;
+                for header in headers {
+                    is_reported &= is_permitted(classes, exception, &header.exceptions)?;
+                }
+                is_reported
+            }
+        };
+        if is_reported {
+            return Ok(());
+        }
+        let message = format!("unreported checked exception thrown by {thrower}");
+        Err(Diagnostic::semantic(span, message).into())
+    }
+
     fn push_loop(
         &mut self,
         immediate_label: Option<&'m str>,
@@ -1583,6 +1652,11 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     }
                 }
                 self.require_blank_fields_assigned(Some(stmt.span))?;
+                self.flow = self.vacuous();
+                Ok(false)
+            }
+            StmtKind::Throw { expr } => {
+                self.validate_throw(*expr, stmt.span, exprs)?;
                 self.flow = self.vacuous();
                 Ok(false)
             }
@@ -2192,7 +2266,7 @@ mod tests {
         let members = [ClassMembers::empty(classes.declare("", "Test", 0).unwrap())];
         let ctx = empty_class_ctx(&classes, &members, &array_inits);
         let mut expr_facts = ExprFacts::new(0, 0, 0);
-        let mut analyzer = MethodAnalyzer::new_method(&ctx, Type::Void, false, &mut expr_facts);
+        let mut analyzer = MethodAnalyzer::new_initializer(&ctx, true, &mut expr_facts);
         let name = |text: &str, start: usize| Name {
             text: text.into(),
             span: Span::new(start, start + text.len()),
@@ -2283,7 +2357,7 @@ mod tests {
         let members = [ClassMembers::empty(classes.declare("", "Test", 0).unwrap())];
         let ctx = empty_class_ctx(&classes, &members, &array_inits);
         let mut expr_facts = ExprFacts::new(0, 0, 0);
-        let mut analyzer = MethodAnalyzer::new_method(&ctx, Type::Void, false, &mut expr_facts);
+        let mut analyzer = MethodAnalyzer::new_initializer(&ctx, true, &mut expr_facts);
         let args = analyzer
             .declare(
                 &Name {

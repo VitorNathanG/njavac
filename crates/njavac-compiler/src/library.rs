@@ -38,6 +38,7 @@ pub(crate) use used::UsedClasses;
 
 pub(crate) const JAVA_LANG_OBJECT: &str = "java/lang/Object";
 pub(crate) const JAVA_LANG_STRING: &str = "java/lang/String";
+pub(crate) const JAVA_LANG_THROWABLE: &str = "java/lang/Throwable";
 /// The interfaces of arrays (JLS 25 §4.10.3).
 pub(crate) const CLONEABLE: &str = "java/lang/Cloneable";
 pub(crate) const SERIALIZABLE: &str = "java/io/Serializable";

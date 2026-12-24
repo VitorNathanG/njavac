@@ -56,7 +56,7 @@ impl Drop for Root {
 }
 
 /// The standard library with a class in a hidden and in an unresolved package.
-fn jdk() -> Library {
+pub(super) fn jdk() -> Library {
     let mut classes = standard_classes();
     classes.push(ClassSpec::new(PUBLIC, "request/Other"));
     classes.push(ClassSpec::new(PUBLIC, "java/lang/Object").method(PRIVATE, "wait0", "(J)V"));

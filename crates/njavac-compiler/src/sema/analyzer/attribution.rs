@@ -10,7 +10,8 @@ use std::num::NonZeroU8;
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::library::{
     ACC_PRIVATE, ACC_STATIC, Access, ClassFileRecord, InnerClassRecord, JAVA_LANG_OBJECT,
-    LibraryError, Member, MethodRecord, Origin, Selection, Supertype, is_inherited, is_supertype,
+    JAVA_LANG_THROWABLE, LibraryError, Member, MethodRecord, Origin, Selection, Supertype,
+    is_inherited, is_supertype,
 };
 use crate::span::Span;
 
@@ -20,8 +21,8 @@ use super::super::constants::{
 };
 use super::super::inheritance::is_overridden_beside;
 use super::super::library_member::{
-    is_abstract, is_checked, is_potentially_applicable, is_signature_polymorphic, parameter_types,
-    result_type, throws_checked,
+    is_abstract, is_permitted, is_potentially_applicable, is_signature_polymorphic,
+    parameter_types, result_type,
 };
 use super::super::member::{Denied, Found, FoundMethod};
 use super::super::subtyping::{
@@ -1623,7 +1624,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if let Some(descriptor) = descriptor {
             self.check_resolution(qualifier, class, name, descriptor)?;
         }
-        let throws = chosen.throws_checked(classes)?;
+        self.check_exceptions(&chosen, callee)?;
         let is_polymorphic = chosen.method.is_signature_polymorphic(classes)?;
         let (owner, member, params, return_type) = match chosen.method {
             MethodCandidate::Declared { owner, header } => {
@@ -1636,9 +1637,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 method,
                 params,
             } => {
-                if throws {
-                    return Err(unreported_exception(callee).into());
-                }
                 let result = library_result.expect("the result of a library method is known");
                 let name = Cow::Owned(method.name.clone());
                 if is_polymorphic {
@@ -1669,7 +1667,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     )
                     .into());
                 }
-                ObjectMethodCall::Throws => return Err(unreported_exception(callee).into()),
             },
         };
         let invocation = ResolvedInvocation::new(classes, owner, member, params, return_type);
@@ -1797,6 +1794,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         };
         let (chosen, arg_types) =
             self.select_candidate(candidates, callee, args, span, exprs, false)?;
+        self.check_exceptions(&chosen, callee)?;
         let MethodCandidate::Library { method, params, .. } = chosen.method else {
             unreachable!("the candidates are constructors of a library class")
         };
@@ -1807,13 +1805,20 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             )
             .into());
         }
-        if throws_checked(classes, method)? {
-            return Err(unreported_exception(callee).into());
-        }
         let params = params.expect("a chosen constructor has known parameters");
         let invocation =
             ResolvedInvocation::new(classes, class, CONSTRUCTOR_NAME, params, Type::Void);
         Ok(ResolvedCall::new(receiver, invocation, &arg_types))
+    }
+
+    /// Check that the analyzed code may throw the exceptions of a call (JLS 25 §11.2.1).
+    /// Outside `resolve_method_call`, whose stack frame repeats for nested calls.
+    #[inline(never)]
+    fn check_exceptions(&self, chosen: &Chosen<'_>, callee: Callee<'_>) -> SemaResult<()> {
+        for exception in chosen.exceptions(self.class.classes)? {
+            self.check_exception(exception, callee.name.span, &callee)?;
+        }
+        Ok(())
     }
 
     /// Whether `this` is an instance of the class that encloses `inner` (JLS 25 §15.9.2).
@@ -1864,6 +1869,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         };
         let (chosen, arg_types) =
             self.select_candidate(candidates, callee, args, span, exprs, false)?;
+        self.check_exceptions(&chosen, callee)?;
         let index = headers
             .iter()
             .position(|header| header.params == chosen.method.params())
@@ -2375,11 +2381,12 @@ impl MethodCandidate<'_> {
         }
     }
 
-    /// The exceptions that a method of a class file declares.
-    fn exceptions(&self) -> &[String] {
+    /// The binary names of the exceptions that the method declares.
+    fn exceptions(&self) -> Vec<&str> {
         match self {
-            MethodCandidate::Library { method, .. } => &method.exceptions,
-            MethodCandidate::Declared { .. } | MethodCandidate::Inherited(_) => &[],
+            MethodCandidate::Declared { header, .. } => as_strs(&header.exceptions),
+            MethodCandidate::Library { method, .. } => as_strs(&method.exceptions),
+            MethodCandidate::Inherited(method) => method.exceptions.to_vec(),
         }
     }
 
@@ -2494,26 +2501,34 @@ impl Chosen<'_> {
         self.method.is_abstract() || !self.others.is_empty()
     }
 
-    /// Whether the call can throw a checked exception. One of several inherited methods
-    /// throws what each of them permits (JLS 25 §15.12.2.5).
-    fn throws_checked(&self, classes: &ClassTable<'_>) -> Result<bool, LibraryError> {
-        let all = || std::iter::once(&self.method).chain(&self.others);
-        for exception in all().flat_map(MethodCandidate::exceptions) {
-            let exception = classes.class_type(exception)?;
-            if !is_checked(classes, exception)? {
-                continue;
-            }
-            let supertypes = classes.supertypes(exception)?;
-            let is_permitted = |it: &MethodCandidate<'_>| {
-                let mut permitted = it.exceptions().iter();
-                permitted.any(|name| supertypes.iter().any(|ty| ty.record.name == *name))
-            };
-            if all().all(is_permitted) {
-                return Ok(true);
+    /// The exceptions that the call can throw. One of several inherited methods throws what
+    /// each of them permits (JLS 25 §15.12.2.5).
+    fn exceptions(&self, classes: &ClassTable<'_>) -> Result<Vec<ClassType>, LibraryError> {
+        let mut thrown = Vec::new();
+        if self.method.exceptions().is_empty() {
+            return Ok(thrown);
+        }
+        let clauses: Vec<_> = std::iter::once(&self.method)
+            .chain(&self.others)
+            .map(MethodCandidate::exceptions)
+            .collect();
+        for (position, clause) in clauses.iter().enumerate() {
+            'exceptions: for name in clause {
+                let exception = classes.class_type(name)?;
+                for (other, clause) in clauses.iter().enumerate() {
+                    if other != position && !is_permitted(classes, exception, clause)? {
+                        continue 'exceptions;
+                    }
+                }
+                thrown.push(exception);
             }
         }
-        Ok(false)
+        Ok(thrown)
     }
+}
+
+fn as_strs(names: &[String]) -> Vec<&str> {
+    names.iter().map(String::as_str).collect()
 }
 
 /// The position of the candidate whose result can take the place of those of all others,
@@ -2555,17 +2570,14 @@ pub(in crate::sema) struct ObjectMethod {
     /// Whether the method is `protected`. Then a class can call it only through
     /// its own type.
     pub(in crate::sema) is_protected: bool,
+    /// The binary names of the exceptions that the method declares.
+    pub(in crate::sema) exceptions: &'static [&'static str],
     pub(in crate::sema) call: ObjectMethodCall,
 }
 
 pub(in crate::sema) enum ObjectMethodCall {
-    Supported {
-        return_type: Type,
-    },
+    Supported { return_type: Type },
     Unsupported,
-    /// The method declares a checked exception, which the subset can neither
-    /// catch nor declare.
-    Throws,
 }
 
 impl ObjectMethod {
@@ -2575,6 +2587,7 @@ impl ObjectMethod {
             params,
             is_void: false,
             is_protected: false,
+            exceptions: &[],
             call: ObjectMethodCall::Supported { return_type },
         }
     }
@@ -2585,6 +2598,7 @@ impl ObjectMethod {
             params: &[],
             is_void,
             is_protected: false,
+            exceptions: &[],
             call: ObjectMethodCall::Unsupported,
         }
     }
@@ -2595,17 +2609,25 @@ impl ObjectMethod {
             params,
             is_void: true,
             is_protected: false,
-            call: ObjectMethodCall::Throws,
+            exceptions: &["java/lang/InterruptedException"],
+            call: ObjectMethodCall::Supported {
+                return_type: Type::Void,
+            },
         }
     }
 
-    const fn protected(name: &'static str, is_void: bool) -> Self {
+    const fn protected(
+        name: &'static str,
+        return_type: Type,
+        exceptions: &'static [&'static str],
+    ) -> Self {
         Self {
             name,
             params: &[],
-            is_void,
+            is_void: matches!(return_type, Type::Void),
             is_protected: true,
-            call: ObjectMethodCall::Throws,
+            exceptions,
+            call: ObjectMethodCall::Supported { return_type },
         }
     }
 }
@@ -2627,8 +2649,12 @@ pub(in crate::sema) static OBJECT_METHODS: [ObjectMethod; 11] = [
         Type::Primitive(PrimitiveType::Long),
         Type::Primitive(PrimitiveType::Int),
     ]),
-    ObjectMethod::protected("clone", false),
-    ObjectMethod::protected("finalize", true),
+    ObjectMethod::protected(
+        "clone",
+        Type::Class(ClassType::Object),
+        &["java/lang/CloneNotSupportedException"],
+    ),
+    ObjectMethod::protected("finalize", Type::Void, &[JAVA_LANG_THROWABLE]),
 ];
 
 enum OverloadError {
@@ -2675,13 +2701,6 @@ fn select_strict_overload(
         }
     }
     Ok(most_specific.ok_or(OverloadError::Ambiguous))
-}
-
-fn unreported_exception(callee: Callee<'_>) -> Diagnostic {
-    Diagnostic::semantic(
-        callee.name.span,
-        format!("unreported checked exception thrown by {callee}"),
-    )
 }
 
 /// Whether an expression is `this`, parenthesized or not.

@@ -57,6 +57,12 @@ impl Parser {
                 StmtKind::Return { expr }
             }
             TokenKind::Switch => self.switch_statement()?,
+            TokenKind::Ident(name) if name == "throw" => {
+                self.bump();
+                let expr = self.expression()?;
+                self.expect(&TokenKind::Semicolon)?;
+                StmtKind::Throw { expr }
+            }
             TokenKind::Ident(name) if is_unsupported_statement_keyword(name) => {
                 if matches!(self.peek_kind(1), TokenKind::Colon | TokenKind::ColonColon) {
                     return Err(Diagnostic::parse(
@@ -803,5 +809,5 @@ fn can_start_java_expr(tok: &TokenKind) -> bool {
 }
 
 fn is_unsupported_statement_keyword(name: &str) -> bool {
-    matches!(name, "throw" | "try" | "synchronized" | "assert")
+    matches!(name, "try" | "synchronized" | "assert")
 }

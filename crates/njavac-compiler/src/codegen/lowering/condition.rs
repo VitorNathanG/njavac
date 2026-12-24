@@ -322,6 +322,7 @@ fn stmt_emits_code(stmt: &Stmt, analysis: &Analysis) -> bool {
         StmtKind::ConstructorCall { .. }
         | StmtKind::Expr(_)
         | StmtKind::Return { .. }
+        | StmtKind::Throw { .. }
         | StmtKind::Break { .. }
         | StmtKind::Continue { .. }
         | StmtKind::Switch { .. } => true,

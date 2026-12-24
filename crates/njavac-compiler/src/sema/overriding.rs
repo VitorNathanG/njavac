@@ -2,7 +2,9 @@
 //! bridge methods that a class needs.
 
 use super::inheritance::{check_inherited_methods, overrides};
-use super::library_member::{is_abstract, redeclares_object_method, to_type};
+use super::library_member::{
+    is_abstract, redeclares_object_method, to_type, unpermitted_exception,
+};
 use super::member::Members;
 use super::subtyping::is_reference_subtype;
 use super::{CONSTRUCTOR_NAME, CallReceiver, MethodHeader, ResolvedInvocation};
@@ -28,6 +30,8 @@ pub(crate) struct Bridge {
     pub(crate) casts_result: bool,
     /// `This`, or `Super` for a method of the superclass.
     pub(crate) receiver: CallReceiver,
+    /// The binary names of the exceptions that the overridden method declares.
+    pub(crate) exceptions: Vec<String>,
 }
 
 const ACCESS: u16 = ACC_PUBLIC | ACC_PROTECTED | ACC_PRIVATE;
@@ -83,6 +87,7 @@ pub(super) fn check_methods(
                         target: invocation(classes, class, own)?,
                         casts_result: false,
                         receiver: CallReceiver::This,
+                        exceptions: used_exceptions(classes, other)?,
                     });
                 }
             }
@@ -210,6 +215,9 @@ fn check_override(
     }
     if access_rank(own.flags) < access_rank(other.flags) {
         return refuse("has weaker access than the method");
+    }
+    if unpermitted_exception(classes, &own.exceptions, &other.exceptions)?.is_some() {
+        return refuse("throws a checked exception that is not permitted by the method");
     }
     let (result, other_result) = match (&own.signature.result, &other.signature.result) {
         (None, None) => return Ok(()),
@@ -507,11 +515,23 @@ fn add_access_bridges(
                     target: invocation(classes, classes.superclass(id), method)?,
                     casts_result: false,
                     receiver: CallReceiver::Super,
+                    exceptions: used_exceptions(classes, method)?,
                 });
             }
         }
     }
     Ok(())
+}
+
+/// The exceptions that `method` declares, as classes that a class file names.
+pub(super) fn used_exceptions(
+    classes: &ClassTable<'_>,
+    method: &MethodRecord,
+) -> Result<Vec<String>, LibraryError> {
+    for name in &method.exceptions {
+        classes.class_type(name)?;
+    }
+    Ok(method.exceptions.clone())
 }
 
 /// The call of `method` as a member of `owner`.

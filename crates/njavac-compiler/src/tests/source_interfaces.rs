@@ -195,11 +195,6 @@ fn the_syntax_of_interfaces_is_checked() {
             ),
             (
                 UnsupportedSyntax,
-                "throws clause is unsupported",
-                &["interface I { void m() ¦throws Exception; }"],
-            ),
-            (
-                UnsupportedSyntax,
                 "nested class declaration is unsupported",
                 &["interface I { ¦class C {} }"],
             ),

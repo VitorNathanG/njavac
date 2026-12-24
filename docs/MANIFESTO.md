@@ -18,7 +18,7 @@ For every valid Java 25 program inside [Language Support](LANGUAGE-SUPPORT.md), 
 The workspace keeps an acyclic crate graph under `crates/`:
 
 - `njavac-compiler`: self-contained compiler library (`lexer -> parser -> ast -> sema -> desugar -> codegen -> classfile`).
-- `njavac-observe`: persistent JVM execution observer protocol and worker driver (`tools/Observe.java`). It compiles reference programs with the compiler of its own JDK, and runs programs of one or more classes. Each candidate class undergoes JDK 25 `java.lang.classfile` structural verification, and its access flags, supertypes, and the name, descriptor, and access flags of every field, constructor, and method must equal those of the reference class (except `<clinit>`, which reflection cannot see). Both sides link every class before `main` runs.
+- `njavac-observe`: persistent JVM execution observer protocol and worker driver (`tools/Observe.java`). It compiles reference programs with the compiler of its own JDK, and runs programs of one or more classes. Each candidate class undergoes JDK 25 `java.lang.classfile` structural verification, and its access flags, supertypes, the name, descriptor, and access flags of every field, constructor, and method, and the exceptions that a method or constructor declares must equal those of the reference class (except `<clinit>`, which reflection cannot see). Both sides link every class before `main` runs.
 - `njavac`: stable library facade and CLI binary (`njavac-compiler`).
 - `njavac-benchmark`: fixture correctness runner, corpus runner, observer and boundary verification modes, and isolated performance/allocation harness (`njavac`, `njavac-compiler`, `njavac-observe`).
 
