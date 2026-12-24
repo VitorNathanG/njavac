@@ -8,7 +8,7 @@ use crate::diagnostic::DiagnosticCode::{SemanticError, UnsupportedSemantic};
 use crate::library::Library;
 use crate::test_library::{
     ABSTRACT, ClassSpec, FINAL, INTERFACE, PRIVATE, PROTECTED, PUBLIC, STATIC, SYNTHETIC, Tables,
-    Value, resources, standard_classes,
+    VARARGS, Value, resources, standard_classes,
 };
 use crate::{CompiledUnit, SourceUnit};
 
@@ -391,12 +391,17 @@ fn a_missing_superclass_matters_only_where_it_is_needed() {
 }
 
 #[test]
-fn a_static_import_ignores_the_types_of_methods_with_another_arity() {
+fn a_static_import_ignores_the_types_of_methods_that_do_not_accept_the_arguments() {
     let root = Root::with(&[ClassSpec::new(PUBLIC, "p/Util")
-        .method(PUBLIC | STATIC, "m", "(I)V")
+        .method(PUBLIC | STATIC | VARARGS, "m", "(I[I)V")
         .method(PUBLIC | STATIC, "m", "(Lp/Gone;I)V")]);
-    let source = "import static p.Util.*; class X { void f() { m(1); } }";
-    assert!(compile(&root.library(&["d"]), &[source]).is_ok());
+    for import in ["p.Util.*", "p.Util.m"] {
+        let source = format!("import static {import}; class X {{ void f() {{ m(1); }} }}");
+        assert_eq!(
+            references(&root.library(&["d"]), &source),
+            ["static p/Util.m:(I[I)V"]
+        );
+    }
 }
 
 #[test]

@@ -626,6 +626,7 @@ Affected scope and observable limit: the following targeted test and harness gua
 - No check runs the reference compiler on the string constants of 65,535 bytes in [Known `javac` Bugs](JAVAC-BUGS.md), which it refuses, because the corpus has no form for generated sources (Impact 2, Frequency 0).
 - A program below `corpus/divergences` also passes if the checks of the observer, which are stricter than the JVM in some rules, refuse the classes of the reference compiler. The result line shows the reason (Impact 4, Frequency 0).
 - A reference compilation with a warning before its first error, whose position must be that of the error, in `crates/njavac-benchmark/src/bin/benchmark/verify/class_sets.rs` (Impact 4, Frequency 0).
+- The observer accepts the variable arity flag if any parameter, not only the last one, is an array, because constructors with captured variables need it (Impact 3, Frequency 0). The comparison of flags with the class of the reference compiler finds such a flag.
 - Probes with a changed exception table, such as a start inside an instruction or another class, in `crates/njavac-benchmark/src/bin/benchmark/verify/observer.rs`. The observer also does not compare the tables of the two compilers, so a range that is wrong where no fixture throws is found only by unit tests (Impact 4, Frequency 0).
 - Standard output and exit status of `njavac --help` in `crates/njavac/tests/cli.rs` (Impact 1, Frequency 0).
 

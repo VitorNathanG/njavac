@@ -1620,13 +1620,19 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
         // Other methods can neither be selected nor shadow one that can. Their parameter
         // types can be missing.
-        let methods = found.iter().flat_map(|(.., methods)| methods);
-        let selectable = methods.filter(|it| it.accepts(argument_count));
-        let parameter_counts: Vec<_> = selectable.map(|it| it.parameter_count()).collect();
+        let on_demand = found.iter().filter(|(is_by_name, ..)| !is_by_name);
+        let shadowable: Vec<_> = on_demand
+            .flat_map(|(.., methods)| methods)
+            .filter(|it| it.accepts(argument_count))
+            .map(|it| it.parameter_count())
+            .collect();
         let mut candidates: Vec<MethodCandidate<'c>> = Vec::new();
         let mut by_name = 0;
         for (is_by_name, owner, mut methods) in found {
-            methods.retain(|it| parameter_counts.contains(&it.parameter_count()));
+            methods.retain(|it| {
+                it.accepts(argument_count)
+                    || is_by_name && shadowable.contains(&it.parameter_count())
+            });
             let methods = self.candidates_of(owner, methods)?;
             for method in methods {
                 let is_repeated = candidates.iter().any(|known| known.is_same(&method));
