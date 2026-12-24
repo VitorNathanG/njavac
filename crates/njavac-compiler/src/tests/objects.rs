@@ -1221,19 +1221,3 @@ fn a_constructor_stops_after_an_initializer_whose_code_cannot_complete() {
     assert_eq!(count_opcode(delegating, PUTFIELD), 1);
     assert_eq!(count_opcode(delegating, RETURN), 1);
 }
-
-#[test]
-fn initializer_locals_and_parameters_share_the_slot_limit() {
-    let source = |count: usize| {
-        let locals: String = (0..count).map(|i| format!("long t{i};")).collect();
-        format!("public class Negative {{ {{ {locals} }} Negative(long a) {{}} }}")
-    };
-    compile(&source(32_766), "Negative.java").expect("65,535 slots");
-    let source = source(32_767);
-    let err = compile(&source, "Negative.java").expect_err("65,537 slots");
-    assert!(source[err.span.start..].starts_with("Negative(long a)"));
-    assert_eq!(
-        (err.code, err.message.as_str()),
-        (CodegenError, "method requires too many local slots")
-    );
-}

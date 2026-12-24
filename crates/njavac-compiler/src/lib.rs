@@ -187,6 +187,7 @@ mod tests {
     mod library_reader;
     mod library_rules;
     mod lines;
+    mod locals;
     mod member_classes;
     mod objects;
     mod packages;
@@ -1161,7 +1162,12 @@ mod tests {
         );
         assert_eq!(
             phases,
-            vec![CompilePhase::Lex, CompilePhase::Parse, CompilePhase::Sema]
+            vec![
+                CompilePhase::Lex,
+                CompilePhase::Parse,
+                CompilePhase::Sema,
+                CompilePhase::CodegenPlan,
+            ]
         );
 
         // 65_534 + 2 long -> NJC0001 on overflowing local name.
@@ -1177,7 +1183,12 @@ mod tests {
         );
         assert_eq!(
             phases,
-            vec![CompilePhase::Lex, CompilePhase::Parse, CompilePhase::Sema]
+            vec![
+                CompilePhase::Lex,
+                CompilePhase::Parse,
+                CompilePhase::Sema,
+                CompilePhase::CodegenPlan,
+            ]
         );
     }
 
@@ -3536,18 +3547,7 @@ public class MethodOps {
         assert_eq!(err.code, DiagnosticCode::SemanticError);
         assert!(err.message.contains("FIRST"), "got: {}", err.message);
 
-        // End-to-end <clinit> max_locals (>65,535) and code_length (>65,535) -> NJC0001.
-        use std::fmt::Write as _;
-        let mut locals_src = String::with_capacity(420_000);
-        locals_src.push_str("public class OverClinitLocals { static {");
-        for i in 0..32_768usize {
-            let _ = write!(locals_src, " long l{i};");
-        }
-        locals_src.push_str(" } }");
-        let err = compile(&locals_src, "OverClinitLocals.java").unwrap_err();
-        assert_eq!(err.code, DiagnosticCode::CodegenError);
-        assert!(err.message.contains("local slots"), "got: {}", err.message);
-
+        // End-to-end <clinit> code_length (>65,535) -> NJC0001.
         let mut code_src = String::with_capacity(140_000);
         code_src.push_str("public class OverClinitCode { static { int v = 0; ");
         for _ in 0..21_845 {
@@ -4084,23 +4084,11 @@ public class MethodOps {
             );
         }
 
-        // String switch tmp_slot overflow at 65,535 live slots (NJC0001) paired with identical-preamble
-        // empty/dead/exact-65534/sibling-block positive controls.
+        // An empty switch, a dead one, and one behind a block need no slot beyond 65,535 locals.
         let mut preamble = String::with_capacity(420_000);
         for i in 0..32_766usize {
             let _ = write!(preamble, "long l{i}; ");
         }
-        let overflow_src = format!(
-            "public class Negative {{ static void f(String s) {{ {preamble}long l32766 = 0L; switch (s) {{ case \"a\": break; }} }} }}"
-        );
-        let err = compile(&overflow_src, "Negative.java").unwrap_err();
-        assert_eq!(err.code, DiagnosticCode::CodegenError);
-        assert!(
-            err.message.contains("method local slots exceed 65535"),
-            "unexpected tmp_slot overflow message: {}",
-            err.message
-        );
-
         // NJS0001 precedes NJC0001 on 65,535-slot methods with an invalid switch case label.
         let sema_first_src = format!(
             "public class Negative {{ static void f(String s) {{ {preamble}long l32766 = 0L; switch (s) {{ case 1: break; }} }} }}"
@@ -4117,10 +4105,6 @@ public class MethodOps {
                 format!(
                     "{preamble}long l32766 = 0L; if (false) {{ switch (s) {{ case \"a\": break; }} }}"
                 ),
-            ),
-            (
-                "exact ceiling tmp_slot == 65534",
-                format!("{preamble}int tail = 0; switch (s) {{ case \"a\": break; }}"),
             ),
             (
                 "sibling block with 65535 locals + separate String switch",

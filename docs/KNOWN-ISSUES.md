@@ -27,17 +27,13 @@ Impact 9: compiler process aborts instead of emitting a diagnostic or compiling 
 
 Mitigation: normal Java inputs and all current fixtures stay well below host stack limits. Revisit after full Java 25 language completeness when hardening frontend resource limits. Remove when deep nesting either runs iteratively or enforces an explicit checked nesting-depth boundary verified in an isolated subprocess test.
 
-## Quadratic verifier-frame retention across sparse sibling loops and distinct label prefixes
+## Quadratic memory for verifier locals of many distinct branch targets
 
-Affected scope and observable limit: `sema` materializes a dense physical-slot `FrameLocal` vector per uncached verifier snapshot and retains all vectors in `MethodInfo`, while `codegen/assembler.rs` stores another owned `Vec<VerificationType>` in both `locals_map` and `locals_table` per unique state. Two valid flat shapes trigger multi-gigabyte peak allocation:
-- Tens of thousands of uninitialized locals followed by thousands of sibling `{ int k = 0; while (b) {} }` blocks retain hundreds of millions of equivalent entries before assembly interning.
-- Thousands of distinct sequential `int vN = 0; L: { break L; }` pairs retain quadratic prefixes even after interning (for 8,200 pairs, ~33.6M `FrameLocal` entries in `sema` plus ~67.3M `VerificationType` entries across `locals_map` and `locals_table`, ~2.42 GB estimated).
+Affected scope and observable limit: `codegen` keeps the types of all local slots once for each distinct state that a branch, a `switch`, or a label needs, and converts each state that a frame needs to its own list of verification types. A method whose branch targets each see one more local, such as thousands of `int vN = 0; L: { break L; }` pairs, therefore uses memory proportional to the number of states times the number of locals.
 
-While `codegen` emits a constructor that calls the superclass constructor, it holds one more copy of the frames of the instance initializers, moved past the constructor's parameters.
+Evidence: executed measurement of one method with 8,200 such pairs: 1.4 GB peak. Impact 7: high memory consumption or out-of-memory failure on extreme valid methods. Frequency 1 (estimate over supported compilations): requires thousands of branch targets with different locals in one method.
 
-Evidence: static complexity trace of `crates/njavac-compiler/src/sema/analyzer.rs` (`materialize_state`, `push_loop`, `finalize_loop`), `crates/njavac-compiler/src/sema.rs`, `crates/njavac-compiler/src/codegen/assembler.rs`, and `relocate_initializer_locals` in `crates/njavac-compiler/src/codegen/lowering.rs`. Impact 7: high memory consumption or out-of-memory failure on extreme valid methods. Frequency 1 (estimate over supported compilations): requires tens of thousands of sparse locals with thousands of sibling loops, or thousands of distinct prefix-extending branch targets in one method.
-
-Mitigation: unchanged DA states reuse cached `FrameLocalsId` within scopes; ordinary methods stay compact. Revisit after language completeness when refactoring verifier-frame representation. Remove when equivalent states are shared before dense expansion, assembler stops duplicating unique vectors, and monotone append prefixes avoid quadratic retention, verified by a scaled entry-count test.
+Mitigation: equal states are stored once, and locals without a value at the end of a state take no space. Revisit after language completeness when refactoring verifier-frame representation. Remove when states that extend each other share their common part, verified by a scaled entry-count test.
 
 ## Quadratic memory for operand stacks live across many branches
 
@@ -46,14 +42,6 @@ Affected scope and observable limit: `verification_stack` in `crates/njavac-comp
 Evidence: executed measurement of one method with 6,500 conditionals evaluated over live operands: 6.6 GB peak and 16 s with 255-dimension arrays, and 1.9 GB with `int[]`. Impact 7: high memory use or an out-of-memory failure on an extreme valid method. Frequency 1 (estimate over supported compilations): requires thousands of conditionals nested in one expression.
 
 Mitigation: identical stacks are stored once, so branches over an unchanged stack add no entries. Revisit after language completeness when refactoring verifier-frame representation. Remove when stack entries share their names and prefixes, verified by a scaled entry-count test.
-
-## Unused `if` exit frame retained when `then` diverges and `else` is non-empty
-
-Affected scope and observable limit: `sema/analyzer.rs` materializes a `StmtFrames::Exit` snapshot for a dynamic `if` whenever either arm falls through, whereas `codegen/lowering/condition.rs` allocates an `if` end label for a non-empty `else` only when the `then` arm falls through. Repeated sibling blocks of the form `{ int x; if (b) break exit; else x = 1; }` after tens of thousands of uninitialized locals retain dense snapshots that no branch target reads (for 40,000 uninitialized locals and 2,000 blocks, ~80M unused `FrameLocal` entries).
-
-Evidence: static trace of `StmtKind::If` in `crates/njavac-compiler/src/sema/analyzer.rs` and `gen_if` in `crates/njavac-compiler/src/codegen/lowering/condition.rs`. Impact 7: avoidable peak memory allocation on extreme sparse asymmetric branches. Frequency 1 (estimate over supported compilations): requires tens of thousands of uninitialized locals paired with thousands of diverging-`then` / assigning-`else` blocks.
-
-Mitigation: ordinary methods have small slot counts and few diverging-`then` branches; emitted bytecode and `StackMapTable` remain valid. Revisit after language completeness alongside verifier-frame optimization. Remove when `sema` requests `if` exit frames only when lowering requires a join target from `then` and a regression test verifies zero unused high-slot snapshots.
 
 ## Cubic target scanning for deeply nested multi-label outer transfers
 
@@ -373,10 +361,8 @@ Mitigation: each program is a few lines long and shows one rule. Remove when the
 Affected scope and observable limit: the following targeted test and harness guards are deferred until post-completeness hardening because the current compiler and harness implementations behave correctly today and only a future regression could trigger them:
 - Mixed fallthrough-plus-continue branching `for` update reachability in `fixtures/control-flow/ForLoops.java` (Impact 7, Frequency 0).
 - Mixed-block guarded-pattern precedence (`case 1: break; case String s when flag -> {}`), non-`when` identifier rejection (`case String s where flag:`), and prefix-stop (`case String s when !:`) probes in `crates/njavac-compiler/src/lib.rs` (Impact 4, Frequency 0).
-- Taken-jump `else` branch on bare qualified `StaticFieldsAndClinit.boolField` (exercising `gen_if`'s `expr_when_false` lookup on `Select`) in `fixtures/static-members/StaticFieldsAndClinit.java` (Impact 3, Frequency 0).
 - Additional negative and boundary guards: `static void x;`, standalone `...` expression, and `<clinit>`/`f` presence assertions on `OverMembers` in `crates/njavac-compiler/src/lib.rs`, plus `WIDE` (`0xc4`) inspection on `MaxParamSlots` in `crates/njavac-benchmark/src/bin/benchmark/verify/bytecode.rs` (Impact 2 to 3, Frequency 0).
 - Multi-byte Modified UTF-8 constant spill and `PendingConst::Merged` byte-accounting guards in `crates/njavac-compiler/src/codegen.rs` (Impact 5, Frequency 0).
-- `String` `switch` temporary-slot reclamation guard declaring a switch-body local at the 65,534 `tmp_slot` ceiling in `crates/njavac-compiler/src/lib.rs` (Impact 5, Frequency 0).
 - `CompilePhase::CodegenPlan` phase/span guard for single oversized constant concatenation pieces exceeding 65,535 Modified UTF-8 bytes in `crates/njavac-compiler/src/lib.rs` (Impact 2, Frequency 0).
 - Direct unit tests for `Emission::invoke_dynamic` (`Null`/`UninitializedThis`/`Uninitialized` assertions and zero-arg `MaxStackOverflow`) in `crates/njavac-compiler/src/codegen/assembler.rs` and `ClassLowering::intern_bootstrap_method` 65,535/65,536 table bounds in `crates/njavac-compiler/src/codegen/lowering.rs` (Impact 2, Frequency 0).
 - Constructor and initializer rows in `crates/njavac-compiler/src/tests/objects.rs`: accept `final int x; C() { x = 1; return; }`, accept `this(o.f())` for an instance method of another object, accept `this(1); if (false) x = 2;` for a blank `final` field, and refuse the forward references `final int A = B; final int B = 1;` and `final int A = A + 1;` (Impact 4, Frequency 0).

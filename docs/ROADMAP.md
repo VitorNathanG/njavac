@@ -8,7 +8,7 @@ JLS 25 and JVMS 25 are normative; confirmed reference GraalVM CE `25.0.2` `javac
 
 ```mermaid
 flowchart TD
-    Desugar["Typed-AST Desugar Seam + Post-Desugar Slots and Frames"] --> Exceptions["Exceptions, T.class, finally, try-with-resources, assert, synchronized"]
+    Desugar["Typed-AST Desugar Seam"] --> Exceptions["Exceptions, T.class, finally, try-with-resources, assert, synchronized"]
     Exceptions --> Nested["Nested, Inner, Local, Anonymous Classes + Nestmates"]
     Nested --> BoxVarargs["Boxing, Unboxing, and Varargs"]
     BoxVarargs --> Generics["Generics, Wildcards, Core JLS 18 Inference, Enhanced for, var"]
@@ -20,14 +20,13 @@ flowchart TD
     Java25JPMS --> Completeness["Unicode 16.0 Identifiers, Text Blocks, Hex Floats, -g/-parameters, Multi-Error, CLI"]
 ```
 
-## Architectural Seam: Typed-AST Desugaring and Post-Desugar Layout
+## Architectural Seam: Typed-AST Desugaring
 
 Bytecode lowering remains direct with no SSA and no generic optimizing IR. When entering the Exceptions milestone (`try-with-resources` and `assert`), introduce one one-way typed AST-to-AST desugaring pass (`lexer -> parser -> ast -> sema -> desugar -> codegen -> classfile`, adding `CompilePhase::Desugar`) ratified before entering the milestone:
 
-- Mandatory layout split: today `sema` assigns physical JVM `u16` local slots and constructs `FrameLocal` verifier snapshots. Because `desugar` synthesizes hidden parameters (`this$0`, `val$x`, enum `name`/`ordinal`, lambda captures), temporary locals (`try-with-resources`, enhanced `for`, pattern switches), and auxiliary classes, and `codegen` allocates temporary locals for `finally` return-value preservation, `synchronized` monitors, and `switch`-expression live-stack spills, move physical JVM `u16` local-slot allocation (including `max_locals`) and `StackMapTable` verifier-frame construction into `codegen` (or have `desugar` pre-allocate those hidden temporaries before slot assignment).
 - `sema` owns source-level JLS analysis: symbol/name resolution, typing, generic inference, override/bridge validation, JLS 16 DA/DU, JLS 14.22 reachability, checked exceptions, pattern dominance/exhaustiveness, constant folding, and all source errors/warnings.
 - `desugar` owns tree-to-tree lowering into a flat deterministic list of erased JVM-level class models: hoisting auxiliary types, capture rewriting and synthetic accessors, type erasure (`checkcast` and synthetic bridges), boxing/unboxing and varargs packing, syntactic sugar expansion (`try-with-resources`, `assert`, enhanced `for`, enums, records, pattern matching, unnamed `_`), and uniform `InvokeDynamic` lowering. When this seam lands, migrate earlier pre-seam lowerings (`<clinit>`, instance-initializer splicing, `StringConcatFactory`, and covariant/visibility bridges) into `desugar` so all synthetic-member and `invokedynamic` lowering lives in one stage, while classic direct-jump `String` `switch` stays in `codegen` alongside integral `switch` lowering.
-- `codegen` owns physical local-slot allocation (including `finally`, `synchronized`, and spill temporaries plus `max_locals`), direct bytecode emission, short-circuit branching, `try`/`catch`/`finally` and `synchronized` exception-table range splitting (omitting zero-length ranges and ensuring finalizers never cover themselves), unreachable-tail suppression, `tableswitch`/`lookupswitch` alignment padding, localized `relax_branches`, `max_stack`, `LineNumberTable`/`LocalVariableTable`, `StackMapTable` frames (including `Uninitialized(new_pc)` and exception-handler local meets), and JVM numeric limit checks.
+- `codegen` owns physical local-slot allocation (including `max_locals`, the hidden parameters and temporary locals that `desugar` adds, and `finally`, `synchronized`, and spill temporaries), direct bytecode emission, short-circuit branching, `try`/`catch`/`finally` and `synchronized` exception-table range splitting (omitting zero-length ranges and ensuring finalizers never cover themselves), unreachable-tail suppression, `tableswitch`/`lookupswitch` alignment padding, localized `relax_branches`, `max_stack`, `LineNumberTable`/`LocalVariableTable`, `StackMapTable` frames (including `Uninitialized(new_pc)` and exception-handler local meets), and JVM numeric limit checks.
 
 ## Macro Milestones to Complete Java 25
 

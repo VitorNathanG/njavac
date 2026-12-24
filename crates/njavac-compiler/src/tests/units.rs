@@ -132,7 +132,7 @@ fn the_first_error_follows_the_steps_and_then_the_units() {
 #[test]
 fn a_class_file_limit_names_its_unit() {
     let fields: String = (0..=u16::MAX).map(|i| format!("int f{i};")).collect();
-    let locals: String = (0..32_767).map(|i| format!("long v{i};")).collect();
+    let locals: String = (0..32_766).map(|i| format!("long v{i};")).collect();
     let big = format!("class ¦B {{ {fields} }}");
     assert_refused(
         CodegenError,
@@ -141,7 +141,7 @@ fn a_class_file_limit_names_its_unit() {
     );
     // All classes are planned before any is written.
     let first = format!("class A {{}} {}", big.replace('¦', ""));
-    let deep = format!("class C {{ {{ {locals} }} ¦C(long a) {{}} }}");
+    let deep = format!("class C {{ {{ {locals} long ¦last; }} C(long a) {{}} }}");
     assert_refused(
         CodegenError,
         "method requires too many local slots",

@@ -55,6 +55,10 @@ impl Gen<'_, '_> {
         }
     }
 
+    pub(super) fn local_slot(&self, id: LocalId) -> u16 {
+        self.slots[id.index()].expect("a used local has a slot")
+    }
+
     /// Emit the operands that stay below the stored value: nothing for a local or
     /// a static field, the object for an instance field, the array and index for an
     /// array element.
@@ -198,8 +202,7 @@ impl Gen<'_, '_> {
     pub(super) fn emit_target_store(&mut self, target: VariableTarget) -> Result<(), CodegenError> {
         match target {
             VariableTarget::Local(id) => {
-                let local = self.info.local_by_id(id);
-                self.emit_store(local.slot, local.ty)
+                self.emit_store(self.local_slot(id), self.info.local_by_id(id).ty)
             }
             VariableTarget::Field { field, .. } => self.emit_put_field(field),
             VariableTarget::ArrayElement { .. } => {

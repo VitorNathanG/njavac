@@ -790,31 +790,31 @@ pub(super) fn check_bytecode(case: &BoundaryCase, class_file: &[u8]) -> Result<(
             ensure_eq!(keys0, vec![0, 1]);
             ensure_eq!(keys1, vec![48, 3_548]);
         }
-        "LazyFrameLocalsMatrix" => {
+        "BranchFramesMatrix" => {
             ensure!(
                 decoded.main_frames.iter().any(|f| f.stack.is_empty()),
-                "LazyFrameLocalsMatrix missing empty-stack merge frame"
+                "BranchFramesMatrix missing empty-stack merge frame"
             );
             ensure!(
                 decoded
                     .main_frames
                     .iter()
                     .any(|f| f.stack == vec![VType::Integer]),
-                "LazyFrameLocalsMatrix missing single-Int stack frame"
+                "BranchFramesMatrix missing single-Int stack frame"
             );
             ensure!(
                 decoded
                     .main_frames
                     .iter()
                     .any(|f| f.stack == vec![VType::Integer, VType::Integer]),
-                "LazyFrameLocalsMatrix missing live two-Int merge frame"
+                "BranchFramesMatrix missing live two-Int merge frame"
             );
             ensure!(
                 decoded
                     .main_frames
                     .iter()
                     .any(|f| f.stack == vec![VType::Object("java/io/PrintStream".to_string())]),
-                "LazyFrameLocalsMatrix missing live PrintStream stack frame"
+                "BranchFramesMatrix missing live PrintStream stack frame"
             );
             ensure!(
                 decoded.main_frames.iter().any(|f| {
@@ -824,7 +824,7 @@ pub(super) fn check_bytecode(case: &BoundaryCase, class_file: &[u8]) -> Result<(
                             VType::Integer,
                         ]
                 }),
-                "LazyFrameLocalsMatrix missing live PrintStream + Int merge frame"
+                "BranchFramesMatrix missing live PrintStream + Int merge frame"
             );
         }
         "WidenedMidConditionAssign" => {
@@ -1229,7 +1229,7 @@ pub(super) fn check_bytecode(case: &BoundaryCase, class_file: &[u8]) -> Result<(
                 .main_frames
                 .iter()
                 .find(|f| f.pc == fallthrough_pc && f.stack.is_empty())
-                .ok_or("missing dispatch_frame at widened String.equals fallthrough")?;
+                .ok_or("missing frame at widened String.equals fallthrough")?;
             ensure_eq!(
                 fallthrough_frame.locals.get(usize::from(tmp_slot)),
                 Some(&VType::Object("java/lang/String".to_string())),
@@ -1241,11 +1241,11 @@ pub(super) fn check_bytecode(case: &BoundaryCase, class_file: &[u8]) -> Result<(
                 .main_frames
                 .iter()
                 .find(|f| f.pc == group_pc && f.stack.is_empty())
-                .ok_or("missing entry_frame at widened case group")?;
+                .ok_or("missing frame at widened case group")?;
             ensure_eq!(
                 group_frame.locals.len(),
                 usize::from(tmp_slot),
-                "group entry_frame should chop tmp_slot {tmp_slot}: {:?}",
+                "group frame should omit the temporary in slot {tmp_slot}: {:?}",
                 group_frame.locals
             );
         }

@@ -1,24 +1,29 @@
 use std::rc::Rc;
 
-use crate::ast::{ClassTable, ClassType, PrimitiveType};
+use crate::ast::{ClassTable, ClassType, PrimitiveType, Type};
 use crate::classfile::{
     ClassfileError, LocalsId, StackFrame, StackId, StackMapTable, VerificationType,
 };
 use crate::fxhash::FxHashMap;
-use crate::library::JAVA_LANG_OBJECT;
-use crate::sema::{FrameLocal, FrameLocalsId};
 
 use super::CodegenError;
 use super::instruction::{
     CodePosition, Emission, EmissionTransfer, GOTO, GOTO_W, IINC, INVOKEDYNAMIC, INVOKEINTERFACE,
-    Instruction, InstructionAnchor, LOOKUPSWITCH, Label, LookupSwitchId, MULTIANEWARRAY, NEWARRAY,
-    StackEffect, TABLESWITCH, TableSwitchId, WIDE, is_cond_branch_opcode, negate_conditional,
+    IRETURN, Instruction, InstructionAnchor, LOOKUPSWITCH, Label, LookupSwitchId, MULTIANEWARRAY,
+    NEWARRAY, RETURN, StackEffect, TABLESWITCH, TableSwitchId, WIDE, is_cond_branch_opcode,
+    negate_conditional,
 };
+use super::locals::{LocalTypes, LocalTypesId, Locals};
 use super::stack::{StackArrayType, StackTy, StackValue};
 
-#[derive(Clone, Copy)]
 struct LabelBinding {
     position: Option<CodePosition>,
+    /// The first slot that was free when the label was created. The locals from there on
+    /// do not exist at its position.
+    first_free_local: u16,
+    /// The types of the locals at the position, or before it is known, those on which the
+    /// branches to the label agree. None if no code reaches the label.
+    locals: Option<LocalTypesId>,
 }
 
 struct LineEvent {
@@ -26,15 +31,24 @@ struct LineEvent {
     line: u16,
 }
 
+/// A frame at a final instruction offset.
+struct ActiveFrame {
+    pc: u16,
+    locals: LocalTypesId,
+    stack: StackId,
+    /// Whether a label requests the frame, not a widened branch.
+    is_label: bool,
+}
+
 struct LabelFrameReq {
     label: Label,
-    locals: FrameLocalsId,
+    locals: LocalTypesId,
     stack: StackId,
 }
 
 struct FallthroughFrameReq {
     branch: InstructionAnchor,
-    locals: FrameLocalsId,
+    locals: LocalTypesId,
     stack: StackId,
 }
 
@@ -226,7 +240,7 @@ impl OperandStack {
         parameters: &[StackValue],
         classes: &ClassTable<'_>,
         anchor: InstructionAnchor,
-    ) {
+    ) -> StackValue {
         for parameter in parameters.iter().rev() {
             self.pop(parameter, classes, anchor);
         }
@@ -257,6 +271,7 @@ impl OperandStack {
                 *value = StackValue::Class(constructed);
             }
         }
+        object
     }
 
     fn create_array(
@@ -573,6 +588,7 @@ pub(super) struct AssembledCode {
     pub(super) line_numbers: Vec<(u16, u16)>,
     pub(super) stack_map: Option<StackMapTable>,
     pub(super) max_stack: u16,
+    pub(super) max_locals: u16,
 }
 
 struct TableSwitchData {
@@ -588,7 +604,8 @@ struct LookupSwitchData {
 }
 
 /// Symbolic per-method bytecode state. This is the single path for instruction
-/// recording, pending-line consumption, and stack accounting; `finish` owns
+/// recording, pending-line consumption, stack accounting, and the types of the locals
+/// and the reachability of the current position; `finish` owns
 /// per-branch relaxation, final layout, frame resolution, and encoding.
 pub(super) struct Emitter<'c> {
     classes: &'c ClassTable<'c>,
@@ -604,6 +621,10 @@ pub(super) struct Emitter<'c> {
     pending_line: Option<u16>,
     max_stack: u16,
     stack: OperandStack,
+    is_reachable: bool,
+    locals: Locals,
+    /// The types of the locals at the start of the code.
+    entry_locals: LocalTypesId,
     /// Distinct non-empty stacks requested by frames, in first-use order.
     /// `StackId` `n + 1` names entry `n`; `StackId::EMPTY` has no entry.
     frame_stacks: Vec<Rc<OperandStack>>,
@@ -611,8 +632,29 @@ pub(super) struct Emitter<'c> {
 }
 
 impl<'c> Emitter<'c> {
-    pub(super) fn new(classes: &'c ClassTable<'c>, this_class: ClassType) -> Self {
-        Emitter {
+    /// An emitter for a method of `this_class`, and the slots of `parameters`, which follow
+    /// that of the current object `this`, if there is one.
+    pub(super) fn new(
+        classes: &'c ClassTable<'c>,
+        this_class: ClassType,
+        this: Option<StackValue>,
+        parameters: &[Type],
+    ) -> (Self, Vec<u16>) {
+        let mut locals = Locals::default();
+        let mut take = |value: StackValue| {
+            let slot = locals.take(value.width()).expect("at most 255 slots");
+            locals.set(slot, value);
+            slot
+        };
+        if let Some(this) = this {
+            take(this);
+        }
+        let parameter_slots = parameters
+            .iter()
+            .map(|&ty| take(StackValue::from_type(ty).expect("no parameter is void")))
+            .collect();
+        let entry_locals = locals.id();
+        let emitter = Emitter {
             classes,
             this_class,
             instructions: Vec::with_capacity(32),
@@ -625,16 +667,57 @@ impl<'c> Emitter<'c> {
             pending_line: None,
             max_stack: 0,
             stack: OperandStack::new(),
+            is_reachable: true,
+            locals,
+            entry_locals,
             frame_stacks: Vec::new(),
             frame_stack_ids: FxHashMap::default(),
-        }
+        };
+        (emitter, parameter_slots)
     }
 
     pub(super) fn instruction_count(&self) -> usize {
         self.instructions.len()
     }
 
+    /// Whether code at the current position can run.
+    pub(super) fn is_reachable(&self) -> bool {
+        self.is_reachable
+    }
+
+    pub(super) fn first_free_local(&self) -> u16 {
+        self.locals.first_free()
+    }
+
+    /// Take the next free local slots for a value of `ty`.
+    pub(super) fn take_local(&mut self, ty: Type) -> Result<u16, CodegenError> {
+        self.locals.take(ty.width())
+    }
+
+    /// Free the local slots from `first_free` on.
+    pub(super) fn free_locals_from(&mut self, first_free: u16) {
+        self.locals.free_from(first_free);
+    }
+
+    /// The current object, which a constructor may not have initialized yet.
+    pub(super) fn this(&self) -> StackValue {
+        self.locals.get(0).expect("a static method has no `this`")
+    }
+
+    /// Emit the store of a value of the declared type `value` into a local slot.
+    pub(super) fn emit_store(
+        &mut self,
+        store: impl Into<Emission>,
+        slot: u16,
+        value: StackValue,
+    ) -> Result<(), CodegenError> {
+        self.emit(store)?;
+        self.locals.set(slot, value);
+        Ok(())
+    }
+
     fn record(&mut self, instruction: Instruction) -> InstructionAnchor {
+        assert!(self.is_reachable, "instruction at an unreachable position");
         let anchor = InstructionAnchor(self.instructions.len());
         if let Some(line) = self.pending_line.take()
             && self.line_events.last().map(|event| event.line) != Some(line)
@@ -645,7 +728,38 @@ impl<'c> Emitter<'c> {
             });
         }
         self.instructions.push(instruction);
+        self.record_control_flow(instruction);
         anchor
+    }
+
+    /// Give the types of the locals to the targets of `instruction`, and end the reachable
+    /// code if it does not continue.
+    fn record_control_flow(&mut self, instruction: Instruction) {
+        let labels = &mut self.labels;
+        let locals = &mut self.locals;
+        self.is_reachable = match instruction {
+            Instruction::Branch { opcode, target } => {
+                record_branch(labels, locals, target);
+                opcode != GOTO
+            }
+            Instruction::TableSwitch(id) => {
+                let data = &self.table_switches[id.0 as usize];
+                for &target in data.targets.iter().chain([&data.default]) {
+                    record_branch(labels, locals, target);
+                }
+                false
+            }
+            Instruction::LookupSwitch(id) => {
+                let data = &self.lookup_switches[id.0 as usize];
+                let targets = data.entries.iter().map(|(_, target)| target);
+                for &target in targets.chain([&data.default]) {
+                    record_branch(labels, locals, target);
+                }
+                false
+            }
+            Instruction::Simple(opcode) => !(IRETURN..=RETURN).contains(&opcode),
+            _ => true,
+        };
     }
 
     fn update_max_stack(&mut self) {
@@ -705,8 +819,12 @@ impl<'c> Emitter<'c> {
             }
             EmissionTransfer::Construct { class, parameters } => {
                 let this_class = self.this_class;
-                self.stack
-                    .construct(this_class, class, &parameters, self.classes, anchor);
+                let object =
+                    self.stack
+                        .construct(this_class, class, &parameters, self.classes, anchor);
+                if object == StackValue::UninitializedThis {
+                    self.locals.set(0, StackValue::Class(this_class));
+                }
             }
             EmissionTransfer::CreateArray { dimensions, result } => {
                 self.stack.create_array(dimensions, result, anchor)?;
@@ -729,20 +847,34 @@ impl<'c> Emitter<'c> {
         CodePosition(self.instructions.len())
     }
 
+    /// Create a label whose position has the locals that exist now.
     pub(super) fn new_label(&mut self) -> Label {
         let label = Label(self.labels.len());
-        self.labels.push(LabelBinding { position: None });
+        self.labels.push(LabelBinding {
+            position: None,
+            first_free_local: self.locals.first_free(),
+            locals: None,
+        });
         label
     }
 
-    /// Bind a label at the current instruction boundary and record its
-    /// label-bound verifier frame request. Unreferenced labels are dropped
-    /// before PC resolution during assembly.
-    pub(super) fn place_label_with_frame(&mut self, label: Label, locals: FrameLocalsId) {
+    /// Bind a label at the current instruction boundary. The position is reachable from the
+    /// code before it and from the branches to the label, and has the types of the locals on
+    /// which they agree. Labels without a branch are dropped before PC resolution.
+    pub(super) fn place_label(&mut self, label: Label) {
         let position = self.position();
         let binding = &mut self.labels[label.0];
         debug_assert!(binding.position.is_none(), "branch label placed twice");
         binding.position = Some(position);
+        if self.is_reachable {
+            let joined = self.locals.join(binding.locals, binding.first_free_local);
+            binding.locals = Some(joined);
+        }
+        let Some(locals) = binding.locals else {
+            return;
+        };
+        self.locals.enter(locals);
+        self.is_reachable = true;
         let stack = self.frame_stack_id();
         self.label_frames.push(LabelFrameReq {
             label,
@@ -762,17 +894,17 @@ impl<'c> Emitter<'c> {
         &mut self,
         opcode: u8,
         target: Label,
-        fallthrough_locals: FrameLocalsId,
     ) -> Result<InstructionAnchor, CodegenError> {
         assert!(
             is_cond_branch_opcode(opcode),
             "expected conditional branch opcode, got {opcode:#x}"
         );
         let anchor = self.emit(Instruction::Branch { opcode, target })?;
+        let locals = self.locals.id();
         let stack = self.frame_stack_id();
         self.fallthrough_frames.push(FallthroughFrameReq {
             branch: anchor,
-            locals: fallthrough_locals,
+            locals,
             stack,
         });
         Ok(anchor)
@@ -1009,27 +1141,13 @@ impl<'c> Emitter<'c> {
             .collect()
     }
 
-    fn resolve_frames(
-        &self,
-        pcs: &[u16],
-        widened: &[bool],
-        sema_locals: &[&[FrameLocal]],
-        entry_locals_id: FrameLocalsId,
-    ) -> Option<StackMapTable> {
+    fn resolve_frames(&self, pcs: &[u16], widened: &[bool]) -> Option<StackMapTable> {
         let classes = self.classes;
         let mut referenced_labels = vec![false; self.labels.len()];
         for &instruction in &self.instructions {
             self.for_each_target(instruction, |target| {
                 referenced_labels[target.0] = true;
             });
-        }
-
-        struct ActiveFrame {
-            pc: u16,
-            locals: FrameLocalsId,
-            stack: StackId,
-            /// Whether a label requests the frame, not a widened branch.
-            is_label: bool,
         }
 
         let mut active = Vec::with_capacity(self.label_frames.len());
@@ -1066,12 +1184,15 @@ impl<'c> Emitter<'c> {
         active.sort_by_key(|entry| entry.pc);
 
         let mut locals_table = Vec::new();
-        let mut locals_map: FxHashMap<Vec<VerificationType>, LocalsId> = FxHashMap::default();
-        let entry_locals = intern_locals(
-            &mut locals_table,
-            &mut locals_map,
-            verification_locals(sema_locals[entry_locals_id.index()], classes),
-        );
+        let mut table_ids: FxHashMap<LocalTypesId, LocalsId> = FxHashMap::default();
+        let mut table_id = |id: LocalTypesId| {
+            *table_ids.entry(id).or_insert_with(|| {
+                let types = self.locals.stored(id);
+                locals_table.push(verification_locals(types, pcs, classes));
+                LocalsId(locals_table.len() - 1)
+            })
+        };
+        let entry_locals = table_id(self.entry_locals);
         let stack_table: Vec<Vec<VerificationType>> = std::iter::once(Vec::new())
             .chain(
                 self.frame_stacks
@@ -1080,51 +1201,17 @@ impl<'c> Emitter<'c> {
             )
             .collect();
 
-        let mut sema_id_to_table = vec![None; sema_locals.len()];
-        sema_id_to_table[entry_locals_id.index()] = Some(entry_locals);
-
         let mut frames: Vec<StackFrame> = Vec::new();
-        for entry in active {
-            let locals_idx = if let Some(idx) = sema_id_to_table[entry.locals.index()] {
-                idx
-            } else {
-                let idx = intern_locals(
-                    &mut locals_table,
-                    &mut locals_map,
-                    verification_locals(sema_locals[entry.locals.index()], classes),
-                );
-                sema_id_to_table[entry.locals.index()] = Some(idx);
-                idx
-            };
-            let offset = entry.pc;
-            if let Some(previous) = frames
-                .last_mut()
-                .filter(|previous| previous.offset == offset)
-            {
-                // Code that reaches one offset through several labels only widens the
-                // stack from label to label, so the last label has the final types.
-                let (from, to) = if entry.is_label {
-                    (previous.stack, entry.stack)
-                } else {
-                    (entry.stack, previous.stack)
-                };
-                assert!(
-                    self.is_stack_assignable(from, to),
-                    "conflicting operand stacks requested at pc {offset}"
-                );
-                previous.stack = to;
-                if previous.locals != locals_idx {
-                    let merged = meet_locals(
-                        &locals_table[previous.locals.0],
-                        &locals_table[locals_idx.0],
-                    );
-                    previous.locals = intern_locals(&mut locals_table, &mut locals_map, merged);
-                }
-                continue;
+        let mut active = active.into_iter().peekable();
+        while let Some(mut entry) = active.next() {
+            // The labels at one offset are in the order of their placement, and a widened
+            // branch before them comes last.
+            while let Some(next) = active.next_if(|next| next.pc == entry.pc) {
+                entry = self.merge_frames(entry, next);
             }
             frames.push(StackFrame {
-                offset,
-                locals: locals_idx,
+                offset: entry.pc,
+                locals: table_id(entry.locals),
                 stack: entry.stack,
             });
         }
@@ -1134,6 +1221,28 @@ impl<'c> Emitter<'c> {
             stack_table,
             frames,
         })
+    }
+
+    /// The frame for two that are requested at one offset. Code that reaches it through
+    /// several labels only widens the stack and drops locals from label to label, so the
+    /// last label has the final types.
+    fn merge_frames(&self, first: ActiveFrame, second: ActiveFrame) -> ActiveFrame {
+        let (from, to) = if second.is_label {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        assert!(
+            self.is_stack_assignable(from.stack, to.stack),
+            "conflicting operand stacks requested at pc {}",
+            to.pc
+        );
+        assert!(
+            self.locals.is_part_of(to.locals, from.locals),
+            "conflicting locals requested at pc {}",
+            to.pc
+        );
+        to
     }
 
     fn is_stack_assignable(&self, from: StackId, to: StackId) -> bool {
@@ -1283,11 +1392,7 @@ impl<'c> Emitter<'c> {
         code
     }
 
-    pub(super) fn finish(
-        self,
-        sema_locals: &[&[FrameLocal]],
-        entry_locals_id: FrameLocalsId,
-    ) -> Result<AssembledCode, ClassfileError> {
+    pub(super) fn finish(self) -> Result<AssembledCode, ClassfileError> {
         self.assert_stack_empty();
         assert!(
             !self.instructions.is_empty(),
@@ -1299,129 +1404,46 @@ impl<'c> Emitter<'c> {
         );
         let (widened, pcs) = self.relax_branches()?;
         let line_numbers = self.resolve_lines(&pcs);
-        let stack_map = self.resolve_frames(&pcs, &widened, sema_locals, entry_locals_id);
+        let stack_map = self.resolve_frames(&pcs, &widened);
         let code = self.encode(&pcs, &widened);
         Ok(AssembledCode {
             code,
             line_numbers,
             stack_map,
             max_stack: self.max_stack,
+            max_locals: self.locals.max_locals(),
         })
     }
 }
 
-fn intern_locals(
-    table: &mut Vec<Vec<VerificationType>>,
-    map: &mut FxHashMap<Vec<VerificationType>, LocalsId>,
-    locals: Vec<VerificationType>,
-) -> LocalsId {
-    if let Some(&idx) = map.get(&locals) {
-        return idx;
-    }
-    let idx = LocalsId(table.len());
-    map.insert(locals.clone(), idx);
-    table.push(locals);
-    idx
-}
-
-fn expand_physical_slots(locals: &[VerificationType]) -> Vec<&VerificationType> {
-    let mut slots = Vec::with_capacity(locals.len());
-    for vt in locals {
-        slots.push(vt);
-        if matches!(vt, VerificationType::Long | VerificationType::Double) {
-            slots.push(&VerificationType::Top);
+/// Give the current types of the locals to a label.
+fn record_branch(labels: &mut [LabelBinding], locals: &mut Locals, target: Label) {
+    let label = &mut labels[target.0];
+    match (label.position, label.locals) {
+        (None, previous) => {
+            label.locals = Some(locals.join(previous, label.first_free_local));
         }
-    }
-    slots
-}
-
-fn meet_verification_type(a: &VerificationType, b: &VerificationType) -> Option<VerificationType> {
-    if a == b {
-        return Some(a.clone());
-    }
-    match (a, b) {
-        (VerificationType::Null, VerificationType::Object(t))
-        | (VerificationType::Object(t), VerificationType::Null) => {
-            Some(VerificationType::Object(t.clone()))
-        }
-        (VerificationType::Object(a), VerificationType::Object(b)) => {
-            Some(VerificationType::Object(common_supertype(a, b)))
-        }
-        _ => None,
+        (Some(_), Some(head)) => locals.assert_loop(head),
+        (Some(_), None) => panic!("branch back to an unreachable position"),
     }
 }
 
-/// Least verifier supertype of two distinct class or array names: `Object` with
-/// as many dimensions as both share above reference components.
-fn common_supertype(a: &str, b: &str) -> String {
-    let is_reference = |descriptor: &str| descriptor.starts_with(['[', 'L']);
-    let mut dims = 0;
-    let (mut a, mut b) = (a, b);
-    while let (Some(a_component), Some(b_component)) = (a.strip_prefix('['), b.strip_prefix('['))
-        && is_reference(a_component)
-        && is_reference(b_component)
-    {
-        dims += 1;
-        (a, b) = (a_component, b_component);
-    }
-    if dims == 0 {
-        JAVA_LANG_OBJECT.to_owned()
-    } else {
-        format!("{}L{JAVA_LANG_OBJECT};", "[".repeat(dims))
-    }
-}
-
-/// Lattice meet of two verifier-local states aligned by physical JVM local slot.
-/// Category-2 `Long` and `Double` entries expand across two physical slots so a
-/// `[Top, Top]` versus `[Long]` join preserves higher-numbered local slots.
-fn meet_locals(a: &[VerificationType], b: &[VerificationType]) -> Vec<VerificationType> {
-    let phys_a = expand_physical_slots(a);
-    let phys_b = expand_physical_slots(b);
-    let shared = phys_a.len().min(phys_b.len());
-    let mut out = Vec::with_capacity(shared);
-    let mut i = 0;
-    while i < shared {
-        match (phys_a[i], phys_b[i]) {
-            (VerificationType::Long, VerificationType::Long) => {
-                out.push(VerificationType::Long);
-                i += 2;
-            }
-            (VerificationType::Double, VerificationType::Double) => {
-                out.push(VerificationType::Double);
-                i += 2;
-            }
-            (x, y) => {
-                out.push(meet_verification_type(x, y).unwrap_or(VerificationType::Top));
-                i += 1;
-            }
-        }
-    }
-    while matches!(out.last(), Some(VerificationType::Top)) {
-        out.pop();
-    }
-    out
-}
-
-fn verification_locals(locals: &[FrameLocal], classes: &ClassTable<'_>) -> Vec<VerificationType> {
+fn verification_locals(
+    locals: &LocalTypes,
+    pcs: &[u16],
+    classes: &ClassTable<'_>,
+) -> Vec<VerificationType> {
     locals
-        .iter()
-        .map(|local| match local {
-            FrameLocal::Top => VerificationType::Top,
-            FrameLocal::Integer => VerificationType::Integer,
-            FrameLocal::Float => VerificationType::Float,
-            FrameLocal::Long => VerificationType::Long,
-            FrameLocal::Double => VerificationType::Double,
-            FrameLocal::Class(class) => {
-                VerificationType::Object(class.internal_name(classes).to_owned())
-            }
-            FrameLocal::Array(array) => VerificationType::Object(array.internal_name(classes)),
-            FrameLocal::UninitializedThis => VerificationType::UninitializedThis,
+        .entries()
+        .map(|entry| {
+            entry.map_or(VerificationType::Top, |value| {
+                verification_type(value, pcs, classes)
+            })
         })
         .collect()
 }
 
-/// Convert a stack requested by a frame. `pcs` holds the final instruction
-/// offsets, which identify uninitialized objects.
+/// Convert a stack requested by a frame.
 fn verification_stack(
     stack: &OperandStack,
     pcs: &[u16],
@@ -1429,20 +1451,25 @@ fn verification_stack(
 ) -> Vec<VerificationType> {
     stack
         .iter()
-        .map(|value| match value {
-            StackValue::Primitive(StackTy::Int) => VerificationType::Integer,
-            StackValue::Primitive(StackTy::Float) => VerificationType::Float,
-            StackValue::Primitive(StackTy::Long) => VerificationType::Long,
-            StackValue::Primitive(StackTy::Double) => VerificationType::Double,
-            StackValue::Class(class) => {
-                VerificationType::Object(class.internal_name(classes).to_owned())
-            }
-            StackValue::Array(array) => VerificationType::Object(array.internal_name(classes)),
-            StackValue::Null => VerificationType::Null,
-            StackValue::Uninitialized { site, .. } => VerificationType::Uninitialized(pcs[site.0]),
-            StackValue::UninitializedThis => VerificationType::UninitializedThis,
-        })
+        .map(|&value| verification_type(value, pcs, classes))
         .collect()
+}
+
+/// `pcs` holds the final instruction offsets, which identify uninitialized objects.
+fn verification_type(value: StackValue, pcs: &[u16], classes: &ClassTable<'_>) -> VerificationType {
+    match value {
+        StackValue::Primitive(StackTy::Int) => VerificationType::Integer,
+        StackValue::Primitive(StackTy::Float) => VerificationType::Float,
+        StackValue::Primitive(StackTy::Long) => VerificationType::Long,
+        StackValue::Primitive(StackTy::Double) => VerificationType::Double,
+        StackValue::Class(class) => {
+            VerificationType::Object(class.internal_name(classes).to_owned())
+        }
+        StackValue::Array(array) => VerificationType::Object(array.internal_name(classes)),
+        StackValue::Null => VerificationType::Null,
+        StackValue::Uninitialized { site, .. } => VerificationType::Uninitialized(pcs[site.0]),
+        StackValue::UninitializedThis => VerificationType::UninitializedThis,
+    }
 }
 
 fn push_u16(code: &mut Vec<u8>, v: u16) {
@@ -1465,10 +1492,8 @@ mod tests {
     use crate::sema::subtyping::conditional_reference_type;
     use crate::test_library::standard;
 
-    const EMPTY_LOCALS: FrameLocalsId = FrameLocalsId::for_test(0);
-
     fn new_emitter() -> Emitter<'static> {
-        Emitter::new(Box::leak(Box::default()), ClassType::Object)
+        Emitter::new(Box::leak(Box::default()), ClassType::Object, None, &[]).0
     }
 
     #[test]
@@ -1487,7 +1512,7 @@ mod tests {
             ))
             .unwrap();
         let target = emitter.new_label();
-        emitter.place_label_with_frame(target, EMPTY_LOCALS);
+        emitter.place_label(target);
 
         assert_eq!(emitter.stack.words, 2);
         assert_eq!(emitter.max_stack, 3);
@@ -1508,7 +1533,7 @@ mod tests {
         emitter.emit(Instruction::Simple(ICONST_1)).unwrap();
         emitter.restore_stack(base);
         let target = emitter.new_label();
-        emitter.place_label_with_frame(target, EMPTY_LOCALS);
+        emitter.place_label(target);
 
         let stack = verification_stack(
             &emitter.frame_stacks[emitter.label_frames[0].stack.0 - 1],
@@ -1522,130 +1547,52 @@ mod tests {
     }
 
     #[test]
-    fn meet_locals_preserves_matching_slots_and_aligns_category_two_joins() {
-        let long_int = [VerificationType::Long, VerificationType::Integer];
-        let top_top_int = [
-            VerificationType::Top,
-            VerificationType::Top,
-            VerificationType::Integer,
-        ];
-        assert_eq!(meet_locals(&long_int, &top_top_int), top_top_int);
-        assert_eq!(meet_locals(&top_top_int, &long_int), top_top_int);
+    fn code_is_reachable_through_a_branch_or_the_instruction_before_it() {
+        let mut emitter = new_emitter();
+        let unused = emitter.new_label();
+        let end = emitter.new_label();
+        emitter.emit_goto(end).unwrap();
+        assert!(!emitter.is_reachable());
+        emitter.place_label(unused);
+        assert!(!emitter.is_reachable());
+        emitter.place_label(end);
+        assert!(emitter.is_reachable());
+        emitter.emit(Instruction::Simple(RETURN)).unwrap();
+        assert!(!emitter.is_reachable());
+    }
 
-        assert_eq!(
-            meet_locals(
-                &[VerificationType::Long, VerificationType::Integer],
-                &[VerificationType::Double, VerificationType::Integer],
-            ),
-            top_top_int
-        );
-        assert_eq!(
-            meet_locals(
-                &[VerificationType::Long, VerificationType::Integer],
-                &[VerificationType::Integer, VerificationType::Long],
-            ),
-            Vec::<VerificationType>::new()
-        );
-        assert_eq!(
-            meet_locals(
-                &[
-                    VerificationType::Object("A".into()),
-                    VerificationType::Integer
-                ],
-                &[
-                    VerificationType::Object("B".into()),
-                    VerificationType::Integer
-                ],
-            ),
-            vec![
-                VerificationType::Object(JAVA_LANG_OBJECT.into()),
-                VerificationType::Integer
-            ]
-        );
-        assert_eq!(
-            meet_locals(
-                &[VerificationType::Integer, VerificationType::Long],
-                &[VerificationType::Integer],
-            ),
-            vec![VerificationType::Integer]
-        );
-        assert_eq!(
-            meet_locals(
-                &[VerificationType::Integer, VerificationType::Long],
-                &[VerificationType::Integer, VerificationType::Float],
-            ),
-            vec![VerificationType::Integer]
-        );
-        assert_eq!(
-            meet_locals(
-                &[
-                    VerificationType::Long,
-                    VerificationType::Top,
-                    VerificationType::Integer,
-                ],
-                &[
-                    VerificationType::Integer,
-                    VerificationType::Long,
-                    VerificationType::Integer,
-                ],
-            ),
-            vec![
-                VerificationType::Top,
-                VerificationType::Top,
-                VerificationType::Top,
-                VerificationType::Integer,
-            ]
-        );
-        assert_eq!(
-            meet_locals(
-                &[
-                    VerificationType::Object("A".into()),
-                    VerificationType::Long,
-                    VerificationType::Double,
-                    VerificationType::Float,
-                    VerificationType::Integer,
-                ],
-                &[
-                    VerificationType::Object("A".into()),
-                    VerificationType::Long,
-                    VerificationType::Double,
-                    VerificationType::Float,
-                    VerificationType::Top,
-                ],
-            ),
-            vec![
-                VerificationType::Object("A".into()),
-                VerificationType::Long,
-                VerificationType::Double,
-                VerificationType::Float,
-            ]
-        );
+    #[test]
+    #[should_panic(expected = "instruction at an unreachable position")]
+    fn unreachable_code_is_not_emitted() {
+        let mut emitter = new_emitter();
+        emitter.emit(Instruction::Simple(RETURN)).unwrap();
+        let _ = emitter.emit(Instruction::Simple(RETURN));
     }
 
     #[test]
     fn unreferenced_label_at_same_pc_does_not_conflict_with_referenced_label() {
-        let sema_locals: [&[FrameLocal]; 2] = [&[], &[FrameLocal::Integer]];
-        let int_locals = FrameLocalsId::for_test(1);
         let mut emitter = new_emitter();
-        let referenced = emitter.new_label();
         let unreferenced = emitter.new_label();
-        emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
+        let slot = emitter.locals.take(1).unwrap();
         emitter
-            .emit_cond_branch(IFEQ, referenced, int_locals)
-            .unwrap();
+            .locals
+            .set(slot, StackValue::Primitive(StackTy::Int));
+        let referenced = emitter.new_label();
+        emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
+        emitter.emit_cond_branch(IFEQ, referenced).unwrap();
         // Place the unreferenced label with both fewer locals and a non-empty stack
         // at the same PC as the referenced label; label-bound filtering must drop it.
-        emitter.place_label_with_frame(referenced, int_locals);
+        emitter.place_label(referenced);
         let after_ref = emitter.stack_snapshot();
         emitter
             .stack
             .push(StackValue::Primitive(StackTy::Int))
             .unwrap();
-        emitter.place_label_with_frame(unreferenced, EMPTY_LOCALS);
+        emitter.place_label(unreferenced);
         emitter.restore_stack(after_ref);
         emitter.emit(Instruction::Simple(RETURN)).unwrap();
 
-        let assembled = emitter.finish(&sema_locals, EMPTY_LOCALS).unwrap();
+        let assembled = emitter.finish().unwrap();
         let stack_map = assembled.stack_map.expect("expected stack map");
         assert_eq!(stack_map.frames.len(), 1);
         assert_eq!(stack_map.frames[0].stack, StackId::EMPTY);
@@ -2119,36 +2066,38 @@ mod tests {
         let _ = emitter.emit(Instruction::Simple(POP2));
     }
 
+    /// Padding behind an instruction that does not complete.
+    fn emit_padding(emitter: &mut Emitter, len: usize) {
+        emitter.is_reachable = true;
+        emit_stack_neutral_bytes(emitter, len);
+    }
+
     #[test]
     fn set_pending_line_over_65535_clears_earlier_pending_line() {
         let mut emitter = new_emitter();
         emitter.set_pending_line(65_535);
         emitter.set_pending_line(65_536);
         emitter.emit(Instruction::Simple(RETURN)).unwrap();
-        let assembled = emitter.finish(&[&[]], EMPTY_LOCALS).unwrap();
+        let assembled = emitter.finish().unwrap();
         assert!(assembled.line_numbers.is_empty());
     }
 
     #[test]
     fn relax_branches_handles_exact_forward_and_backward_signed_boundaries() {
-        let sema_locals: [&[FrameLocal]; 1] = [&[]];
-
         // Forward conditional: +32_767 stays narrow (0 fallthrough frames); +32_768 widens (+32_770 GOTO_W, 1 fallthrough).
         for (pad_bytes, expect_widened) in [(32_764usize, false), (32_765usize, true)] {
             let mut emitter = new_emitter();
             let target = emitter.new_label();
             emitter.set_pending_line(10);
             emitter.emit(Instruction::Simple(ICONST_0)).unwrap(); // pc 0 (1B)
-            emitter
-                .emit_cond_branch(IFEQ, target, EMPTY_LOCALS)
-                .unwrap(); // pc 1 (3B narrow -> target at 1 + 3 + pad_bytes)
+            emitter.emit_cond_branch(IFEQ, target).unwrap(); // pc 1 (3B narrow -> target at 1 + 3 + pad_bytes)
             emitter.set_pending_line(15);
             emit_stack_neutral_bytes(&mut emitter, pad_bytes);
-            emitter.place_label_with_frame(target, EMPTY_LOCALS);
+            emitter.place_label(target);
             emitter.set_pending_line(20);
             emitter.emit(Instruction::Simple(RETURN)).unwrap();
 
-            let assembled = emitter.finish(&sema_locals, EMPTY_LOCALS).unwrap();
+            let assembled = emitter.finish().unwrap();
             let frames = assembled.stack_map.expect("expected stack map").frames;
             if expect_widened {
                 assert_eq!(assembled.code[1], IFNE);
@@ -2189,12 +2138,12 @@ mod tests {
             emitter.set_pending_line(10);
             emitter.emit_goto(target).unwrap();
             emitter.set_pending_line(15);
-            emit_stack_neutral_bytes(&mut emitter, pad_bytes);
-            emitter.place_label_with_frame(target, EMPTY_LOCALS);
+            emit_padding(&mut emitter, pad_bytes);
+            emitter.place_label(target);
             emitter.set_pending_line(20);
             emitter.emit(Instruction::Simple(RETURN)).unwrap();
 
-            let assembled = emitter.finish(&sema_locals, EMPTY_LOCALS).unwrap();
+            let assembled = emitter.finish().unwrap();
             let frames = assembled.stack_map.expect("expected stack map").frames;
             assert_eq!(frames.len(), 1);
             if expect_widened {
@@ -2225,16 +2174,14 @@ mod tests {
         for (pad_bytes, expect_widened) in [(32_767usize, false), (32_768usize, true)] {
             let mut emitter = new_emitter();
             let loop_head = emitter.new_label();
-            emitter.place_label_with_frame(loop_head, EMPTY_LOCALS);
+            emitter.place_label(loop_head);
             emit_stack_neutral_bytes(&mut emitter, pad_bytes);
             emitter.emit(Instruction::Simple(ICONST_0)).unwrap(); // 1B -> branch at pad_bytes + 1
             let branch_pc = pad_bytes + 1;
-            emitter
-                .emit_cond_branch(IFEQ, loop_head, EMPTY_LOCALS)
-                .unwrap();
+            emitter.emit_cond_branch(IFEQ, loop_head).unwrap();
             emitter.emit(Instruction::Simple(RETURN)).unwrap();
 
-            let assembled = emitter.finish(&sema_locals, EMPTY_LOCALS).unwrap();
+            let assembled = emitter.finish().unwrap();
             let frames = assembled.stack_map.expect("expected stack map").frames;
             if expect_widened {
                 assert_eq!(assembled.code[branch_pc], IFNE);
@@ -2276,11 +2223,11 @@ mod tests {
         for (pad_bytes, expect_widened) in [(32_768usize, false), (32_769usize, true)] {
             let mut emitter = new_emitter();
             let loop_head = emitter.new_label();
-            emitter.place_label_with_frame(loop_head, EMPTY_LOCALS);
+            emitter.place_label(loop_head);
             emit_stack_neutral_bytes(&mut emitter, pad_bytes);
             emitter.emit_goto(loop_head).unwrap();
 
-            let assembled = emitter.finish(&sema_locals, EMPTY_LOCALS).unwrap();
+            let assembled = emitter.finish().unwrap();
             let frames = assembled.stack_map.expect("expected stack map").frames;
             assert_eq!(frames.len(), 1);
             assert_eq!(frames[0].offset, 0);
@@ -2310,8 +2257,6 @@ mod tests {
 
     #[test]
     fn relax_branches_converges_on_cascading_forward_and_backward_branches() {
-        let sema_locals: [&[FrameLocal]; 1] = [&[]];
-
         // Cascading forward: A at pc 1 (+32_767 narrow), B at pc 5 (+32_768 narrow).
         // The first relaxation pass widens B (+5), shifting label_a to +32_772;
         // the next pass widens A (+5).
@@ -2319,16 +2264,16 @@ mod tests {
         let label_a = fwd.new_label();
         let label_b = fwd.new_label();
         fwd.emit(Instruction::Simple(ICONST_0)).unwrap(); // pc 0
-        fwd.emit_cond_branch(IFEQ, label_a, EMPTY_LOCALS).unwrap(); // pc 1
+        fwd.emit_cond_branch(IFEQ, label_a).unwrap(); // pc 1
         fwd.emit(Instruction::Simple(ICONST_0)).unwrap(); // pc 4
-        fwd.emit_cond_branch(IFEQ, label_b, EMPTY_LOCALS).unwrap(); // pc 5
+        fwd.emit_cond_branch(IFEQ, label_b).unwrap(); // pc 5
         emit_stack_neutral_bytes(&mut fwd, 32_760); // pc 8..32_768
-        fwd.place_label_with_frame(label_a, EMPTY_LOCALS); // narrow 32_768
+        fwd.place_label(label_a); // narrow 32_768
         emit_stack_neutral_bytes(&mut fwd, 5); // narrow 32_768..32_773
-        fwd.place_label_with_frame(label_b, EMPTY_LOCALS); // narrow 32_773
+        fwd.place_label(label_b); // narrow 32_773
         fwd.emit(Instruction::Simple(RETURN)).unwrap();
 
-        let assembled = fwd.finish(&sema_locals, EMPTY_LOCALS).unwrap();
+        let assembled = fwd.finish().unwrap();
         let code = &assembled.code;
         // A widened at pc 1 (IFNE +8; GOTO_W at pc 4 -> 32_778, offset +32_774).
         assert_eq!(code[1], IFNE);
@@ -2360,17 +2305,16 @@ mod tests {
         let mut bwd = new_emitter();
         let label_head = bwd.new_label();
         let label_far = bwd.new_label();
-        bwd.place_label_with_frame(label_head, EMPTY_LOCALS); // pc 0
+        bwd.place_label(label_head); // pc 0
         bwd.emit(Instruction::Simple(ICONST_0)).unwrap(); // pc 0
-        bwd.emit_cond_branch(IFEQ, label_far, EMPTY_LOCALS).unwrap(); // pc 1
+        bwd.emit_cond_branch(IFEQ, label_far).unwrap(); // pc 1
         emit_stack_neutral_bytes(&mut bwd, 32_763); // pc 4..32_767
         bwd.emit(Instruction::Simple(ICONST_0)).unwrap(); // pc 32_767
-        bwd.emit_cond_branch(IFEQ, label_head, EMPTY_LOCALS)
-            .unwrap(); // narrow pc 32_768 (delta_0 = -32_768)
-        bwd.place_label_with_frame(label_far, EMPTY_LOCALS); // narrow pc 32_771 (delta_0(A) = +32_770)
+        bwd.emit_cond_branch(IFEQ, label_head).unwrap(); // narrow pc 32_768 (delta_0 = -32_768)
+        bwd.place_label(label_far); // narrow pc 32_771 (delta_0(A) = +32_770)
         bwd.emit(Instruction::Simple(RETURN)).unwrap();
 
-        let assembled = bwd.finish(&sema_locals, EMPTY_LOCALS).unwrap();
+        let assembled = bwd.finish().unwrap();
         let code = &assembled.code;
         // A widened at pc 1 (+5), B widened at pc 32_773 (+5): label_far moves to 32_781.
         // A's GOTO_W at pc 4 has offset 32_781 - 4 = +32_777.
@@ -2399,57 +2343,52 @@ mod tests {
 
     #[test]
     fn localized_widening_emits_fallthrough_only_for_widened_branches_and_merges_collisions() {
-        // Symmetric meet test: colliding [Long, Integer] fallthrough with [Double, Integer]
-        // referenced label produces [Top, Top, Integer] (distinct from both inputs), while
-        // narrow sibling conditionals emit zero fallthrough frames and an unreferenced label
+        // A label joins [Double, Integer] from its branch with [Long, Integer] from the code
+        // before it to [Top, Top, Integer], and its frame replaces that of the widened branch
+        // at the same offset. Narrow sibling conditionals emit zero fallthrough frames and an unreferenced label
         // at the same PC or at end of code is dropped cleanly.
-        let sema_locals: [&[FrameLocal]; 3] = [
-            &[],
-            &[FrameLocal::Long, FrameLocal::Integer],
-            &[FrameLocal::Double, FrameLocal::Integer],
-        ];
-        let long_int = FrameLocalsId::for_test(1);
-        let double_int = FrameLocalsId::for_test(2);
-
         let mut emitter = new_emitter();
         let long_target = emitter.new_label();
-        let colliding_ref = emitter.new_label();
         let colliding_unref = emitter.new_label();
         let end_unref = emitter.new_label();
         let short_target = emitter.new_label();
+        let wide = emitter.locals.take(2).unwrap();
+        let int = emitter.locals.take(1).unwrap();
+        emitter
+            .locals
+            .set(wide, StackValue::Primitive(StackTy::Double));
+        emitter.locals.set(int, StackValue::Primitive(StackTy::Int));
+        let colliding_ref = emitter.new_label();
 
-        // Jump to colliding_ref so it is referenced.
+        // Jump to colliding_ref with [Double, Integer].
         emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
-        emitter
-            .emit_cond_branch(IFEQ, colliding_ref, EMPTY_LOCALS)
-            .unwrap();
+        emitter.emit_cond_branch(IFEQ, colliding_ref).unwrap();
         // Widened conditional branch with [Long, Integer] fallthrough.
-        emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
         emitter
-            .emit_cond_branch(IFEQ, long_target, long_int)
-            .unwrap();
-        // Immediately place colliding_ref ([Double, Integer]) AND colliding_unref (incompatible stack).
-        emitter.place_label_with_frame(colliding_ref, double_int);
+            .locals
+            .set(wide, StackValue::Primitive(StackTy::Long));
+        emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
+        emitter.emit_cond_branch(IFEQ, long_target).unwrap();
+        // Immediately place colliding_ref AND colliding_unref (incompatible stack).
+        emitter.place_label(colliding_ref);
         let snap = emitter.stack_snapshot();
         emitter
             .stack
             .push(StackValue::Primitive(StackTy::Float))
             .unwrap();
-        emitter.place_label_with_frame(colliding_unref, EMPTY_LOCALS);
+        emitter.place_label(colliding_unref);
         emitter.restore_stack(snap);
         emit_stack_neutral_bytes(&mut emitter, 32_770);
-        emitter.place_label_with_frame(long_target, EMPTY_LOCALS);
+        emitter.place_label(long_target);
         // Narrow sibling conditional after the long arm.
         emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
-        emitter
-            .emit_cond_branch(IFEQ, short_target, EMPTY_LOCALS)
-            .unwrap();
+        emitter.emit_cond_branch(IFEQ, short_target).unwrap();
         emit_stack_neutral_bytes(&mut emitter, 6);
-        emitter.place_label_with_frame(short_target, EMPTY_LOCALS);
+        emitter.place_label(short_target);
         emitter.emit(Instruction::Simple(RETURN)).unwrap();
-        emitter.place_label_with_frame(end_unref, EMPTY_LOCALS);
+        emitter.place_label(end_unref);
 
-        let assembled = emitter.finish(&sema_locals, EMPTY_LOCALS).unwrap();
+        let assembled = emitter.finish().unwrap();
         let smt = assembled.stack_map.expect("expected stack map");
         // Frames: colliding_ref/widened fallthrough (pc 13), long_target, short_target -> 3 frames total.
         // Zero fallthrough frame for the two narrow conditionals; end_unref dropped.
@@ -2468,20 +2407,18 @@ mod tests {
 
     #[test]
     fn relax_branches_enforces_exact_code_length_cliff_before_and_after_widening() {
-        let sema_locals: [&[FrameLocal]; 1] = [&[]];
-
         // Straight-line exact 65_535 succeeds; 65_536 fails with exact len.
         let mut ok_narrow = new_emitter();
         emit_stack_neutral_bytes(&mut ok_narrow, 65_534);
         ok_narrow.emit(Instruction::Simple(RETURN)).unwrap();
-        let assembled = ok_narrow.finish(&[&[]], EMPTY_LOCALS).unwrap();
+        let assembled = ok_narrow.finish().unwrap();
         assert_eq!(assembled.code.len(), 65_535);
 
         let mut over_narrow = new_emitter();
         emit_stack_neutral_bytes(&mut over_narrow, 65_535);
         over_narrow.emit(Instruction::Simple(RETURN)).unwrap();
         assert_eq!(
-            over_narrow.finish(&[&[]], EMPTY_LOCALS).err(),
+            over_narrow.finish().err(),
             Some(ClassfileError::CodeTooLarge { len: 65_536 })
         );
 
@@ -2490,7 +2427,7 @@ mod tests {
         emit_stack_neutral_bytes(&mut over_multi, 65_541);
         over_multi.emit(Instruction::Simple(RETURN)).unwrap();
         assert_eq!(
-            over_multi.finish(&[&[]], EMPTY_LOCALS).err(),
+            over_multi.finish().err(),
             Some(ClassfileError::CodeTooLarge { len: 65_542 })
         );
 
@@ -2498,13 +2435,11 @@ mod tests {
         let mut ok_widened = new_emitter();
         let target_ok = ok_widened.new_label();
         ok_widened.emit(Instruction::Simple(ICONST_0)).unwrap(); // 1B
-        ok_widened
-            .emit_cond_branch(IFEQ, target_ok, EMPTY_LOCALS)
-            .unwrap(); // 3B -> 8B (+5)
+        ok_widened.emit_cond_branch(IFEQ, target_ok).unwrap(); // 3B -> 8B (+5)
         emit_stack_neutral_bytes(&mut ok_widened, 65_525); // 1 + 3 + 65_525 + 1 = 65_530 narrow
-        ok_widened.place_label_with_frame(target_ok, EMPTY_LOCALS);
+        ok_widened.place_label(target_ok);
         ok_widened.emit(Instruction::Simple(RETURN)).unwrap();
-        let assembled = ok_widened.finish(&sema_locals, EMPTY_LOCALS).unwrap();
+        let assembled = ok_widened.finish().unwrap();
         assert_eq!(assembled.code.len(), 65_535);
         let ok_widened_pcs: Vec<u16> = assembled
             .stack_map
@@ -2519,14 +2454,12 @@ mod tests {
         let mut over_widened = new_emitter();
         let target_over = over_widened.new_label();
         over_widened.emit(Instruction::Simple(ICONST_0)).unwrap(); // 1B
-        over_widened
-            .emit_cond_branch(IFEQ, target_over, EMPTY_LOCALS)
-            .unwrap(); // 3B -> 8B (+5)
+        over_widened.emit_cond_branch(IFEQ, target_over).unwrap(); // 3B -> 8B (+5)
         emit_stack_neutral_bytes(&mut over_widened, 65_526); // 1 + 3 + 65_526 + 1 = 65_531 narrow
-        over_widened.place_label_with_frame(target_over, EMPTY_LOCALS);
+        over_widened.place_label(target_over);
         over_widened.emit(Instruction::Simple(RETURN)).unwrap();
         assert_eq!(
-            over_widened.finish(&sema_locals, EMPTY_LOCALS).err(),
+            over_widened.finish().err(),
             Some(ClassfileError::CodeTooLarge { len: 65_536 })
         );
     }
@@ -2534,34 +2467,30 @@ mod tests {
     #[test]
     #[should_panic(expected = "assembled method must contain at least one instruction")]
     fn empty_emitter_finish_panics() {
-        let _ = new_emitter().finish(&[&[]], EMPTY_LOCALS);
+        let _ = new_emitter().finish();
     }
 
     #[test]
     #[should_panic(expected = "conditional branch cannot be the final instruction")]
     fn trailing_conditional_branch_panics() {
-        let sema_locals: [&[FrameLocal]; 1] = [&[]];
         let mut emitter = new_emitter();
         let target = emitter.new_label();
-        emitter.place_label_with_frame(target, EMPTY_LOCALS);
+        emitter.place_label(target);
         emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
-        emitter
-            .emit_cond_branch(IFEQ, target, EMPTY_LOCALS)
-            .unwrap();
-        let _ = emitter.finish(&sema_locals, EMPTY_LOCALS);
+        emitter.emit_cond_branch(IFEQ, target).unwrap();
+        let _ = emitter.finish();
     }
 
     #[test]
     #[should_panic(expected = "branch target cannot land at end of code")]
     fn referenced_end_label_panics_before_code_too_large() {
-        let sema_locals: [&[FrameLocal]; 1] = [&[]];
         let mut emitter = new_emitter();
         let end = emitter.new_label();
         emitter.emit_goto(end).unwrap();
         // Oversized body (> 65_535 bytes) proves upfront invariant panic takes precedence over CodeTooLarge.
-        emit_stack_neutral_bytes(&mut emitter, 66_000);
-        emitter.place_label_with_frame(end, EMPTY_LOCALS);
-        let _ = emitter.finish(&sema_locals, EMPTY_LOCALS);
+        emit_padding(&mut emitter, 66_000);
+        emitter.place_label(end);
+        let _ = emitter.finish();
     }
 
     #[test]
@@ -2569,7 +2498,7 @@ mod tests {
     fn emit_cond_branch_rejects_goto() {
         let mut emitter = new_emitter();
         let target = emitter.new_label();
-        let _ = emitter.emit_cond_branch(GOTO, target, EMPTY_LOCALS);
+        let _ = emitter.emit_cond_branch(GOTO, target);
     }
 
     #[test]
@@ -2958,7 +2887,7 @@ mod tests {
             .unwrap();
         emitter.emit(Instruction::Simple(RETURN)).unwrap();
         assert_eq!(
-            emitter.finish(&[&[]], EMPTY_LOCALS).unwrap().code,
+            emitter.finish().unwrap().code,
             [0x01, 0x09, 0x04, 0xb9, 1, 2, 4, 0, 0xb1]
         );
     }
@@ -3018,7 +2947,7 @@ mod tests {
         }
         emitter.emit(Instruction::Simple(RETURN)).unwrap();
         assert_eq!(
-            emitter.finish(&[&[]], EMPTY_LOCALS).unwrap().code,
+            emitter.finish().unwrap().code,
             [
                 0x04, 0xbc, 11, 0x57, 0x04, 0xbd, 1, 2, 0x57, 0x04, 0xc5, 3, 4, 1, 0xc0, 5, 6,
                 0x57, 0xb1
@@ -3039,17 +2968,13 @@ mod tests {
         for _ in 0..50 {
             let label = shared.new_label();
             shared.emit(Instruction::Simple(ICONST_0)).unwrap();
-            shared.emit_cond_branch(IFEQ, label, EMPTY_LOCALS).unwrap();
+            shared.emit_cond_branch(IFEQ, label).unwrap();
             emit_stack_neutral_bytes(&mut shared, 3);
-            shared.place_label_with_frame(label, EMPTY_LOCALS);
+            shared.place_label(label);
         }
         shared.emit(Instruction::Simple(POP)).unwrap();
         shared.emit(Instruction::Simple(RETURN)).unwrap();
-        let map = shared
-            .finish(&[&[]], EMPTY_LOCALS)
-            .unwrap()
-            .stack_map
-            .unwrap();
+        let map = shared.finish().unwrap().stack_map.unwrap();
         assert_eq!(map.frames.len(), 50);
         assert_eq!(map.stack_table.len(), 2);
         assert!(map.stack_table[StackId::EMPTY.0].is_empty());
@@ -3061,20 +2986,16 @@ mod tests {
             for (label, value) in labels.into_iter().zip(stacks) {
                 emitter.stack.push(value).unwrap();
                 emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
-                emitter.emit_cond_branch(IFEQ, label, EMPTY_LOCALS).unwrap();
+                emitter.emit_cond_branch(IFEQ, label).unwrap();
                 emitter.emit(Instruction::Simple(POP)).unwrap();
             }
             for (label, value) in labels.into_iter().zip(stacks) {
                 emitter.stack.push(value).unwrap();
-                emitter.place_label_with_frame(label, EMPTY_LOCALS);
+                emitter.place_label(label);
                 emitter.stack.pop_raw(InstructionAnchor(0));
             }
             emitter.emit(Instruction::Simple(RETURN)).unwrap();
-            let map = emitter
-                .finish(&[&[]], EMPTY_LOCALS)
-                .unwrap()
-                .stack_map
-                .unwrap();
+            let map = emitter.finish().unwrap().stack_map.unwrap();
             let last = map.frames.last().unwrap().stack;
             (map.stack_table[last.0].clone(), map.stack_table.len())
         };
@@ -3123,7 +3044,7 @@ mod tests {
     }
 
     #[test]
-    fn verifier_merge_matches_assignability_and_conditional_types() {
+    fn assignability_matches_conditional_types() {
         let mut classes = ClassTable::default();
         let source = classes.declare("", "C", 0).unwrap();
         let universe = reference_universe(source);
@@ -3136,14 +3057,9 @@ mod tests {
         };
         for &a in &universe {
             for &b in &universe {
-                let merged = meet_verification_type(&verifier(a), &verifier(b));
-                assert_eq!(
-                    merged,
-                    conditional_reference_type(&classes, a, b)
-                        .unwrap()
-                        .map(verifier),
-                    "{a:?} with {b:?}"
-                );
+                let merged = conditional_reference_type(&classes, a, b)
+                    .unwrap()
+                    .map(verifier);
                 let (from, to) = (
                     StackValue::from_type(a).unwrap(),
                     StackValue::from_type(b).unwrap(),
@@ -3155,35 +3071,10 @@ mod tests {
                 );
             }
         }
-
-        for (a, b, expected) in [
-            ("[I", "[J", "java/lang/Object"),
-            ("[I", "[Ljava/lang/Object;", "java/lang/Object"),
-            ("[I", "java/lang/String", "java/lang/Object"),
-            ("[[I", "[[J", "[Ljava/lang/Object;"),
-            ("[[I", "[J", "java/lang/Object"),
-            ("[[I", "[Ljava/lang/String;", "[Ljava/lang/Object;"),
-            ("[[[I", "[[[J", "[[Ljava/lang/Object;"),
-            ("[[[I", "[[Ljava/lang/String;", "[[Ljava/lang/Object;"),
-            (
-                "[Ljava/lang/String;",
-                "[Ljava/lang/Object;",
-                "[Ljava/lang/Object;",
-            ),
-            (
-                "[[Ljava/lang/String;",
-                "[Ljava/lang/Object;",
-                "[Ljava/lang/Object;",
-            ),
-        ] {
-            assert_eq!(common_supertype(a, b), expected, "{a} with {b}");
-            assert_eq!(common_supertype(b, a), expected, "{b} with {a}");
-        }
     }
 
     #[test]
     fn switch_instructions_align_across_all_four_pc_residues() {
-        let sema_locals: [&[FrameLocal]; 1] = [&[]];
         // Prefixes of lengths 3, 0, 5, 2 before ICONST_0 (1B) place the switch at
         // PCs 4, 1, 6, 3 covering all four pc % 4 residues (0, 1, 2, 3).
         for (prefix_bytes, expected_res) in [(3usize, 0usize), (0, 1), (5, 2), (2, 3)] {
@@ -3207,16 +3098,16 @@ mod tests {
                         .emit_lookup_switch(def, vec![(-10, l0), (10, l1)])
                         .unwrap();
                 }
-                emitter.place_label_with_frame(l0, EMPTY_LOCALS);
+                emitter.place_label(l0);
                 emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
                 emitter.emit(Instruction::Simple(ISTORE_0)).unwrap();
-                emitter.place_label_with_frame(l1, EMPTY_LOCALS);
+                emitter.place_label(l1);
                 emitter.emit(Instruction::Simple(ICONST_1)).unwrap();
                 emitter.emit(Instruction::Simple(ISTORE_0)).unwrap();
-                emitter.place_label_with_frame(def, EMPTY_LOCALS);
+                emitter.place_label(def);
                 emitter.emit(Instruction::Simple(RETURN)).unwrap();
 
-                let assembled = emitter.finish(&sema_locals, EMPTY_LOCALS).unwrap();
+                let assembled = emitter.finish().unwrap();
                 let code = &assembled.code;
                 let expected_op = if is_table { TABLESWITCH } else { LOOKUPSWITCH };
                 assert_eq!(code[switch_pc], expected_op);
@@ -3252,8 +3143,6 @@ mod tests {
 
     #[test]
     fn relax_branches_converges_across_switch_padding_shrinkage_and_growth() {
-        let sema_locals: [&[FrameLocal]; 1] = [&[]];
-
         for is_table in [true, false] {
             // Padding shrinkage (3 -> 0): preceding GOTO (+2) and conditional (+5) widen
             // by +7 total, shifting the switch from narrow pc 12 (pad 3) to widened pc 19 (pad 0).
@@ -3263,8 +3152,9 @@ mod tests {
             let def = shrink.new_label();
             let case0 = shrink.new_label();
             shrink.emit_goto(far1).unwrap(); // narrow 0 (3B -> 5B)
+            shrink.is_reachable = true;
             shrink.emit(Instruction::Simple(ICONST_0)).unwrap(); // narrow 3
-            shrink.emit_cond_branch(IFEQ, far2, EMPTY_LOCALS).unwrap(); // narrow 4 (3B -> 8B)
+            shrink.emit_cond_branch(IFEQ, far2).unwrap(); // narrow 4 (3B -> 8B)
             emit_stack_neutral_bytes(&mut shrink, 4); // narrow 7..11
             shrink.emit(Instruction::Simple(ICONST_0)).unwrap(); // narrow 11
             // Switch at narrow pc 12 (12 % 4 == 0 -> pad 3), widened pc 19 (19 % 4 == 3 -> pad 0).
@@ -3273,16 +3163,16 @@ mod tests {
             } else {
                 shrink.emit_lookup_switch(def, vec![(0, case0)]).unwrap();
             }
-            emit_stack_neutral_bytes(&mut shrink, 32_760);
-            shrink.place_label_with_frame(case0, EMPTY_LOCALS);
+            emit_padding(&mut shrink, 32_760);
+            shrink.place_label(case0);
             shrink.emit(Instruction::Simple(ICONST_1)).unwrap();
             shrink.emit(Instruction::Simple(ISTORE_0)).unwrap();
-            shrink.place_label_with_frame(far1, EMPTY_LOCALS);
-            shrink.place_label_with_frame(far2, EMPTY_LOCALS);
-            shrink.place_label_with_frame(def, EMPTY_LOCALS);
+            shrink.place_label(far1);
+            shrink.place_label(far2);
+            shrink.place_label(def);
             shrink.emit(Instruction::Simple(RETURN)).unwrap();
 
-            let assembled = shrink.finish(&sema_locals, EMPTY_LOCALS).unwrap();
+            let assembled = shrink.finish().unwrap();
             let code = &assembled.code;
             let expected_op = if is_table { TABLESWITCH } else { LOOKUPSWITCH };
             assert_eq!(code[0], GOTO_W);
@@ -3308,9 +3198,9 @@ mod tests {
             let def = fwd_grow.new_label();
             let case0 = fwd_grow.new_label();
             fwd_grow.emit(Instruction::Simple(ICONST_0)).unwrap(); // narrow 0
-            fwd_grow.emit_cond_branch(IFEQ, far, EMPTY_LOCALS).unwrap(); // narrow 1 (3B -> 8B, +5)
+            fwd_grow.emit_cond_branch(IFEQ, far).unwrap(); // narrow 1 (3B -> 8B, +5)
             fwd_grow.emit_goto(outer_target).unwrap(); // narrow 4 (widens to pc 9 after far widens)
-            emit_stack_neutral_bytes(&mut fwd_grow, 3); // narrow 7..10
+            emit_padding(&mut fwd_grow, 3); // narrow 7..10
             fwd_grow.emit(Instruction::Simple(ICONST_0)).unwrap(); // narrow 10
             // Switch at narrow pc 11 (11 % 4 == 3 -> pad 0, len 17).
             // After far widens (+5): outer at 9, switch at 16 (pad 3 -> len 20, +3 growth!),
@@ -3320,17 +3210,17 @@ mod tests {
             } else {
                 fwd_grow.emit_lookup_switch(def, vec![(0, case0)]).unwrap();
             }
-            fwd_grow.place_label_with_frame(case0, EMPTY_LOCALS);
+            fwd_grow.place_label(case0);
             // narrow outer at 4 -> narrow switch ends at 11 + 17 = 28.
             // Want narrow outer_target at 4 + 32_767 = 32_771 -> pad 32_771 - 28 = 32_743 bytes.
             emit_stack_neutral_bytes(&mut fwd_grow, 32_743);
-            fwd_grow.place_label_with_frame(outer_target, EMPTY_LOCALS);
+            fwd_grow.place_label(outer_target);
             emit_stack_neutral_bytes(&mut fwd_grow, 10);
-            fwd_grow.place_label_with_frame(far, EMPTY_LOCALS);
-            fwd_grow.place_label_with_frame(def, EMPTY_LOCALS);
+            fwd_grow.place_label(far);
+            fwd_grow.place_label(def);
             fwd_grow.emit(Instruction::Simple(RETURN)).unwrap();
 
-            let assembled = fwd_grow.finish(&sema_locals, EMPTY_LOCALS).unwrap();
+            let assembled = fwd_grow.finish().unwrap();
             let code = &assembled.code;
             // far widened at pc 1 (+5), so outer sits at pc 9 and MUST have cascaded to GOTO_W.
             assert_eq!(code[1], IFNE);
@@ -3351,8 +3241,8 @@ mod tests {
             let def = bwd_grow.new_label();
             let case0 = bwd_grow.new_label();
             bwd_grow.emit(Instruction::Simple(ICONST_0)).unwrap(); // narrow 0
-            bwd_grow.emit_cond_branch(IFEQ, far, EMPTY_LOCALS).unwrap(); // narrow 1 (3B -> 8B, +5)
-            bwd_grow.place_label_with_frame(loop_head, EMPTY_LOCALS); // narrow 4 (widens to 9)
+            bwd_grow.emit_cond_branch(IFEQ, far).unwrap(); // narrow 1 (3B -> 8B, +5)
+            bwd_grow.place_label(loop_head); // narrow 4 (widens to 9)
             emit_stack_neutral_bytes(&mut bwd_grow, 6); // narrow 4..10
             bwd_grow.emit(Instruction::Simple(ICONST_0)).unwrap(); // narrow 10
             // Switch at narrow pc 11 (pad 0, len 17) -> widened pc 16 (pad 3, len 20, +3 growth!).
@@ -3361,17 +3251,17 @@ mod tests {
             } else {
                 bwd_grow.emit_lookup_switch(def, vec![(0, case0)]).unwrap();
             }
-            bwd_grow.place_label_with_frame(case0, EMPTY_LOCALS);
+            bwd_grow.place_label(case0);
             // Narrow loop_head at 4, switch ends at 28. Want narrow back GOTO at 4 + 32_768 = 32_772
             // -> pad 32_772 - 28 = 32_744 bytes. After far widens (+5), switch grows +3 so back GOTO
             // lands at 9 + 32_771 = 32_780 (offset -32_771 < -32_768), cascading to GOTO_W!
             emit_stack_neutral_bytes(&mut bwd_grow, 32_744);
             bwd_grow.emit_goto(loop_head).unwrap();
-            bwd_grow.place_label_with_frame(far, EMPTY_LOCALS);
-            bwd_grow.place_label_with_frame(def, EMPTY_LOCALS);
+            bwd_grow.place_label(far);
+            bwd_grow.place_label(def);
             bwd_grow.emit(Instruction::Simple(RETURN)).unwrap();
 
-            let assembled = bwd_grow.finish(&sema_locals, EMPTY_LOCALS).unwrap();
+            let assembled = bwd_grow.finish().unwrap();
             let code = &assembled.code;
             assert_eq!(code[1], IFNE);
             assert_eq!(code[16], expected_op);
@@ -3385,7 +3275,6 @@ mod tests {
 
     #[test]
     fn switch_payload_exceeding_u16_max_returns_code_too_large() {
-        let sema_locals: [&[FrameLocal]; 1] = [&[]];
         for is_table in [true, false] {
             let mut emitter = new_emitter();
             let def = emitter.new_label();
@@ -3397,35 +3286,18 @@ mod tests {
             } else {
                 emitter.emit_lookup_switch(def, vec![(0, case0)]).unwrap();
             }
-            emitter.place_label_with_frame(case0, EMPTY_LOCALS);
-            emitter.place_label_with_frame(def, EMPTY_LOCALS);
+            emitter.place_label(case0);
+            emitter.place_label(def);
             emitter.emit(Instruction::Simple(RETURN)).unwrap();
             assert!(matches!(
-                emitter.finish(&sema_locals, EMPTY_LOCALS),
+                emitter.finish(),
                 Err(ClassfileError::CodeTooLarge { len }) if len > 65_535
             ));
         }
     }
 
     #[test]
-    fn reference_lattice_meets_and_null_stack_assignability() {
-        let str_vt = VerificationType::Object("java/lang/String".into());
-        let arr_vt = VerificationType::Object("[Ljava/lang/String;".into());
-        let obj_vt = VerificationType::Object(JAVA_LANG_OBJECT.into());
-
-        for (left, right, expected) in [
-            (VerificationType::Null, str_vt.clone(), str_vt.clone()),
-            (str_vt.clone(), VerificationType::Null, str_vt.clone()),
-            (str_vt, arr_vt, obj_vt),
-            (
-                VerificationType::Null,
-                VerificationType::Null,
-                VerificationType::Null,
-            ),
-        ] {
-            assert_eq!(meet_verification_type(&left, &right), Some(expected));
-        }
-
+    fn null_is_assignable_to_each_reference_type() {
         let classes = ClassTable::default();
         let str_sv = StackValue::Class(ClassType::String);
         let obj_sv = StackValue::Class(ClassType::Object);
@@ -3460,32 +3332,28 @@ mod tests {
         widened: StackValue,
         stacks: [StackValue; 2],
     ) -> Vec<VerificationType> {
-        let mut emitter = Emitter::new(classes, ClassType::Object);
+        let mut emitter = Emitter::new(classes, ClassType::Object, None, &[]).0;
         let labels = stacks.map(|_| emitter.new_label());
         for (label, value) in labels.into_iter().zip(stacks) {
             emitter.stack.push(value).unwrap();
             emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
-            emitter.emit_cond_branch(IFEQ, label, EMPTY_LOCALS).unwrap();
+            emitter.emit_cond_branch(IFEQ, label).unwrap();
             emitter.emit(Instruction::Simple(POP)).unwrap();
         }
         let far = emitter.new_label();
         emitter.stack.push(widened).unwrap();
         emitter.emit(Instruction::Simple(ICONST_0)).unwrap();
-        emitter.emit_cond_branch(IFEQ, far, EMPTY_LOCALS).unwrap();
+        emitter.emit_cond_branch(IFEQ, far).unwrap();
         for (label, value) in labels.into_iter().zip(stacks) {
             emitter.stack.pop_raw(InstructionAnchor(0));
             emitter.stack.push(value).unwrap();
-            emitter.place_label_with_frame(label, EMPTY_LOCALS);
+            emitter.place_label(label);
         }
         emit_stack_neutral_bytes(&mut emitter, 32_770);
-        emitter.place_label_with_frame(far, EMPTY_LOCALS);
+        emitter.place_label(far);
         emitter.emit(Instruction::Simple(POP)).unwrap();
         emitter.emit(Instruction::Simple(RETURN)).unwrap();
-        let map = emitter
-            .finish(&[&[]], EMPTY_LOCALS)
-            .unwrap()
-            .stack_map
-            .unwrap();
+        let map = emitter.finish().unwrap().stack_map.unwrap();
         assert_eq!(map.frames.len(), 2);
         map.stack_table[map.frames[0].stack.0].clone()
     }

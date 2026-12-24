@@ -11,27 +11,26 @@ use crate::ast::{
     ExprId, ExprKind, ForInit, LocalDecl, MethodBody, MethodDecl, Name, Param, PrimitiveType, Stmt,
     StmtKind, SwitchGroup, SwitchLabel, Type, VarInit,
 };
-use crate::diagnostic::{Diagnostic, SemaResult, TOO_MANY_LOCALS};
+use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::java_string::JavaString;
 use crate::span::Span;
 
-use super::constants::{BooleanFlow, CompileConstant, PrimitiveConstant};
+use super::constants::{CompileConstant, PrimitiveConstant};
 use super::library_member::library_field;
 use super::member::FoundField;
 use super::static_import::ImportedField;
 use super::subtyping::uses_library;
 use super::{
     ArrayInitFacts, CallReceiver, ClassContext, ConstructorCall, ConstructorId, ConstructorInfo,
-    ExprFacts, FieldAccess, FieldId, Finality, FrameLocal, FrameLocalsId, LibraryFieldId, LocalId,
-    LocalInfo, LoopFrames, MemberOrder, MethodHeader, MethodInfo, ResolvedCall, ResolvedInvocation,
-    ResolvedVar, StmtFrames, SwitchDispatch, SwitchPlan, SwitchPlanId, ValueConversion,
-    fits_integral_target, java_string_hash, resolve_declared_type,
+    ExprFacts, FieldAccess, FieldId, Finality, LibraryFieldId, LocalId, LocalInfo, MemberOrder,
+    MethodHeader, MethodInfo, ResolvedCall, ResolvedInvocation, ResolvedVar, SwitchDispatch,
+    SwitchPlan, ValueConversion, fits_integral_target, java_string_hash, resolve_declared_type,
 };
 
 /// Dense active-scope index for DA/DU tracking. Indices `0..blank_final_count`
-/// hold the blank `final` fields that the analyzed body can assign (zero physical
-/// JVM local slots); indices `blank_final_count..` hold active physical locals.
+/// hold the blank `final` fields that the analyzed body can assign; indices
+/// `blank_final_count..` hold active locals.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 struct ActiveIndex(usize);
 
@@ -86,68 +85,35 @@ impl LocalBitSet {
         Self { words }
     }
 
-    fn insert(&mut self, index: ActiveIndex) -> bool {
+    fn insert(&mut self, index: ActiveIndex) {
         let word = index.0 / 64;
         let mask = 1u64 << (index.0 % 64);
         if word >= self.words.len() {
             self.words.resize(word + 1, 0);
         }
-        let bits = &mut self.words[word];
-        let was_set = (*bits & mask) != 0;
-        *bits |= mask;
-        !was_set
+        self.words[word] |= mask;
     }
 
-    fn remove(&mut self, index: ActiveIndex) -> bool {
-        let word = index.0 / 64;
-        let Some(bits) = self.words.get_mut(word) else {
-            return false;
-        };
-        let mask = 1u64 << (index.0 % 64);
-        let was_set = (*bits & mask) != 0;
-        *bits &= !mask;
-        if was_set {
+    fn remove(&mut self, index: ActiveIndex) {
+        if let Some(bits) = self.words.get_mut(index.0 / 64) {
+            *bits &= !(1u64 << (index.0 % 64));
             self.trim_trailing_zeros();
         }
-        was_set
     }
 
-    fn truncate_above(&mut self, len: usize) -> bool {
+    fn truncate_above(&mut self, len: usize) {
         let word_idx = len / 64;
-        if word_idx >= self.words.len() {
-            return false;
-        }
-        let bit_idx = len % 64;
-        let changed = if bit_idx == 0 {
-            let any = self.words[word_idx..].iter().any(|&w| w != 0);
-            self.words.truncate(word_idx);
-            any
-        } else {
-            let keep_mask = (1u64 << bit_idx) - 1;
-            let cleared_in_boundary = self.words[word_idx] & !keep_mask;
-            let cleared_after = self.words[word_idx + 1..].iter().any(|&w| w != 0);
-            self.words[word_idx] &= keep_mask;
+        if let Some(boundary) = self.words.get_mut(word_idx) {
+            *boundary &= (1u64 << (len % 64)) - 1;
             self.words.truncate(word_idx + 1);
-            cleared_in_boundary != 0 || cleared_after
-        };
-        self.trim_trailing_zeros();
-        changed
+            self.trim_trailing_zeros();
+        }
     }
 
     fn contains(&self, index: ActiveIndex) -> bool {
         let word = index.0 / 64;
         let mask = 1u64 << (index.0 % 64);
         self.words.get(word).is_some_and(|bits| (*bits & mask) != 0)
-    }
-
-    fn is_subset_of(&self, other: &Self) -> bool {
-        if self.words.len() > other.words.len() {
-            return false;
-        }
-        self.words
-            .iter()
-            .zip(&other.words)
-            .all(|(&a, &b)| (a & !b) == 0)
     }
 
     fn intersect_with(&mut self, other: &Self) {
@@ -164,35 +130,17 @@ impl LocalBitSet {
             self.words.pop();
         }
     }
-
-    fn iter(&self) -> impl Iterator<Item = ActiveIndex> + '_ {
-        self.words.iter().enumerate().flat_map(|(word_idx, &word)| {
-            let mut bits = word;
-            std::iter::from_fn(move || {
-                if bits == 0 {
-                    return None;
-                }
-                let tz = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                Some(ActiveIndex(word_idx * 64 + tz))
-            })
-        })
-    }
 }
 
 /// JLS 16 definite-assignment and definite-unassignment state paired with its
-/// loop-back-edge DU dependency depth (`dep_from`) and optional cached
-/// verifier-local snapshot. Whenever `frame_locals` is `Some(id)`,
-/// `frame_locals[id]` equals `build_frame_locals_for(&da)`. `dep_from` is
-/// `usize::MAX` when DU is independent of enclosing loop back-edges, or the
-/// 1-based depth `k` of the outermost active loop whose back-edge DU closes
-/// over this state.
+/// loop-back-edge DU dependency depth (`dep_from`), which is `usize::MAX` when DU is
+/// independent of enclosing loop back-edges, or the 1-based depth `k` of the outermost
+/// active loop whose back-edge DU closes over this state.
 #[derive(Clone, Debug)]
 struct DaDuState {
     da: LocalBitSet,
     du: LocalBitSet,
     dep_from: usize,
-    frame_locals: Option<FrameLocalsId>,
 }
 
 impl DaDuState {
@@ -201,16 +149,12 @@ impl DaDuState {
             da: LocalBitSet::default(),
             du: LocalBitSet::default(),
             dep_from: usize::MAX,
-            frame_locals: None,
         }
     }
 
     fn truncate_above(&mut self, active_base: usize) {
-        let da_changed = self.da.truncate_above(active_base);
+        self.da.truncate_above(active_base);
         self.du.truncate_above(active_base);
-        if da_changed {
-            self.frame_locals = None;
-        }
     }
 }
 
@@ -219,49 +163,24 @@ struct BoolFlowState {
     when_false: DaDuState,
 }
 
-fn intersect(mut a: DaDuState, b: &DaDuState, incoming_hint: Option<&DaDuState>) -> DaDuState {
+fn intersect(mut a: DaDuState, b: &DaDuState) -> DaDuState {
+    a.da.intersect_with(&b.da);
     a.du.intersect_with(&b.du);
-    let dep_from = a.dep_from.min(b.dep_from);
-    let a_sub_b = a.da.is_subset_of(&b.da);
-    let b_sub_a = b.da.is_subset_of(&a.da);
-    let (da, mut frame_locals) = match (a_sub_b, b_sub_a) {
-        (true, true) => (a.da, a.frame_locals.or(b.frame_locals)),
-        (true, false) => (a.da, a.frame_locals),
-        (false, true) => (b.da.clone(), b.frame_locals),
-        (false, false) => {
-            a.da.intersect_with(&b.da);
-            (a.da, None)
-        }
-    };
-    if frame_locals.is_none()
-        && let Some(hint) = incoming_hint
-        && da == hint.da
-    {
-        frame_locals = hint.frame_locals;
-    }
-    DaDuState {
-        da,
-        du: a.du,
-        dep_from,
-        frame_locals,
-    }
+    a.dep_from = a.dep_from.min(b.dep_from);
+    a
 }
 
 fn merge_opt(acc: &mut Option<DaDuState>, incoming: DaDuState) {
     match acc.take() {
         None => *acc = Some(incoming),
-        Some(prev) => *acc = Some(intersect(prev, &incoming, None)),
+        Some(prev) => *acc = Some(intersect(prev, &incoming)),
     }
 }
 
-fn merge_with_opt(
-    base: DaDuState,
-    opt: Option<DaDuState>,
-    incoming_hint: Option<&DaDuState>,
-) -> DaDuState {
+fn merge_with_opt(base: DaDuState, opt: Option<DaDuState>) -> DaDuState {
     match opt {
         None => base,
-        Some(other) => intersect(base, &other, incoming_hint),
+        Some(other) => intersect(base, &other),
     }
 }
 
@@ -272,7 +191,7 @@ fn merge_outer_transfer(
 ) {
     if let Some((_, existing)) = transfers.iter_mut().find(|(idx, _)| *idx == target_idx) {
         let prev = std::mem::replace(existing, DaDuState::entry());
-        *existing = intersect(prev, &state, None);
+        *existing = intersect(prev, &state);
     } else {
         transfers.push((target_idx, state));
     }
@@ -286,7 +205,6 @@ struct LoopState<'m> {
     /// Single `dep_from` value shared by every non-vacuous state inside this loop.
     entry_dep: usize,
     continue_state: Option<DaDuState>,
-    has_bytecode_continue: bool,
     /// First recorded assignment span per active outer blank-`final` variable (`< continue_active_base`).
     blank_final_assigns: BTreeMap<ActiveIndex, Span>,
     /// Transfers (`break L` targeting `Labeled`, `continue L` targeting outer `Loop`) with
@@ -304,14 +222,8 @@ impl LoopState<'_> {
 }
 
 struct LoopClose {
-    stmt_span: Span,
-    entry_state: DaDuState,
     cond_when_false: DaDuState,
     du_back_edge: LocalBitSet,
-    head_needed: bool,
-    cont_frame: Option<FrameLocalsId>,
-    exit_needed: bool,
-    exit_bytecode_reachable: bool,
     has_for_scope: bool,
 }
 
@@ -326,7 +238,6 @@ struct ControlTarget<'m> {
     /// Active vars before this statement (`For` captures this before `enter_scope()`).
     break_active_base: usize,
     break_state: Option<DaDuState>,
-    has_bytecode_break: bool,
 }
 
 pub(super) fn analyze_clinit(
@@ -337,10 +248,9 @@ pub(super) fn analyze_clinit(
     field_init_conversions: &mut [Option<ValueConversion>],
 ) -> SemaResult<MethodInfo> {
     let mut analyzer = MethodAnalyzer::new_initializer(class, true, expr_facts);
-    let entry_frame_locals = analyzer.materialize_frame_locals();
     analyzer.validate_initializers(decl, exprs, field_init_conversions)?;
     analyzer.require_blank_fields_assigned(None)?;
-    Ok(analyzer.finish(entry_frame_locals))
+    Ok(analyzer.finish())
 }
 
 /// The analyzed instance initializers of a class.
@@ -350,8 +260,6 @@ pub(super) struct InstanceInit {
     assigned: LocalBitSet,
     /// The blank `final` instance fields that are definitely unassigned afterwards.
     unassigned: LocalBitSet,
-    /// Whether the emitted code can complete.
-    completes: bool,
 }
 
 impl InstanceInit {
@@ -361,7 +269,7 @@ impl InstanceInit {
 }
 
 /// Analyze the instance field initializers and initializer blocks in textual
-/// order. On entry their only local is the initialized `this`.
+/// order. `this` is initialized before them.
 pub(super) fn analyze_instance_init(
     decl: &Class,
     class: &ClassContext<'_>,
@@ -370,13 +278,11 @@ pub(super) fn analyze_instance_init(
     field_init_conversions: &mut [Option<ValueConversion>],
 ) -> SemaResult<InstanceInit> {
     let mut analyzer = MethodAnalyzer::new_initializer(class, false, expr_facts);
-    let entry_frame_locals = analyzer.materialize_frame_locals();
     analyzer.validate_initializers(decl, exprs, field_init_conversions)?;
     Ok(InstanceInit {
         assigned: analyzer.flow.da.clone(),
         unassigned: analyzer.flow.du.clone(),
-        completes: analyzer.bytecode_reachable,
-        body: analyzer.finish(entry_frame_locals),
+        body: analyzer.finish(),
     })
 }
 
@@ -416,7 +322,6 @@ pub(super) fn analyze_constructor(
     analyzer.track_blank_finals(false);
     analyzer.early_construction = true;
     analyzer.declare_params(params, &header.params)?;
-    let entry = analyzer.materialize_frame_locals();
 
     let call_index = stmts
         .iter()
@@ -480,7 +385,7 @@ pub(super) fn analyze_constructor(
         }
     }
     Ok(AnalyzedConstructor {
-        body: analyzer.finish(entry),
+        body: analyzer.finish(),
         call,
         alternate,
     })
@@ -541,7 +446,6 @@ pub(super) fn analyze_method(
     let mut analyzer =
         MethodAnalyzer::new_method(class, header.return_type, !header.is_static, expr_facts);
     analyzer.declare_params(&method.params, &header.params)?;
-    let entry_frame_locals = analyzer.materialize_frame_locals();
     let mut jls_reachable = true;
     match &method.body {
         MethodBody::Block { stmts, .. } => {
@@ -549,25 +453,24 @@ pub(super) fn analyze_method(
                 jls_reachable = analyzer.validate_stmt(stmt, exprs, jls_reachable)?;
             }
         }
-        MethodBody::Abstract => return Ok(analyzer.finish(entry_frame_locals)),
+        MethodBody::Abstract => return Ok(analyzer.finish()),
         MethodBody::Native => unreachable!("native method reached analyzer"),
     }
     if !header.return_type.is_void() && jls_reachable {
         return Err(Diagnostic::semantic(method.span, "missing return statement").into());
     }
-    Ok(analyzer.finish(entry_frame_locals))
+    Ok(analyzer.finish())
 }
 
 struct Scope {
     symbols: FxHashMap<String, ResolvedLocal>,
-    allocator_base: u16,
     active_base: usize,
 }
 
 struct MethodAnalyzer<'a, 'c, 'm> {
     class: &'c ClassContext<'c>,
     mode: AnalyzerMode,
-    /// Whether the body runs on an object, which takes local slot 0.
+    /// Whether the body runs on an object.
     has_this: bool,
     /// Whether the analyzed code runs before the constructor call returns, when
     /// `this` is uninitialized.
@@ -578,8 +481,7 @@ struct MethodAnalyzer<'a, 'c, 'm> {
     locals: Vec<LocalInfo>,
     resolutions: FxHashMap<Span, ResolvedVar>,
     return_conversions: FxHashMap<Span, ValueConversion>,
-    stmt_frames: FxHashMap<Span, StmtFrames>,
-    switch_plans: Vec<SwitchPlan>,
+    switch_plans: FxHashMap<Span, SwitchPlan>,
     scopes: Vec<Scope>,
     active_vars: Vec<ActiveVar>,
     blank_final_count: usize,
@@ -588,44 +490,7 @@ struct MethodAnalyzer<'a, 'c, 'm> {
     control_stack: Vec<ControlTarget<'m>>,
     active_loops: Vec<usize>,
     flow: DaDuState,
-    /// Tracks whether bytecode lowering emits instructions here in lockstep with
-    /// codegen: drives lazy `FrameLocalsId`/`LoopFrames`/`SwitchPlan` creation,
-    /// `has_bytecode_break`/`has_bytecode_continue`, and dead-tail or trailing-`RETURN`
-    /// suppression. Never bypasses JLS 14.22 or JLS 16 checks.
-    bytecode_reachable: bool,
-    /// Arena of immutable verifier-local snapshots materialized lazily at method
-    /// entry and reachable control-flow boundaries.
-    frame_locals: Vec<Vec<FrameLocal>>,
     expr_facts: &'a mut ExprFacts,
-    next_slot: u16,
-    max_locals: u16,
-}
-
-fn frame_local(ty: Type) -> FrameLocal {
-    match ty {
-        Type::Void | Type::Null => panic!("invalid verifier local type: {ty:?}"),
-        Type::Primitive(PrimitiveType::Long) => FrameLocal::Long,
-        Type::Primitive(PrimitiveType::Float) => FrameLocal::Float,
-        Type::Primitive(PrimitiveType::Double) => FrameLocal::Double,
-        Type::Primitive(_) => FrameLocal::Integer,
-        Type::Class(class) => FrameLocal::Class(class.erased()),
-        Type::Array(array) => FrameLocal::Array(array.erased()),
-    }
-}
-
-fn frame_locals_slot_span(locals: &[FrameLocal]) -> usize {
-    locals
-        .iter()
-        .map(|local| match local {
-            FrameLocal::Long | FrameLocal::Double => 2,
-            FrameLocal::Top
-            | FrameLocal::Integer
-            | FrameLocal::Float
-            | FrameLocal::Class(_)
-            | FrameLocal::Array(_)
-            | FrameLocal::UninitializedThis => 1,
-        })
-        .sum()
 }
 
 impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
@@ -635,7 +500,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         has_this: bool,
         expr_facts: &'a mut ExprFacts,
     ) -> Self {
-        let first_slot = u16::from(has_this);
         Self {
             class,
             mode: AnalyzerMode::Method { return_type },
@@ -645,11 +509,9 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             locals: Vec::new(),
             resolutions: FxHashMap::default(),
             return_conversions: FxHashMap::default(),
-            stmt_frames: FxHashMap::default(),
-            switch_plans: Vec::new(),
+            switch_plans: FxHashMap::default(),
             scopes: vec![Scope {
                 symbols: FxHashMap::default(),
-                allocator_base: 0,
                 active_base: 0,
             }],
             active_vars: Vec::new(),
@@ -658,31 +520,22 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             control_stack: Vec::new(),
             active_loops: Vec::new(),
             flow: DaDuState::entry(),
-            bytecode_reachable: true,
-            frame_locals: Vec::with_capacity(1),
             expr_facts,
-            next_slot: first_slot,
-            max_locals: first_slot,
         }
     }
 
-    fn finish(self, entry_frame_locals: FrameLocalsId) -> MethodInfo {
+    fn finish(self) -> MethodInfo {
         debug_assert!(self.control_stack.is_empty());
         debug_assert!(self.active_loops.is_empty());
         MethodInfo {
             locals: self.locals,
             resolutions: self.resolutions,
             return_conversions: self.return_conversions,
-            stmt_frames: self.stmt_frames,
             switch_plans: self.switch_plans,
-            frame_locals: self.frame_locals,
-            entry_frame_locals,
-            max_locals: self.max_locals,
         }
     }
 
-    /// Declare the parameters, which take the first free slots and are assigned
-    /// on entry.
+    /// Declare the parameters, which are assigned on entry.
     fn declare_params(&mut self, params: &[Param], types: &[Type]) -> SemaResult<()> {
         for (param, &ty) in params.iter().zip(types) {
             let finality = if param.is_final {
@@ -760,14 +613,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         self.mode = AnalyzerMode::Initializer {
                             current_order: field.member_order,
                         };
-                        let previously_reachable = self.bytecode_reachable;
-                        if is_static && field.constant_value.is_some() {
-                            // The class file initializes the field without code.
-                            self.bytecode_reachable = false;
-                        }
                         let conversion =
                             self.validate_var_init(init, field.ty, decl.span, exprs)?;
-                        self.bytecode_reachable = previously_reachable;
                         field_init_conversions[field.id.index()] = Some(conversion);
                     }
                 }
@@ -927,13 +774,11 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 self.flow.du.remove(index);
             }
         }
-        self.bytecode_reachable = instance_init.completes;
     }
 
     /// From here on, `this` is initialized.
     fn finish_early_construction(&mut self) {
         self.early_construction = false;
-        self.flow.frame_locals = None;
     }
 
     fn vacuous(&self) -> DaDuState {
@@ -942,14 +787,12 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             da: all.clone(),
             du: all,
             dep_from: usize::MAX,
-            frame_locals: None,
         }
     }
 
     fn enter_scope(&mut self) {
         self.scopes.push(Scope {
             symbols: FxHashMap::default(),
-            allocator_base: self.next_slot,
             active_base: self.active_vars.len(),
         });
     }
@@ -960,7 +803,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         debug_assert!(scope.active_base >= self.blank_final_count);
         self.active_vars.truncate(scope.active_base);
         self.flow.truncate_above(scope.active_base);
-        self.next_slot = scope.allocator_base;
     }
 
     fn declare(&mut self, name: &Name, ty: Type, finality: Finality) -> SemaResult<ResolvedLocal> {
@@ -975,10 +817,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             )
             .into());
         }
-        let next = self
-            .next_slot
-            .checked_add(ty.width())
-            .ok_or_else(|| Diagnostic::codegen(name.span, TOO_MANY_LOCALS))?;
         let id = LocalId(self.locals.len());
         let active = ActiveIndex(self.active_vars.len());
         debug_assert!(
@@ -990,7 +828,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             name: name.text.clone(),
             declaration: name.span,
             ty,
-            slot: self.next_slot,
             finality,
             constant: None,
             init_conversion: None,
@@ -1003,8 +840,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             .insert(name.text.clone(), resolved);
         self.record_var_resolution(name.span, ResolvedVar::Local(id));
         self.flow.du.insert(active);
-        self.next_slot = next;
-        self.max_locals = self.max_locals.max(next);
         Ok(resolved)
     }
 
@@ -1225,151 +1060,12 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         }
     }
 
-    fn record_stmt_frames(&mut self, span: Span, frames: StmtFrames) {
-        let previous = self.stmt_frames.insert(span, frames);
-        assert!(
-            previous.is_none(),
-            "duplicate statement frame entry at {span:?}"
-        );
-    }
-
     fn local_type(&self, id: LocalId) -> Type {
         self.locals[id.0].ty
     }
 
-    /// Build verifier locals from definite assignment and physical slot positions,
-    /// ignoring `BlankField` bits. Unassigned interior slots become `Top`;
-    /// trailing `Top` entries are omitted. A category-2 local advances two slots
-    /// but contributes one verifier entry. `this` takes slot 0.
-    fn build_frame_locals_for(&self, da: &LocalBitSet) -> Vec<FrameLocal> {
-        let last_assigned_slot = da
-            .iter()
-            .filter_map(|active| match self.active_vars[active.0] {
-                ActiveVar::BlankField(_) => None,
-                ActiveVar::Local(id) => {
-                    let local = &self.locals[id.0];
-                    Some(usize::from(local.slot) + usize::from(local.ty.width()))
-                }
-            })
-            .max()
-            .unwrap_or(0)
-            .max(usize::from(self.has_this));
-        let mut starts: Vec<Option<FrameLocal>> = vec![None; last_assigned_slot];
-        if self.has_this {
-            starts[0] = Some(if self.early_construction {
-                FrameLocal::UninitializedThis
-            } else {
-                frame_local(self.this_type())
-            });
-        }
-        for active in da.iter() {
-            let ActiveVar::Local(id) = self.active_vars[active.0] else {
-                continue;
-            };
-            let local = &self.locals[id.0];
-            let previous = starts[usize::from(local.slot)].replace(frame_local(local.ty));
-            assert!(
-                previous.is_none(),
-                "assigned locals overlap at slot {}",
-                local.slot
-            );
-        }
-
-        let mut locals = Vec::new();
-        let mut slot = 0usize;
-        while slot < starts.len() {
-            match starts[slot].take() {
-                Some(frame @ (FrameLocal::Long | FrameLocal::Double)) => {
-                    locals.push(frame);
-                    slot += 2;
-                }
-                Some(frame) => {
-                    locals.push(frame);
-                    slot += 1;
-                }
-                None => {
-                    locals.push(FrameLocal::Top);
-                    slot += 1;
-                }
-            }
-        }
-        while locals.last() == Some(&FrameLocal::Top) {
-            locals.pop();
-        }
-        locals
-    }
-
-    fn materialize_frame_locals(&mut self) -> FrameLocalsId {
-        if let Some(id) = self.flow.frame_locals {
-            return id;
-        }
-        let mut flow = std::mem::replace(&mut self.flow, DaDuState::entry());
-        let id = self.materialize_state(&mut flow);
-        self.flow = flow;
-        id
-    }
-
-    fn materialize_state(&mut self, state: &mut DaDuState) -> FrameLocalsId {
-        if let Some(id) = state.frame_locals {
-            return id;
-        }
-        let built = self.build_frame_locals_for(&state.da);
-        let id = FrameLocalsId::new(self.frame_locals.len());
-        self.frame_locals.push(built);
-        state.frame_locals = Some(id);
-        id
-    }
-
-    fn record_bool_frames(
-        &mut self,
-        expr: ExprId,
-        flow: BooleanFlow,
-        bool_state: &mut BoolFlowState,
-    ) {
-        debug_assert!(self.bytecode_reachable);
-        debug_assert!(flow.code_free().is_none());
-        let after_id = self.materialize_frame_locals();
-        match flow {
-            BooleanFlow::Always(true) => {
-                debug_assert_eq!(bool_state.when_true.da, self.flow.da);
-                bool_state.when_true.frame_locals = Some(after_id);
-                self.expr_facts.record_same_frame(expr, after_id);
-            }
-            BooleanFlow::Always(false) => {
-                debug_assert_eq!(bool_state.when_false.da, self.flow.da);
-                bool_state.when_false.frame_locals = Some(after_id);
-                self.expr_facts.record_same_frame(expr, after_id);
-            }
-            BooleanFlow::Dynamic => {
-                let wt_id = if bool_state.when_true.da == self.flow.da {
-                    bool_state.when_true.frame_locals = Some(after_id);
-                    after_id
-                } else {
-                    self.materialize_state(&mut bool_state.when_true)
-                };
-                let wf_id = if bool_state.when_false.da == self.flow.da {
-                    bool_state.when_false.frame_locals = Some(after_id);
-                    after_id
-                } else {
-                    self.materialize_state(&mut bool_state.when_false)
-                };
-                if wt_id == after_id && wf_id == after_id {
-                    self.expr_facts.record_same_frame(expr, after_id);
-                } else {
-                    self.expr_facts
-                        .record_split_frame(expr, wt_id, wf_id, after_id);
-                }
-            }
-            BooleanFlow::CodeFree(_) => {
-                unreachable!("code-free boolean passed to record_bool_frames")
-            }
-        }
-    }
-
     fn mark_local_assigned(&mut self, local: ResolvedLocal) {
-        if self.flow.da.insert(local.active) {
-            self.flow.frame_locals = None;
-        }
+        self.flow.da.insert(local.active);
         self.flow.du.remove(local.active);
     }
 
@@ -1655,7 +1351,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         immediate_label: Option<&'m str>,
         break_active_base: usize,
         continue_active_base: usize,
-    ) -> DaDuState {
+    ) {
         let loop_idx = self.control_stack.len();
         let d = self.active_loops.len() + 1;
         let entry_dep = self.flow.dep_from.min(d);
@@ -1666,32 +1362,21 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 continue_active_base,
                 entry_dep,
                 continue_state: None,
-                has_bytecode_continue: false,
                 blank_final_assigns: BTreeMap::new(),
                 outer_transfers: Vec::new(),
             })),
             break_active_base,
             break_state: None,
-            has_bytecode_break: false,
         });
         self.active_loops.push(loop_idx);
-        self.flow.clone()
     }
 
-    fn take_top_loop_continue(&mut self) -> (Option<DaDuState>, bool) {
+    fn take_top_loop_continue(&mut self) -> Option<DaDuState> {
         let &loop_idx = self.active_loops.last().expect("no active loop");
         let ControlTargetKind::Loop(loop_state) = &mut self.control_stack[loop_idx].kind else {
             unreachable!()
         };
-        (
-            loop_state.continue_state.take(),
-            loop_state.has_bytecode_continue,
-        )
-    }
-
-    fn top_loop_has_bytecode_break(&self) -> bool {
-        let &loop_idx = self.active_loops.last().expect("no active loop");
-        self.control_stack[loop_idx].has_bytecode_break
+        loop_state.continue_state.take()
     }
 
     fn record_control_transfer(
@@ -1700,17 +1385,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         target_active_base: usize,
         is_continue: bool,
     ) {
-        if self.bytecode_reachable {
-            if is_continue {
-                let ControlTargetKind::Loop(target_loop) = &mut self.control_stack[target_idx].kind
-                else {
-                    unreachable!()
-                };
-                target_loop.has_bytecode_continue = true;
-            } else {
-                self.control_stack[target_idx].has_bytecode_break = true;
-            }
-        }
         let mut state = self.flow.clone();
         state.truncate_above(target_active_base);
         if let Some(&inner_loop_idx) = self.active_loops.last()
@@ -1731,7 +1405,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             merge_opt(&mut self.control_stack[target_idx].break_state, state);
         }
         self.flow = self.vacuous();
-        self.bytecode_reachable = false;
     }
 
     fn finalize_loop(&mut self, mut close: LoopClose) -> SemaResult<bool> {
@@ -1765,9 +1438,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             }
         }
 
-        let head = close
-            .head_needed
-            .then(|| self.materialize_state(&mut close.entry_state));
         if close.has_for_scope {
             self.exit_scope();
             close
@@ -1776,7 +1446,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         }
 
         let has_jls_break = target.break_state.is_some();
-        let mut exit_state = merge_with_opt(close.cond_when_false, target.break_state, None);
+        let mut exit_state = merge_with_opt(close.cond_when_false, target.break_state);
         if exit_state.dep_from <= d {
             exit_state.du.intersect_with(&close.du_back_edge);
         }
@@ -1784,19 +1454,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             exit_state.dep_from = usize::MAX;
         }
         self.flow = exit_state;
-        self.bytecode_reachable = close.exit_bytecode_reachable;
-        let exit = close.exit_needed.then(|| self.materialize_frame_locals());
-        if head.is_some() || close.cont_frame.is_some() || exit.is_some() {
-            self.record_stmt_frames(
-                close.stmt_span,
-                StmtFrames::Loop(LoopFrames {
-                    head,
-                    cont: close.cont_frame,
-                    exit,
-                }),
-            );
-        }
-
         for (target_idx, mut state) in loop_state.outer_transfers {
             if state.dep_from <= d {
                 state.du.intersect_with(&close.du_back_edge);
@@ -1935,7 +1592,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 }
                 self.require_blank_fields_assigned(Some(stmt.span))?;
                 self.flow = self.vacuous();
-                self.bytecode_reachable = false;
                 Ok(false)
             }
             StmtKind::If {
@@ -1943,38 +1599,22 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 then_branch,
                 else_branch,
             } => {
-                let incoming_reachable = self.bytecode_reachable;
-                let (cond_ty, cond_bool) = self.validate_expr(*cond, stmt.span, exprs, true)?;
+                let (cond_ty, cond_bool) = self.validate_expr(*cond, stmt.span, exprs)?;
                 self.require_boolean(cond_ty, stmt.span, "if condition")?;
-                let post_cond = self.flow.clone();
                 let cond_bool = cond_bool.expect("boolean condition must yield BoolFlowState");
-                let cond_flow = self.expr_facts.boolean_flow(*cond);
 
                 self.flow = cond_bool.when_true;
-                self.bytecode_reachable = incoming_reachable && cond_flow.when_true();
                 let then_completes = self.validate_stmt(then_branch, exprs, true)?;
-                let then_end_reachable = self.bytecode_reachable;
                 let then_after = std::mem::replace(&mut self.flow, cond_bool.when_false);
 
-                self.bytecode_reachable = incoming_reachable && cond_flow.when_false();
                 let else_completes = if let Some(else_branch) = else_branch {
                     self.validate_stmt(else_branch, exprs, true)?
                 } else {
                     true
                 };
-                let else_end_reachable = self.bytecode_reachable;
                 let else_after = std::mem::replace(&mut self.flow, DaDuState::entry());
 
-                let exit_bytecode_reachable = then_end_reachable || else_end_reachable;
-                self.bytecode_reachable = exit_bytecode_reachable;
-                self.flow = intersect(then_after, &else_after, Some(&post_cond));
-                if incoming_reachable
-                    && cond_flow == BooleanFlow::Dynamic
-                    && exit_bytecode_reachable
-                {
-                    let exit_id = self.materialize_frame_locals();
-                    self.record_stmt_frames(stmt.span, StmtFrames::Exit(exit_id));
-                }
+                self.flow = intersect(then_after, &else_after);
                 Ok(then_completes || else_completes)
             }
             StmtKind::Labeled { label, body } => {
@@ -1986,8 +1626,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         format!("duplicate label `{}`", label.text),
                     ).into());
                 }
-                let incoming_reachable = self.bytecode_reachable;
-                let pre_label = self.flow.clone();
                 let active_base = self.active_vars.len();
                 self.control_stack.push(ControlTarget {
                     kind: ControlTargetKind::Labeled {
@@ -1995,21 +1633,14 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     },
                     break_active_base: active_base,
                     break_state: None,
-                    has_bytecode_break: false,
                 });
                 let child_label = body.kind.is_loop().then_some(label.text.as_str());
                 let body_completes =
                     self.validate_stmt_with_label(body, exprs, true, child_label)?;
-                let body_end_reachable = self.bytecode_reachable;
                 let target = self.control_stack.pop().expect("control_stack underflow");
                 let has_jls_break = target.break_state.is_some();
                 let body_after = std::mem::replace(&mut self.flow, DaDuState::entry());
-                self.flow = merge_with_opt(body_after, target.break_state, Some(&pre_label));
-                self.bytecode_reachable = body_end_reachable || target.has_bytecode_break;
-                if incoming_reachable && target.has_bytecode_break {
-                    let exit_id = self.materialize_frame_locals();
-                    self.record_stmt_frames(stmt.span, StmtFrames::Exit(exit_id));
-                }
+                self.flow = merge_with_opt(body_after, target.break_state);
                 Ok(body_completes || has_jls_break)
             }
             StmtKind::Break { label } => {
@@ -2101,51 +1732,31 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 Ok(false)
             }
             StmtKind::While { cond, body, .. } => {
-                let incoming_reachable = self.bytecode_reachable;
                 let active_base = self.active_vars.len();
-                let entry_state = self.push_loop(immediate_label, active_base, active_base);
+                self.push_loop(immediate_label, active_base, active_base);
 
-                let (cond_ty, cond_bool) = self.validate_expr(*cond, stmt.span, exprs, true)?;
+                let (cond_ty, cond_bool) = self.validate_expr(*cond, stmt.span, exprs)?;
                 self.require_boolean(cond_ty, stmt.span, "while condition")?;
                 let cond_bool = cond_bool.expect("boolean condition must yield BoolFlowState");
-                let cond_flow = self.expr_facts.boolean_flow(*cond);
                 let const_bool = self.const_bool_value(*cond);
 
                 self.flow = cond_bool.when_true;
-                self.bytecode_reachable = incoming_reachable && cond_flow.when_true();
                 let _ = self.validate_stmt(body, exprs, const_bool != Some(false))?;
-                let body_end_reachable = self.bytecode_reachable;
                 let after_body = std::mem::replace(&mut self.flow, DaDuState::entry());
 
-                let (cont_state, has_bytecode_continue) = self.take_top_loop_continue();
-                let mut back_state = merge_with_opt(after_body, cont_state, None);
+                let cont_state = self.take_top_loop_continue();
+                let mut back_state = merge_with_opt(after_body, cont_state);
                 back_state.truncate_above(active_base);
                 let du_back_edge = back_state.du;
 
-                let has_bytecode_break = self.top_loop_has_bytecode_break();
-                let exit_bytecode_reachable =
-                    incoming_reachable && (cond_flow.when_false() || has_bytecode_break);
-                let head_needed = incoming_reachable
-                    && cond_flow.when_true()
-                    && (body_end_reachable || has_bytecode_continue);
-                let exit_needed = exit_bytecode_reachable
-                    && (cond_flow == BooleanFlow::Dynamic || has_bytecode_break);
-
                 let has_jls_break = self.finalize_loop(LoopClose {
-                    stmt_span: stmt.span,
-                    entry_state,
                     cond_when_false: cond_bool.when_false,
                     du_back_edge,
-                    head_needed,
-                    cont_frame: None,
-                    exit_needed,
-                    exit_bytecode_reachable,
                     has_for_scope: false,
                 })?;
                 Ok(const_bool != Some(true) || has_jls_break)
             }
             StmtKind::For(for_stmt) => {
-                let incoming_reachable = self.bytecode_reachable;
                 let break_active_base = self.active_vars.len();
                 self.enter_scope();
                 match &for_stmt.init {
@@ -2158,119 +1769,64 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     }
                 }
                 let continue_active_base = self.active_vars.len();
-                let entry_state =
-                    self.push_loop(immediate_label, break_active_base, continue_active_base);
+                self.push_loop(immediate_label, break_active_base, continue_active_base);
 
-                let (cond_when_true, cond_when_false, cond_flow, const_bool) = if let Some(cond) =
+                let (cond_when_true, cond_when_false, const_bool) = if let Some(cond) =
                     &for_stmt.cond
                 {
-                    let (cond_ty, cond_bool) =
-                        self.validate_expr(cond.expr, cond.span, exprs, true)?;
+                    let (cond_ty, cond_bool) = self.validate_expr(cond.expr, cond.span, exprs)?;
                     self.require_boolean(cond_ty, cond.span, "for condition")?;
                     let cond_bool = cond_bool.expect("boolean condition must yield BoolFlowState");
-                    let cond_flow = self.expr_facts.boolean_flow(cond.expr);
                     let const_bool = self.const_bool_value(cond.expr);
-                    (
-                        cond_bool.when_true,
-                        cond_bool.when_false,
-                        cond_flow,
-                        const_bool,
-                    )
+                    (cond_bool.when_true, cond_bool.when_false, const_bool)
                 } else {
-                    (
-                        self.flow.clone(),
-                        self.vacuous(),
-                        BooleanFlow::CodeFree(true),
-                        Some(true),
-                    )
+                    (self.flow.clone(), self.vacuous(), Some(true))
                 };
 
                 self.flow = cond_when_true;
-                self.bytecode_reachable = incoming_reachable && cond_flow.when_true();
                 let _ = self.validate_stmt(&for_stmt.body, exprs, const_bool != Some(false))?;
-                let body_end_reachable = self.bytecode_reachable;
                 let after_body = std::mem::replace(&mut self.flow, DaDuState::entry());
 
-                let (cont_state, has_bytecode_continue) = self.take_top_loop_continue();
-                let mut after_body_and_cont = merge_with_opt(after_body, cont_state, None);
+                let cont_state = self.take_top_loop_continue();
+                let mut after_body_and_cont = merge_with_opt(after_body, cont_state);
                 after_body_and_cont.truncate_above(continue_active_base);
-                let cont_frame =
-                    (incoming_reachable && !for_stmt.update.is_empty() && has_bytecode_continue)
-                        .then(|| self.materialize_state(&mut after_body_and_cont));
 
                 self.flow = after_body_and_cont;
-                self.bytecode_reachable =
-                    incoming_reachable && (body_end_reachable || has_bytecode_continue);
                 for item in &for_stmt.update {
                     self.validate_stmt_expr(item.expr, item.span, exprs)?;
                 }
                 self.flow.truncate_above(continue_active_base);
                 let du_back_edge = self.flow.du.clone();
 
-                let has_bytecode_break = self.top_loop_has_bytecode_break();
-                let exit_bytecode_reachable =
-                    incoming_reachable && (cond_flow.when_false() || has_bytecode_break);
-                let head_needed = incoming_reachable
-                    && cond_flow.when_true()
-                    && (body_end_reachable || has_bytecode_continue);
-                let exit_needed = exit_bytecode_reachable
-                    && (cond_flow == BooleanFlow::Dynamic || has_bytecode_break);
-
                 let has_jls_break = self.finalize_loop(LoopClose {
-                    stmt_span: stmt.span,
-                    entry_state,
                     cond_when_false,
                     du_back_edge,
-                    head_needed,
-                    cont_frame,
-                    exit_needed,
-                    exit_bytecode_reachable,
                     has_for_scope: true,
                 })?;
                 Ok(const_bool != Some(true) || has_jls_break)
             }
             StmtKind::Do { body, cond, .. } => {
-                let incoming_reachable = self.bytecode_reachable;
                 let active_base = self.active_vars.len();
-                let entry_state = self.push_loop(immediate_label, active_base, active_base);
+                self.push_loop(immediate_label, active_base, active_base);
 
                 let body_completes = self.validate_stmt(body, exprs, true)?;
-                let body_end_reachable = self.bytecode_reachable;
                 let after_body = std::mem::replace(&mut self.flow, DaDuState::entry());
 
-                let (cont_state, has_bytecode_continue) = self.take_top_loop_continue();
+                let cont_state = self.take_top_loop_continue();
                 let has_jls_continue = cont_state.is_some();
-                let mut before_cond = merge_with_opt(after_body, cont_state, None);
+                let mut before_cond = merge_with_opt(after_body, cont_state);
                 before_cond.truncate_above(active_base);
-                let cont_frame = (incoming_reachable && has_bytecode_continue)
-                    .then(|| self.materialize_state(&mut before_cond));
 
-                let cond_reachable =
-                    incoming_reachable && (body_end_reachable || has_bytecode_continue);
                 self.flow = before_cond;
-                self.bytecode_reachable = cond_reachable;
-                let (cond_ty, cond_bool) = self.validate_expr(*cond, stmt.span, exprs, true)?;
+                let (cond_ty, cond_bool) = self.validate_expr(*cond, stmt.span, exprs)?;
                 self.require_boolean(cond_ty, stmt.span, "do-while condition")?;
                 let cond_bool = cond_bool.expect("boolean condition must yield BoolFlowState");
-                let cond_flow = self.expr_facts.boolean_flow(*cond);
                 let const_bool = self.const_bool_value(*cond);
                 let du_back_edge = cond_bool.when_true.du;
 
-                let has_bytecode_break = self.top_loop_has_bytecode_break();
-                let exit_bytecode_reachable =
-                    (cond_reachable && cond_flow.when_false()) || has_bytecode_break;
-                let head_needed = cond_reachable && cond_flow.when_true();
-                let exit_needed = has_bytecode_break;
-
                 let has_jls_break = self.finalize_loop(LoopClose {
-                    stmt_span: stmt.span,
-                    entry_state,
                     cond_when_false: cond_bool.when_false,
                     du_back_edge,
-                    head_needed,
-                    cont_frame,
-                    exit_needed,
-                    exit_bytecode_reachable,
                     has_for_scope: false,
                 })?;
                 Ok(
@@ -2285,7 +1841,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     String,
                 }
 
-                let incoming_reachable = self.bytecode_reachable;
                 let selector_ty = self.validate_expr_value(*selector, stmt.span, exprs)?;
                 let selector_kind = if selector_ty.is_string() {
                     SwitchSelector::String
@@ -2350,17 +1905,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     .into());
                 };
 
-                let has_string_cases = matches!(selector_kind, SwitchSelector::String)
-                    && groups.iter().any(|group| {
-                        group
-                            .labels
-                            .iter()
-                            .any(|label| matches!(label, SwitchLabel::Case { .. }))
-                    });
-                let needs_entry_frame =
-                    matches!(selector_kind, SwitchSelector::Integral(_)) || has_string_cases;
-                let entry_frame = (incoming_reachable && needs_entry_frame)
-                    .then(|| self.materialize_frame_locals());
                 let after_selector = self.flow.clone();
                 let before_switch_active_base = self.active_vars.len();
 
@@ -2369,7 +1913,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     kind: ControlTargetKind::Switch,
                     break_active_base: before_switch_active_base,
                     break_state: None,
-                    has_bytecode_break: false,
                 });
 
                 let mut seen_int_cases: BTreeMap<i32, usize> = BTreeMap::new();
@@ -2381,14 +1924,12 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 let mut direct_entry = after_selector.clone();
                 let mut direct_entry_du_end = before_switch_active_base;
                 let mut last_group_completes = true;
-                let mut last_group_bytecode_reachable = incoming_reachable;
 
                 for (group_idx, group) in groups.iter().enumerate() {
                     for label in &group.labels {
                         match label {
                             SwitchLabel::Case { expr, span } => {
                                 self.flow = after_selector.clone();
-                                self.bytecode_reachable = false;
                                 let case_ty = self.validate_expr_value(*expr, *span, exprs)?;
                                 match selector_kind {
                                     SwitchSelector::Integral(selector_prim) => {
@@ -2481,8 +2022,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         direct_entry.du.insert(ActiveIndex(i));
                     }
                     direct_entry_du_end = self.active_vars.len();
-                    self.flow = intersect(fallthrough, &direct_entry, Some(&after_selector));
-                    self.bytecode_reachable = incoming_reachable;
+                    self.flow = intersect(fallthrough, &direct_entry);
 
                     let mut group_jls_reachable = true;
                     for inner in &group.stmts {
@@ -2491,7 +2031,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     }
                     fallthrough = self.flow.clone();
                     last_group_completes = group_jls_reachable;
-                    last_group_bytecode_reachable = self.bytecode_reachable;
                 }
 
                 let target = self.control_stack.pop().expect("control_stack underflow");
@@ -2500,69 +2039,34 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
 
                 let mut exit = self.flow.clone();
                 if default_group.is_none() {
-                    exit = intersect(exit, &after_selector, Some(&after_selector));
+                    exit = intersect(exit, &after_selector);
                 }
                 if let Some(b_state) = target.break_state {
-                    exit = intersect(exit, &b_state, Some(&after_selector));
-                }
-                if exit.frame_locals.is_none() && exit.da == after_selector.da {
-                    exit.frame_locals = after_selector.frame_locals;
+                    exit = intersect(exit, &b_state);
                 }
                 self.flow = exit;
 
-                let exit_bytecode_reachable = incoming_reachable
-                    && (default_group.is_none()
-                        || last_group_bytecode_reachable
-                        || target.has_bytecode_break);
-                self.bytecode_reachable = exit_bytecode_reachable;
-
-                if incoming_reachable {
-                    let dispatch = match selector_kind {
-                        SwitchSelector::Integral(_) => SwitchDispatch::Integral {
-                            cases: seen_int_cases.into_iter().collect(),
-                            entry_frame: entry_frame
-                                .expect("reachable integral switch has entry_frame"),
-                        },
-                        SwitchSelector::String if seen_string_buckets.is_empty() => {
-                            SwitchDispatch::StringEmpty
-                        }
-                        SwitchSelector::String => {
-                            let entry_frame = entry_frame
-                                .expect("reachable non-empty String switch has entry_frame");
-                            let slot_span =
-                                frame_locals_slot_span(&self.frame_locals[entry_frame.index()]);
-                            let tmp_slot = u16::try_from(slot_span)
-                                .expect("frame locals slot span exceeds u16");
-                            let end_slot = tmp_slot.checked_add(1).ok_or_else(|| {
-                                Diagnostic::codegen(stmt.span, "method local slots exceed 65535")
-                            })?;
-                            self.max_locals = self.max_locals.max(end_slot);
-                            let mut dispatch_locals =
-                                self.frame_locals[entry_frame.index()].clone();
-                            dispatch_locals.push(FrameLocal::Class(ClassType::String));
-                            let dispatch_frame = FrameLocalsId::new(self.frame_locals.len());
-                            self.frame_locals.push(dispatch_locals);
-                            SwitchDispatch::String {
-                                buckets: seen_string_buckets.into_iter().collect(),
-                                entry_frame,
-                                tmp_slot,
-                                dispatch_frame,
-                            }
-                        }
-                    };
-                    let exit_target_needed = target.has_bytecode_break
-                        || (!matches!(dispatch, SwitchDispatch::StringEmpty)
-                            && (default_group.is_none()
-                                || groups.last().is_some_and(|g| g.stmts.is_empty())));
-                    let exit_frame = exit_target_needed.then(|| self.materialize_frame_locals());
-                    let plan_id = SwitchPlanId::new(self.switch_plans.len());
-                    self.switch_plans.push(SwitchPlan {
-                        dispatch,
-                        default_group,
-                        exit_frame,
-                    });
-                    self.record_stmt_frames(stmt.span, StmtFrames::Switch(plan_id));
-                }
+                let dispatch = match selector_kind {
+                    SwitchSelector::Integral(_) => SwitchDispatch::Integral {
+                        cases: seen_int_cases.into_iter().collect(),
+                    },
+                    SwitchSelector::String if seen_string_buckets.is_empty() => {
+                        SwitchDispatch::StringEmpty
+                    }
+                    SwitchSelector::String => SwitchDispatch::String {
+                        buckets: seen_string_buckets.into_iter().collect(),
+                    },
+                };
+                let plan = SwitchPlan {
+                    dispatch,
+                    default_group,
+                };
+                let previous = self.switch_plans.insert(stmt.span, plan);
+                assert!(
+                    previous.is_none(),
+                    "duplicate switch plan at {:?}",
+                    stmt.span
+                );
 
                 Ok(default_group.is_none() || last_group_completes || has_jls_break)
             }
@@ -2581,7 +2085,7 @@ mod tests {
     };
     use crate::sema::member::Members;
     use crate::sema::scope::{Scope, UnitScope};
-    use crate::sema::{ClassContext, ClassMembers, ExprFacts, Finality, FrameLocal};
+    use crate::sema::{ClassContext, ClassMembers, ExprFacts, Finality};
     use crate::span::Span;
 
     fn string_array() -> Type {
@@ -2617,32 +2121,29 @@ mod tests {
     }
 
     #[test]
-    fn local_bitset_tracks_multi_word_trimming_truncation_and_subsets() {
+    fn local_bitset_tracks_multi_word_trimming_and_truncation() {
         let mut set = LocalBitSet::default();
         assert!(!set.contains(ActiveIndex(0)));
-        assert!(!set.remove(ActiveIndex(500)));
+        set.remove(ActiveIndex(500));
+        assert_eq!(set, LocalBitSet::default());
 
         let ordered = [0usize, 63, 64, 65, 127, 128, 500];
         for &id in ordered.iter().rev() {
-            assert!(set.insert(ActiveIndex(id)));
-            assert!(!set.insert(ActiveIndex(id)));
+            set.insert(ActiveIndex(id));
             assert!(set.contains(ActiveIndex(id)));
         }
         assert!(!set.contains(ActiveIndex(1)));
         assert!(!set.contains(ActiveIndex(62)));
         assert!(!set.contains(ActiveIndex(499)));
         assert!(!set.contains(ActiveIndex(501)));
-        let collected: Vec<usize> = set.iter().map(|id| id.0).collect();
-        assert_eq!(collected, ordered);
 
         let mut high = bitset(&[0, 500]);
         assert_eq!(high.words.len(), 8);
-        assert!(!high.remove(ActiveIndex(501)));
-        assert!(high.remove(ActiveIndex(500)));
-        assert!(!high.remove(ActiveIndex(500)));
+        high.remove(ActiveIndex(501));
+        assert_eq!(high, bitset(&[0, 500]));
+        high.remove(ActiveIndex(500));
         assert_eq!(high.words.len(), 1);
         assert_eq!(high, bitset(&[0]));
-        assert!(!high.remove(ActiveIndex(500)));
 
         let mut trimmed = bitset(&[0, 500]);
         trimmed.intersect_with(&bitset(&[0, 499]));
@@ -2650,13 +2151,13 @@ mod tests {
         assert_eq!(trimmed, bitset(&[0]));
 
         let mut keep_high = bitset(&[0, 500, 501]);
-        assert!(keep_high.remove(ActiveIndex(500)));
+        keep_high.remove(ActiveIndex(500));
         assert!(!keep_high.contains(ActiveIndex(500)));
         assert!(keep_high.contains(ActiveIndex(501)));
         assert_eq!(keep_high.words.len(), 8);
 
         let mut single_high = bitset(&[64]);
-        assert!(single_high.remove(ActiveIndex(64)));
+        single_high.remove(ActiveIndex(64));
         assert!(single_high.words.is_empty());
         assert_eq!(single_high, LocalBitSet::default());
 
@@ -2665,37 +2166,16 @@ mod tests {
         assert_eq!(LocalBitSet::full(64).words, vec![u64::MAX]);
         assert_eq!(LocalBitSet::full(65).words, vec![u64::MAX, 1]);
         let mut trunc = LocalBitSet::full(65);
-        assert!(!trunc.truncate_above(65));
-        assert!(trunc.truncate_above(64));
-        assert_eq!(trunc.words, vec![u64::MAX]);
-        assert!(!trunc.truncate_above(64));
-        assert!(trunc.truncate_above(63));
-        assert_eq!(trunc.words, vec![(1u64 << 63) - 1]);
-        assert!(trunc.truncate_above(1));
-        assert_eq!(trunc, bitset(&[0]));
-        assert!(!trunc.truncate_above(1));
-        assert!(trunc.truncate_above(0));
-        assert!(trunc.words.is_empty());
+        trunc.truncate_above(65);
+        assert_eq!(trunc, LocalBitSet::full(65));
+        for len in [64, 63, 1, 0] {
+            trunc.truncate_above(len);
+            assert_eq!(trunc, LocalBitSet::full(len));
+        }
 
         let mut upper = bitset(&[0, 64]);
-        assert!(upper.truncate_above(1));
+        upper.truncate_above(1);
         assert_eq!(upper, bitset(&[0]));
-        assert!(!upper.truncate_above(1));
-
-        let empty = LocalBitSet::default();
-        let low = bitset(&[0]);
-        let high_only = bitset(&[64]);
-        let both = bitset(&[0, 64]);
-        assert!(!both.is_subset_of(&low));
-        assert!(!both.is_subset_of(&empty));
-        assert!(!low.is_subset_of(&high_only));
-        assert!(!bitset(&[0, 65]).is_subset_of(&bitset(&[0, 64])));
-        assert!(!bitset(&[1, 64]).is_subset_of(&bitset(&[0, 64])));
-        assert!(!bitset(&[0, 1, 64]).is_subset_of(&bitset(&[0, 64])));
-        assert!(low.is_subset_of(&both));
-        assert!(empty.is_subset_of(&high_only));
-        assert!(both.is_subset_of(&both));
-        assert!(bitset(&[0, 64]).is_subset_of(&bitset(&[0, 1, 64, 65])));
 
         let mut long_left = bitset(&[0, 500]);
         long_left.intersect_with(&bitset(&[0]));
@@ -2714,7 +2194,7 @@ mod tests {
     }
 
     #[test]
-    fn exit_scope_invalidates_cached_frame_locals_only_when_assigned_locals_leave() {
+    fn exit_scope_forgets_the_assignment_of_its_locals() {
         let array_inits = ArrayInitArena::default();
         let mut classes = ClassTable::default();
         let members = [ClassMembers::empty(classes.declare("", "Test", 0).unwrap())];
@@ -2730,7 +2210,6 @@ mod tests {
             .declare(&name("args", 0), string_array(), Finality::Mutable)
             .unwrap();
         analyzer.mark_local_assigned(args_local);
-        let entry_id = analyzer.materialize_frame_locals();
 
         analyzer.enter_scope();
         let u = analyzer
@@ -2747,7 +2226,6 @@ mod tests {
         assert_eq!(analyzer.active_vars.len(), 1);
         assert!(!analyzer.flow.da.contains(u.active));
         assert!(!analyzer.flow.du.contains(u.active));
-        assert_eq!(analyzer.flow.frame_locals, Some(entry_id));
 
         analyzer.enter_scope();
         let v1 = analyzer
@@ -2769,28 +2247,13 @@ mod tests {
             .unwrap();
         analyzer.mark_local_assigned(v1);
         analyzer.mark_local_assigned(v3);
-        let with_inner = analyzer.materialize_frame_locals();
-        assert_eq!(
-            analyzer.frame_locals[with_inner.index()],
-            vec![
-                super::frame_local(string_array()),
-                FrameLocal::Integer,
-                FrameLocal::Top,
-                FrameLocal::Integer,
-            ]
-        );
         analyzer.exit_scope();
         assert_eq!(analyzer.active_vars.len(), 1);
         for local in [v1, v2, v3] {
             assert!(!analyzer.flow.da.contains(local.active));
             assert!(!analyzer.flow.du.contains(local.active));
         }
-        assert!(analyzer.flow.frame_locals.is_none());
-        let after_exit = analyzer.materialize_frame_locals();
-        assert_eq!(
-            analyzer.frame_locals[after_exit.index()],
-            vec![super::frame_local(string_array())]
-        );
+        assert!(analyzer.flow.da.contains(args_local.active));
 
         analyzer.enter_scope();
         for i in 0..63usize {
@@ -2816,10 +2279,7 @@ mod tests {
             .unwrap();
         assert_eq!(high.active, ActiveIndex(64));
         analyzer.mark_local_assigned(high);
-        let _ = analyzer.materialize_frame_locals();
-        assert!(analyzer.flow.frame_locals.is_some());
         analyzer.exit_scope();
-        assert!(analyzer.flow.frame_locals.is_none());
         assert_eq!(analyzer.active_vars.len(), 1);
         assert!(!analyzer.flow.da.contains(high.active));
     }
@@ -2874,6 +2334,5 @@ mod tests {
             assert!(analyzer.flow.du.words.len() <= 1);
         }
         assert_eq!(analyzer.locals.len(), 1_001);
-        assert_eq!(analyzer.max_locals, 2);
     }
 }

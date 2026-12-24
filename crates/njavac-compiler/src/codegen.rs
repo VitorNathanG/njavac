@@ -1,9 +1,10 @@
 //! Code generation: typed AST -> the bytes of each class, via the `classfile` backend.
 //!
 //! This stage consumes attributed semantic facts (types, conversions, constants,
-//! boolean outcome flows, and verifier-local snapshots) and lowers each method
-//! directly to symbolic JVM instructions, operand-stack accounting, line
-//! metadata, and stack-map frames.
+//! and boolean outcome flows) and lowers each method directly to symbolic JVM
+//! instructions and line metadata. It allocates the local slots, and derives the
+//! types of locals and operand stacks, reachability, and stack-map frames from the
+//! instructions that it emits.
 //!
 //! Boolean expressions lower either as control-flow branches (emitting
 //! conditional jumps directly to target labels) or as materialized `0`/`1`
@@ -12,6 +13,7 @@
 
 mod assembler;
 mod instruction;
+mod locals;
 mod lowering;
 mod ops;
 mod stack;
@@ -22,7 +24,7 @@ use crate::ast::{ClassMember, Program};
 use crate::classfile::{
     Attribute, ClassFile, ClassfileError, ConstantPool, ConstantValueEntry, Field, InnerClass,
 };
-use crate::diagnostic::{CompileResult, Diagnostic, TOO_MANY_LOCALS, UnitDiagnostic};
+use crate::diagnostic::{CompileResult, Diagnostic, UnitDiagnostic};
 use crate::sema::{Analysis, CompileConstant, PrimitiveConstant};
 use crate::span::Span;
 
@@ -50,7 +52,7 @@ impl fmt::Display for CodegenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MaxStackOverflow => write!(f, "operand stack depth exceeds 65535 words"),
-            Self::TooManyLocals => f.write_str(TOO_MANY_LOCALS),
+            Self::TooManyLocals => write!(f, "method requires too many local slots"),
             Self::Classfile(err) => err.fmt(f),
         }
     }
@@ -1190,7 +1192,7 @@ mod tests {
     }
 
     #[test]
-    fn truncate_above_invalidates_cached_frame_locals_across_all_control_exits() {
+    fn frames_behind_a_scope_omit_its_locals() {
         let args = VerificationType::Object("[Ljava/lang/String;".into());
         let int = VerificationType::Integer;
 
@@ -1225,7 +1227,7 @@ mod tests {
         );
 
         // `for` and `do` loops whose body terminates on every path via `continue` or `break`
-        // with a frame-caching `long` local block first: the `cont` frame must exclude `long`.
+        // with a block with a `long` local first: the `cont` frame must exclude `long`.
         for body in [
             "for (int i = 0; i < 3; i++) { if (i == 0) { long tmp = 1L; if (tmp > 0L) {} continue; } else { break; } }",
             "int i = 0; do { if (i == 0) { long tmp = 1L; if (tmp > 0L) {} continue; } else { break; } } while (i < 3);",
@@ -1324,7 +1326,7 @@ mod tests {
     }
 
     #[test]
-    fn lazy_frame_locals_emits_exact_stack_map_frames_for_value_branches_and_if_goto() {
+    fn value_branches_and_if_goto_emit_exact_stack_map_frames() {
         let args = VerificationType::Object("[Ljava/lang/String;".into());
         let int = VerificationType::Integer;
         let ps = VerificationType::Object("java/io/PrintStream".into());
@@ -1399,7 +1401,7 @@ mod tests {
         );
 
         // Value-position asymmetric Logical and Conditional merge_label frames exclude
-        // arm-only assignments (`x`) so verifier joins use `expr_after`.
+        // assignments (`x`) that only one path makes.
         let one_int = vec![args, int.clone()];
         assert_eq!(
             frame_pairs("boolean c = true; int x; boolean r = c && (x = 1) > 0;"),
@@ -2179,9 +2181,9 @@ public class X {
         use super::instruction::{ALOAD, ASTORE, INVOKESTATIC};
         use crate::classfile::{Cursor, DecodedFrame, DecodedPool, decode_stack_map};
 
-        // Dense single-char keys use TABLESWITCH; preceding long/double and an
-        // unassigned outer local emit exact APPEND(1) / CHOP(1) without Top or Full.
-        let dense_src = "public class X { static void run(long l, double d, String s) { int unassigned; switch (s) { case \"a\": System.out.println(1); break; case \"b\": System.out.println(2); break; case \"c\": System.out.println(3); break; default: System.out.println(0); } } }";
+        // Dense single-char keys use TABLESWITCH; preceding long/double emit exact
+        // APPEND(1) / CHOP(1) without Top or Full.
+        let dense_src = "public class X { static void run(long l, double d, String s) { switch (s) { case \"a\": System.out.println(1); break; case \"b\": System.out.println(2); break; case \"c\": System.out.println(3); break; default: System.out.println(0); } } }";
         let dense_plan = plan_class(dense_src);
         let dense_code = dense_plan
             .class_file
@@ -2202,21 +2204,21 @@ public class X {
             .collect();
         assert!(dense_ops.contains(&TABLESWITCH));
         assert!(!dense_ops.contains(&LOOKUPSWITCH));
-        // run(long l [0..2], double d [2..4], String s [4]) allocates tmp_slot at physical slot 5.
+        // run(long l [0..2], double d [2..4], String s [4]) leave slot 5 to the selector.
         let dense_decoded = decode_instructions_with_pc(&dense_code).unwrap();
         assert!(
             dense_decoded.iter().any(|&(pc, ref insn)| {
                 matches!(insn, DecodedInsn::Other(op) if *op == ASTORE)
                     && dense_code[usize::from(pc) + 1] == 5
             }),
-            "expected ASTORE 5 for tmp_slot in run(long, double, String)"
+            "expected ASTORE 5 for the selector in run(long, double, String)"
         );
         assert!(
             dense_decoded.iter().any(|&(pc, ref insn)| {
                 matches!(insn, DecodedInsn::Other(op) if *op == ALOAD)
                     && dense_code[usize::from(pc) + 1] == 5
             }),
-            "expected ALOAD 5 for tmp_slot in run(long, double, String)"
+            "expected ALOAD 5 for the selector in run(long, double, String)"
         );
 
         // Decode serialized StackMapTable to verify exact APPEND(1) / CHOP(1) without FULL_FRAME or Top padding.
@@ -2337,8 +2339,8 @@ public class X {
         assert!(nul_ops.contains(&IFNE));
         assert!(!nul_ops.contains(&IF_ICMPNE));
 
-        // tmp_slot >= 256 uses WIDE ASTORE and WIDE ALOAD (s occupies narrow slot 1;
-        // 130 longs occupy slots 2..=261, placing tmp_slot at exact slot 262).
+        // A selector slot >= 256 uses WIDE ASTORE and WIDE ALOAD (s occupies narrow slot 1;
+        // 130 longs occupy slots 2..=261, placing the selector at slot 262).
         let mut wide_body = String::from("String s = \"a\";\n");
         for i in 0..130 {
             let _ = writeln!(wide_body, "long l{i} = {i}L;");

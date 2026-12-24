@@ -147,7 +147,6 @@ impl<'m> Gen<'_, 'm> {
     }
 
     pub(super) fn emit_load(&mut self, slot: u16, ty: Type) -> Result<(), CodegenError> {
-        let slot = self.body_slot(slot);
         if let Some(prim) = ty.as_primitive() {
             let (short0, indexed) = load_ops(prim);
             self.emitter
@@ -161,17 +160,16 @@ impl<'m> Gen<'_, 'm> {
     }
 
     pub(super) fn emit_store(&mut self, slot: u16, ty: Type) -> Result<(), CodegenError> {
-        let slot = self.body_slot(slot);
+        let value = stack_value(ty);
         if let Some(prim) = ty.as_primitive() {
             let (short0, indexed) = store_ops(prim);
-            self.emitter
-                .emit(local_access_instruction(slot, short0, indexed))?;
+            let store = local_access_instruction(slot, short0, indexed);
+            self.emitter.emit_store(store, slot, value)
         } else {
-            let instruction = local_access_instruction(slot, ASTORE_0, ASTORE);
+            let store = local_access_instruction(slot, ASTORE_0, ASTORE);
             self.emitter
-                .emit(Emission::pop(instruction, stack_value(ty)))?;
+                .emit_store(Emission::pop(store, value), slot, value)
         }
-        Ok(())
     }
 
     pub(super) fn emit_return_value(&mut self, ty: Type) -> Result<(), CodegenError> {
@@ -185,11 +183,7 @@ impl<'m> Gen<'_, 'm> {
 
     /// Load the current object, which a constructor may not have initialized yet.
     pub(super) fn emit_this(&mut self) -> Result<(), CodegenError> {
-        let value = if self.this_is_initialized {
-            stack_value(Type::Class(ClassType::Source(self.class_info.id)))
-        } else {
-            StackValue::UninitializedThis
-        };
+        let value = self.emitter.this();
         self.emitter
             .emit(Emission::push(Instruction::Simple(ALOAD_0), value))?;
         Ok(())

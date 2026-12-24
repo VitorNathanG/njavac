@@ -258,7 +258,7 @@ fn boundary_cases() -> Vec<BoundaryCase> {
         near_limit_code_length(),
         jls_first_const_folding(),
         jls_first_switch_and_loop_folding(),
-        lazy_frame_locals_matrix(),
+        branch_frames_matrix(),
         widened_mid_condition_assign(),
         long_backward_while_goto(),
         long_backward_do_cond(),
@@ -692,14 +692,13 @@ public class JlsFirstSwitchAndLoopFolding {
     )
 }
 
-/// Generated `JavacMatch` matrix covering lazy `frame_locals` materialization
-/// across all value-position branching forms, live operand stacks, `Always`
-/// taken-arm updates, strict intermediate `if` intersections with arm-local
-/// branches, and multi-word category-1/category-2 locals with interior `Top`
-/// holes read after branches.
-fn lazy_frame_locals_matrix() -> BoundaryCase {
+/// Generated `JavacMatch` matrix covering the locals of frames across all
+/// value-position branching forms, live operand stacks, assignments in arms that
+/// are always taken, `if` arms that assign different locals and contain branches,
+/// and one-slot and two-slot locals with interior `Top` holes read after branches.
+fn branch_frames_matrix() -> BoundaryCase {
     let mut source = String::from(
-        "public class LazyFrameLocalsMatrix {
+        "public class BranchFramesMatrix {
     public static void main(String[] args) {
         int i0 = 1;
         int i1 = 2;
@@ -831,7 +830,7 @@ fn lazy_frame_locals_matrix() -> BoundaryCase {
         }
     }
     // Keep the arm-local branching println last in both arms (here and in the
-    // earlier merge above) so both arm snapshots remain populated at merge time.
+    // earlier merge above), so that a frame precedes the merge in both arms.
     let _ = writeln!(source, "        int after;");
     let _ = writeln!(source, "        int arm_t;");
     let _ = writeln!(source, "        int arm_e;");
@@ -881,7 +880,7 @@ fn lazy_frame_locals_matrix() -> BoundaryCase {
     )
     .into_bytes();
     BoundaryCase::returned(
-        "LazyFrameLocalsMatrix",
+        "BranchFramesMatrix",
         BoundaryOracle::JavacMatch,
         source,
         None,

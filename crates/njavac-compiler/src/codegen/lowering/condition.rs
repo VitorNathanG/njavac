@@ -48,33 +48,24 @@ impl<'m> Gen<'_, 'm> {
                 }
             }
             BooleanFlow::Dynamic => {
+                let end_label = self.new_label();
                 if let Some(els) = else_stmt.filter(|arm| stmt_emits_code(arm, self.analysis)) {
                     let else_label = self.new_label();
                     self.gen_branch(cond, Some(else_label), false)
                         .map_err(|err| err.into_diagnostic(stmt_span))?;
                     self.gen_stmt(then_stmt)?;
-                    let then_end = self.codegen_reachable;
-                    let end_label = then_end.then(|| self.new_label());
-                    if let Some(el) = end_label {
-                        self.emit_goto(el)
+                    if self.emitter.is_reachable() {
+                        self.emit_goto(end_label)
                             .map_err(|err| err.into_diagnostic(stmt_span))?;
                     }
-                    self.codegen_reachable = true;
-                    self.place_label_with_frame(else_label, self.analysis.expr_when_false(cond));
+                    self.place_label(else_label);
                     self.gen_stmt(els)?;
-                    let else_end = self.codegen_reachable;
-                    if let Some(el) = end_label {
-                        self.place_label_with_frame(el, self.info.exit_frame(stmt_span));
-                    }
-                    self.codegen_reachable = then_end || else_end;
                 } else {
-                    let end_label = self.new_label();
                     self.gen_branch(cond, Some(end_label), false)
                         .map_err(|err| err.into_diagnostic(stmt_span))?;
                     self.gen_stmt(then_stmt)?;
-                    self.place_label_with_frame(end_label, self.info.exit_frame(stmt_span));
-                    self.codegen_reachable = true;
                 }
+                self.place_label(end_label);
             }
             BooleanFlow::CodeFree(_) => unreachable!("handled above"),
         }
@@ -128,12 +119,7 @@ impl<'m> Gen<'_, 'm> {
                         let fallthrough = self.new_label();
                         self.gen_branch(*left, Some(fallthrough), short_circuit)?;
                         self.gen_branch(*right, target, jump_when)?;
-                        let fallthrough_locals = if short_circuit {
-                            self.analysis.expr_when_true(expr)
-                        } else {
-                            self.analysis.expr_when_false(expr)
-                        };
-                        self.place_label_with_frame(fallthrough, fallthrough_locals);
+                        self.place_label(fallthrough);
                     }
                 }
                 Ok(())
@@ -167,15 +153,10 @@ impl<'m> Gen<'_, 'm> {
                     if let Some(fallthrough_label) = fallthrough_label {
                         self.emit_goto(fallthrough_label)?;
                     }
-                    self.place_label_with_frame(else_label, self.analysis.expr_when_false(*cond));
+                    self.place_label(else_label);
                     self.gen_branch(*else_expr, target, jump_when)?;
                     if let Some(fallthrough_label) = fallthrough_label {
-                        let fallthrough_locals = if jump_when {
-                            self.analysis.expr_when_false(expr)
-                        } else {
-                            self.analysis.expr_when_true(expr)
-                        };
-                        self.place_label_with_frame(fallthrough_label, fallthrough_locals);
+                        self.place_label(fallthrough_label);
                     }
                     Ok(())
                 }
@@ -187,11 +168,7 @@ impl<'m> Gen<'_, 'm> {
             _ => {
                 let target = target.expect("unreachable boolean outcome emitted a branch");
                 self.gen_value(expr)?;
-                self.emit_cond_branch(
-                    if jump_when { IFNE } else { IFEQ },
-                    target,
-                    self.analysis.expr_after(expr),
-                )
+                self.emit_cond_branch(if jump_when { IFNE } else { IFEQ }, target)
             }
         }
     }
@@ -225,7 +202,7 @@ impl<'m> Gen<'_, 'm> {
                 self.gen_value(right)?;
                 ref_acmp_branch(op, jump_when)
             };
-            return self.emit_cond_branch(opcode, target, self.analysis.expr_after(expr));
+            return self.emit_cond_branch(opcode, target);
         }
         let facts = self.analysis.binary(expr);
         let opcode = match facts.promoted_type().stack() {
@@ -271,7 +248,7 @@ impl<'m> Gen<'_, 'm> {
                 int_zero_branch(op, jump_when)
             }
         };
-        self.emit_cond_branch(opcode, target, self.analysis.expr_after(expr))
+        self.emit_cond_branch(opcode, target)
     }
 
     /// Materialize a non-code-free boolean expression (`Compare`, `UnaryOp::Not`,
@@ -305,9 +282,9 @@ impl<'m> Gen<'_, 'm> {
                 self.emit_op(ICONST_1)?;
                 self.emit_goto(merge_label)?;
                 self.emitter.restore_stack(base_stack);
-                self.place_label_with_frame(false_label, self.analysis.expr_when_false(expr));
+                self.place_label(false_label);
                 self.emit_op(ICONST_0)?;
-                self.place_label_with_frame(merge_label, self.analysis.expr_after(expr));
+                self.place_label(merge_label);
                 Ok(())
             }
             BooleanFlow::CodeFree(_) => unreachable!("checked above"),
