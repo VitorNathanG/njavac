@@ -38,7 +38,7 @@ pub(crate) use hierarchy::{
 };
 #[cfg(test)]
 pub(crate) use inflate::{checksum, inflate};
-pub(crate) use members::{Member, NamedMethods, SeenType, methods};
+pub(crate) use members::{Hierarchy, Member, NamedMethods, SeenType, methods};
 pub(crate) use signature::{Element, ErasedType, Primitive, TypeUse};
 pub use used::LibraryClassId;
 pub(crate) use used::UsedClasses;

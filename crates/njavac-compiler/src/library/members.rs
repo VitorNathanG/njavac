@@ -1,11 +1,14 @@
 //! The methods that a class has from its supertypes (JLS 25 §8.4.8, §9.4.1).
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use super::generic::{GenericSignature, GenericType, MemberTypes, Substitution, any_holds};
 use super::hierarchy::{Link, Scope, Supertype, is_inherited};
 use super::signature::{ErasedType, MethodSignature};
 use super::{ACC_ABSTRACT, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ClassFileRecord, MethodRecord};
+use crate::fxhash::FxHashMap;
 
 /// How many more types than one a method can have on the ways to its class. Each class can
 /// double the number.
@@ -18,6 +21,54 @@ pub(crate) struct Member<'t> {
     /// The position among the methods of that type.
     pub(crate) position: usize,
     pub(crate) method: &'t MethodRecord,
+}
+
+/// The place of a method that a class has.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MemberPosition {
+    /// The position of the declaring type among the types of the hierarchy.
+    pub(crate) owner: usize,
+    /// The position among the methods of that type.
+    pub(crate) position: usize,
+}
+
+/// The methods with one name that a class has, or nothing if this cannot be decided.
+type KnownMethods = Option<Rc<[MemberPosition]>>;
+
+/// A class with its supertypes, and its methods with each name that was looked up.
+#[derive(Debug)]
+pub(crate) struct Hierarchy {
+    pub(crate) types: Vec<Supertype>,
+    methods: RefCell<FxHashMap<String, KnownMethods>>,
+}
+
+impl Hierarchy {
+    pub(crate) fn new(types: Vec<Supertype>) -> Self {
+        Self {
+            types,
+            methods: RefCell::default(),
+        }
+    }
+
+    /// The methods named `name` that the class has, in the order of the types and then of the
+    /// declarations, or nothing if this cannot be decided.
+    pub(crate) fn methods(&self, name: &str) -> KnownMethods {
+        if let Some(known) = self.methods.borrow().get(name) {
+            return known.clone();
+        }
+        let found: KnownMethods = methods(&self.types, name).map(|members| {
+            let members = members.iter();
+            members
+                .map(|it| MemberPosition {
+                    owner: it.owner,
+                    position: it.position,
+                })
+                .collect()
+        });
+        let mut methods = self.methods.borrow_mut();
+        methods.insert(name.to_owned(), found.clone());
+        found
+    }
 }
 
 impl Member<'_> {

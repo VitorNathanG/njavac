@@ -4,7 +4,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use super::{ClassFileRecord, InnerClassRecord, Library, LibraryError, SourceClasses, Supertype};
+use super::{ClassFileRecord, Hierarchy, InnerClassRecord, Library, LibraryError, SourceClasses};
 use crate::fxhash::FxHashMap;
 
 /// A class of the library, valid in the [`UsedClasses`] that issued it. Stored as
@@ -21,7 +21,7 @@ impl LibraryClassId {
 #[derive(Debug)]
 struct UsedClass {
     record: Arc<ClassFileRecord>,
-    supertypes: OnceCell<Vec<Supertype>>,
+    hierarchy: OnceCell<Hierarchy>,
 }
 
 const FIRST_BLOCK_BITS: u32 = 3;
@@ -94,7 +94,7 @@ impl<'l> UsedClasses<'l> {
         entries[position]
             .set(UsedClass {
                 record,
-                supertypes: OnceCell::new(),
+                hierarchy: OnceCell::new(),
             })
             .expect("each index is used once");
         Ok(id)
@@ -112,25 +112,25 @@ impl<'l> UsedClasses<'l> {
         &self.get(id).record
     }
 
-    /// The class itself and then each of its supertypes once, without `Object`.
-    pub(crate) fn supertypes(
+    /// The class with its supertypes, and what was looked up in them.
+    pub(crate) fn hierarchy(
         &self,
         id: LibraryClassId,
         source: SourceClasses<'_>,
-    ) -> Result<&[Supertype], LibraryError> {
+    ) -> Result<&Hierarchy, LibraryError> {
         let class = self.get(id);
-        if let Some(known) = class.supertypes.get() {
+        if let Some(known) = class.hierarchy.get() {
             return Ok(known);
         }
         let found = self.library.supertypes(&class.record, source)?;
-        Ok(class.supertypes.get_or_init(|| found))
+        Ok(class.hierarchy.get_or_init(|| Hierarchy::new(found)))
     }
 
-    /// Forget the supertypes that were found, which hold records of source classes.
-    pub(crate) fn clear_supertypes(&mut self) {
+    /// Forget the hierarchies that were found, which hold records of source classes.
+    pub(crate) fn clear_hierarchies(&mut self) {
         let blocks = self.blocks.iter_mut().filter_map(OnceCell::get_mut);
         for class in blocks.flatten().filter_map(OnceCell::get_mut) {
-            class.supertypes.take();
+            class.hierarchy.take();
         }
     }
 

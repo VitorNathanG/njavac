@@ -27,7 +27,7 @@ use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::java_string::JavaString;
 use crate::library::{
     ACC_ABSTRACT, ACC_FINAL, ACC_INTERFACE, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC,
-    Access, Body, ClassFileRecord, FieldRecord, InnerClassRecord, JAVA_LANG_OBJECT,
+    Access, Body, ClassFileRecord, FieldRecord, Hierarchy, InnerClassRecord, JAVA_LANG_OBJECT,
     JAVA_LANG_STRING, Library, LibraryClassId, LibraryError, MethodRecord, Nesting, Origin,
     SourceClasses, Supertype, UsedClasses,
 };
@@ -1014,7 +1014,7 @@ struct ClassEntry {
     parents: OnceCell<Parents>,
     /// The declarations, made when they are first needed.
     record: OnceCell<Arc<ClassFileRecord>>,
-    supertypes: OnceCell<Vec<Supertype>>,
+    hierarchy: OnceCell<Hierarchy>,
 }
 
 impl ClassEntry {
@@ -1122,6 +1122,11 @@ impl<'l> ClassTable<'l> {
     /// The class itself and then each of its supertypes once, without `Object`. The type
     /// of a conditional expression that is no class has none.
     pub(crate) fn supertypes(&self, class: ClassType) -> Result<&[Supertype], LibraryError> {
+        Ok(self.hierarchy(class)?.map_or(&[], |it| &it.types))
+    }
+
+    /// The class with its supertypes, or nothing where `supertypes` gives none.
+    pub(crate) fn hierarchy(&self, class: ClassType) -> Result<Option<&Hierarchy>, LibraryError> {
         let source = SourceClasses {
             has: &|name| self.find(name).is_some(),
             record_of: &|name| {
@@ -1131,22 +1136,22 @@ impl<'l> ClassTable<'l> {
             is_in_local: &|name| self.find(name).is_some_and(|it| self.is_in_local(it)),
         };
         match class {
-            ClassType::Library(class) => self.library.supertypes(class, source),
+            ClassType::Library(class) => self.library.hierarchy(class, source).map(Some),
             ClassType::String => {
                 let class = self.library.require(JAVA_LANG_STRING)?;
-                self.library.supertypes(class, source)
+                self.library.hierarchy(class, source).map(Some)
             }
             ClassType::Source(class) => {
                 let entry = &self.entries[class.index()];
-                if let Some(known) = entry.supertypes.get() {
-                    return Ok(known);
+                if let Some(known) = entry.hierarchy.get() {
+                    return Ok(Some(known));
                 }
                 let library = self.library.library();
                 let found = library.supertypes(self.source_record(class), source)?;
-                Ok(entry.supertypes.get_or_init(|| found))
+                Ok(Some(entry.hierarchy.get_or_init(|| Hierarchy::new(found))))
             }
             ClassType::Object | ClassType::Serializable | ClassType::CloneableSerializable => {
-                Ok(&[])
+                Ok(None)
             }
         }
     }
@@ -1236,9 +1241,9 @@ impl<'l> ClassTable<'l> {
     /// Add the members to the declarations of source classes. The supertypes that were
     /// found before are forgotten, because they lack them.
     pub(crate) fn set_members(&mut self, members: Vec<SourceMembers>) {
-        self.library.clear_supertypes();
+        self.library.clear_hierarchies();
         for entry in &mut self.entries {
-            entry.supertypes.take();
+            entry.hierarchy.take();
         }
         for SourceMembers {
             class,
@@ -1427,7 +1432,7 @@ impl<'l> ClassTable<'l> {
             inner_classes: Vec::new(),
             parents: OnceCell::new(),
             record: OnceCell::new(),
-            supertypes: OnceCell::new(),
+            hierarchy: OnceCell::new(),
         });
         Ok(id)
     }

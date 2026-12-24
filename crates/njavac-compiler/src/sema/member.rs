@@ -8,7 +8,7 @@ use crate::ast::{ClassId, ClassTable, ClassType, Name};
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::library::{
     ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, ClassFileRecord, FieldRecord, LibraryError,
-    MethodRecord, Origin, Supertype, is_inherited, methods,
+    MethodRecord, Origin, Supertype, is_inherited,
 };
 use crate::span::Span;
 
@@ -311,21 +311,24 @@ impl<'a> Members<'a> {
             }
             return Ok(found);
         }
-        let types = self.classes.supertypes(class)?;
-        let Some(members) = methods(types, name) else {
+        let Some(hierarchy) = self.classes.hierarchy(class)? else {
+            return Ok(found);
+        };
+        let Some(members) = hierarchy.methods(name) else {
             found.is_undecided = true;
             return Ok(found);
         };
         found.usable.reserve_exact(members.len());
-        for member in members {
-            let class = &types[member.owner].record;
-            let flags = member.method.flags;
+        for member in members.iter() {
+            let class = &hierarchy.types[member.owner].record;
+            let record = &class.methods[member.position];
+            let flags = record.flags;
             let method = match self.source_class(class) {
                 Some(class) => FoundMethod::Source(&self.of(class).method_headers[member.position]),
-                None => FoundMethod::Library(member.method),
+                None => FoundMethod::Library(record),
             };
             if accepts(method)
-                && !(class.is_interface() && redeclares_object_method(self.classes, member.method)?)
+                && !(class.is_interface() && redeclares_object_method(self.classes, record)?)
             {
                 found.add(class, flags, method, access);
             }
