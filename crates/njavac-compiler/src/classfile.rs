@@ -14,8 +14,8 @@ mod writer;
 pub use error::{AttributeKind, ClassfileError, TableKind};
 pub use model::{
     Attribute, BootstrapArg, BootstrapMethod, ClassFile, CodeAttribute, ConstantValueEntry,
-    ExceptionHandler, Field, InnerClass, LocalsId, Method, StackFrame, StackId, StackMapTable,
-    VerificationType,
+    ExceptionHandler, Field, InnerClass, LocalsId, Method, NestedClasses, StackFrame, StackId,
+    StackMapTable, VerificationType,
 };
 pub use pool::{ConstantPool, ReferenceKind};
 

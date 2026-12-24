@@ -1,6 +1,7 @@
 //! The fields and methods that classes have, declared or inherited (JLS 25 §8.2).
 
 use super::library_member::{is_potentially_applicable, redeclares_object_method};
+use super::scope::Scope;
 use super::{ClassMembers, FieldId, FieldInfo, MethodHeader};
 use crate::ast::{ClassId, ClassTable, ClassType, Name};
 use crate::diagnostic::{Diagnostic, SemaResult};
@@ -94,7 +95,7 @@ impl<T> Found<T> {
         } else if self.usable.is_empty() {
             self.denied.get_or_insert_with(|| Denied {
                 access: access_name(flags),
-                class: class.name.replace('/', "."),
+                class: class.source_name(),
             });
         }
     }
@@ -129,7 +130,6 @@ fn recorded_fields(types: &[Supertype], name: &str) -> impl Iterator<Item = (usi
 }
 
 /// Whether a class with member classes has a field `name` that code with `access` can use.
-/// A source class without supertypes has no member classes.
 pub(super) fn has_recorded_field(
     classes: &ClassTable<'_>,
     class: ClassType,
@@ -137,7 +137,11 @@ pub(super) fn has_recorded_field(
     access: Access<'_>,
 ) -> Result<bool, LibraryError> {
     let types = match class {
-        ClassType::Source(class) if !classes.has_supertypes(class) => return Ok(false),
+        ClassType::Source(class)
+            if !classes.has_supertypes(class) && !classes.has_member_classes(class) =>
+        {
+            return Ok(false);
+        }
         _ => classes.supertypes(class)?,
     };
     Ok(recorded_fields(types, name).any(|(owner, position)| {
@@ -228,6 +232,22 @@ impl<'a> Members<'a> {
         Err(Diagnostic::semantic(name.span, message).into())
     }
 
+    /// The field that the simple name `name`, which is not that of a local variable, has as a
+    /// member of the innermost possible class around `scope`, and this class (JLS 25 §6.4.1).
+    pub(super) fn field_in_scope(
+        self,
+        scope: Scope<'_>,
+        name: &Name,
+    ) -> SemaResult<Option<(ClassId, FoundField<'a>)>> {
+        for class in scope.enclosing_classes() {
+            let found = self.find_field(ClassType::Source(class), name, scope.access)?;
+            if let Some(field) = found {
+                return Ok(Some((class, field)));
+            }
+        }
+        Ok(None)
+    }
+
     /// The methods `name` of `class` for `argument_count` arguments, or for any number,
     /// that code with `access` can use (JLS 25 §15.12.2.1).
     pub(super) fn find_methods(
@@ -284,6 +304,21 @@ impl<'a> Members<'a> {
         let methods = self.find_methods(class, name, None, access)?;
         Ok(fields.usable.into_iter().any(|it| self.is_static(it))
             || methods.usable.into_iter().any(FoundMethod::is_static))
+    }
+
+    pub(super) fn field_flags(self, field: FoundField<'_>) -> u16 {
+        match field {
+            FoundField::Source(id) => self.fields[id.index()].flags(),
+            FoundField::Library(record) => record.flags,
+        }
+    }
+
+    /// Whether the field is a constant variable (JLS 25 §4.12.4).
+    pub(super) fn is_constant(self, field: FoundField<'_>) -> bool {
+        match field {
+            FoundField::Source(id) => self.fields[id.index()].constant_value.is_some(),
+            FoundField::Library(record) => record.constant.is_some(),
+        }
     }
 
     pub(super) fn is_static(self, field: FoundField<'_>) -> bool {

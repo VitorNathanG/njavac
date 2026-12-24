@@ -179,12 +179,27 @@ impl ConstantPool {
         self.intern_fixed(FixedEntry::Class(name))
     }
 
-    /// Whether the pool has a `CONSTANT_Class` for `internal_name`.
-    pub(super) fn has_class(&self, internal_name: &str) -> bool {
-        modified_utf8::encode_str(internal_name).is_ok_and(|name| {
-            let name = self.utf8_index.get(&name[..]);
-            name.is_some_and(|&name| self.fixed_index.contains_key(&FixedEntry::Class(name)))
-        })
+    /// The names of all `CONSTANT_Class` entries, in Modified UTF-8.
+    pub(super) fn class_names(&self) -> Vec<&[u8]> {
+        // An entry follows those that it names.
+        let mut texts: Vec<&[u8]> = vec![&[]; usize::from(self.next_index)];
+        let mut names = Vec::new();
+        let mut index = 1;
+        for entry in &self.entries {
+            match entry {
+                Entry::Utf8(text) => {
+                    texts[index] = text;
+                    index += 1;
+                }
+                Entry::Fixed(fixed) => {
+                    if let FixedEntry::Class(name) = fixed {
+                        names.push(texts[usize::from(*name)]);
+                    }
+                    index += usize::from(fixed.width());
+                }
+            }
+        }
+        names
     }
 
     pub fn string_utf16(&mut self, units: &[u16]) -> Result<u16, ClassfileError> {

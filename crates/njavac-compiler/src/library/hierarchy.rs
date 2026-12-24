@@ -152,7 +152,7 @@ fn is_in_generic_class(
         let Some(name) = own.and_then(|it| it.outer.as_deref()) else {
             return Ok(false);
         };
-        // A source class has no type parameters and no enclosing class.
+        // A source class has no type parameters, and its member classes are static.
         if class.origin != Origin::Jdk && (source.has)(name) {
             return Ok(false);
         }

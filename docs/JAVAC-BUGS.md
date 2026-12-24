@@ -251,7 +251,7 @@ public class U {}
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac -Xlint:all` compiles all three files with exit `0` and zero warnings (mixing single-type and single-static imports or referencing `Inner` is rejected).
 - Required `njavac` behavior: reject duplicate-simple-name single-static-import declarations referencing distinct types with `NJS0001`.
-- Current `njavac` status: refuses the imports if `p1.A` and `p2.B` are class files; the nested classes of the source files return `NJP1001` until nested classes land, see [Roadmap](ROADMAP.md).
+- Current `njavac` status: rejects the imports as required (`corpus/divergences/StaticImportsOfClasses`).
 
 #### Type Import on Demand Omits Inherited Member Classes (JLS 25 §7.5.2, §8.2)
 
@@ -271,7 +271,7 @@ class InheritedOnDemand {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `1` with `cannot find symbol` for `SimpleEntry`, which `HashMap` inherits from `AbstractMap`. With `import static java.util.HashMap.*;` it exits `0`.
 - Required `njavac` behavior: accept the program and print `null`. A name that an inherited member class and another import on demand give is ambiguous where it is used (`NJS0001`), such as `Double` with `import java.awt.Point.*;`.
-- Current `njavac` status: implemented for library classes.
+- Current `njavac` status: implemented.
 
 #### Applicable Method Imported by Name Hides Better Overloads Imported on Demand (JLS 25 §6.4.1, §15.12.1, §15.12.2.5)
 
@@ -385,7 +385,7 @@ public class Sub extends PubMid {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, emits `d1/PkgBase.SF` and `d1/PkgBase.sm` inside `d2/Sub$StaticNested.class` (instead of `d2/Sub`), and `java -Xverify:all d2.Sub` fails with `java.lang.IllegalAccessError: failed to access class d1.PkgBase from class d2.Sub$StaticNested`. Under separate recompilation when a public intermediate superclass hides `SF` or `sm()`, `StaticNested` silently accesses the wrong hidden member.
 - Required `njavac` behavior: emit `d2/Sub` as the `Fieldref` / `Methodref` qualifying owner per JLS 25 §13.1.
-- Current `njavac` status: affects Nested, Inner, Local, and Anonymous Classes in [Roadmap](ROADMAP.md).
+- Current `njavac` status: implemented for `static` member classes (`corpus/divergences/InheritedByEnclosing`); still affects inner, local, and anonymous classes in [Roadmap](ROADMAP.md).
 
 #### `TypeName.super` Static Member Access Emits Declaring Class Instead of Superclass (JLS 25 §13.1)
 

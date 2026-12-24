@@ -53,8 +53,8 @@ use crate::diagnostic::{CompileError, Diagnostic, SemaError, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::java_string::JavaString;
 use crate::library::{
-    ACC_ABSTRACT, ACC_FINAL, ACC_STATIC, ACC_SYNCHRONIZED, Access, FieldRecord, JAVA_LANG_CLASS,
-    Library, LibraryError, MethodRecord, Selection,
+    ACC_ABSTRACT, ACC_FINAL, ACC_STATIC, ACC_SYNCHRONIZED, Access, Body, FieldRecord,
+    JAVA_LANG_CLASS, Library, LibraryError, MethodRecord, Selection,
 };
 use crate::span::Span;
 use analyzer::{AnalyzedConstructor, OBJECT_METHODS};
@@ -62,9 +62,7 @@ use library_member::{LibraryField, is_throwable, library_field, unpermitted_exce
 use member::{FoundField, Members};
 use scope::{Scope, UnitScope};
 use static_import::ImportedField;
-use subtyping::{
-    Support, conditional_reference_type, is_interface, is_reference_subtype, reference_comparison,
-};
+use subtyping::{Support, conditional_reference_type, is_interface, reference_comparison};
 
 /// Internal name of every constructor.
 const CONSTRUCTOR_NAME: &str = "<init>";
@@ -1062,11 +1060,9 @@ pub fn analyze<'l>(
     }
     let mut fields = Vec::new();
     let mut all_members = Vec::with_capacity(program.classes.len());
-    for (class, scope) in program
-        .classes
-        .iter()
-        .zip(class_scopes(program, &classes, &scopes)?)
-    {
+    let bodies = class_bodies(&classes, program.classes.len())?;
+    let class_scopes = scopes_of_bodies(program, &classes, &scopes, &bodies);
+    for (class, scope) in program.classes.iter().zip(class_scopes) {
         let members = collect_class_headers(class, scope, &mut fields);
         all_members.push(members.map_err(|error| error.in_unit(class.unit))?);
     }
@@ -1091,7 +1087,8 @@ pub fn analyze<'l>(
         });
     }
 
-    let class_scopes = class_scopes(program, &classes, &scopes)?;
+    let bodies = class_bodies(&classes, program.classes.len())?;
+    let class_scopes = scopes_of_bodies(program, &classes, &scopes, &bodies);
     // Pre-resolve acyclic constant expressions on NonBlankFinal fields.
     let constants = resolve_constant_values(&program.exprs, &class_scopes, members)?;
     for (field, constant) in fields.iter_mut().zip(constants) {
@@ -1104,7 +1101,7 @@ pub fn analyze<'l>(
         program.local_decl_count,
     );
     let mut field_init_conversions = vec![None; fields.len()];
-    let mut class_bodies = Vec::with_capacity(program.classes.len());
+    let mut analyzed_bodies = Vec::with_capacity(program.classes.len());
     let all = Members {
         classes: &classes,
         declared: &all_members,
@@ -1125,14 +1122,14 @@ pub fn analyze<'l>(
             &mut expr_facts,
             &mut field_init_conversions,
         );
-        class_bodies.push(bodies.map_err(|error| error.in_unit(class.unit))?);
+        analyzed_bodies.push(bodies.map_err(|error| error.in_unit(class.unit))?);
     }
     for (field, conv) in fields.iter_mut().zip(field_init_conversions) {
         field.init_conversion = conv;
     }
     let class_analyses = all_members
         .into_iter()
-        .zip(class_bodies)
+        .zip(analyzed_bodies)
         .zip(bridges)
         .map(|((members, bodies), bridges)| ClassAnalysis {
             id: members.id,
@@ -1162,16 +1159,26 @@ pub fn analyze<'l>(
     })
 }
 
-/// The body of each class, in the order of the program.
-fn class_scopes<'a>(
+/// For each of the `count` classes of the program, its body and those that contain it.
+fn class_bodies<'a>(
+    classes: &'a ClassTable<'_>,
+    count: usize,
+) -> Result<Vec<Vec<Body<'a>>>, LibraryError> {
+    let positions = 0..count;
+    let bodies = positions.map(|position| classes.bodies(classes.at(position)));
+    bodies.collect()
+}
+
+/// The scope of the body of each class, in the order of the program.
+fn scopes_of_bodies<'a>(
     program: &Program,
     classes: &'a ClassTable<'a>,
     scopes: &'a [UnitScope],
-) -> Result<Vec<Scope<'a>>, LibraryError> {
-    let scopes = program.classes.iter().map(|class| {
-        let unit = &scopes[class.unit];
-        let id = Scope::outside(classes, unit).own_class(&class.name);
-        Scope::body(classes, unit, id)
+    bodies: &'a [Vec<Body<'a>>],
+) -> Vec<Scope<'a>> {
+    let classes_and_bodies = program.classes.iter().zip(bodies).enumerate();
+    let scopes = classes_and_bodies.map(|(position, (class, bodies))| {
+        Scope::body(classes, &scopes[class.unit], classes.at(position), bodies)
     });
     scopes.collect()
 }
@@ -1185,6 +1192,10 @@ fn recorded_members(
 ) -> Vec<SourceMembers> {
     let mut is_recorded = vec![classes.has_class_path(); all_members.len()];
     for class in all_members.iter().map(|members| members.id) {
+        // A field of a class obscures a member class.
+        if classes.has_member_classes(class) {
+            is_recorded[class.index()] = true;
+        }
         if classes.has_supertypes(class) {
             is_recorded[class.index()] = true;
             let parents = classes.parents(class);
@@ -1228,7 +1239,7 @@ fn declare_classes<'l>(
     for (position, unit) in program.units.iter().enumerate() {
         declare_unit(
             unit,
-            &program.classes[unit.classes.clone()],
+            &program.classes,
             &source_files[position],
             &mut classes,
         )
@@ -1239,10 +1250,11 @@ fn declare_classes<'l>(
 
 fn declare_unit(
     unit: &Unit,
-    unit_classes: &[Class],
+    program_classes: &[Class],
     source_file: &str,
     classes: &mut ClassTable<'_>,
 ) -> SemaResult<()> {
+    let unit_classes = &program_classes[unit.classes.clone()];
     let Some(expected_name) = source_file.strip_suffix(".java") else {
         let span = unit_classes
             .first()
@@ -1278,9 +1290,16 @@ fn declare_class(
     expected_name: &str,
     classes: &mut ClassTable<'_>,
 ) -> SemaResult<()> {
-    let declared = classes.declare(package, &class.name, class.flags());
+    let outer = class.outer.map(|position| classes.at(position));
+    let declared = match outer {
+        Some(outer) => classes.declare_member(outer, &class.name, class.declared_flags()),
+        None => classes.declare(package, &class.name, class.declared_flags()),
+    };
     declared.map_err(|error| {
-        let name = join_package(package, &class.name).replace('/', ".");
+        let name = match outer {
+            Some(outer) => format!("{}.{}", classes.source_name(outer), class.name),
+            None => join_package(package, &class.name).replace('/', "."),
+        };
         match error {
             ClassTableError::Full => Diagnostic::unsupported_semantic(
                 class.name_span,
@@ -1295,7 +1314,8 @@ fn declare_class(
             ),
         }
     })?;
-    if class.is_public && class.name != expected_name {
+    let must_match_file = outer.is_none() && class.visibility == Visibility::Public;
+    if must_match_file && class.name != expected_name {
         return Err(Diagnostic::semantic(
             class.name_span,
             format!(
@@ -1468,35 +1488,27 @@ impl<'a> ClassContext<'a> {
     }
 
     /// The field that the simple name `name`, which is not that of a local variable, has
-    /// as a member of the analyzed class.
-    fn member_field(&self, name: &Name) -> SemaResult<Option<FoundField<'a>>> {
+    /// as a member of the analyzed class or of one that encloses it, and this class.
+    fn member_field(&self, name: &Name) -> SemaResult<Option<(ClassId, FoundField<'a>)>> {
         if let Some(&id) = self.members.field_by_name.get(name.text.as_str()) {
-            return Ok(Some(FoundField::Source(id)));
+            return Ok(Some((self.this_class(), FoundField::Source(id))));
         }
-        let class = ClassType::Source(self.this_class());
-        self.all.find_field(class, name, self.scope.access)
+        self.all.field_in_scope(self.scope, name)
     }
 
     /// The field that an import gives the simple name `name`, which is not that of a
-    /// local variable or of a field of the analyzed class.
+    /// local variable or of a field of the analyzed class or one that encloses it.
     fn imported_field(&self, name: &Name) -> SemaResult<Option<ImportedField<'a>>> {
         self.all.imported_field(self.scope, name)
     }
 
     /// How a value of type `ty` selects a member (JLS 25 §6.6.2.1).
     fn access_through(&self, ty: Type) -> Result<Access<'a>, LibraryError> {
-        let selection = if self.is_own_type(ty)? {
-            Selection::Own
-        } else {
-            Selection::Other
+        let types = match ty {
+            Type::Class(class) => self.classes.supertypes(class)?,
+            _ => &[],
         };
-        Ok(self.scope.access.with(selection))
-    }
-
-    /// Whether `ty` is the analyzed class or a subclass.
-    fn is_own_type(&self, ty: Type) -> Result<bool, LibraryError> {
-        let class = ClassType::Source(self.this_class());
-        is_reference_subtype(self.classes, ty, Type::Class(class))
+        Ok(self.scope.access.with(Selection::Through(types)))
     }
 
     /// Whether the analyzed class can use the members of a value of type `ty`.
@@ -1510,8 +1522,9 @@ impl<'a> ClassContext<'a> {
             _ => None,
         };
         match class {
-            Some(ClassType::Source(class)) => Ok(self.classes.is_public(class)
-                || self.classes.package(class) == self.scope.access.package),
+            Some(ClassType::Source(class)) => {
+                Ok(self.classes.is_accessible(class, self.scope.access))
+            }
             Some(ClassType::Library(class)) => {
                 let name = &self.classes.library().record(class).name;
                 let library = self.classes.library().library();
@@ -1656,7 +1669,7 @@ fn collect_class_headers<'a>(
     fields: &mut Vec<FieldInfo>,
 ) -> SemaResult<ClassMembers<'a>> {
     let classes = scope.classes;
-    let class_id = scope.own_class(&class.name);
+    let class_id = scope.this_class();
     let first_field = fields.len();
 
     // Duplicate names (NJS0001), which need no types.
@@ -1815,7 +1828,7 @@ fn collect_class_headers<'a>(
         // JLS 25 §8.8.9.
         constructor_headers.push(constructor_header(
             classes,
-            class.visibility(),
+            class.visibility,
             Vec::new(),
             Vec::new(),
         ));
@@ -2040,11 +2053,10 @@ fn resolve_constant_values(
             name: &Name,
             user: ClassId,
         ) -> Option<Option<(ClassType, FoundField<'a>)>> {
-            let class = ClassType::Source(user);
             let scope = self.scopes[user.index()];
-            let own = self.members.find_field(class, name, scope.access);
-            if let Some(field) = self.found(own)? {
-                return Some(Some((class, field)));
+            let own = self.members.field_in_scope(scope, name);
+            if let Some((class, field)) = self.found(own)? {
+                return Some(Some((ClassType::Source(class), field)));
             }
             let imported = self.found(self.members.imported_field(scope, name))?;
             Some(imported.map(|it| (it.owner, it.field)))

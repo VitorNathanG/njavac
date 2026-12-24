@@ -1,5 +1,10 @@
+use std::collections::BTreeSet;
+use std::rc::Rc;
+
 use super::error::AttributeKind;
+use super::modified_utf8;
 use super::pool::ReferenceKind;
+use crate::fxhash::FxHashMap;
 use crate::java_string::JavaString;
 
 /// A `verification_type_info` in a StackMapTable frame: the verifier's view of
@@ -96,6 +101,89 @@ pub struct InnerClass {
     pub flags: u16,
 }
 
+/// The nested classes that the classes of a program can name, each after the one that
+/// encloses it.
+#[derive(Default)]
+pub struct NestedClasses {
+    entries: Vec<NestedClass>,
+    /// The positions of the entries by the names of their classes in Modified UTF-8.
+    positions: FxHashMap<Vec<u8>, usize>,
+}
+
+struct NestedClass {
+    entry: InnerClass,
+    /// The positions of the entries for the class that encloses it and for the member classes
+    /// that the program declares.
+    outer: Option<usize>,
+    members: Vec<usize>,
+}
+
+impl NestedClasses {
+    /// `declared` are the member classes of the program, and `referenced` other ones, which
+    /// class files describe.
+    pub fn new(
+        declared: impl Iterator<Item = InnerClass>,
+        referenced: impl Iterator<Item = InnerClass>,
+    ) -> Self {
+        let mut nested = Self::default();
+        for entry in declared {
+            if let (position, Some(outer)) = nested.add(entry) {
+                nested.entries[outer].members.push(position);
+            }
+        }
+        for entry in referenced {
+            nested.add(entry);
+        }
+        nested
+    }
+
+    /// Add `entry` and return its position and that of the class that encloses it.
+    fn add(&mut self, entry: InnerClass) -> (usize, Option<usize>) {
+        let position = self.entries.len();
+        let outer = entry.outer.as_ref().and_then(|it| self.position(it));
+        // No class file can have a name that is too long.
+        if let Ok(name) = modified_utf8::encode_str(&entry.class) {
+            self.positions.insert(name, position);
+        }
+        self.entries.push(NestedClass {
+            entry,
+            outer,
+            members: Vec::new(),
+        });
+        (position, outer)
+    }
+
+    fn position(&self, class: &str) -> Option<usize> {
+        let name = modified_utf8::encode_str(class).ok()?;
+        self.positions.get(&name).copied()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// The entries that the class file of `this_class` lists (JVMS 25 §4.7.6): those of the
+    /// classes in its constant pool, whose names are `named`, those that enclose them, which
+    /// their entries name, and its member classes. They keep their order.
+    pub(super) fn listed(&self, this_class: &str, named: &[&[u8]]) -> Vec<InnerClass> {
+        let mut listed = BTreeSet::new();
+        if let Some(own) = self.position(this_class) {
+            listed.extend(&self.entries[own].members);
+        }
+        for &name in named {
+            let mut next = self.positions.get(name).copied();
+            while let Some(position) = next {
+                listed.insert(position);
+                next = self.entries[position].outer;
+            }
+        }
+        let listed = listed.into_iter();
+        listed
+            .map(|position| self.entries[position].entry.clone())
+            .collect()
+    }
+}
+
 /// One owned class-file attribute. Vector order is serialization order.
 pub enum Attribute {
     ConstantValue(ConstantValueEntry),
@@ -107,6 +195,10 @@ pub enum Attribute {
     InnerClasses(Vec<InnerClass>),
     /// The internal names of the exceptions that a method declares.
     Exceptions(Vec<String>),
+    /// The internal name of the top-level class that encloses the class.
+    NestHost(String),
+    /// The internal names of the classes that the body of a top-level class contains.
+    NestMembers(Vec<String>),
 }
 
 impl Attribute {
@@ -120,6 +212,8 @@ impl Attribute {
             Self::BootstrapMethods(_) => AttributeKind::BootstrapMethods,
             Self::InnerClasses(_) => AttributeKind::InnerClasses,
             Self::Exceptions(_) => AttributeKind::Exceptions,
+            Self::NestHost(_) => AttributeKind::NestHost,
+            Self::NestMembers(_) => AttributeKind::NestMembers,
         }
     }
 }
@@ -294,9 +388,8 @@ pub struct ClassFile {
     pub fields: Vec<Field>,
     pub methods: Vec<Method>,
     pub attributes: Vec<Attribute>,
-    /// The nested classes that the class can name, each after the one that encloses
-    /// it. Serialization lists those that the constant pool names.
-    pub nested_classes: Vec<InnerClass>,
+    /// Serialization lists those that concern the class.
+    pub nested_classes: Rc<NestedClasses>,
 }
 
 impl ClassFile {
@@ -316,7 +409,7 @@ impl ClassFile {
             fields,
             methods,
             attributes: vec![Attribute::SourceFile(source_file.into())],
-            nested_classes: Vec::new(),
+            nested_classes: Rc::default(),
         }
     }
 }

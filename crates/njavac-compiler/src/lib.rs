@@ -202,6 +202,7 @@ mod tests {
     mod lines;
     mod locals;
     mod member_classes;
+    mod nested_classes;
     mod objects;
     mod packages;
     mod polymorphic_calls;
@@ -761,6 +762,8 @@ mod tests {
         fields: Vec<DecodedField>,
         methods: Vec<DecodedMethod>,
         source_file: Option<String>,
+        nest_host: Option<String>,
+        nest_members: Vec<String>,
     }
 
     struct DecodedClass {
@@ -902,6 +905,8 @@ mod tests {
 
         let class_attrs = usize::from(c.u16());
         let mut source_file = None;
+        let mut nest_host = None;
+        let mut nest_members = Vec::new();
         for _ in 0..class_attrs {
             let attr_name = pool.utf8(c.u16());
             let attr_len = usize::try_from(c.u32()).expect("class attr len");
@@ -911,6 +916,18 @@ mod tests {
                 assert_eq!(attr_len, 2);
                 let idx = u16::from_be_bytes([attr_bytes[0], attr_bytes[1]]);
                 source_file = Some(pool.utf8(idx).to_string());
+            } else if attr_name == "NestHost" {
+                assert!(nest_host.is_none(), "duplicate NestHost attribute");
+                assert_eq!(attr_len, 2);
+                let host = u16::from_be_bytes([attr_bytes[0], attr_bytes[1]]);
+                nest_host = Some(pool.class_name(host).to_string());
+            } else if attr_name == "NestMembers" {
+                assert!(nest_members.is_empty(), "duplicate NestMembers attribute");
+                let mut members = classfile::Cursor::new(attr_bytes);
+                nest_members = (0..members.u16())
+                    .map(|_| pool.class_name(members.u16()).to_string())
+                    .collect();
+                assert_eq!(members.pos, attr_len);
             }
         }
         assert_eq!(c.pos, bytes.len());
@@ -923,6 +940,8 @@ mod tests {
             fields,
             methods,
             source_file,
+            nest_host,
+            nest_members,
         }
     }
 
@@ -3333,8 +3352,7 @@ public class MethodOps {
 
         // Unsupported valid member syntax -> NJP1001.
         for member in [
-            "static class Inner {}",
-            "static interface I {}",
+            "class Inner {}",
             "static enum E {}",
             "static record R(int x) {}",
             "static List<String> x;",

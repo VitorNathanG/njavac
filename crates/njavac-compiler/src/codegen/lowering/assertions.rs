@@ -4,7 +4,7 @@ use super::super::CodegenError;
 use super::super::instruction::*;
 use super::super::stack::StackValue;
 use super::Gen;
-use crate::ast::{ExprId, PrimitiveType, Type};
+use crate::ast::{ClassType, ExprId, PrimitiveType, Type};
 use crate::sema::{ASSERTIONS_DISABLED, BooleanFlow, ResolvedInvocation};
 
 impl Gen<'_, '_> {
@@ -48,12 +48,17 @@ impl Gen<'_, '_> {
         Ok(())
     }
 
-    /// Set the field to `!C.class.desiredAssertionStatus()` for this class `C`.
+    /// Set the field to `!C.class.desiredAssertionStatus()` for the top-level class `C` that
+    /// encloses this one (JLS 25 §14.10).
     pub(super) fn gen_assertion_status(
         &mut self,
         desired_status: &ResolvedInvocation,
     ) -> Result<(), CodegenError> {
-        let class = self.class_index(Type::Class(self.this_class))?;
+        let classes = self.analysis.classes();
+        let this_class = self.this_class.as_source();
+        let this_class = this_class.expect("the class is of the source");
+        let outermost = ClassType::Source(classes.outermost(this_class));
+        let class = self.class_index(Type::Class(outermost))?;
         self.emit_ldc(class, StackValue::Class(desired_status.owner()))?;
         self.emit_method_call(INVOKEVIRTUAL, desired_status)?;
         self.emit_op(ICONST_1)?;

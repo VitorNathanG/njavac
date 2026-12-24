@@ -182,6 +182,7 @@ impl ClassFileRecord {
         flags: u16,
         superclass: String,
         interfaces: Vec<String>,
+        inner_classes: Vec<InnerClassRecord>,
     ) -> Self {
         Self {
             origin: Origin::Source,
@@ -193,7 +194,7 @@ impl ClassFileRecord {
             fields: Vec::new(),
             methods: Vec::new(),
             bridges: Vec::new(),
-            inner_classes: Vec::new(),
+            inner_classes,
             permitted: Vec::new(),
             preview: false,
         }
@@ -221,6 +222,28 @@ impl ClassFileRecord {
     /// The entry for this class, if it is not a top-level class.
     pub(crate) fn own_inner_class(&self) -> Option<&InnerClassRecord> {
         self.inner_classes.iter().find(|it| it.class == self.name)
+    }
+
+    /// The name as in source, with the package and the enclosing classes.
+    pub(crate) fn source_name(&self) -> String {
+        let mut names = Vec::new();
+        let mut outermost = self.name.as_str();
+        // A malformed class file can make a class its own outer class.
+        for _ in 0..self.inner_classes.len() {
+            let entry = self.inner_classes.iter().find(|it| it.class == outermost);
+            let Some((outer, name)) = entry.and_then(|it| it.outer.as_ref().zip(it.name.as_ref()))
+            else {
+                break;
+            };
+            names.push(name.as_str());
+            outermost = outer;
+        }
+        let mut full = outermost.replace('/', ".");
+        for name in names.into_iter().rev() {
+            full.push('.');
+            full.push_str(name);
+        }
+        full
     }
 
     pub(crate) fn package(&self) -> &str {

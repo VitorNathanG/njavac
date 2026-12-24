@@ -501,7 +501,7 @@ fn super_names_a_direct_superinterface() {
             ),
             (
                 SemanticError,
-                "`Y` is not the class that contains the code",
+                "`Y` is not the innermost class that contains the code",
                 &["class X extends Y { void f() { ¦Y.super.toString(); } } class Y {}"],
             ),
             (

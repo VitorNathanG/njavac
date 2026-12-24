@@ -1,7 +1,7 @@
 //! What the class names of a source unit refer to.
 
 use super::header::Header;
-use super::library_member::{declared_class, member_classes, member_classes_among};
+use super::library_member::{declared_member, member_classes, member_classes_among};
 use super::member::{Members, has_recorded_field};
 use super::static_import::StaticImport;
 use crate::ast::{
@@ -10,7 +10,7 @@ use crate::ast::{
 };
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::fxhash::FxHashMap;
-use crate::library::{ACC_STATIC, Access, InnerClassRecord, Library, LibraryError, Selection};
+use crate::library::{ACC_STATIC, Access, Body, InnerClassRecord, Library, Selection};
 use crate::span::Span;
 
 const JAVA_LANG: &str = "java/lang";
@@ -46,9 +46,9 @@ pub(super) struct Scope<'a> {
     pub(super) unit: &'a UnitScope,
     /// What a member needs so that the place can use it. The selection is `Own`.
     pub(super) access: Access<'a>,
-    /// The class whose body has the place, if it has a supertype other than `Object`. Its
-    /// inherited member classes are in scope.
-    subclass: Option<ClassId>,
+    /// The innermost class whose body has the place. The member classes of this class and of
+    /// those that enclose it are in scope.
+    class: Option<ClassId>,
     /// The `extends` or `implements` clause that is the place, while the supertypes are
     /// resolved.
     header: Option<Header<'a>>,
@@ -61,6 +61,9 @@ enum PackageMember {
     /// Not `public`, and in another package.
     Inaccessible,
     Preview,
+    /// A class file that a member class of the source replaces, because it has its binary
+    /// name.
+    Replaced,
     Class(ClassType),
 }
 
@@ -228,7 +231,7 @@ impl UnitScope {
         own_classes: &[Class],
         classes: &ClassTable<'_>,
     ) -> SemaResult<()> {
-        let is_declared = own_classes.iter().any(|class| class.name == name.text);
+        let is_declared = top_level(own_classes).any(|class| class.name == name.text);
         let declared = classes.find_in(&self.package, &name.text);
         if is_declared && imported.iter().any(|class| class.as_source() != declared) {
             return Err(Diagnostic::semantic(
@@ -309,12 +312,17 @@ fn check_package_name(package: &QualifiedName, library: &Library) -> SemaResult<
     Ok(())
 }
 
+/// The top-level classes among those of a unit.
+fn top_level(own_classes: &[Class]) -> impl Iterator<Item = &Class> {
+    own_classes.iter().filter(|class| class.outer.is_none())
+}
+
 /// Refuse classes of a named package if the class path has a package with the name of one.
 fn check_class_names(package: &str, own_classes: &[Class], library: &Library) -> SemaResult<()> {
     if package.is_empty() {
         return Ok(());
     }
-    for class in own_classes {
+    for class in top_level(own_classes) {
         let name = join_package(package, &class.name);
         if library.is_class_path_package(&name)? {
             return Err(Diagnostic::semantic(
@@ -348,47 +356,55 @@ impl<'a> Scope<'a> {
             classes,
             unit,
             access: Access::outside(&unit.package),
-            subclass: None,
+            class: None,
             header: None,
         }
     }
 
-    /// The clause `header` of a class of `unit`.
+    /// The clause `header` of a class of `unit` that is declared in the body of the class
+    /// `outer`, if it is a member class, and in all `bodies`.
     pub(super) fn in_header(
         classes: &'a ClassTable<'a>,
         unit: &'a UnitScope,
         header: Header<'a>,
+        outer: Option<ClassId>,
+        bodies: &'a [Body<'a>],
     ) -> Self {
-        Self {
-            header: Some(header),
-            ..Self::outside(classes, unit)
-        }
+        let mut scope = Self::outside(classes, unit);
+        scope.header = Some(header);
+        scope.class = outer;
+        scope.access.bodies = bodies;
+        scope
     }
 
-    /// The body of `class`, once the supertypes are known.
+    /// The body of `class`, which is the last one of `bodies`.
     pub(super) fn body(
         classes: &'a ClassTable<'a>,
         unit: &'a UnitScope,
         class: ClassId,
-    ) -> Result<Self, LibraryError> {
-        let has_supertypes = classes.has_supertypes(class);
-        let supertypes = if has_supertypes {
-            classes.supertypes(ClassType::Source(class))?
-        } else {
-            &[]
-        };
-        Ok(Self {
+        bodies: &'a [Body<'a>],
+    ) -> Self {
+        Self {
             classes,
             unit,
             access: Access {
                 package: &unit.package,
-                class: Some(classes.internal_name(class)),
-                supertypes,
+                bodies,
                 selection: Selection::Own,
             },
-            subclass: has_supertypes.then_some(class),
+            class: Some(class),
             header: None,
-        })
+        }
+    }
+
+    /// The class whose body is the scope.
+    pub(super) fn this_class(self) -> ClassId {
+        self.class.expect("the scope is a class body")
+    }
+
+    /// The classes whose bodies contain the place, the innermost one first.
+    pub(super) fn enclosing_classes(self) -> impl Iterator<Item = ClassId> {
+        std::iter::successors(self.class, move |&class| self.classes.outer(class))
     }
 
     /// The class that an import names (JLS 25 §7.5.1).
@@ -413,16 +429,9 @@ impl<'a> Scope<'a> {
     /// it, as in a canonical name (JLS 25 §6.7).
     fn declared_member(self, mut class: ClassType, names: &[&Name]) -> SemaResult<ClassType> {
         for name in names {
-            // A source class declares no member classes.
-            let record = match class {
-                ClassType::Source(_) => None,
-                _ => self.classes.record(class)?,
-            };
-            let member = record.and_then(|record| {
-                let member = declared_class(record, &name.text);
-                member.filter(|it| self.access.permits_class(record, &record.name, it.flags))
-            });
-            let member = member.ok_or_else(|| missing(name.span, &name.text))?;
+            let member = declared_member(self.classes, class, &name.text, self.access)?;
+            let member = member.filter(|&(_, is_usable)| is_usable);
+            let (member, _) = member.ok_or_else(|| missing(name.span, &name.text))?;
             class = self.member_type(member, &name.text, name.span)?;
         }
         Ok(class)
@@ -477,7 +486,12 @@ impl<'a> Scope<'a> {
         name: &str,
         span: Span,
     ) -> SemaResult<ClassType> {
-        if self.classes.find(&member.class).is_some() {
+        if let Some(class) = self.classes.find(&member.class) {
+            let outer = self.classes.outer(class);
+            let outer = outer.map(|outer| self.classes.internal_name(outer));
+            if outer.is_some() && outer == member.outer.as_deref() {
+                return Ok(ClassType::Source(class));
+            }
             let message = format!(
                 "the source declares a class like the member class `{}`",
                 name
@@ -508,12 +522,6 @@ impl<'a> Scope<'a> {
         Ok(ClassType::Library(class))
     }
 
-    /// A class that the unit declares.
-    pub(super) fn own_class(self, name: &str) -> ClassId {
-        let class = self.classes.find_in(&self.unit.package, name);
-        class.expect("the class is declared")
-    }
-
     /// Whether an import can name `package`.
     fn is_package(self, package: &str) -> SemaResult<bool> {
         let library = self.classes.library().library();
@@ -527,8 +535,7 @@ impl<'a> Scope<'a> {
     /// the source, nor to the unnamed one, so it is not asked for these.
     fn class_of(self, package: &str, name: &str) -> SemaResult<PackageMember> {
         if let Some(class) = self.classes.find_in(package, name) {
-            let is_accessible = self.classes.is_public(class) || package == self.unit.package;
-            return Ok(if is_accessible {
+            return Ok(if self.classes.is_accessible(class, self.access) {
                 PackageMember::Class(ClassType::Source(class))
             } else {
                 PackageMember::Inaccessible
@@ -545,6 +552,8 @@ impl<'a> Scope<'a> {
             || self.classes.is_source_package(package)
             || library.library().is_class_path_package(package)?;
         let name = join_package(package, name);
+        // The source class is a member class, which no package has.
+        let is_replaced = self.classes.find(&name).is_some();
         let found = if is_class_path_only {
             library.find_on_class_path(&name)?
         } else {
@@ -556,6 +565,8 @@ impl<'a> Scope<'a> {
         let record = library.record(class);
         Ok(if record.own_inner_class().is_some() {
             PackageMember::Missing
+        } else if is_replaced {
+            PackageMember::Replaced
         } else if !self.access.permits(record, record.flags) {
             PackageMember::Inaccessible
         } else if record.preview {
@@ -567,7 +578,7 @@ impl<'a> Scope<'a> {
 
     /// The class in scope with the simple name `name` (JLS 25 §6.4.1).
     fn find_simple(self, name: &str, span: Span) -> SemaResult<Option<ClassType>> {
-        if let Some(class) = self.subclass {
+        for class in self.enclosing_classes() {
             let class = ClassType::Source(class);
             match member_classes(self.classes, class, name, self.access)?[..] {
                 [] => {}
@@ -594,8 +605,10 @@ impl<'a> Scope<'a> {
             Some(_) => return Err(ambiguous(span, name)),
             None => {}
         }
-        if let PackageMember::Class(class) = self.class_of(&self.unit.package, name)? {
-            return Ok(Some(class));
+        match self.class_of(&self.unit.package, name)? {
+            PackageMember::Class(class) => return Ok(Some(class)),
+            PackageMember::Replaced => return Err(replaced(span, name).into()),
+            PackageMember::Missing | PackageMember::Inaccessible | PackageMember::Preview => {}
         }
         let mut found = PackageMember::Missing;
         for package in &self.unit.on_demand {
@@ -622,6 +635,7 @@ impl<'a> Scope<'a> {
         match found {
             PackageMember::Missing | PackageMember::Inaccessible => Ok(None),
             PackageMember::Preview => Err(preview(span, name).into()),
+            PackageMember::Replaced => Err(replaced(span, name).into()),
             PackageMember::Class(class) => Ok(Some(class)),
         }
     }
@@ -665,6 +679,9 @@ impl<'a> Scope<'a> {
                         ),
                     )
                     .into());
+                }
+                PackageMember::Replaced => {
+                    return Err(replaced(segment.span, &dotted(&segments[..len])).into());
                 }
                 PackageMember::Preview => {
                     return Err(preview(segment.span, &dotted(&segments[..len])).into());
@@ -739,6 +756,12 @@ impl<'a> Scope<'a> {
         }
         Ok((class, parts[len - 1].1))
     }
+}
+
+fn replaced(span: Span, name: &str) -> Diagnostic {
+    let message =
+        format!("`{name}` is a class file with the binary name of a member class of the source");
+    Diagnostic::unsupported_semantic(span, message)
 }
 
 fn preview(span: Span, name: &str) -> Diagnostic {

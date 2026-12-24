@@ -79,15 +79,17 @@ fn the_syntax_of_interfaces_is_checked() {
             ),
             (
                 ParseError,
-                "repeated class modifier",
-                &[
-                    "public ¦public interface I {}",
-                    "abstract ¦abstract interface I {}",
-                ],
+                "repeated modifier `public`",
+                &["public ¦public interface I {}"],
             ),
             (
                 ParseError,
-                "expected Class, found Static",
+                "repeated modifier `abstract`",
+                &["abstract ¦abstract interface I {}"],
+            ),
+            (
+                ParseError,
+                "modifier `static` not allowed on interface",
                 &["¦static interface I {}"],
             ),
             (
@@ -195,8 +197,8 @@ fn the_syntax_of_interfaces_is_checked() {
             ),
             (
                 UnsupportedSyntax,
-                "nested class declaration is unsupported",
-                &["interface I { ¦class C {} }"],
+                "nested enum declaration is unsupported",
+                &["interface I { ¦enum C {} }"],
             ),
         ],
     );

@@ -1,7 +1,7 @@
 use super::buffer::ByteBuf;
 use super::error::{AttributeKind, ClassfileError, TableKind};
 use super::model::{
-    Attribute, BootstrapArg, ClassFile, ConstantValueEntry, InnerClass, LocalsId, StackMapTable,
+    Attribute, BootstrapArg, ClassFile, ConstantValueEntry, LocalsId, StackMapTable,
     VerificationType,
 };
 use super::pool::ConstantPool;
@@ -56,10 +56,13 @@ impl ClassFile {
         for attribute in &self.attributes {
             write_attribute(&mut attributes, attribute, &mut cp)?;
         }
-        let named = self.named_nested_classes(&cp);
-        if !named.is_empty() {
-            write_attribute(&mut attributes, &Attribute::InnerClasses(named), &mut cp)?;
-            attribute_count += 1;
+        if !self.nested_classes.is_empty() {
+            let named = cp.class_names();
+            let listed = self.nested_classes.listed(&self.this_class, &named);
+            if !listed.is_empty() {
+                write_attribute(&mut attributes, &Attribute::InnerClasses(listed), &mut cp)?;
+                attribute_count += 1;
+            }
         }
         body.u16(checked_u16_count(
             TableKind::ClassAttributes,
@@ -74,21 +77,6 @@ impl ClassFile {
         cp.serialize(&mut buf);
         buf.bytes(body.as_slice());
         Ok(buf.into_vec())
-    }
-
-    /// The nested classes that `cp` names, and those that enclose them, which their
-    /// entries name.
-    fn named_nested_classes(&self, cp: &ConstantPool) -> Vec<InnerClass> {
-        let mut named: Vec<&InnerClass> = Vec::new();
-        for nested in self.nested_classes.iter().rev() {
-            let encloses_named = named
-                .iter()
-                .any(|it| it.outer.as_ref() == Some(&nested.class));
-            if encloses_named || cp.has_class(&nested.class) {
-                named.push(nested);
-            }
-        }
-        named.into_iter().rev().cloned().collect()
     }
 }
 
@@ -235,6 +223,13 @@ fn write_attribute_body(
         }
         Attribute::Exceptions(classes) => {
             buf.u16(checked_u16_count(TableKind::Exceptions, classes.len())?);
+            for class in classes {
+                buf.u16(cp.class(class)?);
+            }
+        }
+        Attribute::NestHost(host) => buf.u16(cp.class(host)?),
+        Attribute::NestMembers(classes) => {
+            buf.u16(checked_u16_count(TableKind::NestMembers, classes.len())?);
             for class in classes {
                 buf.u16(cp.class(class)?);
             }
@@ -417,6 +412,8 @@ pub(crate) use tests::{DecodedFrame, decode_stack_map};
 
 #[cfg(test)]
 mod tests {
+    use std::rc::Rc;
+
     use super::*;
     use crate::classfile::buffer::Cursor;
     use crate::classfile::pool::{DecodedEntry, DecodedPool};
@@ -994,7 +991,7 @@ mod tests {
             this_class: "Sample".into(),
             super_class: "java/lang/Object".into(),
             interfaces: Vec::new(),
-            nested_classes: Vec::new(),
+            nested_classes: Rc::default(),
             fields: (0..65_536).map(|_| Field::new(0x0008, "", "I")).collect(),
             methods: Vec::new(),
             attributes: Vec::new(),
@@ -1012,7 +1009,7 @@ mod tests {
             this_class: "Sample".into(),
             super_class: "java/lang/Object".into(),
             interfaces: Vec::new(),
-            nested_classes: Vec::new(),
+            nested_classes: Rc::default(),
             fields: vec![Field {
                 access_flags: 0x0018,
                 name: "x".into(),
@@ -1038,7 +1035,7 @@ mod tests {
             this_class: "Sample".into(),
             super_class: "java/lang/Object".into(),
             interfaces: Vec::new(),
-            nested_classes: Vec::new(),
+            nested_classes: Rc::default(),
             fields: (0..65_535).map(|_| Field::new(0x0008, "f", "I")).collect(),
             methods: Vec::new(),
             attributes: Vec::new(),
@@ -1050,7 +1047,7 @@ mod tests {
             this_class: "Sample".into(),
             super_class: "java/lang/Object".into(),
             interfaces: Vec::new(),
-            nested_classes: Vec::new(),
+            nested_classes: Rc::default(),
             fields: Vec::new(),
             methods: (0..65_536)
                 .map(|_| Method {
@@ -1075,7 +1072,7 @@ mod tests {
             this_class: "Sample".into(),
             super_class: "java/lang/Object".into(),
             interfaces: Vec::new(),
-            nested_classes: Vec::new(),
+            nested_classes: Rc::default(),
             fields: Vec::new(),
             methods: Vec::new(),
             attributes: (0..65_536)
@@ -1667,7 +1664,7 @@ mod tests {
             this_class: "Sample".into(),
             super_class: "java/lang/Object".into(),
             interfaces: Vec::new(),
-            nested_classes: Vec::new(),
+            nested_classes: Rc::default(),
             fields: vec![Field {
                 access_flags: 0x0018,
                 name: "x".into(),
@@ -1691,7 +1688,7 @@ mod tests {
             this_class: "Sample".into(),
             super_class: "java/lang/Object".into(),
             interfaces: Vec::new(),
-            nested_classes: Vec::new(),
+            nested_classes: Rc::default(),
             fields: vec![Field {
                 access_flags: 0x0018,
                 name: "x".into(),
@@ -1997,7 +1994,7 @@ mod tests {
             this_class: "Sample".into(),
             super_class: "java/lang/Object".into(),
             interfaces: Vec::new(),
-            nested_classes: Vec::new(),
+            nested_classes: Rc::default(),
             fields: Vec::new(),
             methods: Vec::new(),
             attributes: (0..65_536)

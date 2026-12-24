@@ -273,11 +273,13 @@ fn a_class_header_is_checked() {
             ),
             (
                 ParseError,
-                "repeated class modifier",
-                &[
-                    "final ¦final class X {}",
-                    "abstract public ¦abstract class X {}",
-                ],
+                "repeated modifier `final`",
+                &["final ¦final class X {}"],
+            ),
+            (
+                ParseError,
+                "repeated modifier `abstract`",
+                &["abstract public ¦abstract class X {}"],
             ),
         ],
     );

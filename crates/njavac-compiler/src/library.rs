@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use class_path::{ClassPath, FoundClass};
 use image::Image;
 
-pub(crate) use access::{Access, Selection};
+pub(crate) use access::{Access, Body, Selection};
 pub(crate) use class_file::{
     ACC_ABSTRACT, ACC_BRIDGE, ACC_FINAL, ACC_INTERFACE, ACC_NATIVE, ACC_PRIVATE, ACC_PROTECTED,
     ACC_PUBLIC, ACC_STATIC, ACC_SYNCHRONIZED, ACC_SYNTHETIC, ClassFileRecord, ConstantRecord,
@@ -352,7 +352,7 @@ impl Library {
                 outer: Some(outer),
                 flags,
                 ..
-            }) => access.permits_class(&record, outer, *flags),
+            }) => access.permits_class(record.origin, &record.inner_classes, outer, *flags),
             None => access.permits(&record, record.flags),
         };
         Ok(is_permitted

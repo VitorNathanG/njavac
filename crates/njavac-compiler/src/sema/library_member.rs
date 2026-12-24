@@ -160,22 +160,56 @@ pub(super) fn member_classes<'t>(
     name: &str,
     access: Access<'_>,
 ) -> Result<Vec<&'t InnerClassRecord>, LibraryError> {
-    // A source class declares no member classes.
-    if let ClassType::Source(class) = class {
-        if !classes.has_supertypes(class) {
-            return Ok(Vec::new());
-        }
-    } else if let Some(record) = classes.record(class)?
-        && let Some(own) = declared_class(record, name)
-    {
-        let is_usable = access.permits_class(record, &record.name, own.flags);
+    if let Some((own, is_usable)) = declared_member(classes, class, name, access)? {
         return Ok(is_usable.then_some(own).into_iter().collect());
+    }
+    if let ClassType::Source(class) = class
+        && !classes.has_supertypes(class)
+    {
+        return Ok(Vec::new());
     }
     Ok(member_classes_among(
         classes.supertypes(class)?,
         name,
         access,
     ))
+}
+
+/// The member class `name` that `class` declares, and whether code with `access` can use it.
+/// The supertypes of a source class need not be known.
+pub(super) fn declared_member<'t>(
+    classes: &'t ClassTable<'_>,
+    class: ClassType,
+    name: &str,
+    access: Access<'_>,
+) -> Result<Option<(&'t InnerClassRecord, bool)>, LibraryError> {
+    if let ClassType::Source(id) = class {
+        let own = classes.declared_member(id, name);
+        return Ok(own.map(|own| {
+            let (entries, outer) = (classes.inner_classes(id), classes.internal_name(id));
+            let is_usable = access.permits_class(Origin::Source, entries, outer, own.flags);
+            (own, is_usable)
+        }));
+    }
+    let Some(record) = classes.record(class)? else {
+        return Ok(None);
+    };
+    let own = declared_class(record, name);
+    Ok(own.map(|own| (own, permits_member_class(record, own, access))))
+}
+
+/// Whether code with `access` can use `member`, which the class of `record` declares.
+fn permits_member_class(
+    record: &ClassFileRecord,
+    member: &InnerClassRecord,
+    access: Access<'_>,
+) -> bool {
+    access.permits_class(
+        record.origin,
+        &record.inner_classes,
+        &record.name,
+        member.flags,
+    )
 }
 
 /// The member classes `name` of the class at the start of `types` that code with `access`
@@ -190,18 +224,14 @@ pub(super) fn member_classes_among<'t>(
         let record = &types[position].record;
         let member = declared_class(record, name);
         found.extend(member.filter(|it| {
-            is_inherited(types, position, it.flags)
-                && access.permits_class(record, &record.name, it.flags)
+            is_inherited(types, position, it.flags) && permits_member_class(record, it, access)
         }));
     }
     found
 }
 
 /// The member class `name` that a class declares. One that a compiler added does not count.
-pub(super) fn declared_class<'t>(
-    record: &'t ClassFileRecord,
-    name: &str,
-) -> Option<&'t InnerClassRecord> {
+fn declared_class<'t>(record: &'t ClassFileRecord, name: &str) -> Option<&'t InnerClassRecord> {
     let mut entries = record.inner_classes.iter();
     entries.find(|it| {
         it.outer.as_ref() == Some(&record.name)
@@ -313,7 +343,9 @@ pub(super) fn unpermitted_exception(
     for name in exceptions {
         let exception = classes.class_type(name)?;
         if is_checked(classes, exception)? && !is_permitted(classes, exception, permitted)? {
-            return Ok(Some(name.replace('/', ".")));
+            let record = classes.record(exception)?;
+            let name = record.map_or_else(|| name.replace('/', "."), |it| it.source_name());
+            return Ok(Some(name));
         }
     }
     Ok(None)

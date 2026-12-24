@@ -9,7 +9,7 @@ use crate::ast::{Class, ClassId, ClassTable, ClassType, Parents, QualifiedName};
 use crate::diagnostic::{CompileError, Diagnostic, SemaError, SemaResult};
 use crate::fxhash::FxHashSet;
 use crate::library::{
-    ACC_FINAL, ACC_STATIC, ClassFileRecord, JAVA_LANG_OBJECT, Kind, LibraryError, Origin,
+    ACC_FINAL, ACC_STATIC, Body, ClassFileRecord, JAVA_LANG_OBJECT, Kind, LibraryError, Origin,
     SourceClasses, Supertype, direct_supertypes,
 };
 use crate::span::Span;
@@ -129,11 +129,8 @@ pub(super) fn resolve_headers(
         is_undecided: Cell::new(false),
         import_depth: Cell::new(0),
     };
-    let ids = source_classes.iter().map(|class| {
-        let scope = Scope::outside(classes, &scopes[class.unit]);
-        scope.own_class(&class.name)
-    });
-    headers.resolve_all(ids.collect())
+    let ids = 0..source_classes.len();
+    headers.resolve_all(ids.map(|position| classes.at(position)).collect())
 }
 
 impl Headers<'_> {
@@ -372,13 +369,14 @@ impl Headers<'_> {
         let record_of = |name: &str| {
             let class = self.classes.find(name)?;
             Some(if is_open(class) {
-                let flags = self.source_classes[class.index()].flags();
+                let flags = self.classes.access_flags(class);
                 let superclass = JAVA_LANG_OBJECT.to_owned();
                 Arc::new(ClassFileRecord::declared(
                     name.to_owned(),
                     flags,
                     superclass,
                     Vec::new(),
+                    self.classes.inner_classes(class).to_vec(),
                 ))
             } else {
                 Arc::clone(self.classes.source_record(class))
@@ -412,8 +410,13 @@ impl Headers<'_> {
         class: ClassId,
         parent: ClassType,
     ) -> Result<(), LibraryError> {
-        // A source class is a top-level class, and its record needs its supertypes.
-        if matches!(parent, ClassType::Source(_)) {
+        // The record of a source class needs its supertypes.
+        if let ClassType::Source(parent) = parent {
+            let mut enclosing = self.classes.outer(parent);
+            while let Some(outer) = enclosing {
+                self.add_dependencies(class, ClassType::Source(outer))?;
+                enclosing = self.classes.outer(outer);
+            }
             return Ok(());
         }
         let Some(record) = self.classes.record(parent)? else {
@@ -495,10 +498,22 @@ impl Headers<'_> {
     fn find_parents(&self, class: ClassId) -> SemaResult<Parents> {
         let mut parents = Parents::NONE;
         let mut is_unsure = false;
-        for (kind, name) in clauses(&self.source_classes[class.index()]) {
+        let source = &self.source_classes[class.index()];
+        let outer = self.classes.outer(class);
+        let mut bodies = Vec::new();
+        if let Some(outer) = outer.filter(|_| clauses(source).next().is_some()) {
+            // The members of the enclosing classes are in scope, also the inherited ones.
+            let enclosing = std::iter::successors(Some(outer), |&it| self.classes.outer(it));
+            let enclosing: Vec<ClassId> = enclosing.collect();
+            for &class in enclosing.iter().rev() {
+                self.complete(ClassType::Source(class))?;
+            }
+            bodies = self.classes.bodies(outer)?;
+        }
+        for (kind, name) in clauses(source) {
             // An import that was undecided for one name does not concern the next one.
             is_unsure |= self.unsure.borrow_mut().remove(&class);
-            let parent = self.find_parent(class, kind, name)?;
+            let parent = self.find_parent(class, &bodies, kind, name)?;
             match kind {
                 Kind::Class => parents.superclass = parent,
                 Kind::Interface if parents.interfaces.contains(&parent) => {
@@ -518,6 +533,7 @@ impl Headers<'_> {
     fn find_parent(
         &self,
         class: ClassId,
+        bodies: &[Body<'_>],
         kind: Kind,
         name: &QualifiedName,
     ) -> SemaResult<ClassType> {
@@ -526,7 +542,8 @@ impl Headers<'_> {
             headers: self,
             class,
         };
-        let scope = Scope::in_header(self.classes, unit, header);
+        let outer = self.classes.outer(class);
+        let scope = Scope::in_header(self.classes, unit, header, outer, bodies);
         let span = name.span();
         let parent = scope.resolve_class(name, span)?;
         let source_name = &name.name.text;

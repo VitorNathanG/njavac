@@ -1,8 +1,8 @@
 //! Abstract syntax tree for the supported Java subset.
 //!
-//! The subset is top-level interfaces, and classes with an optional superclass and superinterfaces, holding
-//! constructors, methods, fields, and initializer blocks in textual declaration order. Bodies hold blocks, empty
-//! statements, multi-declarator local declarations (optionally `final`),
+//! The subset is interfaces, and classes with an optional superclass and superinterfaces, at the top level or as
+//! `static` members, holding constructors, methods, fields, and initializer blocks in textual declaration order.
+//! Bodies hold blocks, empty statements, multi-declarator local declarations (optionally `final`),
 //! `if`/`else`, `while`, `do-while`, basic `for`, labeled statements,
 //! `break`/`continue`, `return`, `throw`, `try` with `catch` and `finally`, classic `switch`, constructor calls, and
 //! statement expressions (calls, object creation, assignments, compound assignments, and
@@ -26,9 +26,10 @@ use std::sync::Arc;
 use crate::fxhash::FxHashMap;
 use crate::java_string::JavaString;
 use crate::library::{
-    ACC_ABSTRACT, ACC_FINAL, ACC_INTERFACE, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC,
-    ClassFileRecord, FieldRecord, JAVA_LANG_OBJECT, JAVA_LANG_STRING, Library, LibraryClassId,
-    LibraryError, MethodRecord, SourceClasses, Supertype, UsedClasses,
+    ACC_ABSTRACT, ACC_FINAL, ACC_INTERFACE, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC,
+    Access, Body, ClassFileRecord, FieldRecord, InnerClassRecord, JAVA_LANG_OBJECT,
+    JAVA_LANG_STRING, Library, LibraryClassId, LibraryError, MethodRecord, Origin, SourceClasses,
+    Supertype, UsedClasses,
 };
 use crate::span::Span;
 
@@ -83,7 +84,8 @@ pub struct Unit {
 #[derive(Debug)]
 pub struct Program {
     pub units: Vec<Unit>,
-    /// The top-level classes in the order of the units and then of the text.
+    /// The classes in the order of the units and then of the text, each before the classes
+    /// that its body declares.
     pub classes: Vec<Class>,
     pub exprs: ExprArena,
     pub array_inits: ArrayInitArena,
@@ -596,14 +598,101 @@ pub enum ClassKind {
     Interface,
 }
 
-/// `[public] [abstract | final] class Name [extends Superclass] [implements Interfaces] { ... }`
-/// or `[public] [abstract] interface Name [extends Interfaces] { ... }`.
+/// Where a class or interface is declared.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ClassPlace {
+    TopLevel,
+    InClass,
+    InInterface,
+}
+
+/// What the modifiers of a class or interface say.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ClassModifiers {
+    pub visibility: Visibility,
+    /// Also without the word, for an interface and in one (JLS 25 §8.5.1, §9.5).
+    pub is_static: bool,
+    pub kind: ClassKind,
+}
+
+impl ClassModifiers {
+    /// Those of a declaration, whose modifiers are not repeated.
+    pub fn validate(
+        modifiers: &[Modifier],
+        place: ClassPlace,
+        is_interface: bool,
+    ) -> Result<Self, (Span, String)> {
+        let mut visibility = match place {
+            ClassPlace::InInterface => Visibility::Public,
+            ClassPlace::TopLevel | ClassPlace::InClass => Visibility::PackagePrivate,
+        };
+        let mut is_static = match place {
+            ClassPlace::TopLevel => false,
+            ClassPlace::InClass => is_interface,
+            ClassPlace::InInterface => true,
+        };
+        let mut kind = if is_interface {
+            ClassKind::Interface
+        } else {
+            ClassKind::Open
+        };
+        for modifier in modifiers {
+            let combined = match (modifier.kind, place) {
+                (ModifierKind::Public, _) => {
+                    visibility = Visibility::Public;
+                    continue;
+                }
+                (ModifierKind::Protected, ClassPlace::InClass) => {
+                    visibility = Visibility::Protected;
+                    continue;
+                }
+                (ModifierKind::Private, ClassPlace::InClass) => {
+                    visibility = Visibility::Private;
+                    continue;
+                }
+                (ModifierKind::Static, ClassPlace::InClass | ClassPlace::InInterface) => {
+                    is_static = true;
+                    continue;
+                }
+                (ModifierKind::Abstract, _) => ClassKind::Abstract,
+                (ModifierKind::Final, _) if !is_interface => ClassKind::Final,
+                (other, _) => {
+                    let noun = if is_interface { "interface" } else { "class" };
+                    let message = format!("modifier `{}` not allowed on {noun}", other.as_str());
+                    return Err((modifier.span, message));
+                }
+            };
+            match kind {
+                ClassKind::Interface => {}
+                ClassKind::Open => kind = combined,
+                ClassKind::Abstract | ClassKind::Final => {
+                    return Err((
+                        modifier.span,
+                        "illegal combination of modifiers: `abstract` and `final`".to_owned(),
+                    ));
+                }
+            }
+        }
+        Ok(Self {
+            visibility,
+            is_static,
+            kind,
+        })
+    }
+}
+
+/// `modifiers class Name [extends Superclass] [implements Interfaces] { ... }` or
+/// `modifiers interface Name [extends Interfaces] { ... }`.
 #[derive(Debug)]
 pub struct Class {
     /// The position of its source unit, which its spans and lines refer to.
     pub unit: usize,
+    /// The position in the program of the class whose body declares it, if it is a member
+    /// class, which is always static.
+    pub outer: Option<usize>,
     pub span: Span,
-    pub is_public: bool,
+    /// The access, which the implicit constructor shares.
+    pub visibility: Visibility,
     pub kind: ClassKind,
     pub name: String,
     pub name_span: Span,
@@ -614,20 +703,21 @@ pub struct Class {
     /// and the bridge methods.
     pub line: u32,
     /// Declared fields, constructors, methods, and initializer blocks in exact
-    /// textual order.
+    /// textual order, without the member classes.
     pub members: Vec<ClassMember>,
 }
 
 impl Class {
-    /// The flags that the class file has for the modifiers.
-    pub fn flags(&self) -> u16 {
+    /// The flags of the declaration, with those that it has without the words.
+    pub fn declared_flags(&self) -> u16 {
         let kind = match self.kind {
             ClassKind::Open => 0,
             ClassKind::Abstract => ACC_ABSTRACT,
             ClassKind::Final => ACC_FINAL,
             ClassKind::Interface => ACC_INTERFACE | ACC_ABSTRACT,
         };
-        self.visibility().flags() | kind
+        let is_static = if self.outer.is_some() { ACC_STATIC } else { 0 };
+        self.visibility.flags() | is_static | kind
     }
 
     pub fn is_interface(&self) -> bool {
@@ -640,15 +730,6 @@ impl Class {
             "interface"
         } else {
             "class"
-        }
-    }
-
-    /// The access of the class, which its implicit constructor shares.
-    pub fn visibility(&self) -> Visibility {
-        if self.is_public {
-            Visibility::Public
-        } else {
-            Visibility::PackagePrivate
         }
     }
 }
@@ -836,12 +917,29 @@ pub struct ClassTable<'l> {
 struct ClassEntry {
     /// The binary name with slashes.
     name: String,
+    /// The name with the package and the enclosing classes, as in source.
+    source_name: String,
+    /// Those of the class file.
     flags: u16,
+    /// The class whose body declares it.
+    outer: Option<ClassId>,
+    /// If it is a member class or has one: the classes that enclose it, each after its own
+    /// enclosing one, the class itself, and its member classes.
+    inner_classes: Vec<InnerClassRecord>,
     /// Nothing as long as the class is not resolved, and for one without clauses.
     parents: OnceCell<Parents>,
     /// The declarations, made when they are first needed.
     record: OnceCell<Arc<ClassFileRecord>>,
     supertypes: OnceCell<Vec<Supertype>>,
+}
+
+impl ClassEntry {
+    /// The entry for the class itself and its position, if it is a member class.
+    fn own_inner_class(&self) -> Option<(usize, &InnerClassRecord)> {
+        self.outer?;
+        let mut entries = self.inner_classes.iter().enumerate();
+        entries.find(|(_, it)| it.class == self.name)
+    }
 }
 
 /// The direct supertypes of a source class.
@@ -1008,6 +1106,7 @@ impl<'l> ClassTable<'l> {
                 entry.flags,
                 name_of(&parents.superclass),
                 parents.interfaces.iter().map(name_of).collect(),
+                entry.inner_classes.clone(),
             ))
         })
     }
@@ -1062,7 +1161,7 @@ impl<'l> ClassTable<'l> {
 
     /// A class of the unnamed package can have the name of a package.
     fn check_package_name(&self, package: &str) -> Result<(), ClassId> {
-        match self.find(package) {
+        match self.find_top_level(package) {
             Some(class) if package.contains('/') => Err(class),
             _ => Ok(()),
         }
@@ -1073,26 +1172,87 @@ impl<'l> ClassTable<'l> {
         self.packages.get(package) == Some(&PackageKind::Declared)
     }
 
-    /// Declare a class of `package`, whose name has slashes and can be empty. `flags` are
-    /// those of its class file.
+    /// Declare a top-level class of `package`, whose name has slashes and can be empty.
+    /// `flags` are those of the declaration.
     pub fn declare(
         &mut self,
         package: &str,
         name: &str,
         flags: u16,
     ) -> Result<ClassId, ClassTableError> {
-        let index = u16::try_from(self.entries.len()).map_err(|_| ClassTableError::Full)?;
         let name = join_package(package, name);
         if !package.is_empty() && self.packages.contains_key(&name) {
             return Err(ClassTableError::Package);
         }
+        let source_name = name.replace('/', ".");
+        self.add(name, source_name, flags, None)
+    }
+
+    /// Declare a static member class of `outer`. `flags` are those of the declaration.
+    pub fn declare_member(
+        &mut self,
+        outer: ClassId,
+        simple_name: &str,
+        flags: u16,
+    ) -> Result<ClassId, ClassTableError> {
+        let enclosing = std::iter::successors(Some(outer), |&class| self.outer(class));
+        let is_enclosing_name = |class: ClassId| {
+            let name = &self.entries[class.index()].source_name;
+            name.rsplit('.').next() == Some(simple_name)
+        };
+        if enclosing.into_iter().any(is_enclosing_name) {
+            return Err(ClassTableError::Duplicate);
+        }
+        let outer_entry = &self.entries[outer.index()];
+        let name = format!("{}${simple_name}", outer_entry.name);
+        let source_name = format!("{}.{simple_name}", outer_entry.source_name);
+        let entry = InnerClassRecord {
+            class: name.clone(),
+            outer: Some(outer_entry.name.clone()),
+            name: Some(simple_name.to_owned()),
+            flags,
+        };
+        let mut inner_classes = Vec::new();
+        if let Some((position, _)) = outer_entry.own_inner_class() {
+            inner_classes.extend_from_slice(&outer_entry.inner_classes[..=position]);
+        }
+        inner_classes.push(entry.clone());
+        // The class file has no other access, and no flag for a static class (JVMS 25 §4.1).
+        let access = if flags & (ACC_PUBLIC | ACC_PROTECTED) != 0 {
+            ACC_PUBLIC
+        } else {
+            0
+        };
+        let access_flags = ACC_PUBLIC | ACC_PROTECTED | ACC_PRIVATE | ACC_STATIC;
+        let class = self.add(
+            name,
+            source_name,
+            flags & !access_flags | access,
+            Some(outer),
+        )?;
+        self.entries[class.index()].inner_classes = inner_classes;
+        self.entries[outer.index()].inner_classes.push(entry);
+        Ok(class)
+    }
+
+    fn add(
+        &mut self,
+        name: String,
+        source_name: String,
+        flags: u16,
+        outer: Option<ClassId>,
+    ) -> Result<ClassId, ClassTableError> {
+        let index = u16::try_from(self.entries.len()).map_err(|_| ClassTableError::Full)?;
         let Entry::Vacant(entry) = self.by_name.entry(name.clone()) else {
             return Err(ClassTableError::Duplicate);
         };
         let id = *entry.insert(ClassId(index.to_ne_bytes()));
         self.entries.push(ClassEntry {
             name,
+            source_name,
             flags,
+            outer,
+            inner_classes: Vec::new(),
             parents: OnceCell::new(),
             record: OnceCell::new(),
             supertypes: OnceCell::new(),
@@ -1105,12 +1265,119 @@ impl<'l> ClassTable<'l> {
         self.by_name.get(name).copied()
     }
 
-    /// The source class `name` of `package`, whose name has slashes.
+    /// The top-level source class with the binary name `name`, which has slashes.
+    fn find_top_level(&self, name: &str) -> Option<ClassId> {
+        self.find(name).filter(|&class| self.outer(class).is_none())
+    }
+
+    /// The top-level source class `name` of `package`, whose name has slashes.
     pub fn find_in(&self, package: &str, name: &str) -> Option<ClassId> {
         if package.is_empty() {
-            self.find(name)
+            self.find_top_level(name)
         } else {
-            self.find(&join_package(package, name))
+            self.find_top_level(&join_package(package, name))
+        }
+    }
+
+    /// The class at `position` of the program, whose classes are declared in its order.
+    pub(crate) fn at(&self, position: usize) -> ClassId {
+        assert!(position < self.entries.len(), "the class is declared");
+        let index = u16::try_from(position).expect("the table has no more classes");
+        ClassId(index.to_ne_bytes())
+    }
+
+    /// The class whose body declares `class`, if it is a member class.
+    pub(crate) fn outer(&self, class: ClassId) -> Option<ClassId> {
+        self.entries[class.index()].outer
+    }
+
+    /// The top-level class whose body contains `class`, or `class` itself.
+    pub(crate) fn outermost(&self, class: ClassId) -> ClassId {
+        let mut outermost = class;
+        while let Some(outer) = self.outer(outermost) {
+            outermost = outer;
+        }
+        outermost
+    }
+
+    /// The classes that the body of the top-level class `class` contains, each after its
+    /// enclosing one.
+    pub(crate) fn classes_inside(&self, class: ClassId) -> impl Iterator<Item = ClassId> {
+        // The program has them directly after the class.
+        let following = class.index() + 1..self.entries.len();
+        let following = following.map(|position| self.at(position));
+        following.take_while(|&it| self.outer(it).is_some())
+    }
+
+    /// The classes whose bodies contain the body of `class`, each inside the one before it,
+    /// and `class` itself. The supertypes of all of them must be known.
+    pub(crate) fn bodies(&self, class: ClassId) -> Result<Vec<Body<'_>>, LibraryError> {
+        let mut bodies = Vec::with_capacity(1);
+        let mut next = Some(class);
+        while let Some(class) = next {
+            bodies.push(Body {
+                name: self.internal_name(class),
+                is_interface: self.is_interface(class),
+                supertypes: if self.has_supertypes(class) {
+                    self.supertypes(ClassType::Source(class))?
+                } else {
+                    &[]
+                },
+            });
+            next = self.outer(class);
+        }
+        bodies.reverse();
+        Ok(bodies)
+    }
+
+    /// The entries for the member classes of `class`, those for the classes that enclose it,
+    /// and its own.
+    pub(crate) fn inner_classes(&self, class: ClassId) -> &[InnerClassRecord] {
+        &self.entries[class.index()].inner_classes
+    }
+
+    /// The entry of each member class of the source, each after the class that encloses it,
+    /// and in an order that does not depend on the order of the files.
+    pub(crate) fn member_classes(&self) -> Vec<&InnerClassRecord> {
+        let entries = self.entries.iter().enumerate();
+        let members = entries.filter_map(|(position, entry)| {
+            let (_, own) = entry.own_inner_class()?;
+            Some((self.outermost(self.at(position)), own))
+        });
+        let mut members: Vec<_> = members.collect();
+        members.sort_by_key(|(outermost, _)| self.internal_name(*outermost));
+        members.into_iter().map(|(_, own)| own).collect()
+    }
+
+    pub(crate) fn has_member_classes(&self, class: ClassId) -> bool {
+        let entry = &self.entries[class.index()];
+        let last = entry.inner_classes.last();
+        last.is_some_and(|it| it.class != entry.name)
+    }
+
+    /// The member class `name` that `class` declares.
+    pub(crate) fn declared_member(&self, class: ClassId, name: &str) -> Option<&InnerClassRecord> {
+        if !self.has_member_classes(class) {
+            return None;
+        }
+        let member = self.find(&format!("{}${name}", self.internal_name(class)))?;
+        let member = &self.entries[member.index()];
+        let (_, own) = member
+            .own_inner_class()
+            .filter(|_| member.outer == Some(class))?;
+        Some(own)
+    }
+
+    /// Whether code with `access` can use the members of a value of a source class (JLS 25
+    /// §6.6.1).
+    pub(crate) fn is_accessible(&self, class: ClassId, access: Access<'_>) -> bool {
+        let entry = &self.entries[class.index()];
+        match entry.own_inner_class().zip(entry.outer) {
+            Some(((_, own), outer)) => {
+                let outer = self.internal_name(outer);
+                access.permits_class(Origin::Source, &entry.inner_classes, outer, own.flags)
+            }
+            None => entry.flags & ACC_PUBLIC != 0 || self.package(class) == access.package,
         }
     }
 
@@ -1121,7 +1388,7 @@ impl<'l> ClassTable<'l> {
 
     /// The name with the package, as in source.
     pub fn source_name(&self, id: ClassId) -> String {
-        self.internal_name(id).replace('/', ".")
+        self.entries[id.index()].source_name.clone()
     }
 
     /// The name of the package with slashes, empty for the unnamed one.
@@ -1130,8 +1397,9 @@ impl<'l> ClassTable<'l> {
         name.rsplit_once('/').map_or("", |(package, _)| package)
     }
 
-    pub fn is_public(&self, id: ClassId) -> bool {
-        self.entries[id.index()].flags & ACC_PUBLIC != 0
+    /// The flags of the class file.
+    pub(crate) fn access_flags(&self, id: ClassId) -> u16 {
+        self.entries[id.index()].flags
     }
 
     pub(crate) fn is_final(&self, id: ClassId) -> bool {

@@ -11,9 +11,9 @@ use exceptions::{Handler, TryBlock, innermost_finally};
 use std::collections::BTreeMap;
 
 use crate::ast::{
-    ArrayInitId, Class, ClassMember, ClassType, ConstructorCallee, ConstructorDecl, ExprArena,
-    ExprId, ExprKind, ForInit, LocalDecl, LocalDeclId, MethodBody, MethodDecl, Name, Param,
-    PrimitiveType, Stmt, StmtKind, SwitchGroup, SwitchLabel, Type, VarInit,
+    ArrayInitId, Class, ClassId, ClassMember, ClassType, ConstructorCallee, ConstructorDecl,
+    ExprArena, ExprId, ExprKind, ForInit, LocalDecl, LocalDeclId, MethodBody, MethodDecl, Name,
+    Param, PrimitiveType, Stmt, StmtKind, SwitchGroup, SwitchLabel, Type, VarInit,
 };
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
@@ -1017,34 +1017,37 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         Ok(target)
     }
 
-    /// Resolve the name `expr` as a field that the analyzed class declares or inherits, or as an
-    /// imported one. Only the target of a simple assignment can be a field that is not
-    /// initialized yet.
+    /// Resolve the name `expr` as a field that the analyzed class or one that encloses it
+    /// declares or inherits, or as an imported one. Only the target of a simple assignment can
+    /// be a field that is not initialized yet.
     fn resolve_simple_field(
         &mut self,
         expr: ExprId,
         name: &Name,
         is_simple_assign: bool,
     ) -> SemaResult<ActiveTarget> {
-        let Some(field) = self.class.member_field(name)? else {
+        let Some((class, field)) = self.class.member_field(name)? else {
             return self.resolve_imported_field(expr, name);
         };
-        self.check_unqualified_field_context(field, name, is_simple_assign)?;
+        let owner = ClassType::Source(class);
+        let access = FieldAccess::Direct;
+        self.check_unqualified_field_context(class, field, name, is_simple_assign)?;
+        self.require_direct_field(owner, field, name, access, self.class.scope.access)?;
         if !is_simple_assign
             && let FoundField::Source(id) = field
             && self.class.is_own_field(field)
         {
             self.check_unqualified_field_order(id, name.span)?;
         }
-        let owner = ClassType::Source(self.class.this_class());
         self.record_field(expr, field, owner, FieldAccess::Direct, name, false)
     }
 
-    /// Check a field selected by simple name: an instance field needs `this`, and
+    /// Check a field of `class` selected by simple name: an instance field needs `this`, and
     /// before the constructor call returns, it can only be the target of a simple
     /// assignment, if the class declares it itself.
     fn check_unqualified_field_context(
         &self,
+        class: ClassId,
         field: FoundField<'_>,
         name: &Name,
         is_simple_assign: bool,
@@ -1052,7 +1055,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         if self.class.all.is_static(field) {
             return Ok(());
         }
-        if !self.has_this {
+        // A member class is static, so that it has no object of an enclosing one.
+        if !self.has_this || class != self.class.this_class() {
             return Err(Diagnostic::semantic(
                 name.span,
                 format!(
@@ -1143,7 +1147,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 ExprKind::Select { .. } => true,
                 ExprKind::Name(name) if self.lookup_local(&name.text).is_none() => {
                     let field = match self.class.member_field(name)? {
-                        Some(field) => Some(field),
+                        Some((_, field)) => Some(field),
                         None => self.class.imported_field(name)?.map(|it| it.field),
                     };
                     matches!(field, Some(FoundField::Library(record)) if record.constant.is_none())

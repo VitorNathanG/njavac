@@ -720,7 +720,7 @@ fn a_method_with_the_erased_parameters_of_an_interface_method_must_override_it()
             ),
             (
                 UnsupportedSemantic,
-                "inheriting the generic method `put` from `l.Outer2$In` and `l.DefaultPut` is unsupported",
+                "inheriting the generic method `put` from `l.Outer2.In` and `l.DefaultPut` is unsupported",
                 &["class ¦X extends l.OfOuter implements l.DefaultPut {}"],
             ),
             (

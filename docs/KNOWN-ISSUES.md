@@ -4,7 +4,7 @@ These are current active compiler, diagnostic, and verification limitations acce
 
 ## Unbounded native recursion depth across compiler stages
 
-Affected scope and observable limit: recursive descent in `parser` (including `TypeLookahead` generic arguments and record patterns), `sema` (including reverse-ordered `static final` `ConstantValue` chains), `codegen`, and boxed AST drop (`ast`) relies on the host thread stack without an explicit nesting cap. Valid or invalid inputs nested thousands of levels deep (such as deeply nested `do ... while (false);`, long flat additive chains in runtime arithmetic, long reverse-ordered `static final` chains, source classes that each extend a member class qualified by the next one, or nested generic/record lookahead prefixes), and class files with such a chain of sealed types in a cast, can abort the compiler process with a Rust stack overflow instead of returning a structured `Diagnostic`. Because one command compiles its files as one program, the abort leaves no class file for any of them.
+Affected scope and observable limit: recursive descent in `parser` (including `TypeLookahead` generic arguments and record patterns), `sema` (including reverse-ordered `static final` `ConstantValue` chains), `codegen`, and boxed AST drop (`ast`) relies on the host thread stack without an explicit nesting cap. Valid or invalid inputs nested thousands of levels deep (such as deeply nested `do ... while (false);`, long flat additive chains in runtime arithmetic, long reverse-ordered `static final` chains, source classes that each extend a member class qualified by the next one, member classes inside each other, or nested generic/record lookahead prefixes), and class files with such a chain of sealed types in a cast, can abort the compiler process with a Rust stack overflow instead of returning a structured `Diagnostic`. Because one command compiles its files as one program, the abort leaves no class file for any of them.
 
 Evidence: static inspection across `crates/njavac-compiler/src/{ast.rs,parser/,sema/,codegen/}`, plus the smallest aborting sizes measured in the pinned Linux container with an 8 MiB main-thread stack (to about 1%):
 
@@ -27,6 +27,8 @@ Evidence: static inspection across `crates/njavac-compiler/src/{ast.rs,parser/,s
 | Nested array initializer braces `{{...}}` | 37,520 | 4,936 |
 
 A `finally` block whose jump runs the next outer `finally` block adds up the depth of all of them. `try` statements whose `finally` blocks hold a `return` in 20 nested blocks abort from about 980 nested statements on in a release build, and from about 116 in a debug build.
+
+The binary names of member classes inside each other grow with the depth: 1,500 of them ran out of memory, and 400 took 155 ms. File systems with names of up to 255 bytes cannot hold the class files of such depths.
 
 Impact 9: compiler process aborts instead of emitting a diagnostic or compiling valid deep source. Frequency 1 (estimate over supported compilations): reachable today only on synthetically extreme nesting depths.
 
@@ -141,6 +143,7 @@ Affected scope and observable limit: accept and reject decisions are correct, bu
 - `z += a` or `z++` on an unassigned local is reported at the start of the enclosing statement instead of at `z` (Impact 1, Frequency 2).
 - A missing `;` or closing delimiter is reported at the next token, which can be several lines below, because `expect` in `crates/njavac-compiler/src/parser.rs` uses the span of the token found (Impact 2, Frequency 4).
 - The caret line is padded with one space per byte, so it is misaligned on tab-indented lines and after non-ASCII text, where the printed column is also too large. The cause is `Diagnostic::render` in `crates/njavac-compiler/src/diagnostic.rs` (Impact 2, Frequency 4).
+- A class that depends on itself can be reported at a member class that is not on the cycle, if another class imports that member class and extends it (Impact 2, Frequency 1).
 - A source file that is not valid UTF-8 is refused without a line or column (Impact 2, Frequency 1).
 
 Evidence: executed reproducers comparing both compilers' output. Frequencies are estimates over compilations of supported programs, including failed ones.
@@ -156,6 +159,7 @@ Affected scope and observable limit: some refusals are correct but describe the 
 - ``cannot assign `String` to `String` `` names both types alike if one is a source class `String` of the unnamed package (Impact 1, Frequency 1).
 - `try (Q _ = a, r = b) { }` returns `NJP1001` for the unnamed variable, although a resource with two variables is not valid Java (Impact 1, Frequency 1).
 - Errors of `this(...)`, `super(...)`, and implicit constructor calls name the class with its package, and those of `new` as the source does (Impact 1, Frequency 1).
+- A library class whose own name contains `$` is written with `.` in its place in some messages, such as `q.A.B` for a top-level class `q.A$B` (Impact 1, Frequency 1).
 
 Evidence: executed reproducers; `{:?}` formatting in `crates/njavac-compiler/src/parser.rs` and `crates/njavac-compiler/src/parser/`. Frequencies are estimates over compilations of supported programs, including failed ones.
 
@@ -227,9 +231,17 @@ Evidence: static complexity trace of `require_blank_fields_assigned` in `crates/
 
 Mitigation: each visit is one table lookup. Remove when the check visits only the tracked blank `final` fields.
 
+## Scan of all member classes for private access
+
+Affected scope and observable limit: each use of a `private` member of another class of the same top-level class compares the names of all direct member classes of the class that declares it. The work is the number of such uses times the number of member classes.
+
+Evidence: static complexity trace of `outermost` in `crates/njavac-compiler/src/library/access.rs`; the cost was not measured. Impact 2: longer compile time only. Frequency 1 (estimate over supported compilations): noticeable only in generated classes with thousands of member classes.
+
+Mitigation: each visit is one comparison of names. Remove when the record of a class has its top-level class.
+
 ## Member classes named like a method or an inaccessible field
 
-Affected scope and observable limit: for a library class `A` with a member class `S` and a method `S`, or a field `S` that is not accessible, `A.S.k` selects `k` from the member class. By the text of JLS 25 §6.5.2 the method or field makes `A.S` an expression name, which is an error. The reference compiler selects the member class too (Impact 4, Frequency 1).
+Affected scope and observable limit: for a class `A` with a member class `S` and a method `S`, or, in a class file, a field `S` that is not accessible, `A.S.k` selects `k` from the member class. By the text of JLS 25 §6.5.2 the method or field makes `A.S` an expression name, which is an error. The reference compiler selects the member class too (Impact 4, Frequency 1).
 
 Evidence: executed reproducers with both compilers. The frequency is an estimate over supported compilations: a member class must have the exact name of such a member.
 
@@ -346,6 +358,22 @@ Affected scope and observable limit: the following uses of `extends` and `implem
 Evidence: executed comparisons with the reference compiler, and timed release builds. Frequencies are estimates over supported compilations.
 
 Mitigation: hierarchies in practice are far below 100 classes deep. For the imports, a single-type import of the supertype helps. Remove the order of the errors when generic interfaces are supported. Remove the entry on initialization when the two specifications agree. Remove the first item, or the second, when a program needs that bridge, the `abstract` class that nobody can implement and the three kinds of invalid types with the first real program that needs the check, the abstract method when the check passes class files that are not `abstract`, the two methods with one signature or erasure and the two entries on `default` methods of class files when the check of superclasses from class files includes interfaces, the entries on type arguments, type variables, and type parameters with generic types, the JDK class when classes are compared with their origin, the imports when the specification decides such programs, the cycle when the dependencies of class files include such qualifiers, the time when an undecided clause is not searched again in the same round, the missing class when a bridge uses the descriptor alone, and the last when supertypes are found without comparing all pairs of names.
+
+## Classes inside inaccessible classes
+
+Affected scope and observable limit: a member class counts as accessible by its own access modifier, also if a class that encloses it is not accessible. So `p.A.x().v` is accepted in another package if `x()` returns a `public` member class of a class with package access in `A`. By the text of JLS 25 §6.6.1 the inner class is not accessible either. The reference compiler accepts the program too (Impact 4, Frequency 1).
+
+Evidence: executed reproducer with both compilers. The frequency is an estimate over supported compilations.
+
+Mitigation: the program behaves as with the reference compiler. Remove when such a use returns `NJS0001`, or when the text of §6.6.1 is clarified.
+
+## Order of member classes in reflection
+
+Affected scope and observable limit: `InnerClasses` and `NestMembers` name the member classes in the order of the source. The reference compiler uses another order, so `Class.getDeclaredClasses()` and `Class.getNestMembers()` return the same classes in another order (Impact 2, Frequency 1). The documentation of both methods leaves the order open.
+
+Evidence: compared with pinned GraalVM CE `25.0.2`. The harness compares the entries without their order.
+
+Mitigation: the order is deterministic and does not depend on the order of the files. Remove when a program needs the order of the reference compiler.
 
 ## Assignment in the message of `assert true` refused before a clause that assigns too
 

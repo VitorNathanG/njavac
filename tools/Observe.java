@@ -14,14 +14,14 @@
 // line -1.
 //
 // The candidate must have the classes of the reference, with the same access flags,
-// supertypes, fields, and methods with their exceptions; a static initializer is exempt
-// because reflection cannot observe it. If the reference keeps the assertion status of an
-// interface in a class of its own, the candidate must keep it in a field of the
-// interface instead. Candidate classes undergo structural and bytecode verification via
-// java.lang.classfile before loading. An observation is int status, stdout evidence,
-// stderr evidence, and framed UTF-8 detail. Stream evidence is framed bounded prefix,
-// int64 total length, framed SHA-256 digest of the complete stream, and int truncation
-// flag.
+// supertypes, fields, methods with their exceptions, member classes, and nest; a static
+// initializer is exempt because reflection cannot observe it. If the reference keeps
+// the assertion status of an interface in a class of its own, the candidate must keep
+// it in a field of the interface instead. Candidate classes undergo structural and
+// bytecode verification via java.lang.classfile before loading. An observation is int
+// status, stdout evidence, stderr evidence, and framed UTF-8 detail. Stream evidence is
+// framed bounded prefix, int64 total length, framed SHA-256 digest of the complete
+// stream, and int truncation flag.
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
@@ -49,10 +49,12 @@ import java.lang.classfile.Instruction;
 import java.lang.classfile.Label;
 import java.lang.classfile.MethodModel;
 import java.lang.classfile.attribute.CodeAttribute;
+import java.lang.classfile.attribute.InnerClassInfo;
 import java.lang.classfile.attribute.LineNumberInfo;
 import java.lang.classfile.attribute.LineNumberTableAttribute;
 import java.lang.classfile.attribute.StackMapFrameInfo;
 import java.lang.classfile.attribute.StackMapTableAttribute;
+import java.lang.classfile.constantpool.FieldRefEntry;
 import java.lang.classfile.constantpool.MethodRefEntry;
 import java.lang.classfile.constantpool.PoolEntry;
 import java.lang.classfile.instruction.BranchInstruction;
@@ -79,8 +81,6 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Function;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import javax.tools.Diagnostic;
 import javax.tools.DiagnosticCollector;
@@ -127,7 +127,6 @@ public final class Observe {
     private static final String ASSERTION_FIELD = "field $assertionsDisabled Z";
     private static final int INTERFACE_ASSERTION_FIELD_FLAGS =
             ACC_PUBLIC | ACC_STATIC | ACC_FINAL | ACC_SYNTHETIC;
-    private static final Pattern NUMBERED_CLASS = Pattern.compile("(.+)\\$[0-9]+");
     private static final int ACCESS_FLAGS = ACC_PUBLIC | ACC_PRIVATE | ACC_PROTECTED;
 
     /**
@@ -257,18 +256,21 @@ public final class Observe {
 
     private static String validateSet(
             String entry, TreeMap<String, byte[]> reference, TreeMap<String, byte[]> candidate) {
+        // The class of the reference that keeps the assertion status of an interface, by the
+        // name of the interface.
         TreeMap<String, String> assertionHelpers = new TreeMap<>();
         if (!reference.isEmpty()) {
             TreeSet<String> names = new TreeSet<>(reference.keySet());
             names.addAll(candidate.keySet());
+            for (var item : reference.entrySet()) {
+                String helper = assertionHelper(item.getKey(), item.getValue(), reference);
+                if (helper != null) {
+                    assertionHelpers.put(item.getKey(), helper);
+                }
+            }
             for (String name : names) {
-                if (!candidate.containsKey(name)) {
-                    String owner = assertionHelperOwner(name, reference.get(name));
-                    if (owner == null
-                            || !candidate.containsKey(owner)
-                            || assertionHelpers.putIfAbsent(owner, name) != null) {
-                        return "missing class " + name;
-                    }
+                if (!candidate.containsKey(name) && !assertionHelpers.containsValue(name)) {
+                    return "missing class " + name;
                 }
                 if (!reference.containsKey(name)) {
                     return "unexpected class " + name;
@@ -285,7 +287,7 @@ public final class Observe {
                     name.equals(entry),
                     item.getValue(),
                     reference.get(name),
-                    assertionHelpers.get(name));
+                    assertionHelpers);
             if (error != null) {
                 return name + ": " + error;
             }
@@ -302,19 +304,32 @@ public final class Observe {
     }
 
     /**
-     * The interface whose assertion status {@code name} keeps, or null. The reference compiler
-     * emits such a class because an interface has no field that is not public.
+     * The class of {@code reference} that keeps the assertion status of the class {@code name}
+     * in its place, or null. The reference compiler emits such a class because an interface has
+     * no field that is not public. All interfaces of a nest use the same one.
      */
-    private static String assertionHelperOwner(String name, byte[] classBytes) {
-        Matcher numbered = NUMBERED_CLASS.matcher(name);
+    private static String assertionHelper(
+            String name, byte[] classBytes, TreeMap<String, byte[]> reference) {
+        for (PoolEntry entry : ClassFile.of().parse(classBytes).constantPool()) {
+            if (entry instanceof FieldRefEntry field
+                    && field.name().equalsString("$assertionsDisabled")) {
+                String owner = binaryName(field.owner().asSymbol());
+                byte[] helper = reference.get(owner);
+                if (!owner.equals(name) && helper != null && isAssertionHelper(helper)) {
+                    return owner;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static boolean isAssertionHelper(byte[] classBytes) {
         ClassModel model = ClassFile.of().parse(classBytes);
-        boolean isHelper = numbered.matches()
-                && (model.flags().flagsMask() & ACC_SYNTHETIC) != 0
+        return (model.flags().flagsMask() & ACC_SYNTHETIC) != 0
                 && model.fields().size() == 1
                 && declarationKey(model.fields().getFirst()).equals(ASSERTION_FIELD)
                 && model.methods().stream()
                         .allMatch(method -> method.methodName().equalsString("<clinit>"));
-        return isHelper ? numbered.group(1) : null;
     }
 
     private static Result runOne(
@@ -381,15 +396,15 @@ public final class Observe {
 
     /**
      * Compares the declarations with those of {@code reference} unless it is null.
-     * {@code assertionHelper} names the class in which the reference keeps the assertion
-     * status of this one, or is null.
+     * {@code assertionHelpers} names the class in which the reference keeps the assertion
+     * status of an interface, by the name of the interface.
      */
     private static String validateStructure(
             String name,
             boolean isEntry,
             byte[] classBytes,
             byte[] reference,
-            String assertionHelper) {
+            TreeMap<String, String> assertionHelpers) {
         try {
             String rawError = validateRawClassFraming(classBytes);
             if (rawError != null) {
@@ -429,7 +444,7 @@ public final class Observe {
             if (shapeError != null || reference == null) {
                 return shapeError;
             }
-            return compareDeclarations(reference, classBytes, assertionHelper);
+            return compareDeclarations(name, reference, classBytes, assertionHelpers);
         } catch (Throwable t) {
             return throwableDetail(t);
         }
@@ -457,9 +472,16 @@ public final class Observe {
     }
 
     private static String compareDeclarations(
-            byte[] referenceBytes, byte[] candidateBytes, String assertionHelper) {
+            String name,
+            byte[] referenceBytes,
+            byte[] candidateBytes,
+            TreeMap<String, String> assertionHelpers) {
         TreeMap<String, Integer> reference = declarationFlags(referenceBytes);
         TreeMap<String, Integer> candidate = declarationFlags(candidateBytes);
+        for (String helper : assertionHelpers.values()) {
+            reference.remove("nest member " + helper.replace('.', '/'));
+        }
+        String assertionHelper = assertionHelpers.get(name);
         if (assertionHelper != null
                 && !candidate.remove(ASSERTION_FIELD, INTERFACE_ASSERTION_FIELD_FLAGS)) {
             return "no assertion status although the reference has the class " + assertionHelper;
@@ -483,7 +505,8 @@ public final class Observe {
 
     /**
      * Access flags of the class, with its supertypes, and of every member except
-     * {@code <clinit>}. The key of a method has the exceptions that it declares.
+     * {@code <clinit>}. The key of a method has the exceptions that it declares. The classes
+     * of the nest have no flags of their own there.
      */
     private static TreeMap<String, Integer> declarationFlags(byte[] classBytes) {
         ClassModel model = ClassFile.of().parse(classBytes);
@@ -505,6 +528,23 @@ public final class Observe {
                         method.flags().flagsMask());
             }
         }
+        String self = model.thisClass().asInternalName();
+        model.findAttribute(Attributes.innerClasses()).ifPresent(attribute -> {
+            for (InnerClassInfo entry : attribute.classes()) {
+                String inner = entry.innerClass().asInternalName();
+                String outer = entry.outerClass().map(type -> type.asInternalName()).orElse("");
+                if (self.equals(inner) || self.equals(outer)) {
+                    String name = entry.innerName().map(text -> text.stringValue()).orElse("");
+                    flags.put(
+                            "nested class " + inner + " of " + outer + " as " + name,
+                            entry.flagsMask());
+                }
+            }
+        });
+        model.findAttribute(Attributes.nestHost()).ifPresent(
+                attribute -> flags.put("nest host " + attribute.nestHost().asInternalName(), 0));
+        model.findAttribute(Attributes.nestMembers()).ifPresent(attribute -> attribute.nestMembers()
+                .forEach(type -> flags.put("nest member " + type.asInternalName(), 0)));
         return flags;
     }
 

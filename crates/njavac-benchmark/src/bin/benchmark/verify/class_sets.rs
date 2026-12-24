@@ -59,6 +59,7 @@ pub(super) fn verify_class_sets(cfg: &Config, java: &str, temp_root: &Path) -> R
     verify_packages(&mut observer, &directory)?;
     verify_errors_and_traces(&mut observer, &directory)?;
     verify_assertion_helpers(cfg, &mut observer, &directory)?;
+    verify_nests(cfg, &mut observer, &directory)?;
     verify_exits(&mut observer, &directory)?;
     verify_reference_compilation(&mut observer, &directory, &program)?;
     drop(observer);
@@ -451,8 +452,8 @@ fn verify_errors_and_traces(
     )
 }
 
-/// The reference compiler keeps the assertion status of an interface in a class of its
-/// own, and `njavac` in a field of the interface.
+/// The reference compiler keeps the assertion status of the interfaces of a nest in a class
+/// of its own, and `njavac` in a field of each interface.
 fn verify_assertion_helpers(
     cfg: &Config,
     observer: &mut LazyObserver<'_>,
@@ -464,22 +465,9 @@ fn verify_assertion_helpers(
              interface SetCheck {{ static void f(int x) {{ {body} }} }}"
         )
     };
-    let mut compile = |body: &str| -> Result<(ClassSet, ClassSet), String> {
-        let source = source(body);
-        let reference = compile_reference(observer, directory, "SetStatus", &source)?;
-        let unit = SourceUnit {
-            source: &source,
-            source_file: "SetStatus.java",
-        };
-        let candidate = njavac::compile(unit.source, unit.source_file, &cfg.library)
-            .map_err(|error| error.render(&[unit]))?
-            .into_iter()
-            .map(|class| (class.binary_name, class.bytes))
-            .collect();
-        Ok((reference, candidate))
-    };
-    let (reference, candidate) = compile("assert x > 0;")?;
-    let (no_helper, no_field) = compile("if (x > 0) x = 1;")?;
+    let (reference, candidate) = compile_both(cfg, observer, directory, &source("assert x > 0;"))?;
+    let (no_helper, no_field) =
+        compile_both(cfg, observer, directory, &source("if (x > 0) x = 1;"))?;
     let pair = observer.observe_pair("SetStatus", &reference, &candidate)?;
     require(pair.is_conclusive_match(), || {
         format!("assertion status in a class of its own was not accepted: {pair:?}")
@@ -536,17 +524,110 @@ fn verify_assertion_helpers(
             "missing class SetOther$1",
         ),
     ] {
-        let pair = observer.observe_pair("SetStatus", reference, candidate)?;
-        require(
-            pair.candidate.termination == Termination::LoadFailed
-                && pair
-                    .candidate
-                    .detail
-                    .starts_with(&format!("structural: {expected}")),
-            || format!("candidate was not refused with {expected:?}: {pair:?}"),
-        )?;
+        require_refused(observer, reference, candidate, expected)?;
     }
     Ok(())
+}
+
+/// The classes of a nest must agree in their attributes and in the assertion status of each
+/// interface.
+fn verify_nests(
+    cfg: &Config,
+    observer: &mut LazyObserver<'_>,
+    directory: &Path,
+) -> Result<(), String> {
+    let asserting = |first: &str, second: &str| {
+        format!(
+            "class SetStatus {{ public static void main(String[] args) {{ A.f(1); B.f(1); }} \
+             interface A {{ static void f(int x) {{ {first} }} }} \
+             interface B {{ static void f(int x) {{ {second} }} }} }}"
+        )
+    };
+    let check = "assert x > 0;";
+    let (reference, candidate) = compile_both(cfg, observer, directory, &asserting(check, check))?;
+    let (_, only_first) = compile_both(cfg, observer, directory, &asserting(check, ""))?;
+    let pair = observer.observe_pair("SetStatus", &reference, &candidate)?;
+    require(pair.is_conclusive_match(), || {
+        format!("one assertion status of two interfaces was not accepted: {pair:?}")
+    })?;
+    let expected =
+        "SetStatus$B: no assertion status although the reference has the class SetStatus$1";
+    require_refused(observer, &reference, &only_first, expected)?;
+
+    let member = |declaration: &str| {
+        format!("class SetStatus {{ public static void main(String[] args) {{ }} {declaration} }}")
+    };
+    let private = member("private interface A {}");
+    let (reference, candidate) = compile_both(cfg, observer, directory, &private)?;
+    let (_, other_access) = compile_both(cfg, observer, directory, &member("interface A {}"))?;
+    let with_renamed = |name: &str, attribute: &str, renamed: &str| {
+        let bytes = class(&candidate, name)?;
+        let position = bytes
+            .windows(attribute.len())
+            .position(|it| it == attribute.as_bytes());
+        let position = position.ok_or_else(|| format!("{name} has no {attribute}"))?;
+        let mut bytes = bytes.to_vec();
+        bytes[position..position + renamed.len()].copy_from_slice(renamed.as_bytes());
+        Ok::<_, String>(with(&candidate, name, &bytes))
+    };
+    let no_host = with_renamed("SetStatus$A", "NestHost", "NestLost")?;
+    let no_members = with_renamed("SetStatus", "NestMembers", "NestNumbers")?;
+    for (candidate, expected) in [
+        (
+            &other_access,
+            "SetStatus: declaration mismatch: nested class SetStatus$A of SetStatus as A",
+        ),
+        (
+            &no_host,
+            "SetStatus$A: declaration mismatch: nest host SetStatus",
+        ),
+        (
+            &no_members,
+            "SetStatus: declaration mismatch: nest member SetStatus$A",
+        ),
+    ] {
+        require_refused(observer, &reference, candidate, expected)?;
+    }
+    Ok(())
+}
+
+/// The class files of `SetStatus.java` from the reference compiler and from `njavac`.
+fn compile_both(
+    cfg: &Config,
+    observer: &mut LazyObserver<'_>,
+    directory: &Path,
+    source: &str,
+) -> Result<(ClassSet, ClassSet), String> {
+    let reference = compile_reference(observer, directory, "SetStatus", source)?;
+    let unit = SourceUnit {
+        source,
+        source_file: "SetStatus.java",
+    };
+    let candidate = njavac::compile(unit.source, unit.source_file, &cfg.library)
+        .map_err(|error| error.render(&[unit]))?
+        .into_iter()
+        .map(|class| (class.binary_name, class.bytes))
+        .collect();
+    Ok((reference, candidate))
+}
+
+/// The observer must refuse the structure of `candidate` with a detail that starts with
+/// `expected`.
+fn require_refused(
+    observer: &mut LazyObserver<'_>,
+    reference: &ClassSet,
+    candidate: &ClassSet,
+    expected: &str,
+) -> Result<(), String> {
+    let pair = observer.observe_pair("SetStatus", reference, candidate)?;
+    let candidate = &pair.candidate;
+    require(
+        candidate.termination == Termination::LoadFailed
+            && candidate
+                .detail
+                .starts_with(&format!("structural: {expected}")),
+        || format!("candidate was not refused with {expected:?}: {pair:?}"),
+    )
 }
 
 /// A program that ends the JVM has its status and output as the result.

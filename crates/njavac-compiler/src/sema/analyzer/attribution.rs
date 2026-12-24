@@ -1,7 +1,7 @@
 use crate::ast::{
     ArrayElement, BinOp, ClassId, ClassTable, ClassType, CmpOp, ExprArena, ExprId, ExprKind, LogOp,
     Name, NewArrayExpr, NewArrayKind, NewObjectExpr, PrimitiveType, QualifiedName,
-    ReturnTypeSyntax, Type, TypeSyntax, UnaryOp,
+    ReturnTypeSyntax, Type, TypeSyntax, UnaryOp, Visibility,
 };
 use std::borrow::Cow;
 use std::fmt;
@@ -9,9 +9,9 @@ use std::num::NonZeroU8;
 
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::library::{
-    ACC_PRIVATE, ACC_STATIC, Access, ClassFileRecord, InnerClassRecord, JAVA_LANG_CLASS,
-    JAVA_LANG_OBJECT, JAVA_LANG_THROWABLE, LibraryError, Member, MethodRecord, Origin, Selection,
-    Supertype, is_inherited, is_supertype,
+    ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, ClassFileRecord, InnerClassRecord,
+    JAVA_LANG_CLASS, JAVA_LANG_OBJECT, JAVA_LANG_THROWABLE, LibraryError, Member, MethodRecord,
+    Origin, Selection, Supertype, is_inherited, is_supertype,
 };
 use crate::span::Span;
 
@@ -24,7 +24,7 @@ use super::super::library_member::{
     is_abstract, is_permitted, is_potentially_applicable, is_signature_polymorphic,
     parameter_types, result_type,
 };
-use super::super::member::{Denied, Found, FoundMethod};
+use super::super::member::{Denied, Found, FoundField, FoundMethod};
 use super::super::subtyping::{
     Support, conditional_reference_type, could_box, is_castable, is_interface,
     is_reference_subtype, is_strict_applicable, is_wrapper, reference_comparison,
@@ -190,7 +190,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 self.resolve_member_field(expr, class, name, FieldAccess::Expression, !is_this)?;
             if is_this
                 && self.early_construction
-                && let Some(field) = self.class.member_field(name)?
+                && let Some((_, field)) = self.class.member_field(name)?
             {
                 self.check_early_assignment(field, name)?;
             }
@@ -246,10 +246,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         access: FieldAccess,
         is_qualified: bool,
     ) -> SemaResult<ActiveTarget> {
+        let permission = self.class.scope.access;
         // Only a subclass can use a field because of the selecting type.
-        let has_supertypes = self.class.classes.has_supertypes(self.class.this_class());
-        let permission = if access == FieldAccess::Super || !has_supertypes {
-            self.class.scope.access
+        let permission = if access == FieldAccess::Super || !permission.is_in_subclass() {
+            permission
         } else {
             self.class.access_through(Type::Class(class))?
         };
@@ -265,7 +265,37 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             )
             .into());
         }
+        self.require_direct_field(class, field, name, access, permission)?;
         self.record_field(expr, field, class, access, name, is_qualified)
+    }
+
+    /// Refuse the use of `field` as a member of `class` if only an enclosing class permits it.
+    /// The JVM knows no such permission. The value of a constant variable needs none, unless it
+    /// is selected from an object.
+    pub(super) fn require_direct_field(
+        &self,
+        class: ClassType,
+        field: FoundField<'_>,
+        name: &Name,
+        access: FieldAccess,
+        permission: Access<'_>,
+    ) -> SemaResult<()> {
+        let members = self.class.all;
+        if permission.bodies.len() < 2
+            || members.field_flags(field) & ACC_PROTECTED == 0
+            || access == FieldAccess::Direct && members.is_constant(field)
+        {
+            return Ok(());
+        }
+        let direct = members.find_fields(class, &name.text, permission.innermost())?;
+        if direct.usable.iter().any(|it| it.is_same(field)) {
+            return Ok(());
+        }
+        let callee = Callee {
+            kind: "field",
+            name,
+        };
+        Err(needs_accessor(callee).into())
     }
 
     /// Resolve `name` in `expr`, `super.name`, as a field of the superclass, or refuse it in
@@ -304,7 +334,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 )
                 .into());
             }
-            return refuse("is not the class that contains the code");
+            return refuse("is not the innermost class that contains the code");
         }
         let types = classes.supertypes(this_class)?;
         let direct = &types[0].parents;
@@ -337,6 +367,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
         if chosen.is_abstract() {
             return Err(abstract_super_call(callee).into());
+        }
+        // No other supertype can override it.
+        if chosen.method.is_private() {
+            return Ok(());
         }
         let descriptor = match &chosen.method {
             MethodCandidate::Declared { header, .. } => &header.descriptor,
@@ -1261,7 +1295,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             denied: found.denied,
         };
         // An interface has only the public methods of `Object` (JLS 25 §9.2).
-        let has_protected = access.selection != Selection::Other
+        let has_protected = access.permits_protected_of_object()
             && !is_interface(self.class.classes, Type::Class(class));
         let declared_count = candidates.usable.len();
         for method in OBJECT_METHODS.iter() {
@@ -1303,12 +1337,25 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok(candidates)
     }
 
-    /// Whether the analyzed class has a method `name`, which shadows the imported ones
-    /// (JLS 25 §15.12.1). An interface has only the public methods of `Object` (§9.2).
-    fn has_method(&self, name: &str) -> SemaResult<bool> {
-        let class = ClassType::Source(self.class.this_class());
+    /// The class that a call of the simple name `name` searches: the innermost one around the
+    /// code that has a method with this name (JLS 25 §15.12.1). Without one, the imported
+    /// methods are in scope.
+    #[inline(never)]
+    fn class_with_method(&self, name: &str) -> SemaResult<Option<ClassId>> {
+        for class in self.class.scope.enclosing_classes() {
+            if self.has_method(class, name)? {
+                return Ok(Some(class));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether `class`, whose body contains the code, has a method `name`. An interface has
+    /// only the public methods of `Object` (JLS 25 §9.2).
+    fn has_method(&self, id: ClassId, name: &str) -> SemaResult<bool> {
+        let class = ClassType::Source(id);
         let is_interface = is_interface(self.class.classes, Type::Class(class));
-        if self.class.members.methods_by_name.contains_key(name)
+        if self.class.all.of(id).methods_by_name.contains_key(name)
             || OBJECT_METHODS
                 .iter()
                 .any(|method| method.name == name && !(is_interface && method.is_protected))
@@ -1467,17 +1514,38 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         name: &Name,
         argument_count: usize,
     ) -> SemaResult<Candidates<'c>> {
-        if matches!(qualifier, MethodQualifier::None)
-            && self.class.scope.unit.has_static_imports()
-            && !self.has_method(&name.text)?
-        {
-            return Ok(Candidates {
-                usable: self.imported_candidates(name, argument_count)?,
-                denied: None,
-            });
-        }
         let access = self.method_access(qualifier)?;
         self.method_candidates(class, name, argument_count, access)
+    }
+
+    /// Refuse the call of `method` as a member of `class` if only an enclosing class permits
+    /// it. The JVM knows no such permission.
+    #[inline(never)]
+    fn require_direct_method(
+        &self,
+        class: ClassType,
+        callee: Callee<'_>,
+        method: &MethodCandidate<'_>,
+        access: Access<'_>,
+    ) -> SemaResult<()> {
+        if access.bodies.len() < 2 || !method.is_protected() {
+            return Ok(());
+        }
+        let innermost = access.innermost();
+        let is_direct = match method {
+            MethodCandidate::Inherited(_) => innermost.permits_protected_of_object(),
+            _ => {
+                let members = self.class.all;
+                let direct = members.find_methods(class, &callee.name.text, None, innermost)?;
+                let direct = self.candidates_of(class, direct.usable)?;
+                direct.iter().any(|it| it.is_same(method))
+            }
+        };
+        if is_direct {
+            Ok(())
+        } else {
+            Err(needs_accessor(callee).into())
+        }
     }
 
     fn method_access(&self, qualifier: MethodQualifier) -> SemaResult<Access<'c>> {
@@ -1560,8 +1628,20 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         exprs: &ExprArena,
         result_use: ResultUse,
     ) -> SemaResult<ResolvedCall> {
+        let this_class = self.class.this_class();
+        let mut is_imported = false;
         let class = match qualifier {
-            MethodQualifier::None => ClassType::Source(self.class.this_class()),
+            MethodQualifier::None => {
+                let has_other_scopes = self.class.scope.unit.has_static_imports()
+                    || self.class.classes.outer(this_class).is_some();
+                let class = if has_other_scopes {
+                    self.class_with_method(&name.text)?
+                } else {
+                    Some(this_class)
+                };
+                is_imported = class.is_none() && self.class.scope.unit.has_static_imports();
+                ClassType::Source(class.unwrap_or(this_class))
+            }
             MethodQualifier::Super => self.require_super(span)?,
             MethodQualifier::SuperOf(interface) => {
                 self.require_initialized_this(span)?;
@@ -1573,7 +1653,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             // The members of an array are those of `Object`, apart from its own.
             MethodQualifier::Expression(_) => ClassType::Object,
         };
-        let candidates = self.find_candidates(qualifier, class, name, args.len())?;
+        let candidates = if is_imported {
+            Candidates {
+                usable: self.imported_candidates(name, args.len())?,
+                denied: None,
+            }
+        } else {
+            self.find_candidates(qualifier, class, name, args.len())?
+        };
         let callee = Callee {
             kind: "method",
             name,
@@ -1581,6 +1668,18 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let (chosen, arg_types) =
             self.select_candidate(candidates, callee, args, span, exprs, result_use.is_value())?;
 
+        // A member class is static, so that it has no object of an enclosing one.
+        if matches!(qualifier, MethodQualifier::None)
+            && !is_imported
+            && !chosen.method.is_static()
+            && class != ClassType::Source(this_class)
+        {
+            return Err(static_context(callee).into());
+        }
+        if !is_imported {
+            let access = self.method_access(qualifier)?;
+            self.require_direct_method(class, callee, &chosen.method, access)?;
+        }
         if let MethodQualifier::SuperOf(interface) = qualifier {
             self.check_super_interface_call(interface, name, &chosen)?;
         }
@@ -1627,11 +1726,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             }
             (MethodQualifier::None, false) if self.has_this => CallReceiver::This,
             (MethodQualifier::None | MethodQualifier::ClassName(_), false) => {
-                return Err(Diagnostic::semantic(
-                    name.span,
-                    format!("non-static {callee} cannot be referenced from a static context"),
-                )
-                .into());
+                return Err(static_context(callee).into());
             }
         };
         let classes = self.class.classes;
@@ -1849,14 +1944,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let outer = inner.outer.as_deref();
         self.has_this
             && !self.early_construction
-            && outer.is_some_and(|it| self.class.scope.access.is_subclass_of(it))
+            && outer.is_some_and(|it| self.class.scope.access.innermost().is_subclass_of(it))
     }
 
     /// A `protected` constructor of another package can be called only with `super(...)`
     /// (JLS 25 §6.6.2.2).
     fn constructor_access(&self, receiver: CallReceiver) -> Access<'c> {
         self.class.scope.access.with(match receiver {
-            CallReceiver::NewObject => Selection::Other,
+            CallReceiver::NewObject => Selection::New,
             _ => Selection::Own,
         })
     }
@@ -2292,6 +2387,18 @@ fn position_of(
     Ok(record.and_then(|record| types.iter().position(|it| it.record.name == record.name)))
 }
 
+fn needs_accessor(member: Callee<'_>) -> Diagnostic {
+    let message = format!(
+        "the use of the protected {member} of another package, which only an enclosing class permits, is unsupported"
+    );
+    Diagnostic::unsupported_semantic(member.name.span, message)
+}
+
+fn static_context(callee: Callee<'_>) -> Diagnostic {
+    let message = format!("non-static {callee} cannot be referenced from a static context");
+    Diagnostic::semantic(callee.name.span, message)
+}
+
 fn abstract_super_call(callee: Callee<'_>) -> Diagnostic {
     let message = format!("abstract {callee} cannot be called through `super`");
     Diagnostic::semantic(callee.name.span, message)
@@ -2388,6 +2495,14 @@ impl MethodCandidate<'_> {
         }
     }
 
+    fn is_protected(&self) -> bool {
+        match self {
+            MethodCandidate::Declared { header, .. } => header.visibility == Visibility::Protected,
+            MethodCandidate::Library { method, .. } => method.flags & ACC_PROTECTED != 0,
+            MethodCandidate::Inherited(method) => method.is_protected,
+        }
+    }
+
     fn is_undecidable(&self) -> bool {
         matches!(self, MethodCandidate::Library { params: None, .. })
     }
@@ -2418,6 +2533,14 @@ impl MethodCandidate<'_> {
             MethodCandidate::Declared { header, .. } => header.return_type.is_void(),
             MethodCandidate::Library { method, .. } => method.signature.result.is_none(),
             MethodCandidate::Inherited(method) => method.is_void,
+        }
+    }
+
+    fn is_private(&self) -> bool {
+        match self {
+            MethodCandidate::Declared { header, .. } => header.visibility == Visibility::Private,
+            MethodCandidate::Library { method, .. } => method.flags & ACC_PRIVATE != 0,
+            MethodCandidate::Inherited(_) => false,
         }
     }
 

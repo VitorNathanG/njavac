@@ -57,7 +57,7 @@ pub(super) fn check_inherited_methods(
             "{} `{}` inherits `{}` with different type arguments",
             class.noun(),
             class.name,
-            ty.record.name.replace('/', ".")
+            ty.record.source_name()
         )));
     }
     let mut names: FxHashSet<&str> = FxHashSet::default();
@@ -210,7 +210,7 @@ impl Inheritance<'_> {
     }
 
     fn name_of(&self, owner: usize) -> String {
-        self.types[owner].record.name.replace('/', ".")
+        self.types[owner].record.source_name()
     }
 
     fn is_interface(&self, owner: usize) -> bool {
@@ -709,16 +709,15 @@ impl Inheritance<'_> {
             _ => return Ok(true),
         };
         let own = &self.types[0].record;
+        let own_class = self.classes.find(&own.name);
+        let own_class = own_class.expect("the class is of the source");
         let access = Access {
             package: own.package(),
-            class: Some(&own.name),
-            supertypes: self.types,
+            bodies: &self.classes.bodies(own_class)?,
             selection: Selection::Own,
         };
         match class {
-            ClassType::Source(class) => {
-                Ok(self.classes.is_public(class) || self.classes.package(class) == own.package())
-            }
+            ClassType::Source(class) => Ok(self.classes.is_accessible(class, access)),
             ClassType::Library(_) => {
                 let name = class.internal_name(self.classes);
                 self.classes.library().library().is_accessible(name, access)

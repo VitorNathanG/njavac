@@ -19,13 +19,16 @@ mod ops;
 mod stack;
 
 use std::fmt;
+use std::rc::Rc;
 
 use crate::ast::Program;
 use crate::classfile::{
     Attribute, ClassFile, ClassfileError, ConstantPool, ConstantValueEntry, Field, InnerClass,
+    NestedClasses,
 };
 use crate::desugar::LoweredClass;
 use crate::diagnostic::{CompileResult, Diagnostic, UnitDiagnostic};
+use crate::library::InnerClassRecord;
 use crate::sema::{ASSERTIONS_DISABLED, Analysis, CompileConstant, PrimitiveConstant};
 use crate::span::Span;
 
@@ -121,16 +124,18 @@ pub fn plan(
         analysis.arena_identity(),
         "analysis belongs to a different expression arena"
     );
-    let nested_classes = analysis.classes().library().nested_classes();
-    let nested_classes: Vec<_> = nested_classes
-        .into_iter()
-        .map(|it| InnerClass {
-            class: it.class.clone(),
-            outer: it.outer.clone(),
-            name: it.name.clone(),
-            flags: it.flags,
-        })
-        .collect();
+    let entry = |it: &InnerClassRecord| InnerClass {
+        class: it.class.clone(),
+        outer: it.outer.clone(),
+        name: it.name.clone(),
+        flags: it.flags,
+    };
+    let declared = analysis.classes().member_classes().into_iter();
+    // A class file can describe an older form of a class of the source.
+    let referenced = analysis.classes().library().nested_classes().into_iter();
+    let referenced = referenced.filter(|it| analysis.classes().find(&it.class).is_none());
+    let nested_classes = NestedClasses::new(declared.map(entry), referenced.map(entry));
+    let nested_classes = Rc::new(nested_classes);
     classes
         .iter()
         .map(|lowered| {
@@ -139,7 +144,7 @@ pub fn plan(
                 analysis,
                 lowered,
             };
-            plan_class(source, nested_classes.clone())
+            plan_class(source, Rc::clone(&nested_classes))
                 .map_err(|diagnostic| diagnostic.in_unit(lowered.class.unit))
         })
         .collect()
@@ -147,7 +152,7 @@ pub fn plan(
 
 fn plan_class(
     source: ClassSource<'_>,
-    nested_classes: Vec<InnerClass>,
+    nested_classes: Rc<NestedClasses>,
 ) -> CompileResult<ClassPlan> {
     let ClassSource {
         analysis, lowered, ..
@@ -205,7 +210,7 @@ fn plan_class(
     let (cp, bootstrap_methods) = lowering.into_parts();
     let acc_super = if class.is_interface() { 0 } else { 0x0020 };
     let mut class_file = ClassFile::new(
-        class.flags() | acc_super,
+        analysis.classes().access_flags(info.id) | acc_super,
         analysis.classes().internal_name(info.id).to_owned(),
         analysis
             .classes()
@@ -220,6 +225,17 @@ fn plan_class(
             .attributes
             .push(Attribute::BootstrapMethods(bootstrap_methods));
     }
+    let classes = analysis.classes();
+    let nest_host = classes.outermost(info.id);
+    if nest_host != info.id {
+        let host = classes.internal_name(nest_host).to_owned();
+        class_file.attributes.push(Attribute::NestHost(host));
+    } else if classes.has_member_classes(info.id) {
+        let members = classes.classes_inside(info.id);
+        let members = members.map(|it| classes.internal_name(it).to_owned());
+        let members = Attribute::NestMembers(members.collect());
+        class_file.attributes.push(members);
+    }
     class_file.nested_classes = nested_classes;
     let interfaces = &analysis.classes().parents(info.id).interfaces;
     let interfaces = interfaces.iter();
@@ -227,7 +243,7 @@ fn plan_class(
     class_file.interfaces = interfaces.collect();
     Ok(ClassPlan {
         unit: class.unit,
-        name: analysis.classes().source_name(info.id),
+        name: analysis.classes().internal_name(info.id).replace('/', "."),
         class_span: class.name_span,
         class_file,
         constant_pool: cp,
@@ -1460,7 +1476,8 @@ mod tests {
             classes: vec![Class {
                 unit: 0,
                 span: Span::new(0, 90),
-                is_public: true,
+                outer: None,
+                visibility: crate::ast::Visibility::Public,
                 kind: crate::ast::ClassKind::Open,
                 name: "OutOfOrder".into(),
                 name_span: Span::new(0, 10),

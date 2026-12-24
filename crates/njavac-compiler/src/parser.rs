@@ -1,8 +1,8 @@
 //! Recursive-descent parser: tokens -> AST.
 //!
-//! Parses the supported subset: package and import declarations, and top-level
-//! classes and interfaces holding constructors, methods, fields, initializer blocks,
-//! and empty `;` declarations. Method and initializer
+//! Parses the supported subset: package and import declarations, and classes and
+//! interfaces holding constructors, methods, fields, initializer blocks, static member
+//! classes, member interfaces, and empty `;` declarations. Method and initializer
 //! bodies contain blocks, empty statements, multi-declarator primitive,
 //! reference, and array local declarations (optionally `final`), `if`/`else`,
 //! `while`, `do-while`, basic `for`, labeled statements, `break`/`continue`,
@@ -20,16 +20,18 @@ mod expression;
 mod statement;
 
 use crate::ast::{
-    ArrayInit, ArrayInitArena, ArrayInitId, Class, ClassKind, ClassMember, ConstructorDecl,
-    ExprArena, ExprId, ExprKind, FieldDecl, FieldDeclarator, FieldModifiers, Import,
-    InitializerBlock, MethodBody, MethodDecl, MethodKind, MethodModifiers, Modifier, ModifierKind,
-    Name, Param, PrimitiveType, Program, QualifiedName, ReturnTypeSyntax, TypeBase, TypeSyntax,
-    Unit, VarInit, Visibility, validate_constructor_modifiers,
+    ArrayInit, ArrayInitArena, ArrayInitId, Class, ClassKind, ClassMember, ClassModifiers,
+    ClassPlace, ConstructorDecl, ExprArena, ExprId, ExprKind, FieldDecl, FieldDeclarator,
+    FieldModifiers, Import, InitializerBlock, MethodBody, MethodDecl, MethodKind, MethodModifiers,
+    Modifier, ModifierKind, Name, Param, PrimitiveType, Program, QualifiedName, ReturnTypeSyntax,
+    TypeBase, TypeSyntax, Unit, VarInit, Visibility, validate_constructor_modifiers,
     validate_no_duplicate_or_conflicting_access,
 };
 use crate::diagnostic::{CompileResult, Diagnostic, UnitDiagnostic};
 use crate::lexer::{Token, TokenKind};
 use crate::span::Span;
+
+const UNSUPPORTED_MODIFIER: &str = "`sealed`, `non-sealed`, and `strictfp` types are unsupported";
 
 /// Parse the token streams of source units (as produced by `lexer::lex`).
 pub fn parse(units: Vec<Vec<Token>>) -> Result<Program, UnitDiagnostic> {
@@ -163,7 +165,7 @@ impl Parser {
         let first_class = classes.len();
         self.skip_semicolons();
         while !matches!(self.peek(), TokenKind::Eof) {
-            classes.push(self.class()?);
+            self.top_level_class(classes)?;
             self.skip_semicolons();
         }
         Ok(Unit {
@@ -243,60 +245,77 @@ impl Parser {
         }
     }
 
-    // class -> { `public` | `abstract` | `final` } `class` Name
-    //          [ `extends` name ] [ `implements` names ] `{` member* `}`
-    //        | { `public` | `abstract` } `interface` Name [ `extends` names ] `{` member* `}`
-    // names -> name { `,` name }
-    fn class(&mut self) -> CompileResult<Class> {
+    fn top_level_class(&mut self, classes: &mut Vec<Class>) -> CompileResult<()> {
         let start = self.span();
-        let (mut is_public, mut is_final, mut is_abstract) = (false, false, false);
-        let mut final_span = start;
-        loop {
-            let flag = match self.peek() {
-                TokenKind::Public => &mut is_public,
-                TokenKind::Final => {
-                    final_span = self.span();
-                    &mut is_final
-                }
-                TokenKind::Ident(name) if name == "abstract" => &mut is_abstract,
-                // `non` starts `non-sealed`.
-                TokenKind::Ident(name) if matches!(&**name, "sealed" | "non" | "strictfp") => {
-                    return Err(Diagnostic::unsupported_syntax(
-                        self.span(),
-                        "`sealed`, `non-sealed`, and `strictfp` types are unsupported",
-                    ));
-                }
-                _ => break,
-            };
-            if std::mem::replace(flag, true) {
-                return Err(Diagnostic::parse(self.span(), "repeated class modifier"));
-            }
-            if is_abstract && is_final {
-                return Err(Diagnostic::parse(
-                    self.span(),
-                    "illegal combination of modifiers: `abstract` and `final`",
-                ));
-            }
-            self.bump();
+        let modifiers = self.scan_member_modifiers();
+        validate_no_duplicate_or_conflicting_access(&modifiers)
+            .map_err(|(s, m)| Diagnostic::parse(s, m))?;
+        self.refuse_sealed_class()?;
+        self.class(start, &modifiers, None, classes)
+    }
+
+    /// Refuse the modifiers `sealed` and `non-sealed`. Their words are names elsewhere.
+    fn refuse_sealed_class(&self) -> CompileResult<()> {
+        let next = self.peek_kind(1);
+        let is_declaration = matches!(next, TokenKind::Class)
+            || matches!(next, TokenKind::Ident(word) if word == "interface")
+            || member_modifier_kind(next).is_some();
+        let is_sealed = self.is_at_word("sealed") && is_declaration
+            || self.is_at_word("non") && matches!(next, TokenKind::Minus);
+        if is_sealed {
+            return Err(Diagnostic::unsupported_syntax(
+                self.span(),
+                UNSUPPORTED_MODIFIER,
+            ));
+        }
+        Ok(())
+    }
+
+    // class -> modifiers `class` Name [ `extends` name ] [ `implements` names ] body
+    //        | modifiers `interface` Name [ `extends` names ] body
+    // names -> name { `,` name }
+    // body -> `{` { member | class | `;` } `}`
+    /// The declaration after `modifiers`, which start at `start`, as a member of the class at
+    /// the position `outer` or as a top-level one. Add it and then its member classes to
+    /// `classes`.
+    fn class(
+        &mut self,
+        start: Span,
+        modifiers: &[Modifier],
+        outer: Option<usize>,
+        classes: &mut Vec<Class>,
+    ) -> CompileResult<()> {
+        let is_strictfp = |it: &&Modifier| it.kind == ModifierKind::Strictfp;
+        if let Some(modifier) = modifiers.iter().find(is_strictfp) {
+            return Err(Diagnostic::unsupported_syntax(
+                modifier.span,
+                UNSUPPORTED_MODIFIER,
+            ));
         }
         let line = self.line();
+        let keyword_span = self.span();
         let is_interface = self.is_at_word("interface");
-        let kind = match (is_interface, is_abstract, is_final) {
-            (true, _, true) => {
-                return Err(Diagnostic::parse(
-                    final_span,
-                    "modifier `final` not allowed on interface",
-                ));
-            }
-            (true, _, false) => ClassKind::Interface,
-            (false, true, _) => ClassKind::Abstract,
-            (false, false, true) => ClassKind::Final,
-            (false, false, false) => ClassKind::Open,
-        };
         if is_interface {
             self.bump();
         } else {
             self.expect(&TokenKind::Class)?;
+        }
+        let place = match outer {
+            None => ClassPlace::TopLevel,
+            Some(outer) if classes[outer].is_interface() => ClassPlace::InInterface,
+            Some(_) => ClassPlace::InClass,
+        };
+        let ClassModifiers {
+            visibility,
+            is_static,
+            kind,
+        } = ClassModifiers::validate(modifiers, place, is_interface)
+            .map_err(|(s, m)| Diagnostic::parse(s, m))?;
+        if outer.is_some() && !is_static {
+            return Err(Diagnostic::unsupported_syntax(
+                keyword_span,
+                "a member class without `static` is unsupported",
+            ));
         }
         let (name, name_span) = self.expect_ident_spanned()?;
         if !is_valid_type_ident(&name) {
@@ -332,27 +351,33 @@ impl Parser {
         }
         self.expect(&TokenKind::LBrace)?;
 
-        let mut members = Vec::new();
-        self.skip_semicolons();
-        while !matches!(self.peek(), TokenKind::RBrace) {
-            members.push(self.class_member(&name, kind)?);
-            self.skip_semicolons();
-        }
-        self.expect(&TokenKind::RBrace)?;
-
-        let span = start.join(self.previous_span());
-        Ok(Class {
+        // The member classes follow the class, which gets its members at the end.
+        let position = classes.len();
+        classes.push(Class {
             unit: self.unit,
-            span,
-            is_public,
+            outer,
+            span: start,
+            visibility,
             kind,
             name,
             name_span,
             superclass,
             interfaces,
             line,
-            members,
-        })
+            members: Vec::new(),
+        });
+        let mut members = Vec::new();
+        self.skip_semicolons();
+        while !matches!(self.peek(), TokenKind::RBrace) {
+            members.extend(self.class_member(position, classes)?);
+            self.skip_semicolons();
+        }
+        self.expect(&TokenKind::RBrace)?;
+
+        let class = &mut classes[position];
+        class.span = start.join(self.previous_span());
+        class.members = members;
+        Ok(())
     }
 
     fn scan_member_modifiers(&mut self) -> Vec<Modifier> {
@@ -377,13 +402,37 @@ impl Parser {
         }
     }
 
-    fn class_member(&mut self, class_name: &str, class: ClassKind) -> CompileResult<ClassMember> {
+    /// The next member of the class at `position` of `classes`, or nothing if it is a class,
+    /// which is added to `classes`.
+    fn class_member(
+        &mut self,
+        position: usize,
+        classes: &mut Vec<Class>,
+    ) -> CompileResult<Option<ClassMember>> {
         let start = self.span();
         let line = self.line();
         let modifiers = self.scan_member_modifiers();
         validate_no_duplicate_or_conflicting_access(&modifiers)
             .map_err(|(s, m)| Diagnostic::parse(s, m))?;
+        self.refuse_sealed_class()?;
+        if matches!(self.peek(), TokenKind::Class) || self.is_at_word("interface") {
+            self.class(start, &modifiers, Some(position), classes)?;
+            return Ok(None);
+        }
+        let Class { name, kind, .. } = &classes[position];
+        self.simple_member(name, *kind, start, line, &modifiers)
+            .map(Some)
+    }
 
+    /// The member after `modifiers`, which start at `start` and `line`, that is no class.
+    fn simple_member(
+        &mut self,
+        class_name: &str,
+        class: ClassKind,
+        start: Span,
+        line: u32,
+        modifiers: &[Modifier],
+    ) -> CompileResult<ClassMember> {
         match self.peek() {
             TokenKind::LBrace if class == ClassKind::Interface => {
                 return Err(Diagnostic::parse(
@@ -392,7 +441,7 @@ impl Parser {
                 ));
             }
             TokenKind::LBrace => {
-                let member = match modifiers.as_slice() {
+                let member = match modifiers {
                     [] => ClassMember::InstanceInit,
                     [modifier] if modifier.kind == ModifierKind::Static => ClassMember::StaticInit,
                     [modifier, ..] => {
@@ -410,17 +459,10 @@ impl Parser {
                     body,
                 }));
             }
-            TokenKind::Class => {
+            TokenKind::Ident(kw) if kw == "enum" => {
                 return Err(Diagnostic::unsupported_syntax(
                     self.span(),
-                    "nested class declaration is unsupported",
-                ));
-            }
-            TokenKind::Ident(kw) if matches!(kw.as_str(), "interface" | "enum") => {
-                let kind = kw.clone();
-                return Err(Diagnostic::unsupported_syntax(
-                    self.span(),
-                    format!("nested {kind} declaration is unsupported"),
+                    "nested enum declaration is unsupported",
                 ));
             }
             TokenKind::Ident(kw)
@@ -450,7 +492,7 @@ impl Parser {
                     && ident == class_name
                     && matches!(self.peek_kind(1), TokenKind::LParen) =>
             {
-                let visibility = validate_constructor_modifiers(&modifiers)
+                let visibility = validate_constructor_modifiers(modifiers)
                     .map_err(|(s, m)| Diagnostic::parse(s, m))?;
                 return self.constructor(visibility).map(ClassMember::Constructor);
             }
@@ -477,10 +519,10 @@ impl Parser {
             }
             let throws = self.throws_clause()?;
             let (method_mods, kind) = if class == ClassKind::Interface {
-                MethodModifiers::of_interface(&modifiers)
+                MethodModifiers::of_interface(modifiers)
             } else {
                 let has_body = self.has_method_body()?;
-                MethodModifiers::validate(&modifiers, has_body, class, name.span)
+                MethodModifiers::validate(modifiers, has_body, class, name.span)
             }
             .map_err(|(s, m)| Diagnostic::parse(s, m))?;
 
@@ -518,9 +560,9 @@ impl Parser {
             ReturnTypeSyntax::Type(ty) => ty,
         };
         let field_mods = if class == ClassKind::Interface {
-            FieldModifiers::of_interface(&modifiers)
+            FieldModifiers::of_interface(modifiers)
         } else {
-            FieldModifiers::validate(&modifiers)
+            FieldModifiers::validate(modifiers)
         };
         let field_mods = field_mods.map_err(|(s, m)| Diagnostic::parse(s, m))?;
         let mut declarators = Vec::new();

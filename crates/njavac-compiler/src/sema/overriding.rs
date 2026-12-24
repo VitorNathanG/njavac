@@ -8,7 +8,7 @@ use super::library_member::{
 use super::member::Members;
 use super::subtyping::is_reference_subtype;
 use super::{CONSTRUCTOR_NAME, CallReceiver, MethodHeader, ResolvedInvocation};
-use crate::ast::{Class, ClassId, ClassKind, ClassMember, ClassTable, ClassType, Type};
+use crate::ast::{Class, ClassId, ClassKind, ClassMember, ClassTable, ClassType, Type, Visibility};
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::fxhash::FxHashSet;
 use crate::library::{
@@ -112,7 +112,7 @@ pub(super) fn check_methods(
         check_abstract_methods(class, classes, id, types)?;
     }
     check_inherited_bridges(class, classes, id, types)?;
-    if class.is_public {
+    if class.visibility == Visibility::Public {
         add_access_bridges(classes, id, types, &mut bridges)?;
     }
     Ok(bridges)
@@ -174,7 +174,7 @@ fn has_signature_of(
                     let message = format!(
                         "`{}` has the erased parameters of a method of `{}` that it does not override",
                         other.name,
-                        ty.record.name.replace('/', ".")
+                        ty.record.source_name()
                     );
                     return Err(Diagnostic::semantic(span, message).into());
                 }
@@ -201,7 +201,7 @@ fn check_override(
     span: Span,
 ) -> SemaResult<()> {
     let refuse = |problem: &str| {
-        let class = ty.record.name.replace('/', ".");
+        let class = ty.record.source_name();
         let message = format!("method `{}` {problem} of `{class}`", own.name);
         Err(Diagnostic::semantic(span, message).into())
     };
@@ -296,7 +296,7 @@ fn check_abstract_methods(
                 continue;
             }
             let method = &member.method.name;
-            let owner_name = owner.name.replace('/', ".");
+            let owner_name = owner.source_name();
             // A method with package access of another package has no implementation here.
             if is_inherited(types, member.owner, member.method.flags)
                 && can_have_implementation(types, member.owner, member.method)
@@ -343,7 +343,7 @@ fn check_inherited_bridges(
                 let message = format!(
                     "inheriting the method `{}` that overrides that of `{}` without a bridge is unsupported",
                     method.name,
-                    ty.record.name.replace('/', ".")
+                    ty.record.source_name()
                 );
                 return Err(Diagnostic::unsupported_semantic(class.name_span, message).into());
             }
