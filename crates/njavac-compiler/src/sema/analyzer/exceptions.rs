@@ -1,6 +1,6 @@
 //! Exceptions that the analyzed code throws and catches (JLS 25 §11.2, §14.18, §14.20).
 
-use crate::ast::{CatchClause, ClassType, ExprArena, ExprId, ExprKind, Stmt, Type};
+use crate::ast::{CatchClause, ClassType, ExprArena, ExprId, ExprKind, Stmt, Synchronized, Type};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::JAVA_LANG_THROWABLE;
 use crate::span::Span;
@@ -91,6 +91,24 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
             self.check_exception(exception, span, &"`throw`")?;
         }
         Ok(())
+    }
+
+    /// Validate a `synchronized` statement. Return whether it can complete normally.
+    #[inline(never)]
+    pub(super) fn validate_synchronized(
+        &mut self,
+        statement: &'m Synchronized,
+        span: Span,
+        exprs: &ExprArena,
+    ) -> SemaResult<bool> {
+        let ty = self.validate_expr_value(statement.object, span, exprs)?;
+        if !matches!(ty, Type::Class(_) | Type::Array(_)) {
+            let message = "`synchronized` requires a value of a reference type";
+            return Err(Diagnostic::semantic(span, message).into());
+        }
+        // The code catches and throws values of this type.
+        self.class.classes.class_type(JAVA_LANG_THROWABLE)?;
+        self.validate_block(&statement.block, exprs)
     }
 
     /// The checked exceptions of `throw expr`, if `expr` is an exception parameter that is

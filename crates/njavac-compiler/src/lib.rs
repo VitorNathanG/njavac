@@ -208,6 +208,7 @@ mod tests {
     mod resources;
     mod source_interfaces;
     mod static_imports;
+    mod synchronized;
     mod units;
 
     use super::{CompileObserver, CompilePhase, CompiledClass, SourceUnit, compile_observed};
@@ -1117,16 +1118,10 @@ mod tests {
             assert_code(&wrap_main(body), DiagnosticCode::ParseError);
         }
 
-        // NJP1001 (UnsupportedSyntax): remaining unimplemented statements and `@`.
-        for body in ["synchronized (x) {}", "@"] {
-            assert_code(&wrap_main(body), DiagnosticCode::UnsupportedSyntax);
-        }
+        // NJP1001 (UnsupportedSyntax)
+        assert_code(&wrap_main("@"), DiagnosticCode::UnsupportedSyntax);
 
         // NJS1001 (UnsupportedSemantic)
-        assert_code(
-            "public class Negative { public synchronized void main(String[] args) {} }",
-            DiagnosticCode::UnsupportedSemantic,
-        );
         for body in [
             "boolean c = true; System.out.println(c ? \"a\" : 1);",
             "boolean c = true; System.out.println(c ? true : 1);",
@@ -3355,12 +3350,10 @@ public class MethodOps {
 
         // Unsupported valid member semantics -> NJS1001.
         for member in [
-            "synchronized void f() {}",
             "strictfp void f() {}",
             "native void f();",
             "static volatile int x;",
             "static transient int x;",
-            "static synchronized void f() {}",
             "static strictfp void f() {}",
             "static native void f();",
             "public String clone() { return \"\"; }",

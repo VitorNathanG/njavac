@@ -53,8 +53,8 @@ use crate::diagnostic::{CompileError, Diagnostic, SemaError, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::java_string::JavaString;
 use crate::library::{
-    ACC_ABSTRACT, ACC_FINAL, ACC_STATIC, Access, FieldRecord, JAVA_LANG_CLASS, Library,
-    LibraryError, MethodRecord, Selection,
+    ACC_ABSTRACT, ACC_FINAL, ACC_STATIC, ACC_SYNCHRONIZED, Access, FieldRecord, JAVA_LANG_CLASS,
+    Library, LibraryError, MethodRecord, Selection,
 };
 use crate::span::Span;
 use analyzer::{AnalyzedConstructor, OBJECT_METHODS};
@@ -200,6 +200,7 @@ pub struct MethodHeader {
     pub(crate) visibility: Visibility,
     pub(crate) is_static: bool,
     pub(crate) is_final: bool,
+    pub(crate) is_synchronized: bool,
     pub(crate) is_abstract: bool,
     pub(crate) params: Vec<Type>,
     pub(crate) return_type: Type,
@@ -212,7 +213,14 @@ impl MethodHeader {
     /// The access flags in the class file.
     pub(crate) fn flags(&self) -> u16 {
         let abstract_flag = if self.is_abstract { ACC_ABSTRACT } else { 0 };
-        member_flags(self.visibility, self.is_static, self.is_final) | abstract_flag
+        let synchronized_flag = if self.is_synchronized {
+            ACC_SYNCHRONIZED
+        } else {
+            0
+        };
+        member_flags(self.visibility, self.is_static, self.is_final)
+            | synchronized_flag
+            | abstract_flag
     }
 }
 
@@ -1615,6 +1623,7 @@ fn constructor_header(
         visibility,
         is_static: false,
         is_final: false,
+        is_synchronized: false,
         is_abstract: false,
         descriptor: method_descriptor(classes, &params, Type::Void),
         params,
@@ -1744,13 +1753,6 @@ fn collect_class_headers<'a>(
                 ));
             }
             ClassMember::Method(method) => {
-                if method.modifiers.is_synchronized() {
-                    return Err(Diagnostic::unsupported_semantic(
-                        method.span,
-                        "synchronized methods are unsupported",
-                    )
-                    .into());
-                }
                 match &method.body {
                     MethodBody::Native => {
                         return Err(Diagnostic::unsupported_semantic(
@@ -1788,6 +1790,7 @@ fn collect_class_headers<'a>(
                     visibility: method.modifiers.visibility(),
                     is_static: method.modifiers.is_static(),
                     is_final: method.modifiers.is_final(),
+                    is_synchronized: method.modifiers.is_synchronized(),
                     is_abstract: matches!(method.body, MethodBody::Abstract),
                     params,
                     return_type,
@@ -3210,6 +3213,7 @@ mod tests {
                 visibility: Visibility::Public,
                 is_static: true,
                 is_final: false,
+                is_synchronized: false,
                 is_abstract: false,
                 params: Vec::new(),
                 return_type: Type::Void,

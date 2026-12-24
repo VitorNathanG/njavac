@@ -1746,6 +1746,9 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             StmtKind::Try { block, catches } => self.validate_try(block, catches, exprs),
             StmtKind::TryFinally { block, finally } => self.validate_finally(block, finally, exprs),
             StmtKind::TryResource(statement) => self.validate_try_resource(statement, exprs),
+            StmtKind::Synchronized(statement) => {
+                self.validate_synchronized(statement, stmt.span, exprs)
+            }
             StmtKind::Assert { condition, message } => {
                 self.validate_assert(*condition, *message, stmt.span, exprs)?;
                 Ok(true)

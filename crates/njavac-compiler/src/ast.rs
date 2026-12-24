@@ -1472,6 +1472,14 @@ pub struct TryResource {
     pub close_line: u32,
 }
 
+#[derive(Debug)]
+pub struct Synchronized {
+    pub object: ExprId,
+    pub block: Vec<Stmt>,
+    /// 1-based source line of the closing brace of the block.
+    pub close_line: u32,
+}
+
 /// What a `try` statement closes.
 #[derive(Debug)]
 pub enum Resource {
@@ -1553,6 +1561,8 @@ pub enum StmtKind {
         condition: ExprId,
         message: Option<ExprId>,
     },
+    /// `synchronized (object) { stmt* }`
+    Synchronized(Box<Synchronized>),
     /// `[final] <ty> name [= init], ...;`
     LocalDecl(LocalDecl),
     /// `if (cond) <then> [else <else>]`. `else if` is an `If` nested as `else_branch`.

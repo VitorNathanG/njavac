@@ -4,7 +4,7 @@ use super::{
 use crate::ast::{
     CatchClause, ConstructorCallee, ExprKind, ForCond, ForExpr, ForInit, ForStmt, LocalDecl,
     LocalDeclId, LocalDeclarator, Name, Resource, Stmt, StmtKind, SwitchGroup, SwitchLabel,
-    TryResource,
+    Synchronized, TryResource,
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::lexer::{Token, TokenKind};
@@ -78,16 +78,16 @@ impl Parser {
                 StmtKind::Assert { condition, message }
             }
             TokenKind::Ident(name) if name == "synchronized" => {
-                if matches!(self.peek_kind(1), TokenKind::Colon | TokenKind::ColonColon) {
-                    return Err(Diagnostic::parse(
-                        self.span(),
-                        format!("`{name}` cannot be used as an identifier"),
-                    ));
-                }
-                return Err(Diagnostic::unsupported_syntax(
-                    self.span(),
-                    format!("unsupported Java statement: {name}"),
-                ));
+                self.bump();
+                self.expect(&TokenKind::LParen)?;
+                let object = self.expression()?;
+                self.expect(&TokenKind::RParen)?;
+                let (block, close_line) = self.parse_braced_body()?;
+                StmtKind::Synchronized(Box::new(Synchronized {
+                    object,
+                    block,
+                    close_line,
+                }))
             }
             TokenKind::Ident(name)
                 if matches!(name.as_str(), "this" | "super")

@@ -511,7 +511,8 @@ mod test_decoder {
                 | 0x60..=0x83
                 | 0x85..=0x98
                 | 0xac..=0xb1
-                | 0xbe..=0xbf => DecodedInsn::Other(op),
+                | 0xbe..=0xbf
+                | 0xc2..=0xc3 => DecodedInsn::Other(op),
                 other => return Err(format!("unexpected opcode 0x{other:02x} at pc {insn_pc}")),
             };
             out.push((insn_pc, insn));

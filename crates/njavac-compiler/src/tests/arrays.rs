@@ -496,7 +496,7 @@ fn array_dimension_and_descriptor_limits() {
             DiagnosticCode::UnsupportedSemantic,
         ),
         (
-            member(&format!("synchronized void f(int{deep} a) {{}}")),
+            member(&format!("strictfp void f(int{deep} a) {{}}")),
             DiagnosticCode::UnsupportedSemantic,
         ),
     ] {

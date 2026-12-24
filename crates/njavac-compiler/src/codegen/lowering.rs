@@ -6,6 +6,7 @@ mod condition;
 mod emit;
 mod exceptions;
 mod resources;
+mod synchronized;
 mod variable;
 
 #[cfg(test)]
@@ -216,7 +217,7 @@ enum ControlScope<'m> {
     Switch {
         break_label: Label,
     },
-    /// The block of a `try` statement.
+    /// The block of a `try` or `synchronized` statement.
     Try {
         range: TryRange,
         /// What runs on each way out. None for a statement with `catch` clauses.
@@ -224,12 +225,16 @@ enum ControlScope<'m> {
     },
 }
 
-/// The code that runs on each way out of the block of a `try` statement.
+/// The code that runs on each way out of the block of a `try` or `synchronized` statement.
 #[derive(Clone, Copy)]
 enum Cleanup<'m> {
     /// The statements of the `finally` clause.
     Finally(&'m [Stmt]),
     Close(OpenResource),
+    /// Unlock the monitor of the object in the slot `lock`.
+    Unlock {
+        lock: u16,
+    },
 }
 
 /// A resource that a `try` statement closes.

@@ -315,7 +315,7 @@ fn stmt_emits_code(stmt: &Stmt, analysis: &Analysis) -> bool {
             block_emits_code(stmts, analysis)
         }
         StmtKind::Assert { condition, .. } => analysis.assertion_has_code(*condition),
-        StmtKind::TryResource(_) => true,
+        StmtKind::TryResource(_) | StmtKind::Synchronized(_) => true,
         StmtKind::TryFinally { block, finally } => {
             block_emits_code(block, analysis) || block_emits_code(finally, analysis)
         }

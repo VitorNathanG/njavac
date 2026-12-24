@@ -19,6 +19,7 @@ Evidence: static inspection across `crates/njavac-compiler/src/{ast.rs,parser/,s
 | Chained `?:` | 4,350 | 616 |
 | Nested object creations `new X(new X(null))` | 4,350 | 678 |
 | Flat `a.clone().clone()` chain | 4,500 | 773 |
+| Nested `synchronized` statements | 5,460 | 375 |
 | Flat `&&` chain | 5,465 | 689 |
 | Nested indexing `a[a[0]]` | 6,020 | 729 |
 | Nested parenthesized `(a - (a - ...))` | 9,240 | 1,153 |
@@ -356,7 +357,7 @@ Mitigation: the refusal is deterministic. Remove when assignments in code that n
 
 ## Synthetic assertion field without code that reads it
 
-Affected scope and observable limit: an assertion counts as one with code unless its condition is `true` or an `if` statement excludes it. So a class gets the field `$assertionsDisabled` also if its only assertion is in a clause of a `try` statement whose block has no code, as in `try { } catch (RuntimeException e) { assert false; }`. The reference compiler omits the field there, so reflection and the default `serialVersionUID` differ (Impact 2, Frequency 1). In an instance method of an interface with a field whose value is not constant, such an assertion, or one behind `if (true) return;`, returns `NJS1001` (Impact 5, Frequency 1).
+Affected scope and observable limit: an assertion counts as one with code unless its condition needs no code and is true, or an `if` statement excludes it. So a class gets the field `$assertionsDisabled` also if its only assertion is in a clause of a `try` statement whose block has no code, as in `try { } catch (RuntimeException e) { assert false; }`. The reference compiler omits the field there, so reflection and the default `serialVersionUID` differ (Impact 2, Frequency 1). In an instance method of an interface with a field whose value is not constant, such an assertion, or one behind `if (true) return;`, returns `NJS1001` (Impact 5, Frequency 1).
 
 Evidence: static trace of `live_assertion` in `crates/njavac-compiler/src/sema/analyzer.rs`, which follows only `if` statements. The frequency is an estimate over supported programs.
 

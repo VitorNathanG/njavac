@@ -93,7 +93,7 @@ impl<'m> Gen<'_, 'm> {
         Ok(())
     }
 
-    /// Emit the block of a `try` statement. Return the code that its handlers protect.
+    /// Emit the block of a `try` or `synchronized` statement. Return the code that its handlers protect.
     pub(super) fn gen_try_block(
         &mut self,
         block: &'m [Stmt],
@@ -137,6 +137,9 @@ impl<'m> Gen<'_, 'm> {
         match cleanup {
             Cleanup::Finally(finally) => self.gen_block(finally),
             Cleanup::Close(resource) => self.gen_close(resource),
+            Cleanup::Unlock { lock } => self
+                .emit_unlock(lock)
+                .map_err(|err| err.into_diagnostic(self.span)),
         }
     }
 
@@ -210,19 +213,21 @@ impl<'m> Gen<'_, 'm> {
         }
         while self.control_stack.len() > depth && self.emitter.is_reachable() {
             let mut scope = self.control_stack.pop().expect("the stack is not empty");
-            let mut cleanup = None;
-            if let ControlScope::Try {
-                range,
-                cleanup: of_scope,
-            } = &mut scope
-            {
-                self.emitter.pause_try(range);
-                cleanup = *of_scope;
+            if let ControlScope::Try { range, cleanup } = &mut scope {
+                match *cleanup {
+                    // The handler protects the unlocking too, but no other cleanup.
+                    Some(unlock @ Cleanup::Unlock { .. }) => {
+                        self.gen_cleanup(unlock)?;
+                        self.emitter.pause_try(range);
+                    }
+                    Some(cleanup) => {
+                        self.emitter.pause_try(range);
+                        self.gen_cleanup(cleanup)?;
+                    }
+                    None => self.emitter.pause_try(range),
+                }
             }
             left.push(scope);
-            if let Some(cleanup) = cleanup {
-                self.gen_cleanup(cleanup)?;
-            }
         }
         Ok(left)
     }

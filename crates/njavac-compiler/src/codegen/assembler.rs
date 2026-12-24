@@ -584,7 +584,7 @@ impl OperandStack {
     }
 }
 
-/// The code that the handlers of a `try` statement protect.
+/// The code that the handlers of a `try` or `synchronized` statement protect.
 pub(super) struct TryRange {
     /// The types of the local slots before the code.
     locals: LocalTypesId,
@@ -933,7 +933,12 @@ impl<'c> Emitter<'c> {
 
     /// Continue `range` with the code from here on.
     pub(super) fn resume_try(&self, range: &mut TryRange) {
-        let previous = range.start.replace(self.position());
+        let position = self.position();
+        let start = match range.parts.pop_if(|part| part.1 == position) {
+            Some((start, _)) => start,
+            None => position,
+        };
+        let previous = range.start.replace(start);
         assert!(previous.is_none(), "the code is already protected");
     }
 
@@ -945,7 +950,7 @@ impl<'c> Emitter<'c> {
         range: &TryRange,
         caught: Option<&[ClassType]>,
         exception: StackValue,
-    ) -> Result<(), CodegenError> {
+    ) -> Result<Label, CodegenError> {
         assert!(!self.is_reachable, "code runs into an exception handler");
         assert!(range.start.is_none(), "a handler protects itself");
         self.assert_stack_empty();
@@ -954,6 +959,18 @@ impl<'c> Emitter<'c> {
         self.stack.push(exception)?;
         self.update_max_stack();
         self.place_label(handler);
+        self.add_handler_rows(range, caught, handler)?;
+        Ok(handler)
+    }
+
+    /// Let `handler` handle the exceptions of the classes `caught` that `range` throws, or all
+    /// exceptions if `caught` is None. The range has the locals of the handler, and can have more.
+    pub(super) fn add_handler_rows(
+        &mut self,
+        range: &TryRange,
+        caught: Option<&[ClassType]>,
+        handler: Label,
+    ) -> Result<(), CodegenError> {
         let added = range.parts.len() * caught.map_or(1, <[ClassType]>::len);
         let len = self.handlers.len() + added;
         if len > usize::from(u16::MAX) {

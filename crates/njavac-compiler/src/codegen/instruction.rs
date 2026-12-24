@@ -171,6 +171,8 @@ pub(super) const INVOKEDYNAMIC: u8 = 0xba;
 pub(super) const NEWARRAY: u8 = 0xbc;
 pub(super) const ARRAYLENGTH: u8 = 0xbe;
 pub(super) const ATHROW: u8 = 0xbf;
+pub(super) const MONITORENTER: u8 = 0xc2;
+pub(super) const MONITOREXIT: u8 = 0xc3;
 pub(super) const MULTIANEWARRAY: u8 = 0xc5;
 pub(super) const IRETURN: u8 = 0xac;
 pub(super) const LRETURN: u8 = 0xad;
@@ -708,6 +710,7 @@ impl Instruction {
                     || (I2L..=I2S).contains(&opcode)
                     || (LCMP..=DCMPG).contains(&opcode)
                     || (IRETURN..=RETURN).contains(&opcode)
+                    || matches!(opcode, MONITORENTER | MONITOREXIT)
             }
             Instruction::U8 { opcode, .. } => {
                 matches!(
@@ -907,6 +910,7 @@ fn fixed_stack_effect(opcode: u8) -> Option<StackEffect> {
         DUP2_X2 => Some(StackEffect::Dup2X2),
 
         ARRAYLENGTH => Some(StackEffect::ArrayLength),
+        MONITORENTER | MONITOREXIT => Some(StackEffect::PopRef),
         AALOAD => Some(StackEffect::ReferenceArrayLoad),
         AASTORE => Some(StackEffect::ReferenceArrayStore),
         IALOAD => load(PrimitiveType::Int),

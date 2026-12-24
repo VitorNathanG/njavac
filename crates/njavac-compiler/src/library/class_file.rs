@@ -13,6 +13,7 @@ pub(crate) const ACC_PRIVATE: u16 = 0x0002;
 pub(crate) const ACC_PROTECTED: u16 = 0x0004;
 pub(crate) const ACC_STATIC: u16 = 0x0008;
 pub(crate) const ACC_FINAL: u16 = 0x0010;
+pub(crate) const ACC_SYNCHRONIZED: u16 = 0x0020;
 pub(crate) const ACC_BRIDGE: u16 = 0x0040;
 pub(crate) const ACC_VARARGS: u16 = 0x0080;
 pub(crate) const ACC_NATIVE: u16 = 0x0100;

@@ -64,6 +64,9 @@ impl<'a, 'm> Gen<'a, 'm> {
                 unreachable!("validated constructor call is the first statement of a constructor")
             }
             StmtKind::Return { expr } => self.gen_return(stmt.span, stmt.line, *expr),
+            StmtKind::Synchronized(statement) => {
+                self.gen_synchronized(stmt.span, stmt.line, statement)
+            }
             StmtKind::Assert { condition, message } => self
                 .gen_assert(stmt.line, *condition, *message)
                 .map_err(|err| err.into_diagnostic(stmt.span)),
