@@ -419,7 +419,7 @@ pub(super) fn eval_constant<'a>(
             child_constant(*else_expr),
         ),
         ExprKind::ClassLiteral(_)
-        | ExprKind::This
+        | ExprKind::This(_)
         | ExprKind::Super(_)
         | ExprKind::NewObject(_)
         | ExprKind::Index { .. }

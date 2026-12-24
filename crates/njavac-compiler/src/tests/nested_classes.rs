@@ -260,14 +260,6 @@ fn declarations_are_checked() {
             ),
             (
                 UnsupportedSyntax,
-                "a member class without `static` is unsupported",
-                &[
-                    "class A { ¦class B {} }",
-                    "class A { static class B { private ¦class C {} } }",
-                ],
-            ),
-            (
-                UnsupportedSyntax,
                 "`sealed`, `non-sealed`, and `strictfp` types are unsupported",
                 &[
                     "class A { static ¦sealed class B permits C {} }",

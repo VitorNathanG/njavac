@@ -195,6 +195,7 @@ mod tests {
     mod exceptions;
     mod finally_clauses;
     mod inheritance;
+    mod inner_classes;
     mod interface_methods;
     mod interfaces;
     mod library_reader;
@@ -744,6 +745,8 @@ mod tests {
         name: String,
         descriptor: String,
         exceptions: Option<Vec<String>>,
+        /// The flags in `MethodParameters`, whose entries have no names.
+        parameters: Option<Vec<u16>>,
         code: Vec<u8>,
         /// The start, end, handler, and class or `any` of each row of the exception table.
         handlers: Vec<(u16, u16, u16, String)>,
@@ -828,6 +831,7 @@ mod tests {
             let descriptor = pool.utf8(c.u16()).to_string();
             let attrs = usize::from(c.u16());
             let mut exceptions = None;
+            let mut parameters = None;
             let mut code = None;
             let mut handlers = Vec::new();
             let mut max_stack = 0u16;
@@ -887,6 +891,15 @@ mod tests {
                     let names = exceptions.replace(names.collect());
                     assert!(names.is_none(), "duplicate Exceptions attribute on {name}");
                     assert_eq!(ec.pos, attr_bytes.len());
+                } else if attr_name == "MethodParameters" {
+                    let entries = attr_bytes[1..].chunks_exact(4);
+                    assert_eq!(attr_bytes.len(), 1 + 4 * usize::from(attr_bytes[0]));
+                    let flags = entries.map(|it| {
+                        assert_eq!(it[..2], [0, 0], "a parameter of {name} has a name");
+                        u16::from_be_bytes([it[2], it[3]])
+                    });
+                    let previous = parameters.replace(flags.collect());
+                    assert!(previous.is_none(), "duplicate MethodParameters on {name}");
                 }
             }
             methods.push(DecodedMethod {
@@ -894,6 +907,7 @@ mod tests {
                 name,
                 descriptor,
                 exceptions,
+                parameters,
                 code: code.unwrap_or_default(),
                 handlers,
                 max_stack,
@@ -3352,7 +3366,7 @@ public class MethodOps {
 
         // Unsupported valid member syntax -> NJP1001.
         for member in [
-            "class Inner {}",
+            "static class Inner<T> {}",
             "static enum E {}",
             "static record R(int x) {}",
             "static List<String> x;",

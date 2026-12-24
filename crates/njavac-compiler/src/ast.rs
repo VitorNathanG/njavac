@@ -688,8 +688,10 @@ pub struct Class {
     /// The position of its source unit, which its spans and lines refer to.
     pub unit: usize,
     /// The position in the program of the class whose body declares it, if it is a member
-    /// class, which is always static.
+    /// class.
     pub outer: Option<usize>,
+    /// Whether it is a static member class, explicitly or implicitly (JLS 25 §8.5.1, §9.5).
+    pub is_static: bool,
     pub span: Span,
     /// The access, which the implicit constructor shares.
     pub visibility: Visibility,
@@ -716,7 +718,7 @@ impl Class {
             ClassKind::Final => ACC_FINAL,
             ClassKind::Interface => ACC_INTERFACE | ACC_ABSTRACT,
         };
-        let is_static = if self.outer.is_some() { ACC_STATIC } else { 0 };
+        let is_static = if self.is_static { ACC_STATIC } else { 0 };
         self.visibility.flags() | is_static | kind
     }
 
@@ -1188,7 +1190,7 @@ impl<'l> ClassTable<'l> {
         self.add(name, source_name, flags, None)
     }
 
-    /// Declare a static member class of `outer`. `flags` are those of the declaration.
+    /// Declare a member class of `outer`. `flags` are those of the declaration.
     pub fn declare_member(
         &mut self,
         outer: ClassId,
@@ -1196,10 +1198,7 @@ impl<'l> ClassTable<'l> {
         flags: u16,
     ) -> Result<ClassId, ClassTableError> {
         let enclosing = std::iter::successors(Some(outer), |&class| self.outer(class));
-        let is_enclosing_name = |class: ClassId| {
-            let name = &self.entries[class.index()].source_name;
-            name.rsplit('.').next() == Some(simple_name)
-        };
+        let is_enclosing_name = |class: ClassId| self.simple_name(class) == simple_name;
         if enclosing.into_iter().any(is_enclosing_name) {
             return Err(ClassTableError::Duplicate);
         }
@@ -1289,6 +1288,20 @@ impl<'l> ClassTable<'l> {
     /// The class whose body declares `class`, if it is a member class.
     pub(crate) fn outer(&self, class: ClassId) -> Option<ClassId> {
         self.entries[class.index()].outer
+    }
+
+    /// The class of the immediately enclosing instance of `class`, if `class` is an inner
+    /// class (JLS 25 §8.1.3).
+    pub(crate) fn instance_outer(&self, class: ClassId) -> Option<ClassId> {
+        let entry = &self.entries[class.index()];
+        let (_, own) = entry.own_inner_class()?;
+        entry.outer.filter(|_| own.flags & ACC_STATIC == 0)
+    }
+
+    /// The name of `class` without its package and the classes that enclose it.
+    pub(crate) fn simple_name(&self, class: ClassId) -> &str {
+        let name = &self.entries[class.index()].source_name;
+        name.rsplit('.').next().expect("a class has a name")
     }
 
     /// The top-level class whose body contains `class`, or `class` itself.
@@ -1883,9 +1896,11 @@ pub enum StmtKind {
         selector: ExprId,
         groups: Vec<SwitchGroup>,
     },
-    /// `this(args);` or `super(args);`. `paren_line` is the line of the `(`.
+    /// `this(args);`, `super(args);`, or `qualifier.super(args);`. `paren_line` is the line of the `(`.
     ConstructorCall {
         callee: ConstructorCallee,
+        /// The enclosing instance in `qualifier.super(args)`.
+        qualifier: Option<ExprId>,
         args: Vec<ExprId>,
         paren_line: u32,
     },
@@ -2037,9 +2052,11 @@ pub enum VarInit {
     ArrayInit(ArrayInitId),
 }
 
-/// An object creation expression `new C(args)`.
+/// An object creation expression `new C(args)` or `qualifier.new C(args)`.
 #[derive(Debug)]
 pub struct NewObjectExpr {
+    /// The enclosing instance. With it, `class` is a simple name.
+    pub qualifier: Option<ExprId>,
     pub class: QualifiedName,
     pub args: Vec<ExprId>,
 }
@@ -2110,8 +2127,8 @@ pub enum ExprKind {
     ClassLiteral(Box<ReturnTypeSyntax>),
     /// A reference to a local variable, parameter, or field by name.
     Name(Name),
-    /// The current object, `this`.
-    This,
+    /// The current object, `this`, or with a name `C` the instance of an enclosing class, `C.this`.
+    This(Option<Box<QualifiedName>>),
     /// `super`, or `I.super` for an interface `I`, which is only the qualifier of a `Select`.
     Super(Option<Box<QualifiedName>>),
     /// A member selection on a name or any other primary (`ClassName.field`, `a[0].length`).

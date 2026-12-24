@@ -293,7 +293,6 @@ impl Parser {
             ));
         }
         let line = self.line();
-        let keyword_span = self.span();
         let is_interface = self.is_at_word("interface");
         if is_interface {
             self.bump();
@@ -311,12 +310,6 @@ impl Parser {
             kind,
         } = ClassModifiers::validate(modifiers, place, is_interface)
             .map_err(|(s, m)| Diagnostic::parse(s, m))?;
-        if outer.is_some() && !is_static {
-            return Err(Diagnostic::unsupported_syntax(
-                keyword_span,
-                "a member class without `static` is unsupported",
-            ));
-        }
         let (name, name_span) = self.expect_ident_spanned()?;
         if !is_valid_type_ident(&name) {
             return Err(Diagnostic::parse(
@@ -357,6 +350,7 @@ impl Parser {
             unit: self.unit,
             outer,
             span: start,
+            is_static,
             visibility,
             kind,
             name,

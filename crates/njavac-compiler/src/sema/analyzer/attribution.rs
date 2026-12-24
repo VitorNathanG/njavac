@@ -9,9 +9,9 @@ use std::num::NonZeroU8;
 
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::library::{
-    ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, ClassFileRecord, InnerClassRecord,
-    JAVA_LANG_CLASS, JAVA_LANG_OBJECT, JAVA_LANG_THROWABLE, LibraryError, Member, MethodRecord,
-    Origin, Selection, Supertype, is_inherited, is_supertype,
+    ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, ClassFileRecord, JAVA_LANG_CLASS,
+    JAVA_LANG_OBJECT, JAVA_LANG_THROWABLE, LibraryError, Member, MethodRecord, Origin, Selection,
+    Supertype, is_inherited, is_supertype,
 };
 use crate::span::Span;
 
@@ -31,11 +31,12 @@ use super::super::subtyping::{
 };
 use super::super::{
     BinaryExpressionFacts, CONSTRUCTOR_NAME, CallReceiver, CompoundAssignmentFacts,
-    ConditionalFacts, ConstructorId, Conversion, DirectAttribution, ExprFacts, FieldAccess,
-    MethodHeader, ResolvedCall, ResolvedInvocation, ResolvedVar, ValueConversion, binary_promote,
-    conditional_numeric_type, is_implicit_constant_narrowing, is_integral, is_numeric,
-    resolve_type, select_chain_root, unary_promote,
+    ConditionalFacts, ConstructorId, Conversion, DirectAttribution, EnclosingInstance, ExprFacts,
+    FieldAccess, MethodHeader, ResolvedCall, ResolvedInvocation, ResolvedVar, ValueConversion,
+    binary_promote, conditional_numeric_type, is_implicit_constant_narrowing, is_integral,
+    is_numeric, resolve_type, select_chain_root, unary_promote,
 };
+use super::enclosing::{library_inner_class, needs_instance};
 use super::{ActiveTarget, BoolFlowState, DaDuState, MethodAnalyzer, intersect, unknown_symbol};
 
 impl<'c> MethodAnalyzer<'_, 'c, '_> {
@@ -54,12 +55,12 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 Some(ResolvedVar::Local(id)) => self.locals[id.0].constant.clone(),
                 Some(ResolvedVar::Field {
                     id,
-                    access: FieldAccess::Direct,
+                    access: FieldAccess::Direct | FieldAccess::Enclosing(_),
                     ..
                 }) => self.class.fields[id.index()].constant_value.clone(),
                 Some(ResolvedVar::LibraryField {
                     id,
-                    access: FieldAccess::Direct,
+                    access: FieldAccess::Direct | FieldAccess::Enclosing(_),
                 }) => self.expr_facts.library_field(id).constant.clone(),
                 // JLS 25 §15.29 admits only simple names and `TypeName.Identifier`.
                 Some(
@@ -180,7 +181,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let early_construction = self.early_construction;
         // The target of a simple assignment may name `this` before the
         // constructor call returns.
-        self.early_construction &= !(is_this && is_simple_assign);
+        let is_own = is_this || self.names_own_instance(qualifier, exprs)?;
+        self.early_construction &= !(is_own && is_simple_assign);
         let receiver = self.validate_expr_value(qualifier, span, exprs);
         self.early_construction = early_construction;
         let receiver = receiver?;
@@ -188,7 +190,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if let Type::Class(class) = receiver {
             let target =
                 self.resolve_member_field(expr, class, name, FieldAccess::Expression, !is_this)?;
-            if is_this
+            if is_own
                 && self.early_construction
                 && let Some((_, field)) = self.class.member_field(name)?
             {
@@ -283,7 +285,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let members = self.class.all;
         if permission.bodies.len() < 2
             || members.field_flags(field) & ACC_PROTECTED == 0
-            || access == FieldAccess::Direct && members.is_constant(field)
+            || matches!(access, FieldAccess::Direct | FieldAccess::Enclosing(_))
+                && members.is_constant(field)
         {
             return Ok(());
         }
@@ -327,14 +330,16 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         };
         let this_class = ClassType::Source(self.class.this_class());
         if !is_interface(classes, Type::Class(class)) {
-            if class == this_class {
+            if let ClassType::Source(class) = class
+                && self.reaches_instance(class)
+            {
                 return Err(Diagnostic::unsupported_semantic(
                     span,
                     "`super` with the name of a class is unsupported",
                 )
                 .into());
             }
-            return refuse("is not the innermost class that contains the code");
+            return refuse("is neither a superinterface nor a class with an enclosing instance");
         }
         let types = classes.supertypes(this_class)?;
         let direct = &types[0].parents;
@@ -471,7 +476,12 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 let constant = self.record_expr_facts(expr, exprs, ty, DirectAttribution::Leaf);
                 Ok(self.finish_leaf_expr(ty, constant))
             }
-            ExprKind::This => {
+            ExprKind::This(Some(name)) => {
+                let ty = self.validate_qualified_this(name)?;
+                self.record_expr_facts(expr, exprs, ty, DirectAttribution::Leaf);
+                Ok((ty, None))
+            }
+            ExprKind::This(None) => {
                 if !self.has_this {
                     return Err(Diagnostic::semantic(
                         span,
@@ -1024,7 +1034,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             LogOp::Or => (left_wf, left_wt),
         };
         self.flow = right_entry;
+        let is_omitted = self.is_omitted;
+        let decided = self.expr_facts.boolean_flow(left).code_free();
+        self.is_omitted = is_omitted || decided == Some(op == LogOp::Or);
         let (right_ty, right_bool) = self.validate_expr(right, span, exprs)?;
+        self.is_omitted = is_omitted;
         self.require_boolean(right_ty, span, "logical operator")?;
         let right_bool = right_bool.expect("boolean right operand must yield BoolFlowState");
         let (when_true, when_false) = match op {
@@ -1075,11 +1089,16 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let cond_bool = cond_bool.expect("boolean condition must yield BoolFlowState");
         let post_cond = self.flow.clone();
 
+        let is_omitted = self.is_omitted;
+        let taken = self.expr_facts.boolean_flow(cond).code_free();
         self.flow = cond_bool.when_true;
+        self.is_omitted = is_omitted || taken == Some(false);
         let (then_ty, then_bool) = self.validate_expr(then_expr, span, exprs)?;
         let then_after = std::mem::replace(&mut self.flow, cond_bool.when_false);
 
+        self.is_omitted = is_omitted || taken == Some(true);
         let (else_ty, else_bool) = self.validate_expr(else_expr, span, exprs)?;
+        self.is_omitted = is_omitted;
         let else_after = std::mem::replace(&mut self.flow, DaDuState::entry());
 
         if then_ty.is_boolean() && else_ty.is_boolean() {
@@ -1668,13 +1687,19 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let (chosen, arg_types) =
             self.select_candidate(candidates, callee, args, span, exprs, result_use.is_value())?;
 
-        // A member class is static, so that it has no object of an enclosing one.
-        if matches!(qualifier, MethodQualifier::None)
-            && !is_imported
-            && !chosen.method.is_static()
-            && class != ClassType::Source(this_class)
-        {
-            return Err(static_context(callee).into());
+        let enclosing = match (qualifier, class) {
+            (MethodQualifier::None, ClassType::Source(class))
+                if !is_imported && !chosen.method.is_static() && class != this_class =>
+            {
+                Some(class)
+            }
+            _ => None,
+        };
+        if let Some(class) = enclosing {
+            if !self.reaches_instance(class) {
+                return Err(static_context(callee).into());
+            }
+            self.use_instance(class);
         }
         if !is_imported {
             let access = self.method_access(qualifier)?;
@@ -1717,6 +1742,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             }
             (MethodQualifier::Expression(_), true) => CallReceiver::DiscardedQualifier,
             (MethodQualifier::Expression(_), false) => CallReceiver::Qualifier,
+            (MethodQualifier::None, false) if let Some(class) = enclosing => {
+                CallReceiver::Enclosing(class)
+            }
             (MethodQualifier::None, false) if self.early_construction => {
                 return Err(Diagnostic::semantic(
                     name.span,
@@ -1875,21 +1903,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let record = record.expect("a class of the library has a class file");
         let inner = record.own_inner_class();
         if let Some(inner) = inner.filter(|it| it.flags & ACC_STATIC == 0) {
-            if self.has_enclosing_instance(inner) {
-                return Err(Diagnostic::unsupported_semantic(
-                    name.span,
-                    format!("creating the inner class `{}` is unsupported", name.text),
-                )
-                .into());
+            if self.has_library_instance(inner)? {
+                return Err(library_inner_class(name).into());
             }
-            return Err(Diagnostic::semantic(
-                name.span,
-                format!(
-                    "`{}` is an inner class, which needs an enclosing instance",
-                    name.text
-                ),
-            )
-            .into());
+            return Err(needs_instance(name).into());
         }
         require_instantiable(record, name, receiver)?;
         let constructors = record
@@ -1939,14 +1956,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok(())
     }
 
-    /// Whether `this` is an instance of the class that encloses `inner` (JLS 25 §15.9.2).
-    fn has_enclosing_instance(&self, inner: &InnerClassRecord) -> bool {
-        let outer = inner.outer.as_deref();
-        self.has_this
-            && !self.early_construction
-            && outer.is_some_and(|it| self.class.scope.access.innermost().is_subclass_of(it))
-    }
-
     /// A `protected` constructor of another package can be called only with `super(...)`
     /// (JLS 25 §6.6.2.2).
     fn constructor_access(&self, receiver: CallReceiver) -> Access<'c> {
@@ -1956,8 +1965,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         })
     }
 
-    /// Validate the arguments and select a constructor of `class`. Return its
-    /// identifier and the call.
+    /// Validate the arguments and select a constructor of `class`. Return its identifier and the
+    /// call, still without the enclosing instance that one of an inner class takes.
     pub(super) fn select_constructor(
         &mut self,
         class: ClassId,
@@ -2010,10 +2019,20 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         exprs: &ExprArena,
     ) -> SemaResult<Type> {
         let class = &new_object.class;
-        let class_type = self.class.scope.resolve_class(class, class.span())?;
         let name = &class.name;
+        let class_type = match new_object.qualifier {
+            Some(qualifier) => self.resolve_inner_class(qualifier, name, span, exprs)?,
+            None => self.class.scope.resolve_class(class, class.span())?,
+        };
         let (call, class_type) = match class_type {
             ClassType::Source(class) => {
+                let enclosing = match new_object.qualifier {
+                    Some(_) => Some(EnclosingInstance::Qualifier),
+                    None => {
+                        let innermost = Some(self.class.this_class());
+                        self.implicit_instance(class, innermost, name)?
+                    }
+                };
                 let (_, call) = self.select_constructor(
                     class,
                     name,
@@ -2022,7 +2041,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     span,
                     exprs,
                 )?;
-                (call, class_type)
+                (call.with_enclosing(enclosing), class_type)
             }
             ClassType::Object if new_object.args.is_empty() => {
                 let invocation = ResolvedInvocation::object_constructor(self.class.classes);
@@ -2849,9 +2868,9 @@ fn select_strict_overload(
     Ok(most_specific.ok_or(OverloadError::Ambiguous))
 }
 
-/// Whether an expression is `this`, parenthesized or not.
+/// Whether an expression is `this` without a class name, parenthesized or not.
 fn is_this(exprs: &ExprArena, expr: ExprId) -> bool {
-    matches!(exprs[exprs.unwrap_parens(expr)], ExprKind::This)
+    matches!(exprs[exprs.unwrap_parens(expr)], ExprKind::This(None))
 }
 
 /// Check that `new` does not create an instance of an abstract class (JLS 25 §15.9.1).

@@ -589,7 +589,8 @@ impl Headers<'_> {
         }
         let own_entry = record.own_inner_class();
         if own_entry.is_some_and(|it| it.flags & ACC_STATIC == 0) {
-            return refuse("is an inner class, which needs an enclosing instance");
+            let message = format!("extending the inner class `{source_name}` is unsupported");
+            return Err(Diagnostic::unsupported_semantic(span, message).into());
         }
         let property = if is_permitted {
             "sealed"

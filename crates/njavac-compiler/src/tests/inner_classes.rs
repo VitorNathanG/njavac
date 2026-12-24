@@ -1,0 +1,774 @@
+//! Member classes without `static`, whose objects have an enclosing instance.
+
+use super::class_path::Root;
+use super::inheritance::{accept, method, refuse};
+use super::library_rules::{method_references, references_of};
+use super::{DecodedFullClass, DecodedMethod};
+use crate::diagnostic::DiagnosticCode::{
+    CodegenError, ParseError, SemanticError, UnsupportedSemantic,
+};
+use crate::library::Library;
+use crate::test_library::{ClassSpec, FINAL, PROTECTED, PUBLIC, STATIC, SYNTHETIC};
+
+const MANDATED: u16 = 0x8000;
+
+fn class_files() -> (Root, Library) {
+    let root = Root::with(&[
+        ClassSpec::new(PUBLIC, "l/Outer")
+            .method(PUBLIC, "<init>", "()V")
+            .field(PROTECTED, "f", "I")
+            .method(PROTECTED, "m", "()V")
+            .inner(PUBLIC, "l/Outer$In", Some("l/Outer"), Some("In"))
+            .inner(
+                PUBLIC | STATIC,
+                "l/Outer$Fixed",
+                Some("l/Outer"),
+                Some("Fixed"),
+            ),
+        ClassSpec::new(PUBLIC, "l/Outer$In")
+            .method(PUBLIC, "<init>", "(Ll/Outer;)V")
+            .inner(PUBLIC, "l/Outer$In", Some("l/Outer"), Some("In")),
+        ClassSpec::new(PUBLIC, "l/Outer$Fixed")
+            .method(PUBLIC, "<init>", "()V")
+            .inner(
+                PUBLIC | STATIC,
+                "l/Outer$Fixed",
+                Some("l/Outer"),
+                Some("Fixed"),
+            ),
+        ClassSpec::new(PUBLIC, "l/Taken")
+            .method(PUBLIC, "<init>", "()V")
+            .field(PROTECTED, "this$0", "LA;"),
+        ClassSpec::new(PUBLIC, "l/Compiled")
+            .method(PUBLIC, "<init>", "()V")
+            .field(PROTECTED | SYNTHETIC, "this$0", "LA;"),
+    ]);
+    let library = root.library(&["d"]);
+    (root, library)
+}
+
+fn class<'c>(classes: &'c [DecodedFullClass], name: &str) -> &'c DecodedFullClass {
+    let mut classes = classes.iter();
+    classes.find(|it| it.this_class == name).expect(name)
+}
+
+/// The synthetic fields of a class, which are all `final` with package access.
+fn outer_fields(class: &DecodedFullClass) -> String {
+    let fields = class.fields.iter();
+    let synthetic = fields.filter(|it| it.access_flags & SYNTHETIC != 0);
+    let fields: Vec<String> = synthetic
+        .map(|it| {
+            assert_eq!(it.access_flags, FINAL | SYNTHETIC, "{}", it.name);
+            format!("{}:{}", it.name, it.descriptor)
+        })
+        .collect();
+    fields.join(", ")
+}
+
+/// The only constructor of a class.
+fn constructor(class: &DecodedFullClass) -> &DecodedMethod {
+    let mut constructors = class.methods.iter().filter(|it| it.name == "<init>");
+    let found = constructors.next().expect("a class has a constructor");
+    assert!(constructors.next().is_none());
+    found
+}
+
+#[test]
+fn a_constructor_takes_the_enclosing_instance_before_its_parameters() {
+    let (_root, library) = class_files();
+    let mandated = FINAL | MANDATED;
+    let synthetic = FINAL | SYNTHETIC;
+    for (program, name, descriptor, parameters) in [
+        (
+            "class A { class B {} }",
+            "A$B",
+            "(LA;)V",
+            Some(vec![mandated]),
+        ),
+        (
+            "class A { private class B {} }",
+            "A$B",
+            "(LA;)V",
+            Some(vec![synthetic]),
+        ),
+        (
+            "class A { class B { B(final int x, long y) {} } }",
+            "A$B",
+            "(LA;IJ)V",
+            Some(vec![mandated, FINAL, 0]),
+        ),
+        (
+            "class A { private class B { B(int x, final String[] y) {} } }",
+            "A$B",
+            "(LA;I[Ljava/lang/String;)V",
+            Some(vec![synthetic, 0, FINAL]),
+        ),
+        (
+            "class A { class B { class C {} } }",
+            "A$B$C",
+            "(LA$B;)V",
+            Some(vec![mandated]),
+        ),
+        (
+            "class A { static class B { B(final int x) {} } }",
+            "A$B",
+            "(I)V",
+            None,
+        ),
+        ("interface A { class B {} }", "A$B", "()V", None),
+        (
+            "class A { class B {} A(final int x) {} }",
+            "A",
+            "(I)V",
+            None,
+        ),
+    ] {
+        let classes = accept(&library, program);
+        let constructor = constructor(class(&classes, name));
+        assert_eq!(constructor.descriptor, descriptor, "{program}");
+        assert_eq!(constructor.parameters, parameters, "{program}");
+    }
+    let classes = accept(&library, "class A { class B { void f(final int x) {} } }");
+    let method = method(class(&classes, "A$B"), "f", "(I)V");
+    assert_eq!(method.parameters, None);
+}
+
+#[test]
+fn a_class_keeps_its_enclosing_instance_only_if_something_reads_it_later() {
+    let (_root, library) = class_files();
+    let a = "this$0:LA;";
+    for (members, expected) in [
+        ("", ""),
+        // A constructor has the parameter.
+        ("B() { x = 1; m(); A.this.x++; new C(); }", ""),
+        ("B(int x) {} B() { this(A.this.x); }", ""),
+        ("int f() { return x; }", a),
+        ("void f() { x = 1; }", a),
+        ("void f() { m(); }", a),
+        ("Object f() { return A.this; }", a),
+        ("Object f() { return new C(); }", a),
+        ("int y = x;", a),
+        ("{ m(); }", a),
+        // The value of a constant and a static member need no instance.
+        ("byte f() { s = A.s; return K; }", ""),
+        ("int f() { return A.this.K; }", a),
+        ("static int f(A a) { return a.x; }", ""),
+        // Code that never runs reads nothing.
+        ("int f() { if (false) return x; return 0; }", ""),
+        ("int f() { return true ? 0 : x; }", ""),
+        ("int f() { if (true) return 0; else return x; }", ""),
+        ("boolean f() { return false && x == 0; }", ""),
+        ("boolean f() { return true || x == 0; }", ""),
+        ("boolean f() { return false || x == 0; }", a),
+        ("boolean f() { return true && x == 0; }", a),
+        ("int f() { return false ? 0 : x; }", a),
+        // An inner class goes through this one, also from its constructor.
+        ("class D { D() { x = 1; } }", a),
+        ("class D { int f() { return x; } }", a),
+        // The path to the instance of this class ends here.
+        ("class D { Object f() { return B.this; } }", ""),
+        ("static class D { int f(A a) { return a.x; } }", ""),
+    ] {
+        let program = format!(
+            "class A {{ int x; static int s; final int K = 1; void m() {{}} class C {{}} class B {{ {members} }} }}"
+        );
+        let classes = accept(&library, &program);
+        assert_eq!(outer_fields(class(&classes, "A$B")), expected, "{members}");
+    }
+    for (header, expected) in [
+        ("implements java.io.Serializable", a),
+        ("extends Exception", a),
+        ("extends C", ""),
+    ] {
+        let program = format!("class A {{ class C {{}} class B {header} {{}} }}");
+        let classes = accept(&library, &program);
+        assert_eq!(outer_fields(class(&classes, "A$B")), expected, "{header}");
+    }
+}
+
+#[test]
+fn the_name_of_the_field_has_the_number_of_instances_around_and_no_other_meaning() {
+    let (_root, library) = class_files();
+    for (program, name, expected) in [
+        (
+            "class A { class B { class C { Object f() { return A.this; } } } }",
+            "A$B$C",
+            "this$1:LA$B;",
+        ),
+        (
+            "class A { class B { static class C { class D { Object f() { return C.this; } } } } }",
+            "A$B$C$D",
+            "this$0:LA$B$C;",
+        ),
+        (
+            "interface A { class B { class C { class D { Object f() { return C.this; } } } } }",
+            "A$B$C$D",
+            "this$1:LA$B$C;",
+        ),
+        (
+            "class A { class B { int this$0; Object f() { return A.this; } } }",
+            "A$B",
+            "this$0$:LA;",
+        ),
+        (
+            "class A { class B { A this$0; int this$0$; Object f() { return A.this; } } }",
+            "A$B",
+            "this$0$$:LA;",
+        ),
+        // An inherited field with this type is a member with the name in the class file.
+        (
+            "class P { A this$0; } class A { class B extends P { Object f() { return A.this; } } }",
+            "A$B",
+            "this$0$:LA;",
+        ),
+        (
+            "class P { int this$0; } class A { class B extends P { Object f() { return A.this; } } }",
+            "A$B",
+            "this$0:LA;",
+        ),
+        (
+            "class A { class B extends l.Taken { Object f() { return A.this; } } }",
+            "A$B",
+            "this$0$:LA;",
+        ),
+        (
+            "class A { class B extends l.Compiled { Object f() { return A.this; } } }",
+            "A$B",
+            "this$0:LA;",
+        ),
+        (
+            "class A { class P { Object f() { return A.this; } } class B extends P { Object f() { return A.this; } } }",
+            "A$B",
+            "this$0:LA;",
+        ),
+    ] {
+        let classes = accept(&library, program);
+        assert_eq!(outer_fields(class(&classes, name)), expected, "{program}");
+    }
+}
+
+#[test]
+fn members_of_enclosing_classes_are_used_through_the_fields() {
+    let (_root, library) = class_files();
+    for (program, name, expected) in [
+        (
+            "class A { int x; class B { int f() { return x; } } }",
+            "A$B",
+            "getfield A$B.this$0:LA;, getfield A.x:I",
+        ),
+        (
+            "class A { int x; class B { class C { void f() { x += 1; } } } }",
+            "A$B$C",
+            "getfield A$B$C.this$1:LA$B;, getfield A$B.this$0:LA;, getfield A.x:I, putfield A.x:I",
+        ),
+        (
+            "class A { private void m() {} class B { void f() { m(); A.this.m(); } } }",
+            "A$B",
+            "getfield A$B.this$0:LA;, virtual A.m:()V, getfield A$B.this$0:LA;, virtual A.m:()V",
+        ),
+        // The class of which it is a member is named, not the one that declares it.
+        (
+            "class P { int x; void m() {} } class A extends P { class B { void f() { x = 1; m(); } } }",
+            "A$B",
+            "getfield A$B.this$0:LA;, putfield A.x:I, getfield A$B.this$0:LA;, virtual A.m:()V",
+        ),
+        // The nearest class with a member of the name counts, inherited or not.
+        (
+            "class A { int x; class B extends A { int f() { return x; } } }",
+            "A$B",
+            "getfield A$B.x:I",
+        ),
+        (
+            "class A { private int x; class B extends A { int f() { return x; } } }",
+            "A$B",
+            "getfield A$B.this$0:LA;, getfield A.x:I",
+        ),
+        // `this` of the own class needs no field, and a variable does not obscure a class.
+        (
+            "class A { class B { int x; int f(int A, int B) { return B.this.x; } } }",
+            "A$B",
+            "getfield A$B.x:I",
+        ),
+        (
+            "class A { int x; class B { int f(int A) { return A.this.x; } } }",
+            "A$B",
+            "getfield A$B.this$0:LA;, getfield A.x:I",
+        ),
+        (
+            "package p; class A { class B { int x; class C { int f() { return p.A.B.this.x; } } } }",
+            "p/A$B$C",
+            "getfield p/A$B$C.this$1:Lp/A$B;, getfield p/A$B.x:I",
+        ),
+        (
+            "interface I { default Object f() { return I.this; } }",
+            "I",
+            "",
+        ),
+    ] {
+        let classes = accept(&library, program);
+        assert_eq!(
+            references_of(class(&classes, name)).join(", "),
+            expected,
+            "{program}"
+        );
+    }
+}
+
+#[test]
+fn an_object_creation_passes_the_instance_of_the_innermost_class_with_the_member() {
+    let (_root, library) = class_files();
+    let from_a = "getfield A$B.this$0:LA;, special A$In.<init>:(LA;)V";
+    let checked = "static java/util/Objects.requireNonNull:(Ljava/lang/Object;)Ljava/lang/Object;";
+    for (program, name, expected) in [
+        (
+            "class A { class In {} void f() { new In(); } }",
+            "A",
+            "special A$In.<init>:(LA;)V".to_owned(),
+        ),
+        (
+            "class A { class In {} class B { void f() { new In(); } } }",
+            "A$B",
+            from_a.to_owned(),
+        ),
+        (
+            "class A { class In {} class B { void f() { new A.In(); } } }",
+            "A$B",
+            from_a.to_owned(),
+        ),
+        // A class that inherits the member class is nearer than the one that declares it.
+        (
+            "class A { class In {} class B extends A { void f() { new In(); } } }",
+            "A$B",
+            "special A$In.<init>:(LA;)V".to_owned(),
+        ),
+        (
+            "class P { class In {} } class A extends P { class B { void f() { new In(); } } }",
+            "A$B",
+            "getfield A$B.this$0:LA;, special P$In.<init>:(LP;)V".to_owned(),
+        ),
+        // A private or hidden class of a superclass is no member.
+        (
+            "class A { private class In {} class B extends A { void f() { new In(); } } }",
+            "A$B",
+            from_a.to_owned(),
+        ),
+        (
+            "class A { class In {} class B extends A { class In {} void f() { new A.In(); } } }",
+            "A$B",
+            from_a.to_owned(),
+        ),
+        // Only an instance that can be null is checked.
+        (
+            "class A { class In { In(int x) {} } void f(A a, int x) { a.new In(x); } }",
+            "A",
+            format!("{checked}, special A$In.<init>:(LA;I)V"),
+        ),
+        (
+            "class A { class In {} void f() { this.new In(); new A().new In(); (A.this).new In(); } }",
+            "A",
+            "special A$In.<init>:(LA;)V, special A.<init>:()V, special A$In.<init>:(LA;)V, special A$In.<init>:(LA;)V".to_owned(),
+        ),
+        (
+            "class A { class In {} } class X extends A { void f(X x) { x.new In(); } }",
+            "X",
+            format!("{checked}, special A$In.<init>:(LA;)V"),
+        ),
+        (
+            "class A { class In { class Deep {} } void f(A a) { a.new In().new Deep(); } }",
+            "A",
+            format!("{checked}, special A$In.<init>:(LA;)V, special A$In$Deep.<init>:(LA$In;)V"),
+        ),
+        // The scope does not matter for a name after a qualifier.
+        (
+            "class A { class In {} } class In {} class X { void f(A a) { a.new In(); } }",
+            "X",
+            format!("{checked}, special A$In.<init>:(LA;)V"),
+        ),
+    ] {
+        let classes = accept(&library, program);
+        assert_eq!(
+            references_of(class(&classes, name)).join(", "),
+            expected,
+            "{program}"
+        );
+    }
+}
+
+#[test]
+fn a_constructor_gives_its_superclass_an_enclosing_instance() {
+    let (_root, library) = class_files();
+    let checked = "static java/util/Objects.requireNonNull:(Ljava/lang/Object;)Ljava/lang/Object;";
+    for (program, name, expected) in [
+        (
+            "class A { class In {} class B extends In {} }",
+            "A$B",
+            format!("{checked}, special A$In.<init>:(LA;)V"),
+        ),
+        (
+            "class A { class In {} class B extends In { B() { super(); } } }",
+            "A$B",
+            format!("{checked}, special A$In.<init>:(LA;)V"),
+        ),
+        (
+            "class A { class In {} static class B extends In { B(A a) { a.super(); } } }",
+            "A$B",
+            format!("{checked}, special A$In.<init>:(LA;)V"),
+        ),
+        (
+            "class A { class In { In(long x) {} } } class X extends A.In { X(A a, long y) { a.super(y); } }",
+            "X",
+            format!("{checked}, special A$In.<init>:(LA;J)V"),
+        ),
+        (
+            "class A { class In {} } class S extends A {} class X extends S.In { X(S s) { s.super(); } }",
+            "X",
+            format!("{checked}, special A$In.<init>:(LA;)V"),
+        ),
+        (
+            "class A { class In {} } class X extends A.In { X(A a, A b) { (a = b).super(); } }",
+            "X",
+            format!("{checked}, special A$In.<init>:(LA;)V"),
+        ),
+        // The class itself does not count, although it inherits the member class.
+        (
+            "class A { class In extends A {} class B extends In {} }",
+            "A$B",
+            format!("{checked}, special A$In.<init>:(LA;)V"),
+        ),
+        (
+            "class A { class In {} class B { class C extends In {} } }",
+            "A$B$C",
+            format!("{checked}, getfield A$B.this$0:LA;, special A$In.<init>:(LA;)V"),
+        ),
+    ] {
+        let classes = accept(&library, program);
+        let class = class(&classes, name);
+        let constructor = class.methods.iter().find(|it| it.name == "<init>").unwrap();
+        assert_eq!(
+            method_references(class, constructor).join(", "),
+            expected,
+            "{program}"
+        );
+    }
+    // Only a constructor that calls the superclass stores the instance, and does so first.
+    let program = "class A { class B { B(int x, double y, int z) { int w = z; } \
+         B() { this(1, 2, 3); } Object f() { return A.this; } } }";
+    let classes = accept(&library, program);
+    let class = class(&classes, "A$B");
+    let references =
+        |descriptor| method_references(class, method(class, "<init>", descriptor)).join(", ");
+    assert_eq!(
+        references("(LA;IDI)V"),
+        format!("{checked}, putfield A$B.this$0:LA;, special java/lang/Object.<init>:()V")
+    );
+    assert_eq!(references("(LA;)V"), "special A$B.<init>:(LA;IDI)V");
+    let long = method(class, "<init>", "(LA;IDI)V");
+    assert_eq!(long.max_locals, 7);
+}
+
+#[test]
+fn an_enclosing_instance_is_used_only_where_there_is_one() {
+    let (_root, library) = class_files();
+    refuse(
+        &library,
+        &[
+            (
+                SemanticError,
+                "`In` is an inner class, which needs an enclosing instance",
+                &[
+                    "class A { class In {} static void f() { new ¦In(); } }",
+                    "class A { class In {} static class B { void f() { new ¦In(); } } }",
+                    "class A { class In {} } class X { void f() { new A.¦In(); } }",
+                    "class A { class In {} A(In x) {} A() { this(new ¦In()); } }",
+                    "class A { class In {} class B extends A { static void f() { new ¦In(); } } }",
+                    // The own instance of `B` does not exist yet, and no other class counts.
+                    "class A { class In {} } class C { class B extends A { B(int x) {} B() { this(g(new ¦In())); } static int g(A.In x) { return 1; } } }",
+                    "class A { private class In {} static class B extends A { void f() { new ¦In(); } } }",
+                    "class A { static class In2 { class In {} } class B extends In2 { static class C { void f() { new ¦In(); } } } }",
+                    "class A { static int x = new ¦In().hashCode(); class In {} }",
+                ],
+            ),
+            (
+                SemanticError,
+                "`A.In` is an inner class, which needs an enclosing instance",
+                &[
+                    "class A { class In {} static class ¦B extends In {} }",
+                    "class A { class In {} } class ¦X extends A.In {}",
+                    "class A { class In {} } class X extends A.In { ¦X() {} }",
+                    "class A { class In {} } class X extends A.In { X() { ¦super(); } }",
+                ],
+            ),
+            (
+                SemanticError,
+                "`A.S.In` is an inner class, which needs an enclosing instance",
+                &["class A { static class S { class In {} } class ¦B extends S.In {} }"],
+            ),
+            (
+                SemanticError,
+                "`A.this` cannot be referenced from a static context",
+                &[
+                    "class A { static class B { Object f() { return ¦A.this; } } }",
+                    "class A { static Object f() { return ¦A.this; } }",
+                    "class A { class B { static Object f() { return ¦A.this; } } }",
+                    "class A { class B { static class C { Object f() { return ¦A.this; } } } }",
+                ],
+            ),
+            (
+                SemanticError,
+                "`A.this` cannot be referenced before the constructor call returns",
+                &["class A { A(Object x) {} A() { this(¦A.this); } }"],
+            ),
+            (
+                SemanticError,
+                "`B.this` cannot be referenced before the constructor call returns",
+                &["class A { class B { B(Object x) {} B() { this(¦B.this); } } }"],
+            ),
+            (
+                SemanticError,
+                "`X` does not enclose the code",
+                &[
+                    "class A { class B { Object f() { return ¦X.this; } } } class X {}",
+                    "class X {} class A extends X { Object f() { return ¦X.this; } }",
+                    "class A { class X {} Object f() { return ¦X.this; } }",
+                ],
+            ),
+            (
+                SemanticError,
+                "non-static field `x` cannot be referenced from a static context",
+                &[
+                    "class A { int x; class B { static int f() { return ¦x; } } }",
+                    "class A { int x; class B { static class C { int f() { return ¦x; } } } }",
+                    "class A { int x; class B { static int y = ¦x; } }",
+                ],
+            ),
+            (
+                SemanticError,
+                "non-static method `m` cannot be referenced from a static context",
+                &["class A { void m() {} class B { static void f() { ¦m(); } } }"],
+            ),
+        ],
+    );
+    // The enclosing instances exist before the constructor call returns.
+    for program in [
+        "class A { int x; class B { B(int y) {} B() { this(x + A.this.x++ + (x = 2)); } } }",
+        "class A { int m() { return 1; } class B { B(int y) {} B() { this(m()); } } }",
+        // An own field can be assigned there, and `A.this.x` is no forward reference.
+        "class A { class B { int x; B(int y) {} B() { this(B.this.x = 5); } } }",
+        "class A { int y = A.this.x; int x; }",
+        "class A { class In {} class B { B(In y) {} B() { this(new In()); } } }",
+        "class A { class In {} static class S { S(In y) {} } class B extends S { B() { super(new In()); } } }",
+        "class A { class In {} class B extends In { B(A a) { a.super(); } B() { A.this.super(); } } }",
+    ] {
+        accept(&library, program);
+    }
+}
+
+#[test]
+fn qualifiers_and_member_names_are_checked() {
+    let (_root, library) = class_files();
+    refuse(
+        &library,
+        &[
+            (
+                SemanticError,
+                "cannot find symbol `In`",
+                &[
+                    "class A { void f(A a) { a.new ¦In(); } } class In {}",
+                    "class A { private class In {} } class X extends A { void f(X x) { x.new ¦In(); } }",
+                    "class A { void f(int a) { a.new ¦In(); } }",
+                    "class A { class In {} void f(A[] a) { a.new ¦In(); } }",
+                    "class A { class In {} void f() { null.new ¦In(); } }",
+                ],
+            ),
+            (
+                SemanticError,
+                "`In` is static and takes no enclosing instance",
+                &[
+                    "class A { static class In {} void f(A a) { a.new ¦In(); } }",
+                    "class A { interface In {} void f(A a) { a.new ¦In(); } }",
+                ],
+            ),
+            (
+                SemanticError,
+                "`In` is abstract and cannot be instantiated",
+                &["class A { abstract class In {} void f(A a) { a.new ¦In(); } }"],
+            ),
+            (
+                SemanticError,
+                "cannot find constructor `In` with 1 argument(s)",
+                &["class A { class In { In() {} } void f(A a) { a.new ¦In(a); } }"],
+            ),
+            (
+                SemanticError,
+                "`P` takes no enclosing instance",
+                &["class P {} class B extends P { B(P a) { ¦a.super(); } }"],
+            ),
+            (
+                SemanticError,
+                "`A.P` takes no enclosing instance",
+                &["class A { static class P {} class B extends P { B(A a) { ¦a.super(); } } }"],
+            ),
+            (
+                SemanticError,
+                "the enclosing instance of `A.In` must be a `A`, not a `X`",
+                &["class A { class In {} } class X extends A.In { X(X a) { ¦a.super(); } }"],
+            ),
+            (
+                SemanticError,
+                "`this` cannot be referenced before the constructor call returns",
+                &["class A { class In extends A { In() { ¦this.super(); } } }"],
+            ),
+            (
+                SemanticError,
+                "a constructor call must be a statement of a constructor body",
+                &["class A { class In {} class B extends In { void f(A a) { ¦a.super(); } } }"],
+            ),
+            (
+                SemanticError,
+                "cannot assign a value to final variable `x`",
+                &[
+                    "class A { final int x = 1; class B { void f() { ¦x = 2; } } }",
+                    "class A { final int x; A() { x = 1; } class B { B() { ¦x = 2; } } }",
+                    "class A { final int x; A() { ¦A.this.x = 1; } }",
+                ],
+            ),
+            (
+                SemanticError,
+                "cannot select `In` from a value of type `r.Hidden`, which is not public in its package",
+                &[
+                    "package q; class X { void f(r.Open o) { o.hidden().new ¦In(); } } | package r; public class Open { public Hidden hidden() { return null; } } | package r; class Hidden { public class In {} }",
+                ],
+            ),
+            (
+                ParseError,
+                "`super` cannot precede `.new`",
+                &[
+                    "class A { class In {} void f() { super.¦new In(); } }",
+                    "class A implements I { class In {} void f() { I.super.¦new In(); } } interface I {}",
+                ],
+            ),
+            (
+                ParseError,
+                "expected LParen, found Dot",
+                &["class A { class In {} void f(A a) { a.new A¦.In(); } }"],
+            ),
+            (
+                ParseError,
+                "expected LParen, found LBracket",
+                &["class A { class In {} void f(A a) { a.new In¦[1]; } }"],
+            ),
+            (
+                ParseError,
+                "expected identifier, found Int",
+                &["class A { class In {} void f(A a) { a.new ¦int[1]; } }"],
+            ),
+            (
+                ParseError,
+                "expected Semicolon, found Dot",
+                &[
+                    "class A { class In {} class B extends In { B() { super¦.super(); } } }",
+                    "class A { class In {} class B extends In { B(A a, A b) { b = a¦.super(); } } }",
+                ],
+            ),
+            (
+                SemanticError,
+                "left-hand side must be a variable",
+                &["class A { class B { void f() { ¦A.this = null; } } }"],
+            ),
+            (
+                SemanticError,
+                "cannot assign `int` to `byte`",
+                &["class A { final int K = 1; class B { byte f() { ¦return A.this.K; } } }"],
+            ),
+            (
+                ParseError,
+                "a resource must be a declaration, a variable, or a field",
+                &[
+                    "class A implements AutoCloseable { public void close() {} void f() { try (¦A.this) {} } }",
+                ],
+            ),
+            (
+                ParseError,
+                "only the name of a type can precede `.this` or `.super`",
+                &[
+                    "class A { Object f() { return f().¦this; } }",
+                    "class A { Object f() { return (A).¦this; } }",
+                ],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn some_uses_of_inner_classes_are_unsupported() {
+    let (_root, library) = class_files();
+    refuse(
+        &library,
+        &[
+            (
+                UnsupportedSemantic,
+                "creating the inner class `In` is unsupported",
+                &[
+                    "class X { void f(l.Outer o) { o.new ¦In(); } }",
+                    "class X extends l.Outer { void f() { new ¦In(); } }",
+                    "class X extends l.Outer { class Y { void f() { new ¦In(); } } }",
+                ],
+            ),
+            (
+                UnsupportedSemantic,
+                "extending the inner class `In` is unsupported",
+                &["class X extends l.Outer { class Y extends ¦In {} }"],
+            ),
+            (
+                UnsupportedSemantic,
+                "the use of the protected field `f` of another package, which only an enclosing class permits, is unsupported",
+                &[
+                    "class X extends l.Outer { class Y { int f() { return ¦f; } } }",
+                    // `Y` is a subclass of `l.Outer` too, but the object is no `Y`.
+                    "class X extends l.Outer { class Y extends M { int f() { return ¦f; } } } class M extends l.Outer { private int f; }",
+                ],
+            ),
+            (
+                UnsupportedSemantic,
+                "the use of the protected method `m` of another package, which only an enclosing class permits, is unsupported",
+                &["class X extends l.Outer { class Y { void f() { ¦m(); } } }"],
+            ),
+            (
+                UnsupportedSemantic,
+                "`super` with the name of a class is unsupported",
+                &["class X { class Y { void f() { ¦X.super.toString(); } } }"],
+            ),
+            (
+                SemanticError,
+                "`In` is an inner class, which needs an enclosing instance",
+                &["class X { void f() { new l.Outer.¦In(); } }"],
+            ),
+            (
+                SemanticError,
+                "`Fixed` is static and takes no enclosing instance",
+                &["class X { void f(l.Outer o) { o.new ¦Fixed(); } }"],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn the_enclosing_instance_counts_for_the_limit_of_parameters() {
+    let (_root, library) = class_files();
+    let program = |count: usize| {
+        let parameters: Vec<String> = (0..count).map(|it| format!("int p{it}")).collect();
+        format!(
+            "class A {{ class B {{ ¦B({}) {{}} }} }}",
+            parameters.join(", ")
+        )
+    };
+    accept(&library, &program(253).replace('¦', ""));
+    refuse(
+        &library,
+        &[(
+            CodegenError,
+            "method requires more than 255 parameter slots",
+            &[&program(254)],
+        )],
+    );
+}

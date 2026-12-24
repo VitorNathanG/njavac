@@ -2,9 +2,9 @@ use super::{
     Parser, is_disallowed_ident, is_primitive_type, is_reserved_word, is_valid_type_ident,
 };
 use crate::ast::{
-    CatchClause, ConstructorCallee, ExprKind, ForCond, ForExpr, ForInit, ForStmt, LocalDecl,
-    LocalDeclId, LocalDeclarator, Name, Resource, Stmt, StmtKind, SwitchGroup, SwitchLabel,
-    Synchronized, TryResource,
+    CatchClause, ConstructorCallee, ExprId, ExprKind, ForCond, ForExpr, ForInit, ForStmt,
+    LocalDecl, LocalDeclId, LocalDeclarator, Name, Resource, Stmt, StmtKind, SwitchGroup,
+    SwitchLabel, Synchronized, TryResource,
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::lexer::{Token, TokenKind};
@@ -104,6 +104,7 @@ impl Parser {
                 self.expect(&TokenKind::Semicolon)?;
                 StmtKind::ConstructorCall {
                     callee,
+                    qualifier: None,
                     args,
                     paren_line,
                 }
@@ -127,12 +128,31 @@ impl Parser {
             }
             _ => {
                 let expr = self.expression()?;
+                let kind = if matches!(self.peek(), TokenKind::Dot) && self.is_primary(expr) {
+                    self.qualified_constructor_call(expr)?
+                } else {
+                    StmtKind::Expr(expr)
+                };
                 self.expect(&TokenKind::Semicolon)?;
-                StmtKind::Expr(expr)
+                kind
             }
         };
         let span = start.join(self.previous_span());
         Ok(Stmt { span, line, kind })
+    }
+
+    // `. super (<args>)` after `qualifier`, at which the expression ends
+    #[inline(never)]
+    fn qualified_constructor_call(&mut self, qualifier: ExprId) -> CompileResult<StmtKind> {
+        self.expect(&TokenKind::Dot)?;
+        self.bump();
+        let paren_line = self.line();
+        Ok(StmtKind::ConstructorCall {
+            callee: ConstructorCallee::Super,
+            qualifier: Some(qualifier),
+            args: self.arguments()?,
+            paren_line,
+        })
     }
 
     fn block(&mut self) -> CompileResult<StmtKind> {

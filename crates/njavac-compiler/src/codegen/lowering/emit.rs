@@ -1,7 +1,7 @@
 use super::super::CodegenError;
 use super::super::stack::{StackTy, StackValue};
 use super::variable::{FieldReference, SelectedField};
-use crate::ast::{BinOp, ClassType, ExprId, PrimitiveType, Type};
+use crate::ast::{BinOp, ClassId, ClassType, ExprId, ExprKind, PrimitiveType, Type};
 use crate::java_string::JavaString;
 use crate::library::JAVA_LANG_THROWABLE;
 use crate::sema::{CompileConstant, Conversion, PrimitiveConstant, ResolvedInvocation};
@@ -225,6 +225,61 @@ impl<'m> Gen<'_, 'm> {
         Ok(())
     }
 
+    /// The field with the enclosing instance of the inner class `class`, which has the class
+    /// `outer`, if there is such a field.
+    pub(super) fn outer_field(&self, class: ClassId, outer: ClassId) -> Option<FieldReference<'m>> {
+        let info = &self.analysis.class_analyses()[class.index()];
+        Some(FieldReference {
+            owner: ClassType::Source(class),
+            name: info.outer_field.as_deref()?,
+            ty: Type::Class(ClassType::Source(outer)),
+            is_static: false,
+            constant: None,
+        })
+    }
+
+    /// Load the instance of the class `target`, which is that of the code or encloses it.
+    pub(super) fn emit_instance(&mut self, target: ClassId) -> Result<(), CodegenError> {
+        let ClassType::Source(mut class) = self.this_class else {
+            unreachable!("the emitted class is one of the source")
+        };
+        let analysis = self.analysis;
+        let outer_of = |class| {
+            let outer = analysis.classes().instance_outer(class);
+            outer.expect("the code has an instance of the class")
+        };
+        match self.outer_slot {
+            Some(slot) if class != target => {
+                class = outer_of(class);
+                self.emit_load(slot, Type::Class(ClassType::Source(class)))?;
+            }
+            _ => self.emit_this()?,
+        }
+        while class != target {
+            let outer = outer_of(class);
+            let field = self.outer_field(class, outer);
+            self.emit_get(field.expect("the class has the field, which is read"))?;
+            class = outer;
+        }
+        Ok(())
+    }
+
+    /// Evaluate the qualifier of a constructor call or object creation, which must not be
+    /// null.
+    pub(super) fn gen_enclosing_qualifier(&mut self, expr: ExprId) -> Result<(), CodegenError> {
+        self.gen_value(expr)?;
+        let inner = self.exprs.unwrap_parens(expr);
+        if matches!(
+            self.exprs[inner],
+            ExprKind::This(_) | ExprKind::NewObject(_)
+        ) {
+            return Ok(());
+        }
+        self.mark_line(self.exprs.line(expr));
+        self.emit_op(DUP)?;
+        self.emit_null_check()
+    }
+
     pub(super) fn load_compile_const(
         &mut self,
         constant: &CompileConstant,
@@ -272,7 +327,10 @@ impl<'m> Gen<'_, 'm> {
 
     /// Read a field. An instance field takes its object from the stack.
     pub(super) fn emit_get_field(&mut self, field: SelectedField) -> Result<(), CodegenError> {
-        let field = self.field_reference(field);
+        self.emit_get(self.field_reference(field))
+    }
+
+    fn emit_get(&mut self, field: FieldReference<'_>) -> Result<(), CodegenError> {
         let index = self.fieldref(field)?;
         let value = stack_value(field.ty);
         self.emitter.emit(if field.is_static {
@@ -285,7 +343,10 @@ impl<'m> Gen<'_, 'm> {
 
     /// Store into a field. An instance field takes its object from below the value.
     pub(super) fn emit_put_field(&mut self, field: SelectedField) -> Result<(), CodegenError> {
-        let field = self.field_reference(field);
+        self.emit_put(self.field_reference(field))
+    }
+
+    pub(super) fn emit_put(&mut self, field: FieldReference<'_>) -> Result<(), CodegenError> {
         let index = self.fieldref(field)?;
         let value = stack_value(field.ty);
         self.emitter.emit(if field.is_static {

@@ -199,6 +199,9 @@ pub enum Attribute {
     NestHost(String),
     /// The internal names of the classes that the body of a top-level class contains.
     NestMembers(Vec<String>),
+    /// The flags of the parameters of a method, whose names are not told. There are at most
+    /// 255.
+    MethodParameters(Vec<u16>),
 }
 
 impl Attribute {
@@ -214,6 +217,7 @@ impl Attribute {
             Self::Exceptions(_) => AttributeKind::Exceptions,
             Self::NestHost(_) => AttributeKind::NestHost,
             Self::NestMembers(_) => AttributeKind::NestMembers,
+            Self::MethodParameters(_) => AttributeKind::MethodParameters,
         }
     }
 }

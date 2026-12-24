@@ -59,6 +59,7 @@ pub enum AttributeKind {
     Exceptions,
     NestHost,
     NestMembers,
+    MethodParameters,
 }
 
 impl AttributeKind {
@@ -74,6 +75,7 @@ impl AttributeKind {
             Self::Exceptions => "Exceptions",
             Self::NestHost => "NestHost",
             Self::NestMembers => "NestMembers",
+            Self::MethodParameters => "MethodParameters",
         }
     }
 }

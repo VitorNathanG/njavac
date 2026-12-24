@@ -66,6 +66,7 @@ pub(super) const DUP_X2: u8 = 0x5b;
 pub(super) const DUP2: u8 = 0x5c;
 pub(super) const DUP2_X1: u8 = 0x5d;
 pub(super) const DUP2_X2: u8 = 0x5e;
+pub(super) const SWAP: u8 = 0x5f;
 
 // Arithmetic.
 pub(super) const IADD: u8 = 0x60;
@@ -262,6 +263,7 @@ pub(super) enum StackEffect {
     DupX2,
     Dup2X1,
     Dup2X2,
+    Swap,
     NewPrimitiveArray(PrimitiveArrayCode),
     ArrayLength,
     /// Load an element of this type; `Byte` also accepts `boolean[]`.
@@ -705,6 +707,7 @@ impl Instruction {
                     || opcode == DUP2_X1
                     || opcode == DUP2
                     || opcode == DUP2_X2
+                    || opcode == SWAP
                     || opcode == ARRAYLENGTH
                     || (IADD..=LXOR).contains(&opcode)
                     || (I2L..=I2S).contains(&opcode)
@@ -908,6 +911,7 @@ fn fixed_stack_effect(opcode: u8) -> Option<StackEffect> {
         DUP_X2 => Some(StackEffect::DupX2),
         DUP2_X1 => Some(StackEffect::Dup2X1),
         DUP2_X2 => Some(StackEffect::Dup2X2),
+        SWAP => Some(StackEffect::Swap),
 
         ARRAYLENGTH => Some(StackEffect::ArrayLength),
         MONITORENTER | MONITOREXIT => Some(StackEffect::PopRef),

@@ -227,6 +227,14 @@ fn write_attribute_body(
                 buf.u16(cp.class(class)?);
             }
         }
+        Attribute::MethodParameters(parameters) => {
+            buf.u8(u8::try_from(parameters.len()).expect("a method has at most 255 parameters"));
+            for &flags in parameters {
+                // No name.
+                buf.u16(0);
+                buf.u16(flags);
+            }
+        }
         Attribute::NestHost(host) => buf.u16(cp.class(host)?),
         Attribute::NestMembers(classes) => {
             buf.u16(checked_u16_count(TableKind::NestMembers, classes.len())?);

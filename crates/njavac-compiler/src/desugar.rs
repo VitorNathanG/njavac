@@ -13,10 +13,10 @@ mod concat;
 pub(crate) use concat::{ConcatCall, concat_calls};
 
 use crate::ast::{
-    Class, ClassMember, ConstructorDecl, ExprId, FieldDecl, InitializerBlock, MethodBody,
-    MethodDecl, Program, Stmt, StmtKind, Type, VarInit,
+    Class, ClassId, ClassMember, ConstructorDecl, ExprId, FieldDecl, InitializerBlock, MethodBody,
+    MethodDecl, Program, Stmt, StmtKind, Type, VarInit, Visibility,
 };
-use crate::library::{ACC_BRIDGE, ACC_FINAL, ACC_PUBLIC, ACC_STATIC, ACC_SYNTHETIC};
+use crate::library::{ACC_BRIDGE, ACC_FINAL, ACC_MANDATED, ACC_PUBLIC, ACC_STATIC, ACC_SYNTHETIC};
 use crate::sema::{
     Analysis, Bridge, ClassAnalysis, ConstructorCall, ConstructorInfo, FieldInfo, MethodHeader,
     MethodInfo, ResolvedCall, ResolvedInvocation,
@@ -41,12 +41,18 @@ pub(crate) struct LoweredMethod<'a> {
     pub(crate) descriptor: &'a str,
     /// The binary names of the exceptions that the method declares.
     pub(crate) exceptions: &'a [String],
+    /// The flags of the parameters, if one has flags that the class file must tell: for a
+    /// constructor of an inner class, whose first parameter the source does not declare.
+    pub(crate) parameter_flags: Vec<u16>,
     /// None for an abstract method.
     pub(crate) body: Option<Body<'a>>,
 }
 
 pub(crate) struct Body<'a> {
     pub(crate) kind: BodyKind,
+    /// The class of the enclosing instance that a constructor of an inner class takes before
+    /// `parameters`.
+    pub(crate) outer: Option<ClassId>,
     pub(crate) parameters: &'a [Type],
     pub(crate) return_type: Type,
     /// The analysis of the body. None for a bridge, and for a `<clinit>` without initializers
@@ -66,9 +72,16 @@ pub(crate) enum BodyKind {
 }
 
 pub(crate) enum Step<'a> {
+    /// Check that the enclosing instance, a parameter, is not null, and store it in the field
+    /// for it, if the class has one.
+    OuterInstance {
+        line: u32,
+    },
     /// Call the constructor that initializes `this`.
     ConstructorCall {
         call: &'a ResolvedCall,
+        /// The enclosing instance in `qualifier.super(args)`.
+        qualifier: Option<ExprId>,
         args: &'a [ExprId],
         line: u32,
         /// The line of the opening parenthesis, if the source has the call.
@@ -164,7 +177,7 @@ fn desugar_class<'a>(
             }
             ClassMember::Constructor(decl) => {
                 let info = constructors.next().expect("declared constructor analysis");
-                methods.push(declared_constructor(decl, info));
+                methods.push(declared_constructor(class, decl, info));
             }
             ClassMember::Method(decl) => {
                 let (header, info) = bodies.next().expect("method analysis");
@@ -190,8 +203,10 @@ fn desugar_class<'a>(
             name: "<clinit>",
             descriptor: "()V",
             exceptions: &[],
+            parameter_flags: Vec::new(),
             body: Some(Body {
                 kind: BodyKind::Static,
+                outer: None,
                 parameters: &[],
                 return_type: Type::Void,
                 info: info.clinit.as_ref(),
@@ -240,80 +255,112 @@ fn field_initializers<'a>(
 fn implicit_constructor<'a>(class: &'a Class, info: &'a ConstructorInfo) -> LoweredMethod<'a> {
     let call = Step::ConstructorCall {
         call: info.call.resolved(),
+        qualifier: None,
         args: &[],
         line: class.line,
         paren_line: None,
         span: class.name_span,
     };
-    constructor(info, class.name_span, call, &[], None)
+    constructor(class, None, info, call, &[])
 }
 
 fn declared_constructor<'a>(
+    class: &'a Class,
     decl: &'a ConstructorDecl,
     info: &'a ConstructorInfo,
 ) -> LoweredMethod<'a> {
     let resolved = info.call.resolved();
-    let (call, stmts) = match decl.body.split_first() {
-        Some((
+    let (call, statements) = match &decl.body[..] {
+        [
             Stmt {
                 kind:
                     StmtKind::ConstructorCall {
-                        args, paren_line, ..
+                        qualifier,
+                        args,
+                        paren_line,
+                        ..
                     },
                 line,
                 span,
             },
-            rest,
-        )) => {
+            statements @ ..,
+        ] => {
             let call = Step::ConstructorCall {
                 call: resolved,
+                qualifier: *qualifier,
                 args,
                 line: *line,
                 paren_line: Some(*paren_line),
                 span: *span,
             };
-            (call, rest)
+            (call, statements)
         }
         // The implicit `super()` (JLS 25 §8.8.7).
-        _ => {
+        statements => {
             let call = Step::ConstructorCall {
                 call: resolved,
+                qualifier: None,
                 args: &[],
                 line: decl.open_line,
                 paren_line: None,
                 span: decl.name_span,
             };
-            (call, &decl.body[..])
+            (call, statements)
         }
     };
-    constructor(info, decl.name_span, call, stmts, Some(decl.close_line))
+    constructor(class, Some(decl), info, call, statements)
 }
 
-/// A constructor. The instance initializers follow only the call of a superclass constructor
-/// (JLS 25 §12.5).
+/// The constructor `decl`, or the implicit one, which consists of `call` and `statements`. The
+/// instance initializers follow only the call of a superclass constructor (JLS 25 §12.5).
 fn constructor<'a>(
+    class: &'a Class,
+    decl: Option<&'a ConstructorDecl>,
     info: &'a ConstructorInfo,
-    span: Span,
     call: Step<'a>,
-    stmts: &'a [Stmt],
-    close_line: Option<u32>,
+    statements: &'a [Stmt],
 ) -> LoweredMethod<'a> {
-    let mut steps = Vec::with_capacity(3);
+    let outer = info.header.outer;
+    let calls_superclass = matches!(info.call, ConstructorCall::Super(_));
+    let mut steps = Vec::with_capacity(4);
+    if outer.is_some() && calls_superclass {
+        let Step::ConstructorCall { line, .. } = call else {
+            unreachable!("a constructor begins with a constructor call")
+        };
+        steps.push(Step::OuterInstance { line });
+    }
     steps.push(call);
-    if matches!(info.call, ConstructorCall::Super(_)) {
+    if calls_superclass {
         steps.push(Step::InstanceInitializers);
     }
-    steps.push(Step::Statements(stmts));
+    steps.push(Step::Statements(statements));
+    let mut parameter_flags = Vec::new();
+    if outer.is_some() {
+        // Only the constructors of a class that is not private declare it implicitly (JLS 25
+        // §8.8.1, §13.1).
+        let origin = if class.visibility == Visibility::Private {
+            ACC_SYNTHETIC
+        } else {
+            ACC_MANDATED
+        };
+        parameter_flags.push(ACC_FINAL | origin);
+        let declared = decl.into_iter().flat_map(|it| &it.params);
+        parameter_flags.extend(declared.map(|it| if it.is_final { ACC_FINAL } else { 0 }));
+    }
     let body = Body {
         kind: BodyKind::Constructor,
+        outer,
         parameters: &info.header.params,
         return_type: Type::Void,
         info: Some(&info.body),
-        span,
+        span: decl.map_or(class.name_span, |decl| decl.name_span),
         steps,
-        end: End::Return(close_line),
+        end: End::Return(decl.map(|decl| decl.close_line)),
     };
-    method(&info.header, Some(body))
+    LoweredMethod {
+        parameter_flags,
+        ..method(&info.header, Some(body))
+    }
 }
 
 fn declared_method<'a>(
@@ -330,6 +377,7 @@ fn declared_method<'a>(
             } else {
                 BodyKind::Instance
             },
+            outer: None,
             parameters: &header.params,
             return_type: header.return_type,
             info: Some(info),
@@ -353,6 +401,7 @@ fn method<'a>(header: &'a MethodHeader, body: Option<Body<'a>>) -> LoweredMethod
         name: &header.name,
         descriptor: &header.descriptor,
         exceptions: &header.exceptions,
+        parameter_flags: Vec::new(),
         body,
     }
 }
@@ -364,8 +413,10 @@ fn bridge_method<'a>(class: &'a Class, bridge: &'a Bridge) -> LoweredMethod<'a> 
         name: bridge.method.member(),
         descriptor: bridge.method.descriptor(),
         exceptions: &bridge.exceptions,
+        parameter_flags: Vec::new(),
         body: Some(Body {
             kind: BodyKind::Instance,
+            outer: None,
             parameters: bridge.method.parameter_types(),
             return_type: bridge.method.return_type(),
             info: None,

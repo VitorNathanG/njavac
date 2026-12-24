@@ -20,6 +20,7 @@ pub(crate) const ACC_NATIVE: u16 = 0x0100;
 pub(crate) const ACC_INTERFACE: u16 = 0x0200;
 pub(crate) const ACC_ABSTRACT: u16 = 0x0400;
 pub(crate) const ACC_SYNTHETIC: u16 = 0x1000;
+pub(crate) const ACC_MANDATED: u16 = 0x8000;
 const MAGIC: u32 = 0xcafe_babe;
 /// The major version of the class files of JDK 25.
 const MAJOR_VERSION: u16 = 69;

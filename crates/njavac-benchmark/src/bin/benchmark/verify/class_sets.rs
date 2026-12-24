@@ -529,8 +529,8 @@ fn verify_assertion_helpers(
     Ok(())
 }
 
-/// The classes of a nest must agree in their attributes and in the assertion status of each
-/// interface.
+/// The classes of a nest must agree in their attributes, in those of the constructors, and
+/// in the assertion status of each interface.
 fn verify_nests(
     cfg: &Config,
     observer: &mut LazyObserver<'_>,
@@ -588,7 +588,14 @@ fn verify_nests(
     ] {
         require_refused(observer, &reference, candidate, expected)?;
     }
-    Ok(())
+
+    let variable = member("class A { A(int x) {} }");
+    let (reference, _) = compile_both(cfg, observer, directory, &variable)?;
+    let constant = member("class A { A(final int x) {} }");
+    let (_, candidate) = compile_both(cfg, observer, directory, &constant)?;
+    let expected = "SetStatus$A: declaration mismatch: \
+        method <init>(LSetStatus;I)V with parameters 0x8010, 0x0000";
+    require_refused(observer, &reference, &candidate, expected)
 }
 
 /// The class files of `SetStatus.java` from the reference compiler and from `njavac`.

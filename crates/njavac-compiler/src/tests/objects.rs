@@ -279,14 +279,6 @@ fn constructor_declarations_and_calls_are_checked() {
                 "variable-arity parameter is unsupported",
                 &["Negative(int... x) {}", "Negative(String... x) {}"],
             ),
-            (
-                "qualified `super` is unsupported",
-                &["Negative() { this.super(); }"],
-            ),
-            (
-                "qualified `this` is unsupported",
-                &["void f() { Negative.this.f(); }"],
-            ),
         ],
     );
 }
@@ -357,10 +349,6 @@ fn object_creation_selects_a_constructor() {
             (
                 "parameterized type is unsupported",
                 &["void f() { new Negative<>(); }"],
-            ),
-            (
-                "qualified object creation is unsupported",
-                &["void f(Negative c) { c.new Inner(); }"],
             ),
         ],
     );

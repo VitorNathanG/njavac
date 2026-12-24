@@ -445,6 +445,15 @@ impl OperandStack {
             StackEffect::DupX2 => self.dup_below("dup_x2", 1, 2, anchor),
             StackEffect::Dup2X1 => self.dup_below("dup2_x1", 2, 1, anchor),
             StackEffect::Dup2X2 => self.dup_below("dup2_x2", 2, 2, anchor),
+            StackEffect::Swap => {
+                let (top, below) = (self.pop_raw(anchor), self.pop_raw(anchor));
+                assert!(
+                    top.width() == 1 && below.width() == 1,
+                    "swap of wide values"
+                );
+                self.push(top)?;
+                self.push(below)
+            }
             StackEffect::NewPrimitiveArray(code) => {
                 self.pop_primitive(StackTy::Int, anchor);
                 self.push(code.array_value())
@@ -666,7 +675,7 @@ impl<'c> Emitter<'c> {
         classes: &'c ClassTable<'c>,
         this_class: ClassType,
         this: Option<StackValue>,
-        parameters: &[Type],
+        parameters: impl Iterator<Item = Type>,
     ) -> (Self, Vec<u16>) {
         let mut locals = Locals::default();
         let mut take = |value: StackValue| {
@@ -678,8 +687,7 @@ impl<'c> Emitter<'c> {
             take(this);
         }
         let parameter_slots = parameters
-            .iter()
-            .map(|&ty| take(StackValue::from_type(ty).expect("no parameter is void")))
+            .map(|ty| take(StackValue::from_type(ty).expect("no parameter is void")))
             .collect();
         let entry_locals = locals.id();
         let emitter = Emitter {
@@ -1622,7 +1630,13 @@ mod tests {
     use crate::test_library::standard;
 
     fn new_emitter() -> Emitter<'static> {
-        Emitter::new(Box::leak(Box::default()), ClassType::Object, None, &[]).0
+        Emitter::new(
+            Box::leak(Box::default()),
+            ClassType::Object,
+            None,
+            std::iter::empty(),
+        )
+        .0
     }
 
     #[test]
@@ -3461,7 +3475,7 @@ mod tests {
         widened: StackValue,
         stacks: [StackValue; 2],
     ) -> Vec<VerificationType> {
-        let mut emitter = Emitter::new(classes, ClassType::Object, None, &[]).0;
+        let mut emitter = Emitter::new(classes, ClassType::Object, None, std::iter::empty()).0;
         let labels = stacks.map(|_| emitter.new_label());
         for (label, value) in labels.into_iter().zip(stacks) {
             emitter.stack.push(value).unwrap();

@@ -1,5 +1,6 @@
 mod assertions;
 mod attribution;
+mod enclosing;
 mod exceptions;
 mod resources;
 
@@ -27,9 +28,9 @@ use super::static_import::ImportedField;
 use super::subtyping::uses_library;
 use super::{
     ASSERTIONS_DISABLED, ArrayInitFacts, CallReceiver, ClassContext, ClosedResource,
-    ConstructorCall, ConstructorId, ConstructorInfo, ExprFacts, FieldAccess, FieldId, Finality,
-    LibraryFieldId, LocalId, LocalInfo, MemberOrder, MethodHeader, MethodInfo, ResolvedCall,
-    ResolvedInvocation, ResolvedVar, SwitchDispatch, SwitchPlan, ValueConversion,
+    ConstructorCall, ConstructorId, ConstructorInfo, EnclosingInstance, ExprFacts, FieldAccess,
+    FieldId, Finality, LibraryFieldId, LocalId, LocalInfo, MemberOrder, MethodHeader, MethodInfo,
+    ResolvedCall, ResolvedInvocation, ResolvedVar, SwitchDispatch, SwitchPlan, ValueConversion,
     fits_integral_target, java_string_hash, resolve_declared_type,
 };
 
@@ -378,6 +379,7 @@ pub(super) fn analyze_constructor(
     );
     analyzer.track_blank_finals(false);
     analyzer.early_construction = true;
+    analyzer.has_outer_parameter = true;
     analyzer.declare_params(params, &header.params)?;
 
     let call_index = stmts
@@ -388,11 +390,17 @@ pub(super) fn analyze_constructor(
         Some((
             Stmt {
                 span,
-                kind: StmtKind::ConstructorCall { callee, args, .. },
+                kind:
+                    StmtKind::ConstructorCall {
+                        callee,
+                        qualifier,
+                        args,
+                        ..
+                    },
                 ..
             },
             rest,
-        )) => (Some((*callee, args, *span)), rest),
+        )) => (Some((*callee, *qualifier, args, *span)), rest),
         _ => (None, stmts),
     };
 
@@ -402,16 +410,18 @@ pub(super) fn analyze_constructor(
     }
     let mut assigns_in_arguments = false;
     let (call, alternate) = match explicit_call {
-        Some((_, _, span)) if !jls_reachable => return Err(unreachable_statement(span).into()),
-        Some((ConstructorCallee::This, args, span)) => {
+        Some((_, _, _, span)) if !jls_reachable => return Err(unreachable_statement(span).into()),
+        Some((ConstructorCallee::This, _, args, span)) => {
             let (target, call) = analyzer.validate_alternate_call(args, span, exprs)?;
             (ConstructorCall::This(call), Some((target, span)))
         }
         _ => {
-            let (args, span) =
-                explicit_call.map_or((&[][..], name_span), |(_, args, span)| (args, span));
+            let (qualifier, args, span) = match explicit_call {
+                Some((_, qualifier, args, span)) => (qualifier, args.as_slice(), span),
+                None => (None, &[][..], name_span),
+            };
             let unassigned = analyzer.flow.du.clone();
-            let call = analyzer.validate_super_call(args, span, exprs)?;
+            let call = analyzer.validate_super_call(qualifier, args, span, exprs)?;
             assigns_in_arguments = analyzer.assigns_blank_field(&unassigned);
             analyzer.finish_super_call(instance_init);
             (ConstructorCall::Super(call), None)
@@ -430,7 +440,7 @@ pub(super) fn analyze_constructor(
     analyzer.require_blank_fields_assigned(decl.map(|decl| decl.name_span))?;
     let body = analyzer.finish()?;
     // Reported last, so that an invalid program is not refused as unsupported.
-    if let Some((_, _, span)) = explicit_call {
+    if let Some((_, _, _, span)) = explicit_call {
         let unsupported = if !prologue.is_empty() {
             Some("constructor call after another statement is unsupported")
         } else if assigns_in_arguments {
@@ -550,6 +560,11 @@ struct MethodAnalyzer<'a, 'c, 'm> {
     /// Whether the analyzed code runs before the constructor call returns, when
     /// `this` is uninitialized.
     early_construction: bool,
+    /// Whether the code is in a constructor and not in an initializer, so that it has the
+    /// enclosing instance of an inner class as a parameter.
+    has_outer_parameter: bool,
+    /// Whether a constant condition excludes the code, so that the class file does not have it.
+    is_omitted: bool,
     /// The operand of the last cast that was reached, without parentheses, and the type of
     /// the cast. It stays set, because an expression is the operand of one cast at most.
     cast_operand: Option<(ExprId, Type)>,
@@ -594,6 +609,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             permitted,
             has_this,
             early_construction: false,
+            has_outer_parameter: false,
+            is_omitted: false,
             cast_operand: None,
             locals: Vec::new(),
             assignments: Vec::new(),
@@ -817,8 +834,13 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     ) -> SemaResult<(ConstructorId, ResolvedCall)> {
         let class = self.class.this_class();
         let name = self.class_name_at(ClassType::Source(class), span);
-        let selected =
-            self.select_constructor(class, &name, args, CallReceiver::This, span, exprs)?;
+        let outer = self.class.classes.instance_outer(class);
+        let enclosing = outer.map(|outer| {
+            self.use_instance(outer);
+            EnclosingInstance::Current(outer)
+        });
+        let receiver = CallReceiver::This;
+        let (id, call) = self.select_constructor(class, &name, args, receiver, span, exprs)?;
         for field in self.class.own_fields() {
             self.require_field_unassigned(field.id, span)?;
         }
@@ -826,18 +848,20 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             self.mark_blank_field_assigned(ActiveIndex(index));
         }
         self.finish_early_construction();
-        Ok(selected)
+        Ok((id, call.with_enclosing(enclosing)))
     }
 
-    /// Validate `super(args)`, or the implicit call without arguments.
+    /// Validate `qualifier.super(args)`, or the implicit call without arguments.
     fn validate_super_call(
         &mut self,
+        qualifier: Option<ExprId>,
         args: &[ExprId],
         span: Span,
         exprs: &ExprArena,
     ) -> SemaResult<ResolvedCall> {
         let class = self.class.classes.superclass(self.class.this_class());
         let receiver = CallReceiver::This;
+        let enclosing = self.superclass_instance(class, qualifier, span, exprs)?;
         match class {
             ClassType::Object if args.is_empty() => {
                 let constructor = ResolvedInvocation::object_constructor(self.class.classes);
@@ -850,9 +874,9 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             .into()),
             ClassType::Source(source) => {
                 let name = self.class_name_at(class, span);
-                let selected =
+                let (_, call) =
                     self.select_constructor(source, &name, args, receiver, span, exprs)?;
-                Ok(selected.1)
+                Ok(call.with_enclosing(enclosing))
             }
             _ => {
                 let name = self.class_name_at(class, span);
@@ -1030,21 +1054,31 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             return self.resolve_imported_field(expr, name);
         };
         let owner = ClassType::Source(class);
-        let access = FieldAccess::Direct;
         self.check_unqualified_field_context(class, field, name, is_simple_assign)?;
-        self.require_direct_field(owner, field, name, access, self.class.scope.access)?;
+        let is_enclosing = class != self.class.this_class() && !self.class.all.is_static(field);
+        let (access, permission) = if is_enclosing {
+            let through = self.class.access_through(Type::Class(owner))?;
+            (FieldAccess::Enclosing(class), through)
+        } else {
+            (FieldAccess::Direct, self.class.scope.access)
+        };
+        self.require_direct_field(owner, field, name, access, permission)?;
         if !is_simple_assign
             && let FoundField::Source(id) = field
             && self.class.is_own_field(field)
         {
             self.check_unqualified_field_order(id, name.span)?;
         }
-        self.record_field(expr, field, owner, FieldAccess::Direct, name, false)
+        let target = self.record_field(expr, field, owner, access, name, false)?;
+        if is_enclosing {
+            self.use_field_instance(class, target);
+        }
+        Ok(target)
     }
 
-    /// Check a field of `class` selected by simple name: an instance field needs `this`, and
-    /// before the constructor call returns, it can only be the target of a simple
-    /// assignment, if the class declares it itself.
+    /// Check a field of `class` selected by simple name: an instance field needs an instance of
+    /// `class`. Before the constructor call returns, one of the own class can only be the
+    /// target of a simple assignment, if the class declares it itself.
     fn check_unqualified_field_context(
         &self,
         class: ClassId,
@@ -1055,8 +1089,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         if self.class.all.is_static(field) {
             return Ok(());
         }
-        // A member class is static, so that it has no object of an enclosing one.
-        if !self.has_this || class != self.class.this_class() {
+        if !self.reaches_instance(class) {
             return Err(Diagnostic::semantic(
                 name.span,
                 format!(
@@ -1065,6 +1098,9 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 ),
             )
             .into());
+        }
+        if class != self.class.this_class() {
+            return Ok(());
         }
         if is_simple_assign {
             return self.check_early_assignment(field, name);
@@ -1771,25 +1807,21 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 self.require_boolean(cond_ty, stmt.span, "if condition")?;
                 let cond_bool = cond_bool.expect("boolean condition must yield BoolFlowState");
 
-                let live_assertion = self.live_assertion;
                 let taken = self.expr_facts.boolean_flow(*cond).code_free();
+                let is_omitted = self.is_omitted;
 
                 self.flow = cond_bool.when_true;
+                self.is_omitted = is_omitted || taken == Some(false);
                 let then_completes = self.validate_stmt(then_branch, exprs, true)?;
-                if taken == Some(false) {
-                    self.live_assertion = live_assertion;
-                }
                 let then_after = std::mem::replace(&mut self.flow, cond_bool.when_false);
 
-                let live_assertion = self.live_assertion;
+                self.is_omitted = is_omitted || taken == Some(true);
                 let else_completes = if let Some(else_branch) = else_branch {
                     self.validate_stmt(else_branch, exprs, true)?
                 } else {
                     true
                 };
-                if taken == Some(true) {
-                    self.live_assertion = live_assertion;
-                }
+                self.is_omitted = is_omitted;
                 let else_after = std::mem::replace(&mut self.flow, DaDuState::entry());
 
                 self.flow = intersect(then_after, &else_after);
@@ -2380,7 +2412,7 @@ mod tests {
         let mut classes = ClassTable::default();
         let members = [ClassMembers::empty(classes.declare("", "Test", 0).unwrap())];
         let ctx = empty_class_ctx(&classes, &members, &array_inits);
-        let mut expr_facts = ExprFacts::new(0, 0, 0);
+        let mut expr_facts = ExprFacts::new(0, 0, 0, 1);
         let mut analyzer = MethodAnalyzer::new_initializer(&ctx, true, &mut expr_facts);
         let name = |text: &str, start: usize| Name {
             text: text.into(),
@@ -2471,7 +2503,7 @@ mod tests {
         let mut classes = ClassTable::default();
         let members = [ClassMembers::empty(classes.declare("", "Test", 0).unwrap())];
         let ctx = empty_class_ctx(&classes, &members, &array_inits);
-        let mut expr_facts = ExprFacts::new(0, 0, 0);
+        let mut expr_facts = ExprFacts::new(0, 0, 0, 1);
         let mut analyzer = MethodAnalyzer::new_initializer(&ctx, true, &mut expr_facts);
         let args = analyzer
             .declare(

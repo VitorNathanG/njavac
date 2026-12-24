@@ -438,7 +438,11 @@ impl<'a> Scope<'a> {
     }
 
     /// The member class `name` of `class` (JLS 25 §6.5.5.2).
-    fn member_class(self, class: ClassType, name: &Name) -> SemaResult<Option<ClassType>> {
+    pub(super) fn member_class(
+        self,
+        class: ClassType,
+        name: &Name,
+    ) -> SemaResult<Option<ClassType>> {
         if let Some(header) = self.header {
             header.require_qualifier(class)?;
         }

@@ -501,7 +501,7 @@ fn super_names_a_direct_superinterface() {
             ),
             (
                 SemanticError,
-                "`Y` is not the innermost class that contains the code",
+                "`Y` is neither a superinterface nor a class with an enclosing instance",
                 &["class X extends Y { void f() { ¦Y.super.toString(); } } class Y {}"],
             ),
             (
@@ -533,7 +533,7 @@ fn super_names_a_direct_superinterface() {
             ),
             (
                 ParseError,
-                "only the name of a type can precede `.super`",
+                "only the name of a type can precede `.this` or `.super`",
                 &[
                     "class X { void f() { f().¦super.m(); } }",
                     "class X { void f() { (X).¦super.m(); } }",

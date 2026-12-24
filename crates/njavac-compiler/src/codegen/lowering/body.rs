@@ -1,12 +1,12 @@
 use crate::ast::{
-    BinOp, ClassType, ExprId, ExprKind, ForExpr, ForInit, LocalDecl, PrimitiveType, Stmt, StmtKind,
-    SwitchGroup, Type, UnaryOp, UpdateForm, UpdateOp,
+    BinOp, ClassType, ExprId, ExprKind, ForExpr, ForInit, LocalDecl, NewObjectExpr, PrimitiveType,
+    Stmt, StmtKind, SwitchGroup, Type, UnaryOp, UpdateForm, UpdateOp,
 };
 use crate::diagnostic::CompileResult;
 use crate::library::JAVA_LANG_STRING;
 use crate::sema::{
-    BooleanFlow, CallReceiver, CompileConstant, Conversion, LocalId, PrimitiveConstant,
-    ResolvedCall, SwitchDispatch, ValueConversion,
+    BooleanFlow, CallReceiver, CompileConstant, Conversion, EnclosingInstance, LocalId,
+    PrimitiveConstant, ResolvedCall, SwitchDispatch, ValueConversion,
 };
 use crate::span::Span;
 
@@ -560,6 +560,7 @@ impl<'a, 'm> Gen<'a, 'm> {
                 opcode = INVOKESTATIC;
             }
             CallReceiver::This => self.emit_this()?,
+            CallReceiver::Enclosing(class) => self.emit_instance(class)?,
             CallReceiver::Super => {
                 self.emit_this()?;
                 opcode = INVOKESPECIAL;
@@ -588,7 +589,13 @@ impl<'a, 'm> Gen<'a, 'm> {
         Ok(())
     }
 
-    fn gen_new_object(&mut self, expr: ExprId, args: &[ExprId]) -> Result<(), CodegenError> {
+    /// The object is allocated, which initializes its class, after the qualifier and before the
+    /// arguments (JLS 25 §15.9.4).
+    fn gen_new_object(
+        &mut self,
+        expr: ExprId,
+        new_object: &NewObjectExpr,
+    ) -> Result<(), CodegenError> {
         let call = self.analysis.call(expr);
         let constructor = call.invocation();
         let class = constructor.owner();
@@ -596,9 +603,22 @@ impl<'a, 'm> Gen<'a, 'm> {
             .lowering
             .cp
             .class(class.internal_name(self.analysis.classes()))?;
+        if let Some(qualifier) = new_object.qualifier {
+            self.gen_enclosing_qualifier(qualifier)?;
+        }
         self.emitter.emit(Emission::new_object(index, class))?;
-        self.emit_op(DUP)?;
-        self.gen_arguments(call, args)?;
+        match call.enclosing() {
+            Some(EnclosingInstance::Qualifier) => {
+                self.emit_op(DUP_X1)?;
+                self.emit_op(SWAP)?;
+            }
+            Some(EnclosingInstance::Current(outer)) => {
+                self.emit_op(DUP)?;
+                self.emit_instance(outer)?;
+            }
+            None => self.emit_op(DUP)?,
+        }
+        self.gen_arguments(call, &new_object.args)?;
         self.emit_constructor_call(constructor)
     }
 
@@ -840,9 +860,13 @@ impl<'a, 'm> Gen<'a, 'm> {
             }
             ExprKind::Name(_) | ExprKind::Select { .. } => self.gen_variable_read(expr),
             ExprKind::ClassLiteral(_) => self.gen_class_literal(expr),
-            ExprKind::This => self.emit_this(),
+            ExprKind::This(None) => self.emit_this(),
+            ExprKind::This(Some(_)) => match self.analysis.expr_type(expr) {
+                Type::Class(ClassType::Source(class)) => self.emit_instance(class),
+                other => panic!("`C.this` has the type {other:?}"),
+            },
             ExprKind::Super(_) => panic!("`super` is only a qualifier"),
-            ExprKind::NewObject(new_object) => self.gen_new_object(expr, &new_object.args),
+            ExprKind::NewObject(new_object) => self.gen_new_object(expr, new_object),
             ExprKind::Call { target, args } => self.gen_call(expr, *target, args),
             ExprKind::Unary { op, expr: inner } => match op {
                 UnaryOp::Plus => {

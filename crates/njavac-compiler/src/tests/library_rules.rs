@@ -1,6 +1,6 @@
 use std::sync::LazyLock;
 
-use super::{DecodedFullClass, decode_full_class, source_error};
+use super::{DecodedFullClass, DecodedMethod, decode_full_class, source_error};
 use crate::classfile::DecodedEntry;
 use crate::codegen::decode_instructions_with_pc;
 use crate::diagnostic::DiagnosticCode::{self, SemanticError, UnsupportedSemantic};
@@ -203,6 +203,11 @@ fn references(members: &str) -> Vec<String> {
 /// The members that the method `f` of `class` refers to.
 pub(super) fn references_of(class: &DecodedFullClass) -> Vec<String> {
     let method = class.methods.iter().find(|it| it.name == "f").unwrap();
+    method_references(class, method)
+}
+
+/// The members and classes that `method` of `class` refers to, in the order of the code.
+pub(super) fn method_references(class: &DecodedFullClass, method: &DecodedMethod) -> Vec<String> {
     let mut found = Vec::new();
     for (pc, _) in decode_instructions_with_pc(&method.code).unwrap() {
         let pc = usize::from(pc);

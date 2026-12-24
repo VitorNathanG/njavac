@@ -385,7 +385,7 @@ public class Sub extends PubMid {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, emits `d1/PkgBase.SF` and `d1/PkgBase.sm` inside `d2/Sub$StaticNested.class` (instead of `d2/Sub`), and `java -Xverify:all d2.Sub` fails with `java.lang.IllegalAccessError: failed to access class d1.PkgBase from class d2.Sub$StaticNested`. Under separate recompilation when a public intermediate superclass hides `SF` or `sm()`, `StaticNested` silently accesses the wrong hidden member.
 - Required `njavac` behavior: emit `d2/Sub` as the `Fieldref` / `Methodref` qualifying owner per JLS 25 §13.1.
-- Current `njavac` status: implemented for `static` member classes (`corpus/divergences/InheritedByEnclosing`); still affects inner, local, and anonymous classes in [Roadmap](ROADMAP.md).
+- Current `njavac` status: implemented for member classes (`corpus/divergences/InheritedByEnclosing`); still affects local and anonymous classes in [Roadmap](ROADMAP.md).
 
 #### `TypeName.super` Static Member Access Emits Declaring Class Instead of Superclass (JLS 25 §13.1)
 
@@ -1030,7 +1030,7 @@ public class TryThis implements AutoCloseable {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0` and `java -Xverify:all TryThis` prints `body` then `closed-this` (same for `Outer.this`; `try ((this))` is rejected).
 - Required `njavac` behavior: reject `try (this)` and `try (Outer.this)` with `NJP0001` or `NJS0001` per JLS 25 §14.20.3.
-- Current `njavac` status: implemented (`corpus/divergences/TryThis.java`), except that `Outer.this` returns `NJP1001` like each qualified `this`.
+- Current `njavac` status: implemented (`corpus/divergences/TryThis.java`, `corpus/divergences/TryOuterThis.java`).
 
 #### Precise Rethrow Inside Lambda Breaks Generic `throws E` Type Inference (JLS 25 §11.2.2)
 
@@ -1116,6 +1116,150 @@ public class WhileAssignPat {
 - Current `njavac` status: affects Switch Expressions, Records, Sealed Hierarchies, Pattern Matching, and Unnamed `_` (Pattern Matching) in [Roadmap](ROADMAP.md).
 
 ### Inheritance, Interfaces, and Nested Types
+
+#### Inner Class Initialized Before the Qualifier of `new` Is Evaluated (JLS 25 §12.4.1, §15.9.4)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: JLS 25 §15.9.4 evaluates the qualifying expression of `e.new C()` first, and a `null` value ends the evaluation with a `NullPointerException`. Only then is the object created, before which §12.4.1 initializes the class.
+- Minimal reproducer (`InnerClassInitialization.java`):
+
+```java
+public class InnerClassInitialization {
+    static InnerClassInitialization outer(boolean exists) {
+        System.out.println("qualifier");
+        return exists ? new InnerClassInitialization() : null;
+    }
+
+    class First {
+        static {
+            System.out.println("first initialized");
+        }
+    }
+
+    class Second {
+        static {
+            System.out.println("second initialized");
+        }
+    }
+
+    public static void main(String[] args) {
+        outer(true).new First();
+        try {
+            outer(false).new Second();
+        } catch (NullPointerException e) {
+            System.out.println("no second");
+        }
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` emits the `new` instruction before the code of the qualifier, so the program prints `first initialized` before `qualifier`, and `second initialized` although no object of `Second` is created.
+- Required `njavac` behavior: evaluate and check the qualifier first, so that the program prints `qualifier`, `first initialized`, `qualifier`, and `no second`.
+- Current `njavac` status: implemented (`corpus/divergences/InnerClassInitialization.java`).
+
+#### Enclosing Instance of a Class That Is Not Inherited (JLS 25 §8.2, §15.9.2)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: by JLS 25 §15.9.2, `new C()` passes the instance of the innermost enclosing class of which `C` is a member. A `private` member class of a superclass is no member of the subclass (§8.2), and neither is a hidden one (§8.5).
+- Minimal reproducer (`InnerClassNotInherited.java`):
+
+```java
+public class InnerClassNotInherited {
+    final String name;
+
+    InnerClassNotInherited(String name) {
+        this.name = name;
+    }
+
+    private class Inner {
+        String outer() {
+            return name;
+        }
+    }
+
+    class Heir extends InnerClassNotInherited {
+        Heir() {
+            super("heir");
+        }
+
+        String created() {
+            return new Inner().outer();
+        }
+    }
+
+    public static void main(String[] args) {
+        System.out.println(new InnerClassNotInherited("outer").new Heir().created());
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` passes the instance of `Heir`, because it is a subclass of the class that declares `Inner`, so the program prints `heir`.
+- Required `njavac` behavior: pass the instance of `InnerClassNotInherited`, so that the program prints `outer`.
+- Current `njavac` status: implemented (`corpus/divergences/InnerClassNotInherited.java`).
+
+#### Protected Field of an Enclosing Instance Read Without an Accessor (JLS 25 §6.6.2, JVMS 25 §5.4.4)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: JLS 25 §6.6.2.1 permits an inner class to use a `protected` field that its enclosing class inherits from another package. JVMS 25 §5.4.4 permits this only through an object of the class that contains the code or of a subclass of it, so the enclosing class needs an accessor.
+- Minimal reproducer (`l/Base.java` and `ProtectedOfEnclosingInstance.java`):
+
+```java
+package l;
+
+public class Base {
+    protected int value = 1;
+}
+```
+
+```java
+class ProtectedOfEnclosingInstance extends l.Base {
+    class Inner extends Hiding {
+        int outerValue() {
+            return value; // error: NJS1001
+        }
+    }
+
+    public static void main(String[] args) {
+        System.out.println(new ProtectedOfEnclosingInstance().new Inner().outerValue());
+    }
+}
+
+class Hiding extends l.Base {
+    private int value = 2;
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0` and emits no accessor, because `Inner` itself is a subclass of `Base`. The program throws `IllegalAccessError`.
+- Required `njavac` behavior: accept the program and print `1`.
+- Current `njavac` status: returns `NJS1001` like each use that needs an accessor (`corpus/unsupported/ProtectedOfEnclosingInstance`).
+
+#### Field of a Superclass Conflicts With the Synthetic Field of an Inner Class (JLS 25 §3.8, §8.3)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: JLS 25 §3.8 permits `this$0` as the name of a field, and no rule forbids an inner class to inherit it.
+- Minimal reproducer (`InheritedOuterField.java`):
+
+```java
+public class InheritedOuterField {
+    static class Base {
+        InheritedOuterField this$0;
+    }
+
+    class Inner extends Base { // javac: error
+        boolean separate() {
+            return this$0 == null && InheritedOuterField.this != null;
+        }
+    }
+
+    public static void main(String[] args) {
+        System.out.println(new InheritedOuterField().new Inner().separate());
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `1` with `the symbol this$0 conflicts with a compiler-synthesized symbol in Base`. If `Inner` itself declares the field, `javac` accepts the program and calls its own field `this$0$`.
+- Required `njavac` behavior: accept the program and print `true`.
+- Current `njavac` status: implemented (`corpus/divergences/InheritedOuterField.java`).
 
 #### Package-Access Method Not Overridden Across a Class of Another Package (JLS 25 §8.4.8.1)
 

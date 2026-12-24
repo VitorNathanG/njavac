@@ -54,7 +54,7 @@ use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::java_string::JavaString;
 use crate::library::{
     ACC_ABSTRACT, ACC_FINAL, ACC_STATIC, ACC_SYNCHRONIZED, Access, Body, FieldRecord,
-    JAVA_LANG_CLASS, Library, LibraryError, MethodRecord, Selection,
+    JAVA_LANG_CLASS, Library, LibraryError, MethodRecord, SERIALIZABLE, Selection,
 };
 use crate::span::Span;
 use analyzer::{AnalyzedConstructor, OBJECT_METHODS};
@@ -131,6 +131,8 @@ pub(crate) struct LibraryFieldId(u32);
 pub(crate) enum FieldAccess {
     /// By simple name, or through the class name. Evaluates no qualifier.
     Direct,
+    /// By the simple name of an instance field of this class, which encloses the code.
+    Enclosing(ClassId),
     /// Through a qualifier expression, which is evaluated even if the field is
     /// static.
     Expression,
@@ -200,6 +202,10 @@ pub struct MethodHeader {
     pub(crate) is_final: bool,
     pub(crate) is_synchronized: bool,
     pub(crate) is_abstract: bool,
+    /// The class of the enclosing instance that a constructor of an inner class takes before
+    /// its declared parameters (JLS 25 §13.1).
+    pub(crate) outer: Option<ClassId>,
+    /// The declared parameters.
     pub(crate) params: Vec<Type>,
     pub(crate) return_type: Type,
     pub(crate) descriptor: String,
@@ -398,10 +404,17 @@ struct ExprFacts {
     array_inits: Vec<Option<ArrayInitFacts>>,
     library_fields: Vec<LibraryField>,
     library_field_ids: FxHashMap<(ClassType, String), LibraryFieldId>,
+    /// For each class, whether code reads the field with its enclosing instance.
+    reads_outer_field: Vec<bool>,
 }
 
 impl ExprFacts {
-    fn new(expr_count: usize, array_init_count: usize, local_decl_count: u32) -> Self {
+    fn new(
+        expr_count: usize,
+        array_init_count: usize,
+        local_decl_count: u32,
+        class_count: usize,
+    ) -> Self {
         Self {
             types: vec![None; expr_count],
             attributions: vec![ExpressionAttribution::Missing; expr_count],
@@ -415,6 +428,7 @@ impl ExprFacts {
                 .collect(),
             library_fields: Vec::new(),
             library_field_ids: FxHashMap::default(),
+            reads_outer_field: vec![false; class_count],
         }
     }
 
@@ -784,6 +798,8 @@ pub(crate) struct ResolvedInvocation {
     owner: ClassType,
     member: Cow<'static, str>,
     descriptor: String,
+    /// The class of the enclosing instance that a constructor takes before `parameter_types`.
+    outer: Option<ClassId>,
     parameter_types: Vec<Type>,
     return_type: Type,
     /// Whether the owner is an interface, which the class file states for each method.
@@ -798,10 +814,22 @@ impl ResolvedInvocation {
         parameter_types: Vec<Type>,
         return_type: Type,
     ) -> Self {
+        Self::with_outer(classes, owner, member, None, parameter_types, return_type)
+    }
+
+    fn with_outer(
+        classes: &ClassTable<'_>,
+        owner: ClassType,
+        member: impl Into<Cow<'static, str>>,
+        outer: Option<ClassId>,
+        parameter_types: Vec<Type>,
+        return_type: Type,
+    ) -> Self {
         Self {
             owner,
             member: member.into(),
-            descriptor: method_descriptor(classes, &parameter_types, return_type),
+            descriptor: method_descriptor(classes, outer, &parameter_types, return_type),
+            outer,
             parameter_types,
             return_type,
             has_interface_owner: is_interface(classes, Type::Class(owner)),
@@ -835,13 +863,39 @@ impl ResolvedInvocation {
         &self.descriptor
     }
 
+    /// The declared parameters, which the arguments in the source match.
     pub(crate) fn parameter_types(&self) -> &[Type] {
         &self.parameter_types
+    }
+
+    /// The parameters of the descriptor.
+    pub(crate) fn all_parameter_types(&self) -> impl Iterator<Item = Type> {
+        all_parameter_types(self.outer, &self.parameter_types)
     }
 
     pub(crate) fn return_type(&self) -> Type {
         self.return_type
     }
+}
+
+/// The parameters of a method or constructor in its descriptor: that for the enclosing
+/// instance, which has the class `outer`, and the declared ones.
+pub(crate) fn all_parameter_types(
+    outer: Option<ClassId>,
+    declared: &[Type],
+) -> impl Iterator<Item = Type> {
+    let outer = outer.map(|class| Type::Class(ClassType::Source(class)));
+    outer.into_iter().chain(declared.iter().copied())
+}
+
+/// The enclosing instance that an invocation of a constructor passes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum EnclosingInstance {
+    /// The instance of this class that the code has, which is that of its own class or of one
+    /// that encloses it.
+    Current(ClassId),
+    /// The value of the qualifier expression, which must not be null.
+    Qualifier,
 }
 
 /// What an invocation puts on the stack below its arguments.
@@ -851,6 +905,8 @@ pub(crate) enum CallReceiver {
     None,
     /// The current object.
     This,
+    /// The current instance of this class, which encloses the code.
+    Enclosing(ClassId),
     /// The current object, whose class does not choose the method.
     Super,
     /// The value of the qualifier expression.
@@ -868,6 +924,8 @@ pub(crate) enum CallReceiver {
 pub(crate) struct ResolvedCall {
     receiver: CallReceiver,
     invocation: ResolvedInvocation,
+    /// Present for each constructor of an inner class.
+    enclosing: Option<EnclosingInstance>,
     argument_conversions: Vec<ValueConversion>,
 }
 
@@ -886,8 +944,15 @@ impl ResolvedCall {
         Self {
             receiver,
             invocation,
+            enclosing: None,
             argument_conversions,
         }
+    }
+
+    /// The call of a constructor that passes `enclosing`, which an inner class needs.
+    fn with_enclosing(self, enclosing: Option<EnclosingInstance>) -> Self {
+        assert_eq!(self.invocation.outer.is_some(), enclosing.is_some());
+        Self { enclosing, ..self }
     }
 
     /// Select a method or constructor that the source declares, as a member of `owner`.
@@ -898,10 +963,11 @@ impl ResolvedCall {
         header: &MethodHeader,
         argument_types: &[Type],
     ) -> Self {
-        let invocation = ResolvedInvocation::new(
+        let invocation = ResolvedInvocation::with_outer(
             classes,
             owner,
             header.name.clone(),
+            header.outer,
             header.params.clone(),
             header.return_type,
         );
@@ -914,6 +980,10 @@ impl ResolvedCall {
 
     pub(crate) fn invocation(&self) -> &ResolvedInvocation {
         &self.invocation
+    }
+
+    pub(crate) fn enclosing(&self) -> Option<EnclosingInstance> {
+        self.enclosing
     }
 
     pub(crate) fn argument_conversions(&self) -> &[ValueConversion] {
@@ -1010,6 +1080,8 @@ pub(crate) struct ClassAnalysis {
     pub(crate) method_headers: Vec<MethodHeader>,
     pub(crate) methods: Vec<MethodInfo>,
     pub(crate) bridges: Vec<Bridge>,
+    /// The name of the synthetic field with the enclosing instance, if the class file has it.
+    pub(crate) outer_field: Option<String>,
     pub(crate) clinit: Option<MethodInfo>,
     /// `Class.desiredAssertionStatus`, if an `assert` statement of the class can have code.
     pub(crate) assertion_status: Option<ResolvedInvocation>,
@@ -1099,6 +1171,7 @@ pub fn analyze<'l>(
         program.exprs.len(),
         program.array_inits.len(),
         program.local_decl_count,
+        program.classes.len(),
     );
     let mut field_init_conversions = vec![None; fields.len()];
     let mut analyzed_bodies = Vec::with_capacity(program.classes.len());
@@ -1127,26 +1200,36 @@ pub fn analyze<'l>(
     for (field, conv) in fields.iter_mut().zip(field_init_conversions) {
         field.init_conversion = conv;
     }
+    let mut outer_fields = Vec::with_capacity(all_members.len());
+    for members in &all_members {
+        let own_fields = &fields[members.fields.clone()];
+        let is_read = expr_facts.reads_outer_field[members.id.index()];
+        outer_fields.push(outer_field(&classes, members.id, own_fields, is_read)?);
+    }
     let class_analyses = all_members
         .into_iter()
         .zip(analyzed_bodies)
         .zip(bridges)
-        .map(|((members, bodies), bridges)| ClassAnalysis {
-            id: members.id,
-            fields: members.fields,
-            constructors: members
-                .constructor_headers
-                .into_iter()
-                .zip(bodies.constructors)
-                .map(|(header, analyzed)| analyzed.into_info(header))
-                .collect(),
-            instance_init: bodies.instance_init.into_body(),
-            method_headers: members.method_headers,
-            methods: bodies.methods,
-            bridges,
-            clinit: bodies.clinit,
-            assertion_status: bodies.assertion_status,
-        })
+        .zip(outer_fields)
+        .map(
+            |(((members, bodies), bridges), outer_field)| ClassAnalysis {
+                id: members.id,
+                fields: members.fields,
+                constructors: members
+                    .constructor_headers
+                    .into_iter()
+                    .zip(bodies.constructors)
+                    .map(|(header, analyzed)| analyzed.into_info(header))
+                    .collect(),
+                instance_init: bodies.instance_init.into_body(),
+                method_headers: members.method_headers,
+                methods: bodies.methods,
+                bridges,
+                outer_field,
+                clinit: bodies.clinit,
+                assertion_status: bodies.assertion_status,
+            },
+        )
         .collect();
 
     Ok(Analysis {
@@ -1157,6 +1240,44 @@ pub fn analyze<'l>(
         fields,
         class_analyses,
     })
+}
+
+/// The name of the field with the enclosing instance of `class`, if `class` is an inner class
+/// and has the field. The number is that of the enclosing instances of the enclosing instance.
+fn outer_field(
+    classes: &ClassTable<'_>,
+    class: ClassId,
+    own_fields: &[FieldInfo],
+    is_read: bool,
+) -> Result<Option<String>, LibraryError> {
+    let Some(outer) = classes.instance_outer(class) else {
+        return Ok(None);
+    };
+    let supertypes = if classes.has_supertypes(class) {
+        classes.supertypes(ClassType::Source(class))?
+    } else {
+        &[]
+    };
+    // The serialized form of an object contains the field.
+    if !is_read && !supertypes.iter().any(|it| it.record.name == SERIALIZABLE) {
+        return Ok(None);
+    }
+    let further = std::iter::successors(classes.instance_outer(outer), |&it| {
+        classes.instance_outer(it)
+    });
+    let mut name = format!("this${}", further.count());
+    let mut descriptor = String::new();
+    Type::Class(ClassType::Source(outer)).write_descriptor(classes, &mut descriptor);
+    // The class file names an inherited field as a member of the class that selects it.
+    let is_taken = |name: &str| {
+        let mut inherited = supertypes.iter().flat_map(|it| &it.record.fields);
+        own_fields.iter().any(|it| it.name == name)
+            || inherited.any(|it| it.name == name && it.descriptor == descriptor)
+    };
+    while is_taken(&name) {
+        name.push('$');
+    }
+    Ok(Some(name))
 }
 
 /// For each of the `count` classes of the program, its body and those that contain it.
@@ -1570,10 +1691,10 @@ fn check_duplicate_params(params: &[Param]) -> SemaResult<()> {
     Ok(())
 }
 
-/// Enforce the JVMS 25 §4.3.3 limit of 255 parameter slots, of which `this` takes
-/// one.
-fn check_parameter_slots(params: &[Param], has_this: bool, span: Span) -> SemaResult<()> {
-    let mut slots = usize::from(has_this);
+/// Enforce the JVMS 25 §4.3.3 limit of 255 parameter slots, of which `this` and the enclosing
+/// instance take the first `hidden` ones.
+fn check_parameter_slots(params: &[Param], hidden: usize, span: Span) -> SemaResult<()> {
+    let mut slots = hidden;
     for param in params {
         slots = slots.saturating_add(match (&param.ty.base, param.ty.dims) {
             (TypeBase::Primitive(PrimitiveType::Long | PrimitiveType::Double), 0) => 2,
@@ -1615,9 +1736,14 @@ fn resolve_exception(name: &QualifiedName, scope: Scope<'_>) -> SemaResult<Class
     Ok(class)
 }
 
-fn method_descriptor(classes: &ClassTable<'_>, params: &[Type], return_type: Type) -> String {
+fn method_descriptor(
+    classes: &ClassTable<'_>,
+    outer: Option<ClassId>,
+    params: &[Type],
+    return_type: Type,
+) -> String {
     let mut descriptor = String::from("(");
-    for param in params {
+    for param in all_parameter_types(outer, params) {
         param.write_descriptor(classes, &mut descriptor);
     }
     descriptor.push(')');
@@ -1628,6 +1754,7 @@ fn method_descriptor(classes: &ClassTable<'_>, params: &[Type], return_type: Typ
 fn constructor_header(
     classes: &ClassTable<'_>,
     visibility: Visibility,
+    outer: Option<ClassId>,
     params: Vec<Type>,
     exceptions: Vec<String>,
 ) -> MethodHeader {
@@ -1638,7 +1765,8 @@ fn constructor_header(
         is_final: false,
         is_synchronized: false,
         is_abstract: false,
-        descriptor: method_descriptor(classes, &params, Type::Void),
+        descriptor: method_descriptor(classes, outer, &params, Type::Void),
+        outer,
         params,
         return_type: Type::Void,
         exceptions,
@@ -1670,6 +1798,7 @@ fn collect_class_headers<'a>(
 ) -> SemaResult<ClassMembers<'a>> {
     let classes = scope.classes;
     let class_id = scope.this_class();
+    let outer = classes.instance_outer(class_id);
     let first_field = fields.len();
 
     // Duplicate names (NJS0001), which need no types.
@@ -1700,11 +1829,12 @@ fn collect_class_headers<'a>(
     for member in &class.members {
         match member {
             ClassMember::Constructor(constructor) => {
-                check_parameter_slots(&constructor.params, true, constructor.name_span)?;
+                let hidden = 1 + usize::from(outer.is_some());
+                check_parameter_slots(&constructor.params, hidden, constructor.name_span)?;
             }
             ClassMember::Method(method) => check_parameter_slots(
                 &method.params,
-                !method.modifiers.is_static(),
+                usize::from(!method.modifiers.is_static()),
                 method.name.span,
             )?,
             ClassMember::Field(_) | ClassMember::StaticInit(_) | ClassMember::InstanceInit(_) => {}
@@ -1761,6 +1891,7 @@ fn collect_class_headers<'a>(
                 constructor_headers.push(constructor_header(
                     classes,
                     constructor.visibility,
+                    outer,
                     params,
                     resolve_exceptions(&constructor.throws, scope)?,
                 ));
@@ -1795,7 +1926,7 @@ fn collect_class_headers<'a>(
                 };
 
                 let params = resolve_params(&method.params, scope)?;
-                let descriptor = method_descriptor(classes, &params, return_type);
+                let descriptor = method_descriptor(classes, None, &params, return_type);
 
                 let id = MethodId(method_headers.len());
                 method_headers.push(MethodHeader {
@@ -1805,6 +1936,7 @@ fn collect_class_headers<'a>(
                     is_final: method.modifiers.is_final(),
                     is_synchronized: method.modifiers.is_synchronized(),
                     is_abstract: matches!(method.body, MethodBody::Abstract),
+                    outer: None,
                     params,
                     return_type,
                     descriptor,
@@ -1829,6 +1961,7 @@ fn collect_class_headers<'a>(
         constructor_headers.push(constructor_header(
             classes,
             class.visibility,
+            outer,
             Vec::new(),
             Vec::new(),
         ));
@@ -2378,7 +2511,7 @@ fn resolve_constant_values(
                     Some((result_ty, folded))
                 }
                 ExprKind::ClassLiteral(_)
-                | ExprKind::This
+                | ExprKind::This(_)
                 | ExprKind::Super(_)
                 | ExprKind::NewObject(_)
                 | ExprKind::Index { .. }
@@ -3227,6 +3360,7 @@ mod tests {
                 is_final: false,
                 is_synchronized: false,
                 is_abstract: false,
+                outer: None,
                 params: Vec::new(),
                 return_type: Type::Void,
                 descriptor: "()V".into(),
@@ -3269,7 +3403,7 @@ mod tests {
             array_inits: &crate::ast::ArrayInitArena::default(),
         };
 
-        let mut shared_facts = super::ExprFacts::new(shared_exprs.len(), 0, 2);
+        let mut shared_facts = super::ExprFacts::new(shared_exprs.len(), 0, 2, 1);
         let _ = super::analyzer::analyze_method(
             &method_one,
             &headers[0],
@@ -3315,7 +3449,7 @@ mod tests {
     fn revisit_fixture() -> (crate::ast::ExprId, super::ExprFacts) {
         let mut exprs = crate::ast::ExprArena::default();
         let expr = exprs.alloc(ExprKind::IntLit(0), 1);
-        (expr, super::ExprFacts::new(exprs.len(), 0, 0))
+        (expr, super::ExprFacts::new(exprs.len(), 0, 0, 1))
     }
 
     #[test]
@@ -3323,7 +3457,7 @@ mod tests {
         let mut exprs = crate::ast::ExprArena::default();
         let call_expr = exprs.alloc(ExprKind::IntLit(0), 1);
         let leaf_expr = exprs.alloc(ExprKind::IntLit(1), 1);
-        let mut facts = super::ExprFacts::new(exprs.len(), 0, 0);
+        let mut facts = super::ExprFacts::new(exprs.len(), 0, 0, 1);
         let int_call = || call_with(PrimitiveType::Int);
 
         for _ in 0..2 {

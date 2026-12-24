@@ -120,6 +120,14 @@ Evidence: executed differential reproducers; `check_early_assignment` in `crates
 
 Mitigation: the initializer overwrites the field, so the assignment could affect only code that reads the field before its initializer runs. `njavac` deliberately follows the reference compiler. Remove when the reference compiler accepts the form and `njavac` does too.
 
+## Private field of an enclosing superclass in constructor call arguments accepted as in `javac`
+
+Affected scope and observable limit: `class A { private int x; class In extends A { In(int i) {} In() { this(x); } } }` is accepted and reads `x` of the enclosing instance. JLS 25 §6.5.6.1 forbids a simple name of a field of `A` in the early construction context of any subclass of `A`, although `In` does not inherit this one. The reference compiler accepts it too (Impact 2, Frequency 1).
+
+Evidence: executed reproducer with both compilers. The frequency is an estimate over supported compilations.
+
+Mitigation: the instance exists, and `A.this.x` in its place is valid. Remove when both compilers follow the literal rule, or when JLS adopts the behavior.
+
 ## `NullPointerException` text for a `String` `switch` on `null`
 
 Affected scope and observable limit: when the selector is `null`, the JVM's message names the value on which `hashCode()` was called. For a `switch` with at least one group, the reference compiler copies the selector into a temporary local and calls `hashCode()` on the copy, while `njavac` calls it on the selector value, so the messages name different sources (`"<local5>" is null` against `"<local4>" is null`, or against `"<local4>[0]" is null` for an array element). The exception class is the same, and so is the failing call when the `switch` has a `case`. For a `switch` with only a `default` group, `njavac` calls `Objects.requireNonNull` instead: the message is missing and the trace has one more JDK frame, which displaces the outermost frame in a trace that reaches the JVM limit of 1,024.
@@ -390,6 +398,22 @@ Affected scope and observable limit: an assertion counts as one with code unless
 Evidence: static trace of `live_assertion` in `crates/njavac-compiler/src/sema/analyzer.rs`, which follows only `if` statements. The frequency is an estimate over supported programs.
 
 Mitigation: accepted programs behave the same otherwise. Remove when the analysis and the code generation share one rule for code that is omitted.
+
+## Synthetic field of an inner class without code that reads it
+
+Affected scope and observable limit: an inner class has a field `this$n` if a method or an initializer uses the enclosing instance. The message of `assert true : x;` and a clause of a `try` statement whose block has no code count too. The reference compiler omits the field there, so reflection differs (Impact 2, Frequency 1).
+
+Evidence: compared the fields of 36 programs with pinned GraalVM CE `25.0.2`. The frequency is an estimate over supported programs.
+
+Mitigation: the programs behave the same otherwise. Remove when the analysis and the code generation share one rule for code that is omitted.
+
+## Parameters of bridge methods not marked as synthetic
+
+Affected scope and observable limit: the reference compiler writes `MethodParameters` for a bridge method, with the flag `synthetic` and the `final` of the method that it calls. `njavac` marks only the method, so `Parameter.isSynthetic()` and `getModifiers()` differ for the parameters of bridge methods (Impact 2, Frequency 1).
+
+Evidence: executed reproducer with pinned GraalVM CE `25.0.2`. The frequency is an estimate over supported programs, which must inspect the parameters of a bridge method by reflection.
+
+Mitigation: the harness ignores the parameters of bridge methods. Remove when they have the attribute.
 
 ## Assertion status in a public field of an interface
 

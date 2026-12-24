@@ -14,14 +14,14 @@
 // line -1.
 //
 // The candidate must have the classes of the reference, with the same access flags,
-// supertypes, fields, methods with their exceptions, member classes, and nest; a static
-// initializer is exempt because reflection cannot observe it. If the reference keeps
-// the assertion status of an interface in a class of its own, the candidate must keep
-// it in a field of the interface instead. Candidate classes undergo structural and
-// bytecode verification via java.lang.classfile before loading. An observation is int
-// status, stdout evidence, stderr evidence, and framed UTF-8 detail. Stream evidence is
-// framed bounded prefix, int64 total length, framed SHA-256 digest of the complete
-// stream, and int truncation flag.
+// supertypes, fields, methods with their exceptions and the flags of their parameters,
+// member classes, and nest; a static initializer is exempt because reflection cannot
+// observe it. If the reference keeps the assertion status of an interface in a class of
+// its own, the candidate must keep it in a field of the interface instead. Candidate
+// classes undergo structural and bytecode verification via java.lang.classfile before
+// loading. An observation is int status, stdout evidence, stderr evidence, and framed
+// UTF-8 detail. Stream evidence is framed bounded prefix, int64 total length, framed
+// SHA-256 digest of the complete stream, and int truncation flag.
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
@@ -505,8 +505,9 @@ public final class Observe {
 
     /**
      * Access flags of the class, with its supertypes, and of every member except
-     * {@code <clinit>}. The key of a method has the exceptions that it declares. The classes
-     * of the nest have no flags of their own there.
+     * {@code <clinit>}. The key of a method has the exceptions that it declares, and
+     * the flags of its parameters if the class file has them and it is no bridge method.
+     * The classes of the nest have no flags of their own there.
      */
     private static TreeMap<String, Integer> declarationFlags(byte[] classBytes) {
         ClassModel model = ClassFile.of().parse(classBytes);
@@ -524,7 +525,8 @@ public final class Observe {
             String name = method.methodName().stringValue();
             if (!"<clinit>".equals(name)) {
                 flags.put(
-                        "method " + name + method.methodType().stringValue() + exceptions(method),
+                        "method " + name + method.methodType().stringValue()
+                                + parameterFlags(method) + exceptions(method),
                         method.flags().flagsMask());
             }
         }
@@ -550,6 +552,17 @@ public final class Observe {
 
     private static String declarationKey(FieldModel field) {
         return "field " + field.fieldName().stringValue() + " " + field.fieldType().stringValue();
+    }
+
+    private static String parameterFlags(MethodModel method) {
+        if ((method.flags().flagsMask() & ACC_BRIDGE) != 0) {
+            return "";
+        }
+        return method.findAttribute(Attributes.methodParameters())
+                .map(attribute -> attribute.parameters().stream()
+                        .map(parameter -> describeFlags(parameter.flagsMask()))
+                        .collect(Collectors.joining(", ", " with parameters ", "")))
+                .orElse("");
     }
 
     private static String exceptions(MethodModel method) {

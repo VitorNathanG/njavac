@@ -23,7 +23,8 @@ use crate::desugar::{Body, BodyKind, End, Initializer, LoweredClass, LoweredMeth
 use crate::diagnostic::CompileResult;
 use crate::fxhash::FxHashMap;
 use crate::sema::{
-    Analysis, Bridge, CallReceiver, FieldInfo, MethodInfo, ResolvedCall, ResolvedInvocation,
+    Analysis, Bridge, CallReceiver, EnclosingInstance, FieldInfo, MethodInfo, ResolvedCall,
+    ResolvedInvocation, all_parameter_types,
 };
 use crate::span::Span;
 
@@ -92,12 +93,7 @@ fn stack_value(ty: Type) -> StackValue {
 }
 
 fn parameter_values(invocation: &ResolvedInvocation) -> Vec<StackValue> {
-    invocation
-        .parameter_types()
-        .iter()
-        .copied()
-        .map(stack_value)
-        .collect()
+    invocation.all_parameter_types().map(stack_value).collect()
 }
 
 fn stack_value_or_void(ty: Type) -> Option<StackValue> {
@@ -116,6 +112,10 @@ pub(super) fn gen_method(
             return Ok(None);
         };
         emitted.attributes.push(Attribute::Code(code));
+    }
+    if !method.parameter_flags.is_empty() {
+        let parameters = Attribute::MethodParameters(method.parameter_flags.clone());
+        emitted.attributes.push(parameters);
     }
     if !method.exceptions.is_empty() {
         let exceptions = Attribute::Exceptions(method.exceptions.to_vec());
@@ -147,15 +147,20 @@ fn gen_body(
             break;
         }
         match step {
+            Step::OuterInstance { line } => {
+                g.mark_line(*line);
+                g.gen_outer_instance().map_err(into_diagnostic)?;
+            }
             Step::ConstructorCall {
                 call,
+                qualifier,
                 args,
                 line,
                 paren_line,
                 span,
             } => {
                 g.mark_line(*line);
-                g.gen_constructor_call(call, args, *paren_line)
+                g.gen_constructor_call(call, *qualifier, args, *paren_line)
                     .map_err(|err| err.into_diagnostic(*span))?;
             }
             Step::InstanceInitializers => g.gen_instance_initializers()?,
@@ -271,6 +276,9 @@ struct Gen<'a, 'm> {
     array_inits: &'m ArrayInitArena,
     emitter: Emitter<'m>,
     control_stack: Vec<ControlScope<'m>>,
+    /// The slot of the parameter with the enclosing instance, where the code uses it: in a
+    /// constructor of an inner class outside its initializers.
+    outer_slot: Option<u16>,
     /// The slot of each local of `info` whose declaration was reached.
     slots: Vec<Option<u16>>,
 }
@@ -287,9 +295,11 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
             source.analysis.classes(),
             source.this_class(),
             this,
-            body.parameters,
+            all_parameter_types(body.outer, body.parameters),
         );
-        let mut slots: Vec<Option<u16>> = parameter_slots.into_iter().map(Some).collect();
+        let mut parameter_slots = parameter_slots.into_iter();
+        let outer_slot = body.outer.and_then(|_| parameter_slots.next());
+        let mut slots: Vec<Option<u16>> = parameter_slots.map(Some).collect();
         slots.resize(slots.len().max(info.locals.len()), None);
         Self {
             lowering,
@@ -304,6 +314,7 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
             array_inits: &source.program.array_inits,
             emitter,
             control_stack: Vec::new(),
+            outer_slot,
             slots,
         }
     }
@@ -326,14 +337,40 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
         Ok(code)
     }
 
+    /// Check that the enclosing instance is not null, and store it in the field for it, if
+    /// the class has one.
+    fn gen_outer_instance(&mut self) -> Result<(), CodegenError> {
+        let ClassType::Source(class) = self.this_class else {
+            unreachable!("the emitted class is one of the source")
+        };
+        let outer = self.analysis.classes().instance_outer(class);
+        let outer = outer.expect("the class is an inner class");
+        self.emit_instance(outer)?;
+        self.emit_null_check()?;
+        if let Some(field) = self.outer_field(class, outer) {
+            self.emit_this()?;
+            self.emit_instance(outer)?;
+            self.emit_put(field)?;
+        }
+        Ok(())
+    }
+
     /// Call the constructor that initializes `this`.
     fn gen_constructor_call(
         &mut self,
         call: &ResolvedCall,
+        qualifier: Option<ExprId>,
         args: &[ExprId],
         paren_line: Option<u32>,
     ) -> Result<(), CodegenError> {
         self.emit_this()?;
+        match call.enclosing() {
+            Some(EnclosingInstance::Current(class)) => self.emit_instance(class)?,
+            Some(EnclosingInstance::Qualifier) => {
+                self.gen_enclosing_qualifier(qualifier.expect("the call has a qualifier"))?
+            }
+            None => {}
+        }
         self.gen_arguments(call, args)?;
         if let Some(line) = paren_line {
             self.mark_line(line);
@@ -378,6 +415,7 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
         let constructor_info = std::mem::replace(&mut self.info, info);
         let slots = vec![None; info.locals.len()];
         let constructor_slots = std::mem::replace(&mut self.slots, slots);
+        let outer_slot = self.outer_slot.take();
         for initializer in self.instance_initializers {
             if !self.emitter.is_reachable() {
                 break;
@@ -386,6 +424,7 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
         }
         self.info = constructor_info;
         self.slots = constructor_slots;
+        self.outer_slot = outer_slot;
         Ok(())
     }
 }

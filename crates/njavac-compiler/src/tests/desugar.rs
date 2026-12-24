@@ -1,5 +1,6 @@
 use crate::ast::StmtKind;
 use crate::desugar::{BodyKind, End, Initializer, LoweredMethod, Step, desugar};
+use crate::sema::EnclosingInstance;
 use crate::span::Span;
 use crate::test_library::standard;
 
@@ -32,14 +33,20 @@ impl Printer<'_> {
     fn step(&self, step: &Step<'_>) -> String {
         match step {
             Step::AssertionStatus { line, .. } => format!("assertion status @{line}"),
+            Step::OuterInstance { line } => format!("outer instance @{line}"),
             Step::ConstructorCall {
                 call,
+                qualifier,
                 args,
                 line,
                 paren_line,
                 span,
             } => {
                 assert_eq!(call.invocation().parameter_types().len(), args.len());
+                assert_eq!(
+                    call.enclosing() == Some(EnclosingInstance::Qualifier),
+                    qualifier.is_some()
+                );
                 let text = self.text(*span);
                 format!("call {text} @{line} ({paren_line:?})")
             }
@@ -62,10 +69,14 @@ impl Printer<'_> {
             name,
             descriptor,
             exceptions,
+            parameter_flags,
             body,
         } = method;
         assert!(exceptions.is_empty());
-        let head = format!("{access:#x} {name}{descriptor}");
+        let mut head = format!("{access:#x} {name}{descriptor}");
+        if !parameter_flags.is_empty() {
+            head.push_str(&format!(" {parameter_flags:x?}"));
+        }
         let Some(body) = body else {
             return head;
         };
@@ -84,11 +95,16 @@ impl Printer<'_> {
 
 /// Check the instance initializers and the methods of the first class of `source`.
 fn assert_lowered(source: &str, initializers: &[&str], methods: &[&str]) {
+    assert_class_lowered(source, 0, initializers, methods);
+}
+
+/// Check the instance initializers and the methods of the class at `position` of `source`.
+fn assert_class_lowered(source: &str, position: usize, initializers: &[&str], methods: &[&str]) {
     let tokens = crate::lexer::lex(source).unwrap();
     let program = crate::parser::parse(vec![tokens]).unwrap();
     let analysis = crate::sema::analyze(&program, &["C.java"], standard()).unwrap();
     let classes = desugar(&program, &analysis);
-    let class = &classes[0];
+    let class = &classes[position];
     let printer = Printer { source };
     let found = class.instance_initializers.iter();
     let found: Vec<_> = found.map(|it| printer.initializer(it)).collect();
@@ -192,6 +208,37 @@ class D { Object f() { return null; } Object g() { return null; } }",
             "0x404 g()Ljava/lang/String;",
             "0x1041 f()Ljava/lang/Object; at `C`:1: forward ()Ljava/lang/String; @1; unreachable",
             "0x1044 g()Ljava/lang/Object; at `C`:1: forward ()Ljava/lang/String; @1; unreachable",
+        ],
+    );
+}
+
+#[test]
+fn constructors_of_an_inner_class_take_and_keep_the_enclosing_instance() {
+    let source = "class C {
+ class In {
+  In(final int a, long b) { }
+  In() { this(1, 2); }
+ }
+ private class Sub extends In {
+  Sub(C c)
+  { c.super(); }
+ }
+}";
+    assert_class_lowered(
+        source,
+        1,
+        &[],
+        &[
+            "0x0 <init>(LC;IJ)V [8010, 10, 0] at `In`:3: outer instance @3, call `In`:3 @3 (None), initializers, 0 statements; return Some(3)",
+            "0x0 <init>(LC;)V [8010] at `In`:4: call `this(1, 2);`:4 @4 (Some(4)), 0 statements; return Some(4)",
+        ],
+    );
+    assert_class_lowered(
+        source,
+        2,
+        &[],
+        &[
+            "0x0 <init>(LC;LC;)V [1010, 0] at `Sub`:7: outer instance @8, call `c.super();`:8 @8 (Some(8)), initializers, 0 statements; return Some(8)",
         ],
     );
 }

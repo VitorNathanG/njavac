@@ -33,12 +33,12 @@ Execute one cohesive milestone per cycle in strict JLS/JVMS dependency order. Ev
 
 ### Nested, Inner, Local, and Anonymous Classes with Nestmates
 
-- Non-static inner classes (`this$0` initialized before `super(...)`), multi-level `Outer.this`, synthetic helper accessors in `Outer` for `Outer.super.f`/`Outer.super.m()` (JVMS forbids `invokespecial` from a nestmate to a non-direct superclass) and for cross-package `protected` superclass member access from inner/local/anonymous classes (JVMS 5.4.4, since Nestmates grant only `private` access), qualified `expr.new Inner(args)` and `expr.super(args)` (eagerly evaluating and null-checking `expr` via `Objects.requireNonNull` before `args`).
+- Inner classes: synthetic helper accessors in `Outer` for `Outer.super.f`/`Outer.super.m()` (JVMS forbids `invokespecial` from a nestmate to a non-direct superclass) and for cross-package `protected` superclass member access from inner/local/anonymous classes (JVMS 5.4.4, since Nestmates grant only `private` access), and inner classes of class files.
 - Local and anonymous classes: reuse JLS 4.12.4 effectively-final variable analysis (inlining constant locals instead of capturing, generating `val$x` synthetic `final` fields initialized via `putfield` before `super(...)` so superclass-constructor virtual calls observe initialized captures), apply JLS 8.3.3's innermost-enclosing-class scope rule (allowing forward reads of `C`'s fields from anonymous/local classes inside `C`'s initializers, unlike lambdas), anonymous synthetic constructors propagating the union of superclass-constructor and instance-initializer checked exceptions, and deterministic binary names (`Outer$Inner`, `Outer$1Local`, `Outer$1`).
-- JEP 395 static members (fields, methods, initializers, interfaces) permitted inside non-static inner, local, and anonymous classes, plus local interfaces declared inside method blocks (JLS 14.3, implicitly `static`).
+- JEP 395 static members (fields, methods, initializers, interfaces) permitted inside local and anonymous classes, plus local interfaces declared inside method blocks (JLS 14.3, implicitly `static`).
 - Binary metadata: `InnerClasses` entries, `NestMembers`, and `EnclosingMethod` for local and anonymous classes.
 - Harness: the comparison of class sets must not require the numbers in the names of anonymous classes to match, also where the helper class for the assertions of an interface takes one.
-- Exit criteria: corpus verifies for inner, local, and anonymous classes reflection parity (`getDeclaringClass`, `getEnclosingMethod`, `getNestHost`, `getNestMembers`) and private nestmate field/method/constructor access, and `Outer.super.m()`, `null.new Inner()` NPE before arg evaluation, and captured effectively-final locals.
+- Exit criteria: corpus verifies for inner, local, and anonymous classes reflection parity (`getDeclaringClass`, `getEnclosingMethod`, `getNestHost`, `getNestMembers`) and private nestmate field/method/constructor access, and `Outer.super.m()`, and captured effectively-final locals.
 
 ### Boxing, Unboxing, and Varargs
 

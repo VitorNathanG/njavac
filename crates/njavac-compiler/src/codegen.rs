@@ -21,14 +21,14 @@ mod stack;
 use std::fmt;
 use std::rc::Rc;
 
-use crate::ast::Program;
+use crate::ast::{ClassType, Program, Type};
 use crate::classfile::{
     Attribute, ClassFile, ClassfileError, ConstantPool, ConstantValueEntry, Field, InnerClass,
     NestedClasses,
 };
 use crate::desugar::LoweredClass;
 use crate::diagnostic::{CompileResult, Diagnostic, UnitDiagnostic};
-use crate::library::InnerClassRecord;
+use crate::library::{ACC_FINAL, ACC_SYNTHETIC, InnerClassRecord};
 use crate::sema::{ASSERTIONS_DISABLED, Analysis, CompileConstant, PrimitiveConstant};
 use crate::span::Span;
 
@@ -200,6 +200,15 @@ fn plan_class(
     if let Some(access_flags) = lowered.assertion_field {
         let name = ASSERTIONS_DISABLED.to_owned();
         fields.push(Field::new(access_flags, name, "Z".to_owned()));
+    }
+
+    if let Some(name) = &info.outer_field {
+        let outer = analysis.classes().instance_outer(info.id);
+        let outer = outer.expect("the class is an inner class");
+        let mut descriptor = String::new();
+        Type::Class(ClassType::Source(outer)).write_descriptor(analysis.classes(), &mut descriptor);
+        let access_flags = ACC_FINAL | ACC_SYNTHETIC;
+        fields.push(Field::new(access_flags, name.clone(), descriptor));
     }
 
     let mut methods = Vec::with_capacity(lowered.methods.len());
@@ -1477,6 +1486,7 @@ mod tests {
                 unit: 0,
                 span: Span::new(0, 90),
                 outer: None,
+                is_static: false,
                 visibility: crate::ast::Visibility::Public,
                 kind: crate::ast::ClassKind::Open,
                 name: "OutOfOrder".into(),

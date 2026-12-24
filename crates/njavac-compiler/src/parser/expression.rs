@@ -259,7 +259,7 @@ impl Parser {
     #[inline(never)]
     fn named_primary(&mut self, name: Name, line: u32) -> CompileResult<ExprId> {
         if name.text == "this" {
-            return Ok(self.expr(ExprKind::This, line));
+            return Ok(self.expr(ExprKind::This(None), line));
         }
         if name.text == "super" && matches!(self.peek(), TokenKind::Dot) {
             return Ok(self.expr(ExprKind::Super(None), line));
@@ -302,13 +302,18 @@ impl Parser {
                     self.expect(&TokenKind::RBracket)?;
                     expr = self.expr(ExprKind::Index { array: expr, index }, line);
                 }
+                TokenKind::Dot if self.is_super_at(1, &TokenKind::LParen) => return Ok(expr),
                 TokenKind::Dot => {
                     self.bump();
-                    if self.is_qualified_super() {
-                        expr = self.qualified_super(expr, line)?;
+                    if matches!(self.peek(), TokenKind::New) {
+                        expr = self.qualified_creation(expr)?;
                         continue;
                     }
-                    self.refuse_qualified_keyword()?;
+                    if matches!(self.peek(), TokenKind::Ident(name) if name == "this" || name == "super")
+                    {
+                        expr = self.qualified_keyword(expr, line)?;
+                        continue;
+                    }
                     let name = self.expect_name()?;
                     let target = self.expr(
                         ExprKind::Select {
@@ -362,29 +367,98 @@ impl Parser {
         Ok(self.expr(ExprKind::ClassLiteral(Box::new(ty)), line))
     }
 
-    /// Whether a `super` follows that neither calls a constructor nor is part of a method
-    /// reference.
-    fn is_qualified_super(&self) -> bool {
-        matches!(self.peek(), TokenKind::Ident(name) if name == "super")
-            && !matches!(self.peek_kind(1), TokenKind::LParen | TokenKind::ColonColon)
+    /// Whether `super` and then `next` follow after `skipped` tokens.
+    fn is_super_at(&self, skipped: usize, next: &TokenKind) -> bool {
+        matches!(self.peek_kind(skipped), TokenKind::Ident(name) if name == "super")
+            && self.peek_kind(skipped + 1) == next
     }
 
-    /// Parse the `super` of `I.super.m()`, where `qualifier` is the name `I`.
-    fn qualified_super(&mut self, qualifier: ExprId, line: u32) -> CompileResult<ExprId> {
+    /// Whether `expr` is a name or primary, to which a `.` after it belongs.
+    pub(super) fn is_primary(&self, expr: ExprId) -> bool {
+        matches!(
+            self.exprs[expr],
+            ExprKind::Name(_)
+                | ExprKind::Select { .. }
+                | ExprKind::Index { .. }
+                | ExprKind::Call { .. }
+                | ExprKind::NewObject(_)
+                | ExprKind::This(_)
+                | ExprKind::Paren(_)
+                | ExprKind::StringLit(_)
+                | ExprKind::ClassLiteral(_)
+        )
+    }
+
+    /// Parse `this` of `C.this`, or `super` of `I.super.m()`, where `qualifier` is the name.
+    #[inline(never)]
+    fn qualified_keyword(&mut self, qualifier: ExprId, line: u32) -> CompileResult<ExprId> {
+        if self.is_super_at(0, &TokenKind::ColonColon) {
+            return Err(Diagnostic::unsupported_syntax(
+                self.span(),
+                "qualified `super` is unsupported",
+            ));
+        }
         let Some(name) = self.dotted_name(qualifier) else {
             return Err(Diagnostic::parse(
                 self.span(),
-                "only the name of a type can precede `.super`",
+                "only the name of a type can precede `.this` or `.super`",
             ));
         };
+        let name = Some(Box::new(name));
+        let is_this = self.is_at_word("this");
         self.bump();
+        if is_this {
+            return Ok(self.expr(ExprKind::This(name), line));
+        }
         if !matches!(self.peek(), TokenKind::Dot) {
             return Err(Diagnostic::parse(
                 self.span(),
                 format!("expected Dot, found {:?}", self.peek()),
             ));
         }
-        Ok(self.expr(ExprKind::Super(Some(Box::new(name))), line))
+        Ok(self.expr(ExprKind::Super(name), line))
+    }
+
+    /// Parse `new In(args)` of `qualifier.new In(args)`.
+    #[inline(never)]
+    fn qualified_creation(&mut self, qualifier: ExprId) -> CompileResult<ExprId> {
+        if matches!(self.exprs[qualifier], ExprKind::Super(_)) {
+            return Err(Diagnostic::parse(
+                self.span(),
+                "`super` cannot precede `.new`",
+            ));
+        }
+        let line = self.line();
+        self.bump();
+        let name = self.expect_name()?;
+        check_type_name(&name)?;
+        let class = QualifiedName {
+            qualifier: Vec::new(),
+            name,
+        };
+        self.new_object(Some(qualifier), class, line)
+    }
+
+    /// Parse the arguments of an object creation expression.
+    fn new_object(
+        &mut self,
+        qualifier: Option<ExprId>,
+        class: QualifiedName,
+        line: u32,
+    ) -> CompileResult<ExprId> {
+        let args = self.arguments()?;
+        if matches!(self.peek(), TokenKind::LBrace) {
+            return Err(Diagnostic::unsupported_syntax(
+                self.span(),
+                "anonymous class body is unsupported",
+            ));
+        }
+        let new_object = Box::new(NewObjectExpr {
+            qualifier,
+            class,
+            args,
+        });
+        Ok(self.expr(ExprKind::NewObject(new_object), line))
     }
 
     /// `expr` as a name of one or more identifiers, or `None` if it is something else.
@@ -407,18 +481,6 @@ impl Parser {
             qualifier: names,
             name,
         })
-    }
-
-    /// Refuse the Java forms `C.this`, `C.super(...)`, `C.super::m`, and
-    /// `outer.new Inner()`.
-    fn refuse_qualified_keyword(&self) -> CompileResult<()> {
-        let message = match self.peek() {
-            TokenKind::New => "qualified object creation is unsupported",
-            TokenKind::Ident(name) if name == "this" => "qualified `this` is unsupported",
-            TokenKind::Ident(name) if name == "super" => "qualified `super` is unsupported",
-            _ => return Ok(()),
-        };
-        Err(Diagnostic::unsupported_syntax(self.span(), message))
     }
 
     /// Wrap `target` in a call if an argument list follows.
@@ -456,15 +518,7 @@ impl Parser {
         let base_span = start.join(self.previous_span());
         let base = match base {
             TypeBase::Named(class) if matches!(self.peek(), TokenKind::LParen) => {
-                let args = self.arguments()?;
-                if matches!(self.peek(), TokenKind::LBrace) {
-                    return Err(Diagnostic::unsupported_syntax(
-                        self.span(),
-                        "anonymous class body is unsupported",
-                    ));
-                }
-                let new_object = Box::new(NewObjectExpr { class, args });
-                return Ok(self.expr(ExprKind::NewObject(new_object), line));
+                return self.new_object(None, class, line);
             }
             base => base,
         };

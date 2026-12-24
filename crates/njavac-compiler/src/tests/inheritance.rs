@@ -248,8 +248,8 @@ fn a_class_header_is_checked() {
                 &["class X extends ¦p.Mine {}"],
             ),
             (
-                SemanticError,
-                "`In` is an inner class, which needs an enclosing instance",
+                UnsupportedSemantic,
+                "extending the inner class `In` is unsupported",
                 &["class X extends ¦p.Outer.In {}"],
             ),
             // Only the body of a subclass has access to it.

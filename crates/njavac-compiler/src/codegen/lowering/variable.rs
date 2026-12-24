@@ -1,4 +1,4 @@
-use crate::ast::{ClassType, ExprId, ExprKind, Type};
+use crate::ast::{ClassId, ClassType, ExprId, ExprKind, Type};
 use crate::sema::{CompileConstant, FieldAccess, FieldId, LibraryFieldId, LocalId, ResolvedVar};
 
 use super::super::CodegenError;
@@ -28,15 +28,24 @@ pub(super) struct FieldReference<'m> {
     pub(super) constant: Option<&'m CompileConstant>,
 }
 
+/// Where the object of a field comes from.
+#[derive(Clone, Copy)]
+pub(super) enum FieldObject {
+    /// It is the current object, or the field is static.
+    This,
+    /// It is the current instance of this class, which encloses the code.
+    Enclosing(ClassId),
+    /// It is the value of the qualifier, which is evaluated even if the field is static.
+    Qualifier(ExprId),
+}
+
 /// The local variable, field, or array element that an expression denotes.
 #[derive(Clone, Copy)]
 pub(super) enum VariableTarget {
     Local(LocalId),
     Field {
         field: SelectedField,
-        /// The evaluated qualifier. Without one, an instance field is a field of
-        /// `this`.
-        qualifier: Option<ExprId>,
+        object: FieldObject,
     },
     ArrayElement {
         array: ExprId,
@@ -68,7 +77,7 @@ impl Gen<'_, '_> {
     ) -> Result<(), CodegenError> {
         match target {
             VariableTarget::Local(_) => Ok(()),
-            VariableTarget::Field { field, qualifier } => self.gen_field_object(field, qualifier),
+            VariableTarget::Field { field, object } => self.gen_field_object(field, object),
             VariableTarget::ArrayElement { array, index } => {
                 self.gen_value(array)?;
                 self.gen_value(index)
@@ -81,13 +90,14 @@ impl Gen<'_, '_> {
     fn gen_field_object(
         &mut self,
         field: SelectedField,
-        qualifier: Option<ExprId>,
+        object: FieldObject,
     ) -> Result<(), CodegenError> {
-        match (self.field_reference(field).is_static, qualifier) {
-            (true, None) => Ok(()),
-            (true, Some(qualifier)) => self.gen_discarded_object(qualifier),
-            (false, None) => self.emit_this(),
-            (false, Some(qualifier)) => self.gen_value(qualifier),
+        match (self.field_reference(field).is_static, object) {
+            (true, FieldObject::Qualifier(qualifier)) => self.gen_discarded_object(qualifier),
+            (true, _) => Ok(()),
+            (false, FieldObject::This) => self.emit_this(),
+            (false, FieldObject::Enclosing(class)) => self.emit_instance(class),
+            (false, FieldObject::Qualifier(qualifier)) => self.gen_value(qualifier),
         }
     }
 
@@ -110,18 +120,18 @@ impl Gen<'_, '_> {
         let target = self.resolve_variable_target(expr);
         match target {
             VariableTarget::Local(id) => self.emit_load_local(id),
-            VariableTarget::Field { field, qualifier } => {
+            VariableTarget::Field { field, object } => {
                 let reference = self.field_reference(field);
                 let Some(constant) = reference.constant else {
                     self.gen_target_operands(target)?;
                     return self.emit_get_field(field);
                 };
-                match qualifier {
-                    None => {}
-                    Some(qualifier) if reference.is_static => {
+                match object {
+                    FieldObject::This | FieldObject::Enclosing(_) => {}
+                    FieldObject::Qualifier(qualifier) if reference.is_static => {
                         self.gen_discarded_object(qualifier)?
                     }
-                    Some(qualifier) => self.gen_null_check(qualifier)?,
+                    FieldObject::Qualifier(qualifier) => self.gen_null_check(qualifier)?,
                 }
                 self.load_compile_const(constant)
             }
@@ -155,9 +165,12 @@ impl Gen<'_, '_> {
         };
         VariableTarget::Field {
             field,
-            qualifier: match access {
-                FieldAccess::Direct | FieldAccess::Super => None,
-                FieldAccess::Expression => qualifier,
+            object: match access {
+                FieldAccess::Direct | FieldAccess::Super => FieldObject::This,
+                FieldAccess::Enclosing(class) => FieldObject::Enclosing(class),
+                FieldAccess::Expression => {
+                    FieldObject::Qualifier(qualifier.expect("a member selection has a qualifier"))
+                }
             },
         }
     }
