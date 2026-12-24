@@ -135,7 +135,9 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
             ResolvedVar::Outer(id) => {
                 return self.expr_facts.captures.variable(id).rethrown.clone();
             }
-            ResolvedVar::Field { .. } | ResolvedVar::LibraryField { .. } => return None,
+            ResolvedVar::Field { .. }
+            | ResolvedVar::LibraryField { .. }
+            | ResolvedVar::Accessed(_) => return None,
         };
         let handler = self.handlers.iter_mut().find(|it| it.parameter == local)?;
         let is_final = self.locals[local.0].finality != Finality::Mutable

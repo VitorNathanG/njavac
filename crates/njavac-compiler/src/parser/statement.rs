@@ -85,6 +85,8 @@ impl Parser {
             TokenKind::Ident(name) if name == "try" => self.try_statement()?,
             TokenKind::Ident(name) if name == "assert" => {
                 self.bump();
+                let member = self.member.expect("the code is in a member");
+                self.classes[member.class].has_assertion = true;
                 let condition = self.expression()?;
                 let message = if matches!(self.peek(), TokenKind::Colon) {
                     self.bump();

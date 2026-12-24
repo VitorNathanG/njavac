@@ -747,6 +747,8 @@ pub struct Class {
     /// Declared fields, constructors, methods, and initializer blocks in exact
     /// textual order, without the member classes.
     pub members: Vec<ClassMember>,
+    /// Whether its code contains an `assert` statement, outside the classes in its body.
+    pub has_assertion: bool,
     /// The expressions of its body.
     pub exprs: ExprRange,
 }

@@ -167,7 +167,7 @@ impl<'a> Members<'a> {
     }
 
     /// The source class that `record` describes, or nothing for one of the library.
-    fn source_class(self, record: &ClassFileRecord) -> Option<ClassId> {
+    pub(super) fn source_class(self, record: &ClassFileRecord) -> Option<ClassId> {
         let is_source = record.origin == Origin::Source;
         is_source.then(|| {
             self.classes

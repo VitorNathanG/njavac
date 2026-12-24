@@ -22,6 +22,7 @@
 //! invocation facts. Lowering consumes those decisions while retaining ownership
 //! of physical JVM forms.
 
+mod accessor;
 mod analyzer;
 mod capture;
 mod constants;
@@ -35,6 +36,9 @@ mod scope;
 mod static_import;
 pub(crate) mod subtyping;
 
+pub(crate) use accessor::{
+    AccessedField, AccessedFieldId, Accessor, AccessorId, AccessorOperation,
+};
 pub(crate) use constants::{
     BooleanFlow, CompileConstant, PrimitiveConstant, compile_constant_to_utf16,
 };
@@ -66,6 +70,7 @@ use crate::library::{
     JAVA_LANG_CLASS, Library, LibraryError, MethodRecord, SERIALIZABLE, Selection, Supertype,
 };
 use crate::span::Span;
+use accessor::{Accessors, NAME_PREFIX};
 use analyzer::{AnalyzedConstructor, OBJECT_METHODS};
 use capture::{AnonymousCreation, Captures, Environment, OuterVariable};
 pub(crate) use capture::{CapturedVariable, VariableId};
@@ -133,6 +138,8 @@ pub(crate) enum ResolvedVar {
         id: LibraryFieldId,
         access: FieldAccess,
     },
+    /// A field that the code uses through accessors.
+    Accessed(AccessedFieldId),
 }
 
 /// Index of a selection of a library field in [`ExprFacts`].
@@ -151,6 +158,8 @@ pub(crate) enum FieldAccess {
     Expression,
     /// Through `super`. Evaluates no qualifier.
     Super,
+    /// Through `C.super`, where this class is `C` and encloses the code.
+    EnclosingSuper(ClassId),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -431,6 +440,7 @@ struct ExprFacts {
     array_inits: Vec<Option<ArrayInitFacts>>,
     library_fields: Vec<LibraryField>,
     library_field_ids: FxHashMap<(ClassType, String), LibraryFieldId>,
+    accessors: Accessors,
     /// For each class, whether code reads the field with its enclosing instance.
     reads_outer_field: Vec<bool>,
     /// The conversion of the initializer of each field.
@@ -461,6 +471,7 @@ impl ExprFacts {
                 .collect(),
             library_fields: Vec::new(),
             library_field_ids: FxHashMap::default(),
+            accessors: Accessors::default(),
             reads_outer_field: vec![false; class_count],
             field_conversions: vec![None; field_count],
             captures: Captures::default(),
@@ -475,6 +486,14 @@ impl ExprFacts {
     fn record_variable(&mut self, expr: ExprId, variable: ResolvedVar) {
         let previous = self.variables[expr.index()].replace(variable);
         assert!(previous.is_none(), "variable {expr:?} resolved twice");
+    }
+
+    /// The variable that `expr` denotes, however the code uses it.
+    fn denoted_variable(&self, expr: ExprId) -> Option<ResolvedVar> {
+        match self.variables[expr.index()] {
+            Some(ResolvedVar::Accessed(id)) => Some(self.accessors.field(id).variable),
+            variable => variable,
+        }
     }
 
     fn record_local(&mut self, declaration: LocalDeclId, local: LocalId) {
@@ -836,7 +855,7 @@ pub(crate) struct ClosedResource {
     pub(crate) call: ResolvedCall,
 }
 
-#[derive(PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct ResolvedInvocation {
     owner: ClassType,
     member: Cow<'static, str>,
@@ -983,6 +1002,8 @@ pub(crate) struct ResolvedCall {
     invocation: ResolvedInvocation,
     /// Present for each constructor of an inner class.
     enclosing: Option<EnclosingInstance>,
+    /// The accessor that performs the call.
+    accessor: Option<AccessorId>,
     argument_conversions: Vec<ValueConversion>,
 }
 
@@ -1002,6 +1023,7 @@ impl ResolvedCall {
             receiver,
             invocation,
             enclosing: None,
+            accessor: None,
             argument_conversions,
         }
     }
@@ -1041,6 +1063,10 @@ impl ResolvedCall {
 
     pub(crate) fn enclosing(&self) -> Option<EnclosingInstance> {
         self.enclosing
+    }
+
+    pub(crate) fn accessor(&self) -> Option<AccessorId> {
+        self.accessor
     }
 
     pub(crate) fn argument_conversions(&self) -> &[ValueConversion] {
@@ -1143,6 +1169,8 @@ pub(crate) struct ClassAnalysis {
     pub(crate) method_headers: Vec<MethodHeader>,
     pub(crate) methods: Vec<MethodInfo>,
     pub(crate) bridges: Vec<Bridge>,
+    /// The accessors that the class hosts, in the order of their names.
+    pub(crate) accessors: Vec<AccessorId>,
     /// The name of the synthetic field with the enclosing instance, if the class file has it.
     pub(crate) outer_field: Option<String>,
     /// The captured variables in the order of the constructor parameters.
@@ -1150,6 +1178,26 @@ pub(crate) struct ClassAnalysis {
     pub(crate) clinit: Option<MethodInfo>,
     /// `Class.desiredAssertionStatus`, if an `assert` statement of the class can have code.
     pub(crate) assertion_status: Option<ResolvedInvocation>,
+}
+
+/// Name the accessors, and return those of each class. No source class has or inherits a method
+/// with the name of one.
+fn name_accessors(
+    classes: &ClassTable<'_>,
+    members: Members<'_>,
+    accessors: &mut Accessors,
+) -> Result<Vec<Vec<AccessorId>>, LibraryError> {
+    let mut taken = FxHashSet::default();
+    if !accessors.is_empty() {
+        for class in members.declared {
+            for ty in classes.supertypes(ClassType::Source(class.id))? {
+                let methods = ty.record.methods.iter().chain(&ty.record.bridges);
+                let names = methods.map(|it| &it.name);
+                taken.extend(names.filter(|it| it.starts_with(NAME_PREFIX)).cloned());
+            }
+        }
+    }
+    Ok(accessors.name_methods(members.declared.len(), &taken))
 }
 
 /// The leftmost name of a purely dotted chain such as `a.b.c`.
@@ -1244,6 +1292,7 @@ pub fn analyze<'l>(
             all: members,
             array_inits: &program.array_inits,
             fields: &fields,
+            bridges: &bridges,
             source_classes: &program.classes,
             scopes: &class_scopes,
             environment: None,
@@ -1277,6 +1326,7 @@ pub fn analyze<'l>(
         let is_read = facts.reads_outer_field[members.id.index()];
         outer_fields.push(outer_field(&classes, members.id, own_fields, is_read)?);
     }
+    let accessors = name_accessors(&classes, members, &mut facts.accessors)?;
     let field_conversions = std::mem::take(&mut facts.field_conversions);
     for (field, conversion) in fields.iter_mut().zip(field_conversions) {
         field.init_conversion = conversion;
@@ -1314,8 +1364,9 @@ pub fn analyze<'l>(
         .zip(bridges)
         .zip(outer_fields)
         .zip(captured)
+        .zip(accessors)
         .map(
-            |((((members, bodies), bridges), outer_field), captured)| ClassAnalysis {
+            |(((((members, bodies), bridges), outer_field), captured), accessors)| ClassAnalysis {
                 id: members.id,
                 fields: members.fields,
                 constructors: members
@@ -1328,6 +1379,7 @@ pub fn analyze<'l>(
                 method_headers: members.method_headers,
                 methods: bodies.methods,
                 bridges,
+                accessors,
                 outer_field,
                 captured,
                 clinit: bodies.clinit,
@@ -1839,6 +1891,8 @@ pub(super) struct ClassContext<'a> {
     pub(super) array_inits: &'a ArrayInitArena,
     /// The fields of every class.
     pub(super) fields: &'a [FieldInfo],
+    /// The bridges of every class.
+    bridges: &'a [Vec<Bridge>],
     /// The declaration and the scope of the body of every class.
     source_classes: &'a [Class],
     scopes: &'a [Scope<'a>],
@@ -2900,6 +2954,14 @@ impl<'l> Analysis<'l> {
         &self.fields[class.fields.clone()]
     }
 
+    pub(crate) fn accessor(&self, id: AccessorId) -> &Accessor {
+        self.expr_facts.accessors.accessor(id)
+    }
+
+    pub(crate) fn accessed_field(&self, id: AccessedFieldId) -> &AccessedField {
+        self.expr_facts.accessors.field(id)
+    }
+
     pub(crate) fn variable(&self, expr: ExprId) -> ResolvedVar {
         self.expr_facts.variables[expr.index()]
             .unwrap_or_else(|| panic!("sema did not resolve the variable {expr:?}"))
@@ -3741,6 +3803,7 @@ mod tests {
                 fields: &[],
             },
             fields: &[],
+            bridges: &[],
             array_inits: &crate::ast::ArrayInitArena::default(),
             source_classes: &[],
             scopes: &[],

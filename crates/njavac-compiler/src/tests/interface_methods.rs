@@ -501,18 +501,13 @@ fn super_names_a_direct_superinterface() {
             ),
             (
                 SemanticError,
-                "`Y` is neither a superinterface nor a class with an enclosing instance",
+                "`Y` is neither a superinterface nor a class around the code",
                 &["class X extends Y { void f() { ¦Y.super.toString(); } } class Y {}"],
             ),
             (
                 SemanticError,
                 "cannot find symbol `i`",
                 &["class X implements I { void f(I i) { ¦i.super.toString(); } } interface I {}"],
-            ),
-            (
-                UnsupportedSemantic,
-                "`super` with the name of a class is unsupported",
-                &["class X { void f() { ¦X.super.toString(); } }"],
             ),
             (
                 UnsupportedSemantic,

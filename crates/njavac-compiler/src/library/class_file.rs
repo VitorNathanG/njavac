@@ -75,6 +75,8 @@ pub(crate) struct FieldRecord {
     pub(crate) name: String,
     pub(crate) descriptor: String,
     pub(crate) ty: TypeUse,
+    /// Present for a constant variable. A class file can also give a field that is not `final`
+    /// an initial value so (JVMS 25 §4.7.2).
     pub(crate) constant: Option<ConstantRecord>,
     pub(crate) preview: bool,
 }
@@ -617,7 +619,7 @@ fn read_field<'a>(reader: &mut Reader<'a>, pool: &Pool<'a>) -> Decoded<FieldReco
         name,
         ty: parse_field(&descriptor, signature.as_deref())?,
         descriptor,
-        constant,
+        constant: constant.filter(|_| flags & ACC_FINAL != 0),
         preview,
     })
 }
@@ -656,6 +658,10 @@ fn read_method<'a>(reader: &mut Reader<'a>, pool: &Pool<'a>) -> Decoded<MethodRe
     let signature = parse_method(&descriptor, signature.as_deref(), is_static)?;
     if name == "<init>" && (is_static || signature.result.is_some()) {
         return malformed("constructor");
+    }
+    // The JVM ignores the other flags of an initializer (JVMS 25 §4.6).
+    if name == "<clinit>" {
+        flags &= ACC_STATIC;
     }
     Ok(MethodRecord {
         flags,

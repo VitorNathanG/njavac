@@ -1,5 +1,5 @@
-package p;
+package l;
 
-public class A {
+public class Base {
     protected static int count = 1;
 }

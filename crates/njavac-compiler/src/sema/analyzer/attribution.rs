@@ -15,6 +15,7 @@ use crate::library::{
 };
 use crate::span::Span;
 
+use super::super::accessor::FieldUse;
 use super::super::constants::{
     BooleanFlow, CompileConstant, ConcatFact, ConstantFact, PrimitiveConstant, eval_boolean_flow,
     eval_constant,
@@ -24,7 +25,7 @@ use super::super::library_member::{
     is_abstract, is_permitted, is_potentially_applicable, is_signature_polymorphic,
     parameter_types, result_type,
 };
-use super::super::member::{Denied, Found, FoundField, FoundMethod};
+use super::super::member::{Denied, Found, FoundMethod};
 use super::super::subtyping::{
     Support, conditional_reference_type, could_box, is_castable, is_interface,
     is_reference_subtype, is_strict_applicable, is_wrapper, reference_comparison,
@@ -71,14 +72,22 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 // JLS 25 §15.29 admits only simple names and `TypeName.Identifier`.
                 Some(
                     ResolvedVar::Field {
-                        access: FieldAccess::Expression | FieldAccess::Super,
+                        access:
+                            FieldAccess::Expression
+                            | FieldAccess::Super
+                            | FieldAccess::EnclosingSuper(_),
                         ..
                     }
                     | ResolvedVar::LibraryField {
-                        access: FieldAccess::Expression | FieldAccess::Super,
+                        access:
+                            FieldAccess::Expression
+                            | FieldAccess::Super
+                            | FieldAccess::EnclosingSuper(_),
                         ..
                     },
                 )
+                // No constant variable needs an accessor.
+                | Some(ResolvedVar::Accessed(_))
                 | None => None,
             },
         );
@@ -148,7 +157,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         target: ExprId,
         span: Span,
         exprs: &ExprArena,
-        is_simple_assign: bool,
+        usage: FieldUse,
     ) -> SemaResult<ActiveTarget> {
         let inner = exprs.unwrap_parens(target);
         match &exprs[inner] {
@@ -158,7 +167,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                         .record_variable(inner, ResolvedVar::Local(local.id));
                     return Ok(ActiveTarget::Local(local));
                 }
-                match self.resolve_outer_name(inner, name, is_simple_assign)? {
+                match self.resolve_outer_name(inner, name, usage)? {
                     OuterTarget::Field(target) => Ok(target),
                     OuterTarget::Variable(..) => {
                         let message = format!(
@@ -170,7 +179,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 }
             }
             ExprKind::Select { qualifier, name } => {
-                self.resolve_select_target(inner, *qualifier, name, span, exprs, is_simple_assign)
+                self.resolve_select_target(inner, *qualifier, name, span, exprs, usage)
             }
             ExprKind::Index { array, index } => {
                 let array_ty = self.validate_expr_value(*array, span, exprs)?;
@@ -188,29 +197,30 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         name: &Name,
         span: Span,
         exprs: &ExprArena,
-        is_simple_assign: bool,
+        usage: FieldUse,
     ) -> SemaResult<ActiveTarget> {
         if let Some((class, part)) = self.resolve_qualifier_class(qualifier, exprs)?
             && part == qualifier
         {
-            return self.resolve_member_field(expr, class, name, FieldAccess::Direct, true);
+            let access = FieldAccess::Direct;
+            return self.resolve_member_field(expr, class, name, access, true, usage);
         }
         if let ExprKind::Super(interface) = &exprs[qualifier] {
-            return self.resolve_super_field(expr, interface.as_deref(), name, span);
+            return self.resolve_super_field(expr, interface.as_deref(), name, span, usage);
         }
         let is_this = is_this(exprs, qualifier);
         let early_construction = self.early_construction;
         // The target of a simple assignment may name `this` before the
         // constructor call returns.
         let is_own = is_this || self.names_own_instance(qualifier, exprs)?;
-        self.early_construction &= !(is_own && is_simple_assign);
+        self.early_construction &= !(is_own && usage == FieldUse::Assign);
         let receiver = self.validate_expr_value(qualifier, span, exprs);
         self.early_construction = early_construction;
         let receiver = receiver?;
         self.require_accessible_type(receiver, name)?;
         if let Type::Class(class) = receiver {
-            let target =
-                self.resolve_member_field(expr, class, name, FieldAccess::Expression, !is_this)?;
+            let access = FieldAccess::Expression;
+            let target = self.resolve_member_field(expr, class, name, access, !is_this, usage)?;
             if is_own
                 && self.early_construction
                 && let Some(NamedVariable::Field(_, field)) = self.class.variable_in_scope(name)?
@@ -268,14 +278,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         name: &Name,
         access: FieldAccess,
         is_qualified: bool,
+        usage: FieldUse,
     ) -> SemaResult<ActiveTarget> {
-        let permission = self.scope.access;
-        // Only a subclass can use a field because of the selecting type.
-        let permission = if access == FieldAccess::Super || !permission.is_in_subclass() {
-            permission
-        } else {
-            self.class.access_through(Type::Class(class))?
-        };
+        let permission = self.field_permission(class, access)?;
         let field = self.class.all.find_field(class, name, permission)?;
         let field = field.ok_or_else(|| unknown_symbol(name))?;
         if access == FieldAccess::Direct && !self.class.all.is_static(field) {
@@ -288,60 +293,45 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             )
             .into());
         }
-        self.require_direct_field(class, field, name, access, permission)?;
-        self.record_field(expr, field, class, access, name, is_qualified)
+        let host = self.field_host(class, field, name, access, permission)?;
+        let target = self.record_field(expr, field, class, access, name, is_qualified)?;
+        if let Some(host) = host {
+            self.use_field_accessors(host, expr, usage)?;
+        }
+        Ok(target)
     }
 
-    /// Refuse the use of `field` as a member of `class` if only an enclosing class permits it.
-    /// The JVM knows no such permission. The value of a constant variable needs none, unless it
-    /// is selected from an object.
-    pub(super) fn require_direct_field(
-        &self,
-        class: ClassType,
-        field: FoundField<'_>,
-        name: &Name,
-        access: FieldAccess,
-        permission: Access<'_>,
-    ) -> SemaResult<()> {
-        let members = self.class.all;
-        if permission.bodies.len() < 2
-            || members.field_flags(field) & ACC_PROTECTED == 0
-            || matches!(access, FieldAccess::Direct | FieldAccess::Enclosing(_))
-                && members.is_constant(field)
-        {
-            return Ok(());
-        }
-        let direct = members.find_fields(class, &name.text, permission.innermost())?;
-        if direct.usable.iter().any(|it| it.is_same(field)) {
-            return Ok(());
-        }
-        let callee = Callee {
-            kind: "field",
-            name,
-        };
-        Err(needs_accessor(callee).into())
-    }
-
-    /// Resolve `name` in `expr`, `super.name`, as a field of the superclass, or refuse it in
-    /// `qualifier.super.name`.
+    /// Resolve `name` in `expr`, which is `super.name` or `qualifier.super.name`, as a field of
+    /// the superclass.
     fn resolve_super_field(
         &mut self,
         expr: ExprId,
         qualifier: Option<&QualifiedName>,
         name: &Name,
         span: Span,
+        usage: FieldUse,
     ) -> SemaResult<ActiveTarget> {
-        if let Some(qualifier) = qualifier {
-            self.resolve_super_interface(qualifier)?;
-            let message = "a field of an interface cannot be selected through `super`";
-            return Err(Diagnostic::semantic(name.span, message).into());
-        }
-        let class = self.require_super(span)?;
-        self.resolve_member_field(expr, class, name, FieldAccess::Super, true)
+        let object = match qualifier.map(|it| self.resolve_super(it)).transpose()? {
+            None => self.class.this_class(),
+            Some(QualifiedSuper::Class(class)) => class,
+            Some(QualifiedSuper::Interface(_)) => {
+                let message = "a field of an interface cannot be selected through `super`";
+                return Err(Diagnostic::semantic(name.span, message).into());
+            }
+        };
+        let (class, access) = if object == self.class.this_class() {
+            (self.require_super(span)?, FieldAccess::Super)
+        } else {
+            let superclass = self.class.classes.superclass(object);
+            (superclass, FieldAccess::EnclosingSuper(object))
+        };
+        self.resolve_member_field(expr, class, name, access, true, usage)
     }
 
-    /// The direct superinterface `I` that `name` denotes in `I.super` (JLS 25 §15.12.1).
-    fn resolve_super_interface(&self, name: &QualifiedName) -> SemaResult<ClassType> {
+    /// What `name` denotes in `name.super`: a class around the code, of which it has an instance,
+    /// or a direct superinterface (JLS 25 §15.11.2, §15.12.1).
+    #[inline(never)]
+    fn resolve_super(&mut self, name: &QualifiedName) -> SemaResult<QualifiedSuper> {
         let span = name.span();
         let class = self.scope.resolve_class(name, span)?;
         let classes = self.class.classes;
@@ -351,16 +341,18 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         };
         let this_class = ClassType::Source(self.class.this_class());
         if !is_interface(classes, Type::Class(class)) {
-            if let ClassType::Source(class) = class
-                && self.reaches_instance(class)
-            {
-                return Err(Diagnostic::unsupported_semantic(
-                    span,
-                    "`super` with the name of a class is unsupported",
-                )
-                .into());
+            let mut enclosing = self.scope.enclosing_classes();
+            let Some(object) = enclosing.find(|&it| ClassType::Source(it) == class) else {
+                return refuse("is neither a superinterface nor a class around the code");
+            };
+            if !self.has_instance(object) {
+                let problem = self.why_unreachable(object);
+                return refuse(&format!("has no instance for `super` {problem}"));
             }
-            return refuse("is neither a superinterface nor a class with an enclosing instance");
+            // Also a static member or a constant makes the class keep the instance, as with
+            // `C.this`.
+            self.use_instance(object);
+            return Ok(QualifiedSuper::Class(object));
         }
         let types = classes.supertypes(this_class)?;
         let direct = &types[0].parents;
@@ -371,7 +363,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if direct.iter().any(|&it| is_supertype(types, interface, it)) {
             return refuse("is also a superinterface of another direct supertype");
         }
-        Ok(class)
+        Ok(QualifiedSuper::Interface(class))
     }
 
     /// Check that a call through `interface.super` can select `chosen` (JLS 25 §15.12.3).
@@ -735,12 +727,21 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 unreachable!("a name or `super` is followed by a selection")
             };
             let target = match (class, &exprs[base]) {
-                (Some((class, _)), _) => {
-                    self.resolve_member_field(step, class, name, FieldAccess::Direct, true)?
-                }
-                (None, ExprKind::Super(interface)) => {
-                    self.resolve_super_field(step, interface.as_deref(), name, span)?
-                }
+                (Some((class, _)), _) => self.resolve_member_field(
+                    step,
+                    class,
+                    name,
+                    FieldAccess::Direct,
+                    true,
+                    FieldUse::Read,
+                )?,
+                (None, ExprKind::Super(interface)) => self.resolve_super_field(
+                    step,
+                    interface.as_deref(),
+                    name,
+                    span,
+                    FieldUse::Read,
+                )?,
                 (None, _) => unreachable!("only `super` is no value"),
             };
             let ty = self.target_type(target);
@@ -757,7 +758,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 (ExprKind::Select { qualifier, name }, Type::Class(class)) => {
                     let is_this = is_this(exprs, *qualifier);
                     let access = FieldAccess::Expression;
-                    let target = self.resolve_member_field(step, class, name, access, !is_this)?;
+                    let usage = FieldUse::Read;
+                    let target =
+                        self.resolve_member_field(step, class, name, access, !is_this, usage)?;
                     self.require_target_assigned(target, name.span)?;
                     let field_ty = self.target_type(target);
                     self.record_expr_facts(step, exprs, field_ty, DirectAttribution::Leaf);
@@ -1192,7 +1195,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let ExprKind::Assign { target, value } = exprs[expr] else {
             unreachable!()
         };
-        let var = self.resolve_target(target, span, exprs, true)?;
+        let var = self.resolve_target(target, span, exprs, FieldUse::Assign)?;
         self.require_target_writable(var, span)?;
         let target_ty = self.target_type(var);
         let source_ty = self.validate_expr_value(value, span, exprs)?;
@@ -1218,7 +1221,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let ExprKind::CompoundAssign { op, target, value } = exprs[expr] else {
             unreachable!()
         };
-        let var = self.resolve_target(target, span, exprs, false)?;
+        let var = self.resolve_target(target, span, exprs, FieldUse::Update)?;
         self.require_target_writable(var, span)?;
         self.require_target_assigned(var, span)?;
         let target_ty = self.target_type(var);
@@ -1260,7 +1263,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         span: Span,
         exprs: &ExprArena,
     ) -> SemaResult<(Type, Option<BoolFlowState>)> {
-        let var = self.resolve_target(target, span, exprs, false)?;
+        let var = self.resolve_target(target, span, exprs, FieldUse::Update)?;
         self.require_target_writable(var, span)?;
         self.require_target_assigned(var, span)?;
         let target_ty = self.target_type(var);
@@ -1356,7 +1359,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// `methods` as members of `owner`.
-    fn candidates_of(
+    pub(super) fn candidates_of(
         &self,
         owner: ClassType,
         methods: Vec<FoundMethod<'c>>,
@@ -1556,43 +1559,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.method_candidates(class, name, argument_count, access)
     }
 
-    /// Refuse the call of `method` as a member of `class` if only an enclosing class permits
-    /// it. The JVM knows no such permission.
-    #[inline(never)]
-    fn require_direct_method(
-        &self,
-        class: ClassType,
-        callee: Callee<'_>,
-        method: &MethodCandidate<'_>,
-        access: Access<'_>,
-    ) -> SemaResult<()> {
-        if access.bodies.len() < 2 || !method.is_protected() {
-            return Ok(());
-        }
-        let innermost = access.innermost();
-        let is_direct = match method {
-            MethodCandidate::Inherited(_) => innermost.permits_protected_of_object(),
-            _ => {
-                let members = self.class.all;
-                let direct = members.find_methods(class, &callee.name.text, None, innermost)?;
-                let direct = self.candidates_of(class, direct.usable)?;
-                direct.iter().any(|it| it.is_same(method))
-            }
-        };
-        if is_direct {
-            Ok(())
-        } else {
-            Err(needs_accessor(callee).into())
-        }
-    }
-
     fn method_access(&self, qualifier: MethodQualifier) -> SemaResult<Access<'c>> {
         Ok(match qualifier {
             MethodQualifier::ClassName(class) => self.class.access_through(Type::Class(class))?,
             MethodQualifier::Expression(ty) => self.class.access_through(ty)?,
-            MethodQualifier::None | MethodQualifier::Super | MethodQualifier::SuperOf(_) => {
-                self.scope.access
-            }
+            MethodQualifier::None
+            | MethodQualifier::Super
+            | MethodQualifier::EnclosingSuper(_)
+            | MethodQualifier::SuperOf(_) => self.scope.access,
         })
     }
 
@@ -1681,6 +1655,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 ClassType::Source(class.unwrap_or(this_class))
             }
             MethodQualifier::Super => self.require_super(span)?,
+            MethodQualifier::EnclosingSuper(object) => self.class.classes.superclass(object),
             MethodQualifier::SuperOf(interface) => {
                 self.require_initialized_this(span)?;
                 interface
@@ -1712,19 +1687,28 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             {
                 Some(class)
             }
+            (MethodQualifier::EnclosingSuper(object), _) if !chosen.method.is_static() => {
+                Some(object)
+            }
             _ => None,
         };
-        if let Some(class) = enclosing {
+        if let (MethodQualifier::None, Some(class)) = (qualifier, enclosing) {
             if !self.reaches_instance(class) {
                 let problem = self.why_unreachable(class);
                 return Err(missing_instance(callee, problem).into());
             }
             self.use_instance(class);
         }
-        if !is_imported {
+        let is_static = chosen.method.is_static();
+        let is_super = matches!(qualifier, MethodQualifier::EnclosingSuper(_)) && !is_static;
+        let host = if is_super {
+            enclosing
+        } else if is_imported {
+            None
+        } else {
             let access = self.method_access(qualifier)?;
-            self.require_direct_method(class, callee, &chosen.method, access)?;
-        }
+            self.method_host(class, callee, &chosen.method, enclosing, access)?
+        };
         if let MethodQualifier::SuperOf(interface) = qualifier {
             self.check_super_interface_call(interface, name, &chosen)?;
         }
@@ -1740,12 +1724,17 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             }
             _ => None,
         };
-        let receiver = match (qualifier, chosen.method.is_static()) {
+        let receiver = match (qualifier, is_static) {
             (
-                MethodQualifier::None | MethodQualifier::ClassName(_) | MethodQualifier::Super,
+                MethodQualifier::None
+                | MethodQualifier::ClassName(_)
+                | MethodQualifier::Super
+                | MethodQualifier::EnclosingSuper(_),
                 true,
             ) => CallReceiver::None,
-            (MethodQualifier::Super, false) if chosen.is_abstract() => {
+            (MethodQualifier::Super | MethodQualifier::EnclosingSuper(_), false)
+                if chosen.is_abstract() =>
+            {
                 return Err(abstract_super_call(callee).into());
             }
             (MethodQualifier::Super | MethodQualifier::SuperOf(_), false) => CallReceiver::Super,
@@ -1762,8 +1751,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             }
             (MethodQualifier::Expression(_), true) => CallReceiver::DiscardedQualifier,
             (MethodQualifier::Expression(_), false) => CallReceiver::Qualifier,
-            (MethodQualifier::None, false) if let Some(class) = enclosing => {
+            (MethodQualifier::None | MethodQualifier::EnclosingSuper(_), false)
+                if let Some(class) = enclosing =>
+            {
                 CallReceiver::Enclosing(class)
+            }
+            (MethodQualifier::EnclosingSuper(_), false) => {
+                unreachable!("the object is the enclosing instance")
             }
             (MethodQualifier::None, false) if self.early_construction => {
                 return Err(Diagnostic::semantic(
@@ -1794,9 +1788,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let is_polymorphic = chosen.method.is_signature_polymorphic(classes)?;
         let (owner, member, params, return_type) = match chosen.method {
             MethodCandidate::Declared { owner, header } => {
-                return Ok(ResolvedCall::declared(
-                    classes, owner, receiver, header, &arg_types,
-                ));
+                let call = ResolvedCall::declared(classes, owner, receiver, header, &arg_types);
+                return self.through_accessor(host, call, is_static, is_super);
             }
             MethodCandidate::Library {
                 owner,
@@ -1836,7 +1829,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             },
         };
         let invocation = ResolvedInvocation::new(classes, owner, member, params, return_type);
-        Ok(ResolvedCall::new(receiver, invocation, &arg_types))
+        let call = ResolvedCall::new(receiver, invocation, &arg_types);
+        self.through_accessor(host, call, is_static, is_super)
     }
 
     /// The parameter types of a call of a signature polymorphic method, which are those of
@@ -2122,10 +2116,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
 
         let method_qualifier = match &exprs[qualifier] {
             ExprKind::Super(None) => Some(MethodQualifier::Super),
-            ExprKind::Super(Some(interface)) => {
-                let interface = self.resolve_super_interface(interface)?;
-                Some(MethodQualifier::SuperOf(interface))
-            }
+            ExprKind::Super(Some(name)) => Some(match self.resolve_super(name)? {
+                QualifiedSuper::Class(class) if class == self.class.this_class() => {
+                    MethodQualifier::Super
+                }
+                QualifiedSuper::Class(class) => MethodQualifier::EnclosingSuper(class),
+                QualifiedSuper::Interface(interface) => MethodQualifier::SuperOf(interface),
+            }),
             _ => self
                 .resolve_qualifier_class(qualifier, exprs)?
                 .filter(|&(_, part)| part == qualifier)
@@ -2409,9 +2406,9 @@ fn boxing_unsupported(span: Span) -> SemaError {
 
 /// The invoked member as diagnostics name it.
 #[derive(Clone, Copy)]
-struct Callee<'n> {
-    kind: &'static str,
-    name: &'n Name,
+pub(super) struct Callee<'n> {
+    pub(super) kind: &'static str,
+    pub(super) name: &'n Name,
 }
 
 impl fmt::Display for Callee<'_> {
@@ -2430,13 +2427,6 @@ fn position_of(
     Ok(record.and_then(|record| types.iter().position(|it| it.record.name == record.name)))
 }
 
-fn needs_accessor(member: Callee<'_>) -> Diagnostic {
-    let message = format!(
-        "the use of the protected {member} of another package, which only an enclosing class permits, is unsupported"
-    );
-    Diagnostic::unsupported_semantic(member.name.span, message)
-}
-
 fn missing_instance(callee: Callee<'_>, problem: &str) -> Diagnostic {
     let message = format!("non-static {callee} cannot be referenced {problem}");
     Diagnostic::semantic(callee.name.span, message)
@@ -2447,6 +2437,15 @@ fn abstract_super_call(callee: Callee<'_>) -> Diagnostic {
     Diagnostic::semantic(callee.name.span, message)
 }
 
+/// What `name.super` stands for.
+enum QualifiedSuper {
+    /// The object of this class, which is that of the code or encloses it, as one of the
+    /// superclass.
+    Class(ClassId),
+    /// The current object as one of this direct superinterface.
+    Interface(ClassType),
+}
+
 /// How a call names the method's class or object.
 #[derive(Clone, Copy)]
 pub(super) enum MethodQualifier {
@@ -2454,6 +2453,8 @@ pub(super) enum MethodQualifier {
     None,
     /// `super`.
     Super,
+    /// `C.super` with this class, which encloses that of the code.
+    EnclosingSuper(ClassId),
     /// `I.super` with this direct superinterface.
     SuperOf(ClassType),
     /// The name of a class.
@@ -2487,7 +2488,7 @@ fn usable_candidates<'c>(
 }
 
 /// A method that overload resolution can select.
-enum MethodCandidate<'c> {
+pub(super) enum MethodCandidate<'c> {
     /// A method that the source declares, selected from the type `owner`.
     Declared {
         owner: ClassType,
@@ -2524,7 +2525,7 @@ impl MethodCandidate<'_> {
 
     /// Whether both are one method, perhaps selected from different classes. Each class
     /// file has one record.
-    fn is_same(&self, other: &Self) -> bool {
+    pub(super) fn is_same(&self, other: &Self) -> bool {
         match (self, other) {
             (
                 MethodCandidate::Declared { header, .. },
@@ -2538,7 +2539,7 @@ impl MethodCandidate<'_> {
         }
     }
 
-    fn is_protected(&self) -> bool {
+    pub(super) fn is_protected(&self) -> bool {
         match self {
             MethodCandidate::Declared { header, .. } => header.visibility == Visibility::Protected,
             MethodCandidate::Library { method, .. } => method.flags & ACC_PROTECTED != 0,

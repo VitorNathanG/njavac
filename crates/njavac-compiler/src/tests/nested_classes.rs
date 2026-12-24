@@ -664,55 +664,9 @@ fn a_nest_shares_its_private_members() {
 }
 
 #[test]
-fn protected_access_of_an_enclosing_class_alone_is_unsupported() {
+fn code_uses_the_protected_access_of_its_own_class() {
     let (_root, library) = class_files();
-    let field = "the use of the protected field `f` of another package, which only an enclosing class permits, is unsupported";
-    let static_field = "the use of the protected field `s` of another package, which only an enclosing class permits, is unsupported";
-    let called = "the use of the protected method `m` of another package, which only an enclosing class permits, is unsupported";
-    let static_method = "the use of the protected method `sm` of another package, which only an enclosing class permits, is unsupported";
-    let cloned = "the use of the protected method `clone` of another package, which only an enclosing class permits, is unsupported";
-    refuse(
-        &library,
-        &[
-            (
-                UnsupportedSemantic,
-                called,
-                &[
-                    "class S extends l.Base { static class N extends l.Base { void f(S s) { s.¦m(1); } } }",
-                    "class S extends l.Base { static class N { void f(S s) { s.¦m(1); } } }",
-                ],
-            ),
-            (
-                UnsupportedSemantic,
-                field,
-                &[
-                    "class S extends l.Base { static class N extends l.Base { int f(S s) { return s.¦f; } } }",
-                ],
-            ),
-            (
-                UnsupportedSemantic,
-                static_field,
-                &["class S extends l.Base { static class N { int f() { return ¦s; } } }"],
-            ),
-            (
-                UnsupportedSemantic,
-                static_method,
-                &["class S extends l.Base { static class N { void f() { ¦sm(); } } }"],
-            ),
-            (
-                UnsupportedSemantic,
-                cloned,
-                &[
-                    "class S { static class N { Object f(S s) throws CloneNotSupportedException { return s.¦clone(); } } }",
-                ],
-            ),
-        ],
-    );
-    // A constant needs no reference, and only `super` can call a protected constructor.
-    accept(
-        &library,
-        "class S extends l.Base { static class N { int f() { return K; } } }",
-    );
+    // Only `super` can call a protected constructor.
     refuse(
         &library,
         &[(

@@ -50,11 +50,10 @@ impl<'a> Access<'a> {
         Self { selection, ..self }
     }
 
-    /// The access that the innermost class has on its own.
-    pub(crate) fn innermost(self) -> Self {
-        let position = self.bodies.len().saturating_sub(1);
+    /// The access that the class at `position` of the bodies has on its own.
+    pub(crate) fn of_body(self, position: usize) -> Self {
         Self {
-            bodies: &self.bodies[position..],
+            bodies: std::slice::from_ref(&self.bodies[position]),
             ..self
         }
     }

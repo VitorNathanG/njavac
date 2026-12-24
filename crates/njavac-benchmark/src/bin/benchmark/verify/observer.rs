@@ -39,6 +39,7 @@ const JVM_NPE_NORM_NAME: &str = "ObserveJvmNpeNorm";
 const HEAP_LIMIT_NAME: &str = "ObserveHeapLimit";
 /// Shares its name with the observer's own class, which must not hide its frames.
 const TRACE_LINES_NAME: &str = "Observe";
+const ACCESSOR_NAME: &str = "Accessor";
 
 #[derive(Clone, Copy)]
 enum ObserverTrack {
@@ -166,6 +167,11 @@ pub(crate) fn verify_observer(
     let trace_throw_src = trace_lines_source("fail();\n\n", "\nreturn 1 / 0;\n");
     let trace_call_src = trace_lines_source("\nfail();\n", "return 1 / 0;\n");
 
+    let accessor_src = accessor_source("", "Accessor.super", "");
+    let accessor_moved_src = accessor_source("\n", "Accessor.super", "");
+    let accessor_missing_src = accessor_source("", "super", "");
+    let accessor_beside_src = accessor_source("", "Accessor.super", "static void access$7() {}");
+
     let mut compiler = LazyObserver::new(java, cfg.observer.as_path());
     let batch_a = compile_probes(
         &mut compiler,
@@ -196,6 +202,7 @@ pub(crate) fn verify_observer(
             (JVM_NPE_NORM_NAME, &jvm_npe_a_src),
             (HEAP_LIMIT_NAME, &heap_limit_src),
             (TRACE_LINES_NAME, &trace_src),
+            (ACCESSOR_NAME, &accessor_src),
         ],
     )?;
     let batch_b = compile_probes(
@@ -212,6 +219,7 @@ pub(crate) fn verify_observer(
             (CLINIT_VS_RETURN_NAME, &clinit_vs_return_b_src),
             (JVM_NPE_NORM_NAME, &jvm_npe_b_src),
             (TRACE_LINES_NAME, &trace_throw_src),
+            (ACCESSOR_NAME, &accessor_moved_src),
         ],
     )?;
     let batch_c = compile_probes(
@@ -220,7 +228,13 @@ pub(crate) fn verify_observer(
         &[
             (JVM_NPE_NORM_NAME, &jvm_npe_explicit_src),
             (TRACE_LINES_NAME, &trace_call_src),
+            (ACCESSOR_NAME, &accessor_missing_src),
         ],
+    )?;
+    let batch_d = compile_probes(
+        &mut compiler,
+        temp.path(),
+        &[(ACCESSOR_NAME, &accessor_beside_src)],
     )?;
     drop(compiler);
 
@@ -260,6 +274,10 @@ pub(crate) fn verify_observer(
         trace: &batch_a[TRACE_LINES_NAME],
         trace_throw_moved: &batch_b[TRACE_LINES_NAME],
         trace_call_moved: &batch_c[TRACE_LINES_NAME],
+        accessor: &batch_a[ACCESSOR_NAME],
+        accessor_moved: &batch_b[ACCESSOR_NAME],
+        accessor_missing: &batch_c[ACCESSOR_NAME],
+        accessor_beside: &batch_d[ACCESSOR_NAME],
     };
     let looping = &batch_a[LOOP_NAME];
     let loop_return = &batch_b[LOOP_NAME];
@@ -472,6 +490,10 @@ struct CoreProbes<'a> {
     trace: &'a [u8],
     trace_throw_moved: &'a [u8],
     trace_call_moved: &'a [u8],
+    accessor: &'a [u8],
+    accessor_moved: &'a [u8],
+    accessor_missing: &'a [u8],
+    accessor_beside: &'a [u8],
 }
 
 fn verify_core_and_structural(
@@ -653,7 +675,8 @@ fn verify_core_and_structural(
 
     verify_structural_mutations(observer, struct_base, table_base, lookup_base)?;
     verify_class_shape_and_clinit_probes(observer, probes)?;
-    verify_trace_line_probes(observer, probes)
+    verify_trace_line_probes(observer, probes)?;
+    verify_accessor_probes(observer, probes)
 }
 
 fn assert_candidate_structural_rejection(
@@ -682,6 +705,16 @@ fn trace_lines_source(call: &str, throwing: &str) -> String {
     format!(
         "public class {TRACE_LINES_NAME} {{\npublic static void main(String[] args) {{\n{call}}}\n\
          static int fail() {{\n{throwing}}}\n}}\n"
+    )
+}
+
+/// `m` calls a method of the superclass, which throws. The reference compiler calls it through
+/// an accessor if `qualifier` names the class.
+fn accessor_source(before: &str, qualifier: &str, member: &str) -> String {
+    format!(
+        "{before}public class {ACCESSOR_NAME} {{ {member}\n\n\
+         void m() throws Exception {{ {qualifier}.wait(-1L); }}\n\
+         public static void main(String[] args) throws Exception {{ new {ACCESSOR_NAME}().m(); }} }}\n"
     )
 }
 
@@ -1119,6 +1152,74 @@ fn verify_trace_line_probes(
         )?;
     }
     Ok(())
+}
+
+/// Check that the number in the name of an accessor does not count, but its flags, its frame,
+/// and the line of the frame do.
+fn verify_accessor_probes(
+    observer: &mut LazyObserver<'_>,
+    probes: &CoreProbes<'_>,
+) -> Result<(), String> {
+    let renamed = |class: &[u8]| {
+        let mut class = class.to_vec();
+        let name = class
+            .windows(10)
+            .position(|bytes| bytes == b"access$001")
+            .ok_or("the reference has no accessor")?;
+        class[name + 9] = b'0';
+        Ok::<_, String>(class)
+    };
+    let trace = |frame: &str| {
+        format!(
+            "java.lang.IllegalArgumentException: timeout value is negative{frame}\n\
+             Accessor.m(Accessor.java:3)\nAccessor.main(Accessor.java:4)"
+        )
+    };
+    let same =
+        observer.observe_class_pair(ACCESSOR_NAME, probes.accessor, &renamed(probes.accessor)?)?;
+    require(
+        same.is_conclusive_match()
+            && same.candidate.detail == trace("\nAccessor.access$(Accessor.java:1)"),
+        || format!("the number of an accessor counts: {same:?}"),
+    )?;
+    let missing =
+        observer.observe_class_pair(ACCESSOR_NAME, probes.accessor, probes.accessor_missing)?;
+    require(
+        !missing.is_conclusive_match() && missing.candidate.detail == trace(""),
+        || format!("a missing frame of an accessor was not reported: {missing:?}"),
+    )?;
+    let moved =
+        observer.observe_class_pair(ACCESSOR_NAME, probes.accessor, probes.accessor_moved)?;
+    require(
+        !moved.is_conclusive_match()
+            && moved
+                .candidate
+                .detail
+                .contains("Accessor.access$(Accessor.java:2)"),
+        || format!("another line of an accessor was not reported: {moved:?}"),
+    )?;
+    let beside = observer.observe_class_pair(
+        ACCESSOR_NAME,
+        probes.accessor_beside,
+        &renamed(probes.accessor_beside)?,
+    )?;
+    require(
+        !beside.is_conclusive_match()
+            && beside
+                .candidate
+                .detail
+                .contains("Accessor.access$000(Accessor.java:1)"),
+        || format!("the number counts beside a declared method: {beside:?}"),
+    )?;
+    let package_access =
+        mutate_member_flags(probes.accessor, "access$001", "(LAccessor;J)V", |flags| {
+            flags & !0x1000
+        })?;
+    let visible = observer.observe_class_pair(ACCESSOR_NAME, probes.accessor, &package_access)?;
+    let mismatch = "declaration mismatch: method access$001(LAccessor;J)V throws java/lang/InterruptedException (expected flags=none, got flags=0x0008)";
+    require(visible.candidate.detail.contains(mismatch), || {
+        format!("an accessor that is not synthetic was not reported: {visible:?}")
+    })
 }
 
 fn assert_reference_candidate_returned(

@@ -75,7 +75,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
 
     /// Require that the variable `expr`, which is a resource, is `final` or effectively final.
     fn require_final_resource(&mut self, expr: ExprId, span: Span) -> SemaResult<()> {
-        let is_final_field = match self.expr_facts.variables[expr.index()] {
+        let is_final_field = match self.expr_facts.denoted_variable(expr) {
             Some(ResolvedVar::Local(id)) => {
                 if self.locals[id.0].finality == Finality::Mutable {
                     self.effectively_final_uses.push((id, span));
@@ -90,7 +90,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
             Some(ResolvedVar::LibraryField { id, .. }) => {
                 self.expr_facts.library_field(id).is_final
             }
-            None => unreachable!("the resource is a variable"),
+            Some(ResolvedVar::Accessed(_)) | None => unreachable!("the resource is a variable"),
         };
         if is_final_field {
             return Ok(());

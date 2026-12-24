@@ -1,7 +1,7 @@
 class ProtectedOfEnclosingInstance extends l.Base {
     class Inner extends Hiding {
         int outerValue() {
-            return value; // error: NJS1001
+            return value;
         }
     }
 

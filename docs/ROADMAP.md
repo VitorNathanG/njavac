@@ -33,11 +33,11 @@ Execute one cohesive milestone per cycle in strict JLS/JVMS dependency order. Ev
 
 ### Nested, Inner, Local, and Anonymous Classes with Nestmates
 
-- Inner classes: synthetic helper accessors in `Outer` for `Outer.super.f`/`Outer.super.m()` (JVMS forbids `invokespecial` from a nestmate to a non-direct superclass) and for cross-package `protected` superclass member access from inner/local/anonymous classes (JVMS 5.4.4, since Nestmates grant only `private` access), and inner classes of class files.
+- Inner classes of class files.
 - Anonymous classes after a qualified `new`, as in `outer.new Inner() { }`.
 - Creation of a local class, or a call of its constructor, where a variable that it uses cannot be referenced, such as in a `static` class inside another local class.
 - Harness: the comparison of class sets must not require the numbers in the names of anonymous classes to match, also where the helper class for the assertions of an interface takes one.
-- Exit criteria: corpus verifies `Outer.super.m()`, `protected` access across packages from nested classes, and `outer.new Inner() { }`.
+- Exit criteria: corpus verifies `outer.new Inner() { }`.
 
 ### Boxing, Unboxing, and Varargs
 

@@ -374,6 +374,7 @@ public final class Observe {
 
     private static Outcome invoke(String name, TreeMap<String, byte[]> classes) {
         try {
+            Set<String> accessorHosts = accessorHosts(classes);
             SetClassLoader loader = new SetClassLoader(classes);
             Thread.currentThread().setContextClassLoader(loader);
             for (String declared : classes.keySet()) {
@@ -388,13 +389,44 @@ public final class Observe {
                 return new Outcome(RETURNED, "");
             } catch (InvocationTargetException e) {
                 Throwable cause = e.getCause() == null ? e : e.getCause();
-                return new Outcome(THREW, throwableDetail(cause));
+                return new Outcome(THREW, throwableDetail(cause, accessorHosts));
             } catch (ExceptionInInitializerError | StackOverflowError e) {
-                return new Outcome(THREW, throwableDetail(e));
+                return new Outcome(THREW, throwableDetail(e, accessorHosts));
             }
         } catch (Throwable t) {
             return new Outcome(LOAD_FAILED, throwableDetail(t));
         }
+    }
+
+    /**
+     * The classes whose methods with the name of an accessor are all accessors. The numbers in
+     * these names are left to the compiler.
+     */
+    private static Set<String> accessorHosts(TreeMap<String, byte[]> classes) {
+        TreeSet<String> hosts = new TreeSet<>();
+        classes.forEach((name, bytes) -> {
+            List<MethodModel> named = ClassFile.of().parse(bytes).methods().stream()
+                    .filter(method -> hasAccessorName(method.methodName().stringValue()))
+                    .toList();
+            if (!named.isEmpty() && named.stream().allMatch(Observe::isAccessor)) {
+                hosts.add(name);
+            }
+        });
+        return hosts;
+    }
+
+    private static boolean hasAccessorName(String method) {
+        return method.matches("access\\$[0-9]+");
+    }
+
+    /**
+     * Whether a class has the method only for the code of classes that it encloses. An accessor
+     * of an instance member can be static, with the object as a parameter, or private.
+     */
+    private static boolean isAccessor(MethodModel method) {
+        int flags = method.flags().flagsMask();
+        return hasAccessorName(method.methodName().stringValue())
+                && (flags == (ACC_STATIC | ACC_SYNTHETIC) || flags == (ACC_PRIVATE | ACC_SYNTHETIC));
     }
 
     /**
@@ -508,7 +540,7 @@ public final class Observe {
 
     /**
      * Access flags of the class, with its supertypes, and of every member except
-     * {@code <clinit>}. The key of a method has the exceptions that it declares, and
+     * {@code <clinit>} and accessors. The key of a method has the exceptions that it declares, and
      * the flags of its parameters if the class file has them and it is no bridge method.
      * The classes of the nest have no flags of their own there. The order of the captured
      * variables of a local or anonymous class is left to the compiler, so it does not count. The class file
@@ -539,7 +571,7 @@ public final class Observe {
         }
         for (MethodModel method : model.methods()) {
             String name = method.methodName().stringValue();
-            if (!"<clinit>".equals(name)) {
+            if (!"<clinit>".equals(name) && !isAccessor(method)) {
                 String type = method.methodType().stringValue();
                 flags.put(
                         "method " + name
@@ -1073,10 +1105,15 @@ public final class Observe {
     }
 
     private static String throwableDetail(Throwable t) {
-        return throwableDetail(t, 0);
+        return throwableDetail(t, Set.of());
     }
 
-    private static String throwableDetail(Throwable t, int depth) {
+    /** {@code accessorHosts} is for {@link #appendObservedFrames}. */
+    private static String throwableDetail(Throwable t, Set<String> accessorHosts) {
+        return throwableDetail(t, accessorHosts, 0);
+    }
+
+    private static String throwableDetail(Throwable t, Set<String> accessorHosts, int depth) {
         if (t == null) {
             return "java.lang.Throwable";
         }
@@ -1086,17 +1123,17 @@ public final class Observe {
             if (t instanceof ExceptionInInitializerError && depth < MAX_THROWABLE_DEPTH) {
                 Throwable cause = t.getCause();
                 if (cause != null) {
-                    return detail + ": " + throwableDetail(cause, depth + 1);
+                    return detail + ": " + throwableDetail(cause, accessorHosts, depth + 1);
                 }
             }
             String message = t.getMessage();
             if (message != null && !message.isEmpty()) {
                 detail.append(": ").append(withoutLoaderHash(message));
             }
-            appendObservedFrames(detail, t);
+            appendObservedFrames(detail, t, accessorHosts);
             Throwable cause = t.getCause();
             if (cause != null && depth < MAX_THROWABLE_DEPTH) {
-                detail.append(" caused by ").append(throwableDetail(cause, depth + 1));
+                detail.append(" caused by ").append(throwableDetail(cause, accessorHosts, depth + 1));
             }
         } catch (Throwable failure) {
             detail.append(" whose description fails with ").append(failure.getClass().getName());
@@ -1117,18 +1154,23 @@ public final class Observe {
      * Append {@code Class.method(file:line)} for each frame of an observed class, innermost
      * first. A {@link VirtualMachineError} gets none: the depth of a stack overflow varies
      * between runs, and the JVM records traces only for the first few
-     * {@link OutOfMemoryError}s of a process.
+     * {@link OutOfMemoryError}s of a process. A frame of an accessor has no number if its class
+     * is one of {@code accessorHosts}.
      */
-    private static void appendObservedFrames(StringBuilder detail, Throwable t) {
+    private static void appendObservedFrames(
+            StringBuilder detail, Throwable t, Set<String> accessorHosts) {
         if (t instanceof VirtualMachineError) {
             return;
         }
         for (StackTraceElement frame : t.getStackTrace()) {
             if (OBSERVED_LOADER_NAME.equals(frame.getClassLoaderName())) {
+                String method = frame.getMethodName();
+                boolean isAccessor = hasAccessorName(method)
+                        && accessorHosts.contains(frame.getClassName());
                 detail.append('\n')
                         .append(frame.getClassName())
                         .append('.')
-                        .append(frame.getMethodName())
+                        .append(isAccessor ? "access$" : method)
                         .append('(')
                         .append(frame.getFileName())
                         .append(':')

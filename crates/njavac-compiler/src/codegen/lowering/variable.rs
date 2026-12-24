@@ -1,6 +1,7 @@
 use crate::ast::{ClassId, ClassType, ExprId, ExprKind, Type};
 use crate::sema::{
-    CompileConstant, FieldAccess, FieldId, LibraryFieldId, LocalId, ResolvedVar, VariableId,
+    AccessedFieldId, CompileConstant, FieldAccess, FieldId, LibraryFieldId, LocalId, ResolvedVar,
+    VariableId,
 };
 
 use super::super::CodegenError;
@@ -17,6 +18,21 @@ pub(super) enum SelectedField {
         owner: ClassType,
     },
     Library(LibraryFieldId),
+    /// Accessors read and write the field.
+    Accessed(AccessedFieldId),
+}
+
+impl SelectedField {
+    /// The field that `variable` denotes, and how the source selects it.
+    pub(super) fn of(variable: ResolvedVar) -> (Self, FieldAccess) {
+        match variable {
+            ResolvedVar::Field { id, owner, access } => (Self::Source { id, owner }, access),
+            ResolvedVar::LibraryField { id, access } => (Self::Library(id), access),
+            ResolvedVar::Local(_) | ResolvedVar::Outer(_) | ResolvedVar::Accessed(_) => {
+                unreachable!("the variable is a field")
+            }
+        }
+    }
 }
 
 /// The facts of a field that its instructions need.
@@ -175,16 +191,19 @@ impl Gen<'_, '_> {
             ResolvedVar::Outer(_) => {
                 unreachable!("a local class cannot assign a variable around it")
             }
-            ResolvedVar::Field { id, owner, access } => {
-                (SelectedField::Source { id, owner }, access)
+            ResolvedVar::Accessed(id) => {
+                let (_, access) = SelectedField::of(self.analysis.accessed_field(id).variable);
+                (SelectedField::Accessed(id), access)
             }
-            ResolvedVar::LibraryField { id, access } => (SelectedField::Library(id), access),
+            variable => SelectedField::of(variable),
         };
         VariableTarget::Field {
             field,
             object: match access {
                 FieldAccess::Direct | FieldAccess::Super => FieldObject::This,
-                FieldAccess::Enclosing(class) => FieldObject::Enclosing(class),
+                FieldAccess::Enclosing(class) | FieldAccess::EnclosingSuper(class) => {
+                    FieldObject::Enclosing(class)
+                }
                 FieldAccess::Expression => {
                     FieldObject::Qualifier(qualifier.expect("a member selection has a qualifier"))
                 }

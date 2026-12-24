@@ -5,8 +5,8 @@ use crate::ast::{BinOp, ClassId, ClassType, ExprId, ExprKind, PrimitiveType, Typ
 use crate::java_string::JavaString;
 use crate::library::JAVA_LANG_THROWABLE;
 use crate::sema::{
-    CapturedVariable, CompileConstant, Conversion, PrimitiveConstant, ResolvedInvocation,
-    VariableId,
+    AccessorId, CapturedVariable, CompileConstant, Conversion, PrimitiveConstant,
+    ResolvedInvocation, VariableId,
 };
 
 use super::super::instruction::*;
@@ -332,6 +332,10 @@ impl<'m> Gen<'_, 'm> {
     /// What a selected field is in the class file.
     pub(super) fn field_reference(&self, field: SelectedField) -> FieldReference<'m> {
         match field {
+            SelectedField::Accessed(id) => {
+                let variable = self.analysis.accessed_field(id).variable;
+                self.field_reference(SelectedField::of(variable).0)
+            }
             SelectedField::Source { id, owner } => {
                 let field = self.analysis.field(id);
                 FieldReference {
@@ -366,6 +370,11 @@ impl<'m> Gen<'_, 'm> {
 
     /// Read a field. An instance field takes its object from the stack.
     pub(super) fn emit_get_field(&mut self, field: SelectedField) -> Result<(), CodegenError> {
+        if let SelectedField::Accessed(id) = field {
+            let accessed = self.analysis.accessed_field(id);
+            self.mark_line(self.exprs.line(accessed.expr));
+            return self.emit_accessor_call(accessed.read.expect("the code reads the field"));
+        }
         self.emit_get(self.field_reference(field))
     }
 
@@ -382,6 +391,11 @@ impl<'m> Gen<'_, 'm> {
 
     /// Store into a field. An instance field takes its object from below the value.
     pub(super) fn emit_put_field(&mut self, field: SelectedField) -> Result<(), CodegenError> {
+        if let SelectedField::Accessed(id) = field {
+            let accessed = self.analysis.accessed_field(id);
+            self.mark_line(self.exprs.line(accessed.expr));
+            return self.emit_accessor_call(accessed.write.expect("the code assigns the field"));
+        }
         self.emit_put(self.field_reference(field))
     }
 
@@ -427,6 +441,18 @@ impl<'m> Gen<'_, 'm> {
             stack_value_or_void(invocation.return_type()),
         ))?;
         Ok(())
+    }
+
+    /// Call an accessor whose object and arguments are on the stack. The call of a private
+    /// method of the nest selects no other method (JVMS 25 §5.4.6).
+    pub(super) fn emit_accessor_call(&mut self, id: AccessorId) -> Result<(), CodegenError> {
+        let accessor = self.analysis.accessor(id);
+        let opcode = if accessor.is_static {
+            INVOKESTATIC
+        } else {
+            INVOKEVIRTUAL
+        };
+        self.emit_method_call(opcode, &accessor.method)
     }
 
     /// Call `Throwable.addSuppressed` with an object and an argument of the type `throwable`.

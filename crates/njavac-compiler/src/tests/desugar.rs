@@ -67,6 +67,9 @@ impl Printer<'_> {
                 assert!(!stmts.iter().any(|it| is_call(&it.kind)));
                 format!("{} statements", stmts.len())
             }
+            Step::Access { accessor, line } => {
+                format!("access {} @{line}", accessor.method.descriptor())
+            }
             Step::Forward { bridge, line } => {
                 format!("forward {} @{line}", bridge.target.descriptor())
             }

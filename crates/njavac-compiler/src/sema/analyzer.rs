@@ -1,3 +1,4 @@
+mod accessors;
 mod anonymous_class;
 mod assertions;
 mod attribution;
@@ -24,6 +25,7 @@ use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::java_string::JavaString;
 use crate::span::Span;
 
+use super::accessor::FieldUse;
 use super::capture::{AnonymousCreation, Environment, OuterVariable, VariableId, VisibleVariable};
 use super::constants::{CompileConstant, PrimitiveConstant};
 use super::library_member::library_field;
@@ -1124,8 +1126,9 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         &mut self,
         expr: ExprId,
         name: &Name,
-        is_simple_assign: bool,
+        usage: FieldUse,
     ) -> SemaResult<OuterTarget> {
+        let is_simple_assign = usage == FieldUse::Assign;
         let (class, field) = match self.class.variable_in_scope(name)? {
             Some(NamedVariable::Field(class, field)) => (class, field),
             Some(NamedVariable::Outer(class, variable)) => {
@@ -1142,7 +1145,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         } else {
             (FieldAccess::Direct, self.scope.access)
         };
-        self.require_direct_field(owner, field, name, access, permission)?;
+        let host = self.field_host(owner, field, name, access, permission)?;
         if !is_simple_assign
             && let FoundField::Source(id) = field
             && self.class.is_own_field(field)
@@ -1152,6 +1155,9 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         let target = self.record_field(expr, field, owner, access, name, false)?;
         if is_enclosing {
             self.use_field_instance(class, target);
+        }
+        if let Some(host) = host {
+            self.use_field_accessors(host, expr, usage)?;
         }
         Ok(OuterTarget::Field(target))
     }
@@ -1286,7 +1292,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             self.require_local_assigned(local, name.span)?;
             return Ok(self.local_type(local.id));
         }
-        match self.resolve_outer_name(expr, name, false)? {
+        match self.resolve_outer_name(expr, name, FieldUse::Read)? {
             OuterTarget::Field(target) => {
                 self.require_target_assigned(target, name.span)?;
                 Ok(self.target_type(target))
@@ -2415,6 +2421,7 @@ mod tests {
                 fields: &[],
             },
             fields: &[],
+            bridges: &[],
             array_inits,
             source_classes: &[],
             scopes: &[],

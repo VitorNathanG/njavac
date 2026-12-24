@@ -720,25 +720,6 @@ fn some_uses_of_inner_classes_are_unsupported() {
                 &["class X extends l.Outer { class Y extends ¦In {} }"],
             ),
             (
-                UnsupportedSemantic,
-                "the use of the protected field `f` of another package, which only an enclosing class permits, is unsupported",
-                &[
-                    "class X extends l.Outer { class Y { int f() { return ¦f; } } }",
-                    // `Y` is a subclass of `l.Outer` too, but the object is no `Y`.
-                    "class X extends l.Outer { class Y extends M { int f() { return ¦f; } } } class M extends l.Outer { private int f; }",
-                ],
-            ),
-            (
-                UnsupportedSemantic,
-                "the use of the protected method `m` of another package, which only an enclosing class permits, is unsupported",
-                &["class X extends l.Outer { class Y { void f() { ¦m(); } } }"],
-            ),
-            (
-                UnsupportedSemantic,
-                "`super` with the name of a class is unsupported",
-                &["class X { class Y { void f() { ¦X.super.toString(); } } }"],
-            ),
-            (
                 SemanticError,
                 "`In` is an inner class, which needs an enclosing instance",
                 &["class X { void f() { new l.Outer.¦In(); } }"],

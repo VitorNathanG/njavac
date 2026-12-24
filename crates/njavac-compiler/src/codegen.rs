@@ -1517,6 +1517,7 @@ mod tests {
                 superclass: None,
                 interfaces: Vec::new(),
                 line: 1,
+                has_assertion: false,
                 members: vec![ClassMember::Method(MethodDecl {
                     span: Span::new(0, 80),
                     modifiers: MethodModifiers::public_static(),

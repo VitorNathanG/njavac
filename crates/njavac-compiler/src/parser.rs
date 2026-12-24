@@ -367,6 +367,7 @@ impl Parser {
             interfaces,
             line,
             members: Vec::new(),
+            has_assertion: false,
             exprs: self.exprs.range_from(self.exprs.len()),
         })
     }
@@ -398,6 +399,7 @@ impl Parser {
             interfaces: Vec::new(),
             line: self.line(),
             members: Vec::new(),
+            has_assertion: false,
             exprs: self.exprs.range_from(self.exprs.len()),
         })
     }

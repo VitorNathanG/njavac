@@ -146,7 +146,6 @@ pub(super) fn library_field(
         constant: field
             .constant
             .as_ref()
-            .filter(|_| is_final)
             .and_then(|value| constant(ty, value)),
     })
 }

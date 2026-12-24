@@ -570,7 +570,10 @@ impl<'a, 'm> Gen<'a, 'm> {
         }
         self.gen_arguments(call, args)?;
         self.mark_line(self.exprs.line(expr));
-        self.emit_method_call(opcode, invocation)
+        match call.accessor() {
+            Some(accessor) => self.emit_accessor_call(accessor),
+            None => self.emit_method_call(opcode, invocation),
+        }
     }
 
     pub(super) fn gen_arguments(

@@ -38,13 +38,13 @@ impl MethodAnalyzer<'_, '_, '_> {
     }
 
     /// The classes of which the code has an instance, the own one first.
-    fn reached_classes(&self) -> impl Iterator<Item = ClassId> {
+    pub(super) fn reached_classes(&self) -> impl Iterator<Item = ClassId> {
         let this_class = Some(self.class.this_class()).filter(|_| self.has_this);
         std::iter::successors(this_class, |&it| self.class.classes.instance_outer(it))
     }
 
     /// Whether the code has an initialized instance of `target`.
-    fn has_instance(&self, target: ClassId) -> bool {
+    pub(super) fn has_instance(&self, target: ClassId) -> bool {
         let is_uninitialized = self.early_construction && target == self.class.this_class();
         !is_uninitialized && self.reaches_instance(target)
     }

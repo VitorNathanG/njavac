@@ -3,10 +3,10 @@
 //!
 //! This stage applies the rules of the Java language about which methods a class file has
 //! and what they contain: implicit constructors, instance initializers in constructors,
-//! `<clinit>`, and bridge methods. A body is a list of steps over the syntax tree and its
-//! analysis, so that the next stage emits all methods in one way. The next stage also asks
-//! this one for the calls that compute a string concatenation when it reaches it. This stage
-//! knows no instructions, local slots, or reachability of bytecode, and reports no errors.
+//! `<clinit>`, bridge methods, and accessors. A body is a list of steps over the syntax tree
+//! and its analysis, so that the next stage emits all methods in one way. The next stage also
+//! asks this one for the calls that compute a string concatenation when it reaches it. This
+//! stage knows no instructions, local slots, or reachability of bytecode, and reports no errors.
 
 mod concat;
 
@@ -16,10 +16,12 @@ use crate::ast::{
     Class, ClassId, ClassMember, ConstructorDecl, ExprId, FieldDecl, InitializerBlock, MethodBody,
     MethodDecl, Program, Stmt, StmtKind, Type, VarInit, Visibility,
 };
-use crate::library::{ACC_BRIDGE, ACC_FINAL, ACC_MANDATED, ACC_PUBLIC, ACC_STATIC, ACC_SYNTHETIC};
+use crate::library::{
+    ACC_BRIDGE, ACC_FINAL, ACC_MANDATED, ACC_PRIVATE, ACC_PUBLIC, ACC_STATIC, ACC_SYNTHETIC,
+};
 use crate::sema::{
-    Analysis, Bridge, ClassAnalysis, ConstructorCall, ConstructorInfo, FieldInfo, MethodHeader,
-    MethodInfo, ResolvedCall, ResolvedInvocation,
+    Accessor, Analysis, Bridge, ClassAnalysis, ConstructorCall, ConstructorInfo, FieldInfo,
+    MethodHeader, MethodInfo, ResolvedCall, ResolvedInvocation,
 };
 use crate::span::Span;
 
@@ -67,8 +69,8 @@ pub(crate) struct Body<'a> {
     /// The types of the captured variables that a constructor takes after `parameters`.
     pub(crate) captured: &'a [Type],
     pub(crate) return_type: Type,
-    /// The analysis of the body. None for a bridge, and for a `<clinit>` without initializers
-    /// in the source.
+    /// The analysis of the body. None for a bridge or an accessor, and for a `<clinit>` without
+    /// initializers in the source.
     pub(crate) info: Option<&'a MethodInfo>,
     /// The position of errors about the whole method.
     pub(crate) span: Span,
@@ -116,6 +118,11 @@ pub(crate) enum Step<'a> {
     StaticInitializer(Initializer<'a>),
     /// Statements in the scope of the method.
     Statements(&'a [Stmt]),
+    /// Perform the operation of an accessor with the parameters, and return its result.
+    Access {
+        accessor: &'a Accessor,
+        line: u32,
+    },
     /// Call the target of a bridge with the arguments of the method, and return its result.
     Forward {
         bridge: &'a Bridge,
@@ -163,7 +170,7 @@ pub fn desugar<'a>(program: &'a Program, analysis: &'a Analysis<'_>) -> Vec<Lowe
     classes
         .map(|(class, info)| LoweredClass {
             enclosing_method: enclosing_method(class, &program.classes, analyses),
-            ..desugar_class(class, info, analysis.class_fields(info))
+            ..desugar_class(class, info, analysis)
         })
         .collect()
 }
@@ -196,12 +203,12 @@ fn enclosing_method<'a>(
 fn desugar_class<'a>(
     class: &'a Class,
     info: &'a ClassAnalysis,
-    fields: &'a [FieldInfo],
+    analysis: &'a Analysis<'_>,
 ) -> LoweredClass<'a> {
     assert_eq!(info.method_headers.len(), info.methods.len());
     let mut constructors = info.constructors.iter();
     let mut bodies = info.method_headers.iter().zip(&info.methods);
-    let mut fields = fields.iter();
+    let mut fields = analysis.class_fields(info).iter();
     let mut methods = Vec::with_capacity(info.constructors.len() + info.methods.len() + 1);
     let mut instance_initializers = Vec::new();
     let mut static_initializers = Vec::new();
@@ -248,6 +255,8 @@ fn desugar_class<'a>(
     );
 
     methods.extend(info.bridges.iter().map(|it| bridge_method(class, it)));
+    let accessors = info.accessors.iter().map(|&it| analysis.accessor(it));
+    methods.extend(accessors.map(|it| accessor_method(class, it)));
     if !static_initializers.is_empty() {
         methods.push(LoweredMethod {
             access: ACC_STATIC,
@@ -496,6 +505,36 @@ fn bridge_method<'a>(class: &'a Class, bridge: &'a Bridge) -> LoweredMethod<'a> 
             span: class.name_span,
             steps: vec![Step::Forward {
                 bridge,
+                line: class.line,
+            }],
+            end: End::Unreachable,
+        }),
+    }
+}
+
+/// An accessor. Its only line is that of the class.
+fn accessor_method<'a>(class: &'a Class, accessor: &'a Accessor) -> LoweredMethod<'a> {
+    let (access, kind) = if accessor.is_static {
+        (ACC_STATIC, BodyKind::Static)
+    } else {
+        (ACC_PRIVATE, BodyKind::Instance)
+    };
+    LoweredMethod {
+        access: access | ACC_SYNTHETIC,
+        name: accessor.method.member(),
+        descriptor: accessor.method.descriptor(),
+        exceptions: &[],
+        parameter_flags: Vec::new(),
+        body: Some(Body {
+            kind,
+            outer: None,
+            parameters: accessor.method.parameter_types(),
+            captured: &[],
+            return_type: accessor.method.return_type(),
+            info: None,
+            span: class.name_span,
+            steps: vec![Step::Access {
+                accessor,
                 line: class.line,
             }],
             end: End::Unreachable,

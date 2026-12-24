@@ -25,8 +25,8 @@ use crate::desugar::{
 use crate::diagnostic::CompileResult;
 use crate::fxhash::FxHashMap;
 use crate::sema::{
-    Analysis, Bridge, CallReceiver, EnclosingInstance, FieldInfo, MethodInfo, ResolvedCall,
-    ResolvedInvocation, all_parameter_types,
+    Accessor, AccessorOperation, Analysis, Bridge, CallReceiver, EnclosingInstance, FieldInfo,
+    MethodInfo, ResolvedCall, ResolvedInvocation, all_parameter_types,
 };
 use crate::span::Span;
 
@@ -186,6 +186,10 @@ fn gen_body(
                 }
             }
             Step::Statements(stmts) => g.gen_stmts(stmts)?,
+            Step::Access { accessor, line } => {
+                g.mark_line(*line);
+                g.gen_access(accessor).map_err(into_diagnostic)?;
+            }
             Step::Forward { bridge, line } => {
                 g.mark_line(*line);
                 g.gen_forward(bridge).map_err(into_diagnostic)?;
@@ -434,10 +438,47 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
         if bridge.casts_result {
             self.emit_check_cast(method.return_type())?;
         }
-        if method.return_type().is_void() {
+        self.emit_return(method.return_type())
+    }
+
+    /// Perform the operation of `accessor` with the parameters, and return its result.
+    fn gen_access(&mut self, accessor: &Accessor) -> Result<(), CodegenError> {
+        if !accessor.is_static {
+            self.emit_this()?;
+        }
+        if let Some(class) = accessor.cast {
+            self.emit_check_cast(Type::Class(class))?;
+        }
+        let parameters = accessor.method.parameter_types().iter();
+        for (index, &ty) in parameters.enumerate() {
+            self.emit_parameter(index, ty)?;
+        }
+        match &accessor.operation {
+            AccessorOperation::Read(variable) => {
+                self.emit_get_field(SelectedField::of(*variable).0)?;
+            }
+            AccessorOperation::Write(variable) => {
+                self.emit_put_field(SelectedField::of(*variable).0)?;
+            }
+            AccessorOperation::Call { method, is_super } => {
+                let opcode = if *is_super {
+                    INVOKESPECIAL
+                } else if accessor.is_static {
+                    INVOKESTATIC
+                } else {
+                    INVOKEVIRTUAL
+                };
+                self.emit_method_call(opcode, method)?;
+            }
+        }
+        self.emit_return(accessor.method.return_type())
+    }
+
+    fn emit_return(&mut self, ty: Type) -> Result<(), CodegenError> {
+        if ty.is_void() {
             self.emit_op(RETURN)
         } else {
-            self.emit_return_value(method.return_type())
+            self.emit_return_value(ty)
         }
     }
 }

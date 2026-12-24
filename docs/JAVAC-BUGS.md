@@ -424,7 +424,7 @@ public class SubSuper extends PubMid {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, emits synthetic `access$001` / `access$101` referencing `d1/PkgBase.SF` and `d1/PkgBase.sm` instead of `d1/PubMid` (contrast instance `SubSuper.super.f` emitting `d1/PubMid.f`), and `java -Xverify:all d2.SubSuper` fails with `java.lang.IllegalAccessError: failed to access class d1.PkgBase`.
 - Required `njavac` behavior: emit `d1/PubMid` as the qualifying owner in `TypeName.super` static member accesses and synthetic accessors.
-- Current `njavac` status: affects Nested, Inner, Local, and Anonymous Classes in [Roadmap](ROADMAP.md).
+- Current `njavac` status: implemented (`corpus/divergences/StaticOfQualifiedSuper`).
 
 #### Method Reference `expr::m` on Class Implementing Interface Emits `REF_invokeInterface I.m` (JLS 25 §13.1)
 
@@ -1215,7 +1215,7 @@ public class Base {
 class ProtectedOfEnclosingInstance extends l.Base {
     class Inner extends Hiding {
         int outerValue() {
-            return value; // error: NJS1001
+            return value;
         }
     }
 
@@ -1231,7 +1231,165 @@ class Hiding extends l.Base {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0` and emits no accessor, because `Inner` itself is a subclass of `Base`. The program throws `IllegalAccessError`.
 - Required `njavac` behavior: accept the program and print `1`.
-- Current `njavac` status: returns `NJS1001` like each use that needs an accessor (`corpus/unsupported/ProtectedOfEnclosingInstance`).
+- Current `njavac` status: implemented (`corpus/divergences/ProtectedOfEnclosingInstance`).
+
+#### Accessor in a Class That Does Not Inherit the Field (JLS 25 §6.5.6.1, §8.2)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: a simple name denotes the field of the innermost enclosing class of which it is a member. A class whose superclass hides an inherited field with a `private` one has no such member (JLS 25 §8.2, §8.3), so the object is the instance of a class further out.
+- Minimal reproducer (`l/Base.java` as above and `ProtectedOfHidingClass.java`):
+
+```java
+public class ProtectedOfHidingClass extends l.Base {
+    static class Hiding extends l.Base {
+        private int value = 2;
+    }
+
+    class Between extends Hiding {
+        class Inner {
+            int read() {
+                return value;
+            }
+        }
+    }
+
+    public static void main(String[] args) {
+        System.out.println(new ProtectedOfHidingClass().new Between().new Inner().read());
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0` and calls an accessor in `Between`, the innermost subclass of `Base`, with the instance of `ProtectedOfHidingClass`. The class fails verification with a `VerifyError`.
+- Required `njavac` behavior: accept the program and print `1`.
+- Current `njavac` status: implemented (`corpus/divergences/ProtectedOfHidingClass`).
+
+#### Accessor Reads the Hiding Field of Its Own Class (JLS 25 §13.1, §15.11.1)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: `C.f` denotes the member of `C`, and the class file names `C` as its qualifying class (JLS 25 §13.1), also where a class inside `C` hides the field.
+- Minimal reproducer (`l/Base.java` and `AccessorOfHidingClass.java`):
+
+```java
+package l;
+
+public class Base {
+    protected static int value = 1;
+}
+```
+
+```java
+public class AccessorOfHidingClass extends l.Base {
+    static class Hiding extends l.Base {
+        static int value;
+
+        static class Nested {
+            static int read() {
+                return AccessorOfHidingClass.value;
+            }
+        }
+    }
+
+    public static void main(String[] args) {
+        System.out.println(Hiding.Nested.read());
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0` and emits an accessor in `Hiding` whose instruction names the field of `Hiding`, so the program prints `0`. If the hiding field is an instance field, it throws `IncompatibleClassChangeError`.
+- Required `njavac` behavior: print `1`.
+- Current `njavac` status: implemented (`corpus/divergences/AccessorOfHidingClass`).
+
+#### Compound Assignment Through an Accessor Evaluates the Right Operand First (JLS 25 §15.26.2)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: the value of the variable is saved before the right operand is evaluated, and a null object throws `NullPointerException` before that.
+- Minimal reproducer (`l/Counter.java` and `CompoundThroughAccessor.java`):
+
+```java
+package l;
+
+public class Counter {
+    protected int count = 1;
+}
+```
+
+```java
+public class CompoundThroughAccessor extends l.Counter {
+    class Inner {
+        int add() {
+            return count += (count = 10);
+        }
+    }
+
+    static class Nested {
+        static int operand() {
+            System.out.println("operand");
+            return 1;
+        }
+
+        static void add(CompoundThroughAccessor object) {
+            object.count += operand();
+        }
+    }
+
+    public static void main(String[] args) {
+        System.out.println(new CompoundThroughAccessor().new Inner().add());
+        try {
+            Nested.add(null);
+        } catch (NullPointerException e) {
+            System.out.println("no object");
+        }
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: the accessor performs the whole assignment and takes the right operand as an argument, so the program prints `20`, `operand`, and `no object`.
+- Required `njavac` behavior: print `11` and `no object`.
+- Current `njavac` status: implemented with one accessor that reads and one that writes (`corpus/divergences/CompoundThroughAccessor`).
+
+#### Accessor Initializes Its Class (JLS 25 §12.4.1)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: the use of an inherited member initializes no class but the one that declares a `static` member. A null object throws `NullPointerException` without any initialization.
+- Minimal reproducer (`l/Base.java`, `Host.java`, and `AccessorInitialization.java`):
+
+```java
+package l;
+
+public class Base {
+    protected int value;
+}
+```
+
+```java
+class Host extends l.Base {
+    static {
+        System.out.println("initialized");
+    }
+
+    static class Nested {
+        static int read(Host host) {
+            return host.value;
+        }
+    }
+}
+```
+
+```java
+public class AccessorInitialization {
+    public static void main(String[] args) {
+        try {
+            System.out.println(Host.Nested.read(null));
+        } catch (NullPointerException e) {
+            System.out.println("no object");
+        }
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: the accessor is a `static` method of `Host`, whose call initializes `Host` (JVMS 25 §5.5), so the program prints `initialized` before `no object`. A `static` member of `Base` used in `Nested` has the same effect. If the initializer of `Base` reads a `static` field of `Host`, it finds the default value instead of the one that the initializer of `Host` stores.
+- Required `njavac` behavior: print only `no object`, and initialize only `Base` for a `static` member.
+- Current `njavac` status: implemented for instance members (`corpus/divergences/AccessorInitialization`). The use of a `static` member returns `NJS1001` where the initialization runs an initializer and may not have begun (`corpus/unsupported/ProtectedStaticInitialization`).
 
 #### Field of a Superclass Conflicts With the Synthetic Field of an Inner Class (JLS 25 §3.8, §8.3)
 
