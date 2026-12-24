@@ -333,6 +333,14 @@ impl ConditionalFacts {
     }
 }
 
+/// How the language classifies a conditional expression (JLS 25 §15.25).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ConditionalKind {
+    /// Boolean or numeric. Then both operands have the same wrapper class.
+    Unboxable,
+    Reference,
+}
+
 /// Dense typed index into `ExprFacts::calls`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct CallId(u32);
@@ -345,6 +353,26 @@ impl CallId {
     fn index(self) -> usize {
         self.0 as usize
     }
+}
+
+/// The conversion of an expression between a primitive type and a wrapper class, which its
+/// context requires (JLS 25 §5.1.7, §5.1.8). An expression keeps its own type; the facts of
+/// its parent are about the converted value.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum BoxConversion {
+    /// Convert the primitive value, and box the result as `wrapper`.
+    Boxing {
+        value: Conversion,
+        wrapper: ClassType,
+    },
+    /// Unbox a `wrapper`. The variable of a compound assignment, `++`, or `--` with this
+    /// conversion gets the result boxed.
+    Unboxing {
+        wrapper: ClassType,
+        value: PrimitiveType,
+        /// Whether the reference has another type and is cast to `wrapper` first.
+        is_checked: bool,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -380,7 +408,7 @@ enum ExpressionAttribution {
     RefCompare,
     Compound(CompoundAssignmentFacts),
     Conditional(ConditionalFacts),
-    RefConditional,
+    RefConditional(ConditionalKind),
     ArrayLength,
     ArrayClone,
     CheckCast,
@@ -398,7 +426,8 @@ enum DirectAttribution {
     RefCompare,
     Compound(CompoundAssignmentFacts),
     Conditional(ConditionalFacts),
-    RefConditional,
+    /// A conditional expression whose value is a reference.
+    RefConditional(ConditionalKind),
     ArrayLength,
     ArrayClone,
     /// A cast that is checked at run time.
@@ -436,6 +465,7 @@ struct ExprFacts {
     attributions: Vec<ExpressionAttribution>,
     constants: Vec<Option<ConstantFact>>,
     boolean_flows: Vec<Option<BooleanFlow>>,
+    box_conversions: FxHashMap<ExprId, BoxConversion>,
     /// The variable that each name or member selection denotes.
     variables: Vec<Option<ResolvedVar>>,
     declared_locals: Vec<Option<LocalId>>,
@@ -467,6 +497,7 @@ impl ExprFacts {
             attributions: vec![ExpressionAttribution::Missing; expr_count],
             constants: vec![None; expr_count],
             boolean_flows: vec![None; expr_count],
+            box_conversions: FxHashMap::default(),
             variables: vec![None; expr_count],
             declared_locals: vec![None; local_decl_count as usize],
             calls: Vec::new(),
@@ -552,7 +583,7 @@ impl ExprFacts {
             DirectAttribution::RefCompare => ExpressionAttribution::RefCompare,
             DirectAttribution::Compound(facts) => ExpressionAttribution::Compound(facts),
             DirectAttribution::Conditional(facts) => ExpressionAttribution::Conditional(facts),
-            DirectAttribution::RefConditional => ExpressionAttribution::RefConditional,
+            DirectAttribution::RefConditional(kind) => ExpressionAttribution::RefConditional(kind),
             DirectAttribution::ArrayLength => ExpressionAttribution::ArrayLength,
             DirectAttribution::ArrayClone => ExpressionAttribution::ArrayClone,
             DirectAttribution::CheckCast => ExpressionAttribution::CheckCast,
@@ -605,6 +636,14 @@ impl ExprFacts {
             self.library_fields.push(field);
             LibraryFieldId(u32::try_from(index).expect("a program has fewer selections"))
         })
+    }
+
+    fn record_box_conversion(&mut self, expr: ExprId, conversion: BoxConversion) {
+        let previous = self.box_conversions.insert(expr, conversion);
+        assert!(
+            previous.is_none_or(|it| it == conversion),
+            "box conversion changed between visits"
+        );
     }
 
     fn library_field(&self, id: LibraryFieldId) -> &LibraryField {
@@ -698,8 +737,15 @@ impl ExprFacts {
     fn is_ref_conditional(&self, expr: ExprId) -> bool {
         matches!(
             self.expression_attribution(expr),
-            ExpressionAttribution::RefConditional
+            ExpressionAttribution::RefConditional(_)
         )
+    }
+
+    /// Whether `expr`, which has no parentheses around it, is a reference conditional
+    /// expression.
+    fn is_reference_kind(&self, expr: ExprId) -> bool {
+        self.expression_attribution(expr)
+            == ExpressionAttribution::RefConditional(ConditionalKind::Reference)
     }
 
     fn is_array_length(&self, expr: ExprId) -> bool {
@@ -876,7 +922,7 @@ pub(crate) struct ResolvedInvocation {
 }
 
 impl ResolvedInvocation {
-    fn new(
+    pub(crate) fn new(
         classes: &ClassTable<'_>,
         owner: ClassType,
         member: impl Into<Cow<'static, str>>,
@@ -3044,6 +3090,15 @@ impl<'l> Analysis<'l> {
 
     pub fn expr_type(&self, expr: ExprId) -> Type {
         self.expr_facts.expr_type(expr)
+    }
+
+    pub(crate) fn box_conversion(&self, expr: ExprId) -> Option<BoxConversion> {
+        self.expr_facts.box_conversions.get(&expr).copied()
+    }
+
+    pub(crate) fn is_unboxed(&self, expr: ExprId) -> bool {
+        let conversion = self.box_conversion(expr);
+        matches!(conversion, Some(BoxConversion::Unboxing { .. }))
     }
 
     pub(crate) fn operand_conversion(&self, expr: ExprId) -> Conversion {

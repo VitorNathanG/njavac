@@ -915,7 +915,7 @@ fn nested_classes_in_the_constant_pool_are_listed() {
 }
 
 #[test]
-fn boxing_is_refused_as_unsupported() {
+fn boxing_in_a_call_is_refused_as_unsupported() {
     assert_refused(&[
         (
             UnsupportedSemantic,
@@ -957,50 +957,134 @@ fn boxing_is_refused_as_unsupported() {
             "boxing or variable arity in a call of constructor `C` is unsupported",
             &["C(Number n) {} void f() { new ¦C(1); }"],
         ),
+    ]);
+}
+
+#[test]
+fn boxing_and_unboxing_follow_the_context() {
+    for members in [
+        "void f(Object o, Object[] a) { o = 1; a[0] = 1; Integer i = 1; Number n = 1; Comparable c = 1; Object[] b = {1, \"x\"}; }",
+        "void f() { Byte b = 1; Short s = 'a'; Character c = 97; Long l = 1L; Boolean z = true; }",
+        "void f(int x, long y, boolean z, Integer i, Boolean b) { x += i; y <<= i; z &= b; x = i; y = i; x = (int) i; }",
+        "Object f() { return 1; }",
+        "int f(Object o, Number n, Comparable c) { return (int) o + (int) n + (int) c; }",
+        "Object f(int i) { Object x = (Object) i; return (Integer) i; }",
+        "void f(Boolean b) { if (b) {} while (b) {} do {} while (b); for (; b; ) {} b = !b && b || b ? b : b; }",
+        "void f(Integer i, int[] a) { a[i] = 1; Object o = new int[i]; i++; --i; i += 1; i -= 1; i <<= 2L; }",
+        "void f(Byte b, Short s, Character c, Long l, Float g, Double d) { int x = -b + -s + -c; long y = -l; float z = -g; double w = -d; }",
+        "void f(Boolean b, Long l) { b &= true; b = true & b; l += 1; l++; }",
+        "boolean f(Integer i, Long l) { return i < 1 | i == 1 | i < l | i != 'a'; }",
+        "void f(Integer i, Character c) { switch (i) { case 1: } switch (c) { case 'a': case 98: } }",
+        "Object f(boolean b, Integer i, Long l) { return b ? i : l; }",
+        "Object f(boolean b, String s) { Comparable c = b ? 1 : s; return b ? 1 : null; }",
+        "Integer f(boolean b, Integer i) { return b ? b ? i : null : 1; }",
+        "void f(boolean b, int[] i, long[] l, Half h) { Object o = b ? b ? i : l : h; }",
+    ] {
+        references(members);
+    }
+    assert_refused(&[
         (
-            UnsupportedSemantic,
-            "boxing and unboxing are unsupported",
+            SemanticError,
+            "cannot assign `int` to `Long`",
+            &["void f() { Long ¦l = 1; }"],
+        ),
+        (
+            SemanticError,
+            "cannot assign `char` to `Integer`",
+            &["void f() { Integer ¦i = 'a'; }"],
+        ),
+        (
+            SemanticError,
+            "cannot assign `Integer` to `byte`",
+            &["void f() { final Integer k = 5; byte ¦b = k; }"],
+        ),
+        (
+            SemanticError,
+            "incompatible types: `int` cannot be converted to `Byte`",
             &[
-                "void f() { Object ¦o = 1; }",
-                "void f(Object o) { ¦o = 1; }",
-                "void f(Object[] a) { ¦a[0] = 1; }",
-                "void f(int x, Integer i) { ¦x += i; }",
-                "void f(long x, Integer i) { ¦x <<= i; }",
-                "void f(boolean x, Boolean b) { ¦x &= b; }",
-                "void f(boolean b, int[] i, long[] l) { int ¦x = b ? i : l; }",
-                "void f(boolean b) { int ¦x = b ? \"a\" : new int[1]; }",
-                "void f() { Integer ¦i = 1; }",
-                "void f() { Number ¦n = 1; }",
-                "void f() { Comparable ¦c = 1; }",
-                "void f(Integer i) { int ¦x = i; }",
-                "Object f() { ¦return 1; }",
-                "void f() { Object[] a = ¦{1}; }",
-                "void f(Integer i) { int ¦x = (int) i; }",
-                "void f(Object o) { int ¦x = (int) o; }",
-                "void f(Boolean b) { ¦if (b) {} }",
-                "void f(Integer i, int[] a) { ¦a[i] = 1; }",
-                "void f(Integer i) { Object ¦a = new int[i]; }",
-                "void f(Integer i) { ¦i++; }",
-                "void f(Integer i) { int ¦x = -i; }",
-                "void f(Byte i) { int ¦x = -i; }",
-                "void f(Short i) { int ¦x = -i; }",
-                "void f(Character i) { int ¦x = -i; }",
-                "void f(Long i) { long ¦x = -i; }",
-                "void f(Float i) { float ¦x = -i; }",
-                "void f(Double i) { double ¦x = -i; }",
-                "boolean f(Boolean b) { ¦return true & b; }",
-                "boolean f(Integer i) { ¦return i < 1; }",
-                "boolean f(Integer i) { ¦return i == 1; }",
+                "void f() { Object ¦o = (Byte) 1; }",
+                "void f(Byte b) { ¦b += 1; }",
             ],
         ),
         (
-            UnsupportedSemantic,
-            "this compound assignment to a library type is unsupported",
+            SemanticError,
+            "missing return statement",
+            &["¦int f() { while ((Boolean) true) {} }"],
+        ),
+        (
+            SemanticError,
+            "cannot assign `int` to `Byte`",
             &[
-                "void f(Integer i) { ¦i += 1; }",
-                "void f(Integer i) { ¦i -= 1; }",
-                "void f(Boolean b) { ¦b &= true; }",
+                "void f() { Byte ¦b = 128; }",
+                "void f(int i) { Byte ¦b = i; }",
             ],
+        ),
+        (
+            SemanticError,
+            "cannot assign `Long` to `int`",
+            &["void f(Long l) { int ¦i = l; }"],
+        ),
+        (
+            SemanticError,
+            "cannot assign `Object` to `int`",
+            &["void f(Object o) { int ¦i = o; }"],
+        ),
+        (
+            SemanticError,
+            "cannot assign `null` to `int`",
+            &["void f(boolean b, Integer i) { int ¦x = b ? i : null; }"],
+        ),
+        (
+            SemanticError,
+            "cannot assign `int[]` to `int`",
+            &[
+                "void f(boolean b, int[] i, long[] l) { int ¦x = b ? i : l; }",
+                "static int[] a; static final int ¦N = true ? 1 : a;",
+            ],
+        ),
+        (
+            SemanticError,
+            "cannot assign `int` to `String`",
+            &["static final String ¦S = true ? \"a\" : 1;"],
+        ),
+        (
+            SemanticError,
+            "incompatible types: `int` cannot be converted to `Long`",
+            &["void f(int i) { Object ¦o = (Long) i; }"],
+        ),
+        (
+            SemanticError,
+            "incompatible types: `Integer` cannot be converted to `short`",
+            &["void f(Integer i) { short ¦s = (short) i; }"],
+        ),
+        (
+            SemanticError,
+            "incompatible types: `String` cannot be converted to `int`",
+            &["void f(String s) { int ¦i = (int) s; }"],
+        ),
+        (
+            SemanticError,
+            "incompatible types: `null` cannot be converted to `int`",
+            &["void f() { int ¦i = (int) null; }"],
+        ),
+        (
+            SemanticError,
+            "invalid equality operands",
+            &[
+                "boolean f(Object o) { ¦return o == 1; }",
+                "boolean f(Boolean b) { ¦return b == 1; }",
+                "boolean f() { ¦return null == 1; }",
+            ],
+        ),
+        (
+            SemanticError,
+            "switch case constant for an `Integer` must have type int",
+            &["void f(Integer i) { switch (i) { ¦case 'a': } }"],
+        ),
+        (
+            SemanticError,
+            "if condition requires boolean operands",
+            &["void f(Integer i) { ¦if (i) {} }"],
         ),
     ]);
 }
@@ -1075,15 +1159,15 @@ fn reference_conversions_follow_the_class_files() {
             UnsupportedSemantic,
             "a conditional expression over unrelated types is unsupported",
             &[
-                "Object f(boolean b, Integer i, Long l) { ¦return b ? i : l; }",
-                "void f(boolean b, int[] i, long[] l, Half h) { Object ¦o = b ? b ? i : l : h; }",
+                "Object f(boolean b, int[] i, Long l) { ¦return (Object) (b ? i : l); }",
+                "void f(boolean b, int[] i, long[] l, Half h) { Object ¦o = (Object) (b ? b ? i : l : h); }",
             ],
         ),
         (
             UnsupportedSemantic,
             "a switch over this type is unsupported",
             &[
-                "void f(Integer i) { ¦switch (i) { case 1: } }",
+                "void f(Long i) { ¦switch (i) { default: } }",
                 "void f(Thread t) { ¦switch (t.getState()) {} }",
                 "void f(Thread t) { ¦switch (t.getState()) { case NEW: break; default: } }",
                 "void f(Object o) { ¦switch (o) { case Sub.NONE: } }",

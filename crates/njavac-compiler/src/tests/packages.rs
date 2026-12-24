@@ -674,7 +674,7 @@ fn array_and_conditional_types_convert_to_their_interfaces() {
     );
     refuse(&[(
         SemanticError,
-        "cannot assign `Serializable` to `Cloneable`",
+        "cannot assign `String` to `Cloneable`",
         &["class A { void f(boolean c, int[] x) { Cloneable ¦k = c ? \"a\" : x; } }"],
     )]);
 }

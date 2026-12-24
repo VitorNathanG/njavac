@@ -9,7 +9,7 @@ mod resources;
 
 pub(super) use attribution::{OBJECT_METHODS, ObjectMethodCall};
 
-use attribution::ResultUse;
+use attribution::{PolyContext, ResultUse};
 use exceptions::{Handler, TryBlock, innermost_finally};
 
 use std::cell::RefCell;
@@ -32,7 +32,7 @@ use super::library_member::library_field;
 use super::member::{FoundField, NamedVariable};
 use super::scope;
 use super::static_import::ImportedField;
-use super::subtyping::uses_library;
+use super::subtyping::{unboxed_type, uses_library};
 use super::{
     ASSERTIONS_DISABLED, ArrayInitFacts, CallReceiver, ClassContext, ClosedResource,
     ConstructorCall, ConstructorId, ConstructorInfo, EnclosingInstance, ExprFacts, FieldAccess,
@@ -629,6 +629,8 @@ struct MethodAnalyzer<'a, 'c, 'm> {
     /// The operand of the last cast that was reached, without parentheses, and the type of
     /// the cast. It stays set, because an expression is the operand of one cast at most.
     cast_operand: Option<(ExprId, Type)>,
+    /// The next expression that has a context for a reference conditional expression.
+    poly_expr: Option<(ExprId, PolyContext)>,
     locals: Vec<LocalInfo>,
     /// The assignments of each local up to the current position.
     assignments: Vec<Assignments>,
@@ -678,6 +680,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             has_outer_parameter: false,
             is_omitted: false,
             cast_operand: None,
+            poly_expr: None,
             locals: Vec::new(),
             assignments: Vec::new(),
             effectively_final_uses: Vec::new(),
@@ -1559,10 +1562,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         exprs: &ExprArena,
     ) -> SemaResult<ValueConversion> {
         match init {
-            VarInit::Expr(expr) => {
-                let source = self.validate_expr_value(expr, span, exprs)?;
-                self.require_assignable(target, source, expr, span)
-            }
+            VarInit::Expr(expr) => self.validate_assigned(expr, target, span, exprs),
             VarInit::ArrayInit(id) => {
                 self.validate_array_init(id, target, exprs)?;
                 Ok(ValueConversion::Reference)
@@ -1861,13 +1861,11 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                                 .into());
                             }
                             (false, Some(expr_id)) => {
-                                let source =
-                                    self.validate_expr_value(*expr_id, stmt.span, exprs)?;
-                                let conv = self.require_assignable(
-                                    return_type,
-                                    source,
+                                let conv = self.validate_assigned(
                                     *expr_id,
+                                    return_type,
                                     stmt.span,
+                                    exprs,
                                 )?;
                                 let previous = self.return_conversions.insert(*expr_id, conv);
                                 assert!(
@@ -1903,9 +1901,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 then_branch,
                 else_branch,
             } => {
-                let (cond_ty, cond_bool) = self.validate_expr(*cond, stmt.span, exprs)?;
-                self.require_boolean(cond_ty, stmt.span, "if condition")?;
-                let cond_bool = cond_bool.expect("boolean condition must yield BoolFlowState");
+                let cond_bool = self.validate_condition(*cond, stmt.span, exprs, "if condition")?;
 
                 let taken = self.expr_facts.boolean_flow(*cond).code_free();
                 let is_omitted = self.is_omitted;
@@ -2048,9 +2044,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 let active_base = self.active_vars.len();
                 self.push_loop(immediate_label, active_base, active_base);
 
-                let (cond_ty, cond_bool) = self.validate_expr(*cond, stmt.span, exprs)?;
-                self.require_boolean(cond_ty, stmt.span, "while condition")?;
-                let cond_bool = cond_bool.expect("boolean condition must yield BoolFlowState");
+                let cond_bool =
+                    self.validate_condition(*cond, stmt.span, exprs, "while condition")?;
                 let const_bool = self.const_bool_value(*cond);
 
                 self.flow = cond_bool.when_true;
@@ -2084,17 +2079,15 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 let continue_active_base = self.active_vars.len();
                 self.push_loop(immediate_label, break_active_base, continue_active_base);
 
-                let (cond_when_true, cond_when_false, const_bool) = if let Some(cond) =
-                    &for_stmt.cond
-                {
-                    let (cond_ty, cond_bool) = self.validate_expr(cond.expr, cond.span, exprs)?;
-                    self.require_boolean(cond_ty, cond.span, "for condition")?;
-                    let cond_bool = cond_bool.expect("boolean condition must yield BoolFlowState");
-                    let const_bool = self.const_bool_value(cond.expr);
-                    (cond_bool.when_true, cond_bool.when_false, const_bool)
-                } else {
-                    (self.flow.clone(), self.vacuous(), Some(true))
-                };
+                let (cond_when_true, cond_when_false, const_bool) =
+                    if let Some(cond) = &for_stmt.cond {
+                        let cond_bool =
+                            self.validate_condition(cond.expr, cond.span, exprs, "for condition")?;
+                        let const_bool = self.const_bool_value(cond.expr);
+                        (cond_bool.when_true, cond_bool.when_false, const_bool)
+                    } else {
+                        (self.flow.clone(), self.vacuous(), Some(true))
+                    };
 
                 self.flow = cond_when_true;
                 let _ = self.validate_stmt(&for_stmt.body, exprs, const_bool != Some(false))?;
@@ -2131,9 +2124,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 before_cond.truncate_above(active_base);
 
                 self.flow = before_cond;
-                let (cond_ty, cond_bool) = self.validate_expr(*cond, stmt.span, exprs)?;
-                self.require_boolean(cond_ty, stmt.span, "do-while condition")?;
-                let cond_bool = cond_bool.expect("boolean condition must yield BoolFlowState");
+                let cond_bool =
+                    self.validate_condition(*cond, stmt.span, exprs, "do-while condition")?;
                 let const_bool = self.const_bool_value(*cond);
                 let du_back_edge = cond_bool.when_true.du;
 
@@ -2154,7 +2146,16 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     String,
                 }
 
-                let selector_ty = self.validate_expr_value(*selector, stmt.span, exprs)?;
+                let declared_ty = self.validate_expr_value(*selector, stmt.span, exprs)?;
+                let selector_ty = match unboxed_type(self.class.classes, declared_ty) {
+                    Some(
+                        PrimitiveType::Byte
+                        | PrimitiveType::Short
+                        | PrimitiveType::Char
+                        | PrimitiveType::Int,
+                    ) => self.unboxed(*selector, declared_ty),
+                    _ => declared_ty,
+                };
                 let selector_kind = if selector_ty.is_string() {
                     SwitchSelector::String
                 } else if self.is_unsupported_selector(selector_ty, groups, exprs)? {
@@ -2271,6 +2272,17 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                                             )
                                             .into());
                                         };
+                                        // Boxing gives no `Integer` for a constant of another
+                                        // type (JLS 25 §14.11.1, §5.2).
+                                        let is_convertible = declared_ty == selector_ty
+                                            || selector_prim != PrimitiveType::Int
+                                            || case_ty == selector_ty;
+                                        if !is_convertible {
+                                            return Err(Diagnostic::semantic(
+                                                *span,
+                                                "switch case constant for an `Integer` must have type int",
+                                            ).into());
+                                        }
                                         if !fits_integral_target(selector_prim, val) {
                                             return Err(Diagnostic::semantic(
                                                 *span,

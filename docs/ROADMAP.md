@@ -32,9 +32,8 @@ Execute one cohesive milestone per cycle in strict JLS/JVMS dependency order. Ev
 
 ### Boxing, Unboxing, and Varargs
 
-- Primitive/wrapper conversions (JLS 5.1.7 `valueOf` preserving cache identity, JLS 5.1.8 `*Value` with null NPE), JLS 5.5 casting-context unboxing (`(int) obj` narrowing `Object` to `Integer` then unboxing, `(long) integerObj` unboxing plus widening, while rejecting `(byte) integerObj` unboxing plus narrowing and `(Long) 1` widening plus boxing), implicit constant narrowing + boxing (`Byte b = 10;` valid, `Long l = 10;` invalid), mixed vs wrapper-wrapper `==`/`!=`, `if (Boolean)` (ensuring non-constant `(Boolean)` casts collapse when-true/when-false DA/DU per the `BoolCastDa` entry in [Known `javac` Bugs](JAVAC-BUGS.md)), compound assignment and `++`/`--` on boxed locals/fields/array elements, conditional `?:` boxing/unboxing, and `switch` on boxed `Byte`/`Short`/`Character`/`Integer` (unboxing with NPE on `null`).
 - Varargs (`T...`, `ACC_VARARGS`), call-site array packing in `desugar`, and full JLS 15.12.2 three-mode overload resolution (strict invocation, loose invocation with boxing/unboxing, variable-arity invocation) plus `f(null)` array-vs-element disambiguation. Boxing in `?:` arguments of signature polymorphic methods, per `PolySigBox` in [Known `javac` Bugs](JAVAC-BUGS.md).
-- Exit criteria: corpus verifies cache identity (`Integer.valueOf(127)` vs `128`), null unboxing NPEs, casting-context unboxing (`(int) obj`, `(long) integerObj`) plus negative tests for `(byte) integerObj` and `(Long) 1`, boxed compound assignments with single receiver/index evaluation, boxed `switch`, and tricky strict/loose/varargs overload and ambiguity diagnostics.
+- Exit criteria: corpus verifies boxed and unboxed arguments, and tricky strict/loose/varargs overload and ambiguity diagnostics.
 
 ### Generics, Wildcards, Core JLS 18 Inference, Enhanced `for`, and Local `var`
 

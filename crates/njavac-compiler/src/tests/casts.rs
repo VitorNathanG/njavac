@@ -3,9 +3,7 @@ use std::sync::LazyLock;
 use super::library_rules::references_of;
 use super::{DecodedFullClass, decode_full_class, source_error};
 use crate::diagnostic::Diagnostic;
-use crate::diagnostic::DiagnosticCode::{
-    self, ParseError, SemanticError, UnsupportedSemantic, UnsupportedSyntax,
-};
+use crate::diagnostic::DiagnosticCode::{self, ParseError, SemanticError, UnsupportedSyntax};
 use crate::library::Library;
 use crate::test_library::{
     ABSTRACT, ClassSpec, FINAL, INTERFACE, PUBLIC, library_of, standard_classes,
@@ -274,11 +272,6 @@ fn a_name_in_parentheses_is_a_type_only_before_an_operand() {
             SemanticError,
             "incompatible types: `int` cannot be converted to `String`",
             &["Object ¦x = (String) i;"],
-        ),
-        (
-            UnsupportedSemantic,
-            "boxing and unboxing are unsupported",
-            &["Object ¦x = (Object) i;", "Object ¦x = (Integer) i;"],
         ),
         (
             SemanticError,

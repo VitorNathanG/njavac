@@ -927,7 +927,21 @@ impl PrimitiveType {
         )
     }
 
-    fn source_name(self) -> &'static str {
+    /// The binary name of the class that boxes a value (JLS 25 §5.1.7).
+    pub(crate) fn wrapper_name(self) -> &'static str {
+        match self {
+            PrimitiveType::Boolean => "java/lang/Boolean",
+            PrimitiveType::Byte => "java/lang/Byte",
+            PrimitiveType::Char => "java/lang/Character",
+            PrimitiveType::Short => "java/lang/Short",
+            PrimitiveType::Int => "java/lang/Integer",
+            PrimitiveType::Long => "java/lang/Long",
+            PrimitiveType::Float => "java/lang/Float",
+            PrimitiveType::Double => "java/lang/Double",
+        }
+    }
+
+    pub(crate) fn source_name(self) -> &'static str {
         match self {
             PrimitiveType::Int => "int",
             PrimitiveType::Long => "long",
@@ -2219,6 +2233,30 @@ impl ExprArena {
             }
             _ => false,
         })
+    }
+
+    /// The line of the first token of an expression.
+    pub(crate) fn first_line(&self, mut expr: ExprId) -> u32 {
+        loop {
+            expr = match self[expr] {
+                ExprKind::Binary { left, .. }
+                | ExprKind::Compare { left, .. }
+                | ExprKind::Logical { left, .. } => left,
+                ExprKind::Conditional { cond, .. } => cond,
+                ExprKind::InstanceOf { expr, .. } => expr,
+                ExprKind::Assign { target, .. }
+                | ExprKind::CompoundAssign { target, .. }
+                | ExprKind::Update {
+                    form: UpdateForm::Postfix,
+                    target,
+                    ..
+                }
+                | ExprKind::Call { target, .. } => target,
+                ExprKind::Index { array, .. } => array,
+                ExprKind::Select { qualifier, .. } => qualifier,
+                _ => return self.line(expr),
+            };
+        }
     }
 
     /// Strip any surrounding `ExprKind::Paren` wrappers and return the inner node.

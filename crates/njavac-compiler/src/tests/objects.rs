@@ -431,7 +431,10 @@ fn values_of_the_source_class_convert_only_to_itself_and_object() {
         &[
             (
                 "cannot assign `String` to `Negative`",
-                &["void f() { Negative c = \"a\"; }"],
+                &[
+                    "void f() { Negative c = \"a\"; }",
+                    "void f(Negative c, boolean b) { Negative x = b ? c : \"a\"; }",
+                ],
             ),
             (
                 "cannot assign `Negative` to `String`",
@@ -443,10 +446,7 @@ fn values_of_the_source_class_convert_only_to_itself_and_object() {
             ),
             (
                 "cannot assign `Object` to `Negative`",
-                &[
-                    "void f() { Negative[] a = {new Object()}; }",
-                    "void f(Negative c, boolean b) { Negative x = b ? c : \"a\"; }",
-                ],
+                &["void f() { Negative[] a = {new Object()}; }"],
             ),
             (
                 "cannot assign `Object[]` to `Negative[]`",

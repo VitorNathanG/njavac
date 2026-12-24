@@ -3967,16 +3967,8 @@ public class MethodOps {
             compile(src, file).unwrap_or_else(|err| panic!("{src}: {}", err.message));
         }
 
-        // NJS1001: deferred ternary/calls/switch.
+        // NJS1001: deferred calls/switch.
         for (file, src) in [
-            (
-                "Negative.java",
-                wrap_main("boolean c = true; Object o = c ? 1 : \"a\";"),
-            ),
-            (
-                "Negative.java",
-                wrap_main("boolean c = true; Object o = c ? 1 : null;"),
-            ),
             (
                 "Negative.java",
                 wrap_main("Object o = \"a\"; o.getClass();"),

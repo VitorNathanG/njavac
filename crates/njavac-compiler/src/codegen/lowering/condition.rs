@@ -90,6 +90,8 @@ impl<'m> Gen<'_, 'm> {
             return Ok(());
         }
         match &self.exprs[expr] {
+            // An unboxed value, whatever the expression is.
+            _ if self.analysis.is_unboxed(expr) => self.gen_value_branch(expr, target, jump_when),
             ExprKind::Paren(inner) => self.gen_branch(*inner, target, jump_when),
             ExprKind::Unary {
                 op: UnaryOp::Not,
@@ -165,12 +167,19 @@ impl<'m> Gen<'_, 'm> {
                 let target = target.expect("unreachable boolean outcome emitted a branch");
                 self.gen_compare_branch(expr, *op, *left, *right, target, jump_when)
             }
-            _ => {
-                let target = target.expect("unreachable boolean outcome emitted a branch");
-                self.gen_value(expr)?;
-                self.emit_cond_branch(if jump_when { IFNE } else { IFEQ }, target)
-            }
+            _ => self.gen_value_branch(expr, target, jump_when),
         }
+    }
+
+    fn gen_value_branch(
+        &mut self,
+        expr: ExprId,
+        target: Option<Label>,
+        jump_when: bool,
+    ) -> Result<(), CodegenError> {
+        let target = target.expect("unreachable boolean outcome emitted a branch");
+        self.gen_value(expr)?;
+        self.emit_cond_branch(if jump_when { IFNE } else { IFEQ }, target)
     }
 
     fn gen_compare_branch(

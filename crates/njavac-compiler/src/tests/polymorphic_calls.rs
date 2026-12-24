@@ -207,6 +207,7 @@ fn other_calls_follow_the_ordinary_rules() {
         "class X { Object f(Natives n, Object[] o, String[] s) { n.strings(s); n.objects(s); return n.objects(o); } }",
     );
     let row = |body: &str| program(&format!("{body} return s;"));
+    accept(&LIBRARY, &row("n = (int) (c ? v.get() : v.get());"));
     let arity = |name: &str| {
         format!("boxing or variable arity in a call of method `{name}` is unsupported")
     };
@@ -214,12 +215,9 @@ fn other_calls_follow_the_ordinary_rules() {
         &LIBRARY,
         &[
             (
-                UnsupportedSemantic,
-                "boxing and unboxing are unsupported",
-                &[
-                    &row("¦n = v.get();"),
-                    &row("¦n = (int) (c ? v.get() : v.get());"),
-                ],
+                SemanticError,
+                "cannot assign `Object` to `int`",
+                &[&row("¦n = v.get();")],
             ),
             (
                 SemanticError,

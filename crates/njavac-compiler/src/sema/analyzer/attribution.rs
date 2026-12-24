@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::num::NonZeroU8;
 
-use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
+use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::{
     ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, ClassFileRecord, JAVA_LANG_CLASS,
     JAVA_LANG_OBJECT, JAVA_LANG_THROWABLE, LibraryError, Member, MethodRecord, Origin, Selection,
@@ -28,14 +28,15 @@ use super::super::library_member::{
 use super::super::member::{Denied, Found, FoundMethod};
 use super::super::subtyping::{
     Support, conditional_reference_type, could_box, is_castable, is_interface,
-    is_reference_subtype, is_strict_applicable, is_wrapper, reference_comparison,
+    is_reference_subtype, is_strict_applicable, reference_comparison, unboxed_type,
 };
 use super::super::{
-    BinaryExpressionFacts, CONSTRUCTOR_NAME, CallReceiver, CompoundAssignmentFacts,
-    ConditionalFacts, ConstructorId, Conversion, DirectAttribution, EnclosingInstance, ExprFacts,
-    FieldAccess, MethodHeader, ResolvedCall, ResolvedInvocation, ResolvedVar, ValueConversion,
-    binary_promote, conditional_numeric_type, is_implicit_constant_narrowing, is_integral,
-    is_numeric, resolve_type, select_chain_root, unary_promote,
+    BinaryExpressionFacts, BoxConversion, CONSTRUCTOR_NAME, CallReceiver, CompoundAssignmentFacts,
+    ConditionalFacts, ConditionalKind, ConstructorId, Conversion, DirectAttribution,
+    EnclosingInstance, ExprFacts, FieldAccess, MethodHeader, ResolvedCall, ResolvedInvocation,
+    ResolvedVar, ValueConversion, binary_promote, conditional_numeric_type,
+    is_implicit_constant_narrowing, is_integral, is_numeric, primitive_widens_to, resolve_type,
+    select_chain_root, unary_promote,
 };
 use super::{
     ActiveTarget, BoolFlowState, ConstructorCaller, DaDuState, MethodAnalyzer, NamedVariable,
@@ -541,10 +542,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             }
             ExprKind::Cast { ty, expr: inner } => {
                 let target = (*ty).into();
-                let source = self.validate_cast_operand(*inner, target, span, exprs)?;
-                if could_box(self.class.classes, source, target) {
-                    return Err(boxing_unsupported(span));
-                }
+                let operand = self.validate_cast_operand(*inner, target, span, exprs)?;
+                let source = self.unboxed_for_cast(*inner, operand, *ty, span)?;
                 if !((is_numeric(source) && is_numeric(target))
                     || (source.is_boolean() && target.is_boolean()))
                 {
@@ -571,7 +570,16 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             ExprKind::Compare { op, left, right } => {
                 let left_ty = self.validate_expr_value(*left, span, exprs)?;
                 let right_ty = self.validate_expr_value(*right, span, exprs)?;
-                let attribution = self.validate_compare(*op, left_ty, right_ty, span)?;
+                let is_reference = matches!(op, CmpOp::Eq | CmpOp::Ne)
+                    && left_ty.is_reference_or_null()
+                    && right_ty.is_reference_or_null();
+                let attribution = if is_reference {
+                    self.validate_reference_equality(left_ty, right_ty, span)?
+                } else {
+                    let left_ty = self.unboxed(*left, left_ty);
+                    let right_ty = self.unboxed(*right, right_ty);
+                    self.validate_compare(*op, left_ty, right_ty, span)?
+                };
                 let ty: Type = PrimitiveType::Boolean.into();
                 let constant = self.record_expr_facts(expr, exprs, ty, attribution);
                 Ok(self.finish_leaf_expr(ty, constant))
@@ -640,9 +648,16 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     ) -> SemaResult<Type> {
         let target = resolve_type(&ty.base, ty.dims, ty.span, self.scope)?;
         let source = self.validate_cast_operand(inner, target, span, exprs)?;
-        if could_box(self.class.classes, source, target) {
-            return Err(boxing_unsupported(span));
-        }
+        let source = match source {
+            Type::Primitive(primitive) => {
+                let boxed = Type::Class(self.wrapper(primitive)?);
+                if !is_reference_subtype(self.class.classes, boxed, target)? {
+                    return Err(self.incompatible(source, target, span).into());
+                }
+                self.box_value(inner, primitive, primitive)?
+            }
+            _ => source,
+        };
         self.require_castable(source, target, span)?;
         // The verifier gives `null` no class, so its cast is kept.
         let is_checked =
@@ -676,15 +691,138 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if source.is_reference_or_null() && is_castable(classes, source, target)? {
             return Ok(());
         }
-        Err(Diagnostic::semantic(
-            span,
-            format!(
-                "incompatible types: `{}` cannot be converted to `{}`",
-                source.source_name(classes),
-                target.source_name(classes)
-            ),
-        )
-        .into())
+        Err(self.incompatible(source, target, span).into())
+    }
+
+    fn incompatible(&self, source: Type, target: Type, span: Span) -> Diagnostic {
+        let classes = self.class.classes;
+        let message = format!(
+            "incompatible types: `{}` cannot be converted to `{}`",
+            source.source_name(classes),
+            target.source_name(classes)
+        );
+        Diagnostic::semantic(span, message)
+    }
+
+    fn wrapper(&self, primitive: PrimitiveType) -> Result<ClassType, LibraryError> {
+        self.class.classes.class_type(primitive.wrapper_name())
+    }
+
+    /// Convert `expr`, of the type `source`, to `primitive`, and box it (JLS 25 §5.1.7).
+    /// Returns the wrapper class.
+    fn box_value(
+        &mut self,
+        expr: ExprId,
+        source: PrimitiveType,
+        primitive: PrimitiveType,
+    ) -> Result<Type, LibraryError> {
+        let wrapper = self.wrapper(primitive)?;
+        let value = Conversion::new(source, primitive);
+        let conversion = BoxConversion::Boxing { value, wrapper };
+        self.expr_facts.record_box_conversion(expr, conversion);
+        Ok(Type::Class(wrapper))
+    }
+
+    /// Unbox `expr` if its type `ty` is a wrapper class (JLS 25 §5.1.8). Returns the type of
+    /// the converted value.
+    pub(super) fn unboxed(&mut self, expr: ExprId, ty: Type) -> Type {
+        let (Type::Class(wrapper), Some(value)) = (ty, unboxed_type(self.class.classes, ty)) else {
+            return ty;
+        };
+        let conversion = BoxConversion::Unboxing {
+            wrapper,
+            value,
+            is_checked: false,
+        };
+        self.expr_facts.record_box_conversion(expr, conversion);
+        value.into()
+    }
+
+    /// Validate an operand of which the context needs a primitive value.
+    fn validate_operand(
+        &mut self,
+        expr: ExprId,
+        span: Span,
+        exprs: &ExprArena,
+    ) -> SemaResult<Type> {
+        let ty = self.validate_expr_value(expr, span, exprs)?;
+        Ok(self.unboxed(expr, ty))
+    }
+
+    /// Unbox the operand of a cast to `target` (JLS 25 §5.5). Only a wrapper class permits a
+    /// widening conversion after that. Returns the type of the converted value.
+    fn unboxed_for_cast(
+        &mut self,
+        operand: ExprId,
+        source: Type,
+        target: PrimitiveType,
+        span: Span,
+    ) -> SemaResult<Type> {
+        if source.as_primitive().is_some() {
+            return Ok(source);
+        }
+        if let Some(value) = unboxed_type(self.class.classes, source) {
+            if !primitive_widens_to(value, target) {
+                return Err(self.incompatible(source, target.into(), span).into());
+            }
+            return Ok(self.unboxed(operand, source));
+        }
+        let wrapper = self.wrapper(target)?;
+        if source == Type::Null || !is_castable(self.class.classes, source, Type::Class(wrapper))? {
+            return Err(self.incompatible(source, target.into(), span).into());
+        }
+        let conversion = BoxConversion::Unboxing {
+            wrapper,
+            value: target,
+            is_checked: true,
+        };
+        self.expr_facts.record_box_conversion(operand, conversion);
+        Ok(target.into())
+    }
+
+    /// Validate a condition, which has the type `boolean` or `Boolean`. The latter has one
+    /// state of the variables for both results (JLS 25 §16.1.10).
+    pub(super) fn validate_condition(
+        &mut self,
+        expr: ExprId,
+        span: Span,
+        exprs: &ExprArena,
+        context: &str,
+    ) -> SemaResult<BoolFlowState> {
+        let (ty, state) = self.validate_expr(expr, span, exprs)?;
+        if !self.unboxed(expr, ty).is_boolean() {
+            let message = format!("{context} requires boolean operands");
+            return Err(Diagnostic::semantic(span, message).into());
+        }
+        Ok(state.unwrap_or_else(|| BoolFlowState {
+            when_true: self.flow.clone(),
+            when_false: self.flow.clone(),
+        }))
+    }
+
+    /// Validate a value in an assignment context with the type `target` (JLS 25 §5.2).
+    pub(super) fn validate_assigned(
+        &mut self,
+        expr: ExprId,
+        target: Type,
+        span: Span,
+        exprs: &ExprArena,
+    ) -> SemaResult<ValueConversion> {
+        let context = PolyContext::Assignment(target);
+        self.poly_expr = Some((exprs.unwrap_parens(expr), context));
+        let source = self.validate_expr_value(expr, span, exprs)?;
+        self.convert_assigned(target, source, expr, span)
+    }
+
+    /// Validate an argument of a call.
+    pub(super) fn validate_argument(
+        &mut self,
+        expr: ExprId,
+        span: Span,
+        exprs: &ExprArena,
+    ) -> SemaResult<Type> {
+        self.poly_expr = Some((exprs.unwrap_parens(expr), PolyContext::Argument));
+        self.validate_expr_value(expr, span, exprs)
     }
 
     /// Validate consecutive member selections and array accesses iteratively, so
@@ -801,7 +939,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let Some(array) = array_ty.as_array() else {
             return Err(Diagnostic::semantic(span, "array required for indexing").into());
         };
-        let index_ty = self.validate_expr_value(index, span, exprs)?;
+        let index_ty = self.validate_operand(index, span, exprs)?;
         self.require_int_promotable(index_ty, span, "array index")?;
         let component = array.component_type();
         self.record_expr_facts(expr, exprs, component, DirectAttribution::Leaf);
@@ -826,7 +964,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         match &new_array.kind {
             NewArrayKind::Dims { dim_exprs, .. } => {
                 for &dim in dim_exprs {
-                    let dim_ty = self.validate_expr_value(dim, span, exprs)?;
+                    let dim_ty = self.validate_operand(dim, span, exprs)?;
                     self.require_int_promotable(dim_ty, span, "array dimension")?;
                 }
             }
@@ -843,9 +981,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         span: Span,
         exprs: &ExprArena,
     ) -> SemaResult<(Type, Option<BoolFlowState>)> {
-        let (inner_ty, inner_bool) = self.validate_expr(inner, span, exprs)?;
-        self.require_boolean(inner_ty, span, "unary `!`")?;
-        let inner_bool = inner_bool.expect("boolean operand must yield BoolFlowState");
+        let inner_bool = self.validate_condition(inner, span, exprs, "unary `!`")?;
         let ty: Type = PrimitiveType::Boolean.into();
         let attribution = DirectAttribution::Operand(Conversion::new(
             PrimitiveType::Boolean,
@@ -867,7 +1003,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         span: Span,
         exprs: &ExprArena,
     ) -> SemaResult<(Type, Option<BoolFlowState>)> {
-        let inner_ty = self.validate_expr_value(inner, span, exprs)?;
+        let inner_ty = self.validate_operand(inner, span, exprs)?;
         match op {
             UnaryOp::Plus => self.require_numeric(inner_ty, span, "unary `+`")?,
             UnaryOp::Neg => self.require_numeric(inner_ty, span, "unary `-`")?,
@@ -989,7 +1125,15 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                         stack.pop().expect("missing right binary operand");
                     let (left_expr, left_ty, left_val, left_attr) =
                         stack.pop().expect("missing left binary operand");
-                    let (ty, attribution) = self.validate_binary(op, left_ty, right_ty, span)?;
+                    let is_concat =
+                        op == BinOp::Add && (left_ty.is_string() || right_ty.is_string());
+                    let (ty, attribution) = if is_concat {
+                        (Type::string(), DirectAttribution::StringConcat)
+                    } else {
+                        let left_ty = self.unboxed(left_expr, left_ty);
+                        let right_ty = self.unboxed(right_expr, right_ty);
+                        self.validate_binary(op, left_ty, right_ty, span)?
+                    };
                     if matches!(attribution, DirectAttribution::StringConcat) {
                         if left_val.is_constant_value() && right_val.is_constant_value() {
                             absorb_pending(self.expr_facts, left_expr, left_attr);
@@ -1041,9 +1185,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let ExprKind::Logical { op, left, right } = exprs[expr] else {
             unreachable!()
         };
-        let (left_ty, left_bool) = self.validate_expr(left, span, exprs)?;
-        self.require_boolean(left_ty, span, "logical operator")?;
-        let left_bool = left_bool.expect("boolean left operand must yield BoolFlowState");
+        let left_bool = self.validate_condition(left, span, exprs, "logical operator")?;
         let post_left = self.flow.clone();
 
         let BoolFlowState {
@@ -1058,10 +1200,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let is_omitted = self.is_omitted;
         let decided = self.expr_facts.boolean_flow(left).code_free();
         self.is_omitted = is_omitted || decided == Some(op == LogOp::Or);
-        let (right_ty, right_bool) = self.validate_expr(right, span, exprs)?;
+        let right_bool = self.validate_condition(right, span, exprs, "logical operator")?;
         self.is_omitted = is_omitted;
-        self.require_boolean(right_ty, span, "logical operator")?;
-        let right_bool = right_bool.expect("boolean right operand must yield BoolFlowState");
         let (when_true, when_false) = match op {
             LogOp::And => (
                 right_bool.when_true,
@@ -1105,26 +1245,59 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         else {
             unreachable!()
         };
-        let (cond_ty, cond_bool) = self.validate_expr(cond, span, exprs)?;
-        self.require_boolean(cond_ty, span, "conditional condition")?;
-        let cond_bool = cond_bool.expect("boolean condition must yield BoolFlowState");
+        let context = self.poly_expr.take().filter(|&(it, _)| it == expr);
+        let context = context.map(|(_, context)| context);
+        let cond_bool = self.validate_condition(cond, span, exprs, "conditional condition")?;
         let post_cond = self.flow.clone();
 
         let is_omitted = self.is_omitted;
         let taken = self.expr_facts.boolean_flow(cond).code_free();
         self.flow = cond_bool.when_true;
         self.is_omitted = is_omitted || taken == Some(false);
+        let arm = |arm: ExprId| context.map(|context| (exprs.unwrap_parens(arm), context));
+        self.poly_expr = arm(then_expr);
         let (then_ty, then_bool) = self.validate_expr(then_expr, span, exprs)?;
         let then_after = std::mem::replace(&mut self.flow, cond_bool.when_false);
 
         self.is_omitted = is_omitted || taken == Some(true);
+        self.poly_expr = arm(else_expr);
         let (else_ty, else_bool) = self.validate_expr(else_expr, span, exprs)?;
         self.is_omitted = is_omitted;
         let else_after = std::mem::replace(&mut self.flow, DaDuState::entry());
 
-        if then_ty.is_boolean() && else_ty.is_boolean() {
-            let then_bool = then_bool.expect("boolean then arm must yield BoolFlowState");
-            let else_bool = else_bool.expect("boolean else arm must yield BoolFlowState");
+        let values = (
+            self.primitive_value(then_expr, then_ty, exprs),
+            self.primitive_value(else_expr, else_ty, exprs),
+        );
+        let (then_prim, else_prim) = match values {
+            (Some(t), Some(e)) if t.is_numeric() == e.is_numeric() => (t, e),
+            _ => {
+                self.flow = intersect(then_after, &else_after);
+                let arms = [(then_expr, then_ty), (else_expr, else_ty)];
+                let ty = self.reference_conditional_type(arms, context, span)?;
+                let kind = ConditionalKind::Reference;
+                self.record_expr_facts(expr, exprs, ty, DirectAttribution::RefConditional(kind));
+                return Ok((ty, None));
+            }
+        };
+        if then_ty == else_ty && then_ty.is_reference() {
+            self.flow = intersect(then_after, &else_after);
+            let attribution = DirectAttribution::RefConditional(ConditionalKind::Unboxable);
+            self.record_expr_facts(expr, exprs, then_ty, attribution);
+            return Ok((then_ty, None));
+        }
+        self.unboxed(then_expr, then_ty);
+        self.unboxed(else_expr, else_ty);
+
+        if !then_prim.is_numeric() {
+            let split = |state: Option<BoolFlowState>, after: DaDuState| {
+                state.unwrap_or_else(|| BoolFlowState {
+                    when_true: after.clone(),
+                    when_false: after,
+                })
+            };
+            let then_bool = split(then_bool, then_after);
+            let else_bool = split(else_bool, else_after);
             let when_true = intersect(then_bool.when_true, &else_bool.when_true);
             let when_false = intersect(then_bool.when_false, &else_bool.when_false);
             let ty: Type = PrimitiveType::Boolean.into();
@@ -1145,44 +1318,71 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             return Ok((ty, Some(bool_state)));
         }
 
-        if is_numeric(then_ty) && is_numeric(else_ty) {
-            let t = then_ty.primitive();
-            let e = else_ty.primitive();
-            let result_prim = conditional_numeric_type(
-                t,
-                e,
-                self.expr_facts.expr_primitive_constant(then_expr),
-                self.expr_facts.expr_primitive_constant(else_expr),
-            );
-            let ty: Type = result_prim.into();
-            let facts = ConditionalFacts {
-                then_conv: Conversion::new(t, result_prim),
-                else_conv: Conversion::new(e, result_prim),
-            };
-            self.flow = intersect(then_after, &else_after);
-            self.record_expr_facts(expr, exprs, ty, DirectAttribution::Conditional(facts));
-            return Ok((ty, None));
-        }
+        let result_prim = conditional_numeric_type(
+            then_prim,
+            else_prim,
+            self.expr_facts.expr_primitive_constant(then_expr),
+            self.expr_facts.expr_primitive_constant(else_expr),
+        );
+        let ty: Type = result_prim.into();
+        let facts = ConditionalFacts {
+            then_conv: Conversion::new(then_prim, result_prim),
+            else_conv: Conversion::new(else_prim, result_prim),
+        };
+        self.flow = intersect(then_after, &else_after);
+        self.record_expr_facts(expr, exprs, ty, DirectAttribution::Conditional(facts));
+        Ok((ty, None))
+    }
 
-        if then_ty.is_reference_or_null() && else_ty.is_reference_or_null() {
-            let ty = conditional_reference_type(self.class.classes, then_ty, else_ty)?;
-            let Some(ty) = ty else {
-                return Err(Diagnostic::unsupported_semantic(
-                    span,
-                    "a conditional expression over unrelated types is unsupported",
-                )
-                .into());
-            };
-            self.flow = intersect(then_after, &else_after);
-            self.record_expr_facts(expr, exprs, ty, DirectAttribution::RefConditional);
-            return Ok((ty, None));
+    /// The type of the primitive value of a boolean or numeric expression, which can have a
+    /// wrapper class as its type `ty` (JLS 25 §15.25).
+    fn primitive_value(&self, expr: ExprId, ty: Type, exprs: &ExprArena) -> Option<PrimitiveType> {
+        if let Type::Primitive(primitive) = ty {
+            return Some(primitive);
         }
+        let value = unboxed_type(self.class.classes, ty)?;
+        let is_reference = self.expr_facts.is_reference_kind(exprs.unwrap_parens(expr));
+        (!is_reference).then_some(value)
+    }
 
-        Err(Diagnostic::unsupported_semantic(
-            span,
-            "conditional expression requires matching boolean, numeric, or reference arms",
-        )
-        .into())
+    /// The type of a reference conditional expression with these operands (JLS 25 §15.25.3).
+    /// Converts the operands to it.
+    /// Outside `validate_conditional`, whose stack frame repeats for nested conditionals.
+    #[inline(never)]
+    fn reference_conditional_type(
+        &mut self,
+        arms: [(ExprId, Type); 2],
+        context: Option<PolyContext>,
+        span: Span,
+    ) -> SemaResult<Type> {
+        if let Some(PolyContext::Assignment(target)) = context {
+            for (arm, ty) in arms {
+                self.convert_assigned(target, ty, arm, span)?;
+            }
+            return Ok(target);
+        }
+        let mut types = [Type::Null; 2];
+        for (boxed, (_, ty)) in types.iter_mut().zip(arms) {
+            *boxed = match ty {
+                Type::Primitive(_) if context.is_some() => {
+                    let message = "boxing in a conditional argument is unsupported";
+                    return Err(Diagnostic::unsupported_semantic(span, message).into());
+                }
+                Type::Primitive(primitive) => Type::Class(self.wrapper(primitive)?),
+                _ => ty,
+            };
+        }
+        let ty = conditional_reference_type(self.class.classes, types[0], types[1])?;
+        let Some(ty) = ty else {
+            let message = "a conditional expression over unrelated types is unsupported";
+            return Err(Diagnostic::unsupported_semantic(span, message).into());
+        };
+        for (arm, ty) in arms {
+            if let Type::Primitive(primitive) = ty {
+                self.box_value(arm, primitive, primitive)?;
+            }
+        }
+        Ok(ty)
     }
 
     fn validate_assign(
@@ -1197,8 +1397,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let var = self.resolve_target(target, span, exprs, FieldUse::Assign)?;
         self.require_target_writable(var, span)?;
         let target_ty = self.target_type(var);
-        let source_ty = self.validate_expr_value(value, span, exprs)?;
-        let conversion = self.require_assignable(target_ty, source_ty, value, span)?;
+        let conversion = self.validate_assigned(value, target_ty, span, exprs)?;
         self.require_target_blank_final_unassigned(var, span)?;
         self.record_assignment(var, span);
         self.mark_target_assigned(var);
@@ -1225,28 +1424,22 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.require_target_assigned(var, span)?;
         let target_ty = self.target_type(var);
         let source_ty = self.validate_expr_value(value, span, exprs)?;
-        let attribution = if target_ty.as_primitive().is_none() {
-            let classes = self.class.classes;
-            let is_unsupported = is_wrapper(classes, target_ty) && !source_ty.is_string();
-            if op == BinOp::Add
-                && (target_ty.is_string()
-                    || (source_ty.is_string()
-                        && is_strict_applicable(classes, source_ty, target_ty)?))
-            {
-                DirectAttribution::StringConcat
-            } else if is_unsupported {
-                return Err(Diagnostic::unsupported_semantic(
-                    span,
-                    "this compound assignment to a library type is unsupported",
-                )
-                .into());
-            } else {
-                return Err(
-                    Diagnostic::semantic(span, "invalid compound assignment operands").into(),
-                );
-            }
+        let is_concat = op == BinOp::Add
+            && (target_ty.is_string()
+                || source_ty.is_string()
+                    && is_strict_applicable(self.class.classes, source_ty, target_ty)?);
+        let attribution = if is_concat {
+            DirectAttribution::StringConcat
         } else {
-            DirectAttribution::Compound(self.require_compound(op, target_ty, source_ty, span)?)
+            let variable = self.unboxed(exprs.unwrap_parens(target), target_ty);
+            let source = self.unboxed(value, source_ty);
+            let facts = self.require_compound(op, variable, source, span)?;
+            // The cast of the result to a wrapper class only boxes (JLS 25 §15.26.2, §5.5).
+            let result = facts.promoted_type.into();
+            if target_ty.is_reference() && result != variable {
+                return Err(self.incompatible(result, target_ty, span).into());
+            }
+            DirectAttribution::Compound(facts)
         };
         self.require_target_blank_final_unassigned(var, span)?;
         self.record_assignment(var, span);
@@ -1266,9 +1459,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.require_target_writable(var, span)?;
         self.require_target_assigned(var, span)?;
         let target_ty = self.target_type(var);
-        self.require_numeric(target_ty, span, "increment/decrement operator")?;
+        let value_ty = self.unboxed(exprs.unwrap_parens(target), target_ty);
+        self.require_numeric(value_ty, span, "increment/decrement operator")?;
         self.require_target_blank_final_unassigned(var, span)?;
-        let target_prim = target_ty.primitive();
+        let target_prim = value_ty.primitive();
         let conversion = Conversion::new(unary_promote(target_prim), target_prim);
         self.record_assignment(var, span);
         self.mark_target_assigned(var);
@@ -1471,7 +1665,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
         let mut arg_types = Vec::with_capacity(args.len());
         for &arg in args {
-            arg_types.push(self.validate_expr_value(arg, span, exprs)?);
+            arg_types.push(self.validate_argument(arg, span, exprs)?);
         }
         let chosen = self.select_overload(candidates, callee, &arg_types)?;
         Ok((chosen, arg_types))
@@ -1851,7 +2045,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 exprs[exprs.unwrap_parens(arg)],
                 ExprKind::Conditional { .. }
             ) && ty.is_reference_or_null()
-                && !self.is_unboxable(arg, exprs)?;
+                && self.primitive_value(arg, ty, exprs).is_none();
             let param = if is_poly {
                 // The type of a poly expression is its target type (§15.25.3): that of the
                 // parameter, or of its components in an invocation with variable arity.
@@ -1877,26 +2071,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             return Err(Diagnostic::codegen(callee.name.span, message).into());
         }
         Ok(params)
-    }
-
-    /// Whether `expr` is a numeric or boolean expression with a wrapper type. A conditional
-    /// is one only if both operands are (JLS 25 §15.25).
-    fn is_unboxable(&self, expr: ExprId, exprs: &ExprArena) -> Result<bool, LibraryError> {
-        let mut pending = vec![expr];
-        while let Some(expr) = pending.pop() {
-            let expr = exprs.unwrap_parens(expr);
-            if let ExprKind::Conditional {
-                then_expr,
-                else_expr,
-                ..
-            } = exprs[expr]
-            {
-                pending.extend([then_expr, else_expr]);
-            } else if !is_wrapper(self.class.classes, self.expr_facts.expr_type(expr)) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
     }
 
     /// Select a constructor of a library class for `new` or `super(args)`.
@@ -2169,6 +2343,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok(self.record_method_call(expr, call, exprs))
     }
 
+    /// Validate an operator other than string concatenation, whose operands are unboxed.
     fn validate_binary(
         &self,
         op: BinOp,
@@ -2176,11 +2351,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         right: Type,
         span: Span,
     ) -> SemaResult<(Type, DirectAttribution)> {
-        if op == BinOp::Add && (left.is_string() || right.is_string()) {
-            return Ok((Type::string(), DirectAttribution::StringConcat));
-        }
-        self.reject_wrapper(left, span)?;
-        self.reject_wrapper(right, span)?;
         if matches!(op, BinOp::And | BinOp::Or | BinOp::Xor)
             && left.is_boolean()
             && right.is_boolean()
@@ -2226,6 +2396,33 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         ))
     }
 
+    fn validate_reference_equality(
+        &self,
+        left: Type,
+        right: Type,
+        span: Span,
+    ) -> SemaResult<DirectAttribution> {
+        let classes = self.class.classes;
+        match reference_comparison(classes, left, right)? {
+            Support::Valid => Ok(DirectAttribution::RefCompare),
+            Support::Unsupported => Err(Diagnostic::unsupported_semantic(
+                span,
+                "this comparison of library types is unsupported",
+            )
+            .into()),
+            Support::Invalid => Err(Diagnostic::semantic(
+                span,
+                format!(
+                    "incomparable types: `{}` and `{}`",
+                    left.source_name(classes),
+                    right.source_name(classes)
+                ),
+            )
+            .into()),
+        }
+    }
+
+    /// Validate a comparison of primitive values, whose operands are unboxed.
     fn validate_compare(
         &self,
         op: CmpOp,
@@ -2234,30 +2431,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         span: Span,
     ) -> SemaResult<DirectAttribution> {
         if matches!(op, CmpOp::Eq | CmpOp::Ne) {
-            if left.is_reference_or_null() && right.is_reference_or_null() {
-                match reference_comparison(self.class.classes, left, right)? {
-                    Support::Valid => return Ok(DirectAttribution::RefCompare),
-                    Support::Unsupported => {
-                        return Err(Diagnostic::unsupported_semantic(
-                            span,
-                            "this comparison of library types is unsupported",
-                        )
-                        .into());
-                    }
-                    Support::Invalid => {}
-                }
-                return Err(Diagnostic::semantic(
-                    span,
-                    format!(
-                        "incomparable types: `{}` and `{}`",
-                        left.source_name(self.class.classes),
-                        right.source_name(self.class.classes)
-                    ),
-                )
-                .into());
-            }
-            self.reject_wrapper(left, span)?;
-            self.reject_wrapper(right, span)?;
             if left.is_boolean() && right.is_boolean() {
                 return Ok(DirectAttribution::Binary(BinaryExpressionFacts {
                     left: Conversion::new(PrimitiveType::Boolean, PrimitiveType::Boolean),
@@ -2269,8 +2442,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 return Err(Diagnostic::semantic(span, "invalid equality operands").into());
             }
         } else {
-            self.reject_wrapper(left, span)?;
-            self.reject_wrapper(right, span)?;
             self.require_numeric(left, span, "relational operator")?;
             self.require_numeric(right, span, "relational operator")?;
         }
@@ -2282,8 +2453,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }))
     }
 
-    pub(super) fn require_assignable(
-        &self,
+    /// Convert `expr`, of the type `source`, in an assignment context (JLS 25 §5.2).
+    fn convert_assigned(
+        &mut self,
         target: Type,
         source: Type,
         expr: ExprId,
@@ -2302,8 +2474,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 target.primitive(),
             )));
         }
-        if could_box(self.class.classes, source, target) {
-            return Err(boxing_unsupported(span));
+        if let Some(conversion) = self.box_assigned(target, source, expr)? {
+            return Ok(conversion);
         }
         Err(Diagnostic::semantic(
             span,
@@ -2316,6 +2488,43 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         .into())
     }
 
+    /// Convert `expr` in an assignment context by boxing or unboxing, if the types permit it.
+    fn box_assigned(
+        &mut self,
+        target: Type,
+        source: Type,
+        expr: ExprId,
+    ) -> Result<Option<ValueConversion>, LibraryError> {
+        let classes = self.class.classes;
+        match (source, target) {
+            (Type::Primitive(value), Type::Class(_)) => {
+                let wrapper = Type::Class(self.wrapper(value)?);
+                if is_reference_subtype(classes, wrapper, target)? {
+                    self.box_value(expr, value, value)?;
+                    return Ok(Some(ValueConversion::Reference));
+                }
+                let constant = self.expr_facts.expr_primitive_constant(expr);
+                let Some(boxed) = unboxed_type(classes, target)
+                    .filter(|&it| is_implicit_constant_narrowing(it.into(), source, constant))
+                else {
+                    return Ok(None);
+                };
+                self.box_value(expr, value, boxed)?;
+                Ok(Some(ValueConversion::Reference))
+            }
+            (Type::Class(_), Type::Primitive(target)) => {
+                let value = unboxed_type(classes, source);
+                let Some(value) = value.filter(|&it| primitive_widens_to(it, target)) else {
+                    return Ok(None);
+                };
+                self.unboxed(expr, source);
+                let conversion = Conversion::new(value, target);
+                Ok(Some(ValueConversion::Primitive(conversion)))
+            }
+            _ => Ok(None),
+        }
+    }
+
     pub(super) fn require_compound(
         &self,
         op: BinOp,
@@ -2323,7 +2532,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         source: Type,
         span: Span,
     ) -> SemaResult<CompoundAssignmentFacts> {
-        self.reject_wrapper(source, span)?;
         let valid = if op.is_shift() {
             is_integral(target) && is_integral(source)
         } else if matches!(op, BinOp::And | BinOp::Or | BinOp::Xor) {
@@ -2356,17 +2564,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
     }
 
-    /// Refuse an operand that only unboxing could make a primitive value.
-    fn reject_wrapper(&self, ty: Type, span: Span) -> SemaResult<()> {
-        if is_wrapper(self.class.classes, ty) {
-            Err(boxing_unsupported(span))
-        } else {
-            Ok(())
-        }
-    }
-
     fn require_numeric(&self, ty: Type, span: Span, context: &str) -> SemaResult<()> {
-        self.reject_wrapper(ty, span)?;
         if is_numeric(ty) {
             Ok(())
         } else {
@@ -2375,7 +2573,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     fn require_integral(&self, ty: Type, span: Span, context: &str) -> SemaResult<()> {
-        self.reject_wrapper(ty, span)?;
         if is_integral(ty) {
             Ok(())
         } else {
@@ -2385,7 +2582,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
 
     /// Require a type that unary numeric promotion turns into `int`.
     fn require_int_promotable(&self, ty: Type, span: Span, context: &str) -> SemaResult<()> {
-        self.reject_wrapper(ty, span)?;
         if is_integral(ty) && unary_promote(ty.primitive()) == PrimitiveType::Int {
             Ok(())
         } else {
@@ -2396,19 +2592,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             .into())
         }
     }
-
-    pub(super) fn require_boolean(&self, ty: Type, span: Span, context: &str) -> SemaResult<()> {
-        self.reject_wrapper(ty, span)?;
-        if ty.is_boolean() {
-            Ok(())
-        } else {
-            Err(Diagnostic::semantic(span, format!("{context} requires boolean operands")).into())
-        }
-    }
-}
-
-fn boxing_unsupported(span: Span) -> SemaError {
-    Diagnostic::unsupported_semantic(span, "boxing and unboxing are unsupported").into()
 }
 
 /// The invoked member as diagnostics name it.
@@ -2451,6 +2634,15 @@ enum QualifiedSuper {
     Class(ClassId),
     /// The current object as one of this direct superinterface.
     Interface(ClassType),
+}
+
+/// The context of an expression that takes its type from it if it is a reference conditional
+/// expression (JLS 25 §15.25.3).
+#[derive(Clone, Copy)]
+pub(super) enum PolyContext {
+    /// An assignment context with this type.
+    Assignment(Type),
+    Argument,
 }
 
 /// How a call names the method's class or object.

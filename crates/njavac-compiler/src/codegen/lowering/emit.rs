@@ -2,6 +2,7 @@ use super::super::CodegenError;
 use super::super::stack::{StackTy, StackValue};
 use super::variable::{FieldReference, SelectedField};
 use crate::ast::{BinOp, ClassId, ClassType, ExprId, ExprKind, PrimitiveType, Type};
+use crate::desugar::{boxing_call, unboxing_call};
 use crate::java_string::JavaString;
 use crate::library::JAVA_LANG_THROWABLE;
 use crate::sema::{
@@ -114,16 +115,7 @@ impl<'m> Gen<'_, 'm> {
         let value = stack_value(self.analysis.expr_type(expr));
         let wrapper = match self.analysis.class_literal_type(expr) {
             Type::Void => "java/lang/Void",
-            Type::Primitive(ty) => match ty {
-                PrimitiveType::Boolean => "java/lang/Boolean",
-                PrimitiveType::Byte => "java/lang/Byte",
-                PrimitiveType::Char => "java/lang/Character",
-                PrimitiveType::Short => "java/lang/Short",
-                PrimitiveType::Int => "java/lang/Integer",
-                PrimitiveType::Long => "java/lang/Long",
-                PrimitiveType::Float => "java/lang/Float",
-                PrimitiveType::Double => "java/lang/Double",
-            },
+            Type::Primitive(ty) => ty.wrapper_name(),
             ty => {
                 let index = self.class_index(ty)?;
                 return self.emit_ldc(index, value);
@@ -441,6 +433,26 @@ impl<'m> Gen<'_, 'm> {
             stack_value_or_void(invocation.return_type()),
         ))?;
         Ok(())
+    }
+
+    /// Box the value on top of the stack.
+    pub(super) fn emit_boxing(
+        &mut self,
+        wrapper: ClassType,
+        value: PrimitiveType,
+    ) -> Result<(), CodegenError> {
+        let call = boxing_call(self.analysis.classes(), wrapper, value);
+        self.emit_method_call(INVOKESTATIC, &call)
+    }
+
+    /// Unbox the reference on top of the stack.
+    pub(super) fn emit_unboxing(
+        &mut self,
+        wrapper: ClassType,
+        value: PrimitiveType,
+    ) -> Result<(), CodegenError> {
+        let call = unboxing_call(self.analysis.classes(), wrapper, value);
+        self.emit_method_call(INVOKEVIRTUAL, &call)
     }
 
     /// Call an accessor whose object and arguments are on the stack. The call of a private

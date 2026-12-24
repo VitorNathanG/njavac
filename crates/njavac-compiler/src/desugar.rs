@@ -8,8 +8,10 @@
 //! asks this one for the calls that compute a string concatenation when it reaches it. This
 //! stage knows no instructions, local slots, or reachability of bytecode, and reports no errors.
 
+mod boxing;
 mod concat;
 
+pub(crate) use boxing::{boxing_call, unboxing_call};
 pub(crate) use concat::{ConcatCall, concat_calls};
 
 use crate::ast::{

@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use std::num::NonZeroU8;
 
 use super::primitive_widens_to;
-use crate::ast::{ArrayElement, ClassTable, ClassType, Type};
+use crate::ast::{ArrayElement, ClassTable, ClassType, PrimitiveType, Type};
 use crate::fxhash::FxHashMap;
 use crate::library::{
     ACC_FINAL, Access, CLONEABLE, ClassFileRecord, LibraryClassId, LibraryError, Origin,
@@ -275,26 +275,28 @@ pub(super) fn is_interface(classes: &ClassTable<'_>, ty: Type) -> bool {
     }
 }
 
-/// Whether `ty` is one of the classes that box a primitive value.
-pub(super) fn is_wrapper(classes: &ClassTable<'_>, ty: Type) -> bool {
+const PRIMITIVE_TYPES: [PrimitiveType; 8] = [
+    PrimitiveType::Boolean,
+    PrimitiveType::Byte,
+    PrimitiveType::Short,
+    PrimitiveType::Char,
+    PrimitiveType::Int,
+    PrimitiveType::Long,
+    PrimitiveType::Float,
+    PrimitiveType::Double,
+];
+
+/// The type of the values that `ty` boxes, if it is a wrapper class (JLS 25 §5.1.8).
+pub(super) fn unboxed_type(classes: &ClassTable<'_>, ty: Type) -> Option<PrimitiveType> {
     let Type::Class(ClassType::Library(class)) = ty else {
-        return false;
+        return None;
     };
-    matches!(
-        classes.library().record(class).name.as_str(),
-        "java/lang/Boolean"
-            | "java/lang/Byte"
-            | "java/lang/Short"
-            | "java/lang/Character"
-            | "java/lang/Integer"
-            | "java/lang/Long"
-            | "java/lang/Float"
-            | "java/lang/Double"
-    )
+    let name = classes.library().record(class).name.as_str();
+    let mut types = PRIMITIVE_TYPES.into_iter();
+    types.find(|it| it.wrapper_name() == name)
 }
 
-/// Whether a conversion between these types could be a boxing or unboxing
-/// conversion, which is unsupported.
+/// Whether a conversion between these types could be a boxing or unboxing conversion.
 pub(super) fn could_box(classes: &ClassTable<'_>, a: Type, b: Type) -> bool {
     let reference = match (a, b) {
         (Type::Primitive(_), reference) | (reference, Type::Primitive(_)) => reference,
@@ -308,7 +310,7 @@ pub(super) fn could_box(classes: &ClassTable<'_>, a: Type, b: Type) -> bool {
             let record = classes.library().record(class);
             record.is_interface()
                 || record.name == "java/lang/Number"
-                || is_wrapper(classes, reference)
+                || unboxed_type(classes, reference).is_some()
         }
         _ => false,
     }

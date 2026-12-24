@@ -380,14 +380,6 @@ fn array_unsupported_semantics() {
     for (file, source) in [
         (
             "Negative.java",
-            member("static int[] a; static final int N = true ? 1 : a;"),
-        ),
-        (
-            "Negative.java",
-            member("static final String S = true ? \"a\" : 1;"),
-        ),
-        (
-            "Negative.java",
             member("public int clone()[] { return null; }"),
         ),
         (
@@ -401,7 +393,6 @@ fn array_unsupported_semantics() {
             "Negative.java",
             with_locals("switch (a) { default: break; }"),
         ),
-        ("Negative.java", with_locals("Object[] x = {1, \"x\"};")),
     ] {
         let err = compile(&source, file).expect_err(&source);
         assert_eq!(

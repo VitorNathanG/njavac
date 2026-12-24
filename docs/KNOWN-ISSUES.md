@@ -10,19 +10,19 @@ Evidence: static inspection across `crates/njavac-compiler/src/{ast.rs,parser/,s
 
 | Shape | Release | Debug |
 | --- | --- | --- |
-| Concatenation in nested call arguments `q(q("s" + 1) + 1)` | 2,230 | 309 |
-| Plain nested calls `q(q(s))` | 2,685 | 521 |
+| Concatenation in nested call arguments `q(q("s" + 1) + 1)` | 1,820 | 309 |
+| Plain nested calls `q(q(s))` | 2,140 | 521 |
 | Nested `try` statements with `catch` and `finally` | 2,900 | 162 |
 | Nested array creations `new int[]{new int[]{1}[0]}[0]` | 3,180 | 408 |
 | Nested `try` statements with `catch`, `finally`, or a resource; each resource of a list counts | 3,630 | 320 |
 | `else if` chain, nested blocks | 3,765 | 349 |
 | Chained `?:` | 4,350 | 616 |
-| Nested object creations `new X(new X(null))` | 4,350 | 678 |
+| Nested object creations `new X(new X(null))` | 2,780 | 678 |
 | Flat `a.clone().clone()` chain | 4,500 | 773 |
 | Nested `synchronized` statements | 5,460 | 375 |
 | Flat `&&` chain | 5,465 | 689 |
 | Nested indexing `a[a[0]]` | 6,020 | 729 |
-| Nested parenthesized `(a - (a - ...))` | 9,240 | 1,153 |
+| Nested parenthesized `(a - (a - ...))` | 7,720 | 1,153 |
 | Flat `a + a + ...` | 15,970 | 5,463 |
 | Nested array initializer braces `{{...}}` | 37,520 | 4,936 |
 
@@ -84,6 +84,7 @@ Affected scope and observable limit: the reference compiler folds and rewrites s
 - a `+` chain with adjacent string literals. In `c ? "none" : "first " +` / `"second " +` / `a[i]`, the reference trace names the third line and `njavac` names the second;
 - a compound assignment to a local variable or field whose right side applies a unary operator, `++`, `--`, or another compound assignment to the same variable, or to the same field of any object, as in `c ? (x /= -x) : 0`;
 - a condition that is a constant field selected through an expression, as in `this.K ? a : b`, which only the reference compiler folds after it evaluates the qualifier;
+- a condition or `switch` selector of a wrapper class that starts on another line than the `(` before it, and a field or array element in parentheses as the variable of `++`, `--`, or a compound assignment. For a null `flag` in `if (` / `flag)`, the reference trace names the first line and `njavac` names the second;
 - an empty `switch` on a `String`. For `switch` / `(s) { }`, the reference trace names the line of the `(` and `njavac` names the line of `switch`.
 
 Separately, a method with code both at or below and above line 65,535 can differ without any of these forms. Class files cannot record a higher line, so instructions above it keep the last recorded one, or none. The two compilers can differ in that line, for example for a constant local variable, for which only `njavac` emits code.
@@ -162,7 +163,6 @@ Mitigation: single-line statements report the correct line. Revisit when adding 
 
 Affected scope and observable limit: some refusals are correct but describe the problem in the wrong terms:
 - Messages print tokens as Rust `Debug` values, such as `expected Semicolon, found StringLit(JavaString([108, 105, 116]))` (Impact 2, Frequency 5).
-- Invalid casts between a primitive type and a class that does not box it, such as `(Long) 1` or `(Runnable) 1`, return `NJS1001` instead of `NJS0001` (Impact 1, Frequency 1).
 - `switch (null) { default: ... }` returns `NJS0001` although the reference compiler accepts it (Impact 2, Frequency 1).
 - ``cannot assign `String` to `String` `` names both types alike if one is a source class `String` of the unnamed package (Impact 1, Frequency 1).
 - `try (Q _ = a, r = b) { }` returns `NJP1001` for the unnamed variable, although a resource with two variables is not valid Java (Impact 1, Frequency 1).
@@ -180,6 +180,30 @@ Affected scope and observable limit: a local declaration or array creation whose
 Evidence: executed differential reproducers for the listed positions; `resolve_type` in `crates/njavac-compiler/src/sema.rs` checks the limit when it resolves a type. Impact 5: avoidable structured refusal. Frequency 1 (estimate over supported compilations): requires more than 255 bracket pairs in dead code.
 
 Mitigation: deterministic refusal via `NJC0001`; the reference compiler also refuses such types in reachable code. Revisit when refining dead-code emission. Remove when the limit is checked only where a descriptor or instruction is emitted and each listed position passes boundary verification.
+
+## Operands unboxed as early as in `javac`
+
+Affected scope and observable limit: an operand of a wrapper class is unboxed right after its own evaluation. With a null `Integer n`, `n + f()`, `n += f()`, and `a[n] = f()` throw `NullPointerException` before `f()` runs, and `a[9] = n` does so before the check of the index. JLS 25 §15.7.2 and §15.26 evaluate the operands first, and name the conversion after that.
+
+Evidence: executed reproducers; both compilers behave alike. Impact 2: the order of a side effect and an exception can differ from a literal reading. Frequency 1 (estimate over supported compilations): needs a null wrapper object and a side effect or a second failure in the same expression.
+
+Mitigation: results match the reference compiler. Remove when the order is confirmed or changed.
+
+## Assigned variables after `?:` with operands of type `Boolean`
+
+Affected scope and observable limit: JLS 25 §16.1.5 has separate rules for the states when true and when false if the operands are "boolean-valued", and does not define that for the type `Boolean`. `njavac` applies them if one operand has the type `boolean` and the other `Boolean`, but not if an operand is a `?:` with a `null` operand. So `if (c ? r && (x = 1) > 0 : (b = (x = 2) > 0))` with a `Boolean b` assigns `x` for the first branch, although the reference compiler refuses a read of `x` there, and `if (c ? r && (x = 1) > 0 : ((x = 2) > 0 ? true : null))` does not, as under the reference compiler.
+
+Evidence: executed reproducers. Impact 1: `x` has a value on every path of the program that only `njavac` accepts. Frequency 1 (estimate over supported compilations): needs an assignment inside such a condition.
+
+Mitigation: use operands of type `boolean`. Remove when the meaning of the term is confirmed.
+
+## `byte` constants boxed as `Short` and `Character` as in `javac`
+
+Affected scope and observable limit: `Short s = (byte) 1;` and `Character c = (byte) 1;` compile. JLS 25 §5.2 permits a narrowing conversion before boxing, but the conversion from `byte` to `short` is a widening one, and the one from `byte` to `char` is both (§5.1.4).
+
+Evidence: executed reproducers; both compilers accept the programs. Impact 1: a program that a literal reading forbids compiles, with the value of the constant. Frequency 1 (estimate over supported compilations): needs a constant cast to `byte` as the value of such a variable.
+
+Mitigation: results match the reference compiler. Remove when the programs are refused or the rule is confirmed.
 
 ## `?:` over unrelated array types accepted as in `javac`
 
@@ -466,11 +490,11 @@ Mitigation: unit tests check the attributes of anonymous classes in the class fi
 
 ## Anonymous classes that the harness does not match
 
-Affected scope and observable limit: the harness refuses a right program in which anonymous classes have other numbers than under the reference compiler in two cases. The numbers of two classes with equal declarations are exchanged, as in `new Object() {}`, and one is in the trace of an exception (Impact 4, Frequency 1). Or an anonymous class contains an interface with an assertion, whose status the reference compiler keeps in another class (Impact 4, Frequency 1). Both frequencies are estimates over fixtures.
+Affected scope and observable limit: the harness refuses a right program in which anonymous classes have other numbers than under the reference compiler in three cases. The numbers of two classes with equal declarations are exchanged, as in `new Object() {}`, and one is in the trace of an exception (Impact 4, Frequency 1). Or an anonymous class contains an interface with an assertion, whose status the reference compiler keeps in another class (Impact 4, Frequency 1). Or a message of the JVM names an anonymous class, such as that of a failed cast (Impact 4, Frequency 1). The frequencies are estimates over fixtures.
 
 Evidence: static trace of `correspondingNames` in `tools/Observe.java`.
 
-Mitigation: a member in one of the classes tells them apart, or the interface can be outside. Remove when a fixture needs one of these programs.
+Mitigation: a member in one of the classes tells them apart, the interface can be outside, or the program does not print the message. Remove when a fixture needs one of these programs.
 
 ## `final` parameters of an anonymous constructor
 
@@ -595,7 +619,7 @@ Affected scope and observable limit: the following targeted test and harness gua
 - Direct unit tests for `Emission::invoke_dynamic` (`Null`/`UninitializedThis`/`Uninitialized` assertions and zero-arg `MaxStackOverflow`) in `crates/njavac-compiler/src/codegen/assembler.rs` and `ClassLowering::intern_bootstrap_method` 65,535/65,536 table bounds in `crates/njavac-compiler/src/codegen/lowering.rs` (Impact 2, Frequency 0).
 - Constructor and initializer rows in `crates/njavac-compiler/src/tests/objects.rs`: accept `final int x; C() { x = 1; return; }`, accept `this(o.f())` for an instance method of another object, accept `this(1); if (false) x = 2;` for a blank `final` field, and refuse the forward references `final int A = B; final int B = 1;` and `final int A = A + 1;` (Impact 4, Frequency 0).
 - Error position of a class-file limit exceeded inside `this(...)` arguments, which must be the call statement, in `crates/njavac-compiler/src/tests/objects.rs` (Impact 2, Frequency 0).
-- Refusals and constants of library classes in `crates/njavac-compiler/src/tests/library_rules.rs`: `~i` with an `Integer`, `s -= i` with a `StringBuilder` and an `Integer`, several trailing arguments of a variable-arity method, a `protected` superclass method that removes an interface method, a method type parameter that hides one of its class, and `byte` and `short` constants outside the range of their type (Impact 2 to 3, Frequency 0).
+- Refusals and constants of library classes in `crates/njavac-compiler/src/tests/library_rules.rs`: `s -= i` with a `StringBuilder` and an `Integer`, several trailing arguments of a variable-arity method, a `protected` superclass method that removes an interface method, a method type parameter that hides one of its class, and `byte` and `short` constants outside the range of their type (Impact 2 to 3, Frequency 0).
 - Damaged class files in `crates/njavac-compiler/src/tests/library_reader.rs`: surplus bytes in an attribute, a `long` in the last constant-pool slot, malformed Modified UTF-8, and a module descriptor with members or another module name (Impact 2 to 4, Frequency 0).
 - Accessors in `crates/njavac-compiler/src/tests/accessors.rs`: the line of a field access behind an accessor and of an accessor in an anonymous class, and for the refusal of `static` members a declaring class from source, a local host with a constant field, and an interface that another one or a superclass adds (Impact 3 to 5, Frequency 0).
 - The class file path of a class in a package in the performance report, in `crates/njavac-benchmark/src/bin/benchmark/measurement.rs`, which only a full report run reaches (Impact 2, Frequency 0).

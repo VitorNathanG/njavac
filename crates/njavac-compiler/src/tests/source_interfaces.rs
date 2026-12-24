@@ -622,9 +622,9 @@ fn values_convert_between_classes_and_interfaces() {
             UnsupportedSemantic,
             "a conditional expression over unrelated types is unsupported",
             &[
-                "class X { I f(boolean c, A a, B b) { ¦return c ? a : b; } } interface I {} class A implements I {} class B implements I {}",
-                "class X { Object f(boolean c, I i, O o) { ¦return c ? i : o; } } interface I {} class O {}",
-                "class X { Object f(boolean c, I i, int[] a) { ¦return c ? i : a; } } interface I {}",
+                "class X { I f(boolean c, A a, B b) { ¦return (I) (c ? a : b); } } interface I {} class A implements I {} class B implements I {}",
+                "class X { Object f(boolean c, I i, O o) { ¦return (Object) (c ? i : o); } } interface I {} class O {}",
+                "class X { Object f(boolean c, I i, int[] a) { ¦return (Object) (c ? i : a); } } interface I {}",
             ],
         )],
     );

@@ -45,7 +45,7 @@ impl MethodAnalyzer<'_, '_, '_> {
                 let found = &mut self.expr_facts.superclasses;
                 found.add(position, superclass.internal_name(classes), unknown_before);
                 for &arg in args {
-                    self.validate_expr_value(arg, span, exprs)?;
+                    self.validate_argument(arg, span, exprs)?;
                 }
                 let ty = Type::Class(superclass);
                 self.record_expr_facts(expr, exprs, ty, DirectAttribution::Leaf);

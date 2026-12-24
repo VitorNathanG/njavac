@@ -5,8 +5,8 @@ use crate::ast::{
 use crate::diagnostic::CompileResult;
 use crate::library::JAVA_LANG_STRING;
 use crate::sema::{
-    BooleanFlow, CallReceiver, CompileConstant, Conversion, EnclosingInstance, LocalId,
-    PrimitiveConstant, ResolvedCall, ResolvedInvocation, SwitchDispatch, ValueConversion,
+    BooleanFlow, BoxConversion, CallReceiver, CompileConstant, Conversion, EnclosingInstance,
+    LocalId, PrimitiveConstant, ResolvedCall, ResolvedInvocation, SwitchDispatch, ValueConversion,
 };
 use crate::span::Span;
 
@@ -133,7 +133,7 @@ impl<'a, 'm> Gen<'a, 'm> {
                     for_stmt
                         .cond
                         .as_ref()
-                        .map(|c| (c.expr, self.exprs.line(c.expr), c.span)),
+                        .map(|c| (c.expr, self.operand_line(c.expr), c.span)),
                     &for_stmt.body,
                     &for_stmt.update,
                     immediate_label,
@@ -688,6 +688,18 @@ impl<'a, 'm> Gen<'a, 'm> {
         self.emit_target_store(target)
     }
 
+    /// The wrapper class of the variable `target`, whose value an assignment unboxes and boxes
+    /// again, and the type of the value.
+    fn boxed_variable(&self, target: ExprId) -> Option<(ClassType, PrimitiveType)> {
+        match self
+            .analysis
+            .box_conversion(self.exprs.unwrap_parens(target))?
+        {
+            BoxConversion::Unboxing { wrapper, value, .. } => Some((wrapper, value)),
+            BoxConversion::Boxing { .. } => unreachable!("a variable is not boxed"),
+        }
+    }
+
     fn gen_compound(
         &mut self,
         expr: ExprId,
@@ -699,6 +711,8 @@ impl<'a, 'm> Gen<'a, 'm> {
         if self.analysis.is_string_concat(expr) {
             return self.gen_string_compound_assign(target, value, keep_value);
         }
+        let boxed = self.boxed_variable(target);
+        let target_line = self.exprs.first_line(self.exprs.unwrap_parens(target));
         let target = self.resolve_variable_target(target);
         let target_ty = self.target_type(target);
         let facts = self.analysis.compound(expr);
@@ -732,6 +746,10 @@ impl<'a, 'm> Gen<'a, 'm> {
         // narrow back to `target_ty`, duplicate if value-producing, then store.
         self.gen_target_operands(target)?;
         self.emit_target_load(target)?;
+        if let Some((wrapper, value)) = boxed {
+            self.mark_line(target_line);
+            self.emit_unboxing(wrapper, value)?;
+        }
         self.emit_conversion(facts.left())?;
         if op.is_shift() {
             self.gen_shift_distance(value, facts.right())?;
@@ -741,6 +759,10 @@ impl<'a, 'm> Gen<'a, 'm> {
             self.emit_binop(p, op)?;
         }
         self.emit_conversion(facts.result())?;
+        if let Some((wrapper, value)) = boxed {
+            self.mark_line(target_line);
+            self.emit_boxing(wrapper, value)?;
+        }
         if keep_value {
             self.emit_target_dup(target)?;
         }
@@ -755,6 +777,8 @@ impl<'a, 'm> Gen<'a, 'm> {
         target: ExprId,
         keep_value: bool,
     ) -> Result<(), CodegenError> {
+        let boxed = self.boxed_variable(target);
+        let target_line = self.exprs.first_line(self.exprs.unwrap_parens(target));
         let target = self.resolve_variable_target(target);
         let target_ty = self.target_type(target);
         if let VariableTarget::Local(id) = target
@@ -797,9 +821,17 @@ impl<'a, 'm> Gen<'a, 'm> {
         if keep_value && form == UpdateForm::Postfix {
             self.emit_target_dup(target)?;
         }
+        if let Some((wrapper, value)) = boxed {
+            self.mark_line(target_line);
+            self.emit_unboxing(wrapper, value)?;
+        }
         self.load_const(one)?;
         self.emit_binop(promoted, bin_op)?;
         self.emit_conversion(narrow)?;
+        if let Some((wrapper, value)) = boxed {
+            self.mark_line(target_line);
+            self.emit_boxing(wrapper, value)?;
+        }
         if keep_value && form == UpdateForm::Prefix {
             self.emit_target_dup(target)?;
         }
@@ -808,8 +840,40 @@ impl<'a, 'm> Gen<'a, 'm> {
 
     // -------- expression values --------
 
-    /// Emit `expr` leaving its attributed natural-typed value on the stack.
+    /// The line where the code of a condition or of an operand of `?:` starts.
+    fn operand_line(&self, expr: ExprId) -> u32 {
+        match self.analysis.box_conversion(expr) {
+            Some(_) => self.exprs.first_line(expr),
+            None => self.exprs.line(expr),
+        }
+    }
+
+    /// Emit `expr`, leaving its value on the stack, boxed or unboxed if its context needs that.
     pub(super) fn gen_value(&mut self, expr: ExprId) -> Result<(), CodegenError> {
+        match self.analysis.box_conversion(expr) {
+            None => self.gen_unconverted(expr),
+            Some(BoxConversion::Boxing { value, wrapper }) => {
+                self.gen_primitive(expr, value.target(), Some(value))?;
+                self.mark_line(self.exprs.first_line(expr));
+                self.emit_boxing(wrapper, value.target())
+            }
+            Some(BoxConversion::Unboxing {
+                wrapper,
+                value,
+                is_checked,
+            }) => {
+                self.gen_unconverted(expr)?;
+                if is_checked {
+                    self.emit_check_cast(Type::Class(wrapper))?;
+                }
+                self.mark_line(self.exprs.first_line(expr));
+                self.emit_unboxing(wrapper, value)
+            }
+        }
+    }
+
+    /// Emit `expr`, leaving a value of its own type on the stack.
+    fn gen_unconverted(&mut self, expr: ExprId) -> Result<(), CodegenError> {
         if let Some(CompileConstant::String(s)) = self.analysis.expr_constant(expr) {
             return self.emit_string_const(s);
         }
@@ -864,7 +928,11 @@ impl<'a, 'm> Gen<'a, 'm> {
         {
             self.load_const(PrimitiveConstant::Boolean(value))
         } else {
-            self.gen_nonconst(expr)?;
+            if self.analysis.is_unboxed(expr) {
+                self.gen_value(expr)?;
+            } else {
+                self.gen_nonconst(expr)?;
+            }
             if let Some(conversion) = conversion {
                 self.emit_conversion(conversion)?;
             }
@@ -978,15 +1046,15 @@ impl<'a, 'm> Gen<'a, 'm> {
                 self.gen_converted_value(else_expr, else_conv, result_ty)
             }
             BooleanFlow::Always(true) => {
-                self.mark_line(self.exprs.line(cond));
+                self.mark_line(self.operand_line(cond));
                 self.gen_branch(cond, None, false)?;
-                self.mark_line(self.exprs.line(then_expr));
+                self.mark_line(self.operand_line(then_expr));
                 self.gen_converted_value(then_expr, then_conv, result_ty)
             }
             BooleanFlow::Always(false) => {
-                self.mark_line(self.exprs.line(cond));
+                self.mark_line(self.operand_line(cond));
                 self.gen_branch(cond, None, true)?;
-                self.mark_line(self.exprs.line(else_expr));
+                self.mark_line(self.operand_line(else_expr));
                 self.gen_converted_value(else_expr, else_conv, result_ty)
             }
             BooleanFlow::Dynamic => {
@@ -994,9 +1062,9 @@ impl<'a, 'm> Gen<'a, 'm> {
                 let else_label = self.new_label();
                 let merge_label = self.new_label();
                 let merged_top = is_ref.then(|| stack_value(result_ty));
-                self.mark_line(self.exprs.line(cond));
+                self.mark_line(self.operand_line(cond));
                 self.gen_branch(cond, Some(else_label), false)?;
-                self.mark_line(self.exprs.line(then_expr));
+                self.mark_line(self.operand_line(then_expr));
                 self.gen_converted_value(then_expr, then_conv, result_ty)?;
                 if let Some(target) = merged_top {
                     self.emitter.widen_stack_top(target);
@@ -1004,7 +1072,7 @@ impl<'a, 'm> Gen<'a, 'm> {
                 self.emit_goto(merge_label)?;
                 self.emitter.restore_stack(base_stack);
                 self.place_label(else_label);
-                self.mark_line(self.exprs.line(else_expr));
+                self.mark_line(self.operand_line(else_expr));
                 self.gen_converted_value(else_expr, else_conv, result_ty)?;
                 if let Some(target) = merged_top {
                     self.emitter.widen_stack_top(target);

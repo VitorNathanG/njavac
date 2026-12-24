@@ -283,17 +283,17 @@ fn different_classes_do_not_convert_to_each_other() {
         ),
         (
             SemanticError,
-            "cannot assign `Object` to `A`",
+            "cannot assign `B` to `A`",
             &["class A { void f(boolean c, B b) { A ¦a = c ? this : b; } } class B {}"],
         ),
         (
             SemanticError,
-            "cannot assign `Object[]` to `A[]`",
+            "cannot assign `B[]` to `A[]`",
             &["class A { void f(boolean c, A[] a, B[] b) { ¦a = c ? a : b; } } class B {}"],
         ),
         (
             SemanticError,
-            "cannot assign `Object[]` to `Object[][]`",
+            "cannot assign `B[]` to `Object[][]`",
             &[
                 "class A { void f(boolean c, A[][] a, B[] b) { Object[][] ¦o = c ? a : b; } } class B {}",
             ],

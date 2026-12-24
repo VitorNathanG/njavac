@@ -177,7 +177,7 @@ class CapUnbox {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `1`, rejecting all six `fail`-prefixed methods with `error: incompatible types: ... cannot be converted to int`, while accepting `okWildWrap`, `okWildDouble`, `okRaw`, `okTypeVar`, and `okInter` with zero unchecked warnings (same failure across all 8 primitive types on `Comparable<?>`).
 - Required `njavac` behavior: allow narrowing reference conversion followed by unboxing whenever the source reference type has a narrowing reference conversion (§5.1.6.1) to the primitive's wrapper class (JLS 25 §5.5 restricts the `null` type separately to casts to reference types, keeping `(int) null` and `(boolean) null` as compile-time errors, while separately allowing unboxing (§5.1.8) optionally preceded by a widening reference conversion (§5.1.5) for wrapper-bounded type variables or intersections and optionally followed by a widening primitive conversion (§5.1.2), such as `(long) integerObj` or `(long) t` where `t` has type `T` with `<T extends Integer>`; see the paired spec-gap note below regarding `Comparable<? super Number>`).
-- Current `njavac` status: affects Boxing, Unboxing, and Varargs; Generics in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Generics in [Roadmap](ROADMAP.md).
 
 #### Cast Accepted From a Sealed Type That Reaches a Class on Two Paths (JLS 25 §5.1.6.1, §5.5, §15.20.2)
 
@@ -706,6 +706,39 @@ public class RawParamRun {
 - Required `njavac` behavior: compute `lub` symmetrically using subtyping so mixed raw/parameterized arms widen to the raw type (rejecting both orders of `RawParamLub.java` with `NJS0001`).
 - Current `njavac` status: affects Generics; Switch Expressions, Records, Sealed Hierarchies, Pattern Matching, and Unnamed `_` (Switch Expressions) in [Roadmap](ROADMAP.md).
 
+#### `null` Operand of `?:` Classified as Numeric or Boolean (JLS 25 §15.25, §15.25.3, §5.2)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: under JLS 25 §15.25, a conditional is numeric (boolean) only if both operands are numeric (boolean) expressions. `null` is neither, since its type does not convert to a numeric type or to `boolean`, so `c ? i : null` with an `Integer i` is a reference conditional. In an assignment context, §15.25.3 converts each operand to the target type, and `null` does not convert to `int` (§5.2). A conditional with such an operand is not numeric either, so `c ? (d ? i : null) : 3` also is a reference conditional, whose operands convert to `Integer` one by one.
+- Minimal reproducers (`UnboxedNullOperand.java` and `NestedNullOperand.java`):
+
+```java
+public class UnboxedNullOperand {
+    public static void main(String[] args) {
+        Integer i = 1;
+        int x = args.length == 0 ? i : null;
+        System.out.println(x);
+    }
+}
+```
+
+```java
+public class NestedNullOperand {
+    static Integer pick(int n) {
+        return n == 0 ? 1 : n == 1 ? null : (Integer) 3;
+    }
+
+    public static void main(String[] args) {
+        System.out.println(pick(0));
+        System.out.println(pick(1));
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` accepts `UnboxedNullOperand.java`, which prints `1`, and throws `NullPointerException` at the assignment if the condition is false. `NestedNullOperand.java` compiles, prints `1`, and throws `NullPointerException` in `pick(1)`, because the inner conditional is unboxed.
+- Required `njavac` behavior: reject `UnboxedNullOperand.java` with `NJS0001`, and print `1` and `null` for `NestedNullOperand.java`.
+- Current `njavac` status: implemented (`corpus/divergences/UnboxedNullOperand.java` and `corpus/divergences/NestedNullOperand.java`).
+
 #### Context-Dependent `?:` Classification With Wrapper-Bounded Type Variables (JLS 25 §15.25)
 
 - OpenJDK JBS: None confirmed.
@@ -745,7 +778,7 @@ class CondTVarPrint {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `CondTVar.java` compiles with exit `0` and prints `NPE null NPE null` (`var` unboxes `null` while `Object` assignment preserves `null` without unboxing); `CondTVarPrint.java` fails with `error: reference to println is ambiguous` on both calls (`println(double)` vs `println(Object)`, and `println(boolean)` vs `println(Object)`).
 - Required `njavac` behavior: classify `?:` identically regardless of enclosing context (whether wrapper-bounded type variables classify as numeric/boolean or reference awaits direct confirmation of published JLS 25 §5.1.8 and §15.25.1–§15.25.2 wording; see Verification Limits).
-- Current `njavac` status: affects Boxing, Unboxing, and Varargs; Generics in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Generics in [Roadmap](ROADMAP.md).
 
 #### `@PolymorphicSignature` Poly `cond ? null : null` Emits `Ljava/lang/Void;` Contradicting Poly Target Typing (JLS 25 §15.12.2.2, §15.12.2.4, §15.12.3, §15.25.3, §15.28.1)
 
@@ -893,7 +926,7 @@ public class BoolCastDa {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` accepts the invalid source (exit `0`) and emits bytecode that fails `java -Xverify:all BoolCastDa` with `java.lang.VerifyError: Bad local variable type` (`Type top (current frame, locals[2]) is not assignable to integer` at `@18: iload_2`). The same leak reproduces for `(Boolean)(r && false)`, `(boolean)(Boolean)(r && false)`, `(boolean)(Object)(r && false)`, `(boolean)(o instanceof String s && false)` (for `Object o`), `!(boolean)(r && false)`, `while`/`for`/`do`/`?:`/`switch`/`assert` message contexts, blank `final` DU violation (illegal reassignment in a dead branch: `final int x; x = 1; if ((boolean)(r && false)) { x = 2; }`), and cross-bug `if ((boolean)(true || 1 / 0 == 0))` / `if ((boolean)(true || (1 / 0 == 0)))`. Controls `(r && false)`, `(boolean) r`, and `(boolean)(r && false) == false` behave per spec.
 - Required `njavac` behavior: reject with `NJS0001` (`x` might not have been initialized, or blank `final` already assigned) per JLS 25 §16.1.7 and §16.1.10; under published Oracle JLS 25 §15.29 (`ShortCircuitDivZero`), unparenthesized `if ((boolean)(true || 1 / 0 == 0))` folds as constant `true`, while parenthesized `if ((boolean)(true || (1 / 0 == 0)))` stays non-constant and is rejected with `NJS0001`.
-- Current `njavac` status: primitive `(boolean)` casts are implemented in `njavac` across all currently supported boolean-flow and blank-`final` DU contexts (`if`, `while`, `for`, `do`, `assert`, `!`, `&&`, `||`, `?:`, and blank `final` DU, including `!(boolean)(r && false)`, `if ((boolean)(true || (1 / 0 == 0)))`, and `final int x; x = 1; if ((boolean)(r && false)) { x = 2; }`); boxed `(Boolean)` casts remain queued under Boxing, Unboxing, and Varargs in [Roadmap](ROADMAP.md), and unimplemented expressions and statements (casts that box, `instanceof` patterns, and `switch` expressions/guards) remain queued under their respective roadmap rungs.
+- Current `njavac` status: primitive `(boolean)` casts are implemented in `njavac` across all currently supported boolean-flow and blank-`final` DU contexts (`if`, `while`, `for`, `do`, `assert`, `!`, `&&`, `||`, `?:`, and blank `final` DU, including `!(boolean)(r && false)`, `if ((boolean)(true || (1 / 0 == 0)))`, and `final int x; x = 1; if ((boolean)(r && false)) { x = 2; }`); casts to `Boolean` and conditions of that type are implemented too (`corpus/divergences/BoxedBoolCastDa.java`), and unimplemented expressions and statements (`instanceof` patterns, and `switch` expressions/guards) remain queued under their respective roadmap rungs.
 
 #### Dead-Branch Blank-`final` Assignment Inside `while` and `for` Fails to Clear Post-Loop Definite Unassignment (JLS 25 §16.2.7, §16.2.10, §16.2.12)
 

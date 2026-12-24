@@ -54,14 +54,7 @@ fn an_assertion_has_a_boolean_condition_and_a_message_with_a_value() {
             "void m() { ¦assert false : m(); }",
         ],
     );
-    refuse(
-        &library,
-        &[(
-            UnsupportedSemantic,
-            "boxing and unboxing are unsupported",
-            &["class X { void m(Boolean b) { ¦assert b; } }"],
-        )],
-    );
+    accept(&library, "class X { void m(Boolean b) { assert b : 1; } }");
     let refused = |message: &str, statements: &[&str]| {
         let programs: Vec<_> = statements
             .iter()

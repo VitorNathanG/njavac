@@ -18,9 +18,7 @@ impl MethodAnalyzer<'_, '_, '_> {
         exprs: &ExprArena,
     ) -> SemaResult<()> {
         let before = self.flow.clone();
-        let (ty, condition_state) = self.validate_expr(condition, span, exprs)?;
-        self.require_boolean(ty, span, "assertion")?;
-        let state = condition_state.expect("boolean condition must yield BoolFlowState");
+        let state = self.validate_condition(condition, span, exprs, "assertion")?;
         let mut parameters = Vec::new();
         if let Some(message) = message {
             self.flow = state.when_false;

@@ -325,7 +325,7 @@ fn the_expression_has_the_type_of_the_class() {
                 UnsupportedSemantic,
                 "a conditional expression over unrelated types is unsupported",
                 &[
-                    "class A { Object f(boolean b) { ¦return b ? new Runnable() { public void run() {} } : new Runnable() { public void run() {} }; } }",
+                    "class A { Object f(boolean b) { ¦return (Object) (b ? new Runnable() { public void run() {} } : new Runnable() { public void run() {} }); } }",
                 ],
             ),
         ],
