@@ -2,7 +2,6 @@ use std::collections::VecDeque;
 
 use crate::ast::{BinOp, CmpOp, ExprArena, ExprId, ExprKind, LogOp, PrimitiveType, Type, UnaryOp};
 use crate::java_string::JavaString;
-use crate::span::Span;
 
 use super::schubfach;
 
@@ -361,7 +360,7 @@ pub(super) fn eval_constant<'a>(
     expr: ExprId,
     result_ty: Type,
     child_constant: &impl Fn(ExprId) -> &'a ConstantFact,
-    var_constant: &impl Fn(Span) -> Option<CompileConstant>,
+    var_constant: &impl Fn(ExprId) -> Option<CompileConstant>,
 ) -> ConstantFact {
     use ConstantFact::{NonConstant, Value};
 
@@ -386,8 +385,8 @@ pub(super) fn eval_constant<'a>(
             Value(CompileConstant::Primitive(PrimitiveConstant::Char(*value)))
         }
         ExprKind::StringLit(value) => Value(CompileConstant::String(value.clone())),
-        ExprKind::Name(name) | ExprKind::Select { name, .. } => {
-            var_constant(name.span).map_or(NonConstant, Value)
+        ExprKind::Name(_) | ExprKind::Select { .. } => {
+            var_constant(expr).map_or(NonConstant, Value)
         }
         ExprKind::Unary { op, expr: inner } => fold_unary(*op, child_constant(*inner)),
         ExprKind::Paren(inner) => fold_paren(child_constant(*inner)),
@@ -1043,8 +1042,8 @@ mod tests {
                         panic!("unexpected child query")
                     }
                 },
-                &|span| {
-                    (span == Span::new(0, 1))
+                &|variable| {
+                    (variable == name_const)
                         .then_some(CompileConstant::Primitive(PrimitiveConstant::Long(42)))
                 },
             )

@@ -45,9 +45,9 @@ use std::ops::Range;
 
 use crate::ast::{
     ArrayElement, ArrayInitArena, ArrayInitId, ArrayType, BinOp, Class, ClassId, ClassMember,
-    ClassTable, ClassTableError, ClassType, CmpOp, ExprArena, ExprId, ExprKind, MethodBody, Name,
-    Param, PrimitiveType, Program, ReturnTypeSyntax, SourceMembers, Type, TypeBase, TypeSyntax,
-    UnaryOp, Unit, VarInit, Visibility, join_package,
+    ClassTable, ClassTableError, ClassType, CmpOp, ExprArena, ExprId, ExprKind, LocalDeclId,
+    MethodBody, Name, Param, PrimitiveType, Program, ReturnTypeSyntax, SourceMembers, Type,
+    TypeBase, TypeSyntax, UnaryOp, Unit, VarInit, Visibility, join_package,
 };
 use crate::diagnostic::{CompileError, Diagnostic, SemaError, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
@@ -371,14 +371,17 @@ impl ArrayInitFacts {
     }
 }
 
-/// Expression facts of a program indexed directly by `ExprId`, paired with
-/// a dense append-only side table for calls, and array
-/// initializer facts indexed by `ArrayInitId`.
+/// Expression facts of a program indexed directly by `ExprId`, paired with a dense
+/// append-only side table for calls, array initializer facts indexed by `ArrayInitId`,
+/// and declared locals indexed by `LocalDeclId`.
 struct ExprFacts {
     types: Vec<Option<Type>>,
     attributions: Vec<ExpressionAttribution>,
     constants: Vec<Option<ConstantFact>>,
     boolean_flows: Vec<Option<BooleanFlow>>,
+    /// The variable that each name or member selection denotes.
+    variables: Vec<Option<ResolvedVar>>,
+    declared_locals: Vec<Option<LocalId>>,
     calls: Vec<ResolvedCall>,
     array_inits: Vec<Option<ArrayInitFacts>>,
     library_fields: Vec<LibraryField>,
@@ -386,12 +389,14 @@ struct ExprFacts {
 }
 
 impl ExprFacts {
-    fn new(expr_count: usize, array_init_count: usize) -> Self {
+    fn new(expr_count: usize, array_init_count: usize, local_decl_count: u32) -> Self {
         Self {
             types: vec![None; expr_count],
             attributions: vec![ExpressionAttribution::Missing; expr_count],
             constants: vec![None; expr_count],
             boolean_flows: vec![None; expr_count],
+            variables: vec![None; expr_count],
+            declared_locals: vec![None; local_decl_count as usize],
             calls: Vec::new(),
             array_inits: std::iter::repeat_with(|| None)
                 .take(array_init_count)
@@ -403,6 +408,16 @@ impl ExprFacts {
 
     fn len(&self) -> usize {
         self.types.len()
+    }
+
+    fn record_variable(&mut self, expr: ExprId, variable: ResolvedVar) {
+        let previous = self.variables[expr.index()].replace(variable);
+        assert!(previous.is_none(), "variable {expr:?} resolved twice");
+    }
+
+    fn record_local(&mut self, declaration: LocalDeclId, local: LocalId) {
+        let previous = self.declared_locals[declaration.0 as usize].replace(local);
+        assert!(previous.is_none(), "{declaration:?} analyzed twice");
     }
 
     fn record_common(
@@ -710,15 +725,16 @@ pub(super) fn java_string_hash(value: &JavaString) -> i32 {
 }
 
 /// Analysis result for one body (a method, a constructor, the instance
-/// initializers, or `<clinit>`): ordered locals, variable resolutions, return
-/// conversions, and the cases of each `switch`.
+/// initializers, or `<clinit>`): ordered locals, return conversions, and the
+/// cases of each `switch`.
 #[derive(Default)]
 pub struct MethodInfo {
     /// Parameters followed by locals in declaration order.
     pub locals: Vec<LocalInfo>,
-    resolutions: FxHashMap<Span, ResolvedVar>,
-    return_conversions: FxHashMap<Span, ValueConversion>,
-    switch_plans: FxHashMap<Span, SwitchPlan>,
+    /// By the returned value.
+    return_conversions: FxHashMap<ExprId, ValueConversion>,
+    /// By the selector.
+    switch_plans: FxHashMap<ExprId, SwitchPlan>,
 }
 
 #[derive(PartialEq, Eq, Debug)]
@@ -864,53 +880,30 @@ impl ResolvedCall {
 }
 
 impl MethodInfo {
-    pub(crate) fn var_resolution(&self, span: Span) -> ResolvedVar {
-        *self
-            .resolutions
-            .get(&span)
-            .unwrap_or_else(|| panic!("sema did not resolve variable occurrence at {span:?}"))
-    }
-
-    pub fn local_id(&self, name: &Name) -> LocalId {
-        match self.var_resolution(name.span) {
-            ResolvedVar::Local(id) => id,
-            ResolvedVar::Field { .. } | ResolvedVar::LibraryField { .. } => {
-                panic!(
-                    "occurrence `{}` at {:?} resolved to a field, not a local",
-                    name.text, name.span
-                )
-            }
-        }
-    }
-
-    pub fn local(&self, name: &Name) -> &LocalInfo {
-        &self.locals[self.local_id(name).0]
-    }
-
     pub(crate) fn local_by_id(&self, id: LocalId) -> &LocalInfo {
         &self.locals[id.0]
     }
 
-    pub(crate) fn init_conversion(&self, name: &Name) -> ValueConversion {
-        self.local(name).init_conversion.unwrap_or_else(|| {
+    pub(crate) fn init_conversion(&self, id: LocalId) -> ValueConversion {
+        let local = self.local_by_id(id);
+        local.init_conversion.unwrap_or_else(|| {
             panic!(
                 "local `{}` at {:?} has no initializer conversion",
-                name.text, name.span
+                local.name, local.declaration
             )
         })
     }
 
-    pub(crate) fn return_conversion(&self, stmt_span: Span) -> ValueConversion {
-        *self
-            .return_conversions
-            .get(&stmt_span)
-            .unwrap_or_else(|| panic!("sema did not record return conversion at {stmt_span:?}"))
+    pub(crate) fn return_conversion(&self, value: ExprId) -> ValueConversion {
+        *self.return_conversions.get(&value).unwrap_or_else(|| {
+            panic!("sema did not record the conversion of the returned {value:?}")
+        })
     }
 
-    pub(crate) fn switch_plan(&self, span: Span) -> &SwitchPlan {
+    pub(crate) fn switch_plan(&self, selector: ExprId) -> &SwitchPlan {
         self.switch_plans
-            .get(&span)
-            .unwrap_or_else(|| panic!("sema did not record switch plan at {span:?}"))
+            .get(&selector)
+            .unwrap_or_else(|| panic!("sema did not record the switch plan of {selector:?}"))
     }
 }
 
@@ -949,8 +942,8 @@ pub(crate) struct ClassAnalysis {
     fields: Range<usize>,
     /// The declared constructors in textual order, or the implicit one.
     pub(crate) constructors: Vec<ConstructorInfo>,
-    /// The instance field initializers and initializer blocks, analyzed with
-    /// `this` as their only local on entry.
+    /// The instance field initializers and initializer blocks, analyzed once for
+    /// all constructors.
     pub(crate) instance_init: MethodInfo,
     pub(crate) method_headers: Vec<MethodHeader>,
     pub(crate) methods: Vec<MethodInfo>,
@@ -1039,7 +1032,11 @@ pub fn analyze<'l>(
         field.constant_value = constant;
     }
 
-    let mut expr_facts = ExprFacts::new(program.exprs.len(), program.array_inits.len());
+    let mut expr_facts = ExprFacts::new(
+        program.exprs.len(),
+        program.array_inits.len(),
+        program.local_decl_count,
+    );
     let mut field_init_conversions = vec![None; fields.len()];
     let mut class_bodies = Vec::with_capacity(program.classes.len());
     let all = Members {
@@ -2283,6 +2280,16 @@ impl<'l> Analysis<'l> {
         &self.fields[class.fields.clone()]
     }
 
+    pub(crate) fn variable(&self, expr: ExprId) -> ResolvedVar {
+        self.expr_facts.variables[expr.index()]
+            .unwrap_or_else(|| panic!("sema did not resolve the variable {expr:?}"))
+    }
+
+    pub(crate) fn declared_local(&self, declaration: LocalDeclId) -> LocalId {
+        self.expr_facts.declared_locals[declaration.0 as usize]
+            .unwrap_or_else(|| panic!("sema did not analyze {declaration:?}"))
+    }
+
     pub fn expr_type(&self, expr: ExprId) -> Type {
         self.expr_facts.expr_type(expr)
     }
@@ -2494,9 +2501,9 @@ mod tests {
     use std::num::NonZeroU8;
 
     use crate::ast::{
-        ArrayElement, ClassMember, ClassTable, ClassType, ExprKind, LocalDeclarator, MethodBody,
-        MethodDecl, MethodModifiers, PrimitiveType, ReturnTypeSyntax, Stmt, StmtKind, Type,
-        VarInit,
+        ArrayElement, ClassMember, ClassTable, ClassType, ExprKind, LocalDeclId, LocalDeclarator,
+        MethodBody, MethodDecl, MethodModifiers, PrimitiveType, ReturnTypeSyntax, Stmt, StmtKind,
+        Type, VarInit,
     };
 
     use super::subtyping::{Support, conditional_reference_type};
@@ -2799,7 +2806,7 @@ mod tests {
             panic!("expected byte local decl");
         };
         primitive_conversion(
-            info.init_conversion(&decl.declarators[0].name),
+            info.init_conversion(analysis.declared_local(decl.declarators[0].id)),
             PrimitiveType::Int,
             PrimitiveType::Byte,
         );
@@ -2814,7 +2821,7 @@ mod tests {
         prim_conv(sum_facts.left(), PrimitiveType::Byte, PrimitiveType::Long);
         prim_conv(sum_facts.right(), PrimitiveType::Long, PrimitiveType::Long);
         primitive_conversion(
-            info.init_conversion(&decl.declarators[0].name),
+            info.init_conversion(analysis.declared_local(decl.declarators[0].id)),
             PrimitiveType::Long,
             PrimitiveType::Double,
         );
@@ -2995,7 +3002,7 @@ mod tests {
             )
         };
 
-        let mk_method = |name: &str, e1, t1: PrimitiveType, call_expr| {
+        let mk_method = |name: &str, local, e1, t1: PrimitiveType, call_expr| {
             let decl = MethodDecl {
                 span: Span::new(0, 80),
                 modifiers: MethodModifiers::public_static(),
@@ -3019,6 +3026,7 @@ mod tests {
                                     span: Span::new(20, 23),
                                 },
                                 declarators: vec![LocalDeclarator {
+                                    id: LocalDeclId(local),
                                     span: Span::new(24, 30),
                                     line: 2,
                                     name: Name {
@@ -3062,8 +3070,8 @@ mod tests {
         assert!(m1_call.index() < m1_first.index());
         assert!(m2_first.index() < m1_first.index());
 
-        let (method_one, header_one) = mk_method("m1", m1_first, PrimitiveType::Long, m1_call);
-        let (method_two, header_two) = mk_method("m2", m2_first, PrimitiveType::Int, m2_call);
+        let (method_one, header_one) = mk_method("m1", 0, m1_first, PrimitiveType::Long, m1_call);
+        let (method_two, header_two) = mk_method("m2", 1, m2_first, PrimitiveType::Int, m2_call);
         let headers = vec![header_one, header_two];
         let mut classes = ClassTable::new(standard());
         let this_class = classes.declare("", "X", 0).unwrap();
@@ -3086,7 +3094,7 @@ mod tests {
             array_inits: &crate::ast::ArrayInitArena::default(),
         };
 
-        let mut shared_facts = super::ExprFacts::new(shared_exprs.len(), 0);
+        let mut shared_facts = super::ExprFacts::new(shared_exprs.len(), 0, 2);
         let _ = super::analyzer::analyze_method(
             &method_one,
             &headers[0],
@@ -3132,7 +3140,7 @@ mod tests {
     fn revisit_fixture() -> (crate::ast::ExprId, super::ExprFacts) {
         let mut exprs = crate::ast::ExprArena::default();
         let expr = exprs.alloc(ExprKind::IntLit(0), 1);
-        (expr, super::ExprFacts::new(exprs.len(), 0))
+        (expr, super::ExprFacts::new(exprs.len(), 0, 0))
     }
 
     #[test]
@@ -3140,7 +3148,7 @@ mod tests {
         let mut exprs = crate::ast::ExprArena::default();
         let call_expr = exprs.alloc(ExprKind::IntLit(0), 1);
         let leaf_expr = exprs.alloc(ExprKind::IntLit(1), 1);
-        let mut facts = super::ExprFacts::new(exprs.len(), 0);
+        let mut facts = super::ExprFacts::new(exprs.len(), 0, 0);
         let int_call = || call_with(PrimitiveType::Int);
 
         for _ in 0..2 {

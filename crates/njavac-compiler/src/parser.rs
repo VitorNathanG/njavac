@@ -39,6 +39,7 @@ pub fn parse(units: Vec<Vec<Token>>) -> Result<Program, UnitDiagnostic> {
         pos: 0,
         exprs: ExprArena::default(),
         array_inits: ArrayInitArena::default(),
+        local_decl_count: 0,
     };
     let mut classes = Vec::new();
     let mut parsed_units = Vec::with_capacity(units.len());
@@ -54,6 +55,7 @@ pub fn parse(units: Vec<Vec<Token>>) -> Result<Program, UnitDiagnostic> {
         classes,
         exprs: parser.exprs,
         array_inits: parser.array_inits,
+        local_decl_count: parser.local_decl_count,
     })
 }
 
@@ -64,6 +66,7 @@ struct Parser {
     pos: usize,
     exprs: ExprArena,
     array_inits: ArrayInitArena,
+    local_decl_count: u32,
 }
 
 impl Parser {

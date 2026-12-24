@@ -87,6 +87,8 @@ pub struct Program {
     pub classes: Vec<Class>,
     pub exprs: ExprArena,
     pub array_inits: ArrayInitArena,
+    /// The number of [`LocalDeclId`]s.
+    pub local_decl_count: u32,
 }
 
 /// Source-level access visibility of a class member.
@@ -1430,6 +1432,7 @@ pub struct Stmt {
 /// One declarator inside a `LocalDecl` statement (`name []* [= init]`).
 #[derive(Debug)]
 pub struct LocalDeclarator {
+    pub id: LocalDeclId,
     pub span: Span,
     /// 1-based source line of `name`, used for `LineNumberTable` entries.
     pub line: u32,
@@ -1438,6 +1441,10 @@ pub struct LocalDeclarator {
     pub name: Name,
     pub init: Option<VarInit>,
 }
+
+/// Parser-assigned identity of one [`LocalDeclarator`] of the program.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct LocalDeclId(pub u32);
 
 /// `[final] <ty> name []* [= init], ...;` shared by block local declarations and
 /// basic `for` headers.

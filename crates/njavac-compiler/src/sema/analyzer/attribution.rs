@@ -49,14 +49,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             expr,
             ty,
             &|child| self.expr_facts.constant_fact(child),
-            &|span| match self.resolutions.get(&span) {
+            &|variable| match self.expr_facts.variables[variable.index()] {
                 Some(ResolvedVar::Local(id)) => self.locals[id.0].constant.clone(),
                 Some(ResolvedVar::Field {
                     id,
                     access: FieldAccess::Direct,
                     ..
                 }) => self.class.fields[id.index()].constant_value.clone(),
-                Some(&ResolvedVar::LibraryField {
+                Some(ResolvedVar::LibraryField {
                     id,
                     access: FieldAccess::Direct,
                 }) => self.expr_facts.library_field(id).constant.clone(),
@@ -140,13 +140,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         match &exprs[inner] {
             ExprKind::Name(name) => {
                 if let Some(local) = self.lookup_local(&name.text) {
-                    self.record_var_resolution(name.span, ResolvedVar::Local(local.id));
+                    self.expr_facts
+                        .record_variable(inner, ResolvedVar::Local(local.id));
                     return Ok(ActiveTarget::Local(local));
                 }
-                self.resolve_simple_field(name, is_simple_assign)
+                self.resolve_simple_field(inner, name, is_simple_assign)
             }
             ExprKind::Select { qualifier, name } => {
-                self.resolve_select_target(*qualifier, name, span, exprs, is_simple_assign)
+                self.resolve_select_target(inner, *qualifier, name, span, exprs, is_simple_assign)
             }
             ExprKind::Index { array, index } => {
                 let array_ty = self.validate_expr_value(*array, span, exprs)?;
@@ -159,6 +160,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
 
     fn resolve_select_target(
         &mut self,
+        expr: ExprId,
         qualifier: ExprId,
         name: &Name,
         span: Span,
@@ -168,10 +170,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if let Some((class, part)) = self.resolve_qualifier_class(qualifier, exprs)?
             && part == qualifier
         {
-            return self.resolve_member_field(class, name, FieldAccess::Direct, true);
+            return self.resolve_member_field(expr, class, name, FieldAccess::Direct, true);
         }
         if let ExprKind::Super(interface) = &exprs[qualifier] {
-            return self.resolve_super_field(interface.as_deref(), name, span);
+            return self.resolve_super_field(expr, interface.as_deref(), name, span);
         }
         let is_this = is_this(exprs, qualifier);
         let early_construction = self.early_construction;
@@ -184,7 +186,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.require_accessible_type(receiver, name)?;
         if let Type::Class(class) = receiver {
             let target =
-                self.resolve_member_field(class, name, FieldAccess::Expression, !is_this)?;
+                self.resolve_member_field(expr, class, name, FieldAccess::Expression, !is_this)?;
             if is_this
                 && self.early_construction
                 && let Some(field) = self.class.member_field(name)?
@@ -233,10 +235,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         .into())
     }
 
-    /// Resolve `name` as a field of `class`, which `access` selects. `is_qualified` tells
-    /// whether anything but `this` qualifies the name.
+    /// Resolve `name` in `expr` as a field of `class`, which `access` selects.
+    /// `is_qualified` tells whether anything but `this` qualifies the name.
     fn resolve_member_field(
         &mut self,
+        expr: ExprId,
         class: ClassType,
         name: &Name,
         access: FieldAccess,
@@ -261,13 +264,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             )
             .into());
         }
-        self.record_field(field, class, access, name, is_qualified)
+        self.record_field(expr, field, class, access, name, is_qualified)
     }
 
-    /// Resolve `name` in `super.name` as a field of the superclass, or refuse it in
+    /// Resolve `name` in `expr`, `super.name`, as a field of the superclass, or refuse it in
     /// `qualifier.super.name`.
     fn resolve_super_field(
         &mut self,
+        expr: ExprId,
         qualifier: Option<&QualifiedName>,
         name: &Name,
         span: Span,
@@ -278,7 +282,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             return Err(Diagnostic::semantic(name.span, message).into());
         }
         let class = self.require_super(span)?;
-        self.resolve_member_field(class, name, FieldAccess::Super, true)
+        self.resolve_member_field(expr, class, name, FieldAccess::Super, true)
     }
 
     /// The direct superinterface `I` that `name` denotes in `I.super` (JLS 25 §15.12.1).
@@ -424,7 +428,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 Ok((ty, Some(bool_state)))
             }
             ExprKind::Name(name) => {
-                let ty = self.read_name(name)?;
+                let ty = self.read_name(expr, name)?;
                 let constant = self.record_expr_facts(expr, exprs, ty, DirectAttribution::Leaf);
                 Ok(self.finish_leaf_expr(ty, constant))
             }
@@ -645,10 +649,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             };
             let target = match (class, &exprs[base]) {
                 (Some((class, _)), _) => {
-                    self.resolve_member_field(class, name, FieldAccess::Direct, true)?
+                    self.resolve_member_field(step, class, name, FieldAccess::Direct, true)?
                 }
                 (None, ExprKind::Super(interface)) => {
-                    self.resolve_super_field(interface.as_deref(), name, span)?
+                    self.resolve_super_field(step, interface.as_deref(), name, span)?
                 }
                 (None, _) => unreachable!("only `super` is no value"),
             };
@@ -666,7 +670,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 (ExprKind::Select { qualifier, name }, Type::Class(class)) => {
                     let is_this = is_this(exprs, *qualifier);
                     let access = FieldAccess::Expression;
-                    let target = self.resolve_member_field(class, name, access, !is_this)?;
+                    let target = self.resolve_member_field(step, class, name, access, !is_this)?;
                     self.require_target_assigned(target, name.span)?;
                     let field_ty = self.target_type(target);
                     self.record_expr_facts(step, exprs, field_ty, DirectAttribution::Leaf);

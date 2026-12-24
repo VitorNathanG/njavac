@@ -133,9 +133,9 @@ impl Gen<'_, '_> {
 
     pub(super) fn resolve_variable_target(&self, target: ExprId) -> VariableTarget {
         let inner = self.exprs.unwrap_parens(target);
-        let (name, qualifier) = match &self.exprs[inner] {
-            ExprKind::Name(name) => (name, None),
-            ExprKind::Select { qualifier, name } => (name, Some(*qualifier)),
+        let qualifier = match &self.exprs[inner] {
+            ExprKind::Name(_) => None,
+            ExprKind::Select { qualifier, .. } => Some(*qualifier),
             ExprKind::Index { array, index } => {
                 return VariableTarget::ArrayElement {
                     array: *array,
@@ -146,7 +146,7 @@ impl Gen<'_, '_> {
                 panic!("a variable target must be a name, a member, or an array element: {other:?}")
             }
         };
-        let (field, access) = match self.info.var_resolution(name.span) {
+        let (field, access) = match self.analysis.variable(inner) {
             ResolvedVar::Local(id) => return VariableTarget::Local(id),
             ResolvedVar::Field { id, owner, access } => {
                 (SelectedField::Source { id, owner }, access)

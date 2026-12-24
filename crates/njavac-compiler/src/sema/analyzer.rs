@@ -479,9 +479,8 @@ struct MethodAnalyzer<'a, 'c, 'm> {
     /// the cast. It stays set, because an expression is the operand of one cast at most.
     cast_operand: Option<(ExprId, Type)>,
     locals: Vec<LocalInfo>,
-    resolutions: FxHashMap<Span, ResolvedVar>,
-    return_conversions: FxHashMap<Span, ValueConversion>,
-    switch_plans: FxHashMap<Span, SwitchPlan>,
+    return_conversions: FxHashMap<ExprId, ValueConversion>,
+    switch_plans: FxHashMap<ExprId, SwitchPlan>,
     scopes: Vec<Scope>,
     active_vars: Vec<ActiveVar>,
     blank_final_count: usize,
@@ -507,7 +506,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             early_construction: false,
             cast_operand: None,
             locals: Vec::new(),
-            resolutions: FxHashMap::default(),
             return_conversions: FxHashMap::default(),
             switch_plans: FxHashMap::default(),
             scopes: vec![Scope {
@@ -529,7 +527,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         debug_assert!(self.active_loops.is_empty());
         MethodInfo {
             locals: self.locals,
-            resolutions: self.resolutions,
             return_conversions: self.return_conversions,
             switch_plans: self.switch_plans,
         }
@@ -838,7 +835,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             .expect("root scope is missing")
             .symbols
             .insert(name.text.clone(), resolved);
-        self.record_var_resolution(name.span, ResolvedVar::Local(id));
         self.flow.du.insert(active);
         Ok(resolved)
     }
@@ -856,18 +852,19 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             || self.class.imported_field(name)?.is_some())
     }
 
-    /// Resolve `name` as an imported field.
-    fn resolve_imported_field(&mut self, name: &Name) -> SemaResult<ActiveTarget> {
+    /// Resolve the name `expr` as an imported field.
+    fn resolve_imported_field(&mut self, expr: ExprId, name: &Name) -> SemaResult<ActiveTarget> {
         let Some(ImportedField { owner, field }) = self.class.imported_field(name)? else {
             return Err(unknown_symbol(name).into());
         };
-        self.record_field(field, owner, FieldAccess::Direct, name, true)
+        self.record_field(expr, field, owner, FieldAccess::Direct, name, true)
     }
 
-    /// Record that `name` selects `field` as a member of `owner`. `is_qualified` tells
+    /// Record that `name` in `expr` selects `field` as a member of `owner`. `is_qualified` tells
     /// whether anything but `this` qualifies the name.
     fn record_field(
         &mut self,
+        expr: ExprId,
         field: FoundField<'c>,
         owner: ClassType,
         access: FieldAccess,
@@ -889,20 +886,21 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 (target, ResolvedVar::LibraryField { id, access })
             }
         };
-        self.record_var_resolution(name.span, var);
+        self.expr_facts.record_variable(expr, var);
         Ok(target)
     }
 
-    /// Resolve `name` as a field that the analyzed class declares or inherits, or as an
+    /// Resolve the name `expr` as a field that the analyzed class declares or inherits, or as an
     /// imported one. Only the target of a simple assignment can be a field that is not
     /// initialized yet.
     fn resolve_simple_field(
         &mut self,
+        expr: ExprId,
         name: &Name,
         is_simple_assign: bool,
     ) -> SemaResult<ActiveTarget> {
         let Some(field) = self.class.member_field(name)? else {
-            return self.resolve_imported_field(name);
+            return self.resolve_imported_field(expr, name);
         };
         self.check_unqualified_field_context(field, name, is_simple_assign)?;
         if !is_simple_assign
@@ -912,15 +910,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             self.check_unqualified_field_order(id, name.span)?;
         }
         let owner = ClassType::Source(self.class.this_class());
-        self.record_field(field, owner, FieldAccess::Direct, name, false)
-    }
-
-    fn record_var_resolution(&mut self, span: Span, var: ResolvedVar) {
-        let previous = self.resolutions.insert(span, var);
-        assert!(
-            previous.is_none(),
-            "name occurrence resolved more than once at {span:?}"
-        );
+        self.record_field(expr, field, owner, FieldAccess::Direct, name, false)
     }
 
     /// Check a field selected by simple name: an instance field needs `this`, and
@@ -1040,13 +1030,14 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         Ok(false)
     }
 
-    fn read_name(&mut self, name: &Name) -> SemaResult<Type> {
+    fn read_name(&mut self, expr: ExprId, name: &Name) -> SemaResult<Type> {
         if let Some(local) = self.lookup_local(&name.text) {
-            self.record_var_resolution(name.span, ResolvedVar::Local(local.id));
+            self.expr_facts
+                .record_variable(expr, ResolvedVar::Local(local.id));
             self.require_local_assigned(local, name.span)?;
             return Ok(self.local_type(local.id));
         }
-        let target = self.resolve_simple_field(name, false)?;
+        let target = self.resolve_simple_field(expr, name, false)?;
         self.require_target_assigned(target, name.span)?;
         Ok(self.target_type(target))
     }
@@ -1249,6 +1240,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 (false, _) => Finality::Mutable,
             };
             let local = self.declare(&item.name, target, finality)?;
+            self.expr_facts.record_local(item.id, local.id);
             if let Some(init) = item.init {
                 let conversion = self.validate_var_init(init, target, item.span, exprs)?;
                 let constant = match init {
@@ -1580,7 +1572,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                                     *expr_id,
                                     stmt.span,
                                 )?;
-                                let previous = self.return_conversions.insert(stmt.span, conv);
+                                let previous = self.return_conversions.insert(*expr_id, conv);
                                 assert!(
                                     previous.is_none(),
                                     "duplicate return conversion at {:?}",
@@ -2061,7 +2053,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     dispatch,
                     default_group,
                 };
-                let previous = self.switch_plans.insert(stmt.span, plan);
+                let previous = self.switch_plans.insert(*selector, plan);
                 assert!(
                     previous.is_none(),
                     "duplicate switch plan at {:?}",
@@ -2199,7 +2191,7 @@ mod tests {
         let mut classes = ClassTable::default();
         let members = [ClassMembers::empty(classes.declare("", "Test", 0).unwrap())];
         let ctx = empty_class_ctx(&classes, &members, &array_inits);
-        let mut expr_facts = ExprFacts::new(0, 0);
+        let mut expr_facts = ExprFacts::new(0, 0, 0);
         let mut analyzer = MethodAnalyzer::new_method(&ctx, Type::Void, false, &mut expr_facts);
         let name = |text: &str, start: usize| Name {
             text: text.into(),
@@ -2290,7 +2282,7 @@ mod tests {
         let mut classes = ClassTable::default();
         let members = [ClassMembers::empty(classes.declare("", "Test", 0).unwrap())];
         let ctx = empty_class_ctx(&classes, &members, &array_inits);
-        let mut expr_facts = ExprFacts::new(0, 0);
+        let mut expr_facts = ExprFacts::new(0, 0, 0);
         let mut analyzer = MethodAnalyzer::new_method(&ctx, Type::Void, false, &mut expr_facts);
         let args = analyzer
             .declare(

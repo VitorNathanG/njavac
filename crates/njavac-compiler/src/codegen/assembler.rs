@@ -2345,8 +2345,8 @@ mod tests {
     fn localized_widening_emits_fallthrough_only_for_widened_branches_and_merges_collisions() {
         // A label joins [Double, Integer] from its branch with [Long, Integer] from the code
         // before it to [Top, Top, Integer], and its frame replaces that of the widened branch
-        // at the same offset. Narrow sibling conditionals emit zero fallthrough frames and an unreferenced label
-        // at the same PC or at end of code is dropped cleanly.
+        // at the same offset. Narrow sibling conditionals emit zero fallthrough frames, and an
+        // unreferenced label at the same PC or at end of code is dropped cleanly.
         let mut emitter = new_emitter();
         let long_target = emitter.new_label();
         let colliding_unref = emitter.new_label();

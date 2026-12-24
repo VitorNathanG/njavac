@@ -2,8 +2,8 @@ use super::{
     Parser, is_disallowed_ident, is_primitive_type, is_reserved_word, is_valid_type_ident,
 };
 use crate::ast::{
-    ConstructorCallee, ExprKind, ForCond, ForExpr, ForInit, ForStmt, LocalDecl, LocalDeclarator,
-    Name, Stmt, StmtKind, SwitchGroup, SwitchLabel,
+    ConstructorCallee, ExprKind, ForCond, ForExpr, ForInit, ForStmt, LocalDecl, LocalDeclId,
+    LocalDeclarator, Name, Stmt, StmtKind, SwitchGroup, SwitchLabel,
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::lexer::{Token, TokenKind};
@@ -423,7 +423,10 @@ impl Parser {
                 let name = self.expect_name()?;
                 let extra_dims = self.parse_array_dims()?;
                 let init = self.optional_declarator_init()?;
+                let id = LocalDeclId(self.local_decl_count);
+                self.local_decl_count += 1;
                 declarators.push(LocalDeclarator {
+                    id,
                     span: name.span.join(self.previous_span()),
                     line,
                     extra_dims,

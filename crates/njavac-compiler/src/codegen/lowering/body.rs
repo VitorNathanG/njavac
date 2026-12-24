@@ -71,7 +71,7 @@ impl<'a, 'm> Gen<'a, 'm> {
                             .map_err(|err| err.into_diagnostic(stmt.span))?;
                     }
                     Some(expr_id) => {
-                        let conversion = self.info.return_conversion(stmt.span);
+                        let conversion = self.info.return_conversion(*expr_id);
                         let ret_ty = self.return_type;
                         self.gen_converted_value(*expr_id, conversion, ret_ty)
                             .and_then(|()| self.emit_return_value(ret_ty))
@@ -175,7 +175,7 @@ impl<'a, 'm> Gen<'a, 'm> {
     fn gen_local_decl(&mut self, decl: &LocalDecl) -> CompileResult<()> {
         for item in &decl.declarators {
             // The initializer can already use the local.
-            let id = self.info.local_id(&item.name);
+            let id = self.analysis.declared_local(item.id);
             let ty = self.info.local_by_id(id).ty;
             let slot = self
                 .emitter
@@ -186,7 +186,7 @@ impl<'a, 'm> Gen<'a, 'm> {
                 && self.emitter.is_reachable()
             {
                 self.mark_line(item.line);
-                let conversion = self.info.init_conversion(&item.name);
+                let conversion = self.info.init_conversion(id);
                 self.gen_var_init(init, conversion, ty)
                     .and_then(|()| self.emit_store(slot, ty))
                     .map_err(|err| err.into_diagnostic(item.span))?;
@@ -362,7 +362,7 @@ impl<'a, 'm> Gen<'a, 'm> {
         groups: &'m [SwitchGroup],
     ) -> CompileResult<()> {
         let info = self.info;
-        let plan = info.switch_plan(stmt_span);
+        let plan = info.switch_plan(selector);
 
         self.mark_line(line);
         self.gen_value(selector)

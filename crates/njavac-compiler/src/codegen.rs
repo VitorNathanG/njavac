@@ -1453,8 +1453,8 @@ mod tests {
     #[test]
     fn out_of_order_expr_ids_compile_without_stack_map() {
         use crate::ast::{
-            Class, ClassMember, ExprArena, ExprKind, LocalDecl, LocalDeclarator, MethodBody,
-            MethodDecl, MethodModifiers, Name, Param, PrimitiveType, QualifiedName,
+            Class, ClassMember, ExprArena, ExprKind, LocalDecl, LocalDeclId, LocalDeclarator,
+            MethodBody, MethodDecl, MethodModifiers, Name, Param, PrimitiveType, QualifiedName,
             ReturnTypeSyntax, Stmt, StmtKind, Type, TypeBase, TypeSyntax,
         };
         use crate::sema::PrimitiveConstant;
@@ -1557,6 +1557,7 @@ mod tests {
                                         span: Span::new(20, 23),
                                     },
                                     declarators: vec![LocalDeclarator {
+                                        id: LocalDeclId(0),
                                         span: Span::new(24, 30),
                                         line: 2,
                                         name: Name {
@@ -1580,6 +1581,7 @@ mod tests {
             }],
             exprs,
             array_inits: crate::ast::ArrayInitArena::default(),
+            local_decl_count: 1,
         };
 
         let analysis = crate::sema::analyze(
