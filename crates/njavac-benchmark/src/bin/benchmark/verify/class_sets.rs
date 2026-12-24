@@ -470,11 +470,13 @@ fn verify_reference_compilation(
             || format!("{source:?} was not refused with {expected:?}: {result:?}"),
         )?;
     }
-    let result = observer.compile("SetNoSuffix", &[&directory.join("SetNoSuffix")])?;
+    let crashing = "class SetCrash { int f(int[] a) { return (true ? null : a).length; } }";
+    let file = write_source(directory, "SetCrash", crashing)?;
+    let result = observer.compile("SetCrash", &[&file])?;
     require(
         matches!(&result, Err(refusal) if refusal.position.is_none()
-            && refusal.diagnostics.contains("IllegalArgumentException")),
-        || format!("exception of the reference compiler was not reported: {result:?}"),
+            && refusal.diagnostics.contains("AssertionError")),
+        || format!("crash of the reference compiler was not reported: {result:?}"),
     )?;
     let result = observer.compile("SetMissing", &[&directory.join("SetMissing.java")])?;
     require(
