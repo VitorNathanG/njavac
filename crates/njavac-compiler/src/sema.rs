@@ -247,7 +247,7 @@ impl MethodHeader {
     /// Add the parameters for the captured variables of the class of a constructor.
     fn add_captured(&mut self, classes: &ClassTable<'_>, captured: &[CapturedVariable]) {
         self.captured = captured.iter().map(|it| it.ty).collect();
-        let (outer, declared) = (self.outer, &self.params);
+        let (outer, declared) = (self.outer.map(ClassType::Source), &self.params);
         self.descriptor =
             method_descriptor(classes, outer, declared, &self.captured, self.return_type);
     }
@@ -866,7 +866,7 @@ pub(crate) struct ResolvedInvocation {
     member: Cow<'static, str>,
     descriptor: String,
     /// The class of the enclosing instance that a constructor takes before `parameter_types`.
-    outer: Option<ClassId>,
+    outer: Option<ClassType>,
     parameter_types: Vec<Type>,
     /// The parameters of a constructor for captured variables, after `parameter_types`.
     captured: Vec<Type>,
@@ -890,7 +890,7 @@ impl ResolvedInvocation {
         classes: &ClassTable<'_>,
         owner: ClassType,
         member: impl Into<Cow<'static, str>>,
-        outer: Option<ClassId>,
+        outer: Option<ClassType>,
         parameter_types: Vec<Type>,
         return_type: Type,
     ) -> Self {
@@ -931,7 +931,7 @@ impl ResolvedInvocation {
     }
 
     /// The class of the enclosing instance that the constructor of an inner class takes.
-    pub(crate) fn outer(&self) -> Option<ClassId> {
+    pub(crate) fn outer(&self) -> Option<ClassType> {
         self.outer
     }
 
@@ -965,11 +965,11 @@ impl ResolvedInvocation {
 /// The parameters of a method or constructor in its descriptor: that for the enclosing
 /// instance, which has the class `outer`, the declared ones, and those for captured variables.
 pub(crate) fn all_parameter_types<'a>(
-    outer: Option<ClassId>,
+    outer: Option<ClassType>,
     declared: &'a [Type],
     captured: &'a [Type],
 ) -> impl Iterator<Item = Type> + 'a {
-    let outer = outer.map(|class| Type::Class(ClassType::Source(class)));
+    let outer = outer.map(Type::Class);
     let others = declared.iter().chain(captured).copied();
     outer.into_iter().chain(others)
 }
@@ -1059,7 +1059,7 @@ impl ResolvedCall {
             classes,
             owner,
             header.name.clone(),
-            header.outer,
+            header.outer.map(ClassType::Source),
             header.params.clone(),
             header.return_type,
         );
@@ -1558,7 +1558,8 @@ fn check_hidden_slots(
     let spans = declared.chain([class.name_span]);
     for (header, span) in members.constructor_headers.iter().zip(spans) {
         let captured = captured.iter().map(|it| it.ty);
-        let types = all_parameter_types(header.outer, &header.params, &[]).chain(captured);
+        let types = all_parameter_types(header.outer.map(ClassType::Source), &header.params, &[])
+            .chain(captured);
         if 1 + types.map(|it| usize::from(it.width())).sum::<usize>() > MAX_PARAMETER_SLOTS {
             return Err(SemaError::from(too_many_parameters(span)).in_unit(class.unit));
         }
@@ -2145,7 +2146,7 @@ fn resolve_exception(name: &QualifiedName, scope: Scope<'_>) -> SemaResult<Class
 
 fn method_descriptor(
     classes: &ClassTable<'_>,
-    outer: Option<ClassId>,
+    outer: Option<ClassType>,
     params: &[Type],
     captured: &[Type],
     return_type: Type,
@@ -2173,7 +2174,13 @@ fn constructor_header(
         is_final: false,
         is_synchronized: false,
         is_abstract: false,
-        descriptor: method_descriptor(classes, outer, &params, &[], Type::Void),
+        descriptor: method_descriptor(
+            classes,
+            outer.map(ClassType::Source),
+            &params,
+            &[],
+            Type::Void,
+        ),
         outer,
         params,
         captured: Vec::new(),

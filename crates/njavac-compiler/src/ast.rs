@@ -1453,6 +1453,19 @@ impl<'l> ClassTable<'l> {
         self.entries[class.index()].instance_outer
     }
 
+    /// The class of the immediately enclosing instance of an inner class of the source or of a
+    /// class file (JLS 25 §8.1.3).
+    pub(crate) fn enclosing_instance(
+        &self,
+        class: ClassType,
+    ) -> Result<Option<ClassType>, LibraryError> {
+        if let ClassType::Source(class) = class {
+            return Ok(self.instance_outer(class).map(ClassType::Source));
+        }
+        let outer = self.record(class)?.and_then(|it| it.enclosing_instance());
+        outer.map(|it| self.class_type(it)).transpose()
+    }
+
     /// Whether `class` is a local or anonymous class, or in one.
     pub(crate) fn is_in_local(&self, class: ClassId) -> bool {
         self.local_scope(self.unit_of_analysis(class)).is_some()

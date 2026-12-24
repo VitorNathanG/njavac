@@ -102,7 +102,7 @@ final class Savings extends Account {
 }
 ```
 
-- A class can extend a source class or a library class. A missing, inaccessible, or `final` class, an interface, `Enum`, `Record`, a sealed class that does not permit the class, and a class that depends on itself return `NJS0001` (JLS 25 §8.1.4). An inner class of a class file returns `NJS1001`. A class of the class path can have a superclass in the source files.
+- A class can extend a source class or a library class. A missing, inaccessible, or `final` class, an interface, `Enum`, `Record`, a sealed class that does not permit the class, and a class that depends on itself return `NJS0001` (JLS 25 §8.1.4). A class of the class path can have a superclass in the source files.
 - Fields, methods, and member classes are inherited as described in JLS 25 §8.2: never `private` ones, and those with package access only if every class between the two is in the package. An own field hides inherited ones with its name. Inherited member classes are in scope in the class body, but not in the `extends` and `implements` clauses.
 - A method that overrides or hides another one is checked for `static`, `final`, access, and result type (`NJS0001`, §8.4.8). A method with package access is overridden from its package, also if a class of another package is between the two classes; see [Known `javac` Bugs](JAVAC-BUGS.md). A class that is not `abstract` and has an abstract method without an implementation returns `NJS0001`.
 - A `protected` member of a class in another package is accessible in its subclasses: a static one always, and an instance member by its simple name, through `super`, or through an expression of the class that contains the code or of a subclass of it. An enclosing class that is a subclass gives the same permission (see [Member Classes](#member-classes)). A `protected` constructor can be called there only by `super(...)` and by `new` with a [body](#anonymous-classes) (§6.6.2).
@@ -222,7 +222,7 @@ class Account {
 - A constructor of a class that extends an inner class passes the enclosing instance of the superclass with `e.super(...)`. Without `e` it is the instance of the innermost enclosing class around the current one of which the superclass is a member (§8.8.7.1).
 - The arguments of a constructor call can use the enclosing instances, but not the one of the own class.
 - The instance is the first parameter of each constructor in the class file, with the flags `final mandated` in `MethodParameters`, or `final synthetic` for a `private` class (JVMS 25 §4.7.24). It counts for the limit of 255 parameter slots. A `final synthetic` field `this$n` holds it if a method, an initializer, or an inner class uses it, or if the class is `Serializable`.
-- Inner classes of class files cannot be extended, and return `NJS1001`. So does the creation of an object of one, unless the code has no instance that could enclose it, which returns `NJS0001`.
+- `new`, `e.new`, class bodies, and `extends` work for inner classes of class files too. Their constructors begin with the enclosing instance (§13.1), and a call that could select one without it returns `NJS1001`. So does `extends` or a class body for an inner class that has type parameters, or that is inside a class with type parameters without a `static` class between them.
 
 ## Local Classes
 

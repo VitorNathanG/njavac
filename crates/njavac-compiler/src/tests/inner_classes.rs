@@ -8,34 +8,14 @@ use crate::diagnostic::DiagnosticCode::{
     CodegenError, ParseError, SemanticError, UnsupportedSemantic,
 };
 use crate::library::Library;
-use crate::test_library::{ClassSpec, FINAL, PROTECTED, PUBLIC, STATIC, SYNTHETIC};
+use crate::test_library::{
+    ABSTRACT, ClassSpec, FINAL, INTERFACE, PROTECTED, PUBLIC, STATIC, SYNTHETIC,
+};
 
 const MANDATED: u16 = 0x8000;
 
 fn class_files() -> (Root, Library) {
     let root = Root::with(&[
-        ClassSpec::new(PUBLIC, "l/Outer")
-            .method(PUBLIC, "<init>", "()V")
-            .field(PROTECTED, "f", "I")
-            .method(PROTECTED, "m", "()V")
-            .inner(PUBLIC, "l/Outer$In", Some("l/Outer"), Some("In"))
-            .inner(
-                PUBLIC | STATIC,
-                "l/Outer$Fixed",
-                Some("l/Outer"),
-                Some("Fixed"),
-            ),
-        ClassSpec::new(PUBLIC, "l/Outer$In")
-            .method(PUBLIC, "<init>", "(Ll/Outer;)V")
-            .inner(PUBLIC, "l/Outer$In", Some("l/Outer"), Some("In")),
-        ClassSpec::new(PUBLIC, "l/Outer$Fixed")
-            .method(PUBLIC, "<init>", "()V")
-            .inner(
-                PUBLIC | STATIC,
-                "l/Outer$Fixed",
-                Some("l/Outer"),
-                Some("Fixed"),
-            ),
         ClassSpec::new(PUBLIC, "l/Taken")
             .method(PUBLIC, "<init>", "()V")
             .field(PROTECTED, "this$0", "LA;"),
@@ -699,35 +679,270 @@ fn qualifiers_and_member_names_are_checked() {
     );
 }
 
+/// `l.Room` with inner classes, `l.Box` with type parameters, and files that contradict others.
+fn inner_class_files() -> (Root, Library) {
+    let member = |class: ClassSpec, flags: u16, outer: &str, name: &str| {
+        let inner = format!("{outer}${name}");
+        class.inner(flags, &inner, Some(outer), Some(name))
+    };
+    let open = |name: &str| ClassSpec::new(PUBLIC, name).method(PUBLIC, "<init>", "()V");
+    let room = ["In", "Fixed", "Listed", "Bare", "Face", "Kept", "Last"]
+        .iter()
+        .fold(open("l/Room"), |class, name| match *name {
+            "Fixed" => member(class, PUBLIC | STATIC, "l/Room", name),
+            "Kept" => member(class, PROTECTED, "l/Room", name),
+            "Last" => member(class, PUBLIC | FINAL, "l/Room", name),
+            _ => member(class, PUBLIC, "l/Room", name),
+        });
+    let list = "Ljava/util/List<Ljava/lang/String;>;";
+    let inner = |name: &str| {
+        let class = ClassSpec::new(PUBLIC, &format!("l/Room${name}"));
+        member(class, PUBLIC, "l/Room", name)
+    };
+    let root = Root::with(&[
+        room,
+        inner("In")
+            .method(PUBLIC, "<init>", "(Ll/Room;)V")
+            .method(PUBLIC, "<init>", "(Ll/Room;Ll/Room;)V")
+            .method(PUBLIC, "<init>", "(Ll/Room;IJ)V")
+            .throws(&["java/io/IOException"])
+            .method(PUBLIC, "<init>", "(Ll/Room;ILjava/util/List;I)V")
+            .signed(&format!("(I{list}I)V"))
+            .method(PROTECTED, "<init>", "(Ll/Room;Ljava/lang/String;)V"),
+        member(open("l/Room$Fixed"), PUBLIC | STATIC, "l/Room", "Fixed"),
+        // A signature that has the enclosing instance too.
+        inner("Listed")
+            .method(PUBLIC, "<init>", "(Ll/Room;Ljava/lang/Object;)V")
+            .signed("(Ll/Room;Ljava/lang/Object;)V")
+            // An array is no enclosing instance.
+            .method(PUBLIC, "<init>", "([Ll/Room;Ljava/lang/Object;)V"),
+        // One constructor does not take the enclosing instance.
+        inner("Bare")
+            .method(PUBLIC, "<init>", "(I)V")
+            .method(PUBLIC, "<init>", "(Ll/Room;I)V")
+            .method(PUBLIC, "<init>", "(Ll/Room;)V"),
+        member(
+            ClassSpec::new(PUBLIC | INTERFACE | ABSTRACT, "l/Room$Face"),
+            PUBLIC,
+            "l/Room",
+            "Face",
+        ),
+        member(
+            ClassSpec::new(PUBLIC, "l/Room$Kept"),
+            PROTECTED,
+            "l/Room",
+            "Kept",
+        )
+        .method(PROTECTED, "<init>", "(Ll/Room;)V"),
+        member(
+            ClassSpec::new(PUBLIC | FINAL, "l/Room$Last"),
+            PUBLIC | FINAL,
+            "l/Room",
+            "Last",
+        )
+        .method(PUBLIC, "<init>", "(Ll/Room;)V"),
+        open("l/Sub").extends("l/Room"),
+        // This class claims a member of `l.Room`.
+        open("l/Thief").inner(PUBLIC, "l/Room$In", Some("l/Thief"), Some("In")),
+        member(
+            ClassSpec::new(PUBLIC, "l/Box").signed("<T:Ljava/lang/Object;>Ljava/lang/Object;"),
+            PUBLIC,
+            "l/Box",
+            "Item",
+        ),
+        member(
+            member(
+                ClassSpec::new(PUBLIC, "l/Box$Item"),
+                PUBLIC,
+                "l/Box",
+                "Item",
+            ),
+            PUBLIC,
+            "l/Box$Item",
+            "Leaf",
+        )
+        .method(PUBLIC, "<init>", "(Ll/Box;)V"),
+        member(
+            member(
+                ClassSpec::new(PUBLIC, "l/Box$Item$Leaf"),
+                PUBLIC,
+                "l/Box",
+                "Item",
+            ),
+            PUBLIC,
+            "l/Box$Item",
+            "Leaf",
+        )
+        .method(PUBLIC, "<init>", "(Ll/Box$Item;)V"),
+    ]);
+    let library = root.library(&["d"]);
+    (root, library)
+}
+
 #[test]
-fn some_uses_of_inner_classes_are_unsupported() {
-    let (_root, library) = class_files();
+fn constructors_of_class_files_take_the_enclosing_instance() {
+    let (_root, library) = inner_class_files();
+    for (program, class_name, expected) in [
+        (
+            "class X { void f(l.Room o) { o.new In(); } }",
+            "X",
+            "CHECK, special l/Room$In.<init>:(Ll/Room;)V",
+        ),
+        (
+            "class X { void f(l.Sub o) { o.new In(); } }",
+            "X",
+            "CHECK, special l/Room$In.<init>:(Ll/Room;)V",
+        ),
+        (
+            "class X { void f(l.Room o) { o.new In(o); } }",
+            "X",
+            "CHECK, special l/Room$In.<init>:(Ll/Room;Ll/Room;)V",
+        ),
+        (
+            "class X { void f(l.Room o) throws java.io.IOException { o.new In(1, 2); } }",
+            "X",
+            "CHECK, special l/Room$In.<init>:(Ll/Room;IJ)V",
+        ),
+        (
+            "class X extends l.Room { void f() { new In(); } }",
+            "X",
+            "special l/Room$In.<init>:(Ll/Room;)V",
+        ),
+        (
+            "class X extends l.Room { class Y { void f() { new In(); } } }",
+            "X$Y",
+            "getfield X$Y.this$0:LX;, special l/Room$In.<init>:(Ll/Room;)V",
+        ),
+        (
+            "class X extends l.Room { class Y extends In {} }",
+            "X$Y",
+            "CHECK, special l/Room$In.<init>:(Ll/Room;)V",
+        ),
+        (
+            "class X extends l.Room.In { X(l.Room o) { o.super(\"\"); } }",
+            "X",
+            "CHECK, special l/Room$In.<init>:(Ll/Room;Ljava/lang/String;)V",
+        ),
+        (
+            "class X extends l.Room { class Y extends Kept {} }",
+            "X$Y",
+            "CHECK, special l/Room$Kept.<init>:(Ll/Room;)V",
+        ),
+        (
+            "class X extends l.Room { void f() { new Kept() {}; } }",
+            "X$1",
+            "CHECK, special l/Room$Kept.<init>:(Ll/Room;)V",
+        ),
+        (
+            "class X { void f(l.Room o) { o.new In(\"\") {}; } }",
+            "X$1",
+            "CHECK, special l/Room$In.<init>:(Ll/Room;Ljava/lang/String;)V",
+        ),
+        (
+            "class X { void f(l.Room o) { o.new Listed(o); } }",
+            "X",
+            "CHECK, special l/Room$Listed.<init>:(Ll/Room;Ljava/lang/Object;)V",
+        ),
+        (
+            "class X { void f(l.Room o) { o.new Bare(); } }",
+            "X",
+            "CHECK, special l/Room$Bare.<init>:(Ll/Room;)V",
+        ),
+        (
+            "class X { void f(l.Box b) { b.new Item().new Leaf(); } }",
+            "X",
+            "CHECK, special l/Box$Item.<init>:(Ll/Box;)V, special l/Box$Item$Leaf.<init>:(Ll/Box$Item;)V",
+        ),
+    ] {
+        let classes = accept(&library, program);
+        let class = class(&classes, class_name);
+        let method = class.methods.iter().find(|it| it.name == "f");
+        let method = method.unwrap_or_else(|| constructor(class));
+        let found = method_references(class, method).join(", ");
+        let null_check =
+            "static java/util/Objects.requireNonNull:(Ljava/lang/Object;)Ljava/lang/Object;";
+        assert_eq!(found.replace(null_check, "CHECK"), expected, "{program}");
+    }
+    // The parameter for the qualifier has the class that declares the superclass.
+    let program = "class X { int k; void f(l.Sub o, long p) { o.new In(o) { long g() { return p + k; } }; } }";
+    let classes = accept(&library, program);
+    assert_eq!(
+        constructor(class(&classes, "X$1")).descriptor,
+        "(LX;Ll/Room;Ll/Room;J)V"
+    );
+}
+
+#[test]
+fn uses_of_inner_classes_of_class_files_are_checked() {
+    let (_root, library) = inner_class_files();
     refuse(
         &library,
         &[
             (
-                UnsupportedSemantic,
-                "creating the inner class `In` is unsupported",
+                SemanticError,
+                "`In` is an inner class, which needs an enclosing instance",
                 &[
-                    "class X { void f(l.Outer o) { o.new ¦In(); } }",
-                    "class X extends l.Outer { void f() { new ¦In(); } }",
-                    "class X extends l.Outer { class Y { void f() { new ¦In(); } } }",
+                    "class X { void f() { new l.Room.¦In(); } }",
+                    "class X { void f() { new l.Room.¦In() {}; } }",
+                    "class X extends l.Room { static void f() { new ¦In(); } }",
+                    // The instance would not be an `l.Room`.
+                    "class X extends l.Thief { void f() { new l.Room.¦In(); } }",
                 ],
             ),
             (
-                UnsupportedSemantic,
-                "extending the inner class `In` is unsupported",
-                &["class X extends l.Outer { class Y extends ¦In {} }"],
-            ),
-            (
                 SemanticError,
-                "`In` is an inner class, which needs an enclosing instance",
-                &["class X { void f() { new l.Outer.¦In(); } }"],
+                "`l.Room.In` is an inner class, which needs an enclosing instance",
+                &[
+                    "class ¦X extends l.Room.In {}",
+                    "class X extends l.Room { static class ¦Y extends In {} }",
+                    "class X extends l.Thief { class ¦Y extends l.Room.In {} }",
+                ],
             ),
             (
                 SemanticError,
                 "`Fixed` is static and takes no enclosing instance",
-                &["class X { void f(l.Outer o) { o.new ¦Fixed(); } }"],
+                &["class X { void f(l.Room o) { o.new ¦Fixed(); } }"],
+            ),
+            (
+                SemanticError,
+                "`Face` is static and takes no enclosing instance",
+                &["class X { void f(l.Room o) { o.new ¦Face() {}; } }"],
+            ),
+            (
+                SemanticError,
+                "`Last` is final",
+                &["class X { void f(l.Room o) { o.new ¦Last() {}; } }"],
+            ),
+            (
+                SemanticError,
+                "no suitable overload found for constructor `In`",
+                &["class X { void f(l.Room o) { o.new ¦In(\"\"); } }"],
+            ),
+            (
+                SemanticError,
+                "the enclosing instance of `l.Room.In` must be a `l.Room`, not a `Object`",
+                &["class X extends l.Room.In { X(Object o) { ¦o.super(); } }"],
+            ),
+            (
+                UnsupportedSemantic,
+                "a generic or inaccessible type in a call of constructor `In` is unsupported",
+                &["class X { void f(l.Room o) { o.new ¦In(1, null, 1); } }"],
+            ),
+            // A constructor without the enclosing instance stays a candidate.
+            (
+                UnsupportedSemantic,
+                "a generic or inaccessible type in a call of constructor `Bare` is unsupported",
+                &["class X { void f(l.Room o) { o.new ¦Bare(1); } }"],
+            ),
+            (
+                UnsupportedSemantic,
+                "extending the generic class `Item` is unsupported",
+                &["class X { void f(l.Box b) { b.new ¦Item() {}; } }"],
+            ),
+            (
+                UnsupportedSemantic,
+                "extending the generic class `Leaf` is unsupported",
+                &["class X { void f(l.Box b) { b.new Item().new ¦Leaf() {}; } }"],
             ),
         ],
     );

@@ -4,7 +4,7 @@
 use super::{ActiveTarget, MethodAnalyzer, unknown_symbol};
 use crate::ast::{ClassId, ClassType, ExprArena, ExprId, ExprKind, Name, QualifiedName, Type};
 use crate::diagnostic::{Diagnostic, SemaResult};
-use crate::library::{ACC_STATIC, InnerClassRecord};
+use crate::library::InnerClassRecord;
 use crate::sema::EnclosingInstance;
 use crate::sema::library_member::member_classes;
 use crate::sema::subtyping::is_reference_subtype;
@@ -120,7 +120,7 @@ impl MethodAnalyzer<'_, '_, '_> {
         name: &Name,
         span: Span,
         exprs: &ExprArena,
-    ) -> SemaResult<ClassId> {
+    ) -> SemaResult<ClassType> {
         let ty = self.validate_expr_value(qualifier, span, exprs)?;
         self.require_accessible_type(ty, name)?;
         let member = match ty {
@@ -128,23 +128,11 @@ impl MethodAnalyzer<'_, '_, '_> {
             _ => None,
         };
         let member = member.ok_or_else(|| unknown_symbol(name))?;
-        let classes = self.class.classes;
-        let is_inner = match member {
-            ClassType::Source(class) => classes.instance_outer(class).is_some(),
-            _ => {
-                let record = classes.record(member)?;
-                let entry = record.and_then(|it| it.own_inner_class());
-                entry.is_some_and(|it| it.flags & ACC_STATIC == 0)
-            }
-        };
-        if !is_inner {
+        if self.class.classes.enclosing_instance(member)?.is_none() {
             let message = format!("`{}` is static and takes no enclosing instance", name.text);
             return Err(Diagnostic::semantic(name.span, message).into());
         }
-        match member {
-            ClassType::Source(class) => Ok(class),
-            _ => Err(library_inner_class(name).into()),
-        }
+        Ok(member)
     }
 
     /// The enclosing instance for `inner`, called `name`, without a qualifier: that of the
@@ -153,14 +141,15 @@ impl MethodAnalyzer<'_, '_, '_> {
     /// enclosing instance.
     pub(super) fn implicit_instance(
         &mut self,
-        inner: ClassId,
+        inner: ClassType,
         innermost: Option<ClassId>,
         name: &Name,
     ) -> SemaResult<Option<EnclosingInstance>> {
         let classes = self.class.classes;
-        let outer = classes.instance_outer(inner);
-        if classes.local_scope(inner).is_some() {
-            return match outer {
+        if let ClassType::Source(inner) = inner
+            && classes.local_scope(inner).is_some()
+        {
+            return match classes.instance_outer(inner) {
                 Some(outer) if self.has_instance(outer) => {
                     self.use_instance(outer);
                     Ok(Some(EnclosingInstance::Current(outer)))
@@ -176,14 +165,27 @@ impl MethodAnalyzer<'_, '_, '_> {
                 }
             };
         }
-        if outer.is_none() {
+        let Some(outer) = classes.enclosing_instance(inner)? else {
             return Ok(None);
-        }
-        let (simple_name, binary_name) = (classes.simple_name(inner), classes.internal_name(inner));
+        };
+        let outer = outer.internal_name(classes);
+        let binary_name = inner.internal_name(classes);
+        let simple_name = match inner {
+            ClassType::Source(inner) => classes.simple_name(inner),
+            _ => {
+                let own = classes.record(inner)?.and_then(|it| it.own_inner_class());
+                let name = own.and_then(|it| it.name.as_deref());
+                name.expect("the source names the class")
+            }
+        };
         for class in std::iter::successors(innermost, |&it| classes.outer(it)) {
             let access = self.scope.access;
             let members = member_classes(classes, ClassType::Source(class), simple_name, access)?;
-            if members.iter().any(|it| it.class == binary_name) {
+            // Class files can disagree about the class of which `inner` is a member.
+            let is_member = |it: &&InnerClassRecord| {
+                it.class == binary_name && it.outer.as_deref() == Some(outer)
+            };
+            if members.iter().any(is_member) {
                 if !self.has_instance(class) {
                     break;
                 }
@@ -204,25 +206,19 @@ impl MethodAnalyzer<'_, '_, '_> {
         exprs: &ExprArena,
     ) -> SemaResult<Option<EnclosingInstance>> {
         let classes = self.class.classes;
-        let inner = match superclass {
-            ClassType::Source(class) => Some(class),
-            _ => None,
-        };
         let Some(qualifier) = qualifier else {
-            let Some(class) = inner else {
-                return Ok(None);
-            };
             let name = self.class_name_at(superclass, span);
-            return self.implicit_instance(class, classes.outer(self.class.this_class()), &name);
+            let innermost = classes.outer(self.class.this_class());
+            return self.implicit_instance(superclass, innermost, &name);
         };
         let ty = self.validate_expr_value(qualifier, span, exprs)?;
         let name = self.class_name_at(superclass, span);
-        let Some(outer) = inner.and_then(|it| classes.instance_outer(it)) else {
+        let Some(outer) = classes.enclosing_instance(superclass)? else {
             let message = format!("`{}` takes no enclosing instance", name.text);
             return Err(Diagnostic::semantic(span, message).into());
         };
         self.require_accessible_type(ty, &name)?;
-        let outer = Type::Class(ClassType::Source(outer));
+        let outer = Type::Class(outer);
         if !matches!(ty, Type::Class(_)) || !is_reference_subtype(classes, ty, outer)? {
             let message = format!(
                 "the enclosing instance of `{}` must be a `{}`, not a `{}`",
@@ -234,23 +230,6 @@ impl MethodAnalyzer<'_, '_, '_> {
         }
         Ok(Some(EnclosingInstance::Qualifier))
     }
-
-    /// Whether the code has an instance that can enclose one of the library class `inner`.
-    pub(super) fn has_library_instance(&self, inner: &InnerClassRecord) -> SemaResult<bool> {
-        let Some(outer) = &inner.outer else {
-            return Ok(false);
-        };
-        let classes = self.class.classes;
-        for class in self.reached_classes().filter(|&it| self.has_instance(it)) {
-            if classes.has_supertypes(class) {
-                let types = classes.supertypes(ClassType::Source(class))?;
-                if types.iter().any(|it| it.record.name == *outer) {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
-    }
 }
 
 pub(super) fn needs_instance(class: &Name) -> Diagnostic {
@@ -259,9 +238,4 @@ pub(super) fn needs_instance(class: &Name) -> Diagnostic {
         class.text
     );
     Diagnostic::semantic(class.span, message)
-}
-
-pub(super) fn library_inner_class(class: &Name) -> Diagnostic {
-    let message = format!("creating the inner class `{}` is unsupported", class.text);
-    Diagnostic::unsupported_semantic(class.span, message)
 }

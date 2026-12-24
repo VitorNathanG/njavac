@@ -106,7 +106,7 @@ pub(super) fn supertypes(
     let mut substituted = vec![false; types.len()];
     // The source cannot name type arguments, so the first type is raw if it or a class that
     // encloses it has type parameters.
-    types[0].is_raw = is_in_generic_class(library, class, source)?;
+    types[0].is_raw = is_in_generic_class(library, class, source.has)?;
     for position in 0..types.len() {
         let record = Arc::clone(&types[position].record);
         let declared = record.signature.as_ref();
@@ -123,7 +123,8 @@ pub(super) fn supertypes(
             // So is an inner class of a raw type.
             let has_outer_arguments = !is_raw && named.is_some_and(|it| it.has_outer_arguments);
             if !has_outer_arguments && !types[parent].record.is_interface() {
-                types[parent].is_raw = is_in_generic_class(library, &types[parent].record, source)?;
+                types[parent].is_raw =
+                    is_in_generic_class(library, &types[parent].record, source.has)?;
             }
             let parameters = types[parent].record.signature.as_ref();
             let parameters = parameters.map_or(&[][..], |it| it.parameters.as_slice());
@@ -143,29 +144,29 @@ pub(super) fn supertypes(
 }
 
 /// Whether an inner class is a member of a class with type parameters, directly or through
-/// other inner classes.
-fn is_in_generic_class(
+/// other inner classes. `is_source` knows the binary names of the source classes.
+pub(super) fn is_in_generic_class(
     library: &Library,
-    class: &Arc<ClassFileRecord>,
-    source: SourceClasses<'_>,
+    class: &ClassFileRecord,
+    is_source: &dyn Fn(&str) -> bool,
 ) -> Result<bool, LibraryError> {
-    let mut class = Arc::clone(class);
+    let outer_file = |class: &ClassFileRecord| {
+        let name = class.enclosing_instance()?;
+        // A source class has no type parameters, and neither have the classes around it.
+        let is_replaced = class.origin != Origin::Jdk && is_source(name);
+        (!is_replaced).then(|| name.to_owned())
+    };
+    let mut next = outer_file(class);
     // A malformed class file can make a class its own outer class.
     for _ in 0..MAX_NESTING {
-        let own = class.own_inner_class();
-        let own = own.filter(|it| it.flags & ACC_STATIC == 0);
-        let Some(name) = own.and_then(|it| it.outer.as_deref()) else {
+        let Some(name) = next else {
             return Ok(false);
         };
-        // A source class has no type parameters, and neither have the classes around it.
-        if class.origin != Origin::Jdk && (source.has)(name) {
-            return Ok(false);
-        }
-        let outer = library.require(name)?;
+        let outer = library.require(&name)?;
         if outer.is_generic() {
             return Ok(true);
         }
-        class = outer;
+        next = outer_file(&outer);
     }
     Ok(false)
 }

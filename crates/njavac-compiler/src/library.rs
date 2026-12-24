@@ -316,6 +316,16 @@ impl Library {
         hierarchy::supertypes(self, class, source)
     }
 
+    /// Whether an inner class is a member of a class with type parameters, directly or through
+    /// other inner classes. `is_source` knows the binary names of the source classes.
+    pub(crate) fn is_in_generic_class(
+        &self,
+        class: &ClassFileRecord,
+        is_source: &dyn Fn(&str) -> bool,
+    ) -> Result<bool, LibraryError> {
+        hierarchy::is_in_generic_class(self, class, is_source)
+    }
+
     /// A class that another class names, so that its absence is a failure.
     pub(crate) fn require(&self, name: &str) -> Result<Arc<ClassFileRecord>, LibraryError> {
         self.find(name)?.ok_or_else(|| self.missing_class(name))

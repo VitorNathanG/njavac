@@ -9,8 +9,8 @@ use crate::ast::{Class, ClassId, ClassTable, ClassType, Parents, QualifiedName};
 use crate::diagnostic::{CompileError, Diagnostic, SemaError, SemaResult};
 use crate::fxhash::FxHashSet;
 use crate::library::{
-    ACC_FINAL, ACC_STATIC, Body, ClassFileRecord, JAVA_LANG_OBJECT, Kind, LibraryError, Origin,
-    SourceClasses, Supertype, direct_supertypes,
+    ACC_FINAL, Body, ClassFileRecord, JAVA_LANG_OBJECT, Kind, LibraryError, Origin, SourceClasses,
+    Supertype, direct_supertypes,
 };
 use crate::sema::qualified::QualifiedSuperclasses;
 use crate::span::Span;
@@ -540,7 +540,7 @@ impl Headers<'_> {
             // An import that was undecided for one name does not concern the next one.
             is_unsure |= self.unsure.borrow_mut().remove(&class);
             let parent = match self.qualified.superclass(class.index()) {
-                Some(position) => ClassType::Source(self.classes.at(position)),
+                Some(name) => self.classes.class_type(name)?,
                 None => self.resolve_parent(class, &bodies, name)?,
             };
             let kind = self.check_parent(class, parent, expected, name)?;
@@ -624,14 +624,11 @@ impl Headers<'_> {
         if !record.permitted.is_empty() && !is_permitted {
             return refuse("is sealed and does not permit this type");
         }
-        let own_entry = record.own_inner_class();
-        if own_entry.is_some_and(|it| it.flags & ACC_STATIC == 0) {
-            let message = format!("extending the inner class `{source_name}` is unsupported");
-            return Err(Diagnostic::unsupported_semantic(span, message).into());
-        }
+        let library = self.classes.library().library();
+        let is_source = |name: &str| self.classes.find(name).is_some();
         let property = if is_permitted {
             "sealed"
-        } else if record.is_generic() {
+        } else if record.is_generic() || library.is_in_generic_class(record, &is_source)? {
             "generic"
         } else {
             return Ok(kind);

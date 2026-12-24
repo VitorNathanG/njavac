@@ -308,7 +308,11 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
             source.analysis.classes(),
             source.this_class(),
             this,
-            all_parameter_types(body.outer, body.parameters, body.captured),
+            all_parameter_types(
+                body.outer.map(ClassType::Source),
+                body.parameters,
+                body.captured,
+            ),
         );
         let mut parameter_slots = parameter_slots.into_iter();
         let outer_slot = body.outer.and_then(|_| parameter_slots.next());
@@ -398,7 +402,7 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
             Some(EnclosingInstance::Parameter) => {
                 let outer = call.invocation().outer();
                 let outer = outer.expect("the superclass is an inner class");
-                self.emit_parameter(0, Type::Class(ClassType::Source(outer)))?;
+                self.emit_parameter(0, Type::Class(outer))?;
             }
             None => {}
         }

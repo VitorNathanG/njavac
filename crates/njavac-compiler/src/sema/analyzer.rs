@@ -955,7 +955,9 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             }
             _ => {
                 let name = self.class_name_at(class, span);
-                self.select_library_constructor(class, &name, args, caller, span, exprs)
+                let call =
+                    self.select_library_constructor(class, &name, args, caller, span, exprs)?;
+                Ok(call.with_enclosing(enclosing))
             }
         }
     }

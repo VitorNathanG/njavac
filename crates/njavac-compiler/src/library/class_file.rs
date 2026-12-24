@@ -1,7 +1,7 @@
 //! Decoding of the declarations in a class file (JVMS 25 §4).
 
 use super::signature::{
-    ClassSignature, MethodSignature, TypeUse, parse_class, parse_field, parse_method,
+    ClassSignature, Element, MethodSignature, TypeUse, parse_class, parse_field, parse_method,
 };
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -87,6 +87,9 @@ pub(crate) struct MethodRecord {
     pub(crate) name: String,
     pub(crate) descriptor: String,
     pub(crate) signature: MethodSignature,
+    /// Whether `descriptor` begins with the enclosing instance of an inner class, which
+    /// `signature` does not have.
+    pub(crate) takes_enclosing: bool,
     pub(crate) exceptions: Vec<String>,
     pub(crate) preview: bool,
 }
@@ -122,6 +125,7 @@ impl MethodRecord {
             flags,
             name,
             signature: signature.expect("the descriptor is valid"),
+            takes_enclosing: false,
             descriptor,
             exceptions,
             preview: false,
@@ -239,6 +243,13 @@ impl ClassFileRecord {
     /// The entry for this class, if it is not a top-level class.
     pub(crate) fn own_inner_class(&self) -> Option<&InnerClassRecord> {
         self.inner_classes.iter().find(|it| it.class == self.name)
+    }
+
+    /// The class of the immediately enclosing instance, if this is an inner member class (JLS 25
+    /// §8.1.3).
+    pub(crate) fn enclosing_instance(&self) -> Option<&str> {
+        let own = self.own_inner_class().filter(|_| !self.is_interface())?;
+        own.outer.as_deref().filter(|_| own.flags & ACC_STATIC == 0)
     }
 
     /// The name as in source, with the package and the enclosing classes.
@@ -593,6 +604,21 @@ pub(super) fn read_class(file: &[u8], origin: Origin) -> Decoded<ClassFileRecord
         content.end("attribute")
     })?;
     reader.end("end")?;
+    if let Some(outer) = class.enclosing_instance().map(str::to_owned) {
+        let constructors = class.methods.iter_mut().filter(|it| it.name == "<init>");
+        for constructor in constructors {
+            let parameters = &mut constructor.signature.parameters;
+            // JLS 25 §13.1. The parameters have the erasures of the descriptor.
+            let is_outer = parameters.first().is_some_and(|it| {
+                it.erased.dims == 0
+                    && matches!(&it.erased.element, Element::Class(name) if **name == *outer)
+            });
+            if is_outer {
+                parameters.remove(0);
+                constructor.takes_enclosing = true;
+            }
+        }
+    }
     Ok(class)
 }
 
@@ -667,6 +693,7 @@ fn read_method<'a>(reader: &mut Reader<'a>, pool: &Pool<'a>) -> Decoded<MethodRe
         flags,
         name,
         signature,
+        takes_enclosing: false,
         descriptor,
         exceptions,
         preview,

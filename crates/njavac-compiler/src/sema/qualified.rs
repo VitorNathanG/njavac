@@ -7,9 +7,11 @@
 
 use crate::ast::Class;
 
-/// What is known at the beginning of a pass. Classes are given by their position in the program.
+/// What is known at the beginning of a pass. The anonymous classes are given by their position
+/// in the program, and the superclasses by their binary names, because each pass gives new
+/// identifiers.
 pub(super) struct QualifiedSuperclasses {
-    superclasses: Vec<Option<usize>>,
+    superclasses: Vec<Option<String>>,
     /// Whether the superclass of the class, or of one around it, is not known.
     left_out: Vec<bool>,
 }
@@ -20,7 +22,7 @@ pub(super) struct FoundSuperclasses {
     /// The number of expressions with a class whose superclass was not known.
     unknown: usize,
     /// Classes with their superclasses.
-    found: Vec<(usize, usize)>,
+    found: Vec<(usize, String)>,
 }
 
 impl QualifiedSuperclasses {
@@ -29,7 +31,7 @@ impl QualifiedSuperclasses {
         Self::new(classes, superclasses)
     }
 
-    fn new(classes: &[Class], superclasses: Vec<Option<usize>>) -> Self {
+    fn new(classes: &[Class], superclasses: Vec<Option<String>>) -> Self {
         let mut left_out = Vec::with_capacity(classes.len());
         for (class, superclass) in classes.iter().zip(&superclasses) {
             let is_unknown = class.has_qualifier && superclass.is_none();
@@ -53,8 +55,8 @@ impl QualifiedSuperclasses {
     }
 
     /// The superclass of the class at `position`, if a qualifier decides it.
-    pub(super) fn superclass(&self, position: usize) -> Option<usize> {
-        self.superclasses[position]
+    pub(super) fn superclass(&self, position: usize) -> Option<&str> {
+        self.superclasses[position].as_deref()
     }
 
     /// Whether the class at `position` takes no part in the pass.
@@ -72,12 +74,12 @@ impl FoundSuperclasses {
         self.unknown
     }
 
-    /// Record that the class at `position` extends the one at `superclass`. `unknown_before` is
+    /// Record that the class at `position` extends `superclass`. `unknown_before` is
     /// the number of unknown classes before the qualifier. If the qualifier contains one, its
     /// type is not certain, and only the next pass can find the superclass.
-    pub(super) fn add(&mut self, position: usize, superclass: usize, unknown_before: usize) {
+    pub(super) fn add(&mut self, position: usize, superclass: &str, unknown_before: usize) {
         if self.unknown == unknown_before {
-            self.found.push((position, superclass));
+            self.found.push((position, superclass.to_owned()));
         }
         self.unknown += 1;
     }

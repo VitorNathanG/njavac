@@ -37,7 +37,6 @@ use super::super::{
     binary_promote, conditional_numeric_type, is_implicit_constant_narrowing, is_integral,
     is_numeric, resolve_type, select_chain_root, unary_promote,
 };
-use super::enclosing::{library_inner_class, needs_instance};
 use super::{
     ActiveTarget, BoolFlowState, ConstructorCaller, DaDuState, MethodAnalyzer, NamedVariable,
     OuterTarget, intersect, object_takes_no_arguments, unknown_symbol,
@@ -1915,13 +1914,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let classes = self.class.classes;
         let record = classes.record(class)?;
         let record = record.expect("a class of the library has a class file");
-        let inner = record.own_inner_class();
-        if let Some(inner) = inner.filter(|it| it.flags & ACC_STATIC == 0) {
-            if self.has_library_instance(inner)? {
-                return Err(library_inner_class(name).into());
-            }
-            return Err(needs_instance(name).into());
-        }
         require_instantiable(record, name, caller)?;
         let constructors = record
             .methods
@@ -1933,8 +1925,20 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let method = FoundMethod::Library(constructor);
             found.add(record, constructor.flags, method, access);
         }
+        let outer = classes.enclosing_instance(class)?;
+        let mut usable = self.candidates_of(class, found.usable)?;
+        for candidate in &mut usable {
+            // The parameters of a constructor of an inner class without the enclosing instance
+            // are not understood.
+            if let MethodCandidate::Library { method, params, .. } = candidate
+                && outer.is_some()
+                && !method.takes_enclosing
+            {
+                *params = None;
+            }
+        }
         let candidates = Candidates {
-            usable: self.candidates_of(class, found.usable)?,
+            usable,
             denied: found.denied,
         };
         let callee = Callee {
@@ -1955,8 +1959,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             .into());
         }
         let params = params.expect("a chosen constructor has known parameters");
-        let invocation =
-            ResolvedInvocation::new(classes, class, CONSTRUCTOR_NAME, params, Type::Void);
+        let invocation = ResolvedInvocation::with_outer(
+            classes,
+            class,
+            CONSTRUCTOR_NAME,
+            outer,
+            params,
+            Type::Void,
+        );
         Ok(ResolvedCall::new(caller.receiver(), invocation, &arg_types))
     }
 
@@ -2045,20 +2055,18 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let class = &new_object.class;
         let name = &class.name;
         let class_type = match new_object.qualifier {
-            Some(qualifier) => {
-                ClassType::Source(self.resolve_inner_class(qualifier, name, span, exprs)?)
-            }
+            Some(qualifier) => self.resolve_inner_class(qualifier, name, span, exprs)?,
             None => self.scope.resolve_class(class, class.span())?,
         };
-        let (call, class_type) = match class_type {
+        let enclosing = match new_object.qualifier {
+            Some(_) => Some(EnclosingInstance::Qualifier),
+            None => {
+                let innermost = Some(self.class.this_class());
+                self.implicit_instance(class_type, innermost, name)?
+            }
+        };
+        let call = match class_type {
             ClassType::Source(class) => {
-                let enclosing = match new_object.qualifier {
-                    Some(_) => Some(EnclosingInstance::Qualifier),
-                    None => {
-                        let innermost = Some(self.class.this_class());
-                        self.implicit_instance(class, innermost, name)?
-                    }
-                };
                 let (_, call) = self.select_constructor(
                     class,
                     name,
@@ -2067,27 +2075,24 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     span,
                     exprs,
                 )?;
-                (call.with_enclosing(enclosing), class_type)
+                call
             }
             ClassType::Object if new_object.args.is_empty() => {
                 let invocation = ResolvedInvocation::object_constructor(self.class.classes);
-                let call = ResolvedCall::new(CallReceiver::NewObject, invocation, &[]);
-                (call, class_type)
+                ResolvedCall::new(CallReceiver::NewObject, invocation, &[])
             }
             ClassType::Object => return Err(object_takes_no_arguments(name.span).into()),
             ClassType::String | ClassType::Library(_) => {
                 let args = &new_object.args;
                 let caller = ConstructorCaller::Creation;
-                let call =
-                    self.select_library_constructor(class_type, name, args, caller, span, exprs)?;
-                (call, class_type)
+                self.select_library_constructor(class_type, name, args, caller, span, exprs)?
             }
             ClassType::Serializable | ClassType::CloneableSerializable => {
                 unreachable!("no name denotes a conditional result type")
             }
         };
         let ty = Type::Class(class_type);
-        self.record_call(expr, ty, call, exprs);
+        self.record_call(expr, ty, call.with_enclosing(enclosing), exprs);
         Ok(ty)
     }
 

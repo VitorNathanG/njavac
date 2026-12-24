@@ -43,18 +43,18 @@ impl MethodAnalyzer<'_, '_, '_> {
             let superclass = self.resolve_inner_class(qualifier, name, span, exprs)?;
             if !classes.has_supertypes(class) {
                 let found = &mut self.expr_facts.superclasses;
-                found.add(position, superclass.index(), unknown_before);
+                found.add(position, superclass.internal_name(classes), unknown_before);
                 for &arg in args {
                     self.validate_expr_value(arg, span, exprs)?;
                 }
-                let ty = Type::Class(ClassType::Source(superclass));
+                let ty = Type::Class(superclass);
                 self.record_expr_facts(expr, exprs, ty, DirectAttribution::Leaf);
                 return Ok(ty);
             }
-            assert_eq!(classes.superclass(class), ClassType::Source(superclass));
-            let outer = classes.instance_outer(superclass);
+            assert_eq!(classes.superclass(class), superclass);
+            let outer = classes.enclosing_instance(superclass)?;
             let outer = outer.expect("the superclass is an inner class");
-            qualifier_type = Some(Type::Class(ClassType::Source(outer)));
+            qualifier_type = Some(Type::Class(outer));
         }
         let (params, mut thrown) =
             self.select_anonymous_superclass(class, name, args, span, exprs)?;
@@ -90,7 +90,7 @@ impl MethodAnalyzer<'_, '_, '_> {
             self.throws_clause(thrown)?,
         );
         let this_class = self.class.this_class();
-        let enclosing = self.implicit_instance(class, Some(this_class), name)?;
+        let enclosing = self.implicit_instance(ClassType::Source(class), Some(this_class), name)?;
         let class_type = ClassType::Source(class);
         let receiver = CallReceiver::NewObject;
         let call = ResolvedCall::declared(classes, class_type, receiver, &header, &types);
@@ -185,24 +185,19 @@ impl MethodAnalyzer<'_, '_, '_> {
         let classes = self.class.classes;
         let class = self.class.this_class();
         let superclass = classes.superclass(class);
-        let source = match superclass {
-            ClassType::Source(source) => Some(source),
-            _ => None,
-        };
         let params = creation.params.clone();
         let invocation = ResolvedInvocation::with_outer(
             classes,
             superclass,
             CONSTRUCTOR_NAME,
-            source.and_then(|it| classes.instance_outer(it)),
+            classes.enclosing_instance(superclass)?,
             params,
             Type::Void,
         );
         let call = ResolvedCall::new(CallReceiver::This, invocation, &creation.params);
-        let enclosing = match source {
-            Some(_) if creation.has_qualifier => Some(EnclosingInstance::Parameter),
-            Some(source) => self.implicit_instance(source, classes.outer(class), creation.name)?,
-            None => None,
+        let enclosing = match creation.has_qualifier {
+            true => Some(EnclosingInstance::Parameter),
+            false => self.implicit_instance(superclass, classes.outer(class), creation.name)?,
         };
         Ok(call.with_enclosing(enclosing))
     }

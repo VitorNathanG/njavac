@@ -7,7 +7,7 @@ use crate::correctness::OwnedTempRoot;
 
 /// Files that only the reference compiler can compile. `p.Leaf` extends a class of another
 /// package, which extends one of its own.
-const HIERARCHY: [(&str, &str); 11] = [
+const HIERARCHY: [(&str, &str); 12] = [
     (
         "p/Base.java",
         r#"package p;
@@ -94,6 +94,29 @@ public abstract class Floor<T> extends r.Ground {
 "#,
     ),
     (
+        "p/House.java",
+        r#"package p;
+public class House {
+    protected int number;
+    public House(int number) { this.number = number; }
+    public class Room {
+        protected int size;
+        public Room(House other) { size = other.number; }
+        public Room(int size, java.util.List<String> names, int more) { this.size = size; }
+        protected Room(int size) { this.size = size; }
+        public String text() { return number + ":" + size; }
+        public class Shelf { public String place() { return "shelf in " + text(); } }
+    }
+    protected abstract class Door {
+        String made = "door " + key(2);
+        protected Door(long width) { made += width; }
+        protected abstract int key(int turns);
+        public String toString() { return made; }
+    }
+}
+"#,
+    ),
+    (
         "p/Label.java",
         r#"package p;
 public interface Label {
@@ -132,7 +155,7 @@ public class Ground {
 );
 
 /// Files that both compilers compile.
-const PLAIN: [(&str, &str); 5] = [
+const PLAIN: [(&str, &str); 6] = [
     (
         "r/Counter.java",
         r#"package r;
@@ -165,11 +188,25 @@ public class Tally extends Counter {
 }
 "#,
     ),
+    (
+        "r/Tree.java",
+        r#"package r;
+public class Tree {
+    public String name;
+    public Tree(String name) { this.name = name; }
+    public class Leaf {
+        public int size;
+        public Leaf(int size) { this.size = size; }
+        public String text() { return name + size; }
+    }
+}
+"#,
+    ),
     GROUND,
 ];
 
 /// Files that use the others.
-const USERS: [(&str, &str); 6] = [
+const USERS: [(&str, &str); 7] = [
     (
         "Main.java",
         r#"import static r.Counter.half;
@@ -192,6 +229,7 @@ class Main {
         Object hidden = leaf.hidden;
         System.out.println(hidden + " " + leaf.NAME + " " + kind(4) + kind(5) + kind(6));
         System.out.println(java.lang.Math.max(1, 2) + " " + p.Inside.all() + " " + r.Near.own() + r.Roof.all() + q.Score.all() + r.Card.all());
+        System.out.println(q.Villa.all());
         Nested.Item item = new Item().grow();
         Shape shape = leaf;
         Side side = Base.side();
@@ -278,6 +316,38 @@ class Low extends Card {
 }
 class Other implements p.Label {
     public String label() { return "other"; }
+}
+"#,
+    ),
+    (
+        "q/Villa.java",
+        r#"package q;
+public class Villa extends p.House {
+    Villa() { super(8); }
+    class Hall extends Room {
+        Hall(int size) { super(size * 2); }
+        public String text() { return "hall " + super.text() + size + number; }
+    }
+    static class Tent extends Room {
+        Tent(p.House house) { house.super(1); }
+    }
+    static class Twig extends r.Tree.Leaf {
+        Twig(r.Tree tree) { tree.super(4); }
+        public String text() { return "twig of " + super.text(); }
+    }
+    String own(int turn) {
+        Door door = new Door(5) { protected int key(int turns) { return turns * 10 + turn; } };
+        return new Room(this).text() + " " + new Hall(3).text() + " " + door;
+    }
+    public static String all() {
+        p.House house = new p.House(6);
+        r.Tree tree = new r.Tree("oak");
+        String text = new Villa().own(1) + " " + new Tent(house).text() + " " + new Twig(tree).text()
+            + " " + house.new Room(house).new Shelf().place()
+            + " " + new Villa().new Room(7) { public String text() { return "<" + size + super.text() + ">"; } }.text()
+            + " " + tree.new Leaf(5).text() + tree.new Leaf(6) { int more = size + 1; }.more;
+        return text;
+    }
 }
 "#,
     ),

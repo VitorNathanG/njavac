@@ -70,11 +70,10 @@ fn class_files() -> (Root, Library) {
             .method(PUBLIC, "<init>", "()V")
             .permits(&["X"]),
         nest(
-            nest(nest(open("p/Outer"), PUBLIC, "In"), PUBLIC | STATIC, "Nest"),
+            nest(open("p/Outer"), PUBLIC | STATIC, "Nest"),
             PROTECTED | STATIC,
             "Kept",
         ),
-        nest(open("p/Outer$In"), PUBLIC, "In"),
         nest(open("p/Outer$Nest"), PUBLIC | STATIC, "Nest"),
         nest(open("p/Outer$Kept"), PROTECTED | STATIC, "Kept"),
         ClassSpec::new(PUBLIC, "g/Box")
@@ -246,11 +245,6 @@ fn a_class_header_is_checked() {
                 UnsupportedSemantic,
                 "extending the sealed class `Mine` is unsupported",
                 &["class X extends ¦p.Mine {}"],
-            ),
-            (
-                UnsupportedSemantic,
-                "extending the inner class `In` is unsupported",
-                &["class X extends ¦p.Outer.In {}"],
             ),
             // Only the body of a subclass has access to it.
             (
@@ -627,23 +621,11 @@ fn inherited_member_classes_are_in_scope_in_the_body() {
     }
     refuse(
         &library,
-        &[
-            (
-                SemanticError,
-                "cannot find symbol `Nest`",
-                &["class X extends ¦Nest { } class Y extends p.Outer {}"],
-            ),
-            (
-                UnsupportedSemantic,
-                "creating the inner class `In` is unsupported",
-                &["class X extends p.Outer { Object f() { return new ¦In(); } }"],
-            ),
-            (
-                SemanticError,
-                "`In` is an inner class, which needs an enclosing instance",
-                &["class X extends p.Outer { static Object f() { return new ¦In(); } }"],
-            ),
-        ],
+        &[(
+            SemanticError,
+            "cannot find symbol `Nest`",
+            &["class X extends ¦Nest { } class Y extends p.Outer {}"],
+        )],
     );
 }
 
