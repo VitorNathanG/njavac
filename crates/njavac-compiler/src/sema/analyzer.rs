@@ -1,3 +1,4 @@
+mod assertions;
 mod attribution;
 mod exceptions;
 mod resources;
@@ -25,11 +26,11 @@ use super::member::FoundField;
 use super::static_import::ImportedField;
 use super::subtyping::uses_library;
 use super::{
-    ArrayInitFacts, CallReceiver, ClassContext, ClosedResource, ConstructorCall, ConstructorId,
-    ConstructorInfo, ExprFacts, FieldAccess, FieldId, Finality, LibraryFieldId, LocalId, LocalInfo,
-    MemberOrder, MethodHeader, MethodInfo, ResolvedCall, ResolvedInvocation, ResolvedVar,
-    SwitchDispatch, SwitchPlan, ValueConversion, fits_integral_target, java_string_hash,
-    resolve_declared_type,
+    ASSERTIONS_DISABLED, ArrayInitFacts, CallReceiver, ClassContext, ClosedResource,
+    ConstructorCall, ConstructorId, ConstructorInfo, ExprFacts, FieldAccess, FieldId, Finality,
+    LibraryFieldId, LocalId, LocalInfo, MemberOrder, MethodHeader, MethodInfo, ResolvedCall,
+    ResolvedInvocation, ResolvedVar, SwitchDispatch, SwitchPlan, ValueConversion,
+    fits_integral_target, java_string_hash, resolve_declared_type,
 };
 
 /// Dense active-scope index for DA/DU tracking. Indices `0..blank_final_count`
@@ -296,6 +297,10 @@ pub(super) struct InstanceInit {
 }
 
 impl InstanceInit {
+    pub(super) fn body(&self) -> &MethodInfo {
+        &self.body
+    }
+
     pub(super) fn into_body(self) -> MethodInfo {
         self.body
     }
@@ -337,6 +342,10 @@ pub(super) struct AnalyzedConstructor {
 }
 
 impl AnalyzedConstructor {
+    pub(super) fn body(&self) -> &MethodInfo {
+        &self.body
+    }
+
     pub(super) fn into_info(self, header: MethodHeader) -> ConstructorInfo {
         ConstructorInfo {
             header,
@@ -564,6 +573,9 @@ struct MethodAnalyzer<'a, 'c, 'm> {
     handlers: Vec<Handler<'m>>,
     caught_classes: FxHashMap<LocalDeclId, Vec<ClassType>>,
     closed_resources: FxHashMap<LocalDeclId, ClosedResource>,
+    /// By the condition.
+    assertion_errors: FxHashMap<ExprId, ResolvedInvocation>,
+    live_assertion: Option<Span>,
     flow: DaDuState,
     expr_facts: &'a mut ExprFacts,
 }
@@ -601,6 +613,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             handlers: Vec::new(),
             caught_classes: FxHashMap::default(),
             closed_resources: FxHashMap::default(),
+            assertion_errors: FxHashMap::default(),
+            live_assertion: None,
             flow: DaDuState::entry(),
             expr_facts,
         }
@@ -616,6 +630,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             switch_plans: self.switch_plans,
             caught_classes: self.caught_classes,
             closed_resources: self.closed_resources,
+            assertion_errors: self.assertion_errors,
+            live_assertion: self.live_assertion,
         })
     }
 
@@ -964,21 +980,39 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         name: &Name,
         is_qualified: bool,
     ) -> SemaResult<ActiveTarget> {
-        let (target, var) = match field {
+        let (target, var, ty, is_inherited) = match field {
             FoundField::Source(id) => {
+                let info = &self.class.fields[id.index()];
+                let is_inherited = owner != ClassType::Source(info.owner);
                 let target = ActiveTarget::Field {
                     id,
                     qualified: is_qualified || !self.class.is_own_field(field),
                 };
-                (target, ResolvedVar::Field { id, owner, access })
+                let var = ResolvedVar::Field { id, owner, access };
+                (target, var, info.ty, is_inherited)
             }
             FoundField::Library(record) => {
                 let field = library_field(self.class.classes, owner, record, name.span)?;
+                let ty = field.ty;
                 let id = self.expr_facts.library_field_id(field);
                 let target = ActiveTarget::LibraryField(id);
-                (target, ResolvedVar::LibraryField { id, access })
+                let own = self.class.classes.record(owner)?;
+                let is_inherited =
+                    !own.is_some_and(|it| it.fields.iter().any(|it| std::ptr::eq(it, record)));
+                (
+                    target,
+                    ResolvedVar::LibraryField { id, access },
+                    ty,
+                    is_inherited,
+                )
             }
         };
+        // The class file names the field as a member of `owner`, which can have or inherit a
+        // synthetic field with this name and type.
+        if is_inherited && name.text == ASSERTIONS_DISABLED && ty.is_boolean() {
+            let message = format!("an inherited field `{ASSERTIONS_DISABLED}` is unsupported");
+            return Err(Diagnostic::unsupported_semantic(name.span, message).into());
+        }
         self.expr_facts.record_variable(expr, var);
         Ok(target)
     }
@@ -1712,6 +1746,10 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             StmtKind::Try { block, catches } => self.validate_try(block, catches, exprs),
             StmtKind::TryFinally { block, finally } => self.validate_finally(block, finally, exprs),
             StmtKind::TryResource(statement) => self.validate_try_resource(statement, exprs),
+            StmtKind::Assert { condition, message } => {
+                self.validate_assert(*condition, *message, stmt.span, exprs)?;
+                Ok(true)
+            }
             StmtKind::Throw { expr } => {
                 self.validate_throw(*expr, stmt.span, exprs)?;
                 self.flow = self.vacuous();
@@ -1726,15 +1764,25 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 self.require_boolean(cond_ty, stmt.span, "if condition")?;
                 let cond_bool = cond_bool.expect("boolean condition must yield BoolFlowState");
 
+                let live_assertion = self.live_assertion;
+                let taken = self.expr_facts.boolean_flow(*cond).code_free();
+
                 self.flow = cond_bool.when_true;
                 let then_completes = self.validate_stmt(then_branch, exprs, true)?;
+                if taken == Some(false) {
+                    self.live_assertion = live_assertion;
+                }
                 let then_after = std::mem::replace(&mut self.flow, cond_bool.when_false);
 
+                let live_assertion = self.live_assertion;
                 let else_completes = if let Some(else_branch) = else_branch {
                     self.validate_stmt(else_branch, exprs, true)?
                 } else {
                     true
                 };
+                if taken == Some(true) {
+                    self.live_assertion = live_assertion;
+                }
                 let else_after = std::mem::replace(&mut self.flow, DaDuState::entry());
 
                 self.flow = intersect(then_after, &else_after);

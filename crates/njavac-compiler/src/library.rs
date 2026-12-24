@@ -39,6 +39,7 @@ pub(crate) use used::UsedClasses;
 pub(crate) const JAVA_LANG_OBJECT: &str = "java/lang/Object";
 pub(crate) const JAVA_LANG_CLASS: &str = "java/lang/Class";
 pub(crate) const JAVA_LANG_STRING: &str = "java/lang/String";
+pub(crate) const JAVA_LANG_ASSERTION_ERROR: &str = "java/lang/AssertionError";
 pub(crate) const JAVA_LANG_AUTO_CLOSEABLE: &str = "java/lang/AutoCloseable";
 pub(crate) const JAVA_LANG_THROWABLE: &str = "java/lang/Throwable";
 /// The interfaces of arrays (JLS 25 §4.10.3).

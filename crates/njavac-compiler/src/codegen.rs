@@ -26,7 +26,7 @@ use crate::classfile::{
 };
 use crate::desugar::LoweredClass;
 use crate::diagnostic::{CompileResult, Diagnostic, UnitDiagnostic};
-use crate::sema::{Analysis, CompileConstant, PrimitiveConstant};
+use crate::sema::{ASSERTIONS_DISABLED, Analysis, CompileConstant, PrimitiveConstant};
 use crate::span::Span;
 
 use lowering::ClassSource;
@@ -190,6 +190,11 @@ fn plan_class(
             Field::new(access_flags, field.name.clone(), descriptor)
         };
         fields.push(cf_field);
+    }
+
+    if let Some(access_flags) = lowered.assertion_field {
+        let name = ASSERTIONS_DISABLED.to_owned();
+        fields.push(Field::new(access_flags, name, "Z".to_owned()));
     }
 
     let mut methods = Vec::with_capacity(lowered.methods.len());

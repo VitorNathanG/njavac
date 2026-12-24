@@ -53,11 +53,11 @@ use crate::diagnostic::{CompileError, Diagnostic, SemaError, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::java_string::JavaString;
 use crate::library::{
-    ACC_ABSTRACT, ACC_FINAL, ACC_STATIC, Access, FieldRecord, Library, LibraryError, MethodRecord,
-    Selection,
+    ACC_ABSTRACT, ACC_FINAL, ACC_STATIC, Access, FieldRecord, JAVA_LANG_CLASS, Library,
+    LibraryError, MethodRecord, Selection,
 };
 use crate::span::Span;
-use analyzer::OBJECT_METHODS;
+use analyzer::{AnalyzedConstructor, OBJECT_METHODS};
 use library_member::{LibraryField, is_throwable, library_field, unpermitted_exception};
 use member::{FoundField, Members};
 use scope::{Scope, UnitScope};
@@ -681,6 +681,10 @@ impl ExprFacts {
             .flatten()
             .unwrap_or_else(|| panic!("sema did not record boolean flow for {expr:?}"))
     }
+
+    fn assertion_has_code(&self, condition: ExprId) -> bool {
+        self.boolean_flow(condition).code_free() != Some(true)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -752,7 +756,15 @@ pub struct MethodInfo {
     /// The classes that each `catch` clause catches, by its parameter.
     caught_classes: FxHashMap<LocalDeclId, Vec<ClassType>>,
     closed_resources: FxHashMap<LocalDeclId, ClosedResource>,
+    /// The constructor that each `assert` statement calls, by its condition.
+    assertion_errors: FxHashMap<ExprId, ResolvedInvocation>,
+    /// The first `assert` statement that can have code: its condition is not `true`, and no
+    /// `if` statement excludes it.
+    live_assertion: Option<Span>,
 }
+
+/// The synthetic field that is true if the assertions of its class are disabled.
+pub(crate) const ASSERTIONS_DISABLED: &str = "$assertionsDisabled";
 
 /// How a `try` statement closes its resource.
 pub(crate) struct ClosedResource {
@@ -933,6 +945,10 @@ impl MethodInfo {
         &self.closed_resources[&resource]
     }
 
+    pub(crate) fn assertion_error(&self, condition: ExprId) -> &ResolvedInvocation {
+        &self.assertion_errors[&condition]
+    }
+
     pub(crate) fn switch_plan(&self, selector: ExprId) -> &SwitchPlan {
         self.switch_plans
             .get(&selector)
@@ -989,6 +1005,8 @@ pub(crate) struct ClassAnalysis {
     pub(crate) methods: Vec<MethodInfo>,
     pub(crate) bridges: Vec<Bridge>,
     pub(crate) clinit: Option<MethodInfo>,
+    /// `Class.desiredAssertionStatus`, if an `assert` statement of the class can have code.
+    pub(crate) assertion_status: Option<ResolvedInvocation>,
 }
 
 /// The leftmost name of a purely dotted chain such as `a.b.c`.
@@ -1122,6 +1140,7 @@ pub fn analyze<'l>(
             methods: bodies.methods,
             bridges,
             clinit: bodies.clinit,
+            assertion_status: bodies.assertion_status,
         })
         .collect();
 
@@ -1287,8 +1306,35 @@ struct ClassBodies {
     clinit: Option<MethodInfo>,
     instance_init: analyzer::InstanceInit,
     /// The declared constructors in textual order, or the implicit one.
-    constructors: Vec<analyzer::AnalyzedConstructor>,
+    constructors: Vec<AnalyzedConstructor>,
     methods: Vec<MethodInfo>,
+    assertion_status: Option<ResolvedInvocation>,
+}
+
+/// Refuse an assertion in an instance method of an interface with initializers. The method can
+/// run before the interface is initialized, and to read the assertion status initializes it,
+/// which JLS 25 §12.4.1 does not permit there.
+fn check_interface_assertions(
+    context: &ClassContext<'_>,
+    methods: &[MethodInfo],
+) -> SemaResult<()> {
+    let has_initializer = |it: &FieldInfo| it.init.is_some() && it.constant_value.is_none();
+    if !context.own_fields().iter().any(has_initializer) {
+        return Ok(());
+    }
+    let headers = &context.members.method_headers;
+    let instance_methods = headers.iter().zip(methods).filter(|(it, _)| !it.is_static);
+    match instance_methods
+        .filter_map(|(_, it)| it.live_assertion)
+        .next()
+    {
+        Some(span) => Err(Diagnostic::unsupported_semantic(
+            span,
+            "an assertion in an instance method of an interface with initializers is unsupported",
+        )
+        .into()),
+        None => Ok(()),
+    }
 }
 
 fn analyze_class_bodies(
@@ -1358,7 +1404,28 @@ fn analyze_class_bodies(
         )?);
     }
     analyzer::check_constructor_cycles(&constructors)?;
+    if class.is_interface() {
+        check_interface_assertions(context, &methods)?;
+    }
+    let initializers = clinit.iter().chain([instance_init.body()]);
+    let has_assertions = initializers
+        .chain(constructors.iter().map(AnalyzedConstructor::body))
+        .chain(&methods)
+        .any(|body| body.live_assertion.is_some());
+    let assertion_status = if has_assertions {
+        let classes = context.classes;
+        Some(ResolvedInvocation::new(
+            classes,
+            classes.class_type(JAVA_LANG_CLASS)?,
+            "desiredAssertionStatus",
+            Vec::new(),
+            PrimitiveType::Boolean.into(),
+        ))
+    } else {
+        None
+    };
     Ok(ClassBodies {
+        assertion_status,
         clinit,
         instance_init,
         constructors,
@@ -2447,6 +2514,11 @@ impl<'l> Analysis<'l> {
 
     pub(crate) fn boolean_flow(&self, expr: ExprId) -> BooleanFlow {
         self.expr_facts.boolean_flow(expr)
+    }
+
+    /// Whether an `assert` statement with this condition has code where it can run.
+    pub(crate) fn assertion_has_code(&self, condition: ExprId) -> bool {
+        self.expr_facts.assertion_has_code(condition)
     }
 }
 

@@ -1548,6 +1548,11 @@ pub enum StmtKind {
     Empty,
     /// `{ stmt* }`
     Block(Vec<Stmt>),
+    /// `assert condition [: message];`
+    Assert {
+        condition: ExprId,
+        message: Option<ExprId>,
+    },
     /// `[final] <ty> name [= init], ...;`
     LocalDecl(LocalDecl),
     /// `if (cond) <then> [else <else>]`. `else if` is an `If` nested as `else_branch`.

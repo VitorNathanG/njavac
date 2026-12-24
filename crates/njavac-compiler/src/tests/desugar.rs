@@ -31,6 +31,7 @@ impl Printer<'_> {
 
     fn step(&self, step: &Step<'_>) -> String {
         match step {
+            Step::AssertionStatus { line, .. } => format!("assertion status @{line}"),
             Step::ConstructorCall {
                 call,
                 args,

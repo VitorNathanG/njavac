@@ -65,7 +65,19 @@ impl Parser {
                 StmtKind::Throw { expr }
             }
             TokenKind::Ident(name) if name == "try" => self.try_statement()?,
-            TokenKind::Ident(name) if is_unsupported_statement_keyword(name) => {
+            TokenKind::Ident(name) if name == "assert" => {
+                self.bump();
+                let condition = self.expression()?;
+                let message = if matches!(self.peek(), TokenKind::Colon) {
+                    self.bump();
+                    Some(self.expression()?)
+                } else {
+                    None
+                };
+                self.expect(&TokenKind::Semicolon)?;
+                StmtKind::Assert { condition, message }
+            }
+            TokenKind::Ident(name) if name == "synchronized" => {
                 if matches!(self.peek_kind(1), TokenKind::Colon | TokenKind::ColonColon) {
                     return Err(Diagnostic::parse(
                         self.span(),
@@ -971,8 +983,4 @@ fn can_start_java_expr(tok: &TokenKind) -> bool {
             | TokenKind::Void
     ) || is_primitive_type(tok)
         || matches!(tok, TokenKind::Ident(s) if !is_disallowed_ident(s) || matches!(s.as_str(), "this" | "super"))
-}
-
-fn is_unsupported_statement_keyword(name: &str) -> bool {
-    matches!(name, "synchronized" | "assert")
 }

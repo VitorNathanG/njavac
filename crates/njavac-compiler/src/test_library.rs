@@ -863,6 +863,7 @@ pub(crate) fn standard_classes() -> Vec<ClassSpec> {
         class("java/lang/Error")
             .extends("java/lang/Throwable")
             .method(PUBLIC, "<init>", "()V"),
+        class("java/lang/AssertionError").extends("java/lang/Error"),
         class("java/lang/InterruptedException").extends("java/lang/Exception"),
         class("java/lang/CloneNotSupportedException").extends("java/lang/Exception"),
         class("java/io/IOException")

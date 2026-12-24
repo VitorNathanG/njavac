@@ -284,7 +284,7 @@ Affected scope and observable limit: the compiler does not keep the type argumen
 
 Evidence: `is_castable` and the subtype test in `crates/njavac-compiler/src/sema/subtyping.rs` compare erased types. The frequencies are estimates over supported programs.
 
-Mitigation: valid programs are not affected, and the JVM checks each cast, but no assignment. Revisit with generics. Remove when casts, comparisons, and assignments compare type arguments.
+Mitigation: apart from the refusals of `==`, valid programs are not affected. The JVM checks each cast, but no assignment. Revisit with generics. Remove when casts, comparisons, and assignments compare type arguments.
 
 ## Interface methods added without recompiling the subtypes, as in `javac`
 
@@ -345,6 +345,32 @@ Affected scope and observable limit: the following uses of `extends` and `implem
 Evidence: executed comparisons with the reference compiler, and timed release builds. Frequencies are estimates over supported compilations.
 
 Mitigation: hierarchies in practice are far below 100 classes deep. For the imports, a single-type import of the supertype helps. Remove the order of the errors when generic interfaces are supported. Remove the entry on initialization when the two specifications agree. Remove the first item, or the second, when a program needs that bridge, the `abstract` class that nobody can implement and the three kinds of invalid types with the first real program that needs the check, the abstract method when the check passes class files that are not `abstract`, the two methods with one signature or erasure and the two entries on `default` methods of class files when the check of superclasses from class files includes interfaces, the entries on type arguments, type variables, and type parameters with generic types, the JDK class when classes are compared with their origin, the imports when the specification decides such programs, the cycle when the dependencies of class files include such qualifiers, the time when an undecided clause is not searched again in the same round, the missing class when a bridge uses the descriptor alone, and the last when supertypes are found without comparing all pairs of names.
+
+## Assignment in the message of `assert true` refused before a clause that assigns too
+
+Affected scope and observable limit: an assignment in the message of an assertion counts for the clauses of an enclosing `try` statement, because the clause runs after it if the assertion fails. This also holds for the condition `true`, whose message never runs: `final int x; try { assert true : (x = 1); } catch (Error e) { x = 2; }` returns `NJS0001`, although JLS 25 §16.2.8 and §16.2.15 permit it (Impact 2, Frequency 1).
+
+Evidence: compared with pinned GraalVM CE `25.0.2`, which accepts the program. The frequency is an estimate over supported programs.
+
+Mitigation: the refusal is deterministic. Remove when assignments in code that never runs do not count for the clauses.
+
+## Synthetic assertion field without code that reads it
+
+Affected scope and observable limit: an assertion counts as one with code unless its condition is `true` or an `if` statement excludes it. So a class gets the field `$assertionsDisabled` also if its only assertion is in a clause of a `try` statement whose block has no code, as in `try { } catch (RuntimeException e) { assert false; }`. The reference compiler omits the field there, so reflection and the default `serialVersionUID` differ (Impact 2, Frequency 1). In an instance method of an interface with a field whose value is not constant, such an assertion, or one behind `if (true) return;`, returns `NJS1001` (Impact 5, Frequency 1).
+
+Evidence: static trace of `live_assertion` in `crates/njavac-compiler/src/sema/analyzer.rs`, which follows only `if` statements. The frequency is an estimate over supported programs.
+
+Mitigation: accepted programs behave the same otherwise. Remove when the analysis and the code generation share one rule for code that is omitted.
+
+## Assertions in interfaces without an execution check
+
+Affected scope and observable limit: the reference compiler keeps the assertion status of an interface in a helper class such as `I$1`, and `njavac` in a `public` synthetic field of the interface. The harness requires equal sets of classes, so no fixture has an assertion in an interface (Impact 4, Frequency 0). Reflection shows the field in the interface and as an inherited one in its subtypes (Impact 2, Frequency 1).
+
+Evidence: a unit test covers the field and its flags, but not the behavior with assertions enabled and disabled.
+
+A read of the field initializes the interface, which the helper class avoids. An assertion in an instance method, which can run before that initialization, is therefore refused if the interface has a field whose value is not constant (Impact 5, Frequency 1).
+
+Mitigation: classes and interfaces share the code for the field and the statement. Remove when the harness accepts helper classes that only one compiler emits, and a fixture covers an interface with a `default` method.
 
 ## Unnamed hanging program and dot files in the harness
 

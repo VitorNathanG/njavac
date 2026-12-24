@@ -185,6 +185,7 @@ fn emit(plans: Vec<ClassPlan>, unit_count: usize) -> Result<Vec<CompiledUnit>, C
 mod tests {
     mod archives;
     mod arrays;
+    mod assertions;
     mod casts;
     mod class_literals;
     mod class_path;
@@ -1117,7 +1118,7 @@ mod tests {
         }
 
         // NJP1001 (UnsupportedSyntax): remaining unimplemented statements and `@`.
-        for body in ["synchronized (x) {}", "assert true;", "@"] {
+        for body in ["synchronized (x) {}", "@"] {
             assert_code(&wrap_main(body), DiagnosticCode::UnsupportedSyntax);
         }
 

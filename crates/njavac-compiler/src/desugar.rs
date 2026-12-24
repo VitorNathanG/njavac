@@ -1,4 +1,5 @@
-//! The methods of each class file, with those that the source does not declare.
+//! The methods of each class file, with those that the source does not declare, and the
+//! synthetic field for assertions.
 //!
 //! This stage applies the rules of the Java language about which methods a class file has
 //! and what they contain: implicit constructors, instance initializers in constructors,
@@ -15,10 +16,10 @@ use crate::ast::{
     Class, ClassMember, ConstructorDecl, ExprId, FieldDecl, InitializerBlock, MethodBody,
     MethodDecl, Program, Stmt, StmtKind, Type, VarInit,
 };
-use crate::library::{ACC_BRIDGE, ACC_STATIC, ACC_SYNTHETIC};
+use crate::library::{ACC_BRIDGE, ACC_FINAL, ACC_PUBLIC, ACC_STATIC, ACC_SYNTHETIC};
 use crate::sema::{
     Analysis, Bridge, ClassAnalysis, ConstructorCall, ConstructorInfo, FieldInfo, MethodHeader,
-    MethodInfo, ResolvedCall,
+    MethodInfo, ResolvedCall, ResolvedInvocation,
 };
 use crate::span::Span;
 
@@ -28,6 +29,8 @@ pub struct LoweredClass<'a> {
     pub(crate) info: &'a ClassAnalysis,
     /// What [`Step::InstanceInitializers`] runs, in textual order.
     pub(crate) instance_initializers: Vec<Initializer<'a>>,
+    /// The flags of the field that tells whether assertions are disabled, if the class has it.
+    pub(crate) assertion_field: Option<u16>,
     /// In the order of the class file.
     pub(crate) methods: Vec<LoweredMethod<'a>>,
 }
@@ -46,7 +49,8 @@ pub(crate) struct Body<'a> {
     pub(crate) kind: BodyKind,
     pub(crate) parameters: &'a [Type],
     pub(crate) return_type: Type,
-    /// The analysis of the body, except for a bridge.
+    /// The analysis of the body. None for a bridge, and for a `<clinit>` without initializers
+    /// in the source.
     pub(crate) info: Option<&'a MethodInfo>,
     /// The position of errors about the whole method.
     pub(crate) span: Span,
@@ -74,6 +78,12 @@ pub(crate) enum Step<'a> {
     },
     /// Run the instance initializers of the class.
     InstanceInitializers,
+    /// Set the field that tells whether assertions are disabled (JLS 25 §14.10).
+    AssertionStatus {
+        /// `Class.desiredAssertionStatus`.
+        query: &'a ResolvedInvocation,
+        line: u32,
+    },
     StaticInitializer(Initializer<'a>),
     /// Statements in the scope of the method.
     Statements(&'a [Stmt]),
@@ -101,8 +111,9 @@ pub(crate) enum End {
     /// A return if the end can be reached, at this line or else at that of the code before it.
     Return(Option<u32>),
     /// A return if the end can be reached, at the line of the last initializer with code:
-    /// that of the declarator, or of the closing brace of the block. Without any code, the
-    /// class file does not have the method.
+    /// that of the declarator, or of the closing brace of the block, or else that of the class
+    /// if the assertion status is set. Without any code, the class file does not have the
+    /// method.
     ReturnAfterInitializers,
     /// Nothing, because the steps return.
     Unreachable,
@@ -130,6 +141,10 @@ fn desugar_class<'a>(
     let mut methods = Vec::with_capacity(info.constructors.len() + info.methods.len() + 1);
     let mut instance_initializers = Vec::new();
     let mut static_initializers = Vec::new();
+    if let Some(query) = &info.assertion_status {
+        let line = class.line;
+        static_initializers.push(Step::AssertionStatus { query, line });
+    }
 
     let is_constructor = |member| matches!(member, &ClassMember::Constructor(_));
     if !class.is_interface() && !class.members.iter().any(is_constructor) {
@@ -170,7 +185,6 @@ fn desugar_class<'a>(
 
     methods.extend(info.bridges.iter().map(|it| bridge_method(class, it)));
     if !static_initializers.is_empty() {
-        let info = info.clinit.as_ref().expect("static initializer analysis");
         methods.push(LoweredMethod {
             access: ACC_STATIC,
             name: "<clinit>",
@@ -180,7 +194,7 @@ fn desugar_class<'a>(
                 kind: BodyKind::Static,
                 parameters: &[],
                 return_type: Type::Void,
-                info: Some(info),
+                info: info.clinit.as_ref(),
                 span: class.name_span,
                 steps: static_initializers,
                 end: End::ReturnAfterInitializers,
@@ -191,6 +205,11 @@ fn desugar_class<'a>(
         class,
         info,
         instance_initializers,
+        // An interface has only public fields (JVMS 25 §4.5).
+        assertion_field: info.assertion_status.is_some().then(|| {
+            let access = ACC_STATIC | ACC_FINAL | ACC_SYNTHETIC;
+            access | if class.is_interface() { ACC_PUBLIC } else { 0 }
+        }),
         methods,
     }
 }

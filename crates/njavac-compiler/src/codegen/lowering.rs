@@ -1,4 +1,5 @@
 mod array;
+mod assertions;
 mod body;
 mod concat;
 mod condition;
@@ -157,6 +158,11 @@ fn gen_body(
                     .map_err(|err| err.into_diagnostic(*span))?;
             }
             Step::InstanceInitializers => g.gen_instance_initializers()?,
+            Step::AssertionStatus { query, line } => {
+                g.mark_line(*line);
+                g.gen_assertion_status(query).map_err(into_diagnostic)?;
+                initializer_line = Some(*line);
+            }
             Step::StaticInitializer(initializer) => {
                 let before = g.emitter.instruction_count();
                 g.gen_initializer(initializer)?;
@@ -250,6 +256,7 @@ struct Gen<'a, 'm> {
     /// The position of errors that concern the whole method.
     span: Span,
     return_type: Type,
+    this_class: ClassType,
     instance_initializers: &'m [Initializer<'m>],
     /// The analysis of the instance initializers.
     instance_init: &'m MethodInfo,
@@ -283,6 +290,7 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
             lowering,
             span: body.span,
             return_type: body.return_type,
+            this_class: source.this_class(),
             instance_initializers: &source.lowered.instance_initializers,
             instance_init: &source.lowered.info.instance_init,
             analysis: source.analysis,
