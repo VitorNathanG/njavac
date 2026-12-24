@@ -8,8 +8,7 @@ JLS 25 and JVMS 25 are normative; confirmed reference GraalVM CE `25.0.2` `javac
 
 ```mermaid
 flowchart TD
-    Desugar["Typed-AST Desugar Seam"] --> Exceptions["Exceptions, T.class, finally, try-with-resources, assert, synchronized"]
-    Exceptions --> Nested["Nested, Inner, Local, Anonymous Classes + Nestmates"]
+    Desugar["Typed-AST Desugar Seam"] --> Nested["Nested, Inner, Local, Anonymous Classes + Nestmates"]
     Nested --> BoxVarargs["Boxing, Unboxing, and Varargs"]
     BoxVarargs --> Generics["Generics, Wildcards, Core JLS 18 Inference, Enhanced for, var"]
     Generics --> Enums["Enums and SwitchBootstraps.enumSwitch"]
@@ -32,18 +31,13 @@ Bytecode lowering remains direct with no SSA and no generic optimizing IR. The s
 
 Execute one cohesive milestone per cycle in strict JLS/JVMS dependency order. Every milestone compiles, passes `java.lang.classfile` structural verification and JVM `-Xverify:all`, and executes with observable behavioral verification under `make test` and `make ci`. Each milestone is strictly acyclic and grows `fixtures/` with programs that both compilers accept, and `corpus/` with programs that are refused or on which the compilers differ. "Corpus" below means both directories.
 
-### Exceptions, `try`/`catch`/`finally`, `try-with-resources`, `assert`, `synchronized`, and `T.class`
-
-- Harness: JVM options for a case, such as `-ea` and `-da`, a process of its own with a deadline, and with `-XX:-ShowCodeDetailsInExceptionMessages` like the observer, for a program that changes the state of the JVM (`System.exit`, `System.setOut`, threads), and `corpus/` cases on which the reference compiler crashes.
-- Exit criteria: corpus verifies checked/unchecked exceptions in `catch`, `MethodHandle.invokeExact` (`throws Throwable` + `T.class`), reflection `Field.getInt` observing `<init>` `PUTFIELD` on instance `final` constant fields, nested `try`/`catch`/`finally` with return-value override vs preservation, `break`/`continue` through `finally`, multi-catch and precise rethrow, `try-with-resources` suppression order, `assert` in classes and interface `default` methods under `-ea`/`-da`, `synchronized` normal/exceptional unlock under `-Xverify:all`, and negative tests for unreachable `catch` clauses.
-
 ### Nested, Inner, Local, and Anonymous Classes with Nestmates
 
 - Static member classes, non-static inner classes (`this$0` initialized before `super(...)`), multi-level `Outer.this`, synthetic helper accessors in `Outer` for `Outer.super.f`/`Outer.super.m()` (JVMS forbids `invokespecial` from a nestmate to a non-direct superclass) and for cross-package `protected` superclass member access from inner/local/anonymous classes (JVMS 5.4.4, since Nestmates grant only `private` access), qualified `expr.new Inner(args)` and `expr.super(args)` (eagerly evaluating and null-checking `expr` via `Objects.requireNonNull` before `args`).
 - Local and anonymous classes: reuse JLS 4.12.4 effectively-final variable analysis (inlining constant locals instead of capturing, generating `val$x` synthetic `final` fields initialized via `putfield` before `super(...)` so superclass-constructor virtual calls observe initialized captures), apply JLS 8.3.3's innermost-enclosing-class scope rule (allowing forward reads of `C`'s fields from anonymous/local classes inside `C`'s initializers, unlike lambdas), anonymous synthetic constructors propagating the union of superclass-constructor and instance-initializer checked exceptions, and deterministic binary names (`Outer$Inner`, `Outer$1Local`, `Outer$1`).
 - JEP 395 static members (fields, methods, initializers, interfaces) permitted inside non-static inner, local, and anonymous classes, plus local interfaces declared inside method blocks (JLS 14.3, implicitly `static`).
 - JEP 181 Nestmates and binary metadata: read and emit `NestHost` and `NestMembers` (direct private nestmate access without `access$NNN`, using `INVOKEVIRTUAL` for private class instance methods and `INVOKEINTERFACE` for private interface instance methods per JVMS 25 §4.10.1.9, while reserving `INVOKESPECIAL` for `<init>`, `super.m()`, and `Interface.super.m()`, including direct private constructors), `InnerClasses` entries for the nested classes of the program (those of referenced library classes are emitted), and `EnclosingMethod` on local and anonymous classes.
-- Harness: the comparison of class sets must not require the numbers in the names of anonymous classes, or helper classes that only one compiler emits, to match.
+- Harness: the comparison of class sets must not require the numbers in the names of anonymous classes to match, also where the helper class for the assertions of an interface takes one. That class belongs to the outermost class if the interface is nested.
 - Exit criteria: corpus verifies reflection parity (`getDeclaringClass`, `getEnclosingMethod`, `getNestHost`, `getNestMembers`), `Outer.super.m()`, `null.new Inner()` NPE before arg evaluation, private nestmate field/method/constructor access, and captured effectively-final locals.
 
 ### Boxing, Unboxing, and Varargs

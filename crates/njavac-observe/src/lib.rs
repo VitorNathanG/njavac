@@ -4,9 +4,9 @@
 //!
 //! The observer reuses a configured JVM worker across opcode-tagged framed
 //! requests (`OP_OBSERVE_PAIR` for a reference/candidate pair of class sets,
-//! `OP_OBSERVE_CANDIDATE` for standalone candidate-only observation and
-//! candidate retries after a reference timeout, or `OP_COMPILE` for reference
-//! compilation) and replaces the worker after any timeout. Candidate classes
+//! `OP_OBSERVE_CANDIDATE` for a candidate alone, also after the reference timed
+//! out or ended the JVM, or `OP_COMPILE` for reference compilation) and replaces
+//! the worker after a timeout or an exit. Candidate classes
 //! undergo structural and bytecode verification via `java.lang.classfile`
 //! before loading in fresh class loaders.
 
@@ -15,7 +15,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 
 use sha2::{Digest, Sha256};
 
@@ -23,6 +23,8 @@ const READY: i32 = 0x4e4a4f42;
 const OP_OBSERVE_PAIR: u8 = 0;
 const OP_OBSERVE_CANDIDATE: u8 = 1;
 const OP_COMPILE: u8 = 2;
+/// In place of the line of an error of the reference compiler.
+const CRASHED: i32 = -1;
 
 /// The bytes of each class of a program by binary name, in name order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,8 +71,10 @@ impl<N: Into<String>, B: Into<Vec<u8>>> FromIterator<(N, B)> for ClassSet {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
     pub diagnostics: String,
-    /// The place of the first error. A crash of the compiler has none.
+    /// The place of the first error. A crash has none.
     pub position: Option<SourcePosition>,
+    /// Whether the compiler failed outside its diagnostics, as with an exception.
+    pub crashed: bool,
 }
 
 impl fmt::Display for Refusal {
@@ -92,7 +96,8 @@ pub enum Termination {
     Threw,
     LoadFailed,
     TimedOut,
-    NotRun,
+    /// The program ended the JVM. The detail has the status.
+    Exited,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,8 +131,12 @@ impl ObservationPair {
     }
 
     pub fn is_conclusive_match(&self) -> bool {
-        let conclusive =
-            |termination| matches!(termination, Termination::Returned | Termination::Threw);
+        let conclusive = |termination| {
+            matches!(
+                termination,
+                Termination::Returned | Termination::Threw | Termination::Exited
+            )
+        };
         conclusive(self.reference.termination)
             && conclusive(self.candidate.termination)
             && self.reference == self.candidate
@@ -208,31 +217,29 @@ impl ObserveWorker {
         reference: &ClassSet,
         candidate: &ClassSet,
     ) -> std::io::Result<ObservationPair> {
-        let pair = self.request_pair(entry, reference, candidate)?;
-        if pair.reference.termination == Termination::TimedOut {
-            self.retire()?;
-            let candidate_obs = self.observe_candidate(entry, candidate)?;
-            return Ok(ObservationPair {
-                reference: pair.reference,
-                candidate: candidate_obs,
-            });
-        }
-        if pair.candidate.termination == Termination::TimedOut {
-            self.retire()?;
-        }
-        Ok(pair)
+        self.request(OP_OBSERVE_PAIR, entry, Some(reference), candidate)?;
+        let reference_result = self.receive()?;
+        let candidate_result = if self.process.is_some() {
+            self.receive()?
+        } else {
+            self.observe_candidate(entry, Some(reference), candidate)?
+        };
+        Ok(ObservationPair {
+            reference: reference_result,
+            candidate: candidate_result,
+        })
     }
 
+    /// Run `main` of the class `entry`, after a comparison with the declarations of
+    /// `reference` if there is one.
     pub fn observe_candidate(
         &mut self,
         entry: &str,
+        reference: Option<&ClassSet>,
         candidate: &ClassSet,
     ) -> std::io::Result<Observation> {
-        let observation = self.request_candidate(entry, candidate)?;
-        if observation.termination == Termination::TimedOut {
-            self.retire()?;
-        }
-        Ok(observation)
+        self.request(OP_OBSERVE_CANDIDATE, entry, reference, candidate)?;
+        self.receive()
     }
 
     fn ensure_running(&mut self) -> std::io::Result<&mut WorkerProcess> {
@@ -249,65 +256,57 @@ impl ObserveWorker {
             .expect("observer worker process initialized"))
     }
 
-    fn request_pair(
+    fn request(
         &mut self,
+        opcode: u8,
         entry: &str,
-        reference: &ClassSet,
+        reference: Option<&ClassSet>,
         candidate: &ClassSet,
-    ) -> std::io::Result<ObservationPair> {
-        let process = self.ensure_running()?;
-        process.stdin.write_all(&[OP_OBSERVE_PAIR])?;
-        write_frame(&mut process.stdin, entry.as_bytes())?;
-        write_class_set(&mut process.stdin, reference)?;
-        write_class_set(&mut process.stdin, candidate)?;
-        process.stdin.flush()?;
-
-        let pair = ObservationPair {
-            reference: read_observation(&mut process.stdout)?,
-            candidate: read_observation(&mut process.stdout)?,
-        };
-        validate_pair(&pair)?;
-        Ok(pair)
+    ) -> std::io::Result<()> {
+        let stdin = &mut self.ensure_running()?.stdin;
+        stdin.write_all(&[opcode])?;
+        write_frame(stdin, entry.as_bytes())?;
+        match reference {
+            Some(reference) => write_class_set(stdin, reference)?,
+            None => write_count(stdin, 0)?,
+        }
+        write_class_set(stdin, candidate)?;
+        stdin.flush()
     }
 
-    fn request_candidate(
-        &mut self,
-        entry: &str,
-        candidate: &ClassSet,
-    ) -> std::io::Result<Observation> {
-        let process = self.ensure_running()?;
-        process.stdin.write_all(&[OP_OBSERVE_CANDIDATE])?;
-        write_frame(&mut process.stdin, entry.as_bytes())?;
-        write_class_set(&mut process.stdin, candidate)?;
-        process.stdin.flush()?;
-
-        let observation = read_observation(&mut process.stdout)?;
-        if observation.termination == Termination::NotRun {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "candidate-only observer request returned NotRun",
-            ));
+    /// The next observation. No process is left after a program that ended it.
+    fn receive(&mut self) -> std::io::Result<Observation> {
+        let process = self.process.as_mut().expect("a request started the worker");
+        let mut observation = read_observation(&mut process.stdout)?;
+        match observation.termination {
+            Termination::TimedOut => {
+                self.retire()?;
+            }
+            Termination::Exited => {
+                let status = self.retire()?.and_then(|status| status.code());
+                let status = status.ok_or_else(|| {
+                    std::io::Error::other("the observer ended without an exit status")
+                })?;
+                observation.detail = format!("exit status {status}");
+            }
+            Termination::Returned | Termination::Threw | Termination::LoadFailed => {}
         }
         Ok(observation)
     }
 
-    fn retire(&mut self) -> std::io::Result<()> {
-        if let Some(mut process) = self.process.take() {
-            // An unread reply would keep the worker from ending.
-            drop((process.stdin, process.stdout));
-            process.child.wait()?;
-        }
-        Ok(())
+    fn retire(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        let Some(mut process) = self.process.take() else {
+            return Ok(None);
+        };
+        // An unread reply would keep the worker from ending.
+        drop((process.stdin, process.stdout));
+        process.child.wait().map(Some)
     }
 }
 
 impl Drop for ObserveWorker {
     fn drop(&mut self) {
-        if let Some(mut process) = self.process.take() {
-            // An unread reply would keep the worker from ending.
-            drop((process.stdin, process.stdout));
-            let _ = process.child.wait();
-        }
+        let _ = self.retire();
     }
 }
 
@@ -444,11 +443,15 @@ fn read_compilation(r: &mut impl Read) -> std::io::Result<Result<ClassSet, Refus
             if diagnostics.is_empty() {
                 diagnostics.push_str("no diagnostics");
             }
-            let line = usize::try_from(read_i32(r)?).map_err(|_| invalid("negative line"))?;
+            let line = read_i32(r)?;
+            let crashed = line == CRASHED;
+            let line = if crashed { 0 } else { line };
+            let line = usize::try_from(line).map_err(|_| invalid("negative line"))?;
             let position = (line != 0).then_some(SourcePosition { file, line });
             Ok(Err(Refusal {
                 diagnostics,
                 position,
+                crashed,
             }))
         }
         _ => Err(invalid("unknown compilation status")),
@@ -490,7 +493,7 @@ fn read_observation(r: &mut impl Read) -> std::io::Result<Observation> {
         1 if !detail.is_empty() => Termination::Threw,
         2 if !detail.is_empty() => Termination::LoadFailed,
         3 if detail.is_empty() => Termination::TimedOut,
-        4 if detail.is_empty() => Termination::NotRun,
+        4 if detail.is_empty() => Termination::Exited,
         0..=4 => {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -559,24 +562,6 @@ fn validate_output(output: &OutputEvidence) -> std::io::Result<()> {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "observer full-stream digest does not match untruncated output",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_pair(pair: &ObservationPair) -> std::io::Result<()> {
-    let valid = match pair.reference.termination {
-        Termination::NotRun => false,
-        Termination::TimedOut => pair.candidate.termination == Termination::NotRun,
-        _ => pair.candidate.termination != Termination::NotRun,
-    };
-    if !valid
-        || (pair.candidate.termination == Termination::NotRun
-            && (pair.candidate.stdout.total_length != 0 || pair.candidate.stderr.total_length != 0))
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "invalid observer pair statuses",
         ));
     }
     Ok(())
@@ -684,6 +669,7 @@ mod tests {
                     file: "A.java".into(),
                     line: 7,
                 }),
+                crashed: false,
             }
         );
         assert_eq!(
@@ -691,9 +677,18 @@ mod tests {
             Refusal {
                 diagnostics: "no diagnostics".to_string(),
                 position: None,
+                crashed: false,
             }
         );
-        assert!(refusal("error", "A.java", -1).is_err());
+        assert_eq!(
+            refusal("trace", "", -1).unwrap(),
+            Refusal {
+                diagnostics: "trace".to_string(),
+                position: None,
+                crashed: true,
+            }
+        );
+        assert!(refusal("error", "A.java", -2).is_err());
         let empty = 0i32.to_be_bytes();
 
         let mut duplicate = 2i32.to_be_bytes().to_vec();
@@ -744,10 +739,11 @@ mod tests {
     }
 
     #[test]
-    fn conclusive_match_requires_return_or_throw_without_truncation() {
+    fn conclusive_match_requires_a_result_without_truncation() {
         for (termination, detail) in [
             (Termination::Returned, ""),
             (Termination::Threw, "java.lang.Error: boom"),
+            (Termination::Exited, "exit status 3"),
         ] {
             let observation = observation(termination, detail);
             let pair = ObservationPair {
@@ -760,7 +756,6 @@ mod tests {
         for (termination, detail) in [
             (Termination::LoadFailed, "java.lang.VerifyError"),
             (Termination::TimedOut, ""),
-            (Termination::NotRun, ""),
         ] {
             let observation = observation(termination, detail);
             let pair = ObservationPair {

@@ -319,8 +319,8 @@ serve() {{
     else
       name=$(frame)
       class_set
-      kind=candidate
-      if [ $opcode -eq 0 ]; then class_set; kind=pair; fi
+      class_set
+      if [ $opcode -eq 0 ]; then kind=pair; else kind=candidate; fi
       reply $kind "$name" || exit 1
     fi
   done
@@ -476,12 +476,12 @@ fn correctness_reports_the_failure_of_each_fixture_in_order() {
     let out_dir = directory.join("out");
     let temp_dir = directory.join("temp");
     std::fs::create_dir_all(&temp_dir).unwrap();
-    write_tree(&out_dir.join("njavac"), &[("NoClass.class", "main")]);
+    write_tree(&out_dir.join("njavac"), &[("Left.class", "main")]);
 
     type Files = &'static [(&'static str, &'static str)];
     // Each fixture with the files of its first compilation, those of the second one if
     // they differ, and its result.
-    let cases: [(&str, Files, Option<Files>, &str); 20] = [
+    let cases: [(&str, Files, Option<Files>, &str); 16] = [
         (
             "Pass",
             &[("Pass.class", "main"), ("Other.class", "other")],
@@ -501,36 +501,10 @@ fn correctness_reports_the_failure_of_each_fixture_in_order() {
             "FAIL  NoReference  (reference compilation refused: reference-sentinel)",
         ),
         (
-            "Extra",
-            &[
-                ("Extra.class", "main"),
-                ("Other.class", "other"),
-                ("Third.class", ""),
-            ],
-            None,
-            "FAIL  Extra  (class set differs: unexpected class Third)",
-        ),
-        (
             "Nested",
-            &[
-                ("Nested.class", "main"),
-                ("Other.class", "other"),
-                ("p/q/Third.class", ""),
-            ],
-            None,
-            "FAIL  Nested  (class set differs: unexpected class p.q.Third)",
-        ),
-        (
-            "Missing",
-            &[("Missing.class", "main")],
-            None,
-            "FAIL  Missing  (class set differs: missing class Other)",
-        ),
-        (
-            "NoClass",
-            &[],
-            None,
-            "FAIL  NoClass  (class set differs: missing class NoClass)",
+            &[("Nested.class", "main")],
+            Some(&[("Nested.class", "main"), ("p/q/Third.class", "")]),
+            "FAIL  Nested  (non-deterministic njavac output: unexpected class p.q.Third)",
         ),
         (
             "Foreign",
@@ -558,12 +532,6 @@ fn correctness_reports_the_failure_of_each_fixture_in_order() {
             &[("Bytes.class", "main"), ("Other.class", "other")],
             Some(&[("Bytes.class", "main"), ("Other.class", "otter")]),
             "FAIL  Bytes  (non-deterministic njavac output: class Other (first diff at byte 2; lengths 5 vs 5))",
-        ),
-        (
-            "Names",
-            &[("Names.class", "main")],
-            Some(&[("Names.class", "main"), ("Other.class", "other")]),
-            "FAIL  Names  (non-deterministic njavac output: unexpected class Other)",
         ),
         (
             "Behavior",
@@ -691,23 +659,23 @@ fn correctness_reports_the_failure_of_each_fixture_in_order() {
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("18/20 fixtures failed correctness. First failure: Refused: ")
+        stderr.contains("14/16 fixtures failed correctness. First failure: Refused: ")
             && stderr.contains("njavac-sentinel"),
         "{stderr}"
     );
 
     // The run deletes its own directory, and leaves the output directory alone.
     assert_eq!(temp_dir.read_dir().unwrap().count(), 0);
-    assert!(out_dir.join("njavac/NoClass.class").is_file());
+    assert!(out_dir.join("njavac/Left.class").is_file());
     assert_eq!(out_dir.read_dir().unwrap().count(), 1);
 
     // A rejected reply that the observer is still writing ends the run.
-    std::fs::write(replies.0.join("compile/Extra"), [7; 1 << 20]).unwrap();
+    std::fs::write(replies.0.join("compile/Behavior"), [7; 1 << 20]).unwrap();
     let output = run(&replies.java(&directory, "java-reply", &source_worker(&observer), None));
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("reference compiler failed for Extra") && !stderr.contains("panicked"),
+        stderr.contains("reference compiler failed for Behavior") && !stderr.contains("panicked"),
         "{stderr}"
     );
 
@@ -779,7 +747,7 @@ fn the_corpus_reports_each_unexpected_result_of_a_compiler() {
         (
             "ReferenceCrash",
             format!("{}; exit 1", error(1)),
-            "without a first error at",
+            "the reference compiler crashes on the program without a first error at",
         ),
         (
             "ReferenceLine",
@@ -794,7 +762,7 @@ fn the_corpus_reports_each_unexpected_result_of_a_compiler() {
     ];
     let mut replies = Replies::new(&directory, "corpus")
         .compiled("default", &[("Any", b"class")])
-        .refused("ReferenceCrash", "stack trace");
+        .refused_at("ReferenceCrash", "stack trace", "", -1);
     for (name, ..) in &refused {
         write_tree(
             &directory,

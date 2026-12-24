@@ -8,7 +8,7 @@ public class ExceptionsHandles {
         try {
             MethodHandles.Lookup lookup = MethodHandles.lookup();
             MethodType type = MethodType.fromMethodDescriptorString("(I)I", null);
-            return lookup.findStatic(Class.forName("java.lang.Math"), name, type);
+            return lookup.findStatic(Math.class, name, type);
         } catch (NoSuchMethodException | IllegalAccessException e) {
             System.out.println("not found: " + name);
             return null;

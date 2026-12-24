@@ -52,11 +52,18 @@ enum Expected {
     BothRefuse(CandidateError),
     ReferenceAccepts(CandidateError),
     /// Only `njavac` compiles the program so that it prints `output`. The reference
-    /// compiler refuses it at `refusal`, or compiles it to something else.
+    /// compiler fails as `failure` states, or compiles it to something else.
     CandidatePrints {
         output: Vec<u8>,
-        refusal: Option<SourcePosition>,
+        failure: Option<ReferenceFailure>,
     },
+}
+
+/// How the reference compiler fails on a valid program.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ReferenceFailure {
+    Refusal(SourcePosition),
+    Crash,
 }
 
 struct Case {
@@ -185,7 +192,7 @@ fn reject_unowned(directory: &Path, owned: &BTreeSet<PathBuf>) -> Result<(), Str
 #[derive(Default)]
 struct Markers {
     candidate: Vec<CandidateError>,
-    reference: Vec<SourcePosition>,
+    reference: Vec<ReferenceFailure>,
 }
 
 /// The markers in the files of `fixture`. The inner error is a malformed one.
@@ -216,7 +223,10 @@ impl Markers {
                     let code = code.ok_or_else(|| malformed(&position))?.to_owned();
                     self.candidate.push(CandidateError { code, position });
                 }
-                (None, Some(" error")) => self.reference.push(position),
+                (None, Some(" error")) => {
+                    self.reference.push(ReferenceFailure::Refusal(position));
+                }
+                (None, Some(" crash")) => self.reference.push(ReferenceFailure::Crash),
                 (_, Some(_)) => return Err(malformed(&position)),
             }
         }
@@ -234,13 +244,13 @@ fn expected_result(
     output: Option<Vec<u8>>,
 ) -> Result<Expected, String> {
     let error = markers.candidate.pop();
-    let refusal = markers.reference.pop();
+    let failure = markers.reference.pop();
     if !markers.candidate.is_empty() || !markers.reference.is_empty() {
         return Err("more than one marker of a kind".to_owned());
     }
-    match (kind, error, refusal, output) {
-        (Kind::Divergence, None, refusal, Some(output)) => {
-            Ok(Expected::CandidatePrints { output, refusal })
+    match (kind, error, failure, output) {
+        (Kind::Divergence, None, failure, Some(output)) => {
+            Ok(Expected::CandidatePrints { output, failure })
         }
         (Kind::Unsupported, Some(error), None, None) => Ok(Expected::ReferenceAccepts(error)),
         (Kind::Refused | Kind::Divergence, Some(error), None, None) => {
@@ -302,7 +312,12 @@ fn check(
         }
         Err(refusal) => {
             let reason = refusal.diagnostics.lines().next().unwrap_or_default();
-            format!("refused: {reason}")
+            let failure = if refusal.crashed {
+                "crashed"
+            } else {
+                "refused"
+            };
+            format!("{failure}: {reason}")
         }
     };
     Ok(Ok(format!("reference compiler: {}", detail.trim_end())))
@@ -395,19 +410,31 @@ fn compilation_result(
         }
         (Expected::CandidatePrints { .. }, Ok(_)) => {}
     }
-    let refusal = match expected {
-        Expected::BothRefuse(error) => Some(&error.position),
+    let failure = match expected {
+        Expected::BothRefuse(error) => Some(ReferenceFailure::Refusal(error.position.clone())),
         Expected::ReferenceAccepts(_) => None,
-        Expected::CandidatePrints { refusal, .. } => refusal.as_ref(),
+        Expected::CandidatePrints { failure, .. } => failure.clone(),
     };
-    match (refusal, reference) {
+    match (failure, reference) {
         (None, Ok(_)) => Ok(()),
-        (Some(position), Err(refusal)) if refusal.position.as_ref() == Some(position) => Ok(()),
         (Some(_), Ok(_)) => Err("the reference compiler accepts the program".to_owned()),
-        (expected, Err(refusal)) => Err(format!(
-            "the reference compiler refuses the program {}: {}",
-            match expected {
-                Some(position) => format!("without a first error at {}", describe(position)),
+        (Some(ReferenceFailure::Crash), Err(refusal)) if refusal.crashed => Ok(()),
+        (Some(ReferenceFailure::Refusal(position)), Err(refusal))
+            if refusal.position.as_ref() == Some(&position) =>
+        {
+            Ok(())
+        }
+        (failure, Err(refusal)) => Err(format!(
+            "the reference compiler {} the program {}: {}",
+            if refusal.crashed {
+                "crashes on"
+            } else {
+                "refuses"
+            },
+            match failure {
+                Some(ReferenceFailure::Refusal(position)) =>
+                    format!("without a first error at {}", describe(&position)),
+                Some(ReferenceFailure::Crash) => "instead of a crash".to_owned(),
                 None => "unexpectedly".to_owned(),
             },
             refusal.diagnostics.trim()
@@ -443,10 +470,7 @@ fn candidate_output(output: &[u8], observation: &Observation) -> Result<(), Stri
 
 /// Require another result than `output` from the classes of the reference compiler.
 fn reference_output(output: &[u8], observation: &Observation) -> Result<(), String> {
-    let is_inconclusive = matches!(
-        observation.termination,
-        Termination::TimedOut | Termination::NotRun
-    );
+    let is_inconclusive = observation.termination == Termination::TimedOut;
     if is_inconclusive || observation.stdout.truncated || observation.stderr.truncated {
         return Err(format!(
             "the reference program has no conclusive result: {:?}",
@@ -486,16 +510,28 @@ mod tests {
         Refusal {
             diagnostics: "reason".to_owned(),
             position,
+            crashed: false,
         }
+    }
+
+    fn crash() -> Refusal {
+        Refusal {
+            crashed: true,
+            ..refusal(None)
+        }
+    }
+
+    fn refused(line: usize) -> ReferenceFailure {
+        ReferenceFailure::Refusal(at(line))
     }
 
     #[test]
     fn a_marker_ends_its_line_and_names_a_code() {
         let mut markers = Markers::default();
-        let text = "class A {\n  String s = \"x; // error: NJL0001\r\n int y; // javac: error\n}";
+        let text = "class A {\n  String s = \"x; // error: NJL0001\r\n int y; // javac: error\n int z; // javac: crash\n}";
         markers.add(Path::new("A.java"), text).unwrap();
         assert_eq!(markers.candidate, [error("NJL0001", 2)]);
-        assert_eq!(markers.reference, [at(3)]);
+        assert_eq!(markers.reference, [refused(3), ReferenceFailure::Crash]);
         for line in [
             "x // error:NJS0001",
             "x // error: NJS0002",
@@ -503,7 +539,7 @@ mod tests {
             "x // error: NJS0001 */",
             "x // error:",
             "x // error: NJS0001 // javac: error",
-            "x // javac: crash",
+            "x // javac: crashes",
             "x // javac: error // error: NJS0001",
         ] {
             let result = Markers::default().add(Path::new("A.java"), line);
@@ -526,10 +562,10 @@ mod tests {
             };
             expected_result(kind, markers, output.map(|text| text.as_bytes().to_vec()))
         };
-        let prints = |refusal| {
+        let prints = |failure| {
             Ok(Expected::CandidatePrints {
                 output: b"x".to_vec(),
-                refusal,
+                failure,
             })
         };
         let accepts = |code| Ok(Expected::ReferenceAccepts(error(code, 1)));
@@ -549,8 +585,13 @@ mod tests {
             prints(None)
         );
         assert_eq!(
-            result(Kind::Divergence, vec![], vec![at(2)], Some("x")),
-            prints(Some(at(2)))
+            result(Kind::Divergence, vec![], vec![refused(2)], Some("x")),
+            prints(Some(refused(2)))
+        );
+        let crash = || vec![ReferenceFailure::Crash];
+        assert_eq!(
+            result(Kind::Divergence, vec![], crash(), Some("x")),
+            prints(Some(ReferenceFailure::Crash))
         );
 
         let two = || vec![error("NJS0001", 1), error("NJS0001", 2)];
@@ -558,14 +599,20 @@ mod tests {
             (Kind::Refused, vec![], vec![], None),
             (Kind::Refused, two(), vec![], None),
             (Kind::Refused, unsupported(), vec![], None),
-            (Kind::Refused, semantic(), vec![at(2)], None),
+            (Kind::Refused, semantic(), vec![refused(2)], None),
+            (Kind::Refused, semantic(), crash(), None),
             (Kind::Unsupported, vec![], vec![], None),
-            (Kind::Unsupported, semantic(), vec![at(2)], None),
+            (Kind::Unsupported, semantic(), vec![refused(2)], None),
             (Kind::Divergence, vec![], vec![], None),
-            (Kind::Divergence, vec![], vec![at(2)], None),
-            (Kind::Divergence, vec![], vec![at(2), at(3)], Some("x")),
+            (Kind::Divergence, vec![], vec![refused(2)], None),
+            (
+                Kind::Divergence,
+                vec![],
+                vec![refused(2), refused(3)],
+                Some("x"),
+            ),
             (Kind::Divergence, unsupported(), vec![], None),
-            (Kind::Divergence, semantic(), vec![at(2)], None),
+            (Kind::Divergence, semantic(), vec![refused(2)], None),
             (Kind::Divergence, semantic(), vec![], Some("x")),
         ] {
             let description = format!("{kind:?} {candidate:?} {reference:?} {output:?}");
@@ -611,10 +658,10 @@ mod tests {
             cases[0].expected,
             Ok(Expected::CandidatePrints {
                 output: b"text\n".to_vec(),
-                refusal: Some(SourcePosition {
+                failure: Some(ReferenceFailure::Refusal(SourcePosition {
                     file: root.join("divergences/Pair/p/B.java"),
                     line: 1,
-                }),
+                })),
             })
         );
         for file in [
@@ -658,19 +705,21 @@ mod tests {
         };
         let both = Expected::BothRefuse(error("NJS0001", 1));
         let candidate_only = Expected::ReferenceAccepts(error("NJS0001", 1));
-        let prints = |refusal| Expected::CandidatePrints {
+        let prints = |failure| Expected::CandidatePrints {
             output: Vec::new(),
-            refusal,
+            failure,
         };
+        let crashes = prints(Some(ReferenceFailure::Crash));
         for (expected, candidate, reference) in [
             (&both, refuses("NJS0001", 1), Err(refusal(Some(at(1))))),
             (&candidate_only, refuses("NJS0001", 1), Ok(classes())),
             (&prints(None), Ok(classes()), Ok(classes())),
             (
-                &prints(Some(at(2))),
+                &prints(Some(refused(2))),
                 Ok(classes()),
                 Err(refusal(Some(at(2)))),
             ),
+            (&crashes, Ok(classes()), Err(crash())),
         ] {
             assert_eq!(compilation_result(expected, &candidate, &reference), Ok(()));
         }
@@ -693,13 +742,19 @@ mod tests {
             (&prints(None), refuses("NJS0001", 1), Ok(classes())),
             (&prints(None), Ok(classes()), Err(refusal(Some(at(1))))),
             (&prints(None), Ok(classes()), Err(refusal(None))),
-            (&prints(Some(at(2))), Ok(classes()), Ok(classes())),
+            (&prints(Some(refused(2))), Ok(classes()), Ok(classes())),
             (
-                &prints(Some(at(2))),
+                &prints(Some(refused(2))),
                 Ok(classes()),
                 Err(refusal(Some(at(1)))),
             ),
-            (&prints(Some(at(2))), Ok(classes()), Err(refusal(None))),
+            (&prints(Some(refused(2))), Ok(classes()), Err(refusal(None))),
+            (&prints(Some(refused(2))), Ok(classes()), Err(crash())),
+            (&prints(None), Ok(classes()), Err(crash())),
+            (&both, refuses("NJS0001", 1), Err(crash())),
+            (&crashes, Ok(classes()), Ok(classes())),
+            (&crashes, Ok(classes()), Err(refusal(None))),
+            (&crashes, Ok(classes()), Err(refusal(Some(at(1))))),
         ] {
             assert!(
                 compilation_result(expected, &candidate, &reference).is_err(),
@@ -731,6 +786,7 @@ mod tests {
             (Termination::Returned, "x", "warning"),
             (Termination::Threw, "x", ""),
             (Termination::LoadFailed, "x", ""),
+            (Termination::Exited, "x", ""),
         ] {
             let other = observation(termination, stdout, stderr);
             assert!(candidate_output(b"x", &other).is_err(), "{other:?}");
@@ -740,11 +796,7 @@ mod tests {
             stdout: stream("y", true),
             ..expected
         };
-        for other in [
-            truncated,
-            observation(Termination::TimedOut, "", ""),
-            observation(Termination::NotRun, "", ""),
-        ] {
+        for other in [truncated, observation(Termination::TimedOut, "", "")] {
             assert!(candidate_output(b"x", &other).is_err(), "{other:?}");
             assert!(reference_output(b"x", &other).is_err(), "{other:?}");
         }

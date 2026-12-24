@@ -206,7 +206,7 @@ impl<'a> LazyObserver<'a> {
         candidate: &ClassSet,
     ) -> Result<Observation, String> {
         self.worker_mut(entry)?
-            .observe_candidate(entry, candidate)
+            .observe_candidate(entry, None, candidate)
             .map_err(|error| format!("behavior observer failed for {entry}: {error}"))
     }
 
@@ -373,9 +373,6 @@ fn check_fixture(
             )));
         }
     };
-    if let Some(difference) = reference.name_difference(&candidate) {
-        return Ok(Err(format!("class set differs: {difference}")));
-    }
     let pair = observer.observe_pair(base, &reference, &candidate)?;
     Ok(match behavior_problem(&pair) {
         Some(detail) => Err(detail),
@@ -472,10 +469,7 @@ fn termination_problem(side: &str, observation: &Observation) -> Option<String> 
             describe_observation(observation)
         ));
     }
-    if matches!(
-        observation.termination,
-        Termination::TimedOut | Termination::NotRun
-    ) {
+    if observation.termination == Termination::TimedOut {
         return Some(format!(
             "{side} observation was inconclusive: {}",
             describe_observation(observation)
@@ -699,12 +693,8 @@ mod tests {
                 .contains("inconclusive")
         );
 
-        let not_run = observation(Termination::NotRun, b"", "");
-        assert!(
-            observation_problem("candidate", &not_run)
-                .unwrap()
-                .contains("inconclusive")
-        );
+        let exited = observation(Termination::Exited, b"", "exit status 3");
+        assert!(observation_problem("candidate", &exited).is_none());
 
         let mut stdout_truncated = returned.clone();
         stdout_truncated.stdout.truncated = true;

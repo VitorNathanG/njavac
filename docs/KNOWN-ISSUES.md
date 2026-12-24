@@ -363,15 +363,15 @@ Evidence: static trace of `live_assertion` in `crates/njavac-compiler/src/sema/a
 
 Mitigation: accepted programs behave the same otherwise. Remove when the analysis and the code generation share one rule for code that is omitted.
 
-## Assertions in interfaces without an execution check
+## Assertion status in a public field of an interface
 
-Affected scope and observable limit: the reference compiler keeps the assertion status of an interface in a helper class such as `I$1`, and `njavac` in a `public` synthetic field of the interface. The harness requires equal sets of classes, so no fixture has an assertion in an interface (Impact 4, Frequency 0). Reflection shows the field in the interface and as an inherited one in its subtypes (Impact 2, Frequency 1).
+Affected scope and observable limit: the reference compiler keeps the assertion status of an interface in a helper class such as `I$1`, and `njavac` in a `public` synthetic field of the interface. Reflection shows the field in the interface and as an inherited one in its subtypes (Impact 2, Frequency 1).
 
-Evidence: a unit test covers the field and its flags, but not the behavior with assertions enabled and disabled.
+Evidence: `fixtures/exceptions/InterfaceAssertions.java` covers the behavior with assertions enabled and disabled, and a unit test the flags of the field.
 
 A read of the field initializes the interface, which the helper class avoids. An assertion in an instance method, which can run before that initialization, is therefore refused if the interface has a field whose value is not constant (Impact 5, Frequency 1).
 
-Mitigation: classes and interfaces share the code for the field and the statement. Remove when the harness accepts helper classes that only one compiler emits, and a fixture covers an interface with a `default` method.
+Mitigation: classes and interfaces share the code for the field and the statement. Remove when `desugar` can emit classes of its own, and the status moves to one.
 
 ## Unnamed hanging program and dot files in the harness
 
@@ -380,6 +380,18 @@ Affected scope and observable limit: if `njavac` does not end on a fixture or co
 Evidence: static audit of the harness. Frequency 1 over verification runs: only a compiler that hangs, or a file that macOS adds on a foreign file system.
 
 Mitigation: both fail the gate. `FILE=...` narrows the search for the program. Revisit when a program gets a process of its own with a deadline.
+
+## State of the JVM that both runs of a program share
+
+Affected scope and observable limit: one JVM runs the program of the reference compiler and then that of `njavac`, and a run ends when `main` ends. A program that prints the default name of a thread gives different output on the two sides, such as `Thread-0` and `Thread-1`. A thread that outlives `main` can write into the output of a later program, and if it calls `System.exit`, the harness can stop without the name of the fixture (Impact 6, Frequency 1).
+
+The observer refuses a candidate that calls a known method with a lasting effect, but not through a subclass, as in `SimpleTimeZone.setDefault` (Impact 10, Frequency 0). The refusal comes after the run of the reference, so `Runtime.halt` ends the whole verification with a read error, and a shutdown hook that never ends blocks it until its limit of 300 seconds. A program that exits just when its time is over can also end the verification (Impact 6, Frequency 1).
+
+The harness sees only the low eight bits of an exit status, so it does not tell `System.exit(-56)` from `System.exit(200)` (Impact 10, Frequency 0).
+
+Evidence: static trace of `tools/Observe.java`. No fixture does so. The frequency is an estimate over verification runs.
+
+Mitigation: a fixture must name its threads, wait for their end, and use an exit status between 0 and 255. Remove when each side runs in a process of its own.
 
 ## Corpus cases without the name of their catalog entry
 

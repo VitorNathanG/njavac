@@ -4,19 +4,25 @@
 // class set is an int count followed by a framed UTF-8 binary name and framed bytes
 // for each class. Opcode 0 (OBSERVE_PAIR) sends the framed entry class name, the
 // reference set, and the candidate set, and returns two observations (reference then
-// candidate). Opcode 1 (OBSERVE_CANDIDATE) sends the entry name and the candidate set,
-// and returns one observation. Opcode 2 (COMPILE) sends an int count and framed source
-// paths, and returns int 1 and a class set, or int 0, framed UTF-8 diagnostics,
+// candidate). Opcode 1 (OBSERVE_CANDIDATE) sends the same, with an empty reference set
+// if there is none, and returns only the observation of the candidate. After one with
+// the status TIMED_OUT or EXITED the JVM ends, so none follows it. Opcode 2 (COMPILE)
+// sends an int count and framed source paths, and returns int 1 and a class set, or
+// int 0, framed UTF-8 diagnostics,
 // and the framed file name and int line of the first error. A first error without a
-// position, and a crash of the compiler, have an empty name and line 0.
+// position has an empty name and line 0, and a crash of the compiler an empty name and
+// line -1.
 //
 // The candidate must have the classes of the reference, with the same access flags,
-// supertypes, fields, and methods with their exceptions; a static initializer is exempt because reflection
-// cannot observe it. Candidate classes undergo structural and bytecode verification via
+// supertypes, fields, and methods with their exceptions; a static initializer is exempt
+// because reflection cannot observe it. If the reference keeps the assertion status of an
+// interface in a class of its own, the candidate must keep it in a field of the
+// interface instead. Candidate classes undergo structural and bytecode verification via
 // java.lang.classfile before loading. An observation is int status, stdout evidence,
 // stderr evidence, and framed UTF-8 detail. Stream evidence is framed bounded prefix,
 // int64 total length, framed SHA-256 digest of the complete stream, and int truncation
 // flag.
+
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayInputStream;
@@ -31,6 +37,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PrintStream;
 import java.io.StringWriter;
+import java.io.UncheckedIOException;
 import java.lang.classfile.Attribute;
 import java.lang.classfile.Attributes;
 import java.lang.classfile.ClassFile;
@@ -46,6 +53,8 @@ import java.lang.classfile.attribute.LineNumberInfo;
 import java.lang.classfile.attribute.LineNumberTableAttribute;
 import java.lang.classfile.attribute.StackMapFrameInfo;
 import java.lang.classfile.attribute.StackMapTableAttribute;
+import java.lang.classfile.constantpool.MethodRefEntry;
+import java.lang.classfile.constantpool.PoolEntry;
 import java.lang.classfile.instruction.BranchInstruction;
 import java.lang.classfile.instruction.ExceptionCatch;
 import java.lang.classfile.instruction.LookupSwitchInstruction;
@@ -67,7 +76,11 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.Function;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import javax.tools.Diagnostic;
 import javax.tools.DiagnosticCollector;
@@ -88,8 +101,10 @@ public final class Observe {
     private static final int THREW = 1;
     private static final int LOAD_FAILED = 2;
     private static final int TIMED_OUT = 3;
-    private static final int NOT_RUN = 4;
+    private static final int EXITED = 4;
     private static final long DEFAULT_TIMEOUT_MS = 5000;
+    /** In place of the line of an error. */
+    private static final int CRASHED = -1;
     private static final int READY = 0x4e4a4f42;
     private static final int MAX_OUTPUT_BYTES = 1 << 20;
     private static final int EXPECTED_MAJOR_VERSION = 69;
@@ -108,10 +123,34 @@ public final class Observe {
     private static final int ACC_INTERFACE = 0x0200;
     private static final int ACC_ABSTRACT = 0x0400;
     private static final int ACC_SYNTHETIC = 0x1000;
+    /** The key of the declaration of the field in which a class keeps its assertion status. */
+    private static final String ASSERTION_FIELD = "field $assertionsDisabled Z";
+    private static final int INTERFACE_ASSERTION_FIELD_FLAGS =
+            ACC_PUBLIC | ACC_STATIC | ACC_FINAL | ACC_SYNTHETIC;
+    private static final Pattern NUMBERED_CLASS = Pattern.compile("(.+)\\$[0-9]+");
     private static final int ACCESS_FLAGS = ACC_PUBLIC | ACC_PRIVATE | ACC_PROTECTED;
+
+    /**
+     * Methods whose effect outlives the program, so that the candidate could see what the
+     * reference did, or whose output comes after the end of {@code main}.
+     */
+    private static final Set<String> LASTING_EFFECTS = Set.of(
+            "java/lang/Runtime.addShutdownHook",
+            "java/lang/Runtime.halt",
+            "java/lang/System.clearProperty",
+            "java/lang/System.getProperties",
+            "java/lang/System.setIn",
+            "java/lang/System.setProperties",
+            "java/lang/System.setProperty",
+            "java/lang/Thread.setDefaultUncaughtExceptionHandler",
+            "java/util/Locale.setDefault",
+            "java/util/TimeZone.setDefault");
 
     private static final PrintStream NULL_STREAM =
             new PrintStream(OutputStream.nullOutputStream(), true, StandardCharsets.UTF_8);
+
+    /** The program that runs. The thread that takes it from here sends its result. */
+    private static final AtomicReference<Running> RUNNING = new AtomicReference<>();
 
     public static void main(String[] args) throws IOException {
         long timeoutMs = parseTimeoutMs(args);
@@ -124,6 +163,7 @@ public final class Observe {
         System.setOut(NULL_STREAM);
         System.setErr(NULL_STREAM);
         System.setIn(InputStream.nullInputStream());
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> reportExit(out), "observe-exit"));
         out.writeInt(READY);
         out.flush();
 
@@ -137,28 +177,14 @@ public final class Observe {
                 TreeMap<String, byte[]> referenceSet = readClassSet(in);
                 TreeMap<String, byte[]> candidateSet = readClassSet(in);
 
-                Result reference = runOne(name, referenceSet, timeoutMs);
-                Result candidate = reference.status == TIMED_OUT
-                        ? Result.notRun()
-                        : runCandidate(name, referenceSet, candidateSet, timeoutMs);
-                reference.writeTo(out);
-                candidate.writeTo(out);
-                out.flush();
-
-                if (reference.status == TIMED_OUT || candidate.status == TIMED_OUT) {
-                    Runtime.getRuntime().halt(124);
-                }
+                send(runOne(name, referenceSet, timeoutMs), out);
+                send(runCandidate(name, referenceSet, candidateSet, timeoutMs), out);
             } else if (opcode == OBSERVE_CANDIDATE) {
                 String name = readString(in);
+                TreeMap<String, byte[]> referenceSet = readClassSet(in);
                 TreeMap<String, byte[]> candidateSet = readClassSet(in);
 
-                Result candidate = runCandidate(name, null, candidateSet, timeoutMs);
-                candidate.writeTo(out);
-                out.flush();
-
-                if (candidate.status == TIMED_OUT) {
-                    Runtime.getRuntime().halt(124);
-                }
+                send(runCandidate(name, referenceSet, candidateSet, timeoutMs), out);
             } else if (opcode == COMPILE) {
                 String[] sources = new String[in.readInt()];
                 for (int i = 0; i < sources.length; i++) {
@@ -191,7 +217,28 @@ public final class Observe {
         throw new IllegalArgumentException("usage: Observe [--timeout-ms <positive-ms>]");
     }
 
-    /** Check the candidate before running it. {@code reference} may be null. */
+    /** A program that timed out may still run, so its result is the last one of this JVM. */
+    private static void send(Result result, DataOutputStream out) throws IOException {
+        result.writeTo(out);
+        out.flush();
+        if (result.status == TIMED_OUT) {
+            Runtime.getRuntime().halt(124);
+        }
+    }
+
+    private static void reportExit(DataOutputStream out) {
+        Running running = RUNNING.getAndSet(null);
+        if (running == null) {
+            return;
+        }
+        try {
+            send(running.result(new Outcome(EXITED, "")), out);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    /** Check the candidate before running it. {@code reference} is empty if there is none. */
     private static Result runCandidate(
             String name,
             TreeMap<String, byte[]> reference,
@@ -210,12 +257,18 @@ public final class Observe {
 
     private static String validateSet(
             String entry, TreeMap<String, byte[]> reference, TreeMap<String, byte[]> candidate) {
-        if (reference != null) {
+        TreeMap<String, String> assertionHelpers = new TreeMap<>();
+        if (!reference.isEmpty()) {
             TreeSet<String> names = new TreeSet<>(reference.keySet());
             names.addAll(candidate.keySet());
             for (String name : names) {
                 if (!candidate.containsKey(name)) {
-                    return "missing class " + name;
+                    String owner = assertionHelperOwner(name, reference.get(name));
+                    if (owner == null
+                            || !candidate.containsKey(owner)
+                            || assertionHelpers.putIfAbsent(owner, name) != null) {
+                        return "missing class " + name;
+                    }
                 }
                 if (!reference.containsKey(name)) {
                     return "unexpected class " + name;
@@ -227,8 +280,12 @@ public final class Observe {
         }
         for (var item : candidate.entrySet()) {
             String name = item.getKey();
-            byte[] expected = reference == null ? null : reference.get(name);
-            String error = validateStructure(name, name.equals(entry), item.getValue(), expected);
+            String error = validateStructure(
+                    name,
+                    name.equals(entry),
+                    item.getValue(),
+                    reference.get(name),
+                    assertionHelpers.get(name));
             if (error != null) {
                 return name + ": " + error;
             }
@@ -244,18 +301,34 @@ public final class Observe {
         return null;
     }
 
+    /**
+     * The interface whose assertion status {@code name} keeps, or null. The reference compiler
+     * emits such a class because an interface has no field that is not public.
+     */
+    private static String assertionHelperOwner(String name, byte[] classBytes) {
+        Matcher numbered = NUMBERED_CLASS.matcher(name);
+        ClassModel model = ClassFile.of().parse(classBytes);
+        boolean isHelper = numbered.matches()
+                && (model.flags().flagsMask() & ACC_SYNTHETIC) != 0
+                && model.fields().size() == 1
+                && declarationKey(model.fields().getFirst()).equals(ASSERTION_FIELD)
+                && model.methods().stream()
+                        .allMatch(method -> method.methodName().equalsString("<clinit>"));
+        return isHelper ? numbered.group(1) : null;
+    }
+
     private static Result runOne(
             String name, TreeMap<String, byte[]> classes, long timeoutMs) {
-        SyncBuffer stdout = new SyncBuffer();
-        SyncBuffer stderr = new SyncBuffer();
-        PrintStream capturedOut = new PrintStream(stdout, true, StandardCharsets.UTF_8);
-        PrintStream capturedErr = new PrintStream(stderr, true, StandardCharsets.UTF_8);
+        Running running = new Running(new SyncBuffer(), new SyncBuffer());
+        PrintStream capturedOut = new PrintStream(running.stdout, true, StandardCharsets.UTF_8);
+        PrintStream capturedErr = new PrintStream(running.stderr, true, StandardCharsets.UTF_8);
         FutureTask<Outcome> task = new FutureTask<>(() -> invoke(name, classes));
         Thread thread = new Thread(task, "observe-class");
         thread.setDaemon(true);
 
         System.setOut(capturedOut);
         System.setErr(capturedErr);
+        RUNNING.set(running);
         thread.start();
 
         Outcome outcome;
@@ -269,12 +342,16 @@ public final class Observe {
             outcome = new Outcome(LOAD_FAILED, throwableDetail(e));
         } catch (ExecutionException e) {
             outcome = new Outcome(LOAD_FAILED, throwableDetail(e.getCause()));
-        } finally {
-            System.setOut(NULL_STREAM);
-            System.setErr(NULL_STREAM);
         }
-
-        return new Result(outcome.status, stdout.snapshot(), stderr.snapshot(), outcome.detail);
+        if (!RUNNING.compareAndSet(running, null)) {
+            // The program ends the JVM, and the shutdown hook sends its result.
+            while (true) {
+                LockSupport.park();
+            }
+        }
+        System.setOut(NULL_STREAM);
+        System.setErr(NULL_STREAM);
+        return running.result(outcome);
     }
 
     private static Outcome invoke(String name, TreeMap<String, byte[]> classes) {
@@ -302,9 +379,17 @@ public final class Observe {
         }
     }
 
-    /** Compares the declarations with those of {@code reference} unless it is null. */
+    /**
+     * Compares the declarations with those of {@code reference} unless it is null.
+     * {@code assertionHelper} names the class in which the reference keeps the assertion
+     * status of this one, or is null.
+     */
     private static String validateStructure(
-            String name, boolean isEntry, byte[] classBytes, byte[] reference) {
+            String name,
+            boolean isEntry,
+            byte[] classBytes,
+            byte[] reference,
+            String assertionHelper) {
         try {
             String rawError = validateRawClassFraming(classBytes);
             if (rawError != null) {
@@ -314,6 +399,15 @@ public final class Observe {
             String declaredName = binaryName(model.thisClass().asSymbol());
             if (!declaredName.equals(name)) {
                 return "declares class " + declaredName;
+            }
+            for (PoolEntry entry : model.constantPool()) {
+                if (entry instanceof MethodRefEntry method) {
+                    String target = method.owner().asInternalName() + "."
+                            + method.name().stringValue();
+                    if (LASTING_EFFECTS.contains(target)) {
+                        return "calls " + target + ", whose effect outlives the program";
+                    }
+                }
             }
             for (MethodModel method : model.methods()) {
                 int codeAttributes = 0;
@@ -335,7 +429,7 @@ public final class Observe {
             if (shapeError != null || reference == null) {
                 return shapeError;
             }
-            return compareDeclarations(reference, classBytes);
+            return compareDeclarations(reference, classBytes, assertionHelper);
         } catch (Throwable t) {
             return throwableDetail(t);
         }
@@ -362,9 +456,14 @@ public final class Observe {
         return descriptor.substring(1, descriptor.length() - 1).replace('/', '.');
     }
 
-    private static String compareDeclarations(byte[] referenceBytes, byte[] candidateBytes) {
+    private static String compareDeclarations(
+            byte[] referenceBytes, byte[] candidateBytes, String assertionHelper) {
         TreeMap<String, Integer> reference = declarationFlags(referenceBytes);
         TreeMap<String, Integer> candidate = declarationFlags(candidateBytes);
+        if (assertionHelper != null
+                && !candidate.remove(ASSERTION_FIELD, INTERFACE_ASSERTION_FIELD_FLAGS)) {
+            return "no assertion status although the reference has the class " + assertionHelper;
+        }
         TreeSet<String> declarations = new TreeSet<>(reference.keySet());
         declarations.addAll(candidate.keySet());
         for (String declaration : declarations) {
@@ -396,10 +495,7 @@ public final class Observe {
                         .collect(Collectors.joining());
         flags.put(header, model.flags().flagsMask());
         for (FieldModel field : model.fields()) {
-            flags.put(
-                    "field " + field.fieldName().stringValue() + " "
-                            + field.fieldType().stringValue(),
-                    field.flags().flagsMask());
+            flags.put(declarationKey(field), field.flags().flagsMask());
         }
         for (MethodModel method : model.methods()) {
             String name = method.methodName().stringValue();
@@ -410,6 +506,10 @@ public final class Observe {
             }
         }
         return flags;
+    }
+
+    private static String declarationKey(FieldModel field) {
+        return "field " + field.fieldName().stringValue() + " " + field.fieldType().stringValue();
     }
 
     private static String exceptions(MethodModel method) {
@@ -431,7 +531,9 @@ public final class Observe {
         }
         for (FieldModel field : model.fields()) {
             int fieldFlags = field.flags().flagsMask();
-            if (fieldFlags != (ACC_PUBLIC | ACC_STATIC | ACC_FINAL)) {
+            boolean isAssertionStatus = fieldFlags == INTERFACE_ASSERTION_FIELD_FLAGS
+                    && declarationKey(field).equals(ASSERTION_FIELD);
+            if (fieldFlags != (ACC_PUBLIC | ACC_STATIC | ACC_FINAL) && !isAssertionStatus) {
                 return String.format("invalid interface field %s (flags=0x%04x)",
                         field.fieldName().stringValue(), fieldFlags);
             }
@@ -981,7 +1083,7 @@ public final class Observe {
             out.writeInt(0);
             writeFrame(out, text.toString().getBytes(StandardCharsets.UTF_8));
             writeFrame(out, file.getBytes(StandardCharsets.UTF_8));
-            out.writeInt(line);
+            out.writeInt(crashed ? CRASHED : line);
             return;
         }
         out.writeInt(1);
@@ -1076,11 +1178,14 @@ public final class Observe {
 
     private record Outcome(int status, String detail) {}
 
-    private record Result(int status, StreamEvidence stdout, StreamEvidence stderr, String detail) {
-        static Result notRun() {
-            return new Result(NOT_RUN, StreamEvidence.empty(), StreamEvidence.empty(), "");
+    private record Running(SyncBuffer stdout, SyncBuffer stderr) {
+        Result result(Outcome outcome) {
+            return new Result(
+                    outcome.status, stdout.snapshot(), stderr.snapshot(), outcome.detail);
         }
+    }
 
+    private record Result(int status, StreamEvidence stdout, StreamEvidence stderr, String detail) {
         void writeTo(DataOutputStream out) throws IOException {
             out.writeInt(status);
             stdout.writeTo(out);

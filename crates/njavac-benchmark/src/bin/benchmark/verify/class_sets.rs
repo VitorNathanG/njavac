@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use njavac::SourceUnit;
 use njavac_observe::{ClassSet, Termination};
 
 use super::observer::{
@@ -57,6 +58,8 @@ pub(super) fn verify_class_sets(cfg: &Config, java: &str, temp_root: &Path) -> R
     verify_broken_references(&mut observer, &program)?;
     verify_packages(&mut observer, &directory)?;
     verify_errors_and_traces(&mut observer, &directory)?;
+    verify_assertion_helpers(cfg, &mut observer, &directory)?;
+    verify_exits(&mut observer, &directory)?;
     verify_reference_compilation(&mut observer, &directory, &program)?;
     drop(observer);
     verify_retry(cfg, java, &directory)?;
@@ -448,6 +451,183 @@ fn verify_errors_and_traces(
     )
 }
 
+/// The reference compiler keeps the assertion status of an interface in a class of its
+/// own, and `njavac` in a field of the interface.
+fn verify_assertion_helpers(
+    cfg: &Config,
+    observer: &mut LazyObserver<'_>,
+    directory: &Path,
+) -> Result<(), String> {
+    let source = |body: &str| {
+        format!(
+            "class SetStatus {{ public static void main(String[] args) {{ SetCheck.f(1); }} }} \
+             interface SetCheck {{ static void f(int x) {{ {body} }} }}"
+        )
+    };
+    let mut compile = |body: &str| -> Result<(ClassSet, ClassSet), String> {
+        let source = source(body);
+        let reference = compile_reference(observer, directory, "SetStatus", &source)?;
+        let unit = SourceUnit {
+            source: &source,
+            source_file: "SetStatus.java",
+        };
+        let candidate = njavac::compile(unit.source, unit.source_file, &cfg.library)
+            .map_err(|error| error.render(&[unit]))?
+            .into_iter()
+            .map(|class| (class.binary_name, class.bytes))
+            .collect();
+        Ok((reference, candidate))
+    };
+    let (reference, candidate) = compile("assert x > 0;")?;
+    let (no_helper, no_field) = compile("if (x > 0) x = 1;")?;
+    let pair = observer.observe_pair("SetStatus", &reference, &candidate)?;
+    require(pair.is_conclusive_match(), || {
+        format!("assertion status in a class of its own was not accepted: {pair:?}")
+    })?;
+
+    const HELPER: &str = "SetCheck$1";
+    const FIELD: &str = "$assertionsDisabled";
+    let helper = class(&reference, HELPER)?;
+    let code = utf8_index(helper, "Code")?;
+    let not_synthetic = mutate_class_access_flags(helper, |flags| flags & !0x1000)?;
+    let other_field = mutate_member(helper, FIELD, "Z", |header| header.name = code)?;
+    let with_method = mutate_member(helper, "<clinit>", "()V", |header| header.name = code)?;
+    let source_field = mutate_member_flags(class(&candidate, "SetCheck")?, FIELD, "Z", |_| 0x0019)?;
+    let missing_helper = "missing class SetCheck$1";
+    let missing_field =
+        "SetCheck: no assertion status although the reference has the class SetCheck$1";
+    let field_mismatch = "SetCheck: declaration mismatch: field $assertionsDisabled Z";
+    for (reference, candidate, expected) in [
+        (&reference, &no_field, missing_field),
+        (
+            &reference,
+            &with(&candidate, "SetCheck", &source_field),
+            missing_field,
+        ),
+        (&no_helper, &candidate, field_mismatch),
+        (
+            &with(&reference, HELPER, &not_synthetic),
+            &candidate,
+            missing_helper,
+        ),
+        (
+            &with(&reference, HELPER, &other_field),
+            &candidate,
+            missing_helper,
+        ),
+        (
+            &with(&reference, HELPER, &with_method),
+            &candidate,
+            missing_helper,
+        ),
+        (
+            &with(&reference, "SetCheck$2", helper),
+            &candidate,
+            "missing class SetCheck$2",
+        ),
+        (
+            &with(&reference, "SetCheck$A", helper),
+            &candidate,
+            "missing class SetCheck$A",
+        ),
+        (
+            &with(&reference, "SetOther$1", helper),
+            &candidate,
+            "missing class SetOther$1",
+        ),
+    ] {
+        let pair = observer.observe_pair("SetStatus", reference, candidate)?;
+        require(
+            pair.candidate.termination == Termination::LoadFailed
+                && pair
+                    .candidate
+                    .detail
+                    .starts_with(&format!("structural: {expected}")),
+            || format!("candidate was not refused with {expected:?}: {pair:?}"),
+        )?;
+    }
+    Ok(())
+}
+
+/// A program that ends the JVM has its status and output as the result.
+fn verify_exits(observer: &mut LazyObserver<'_>, directory: &Path) -> Result<(), String> {
+    let mut compile = |initializer: &str, body: &str| {
+        let source = format!(
+            "class SetExit {{ static {{ {initializer} }} public static void main(String[] args) {{ \
+             System.out.print(\"out\"); System.err.print(\"err\"); {body} }} int k; }}"
+        );
+        compile_reference(observer, directory, "SetExit", &source)
+    };
+    let exits = compile("", "System.exit(3);")?;
+    let other_status = compile("", "System.exit(4);")?;
+    let other_output = compile("", "System.out.print(1); System.exit(3);")?;
+    let returns = compile("", "")?;
+    let early = compile("if (true) System.exit(5);", "")?;
+    let success = compile("", "System.exit(0);")?;
+    let hook = compile("", "Runtime.getRuntime().addShutdownHook(new Thread());")?;
+    let property = compile("", "System.setProperty(\"k\", \"v\");")?;
+    let no_field = mutate_member_flags(class(&exits, "SetExit")?, "k", "I", |_| 1)?;
+    let no_field = with(&exits, "SetExit", &no_field);
+
+    for (reference, candidate, statuses) in [
+        (&exits, &exits, [Some(3), Some(3)]),
+        (&exits, &other_status, [Some(3), Some(4)]),
+        (&exits, &other_output, [Some(3), Some(3)]),
+        (&exits, &returns, [Some(3), None]),
+        (&returns, &exits, [None, Some(3)]),
+        (&early, &early, [Some(5), Some(5)]),
+        (&success, &returns, [Some(0), None]),
+    ] {
+        let pair = observer.observe_pair("SetExit", reference, candidate)?;
+        for (observation, status) in [&pair.reference, &pair.candidate].into_iter().zip(statuses) {
+            let (termination, detail) = match status {
+                Some(status) => (Termination::Exited, format!("exit status {status}")),
+                None => (Termination::Returned, String::new()),
+            };
+            require(
+                observation.termination == termination
+                    && observation.detail == detail
+                    && (status == Some(5)
+                        || observation.stdout.prefix.starts_with(b"out")
+                            && observation.stderr.prefix == b"err"),
+                || format!("expected {termination:?} {detail:?}: {pair:?}"),
+            )?;
+        }
+        require(
+            pair.is_conclusive_match() == std::ptr::eq(reference, candidate),
+            || format!("wrong comparison of programs that end the JVM: {pair:?}"),
+        )?;
+    }
+    let pair = observer.observe_pair("SetExit", &exits, &no_field)?;
+    require(
+        pair.reference.termination == Termination::Exited
+            && pair
+                .candidate
+                .detail
+                .starts_with("structural: SetExit: declaration mismatch: field k I"),
+        || format!("no comparison after an exit of the reference: {pair:?}"),
+    )?;
+    let alone = observer.observe_candidate("SetExit", &exits)?;
+    require(
+        alone.termination == Termination::Exited && alone.detail == "exit status 3",
+        || format!("exit of a program without a reference was not reported: {alone:?}"),
+    )?;
+    for (program, target) in [
+        (&hook, "java/lang/Runtime.addShutdownHook"),
+        (&property, "java/lang/System.setProperty"),
+    ] {
+        let observation = observer.observe_candidate("SetExit", program)?;
+        require(
+            observation.termination == Termination::LoadFailed
+                && observation
+                    .detail
+                    .starts_with(&format!("structural: SetExit: calls {target},")),
+            || format!("call of {target} was not refused: {observation:?}"),
+        )?;
+    }
+    Ok(())
+}
+
 fn verify_reference_compilation(
     observer: &mut LazyObserver<'_>,
     directory: &Path,
@@ -466,7 +646,8 @@ fn verify_reference_compilation(
         let result = observer.compile("SetLeak", &[&file])?;
         require(
             matches!(&result, Err(refusal) if refusal.diagnostics.contains(expected)
-                && refusal.position.as_ref().is_some_and(|it| it.file == file && it.line == line)),
+                && refusal.position.as_ref().is_some_and(|it| it.file == file && it.line == line)
+                && !refusal.crashed),
             || format!("{source:?} was not refused with {expected:?}: {result:?}"),
         )?;
     }
@@ -475,13 +656,13 @@ fn verify_reference_compilation(
     let result = observer.compile("SetCrash", &[&file])?;
     require(
         matches!(&result, Err(refusal) if refusal.position.is_none()
-            && refusal.diagnostics.contains("AssertionError")),
+            && refusal.crashed && refusal.diagnostics.contains("AssertionError")),
         || format!("crash of the reference compiler was not reported: {result:?}"),
     )?;
     let result = observer.compile("SetMissing", &[&directory.join("SetMissing.java")])?;
     require(
         matches!(&result, Err(refusal) if refusal.position.is_none()
-            && refusal.diagnostics.contains("SetMissing.java")),
+            && !refusal.crashed && refusal.diagnostics.contains("SetMissing.java")),
         || format!("missing source file was not refused without a position: {result:?}"),
     )?;
     let repeated = compile_reference(observer, directory, ENTRY, PROGRAM)?;
@@ -508,6 +689,12 @@ fn verify_retry(cfg: &Config, java: &str, directory: &Path) -> Result<(), String
             && pair.candidate.termination == Termination::Returned
             && pair.candidate.stdout.prefix == b"1\n",
         || format!("retry of a program of several classes failed: {pair:?}"),
+    )?;
+    let pair = observer.observe_pair("SetRetry", &looping, &without(&returning, "SetCallee"))?;
+    require(
+        pair.reference.termination == Termination::TimedOut
+            && pair.candidate.detail == "structural: missing class SetCallee",
+        || format!("no comparison after a timeout of the reference: {pair:?}"),
     )?;
     let pair = observer.observe_pair("SetRetry", &returning, &looping)?;
     require(pair.candidate.termination == Termination::TimedOut, || {
