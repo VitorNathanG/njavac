@@ -438,6 +438,7 @@ impl TimingObserver {
             lex: duration_ns(self.elapsed.lex),
             parse: duration_ns(self.elapsed.parse),
             semantic_analysis: duration_ns(self.elapsed.semantic_analysis),
+            desugaring: duration_ns(self.elapsed.desugaring),
             codegen_planning: duration_ns(self.elapsed.codegen_planning),
             classfile_serialization_and_plan_drop: duration_ns(
                 self.elapsed.classfile_serialization_and_plan_drop,
@@ -647,12 +648,12 @@ mod tests {
         parse_allocation_profile,
     };
 
-    const PHASES: &str = "phase\tlex\t1\t2\t2\nphase\tparse\t1\t2\t2\nphase\tsemantic_analysis\t1\t2\t2\nphase\tcodegen_planning\t1\t2\t2\nphase\tclassfile_serialization_and_plan_drop\t1\t2\t2\nphase\tanalysis_and_syntax_drop\t1\t2\t2\nphase\tresult_bytes_drop\t1\t2\t2\n";
+    const PHASES: &str = "phase\tlex\t1\t2\t2\nphase\tparse\t1\t2\t2\nphase\tsemantic_analysis\t1\t2\t2\nphase\tdesugaring\t1\t2\t2\nphase\tcodegen_planning\t1\t2\t2\nphase\tclassfile_serialization_and_plan_drop\t1\t2\t2\nphase\tanalysis_and_syntax_drop\t1\t2\t2\nphase\tresult_bytes_drop\t1\t2\t2\n";
 
     #[test]
     fn allocation_protocol_requires_named_complete_balanced_output() {
         let valid = format!(
-            "{PHASES}baseline_live\t10\npeak_live_growth\t20\nfinal_live\t10\ntotal\t14\t14\n"
+            "{PHASES}baseline_live\t10\npeak_live_growth\t20\nfinal_live\t10\ntotal\t16\t16\n"
         );
         assert!(parse_allocation_profile(&valid).is_ok());
         assert!(
@@ -662,7 +663,7 @@ mod tests {
         assert!(parse_allocation_profile(&valid.replace("phase\tparse\t1\t2\t2\n", "")).is_err());
         assert!(parse_allocation_profile(&(valid.clone() + "baseline_live\t10\n")).is_err());
         assert!(
-            parse_allocation_profile(&valid.replace("total\t14\t14", "total\t14\t13")).is_err()
+            parse_allocation_profile(&valid.replace("total\t16\t16", "total\t16\t15")).is_err()
         );
     }
 

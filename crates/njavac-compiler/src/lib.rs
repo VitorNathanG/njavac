@@ -2,13 +2,15 @@
 
 //! Internal implementation of the njavac Java 25 compiler.
 //!
-//! Pipeline: source text -> lexer -> parser -> sema -> codegen -> the bytes of each class.
+//! Pipeline: source text -> lexer -> parser -> sema -> desugar -> codegen -> the
+//! bytes of each class.
 //! For the documented supported language, the complete pipeline must preserve
 //! Java behavior and emit deterministic, verifier-valid class files.
 
 pub mod ast;
 pub mod classfile;
 pub mod codegen;
+pub mod desugar;
 pub mod diagnostic;
 mod fxhash;
 pub mod java_string;
@@ -32,6 +34,7 @@ pub enum CompilePhase {
     Lex,
     Parse,
     Sema,
+    Desugar,
     CodegenPlan,
     ClassfileEmit,
     Cleanup,
@@ -143,8 +146,12 @@ pub fn compile_observed<O: CompileObserver>(
     observer.phase_finished(CompilePhase::Sema);
     let analysis = analysis?;
 
+    observer.phase_started(CompilePhase::Desugar);
+    let classes = desugar::desugar(&program, &analysis);
+    observer.phase_finished(CompilePhase::Desugar);
+
     observer.phase_started(CompilePhase::CodegenPlan);
-    let plans = codegen::plan(&program, &analysis);
+    let plans = codegen::plan(&program, &analysis, classes);
     observer.phase_finished(CompilePhase::CodegenPlan);
     let plans = plans?;
 
@@ -181,6 +188,7 @@ mod tests {
     mod casts;
     mod class_path;
     mod classes;
+    mod desugar;
     mod inheritance;
     mod interface_methods;
     mod interfaces;
@@ -287,7 +295,7 @@ mod tests {
             )
             .is_ok()
         );
-        assert_eq!(recorder.0.len(), 12);
+        assert_eq!(recorder.0.len(), 14);
         let phases: Vec<_> = recorder
             .0
             .chunks_exact(2)
@@ -303,6 +311,7 @@ mod tests {
                 CompilePhase::Lex,
                 CompilePhase::Parse,
                 CompilePhase::Sema,
+                CompilePhase::Desugar,
                 CompilePhase::CodegenPlan,
                 CompilePhase::ClassfileEmit,
                 CompilePhase::Cleanup,
@@ -1166,6 +1175,7 @@ mod tests {
                 CompilePhase::Lex,
                 CompilePhase::Parse,
                 CompilePhase::Sema,
+                CompilePhase::Desugar,
                 CompilePhase::CodegenPlan,
             ]
         );
@@ -1187,6 +1197,7 @@ mod tests {
                 CompilePhase::Lex,
                 CompilePhase::Parse,
                 CompilePhase::Sema,
+                CompilePhase::Desugar,
                 CompilePhase::CodegenPlan,
             ]
         );
@@ -1229,6 +1240,7 @@ mod tests {
                 CompilePhase::Lex,
                 CompilePhase::Parse,
                 CompilePhase::Sema,
+                CompilePhase::Desugar,
                 CompilePhase::CodegenPlan,
             ]
         );
@@ -1265,6 +1277,7 @@ mod tests {
                 CompilePhase::Lex,
                 CompilePhase::Parse,
                 CompilePhase::Sema,
+                CompilePhase::Desugar,
                 CompilePhase::CodegenPlan,
             ]
         );
@@ -1309,6 +1322,7 @@ mod tests {
                     CompilePhase::Lex,
                     CompilePhase::Parse,
                     CompilePhase::Sema,
+                    CompilePhase::Desugar,
                     CompilePhase::CodegenPlan,
                 ]
             );
@@ -1339,6 +1353,7 @@ mod tests {
                 CompilePhase::Lex,
                 CompilePhase::Parse,
                 CompilePhase::Sema,
+                CompilePhase::Desugar,
                 CompilePhase::CodegenPlan,
                 CompilePhase::ClassfileEmit,
             ]
@@ -1367,6 +1382,7 @@ mod tests {
                 CompilePhase::Lex,
                 CompilePhase::Parse,
                 CompilePhase::Sema,
+                CompilePhase::Desugar,
                 CompilePhase::CodegenPlan,
                 CompilePhase::ClassfileEmit,
             ]

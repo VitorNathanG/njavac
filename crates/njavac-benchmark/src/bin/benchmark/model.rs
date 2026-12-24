@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use super::phase::{PhaseName, PhaseValues};
 
-pub(super) const SCHEMA_VERSION: u32 = 4;
+pub(super) const SCHEMA_VERSION: u32 = 5;
 pub(super) const METHODOLOGY_VERSION: u32 = 4;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -664,6 +664,7 @@ impl PhaseProfile {
             lex: med(PhaseName::Lex)?,
             parse: med(PhaseName::Parse)?,
             semantic_analysis: med(PhaseName::SemanticAnalysis)?,
+            desugaring: med(PhaseName::Desugaring)?,
             codegen_planning: med(PhaseName::CodegenPlanning)?,
             classfile_serialization_and_plan_drop: med(
                 PhaseName::ClassfileSerializationAndPlanDrop,
@@ -840,6 +841,7 @@ mod tests {
             lex: value,
             parse: value,
             semantic_analysis: value,
+            desugaring: value,
             codegen_planning: value,
             classfile_serialization_and_plan_drop: value,
             analysis_and_syntax_drop: value,
@@ -852,6 +854,7 @@ mod tests {
             lex: AllocationMetric::default(),
             parse: AllocationMetric::default(),
             semantic_analysis: AllocationMetric::default(),
+            desugaring: AllocationMetric::default(),
             codegen_planning: AllocationMetric::default(),
             classfile_serialization_and_plan_drop: AllocationMetric::default(),
             analysis_and_syntax_drop: AllocationMetric::default(),
@@ -909,7 +912,7 @@ mod tests {
                     samples: vec![PhaseSample {
                         wall_ns: 10,
                         phases_ns: sample_phases(1),
-                        unattributed_wall_ns: 3,
+                        unattributed_wall_ns: 2,
                     }],
                 },
                 allocations: AllocationProfile {
@@ -939,7 +942,7 @@ mod tests {
         let identical = summary(vec![7.0, 7.0, 7.0]).unwrap();
         assert_eq!(identical.population_standard_deviation, 0.0);
         assert_eq!(identical.median_absolute_deviation, 0.0);
-        assert_eq!(SCHEMA_VERSION, 4);
+        assert_eq!(SCHEMA_VERSION, 5);
         assert_eq!(METHODOLOGY_VERSION, 4);
         let _: Summary = odd;
     }

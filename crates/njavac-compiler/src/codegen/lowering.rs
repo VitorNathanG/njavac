@@ -8,19 +8,15 @@ mod variable;
 #[cfg(test)]
 pub(super) use concat::concat_operand_spec;
 
-use crate::ast::{
-    ArrayInitArena, Class, ClassMember, ClassType, ConstructorDecl, ExprArena, ExprId,
-    FieldDeclarator, MethodBody, MethodDecl, Program, Stmt, StmtKind, Type, VarInit,
-};
+use crate::ast::{ArrayInitArena, ClassType, ExprArena, ExprId, Program, Type, VarInit};
 use crate::classfile::{
     BootstrapMethod, ClassfileError, CodeAttribute, ConstantPool, Method as CfMethod, TableKind,
 };
+use crate::desugar::{Body, BodyKind, End, Initializer, LoweredClass, LoweredMethod, Step};
 use crate::diagnostic::CompileResult;
 use crate::fxhash::FxHashMap;
-use crate::library::ACC_STATIC;
 use crate::sema::{
-    Analysis, Bridge, CallReceiver, ClassAnalysis, ConstructorCall, ConstructorInfo, FieldInfo,
-    MethodHeader, MethodInfo, ResolvedCall, ResolvedInvocation,
+    Analysis, Bridge, CallReceiver, FieldInfo, MethodInfo, ResolvedCall, ResolvedInvocation,
 };
 use crate::span::Span;
 
@@ -70,106 +66,22 @@ impl ClassLowering {
     }
 }
 
-/// The class that is lowered, with its analysis.
+/// The class whose methods are emitted, with the program that contains it.
 #[derive(Clone, Copy)]
 pub(super) struct ClassSource<'a> {
     pub(super) program: &'a Program,
-    pub(super) class: &'a Class,
     pub(super) analysis: &'a Analysis<'a>,
-    pub(super) info: &'a ClassAnalysis,
+    pub(super) lowered: &'a LoweredClass<'a>,
 }
 
-/// A `this(...)` or `super(...)` statement.
-struct ExplicitCall<'a> {
-    line: u32,
-    /// The line of the opening parenthesis.
-    paren_line: u32,
-    args: &'a [ExprId],
-    span: Span,
-}
-
-/// Emit one constructor: the constructor call, the instance initializers unless
-/// it calls a constructor of the same class, then the declared body. Without a
-/// declaration, emit the implicit constructor.
-pub(super) fn gen_constructor(
-    lowering: &mut ClassLowering,
-    source: ClassSource<'_>,
-    decl: Option<&ConstructorDecl>,
-    info: &ConstructorInfo,
-) -> CompileResult<CfMethod> {
-    let class = source.class;
-    let span = decl.map_or(class.name_span, |decl| decl.name_span);
-    let body = decl.map_or(&[][..], |decl| &decl.body);
-    let (explicit_call, stmts) = match body.split_first() {
-        Some((
-            Stmt {
-                kind:
-                    StmtKind::ConstructorCall {
-                        args, paren_line, ..
-                    },
-                line,
-                span,
-            },
-            rest,
-        )) => {
-            let call = ExplicitCall {
-                line: *line,
-                paren_line: *paren_line,
-                args,
-                span: *span,
-            };
-            (Some(call), rest)
-        }
-        _ => (None, body),
-    };
-    let this = StackValue::UninitializedThis;
-    let parameters = &info.header.params;
-    let mut g = Gen::new(
-        lowering,
-        source,
-        &info.body,
-        Some(this),
-        parameters,
-        Type::Void,
-    );
-
-    let first_line = match (&explicit_call, decl) {
-        (Some(call), _) => call.line,
-        (None, Some(decl)) => decl.open_line,
-        (None, None) => class.line,
-    };
-    g.mark_line(first_line);
-    let paren_line = explicit_call.as_ref().map(|call| call.paren_line);
-    let (args, call_span) = explicit_call.map_or((&[][..], span), |call| (call.args, call.span));
-    let (ConstructorCall::This(call) | ConstructorCall::Super(call)) = &info.call;
-    g.gen_constructor_call(call, args, paren_line)
-        .map_err(|err| err.into_diagnostic(call_span))?;
-    if matches!(info.call, ConstructorCall::Super(_)) {
-        g.gen_instance_init()?;
+impl ClassSource<'_> {
+    fn this_class(self) -> ClassType {
+        ClassType::Source(self.lowered.info.id)
     }
-    g.gen_stmts(stmts)?;
-    if g.emitter.is_reachable() {
-        if let Some(decl) = decl {
-            g.mark_line(decl.close_line);
-        }
-        g.emit_op(RETURN).map_err(|err| err.into_diagnostic(span))?;
-    }
-    let code = g.finish(span)?;
-    Ok(CfMethod::with_code(
-        info.header.flags(),
-        info.header.name.clone(),
-        info.header.descriptor.clone(),
-        code,
-    ))
 }
 
 fn stack_value(ty: Type) -> StackValue {
     StackValue::from_type(ty).expect("void used as an operand-stack value")
-}
-
-/// The current object of an instance method.
-fn this_value(source: ClassSource<'_>) -> StackValue {
-    StackValue::Class(ClassType::Source(source.info.id))
 }
 
 fn parameter_values(invocation: &ResolvedInvocation) -> Vec<StackValue> {
@@ -185,177 +97,87 @@ fn stack_value_or_void(ty: Type) -> Option<StackValue> {
     StackValue::from_type(ty)
 }
 
-/// Emit one method.
+/// Emit one method. None if it has no code and is only needed for its code.
 pub(super) fn gen_method(
     lowering: &mut ClassLowering,
     source: ClassSource<'_>,
-    method: &MethodDecl,
-    header: &MethodHeader,
-    info: &MethodInfo,
-) -> CompileResult<CfMethod> {
-    let (stmts, close_line) = match &method.body {
-        MethodBody::Block {
-            stmts, close_line, ..
-        } => (stmts, close_line),
-        MethodBody::Abstract => {
-            return Ok(CfMethod::new(
-                header.flags(),
-                header.name.clone(),
-                header.descriptor.clone(),
-            ));
-        }
-        MethodBody::Native => unreachable!("native method reached codegen"),
-    };
-    let this = (!header.is_static).then(|| this_value(source));
-    let mut g = Gen::new(
-        lowering,
-        source,
-        info,
-        this,
-        &header.params,
-        header.return_type,
-    );
-
-    g.gen_stmts(stmts)?;
-    if header.return_type.is_void() {
-        // Emit the trailing `return` mapped to the closing brace only when method
-        // fallthrough is bytecode-reachable; diverging bodies omit unreachable tails.
-        if g.emitter.is_reachable() {
-            g.mark_line(*close_line);
-            g.emit_op(RETURN)
-                .map_err(|err| err.into_diagnostic(method.name.span))?;
-        }
-    } else {
-        assert!(
-            !g.emitter.is_reachable(),
-            "non-void method `{}` reached end of bytecode without returning",
-            header.name
-        );
-    }
-
-    let code = g.finish(method.name.span)?;
-    Ok(CfMethod::with_code(
-        header.flags(),
-        header.name.clone(),
-        header.descriptor.clone(),
-        code,
-    ))
-}
-
-/// Emit a method that calls the target of `bridge` with its own arguments. Its only line is
-/// that of the class.
-pub(super) fn gen_bridge(
-    lowering: &mut ClassLowering,
-    source: ClassSource<'_>,
-    bridge: &Bridge,
-) -> CompileResult<CfMethod> {
-    const ACC_BRIDGE: u16 = 0x0040;
-    const ACC_SYNTHETIC: u16 = 0x1000;
-    let Bridge { method, target, .. } = bridge;
-    let body = MethodInfo::default();
-    let this = Some(this_value(source));
-    let parameters = method.parameter_types();
-    let mut g = Gen::new(
-        lowering,
-        source,
-        &body,
-        this,
-        parameters,
-        method.return_type(),
-    );
-    g.mark_line(source.class.line);
-    let emit = |g: &mut Gen<'_, '_>| {
-        g.emit_this()?;
-        let expected_types = target.parameter_types();
-        for (index, (&ty, &expected)) in parameters.iter().zip(expected_types).enumerate() {
-            g.emit_load(g.slots[index].expect("a parameter has a slot"), ty)?;
-            if ty != expected {
-                g.emit_check_cast(expected)?;
-            }
-        }
-        let opcode = match bridge.receiver {
-            CallReceiver::Super => INVOKESPECIAL,
-            _ if target.has_interface_owner() => INVOKEINTERFACE,
-            _ => INVOKEVIRTUAL,
-        };
-        g.emit_method_call(opcode, target)?;
-        if bridge.casts_result {
-            g.emit_check_cast(method.return_type())?;
-        }
-        if method.return_type().is_void() {
-            g.emit_op(RETURN)
-        } else {
-            g.emit_return_value(method.return_type())
-        }
-    };
-    let span = source.class.name_span;
-    emit(&mut g).map_err(|err| err.into_diagnostic(span))?;
-    let code = g.finish(span)?;
-    Ok(CfMethod::with_code(
-        bridge.access | ACC_BRIDGE | ACC_SYNTHETIC,
-        method.member().to_owned(),
-        method.descriptor().to_owned(),
-        code,
-    ))
-}
-
-/// Synthesize `<clinit>()V` in exact textual member order, omitting `<clinit>`
-/// completely if no runtime initializer or `static {}` block emits instructions.
-pub(super) fn gen_clinit(
-    lowering: &mut ClassLowering,
-    source: ClassSource<'_>,
-    info: &MethodInfo,
+    method: &LoweredMethod<'_>,
 ) -> CompileResult<Option<CfMethod>> {
-    let mut g = Gen::new(lowering, source, info, None, &[], Type::Void);
+    let LoweredMethod {
+        access,
+        name,
+        descriptor,
+        ref body,
+    } = *method;
+    let Some(body) = body else {
+        return Ok(Some(CfMethod::new(access, name, descriptor)));
+    };
+    let this = match body.kind {
+        BodyKind::Static => None,
+        BodyKind::Instance => Some(StackValue::Class(source.this_class())),
+        BodyKind::Constructor => Some(StackValue::UninitializedThis),
+    };
+    let no_locals = MethodInfo::default();
+    let info = body.info.unwrap_or(&no_locals);
+    let mut g = Gen::new(lowering, source, info, this, body);
+    let into_diagnostic = |err: CodegenError| err.into_diagnostic(body.span);
 
-    let class = source.class;
-    let mut fields = source.analysis.class_fields(source.info).iter();
-    let mut last_contributing_line: Option<u32> = None;
-
-    for member in &class.members {
-        match member {
-            ClassMember::Field(field_decl) => {
-                for (decl, field_info) in field_decl.declarators.iter().zip(&mut fields) {
-                    if field_info.is_static
-                        && let Some(init) = decl.init
-                        && field_info.constant_value().is_none()
-                        && g.emitter.is_reachable()
-                    {
-                        let before = g.emitter.instruction_count();
-                        g.gen_field_init(field_info, decl, decl.line, init)?;
-                        if g.emitter.instruction_count() > before {
-                            last_contributing_line = Some(decl.line);
-                        }
-                    }
-                }
+    let mut initializer_line = None;
+    for step in &body.steps {
+        if !g.emitter.is_reachable() {
+            break;
+        }
+        match step {
+            Step::ConstructorCall {
+                call,
+                args,
+                line,
+                paren_line,
+                span,
+            } => {
+                g.mark_line(*line);
+                g.gen_constructor_call(call, args, *paren_line)
+                    .map_err(|err| err.into_diagnostic(*span))?;
             }
-            ClassMember::StaticInit(block) => {
+            Step::InstanceInitializers => g.gen_instance_initializers()?,
+            Step::StaticInitializer(initializer) => {
                 let before = g.emitter.instruction_count();
-                g.gen_block(&block.body)?;
+                g.gen_initializer(initializer)?;
                 if g.emitter.instruction_count() > before {
-                    last_contributing_line = Some(block.close_line);
+                    initializer_line = Some(match initializer {
+                        Initializer::Field { line, .. } => *line,
+                        Initializer::Block(block) => block.close_line,
+                    });
                 }
             }
-            ClassMember::InstanceInit(_) | ClassMember::Constructor(_) | ClassMember::Method(_) => {
+            Step::Statements(stmts) => g.gen_stmts(stmts)?,
+            Step::Forward { bridge, line } => {
+                g.mark_line(*line);
+                g.gen_forward(bridge).map_err(into_diagnostic)?;
             }
         }
     }
-    assert!(fields.next().is_none());
 
-    if g.emitter.instruction_count() == 0 {
-        return Ok(None);
-    }
-
+    let return_line = match body.end {
+        End::Return(line) => line,
+        End::ReturnAfterInitializers if g.emitter.instruction_count() == 0 => return Ok(None),
+        End::ReturnAfterInitializers => initializer_line,
+        End::Unreachable => {
+            assert!(
+                !g.emitter.is_reachable(),
+                "method `{name}` reached the end of its code without returning"
+            );
+            None
+        }
+    };
     if g.emitter.is_reachable() {
-        g.mark_line(last_contributing_line.expect("non-empty clinit has no contributing line"));
-        g.emit_op(RETURN)
-            .map_err(|err| err.into_diagnostic(class.name_span))?;
+        if let Some(line) = return_line {
+            g.mark_line(line);
+        }
+        g.emit_op(RETURN).map_err(into_diagnostic)?;
     }
-
-    let code = g.finish(class.name_span)?;
-    Ok(Some(CfMethod::with_code(
-        ACC_STATIC, "<clinit>", "()V", code,
-    )))
+    let code = g.finish(body.span)?;
+    Ok(Some(CfMethod::with_code(access, name, descriptor, code)))
 }
 
 enum ControlLabels<'m> {
@@ -378,8 +200,9 @@ enum ControlLabels<'m> {
 struct Gen<'a, 'm> {
     lowering: &'a mut ClassLowering,
     return_type: Type,
-    class: &'m Class,
-    class_info: &'m ClassAnalysis,
+    instance_initializers: &'m [Initializer<'m>],
+    /// The analysis of the instance initializers.
+    instance_init: &'m MethodInfo,
     analysis: &'m Analysis<'m>,
     info: &'a MethodInfo,
     exprs: &'m ExprArena,
@@ -396,19 +219,21 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
         source: ClassSource<'m>,
         info: &'a MethodInfo,
         this: Option<StackValue>,
-        parameters: &[Type],
-        return_type: Type,
+        body: &Body<'_>,
     ) -> Self {
-        let this_class = ClassType::Source(source.info.id);
-        let (emitter, parameter_slots) =
-            Emitter::new(source.analysis.classes(), this_class, this, parameters);
+        let (emitter, parameter_slots) = Emitter::new(
+            source.analysis.classes(),
+            source.this_class(),
+            this,
+            body.parameters,
+        );
         let mut slots: Vec<Option<u16>> = parameter_slots.into_iter().map(Some).collect();
         slots.resize(slots.len().max(info.locals.len()), None);
         Self {
             lowering,
-            return_type,
-            class: source.class,
-            class_info: source.info,
+            return_type: body.return_type,
+            instance_initializers: &source.lowered.instance_initializers,
+            instance_init: &source.lowered.info.instance_init,
             analysis: source.analysis,
             info,
             exprs: &source.program.exprs,
@@ -450,58 +275,48 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
         self.emit_constructor_call(call.invocation())
     }
 
-    /// Emit the initialization of one field, starting at `line`.
-    fn gen_field_init(
-        &mut self,
-        field: &FieldInfo,
-        decl: &FieldDeclarator,
-        line: u32,
-        init: VarInit,
-    ) -> CompileResult<()> {
-        self.emitter.assert_stack_empty();
-        self.mark_line(line);
-        let store = |g: &mut Self| {
-            if !field.is_static {
-                g.emit_this()?;
+    /// Call the target of `bridge` with the parameters, and return its result.
+    fn gen_forward(&mut self, bridge: &Bridge) -> Result<(), CodegenError> {
+        let Bridge { method, target, .. } = bridge;
+        self.emit_this()?;
+        let parameters = method.parameter_types().iter();
+        for (index, (&ty, &expected)) in parameters.zip(target.parameter_types()).enumerate() {
+            let slot = self.slots[index].expect("a parameter has a slot");
+            self.emit_load(slot, ty)?;
+            if ty != expected {
+                self.emit_check_cast(expected)?;
             }
-            g.gen_var_init(init, field.init_conversion(), field.ty)?;
-            g.emit_put_field(SelectedField::Source {
-                id: field.id,
-                owner: ClassType::Source(field.owner),
-            })
+        }
+        let opcode = match bridge.receiver {
+            CallReceiver::Super => INVOKESPECIAL,
+            _ if target.has_interface_owner() => INVOKEINTERFACE,
+            _ => INVOKEVIRTUAL,
         };
-        store(self).map_err(|err| err.into_diagnostic(decl.span))
+        self.emit_method_call(opcode, target)?;
+        if bridge.casts_result {
+            self.emit_check_cast(method.return_type())?;
+        }
+        if method.return_type().is_void() {
+            self.emit_op(RETURN)
+        } else {
+            self.emit_return_value(method.return_type())
+        }
     }
 }
 
 impl<'a, 'm: 'a> Gen<'a, 'm> {
-    /// Emit the instance field initializers and initializer blocks in textual
-    /// order. Their locals follow the parameters of the constructor.
-    fn gen_instance_init(&mut self) -> CompileResult<()> {
-        let info = &self.class_info.instance_init;
+    /// Emit the instance initializers of the class. Their locals follow the parameters of
+    /// the constructor.
+    fn gen_instance_initializers(&mut self) -> CompileResult<()> {
+        let info = self.instance_init;
         let constructor_info = std::mem::replace(&mut self.info, info);
         let slots = vec![None; info.locals.len()];
         let constructor_slots = std::mem::replace(&mut self.slots, slots);
-        let mut fields = self.analysis.class_fields(self.class_info).iter();
-        for member in &self.class.members {
-            match member {
-                ClassMember::Field(field_decl) => {
-                    for (decl, field) in field_decl.declarators.iter().zip(&mut fields) {
-                        if !field.is_static
-                            && let Some(init) = decl.init
-                            && self.emitter.is_reachable()
-                        {
-                            self.gen_field_init(field, decl, field_decl.line, init)?;
-                        }
-                    }
-                }
-                ClassMember::InstanceInit(block) => {
-                    self.gen_block(&block.body)?;
-                }
-                ClassMember::StaticInit(_)
-                | ClassMember::Constructor(_)
-                | ClassMember::Method(_) => {}
+        for initializer in self.instance_initializers {
+            if !self.emitter.is_reachable() {
+                break;
             }
+            self.gen_initializer(initializer)?;
         }
         self.info = constructor_info;
         self.slots = constructor_slots;
@@ -510,6 +325,34 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
 }
 
 impl<'m> Gen<'_, 'm> {
+    fn gen_initializer(&mut self, initializer: &Initializer<'m>) -> CompileResult<()> {
+        match *initializer {
+            Initializer::Field {
+                field,
+                value,
+                line,
+                span,
+            } => {
+                self.mark_line(line);
+                self.gen_field_init(field, value)
+                    .map_err(|err| err.into_diagnostic(span))
+            }
+            Initializer::Block(block) => self.gen_block(&block.body),
+        }
+    }
+
+    fn gen_field_init(&mut self, field: &FieldInfo, value: VarInit) -> Result<(), CodegenError> {
+        self.emitter.assert_stack_empty();
+        if !field.is_static {
+            self.emit_this()?;
+        }
+        self.gen_var_init(value, field.init_conversion(), field.ty)?;
+        self.emit_put_field(SelectedField::Source {
+            id: field.id,
+            owner: ClassType::Source(field.owner),
+        })
+    }
+
     /// Replace the pending `LineNumberTable` line for the next emitted
     /// instruction; lines above 65,535 clear the pending line.
     fn mark_line(&mut self, line: u32) {

@@ -922,6 +922,13 @@ pub(crate) enum ConstructorCall {
     This(ResolvedCall),
 }
 
+impl ConstructorCall {
+    pub(crate) fn resolved(&self) -> &ResolvedCall {
+        let (Self::Super(call) | Self::This(call)) = self;
+        call
+    }
+}
+
 /// Analysis of a program: the validated basename of each source unit, the class
 /// table, the facts of all expressions, the fields of all classes, and one analysis per
 /// class.

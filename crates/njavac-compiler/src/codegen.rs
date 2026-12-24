@@ -1,7 +1,7 @@
-//! Code generation: typed AST -> the bytes of each class, via the `classfile` backend.
+//! Code generation: lowered classes -> the bytes of each class, via the `classfile` backend.
 //!
 //! This stage consumes attributed semantic facts (types, conversions, constants,
-//! and boolean outcome flows) and lowers each method directly to symbolic JVM
+//! and boolean outcome flows) and emits the steps of each lowered method directly to symbolic JVM
 //! instructions and line metadata. It allocates the local slots, and derives the
 //! types of locals and operand stacks, reachability, and stack-map frames from the
 //! instructions that it emits.
@@ -20,10 +20,11 @@ mod stack;
 
 use std::fmt;
 
-use crate::ast::{ClassMember, Program};
+use crate::ast::Program;
 use crate::classfile::{
     Attribute, ClassFile, ClassfileError, ConstantPool, ConstantValueEntry, Field, InnerClass,
 };
+use crate::desugar::LoweredClass;
 use crate::diagnostic::{CompileResult, Diagnostic, UnitDiagnostic};
 use crate::sema::{Analysis, CompileConstant, PrimitiveConstant};
 use crate::span::Span;
@@ -105,15 +106,18 @@ impl ClassPlan {
     }
 }
 
-/// Build the typed bytecode and class-file model of each class, in the order of
-/// the program, without serializing them.
-pub fn plan(program: &Program, analysis: &Analysis) -> Result<Vec<ClassPlan>, UnitDiagnostic> {
+/// Build the typed bytecode and class-file model of `classes`, those of the program in
+/// its order, without serializing them.
+pub fn plan(
+    program: &Program,
+    analysis: &Analysis<'_>,
+    classes: Vec<LoweredClass<'_>>,
+) -> Result<Vec<ClassPlan>, UnitDiagnostic> {
     assert_eq!(
         program.exprs.identity(),
         analysis.arena_identity(),
         "analysis belongs to a different expression arena"
     );
-    let class_analyses = analysis.class_analyses();
     let nested_classes = analysis.classes().library().nested_classes();
     let nested_classes: Vec<_> = nested_classes
         .into_iter()
@@ -124,22 +128,16 @@ pub fn plan(program: &Program, analysis: &Analysis) -> Result<Vec<ClassPlan>, Un
             flags: it.flags,
         })
         .collect();
-    assert_eq!(program.classes.len(), class_analyses.len());
-    program
-        .classes
+    classes
         .iter()
-        .zip(class_analyses)
-        .map(|(class, info)| {
-            plan_class(
-                ClassSource {
-                    program,
-                    class,
-                    analysis,
-                    info,
-                },
-                nested_classes.clone(),
-            )
-            .map_err(|diagnostic| diagnostic.in_unit(class.unit))
+        .map(|lowered| {
+            let source = ClassSource {
+                program,
+                analysis,
+                lowered,
+            };
+            plan_class(source, nested_classes.clone())
+                .map_err(|diagnostic| diagnostic.in_unit(lowered.class.unit))
         })
         .collect()
 }
@@ -149,11 +147,9 @@ fn plan_class(
     nested_classes: Vec<InnerClass>,
 ) -> CompileResult<ClassPlan> {
     let ClassSource {
-        class,
-        analysis,
-        info,
-        ..
+        analysis, lowered, ..
     } = source;
+    let LoweredClass { class, info, .. } = *lowered;
     let mut lowering = lowering::ClassLowering::new();
 
     let class_fields = analysis.class_fields(info);
@@ -193,64 +189,9 @@ fn plan_class(
         fields.push(cf_field);
     }
 
-    let mut methods = Vec::with_capacity(info.constructors.len() + info.methods.len() + 1);
-    let mut constructors = info.constructors.iter();
-    let is_constructor = |member| matches!(member, &ClassMember::Constructor(_));
-    let has_implicit_constructor =
-        !class.is_interface() && !class.members.iter().any(is_constructor);
-    if has_implicit_constructor {
-        let constructor = constructors.next().expect("implicit constructor analysis");
-        methods.push(lowering::gen_constructor(
-            &mut lowering,
-            source,
-            None,
-            constructor,
-        )?);
-    }
-    let mut method_idx = 0usize;
-    for member in &class.members {
-        match member {
-            ClassMember::Constructor(decl) => {
-                let constructor = constructors.next().expect("declared constructor analysis");
-                methods.push(lowering::gen_constructor(
-                    &mut lowering,
-                    source,
-                    Some(decl),
-                    constructor,
-                )?);
-            }
-            ClassMember::Method(m) => {
-                let header = &info.method_headers[method_idx];
-                let body = &info.methods[method_idx];
-                method_idx += 1;
-                methods.push(lowering::gen_method(
-                    &mut lowering,
-                    source,
-                    m,
-                    header,
-                    body,
-                )?);
-            }
-            ClassMember::Field(_) | ClassMember::StaticInit(_) | ClassMember::InstanceInit(_) => {}
-        }
-    }
-    assert!(
-        constructors.next().is_none(),
-        "analysis constructor count does not match the class"
-    );
-    assert_eq!(
-        method_idx,
-        info.methods.len(),
-        "analysis method count does not match the class"
-    );
-
-    for bridge in &info.bridges {
-        methods.push(lowering::gen_bridge(&mut lowering, source, bridge)?);
-    }
-    if let Some(clinit_info) = &info.clinit
-        && let Some(clinit) = lowering::gen_clinit(&mut lowering, source, clinit_info)?
-    {
-        methods.push(clinit);
+    let mut methods = Vec::with_capacity(lowered.methods.len());
+    for method in &lowered.methods {
+        methods.extend(lowering::gen_method(&mut lowering, source, method)?);
     }
 
     let (cp, bootstrap_methods) = lowering.into_parts();
@@ -598,7 +539,8 @@ mod tests {
     }
 
     fn single_plan(program: &crate::ast::Program, analysis: &crate::sema::Analysis) -> ClassPlan {
-        let mut plans = plan(program, analysis).unwrap();
+        let classes = crate::desugar::desugar(program, analysis);
+        let mut plans = plan(program, analysis, classes).unwrap();
         assert_eq!(plans.len(), 1);
         plans.pop().unwrap()
     }

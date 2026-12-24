@@ -8,6 +8,7 @@ pub(super) enum PhaseName {
     Lex,
     Parse,
     SemanticAnalysis,
+    Desugaring,
     CodegenPlanning,
     ClassfileSerializationAndPlanDrop,
     AnalysisAndSyntaxDrop,
@@ -15,20 +16,22 @@ pub(super) enum PhaseName {
 }
 
 impl PhaseName {
-    pub(super) const ALL: [Self; 7] = [
+    pub(super) const ALL: [Self; 8] = [
         Self::Lex,
         Self::Parse,
         Self::SemanticAnalysis,
+        Self::Desugaring,
         Self::CodegenPlanning,
         Self::ClassfileSerializationAndPlanDrop,
         Self::AnalysisAndSyntaxDrop,
         Self::ResultBytesDrop,
     ];
 
-    pub(super) const COMPILER: [Self; 6] = [
+    pub(super) const COMPILER: [Self; 7] = [
         Self::Lex,
         Self::Parse,
         Self::SemanticAnalysis,
+        Self::Desugaring,
         Self::CodegenPlanning,
         Self::ClassfileSerializationAndPlanDrop,
         Self::AnalysisAndSyntaxDrop,
@@ -39,6 +42,7 @@ impl PhaseName {
             Self::Lex => "lex",
             Self::Parse => "parse",
             Self::SemanticAnalysis => "semantic_analysis",
+            Self::Desugaring => "desugaring",
             Self::CodegenPlanning => "codegen_planning",
             Self::ClassfileSerializationAndPlanDrop => "classfile_serialization_and_plan_drop",
             Self::AnalysisAndSyntaxDrop => "analysis_and_syntax_drop",
@@ -57,6 +61,7 @@ impl From<CompilePhase> for PhaseName {
             CompilePhase::Lex => Self::Lex,
             CompilePhase::Parse => Self::Parse,
             CompilePhase::Sema => Self::SemanticAnalysis,
+            CompilePhase::Desugar => Self::Desugaring,
             CompilePhase::CodegenPlan => Self::CodegenPlanning,
             CompilePhase::ClassfileEmit => Self::ClassfileSerializationAndPlanDrop,
             CompilePhase::Cleanup => Self::AnalysisAndSyntaxDrop,
@@ -70,6 +75,7 @@ pub(super) struct PhaseValues<T> {
     pub lex: T,
     pub parse: T,
     pub semantic_analysis: T,
+    pub desugaring: T,
     pub codegen_planning: T,
     pub classfile_serialization_and_plan_drop: T,
     pub analysis_and_syntax_drop: T,
@@ -82,6 +88,7 @@ impl<T> PhaseValues<T> {
             PhaseName::Lex => &self.lex,
             PhaseName::Parse => &self.parse,
             PhaseName::SemanticAnalysis => &self.semantic_analysis,
+            PhaseName::Desugaring => &self.desugaring,
             PhaseName::CodegenPlanning => &self.codegen_planning,
             PhaseName::ClassfileSerializationAndPlanDrop => {
                 &self.classfile_serialization_and_plan_drop
@@ -96,6 +103,7 @@ impl<T> PhaseValues<T> {
             PhaseName::Lex => &mut self.lex,
             PhaseName::Parse => &mut self.parse,
             PhaseName::SemanticAnalysis => &mut self.semantic_analysis,
+            PhaseName::Desugaring => &mut self.desugaring,
             PhaseName::CodegenPlanning => &mut self.codegen_planning,
             PhaseName::ClassfileSerializationAndPlanDrop => {
                 &mut self.classfile_serialization_and_plan_drop
@@ -113,6 +121,7 @@ impl<T> PhaseValues<T> {
             lex: map(self.lex)?,
             parse: map(self.parse)?,
             semantic_analysis: map(self.semantic_analysis)?,
+            desugaring: map(self.desugaring)?,
             codegen_planning: map(self.codegen_planning)?,
             classfile_serialization_and_plan_drop: map(self.classfile_serialization_and_plan_drop)?,
             analysis_and_syntax_drop: map(self.analysis_and_syntax_drop)?,
@@ -288,6 +297,7 @@ mod tests {
             CompilePhase::Lex,
             CompilePhase::Parse,
             CompilePhase::Sema,
+            CompilePhase::Desugar,
             CompilePhase::CodegenPlan,
             CompilePhase::ClassfileEmit,
             CompilePhase::Cleanup,

@@ -478,3 +478,18 @@ fn a_class_file_limit_names_its_class_and_yields_no_class() {
     let err = compile(&format!("{source} class D {{ int x = true; }}"), FILE).unwrap_err();
     assert_eq!(err.code, SemanticError);
 }
+
+#[test]
+fn a_limit_in_a_field_initializer_is_reported_at_the_declarator() {
+    let (a, b) = ("a".repeat(40_000), "b".repeat(40_000));
+    for modifier in ["", "static "] {
+        let declarator = "s = A + B";
+        let source = format!(
+            "class C {{ static final String A = \"{a}\", B = \"{b}\"; \
+             {modifier}Object r, {declarator}, t; }}"
+        );
+        let err = compile(&source, "C.java").expect_err("the text has 80,000 bytes");
+        assert_eq!(err.code, DiagnosticCode::CodegenError);
+        assert_eq!(&source[err.span.start..err.span.end], declarator);
+    }
+}
