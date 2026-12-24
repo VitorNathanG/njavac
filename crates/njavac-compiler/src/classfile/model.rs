@@ -211,13 +211,24 @@ fn validate_constant_value(descriptor: &str, value: &ConstantValueEntry) {
     }
 }
 
-/// The body of a `Code` attribute. Exception handlers are not supported yet, so
-/// `exception_table` records the only current state without modeling future rows.
+/// A handler for the exceptions of the class `catch_type`, an internal name, and its
+/// subclasses that the instructions of a range throw.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ExceptionHandler {
+    pub start_pc: u16,
+    /// The offset after the range, which is not empty.
+    pub end_pc: u16,
+    pub handler_pc: u16,
+    pub catch_type: String,
+}
+
+/// The body of a `Code` attribute.
 pub struct CodeAttribute {
     pub max_stack: u16,
     pub max_locals: u16,
     pub code: Vec<u8>,
-    pub exception_table: (),
+    /// The first handler that covers an instruction and catches the exception is taken.
+    pub exception_table: Vec<ExceptionHandler>,
     pub attributes: Vec<Attribute>,
 }
 
@@ -248,7 +259,7 @@ impl CodeAttribute {
             max_stack,
             max_locals,
             code,
-            exception_table: (),
+            exception_table: Vec::new(),
             attributes,
         }
     }

@@ -4,8 +4,8 @@
 //! constructors, methods, fields, and initializer blocks in textual declaration order. Bodies hold blocks, empty
 //! statements, multi-declarator local declarations (optionally `final`),
 //! `if`/`else`, `while`, `do-while`, basic `for`, labeled statements,
-//! `break`/`continue`, `return`, classic `switch`, constructor calls, and statement
-//! expressions (calls, object creation, assignments, compound assignments, and
+//! `break`/`continue`, `return`, `throw`, `try` with `catch`, classic `switch`, constructor calls, and
+//! statement expressions (calls, object creation, assignments, compound assignments, and
 //! `++`/`--`). Expressions are typed across the eight primitives, `Object`,
 //! `String`, the source classes, the classes of the library, their arrays, and
 //! `null`, with arithmetic, bitwise, shift, comparison, logical, conditional (`?:`),
@@ -1446,8 +1446,8 @@ pub struct LocalDeclarator {
     pub init: Option<VarInit>,
 }
 
-/// Parser-assigned identity of one [`LocalDeclarator`] of the program.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// Parser-assigned identity of one [`LocalDeclarator`] or [`CatchClause`] of the program.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct LocalDeclId(pub u32);
 
 /// `[final] <ty> name []* [= init], ...;` shared by block local declarations and
@@ -1506,6 +1506,20 @@ pub struct SwitchGroup {
     pub stmts: Vec<Stmt>,
 }
 
+/// `catch ([final] <class> {| <class>} name) { stmt* }`
+#[derive(Debug)]
+pub struct CatchClause {
+    /// Identifies the exception parameter.
+    pub id: LocalDeclId,
+    /// The line of `catch`.
+    pub line: u32,
+    pub is_final: bool,
+    pub classes: Vec<QualifiedName>,
+    pub name: Name,
+    pub block: Vec<Stmt>,
+    pub block_exprs: ExprRange,
+}
+
 #[derive(Debug)]
 pub enum StmtKind {
     /// `;`
@@ -1544,6 +1558,11 @@ pub enum StmtKind {
     Continue { label: Option<Name> },
     /// `throw expr;`
     Throw { expr: ExprId },
+    /// `try { stmt* } <catches>`
+    Try {
+        block: Vec<Stmt>,
+        catches: Vec<CatchClause>,
+    },
     /// `return [expr];`
     Return { expr: Option<ExprId> },
     /// `switch (selector) { group* }`
@@ -1588,6 +1607,10 @@ impl ExprId {
     }
 }
 
+/// The expressions of one part of a program.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ExprRange(std::ops::Range<usize>);
+
 /// Append-only storage for every expression payload of one program.
 /// Parser allocation order is child-before-parent, preserving the exact tree
 /// shape while allowing semantic facts to use `ExprId` as a dense table index.
@@ -1619,6 +1642,24 @@ impl ExprArena {
 
     pub(crate) fn len(&self) -> usize {
         self.nodes.len()
+    }
+
+    /// The expressions that were added from `start` on, which is an earlier `len`.
+    pub(crate) fn range_from(&self, start: usize) -> ExprRange {
+        ExprRange(start..self.len())
+    }
+
+    /// Whether an expression of `range` assigns the variable that the simple name `variable`
+    /// denotes.
+    pub(crate) fn assigns(&self, range: &ExprRange, variable: &str) -> bool {
+        self.nodes[range.0.clone()].iter().any(|expr| match expr {
+            ExprKind::Assign { target, .. }
+            | ExprKind::CompoundAssign { target, .. }
+            | ExprKind::Update { target, .. } => {
+                matches!(&self[self.unwrap_parens(*target)], ExprKind::Name(name) if name.text == variable)
+            }
+            _ => false,
+        })
     }
 
     /// Strip any surrounding `ExprKind::Paren` wrappers and return the inner node.

@@ -739,6 +739,9 @@ mod tests {
         descriptor: String,
         exceptions: Option<Vec<String>>,
         code: Vec<u8>,
+        /// The start, end, handler, and class of each row of the exception table.
+        handlers: Vec<(u16, u16, u16, String)>,
+        max_stack: u16,
         max_locals: u16,
         lines: Option<Vec<(u16, u16)>>,
         frames: Option<Vec<DecodedFrame>>,
@@ -818,6 +821,8 @@ mod tests {
             let attrs = usize::from(c.u16());
             let mut exceptions = None;
             let mut code = None;
+            let mut handlers = Vec::new();
+            let mut max_stack = 0u16;
             let mut max_locals = 0u16;
             let mut lines = None;
             let mut frames = None;
@@ -828,12 +833,15 @@ mod tests {
                 if attr_name == "Code" {
                     assert!(code.is_none(), "duplicate Code attribute on {name}");
                     let mut cc = classfile::Cursor::new(attr_bytes);
-                    let _max_stack = cc.u16();
+                    max_stack = cc.u16();
                     max_locals = cc.u16();
                     let code_len = usize::try_from(cc.u32()).expect("code len");
                     code = Some(cc.take(code_len).to_vec());
-                    let ex_len = usize::from(cc.u16());
-                    let _ = cc.take(ex_len * 8);
+                    for _ in 0..cc.u16() {
+                        let (start, end, handler) = (cc.u16(), cc.u16(), cc.u16());
+                        let class = pool.class_name(cc.u16()).to_string();
+                        handlers.push((start, end, handler, class));
+                    }
                     let sub_attrs = usize::from(cc.u16());
                     for _ in 0..sub_attrs {
                         let sub_name = pool.utf8(cc.u16());
@@ -876,6 +884,8 @@ mod tests {
                 descriptor,
                 exceptions,
                 code: code.unwrap_or_default(),
+                handlers,
+                max_stack,
                 max_locals,
                 lines,
                 frames,
@@ -1094,7 +1104,7 @@ mod tests {
         }
 
         // NJP1001 (UnsupportedSyntax): remaining unimplemented statements and `@`.
-        for body in ["try {}", "synchronized (x) {}", "assert true;", "@"] {
+        for body in ["synchronized (x) {}", "assert true;", "@"] {
             assert_code(&wrap_main(body), DiagnosticCode::UnsupportedSyntax);
         }
 

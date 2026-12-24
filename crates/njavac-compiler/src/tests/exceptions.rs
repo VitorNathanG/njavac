@@ -1,8 +1,11 @@
-use super::DecodedFullClass;
 use super::class_path::{Root, jdk};
 use super::inheritance::{accept, method, refuse};
+use super::{DecodedFrame, DecodedFullClass};
+use crate::classfile::VerificationType;
 use crate::codegen::decode_instructions_with_pc;
-use crate::diagnostic::DiagnosticCode::{ParseError, SemanticError, UnsupportedSyntax};
+use crate::diagnostic::DiagnosticCode::{
+    ParseError, SemanticError, UnsupportedSemantic, UnsupportedSyntax,
+};
 use crate::library::Library;
 use crate::test_library::{ClassSpec, PUBLIC};
 
@@ -454,5 +457,543 @@ fn code_ends_at_a_throw() {
     assert_eq!(
         code("switch (a) { case 1: throw u; case 2: return a; default: throw null; }"),
         "1a aa 2b bf 1a ac 01 bf / 3"
+    );
+}
+
+/// Methods that can throw `E`, `F`, `G`, and nothing checked.
+const CALLS: &str = "static void e() throws E {} static void f() throws F {} \
+     static void g() throws G {} static void n() {}";
+
+fn with_calls(members: &[&str]) -> Vec<String> {
+    let programs = members
+        .iter()
+        .map(|it| format!("class X {{ {it} {CALLS} }}"));
+    programs.collect()
+}
+
+fn accept_members(library: &Library, members: &[&str]) {
+    let programs = with_calls(members);
+    accept_all(
+        library,
+        &programs.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+}
+
+fn refuse_members(library: &Library, message: &str, members: &[&str]) {
+    let programs = with_calls(members);
+    let programs: Vec<_> = programs.iter().map(String::as_str).collect();
+    refuse_all(library, message, &programs);
+}
+
+#[test]
+fn a_try_statement_has_clauses_with_one_parameter_each() {
+    let library = jdk();
+    accept_members(
+        &library,
+        &[
+            "void m() { try { e(); } catch (final E x) { } }",
+            "void m() { try { e(); g(); } catch (E|G x) { } }",
+            "void m() { try { } catch (java.lang.RuntimeException x) { } catch (Throwable x) { } }",
+            "void m() { L: try { break L; } catch (Error x) { } }",
+        ],
+    );
+    let refused = |code, message: &str, bodies: &[&str]| {
+        let programs: Vec<_> = bodies
+            .iter()
+            .map(|body| format!("class X {{ void m() {{ {body} }} }}"))
+            .collect();
+        let programs: Vec<_> = programs.iter().map(String::as_str).collect();
+        refuse(&library, &[(code, message, &programs)]);
+    };
+    refused(
+        ParseError,
+        "`try` without `catch` or `finally`",
+        &["¦try { }", "¦try { } m();"],
+    );
+    refused(
+        ParseError,
+        "unexpected keyword in expression: `catch`",
+        &["¦catch (Error x) { }", "{ } ¦catch (Error x) { }"],
+    );
+    refused(
+        ParseError,
+        "expected a type, found Final",
+        &["try { } catch (final ¦final Error x) { }"],
+    );
+    refused(
+        ParseError,
+        "expected a type, found Static",
+        &["try { } catch (¦static Error x) { }"],
+    );
+    refused(
+        UnsupportedSyntax,
+        "unnamed exception parameter (_) is unsupported",
+        &["try { } catch (Error ¦_) { }"],
+    );
+    refused(
+        ParseError,
+        "expected a type, found Int",
+        &[
+            "try { } catch (¦int x) { }",
+            "try { } catch (Error|¦int x) { }",
+        ],
+    );
+    refused(
+        ParseError,
+        "expected identifier, found RParen",
+        &["try { } catch (Error¦) { }"],
+    );
+    refused(
+        ParseError,
+        "expected identifier, found LBracket",
+        &["try { } catch (Error¦[] x) { }"],
+    );
+    refused(
+        ParseError,
+        "expected RParen, found LBracket",
+        &["try { } catch (Error x¦[]) { }"],
+    );
+    refused(
+        ParseError,
+        "expected LBrace, found Semicolon",
+        &["try¦;", "try { } catch (Error x)¦;"],
+    );
+    refused(
+        UnsupportedSyntax,
+        "`finally` is unsupported",
+        &[
+            "try { } ¦finally { }",
+            "try { } catch (Error x) { } ¦finally { }",
+        ],
+    );
+    refused(
+        UnsupportedSyntax,
+        "`try` with resources is unsupported",
+        &["try ¦(x) { }"],
+    );
+}
+
+#[test]
+fn a_clause_catches_exceptions_that_no_earlier_one_catches() {
+    let library = jdk();
+    refuse_members(
+        &library,
+        "`String` is not a subclass of `Throwable`",
+        &["void m() { try { } catch (¦String x) { } }"],
+    );
+    refuse_members(
+        &library,
+        "the alternatives of a `catch` clause cannot be subclasses of each other",
+        &[
+            "void m() { try { e(); } catch (E|¦F x) { } }",
+            "void m() { try { e(); } catch (F|¦E x) { } }",
+            "void m() { try { } catch (Error|RuntimeException|¦Error x) { } }",
+        ],
+    );
+    refuse_members(
+        &library,
+        "`F` has already been caught",
+        &[
+            "void m() { try { e(); } catch (E x) { } catch (¦F x) { } }",
+            "void m() { try { e(); g(); } catch (G|E x) { } catch (Error|¦F x) { } }",
+            "void m() { try { f(); } catch (F x) { } catch (E x) { } catch (¦F x) { } }",
+        ],
+    );
+    refuse_members(
+        &library,
+        "`U` has already been caught",
+        &["void m() { try { } catch (RuntimeException x) { } catch (¦U x) { } }"],
+    );
+}
+
+#[test]
+fn a_clause_for_a_checked_exception_needs_a_block_that_throws_it() {
+    let library = jdk();
+    accept_members(
+        &library,
+        &[
+            "void m() { try { } catch (U x) { } catch (Error x) { } catch (Exception x) { } catch (Throwable x) { } }",
+            "void m() { try { f(); } catch (E x) { } }",
+            "void m() throws E { try { e(); } catch (F x) { } }",
+            // The first clause catches all that the block throws.
+            "void m() { try { f(); } catch (F x) { } catch (E x) { } }",
+            "void m() { try { if (false) e(); } catch (E x) { } }",
+            "void m() { try { throw new E(); } catch (E x) { } }",
+            "void m() { try { try { e(); } catch (F x) { } } catch (E x) { } }",
+            "void m() { try { try { e(); } catch (E x) { f(); } } catch (F x) { } }",
+        ],
+    );
+    refuse_members(
+        &library,
+        "the `try` block never throws `E`",
+        &[
+            "void m() { try { } catch (¦E x) { } }",
+            "void m() { try { n(); throw new U(); } catch (¦E x) { } }",
+            "void m() { try { g(); } catch (G|¦E x) { } }",
+            "void m() { try { throw null; } catch (¦E x) { } }",
+            "void m() { try { try { e(); } catch (E x) { } } catch (¦E x) { } }",
+            // The block of a clause is not part of the `try` block.
+            "void m() throws E { try { n(); } catch (U x) { e(); } catch (¦E x) { } }",
+        ],
+    );
+}
+
+#[test]
+fn an_exception_that_no_clause_catches_leaves_the_statement() {
+    let library = jdk();
+    let message = |method| format!("unreported checked exception thrown by method `{method}`");
+    refuse_members(
+        &library,
+        &message("e"),
+        &[
+            "void m() { try { ¦e(); } catch (F x) { } }",
+            "void m() { try { ¦e(); } catch (RuntimeException x) { } }",
+            "void m() { try { f(); } catch (F x) { ¦e(); } }",
+            "void m() { try { f(); } catch (F x) { ¦e(); } catch (E x) { } }",
+            "void m() { try { try { ¦e(); } catch (F x) { } } catch (F x) { } }",
+            "void m() { try { e(); } catch (E x) { } ¦e(); }",
+            "static { try { ¦e(); } catch (F x) { } }",
+        ],
+    );
+    accept_members(
+        &library,
+        &[
+            "int a; { try { e(); a = 1; } catch (E x) { } }",
+            "static { try { e(); } catch (E x) { } }",
+            "X() { try { e(); } catch (Throwable x) { } }",
+        ],
+    );
+}
+
+#[test]
+fn a_parameter_that_is_never_assigned_throws_what_the_block_throws() {
+    let library = jdk();
+    accept_members(
+        &library,
+        &[
+            "void m() throws E { try { e(); } catch (Exception x) { throw x; } }",
+            "void m() throws E { try { e(); } catch (Throwable x) { throw ((x)); } }",
+            "void m() { try { n(); } catch (final Throwable x) { throw x; } }",
+            "void m() throws E, G { try { e(); g(); } catch (Exception x) { throw x; } }",
+            "void m() throws G { try { e(); g(); } catch (E x) { } catch (Exception x) { throw x; } }",
+            "void m() throws F { try { e(); } catch (F x) { throw x; } catch (E x) { } }",
+            "void m() throws E, G { try { e(); g(); } catch (E|G x) { throw x; } }",
+            "void m() throws E { try { try { e(); } catch (Exception x) { throw x; } } catch (F x) { } }",
+            "void m() throws E { try { e(); } catch (Exception x) { try { n(); } catch (U y) { throw x; } } }",
+            // It assigns a field.
+            "Exception x; void m() throws E { try { e(); } catch (Exception x) { this.x = null; throw x; } }",
+        ],
+    );
+    refuse_members(
+        &library,
+        "unreported checked exception thrown by `throw`",
+        &[
+            "void m() { try { e(); } catch (Exception x) { ¦throw x; } }",
+            "void m() { try { e(); } catch (F x) { ¦throw x; } catch (E x) { } }",
+            "void m() throws E { try { e(); } catch (Exception x) { x = null; ¦throw x; } }",
+            "void m() throws E { try { e(); } catch (Exception x) { (x) = null; ¦throw x; } }",
+            "void m(boolean b) throws E { try { e(); } catch (Exception x) { if (b) ¦throw x; x = null; } }",
+            "void m() throws E { try { e(); } catch (Exception x) { if (false) x = null; ¦throw x; } }",
+            "void m() throws E { try { e(); } catch (Exception x) { Exception y = x; ¦throw y; } }",
+            "void m() throws E { try { e(); } catch (Exception x) { ¦throw true ? x : x; } }",
+            "void m(Throwable t) { try { throw t; } catch (Throwable x) { ¦throw x; } }",
+        ],
+    );
+    refuse_members(
+        &library,
+        "the `try` block never throws `E`",
+        &["void m() { try { n(); } catch (Exception x) { try { throw x; } catch (¦E y) { } } }"],
+    );
+}
+
+#[test]
+fn an_exception_parameter_is_a_local_of_its_clause() {
+    let library = jdk();
+    accept_members(
+        &library,
+        &[
+            "int x; void m() { try { n(); } catch (U x) { x = new U(); x = null; } catch (Error x) { } int x; }",
+            "void m() { try { int x; } catch (U x) { } }",
+            "void m() { try { } catch (Error|RuntimeException x) { Throwable t = x; } }",
+        ],
+    );
+    refuse_members(
+        &library,
+        "duplicate local `x`",
+        &[
+            "void m(int x) { try { } catch (U ¦x) { } }",
+            "void m() { try { } catch (U x) { int ¦x; } }",
+            "void m() { try { } catch (U x) { try { } catch (Error ¦x) { } } }",
+        ],
+    );
+    refuse_members(
+        &library,
+        "cannot assign a value to final variable `x`",
+        &[
+            "void m() { try { } catch (final U x) { ¦x = null; } }",
+            "void m() { try { } catch (final U x) { if (false) ¦x = null; } }",
+            "void m() { try { } catch (Error|RuntimeException x) { ¦x = null; } }",
+        ],
+    );
+    refuse_members(
+        &library,
+        "cannot find symbol `x`",
+        &["void m() { try { } catch (U x) { } ¦x = null; }"],
+    );
+}
+
+#[test]
+fn the_type_of_several_alternatives_is_common_to_all() {
+    let library = jdk();
+    let classes = "interface I {} class A extends E implements I {} class B extends E implements I {} \
+         class C extends E {} class X { static void t() throws A, B, C {}";
+    accept_all(
+        &library,
+        &[
+            &format!("{classes} void m() {{ try {{ t(); }} catch (A|B|C x) {{ E y = x; }} }} }}"),
+            &format!("{classes} void m() {{ try {{ t(); }} catch (A|C|B x) {{ E y = x; }} }} }}"),
+        ],
+    );
+    refuse(
+        &library,
+        &[(
+            UnsupportedSemantic,
+            "the common type of the caught exceptions is unsupported",
+            &[&format!(
+                "{classes} void m() throws C {{ try {{ t(); }} catch (A|B ¦x) {{ }} }} }} | {CLASSES}"
+            )],
+        )],
+    );
+}
+
+#[test]
+fn a_clause_can_run_after_each_assignment_of_the_block() {
+    let library = jdk();
+    accept_members(
+        &library,
+        &[
+            "int m() { int a; try { a = 1; } catch (U x) { a = 2; } return a; }",
+            "int m() { int a; try { a = 1; } catch (U x) { return 2; } return a; }",
+            "int m() { int a; try { return 1; } catch (U x) { a = 2; } return a; }",
+            "void m() { final int a; try { n(); } catch (U x) { a = 1; } catch (Error x) { a = 2; } }",
+            "void m() { final int a; try { n(); } catch (U x) { a = 1; return; } a = 2; }",
+            "void m() { final int a; while (true) { try { a = 1; break; } catch (U x) { return; } } }",
+            "void m() { try { final int a; a = 1; } catch (U x) { final int a; a = 1; } }",
+            "final int a; X() { try { n(); } catch (U x) { throw x; } a = 1; }",
+            "final int a; X() { try { a = 1; } catch (U x) { throw x; } }",
+        ],
+    );
+    refuse_members(
+        &library,
+        "variable `a` might already have been assigned",
+        &[
+            "void m() { final int a; try { a = 1; } catch (U x) { ¦a = 2; } }",
+            "void m() { final int a; try { n(); } catch (U x) { a = 1; } ¦a = 2; }",
+            "void m(boolean b) { final int a; try { if (b) { a = 1; return; } } catch (U x) { ¦a = 2; } }",
+            "void m() { final int a; try { a = 1; throw new U(); } catch (U x) { ¦a = 2; } }",
+            "void m() { final int a; try { if (false) a = 1; } catch (U x) { ¦a = 2; } }",
+            "int m(int z) { final int a; try { return (a = 1) / z; } catch (U x) { ¦a = 2; } return a; }",
+            "void m() { final int a; try { if (false) { a = 1; return; } } catch (U x) { ¦a = 2; } }",
+            "void m(boolean b) { final int a; try { if (b) { a = 1; while (true) n(); } } catch (U x) { ¦a = 2; } }",
+            "void m() { final int a; try { try { a = 1; } catch (Error x) { } } catch (U x) { ¦a = 2; } }",
+            "void m() { final int a; try { try { n(); } catch (Error x) { a = 1; } } catch (U x) { ¦a = 2; } }",
+            "void m() { final int a; try { for (;;) { a = 1; break; } } catch (U x) { ¦a = 2; } }",
+            "final int a; X() { try { a = 1; } catch (U x) { ¦a = 2; } }",
+            "static final int a; static { try { a = 1; } catch (U x) { ¦a = 2; } }",
+        ],
+    );
+    refuse_members(
+        &library,
+        "variable `a` might be assigned in loop",
+        &[
+            "void m() { final int a; while (true) { try { ¦a = 1; break; } catch (U x) { continue; } } }",
+            "void m() { final int a; while (true) { try { n(); break; } catch (U x) { ¦a = 1; } } }",
+        ],
+    );
+    refuse_members(
+        &library,
+        "local `a` might not have been initialized",
+        &[
+            "int m() { int a; try { a = 1; } catch (U x) { return ¦a; } return a; }",
+            "int m() { int a; try { a = 1; } catch (U x) { } return ¦a; }",
+            "int m() { int a; try { a = 1; } catch (U x) { a = 2; } catch (Error x) { } return ¦a; }",
+        ],
+    );
+}
+
+#[test]
+fn a_try_statement_completes_if_its_block_or_a_clause_does() {
+    let library = jdk();
+    accept_members(
+        &library,
+        &[
+            "int m() { try { return 1; } catch (U x) { return 2; } }",
+            "int m() { try { throw new U(); } catch (U x) { throw x; } }",
+            "int m() { try { while (true) n(); } catch (U x) { } return 1; }",
+            "int m() { try { if (true) return 1; } catch (U x) { return 2; } return 3; }",
+            "int m() { while (true) { try { break; } catch (U x) { } } return 1; }",
+        ],
+    );
+    refuse_members(
+        &library,
+        "unreachable statement",
+        &[
+            "int m() { try { return 1; } catch (U x) { return 2; } ¦n(); }",
+            "void m() { try { return; ¦n(); } catch (U x) { } }",
+            "void m() { try { } catch (U x) { return; ¦n(); } }",
+        ],
+    );
+    refuse_members(
+        &library,
+        "missing return statement",
+        &[
+            "¦int m() { try { return 1; } catch (U x) { } }",
+            "¦int m() { try { } catch (U x) { return 1; } }",
+        ],
+    );
+    refuse_members(
+        &library,
+        "initializer must be able to complete normally",
+        &["¦{ try { throw new U(); } catch (U x) { throw x; } }"],
+    );
+    let programs = with_calls(&["X() { try { ¦this(1); } catch (U x) { } } X(int a) { }"]);
+    refuse(
+        &library,
+        &[(
+            SemanticError,
+            "a constructor call must be a statement of a constructor body",
+            &[&format!("{} | {CLASSES}", programs[0])],
+        )],
+    );
+}
+
+/// The exception table, `max_stack`, `max_locals`, and the locals and the stack of each frame
+/// of a method `m(int a, long l)` with `body`.
+fn handlers_of(body: &str) -> String {
+    let member = format!("static int m(int a, long l) throws Throwable {{ {body} }}");
+    handlers_in(&member, "m", "(IJ)I")
+}
+
+fn handlers_in(members: &str, name: &str, descriptor: &str) -> String {
+    let program =
+        format!("class X {{ {members} static int i() {{ return 0; }} {CALLS} }} | {CLASSES}");
+    let classes = accept(&jdk(), &program);
+    let method = method(&classes[0], name, descriptor);
+    let rows = method.handlers.iter();
+    let rows = rows.map(|(start, end, handler, class)| format!("{start}-{end}:{handler} {class}"));
+    let frames = method.frames.iter().flatten().map(|frame| match frame {
+        DecodedFrame::SameLocals1(_, value) => format!("stack {}", type_name(value)),
+        DecodedFrame::Full(_, locals, stack) => {
+            let names = |types: &[VerificationType]| {
+                types.iter().map(type_name).collect::<Vec<_>>().join(" ")
+            };
+            format!("full [{}] [{}]", names(locals), names(stack))
+        }
+        DecodedFrame::Same(_) => "same".to_owned(),
+        other => format!("{other:?}"),
+    });
+    format!(
+        "{} / {} {} / {}",
+        rows.collect::<Vec<_>>().join(", "),
+        method.max_stack,
+        method.max_locals,
+        frames.collect::<Vec<_>>().join(", ")
+    )
+}
+
+fn type_name(ty: &VerificationType) -> String {
+    match ty {
+        VerificationType::Object(name) => name.clone(),
+        other => format!("{other:?}"),
+    }
+}
+
+#[test]
+fn each_clause_has_rows_for_the_code_of_the_block() {
+    for (body, expected) in [
+        (
+            "try { i(); } catch (U x) { } return 1;",
+            "0-4:7 U / 1 4 / stack U, same",
+        ),
+        (
+            "try { i(); } catch (U x) { } catch (Error|RuntimeException x) { a = 1; } return 1;",
+            "0-4:7 U, 0-4:11 java/lang/Error, 0-4:11 java/lang/RuntimeException / 1 4 / \
+             stack U, stack java/lang/Throwable, same",
+        ),
+        // The rows of the inner statement come first.
+        (
+            "try { try { i(); } catch (U x) { i(); } } catch (Error x) { } return 1;",
+            "0-4:7 U, 0-12:15 java/lang/Error / 1 4 / stack U, same, stack java/lang/Error, same",
+        ),
+        ("try { } catch (U x) { i(); } return 1;", " / 1 3 / "),
+        (
+            "try { return 1; } catch (U x) { return 2; }",
+            "0-2:2 U / 1 4 / stack U",
+        ),
+        (
+            "try { if (true) return 1; } catch (U x) { return 2; } return 3;",
+            "0-2:2 U / 1 4 / stack U",
+        ),
+        (
+            "try { e(); return 1; } catch (E x) { throw x; }",
+            "0-5:5 E / 1 4 / stack E",
+        ),
+        // Only the exception is on the stack.
+        (
+            "while (true) { try { a++; } catch (U x) { } }",
+            "0-3:6 U / 1 4 / same, stack U, same",
+        ),
+        (
+            "while (true) { try { a = i(); break; } catch (U x) { continue; } } return a;",
+            "0-7:7 U / 1 4 / same, stack U, same",
+        ),
+    ] {
+        assert_eq!(handlers_of(body), expected, "{body}");
+    }
+    let body = format!(
+        "try {{ if (a > 0) {{ {} }} }} catch (U x) {{ }} return 1;",
+        "i(); ".repeat(9_000)
+    );
+    assert_eq!(
+        handlers_of(&body),
+        "0-36009:36012 U / 1 4 / same, SameExtended(35999), stack U, same"
+    );
+}
+
+#[test]
+fn a_handler_has_the_locals_from_before_the_block() {
+    for (body, expected) in [
+        (
+            "long k = 1; int u; try { u = 1; int v = i(); a = v; } \
+             catch (U x) { return (int) k; } return 1;",
+            "2-13:16 U / 2 7 / full [Integer Long Long] [U], Append(4, [Integer])",
+        ),
+        (
+            "{ long k = i(); } int u; try { u = i(); } catch (U x) { u = 3; } return u;",
+            "5-9:12 U / 2 5 / stack U, Append(3, [Integer])",
+        ),
+        // The second group does not have the value of the first one.
+        (
+            "switch (a) { case 1: int v = 1; case 2: try { v = i(); } catch (U x) { v = 2; } \
+             return v; default: return 0; }",
+            "26-30:33 U / 1 5 / same, same, stack U, Append(3, [Integer]), Chop(1, 1)",
+        ),
+    ] {
+        assert_eq!(handlers_of(body), expected, "{body}");
+    }
+}
+
+#[test]
+fn each_constructor_has_the_handlers_of_the_initializers() {
+    let members = "int a; { try { a = i(); } catch (U x) { a = 1; } } X(long s, int t) { } X(int t) { \
+         try { i(); } catch (U x) { } }";
+    let handlers = |descriptor| handlers_in(members, "<init>", descriptor);
+    assert_eq!(
+        handlers("(JI)V"),
+        "4-11:14 U / 2 5 / full [X Long Integer] [U], same"
+    );
+    assert_eq!(
+        handlers("(I)V"),
+        "4-11:14 U, 20-24:27 U / 2 3 / full [X Integer] [U], same, stack U, same"
     );
 }

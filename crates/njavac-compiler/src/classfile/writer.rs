@@ -194,7 +194,20 @@ fn write_attribute_body(
             buf.u16(code.max_locals);
             buf.u32(u32::from(code_len));
             buf.bytes(&code.code);
-            buf.u16(0); // exception_table_length
+            buf.u16(checked_u16_count(
+                TableKind::ExceptionTable,
+                code.exception_table.len(),
+            )?);
+            for handler in &code.exception_table {
+                assert!(
+                    handler.start_pc < handler.end_pc && handler.end_pc <= code_len,
+                    "an exception handler covers no instruction"
+                );
+                buf.u16(handler.start_pc);
+                buf.u16(handler.end_pc);
+                buf.u16(handler.handler_pc);
+                buf.u16(cp.class(&handler.catch_type)?);
+            }
             write_attributes(buf, TableKind::CodeAttributes, &code.attributes, cp)?;
         }
         Attribute::LineNumberTable(line_numbers) => {
@@ -942,6 +955,7 @@ mod tests {
             TableKind::FieldAttributes,
             TableKind::MethodAttributes,
             TableKind::CodeAttributes,
+            TableKind::ExceptionTable,
             TableKind::LineNumberTable,
             TableKind::StackMapFrames,
             TableKind::StackMapLocals,
@@ -1103,7 +1117,7 @@ mod tests {
                     max_stack: 0,
                     max_locals: 0,
                     code: vec![0xb1],
-                    exception_table: (),
+                    exception_table: Vec::new(),
                     attributes: (0..65_536)
                         .map(|_| Attribute::LineNumberTable(Vec::new()))
                         .collect(),
@@ -1275,7 +1289,7 @@ mod tests {
                     max_stack: 0,
                     max_locals: 0,
                     code: Vec::new(),
-                    exception_table: (),
+                    exception_table: Vec::new(),
                     attributes: Vec::new(),
                 },
             )],
@@ -1296,7 +1310,7 @@ mod tests {
                     max_stack: 0,
                     max_locals: 0,
                     code: vec![0xb1],
-                    exception_table: (),
+                    exception_table: Vec::new(),
                     attributes: vec![Attribute::StackMapTable(StackMapTable {
                         locals_table: vec![vec![]],
                         entry_locals: LocalsId(0),

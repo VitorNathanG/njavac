@@ -14,6 +14,7 @@ Evidence: static inspection across `crates/njavac-compiler/src/{ast.rs,parser/,s
 | Plain nested calls `q(q(s))` | 2,685 | 521 |
 | Nested array creations `new int[]{new int[]{1}[0]}[0]` | 3,180 | 408 |
 | `else if` chain, nested blocks | 3,765 | 349 |
+| Nested `try` statements | 4,240 | 334 |
 | Chained `?:` | 4,350 | 616 |
 | Nested object creations `new X(new X(null))` | 4,350 | 678 |
 | Flat `a.clone().clone()` chain | 4,500 | 773 |
@@ -83,11 +84,11 @@ Separately, a method with code both at or below and above line 65,535 can differ
 
 The JVM can throw a `StackOverflowError` on entry to a method, and the innermost frame then names the line of the method's first instruction. The two compilers can differ in that line, even with one statement per line, when only one of them emits code for the first statement. For a constant local variable, or an `if` that compares `null` with `null` or with a constant `String`, `njavac` names the line of that statement and the reference compiler names the next line that emits code. For an `if` whose condition only `njavac` folds, such as `1L >>> 1L == 5`, it is the reverse.
 
-Exception class, method names, and program results are unaffected. The text that the JVM generates for a `NullPointerException` can differ for a condition or a compound assignment in this list, because it describes how the bytecode obtained the null value.
+Exception class and method names are unaffected, and so are program results, unless the program catches the exception and reads the line from its stack trace. The text that the JVM generates for a `NullPointerException` can differ for a condition or a compound assignment in this list, because it describes how the bytecode obtained the null value.
 
 Evidence: differential runs over 29,941 generated programs with random line breaks. In the 21,999 programs without these forms, no line differed. In the others, every difference in line belonged to a clause that contains one. In 24 methods `njavac` also emits unreachable instructions that the reference compiler drops after folding a comparison with `null`; the lines of the remaining instructions were compared as well. In another 6,400 generated programs that use constructors, instance members, and `new`, 37 traces differed, each in a clause with one of these forms. Executed reproducers cover what the generator does not produce: line 65,535, `StackOverflowError` on method entry, folded loop conditions, and an empty `switch`. Impact 5: a frame names the wrong line of the right method. Frequency 1 (estimate over supported programs): needs an exception and one of these forms with a line break inside the statement or clause that contains it, a method that crosses line 65,535, or a stack overflow on method entry.
 
-Mitigation: apart from a `StackOverflowError` on method entry, a statement or clause written on one line, at or below line 65,535, reports its exact line. Revisit when `try` is implemented. Remove an item, or the paragraph on line 65,535 or `StackOverflowError`, when `njavac` reports the reference line for that case and a unit row or fixture covers it.
+Mitigation: apart from a `StackOverflowError` on method entry, a statement or clause written on one line, at or below line 65,535, reports its exact line. Remove an item, or the paragraph on line 65,535 or `StackOverflowError`, when `njavac` reports the reference line for that case and a unit row or fixture covers it.
 
 ## Forward compound assignment in an initializer refused as in `javac`
 
@@ -117,7 +118,7 @@ Mitigation: the initializer overwrites the field, so the assignment could affect
 
 Affected scope and observable limit: when the selector is `null`, the JVM's message names the value on which `hashCode()` was called. For a `switch` with at least one group, the reference compiler copies the selector into a temporary local and calls `hashCode()` on the copy, while `njavac` calls it on the selector value, so the messages name different sources (`"<local5>" is null` against `"<local4>" is null`, or against `"<local4>[0]" is null` for an array element). The exception class is the same, and so is the failing call when the `switch` has a `case`. For a `switch` with only a `default` group, `njavac` calls `Objects.requireNonNull` instead: the message is missing and the trace has one more JDK frame, which displaces the outermost frame in a trace that reaches the JVM limit of 1,024.
 
-Evidence: executed differential reproducer; `String` `switch` lowering in `crates/njavac-compiler/src/codegen/lowering/`. Impact 2: different message text on standard error. Frequency 2 (estimate over supported programs): requires an uncaught exception from a `null` `String` selector.
+Evidence: executed differential reproducer; `String` `switch` lowering in `crates/njavac-compiler/src/codegen/lowering/`. Impact 2: different message text on standard error. Frequency 2 (estimate over supported programs): requires a `null` `String` selector, and an exception that is not caught or whose message is printed.
 
 Mitigation: none needed for program results. Whether JVM-generated messages that depend on local layout belong to the compatibility contract is undecided. Remove when a `switch` with only a `default` group no longer adds a frame and that question is decided, either by calling `hashCode()` on a copy or by excluding such text from the contract.
 
@@ -205,6 +206,7 @@ Affected scope and observable limit: `njavac` follows JLS 25 in the cases below,
 - `"\u005c\\u002f"`: `javac` accepts the literal, although under §3.3 the last backslash follows one raw backslash and cannot start a Unicode escape (Impact 2, Frequency 1).
 - `i + A + i + B` with a runtime `i` and constants `A` and `B` of 33,000 characters each: `javac` merges the literals into one recipe and refuses it as too long, although each constant fits JVMS 25 §4.4.7 (Impact 2, Frequency 1).
 - `((false ? s : "") + t) == ((false ? s : "") + t)` with a runtime `boolean t = true`: `javac` prints `true`, although §15.18.1 requires newly created strings (Impact 2, Frequency 1).
+- `final int a; try { if (false) { a = 1; return; } } catch (RuntimeException e) { a = 2; }`: `javac` accepts it, although `a` is not definitely unassigned before the `return` (§16.2.15). Without the `return` it refuses the program (Impact 2, Frequency 1).
 - A `SUB` character (`0x1A`) that is not the last input character: `javac` accepts it, although §3.5 ignores it only in last position (Impact 2, Frequency 1).
 - `while (b && false) { y = 3; } y = 7;` with a blank `final int y`: `javac` accepts the second assignment. The catalog entry on dead-branch assignments in loops records only the `if (false)` form (Impact 2, Frequency 1).
 
@@ -258,9 +260,9 @@ Mitigation: the user chooses the JDK and the class path, and none of these cases
 
 ## `throws` with a type parameter read as its bound
 
-Affected scope and observable limit: for `class A<X extends Exception> { void m() throws X }` and `class B extends A<RuntimeException>`, both read from class files, the valid call `new B().m()` returns `NJS0001` where `Exception` is not permitted, because the method counts as throwing `Exception` (JLS 25 §8.2, §11.2). So does a class that implements an interface method with such an inherited one (§8.4.8.3). In the other direction, `class C extends B { public void m() throws Exception {} }` is accepted, although `B.m` throws only `RuntimeException`; a call through `C` still counts as throwing `Exception`.
+Affected scope and observable limit: for `class A<X extends Exception> { void m() throws X }` and `class B extends A<RuntimeException>`, both read from class files, the valid call `new B().m()` returns `NJS0001` where `Exception` is not permitted, because the method counts as throwing `Exception` (JLS 25 §8.2, §11.2). So does a class that implements an interface method with such an inherited one (§8.4.8.3). In the other direction, `class C extends B { public void m() throws Exception {} }` is accepted, although `B.m` throws only `RuntimeException`; a call through `C` still counts as throwing `Exception`. So is a `catch` clause for a checked exception around `new B().m()`, which cannot throw one (§11.2.3).
 
-Evidence: executed reproducer with both compilers. Impact 4: a valid program is refused. Frequency 2 (estimate over supported compilations): few classes have a type parameter for an exception. For the accepted override: Impact 2, Frequency 1.
+Evidence: executed reproducer with both compilers. Impact 4: a valid program is refused. Frequency 2 (estimate over supported compilations): few classes have a type parameter for an exception. For the accepted override and `catch` clause: Impact 2, Frequency 1.
 
 Mitigation: no wrong class file is written. Remove when the thrown type variables of a signature are replaced by the type arguments.
 
@@ -371,6 +373,7 @@ Affected scope and observable limit: the following targeted test and harness gua
 - No check runs the reference compiler on the string constants of 65,535 bytes in [Known `javac` Bugs](JAVAC-BUGS.md), which it refuses, because the corpus has no form for generated sources (Impact 2, Frequency 0).
 - A program below `corpus/divergences` also passes if the checks of the observer, which are stricter than the JVM in some rules, refuse the classes of the reference compiler. The result line shows the reason (Impact 4, Frequency 0).
 - A reference compilation with a warning before its first error, whose position must be that of the error, in `crates/njavac-benchmark/src/bin/benchmark/verify/class_sets.rs` (Impact 4, Frequency 0).
+- Probes with a changed exception table, such as a start inside an instruction or another class, in `crates/njavac-benchmark/src/bin/benchmark/verify/observer.rs`. The observer also does not compare the tables of the two compilers, so a range that is wrong where no fixture throws is found only by unit tests (Impact 4, Frequency 0).
 - Standard output and exit status of `njavac --help` in `crates/njavac/tests/cli.rs` (Impact 1, Frequency 0).
 
 Evidence: static audit across compiler, fixture, and benchmark test suites. Impact 2 to 7 depending on the future regression class. Frequency 0 (over current verification runs): all corresponding production paths currently pass and match their contracts.

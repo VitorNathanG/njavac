@@ -867,15 +867,15 @@ public final class Observe {
         if (t == null) {
             return "java.lang.Throwable";
         }
-        if (t instanceof ExceptionInInitializerError && depth < MAX_THROWABLE_DEPTH) {
-            Throwable cause = t.getCause();
-            if (cause != null) {
-                return t.getClass().getName() + ": " + throwableDetail(cause, depth + 1);
-            }
-        }
         StringBuilder detail = new StringBuilder(t.getClass().getName());
-        // The class of the program can override both methods.
+        // The class of the program can override the methods.
         try {
+            if (t instanceof ExceptionInInitializerError && depth < MAX_THROWABLE_DEPTH) {
+                Throwable cause = t.getCause();
+                if (cause != null) {
+                    return detail + ": " + throwableDetail(cause, depth + 1);
+                }
+            }
             String message = t.getMessage();
             if (message != null && !message.isEmpty()) {
                 detail.append(": ").append(withoutLoaderHash(message));

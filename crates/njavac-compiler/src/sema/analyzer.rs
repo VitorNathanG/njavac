@@ -1,15 +1,17 @@
 mod attribution;
+mod exceptions;
 
 pub(super) use attribution::{OBJECT_METHODS, ObjectMethodCall};
 
 use attribution::ResultUse;
+use exceptions::{Handler, TryBlock};
 
 use std::collections::BTreeMap;
 
 use crate::ast::{
     ArrayInitId, Class, ClassMember, ClassType, ConstructorCallee, ConstructorDecl, ExprArena,
-    ExprId, ExprKind, ForInit, LocalDecl, MethodBody, MethodDecl, Name, Param, PrimitiveType, Stmt,
-    StmtKind, SwitchGroup, SwitchLabel, Type, VarInit,
+    ExprId, ExprKind, ForInit, LocalDecl, LocalDeclId, MethodBody, MethodDecl, Name, Param,
+    PrimitiveType, Stmt, StmtKind, SwitchGroup, SwitchLabel, Type, VarInit,
 };
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
@@ -17,7 +19,7 @@ use crate::java_string::JavaString;
 use crate::span::Span;
 
 use super::constants::{CompileConstant, PrimitiveConstant};
-use super::library_member::{is_checked, is_permitted, is_throwable, library_field};
+use super::library_member::library_field;
 use super::member::FoundField;
 use super::static_import::ImportedField;
 use super::subtyping::uses_library;
@@ -99,6 +101,22 @@ impl LocalBitSet {
             *bits &= !(1u64 << (index.0 % 64));
             self.trim_trailing_zeros();
         }
+    }
+
+    fn insert_all(&mut self, other: &Self) {
+        if self.words.len() < other.words.len() {
+            self.words.resize(other.words.len(), 0);
+        }
+        for (a, &b) in self.words.iter_mut().zip(&other.words) {
+            *a |= b;
+        }
+    }
+
+    fn remove_all(&mut self, other: &Self) {
+        for (a, &b) in self.words.iter_mut().zip(&other.words) {
+            *a &= !b;
+        }
+        self.trim_trailing_zeros();
     }
 
     fn truncate_above(&mut self, len: usize) {
@@ -509,6 +527,11 @@ struct MethodAnalyzer<'a, 'c, 'm> {
     blank_final_active: Vec<Option<ActiveIndex>>,
     control_stack: Vec<ControlTarget<'m>>,
     active_loops: Vec<usize>,
+    /// The `try` blocks around the current position, from the outermost on.
+    try_blocks: Vec<TryBlock>,
+    /// The `catch` clauses around the current position.
+    handlers: Vec<Handler<'m>>,
+    caught_classes: FxHashMap<LocalDeclId, Vec<ClassType>>,
     flow: DaDuState,
     expr_facts: &'a mut ExprFacts,
 }
@@ -540,6 +563,9 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             blank_final_active: vec![None; class.members.fields.len()],
             control_stack: Vec::new(),
             active_loops: Vec::new(),
+            try_blocks: Vec::new(),
+            handlers: Vec::new(),
+            caught_classes: FxHashMap::default(),
             flow: DaDuState::entry(),
             expr_facts,
         }
@@ -552,6 +578,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             locals: self.locals,
             return_conversions: self.return_conversions,
             switch_plans: self.switch_plans,
+            caught_classes: self.caught_classes,
         }
     }
 
@@ -1084,14 +1111,20 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     }
 
     fn mark_local_assigned(&mut self, local: ResolvedLocal) {
-        self.flow.da.insert(local.active);
-        self.flow.du.remove(local.active);
+        self.mark_assigned(local.active);
     }
 
     fn mark_blank_field_assigned(&mut self, active: ActiveIndex) {
         debug_assert!(active.0 < self.blank_final_count);
+        self.mark_assigned(active);
+    }
+
+    fn mark_assigned(&mut self, active: ActiveIndex) {
         self.flow.da.insert(active);
         self.flow.du.remove(active);
+        if let Some(block) = self.try_blocks.last_mut() {
+            block.assigned.insert(active);
+        }
     }
 
     fn mark_target_assigned(&mut self, target: ActiveTarget) {
@@ -1366,47 +1399,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         }
     }
 
-    /// Outside `validate_stmt_with_label`, whose stack frame repeats for nested statements.
-    #[inline(never)]
-    fn validate_throw(&mut self, expr: ExprId, span: Span, exprs: &ExprArena) -> SemaResult<()> {
-        let ty = self.validate_expr_value(expr, span, exprs)?;
-        if !is_throwable(self.class.classes, ty)? {
-            return Err(Diagnostic::semantic(span, "the thrown value is not a `Throwable`").into());
-        }
-        match ty {
-            Type::Class(class) => self.check_exception(class, span, &"`throw`"),
-            _ => Ok(()),
-        }
-    }
-
-    /// Check that the analyzed code may throw `exception` (JLS 25 §11.2.3).
-    fn check_exception(
-        &self,
-        exception: ClassType,
-        span: Span,
-        thrower: &dyn std::fmt::Display,
-    ) -> SemaResult<()> {
-        let classes = self.class.classes;
-        if !is_checked(classes, exception)? {
-            return Ok(());
-        }
-        let is_reported = match self.permitted {
-            Permitted::Clause(clause) => is_permitted(classes, exception, clause)?,
-            Permitted::Constructors(headers) => {
-                let mut is_reported = true;
-                for header in headers {
-                    is_reported &= is_permitted(classes, exception, &header.exceptions)?;
-                }
-                is_reported
-            }
-        };
-        if is_reported {
-            return Ok(());
-        }
-        let message = format!("unreported checked exception thrown by {thrower}");
-        Err(Diagnostic::semantic(span, message).into())
-    }
-
     fn push_loop(
         &mut self,
         immediate_label: Option<&'m str>,
@@ -1568,6 +1560,17 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         self.validate_stmt_with_label(stmt, exprs, jls_reachable, None)
     }
 
+    /// Validate the statements of a scope. Return whether the last one can complete normally.
+    fn validate_block(&mut self, stmts: &'m [Stmt], exprs: &ExprArena) -> SemaResult<bool> {
+        self.enter_scope();
+        let mut reachable = true;
+        for inner in stmts {
+            reachable = self.validate_stmt(inner, exprs, reachable)?;
+        }
+        self.exit_scope();
+        Ok(reachable)
+    }
+
     fn validate_stmt_with_label(
         &mut self,
         stmt: &'m Stmt,
@@ -1580,15 +1583,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         }
         match &stmt.kind {
             StmtKind::Empty => Ok(true),
-            StmtKind::Block(stmts) => {
-                self.enter_scope();
-                let mut reachable = true;
-                for inner in stmts {
-                    reachable = self.validate_stmt(inner, exprs, reachable)?;
-                }
-                self.exit_scope();
-                Ok(reachable)
-            }
+            StmtKind::Block(stmts) => self.validate_block(stmts, exprs),
             StmtKind::LocalDecl(decl) => {
                 self.validate_local_decl(decl, exprs)?;
                 Ok(true)
@@ -1655,6 +1650,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 self.flow = self.vacuous();
                 Ok(false)
             }
+            StmtKind::Try { block, catches } => self.validate_try(block, catches, exprs),
             StmtKind::Throw { expr } => {
                 self.validate_throw(*expr, stmt.span, exprs)?;
                 self.flow = self.vacuous();

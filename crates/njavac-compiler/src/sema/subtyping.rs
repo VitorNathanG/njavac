@@ -8,7 +8,7 @@ use crate::ast::{ArrayElement, ClassTable, ClassType, Type};
 use crate::fxhash::FxHashMap;
 use crate::library::{
     ACC_FINAL, Access, CLONEABLE, ClassFileRecord, LibraryClassId, LibraryError, Origin,
-    SERIALIZABLE,
+    SERIALIZABLE, Supertype,
 };
 
 type Answer = Result<bool, LibraryError>;
@@ -18,7 +18,7 @@ fn has_supertype(classes: &ClassTable<'_>, class: ClassType, supertype: &str) ->
     Ok(supertypes.iter().any(|it| it.record.name == supertype))
 }
 
-fn is_class_subtype(classes: &ClassTable<'_>, sub: ClassType, sup: ClassType) -> Answer {
+pub(crate) fn is_class_subtype(classes: &ClassTable<'_>, sub: ClassType, sup: ClassType) -> Answer {
     if sub == sup || sup == ClassType::Object {
         return Ok(true);
     }
@@ -352,7 +352,7 @@ pub(crate) fn conditional_reference_type(
             (
                 Type::Class(x @ (ClassType::String | ClassType::Library(_) | ClassType::Source(_))),
                 Type::Class(y @ (ClassType::String | ClassType::Library(_) | ClassType::Source(_))),
-            ) => match common_superclass(classes, x, y)? {
+            ) => match common_superclass(classes, &[x, y])? {
                 Some(class) => break Type::Class(class),
                 None => return Ok(None),
             },
@@ -375,27 +375,30 @@ pub(crate) fn conditional_reference_type(
     Ok(Some(wrap_dims(merged, shared_dims)))
 }
 
-/// The least upper bound of two classes of which none is a subtype of the other, if it is
-/// a class without type parameters whose values this compiler lets pass (JLS 25 §4.10.4).
-fn common_superclass(
+/// The least upper bound of classes of which none is a subtype of another, if it is a
+/// class without type parameters whose values this compiler lets pass (JLS 25 §4.10.4).
+pub(crate) fn common_superclass(
     classes: &ClassTable<'_>,
-    a: ClassType,
-    b: ClassType,
+    all: &[ClassType],
 ) -> Result<Option<ClassType>, LibraryError> {
-    if is_interface(classes, Type::Class(a)) || is_interface(classes, Type::Class(b)) {
+    if all.iter().any(|&it| is_interface(classes, Type::Class(it))) {
         return Ok(None);
     }
-    let has_none =
-        |class| matches!(class, ClassType::Source(class) if !classes.has_supertypes(class));
-    if has_none(a) || has_none(b) {
+    let has_none = |class: &ClassType| matches!(class, ClassType::Source(class) if !classes.has_supertypes(*class));
+    if all.iter().any(has_none) {
         return Ok(Some(ClassType::Object));
     }
-    let others = classes.supertypes(b)?;
+    let (&first, rest) = all.split_first().expect("a bound of at least one class");
+    let mut others = Vec::with_capacity(rest.len());
+    for &class in rest {
+        others.push(classes.supertypes(class)?);
+    }
     let mut superclass = None;
     let mut interfaces = Vec::new();
-    for ty in classes.supertypes(a)? {
+    for ty in classes.supertypes(first)? {
         let record = &ty.record;
-        if !others.iter().any(|it| it.record.name == record.name) {
+        let is_shared = |types: &[Supertype]| types.iter().any(|it| it.record.name == record.name);
+        if !others.iter().all(|types| is_shared(types)) {
             continue;
         }
         if record.is_interface() {

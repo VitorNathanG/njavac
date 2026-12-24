@@ -1,6 +1,6 @@
 use crate::ast::{
-    BinOp, ClassType, ExprId, ExprKind, ForExpr, ForInit, LocalDecl, PrimitiveType, Stmt, StmtKind,
-    SwitchGroup, Type, UnaryOp, UpdateForm, UpdateOp,
+    BinOp, CatchClause, ClassType, ExprId, ExprKind, ForExpr, ForInit, LocalDecl, PrimitiveType,
+    Stmt, StmtKind, SwitchGroup, Type, UnaryOp, UpdateForm, UpdateOp,
 };
 use crate::diagnostic::CompileResult;
 use crate::library::JAVA_LANG_STRING;
@@ -11,6 +11,7 @@ use crate::sema::{
 use crate::span::Span;
 
 use super::super::CodegenError;
+use super::super::assembler::TryRange;
 use super::super::instruction::*;
 use super::super::ops::*;
 use super::super::stack::{StackTy, StackValue};
@@ -86,6 +87,7 @@ impl<'a, 'm> Gen<'a, 'm> {
                     .and_then(|()| self.emit_throw())
                     .map_err(|err| err.into_diagnostic(stmt.span))
             }
+            StmtKind::Try { block, catches } => self.gen_try(stmt.span, block, catches),
             StmtKind::Labeled { label, body } => {
                 let name = label.text.as_str();
                 let break_label = self.new_label();
@@ -157,6 +159,51 @@ impl<'a, 'm> Gen<'a, 'm> {
                 self.gen_switch(stmt.span, stmt.line, *selector, groups)
             }
         }
+    }
+
+    /// Emit a `try` statement. If its block has no code, no exception is thrown, and the
+    /// `catch` clauses have none either.
+    #[inline(never)]
+    fn gen_try(
+        &mut self,
+        span: Span,
+        block: &'m [Stmt],
+        catches: &'m [CatchClause],
+    ) -> CompileResult<()> {
+        let start = self.emitter.start_try();
+        self.gen_block(block)?;
+        let Some(range) = self.emitter.end_try(start) else {
+            return Ok(());
+        };
+        let end = self.new_label();
+        for clause in catches {
+            if self.emitter.is_reachable() {
+                self.emit_goto(end)
+                    .map_err(|err| err.into_diagnostic(span))?;
+            }
+            self.gen_catch(&range, clause)?;
+        }
+        self.place_label(end);
+        Ok(())
+    }
+
+    fn gen_catch(&mut self, range: &TryRange, clause: &'m CatchClause) -> CompileResult<()> {
+        let first_free = self.emitter.first_free_local();
+        let parameter = self.analysis.declared_local(clause.id);
+        let ty = self.info.local_by_id(parameter).ty;
+        let caught = self.info.caught_classes(clause.id);
+        self.mark_line(clause.line);
+        self.emitter
+            .start_handler(range, caught, stack_value(ty))
+            .and_then(|()| self.emitter.take_local(ty))
+            .and_then(|slot| {
+                self.slots[parameter.index()] = Some(slot);
+                self.emit_store(slot, ty)
+            })
+            .map_err(|err| err.into_diagnostic(clause.name.span))?;
+        self.gen_stmts(&clause.block)?;
+        self.emitter.free_locals_from(first_free);
+        Ok(())
     }
 
     /// Emit the statements of a scope.

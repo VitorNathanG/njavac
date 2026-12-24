@@ -1814,7 +1814,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// Check that the analyzed code may throw the exceptions of a call (JLS 25 §11.2.1).
     /// Outside `resolve_method_call`, whose stack frame repeats for nested calls.
     #[inline(never)]
-    fn check_exceptions(&self, chosen: &Chosen<'_>, callee: Callee<'_>) -> SemaResult<()> {
+    fn check_exceptions(&mut self, chosen: &Chosen<'_>, callee: Callee<'_>) -> SemaResult<()> {
         for exception in chosen.exceptions(self.class.classes)? {
             self.check_exception(exception, callee.name.span, &callee)?;
         }

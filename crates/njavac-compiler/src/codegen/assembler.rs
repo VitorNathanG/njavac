@@ -2,7 +2,8 @@ use std::rc::Rc;
 
 use crate::ast::{ClassTable, ClassType, PrimitiveType, Type};
 use crate::classfile::{
-    ClassfileError, LocalsId, StackFrame, StackId, StackMapTable, VerificationType,
+    ClassfileError, ExceptionHandler, LocalsId, StackFrame, StackId, StackMapTable,
+    VerificationType,
 };
 use crate::fxhash::FxHashMap;
 
@@ -583,8 +584,29 @@ impl OperandStack {
     }
 }
 
+/// The state before the code of a `try` block.
+pub(super) struct TryStart {
+    position: CodePosition,
+    locals: LocalTypesId,
+}
+
+/// The code of a `try` block, which is not empty.
+pub(super) struct TryRange {
+    start: TryStart,
+    end: CodePosition,
+}
+
+/// A row of the exception table.
+struct HandlerEntry {
+    start: CodePosition,
+    end: CodePosition,
+    handler: Label,
+    catch_type: ClassType,
+}
+
 pub(super) struct AssembledCode {
     pub(super) code: Vec<u8>,
+    pub(super) exception_table: Vec<ExceptionHandler>,
     pub(super) line_numbers: Vec<(u16, u16)>,
     pub(super) stack_map: Option<StackMapTable>,
     pub(super) max_stack: u16,
@@ -618,6 +640,7 @@ pub(super) struct Emitter<'c> {
     line_events: Vec<LineEvent>,
     label_frames: Vec<LabelFrameReq>,
     fallthrough_frames: Vec<FallthroughFrameReq>,
+    handlers: Vec<HandlerEntry>,
     pending_line: Option<u16>,
     max_stack: u16,
     stack: OperandStack,
@@ -664,6 +687,7 @@ impl<'c> Emitter<'c> {
             line_events: Vec::with_capacity(16),
             label_frames: Vec::new(),
             fallthrough_frames: Vec::new(),
+            handlers: Vec::new(),
             pending_line: None,
             max_stack: 0,
             stack: OperandStack::new(),
@@ -881,6 +905,48 @@ impl<'c> Emitter<'c> {
             locals,
             stack,
         });
+    }
+
+    /// Start the code of a `try` block.
+    pub(super) fn start_try(&mut self) -> TryStart {
+        self.assert_stack_empty();
+        TryStart {
+            position: self.position(),
+            locals: self.locals.id(),
+        }
+    }
+
+    /// End the code of a `try` block. Return None if it is empty.
+    pub(super) fn end_try(&self, start: TryStart) -> Option<TryRange> {
+        let end = self.position();
+        (start.position != end).then_some(TryRange { start, end })
+    }
+
+    /// Start a handler for the exceptions of the classes `caught` that `range` throws. It has
+    /// the locals that exist before the range, which keep their types in it, and an `exception`
+    /// on the stack (JVMS 25 §4.10.1.6).
+    pub(super) fn start_handler(
+        &mut self,
+        range: &TryRange,
+        caught: &[ClassType],
+        exception: StackValue,
+    ) -> Result<(), CodegenError> {
+        assert!(!self.is_reachable, "code runs into an exception handler");
+        self.assert_stack_empty();
+        let handler = self.new_label();
+        self.labels[handler.0].locals = Some(range.start.locals);
+        self.stack.push(exception)?;
+        self.update_max_stack();
+        self.place_label(handler);
+        for &catch_type in caught {
+            self.handlers.push(HandlerEntry {
+                start: range.start.position,
+                end: range.end,
+                handler,
+                catch_type,
+            });
+        }
+        Ok(())
     }
 
     pub(super) fn emit_goto(&mut self, target: Label) -> Result<InstructionAnchor, CodegenError> {
@@ -1141,6 +1207,18 @@ impl<'c> Emitter<'c> {
             .collect()
     }
 
+    fn resolve_handlers(&self, pcs: &[u16]) -> Vec<ExceptionHandler> {
+        self.handlers
+            .iter()
+            .map(|entry| ExceptionHandler {
+                start_pc: pcs[entry.start.0],
+                end_pc: pcs[entry.end.0],
+                handler_pc: pcs[self.label_position(entry.handler).0],
+                catch_type: entry.catch_type.internal_name(self.classes).to_owned(),
+            })
+            .collect()
+    }
+
     fn resolve_frames(&self, pcs: &[u16], widened: &[bool]) -> Option<StackMapTable> {
         let classes = self.classes;
         let mut referenced_labels = vec![false; self.labels.len()];
@@ -1148,6 +1226,9 @@ impl<'c> Emitter<'c> {
             self.for_each_target(instruction, |target| {
                 referenced_labels[target.0] = true;
             });
+        }
+        for entry in &self.handlers {
+            referenced_labels[entry.handler.0] = true;
         }
 
         let mut active = Vec::with_capacity(self.label_frames.len());
@@ -1404,10 +1485,12 @@ impl<'c> Emitter<'c> {
         );
         let (widened, pcs) = self.relax_branches()?;
         let line_numbers = self.resolve_lines(&pcs);
+        let exception_table = self.resolve_handlers(&pcs);
         let stack_map = self.resolve_frames(&pcs, &widened);
         let code = self.encode(&pcs, &widened);
         Ok(AssembledCode {
             code,
+            exception_table,
             line_numbers,
             stack_map,
             max_stack: self.max_stack,

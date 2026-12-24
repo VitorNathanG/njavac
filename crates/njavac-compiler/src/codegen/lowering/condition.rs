@@ -306,7 +306,9 @@ fn for_init_emits_code(init: &ForInit) -> bool {
 fn stmt_emits_code(stmt: &Stmt, analysis: &Analysis) -> bool {
     match &stmt.kind {
         StmtKind::Empty => false,
-        StmtKind::Block(stmts) => stmts.iter().any(|inner| stmt_emits_code(inner, analysis)),
+        StmtKind::Block(stmts) | StmtKind::Try { block: stmts, .. } => {
+            stmts.iter().any(|inner| stmt_emits_code(inner, analysis))
+        }
         StmtKind::LocalDecl(decl) => decl.declarators.iter().any(|item| item.init.is_some()),
         StmtKind::If {
             cond,

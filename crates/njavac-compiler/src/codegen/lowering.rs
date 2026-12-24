@@ -263,13 +263,15 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
             .emitter
             .finish()
             .map_err(|err| CodegenError::from(err).into_diagnostic(span))?;
-        Ok(CodeAttribute::new(
+        let mut code = CodeAttribute::new(
             assembled.max_stack,
             assembled.max_locals,
             assembled.code,
             assembled.line_numbers,
             assembled.stack_map,
-        ))
+        );
+        code.exception_table = assembled.exception_table;
+        Ok(code)
     }
 
     /// Call the constructor that initializes `this`.

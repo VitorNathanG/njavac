@@ -104,10 +104,10 @@ fn class_files() -> (Root, Library) {
 }
 
 fn sources(program: &str) -> Vec<&str> {
-    program.split('|').map(str::trim).collect()
+    program.split(" | ").map(str::trim).collect()
 }
 
-/// The classes of a program, whose files are separated by `|`.
+/// The classes of a program, whose files are separated by ` | `.
 pub(super) fn accept(library: &Library, program: &str) -> Vec<DecodedFullClass> {
     let units =
         compile(library, &sources(program)).unwrap_or_else(|error| panic!("{program}: {error:?}"));
@@ -1062,7 +1062,7 @@ fn an_import_through_a_subclass_gives_the_class_to_extend() {
         let mut files = sources(program);
         for _ in 0..files.len() {
             files.rotate_left(1);
-            let program = files.join("|");
+            let program = files.join(" | ");
             let classes = accept(&library, &program);
             let class = classes.iter().find(|it| it.this_class == "b/B").unwrap();
             assert_eq!(class.super_class, expected, "{program}");
@@ -1148,7 +1148,7 @@ fn superclasses_do_not_depend_on_the_order_of_the_files() {
     let [a, b] = [source("A", "C", "r.R"), source("B", "A", "K.In")];
     let c = "package b; public class C extends Thread {}".to_owned();
     for files in [[&b, &a, &c], [&c, &a, &b], [&a, &c, &b]] {
-        let program = files.map(String::as_str).join("|");
+        let program = files.map(String::as_str).join(" | ");
         let classes = accept(&library, &program);
         let class = classes.iter().find(|it| it.this_class == "b/B").unwrap();
         assert_eq!(class.super_class, "t/R$In", "{program}");

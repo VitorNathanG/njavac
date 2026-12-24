@@ -376,7 +376,7 @@ impl ArrayInitFacts {
 
 /// Expression facts of a program indexed directly by `ExprId`, paired with a dense
 /// append-only side table for calls, array initializer facts indexed by `ArrayInitId`,
-/// and declared locals indexed by `LocalDeclId`.
+/// and declared locals and exception parameters indexed by `LocalDeclId`.
 struct ExprFacts {
     types: Vec<Option<Type>>,
     attributions: Vec<ExpressionAttribution>,
@@ -738,6 +738,8 @@ pub struct MethodInfo {
     return_conversions: FxHashMap<ExprId, ValueConversion>,
     /// By the selector.
     switch_plans: FxHashMap<ExprId, SwitchPlan>,
+    /// The classes that each `catch` clause catches, by its parameter.
+    caught_classes: FxHashMap<LocalDeclId, Vec<ClassType>>,
 }
 
 #[derive(PartialEq, Eq, Debug)]
@@ -901,6 +903,11 @@ impl MethodInfo {
         *self.return_conversions.get(&value).unwrap_or_else(|| {
             panic!("sema did not record the conversion of the returned {value:?}")
         })
+    }
+
+    /// The classes that the `catch` clause with `parameter` catches.
+    pub(crate) fn caught_classes(&self, parameter: LocalDeclId) -> &[ClassType] {
+        &self.caught_classes[&parameter]
     }
 
     pub(crate) fn switch_plan(&self, selector: ExprId) -> &SwitchPlan {
@@ -1479,17 +1486,22 @@ fn resolve_params(params: &[Param], scope: Scope<'_>) -> SemaResult<Vec<Type>> {
 
 /// The binary names of the classes of a `throws` clause (JLS 25 §8.4.6).
 fn resolve_exceptions(throws: &[QualifiedName], scope: Scope<'_>) -> SemaResult<Vec<String>> {
-    let classes = scope.classes;
     let mut exceptions = Vec::with_capacity(throws.len());
     for name in throws {
-        let class = scope.resolve_class(name, name.span())?;
-        if !is_throwable(classes, Type::Class(class))? {
-            let message = format!("`{}` is not a subclass of `Throwable`", name.name.text);
-            return Err(Diagnostic::semantic(name.span(), message).into());
-        }
-        exceptions.push(class.internal_name(classes).to_owned());
+        let class = resolve_exception(name, scope)?;
+        exceptions.push(class.internal_name(scope.classes).to_owned());
     }
     Ok(exceptions)
+}
+
+/// The class of exceptions that `name` denotes.
+fn resolve_exception(name: &QualifiedName, scope: Scope<'_>) -> SemaResult<ClassType> {
+    let class = scope.resolve_class(name, name.span())?;
+    if !is_throwable(scope.classes, Type::Class(class))? {
+        let message = format!("`{}` is not a subclass of `Throwable`", name.name.text);
+        return Err(Diagnostic::semantic(name.span(), message).into());
+    }
+    Ok(class)
 }
 
 fn method_descriptor(classes: &ClassTable<'_>, params: &[Type], return_type: Type) -> String {

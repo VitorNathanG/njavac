@@ -2,8 +2,8 @@ use super::{
     Parser, is_disallowed_ident, is_primitive_type, is_reserved_word, is_valid_type_ident,
 };
 use crate::ast::{
-    ConstructorCallee, ExprKind, ForCond, ForExpr, ForInit, ForStmt, LocalDecl, LocalDeclId,
-    LocalDeclarator, Name, Stmt, StmtKind, SwitchGroup, SwitchLabel,
+    CatchClause, ConstructorCallee, ExprKind, ForCond, ForExpr, ForInit, ForStmt, LocalDecl,
+    LocalDeclId, LocalDeclarator, Name, Stmt, StmtKind, SwitchGroup, SwitchLabel,
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::lexer::{Token, TokenKind};
@@ -63,6 +63,7 @@ impl Parser {
                 self.expect(&TokenKind::Semicolon)?;
                 StmtKind::Throw { expr }
             }
+            TokenKind::Ident(name) if name == "try" => self.try_statement()?,
             TokenKind::Ident(name) if is_unsupported_statement_keyword(name) => {
                 if matches!(self.peek_kind(1), TokenKind::Colon | TokenKind::ColonColon) {
                     return Err(Diagnostic::parse(
@@ -120,13 +121,74 @@ impl Parser {
     }
 
     fn block(&mut self) -> CompileResult<StmtKind> {
-        self.expect(&TokenKind::LBrace)?;
-        let mut stmts = Vec::new();
-        while !matches!(self.peek(), TokenKind::RBrace) {
-            stmts.push(self.block_statement()?);
-        }
-        self.expect(&TokenKind::RBrace)?;
+        let (stmts, _) = self.parse_braced_body()?;
         Ok(StmtKind::Block(stmts))
+    }
+
+    // `try <block> <catch>+`
+    fn try_statement(&mut self) -> CompileResult<StmtKind> {
+        let start = self.span();
+        self.bump();
+        if matches!(self.peek(), TokenKind::LParen) {
+            return Err(Diagnostic::unsupported_syntax(
+                self.span(),
+                "`try` with resources is unsupported",
+            ));
+        }
+        let (block, _) = self.parse_braced_body()?;
+        let mut catches = Vec::new();
+        while matches!(self.peek(), TokenKind::Ident(name) if name == "catch") {
+            catches.push(self.catch_clause()?);
+        }
+        if matches!(self.peek(), TokenKind::Ident(name) if name == "finally") {
+            return Err(Diagnostic::unsupported_syntax(
+                self.span(),
+                "`finally` is unsupported",
+            ));
+        }
+        if catches.is_empty() {
+            return Err(Diagnostic::parse(
+                start,
+                "`try` without `catch` or `finally`",
+            ));
+        }
+        Ok(StmtKind::Try { block, catches })
+    }
+
+    // `catch ([final] <type_name> {| <type_name>} name) <block>`
+    fn catch_clause(&mut self) -> CompileResult<CatchClause> {
+        let line = self.line();
+        self.bump();
+        self.expect(&TokenKind::LParen)?;
+        let is_final = matches!(self.peek(), TokenKind::Final);
+        if is_final {
+            self.bump();
+        }
+        let mut classes = vec![self.type_name()?];
+        while matches!(self.peek(), TokenKind::Pipe) {
+            self.bump();
+            classes.push(self.type_name()?);
+        }
+        if matches!(self.peek(), TokenKind::Ident(name) if name == "_") {
+            return Err(Diagnostic::unsupported_syntax(
+                self.span(),
+                "unnamed exception parameter (_) is unsupported",
+            ));
+        }
+        let name = self.expect_name()?;
+        self.expect(&TokenKind::RParen)?;
+        let id = self.next_local_decl_id();
+        let first_expr = self.exprs.len();
+        let (block, _) = self.parse_braced_body()?;
+        Ok(CatchClause {
+            id,
+            line,
+            is_final,
+            classes,
+            name,
+            block,
+            block_exprs: self.exprs.range_from(first_expr),
+        })
     }
 
     // `if (cond) <then> [else <else>]`. `else if` nests as an `If` sub-statement.
@@ -404,6 +466,12 @@ impl Parser {
         }
     }
 
+    fn next_local_decl_id(&mut self) -> LocalDeclId {
+        let id = LocalDeclId(self.local_decl_count);
+        self.local_decl_count += 1;
+        id
+    }
+
     // `[final] <ty> name []* [= init], ...;`
     fn local_decl_body(&mut self) -> CompileResult<LocalDecl> {
         let is_final = if matches!(self.peek(), TokenKind::Final) {
@@ -429,8 +497,7 @@ impl Parser {
                 let name = self.expect_name()?;
                 let extra_dims = self.parse_array_dims()?;
                 let init = self.optional_declarator_init()?;
-                let id = LocalDeclId(self.local_decl_count);
-                self.local_decl_count += 1;
+                let id = self.next_local_decl_id();
                 declarators.push(LocalDeclarator {
                     id,
                     span: name.span.join(self.previous_span()),
@@ -809,5 +876,5 @@ fn can_start_java_expr(tok: &TokenKind) -> bool {
 }
 
 fn is_unsupported_statement_keyword(name: &str) -> bool {
-    matches!(name, "try" | "synchronized" | "assert")
+    matches!(name, "synchronized" | "assert")
 }
