@@ -376,7 +376,7 @@ impl Headers<'_> {
                     flags,
                     superclass,
                     Vec::new(),
-                    self.classes.inner_classes(class).to_vec(),
+                    self.classes.nesting(class),
                 ))
             } else {
                 Arc::clone(self.classes.source_record(class))
@@ -542,8 +542,7 @@ impl Headers<'_> {
             headers: self,
             class,
         };
-        let outer = self.classes.outer(class);
-        let scope = Scope::in_header(self.classes, unit, header, outer, bodies);
+        let scope = Scope::in_header(self.classes, unit, header, class, bodies);
         let span = name.span();
         let parent = scope.resolve_class(name, span)?;
         let source_name = &name.name.text;

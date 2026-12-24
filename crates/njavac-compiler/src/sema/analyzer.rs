@@ -2,6 +2,7 @@ mod assertions;
 mod attribution;
 mod enclosing;
 mod exceptions;
+mod local_class;
 mod resources;
 
 pub(super) use attribution::{OBJECT_METHODS, ObjectMethodCall};
@@ -21,9 +22,11 @@ use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::java_string::JavaString;
 use crate::span::Span;
 
+use super::capture::{Environment, OuterVariable, VariableId, VisibleVariable};
 use super::constants::{CompileConstant, PrimitiveConstant};
 use super::library_member::library_field;
-use super::member::FoundField;
+use super::member::{FoundField, NamedVariable};
+use super::scope;
 use super::static_import::ImportedField;
 use super::subtyping::uses_library;
 use super::{
@@ -280,10 +283,9 @@ pub(super) fn analyze_clinit(
     class: &ClassContext<'_>,
     exprs: &ExprArena,
     expr_facts: &mut ExprFacts,
-    field_init_conversions: &mut [Option<ValueConversion>],
 ) -> SemaResult<MethodInfo> {
     let mut analyzer = MethodAnalyzer::new_initializer(class, true, expr_facts);
-    analyzer.validate_initializers(decl, exprs, field_init_conversions)?;
+    analyzer.validate_initializers(decl, exprs)?;
     analyzer.require_blank_fields_assigned(None)?;
     analyzer.finish()
 }
@@ -314,10 +316,9 @@ pub(super) fn analyze_instance_init(
     class: &ClassContext<'_>,
     exprs: &ExprArena,
     expr_facts: &mut ExprFacts,
-    field_init_conversions: &mut [Option<ValueConversion>],
 ) -> SemaResult<InstanceInit> {
     let mut analyzer = MethodAnalyzer::new_initializer(class, false, expr_facts);
-    analyzer.validate_initializers(decl, exprs, field_init_conversions)?;
+    analyzer.validate_initializers(decl, exprs)?;
     Ok(InstanceInit {
         assigned: analyzer.flow.da.clone(),
         unassigned: analyzer.flow.du.clone(),
@@ -345,6 +346,11 @@ pub(super) struct AnalyzedConstructor {
 impl AnalyzedConstructor {
     pub(super) fn body(&self) -> &MethodInfo {
         &self.body
+    }
+
+    pub(super) fn call_mut(&mut self) -> &mut ResolvedCall {
+        let (ConstructorCall::Super(call) | ConstructorCall::This(call)) = &mut self.call;
+        call
     }
 
     pub(super) fn into_info(self, header: MethodHeader) -> ConstructorInfo {
@@ -538,6 +544,8 @@ pub(super) fn analyze_method(
 struct Scope {
     symbols: FxHashMap<String, ResolvedLocal>,
     active_base: usize,
+    /// The innermost local class in scope before the scope.
+    local_class: Option<ClassId>,
 }
 
 /// How the code assigns a local. One that is not `final` is effectively final unless it has
@@ -551,8 +559,17 @@ enum Assignments {
     Repeated,
 }
 
+/// What a simple name denotes that is no local of the analyzed body.
+enum OuterTarget {
+    Field(ActiveTarget),
+    /// A local variable around this local class.
+    Variable(ClassId, VisibleVariable),
+}
+
 struct MethodAnalyzer<'a, 'c, 'm> {
     class: &'c ClassContext<'c>,
+    /// Where names of classes occur, with the local classes in scope there.
+    scope: scope::Scope<'c>,
     mode: AnalyzerMode,
     permitted: Permitted<'c>,
     /// Whether the body runs on an object.
@@ -571,8 +588,12 @@ struct MethodAnalyzer<'a, 'c, 'm> {
     locals: Vec<LocalInfo>,
     /// The assignments of each local up to the current position.
     assignments: Vec<Assignments>,
-    /// The uses of locals that must be effectively final.
+    /// The uses of locals as resources that must be effectively final.
     effectively_final_uses: Vec<(LocalId, Span)>,
+    /// The locals that code of a local class can use, in the order of their declarations.
+    outer_variables: Vec<(VariableId, LocalId)>,
+    /// The number of uses of outer variables that were recorded before the body.
+    first_outer_use: usize,
     return_conversions: FxHashMap<ExprId, ValueConversion>,
     switch_plans: FxHashMap<ExprId, SwitchPlan>,
     scopes: Vec<Scope>,
@@ -605,6 +626,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     ) -> Self {
         Self {
             class,
+            scope: class.scope,
             mode: AnalyzerMode::Method { return_type },
             permitted,
             has_this,
@@ -615,11 +637,14 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             locals: Vec::new(),
             assignments: Vec::new(),
             effectively_final_uses: Vec::new(),
+            outer_variables: Vec::new(),
+            first_outer_use: expr_facts.captures.use_count(),
             return_conversions: FxHashMap::default(),
             switch_plans: FxHashMap::default(),
             scopes: vec![Scope {
                 symbols: FxHashMap::default(),
                 active_base: 0,
+                local_class: None,
             }],
             active_vars: Vec::new(),
             blank_final_count: 0,
@@ -641,12 +666,14 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         debug_assert!(self.control_stack.is_empty());
         debug_assert!(self.active_loops.is_empty());
         self.require_effectively_final()?;
+        self.require_final_outer_variables()?;
         Ok(MethodInfo {
             locals: self.locals,
             return_conversions: self.return_conversions,
             switch_plans: self.switch_plans,
             caught_classes: self.caught_classes,
             closed_resources: self.closed_resources,
+            outer_variables: self.outer_variables,
             assertion_errors: self.assertion_errors,
             live_assertion: self.live_assertion,
         })
@@ -706,18 +733,12 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
 
     /// Validate the field initializers and initializer blocks of one kind in
     /// textual order.
-    fn validate_initializers(
-        &mut self,
-        class: &'m Class,
-        exprs: &ExprArena,
-        field_init_conversions: &mut [Option<ValueConversion>],
-    ) -> SemaResult<()> {
+    fn validate_initializers(&mut self, class: &'m Class, exprs: &ExprArena) -> SemaResult<()> {
         assert_eq!(
             self.expr_facts.len(),
             exprs.len(),
             "expression fact table length does not match expression arena"
         );
-        assert_eq!(field_init_conversions.len(), self.class.fields.len());
 
         let is_static = !self.has_this;
         let mut fields = self.class.own_fields().iter();
@@ -737,7 +758,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         };
                         let conversion =
                             self.validate_var_init(init, field.ty, decl.span, exprs)?;
-                        field_init_conversions[field.id.index()] = Some(conversion);
+                        self.expr_facts.field_conversions[field.id.index()] = Some(conversion);
                     }
                 }
                 ClassMember::StaticInit(block) | ClassMember::InstanceInit(block) => {
@@ -923,6 +944,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         self.scopes.push(Scope {
             symbols: FxHashMap::default(),
             active_base: self.active_vars.len(),
+            local_class: self.scope.local_class,
         });
     }
 
@@ -930,6 +952,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         let scope = self.scopes.pop().expect("scope stack underflow");
         assert!(!self.scopes.is_empty(), "cannot exit the root scope");
         debug_assert!(scope.active_base >= self.blank_final_count);
+        self.scope.local_class = scope.local_class;
         self.active_vars.truncate(scope.active_base);
         self.flow.truncate_above(scope.active_base);
     }
@@ -981,7 +1004,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
 
     fn is_variable_in_scope(&self, name: &Name) -> SemaResult<bool> {
         Ok(self.lookup_local(&name.text).is_some()
-            || self.class.member_field(name)?.is_some()
+            || self.class.variable_in_scope(name)?.is_some()
             || self.class.imported_field(name)?.is_some())
     }
 
@@ -1041,17 +1064,22 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         Ok(target)
     }
 
-    /// Resolve the name `expr` as a field that the analyzed class or one that encloses it
-    /// declares or inherits, or as an imported one. Only the target of a simple assignment can
-    /// be a field that is not initialized yet.
-    fn resolve_simple_field(
+    /// Resolve the name `expr`, which is no local of the analyzed body: as a field that the
+    /// analyzed class or one that encloses it declares or inherits, as a local variable around
+    /// a local class, or as an imported field. Only the target of a simple assignment can be a
+    /// field that is not initialized yet.
+    fn resolve_outer_name(
         &mut self,
         expr: ExprId,
         name: &Name,
         is_simple_assign: bool,
-    ) -> SemaResult<ActiveTarget> {
-        let Some((class, field)) = self.class.member_field(name)? else {
-            return self.resolve_imported_field(expr, name);
+    ) -> SemaResult<OuterTarget> {
+        let (class, field) = match self.class.variable_in_scope(name)? {
+            Some(NamedVariable::Field(class, field)) => (class, field),
+            Some(NamedVariable::Outer(class, variable)) => {
+                return Ok(OuterTarget::Variable(class, variable));
+            }
+            None => return Ok(OuterTarget::Field(self.resolve_imported_field(expr, name)?)),
         };
         let owner = ClassType::Source(class);
         self.check_unqualified_field_context(class, field, name, is_simple_assign)?;
@@ -1060,7 +1088,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             let through = self.class.access_through(Type::Class(owner))?;
             (FieldAccess::Enclosing(class), through)
         } else {
-            (FieldAccess::Direct, self.class.scope.access)
+            (FieldAccess::Direct, self.scope.access)
         };
         self.require_direct_field(owner, field, name, access, permission)?;
         if !is_simple_assign
@@ -1073,7 +1101,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         if is_enclosing {
             self.use_field_instance(class, target);
         }
-        Ok(target)
+        Ok(OuterTarget::Field(target))
     }
 
     /// Check a field of `class` selected by simple name: an instance field needs an instance of
@@ -1182,8 +1210,9 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             let can_be_enum_constant = match &exprs[exprs.unwrap_parens(*expr)] {
                 ExprKind::Select { .. } => true,
                 ExprKind::Name(name) if self.lookup_local(&name.text).is_none() => {
-                    let field = match self.class.member_field(name)? {
-                        Some((_, field)) => Some(field),
+                    let field = match self.class.variable_in_scope(name)? {
+                        Some(NamedVariable::Field(_, field)) => Some(field),
+                        Some(NamedVariable::Outer(..)) => None,
                         None => self.class.imported_field(name)?.map(|it| it.field),
                     };
                     matches!(field, Some(FoundField::Library(record)) if record.constant.is_none())
@@ -1204,9 +1233,15 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             self.require_local_assigned(local, name.span)?;
             return Ok(self.local_type(local.id));
         }
-        let target = self.resolve_simple_field(expr, name, false)?;
-        self.require_target_assigned(target, name.span)?;
-        Ok(self.target_type(target))
+        match self.resolve_outer_name(expr, name, false)? {
+            OuterTarget::Field(target) => {
+                self.require_target_assigned(target, name.span)?;
+                Ok(self.target_type(target))
+            }
+            OuterTarget::Variable(class, variable) => {
+                self.read_outer_variable(expr, name, class, variable)
+            }
+        }
     }
 
     fn target_type(&self, target: ActiveTarget) -> Type {
@@ -1421,7 +1456,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
 
     fn validate_local_decl(&mut self, decl: &LocalDecl, exprs: &ExprArena) -> SemaResult<()> {
         for item in &decl.declarators {
-            let target = resolve_declared_type(&decl.ty, item.extra_dims, self.class.scope)?;
+            let target = resolve_declared_type(&decl.ty, item.extra_dims, self.scope)?;
             let finality = match (decl.is_final, item.init.is_some()) {
                 (true, true) => Finality::NonBlankFinal,
                 (true, false) => Finality::BlankFinal,
@@ -1719,6 +1754,10 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             StmtKind::Block(stmts) => self.validate_block(stmts, exprs),
             StmtKind::LocalDecl(decl) => {
                 self.validate_local_decl(decl, exprs)?;
+                Ok(true)
+            }
+            StmtKind::LocalClass(position) => {
+                self.validate_local_class(*position, stmt.span, exprs)?;
                 Ok(true)
             }
             StmtKind::Expr(expr) => {
@@ -2238,10 +2277,12 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     self.flow = intersect(fallthrough, &direct_entry);
 
                     let mut group_jls_reachable = true;
+                    let local_class = self.scope.local_class;
                     for inner in &group.stmts {
                         group_jls_reachable =
                             self.validate_stmt(inner, exprs, group_jls_reachable)?;
                     }
+                    self.scope.local_class = local_class;
                     fallthrough = self.flow.clone();
                     last_group_completes = group_jls_reachable;
                 }
@@ -2322,6 +2363,9 @@ mod tests {
             },
             fields: &[],
             array_inits,
+            source_classes: &[],
+            scopes: &[],
+            environment: None,
         }
     }
 
@@ -2412,7 +2456,7 @@ mod tests {
         let mut classes = ClassTable::default();
         let members = [ClassMembers::empty(classes.declare("", "Test", 0).unwrap())];
         let ctx = empty_class_ctx(&classes, &members, &array_inits);
-        let mut expr_facts = ExprFacts::new(0, 0, 0, 1);
+        let mut expr_facts = ExprFacts::new(0, 0, 0, 1, 0);
         let mut analyzer = MethodAnalyzer::new_initializer(&ctx, true, &mut expr_facts);
         let name = |text: &str, start: usize| Name {
             text: text.into(),
@@ -2503,7 +2547,7 @@ mod tests {
         let mut classes = ClassTable::default();
         let members = [ClassMembers::empty(classes.declare("", "Test", 0).unwrap())];
         let ctx = empty_class_ctx(&classes, &members, &array_inits);
-        let mut expr_facts = ExprFacts::new(0, 0, 0, 1);
+        let mut expr_facts = ExprFacts::new(0, 0, 0, 1, 0);
         let mut analyzer = MethodAnalyzer::new_initializer(&ctx, true, &mut expr_facts);
         let args = analyzer
             .declare(

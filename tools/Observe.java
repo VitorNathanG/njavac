@@ -62,12 +62,14 @@ import java.lang.classfile.instruction.ExceptionCatch;
 import java.lang.classfile.instruction.LookupSwitchInstruction;
 import java.lang.classfile.instruction.TableSwitchInstruction;
 import java.lang.constant.ClassDesc;
+import java.lang.constant.MethodTypeDesc;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
@@ -507,7 +509,10 @@ public final class Observe {
      * Access flags of the class, with its supertypes, and of every member except
      * {@code <clinit>}. The key of a method has the exceptions that it declares, and
      * the flags of its parameters if the class file has them and it is no bridge method.
-     * The classes of the nest have no flags of their own there.
+     * The classes of the nest have no flags of their own there. The order of the captured
+     * variables of a local class is left to the compiler, so it does not count. The class file
+     * of a class does not tell how many of them the constructor that encloses it has, so the
+     * enclosing constructor is compared without the order of all its parameters.
      */
     private static TreeMap<String, Integer> declarationFlags(byte[] classBytes) {
         ClassModel model = ClassFile.of().parse(classBytes);
@@ -518,14 +523,26 @@ public final class Observe {
                         .map(type -> " implements " + type.asInternalName())
                         .collect(Collectors.joining());
         flags.put(header, model.flags().flagsMask());
+        int captured = 0;
         for (FieldModel field : model.fields()) {
-            flags.put(declarationKey(field), field.flags().flagsMask());
+            String key = declarationKey(field);
+            if (isCapturedVariable(field)) {
+                captured++;
+                // Variables with the same name have a number, which depends on the order.
+                key = key.replaceFirst("\\$[0-9]+ ", " ");
+                while (flags.containsKey(key)) {
+                    key += " again";
+                }
+            }
+            flags.put(key, field.flags().flagsMask());
         }
         for (MethodModel method : model.methods()) {
             String name = method.methodName().stringValue();
             if (!"<clinit>".equals(name)) {
+                String type = method.methodType().stringValue();
                 flags.put(
-                        "method " + name + method.methodType().stringValue()
+                        "method " + name
+                                + ("<init>".equals(name) ? sortLastParameters(type, captured) : type)
                                 + parameterFlags(method) + exceptions(method),
                         method.flags().flagsMask());
             }
@@ -535,7 +552,9 @@ public final class Observe {
             for (InnerClassInfo entry : attribute.classes()) {
                 String inner = entry.innerClass().asInternalName();
                 String outer = entry.outerClass().map(type -> type.asInternalName()).orElse("");
-                if (self.equals(inner) || self.equals(outer)) {
+                boolean isLocalInside = outer.isEmpty() && entry.innerName().isPresent()
+                        && inner.startsWith(self + "$");
+                if (self.equals(inner) || self.equals(outer) || isLocalInside) {
                     String name = entry.innerName().map(text -> text.stringValue()).orElse("");
                     flags.put(
                             "nested class " + inner + " of " + outer + " as " + name,
@@ -543,11 +562,37 @@ public final class Observe {
                 }
             }
         });
+        model.findAttribute(Attributes.enclosingMethod()).ifPresent(attribute -> {
+            String method = attribute.enclosingMethod().map(place -> {
+                String name = place.name().stringValue();
+                String type = place.type().stringValue();
+                int all = MethodTypeDesc.ofDescriptor(type).parameterCount();
+                return name + ("<init>".equals(name) ? sortLastParameters(type, all) : type);
+            }).orElse("an initializer");
+            flags.put("declared by " + method + " of "
+                    + attribute.enclosingClass().asInternalName(), 0);
+        });
         model.findAttribute(Attributes.nestHost()).ifPresent(
                 attribute -> flags.put("nest host " + attribute.nestHost().asInternalName(), 0));
         model.findAttribute(Attributes.nestMembers()).ifPresent(attribute -> attribute.nestMembers()
                 .forEach(type -> flags.put("nest member " + type.asInternalName(), 0)));
         return flags;
+    }
+
+    private static boolean isCapturedVariable(FieldModel field) {
+        return (field.flags().flagsMask() & ACC_SYNTHETIC) != 0
+                && field.fieldName().stringValue().startsWith("val$");
+    }
+
+    /** The method descriptor {@code type} with its last {@code count} parameters in order. */
+    private static String sortLastParameters(String type, int count) {
+        MethodTypeDesc parsed = MethodTypeDesc.ofDescriptor(type);
+        List<String> parameters = parsed.parameterList().stream()
+                .map(parameter -> parameter.descriptorString())
+                .collect(Collectors.toCollection(ArrayList::new));
+        int size = parameters.size();
+        parameters.subList(Math.max(0, size - count), size).sort(null);
+        return "(" + String.join("", parameters) + ")" + parsed.returnType().descriptorString();
     }
 
     private static String declarationKey(FieldModel field) {

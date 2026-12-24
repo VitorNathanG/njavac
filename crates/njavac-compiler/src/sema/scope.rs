@@ -49,6 +49,8 @@ pub(super) struct Scope<'a> {
     /// The innermost class whose body has the place. The member classes of this class and of
     /// those that enclose it are in scope.
     class: Option<ClassId>,
+    /// The innermost local class in scope that a member of `class` declares.
+    pub(super) local_class: Option<ClassId>,
     /// The `extends` or `implements` clause that is the place, while the supertypes are
     /// resolved.
     header: Option<Header<'a>>,
@@ -61,7 +63,7 @@ enum PackageMember {
     /// Not `public`, and in another package.
     Inaccessible,
     Preview,
-    /// A class file that a member class of the source replaces, because it has its binary
+    /// A class file that a nested class of the source replaces, because it has its binary
     /// name.
     Replaced,
     Class(ClassType),
@@ -357,22 +359,24 @@ impl<'a> Scope<'a> {
             unit,
             access: Access::outside(&unit.package),
             class: None,
+            local_class: None,
             header: None,
         }
     }
 
-    /// The clause `header` of a class of `unit` that is declared in the body of the class
-    /// `outer`, if it is a member class, and in all `bodies`.
+    /// The clause `header` of `class`, a class of `unit`. The place is in the body of the class
+    /// that declares `class`, if there is one, and in all `bodies`.
     pub(super) fn in_header(
         classes: &'a ClassTable<'a>,
         unit: &'a UnitScope,
         header: Header<'a>,
-        outer: Option<ClassId>,
+        class: ClassId,
         bodies: &'a [Body<'a>],
     ) -> Self {
         let mut scope = Self::outside(classes, unit);
         scope.header = Some(header);
-        scope.class = outer;
+        scope.class = classes.outer(class);
+        scope.local_class = own_local_class(classes, class);
         scope.access.bodies = bodies;
         scope
     }
@@ -393,6 +397,7 @@ impl<'a> Scope<'a> {
                 selection: Selection::Own,
             },
             class: Some(class),
+            local_class: None,
             header: None,
         }
     }
@@ -556,7 +561,7 @@ impl<'a> Scope<'a> {
             || self.classes.is_source_package(package)
             || library.library().is_class_path_package(package)?;
         let name = join_package(package, name);
-        // The source class is a member class, which no package has.
+        // The source class is a member or local class, which no package has.
         let is_replaced = self.classes.find(&name).is_some();
         let found = if is_class_path_only {
             library.find_on_class_path(&name)?
@@ -582,7 +587,12 @@ impl<'a> Scope<'a> {
 
     /// The class in scope with the simple name `name` (JLS 25 §6.4.1).
     fn find_simple(self, name: &str, span: Span) -> SemaResult<Option<ClassType>> {
+        let mut local_class = self.local_class;
         for class in self.enclosing_classes() {
+            if let Some(found) = self.classes.find_local(local_class, name) {
+                return Ok(Some(ClassType::Source(found)));
+            }
+            local_class = own_local_class(self.classes, class);
             let class = ClassType::Source(class);
             match member_classes(self.classes, class, name, self.access)?[..] {
                 [] => {}
@@ -762,9 +772,14 @@ impl<'a> Scope<'a> {
     }
 }
 
+/// `class` if it is a local class, which is in scope in its own declaration.
+fn own_local_class(classes: &ClassTable<'_>, class: ClassId) -> Option<ClassId> {
+    classes.local_scope(class).map(|_| class)
+}
+
 fn replaced(span: Span, name: &str) -> Diagnostic {
     let message =
-        format!("`{name}` is a class file with the binary name of a member class of the source");
+        format!("`{name}` is a class file with the binary name of a nested class of the source");
     Diagnostic::unsupported_semantic(span, message)
 }
 

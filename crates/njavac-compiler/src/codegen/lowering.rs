@@ -151,6 +151,10 @@ fn gen_body(
                 g.mark_line(*line);
                 g.gen_outer_instance().map_err(into_diagnostic)?;
             }
+            Step::CapturedVariables { line } => {
+                g.mark_line(*line);
+                g.gen_captured_variables().map_err(into_diagnostic)?;
+            }
             Step::ConstructorCall {
                 call,
                 qualifier,
@@ -279,6 +283,9 @@ struct Gen<'a, 'm> {
     /// The slot of the parameter with the enclosing instance, where the code uses it: in a
     /// constructor of an inner class outside its initializers.
     outer_slot: Option<u16>,
+    /// The slots of the parameters with the captured variables of the class, where the code
+    /// uses them: in a constructor outside its initializers.
+    captured_slots: Vec<u16>,
     /// The slot of each local of `info` whose declaration was reached.
     slots: Vec<Option<u16>>,
 }
@@ -295,11 +302,13 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
             source.analysis.classes(),
             source.this_class(),
             this,
-            all_parameter_types(body.outer, body.parameters),
+            all_parameter_types(body.outer, body.parameters, body.captured),
         );
         let mut parameter_slots = parameter_slots.into_iter();
         let outer_slot = body.outer.and_then(|_| parameter_slots.next());
-        let mut slots: Vec<Option<u16>> = parameter_slots.map(Some).collect();
+        let declared = parameter_slots.by_ref().take(body.parameters.len());
+        let mut slots: Vec<Option<u16>> = declared.map(Some).collect();
+        let captured_slots = parameter_slots.collect();
         slots.resize(slots.len().max(info.locals.len()), None);
         Self {
             lowering,
@@ -315,6 +324,7 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
             emitter,
             control_stack: Vec::new(),
             outer_slot,
+            captured_slots,
             slots,
         }
     }
@@ -351,6 +361,16 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
             self.emit_this()?;
             self.emit_instance(outer)?;
             self.emit_put(field)?;
+        }
+        Ok(())
+    }
+
+    /// Store the captured variables of the class in the fields for them.
+    fn gen_captured_variables(&mut self) -> Result<(), CodegenError> {
+        for variable in self.captured_variables() {
+            self.emit_this()?;
+            self.emit_captured(variable.id)?;
+            self.emit_put(self.captured_field(variable))?;
         }
         Ok(())
     }
@@ -416,6 +436,7 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
         let slots = vec![None; info.locals.len()];
         let constructor_slots = std::mem::replace(&mut self.slots, slots);
         let outer_slot = self.outer_slot.take();
+        let captured_slots = std::mem::take(&mut self.captured_slots);
         for initializer in self.instance_initializers {
             if !self.emitter.is_reachable() {
                 break;
@@ -425,6 +446,7 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
         self.info = constructor_info;
         self.slots = constructor_slots;
         self.outer_slot = outer_slot;
+        self.captured_slots = captured_slots;
         Ok(())
     }
 }

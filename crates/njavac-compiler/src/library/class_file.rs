@@ -61,6 +61,9 @@ pub(crate) struct ClassFileRecord {
     /// The synthetic instance methods.
     pub(crate) bridges: Vec<MethodRecord>,
     pub(crate) inner_classes: Vec<InnerClassRecord>,
+    /// The top-level class that contains the class, or the class itself, if the source declares
+    /// it.
+    pub(crate) top_level: Option<String>,
     /// The permitted direct subclasses and subinterfaces. Only a sealed one has any.
     pub(crate) permitted: Vec<String>,
     pub(crate) preview: bool,
@@ -136,6 +139,16 @@ impl MethodRecord {
     }
 }
 
+/// How a class of the source is nested in others.
+#[derive(Debug)]
+pub(crate) struct Nesting {
+    /// The top-level class that contains it, or the class itself.
+    pub(crate) top_level: String,
+    /// The entries of the `InnerClasses` attribute for the nested classes that enclose it, for
+    /// itself, and for its member classes.
+    pub(crate) inner_classes: Vec<InnerClassRecord>,
+}
+
 /// An entry of the `InnerClasses` attribute. A local or anonymous class has no
 /// outer class or no name.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -183,7 +196,7 @@ impl ClassFileRecord {
         flags: u16,
         superclass: String,
         interfaces: Vec<String>,
-        inner_classes: Vec<InnerClassRecord>,
+        nesting: Nesting,
     ) -> Self {
         Self {
             origin: Origin::Source,
@@ -195,7 +208,8 @@ impl ClassFileRecord {
             fields: Vec::new(),
             methods: Vec::new(),
             bridges: Vec::new(),
-            inner_classes,
+            inner_classes: nesting.inner_classes,
+            top_level: Some(nesting.top_level),
             permitted: Vec::new(),
             preview: false,
         }
@@ -551,6 +565,7 @@ pub(super) fn read_class(file: &[u8], origin: Origin) -> Decoded<ClassFileRecord
         methods,
         bridges,
         inner_classes: Vec::new(),
+        top_level: None,
         permitted: Vec::new(),
         preview: false,
     };

@@ -221,6 +221,13 @@ fn write_attribute_body(
                 buf.u16(nested.flags);
             }
         }
+        Attribute::EnclosingMethod { class, method } => {
+            buf.u16(cp.class(class)?);
+            let method = method.as_ref();
+            buf.u16(method.map_or(Ok(0), |(name, descriptor)| {
+                cp.name_and_type(name, descriptor)
+            })?);
+        }
         Attribute::Exceptions(classes) => {
             buf.u16(checked_u16_count(TableKind::Exceptions, classes.len())?);
             for class in classes {

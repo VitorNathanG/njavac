@@ -37,7 +37,10 @@ use super::super::{
     is_numeric, resolve_type, select_chain_root, unary_promote,
 };
 use super::enclosing::{library_inner_class, needs_instance};
-use super::{ActiveTarget, BoolFlowState, DaDuState, MethodAnalyzer, intersect, unknown_symbol};
+use super::{
+    ActiveTarget, BoolFlowState, DaDuState, MethodAnalyzer, NamedVariable, OuterTarget, intersect,
+    unknown_symbol,
+};
 
 impl<'c> MethodAnalyzer<'_, 'c, '_> {
     fn eval_expr_facts(
@@ -53,11 +56,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             &|child| self.expr_facts.constant_fact(child),
             &|variable| match self.expr_facts.variables[variable.index()] {
                 Some(ResolvedVar::Local(id)) => self.locals[id.0].constant.clone(),
+                Some(ResolvedVar::Outer(id)) => {
+                    self.expr_facts.captures.variable(id).constant.clone()
+                }
                 Some(ResolvedVar::Field {
                     id,
                     access: FieldAccess::Direct | FieldAccess::Enclosing(_),
                     ..
-                }) => self.class.fields[id.index()].constant_value.clone(),
+                }) => self.class.fields[id.index()].constant_value().cloned(),
                 Some(ResolvedVar::LibraryField {
                     id,
                     access: FieldAccess::Direct | FieldAccess::Enclosing(_),
@@ -146,7 +152,16 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                         .record_variable(inner, ResolvedVar::Local(local.id));
                     return Ok(ActiveTarget::Local(local));
                 }
-                self.resolve_simple_field(inner, name, is_simple_assign)
+                match self.resolve_outer_name(inner, name, is_simple_assign)? {
+                    OuterTarget::Field(target) => Ok(target),
+                    OuterTarget::Variable(..) => {
+                        let message = format!(
+                            "cannot assign a value to local `{}` in a local class",
+                            name.text
+                        );
+                        Err(Diagnostic::semantic(name.span, message).into())
+                    }
+                }
             }
             ExprKind::Select { qualifier, name } => {
                 self.resolve_select_target(inner, *qualifier, name, span, exprs, is_simple_assign)
@@ -192,7 +207,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 self.resolve_member_field(expr, class, name, FieldAccess::Expression, !is_this)?;
             if is_own
                 && self.early_construction
-                && let Some((_, field)) = self.class.member_field(name)?
+                && let Some(NamedVariable::Field(_, field)) = self.class.variable_in_scope(name)?
             {
                 self.check_early_assignment(field, name)?;
             }
@@ -216,7 +231,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     ) -> SemaResult<Option<(ClassType, ExprId)>> {
         match select_chain_root(exprs, chain) {
             Some(root) if !self.is_variable_in_scope(root)? => {
-                self.class.scope.resolve_qualifier(exprs, chain).map(Some)
+                self.scope.resolve_qualifier(exprs, chain).map(Some)
             }
             _ => Ok(None),
         }
@@ -248,7 +263,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         access: FieldAccess,
         is_qualified: bool,
     ) -> SemaResult<ActiveTarget> {
-        let permission = self.class.scope.access;
+        let permission = self.scope.access;
         // Only a subclass can use a field because of the selecting type.
         let permission = if access == FieldAccess::Super || !permission.is_in_subclass() {
             permission
@@ -322,7 +337,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// The direct superinterface `I` that `name` denotes in `I.super` (JLS 25 §15.12.1).
     fn resolve_super_interface(&self, name: &QualifiedName) -> SemaResult<ClassType> {
         let span = name.span();
-        let class = self.class.scope.resolve_class(name, span)?;
+        let class = self.scope.resolve_class(name, span)?;
         let classes = self.class.classes;
         let refuse = |problem: &str| {
             let message = format!("`{}` {problem}", name.name.text);
@@ -598,9 +613,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     ) -> SemaResult<Type> {
         let named = match ty {
             ReturnTypeSyntax::Void(_) => Type::Void,
-            ReturnTypeSyntax::Type(ty) => {
-                resolve_type(&ty.base, ty.dims, ty.span, self.class.scope)?
-            }
+            ReturnTypeSyntax::Type(ty) => resolve_type(&ty.base, ty.dims, ty.span, self.scope)?,
         };
         let class = Type::Class(self.class.classes.class_type(JAVA_LANG_CLASS)?);
         self.record_expr_facts(expr, exprs, class, DirectAttribution::ClassLiteral(named));
@@ -628,7 +641,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         span: Span,
         exprs: &ExprArena,
     ) -> SemaResult<Type> {
-        let target = resolve_type(&ty.base, ty.dims, ty.span, self.class.scope)?;
+        let target = resolve_type(&ty.base, ty.dims, ty.span, self.scope)?;
         let source = self.validate_cast_operand(inner, target, span, exprs)?;
         if could_box(self.class.classes, source, target) {
             return Err(boxing_unsupported(span));
@@ -656,7 +669,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         exprs: &ExprArena,
     ) -> SemaResult<DirectAttribution> {
         let source = self.validate_expr_value(inner, span, exprs)?;
-        let target = resolve_type(&ty.base, ty.dims, ty.span, self.class.scope)?;
+        let target = resolve_type(&ty.base, ty.dims, ty.span, self.scope)?;
         self.require_castable(source, target, span)?;
         Ok(DirectAttribution::InstanceOf(target))
     }
@@ -801,7 +814,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             } => dim_exprs.len().saturating_add(*empty_dims as usize),
             NewArrayKind::Init { dims, .. } => *dims as usize,
         };
-        let ty = resolve_type(&new_array.base, dims, new_array.base_span, self.class.scope)?;
+        let ty = resolve_type(&new_array.base, dims, new_array.base_span, self.scope)?;
         match &new_array.kind {
             NewArrayKind::Dims { dim_exprs, .. } => {
                 for &dim in dim_exprs {
@@ -1361,7 +1374,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// methods are in scope.
     #[inline(never)]
     fn class_with_method(&self, name: &str) -> SemaResult<Option<ClassId>> {
-        for class in self.class.scope.enclosing_classes() {
+        for class in self.scope.enclosing_classes() {
             if self.has_method(class, name)? {
                 return Ok(Some(class));
             }
@@ -1381,7 +1394,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         {
             return Ok(true);
         }
-        let access = self.class.scope.access;
+        let access = self.scope.access;
         let found = self.class.all.find_methods(class, name, None, access)?;
         Ok(!found.usable.is_empty())
     }
@@ -1399,7 +1412,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let mut candidates: Vec<MethodCandidate<'c>> = Vec::new();
         for is_by_name in [true, false] {
             let by_name = candidates.len();
-            for import in self.class.scope.unit.static_imports(&name.text, is_by_name) {
+            for import in self.scope.unit.static_imports(&name.text, is_by_name) {
                 for method in self.static_methods(import.class, name, argument_count)? {
                     let is_repeated = candidates.iter().any(|known| known.is_same(&method));
                     let is_shadowed = candidates[..by_name].iter().any(|known| {
@@ -1423,7 +1436,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         name: &Name,
         argument_count: usize,
     ) -> SemaResult<Vec<MethodCandidate<'c>>> {
-        let access = Access::outside(self.class.scope.unit.package());
+        let access = Access::outside(self.scope.unit.package());
         let all = self.class.all;
         let found = all.find_methods(owner, &name.text, Some(argument_count), access)?;
         let mut methods = found.usable;
@@ -1572,7 +1585,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             MethodQualifier::ClassName(class) => self.class.access_through(Type::Class(class))?,
             MethodQualifier::Expression(ty) => self.class.access_through(ty)?,
             MethodQualifier::None | MethodQualifier::Super | MethodQualifier::SuperOf(_) => {
-                self.class.scope.access
+                self.scope.access
             }
         })
     }
@@ -1651,14 +1664,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let mut is_imported = false;
         let class = match qualifier {
             MethodQualifier::None => {
-                let has_other_scopes = self.class.scope.unit.has_static_imports()
+                let has_other_scopes = self.scope.unit.has_static_imports()
                     || self.class.classes.outer(this_class).is_some();
                 let class = if has_other_scopes {
                     self.class_with_method(&name.text)?
                 } else {
                     Some(this_class)
                 };
-                is_imported = class.is_none() && self.class.scope.unit.has_static_imports();
+                is_imported = class.is_none() && self.scope.unit.has_static_imports();
                 ClassType::Source(class.unwrap_or(this_class))
             }
             MethodQualifier::Super => self.require_super(span)?,
@@ -1959,7 +1972,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// A `protected` constructor of another package can be called only with `super(...)`
     /// (JLS 25 §6.6.2.2).
     fn constructor_access(&self, receiver: CallReceiver) -> Access<'c> {
-        self.class.scope.access.with(match receiver {
+        self.scope.access.with(match receiver {
             CallReceiver::NewObject => Selection::New,
             _ => Selection::Own,
         })
@@ -1997,6 +2010,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let (chosen, arg_types) =
             self.select_candidate(candidates, callee, args, span, exprs, false)?;
         self.check_exceptions(&chosen, callee)?;
+        let user = (self.class.this_class(), !self.has_this);
+        let captures = &mut self.expr_facts.captures;
+        captures.add_creation(self.class.classes, user, class, span);
         let index = headers
             .iter()
             .position(|header| header.params == chosen.method.params())
@@ -2022,7 +2038,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let name = &class.name;
         let class_type = match new_object.qualifier {
             Some(qualifier) => self.resolve_inner_class(qualifier, name, span, exprs)?,
-            None => self.class.scope.resolve_class(class, class.span())?,
+            None => self.scope.resolve_class(class, class.span())?,
         };
         let (call, class_type) = match class_type {
             ClassType::Source(class) => {

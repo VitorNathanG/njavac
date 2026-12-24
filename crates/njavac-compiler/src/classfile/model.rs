@@ -112,45 +112,48 @@ pub struct NestedClasses {
 
 struct NestedClass {
     entry: InnerClass,
-    /// The positions of the entries for the class that encloses it and for the member classes
-    /// that the program declares.
-    outer: Option<usize>,
-    members: Vec<usize>,
+    /// The position of the entry for the class around it.
+    enclosing: Option<usize>,
+    /// The positions of the entries for the classes directly in it that the program declares.
+    inside: Vec<usize>,
 }
 
 impl NestedClasses {
-    /// `declared` are the member classes of the program, and `referenced` other ones, which
-    /// class files describe.
-    pub fn new(
-        declared: impl Iterator<Item = InnerClass>,
+    /// `declared` are the nested classes of the program, each with the name of the class
+    /// directly around it, and `referenced` other ones, which class files describe.
+    pub fn new<'a>(
+        declared: impl Iterator<Item = (InnerClass, &'a str)>,
         referenced: impl Iterator<Item = InnerClass>,
     ) -> Self {
         let mut nested = Self::default();
-        for entry in declared {
-            if let (position, Some(outer)) = nested.add(entry) {
-                nested.entries[outer].members.push(position);
+        for (entry, enclosing) in declared {
+            let enclosing = nested.position(enclosing);
+            let position = nested.add(entry, enclosing);
+            if let Some(enclosing) = enclosing {
+                nested.entries[enclosing].inside.push(position);
             }
         }
         for entry in referenced {
-            nested.add(entry);
+            let enclosing = entry.outer.as_ref().and_then(|it| nested.position(it));
+            nested.add(entry, enclosing);
         }
         nested
     }
 
-    /// Add `entry` and return its position and that of the class that encloses it.
-    fn add(&mut self, entry: InnerClass) -> (usize, Option<usize>) {
+    /// Add `entry`, where `enclosing` is the position of the class around it, and return its
+    /// position.
+    fn add(&mut self, entry: InnerClass, enclosing: Option<usize>) -> usize {
         let position = self.entries.len();
-        let outer = entry.outer.as_ref().and_then(|it| self.position(it));
         // No class file can have a name that is too long.
         if let Ok(name) = modified_utf8::encode_str(&entry.class) {
             self.positions.insert(name, position);
         }
         self.entries.push(NestedClass {
             entry,
-            outer,
-            members: Vec::new(),
+            enclosing,
+            inside: Vec::new(),
         });
-        (position, outer)
+        position
     }
 
     fn position(&self, class: &str) -> Option<usize> {
@@ -163,18 +166,18 @@ impl NestedClasses {
     }
 
     /// The entries that the class file of `this_class` lists (JVMS 25 §4.7.6): those of the
-    /// classes in its constant pool, whose names are `named`, those that enclose them, which
-    /// their entries name, and its member classes. They keep their order.
+    /// classes in its constant pool, whose names are `named`, those that enclose them, and
+    /// those directly in it. They keep their order.
     pub(super) fn listed(&self, this_class: &str, named: &[&[u8]]) -> Vec<InnerClass> {
         let mut listed = BTreeSet::new();
         if let Some(own) = self.position(this_class) {
-            listed.extend(&self.entries[own].members);
+            listed.extend(&self.entries[own].inside);
         }
         for &name in named {
             let mut next = self.positions.get(name).copied();
             while let Some(position) = next {
                 listed.insert(position);
-                next = self.entries[position].outer;
+                next = self.entries[position].enclosing;
             }
         }
         let listed = listed.into_iter();
@@ -193,6 +196,14 @@ pub enum Attribute {
     SourceFile(String),
     BootstrapMethods(Vec<BootstrapMethod>),
     InnerClasses(Vec<InnerClass>),
+    /// Where a local class is declared.
+    EnclosingMethod {
+        /// The internal name of the innermost class around the declaration.
+        class: String,
+        /// The name and the descriptor of the method. None if no method contains the
+        /// declaration.
+        method: Option<(String, String)>,
+    },
     /// The internal names of the exceptions that a method declares.
     Exceptions(Vec<String>),
     /// The internal name of the top-level class that encloses the class.
@@ -214,6 +225,7 @@ impl Attribute {
             Self::SourceFile(_) => AttributeKind::SourceFile,
             Self::BootstrapMethods(_) => AttributeKind::BootstrapMethods,
             Self::InnerClasses(_) => AttributeKind::InnerClasses,
+            Self::EnclosingMethod { .. } => AttributeKind::EnclosingMethod,
             Self::Exceptions(_) => AttributeKind::Exceptions,
             Self::NestHost(_) => AttributeKind::NestHost,
             Self::NestMembers(_) => AttributeKind::NestMembers,

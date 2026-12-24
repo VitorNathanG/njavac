@@ -26,7 +26,7 @@ use crate::classfile::{
     Attribute, ClassFile, ClassfileError, ConstantPool, ConstantValueEntry, Field, InnerClass,
     NestedClasses,
 };
-use crate::desugar::LoweredClass;
+use crate::desugar::{EnclosingMethod, LoweredClass};
 use crate::diagnostic::{CompileResult, Diagnostic, UnitDiagnostic};
 use crate::library::{ACC_FINAL, ACC_SYNTHETIC, InnerClassRecord};
 use crate::sema::{ASSERTIONS_DISABLED, Analysis, CompileConstant, PrimitiveConstant};
@@ -130,11 +130,13 @@ pub fn plan(
         name: it.name.clone(),
         flags: it.flags,
     };
-    let declared = analysis.classes().member_classes().into_iter();
+    let declared = analysis.classes().nested_classes().into_iter();
     // A class file can describe an older form of a class of the source.
     let referenced = analysis.classes().library().nested_classes().into_iter();
     let referenced = referenced.filter(|it| analysis.classes().find(&it.class).is_none());
-    let nested_classes = NestedClasses::new(declared.map(entry), referenced.map(entry));
+    let declared =
+        declared.map(|(it, enclosing)| (entry(it), analysis.classes().internal_name(enclosing)));
+    let nested_classes = NestedClasses::new(declared, referenced.map(entry));
     let nested_classes = Rc::new(nested_classes);
     classes
         .iter()
@@ -211,6 +213,15 @@ fn plan_class(
         fields.push(Field::new(access_flags, name.clone(), descriptor));
     }
 
+    for variable in &info.captured {
+        let mut descriptor = String::new();
+        variable
+            .ty
+            .write_descriptor(analysis.classes(), &mut descriptor);
+        let access_flags = ACC_FINAL | ACC_SYNTHETIC;
+        fields.push(Field::new(access_flags, variable.field.clone(), descriptor));
+    }
+
     let mut methods = Vec::with_capacity(lowered.methods.len());
     for method in &lowered.methods {
         methods.extend(lowering::gen_method(&mut lowering, source, method)?);
@@ -235,15 +246,25 @@ fn plan_class(
             .push(Attribute::BootstrapMethods(bootstrap_methods));
     }
     let classes = analysis.classes();
+    if let Some(EnclosingMethod { class, method }) = lowered.enclosing_method {
+        class_file.attributes.push(Attribute::EnclosingMethod {
+            class: classes.internal_name(class).to_owned(),
+            method: method.map(|it| (it.name.clone(), it.descriptor.clone())),
+        });
+    }
     let nest_host = classes.outermost(info.id);
     if nest_host != info.id {
         let host = classes.internal_name(nest_host).to_owned();
         class_file.attributes.push(Attribute::NestHost(host));
-    } else if classes.has_member_classes(info.id) {
+    } else {
         let members = classes.classes_inside(info.id);
-        let members = members.map(|it| classes.internal_name(it).to_owned());
-        let members = Attribute::NestMembers(members.collect());
-        class_file.attributes.push(members);
+        let members: Vec<_> = members
+            .map(|it| classes.internal_name(it).to_owned())
+            .collect();
+        if !members.is_empty() {
+            let members = Attribute::NestMembers(members);
+            class_file.attributes.push(members);
+        }
     }
     class_file.nested_classes = nested_classes;
     let interfaces = &analysis.classes().parents(info.id).interfaces;
@@ -1486,6 +1507,8 @@ mod tests {
                 unit: 0,
                 span: Span::new(0, 90),
                 outer: None,
+                local: None,
+                exprs: ExprArena::default().range_from(0),
                 is_static: false,
                 visibility: crate::ast::Visibility::Public,
                 kind: crate::ast::ClassKind::Open,

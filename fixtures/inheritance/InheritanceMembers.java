@@ -1,12 +1,12 @@
 public class InheritanceMembers {
     public static void main(String[] args) {
-        Square square = new Square(3);
+        InheritedSquare square = new InheritedSquare(3);
         Shape shape = square;
         System.out.println(square.name.length + " " + shape.name + " " + ((Shape) square).name);
         System.out.println(square.describe() + " " + shape.describe());
-        System.out.println(shape.area() + " " + square.sides() + " " + Square.sides());
-        System.out.println(Shape.sides() + " " + square.made + " " + Shape.made + " " + Square.made);
-        Square.made = 40;
+        System.out.println(shape.area() + " " + square.sides() + " " + InheritedSquare.sides());
+        System.out.println(Shape.sides() + " " + square.made + " " + Shape.made + " " + InheritedSquare.made);
+        InheritedSquare.made = 40;
         shape.made++;
         System.out.println(Shape.made);
         System.out.println(square.change());
@@ -15,8 +15,8 @@ public class InheritanceMembers {
         System.out.println(shape.secret() + " " + square.secret() + " " + square.both(square));
         System.out.println(new Tile().describe() + " " + new Tile().toString());
         System.out.println(square.equals(shape) + " " + (square.hashCode() == shape.hashCode()));
-        Square none = null;
-        System.out.println(none.sides() + none.made + Square.CODE);
+        InheritedSquare none = null;
+        System.out.println(none.sides() + none.made + InheritedSquare.CODE);
         System.out.println(none.area());
     }
 }
@@ -52,17 +52,17 @@ class Shape {
         return hidden();
     }
 
-    String both(Square square) {
+    String both(InheritedSquare square) {
         return ((Shape) square).hidden() + ", " + square.hidden();
     }
 }
 
-class Square extends Shape {
+class InheritedSquare extends Shape {
     static final int NEXT = CODE + 1;
     char[] name = {'s', 'q'};
     int side;
 
-    Square(int side) {
+    InheritedSquare(int side) {
         this.side = side;
     }
 
@@ -99,7 +99,7 @@ class Square extends Shape {
                 return 1;
             case NEXT:
                 return 2;
-            case Square.CODE + 2:
+            case InheritedSquare.CODE + 2:
                 return 3;
             default:
                 byte small = CODE;
@@ -109,7 +109,7 @@ class Square extends Shape {
     }
 }
 
-class Tile extends Square {
+class Tile extends InheritedSquare {
     Tile() {
         super(1);
         scale = 9;

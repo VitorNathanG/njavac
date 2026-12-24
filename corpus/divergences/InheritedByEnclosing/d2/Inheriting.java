@@ -6,4 +6,13 @@ public class Inheriting extends d1.Middle {
             return count + twenty();
         }
     }
+
+    public static int inLocalClass() {
+        class Local {
+            int sum() {
+                return count + twenty();
+            }
+        }
+        return new Local().sum();
+    }
 }

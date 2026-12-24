@@ -118,7 +118,7 @@ impl ConstantPool {
         Ok(idx)
     }
 
-    fn name_and_type(&mut self, name: &str, desc: &str) -> Result<u16, ClassfileError> {
+    pub(super) fn name_and_type(&mut self, name: &str, desc: &str) -> Result<u16, ClassfileError> {
         let name = self.utf8(name)?;
         let desc = self.utf8(desc)?;
         self.intern_fixed(FixedEntry::NameAndType(name, desc))
@@ -427,6 +427,14 @@ mod tests {
             self.entries
                 .get(&slot)
                 .unwrap_or_else(|| panic!("missing pool slot {slot}"))
+        }
+
+        /// Name and descriptor of the `CONSTANT_NameAndType` at `slot`.
+        pub(crate) fn name_and_type(&self, slot: u16) -> (&str, &str) {
+            let DecodedEntry::NameAndType(name, descriptor) = self.get(slot) else {
+                panic!("pool slot {slot} is not NameAndType");
+            };
+            (self.utf8(*name), self.utf8(*descriptor))
         }
 
         /// Owner, name, and descriptor of the `CONSTANT_Fieldref` at `slot`.

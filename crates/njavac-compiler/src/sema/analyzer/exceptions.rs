@@ -7,7 +7,7 @@ use crate::span::Span;
 
 use super::super::library_member::{is_checked, is_permitted, is_throwable};
 use super::super::subtyping::{common_superclass, is_class_subtype};
-use super::super::{Finality, LocalId, resolve_exception};
+use super::super::{Finality, LocalId, ResolvedVar, resolve_exception};
 use super::{DaDuState, Jump, LocalBitSet, MethodAnalyzer, Permitted, intersect};
 
 /// A `try` block that is being analyzed.
@@ -69,6 +69,17 @@ pub(super) struct Handler<'m> {
     rethrown: Vec<ClassType>,
 }
 
+impl Handler<'_> {
+    /// Whether `local` is the parameter of the clause.
+    pub(super) fn is_for(&self, local: LocalId) -> bool {
+        self.parameter == local
+    }
+
+    pub(super) fn rethrown(&self) -> &[ClassType] {
+        &self.rethrown
+    }
+}
+
 impl<'m> MethodAnalyzer<'_, '_, 'm> {
     /// Outside `validate_stmt_with_label`, whose stack frame repeats for nested statements.
     #[inline(never)]
@@ -114,10 +125,18 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
     /// The checked exceptions of `throw expr`, if `expr` is an exception parameter that is
     /// `final` or effectively final (JLS 25 §11.2.2).
     fn rethrown(&mut self, expr: ExprId, exprs: &ExprArena) -> Option<Vec<ClassType>> {
-        let ExprKind::Name(name) = &exprs[exprs.unwrap_parens(expr)] else {
+        let inner = exprs.unwrap_parens(expr);
+        let ExprKind::Name(name) = &exprs[inner] else {
             return None;
         };
-        let local = self.lookup_local(&name.text)?.id;
+        let local = match self.expr_facts.variables[inner.index()]? {
+            ResolvedVar::Local(local) => local,
+            // A local class can only use it if it is `final` or effectively final.
+            ResolvedVar::Outer(id) => {
+                return self.expr_facts.captures.variable(id).rethrown.clone();
+            }
+            ResolvedVar::Field { .. } | ResolvedVar::LibraryField { .. } => return None,
+        };
         let handler = self.handlers.iter_mut().find(|it| it.parameter == local)?;
         let is_final = self.locals[local.0].finality != Finality::Mutable
             || !*handler
@@ -310,7 +329,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         for clause in catches {
             let mut caught = Vec::with_capacity(clause.classes.len());
             for name in &clause.classes {
-                let class = resolve_exception(name, self.class.scope)?;
+                let class = resolve_exception(name, self.scope)?;
                 for &earlier in clauses.iter().flatten() {
                     if is_class_subtype(classes, class, earlier)? {
                         let message = format!("`{}` has already been caught", name.name.text);

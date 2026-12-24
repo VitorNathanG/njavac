@@ -1,10 +1,11 @@
 use super::{
     Parser, is_disallowed_ident, is_primitive_type, is_reserved_word, is_valid_type_ident,
+    member_modifier_kind,
 };
 use crate::ast::{
-    CatchClause, ConstructorCallee, ExprId, ExprKind, ForCond, ForExpr, ForInit, ForStmt,
-    LocalDecl, LocalDeclId, LocalDeclarator, Name, Resource, Stmt, StmtKind, SwitchGroup,
-    SwitchLabel, Synchronized, TryResource,
+    CatchClause, ClassPlace, ConstructorCallee, ExprId, ExprKind, ForCond, ForExpr, ForInit,
+    ForStmt, LocalDecl, LocalDeclId, LocalDeclarator, Name, Resource, Stmt, StmtKind, SwitchGroup,
+    SwitchLabel, Synchronized, TryResource, validate_no_duplicate_or_conflicting_access,
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::lexer::{Token, TokenKind};
@@ -14,6 +15,21 @@ impl Parser {
     /// A statement inside a method body, `{ ... }` block, or switch group (allows local declarations).
     pub(super) fn block_statement(&mut self) -> CompileResult<Stmt> {
         self.statement_inner(true)
+    }
+
+    /// The statements up to a token that `is_end` accepts. They are the scope of the local
+    /// classes among them.
+    pub(super) fn local_scope(
+        &mut self,
+        is_end: impl Fn(&TokenKind) -> bool,
+    ) -> CompileResult<Vec<Stmt>> {
+        let enclosing = self.member;
+        let mut stmts = Vec::new();
+        while !is_end(self.peek()) {
+            stmts.push(self.block_statement()?);
+        }
+        self.member = enclosing;
+        Ok(stmts)
     }
 
     /// A single statement inside an unbraced `if`/`else`, loop, or labeled body
@@ -109,13 +125,12 @@ impl Parser {
                     paren_line,
                 }
             }
+            _ if self.starts_local_class() => {
+                self.check_local_decl(allow_local_decl)?;
+                self.local_class()?
+            }
             _ if self.starts_local_decl() => {
-                if !allow_local_decl {
-                    return Err(Diagnostic::parse(
-                        self.span(),
-                        "a local declaration is not allowed here",
-                    ));
-                }
+                self.check_local_decl(allow_local_decl)?;
                 let decl = self.local_decl_body(&[TokenKind::Semicolon])?;
                 self.expect(&TokenKind::Semicolon)?;
                 StmtKind::LocalDecl(decl)
@@ -139,6 +154,41 @@ impl Parser {
         };
         let span = start.join(self.previous_span());
         Ok(Stmt { span, line, kind })
+    }
+
+    fn check_local_decl(&self, is_allowed: bool) -> CompileResult<()> {
+        if is_allowed {
+            return Ok(());
+        }
+        Err(Diagnostic::parse(
+            self.span(),
+            "a local declaration is not allowed here",
+        ))
+    }
+
+    /// Whether modifiers of any kind and then `class` or `interface` follow.
+    fn starts_local_class(&self) -> bool {
+        let mut offset = 0;
+        while member_modifier_kind(self.peek_kind(offset)).is_some() {
+            offset += 1;
+        }
+        match self.peek_kind(offset) {
+            TokenKind::Class => true,
+            TokenKind::Ident(word) => word == "interface",
+            _ => false,
+        }
+    }
+
+    #[inline(never)]
+    fn local_class(&mut self) -> CompileResult<StmtKind> {
+        let start = self.span();
+        let modifiers = self.scan_member_modifiers();
+        validate_no_duplicate_or_conflicting_access(&modifiers)
+            .map_err(|(span, message)| Diagnostic::parse(span, message))?;
+        let position = self.class(start, &modifiers, ClassPlace::InBlock)?;
+        let member = self.member.as_mut();
+        member.expect("a statement is in a member").last_local = Some(position);
+        Ok(StmtKind::LocalClass(position))
     }
 
     // `. super (<args>)` after `qualifier`, at which the expression ends
@@ -292,7 +342,7 @@ impl Parser {
         let name = self.expect_name()?;
         self.expect(&TokenKind::RParen)?;
         let id = self.next_local_decl_id();
-        let first_expr = self.exprs.len();
+        let (first_expr, first_class) = (self.exprs.len(), self.classes.len());
         let (block, _) = self.parse_braced_body()?;
         Ok(CatchClause {
             id,
@@ -301,7 +351,10 @@ impl Parser {
             classes,
             name,
             block,
-            block_exprs: self.exprs.range_from(first_expr),
+            block_exprs: self.exprs.ranges_from(
+                first_expr,
+                self.classes[first_class..].iter().map(|it| &it.exprs),
+            ),
         })
     }
 
@@ -549,13 +602,12 @@ impl Parser {
                     ),
                 ));
             }
-            let mut stmts = Vec::new();
-            while !matches!(
-                self.peek(),
-                TokenKind::Case | TokenKind::Default | TokenKind::RBrace | TokenKind::Eof
-            ) {
-                stmts.push(self.block_statement()?);
-            }
+            let stmts = self.local_scope(|it| {
+                matches!(
+                    it,
+                    TokenKind::Case | TokenKind::Default | TokenKind::RBrace | TokenKind::Eof
+                )
+            })?;
             groups.push(SwitchGroup { labels, stmts });
         }
         self.expect(&TokenKind::RBrace)?;

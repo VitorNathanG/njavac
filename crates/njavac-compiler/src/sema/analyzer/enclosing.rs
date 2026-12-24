@@ -51,8 +51,8 @@ impl MethodAnalyzer<'_, '_, '_> {
     /// constant variable needs no instance.
     pub(super) fn use_field_instance(&mut self, class: ClassId, field: ActiveTarget) {
         let constant = match field {
-            ActiveTarget::Field { id, .. } => &self.class.fields[id.index()].constant_value,
-            ActiveTarget::LibraryField(id) => &self.expr_facts.library_field(id).constant,
+            ActiveTarget::Field { id, .. } => self.class.fields[id.index()].constant_value(),
+            ActiveTarget::LibraryField(id) => self.expr_facts.library_field(id).constant.as_ref(),
             ActiveTarget::Local(_) | ActiveTarget::ArrayElement(_) => {
                 unreachable!("the target is a field")
             }
@@ -66,12 +66,12 @@ impl MethodAnalyzer<'_, '_, '_> {
     #[inline(never)]
     pub(super) fn validate_qualified_this(&mut self, name: &QualifiedName) -> SemaResult<Type> {
         let span = name.span();
-        let class = self.class.scope.resolve_class(name, span)?;
+        let class = self.scope.resolve_class(name, span)?;
         let refuse = |problem: &str| {
             let message = format!("`{}{problem}", name.name.text);
             Err(Diagnostic::semantic(span, message).into())
         };
-        let mut enclosing = self.class.scope.enclosing_classes();
+        let mut enclosing = self.scope.enclosing_classes();
         let Some(target) = enclosing.find(|&it| ClassType::Source(it) == class) else {
             return refuse("` does not enclose the code");
         };
@@ -90,7 +90,7 @@ impl MethodAnalyzer<'_, '_, '_> {
         let ExprKind::This(Some(name)) = &exprs[exprs.unwrap_parens(expr)] else {
             return Ok(false);
         };
-        let class = self.class.scope.resolve_class(name, name.span())?;
+        let class = self.scope.resolve_class(name, name.span())?;
         Ok(class == ClassType::Source(self.class.this_class()))
     }
 
@@ -106,7 +106,7 @@ impl MethodAnalyzer<'_, '_, '_> {
         let ty = self.validate_expr_value(qualifier, span, exprs)?;
         self.require_accessible_type(ty, name)?;
         let member = match ty {
-            Type::Class(class) => self.class.scope.member_class(class, name)?,
+            Type::Class(class) => self.scope.member_class(class, name)?,
             _ => None,
         };
         let member = member.ok_or_else(|| unknown_symbol(name))?;
@@ -130,8 +130,9 @@ impl MethodAnalyzer<'_, '_, '_> {
     }
 
     /// The enclosing instance for `inner`, called `name`, without a qualifier: that of the
-    /// innermost class from `innermost` outwards of which `inner` is a member (JLS 25
-    /// §8.8.7.1, §15.9.2). None if `inner` is no inner class.
+    /// class around a local class, or of the innermost class from `innermost` outwards of
+    /// which `inner` is a member (JLS 25 §8.8.7.1, §15.9.2). None if `inner` takes no
+    /// enclosing instance.
     pub(super) fn implicit_instance(
         &mut self,
         inner: ClassId,
@@ -139,12 +140,30 @@ impl MethodAnalyzer<'_, '_, '_> {
         name: &Name,
     ) -> SemaResult<Option<EnclosingInstance>> {
         let classes = self.class.classes;
-        if classes.instance_outer(inner).is_none() {
+        let outer = classes.instance_outer(inner);
+        if classes.local_scope(inner).is_some() {
+            return match outer {
+                Some(outer) if self.has_instance(outer) => {
+                    self.use_instance(outer);
+                    Ok(Some(EnclosingInstance::Current(outer)))
+                }
+                Some(_) => Err(needs_instance(name).into()),
+                None if self.shares_static_context(inner) => Ok(None),
+                None => {
+                    let message = format!(
+                        "the local class `{}` cannot be created or extended from another static context",
+                        name.text
+                    );
+                    Err(Diagnostic::semantic(name.span, message).into())
+                }
+            };
+        }
+        if outer.is_none() {
             return Ok(None);
         }
         let (simple_name, binary_name) = (classes.simple_name(inner), classes.internal_name(inner));
         for class in std::iter::successors(innermost, |&it| classes.outer(it)) {
-            let access = self.class.scope.access;
+            let access = self.scope.access;
             let members = member_classes(classes, ClassType::Source(class), simple_name, access)?;
             if members.iter().any(|it| it.class == binary_name) {
                 if !self.has_instance(class) {
@@ -168,11 +187,11 @@ impl MethodAnalyzer<'_, '_, '_> {
     ) -> SemaResult<Option<EnclosingInstance>> {
         let classes = self.class.classes;
         let inner = match superclass {
-            ClassType::Source(class) => classes.instance_outer(class).map(|outer| (class, outer)),
+            ClassType::Source(class) => Some(class),
             _ => None,
         };
         let Some(qualifier) = qualifier else {
-            let Some((class, _)) = inner else {
+            let Some(class) = inner else {
                 return Ok(None);
             };
             let name = self.class_name_at(superclass, span);
@@ -180,7 +199,7 @@ impl MethodAnalyzer<'_, '_, '_> {
         };
         let ty = self.validate_expr_value(qualifier, span, exprs)?;
         let name = self.class_name_at(superclass, span);
-        let Some((_, outer)) = inner else {
+        let Some(outer) = inner.and_then(|it| classes.instance_outer(it)) else {
             let message = format!("`{}` takes no enclosing instance", name.text);
             return Err(Diagnostic::semantic(span, message).into());
         };

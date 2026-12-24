@@ -23,13 +23,13 @@ use std::num::NonZeroU8;
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::fxhash::FxHashMap;
+use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::java_string::JavaString;
 use crate::library::{
     ACC_ABSTRACT, ACC_FINAL, ACC_INTERFACE, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC,
     Access, Body, ClassFileRecord, FieldRecord, InnerClassRecord, JAVA_LANG_OBJECT,
-    JAVA_LANG_STRING, Library, LibraryClassId, LibraryError, MethodRecord, Origin, SourceClasses,
-    Supertype, UsedClasses,
+    JAVA_LANG_STRING, Library, LibraryClassId, LibraryError, MethodRecord, Nesting, Origin,
+    SourceClasses, Supertype, UsedClasses,
 };
 use crate::span::Span;
 
@@ -604,6 +604,8 @@ pub enum ClassPlace {
     TopLevel,
     InClass,
     InInterface,
+    /// In a block (JLS 25 §14.3).
+    InBlock,
 }
 
 /// What the modifiers of a class or interface say.
@@ -624,11 +626,13 @@ impl ClassModifiers {
     ) -> Result<Self, (Span, String)> {
         let mut visibility = match place {
             ClassPlace::InInterface => Visibility::Public,
-            ClassPlace::TopLevel | ClassPlace::InClass => Visibility::PackagePrivate,
+            ClassPlace::TopLevel | ClassPlace::InClass | ClassPlace::InBlock => {
+                Visibility::PackagePrivate
+            }
         };
         let mut is_static = match place {
             ClassPlace::TopLevel => false,
-            ClassPlace::InClass => is_interface,
+            ClassPlace::InClass | ClassPlace::InBlock => is_interface,
             ClassPlace::InInterface => true,
         };
         let mut kind = if is_interface {
@@ -638,7 +642,10 @@ impl ClassModifiers {
         };
         for modifier in modifiers {
             let combined = match (modifier.kind, place) {
-                (ModifierKind::Public, _) => {
+                (
+                    ModifierKind::Public,
+                    ClassPlace::TopLevel | ClassPlace::InClass | ClassPlace::InInterface,
+                ) => {
                     visibility = Visibility::Public;
                     continue;
                 }
@@ -657,7 +664,12 @@ impl ClassModifiers {
                 (ModifierKind::Abstract, _) => ClassKind::Abstract,
                 (ModifierKind::Final, _) if !is_interface => ClassKind::Final,
                 (other, _) => {
-                    let noun = if is_interface { "interface" } else { "class" };
+                    let noun = match (place, is_interface) {
+                        (ClassPlace::InBlock, true) => "local interface",
+                        (ClassPlace::InBlock, false) => "local class",
+                        (_, true) => "interface",
+                        (_, false) => "class",
+                    };
                     let message = format!("modifier `{}` not allowed on {noun}", other.as_str());
                     return Err((modifier.span, message));
                 }
@@ -681,6 +693,16 @@ impl ClassModifiers {
     }
 }
 
+/// Where the body of a class declares a local class or interface.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct LocalPlace {
+    /// The position of the member with the declaration among [`Class::members`].
+    pub member: usize,
+    /// The position in the program of the local class that the same member declares before and
+    /// that is in scope. If there are several, it is the last one.
+    pub previous: Option<usize>,
+}
+
 /// `modifiers class Name [extends Superclass] [implements Interfaces] { ... }` or
 /// `modifiers interface Name [extends Interfaces] { ... }`.
 #[derive(Debug)]
@@ -688,9 +710,11 @@ pub struct Class {
     /// The position of its source unit, which its spans and lines refer to.
     pub unit: usize,
     /// The position in the program of the class whose body declares it, if it is a member
-    /// class.
+    /// class or a local one.
     pub outer: Option<usize>,
-    /// Whether it is a static member class, explicitly or implicitly (JLS 25 §8.5.1, §9.5).
+    /// Present for a local class.
+    pub local: Option<LocalPlace>,
+    /// Whether it is static, explicitly or implicitly (JLS 25 §8.5.1, §9.5, §14.3).
     pub is_static: bool,
     pub span: Span,
     /// The access, which the implicit constructor shares.
@@ -707,9 +731,21 @@ pub struct Class {
     /// Declared fields, constructors, methods, and initializer blocks in exact
     /// textual order, without the member classes.
     pub members: Vec<ClassMember>,
+    /// The expressions of its body.
+    pub exprs: ExprRange,
 }
 
 impl Class {
+    /// Whether the member at `position` runs without an instance of the class.
+    pub fn is_static_member(&self, position: usize) -> bool {
+        match &self.members[position] {
+            ClassMember::Field(field) => field.modifiers.is_static(),
+            ClassMember::Method(method) => method.modifiers.is_static(),
+            ClassMember::StaticInit(_) => true,
+            ClassMember::Constructor(_) | ClassMember::InstanceInit(_) => false,
+        }
+    }
+
     /// The flags of the declaration, with those that it has without the words.
     pub fn declared_flags(&self) -> u16 {
         let kind = match self.kind {
@@ -925,8 +961,13 @@ struct ClassEntry {
     flags: u16,
     /// The class whose body declares it.
     outer: Option<ClassId>,
-    /// If it is a member class or has one: the classes that enclose it, each after its own
-    /// enclosing one, the class itself, and its member classes.
+    /// The class of the immediately enclosing instance, if it is an inner class with one (JLS 25
+    /// §8.1.3).
+    instance_outer: Option<ClassId>,
+    /// Present for a local class.
+    local: Option<LocalScope>,
+    /// The nested classes among those that enclose it, each after its own enclosing one, the
+    /// class itself if it is nested, and its member classes.
     inner_classes: Vec<InnerClassRecord>,
     /// Nothing as long as the class is not resolved, and for one without clauses.
     parents: OnceCell<Parents>,
@@ -936,12 +977,21 @@ struct ClassEntry {
 }
 
 impl ClassEntry {
-    /// The entry for the class itself and its position, if it is a member class.
+    /// The entry for the class itself and its position, if it is a nested class.
     fn own_inner_class(&self) -> Option<(usize, &InnerClassRecord)> {
         self.outer?;
         let mut entries = self.inner_classes.iter().enumerate();
         entries.find(|(_, it)| it.class == self.name)
     }
+}
+
+/// The place of a local class.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LocalScope {
+    /// The next local class outwards that is in scope there in the same member.
+    pub(crate) previous: Option<ClassId>,
+    /// Whether it is declared in a static context (JLS 25 §8.1.3).
+    pub(crate) is_static_context: bool,
 }
 
 /// The direct supertypes of a source class.
@@ -1108,9 +1158,17 @@ impl<'l> ClassTable<'l> {
                 entry.flags,
                 name_of(&parents.superclass),
                 parents.interfaces.iter().map(name_of).collect(),
-                entry.inner_classes.clone(),
+                self.nesting(class),
             ))
         })
+    }
+
+    /// The top-level class of `class`, and the entries for the member and local classes in it.
+    pub(crate) fn nesting(&self, class: ClassId) -> Nesting {
+        Nesting {
+            top_level: self.internal_name(self.outermost(class)).to_owned(),
+            inner_classes: self.entries[class.index()].inner_classes.clone(),
+        }
     }
 
     /// Whether the class has a supertype other than `Object`.
@@ -1187,7 +1245,7 @@ impl<'l> ClassTable<'l> {
             return Err(ClassTableError::Package);
         }
         let source_name = name.replace('/', ".");
-        self.add(name, source_name, flags, None)
+        self.add(name, source_name, flags)
     }
 
     /// Declare a member class of `outer`. `flags` are those of the declaration.
@@ -1197,25 +1255,79 @@ impl<'l> ClassTable<'l> {
         simple_name: &str,
         flags: u16,
     ) -> Result<ClassId, ClassTableError> {
-        let enclosing = std::iter::successors(Some(outer), |&class| self.outer(class));
-        let is_enclosing_name = |class: ClassId| self.simple_name(class) == simple_name;
-        if enclosing.into_iter().any(is_enclosing_name) {
+        if self.is_enclosing_name(outer, simple_name) {
             return Err(ClassTableError::Duplicate);
         }
         let outer_entry = &self.entries[outer.index()];
         let name = format!("{}${simple_name}", outer_entry.name);
         let source_name = format!("{}.{simple_name}", outer_entry.source_name);
         let entry = InnerClassRecord {
-            class: name.clone(),
+            class: name,
             outer: Some(outer_entry.name.clone()),
             name: Some(simple_name.to_owned()),
             flags,
         };
+        let class = self.add_nested(outer, source_name, entry.clone())?;
+        self.entries[outer.index()].inner_classes.push(entry);
+        if flags & ACC_STATIC == 0 {
+            self.entries[class.index()].instance_outer = Some(outer);
+        }
+        Ok(class)
+    }
+
+    /// Declare a local class in a member of `outer`. `flags` are those of the declaration, and
+    /// `taken` are the binary names of other classes of the source, which can be declared later.
+    pub(crate) fn declare_local(
+        &mut self,
+        outer: ClassId,
+        simple_name: &str,
+        flags: u16,
+        scope: LocalScope,
+        taken: &FxHashSet<String>,
+    ) -> Result<ClassId, ClassTableError> {
+        if self.is_enclosing_name(outer, simple_name)
+            || self.find_local(scope.previous, simple_name).is_some()
+        {
+            return Err(ClassTableError::Duplicate);
+        }
+        let outer_name = self.internal_name(outer);
+        // JLS 25 §13.1 leaves the number open.
+        let mut names = (1..).map(|number: u32| format!("{outer_name}${number}{simple_name}"));
+        let name = names.find(|it| !self.by_name.contains_key(it) && !taken.contains(it));
+        let entry = InnerClassRecord {
+            class: name.expect("there are more numbers than classes"),
+            outer: None,
+            name: Some(simple_name.to_owned()),
+            flags,
+        };
+        let class = self.add_nested(outer, simple_name.to_owned(), entry)?;
+        let own = &mut self.entries[class.index()];
+        own.local = Some(scope);
+        if flags & ACC_STATIC == 0 && !scope.is_static_context {
+            own.instance_outer = Some(outer);
+        }
+        Ok(class)
+    }
+
+    /// Whether `outer` or a class that encloses it has the name `simple_name` (JLS 25 §8.1).
+    fn is_enclosing_name(&self, outer: ClassId, simple_name: &str) -> bool {
+        let mut enclosing = std::iter::successors(Some(outer), |&class| self.outer(class));
+        enclosing.any(|class| self.simple_name(class) == simple_name)
+    }
+
+    /// Add the class of `entry`, whose flags are those of the declaration.
+    fn add_nested(
+        &mut self,
+        outer: ClassId,
+        source_name: String,
+        entry: InnerClassRecord,
+    ) -> Result<ClassId, ClassTableError> {
+        let flags = entry.flags;
+        let outer_entry = &self.entries[outer.index()];
         let mut inner_classes = Vec::new();
         if let Some((position, _)) = outer_entry.own_inner_class() {
             inner_classes.extend_from_slice(&outer_entry.inner_classes[..=position]);
         }
-        inner_classes.push(entry.clone());
         // The class file has no other access, and no flag for a static class (JVMS 25 §4.1).
         let access = if flags & (ACC_PUBLIC | ACC_PROTECTED) != 0 {
             ACC_PUBLIC
@@ -1224,13 +1336,14 @@ impl<'l> ClassTable<'l> {
         };
         let access_flags = ACC_PUBLIC | ACC_PROTECTED | ACC_PRIVATE | ACC_STATIC;
         let class = self.add(
-            name,
+            entry.class.clone(),
             source_name,
             flags & !access_flags | access,
-            Some(outer),
         )?;
-        self.entries[class.index()].inner_classes = inner_classes;
-        self.entries[outer.index()].inner_classes.push(entry);
+        inner_classes.push(entry);
+        let own = &mut self.entries[class.index()];
+        own.outer = Some(outer);
+        own.inner_classes = inner_classes;
         Ok(class)
     }
 
@@ -1239,7 +1352,6 @@ impl<'l> ClassTable<'l> {
         name: String,
         source_name: String,
         flags: u16,
-        outer: Option<ClassId>,
     ) -> Result<ClassId, ClassTableError> {
         let index = u16::try_from(self.entries.len()).map_err(|_| ClassTableError::Full)?;
         let Entry::Vacant(entry) = self.by_name.entry(name.clone()) else {
@@ -1250,7 +1362,9 @@ impl<'l> ClassTable<'l> {
             name,
             source_name,
             flags,
-            outer,
+            outer: None,
+            instance_outer: None,
+            local: None,
             inner_classes: Vec::new(),
             parents: OnceCell::new(),
             record: OnceCell::new(),
@@ -1285,7 +1399,7 @@ impl<'l> ClassTable<'l> {
         ClassId(index.to_ne_bytes())
     }
 
-    /// The class whose body declares `class`, if it is a member class.
+    /// The class whose body declares `class`, if it is a member class or a local one.
     pub(crate) fn outer(&self, class: ClassId) -> Option<ClassId> {
         self.entries[class.index()].outer
     }
@@ -1293,9 +1407,37 @@ impl<'l> ClassTable<'l> {
     /// The class of the immediately enclosing instance of `class`, if `class` is an inner
     /// class (JLS 25 §8.1.3).
     pub(crate) fn instance_outer(&self, class: ClassId) -> Option<ClassId> {
-        let entry = &self.entries[class.index()];
-        let (_, own) = entry.own_inner_class()?;
-        entry.outer.filter(|_| own.flags & ACC_STATIC == 0)
+        self.entries[class.index()].instance_outer
+    }
+
+    /// The place of `class`, if it is a local class.
+    pub(crate) fn local_scope(&self, class: ClassId) -> Option<LocalScope> {
+        self.entries[class.index()].local
+    }
+
+    /// The class `name` among `innermost` and the local classes that are in scope before it in
+    /// the same member.
+    pub(crate) fn find_local(&self, innermost: Option<ClassId>, name: &str) -> Option<ClassId> {
+        let previous = |&class: &ClassId| self.local_scope(class)?.previous;
+        std::iter::successors(innermost, previous).find(|&it| self.simple_name(it) == name)
+    }
+
+    /// The innermost class around `class`, or `class` itself, that is no member class.
+    pub(crate) fn unit_of_analysis(&self, mut class: ClassId) -> ClassId {
+        while self.local_scope(class).is_none()
+            && let Some(outer) = self.outer(class)
+        {
+            class = outer;
+        }
+        class
+    }
+
+    /// `class`, which is no member class, with its member classes and theirs, each after its
+    /// enclosing one.
+    pub(crate) fn with_member_classes(&self, class: ClassId) -> impl Iterator<Item = ClassId> {
+        let inside = self.classes_inside(class);
+        let members = inside.filter(move |&it| self.unit_of_analysis(it) == class);
+        std::iter::once(class).chain(members)
     }
 
     /// The name of `class` without its package and the classes that enclose it.
@@ -1313,13 +1455,14 @@ impl<'l> ClassTable<'l> {
         outermost
     }
 
-    /// The classes that the body of the top-level class `class` contains, each after its
-    /// enclosing one.
+    /// The classes that the body of `class` contains, each after its enclosing one.
     pub(crate) fn classes_inside(&self, class: ClassId) -> impl Iterator<Item = ClassId> {
         // The program has them directly after the class.
         let following = class.index() + 1..self.entries.len();
         let following = following.map(|position| self.at(position));
-        following.take_while(|&it| self.outer(it).is_some())
+        // The next class outside is declared by one before `class`, or by none.
+        following
+            .take_while(move |&it| self.outer(it).is_some_and(|it| it.index() >= class.index()))
     }
 
     /// The classes whose bodies contain the body of `class`, each inside the one before it,
@@ -1343,23 +1486,17 @@ impl<'l> ClassTable<'l> {
         Ok(bodies)
     }
 
-    /// The entries for the member classes of `class`, those for the classes that enclose it,
-    /// and its own.
-    pub(crate) fn inner_classes(&self, class: ClassId) -> &[InnerClassRecord] {
-        &self.entries[class.index()].inner_classes
-    }
-
-    /// The entry of each member class of the source, each after the class that encloses it,
+    /// The entry of each nested class of the source, each after the class that encloses it,
     /// and in an order that does not depend on the order of the files.
-    pub(crate) fn member_classes(&self) -> Vec<&InnerClassRecord> {
+    pub(crate) fn nested_classes(&self) -> Vec<(&InnerClassRecord, ClassId)> {
         let entries = self.entries.iter().enumerate();
-        let members = entries.filter_map(|(position, entry)| {
+        let nested = entries.filter_map(|(position, entry)| {
             let (_, own) = entry.own_inner_class()?;
-            Some((self.outermost(self.at(position)), own))
+            Some((self.outermost(self.at(position)), (own, entry.outer?)))
         });
-        let mut members: Vec<_> = members.collect();
-        members.sort_by_key(|(outermost, _)| self.internal_name(*outermost));
-        members.into_iter().map(|(_, own)| own).collect()
+        let mut nested: Vec<_> = nested.collect();
+        nested.sort_by_key(|(outermost, _)| self.internal_name(*outermost));
+        nested.into_iter().map(|(_, own)| own).collect()
     }
 
     pub(crate) fn has_member_classes(&self, class: ClassId) -> bool {
@@ -1387,8 +1524,9 @@ impl<'l> ClassTable<'l> {
         let entry = &self.entries[class.index()];
         match entry.own_inner_class().zip(entry.outer) {
             Some(((_, own), outer)) => {
+                let top_level = self.internal_name(self.outermost(class));
                 let outer = self.internal_name(outer);
-                access.permits_class(Origin::Source, &entry.inner_classes, outer, own.flags)
+                access.permits_class(Origin::Source, Some(top_level), outer, own.flags)
             }
             None => entry.flags & ACC_PUBLIC != 0 || self.package(class) == access.package,
         }
@@ -1828,7 +1966,8 @@ pub struct CatchClause {
     pub classes: Vec<QualifiedName>,
     pub name: Name,
     pub block: Vec<Stmt>,
-    pub block_exprs: ExprRange,
+    /// The expressions of the block, without those in local classes.
+    pub block_exprs: Vec<ExprRange>,
 }
 
 #[derive(Debug)]
@@ -1846,6 +1985,8 @@ pub enum StmtKind {
     Synchronized(Box<Synchronized>),
     /// `[final] <ty> name [= init], ...;`
     LocalDecl(LocalDecl),
+    /// The declaration of the local class or interface at this position in the program.
+    LocalClass(usize),
     /// `if (cond) <then> [else <else>]`. `else if` is an `If` nested as `else_branch`.
     /// Codegen marks the enclosing `Stmt`'s line before the condition, only when
     /// the condition emits runtime code.
@@ -1977,10 +2118,30 @@ impl ExprArena {
         ExprRange(start..self.len())
     }
 
-    /// Whether an expression of `range` assigns the variable that the simple name `variable`
+    /// The expressions that were added from `start` on, without those of `excluded`, which are
+    /// in order and can contain each other.
+    pub(crate) fn ranges_from<'r>(
+        &self,
+        start: usize,
+        excluded: impl Iterator<Item = &'r ExprRange>,
+    ) -> Vec<ExprRange> {
+        let mut ranges = Vec::with_capacity(1);
+        let mut next = start;
+        for ExprRange(excluded) in excluded {
+            if excluded.start >= next {
+                ranges.push(ExprRange(next..excluded.start));
+                next = excluded.end;
+            }
+        }
+        ranges.push(self.range_from(next));
+        ranges
+    }
+
+    /// Whether an expression of `ranges` assigns the variable that the simple name `variable`
     /// denotes.
-    pub(crate) fn assigns(&self, range: &ExprRange, variable: &str) -> bool {
-        self.nodes[range.0.clone()].iter().any(|expr| match expr {
+    pub(crate) fn assigns(&self, ranges: &[ExprRange], variable: &str) -> bool {
+        let mut exprs = ranges.iter().flat_map(|it| &self.nodes[it.0.clone()]);
+        exprs.any(|expr| match expr {
             ExprKind::Assign { target, .. }
             | ExprKind::CompoundAssign { target, .. }
             | ExprKind::Update { target, .. } => {

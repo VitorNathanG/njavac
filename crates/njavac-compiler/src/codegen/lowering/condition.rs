@@ -310,7 +310,7 @@ pub(super) fn block_emits_code(stmts: &[Stmt], analysis: &Analysis) -> bool {
 /// returns false is not emitted.
 fn stmt_emits_code(stmt: &Stmt, analysis: &Analysis) -> bool {
     match &stmt.kind {
-        StmtKind::Empty => false,
+        StmtKind::Empty | StmtKind::LocalClass(_) => false,
         StmtKind::Block(stmts) | StmtKind::Try { block: stmts, .. } => {
             block_emits_code(stmts, analysis)
         }

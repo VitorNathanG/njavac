@@ -1,5 +1,6 @@
 //! The fields and methods that classes have, declared or inherited (JLS 25 §8.2).
 
+use super::capture::{Environment, VisibleVariable};
 use super::library_member::{is_potentially_applicable, redeclares_object_method};
 use super::scope::Scope;
 use super::{ClassMembers, FieldId, FieldInfo, MethodHeader};
@@ -37,6 +38,15 @@ impl FoundField<'_> {
             _ => false,
         }
     }
+}
+
+/// What a simple name denotes that is a variable of a class or of code around one.
+#[derive(Clone, Copy)]
+pub(super) enum NamedVariable<'a> {
+    /// A field as a member of the class.
+    Field(ClassId, FoundField<'a>),
+    /// A local variable that is in scope at the declaration of the local class.
+    Outer(ClassId, VisibleVariable),
 }
 
 /// The declaration of a method or constructor.
@@ -232,17 +242,26 @@ impl<'a> Members<'a> {
         Err(Diagnostic::semantic(name.span, message).into())
     }
 
-    /// The field that the simple name `name`, which is not that of a local variable, has as a
-    /// member of the innermost possible class around `scope`, and this class (JLS 25 §6.4.1).
-    pub(super) fn field_in_scope(
+    /// The variable that the simple name `name` denotes in the innermost possible class around
+    /// `scope`, or in the code around a local one, where `environment` is that of the innermost
+    /// local class. `name` is not that of a variable of the code at `scope` itself (JLS 25
+    /// §6.4.1).
+    pub(super) fn variable_in_scope(
         self,
         scope: Scope<'_>,
+        mut environment: Option<&Environment<'_>>,
         name: &Name,
-    ) -> SemaResult<Option<(ClassId, FoundField<'a>)>> {
+    ) -> SemaResult<Option<NamedVariable<'a>>> {
         for class in scope.enclosing_classes() {
             let found = self.find_field(ClassType::Source(class), name, scope.access)?;
             if let Some(field) = found {
-                return Ok(Some((class, field)));
+                return Ok(Some(NamedVariable::Field(class, field)));
+            }
+            if let Some(around) = environment.filter(|it| it.class == class) {
+                if let Some(&variable) = around.variables.get(&name.text) {
+                    return Ok(Some(NamedVariable::Outer(class, variable)));
+                }
+                environment = around.parent;
             }
         }
         Ok(None)
@@ -316,7 +335,7 @@ impl<'a> Members<'a> {
     /// Whether the field is a constant variable (JLS 25 §4.12.4).
     pub(super) fn is_constant(self, field: FoundField<'_>) -> bool {
         match field {
-            FoundField::Source(id) => self.fields[id.index()].constant_value.is_some(),
+            FoundField::Source(id) => self.fields[id.index()].constant_value().is_some(),
             FoundField::Library(record) => record.constant.is_some(),
         }
     }

@@ -1,10 +1,11 @@
 //! Recursive-descent parser: tokens -> AST.
 //!
 //! Parses the supported subset: package and import declarations, and classes and
-//! interfaces holding constructors, methods, fields, initializer blocks, static member
+//! interfaces holding constructors, methods, fields, initializer blocks, member
 //! classes, member interfaces, and empty `;` declarations. Method and initializer
-//! bodies contain blocks, empty statements, multi-declarator primitive,
-//! reference, and array local declarations (optionally `final`), `if`/`else`,
+//! bodies contain blocks, empty statements, local classes and interfaces,
+//! multi-declarator primitive, reference, and array local declarations (optionally
+//! `final`), `if`/`else`,
 //! `while`, `do-while`, basic `for`, labeled statements, `break`/`continue`,
 //! `return`, `throw`, `try` with `catch` and `finally`, classic `switch`, `this()` and `super()`
 //! calls, and statement expressions (method calls, object creation, assignments,
@@ -22,10 +23,10 @@ mod statement;
 use crate::ast::{
     ArrayInit, ArrayInitArena, ArrayInitId, Class, ClassKind, ClassMember, ClassModifiers,
     ClassPlace, ConstructorDecl, ExprArena, ExprId, ExprKind, FieldDecl, FieldDeclarator,
-    FieldModifiers, Import, InitializerBlock, MethodBody, MethodDecl, MethodKind, MethodModifiers,
-    Modifier, ModifierKind, Name, Param, PrimitiveType, Program, QualifiedName, ReturnTypeSyntax,
-    TypeBase, TypeSyntax, Unit, VarInit, Visibility, validate_constructor_modifiers,
-    validate_no_duplicate_or_conflicting_access,
+    FieldModifiers, Import, InitializerBlock, LocalPlace, MethodBody, MethodDecl, MethodKind,
+    MethodModifiers, Modifier, ModifierKind, Name, Param, PrimitiveType, Program, QualifiedName,
+    ReturnTypeSyntax, TypeBase, TypeSyntax, Unit, VarInit, Visibility,
+    validate_constructor_modifiers, validate_no_duplicate_or_conflicting_access,
 };
 use crate::diagnostic::{CompileResult, Diagnostic, UnitDiagnostic};
 use crate::lexer::{Token, TokenKind};
@@ -42,19 +43,20 @@ pub fn parse(units: Vec<Vec<Token>>) -> Result<Program, UnitDiagnostic> {
         exprs: ExprArena::default(),
         array_inits: ArrayInitArena::default(),
         local_decl_count: 0,
+        classes: Vec::new(),
+        member: None,
     };
-    let mut classes = Vec::new();
     let mut parsed_units = Vec::with_capacity(units.len());
     for (unit, tokens) in units.into_iter().enumerate() {
         parser.unit = unit;
         parser.tokens = tokens;
         parser.pos = 0;
-        let parsed = parser.compilation_unit(&mut classes);
+        let parsed = parser.compilation_unit();
         parsed_units.push(parsed.map_err(|diagnostic| diagnostic.in_unit(unit))?);
     }
     Ok(Program {
         units: parsed_units,
-        classes,
+        classes: parser.classes,
         exprs: parser.exprs,
         array_inits: parser.array_inits,
         local_decl_count: parser.local_decl_count,
@@ -69,6 +71,20 @@ struct Parser {
     exprs: ExprArena,
     array_inits: ArrayInitArena,
     local_decl_count: u32,
+    classes: Vec<Class>,
+    /// The class member that is being parsed.
+    member: Option<MemberPlace>,
+}
+
+/// The place of a class member, whose body can declare local classes.
+#[derive(Clone, Copy)]
+struct MemberPlace {
+    /// The position of the class in the program.
+    class: usize,
+    /// The position among the members of the class.
+    position: usize,
+    /// The last local class in scope that the member declares.
+    last_local: Option<usize>,
 }
 
 impl Parser {
@@ -148,7 +164,7 @@ impl Parser {
     }
 
     // compilation unit -> [ `package` name `;` ] { import } { class | `;` }
-    fn compilation_unit(&mut self, classes: &mut Vec<Class>) -> CompileResult<Unit> {
+    fn compilation_unit(&mut self) -> CompileResult<Unit> {
         let package = if self.is_at_word("package") {
             self.bump();
             let first = self.expect_name()?;
@@ -162,16 +178,16 @@ impl Parser {
         while self.is_at_word("import") {
             imports.push(self.import()?);
         }
-        let first_class = classes.len();
+        let first_class = self.classes.len();
         self.skip_semicolons();
         while !matches!(self.peek(), TokenKind::Eof) {
-            self.top_level_class(classes)?;
+            self.top_level_class()?;
             self.skip_semicolons();
         }
         Ok(Unit {
             package,
             imports,
-            classes: first_class..classes.len(),
+            classes: first_class..self.classes.len(),
         })
     }
 
@@ -245,13 +261,14 @@ impl Parser {
         }
     }
 
-    fn top_level_class(&mut self, classes: &mut Vec<Class>) -> CompileResult<()> {
+    fn top_level_class(&mut self) -> CompileResult<()> {
         let start = self.span();
         let modifiers = self.scan_member_modifiers();
         validate_no_duplicate_or_conflicting_access(&modifiers)
             .map_err(|(s, m)| Diagnostic::parse(s, m))?;
         self.refuse_sealed_class()?;
-        self.class(start, &modifiers, None, classes)
+        self.class(start, &modifiers, ClassPlace::TopLevel)?;
+        Ok(())
     }
 
     /// Refuse the modifiers `sealed` and `non-sealed`. Their words are names elsewhere.
@@ -275,16 +292,14 @@ impl Parser {
     //        | modifiers `interface` Name [ `extends` names ] body
     // names -> name { `,` name }
     // body -> `{` { member | class | `;` } `}`
-    /// The declaration after `modifiers`, which start at `start`, as a member of the class at
-    /// the position `outer` or as a top-level one. Add it and then its member classes to
-    /// `classes`.
+    /// The declaration after `modifiers`, which start at `start`. Add it and then the classes in
+    /// it to those of the program, and return its position.
     fn class(
         &mut self,
         start: Span,
         modifiers: &[Modifier],
-        outer: Option<usize>,
-        classes: &mut Vec<Class>,
-    ) -> CompileResult<()> {
+        place: ClassPlace,
+    ) -> CompileResult<usize> {
         let is_strictfp = |it: &&Modifier| it.kind == ModifierKind::Strictfp;
         if let Some(modifier) = modifiers.iter().find(is_strictfp) {
             return Err(Diagnostic::unsupported_syntax(
@@ -299,11 +314,6 @@ impl Parser {
         } else {
             self.expect(&TokenKind::Class)?;
         }
-        let place = match outer {
-            None => ClassPlace::TopLevel,
-            Some(outer) if classes[outer].is_interface() => ClassPlace::InInterface,
-            Some(_) => ClassPlace::InClass,
-        };
         let ClassModifiers {
             visibility,
             is_static,
@@ -344,11 +354,19 @@ impl Parser {
         }
         self.expect(&TokenKind::LBrace)?;
 
-        // The member classes follow the class, which gets its members at the end.
-        let position = classes.len();
-        classes.push(Class {
+        // The classes in the body follow the class, which gets its members at the end.
+        let position = self.classes.len();
+        let enclosing = self.member;
+        let first_expr = self.exprs.len();
+        self.classes.push(Class {
             unit: self.unit,
-            outer,
+            outer: enclosing.map(|it| it.class),
+            local: enclosing
+                .filter(|_| place == ClassPlace::InBlock)
+                .map(|it| LocalPlace {
+                    member: it.position,
+                    previous: it.last_local,
+                }),
             span: start,
             is_static,
             visibility,
@@ -359,19 +377,28 @@ impl Parser {
             interfaces,
             line,
             members: Vec::new(),
+            exprs: self.exprs.range_from(first_expr),
         });
         let mut members = Vec::new();
         self.skip_semicolons();
         while !matches!(self.peek(), TokenKind::RBrace) {
-            members.extend(self.class_member(position, classes)?);
+            self.member = Some(MemberPlace {
+                class: position,
+                position: members.len(),
+                last_local: None,
+            });
+            members.extend(self.class_member(position)?);
             self.skip_semicolons();
         }
         self.expect(&TokenKind::RBrace)?;
+        self.member = enclosing;
 
-        let class = &mut classes[position];
-        class.span = start.join(self.previous_span());
+        let span = start.join(self.previous_span());
+        let class = &mut self.classes[position];
+        class.span = span;
         class.members = members;
-        Ok(())
+        class.exprs = self.exprs.range_from(first_expr);
+        Ok(position)
     }
 
     fn scan_member_modifiers(&mut self) -> Vec<Modifier> {
@@ -396,13 +423,9 @@ impl Parser {
         }
     }
 
-    /// The next member of the class at `position` of `classes`, or nothing if it is a class,
-    /// which is added to `classes`.
-    fn class_member(
-        &mut self,
-        position: usize,
-        classes: &mut Vec<Class>,
-    ) -> CompileResult<Option<ClassMember>> {
+    /// The next member of the class at `position` of the program, or nothing if it is a class,
+    /// which is added to the program.
+    fn class_member(&mut self, position: usize) -> CompileResult<Option<ClassMember>> {
         let start = self.span();
         let line = self.line();
         let modifiers = self.scan_member_modifiers();
@@ -410,23 +433,28 @@ impl Parser {
             .map_err(|(s, m)| Diagnostic::parse(s, m))?;
         self.refuse_sealed_class()?;
         if matches!(self.peek(), TokenKind::Class) || self.is_at_word("interface") {
-            self.class(start, &modifiers, Some(position), classes)?;
+            let place = if self.classes[position].is_interface() {
+                ClassPlace::InInterface
+            } else {
+                ClassPlace::InClass
+            };
+            self.class(start, &modifiers, place)?;
             return Ok(None);
         }
-        let Class { name, kind, .. } = &classes[position];
-        self.simple_member(name, *kind, start, line, &modifiers)
+        self.simple_member(position, start, line, &modifiers)
             .map(Some)
     }
 
-    /// The member after `modifiers`, which start at `start` and `line`, that is no class.
+    /// The member after `modifiers`, which start at `start` and `line`, that is no class. The
+    /// class at `position` of the program declares it.
     fn simple_member(
         &mut self,
-        class_name: &str,
-        class: ClassKind,
+        position: usize,
         start: Span,
         line: u32,
         modifiers: &[Modifier],
     ) -> CompileResult<ClassMember> {
+        let class = self.classes[position].kind;
         match self.peek() {
             TokenKind::LBrace if class == ClassKind::Interface => {
                 return Err(Diagnostic::parse(
@@ -483,7 +511,7 @@ impl Parser {
             }
             TokenKind::Ident(ident)
                 if class != ClassKind::Interface
-                    && ident == class_name
+                    && *ident == self.classes[position].name
                     && matches!(self.peek_kind(1), TokenKind::LParen) =>
             {
                 let visibility = validate_constructor_modifiers(modifiers)
@@ -634,10 +662,7 @@ impl Parser {
 
     fn parse_braced_body(&mut self) -> CompileResult<(Vec<crate::ast::Stmt>, u32)> {
         self.expect(&TokenKind::LBrace)?;
-        let mut stmts = Vec::new();
-        while !matches!(self.peek(), TokenKind::RBrace) {
-            stmts.push(self.block_statement()?);
-        }
+        let stmts = self.local_scope(|it| matches!(it, TokenKind::RBrace))?;
         let close_line = self.line();
         self.expect(&TokenKind::RBrace)?;
         Ok((stmts, close_line))

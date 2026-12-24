@@ -390,7 +390,7 @@ fn a_class_file_with_the_binary_name_of_a_member_class_is_refused() {
         &[
             (
                 UnsupportedSemantic,
-                "`A$B` is a class file with the binary name of a member class of the source",
+                "`A$B` is a class file with the binary name of a nested class of the source",
                 &[
                     "package p; class A { static class B {} } class U { ¦A$B b; }",
                     "package p; class A { static class B {} } class U { Object o = new ¦A$B(); }",
@@ -399,7 +399,7 @@ fn a_class_file_with_the_binary_name_of_a_member_class_is_refused() {
             ),
             (
                 UnsupportedSemantic,
-                "`p.A$B` is a class file with the binary name of a member class of the source",
+                "`p.A$B` is a class file with the binary name of a nested class of the source",
                 &[
                     "package p; class A { static class B {} } | package p; import p.¦A$B; class U {}",
                 ],

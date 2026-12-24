@@ -1,5 +1,7 @@
 use crate::ast::{ClassId, ClassType, ExprId, ExprKind, Type};
-use crate::sema::{CompileConstant, FieldAccess, FieldId, LibraryFieldId, LocalId, ResolvedVar};
+use crate::sema::{
+    CompileConstant, FieldAccess, FieldId, LibraryFieldId, LocalId, ResolvedVar, VariableId,
+};
 
 use super::super::CodegenError;
 use super::super::instruction::*;
@@ -117,6 +119,9 @@ impl Gen<'_, '_> {
 
     /// Read the variable that a name or member selection denotes.
     pub(super) fn gen_variable_read(&mut self, expr: ExprId) -> Result<(), CodegenError> {
+        if let ResolvedVar::Outer(id) = self.analysis.variable(self.exprs.unwrap_parens(expr)) {
+            return self.gen_outer_variable(id);
+        }
         let target = self.resolve_variable_target(expr);
         match target {
             VariableTarget::Local(id) => self.emit_load_local(id),
@@ -141,6 +146,15 @@ impl Gen<'_, '_> {
         }
     }
 
+    /// Read a local variable around a local class, or load its constant value.
+    fn gen_outer_variable(&mut self, id: VariableId) -> Result<(), CodegenError> {
+        let analysis = self.analysis;
+        match analysis.outer_constant(id) {
+            Some(constant) => self.load_compile_const(constant),
+            None => self.emit_captured(id),
+        }
+    }
+
     pub(super) fn resolve_variable_target(&self, target: ExprId) -> VariableTarget {
         let inner = self.exprs.unwrap_parens(target);
         let qualifier = match &self.exprs[inner] {
@@ -158,6 +172,9 @@ impl Gen<'_, '_> {
         };
         let (field, access) = match self.analysis.variable(inner) {
             ResolvedVar::Local(id) => return VariableTarget::Local(id),
+            ResolvedVar::Outer(_) => {
+                unreachable!("a local class cannot assign a variable around it")
+            }
             ResolvedVar::Field { id, owner, access } => {
                 (SelectedField::Source { id, owner }, access)
             }

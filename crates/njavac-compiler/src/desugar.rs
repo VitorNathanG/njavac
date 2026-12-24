@@ -31,8 +31,18 @@ pub struct LoweredClass<'a> {
     pub(crate) instance_initializers: Vec<Initializer<'a>>,
     /// The flags of the field that tells whether assertions are disabled, if the class has it.
     pub(crate) assertion_field: Option<u16>,
+    /// For a local class.
+    pub(crate) enclosing_method: Option<EnclosingMethod<'a>>,
     /// In the order of the class file.
     pub(crate) methods: Vec<LoweredMethod<'a>>,
+}
+
+/// Where the declaration of a local class is (JVMS 25 §4.7.7).
+#[derive(Clone, Copy)]
+pub(crate) struct EnclosingMethod<'a> {
+    pub(crate) class: ClassId,
+    /// None if an initializer declares it.
+    pub(crate) method: Option<&'a MethodHeader>,
 }
 
 pub(crate) struct LoweredMethod<'a> {
@@ -54,6 +64,8 @@ pub(crate) struct Body<'a> {
     /// `parameters`.
     pub(crate) outer: Option<ClassId>,
     pub(crate) parameters: &'a [Type],
+    /// The types of the captured variables that a constructor takes after `parameters`.
+    pub(crate) captured: &'a [Type],
     pub(crate) return_type: Type,
     /// The analysis of the body. None for a bridge, and for a `<clinit>` without initializers
     /// in the source.
@@ -75,6 +87,10 @@ pub(crate) enum Step<'a> {
     /// Check that the enclosing instance, a parameter, is not null, and store it in the field
     /// for it, if the class has one.
     OuterInstance {
+        line: u32,
+    },
+    /// Store the captured variables, which are parameters, in the fields for them.
+    CapturedVariables {
         line: u32,
     },
     /// Call the constructor that initializes `this`.
@@ -138,8 +154,36 @@ pub fn desugar<'a>(program: &'a Program, analysis: &'a Analysis<'_>) -> Vec<Lowe
     assert_eq!(program.classes.len(), analyses.len());
     let classes = program.classes.iter().zip(analyses);
     classes
-        .map(|(class, info)| desugar_class(class, info, analysis.class_fields(info)))
+        .map(|(class, info)| LoweredClass {
+            enclosing_method: enclosing_method(class, &program.classes, analyses),
+            ..desugar_class(class, info, analysis.class_fields(info))
+        })
         .collect()
+}
+
+fn enclosing_method<'a>(
+    class: &Class,
+    classes: &[Class],
+    analyses: &'a [ClassAnalysis],
+) -> Option<EnclosingMethod<'a>> {
+    let (outer, place) = (class.outer?, class.local?);
+    let (before, member) = classes[outer].members.split_at(place.member);
+    let analysis = &analyses[outer];
+    let is_constructor = |it: &&ClassMember| matches!(it, ClassMember::Constructor(_));
+    let is_method = |it: &&ClassMember| matches!(it, ClassMember::Method(_));
+    let method = match member[0] {
+        ClassMember::Constructor(_) => {
+            let position = before.iter().filter(is_constructor).count();
+            Some(&analysis.constructors[position].header)
+        }
+        ClassMember::Method(_) => {
+            let position = before.iter().filter(is_method).count();
+            Some(&analysis.method_headers[position])
+        }
+        ClassMember::Field(_) | ClassMember::StaticInit(_) | ClassMember::InstanceInit(_) => None,
+    };
+    let class = analysis.id;
+    Some(EnclosingMethod { class, method })
 }
 
 fn desugar_class<'a>(
@@ -208,6 +252,7 @@ fn desugar_class<'a>(
                 kind: BodyKind::Static,
                 outer: None,
                 parameters: &[],
+                captured: &[],
                 return_type: Type::Void,
                 info: info.clinit.as_ref(),
                 span: class.name_span,
@@ -225,6 +270,7 @@ fn desugar_class<'a>(
             let access = ACC_STATIC | ACC_FINAL | ACC_SYNTHETIC;
             access | if class.is_interface() { ACC_PUBLIC } else { 0 }
         }),
+        enclosing_method: None,
         methods,
     }
 }
@@ -322,12 +368,18 @@ fn constructor<'a>(
 ) -> LoweredMethod<'a> {
     let outer = info.header.outer;
     let calls_superclass = matches!(info.call, ConstructorCall::Super(_));
-    let mut steps = Vec::with_capacity(4);
-    if outer.is_some() && calls_superclass {
+    let mut steps = Vec::with_capacity(5);
+    if calls_superclass {
         let Step::ConstructorCall { line, .. } = call else {
             unreachable!("a constructor begins with a constructor call")
         };
-        steps.push(Step::OuterInstance { line });
+        if outer.is_some() {
+            steps.push(Step::OuterInstance { line });
+        }
+        // A method that overrides one which the superclass constructor calls can read them.
+        if !info.header.captured.is_empty() {
+            steps.push(Step::CapturedVariables { line });
+        }
     }
     steps.push(call);
     if calls_superclass {
@@ -346,11 +398,14 @@ fn constructor<'a>(
         parameter_flags.push(ACC_FINAL | origin);
         let declared = decl.into_iter().flat_map(|it| &it.params);
         parameter_flags.extend(declared.map(|it| if it.is_final { ACC_FINAL } else { 0 }));
+        let captured = info.header.captured.iter();
+        parameter_flags.extend(captured.map(|_| ACC_FINAL | ACC_SYNTHETIC));
     }
     let body = Body {
         kind: BodyKind::Constructor,
         outer,
         parameters: &info.header.params,
+        captured: &info.header.captured,
         return_type: Type::Void,
         info: Some(&info.body),
         span: decl.map_or(class.name_span, |decl| decl.name_span),
@@ -379,6 +434,7 @@ fn declared_method<'a>(
             },
             outer: None,
             parameters: &header.params,
+            captured: &[],
             return_type: header.return_type,
             info: Some(info),
             span: decl.name.span,
@@ -418,6 +474,7 @@ fn bridge_method<'a>(class: &'a Class, bridge: &'a Bridge) -> LoweredMethod<'a> 
             kind: BodyKind::Instance,
             outer: None,
             parameters: bridge.method.parameter_types(),
+            captured: &[],
             return_type: bridge.method.return_type(),
             info: None,
             span: class.name_span,

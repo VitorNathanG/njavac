@@ -40,7 +40,7 @@ impl<'a, 'm> Gen<'a, 'm> {
         }
         self.emitter.assert_stack_empty();
         match &stmt.kind {
-            StmtKind::Empty => Ok(()),
+            StmtKind::Empty | StmtKind::LocalClass(_) => Ok(()),
             StmtKind::Block(stmts) => self.gen_block(stmts),
             StmtKind::If {
                 cond,
@@ -585,6 +585,9 @@ impl<'a, 'm> Gen<'a, 'm> {
             args.iter().zip(conversions.iter().zip(parameters))
         {
             self.gen_converted_value(argument, conversion, parameter)?;
+        }
+        for variable in self.analysis.captured_arguments(call.invocation()) {
+            self.emit_captured(variable.id)?;
         }
         Ok(())
     }

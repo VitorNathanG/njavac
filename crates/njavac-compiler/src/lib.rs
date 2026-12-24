@@ -201,6 +201,7 @@ mod tests {
     mod library_reader;
     mod library_rules;
     mod lines;
+    mod local_classes;
     mod locals;
     mod member_classes;
     mod nested_classes;
@@ -767,6 +768,8 @@ mod tests {
         source_file: Option<String>,
         nest_host: Option<String>,
         nest_members: Vec<String>,
+        /// The class in `EnclosingMethod`, and the name with the descriptor of the method.
+        enclosing_method: Option<(String, Option<String>)>,
     }
 
     struct DecodedClass {
@@ -921,6 +924,7 @@ mod tests {
         let mut source_file = None;
         let mut nest_host = None;
         let mut nest_members = Vec::new();
+        let mut enclosing_method = None;
         for _ in 0..class_attrs {
             let attr_name = pool.utf8(c.u16());
             let attr_len = usize::try_from(c.u32()).expect("class attr len");
@@ -942,6 +946,19 @@ mod tests {
                     .map(|_| pool.class_name(members.u16()).to_string())
                     .collect();
                 assert_eq!(members.pos, attr_len);
+            } else if attr_name == "EnclosingMethod" {
+                assert_eq!(attr_len, 4);
+                let mut place = classfile::Cursor::new(attr_bytes);
+                let class = pool.class_name(place.u16()).to_string();
+                let method = match place.u16() {
+                    0 => None,
+                    index => {
+                        let (name, descriptor) = pool.name_and_type(index);
+                        Some(format!("{name}{descriptor}"))
+                    }
+                };
+                let previous = enclosing_method.replace((class, method));
+                assert!(previous.is_none(), "duplicate EnclosingMethod attribute");
             }
         }
         assert_eq!(c.pos, bytes.len());
@@ -956,6 +973,7 @@ mod tests {
             source_file,
             nest_host,
             nest_members,
+            enclosing_method,
         }
     }
 

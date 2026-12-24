@@ -82,6 +82,8 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
                 }
                 return Ok(());
             }
+            // Each use in a local class is checked.
+            Some(ResolvedVar::Outer(_)) => return Ok(()),
             Some(ResolvedVar::Field { id, .. }) => {
                 self.class.fields[id.index()].finality != Finality::Mutable
             }
@@ -97,7 +99,8 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         Err(Diagnostic::semantic(span, message).into())
     }
 
-    /// Check the uses of locals that must be effectively final, once each assignment is known.
+    /// Check that the locals used as resources are effectively final, once each
+    /// assignment is known.
     pub(super) fn require_effectively_final(&self) -> SemaResult<()> {
         for &(id, span) in &self.effectively_final_uses {
             if self.assignments[id.0] == Assignments::Repeated {

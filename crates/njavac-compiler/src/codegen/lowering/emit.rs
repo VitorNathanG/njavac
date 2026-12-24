@@ -4,7 +4,10 @@ use super::variable::{FieldReference, SelectedField};
 use crate::ast::{BinOp, ClassId, ClassType, ExprId, ExprKind, PrimitiveType, Type};
 use crate::java_string::JavaString;
 use crate::library::JAVA_LANG_THROWABLE;
-use crate::sema::{CompileConstant, Conversion, PrimitiveConstant, ResolvedInvocation};
+use crate::sema::{
+    CapturedVariable, CompileConstant, Conversion, PrimitiveConstant, ResolvedInvocation,
+    VariableId,
+};
 
 use super::super::instruction::*;
 use super::super::ops::*;
@@ -262,6 +265,42 @@ impl<'m> Gen<'_, 'm> {
             class = outer;
         }
         Ok(())
+    }
+
+    /// The variables that the emitted class captures.
+    pub(super) fn captured_variables(&self) -> &'m [CapturedVariable] {
+        let ClassType::Source(class) = self.this_class else {
+            unreachable!("the emitted class is one of the source")
+        };
+        &self.analysis.class_analyses()[class.index()].captured
+    }
+
+    /// The field of the emitted class for `variable`.
+    pub(super) fn captured_field(&self, variable: &'m CapturedVariable) -> FieldReference<'m> {
+        FieldReference {
+            owner: self.this_class,
+            name: &variable.field,
+            ty: variable.ty,
+            is_static: false,
+            constant: None,
+        }
+    }
+
+    /// Load a variable that a local class captures: from the variable itself, or from the
+    /// parameter or the field of a class that captures it, too.
+    pub(super) fn emit_captured(&mut self, id: VariableId) -> Result<(), CodegenError> {
+        if let Some(local) = self.info.outer_variable(id) {
+            return self.emit_load_local(local);
+        }
+        let captured = self.captured_variables();
+        let position = captured.iter().position(|it| it.id == id);
+        let position = position.expect("the class captures the variable");
+        let variable = &captured[position];
+        if let Some(&slot) = self.captured_slots.get(position) {
+            return self.emit_load(slot, variable.ty);
+        }
+        self.emit_this()?;
+        self.emit_get(self.captured_field(variable))
     }
 
     /// Evaluate the qualifier of a constructor call or object creation, which must not be

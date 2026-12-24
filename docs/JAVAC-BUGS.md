@@ -385,7 +385,7 @@ public class Sub extends PubMid {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, emits `d1/PkgBase.SF` and `d1/PkgBase.sm` inside `d2/Sub$StaticNested.class` (instead of `d2/Sub`), and `java -Xverify:all d2.Sub` fails with `java.lang.IllegalAccessError: failed to access class d1.PkgBase from class d2.Sub$StaticNested`. Under separate recompilation when a public intermediate superclass hides `SF` or `sm()`, `StaticNested` silently accesses the wrong hidden member.
 - Required `njavac` behavior: emit `d2/Sub` as the `Fieldref` / `Methodref` qualifying owner per JLS 25 §13.1.
-- Current `njavac` status: implemented for member classes (`corpus/divergences/InheritedByEnclosing`); still affects local and anonymous classes in [Roadmap](ROADMAP.md).
+- Current `njavac` status: implemented for member and local classes (`corpus/divergences/InheritedByEnclosing`); still affects anonymous classes in [Roadmap](ROADMAP.md).
 
 #### `TypeName.super` Static Member Access Emits Declaring Class Instead of Superclass (JLS 25 §13.1)
 
@@ -1261,6 +1261,193 @@ public class InheritedOuterField {
 - Required `njavac` behavior: accept the program and print `true`.
 - Current `njavac` status: implemented (`corpus/divergences/InheritedOuterField.java`).
 
+#### Compiler Crash on a Local Class That Extends a Later Capturing Class in a Constructor (JLS 25 §8.1.3, §14.3)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: JLS 25 §8.1.3 permits the classes in a local class to use the effectively final variables around it, and §6.3 has a member class in scope in the whole body, also before its declaration.
+- Minimal reproducer (`CapturedInConstructor.java`):
+
+```java
+public class CapturedInConstructor {
+    static void run(int captured) {
+        class Outer {
+            Outer() {
+                class Early extends Late { // javac: crash
+                }
+                System.out.println(new Early().read());
+            }
+
+            class Late {
+                int read() {
+                    class Reader {
+                        int read() {
+                            return captured;
+                        }
+                    }
+                    return new Reader().read();
+                }
+            }
+        }
+        new Outer();
+    }
+
+    public static void main(String[] args) {
+        run(3);
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` crashes with `java.lang.AssertionError` in `Lower.loadFreevar`. The program compiles if `Late` uses the variable directly, or if a method contains `Early`.
+- Required `njavac` behavior: accept the program and print `3`.
+- Current `njavac` status: implemented (`corpus/divergences/CapturedInConstructor.java`).
+
+#### Captured Variable Not Reachable in a `static` Class (JLS 25 §8.8.7.1, §15.9.2)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: JLS 25 §15.9.2 and §8.8.7.1 permit to create or extend a local class of a `static` method in the same `static` method, also from a `static` class or an interface inside it.
+- Minimal reproducer (`LocalClassWithoutVariable.java`):
+
+```java
+public class LocalClassWithoutVariable {
+    static void run(int captured) {
+        class Local {
+            int read() {
+                return captured;
+            }
+        }
+        class Around {
+            static class Fixed extends Local { // error: NJS1001
+            }
+        }
+        System.out.println(new Around.Fixed().read());
+    }
+
+    public static void main(String[] args) {
+        run(1);
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`. The constructor of `Fixed` reads the field `val$captured` of an object that does not exist, so the program throws `VerifyError`. A class file with `x.new In()` in a `static` method, where `In` is an inner class of another local class and uses a variable, is not valid either.
+- Required `njavac` behavior: accept the program and print `1`.
+- Current `njavac` status: returns `NJS1001` (`corpus/unsupported/LocalClassWithoutVariable.java`).
+
+#### `static` Class That Extends a Local Class With an Enclosing Instance Accepted (JLS 25 §8.8.7.1)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: JLS 25 §8.8.7.1 makes the implicit call of the superclass constructor an error if the superclass is a local class with an immediately enclosing instance, and the class that contains the call has none.
+- Minimal reproducer (`StaticExtendsLocal.java`):
+
+```java
+public class StaticExtendsLocal {
+    int value = 1;
+
+    void run() {
+        class Local {
+            int read() {
+                return value;
+            }
+
+            static class Fixed extends Local { // error: NJS0001
+            }
+        }
+        System.out.println(new Local.Fixed().read());
+    }
+
+    public static void main(String[] args) {
+        new StaticExtendsLocal().run();
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and the constructor of `Fixed` reads the field `this$0` of an object that does not exist, so the program throws `VerifyError`. If `Fixed` is a member of another local class than `Local`, `javac` ends with a `StackOverflowError` in `Lower`.
+- Required `njavac` behavior: reject the program with `NJS0001`.
+- Current `njavac` status: implemented (`corpus/divergences/StaticExtendsLocal.java`).
+
+#### Inherited Inner Class of a Local Class Refused (JLS 25 §8.2, §15.9.2)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: JLS 25 §8.2 lets `Derived` inherit the member class `Member`, and §15.9.2 takes the object of `Derived` as its enclosing instance in `new Member()`.
+- Minimal reproducer (`InheritedMemberOfLocal.java`):
+
+```java
+public class InheritedMemberOfLocal {
+    static void run(int captured) {
+        class Base {
+            class Member {
+                int read() {
+                    return captured;
+                }
+            }
+        }
+        class Derived extends Base {
+            int read() {
+                return new Member().read(); // javac: error
+            }
+        }
+        System.out.println(new Derived().read());
+    }
+
+    public static void main(String[] args) {
+        run(4);
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `1` with `no enclosing instance of type Base is in scope`. It accepts the program if `Base` and `Derived` are member classes.
+- Required `njavac` behavior: accept the program and print `4`.
+- Current `njavac` status: implemented (`corpus/divergences/InheritedMemberOfLocal.java`).
+
+#### Captured Variable Conflicts With a Declared Field (JLS 25 §3.8, §8.3)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: JLS 25 §3.8 permits `val$captured` as the name of a field, and no rule forbids it in a local class.
+- Minimal reproducer (`CapturedFieldName.java`):
+
+```java
+public class CapturedFieldName {
+    static int read(int captured) {
+        class Local { // javac: error
+            int val$captured = 1;
+
+            int sum() {
+                return captured + val$captured;
+            }
+        }
+        return new Local().sum();
+    }
+
+    public static void main(String[] args) {
+        System.out.println(read(4));
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `1` with `error while generating class Local`, because the class file would have two fields with one name and type.
+- Required `njavac` behavior: accept the program and print `5`.
+- Current `njavac` status: implemented (`corpus/divergences/CapturedFieldName.java`).
+
+#### Forward Reference in a Local Interface Accepted (JLS 25 §8.3.3, §9.3.1)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: JLS 25 §8.3.3 forbids the use of a `static` field by its simple name in its own initializer, and §9.3.1 applies this to the fields of interfaces.
+- Minimal reproducer (`LocalForwardReference.java`):
+
+```java
+public class LocalForwardReference {
+    public static void main(String[] args) {
+        interface Local {
+            int VALUE = VALUE + 1; // error: NJS0001
+        }
+        System.out.println(Local.VALUE);
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and the program prints `1`. It refuses the same field in a top-level or member interface.
+- Required `njavac` behavior: reject the program with `NJS0001`.
+- Current `njavac` status: implemented (`corpus/divergences/LocalForwardReference.java`).
+
 #### Package-Access Method Not Overridden Across a Class of Another Package (JLS 25 §8.4.8.1)
 
 - OpenJDK JBS: None confirmed.
@@ -1717,7 +1904,7 @@ public class StaticLocalType {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, sets `ACC_STATIC` on `InnerClasses` (preventing capture of outer/local variables), and prints `1`. The same bypass applies to `@Deprecated static interface`, `@Deprecated static enum`, `@Deprecated static record`, `abstract static class`, and `strictfp static class`. Leading `static class C {}` fails to parse.
 - Required `njavac` behavior: reject explicit `static` on all local type declarations (`NJS0001` or `NJP0001`).
-- Current `njavac` status: affects Nested, Inner, Local, and Anonymous Classes in [Roadmap](ROADMAP.md).
+- Current `njavac` status: implemented for classes and interfaces (`corpus/divergences/StaticLocalType.java`).
 
 ### Annotations, JSR 308, Lambdas, and Method References
 
@@ -2461,7 +2648,7 @@ class EffFinalDead {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac -Xlint:all` exits `0` with zero warnings, keeping `e`, `x`, and `ac` effectively final for precise rethrow (§11.2.2), lambda capture (§15.27.2), and `try-with-resources` `VariableAccess` (§14.20.3). Explicit `final int x = 1; if (false) { x = 2; }` and a non-constant `boolean` condition `if (cond) { x = 2; }` still reject properly.
 - Required `njavac` behavior: follow literal JLS 25 §4.12.4 (rejecting assignments to initialized locals or parameters inside constant-dead branches for effectively-final status with `NJS0001`) unless direct confirmation of `JDK-8294461` / `JDK-8299849` and published JLS 25 §4.12.4 ratifies `javac 25.0.2`'s dead-branch exemption.
-- Current `njavac` status: implemented for the precise rethrow of `catch` parameters (`corpus/divergences/EffFinalDead.java`) and for resources (`corpus/divergences/ResourceDeadAssignment.java`); still affects Nested, Inner, Local, and Anonymous Classes, and Lambdas and Method References in [Roadmap](ROADMAP.md).
+- Current `njavac` status: implemented for the precise rethrow of `catch` parameters (`corpus/divergences/EffFinalDead.java`), for resources (`corpus/divergences/ResourceDeadAssignment.java`), and for local classes (`corpus/divergences/CapturedDeadAssignment.java`); still affects Lambdas and Method References in [Roadmap](ROADMAP.md).
 
 ### `@PolymorphicSignature` Rejects Boxing Inside Poly `?:` and `switch` Arguments (JLS 25 §15.12.2.4, §15.25.3, §15.28.1, §5.3)
 

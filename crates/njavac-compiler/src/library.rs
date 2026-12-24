@@ -24,7 +24,7 @@ pub(crate) use access::{Access, Body, Selection};
 pub(crate) use class_file::{
     ACC_ABSTRACT, ACC_BRIDGE, ACC_FINAL, ACC_INTERFACE, ACC_MANDATED, ACC_NATIVE, ACC_PRIVATE,
     ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, ACC_SYNCHRONIZED, ACC_SYNTHETIC, ClassFileRecord,
-    ConstantRecord, FieldRecord, InnerClassRecord, MethodRecord, Origin,
+    ConstantRecord, FieldRecord, InnerClassRecord, MethodRecord, Nesting, Origin,
 };
 pub(crate) use hierarchy::{
     KnownType, Member, SourceClasses, Supertype, conflicting_supertype, direct_supertypes,
@@ -352,7 +352,7 @@ impl Library {
                 outer: Some(outer),
                 flags,
                 ..
-            }) => access.permits_class(record.origin, &record.inner_classes, outer, *flags),
+            }) => access.permits_class(record.origin, record.top_level.as_deref(), outer, *flags),
             None => access.permits(&record, record.flags),
         };
         Ok(is_permitted

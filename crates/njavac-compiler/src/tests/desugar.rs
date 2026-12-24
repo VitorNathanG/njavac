@@ -34,6 +34,7 @@ impl Printer<'_> {
         match step {
             Step::AssertionStatus { line, .. } => format!("assertion status @{line}"),
             Step::OuterInstance { line } => format!("outer instance @{line}"),
+            Step::CapturedVariables { line } => format!("captured variables @{line}"),
             Step::ConstructorCall {
                 call,
                 qualifier,

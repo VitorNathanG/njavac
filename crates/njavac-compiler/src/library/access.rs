@@ -1,8 +1,7 @@
 //! Which members of a class some code can use (JLS 25 §6.6).
 
 use super::{
-    ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, ClassFileRecord, InnerClassRecord, Origin,
-    Supertype,
+    ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, ClassFileRecord, Origin, Supertype,
 };
 
 /// How code selects a member.
@@ -66,7 +65,7 @@ impl<'a> Access<'a> {
         if flags & ACC_PRIVATE != 0 {
             let innermost = self.bodies.last();
             return innermost.is_some_and(|it| it.name == class.name)
-                || self.shares_nest(class.origin, &class.inner_classes, &class.name);
+                || self.shares_nest(class.top_level.as_deref());
         }
         flags & ACC_PUBLIC != 0
             || class.origin != Origin::Jdk && class.package() == self.package
@@ -78,16 +77,16 @@ impl<'a> Access<'a> {
     }
 
     /// Whether the code can use a member class with `flags` that `outer` declares, which
-    /// needs no object. `entries` has the classes that enclose `outer`.
+    /// needs no object. `top_level` is the class around `outer` if the source declares it.
     pub(crate) fn permits_class(
         self,
         origin: Origin,
-        entries: &[InnerClassRecord],
+        top_level: Option<&str>,
         outer: &str,
         flags: u16,
     ) -> bool {
         if flags & ACC_PRIVATE != 0 {
-            return self.shares_nest(origin, entries, outer);
+            return self.shares_nest(top_level);
         }
         let package = outer.rsplit_once('/').map_or("", |(package, _)| package);
         flags & ACC_PUBLIC != 0
@@ -128,13 +127,10 @@ impl<'a> Access<'a> {
         }
     }
 
-    /// Whether the code and the class `name` are in the body of the same top-level class.
-    fn shares_nest(self, origin: Origin, entries: &[InnerClassRecord], name: &str) -> bool {
-        origin == Origin::Source
-            && self
-                .bodies
-                .first()
-                .is_some_and(|it| it.name == outermost(entries, name))
+    /// Whether the code is in the body of the class `top_level` of the source.
+    fn shares_nest(self, top_level: Option<&str>) -> bool {
+        let outermost = self.bodies.first();
+        outermost.is_some_and(|it| Some(it.name) == top_level)
     }
 }
 
@@ -142,17 +138,4 @@ impl Body<'_> {
     fn has_supertype(&self, name: &str) -> bool {
         self.supertypes.iter().any(|it| it.record.name == name)
     }
-}
-
-/// The top-level class that encloses `name`, or `name` itself if it is one.
-fn outermost<'n>(entries: &'n [InnerClassRecord], name: &'n str) -> &'n str {
-    let mut outermost = name;
-    for entry in entries.iter().rev() {
-        if entry.class == outermost
-            && let Some(outer) = &entry.outer
-        {
-            outermost = outer;
-        }
-    }
-    outermost
 }

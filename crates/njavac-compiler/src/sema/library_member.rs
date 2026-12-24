@@ -186,8 +186,9 @@ pub(super) fn declared_member<'t>(
     if let ClassType::Source(id) = class {
         let own = classes.declared_member(id, name);
         return Ok(own.map(|own| {
-            let (entries, outer) = (classes.inner_classes(id), classes.internal_name(id));
-            let is_usable = access.permits_class(Origin::Source, entries, outer, own.flags);
+            let outer = classes.internal_name(id);
+            let top_level = Some(classes.internal_name(classes.outermost(id)));
+            let is_usable = access.permits_class(Origin::Source, top_level, outer, own.flags);
             (own, is_usable)
         }));
     }
@@ -206,7 +207,7 @@ fn permits_member_class(
 ) -> bool {
     access.permits_class(
         record.origin,
-        &record.inner_classes,
+        record.top_level.as_deref(),
         &record.name,
         member.flags,
     )

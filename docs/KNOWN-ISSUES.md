@@ -239,14 +239,6 @@ Evidence: static complexity trace of `require_blank_fields_assigned` in `crates/
 
 Mitigation: each visit is one table lookup. Remove when the check visits only the tracked blank `final` fields.
 
-## Scan of all member classes for private access
-
-Affected scope and observable limit: each use of a `private` member of another class of the same top-level class compares the names of all direct member classes of the class that declares it. The work is the number of such uses times the number of member classes.
-
-Evidence: static complexity trace of `outermost` in `crates/njavac-compiler/src/library/access.rs`; the cost was not measured. Impact 2: longer compile time only. Frequency 1 (estimate over supported compilations): noticeable only in generated classes with thousands of member classes.
-
-Mitigation: each visit is one comparison of names. Remove when the record of a class has its top-level class.
-
 ## Member classes named like a method or an inaccessible field
 
 Affected scope and observable limit: for a class `A` with a member class `S` and a method `S`, or, in a class file, a field `S` that is not accessible, `A.S.k` selects `k` from the member class. By the text of JLS 25 §6.5.2 the method or field makes `A.S` an expression name, which is an error. The reference compiler selects the member class too (Impact 4, Frequency 1).
@@ -406,6 +398,47 @@ Affected scope and observable limit: an inner class has a field `this$n` if a me
 Evidence: compared the fields of 36 programs with pinned GraalVM CE `25.0.2`. The frequency is an estimate over supported programs.
 
 Mitigation: the programs behave the same otherwise. Remove when the analysis and the code generation share one rule for code that is omitted.
+
+## Hidden parameters of local classes
+
+Affected scope and observable limit: the constructors of a local class take the captured variables in the order of their declarations, each class has its own copy of each variable that it or a class inside it uses, and a use in code that never runs counts. The reference compiler uses the order of the first uses, and reads some variables from the class around instead of copying them. So `Constructor.getParameterTypes()`, `Class.getDeclaredFields()`, and the default `serialVersionUID` of a `Serializable` local class can differ (Impact 3, Frequency 2). An object that the classes of one compiler serialized cannot be read with those of the other.
+
+Evidence: compared generated programs with pinned GraalVM CE `25.0.2`. The harness compares the types of these parameters without their order, and refuses a program in which only one compiler copies a variable. The frequency is an estimate over supported programs: only reflection on constructors, or serialization of local classes without a declared `serialVersionUID`.
+
+Mitigation: the order is deterministic, and JLS 25 §13.1 leaves it open. Remove when a program needs the order of the reference compiler.
+
+## Captured value of an object created in an object of another iteration
+
+Affected scope and observable limit: an inner class of a local class takes the value of a captured variable from the code that creates the object, not from its enclosing instance. The two differ if the enclosing instance comes from another iteration of a loop or another call, as in `((A) previous).new M()` or `e.super()`. Then the new object has the current value, and its enclosing instance the earlier one (Impact 2, Frequency 1). JLS 25 §8.1.3 does not say which value counts.
+
+Evidence: two programs printed the same with pinned GraalVM CE `25.0.2`. The frequency is an estimate over supported programs: such code must cast an object of a local class from an earlier iteration or call.
+
+Mitigation: both compilers agree. Remove when the specification settles the case.
+
+## Blank `final` field read in a local class before its assignment
+
+Affected scope and observable limit: a local class in a constructor or initializer can read a blank `final` field of the enclosing class by its simple name before the field is assigned: `class A { final int x; A() { class L { int g() { return x; } } x = 1; } }`. JLS 25 §16.9 asks for a definite assignment before the class only for the fields of the class itself, but the general text of §16 can be read as a refusal. `njavac` accepts the program like the reference compiler, and `g()` returns `0` if it runs before the assignment (Impact 2, Frequency 1).
+
+Evidence: executed with both compilers. The frequency is an estimate over supported programs.
+
+Mitigation: both compilers agree. Remove when the text of §16 settles the case.
+
+## Quadratic work for many local classes
+
+Affected scope and observable limit: four steps repeat work for each local class. The search for the number in the binary name tries all smaller numbers, the search for a name walks the local classes in scope, each local class copies the names of the variables in scope, and the search for the captured variables visits all object creations again for each step in a chain of classes (Impact 2, Frequency 1).
+
+Evidence: 4,000 local classes with one name in one class take 420 ms, and 1,000 take 35 ms. The other steps are a static trace of `find_local` in `crates/njavac-compiler/src/ast.rs`, and of `sema/analyzer/local_class.rs` and `sema/capture.rs`. The frequency is an estimate over supported programs: only generated classes have thousands of local classes.
+
+Mitigation: each visit is one lookup or comparison. Remove when each step visits a local class once.
+
+## Rare differences for local classes
+
+- A class whose name has a `$`, such as `A$1X$M`, can have the binary name of a member class `M` of a local class `X`. Such a program returns `NJS0001` as with the reference compiler, although another number for `X` would avoid the clash (Impact 4, Frequency 1).
+- `a.new In<>()` returns `NJP0001` instead of `NJP1001` (Impact 1, Frequency 1).
+
+Evidence: executed reproducers. The frequencies are estimates over supported programs.
+
+Mitigation: the refusals are deterministic. Remove each entry when the case is handled.
 
 ## Parameters of bridge methods not marked as synthetic
 
