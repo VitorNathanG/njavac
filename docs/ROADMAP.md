@@ -8,8 +8,7 @@ JLS 25 and JVMS 25 are normative; confirmed reference GraalVM CE `25.0.2` `javac
 
 ```mermaid
 flowchart TD
-    Desugar["Typed-AST Desugar Seam"] --> Nested["Nested, Inner, Local, Anonymous Classes + Nestmates"]
-    Nested --> BoxVarargs["Boxing, Unboxing, and Varargs"]
+    Desugar["Typed-AST Desugar Seam"] --> BoxVarargs["Boxing, Unboxing, and Varargs"]
     BoxVarargs --> Generics["Generics, Wildcards, Core JLS 18 Inference, Enhanced for, var"]
     Generics --> Enums["Enums and SwitchBootstraps.enumSwitch"]
     Enums --> Annotations["Annotations, package-info, Receiver Params, JSR 308"]
@@ -31,11 +30,6 @@ Bytecode lowering remains direct with no SSA and no generic optimizing IR. The s
 
 Execute one cohesive milestone per cycle in strict JLS/JVMS dependency order. Every milestone compiles, passes `java.lang.classfile` structural verification and JVM `-Xverify:all`, and executes with observable behavioral verification under `make test` and `make ci`. Each milestone is strictly acyclic and grows `fixtures/` with programs that both compilers accept, and `corpus/` with programs that are refused or on which the compilers differ. "Corpus" below means both directories.
 
-### Nested, Inner, Local, and Anonymous Classes with Nestmates
-
-- Harness: the comparison of class sets must not require the numbers in the names of anonymous classes to match, also where the helper class for the assertions of an interface takes one.
-- Exit criteria: corpus verifies fixtures whose anonymous classes have other numbers than under `javac`.
-
 ### Boxing, Unboxing, and Varargs
 
 - Primitive/wrapper conversions (JLS 5.1.7 `valueOf` preserving cache identity, JLS 5.1.8 `*Value` with null NPE), JLS 5.5 casting-context unboxing (`(int) obj` narrowing `Object` to `Integer` then unboxing, `(long) integerObj` unboxing plus widening, while rejecting `(byte) integerObj` unboxing plus narrowing and `(Long) 1` widening plus boxing), implicit constant narrowing + boxing (`Byte b = 10;` valid, `Long l = 10;` invalid), mixed vs wrapper-wrapper `==`/`!=`, `if (Boolean)` (ensuring non-constant `(Boolean)` casts collapse when-true/when-false DA/DU per the `BoolCastDa` entry in [Known `javac` Bugs](JAVAC-BUGS.md)), compound assignment and `++`/`--` on boxed locals/fields/array elements, conditional `?:` boxing/unboxing, and `switch` on boxed `Byte`/`Short`/`Character`/`Integer` (unboxing with NPE on `null`).
@@ -56,7 +50,7 @@ Execute one cohesive milestone per cycle in strict JLS/JVMS dependency order. Ev
 
 - `enum` declarations (JLS 8.9): `ACC_ENUM`, implicit `extends java.lang.Enum<E>` (cleanly parameterized via Generics), all three class-flag states (`ACC_FINAL` when no constant-specific bodies exist, `ACC_ABSTRACT` when declaring or inheriting unimplemented abstract methods, and neither `ACC_FINAL` nor `ACC_ABSTRACT` when constant-specific bodies exist with no unimplemented abstract methods), trailing commas, implicitly `private` constructors with synthetic `(String $enum$name, int $enum$ordinal, ...)` parameters (omitted in `Signature`), `$VALUES`, `values()`, `valueOf(String)`, local enums (JEP 395), forbidding non-constant static field references (reads and writes) in enum constructors, instance initializers, and instance field initializers (while reconciling qualified static field references in enum constant arguments per `EnumQualFwd` in [Known `javac` Bugs](JAVAC-BUGS.md)), and forbidding overrides of `final` `Enum` methods.
 - `enum` `switch`: lower via `invokedynamic` to `java.lang.runtime.SwitchBootstraps.enumSwitch` (emitting an explicit null check in `desugar` because `enumSwitch` returns `-1` on `null` rather than throwing `NullPointerException`, including for empty `enum` switches; separate-compilation-safe with no synthetic `$SwitchMap` helper classes).
-- Tooling impact: fixtures must have the same class names as under `javac`, so the runner has to allow for the private helper classes that `javac` generates for `switch` on an `enum`.
+- Tooling impact: fixtures must have the same class names as under `javac`, except for the numbers of anonymous classes, so the runner has to allow for the private helper classes that `javac` generates for `switch` on an `enum`.
 - Exit criteria: corpus verifies all three enum class-flag states, constant-specific subclasses, reflection (`getEnumConstants`, `valueOf`, generic `compareTo`, `Signature`), local enums, `enum` `switch` (including separate-compilation stability and null NPE), and negative tests for illegal static field references in enum constructors.
 
 ### Annotations, JSR 308 Type Annotations, `package-info.class`, and Receiver Parameters

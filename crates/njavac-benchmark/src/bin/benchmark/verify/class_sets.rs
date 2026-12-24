@@ -60,6 +60,7 @@ pub(super) fn verify_class_sets(cfg: &Config, java: &str, temp_root: &Path) -> R
     verify_errors_and_traces(&mut observer, &directory)?;
     verify_assertion_helpers(cfg, &mut observer, &directory)?;
     verify_nests(cfg, &mut observer, &directory)?;
+    verify_anonymous_numbers(cfg, &mut observer, &directory)?;
     verify_exits(&mut observer, &directory)?;
     verify_reference_compilation(&mut observer, &directory, &program)?;
     drop(observer);
@@ -596,6 +597,74 @@ fn verify_nests(
     let expected = "SetStatus$A: declaration mismatch: \
         method <init>(LSetStatus;I)V with parameters 0x8010, 0x0000";
     require_refused(observer, &reference, &candidate, expected)
+}
+
+/// The numbers of anonymous classes can differ, but not their declarations and places.
+fn verify_anonymous_numbers(
+    cfg: &Config,
+    observer: &mut LazyObserver<'_>,
+    directory: &Path,
+) -> Result<(), String> {
+    let program = |members: &str, body: &str| {
+        format!(
+            "class SetStatus {{ {members} \
+             public static void main(String[] args) {{ {body} }} \
+             static class B {{ int k; B() {{}} B(int k) {{}} int g() {{ return k; }} }} \
+             static class C {{ int g() {{ return 1; }} }} }}"
+        )
+    };
+    // The class with the field `b` has the class with the method `h` inside.
+    let first = "static Object a = new C() { int a; };";
+    let second = "static B b = new B() { int b; int g() { \
+        return new C() { int h() { throw new RuntimeException(\"x\") {}; } }.h(); } };";
+    let body = "System.out.println(b.g());";
+    let forward = program(&format!("{first} {second}"), body);
+    let backward = program(&format!("{second} {first}"), body);
+    let (reference, same) = compile_both(cfg, observer, directory, &forward)?;
+    let (_, renumbered) = compile_both(cfg, observer, directory, &backward)?;
+    let trace = "SetStatus$2$1$1: x\n\
+        SetStatus$2$1.h(SetStatus.java:1)\nSetStatus$2.g(SetStatus.java:1)\n\
+        SetStatus.main(SetStatus.java:1)";
+    for candidate in [&same, &renumbered] {
+        let pair = observer.observe_pair("SetStatus", &reference, candidate)?;
+        require(
+            pair.is_conclusive_match() && pair.candidate.detail == trace,
+            || format!("other numbers of anonymous classes were not accepted: {pair:?}"),
+        )?;
+    }
+
+    let moved = "static B b = new B() { int b; int g() { return 1 / k; } }; \
+        static Object c = new C() { int h() { return 1; } };";
+    let changed = second.replace("h()", "i()");
+    let unmatched = "unexpected class SetStatus$1$1";
+    for (members, expected) in [
+        (
+            format!("{second} {first} {}", first.replace("a =", "c =")),
+            unmatched,
+        ),
+        (format!("{changed} {first}"), unmatched),
+        (format!("{moved} {first}"), "missing class SetStatus$2$1"),
+        (second.to_owned(), "missing class SetStatus$1"),
+    ] {
+        let (_, candidate) = compile_both(cfg, observer, directory, &program(&members, body))?;
+        require_refused(observer, &reference, &candidate, expected)?;
+    }
+
+    // The class with the name that the other one has in the reference is missing.
+    let (reference, _) = compile_both(cfg, observer, directory, &program(second, body))?;
+    let unused = format!("static {{ new C() {{ int a; }}; }} {second}");
+    let (_, candidate) = compile_both(cfg, observer, directory, &program(&unused, body))?;
+    let candidate = without(&candidate, "SetStatus$1");
+    let expected = "SetStatus: declaration mismatch: nest member unmatched SetStatus$1";
+    require_refused(observer, &reference, &candidate, expected)?;
+
+    // The reference compiler gives the outer class the lower number.
+    let argument = program("", "new B(new C() {}.g()) { int b; };");
+    let (reference, candidate) = compile_both(cfg, observer, directory, &argument)?;
+    let pair = observer.observe_pair("SetStatus", &reference, &candidate)?;
+    require(pair.is_conclusive_match(), || {
+        format!("the class of an argument was not matched: {pair:?}")
+    })
 }
 
 /// The class files of `SetStatus.java` from the reference compiler and from `njavac`.

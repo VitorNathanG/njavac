@@ -353,6 +353,13 @@ fn compiler_command(compiler: &str, out_dir: &Path, fixtures: &[LoadedFixture]) 
     command
 }
 
+/// Whether a class is anonymous or in an anonymous one. The compilers can number these
+/// differently.
+fn is_numbered(binary_name: &str) -> bool {
+    let is_number = |part: &str| !part.is_empty() && part.bytes().all(|it| it.is_ascii_digit());
+    binary_name.split('$').any(is_number)
+}
+
 fn measure_compiler(
     compiler: &str,
     out_dir: &Path,
@@ -363,6 +370,9 @@ fn measure_compiler(
     let command = compiler_command(compiler, output.path(), fixtures);
     let sample = resource::measure(&command, context)?;
     for class in fixtures.iter().flat_map(LoadedFixture::baseline_classes) {
+        if is_numbered(&class.binary_name) {
+            continue;
+        }
         let name = class.binary_name.replace('.', "/");
         let path = output.path().join(format!("{name}.class"));
         std::fs::read(&path).map_err(|error| {

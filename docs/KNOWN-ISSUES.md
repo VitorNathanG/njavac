@@ -464,6 +464,14 @@ Evidence: static trace of `declarationFlags` in `tools/Observe.java` and of `ver
 
 Mitigation: unit tests check the attributes of anonymous classes in the class file. Remove when the harness compares the name with the constructors of the enclosing class of the same side, and has a self-test for each rule.
 
+## Anonymous classes that the harness does not match
+
+Affected scope and observable limit: the harness refuses a right program in which anonymous classes have other numbers than under the reference compiler in two cases. The numbers of two classes with equal declarations are exchanged, as in `new Object() {}`, and one is in the trace of an exception (Impact 4, Frequency 1). Or an anonymous class contains an interface with an assertion, whose status the reference compiler keeps in another class (Impact 4, Frequency 1). Both frequencies are estimates over fixtures.
+
+Evidence: static trace of `correspondingNames` in `tools/Observe.java`.
+
+Mitigation: a member in one of the classes tells them apart, or the interface can be outside. Remove when a fixture needs one of these programs.
+
 ## `final` parameters of an anonymous constructor
 
 Affected scope and observable limit: if a parameter of the superclass constructor is declared `final`, the reference compiler marks the parameter of the anonymous constructor as `final` too, if the class has an enclosing instance. `njavac` does not, so `Parameter.getModifiers()` differs (Impact 1, Frequency 1).

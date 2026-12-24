@@ -17,8 +17,10 @@
 // supertypes, fields, methods with their exceptions and the flags of their parameters,
 // member classes, and nest; a static initializer is exempt because reflection cannot
 // observe it. If the reference keeps the assertion status of an interface in a class of
-// its own, the candidate must keep it in a field of the interface instead. Candidate
-// classes undergo structural and bytecode verification via java.lang.classfile before
+// its own, the candidate must keep it in a field of the interface instead. The numbers in
+// the names of anonymous classes can differ: in the comparison and in the description of
+// an exception, a class of the candidate has the name of the corresponding one of the reference.
+// Candidate classes undergo structural and bytecode verification via java.lang.classfile before
 // loading. An observation is int status, stdout evidence, stderr evidence, and framed
 // UTF-8 detail. Stream evidence is framed bounded prefix, int64 total length, framed
 // SHA-256 digest of the complete stream, and int truncation flag.
@@ -54,6 +56,7 @@ import java.lang.classfile.attribute.LineNumberInfo;
 import java.lang.classfile.attribute.LineNumberTableAttribute;
 import java.lang.classfile.attribute.StackMapFrameInfo;
 import java.lang.classfile.attribute.StackMapTableAttribute;
+import java.lang.classfile.constantpool.ClassEntry;
 import java.lang.classfile.constantpool.FieldRefEntry;
 import java.lang.classfile.constantpool.MethodRefEntry;
 import java.lang.classfile.constantpool.PoolEntry;
@@ -84,6 +87,8 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Function;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import javax.tools.Diagnostic;
 import javax.tools.DiagnosticCollector;
@@ -126,6 +131,10 @@ public final class Observe {
     private static final int ACC_INTERFACE = 0x0200;
     private static final int ACC_ABSTRACT = 0x0400;
     private static final int ACC_SYNTHETIC = 0x1000;
+    /** The order of class names in which a class comes before those inside it. */
+    private static final Comparator<String> OUTER_FIRST =
+            Comparator.comparingInt(String::length).thenComparing(Comparator.naturalOrder());
+    private static final Pattern CLASS_TYPE = Pattern.compile("L([^;]+);");
     /** The key of the declaration of the field in which a class keeps its assertion status. */
     private static final String ASSERTION_FIELD = "field $assertionsDisabled Z";
     private static final int INTERFACE_ASSERTION_FIELD_FLAGS =
@@ -179,7 +188,7 @@ public final class Observe {
                 TreeMap<String, byte[]> referenceSet = readClassSet(in);
                 TreeMap<String, byte[]> candidateSet = readClassSet(in);
 
-                send(runOne(name, referenceSet, timeoutMs), out);
+                send(runOne(name, referenceSet, new TreeMap<>(), timeoutMs), out);
                 send(runCandidate(name, referenceSet, candidateSet, timeoutMs), out);
             } else if (opcode == OBSERVE_CANDIDATE) {
                 String name = readString(in);
@@ -246,7 +255,8 @@ public final class Observe {
             TreeMap<String, byte[]> reference,
             TreeMap<String, byte[]> candidate,
             long timeoutMs) {
-        String structuralError = validateSet(name, reference, candidate);
+        TreeMap<String, String> names = correspondingNames(reference, candidate);
+        String structuralError = validateSet(name, reference, candidate, names);
         if (structuralError != null) {
             return new Result(
                     LOAD_FAILED,
@@ -254,25 +264,108 @@ public final class Observe {
                     StreamEvidence.empty(),
                     "structural: " + structuralError);
         }
-        return runOne(name, candidate, timeoutMs);
+        return runOne(name, candidate, names, timeoutMs);
     }
 
+    /**
+     * The names in {@code reference} of the anonymous classes of {@code candidate}. Two classes
+     * correspond if they are in corresponding classes and have the same declarations, also in
+     * the classes inside them. The order of the numbers decides between equal ones. The result
+     * is empty if a class of the candidate corresponds to none, or if one is malformed, which
+     * the validation reports.
+     */
+    private static TreeMap<String, String> correspondingNames(
+            TreeMap<String, byte[]> reference, TreeMap<String, byte[]> candidate) {
+        TreeMap<String, String> shapes;
+        TreeMap<String, String> candidateShapes;
+        try {
+            shapes = anonymousShapes(reference);
+            candidateShapes = anonymousShapes(candidate);
+        } catch (IllegalArgumentException malformed) {
+            return new TreeMap<>();
+        }
+        TreeMap<String, String> names = new TreeMap<>(OUTER_FIRST);
+        for (var item : candidateShapes.entrySet()) {
+            String place = rename(enclosing(item.getKey()), names);
+            String name = shapes.entrySet().stream()
+                    .filter(other -> enclosing(other.getKey()).equals(place)
+                            && other.getValue().equals(item.getValue())
+                            && !names.containsValue(other.getKey()))
+                    .map(other -> other.getKey())
+                    .findFirst()
+                    .orElse(null);
+            if (name == null) {
+                return new TreeMap<>();
+            }
+            names.put(item.getKey(), name);
+        }
+        // The candidate has no class with such a name, so a use of it is wrong.
+        for (String name : List.copyOf(names.values())) {
+            names.putIfAbsent(name, "unmatched " + name);
+        }
+        return names;
+    }
+
+    /** The declarations of each anonymous class and of those inside it, without the numbers. */
+    private static TreeMap<String, String> anonymousShapes(TreeMap<String, byte[]> classes) {
+        TreeMap<String, String> withoutNumbers = new TreeMap<>(OUTER_FIRST);
+        TreeSet<String> ordered = new TreeSet<>(OUTER_FIRST);
+        ordered.addAll(classes.keySet());
+        for (String name : ordered) {
+            byte[] bytes = classes.get(name);
+            boolean isInside = name.indexOf('$') > 0;
+            if (isInside && isAnonymous(ClassFile.of().parse(bytes)) && !isAssertionHelper(bytes)) {
+                withoutNumbers.put(name, rename(enclosing(name), withoutNumbers) + "$");
+            }
+        }
+        TreeMap<String, String> shapes = new TreeMap<>(OUTER_FIRST);
+        for (String name : withoutNumbers.keySet()) {
+            shapes.put(name, classes.entrySet().stream()
+                    .filter(item -> (item.getKey() + "$").startsWith(name + "$"))
+                    .map(item -> declarationFlags(item.getValue(), withoutNumbers).toString())
+                    .sorted()
+                    .collect(Collectors.joining()));
+        }
+        return shapes;
+    }
+
+    private static String enclosing(String anonymousClass) {
+        return anonymousClass.substring(0, anonymousClass.lastIndexOf('$'));
+    }
+
+    /** The binary name of a class if those of the classes around it change as in {@code names}. */
+    private static String rename(String name, TreeMap<String, String> names) {
+        for (int end = name.length(); end > 0; end = name.lastIndexOf('$', end - 1)) {
+            String renamed = names.get(name.substring(0, end));
+            if (renamed != null) {
+                return renamed + name.substring(end);
+            }
+        }
+        return name;
+    }
+
+    /** {@code names} has the names in {@code reference} of the renumbered classes. */
     private static String validateSet(
-            String entry, TreeMap<String, byte[]> reference, TreeMap<String, byte[]> candidate) {
+            String entry,
+            TreeMap<String, byte[]> reference,
+            TreeMap<String, byte[]> candidate,
+            TreeMap<String, String> names) {
         // The class of the reference that keeps the assertion status of an interface, by the
         // name of the interface.
         TreeMap<String, String> assertionHelpers = new TreeMap<>();
         if (!reference.isEmpty()) {
-            TreeSet<String> names = new TreeSet<>(reference.keySet());
-            names.addAll(candidate.keySet());
+            TreeSet<String> found = new TreeSet<>();
+            candidate.keySet().forEach(name -> found.add(rename(name, names)));
+            TreeSet<String> all = new TreeSet<>(reference.keySet());
+            all.addAll(found);
             for (var item : reference.entrySet()) {
                 String helper = assertionHelper(item.getKey(), item.getValue(), reference);
                 if (helper != null) {
                     assertionHelpers.put(item.getKey(), helper);
                 }
             }
-            for (String name : names) {
-                if (!candidate.containsKey(name) && !assertionHelpers.containsValue(name)) {
+            for (String name : all) {
+                if (!found.contains(name) && !assertionHelpers.containsValue(name)) {
                     return "missing class " + name;
                 }
                 if (!reference.containsKey(name)) {
@@ -289,8 +382,9 @@ public final class Observe {
                     name,
                     name.equals(entry),
                     item.getValue(),
-                    reference.get(name),
-                    assertionHelpers);
+                    reference.get(rename(name, names)),
+                    assertionHelpers,
+                    names);
             if (error != null) {
                 return name + ": " + error;
             }
@@ -330,17 +424,21 @@ public final class Observe {
         ClassModel model = ClassFile.of().parse(classBytes);
         return (model.flags().flagsMask() & ACC_SYNTHETIC) != 0
                 && model.fields().size() == 1
-                && declarationKey(model.fields().getFirst()).equals(ASSERTION_FIELD)
+                && declarationKey(model.fields().getFirst(), new TreeMap<>()).equals(ASSERTION_FIELD)
                 && model.methods().stream()
                         .allMatch(method -> method.methodName().equalsString("<clinit>"));
     }
 
+    /** {@code names} has other names of classes for the description of an exception. */
     private static Result runOne(
-            String name, TreeMap<String, byte[]> classes, long timeoutMs) {
+            String name,
+            TreeMap<String, byte[]> classes,
+            TreeMap<String, String> names,
+            long timeoutMs) {
         Running running = new Running(new SyncBuffer(), new SyncBuffer());
         PrintStream capturedOut = new PrintStream(running.stdout, true, StandardCharsets.UTF_8);
         PrintStream capturedErr = new PrintStream(running.stderr, true, StandardCharsets.UTF_8);
-        FutureTask<Outcome> task = new FutureTask<>(() -> invoke(name, classes));
+        FutureTask<Outcome> task = new FutureTask<>(() -> invoke(name, classes, names));
         Thread thread = new Thread(task, "observe-class");
         thread.setDaemon(true);
 
@@ -372,9 +470,10 @@ public final class Observe {
         return running.result(outcome);
     }
 
-    private static Outcome invoke(String name, TreeMap<String, byte[]> classes) {
+    private static Outcome invoke(
+            String name, TreeMap<String, byte[]> classes, TreeMap<String, String> names) {
         try {
-            Set<String> accessorHosts = accessorHosts(classes);
+            FrameNames frameNames = new FrameNames(accessorHosts(classes), names);
             SetClassLoader loader = new SetClassLoader(classes);
             Thread.currentThread().setContextClassLoader(loader);
             for (String declared : classes.keySet()) {
@@ -389,9 +488,9 @@ public final class Observe {
                 return new Outcome(RETURNED, "");
             } catch (InvocationTargetException e) {
                 Throwable cause = e.getCause() == null ? e : e.getCause();
-                return new Outcome(THREW, throwableDetail(cause, accessorHosts));
+                return new Outcome(THREW, throwableDetail(cause, frameNames));
             } catch (ExceptionInInitializerError | StackOverflowError e) {
-                return new Outcome(THREW, throwableDetail(e, accessorHosts));
+                return new Outcome(THREW, throwableDetail(e, frameNames));
             }
         } catch (Throwable t) {
             return new Outcome(LOAD_FAILED, throwableDetail(t));
@@ -432,14 +531,16 @@ public final class Observe {
     /**
      * Compares the declarations with those of {@code reference} unless it is null.
      * {@code assertionHelpers} names the class in which the reference keeps the assertion
-     * status of an interface, by the name of the interface.
+     * status of an interface, by the name of the interface, and {@code names} is for
+     * {@link #compareDeclarations}.
      */
     private static String validateStructure(
             String name,
             boolean isEntry,
             byte[] classBytes,
             byte[] reference,
-            TreeMap<String, String> assertionHelpers) {
+            TreeMap<String, String> assertionHelpers,
+            TreeMap<String, String> names) {
         try {
             String rawError = validateRawClassFraming(classBytes);
             if (rawError != null) {
@@ -479,7 +580,8 @@ public final class Observe {
             if (shapeError != null || reference == null) {
                 return shapeError;
             }
-            return compareDeclarations(name, reference, classBytes, assertionHelpers);
+            return compareDeclarations(
+                    rename(name, names), reference, classBytes, assertionHelpers, names);
         } catch (Throwable t) {
             return throwableDetail(t);
         }
@@ -506,13 +608,18 @@ public final class Observe {
         return descriptor.substring(1, descriptor.length() - 1).replace('/', '.');
     }
 
+    /**
+     * Compares two classes with the name {@code name} in the reference. {@code names} has the
+     * names there of the renumbered classes of the candidate.
+     */
     private static String compareDeclarations(
             String name,
             byte[] referenceBytes,
             byte[] candidateBytes,
-            TreeMap<String, String> assertionHelpers) {
-        TreeMap<String, Integer> reference = declarationFlags(referenceBytes);
-        TreeMap<String, Integer> candidate = declarationFlags(candidateBytes);
+            TreeMap<String, String> assertionHelpers,
+            TreeMap<String, String> names) {
+        TreeMap<String, Integer> reference = declarationFlags(referenceBytes, new TreeMap<>());
+        TreeMap<String, Integer> candidate = declarationFlags(candidateBytes, names);
         for (String helper : assertionHelpers.values()) {
             reference.remove("nest member " + helper.replace('.', '/'));
         }
@@ -546,19 +653,21 @@ public final class Observe {
      * variables of a local or anonymous class is left to the compiler, so it does not count. The class file
      * of a class does not tell how many of them the constructor that encloses it has, so the
      * enclosing constructor is compared without the order of all its parameters.
+     * The keys have the names of classes as {@code names} changes them.
      */
-    private static TreeMap<String, Integer> declarationFlags(byte[] classBytes) {
+    private static TreeMap<String, Integer> declarationFlags(
+            byte[] classBytes, TreeMap<String, String> names) {
         ClassModel model = ClassFile.of().parse(classBytes);
         TreeMap<String, Integer> flags = new TreeMap<>();
         String header = "class extends "
-                + model.superclass().map(type -> type.asInternalName()).orElse("nothing")
+                + model.superclass().map(type -> className(type, names)).orElse("nothing")
                 + model.interfaces().stream()
-                        .map(type -> " implements " + type.asInternalName())
+                        .map(type -> " implements " + className(type, names))
                         .collect(Collectors.joining());
         flags.put(header, model.flags().flagsMask());
         int captured = 0;
         for (FieldModel field : model.fields()) {
-            String key = declarationKey(field);
+            String key = declarationKey(field, names);
             if (isCapturedVariable(field)) {
                 captured++;
                 // Variables with the same name have a number, which depends on the order.
@@ -572,11 +681,11 @@ public final class Observe {
         for (MethodModel method : model.methods()) {
             String name = method.methodName().stringValue();
             if (!"<clinit>".equals(name) && !isAccessor(method)) {
-                String type = method.methodType().stringValue();
+                String type = renameTypes(method.methodType().stringValue(), names);
                 flags.put(
                         "method " + name
                                 + ("<init>".equals(name) ? sortLastParameters(type, captured) : type)
-                                + parameterFlags(method) + exceptions(method, isAnonymous(model)),
+                                + parameterFlags(method) + exceptions(method, isAnonymous(model), names),
                         method.flags().flagsMask());
             }
         }
@@ -590,7 +699,9 @@ public final class Observe {
                 if (self.equals(inner) || self.equals(outer) || isLocalInside) {
                     String name = entry.innerName().map(text -> text.stringValue()).orElse("");
                     flags.put(
-                            "nested class " + inner + " of " + outer + " as " + name,
+                            "nested class " + className(entry.innerClass(), names) + " of "
+                                    + entry.outerClass().map(type -> className(type, names)).orElse("")
+                                    + " as " + name,
                             entry.flagsMask());
                 }
             }
@@ -598,18 +709,29 @@ public final class Observe {
         model.findAttribute(Attributes.enclosingMethod()).ifPresent(attribute -> {
             String method = attribute.enclosingMethod().map(place -> {
                 String name = place.name().stringValue();
-                String type = place.type().stringValue();
+                String type = renameTypes(place.type().stringValue(), names);
                 int all = MethodTypeDesc.ofDescriptor(type).parameterCount();
                 return name + ("<init>".equals(name) ? sortLastParameters(type, all) : type);
             }).orElse("an initializer");
             flags.put("declared by " + method + " of "
-                    + attribute.enclosingClass().asInternalName(), 0);
+                    + className(attribute.enclosingClass(), names), 0);
         });
         model.findAttribute(Attributes.nestHost()).ifPresent(
-                attribute -> flags.put("nest host " + attribute.nestHost().asInternalName(), 0));
+                attribute -> flags.put("nest host " + className(attribute.nestHost(), names), 0));
         model.findAttribute(Attributes.nestMembers()).ifPresent(attribute -> attribute.nestMembers()
-                .forEach(type -> flags.put("nest member " + type.asInternalName(), 0)));
+                .forEach(type -> flags.put("nest member " + className(type, names), 0)));
         return flags;
+    }
+
+    /** The internal name of a class, changed as in {@code names}. */
+    private static String className(ClassEntry type, TreeMap<String, String> names) {
+        return rename(type.asInternalName().replace('/', '.'), names).replace('.', '/');
+    }
+
+    /** A descriptor with the names of its classes changed as in {@code names}. */
+    private static String renameTypes(String descriptor, TreeMap<String, String> names) {
+        return CLASS_TYPE.matcher(descriptor).replaceAll(type -> Matcher.quoteReplacement(
+                "L" + rename(type.group(1).replace('/', '.'), names).replace('.', '/') + ";"));
     }
 
     private static boolean isCapturedVariable(FieldModel field) {
@@ -636,8 +758,9 @@ public final class Observe {
                 .orElse(false);
     }
 
-    private static String declarationKey(FieldModel field) {
-        return "field " + field.fieldName().stringValue() + " " + field.fieldType().stringValue();
+    private static String declarationKey(FieldModel field, TreeMap<String, String> names) {
+        return "field " + field.fieldName().stringValue() + " "
+                + renameTypes(field.fieldType().stringValue(), names);
     }
 
     private static String parameterFlags(MethodModel method) {
@@ -652,12 +775,13 @@ public final class Observe {
     }
 
     /** The constructor of an anonymous class has no clause that gives the order. */
-    private static String exceptions(MethodModel method, boolean isAnonymousClass) {
+    private static String exceptions(
+            MethodModel method, boolean isAnonymousClass, TreeMap<String, String> names) {
         boolean hasClause = !isAnonymousClass
                 || !"<init>".equals(method.methodName().stringValue());
         return method.findAttribute(Attributes.exceptions())
                 .map(attribute -> attribute.exceptions().stream()
-                        .map(type -> type.asInternalName())
+                        .map(type -> className(type, names))
                         .sorted(hasClause ? (left, right) -> 0 : Comparator.naturalOrder())
                         .collect(Collectors.joining(", ", " throws ", "")))
                 .orElse("");
@@ -675,7 +799,7 @@ public final class Observe {
         for (FieldModel field : model.fields()) {
             int fieldFlags = field.flags().flagsMask();
             boolean isAssertionStatus = fieldFlags == INTERFACE_ASSERTION_FIELD_FLAGS
-                    && declarationKey(field).equals(ASSERTION_FIELD);
+                    && declarationKey(field, new TreeMap<>()).equals(ASSERTION_FIELD);
             if (fieldFlags != (ACC_PUBLIC | ACC_STATIC | ACC_FINAL) && !isAssertionStatus) {
                 return String.format("invalid interface field %s (flags=0x%04x)",
                         field.fieldName().stringValue(), fieldFlags);
@@ -1105,35 +1229,36 @@ public final class Observe {
     }
 
     private static String throwableDetail(Throwable t) {
-        return throwableDetail(t, Set.of());
+        return throwableDetail(t, new FrameNames(Set.of(), new TreeMap<>()));
     }
 
-    /** {@code accessorHosts} is for {@link #appendObservedFrames}. */
-    private static String throwableDetail(Throwable t, Set<String> accessorHosts) {
-        return throwableDetail(t, accessorHosts, 0);
+    /** {@code frameNames} is for {@link #appendObservedFrames}. */
+    private static String throwableDetail(Throwable t, FrameNames frameNames) {
+        return throwableDetail(t, frameNames, 0);
     }
 
-    private static String throwableDetail(Throwable t, Set<String> accessorHosts, int depth) {
+    private static String throwableDetail(Throwable t, FrameNames frameNames, int depth) {
         if (t == null) {
             return "java.lang.Throwable";
         }
-        StringBuilder detail = new StringBuilder(t.getClass().getName());
+        StringBuilder detail =
+                new StringBuilder(rename(t.getClass().getName(), frameNames.renumbered));
         // The class of the program can override the methods.
         try {
             if (t instanceof ExceptionInInitializerError && depth < MAX_THROWABLE_DEPTH) {
                 Throwable cause = t.getCause();
                 if (cause != null) {
-                    return detail + ": " + throwableDetail(cause, accessorHosts, depth + 1);
+                    return detail + ": " + throwableDetail(cause, frameNames, depth + 1);
                 }
             }
             String message = t.getMessage();
             if (message != null && !message.isEmpty()) {
                 detail.append(": ").append(withoutLoaderHash(message));
             }
-            appendObservedFrames(detail, t, accessorHosts);
+            appendObservedFrames(detail, t, frameNames);
             Throwable cause = t.getCause();
             if (cause != null && depth < MAX_THROWABLE_DEPTH) {
-                detail.append(" caused by ").append(throwableDetail(cause, accessorHosts, depth + 1));
+                detail.append(" caused by ").append(throwableDetail(cause, frameNames, depth + 1));
             }
         } catch (Throwable failure) {
             detail.append(" whose description fails with ").append(failure.getClass().getName());
@@ -1154,11 +1279,11 @@ public final class Observe {
      * Append {@code Class.method(file:line)} for each frame of an observed class, innermost
      * first. A {@link VirtualMachineError} gets none: the depth of a stack overflow varies
      * between runs, and the JVM records traces only for the first few
-     * {@link OutOfMemoryError}s of a process. A frame of an accessor has no number if its class
-     * is one of {@code accessorHosts}.
+     * {@link OutOfMemoryError}s of a process. A frame of an accessor has no number if all methods
+     * of its class with such a name are accessors.
      */
     private static void appendObservedFrames(
-            StringBuilder detail, Throwable t, Set<String> accessorHosts) {
+            StringBuilder detail, Throwable t, FrameNames frameNames) {
         if (t instanceof VirtualMachineError) {
             return;
         }
@@ -1166,9 +1291,9 @@ public final class Observe {
             if (OBSERVED_LOADER_NAME.equals(frame.getClassLoaderName())) {
                 String method = frame.getMethodName();
                 boolean isAccessor = hasAccessorName(method)
-                        && accessorHosts.contains(frame.getClassName());
+                        && frameNames.accessorHosts.contains(frame.getClassName());
                 detail.append('\n')
-                        .append(frame.getClassName())
+                        .append(rename(frame.getClassName(), frameNames.renumbered))
                         .append('.')
                         .append(isAccessor ? "access$" : method)
                         .append('(')
@@ -1330,6 +1455,12 @@ public final class Observe {
     }
 
     private record Outcome(int status, String detail) {}
+
+    /**
+     * What the description of an exception needs: the classes whose accessors have no number in
+     * a frame, and the names of renumbered anonymous classes.
+     */
+    private record FrameNames(Set<String> accessorHosts, TreeMap<String, String> renumbered) {}
 
     private record Running(SyncBuffer stdout, SyncBuffer stderr) {
         Result result(Outcome outcome) {
