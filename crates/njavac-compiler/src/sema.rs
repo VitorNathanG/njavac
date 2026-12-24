@@ -1996,7 +1996,7 @@ fn resolve_type(base: &TypeBase, dims: usize, span: Span, scope: Scope<'_>) -> S
     Ok(NonZeroU8::new(dims).map_or_else(|| element.into(), |dims| Type::array(element, dims)))
 }
 
-/// Check a method that hides or overrides one of `Object` (JLS 25 §8.4.3.3, §8.4.8).
+/// Check a method that hides or overrides one of `Object` (JLS 25 §8.4.3.3, §8.4.8, §9.2).
 fn validate_object_method_rules(
     class: &Class,
     method: &MethodHeader,
@@ -2007,6 +2007,8 @@ fn validate_object_method_rules(
     let name = method.name.as_str();
     let error = |message| Err(Diagnostic::semantic(span, message).into());
     let result = method.return_type;
+    let is_default = class.is_interface()
+        && !(method.is_static || method.is_abstract || method.visibility == Visibility::Private);
     // The parameters as a message writes them, whether the method is `protected` in
     // `Object`, and whether its result fits. A `final` method has nothing to compare.
     let overridden = match (name, method.params.as_slice()) {
@@ -2017,7 +2019,7 @@ fn validate_object_method_rules(
             Some(("Object", false, result.is_boolean()))
         }
         // An interface has only the public methods of `Object` (JLS 25 §9.2).
-        ("clone" | "finalize", []) if class.is_interface() => return Ok(()),
+        ("clone" | "finalize", []) if class.is_interface() && !is_default => return Ok(()),
         ("clone", []) => Some(("", true, result.is_reference())),
         ("finalize", []) => Some(("", true, result.is_void())),
         _ => return Ok(()),
@@ -2032,6 +2034,12 @@ fn validate_object_method_rules(
             "cannot override final method `{name}` in java.lang.Object"
         ));
     };
+    // Any class has the method of its superclass instead (§9.4.1.2).
+    if is_default {
+        return error(format!(
+            "default method `{name}` cannot override the method of java.lang.Object"
+        ));
+    }
     let is_visible = match method.visibility {
         Visibility::Public => true,
         Visibility::Protected => is_protected,
@@ -2453,7 +2461,7 @@ fn resolve_constant_values(
                     Some((result_ty, folded))
                 }
                 ExprKind::This
-                | ExprKind::Super
+                | ExprKind::Super(_)
                 | ExprKind::NewObject(_)
                 | ExprKind::Index { .. }
                 | ExprKind::NewArray(_)

@@ -420,7 +420,7 @@ pub(super) fn eval_constant<'a>(
             child_constant(*else_expr),
         ),
         ExprKind::This
-        | ExprKind::Super
+        | ExprKind::Super(_)
         | ExprKind::NewObject(_)
         | ExprKind::Index { .. }
         | ExprKind::NewArray(_)

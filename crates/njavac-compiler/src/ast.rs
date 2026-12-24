@@ -33,7 +33,7 @@ use crate::library::{
 use crate::span::Span;
 
 /// One source-level name occurrence.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Name {
     pub text: String,
     pub span: Span,
@@ -119,6 +119,7 @@ pub enum ModifierKind {
     Static,
     Final,
     Abstract,
+    Default,
     Native,
     Synchronized,
     Strictfp,
@@ -135,6 +136,7 @@ impl ModifierKind {
             Self::Static => "static",
             Self::Final => "final",
             Self::Abstract => "abstract",
+            Self::Default => "default",
             Self::Native => "native",
             Self::Synchronized => "synchronized",
             Self::Strictfp => "strictfp",
@@ -156,6 +158,7 @@ impl ModifierKind {
             Self::Strictfp => 1 << 8,
             Self::Transient => 1 << 9,
             Self::Volatile => 1 << 10,
+            Self::Default => 1 << 11,
         }
     }
 }
@@ -220,6 +223,7 @@ impl FieldModifiers {
                 ModifierKind::Transient => set_flag(&mut is_transient, m)?,
                 ModifierKind::Volatile => set_flag(&mut is_volatile, m)?,
                 ModifierKind::Abstract
+                | ModifierKind::Default
                 | ModifierKind::Native
                 | ModifierKind::Synchronized
                 | ModifierKind::Strictfp => {
@@ -290,21 +294,63 @@ pub enum MethodKind {
 }
 
 impl MethodModifiers {
-    /// Those of an `abstract` method of an interface, which it has also without the words
-    /// (JLS 25 §9.4).
-    pub fn of_interface(modifiers: &[Modifier]) -> Result<Self, (Span, String)> {
-        let is_allowed = |kind| matches!(kind, ModifierKind::Public | ModifierKind::Abstract);
+    /// Those of a method of an interface, whose modifiers are not repeated. It is `public`
+    /// unless it is `private`, and `abstract` unless a modifier requires a body (JLS 25
+    /// §9.4).
+    pub fn of_interface(modifiers: &[Modifier]) -> Result<(Self, MethodKind), (Span, String)> {
+        use ModifierKind::{Abstract, Default, Private, Public, Static, Strictfp};
+        let is_allowed = |kind| {
+            matches!(
+                kind,
+                Public | Private | Abstract | Default | Static | Strictfp
+            )
+        };
         if let Some(other) = modifiers.iter().find(|it| !is_allowed(it.kind)) {
             let modifier = other.kind.as_str();
             let message = format!("modifier `{modifier}` not allowed on interface method");
             return Err((other.span, message));
         }
-        Ok(Self {
-            visibility: Visibility::Public,
-            is_static: false,
+        let position = |kind| modifiers.iter().position(|it| it.kind == kind);
+        for (a, b) in [
+            (Abstract, Default),
+            (Abstract, Static),
+            (Abstract, Private),
+            (Default, Static),
+            (Default, Private),
+        ] {
+            if let (Some(first), Some(second)) = (position(a), position(b)) {
+                let message = format!(
+                    "illegal combination of modifiers: `{}` and `{}`",
+                    a.as_str(),
+                    b.as_str()
+                );
+                return Err((modifiers[first.max(second)].span, message));
+            }
+        }
+        let has = |kind| position(kind).is_some();
+        let has_body = has(Default) || has(Static) || has(Private);
+        if let Some(strictfp) = position(Strictfp).filter(|_| !has_body) {
+            let message = "modifier `strictfp` not allowed on a method without a body".to_owned();
+            return Err((modifiers[strictfp].span, message));
+        }
+        let modifiers = Self {
+            visibility: if has(Private) {
+                Visibility::Private
+            } else {
+                Visibility::Public
+            },
+            is_static: has(Static),
             is_final: false,
             is_synchronized: false,
-        })
+        };
+        let kind = if has_body {
+            MethodKind::Block {
+                is_strictfp: has(Strictfp),
+            }
+        } else {
+            MethodKind::Abstract
+        };
+        Ok((modifiers, kind))
     }
 
     /// Validate the modifiers of a method in a class against each other and the presence
@@ -344,7 +390,7 @@ impl MethodModifiers {
                     }
                     abstract_span = Some(m.span);
                 }
-                ModifierKind::Transient | ModifierKind::Volatile => {
+                ModifierKind::Default | ModifierKind::Transient | ModifierKind::Volatile => {
                     return Err((
                         m.span,
                         format!("modifier `{}` not allowed on method", m.kind.as_str()),
@@ -1693,8 +1739,8 @@ pub enum ExprKind {
     Name(Name),
     /// The current object, `this`.
     This,
-    /// `super`, which is only the qualifier of a `Select`.
-    Super,
+    /// `super`, or `I.super` for an interface `I`, which is only the qualifier of a `Select`.
+    Super(Option<Box<QualifiedName>>),
     /// A member selection on a name or any other primary (`ClassName.field`, `a[0].length`).
     Select { qualifier: ExprId, name: Name },
     /// An array element access `array[index]`.

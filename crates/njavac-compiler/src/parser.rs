@@ -362,6 +362,18 @@ impl Parser {
         modifiers
     }
 
+    /// Whether a block and not a `;` follows the header of a method.
+    fn has_method_body(&self) -> CompileResult<bool> {
+        match self.peek() {
+            TokenKind::LBrace => Ok(true),
+            TokenKind::Semicolon => Ok(false),
+            other => Err(Diagnostic::parse(
+                self.span(),
+                format!("expected '{{' or ';', found {other:?}"),
+            )),
+        }
+    }
+
     fn class_member(&mut self, class_name: &str, class: ClassKind) -> CompileResult<ClassMember> {
         let start = self.span();
         let line = self.line();
@@ -374,12 +386,6 @@ impl Parser {
                 return Err(Diagnostic::parse(
                     self.span(),
                     "an interface cannot have initializer blocks",
-                ));
-            }
-            TokenKind::Default if class == ClassKind::Interface => {
-                return Err(Diagnostic::unsupported_syntax(
-                    self.span(),
-                    "default methods are unsupported",
                 ));
             }
             TokenKind::LBrace => {
@@ -467,32 +473,13 @@ impl Parser {
                 ty.add_dims(extra_dims, self.previous_span());
             }
             self.refuse_throws_clause()?;
-            if class == ClassKind::Interface {
-                let modifiers = interface_method_modifiers(&modifiers)?;
-                self.expect(&TokenKind::Semicolon)?;
-                return Ok(ClassMember::Method(MethodDecl {
-                    span: start.join(self.previous_span()),
-                    modifiers,
-                    return_type,
-                    name,
-                    params,
-                    body: MethodBody::Abstract,
-                }));
-            }
-
-            let has_body = match self.peek() {
-                TokenKind::LBrace => true,
-                TokenKind::Semicolon => false,
-                other => {
-                    return Err(Diagnostic::parse(
-                        self.span(),
-                        format!("expected '{{' or ';', found {other:?}"),
-                    ));
-                }
-            };
-            let (method_mods, kind) =
+            let (method_mods, kind) = if class == ClassKind::Interface {
+                MethodModifiers::of_interface(&modifiers)
+            } else {
+                let has_body = self.has_method_body()?;
                 MethodModifiers::validate(&modifiers, has_body, class, name.span)
-                    .map_err(|(s, m)| Diagnostic::parse(s, m))?;
+            }
+            .map_err(|(s, m)| Diagnostic::parse(s, m))?;
 
             let body = match kind {
                 MethodKind::Block { is_strictfp } => {
@@ -506,8 +493,8 @@ impl Parser {
                 MethodKind::Native => MethodBody::Native,
                 MethodKind::Abstract => MethodBody::Abstract,
             };
-            if !has_body {
-                self.bump();
+            if !matches!(body, MethodBody::Block { .. }) {
+                self.expect(&TokenKind::Semicolon)?;
             }
             let span = start.join(self.previous_span());
             return Ok(ClassMember::Method(MethodDecl {
@@ -790,27 +777,6 @@ impl Parser {
     }
 }
 
-/// The modifiers of an `abstract` method of an interface. The other kinds of methods are
-/// unsupported.
-fn interface_method_modifiers(modifiers: &[Modifier]) -> CompileResult<MethodModifiers> {
-    let unsupported = modifiers.iter().find(|it| {
-        matches!(
-            it.kind,
-            ModifierKind::Static | ModifierKind::Private | ModifierKind::Strictfp
-        )
-    });
-    if let Some(modifier) = unsupported {
-        return Err(Diagnostic::unsupported_syntax(
-            modifier.span,
-            format!(
-                "`{}` interface methods are unsupported",
-                modifier.kind.as_str()
-            ),
-        ));
-    }
-    MethodModifiers::of_interface(modifiers).map_err(|(s, m)| Diagnostic::parse(s, m))
-}
-
 fn check_type_name(name: &Name) -> CompileResult<()> {
     if is_valid_type_ident(&name.text) {
         return Ok(());
@@ -842,6 +808,7 @@ fn member_modifier_kind(k: &TokenKind) -> Option<ModifierKind> {
         TokenKind::Protected => Some(ModifierKind::Protected),
         TokenKind::Static => Some(ModifierKind::Static),
         TokenKind::Final => Some(ModifierKind::Final),
+        TokenKind::Default => Some(ModifierKind::Default),
         TokenKind::Ident(s) => match s.as_str() {
             "abstract" => Some(ModifierKind::Abstract),
             "native" => Some(ModifierKind::Native),

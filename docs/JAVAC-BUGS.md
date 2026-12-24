@@ -1345,7 +1345,7 @@ public class X extends p.A implements I {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and `java -Xverify:all q.X` throws `java.lang.IllegalAccessError`, because the JVM selects `A.m` for the call through the interface (JVMS 25 §5.4.6).
 - Required `njavac` behavior: run `I.m`, or refuse `X`.
-- Current `njavac` status: returns `NJS1001` for `X` if the interface is a class file, verified by compiler tests.
+- Current `njavac` status: returns `NJS1001` for `X`, verified by compiler tests.
 
 #### Bridge for an Inherited Implementation Replaces a Package-Access Method (JLS 25 §8.4.8.1, §15.12.4.4)
 
@@ -1433,7 +1433,7 @@ class Z extends X {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and `java -Xverify:all Z` throws `java.lang.AbstractMethodError`.
 - Required `njavac` behavior: reject the call with `NJS0001`.
-- Current `njavac` status: rejects the call as required if the interface is a class file, verified by compiler tests.
+- Current `njavac` status: rejects the call as required, verified by compiler tests.
 
 #### Inherited Superclass Method Bypasses Erasure-Clash Checks Against Generic Interface `default` Method (JLS 25 §8.4.8.1, §8.4.8.3)
 
@@ -1476,10 +1476,31 @@ class RawPrivateImpl {
 - Required `njavac` behavior: ignore `private` superclass methods during override/implementation checks and accept `RawPrivateImpl.java`.
 - Current `njavac` status: accepts such a class if the raw superclass is that of a class file, verified by compiler tests. The program itself needs Generics in [Roadmap](ROADMAP.md).
 
+#### Overridden Superclass Method Checked Against an Interface Method (JLS 25 §8.4.8)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: `B.m` overrides `A.m`, so `A.m` is no member of `B`, and `C` inherits only `B.m` from its superclass (JLS 25 §8.4.8). `B.m` is `public` and has a suitable result type, so `C` is valid beside `I.m`.
+- Minimal reproducer (`Main.java`):
+
+```java
+interface I { Object m(); }
+abstract class A { protected Object m() { return "A"; } }
+abstract class B extends A { public abstract String m(); }
+abstract class C extends B implements I {}
+class Main extends C {
+    public String m() { return "Main"; }
+    public static void main(String[] args) { I i = new Main(); System.out.println(i.m()); }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `1` with `error: m() in A cannot implement m() in I` (`attempting to assign weaker access privileges; was public`), also if `I.m` is a `default` method.
+- Required `njavac` behavior: accept the program, which prints `Main`.
+- Current `njavac` status: accepts such classes, verified by compiler tests.
+
 #### `I.super.m()` Accepted for Implicitly Declared `Object` Methods on Empty Interfaces (JLS 25 §9.2, §15.12.3)
 
 - OpenJDK JBS: None confirmed.
-- Specification rule: JLS 25 §9.2 states that an interface with no direct superinterfaces implicitly declares a `public abstract` member method corresponding to each `public` instance method of `Object`, unless a method with the same signature, same return type, and a compatible `throws` clause is explicitly declared by the interface; JLS 25 §15.12.3 rejects `TypeName.super.m(...)` when the compile-time declaration is `abstract` (see Verification Limits).
+- Specification rule: JLS 25 §9.2 states that an interface with no direct superinterfaces implicitly declares a `public abstract` member method corresponding to each `public` instance method of `Object`, unless a method with the same signature, same return type, and a compatible `throws` clause is explicitly declared by the interface; JLS 25 §15.12.3 rejects `TypeName.super.m(...)` when the compile-time declaration is `abstract`.
 - Minimal reproducer (`EmptyIfaceSuperObj.java`):
 
 ```java
@@ -1497,7 +1518,40 @@ public class EmptyIfaceSuperObj {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, emits `invokespecial` targeting `InterfaceMethod EmptyIfaceSuperObj$A.toString:()Ljava/lang/String;`, and `java -Xverify:all EmptyIfaceSuperObj` prints `EmptyIfaceSuperObj$Sub@...` (bypassing `Base.toString()`; `getClass()`, `notify()`, and `wait()` are also accepted). Explicitly declaring `String toString();` inside `A` fails with `error: abstract method toString() in A cannot be accessed directly`.
 - Required `njavac` behavior: reject `I.super.m()` for implicitly declared `Object` methods with `NJS0001`.
-- Current `njavac` status: affects Inheritance, Interfaces, Polymorphism, Bridges, and `@PolymorphicSignature` in [Roadmap](ROADMAP.md).
+- Current `njavac` status: rejects the call as required, verified by compiler tests.
+
+#### Static Interface Method With the Erased Parameters of an Inherited Method Accepted (JLS 25 §8.4.8.3)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: JLS 25 §8.4.8.3 forbids a method, `static` or not, whose erased parameters are those of a method of a supertype that is accessible from the interface, if its signature is not a subsignature of that method. `Delayed` inherits `compareTo(T)` from `Comparable<Delayed>`, whose erasure is `compareTo(Object)`.
+- Minimal reproducer (`StaticErasure.java`):
+
+```java
+interface StaticErasure extends java.util.concurrent.Delayed {
+    static int compareTo(Object other) { return 1; }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`. The same method with `private` in place of `static` fails with a name clash.
+- Required `njavac` behavior: reject the method with `NJS0001`.
+- Current `njavac` status: rejects the method as required, verified by compiler tests.
+
+#### Static Method Refused After `I.super` (JLS 25 §15.12.3)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: JLS 25 §15.12.3 lists the errors of `TypeName.super.m(...)`: an `abstract` method, a static or early construction context, and a method that another direct supertype overrides. A `static` method is none of them. §15.12.3 forbids `static` interface methods only after an expression.
+- Minimal reproducer (`StaticSuper.java`):
+
+```java
+interface Helper { static int m() { return 1; } }
+class StaticSuper implements Helper {
+    int f() { return Helper.super.m(); }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `1`.
+- Required `njavac` behavior: accept the call, or refuse it as unsupported.
+- Current `njavac` status: returns `NJS1001`, verified by compiler tests.
 
 #### Explicit `static` Modifier Accepted on Local Types When Preceded by Another Modifier or Annotation (JLS 25 §14.3)
 
@@ -2309,10 +2363,10 @@ enum EnumQualFwd {
 - Required `njavac` behavior: accept qualified static field references in enum constant argument lists unless direct confirmation of published JLS 25 §8.9.1 / §8.9.2 shows an explicit prohibition.
 - Current `njavac` status: affects Enums in [Roadmap](ROADMAP.md).
 
-### `default` Interface Methods Override-Equivalent With `protected` `Object.clone()` or `Object.finalize()` Accepted (JLS 25 §9.4.3, §9.2)
+### `default` Interface Methods Override-Equivalent With `protected` `Object.clone()` or `Object.finalize()` Accepted (JLS 25 §9.4.1.2, §9.2)
 
 - OpenJDK JBS: None confirmed.
-- Specification rule: literal JLS 25 §9.4.3 forbids a `default` interface method from being override-equivalent with any non-`private` method of `java.lang.Object` (which literally includes `protected` `clone()` and `finalize()`), whereas §9.2 implicitly declares only `public` `Object` methods on interfaces (see Verification Limits).
+- Specification rule: JLS 25 §9.4.1.2 forbids a `default` interface method from being override-equivalent with any non-`private` method of `java.lang.Object` (which includes `protected` `clone()` and `finalize()`), whereas §9.2 implicitly declares only `public` `Object` methods on interfaces.
 - Minimal reproducer (`DefObjectProtected.java`):
 
 ```java
@@ -2323,8 +2377,8 @@ interface DefObjectProtected {
 ```
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac -Xlint:all` exits `0` with zero warnings (rejecting only `default` overrides of `public` `Object` methods such as `toString()` and `equals(Object)`). Any concrete class implementing `DefObjectProtected` without redeclaring `public Object clone()` / `public void finalize()` still fails with weaker-access-privileges against `Object`.
-- Required `njavac` behavior: reject `default` overrides of `protected` `Object.clone()` and `Object.finalize()` under literal JLS 25 §9.4.3 unless direct confirmation of published §9.4.3 aligns it with §9.2 `public`-only methods.
-- Current `njavac` status: affects Inheritance, Interfaces, Polymorphism, Bridges, and `@PolymorphicSignature` in [Roadmap](ROADMAP.md).
+- Required `njavac` behavior: reject `default` overrides of `protected` `Object.clone()` and `Object.finalize()` under JLS 25 §9.4.1.2.
+- Current `njavac` status: rejects both methods as required, verified by compiler tests.
 
 ## Paired JDK `25.0.2` Runtime, Reflection, CLI, and Spec-Gap Divergences
 
@@ -2350,8 +2404,8 @@ Items below are not classified as standalone JLS 25 / JVMS 25 `javac` bytecode-l
 ## Verification Limits
 
 - All minimal reproducers in the first two sections are verified against the pinned GraalVM CE `25.0.2` Docker image via `javac`, `javap`, and `java -Xverify:all`; supplementary controls, variant sweeps, and paired observations in the third section were verified empirically against the same pinned image.
-- Direct verification against the published Oracle JLS 25 / JVMS 25 specification text and official OpenJDK JBS issue records remains pending across all entries except published Oracle JLS 25 §15.29 (covering `ShortCircuitDivZero` and the §15.29 constant-expression rules in `LongUshrConst` and `BoolCastDa`), §4.9 (covering the `?:` over array types), and §15.8.3 (covering early-construction `this.staticField = expr`; other cited JLS/JVMS clauses and OpenJDK JBS records remain pending, and cited JBS open/closed statuses and fix versions are point-in-time summaries subject to change).
+- Direct verification against the published Oracle JLS 25 / JVMS 25 specification text and official OpenJDK JBS issue records remains pending across all entries except published Oracle JLS 25 §15.29 (covering `ShortCircuitDivZero` and the §15.29 constant-expression rules in `LongUshrConst` and `BoolCastDa`), §4.9 (covering the `?:` over array types), §8.4.8.3, §9.2, §9.4.1.2, and §15.12.3 (covering interface methods and `I.super.m()`), and §15.8.3 (covering early-construction `this.staticField = expr`; other cited JLS/JVMS clauses and OpenJDK JBS records remain pending, and cited JBS open/closed statuses and fix versions are point-in-time summaries subject to change).
 - Polarity-pending clauses, javadocs, and JBS resolutions needing direct official verification:
-  - JLS 25 and JVMS 25 clauses: JLS 25 §4.5.1 / §4.7 / §15.10.1 (`? extends Object` reifiability and generic array creation), §4.12.4 (dead-branch assignments and effectively-final status), §5.1.6.2 and §5.5 (narrowing reference conversion from `Object` and raw types to `G<? extends U>` matching `G`'s declared upper bound `U`), §5.1.8 and §15.25.1–§15.25.2 (wrapper-bounded type variables in `?:`), §5.3 / §15.12.2.2 / §15.12.2.4 / §15.12.3 / §15.25.3 / §15.28.1 (signature-polymorphic variable-arity invocation, poly `?:` and `switch` boxing, and poly null-typed arguments), §6.5.6.1 and §14.11.1 (normative three-context list versus right-hand-side gloss for simple expression-name capture conversion in standalone `?:` / `switch` operands and simple-name wildcard `switch` selectors), §7.7.2 (`package-info.java`-only `exports`), §8.9.1 / §8.9.2 (qualified static field forward references in enum constant arguments), §9.4.3 (`default` overrides of `protected` `Object.clone()` and `Object.finalize()`), §9.6.4.2 and JVMS 25 §4.7.20.1 (binary retention and `localvar_target` representation of unnamed pattern `LOCAL_VARIABLE` type annotations; `catch` `EXCEPTION_PARAMETER` `0x42` is unconditionally required), §15.13.3 / §15.27.2 (void-targeted `@PolymorphicSignature` method references versus expression lambdas), and §16.1.6 (`finally` updates on exiting `yield` across `switch` expression types).
+  - JLS 25 and JVMS 25 clauses: JLS 25 §4.5.1 / §4.7 / §15.10.1 (`? extends Object` reifiability and generic array creation), §4.12.4 (dead-branch assignments and effectively-final status), §5.1.6.2 and §5.5 (narrowing reference conversion from `Object` and raw types to `G<? extends U>` matching `G`'s declared upper bound `U`), §5.1.8 and §15.25.1–§15.25.2 (wrapper-bounded type variables in `?:`), §5.3 / §15.12.2.2 / §15.12.2.4 / §15.12.3 / §15.25.3 / §15.28.1 (signature-polymorphic variable-arity invocation, poly `?:` and `switch` boxing, and poly null-typed arguments), §6.5.6.1 and §14.11.1 (normative three-context list versus right-hand-side gloss for simple expression-name capture conversion in standalone `?:` / `switch` operands and simple-name wildcard `switch` selectors), §7.7.2 (`package-info.java`-only `exports`), §8.9.1 / §8.9.2 (qualified static field forward references in enum constant arguments), §9.6.4.2 and JVMS 25 §4.7.20.1 (binary retention and `localvar_target` representation of unnamed pattern `LOCAL_VARIABLE` type annotations; `catch` `EXCEPTION_PARAMETER` `0x42` is unconditionally required), §15.13.3 / §15.27.2 (void-targeted `@PolymorphicSignature` method references versus expression lambdas), and §16.1.6 (`finally` updates on exiting `yield` across `switch` expression types).
   - OpenJDK JBS and JDK javadoc records: `JDK-8347912` (`package-info.java`-only `exports`), `JDK-8294461` / `JDK-8299849` (dead-branch effectively-final assignments), `JDK-8373719` (early-construction `this`/`super` field-access specification clarification), `JDK-8396674` (automatic module JAR containing an unnamed-package class), and JDK 25 `SwitchBootstraps.typeSwitch` `invocationName` javadoc (distinct from confirmed `JDK-8363917` on `SwitchBootstraps.enumSwitch`).
-- Confirmed-polarity entries awaiting verbatim wording verification: JLS 25 §4.5.1 (`Comparable<? super Number>` provably-distinct upper-bound-only wording), §9.2 / §15.12.3 (`final` and implicit `Object` methods in `I.super.m()`), §14.11.1 (parenthesized qualified enum case constants), §15.10.3 (capture conversion on array access expressions), §15.11.2 (early-construction `super.Identifier` prohibition for `static` fields in `PrologueSuperStatic`), §16.2.7 / §16.2.10 / §16.2.12 (post-loop blank-`final` DU after `if (false)` inside `while` and `for`), and JVMS 25 §4.10.1.9 (`putfield` predicate wording).
+- Confirmed-polarity entries awaiting verbatim wording verification: JLS 25 §4.5.1 (`Comparable<? super Number>` provably-distinct upper-bound-only wording), §14.11.1 (parenthesized qualified enum case constants), §15.10.3 (capture conversion on array access expressions), §15.11.2 (early-construction `super.Identifier` prohibition for `static` fields in `PrologueSuperStatic`), §16.2.7 / §16.2.10 / §16.2.12 (post-loop blank-`final` DU after `if (false)` inside `while` and `for`), and JVMS 25 §4.10.1.9 (`putfield` predicate wording).

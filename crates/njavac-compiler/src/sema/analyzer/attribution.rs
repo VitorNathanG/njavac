@@ -1,6 +1,7 @@
 use crate::ast::{
     BinOp, ClassId, ClassTable, ClassType, CmpOp, ExprArena, ExprId, ExprKind, LogOp, Name,
-    NewArrayExpr, NewArrayKind, NewObjectExpr, PrimitiveType, Type, TypeSyntax, UnaryOp,
+    NewArrayExpr, NewArrayKind, NewObjectExpr, PrimitiveType, QualifiedName, Type, TypeSyntax,
+    UnaryOp,
 };
 use std::borrow::Cow;
 use std::fmt;
@@ -8,7 +9,7 @@ use std::fmt;
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::library::{
     ACC_PRIVATE, ACC_STATIC, Access, ClassFileRecord, InnerClassRecord, JAVA_LANG_OBJECT,
-    LibraryError, MethodRecord, Origin, Selection, is_inherited,
+    LibraryError, Member, MethodRecord, Origin, Selection, Supertype, is_inherited, is_supertype,
 };
 use crate::span::Span;
 
@@ -16,6 +17,7 @@ use super::super::constants::{
     BooleanFlow, CompileConstant, ConcatFact, ConstantFact, PrimitiveConstant, eval_boolean_flow,
     eval_constant,
 };
+use super::super::inheritance::is_overridden_beside;
 use super::super::library_member::{
     is_abstract, is_checked, is_potentially_applicable, parameter_types, result_type,
     throws_checked,
@@ -167,8 +169,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         {
             return self.resolve_member_field(class, name, FieldAccess::Direct, true);
         }
-        if matches!(exprs[qualifier], ExprKind::Super) {
-            return self.resolve_super_field(name, span);
+        if let ExprKind::Super(interface) = &exprs[qualifier] {
+            return self.resolve_super_field(interface.as_deref(), name, span);
         }
         let is_this = is_this(exprs, qualifier);
         let early_construction = self.early_construction;
@@ -261,24 +263,130 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.record_field(field, class, access, name, is_qualified)
     }
 
-    /// Resolve `name` in `super.name` as a field of the superclass.
-    fn resolve_super_field(&mut self, name: &Name, span: Span) -> SemaResult<ActiveTarget> {
+    /// Resolve `name` in `super.name` as a field of the superclass, or refuse it in
+    /// `qualifier.super.name`.
+    fn resolve_super_field(
+        &mut self,
+        qualifier: Option<&QualifiedName>,
+        name: &Name,
+        span: Span,
+    ) -> SemaResult<ActiveTarget> {
+        if let Some(qualifier) = qualifier {
+            self.resolve_super_interface(qualifier)?;
+            let message = "a field of an interface cannot be selected through `super`";
+            return Err(Diagnostic::semantic(name.span, message).into());
+        }
         let class = self.require_super(span)?;
         self.resolve_member_field(class, name, FieldAccess::Super, true)
     }
 
-    /// The superclass, for `super` where it needs an initialized object (JLS 25 §15.11.2,
-    /// §15.12.3).
-    fn require_super(&self, span: Span) -> SemaResult<ClassType> {
+    /// The direct superinterface `I` that `name` denotes in `I.super` (JLS 25 §15.12.1).
+    fn resolve_super_interface(&self, name: &QualifiedName) -> SemaResult<ClassType> {
+        let span = name.span();
+        let class = self.class.scope.resolve_class(name, span)?;
+        let classes = self.class.classes;
+        let refuse = |problem: &str| {
+            let message = format!("`{}` {problem}", name.name.text);
+            Err(Diagnostic::semantic(span, message).into())
+        };
+        let this_class = ClassType::Source(self.class.this_class());
+        if !is_interface(classes, Type::Class(class)) {
+            if class == this_class {
+                return Err(Diagnostic::unsupported_semantic(
+                    span,
+                    "`super` with the name of a class is unsupported",
+                )
+                .into());
+            }
+            return refuse("is not the class that contains the code");
+        }
+        let types = classes.supertypes(this_class)?;
+        let direct = &types[0].parents;
+        let Some(interface) = position_of(classes, types, class)?.filter(|it| direct.contains(it))
+        else {
+            return refuse("is not a direct superinterface");
+        };
+        if direct.iter().any(|&it| is_supertype(types, interface, it)) {
+            return refuse("is also a superinterface of another direct supertype");
+        }
+        Ok(class)
+    }
+
+    /// Check that a call through `interface.super` can select `chosen` (JLS 25 §15.12.3).
+    /// Outside `resolve_method_call`, whose stack frame repeats for nested calls.
+    #[inline(never)]
+    fn check_super_interface_call(
+        &self,
+        interface: ClassType,
+        name: &Name,
+        chosen: &Chosen<'_>,
+    ) -> SemaResult<()> {
+        let callee = Callee {
+            kind: "method",
+            name,
+        };
+        if chosen.method.is_static() {
+            let message = format!("a call of the static {callee} through `super` is unsupported");
+            return Err(Diagnostic::unsupported_semantic(name.span, message).into());
+        }
+        if chosen.is_abstract() {
+            return Err(abstract_super_call(callee).into());
+        }
+        let descriptor = match &chosen.method {
+            MethodCandidate::Declared { header, .. } => &header.descriptor,
+            MethodCandidate::Library { method, .. } => &method.descriptor,
+            // An interface has the public methods of `Object` as abstract ones (§9.2).
+            _ => return Err(abstract_super_call(callee).into()),
+        };
+        let classes = self.class.classes;
+        let types = classes.supertypes(ClassType::Source(self.class.this_class()))?;
+        let position = position_of(classes, types, interface)?;
+        let position = position.expect("the interface is a direct supertype");
+        let member = types.iter().enumerate().find_map(|(owner, ty)| {
+            let mut methods = ty.record.methods.iter().enumerate();
+            let (position, method) = methods.find(|(_, it)| {
+                it.name == name.text
+                    && it.descriptor == *descriptor
+                    && it.flags & (ACC_STATIC | ACC_PRIVATE) == 0
+                    && (owner == position || is_supertype(types, owner, position))
+            })?;
+            Some(Member {
+                owner,
+                position,
+                method,
+            })
+        });
+        let member = member.expect("the interface has the chosen method");
+        if is_overridden_beside(types, position, &member) {
+            let message = format!("another direct supertype overrides {callee}");
+            return Err(Diagnostic::semantic(name.span, message).into());
+        }
+        Ok(())
+    }
+
+    /// Check that `super` is where `this` is an initialized object.
+    fn require_initialized_this(&self, span: Span) -> SemaResult<()> {
         let problem = if !self.has_this {
             "from a static context"
         } else if self.early_construction {
             "before the constructor call returns"
         } else {
-            return Ok(self.class.classes.superclass(self.class.this_class()));
+            return Ok(());
         };
         let message = format!("`super` cannot be referenced {problem}");
         Err(Diagnostic::semantic(span, message).into())
+    }
+
+    /// The superclass, for `super` where it needs an initialized object (JLS 25 §15.11.2,
+    /// §15.12.3).
+    fn require_super(&self, span: Span) -> SemaResult<ClassType> {
+        let class = self.class.this_class();
+        if self.class.classes.is_interface(class) {
+            let message = "`super` needs the name of a superinterface in an interface";
+            return Err(Diagnostic::semantic(span, message).into());
+        }
+        self.require_initialized_this(span)?;
+        Ok(self.class.classes.superclass(class))
     }
 
     pub(super) fn validate_expr(
@@ -340,7 +448,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 self.record_expr_facts(expr, exprs, ty, DirectAttribution::Leaf);
                 Ok((ty, None))
             }
-            ExprKind::Super => unreachable!("`super` is only a qualifier"),
+            ExprKind::Super(_) => unreachable!("`super` is only a qualifier"),
             ExprKind::Select { .. } | ExprKind::Index { .. } => {
                 self.validate_postfix_chain(expr, span, exprs, in_branch_ctx)
             }
@@ -520,8 +628,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             Some(qualifier) => self.resolve_qualifier_class(qualifier, exprs)?,
             None => None,
         };
-        let is_super = matches!(exprs[base], ExprKind::Super);
-        let mut ty = if class.is_some() || is_super {
+        let mut ty = if class.is_some() || matches!(exprs[base], ExprKind::Super(_)) {
             if let Some((_, part)) = class {
                 while base != part {
                     base = steps.pop().expect("the class name is a part of the chain");
@@ -531,11 +638,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let ExprKind::Select { name, .. } = &exprs[step] else {
                 unreachable!("a name or `super` is followed by a selection")
             };
-            let target = match class {
-                Some((class, _)) => {
+            let target = match (class, &exprs[base]) {
+                (Some((class, _)), _) => {
                     self.resolve_member_field(class, name, FieldAccess::Direct, true)?
                 }
-                None => self.resolve_super_field(name, span)?,
+                (None, ExprKind::Super(interface)) => {
+                    self.resolve_super_field(interface.as_deref(), name, span)?
+                }
+                (None, _) => unreachable!("only `super` is no value"),
             };
             let ty = self.target_type(target);
             self.record_expr_facts(step, exprs, ty, DirectAttribution::Leaf);
@@ -1410,7 +1520,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok(match qualifier {
             MethodQualifier::ClassName(class) => self.class.access_through(Type::Class(class))?,
             MethodQualifier::Expression(ty) => self.class.access_through(ty)?,
-            MethodQualifier::None | MethodQualifier::Super => self.class.scope.access,
+            MethodQualifier::None | MethodQualifier::Super | MethodQualifier::SuperOf(_) => {
+                self.class.scope.access
+            }
         })
     }
 
@@ -1487,6 +1599,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let class = match qualifier {
             MethodQualifier::None => ClassType::Source(self.class.this_class()),
             MethodQualifier::Super => self.require_super(span)?,
+            MethodQualifier::SuperOf(interface) => {
+                self.require_initialized_this(span)?;
+                interface
+            }
             MethodQualifier::ClassName(class) | MethodQualifier::Expression(Type::Class(class)) => {
                 class
             }
@@ -1501,6 +1617,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let (chosen, arg_types) =
             self.select_candidate(candidates, callee, args, span, exprs, in_value_context)?;
 
+        if let MethodQualifier::SuperOf(interface) = qualifier {
+            self.check_super_interface_call(interface, name, &chosen)?;
+        }
         let library_result = match &chosen.method {
             MethodCandidate::Library { method, .. } => {
                 let result = result_type(self.class.classes, method)?;
@@ -1519,13 +1638,12 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 true,
             ) => CallReceiver::None,
             (MethodQualifier::Super, false) if chosen.is_abstract() => {
-                return Err(Diagnostic::semantic(
-                    name.span,
-                    format!("abstract {callee} cannot be called through `super`"),
-                )
-                .into());
+                return Err(abstract_super_call(callee).into());
             }
-            (MethodQualifier::Super, false) => CallReceiver::Super,
+            (MethodQualifier::Super | MethodQualifier::SuperOf(_), false) => CallReceiver::Super,
+            (MethodQualifier::SuperOf(_), true) => {
+                unreachable!("a call of a static method through `I.super` is refused")
+            }
             // JLS 25 §15.12.3
             (MethodQualifier::Expression(ty), true) if is_interface(self.class.classes, ty) => {
                 return Err(Diagnostic::semantic(
@@ -1820,12 +1938,16 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             other => panic!("parser produced an invalid call target: {other:?}"),
         };
 
-        let method_qualifier = if matches!(exprs[qualifier], ExprKind::Super) {
-            Some(MethodQualifier::Super)
-        } else {
-            self.resolve_qualifier_class(qualifier, exprs)?
+        let method_qualifier = match &exprs[qualifier] {
+            ExprKind::Super(None) => Some(MethodQualifier::Super),
+            ExprKind::Super(Some(interface)) => {
+                let interface = self.resolve_super_interface(interface)?;
+                Some(MethodQualifier::SuperOf(interface))
+            }
+            _ => self
+                .resolve_qualifier_class(qualifier, exprs)?
                 .filter(|&(_, part)| part == qualifier)
-                .map(|(class, _)| MethodQualifier::ClassName(class))
+                .map(|(class, _)| MethodQualifier::ClassName(class)),
         };
         if let Some(method_qualifier) = method_qualifier {
             let call = self.resolve_method_call(
@@ -2122,6 +2244,21 @@ impl fmt::Display for Callee<'_> {
     }
 }
 
+/// The position of `class` among the supertypes `types`.
+fn position_of(
+    classes: &ClassTable<'_>,
+    types: &[Supertype],
+    class: ClassType,
+) -> Result<Option<usize>, LibraryError> {
+    let record = classes.record(class)?;
+    Ok(record.and_then(|record| types.iter().position(|it| it.record.name == record.name)))
+}
+
+fn abstract_super_call(callee: Callee<'_>) -> Diagnostic {
+    let message = format!("abstract {callee} cannot be called through `super`");
+    Diagnostic::semantic(callee.name.span, message)
+}
+
 /// How a call names the method's class or object.
 #[derive(Clone, Copy)]
 enum MethodQualifier {
@@ -2129,6 +2266,8 @@ enum MethodQualifier {
     None,
     /// `super`.
     Super,
+    /// `I.super` with this direct superinterface.
+    SuperOf(ClassType),
     /// The name of a class.
     ClassName(ClassType),
     /// An expression of this type.

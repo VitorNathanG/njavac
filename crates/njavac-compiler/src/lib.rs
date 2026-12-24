@@ -182,6 +182,7 @@ mod tests {
     mod class_path;
     mod classes;
     mod inheritance;
+    mod interface_methods;
     mod interfaces;
     mod library_reader;
     mod library_rules;

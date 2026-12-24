@@ -151,6 +151,55 @@ fn replaces_any(types: &[Supertype], owner: usize, methods: &[(Member<'_>, bool)
     replaced.map(|(_, is_certain)| *is_certain).max()
 }
 
+/// Whether a direct supertype other than the interface at `interface` has a method that
+/// overrides `method`, which this interface has (JLS 25 §15.12.3).
+pub(super) fn is_overridden_beside(
+    types: &[Supertype],
+    interface: usize,
+    method: &Member<'_>,
+) -> bool {
+    let overrides_from = |direct: usize| {
+        if !is_supertype(types, method.owner, direct) {
+            return false;
+        }
+        let supertypes = types.iter().enumerate().skip(direct);
+        let supertypes =
+            supertypes.filter(|(owner, _)| *owner == direct || is_supertype(types, *owner, direct));
+        let mut has_class_method = false;
+        for (owner, ty) in supertypes {
+            let mut others = ty.record.methods.iter().enumerate();
+            let other = others.find(|(position, other)| {
+                let member = Member {
+                    owner,
+                    position: *position,
+                    method: other,
+                };
+                other.name == method.method.name
+                    && other.flags & (ACC_STATIC | ACC_PRIVATE) == 0
+                    && is_inherited(&types[direct..], owner - direct, other.flags)
+                    && has_signature_of(types, &member, method) == Some(true)
+            });
+            let Some((_, other)) = other else {
+                continue;
+            };
+            if is_supertype(types, method.owner, owner) {
+                return true;
+            }
+            // Of the superclasses, only the first one with such a method counts. If it is
+            // abstract, the direct supertype inherits both methods.
+            if !ty.record.is_interface() && !has_class_method {
+                if !other.is_abstract() {
+                    return true;
+                }
+                has_class_method = true;
+            }
+        }
+        false
+    };
+    let mut direct = types[0].parents.iter();
+    direct.any(|&it| it != interface && overrides_from(it))
+}
+
 impl Inheritance<'_> {
     fn refuse(&self, message: String) -> SemaError {
         Diagnostic::semantic(self.class.name_span, message).into()
@@ -515,8 +564,9 @@ impl Inheritance<'_> {
                             && bridges.any(|it| (&it.name, &it.descriptor) == (name, descriptor))
                     })
                 };
+                // An interface of the JDK or the source has the bridges that it needs.
                 if *descriptor != default.method.descriptor
-                    && self.types[default.owner].record.origin != Origin::Jdk
+                    && self.types[default.owner].record.origin == Origin::ClassPath
                     && !has_bridge()
                 {
                     return Err(self.unsupported(format!(

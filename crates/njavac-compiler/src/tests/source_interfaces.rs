@@ -7,13 +7,11 @@ use crate::diagnostic::DiagnosticCode::{
 use crate::library::Library;
 use crate::test_library::{ABSTRACT, ClassSpec, FINAL, INTERFACE, PUBLIC, STATIC};
 
-/// Interfaces with methods that the source cannot declare, in the package `l`.
-fn class_files() -> (Root, Library) {
+/// Interfaces that the source cannot declare, in the package `l`: generic and sealed ones,
+/// and ones that inherit two methods with one signature.
+pub(super) fn class_files() -> (Root, Library) {
     let interface = |name: &str| ClassSpec::new(PUBLIC | INTERFACE | ABSTRACT, name);
     let root = Root::with(&[
-        interface("l/Default").method(PUBLIC, "m", "()V"),
-        interface("l/Other").method(PUBLIC, "m", "()V"),
-        interface("l/Static").method(PUBLIC | STATIC, "m", "()V"),
         interface("l/Sink")
             .signed("<T:Ljava/lang/Object;>Ljava/lang/Object;")
             .method(PUBLIC | ABSTRACT, "put", "(Ljava/lang/Object;)V")
@@ -26,6 +24,10 @@ fn class_files() -> (Root, Library) {
             .signed("Ljava/lang/Object;Ll/Sink<Ljava/lang/Integer;>;"),
         interface("l/Sealed").permits(&["l/Some"]),
         interface("l/Mine").permits(&["I"]),
+        interface("l/Default").method(PUBLIC, "m", "()V"),
+        interface("l/Void").method(PUBLIC | ABSTRACT, "m", "()V"),
+        interface("l/DefaultFirst").implements(&["l/Default", "l/Void"]),
+        interface("l/VoidFirst").implements(&["l/Void", "l/Default"]),
     ]);
     let library = root.library(&["d"]);
     (root, library)
@@ -170,26 +172,6 @@ fn the_syntax_of_interfaces_is_checked() {
                 ParseError,
                 "expected identifier, found LParen",
                 &["interface I { I¦(); }", "interface I { public I¦() {} }"],
-            ),
-            (
-                UnsupportedSyntax,
-                "default methods are unsupported",
-                &["interface I { public ¦default void m() {} }"],
-            ),
-            (
-                UnsupportedSyntax,
-                "`static` interface methods are unsupported",
-                &["interface I { public ¦static void m() {} }"],
-            ),
-            (
-                UnsupportedSyntax,
-                "`private` interface methods are unsupported",
-                &["interface I { ¦private void m() {} }"],
-            ),
-            (
-                UnsupportedSyntax,
-                "`strictfp` interface methods are unsupported",
-                &["interface I { ¦strictfp void m(); }"],
             ),
             (
                 UnsupportedSyntax,
@@ -345,8 +327,7 @@ fn methods_of_an_interface_are_checked_against_the_inherited_ones() {
     for program in [
         "interface I extends J { String m(); } interface J { Object m(); }",
         "interface I extends J, K {} interface J { Object m(); } interface K { String m(); }",
-        "interface I extends l.Default, l.Other { void m(); }",
-        "interface I extends l.Static { int m(); }",
+        "interface I extends J, K { void m(); } interface J { default void m() {} } interface K { default void m() {} }",
         "interface I { String toString(); boolean equals(Object o); int hashCode(); }",
         // Those of `Object` are no members of an interface.
         "interface J extends I {} interface I { int clone(); int finalize(); }",
@@ -388,13 +369,10 @@ fn methods_of_an_interface_are_checked_against_the_inherited_ones() {
             ),
             (
                 SemanticError,
-                "interface `I` inherits a default method `m` and another one from `l.Other` and `l.Default`",
-                &["interface ¦I extends l.Default, l.Other {}"],
-            ),
-            (
-                SemanticError,
-                "interface `I` inherits a default method `m` and another one from `J` and `l.Default`",
-                &["interface ¦I extends l.Default, J {} interface J { void m(); }"],
+                "interface `I` inherits a default method `m` and another one from `J` and `K`",
+                &[
+                    "interface ¦I extends K, J {} interface J { void m(); } interface K { default void m() {} }",
+                ],
             ),
             (
                 SemanticError,

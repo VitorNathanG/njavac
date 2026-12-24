@@ -926,7 +926,7 @@ impl<'a, 'm> Gen<'a, 'm> {
             }
             ExprKind::Name(_) | ExprKind::Select { .. } => self.gen_variable_read(expr),
             ExprKind::This => self.emit_this(),
-            ExprKind::Super => panic!("`super` is only a qualifier"),
+            ExprKind::Super(_) => panic!("`super` is only a qualifier"),
             ExprKind::NewObject(new_object) => self.gen_new_object(expr, &new_object.args),
             ExprKind::Call { target, args } => self.gen_call(expr, *target, args),
             ExprKind::Unary { op, expr: inner } => match op {

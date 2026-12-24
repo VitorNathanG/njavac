@@ -15,7 +15,7 @@ pub(crate) struct Supertype {
     pub(crate) record: Arc<ClassFileRecord>,
     /// The positions of the superclass and superinterfaces in the list. They are
     /// greater than that of this type.
-    parents: Vec<usize>,
+    pub(crate) parents: Vec<usize>,
     /// Whether it is a raw type (JLS 25 §4.8).
     is_raw: bool,
     /// The type argument for each type parameter, or `None` if it is not known. A raw

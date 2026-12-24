@@ -224,7 +224,30 @@ fn verify_refused_candidates(
             ),
             "SetSquare: invalid interface method copy()Ljava/lang/String; (flags=0x0400, hasCode=false)",
         ),
-        // The bridge without the mark of one.
+        (
+            with(
+                program,
+                SQUARE,
+                &method_flags("()Ljava/lang/String;", 0x0400)?,
+            ),
+            "SetSquare: invalid interface method copy()Ljava/lang/String; (flags=0x0001, hasCode=false)",
+        ),
+        (
+            with(
+                program,
+                SQUARE,
+                &method_flags("()Ljava/lang/Object;", 0x0400)?,
+            ),
+            "SetSquare: invalid interface method copy()Ljava/lang/Object; (flags=0x1441, hasCode=true)",
+        ),
+        (
+            with(
+                program,
+                SQUARE,
+                &method_flags("()Ljava/lang/Object;", 0x0002)?,
+            ),
+            "SetSquare: invalid interface method copy()Ljava/lang/Object; (flags=0x1043, hasCode=true)",
+        ),
         (
             with(
                 program,
@@ -240,6 +263,22 @@ fn verify_refused_candidates(
                 &method_flags("()Ljava/lang/Object;", 0x1000)?,
             ),
             "SetSquare: invalid interface method copy()Ljava/lang/Object; (flags=0x0041, hasCode=true)",
+        ),
+        (
+            with(
+                program,
+                SQUARE,
+                &mutate_member_flags(square, "copy", "()Ljava/lang/Object;", |_| 0x0000)?,
+            ),
+            "SetSquare: invalid interface method copy()Ljava/lang/Object; (flags=0x0000, hasCode=true)",
+        ),
+        (
+            with(
+                program,
+                SQUARE,
+                &mutate_member_flags(square, "copy", "()Ljava/lang/Object;", |_| 0x0003)?,
+            ),
+            "SetSquare: invalid interface method copy()Ljava/lang/Object; (flags=0x0003, hasCode=true)",
         ),
         (
             with(
@@ -265,17 +304,6 @@ fn verify_refused_candidates(
             || format!("candidate was not refused with {expected:?}: {pair:?}"),
         )?;
     }
-
-    let interface_entry = class(program, ENTRY)?;
-    let interface_entry = mutate_class_access_flags(interface_entry, |_| INTERFACE | ABSTRACT)?;
-    let interface_entry = with(program, ENTRY, &interface_entry);
-    let interface_entry = observer.observe_candidate(ENTRY, &interface_entry)?;
-    require(
-        interface_entry.termination == Termination::LoadFailed
-            && interface_entry.detail
-                == "structural: SetMain: entry class must not be an interface (flags=0x0600)",
-        || format!("interface as the entry class was not refused: {interface_entry:?}"),
-    )?;
 
     let no_entry = observer.observe_candidate(ENTRY, &without(program, ENTRY))?;
     require(

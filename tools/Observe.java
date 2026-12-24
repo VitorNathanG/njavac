@@ -430,9 +430,6 @@ public final class Observe {
         int classFlags = model.flags().flagsMask();
         boolean isInterface = (classFlags & ACC_INTERFACE) != 0;
         if (isInterface) {
-            if (isEntry) {
-                return String.format("entry class must not be an interface (flags=0x%04x)", classFlags);
-            }
             String error = validateInterfaceHeader(model);
             if (error != null) {
                 return error;
@@ -455,15 +452,16 @@ public final class Observe {
             boolean isAbstract = (flags & ACC_ABSTRACT) != 0;
 
             if (isInterface && !"<clinit>".equals(methodName)) {
-                int expected = hasCode
-                        ? ACC_PUBLIC | ACC_BRIDGE | ACC_SYNTHETIC
-                        : ACC_PUBLIC | ACC_ABSTRACT;
-                if (flags != expected || "<init>".equals(methodName)) {
+                boolean isValid = hasCode
+                        ? flags == (ACC_PUBLIC | ACC_BRIDGE | ACC_SYNTHETIC)
+                                || (flags & ~ACC_STATIC) == ACC_PUBLIC
+                                || (flags & ~ACC_STATIC) == ACC_PRIVATE
+                        : flags == (ACC_PUBLIC | ACC_ABSTRACT);
+                if (!isValid || "<init>".equals(methodName)) {
                     return String.format(
                             "invalid interface method %s%s (flags=0x%04x, hasCode=%b)",
                             methodName, desc, flags, hasCode);
                 }
-                continue;
             }
 
             if (isAbstract

@@ -2,7 +2,7 @@ use super::statement::TypeLookahead;
 use super::{Parser, is_disallowed_ident, is_primitive_type, is_reserved_word};
 use crate::ast::{
     BinOp, CmpOp, ExprId, ExprKind, LogOp, Name, NewArrayExpr, NewArrayKind, NewObjectExpr,
-    TypeBase, TypeSyntax, UnaryOp, UpdateForm, UpdateOp,
+    QualifiedName, TypeBase, TypeSyntax, UnaryOp, UpdateForm, UpdateOp,
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::lexer::TokenKind;
@@ -247,7 +247,7 @@ impl Parser {
             return Ok(self.expr(ExprKind::This, line));
         }
         if name.text == "super" && matches!(self.peek(), TokenKind::Dot) {
-            return Ok(self.expr(ExprKind::Super, line));
+            return Ok(self.expr(ExprKind::Super(None), line));
         }
         if is_disallowed_ident(&name.text) {
             return Err(Diagnostic::parse(
@@ -282,6 +282,10 @@ impl Parser {
                 }
                 TokenKind::Dot => {
                     self.bump();
+                    if self.is_qualified_super() {
+                        expr = self.qualified_super(expr, line)?;
+                        continue;
+                    }
                     self.refuse_qualified_keyword()?;
                     let name = self.expect_name()?;
                     let target = self.expr(
@@ -298,7 +302,55 @@ impl Parser {
         }
     }
 
-    /// Refuse the Java forms `C.this`, `C.super`, and `outer.new Inner()`.
+    /// Whether a `super` follows that neither calls a constructor nor is part of a method
+    /// reference.
+    fn is_qualified_super(&self) -> bool {
+        matches!(self.peek(), TokenKind::Ident(name) if name == "super")
+            && !matches!(self.peek_kind(1), TokenKind::LParen | TokenKind::ColonColon)
+    }
+
+    /// Parse the `super` of `I.super.m()`, where `qualifier` is the name `I`.
+    fn qualified_super(&mut self, qualifier: ExprId, line: u32) -> CompileResult<ExprId> {
+        let Some(name) = self.dotted_name(qualifier) else {
+            return Err(Diagnostic::parse(
+                self.span(),
+                "only the name of a type can precede `.super`",
+            ));
+        };
+        self.bump();
+        if !matches!(self.peek(), TokenKind::Dot) {
+            return Err(Diagnostic::parse(
+                self.span(),
+                format!("expected Dot, found {:?}", self.peek()),
+            ));
+        }
+        Ok(self.expr(ExprKind::Super(Some(Box::new(name))), line))
+    }
+
+    /// `expr` as a name of one or more identifiers, or `None` if it is something else.
+    fn dotted_name(&self, mut expr: ExprId) -> Option<QualifiedName> {
+        let mut names = Vec::new();
+        let first = loop {
+            match &self.exprs[expr] {
+                ExprKind::Name(name) => break name,
+                ExprKind::Select { qualifier, name } => {
+                    names.push(name.clone());
+                    expr = *qualifier;
+                }
+                _ => return None,
+            }
+        };
+        names.push(first.clone());
+        names.reverse();
+        let name = names.pop()?;
+        Some(QualifiedName {
+            qualifier: names,
+            name,
+        })
+    }
+
+    /// Refuse the Java forms `C.this`, `C.super(...)`, `C.super::m`, and
+    /// `outer.new Inner()`.
     fn refuse_qualified_keyword(&self) -> CompileResult<()> {
         let message = match self.peek() {
             TokenKind::New => "qualified object creation is unsupported",
