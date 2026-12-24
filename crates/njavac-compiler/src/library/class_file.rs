@@ -1,10 +1,12 @@
 //! Decoding of the declarations in a class file (JVMS 25 §4).
 
 use super::signature::{
-    ClassSignature, Element, MethodSignature, TypeUse, parse_class, parse_field, parse_method,
+    ClassSignature, Element, ErasedType, MethodSignature, Primitive, TypeUse, parse_class,
+    parse_field, parse_method,
 };
 use std::cell::Cell;
 use std::collections::HashSet;
+use std::sync::OnceLock;
 
 use super::{CLONEABLE, JAVA_LANG_OBJECT, JAVA_LANG_STRING, SERIALIZABLE};
 
@@ -45,9 +47,8 @@ pub(crate) enum Origin {
     Source,
 }
 
-/// The declarations of one class. Synthetic members are left out, except for `bridges`. The
-/// record of a source class has neither its constructors, its bridges, nor the values of
-/// its constants.
+/// The declarations of one class. Synthetic fields are left out. The record of a source class
+/// has neither its constructors nor the values of its constants.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ClassFileRecord {
     pub(crate) origin: Origin,
@@ -58,8 +59,10 @@ pub(crate) struct ClassFileRecord {
     pub(crate) signature: Option<ClassSignature>,
     pub(crate) fields: Vec<FieldRecord>,
     pub(crate) methods: Vec<MethodRecord>,
-    /// The synthetic instance methods.
-    pub(crate) bridges: Vec<MethodRecord>,
+    /// The synthetic methods, which source code cannot name but the JVM finds.
+    pub(crate) synthetic: Vec<MethodRecord>,
+    /// The bridges of a source class, once they are known.
+    pub(crate) source_bridges: OnceLock<Vec<MethodRecord>>,
     pub(crate) inner_classes: Vec<InnerClassRecord>,
     /// The top-level class that contains the class, or the class itself, if the source declares
     /// it.
@@ -91,7 +94,28 @@ pub(crate) struct MethodRecord {
     /// `signature` does not have.
     pub(crate) takes_enclosing: bool,
     pub(crate) exceptions: Vec<String>,
+    /// Known for a bridge that only calls another method.
+    pub(crate) call: Option<BridgeCall>,
     pub(crate) preview: bool,
+}
+
+/// The method with its own name that a bridge calls with its own arguments.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BridgeCall {
+    pub(crate) start: SearchStart,
+    pub(crate) descriptor: String,
+}
+
+/// Where the JVM starts to search for a method that is called on `this`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SearchStart {
+    /// In the class of the object, for a method that replaces the one that is found in the
+    /// class with this binary name.
+    Object(String),
+    /// In the superclass of the class with the call.
+    Superclass,
+    /// In the interface with this binary name.
+    Interface(String),
 }
 
 impl FieldRecord {
@@ -128,7 +152,17 @@ impl MethodRecord {
             takes_enclosing: false,
             descriptor,
             exceptions,
+            call: None,
             preview: false,
+        }
+    }
+
+    /// A bridge of a source class.
+    pub(crate) fn bridge(access: u16, name: String, descriptor: String, call: BridgeCall) -> Self {
+        let flags = access | ACC_SYNTHETIC | ACC_BRIDGE;
+        Self {
+            call: Some(call),
+            ..Self::declared(flags, name, descriptor, Vec::new())
         }
     }
 
@@ -182,6 +216,15 @@ enum Constant {
     Double(u64),
     Class(u16),
     String(u16),
+    Method {
+        is_of_interface: bool,
+        class: u16,
+        name_and_type: u16,
+    },
+    NameAndType {
+        name: u16,
+        descriptor: u16,
+    },
     Module(u16),
     Package(u16),
 }
@@ -198,6 +241,15 @@ pub(crate) enum ConstantRecord {
 }
 
 impl ClassFileRecord {
+    /// Every method that the JVM can find in the class.
+    pub(crate) fn jvm_methods(&self) -> impl Iterator<Item = &MethodRecord> {
+        let source_bridges = self.source_bridges.get().into_iter().flatten();
+        self.methods
+            .iter()
+            .chain(&self.synthetic)
+            .chain(source_bridges)
+    }
+
     /// A source class whose members are not known yet.
     pub(crate) fn declared(
         name: String,
@@ -215,7 +267,8 @@ impl ClassFileRecord {
             signature: None,
             fields: Vec::new(),
             methods: Vec::new(),
-            bridges: Vec::new(),
+            synthetic: Vec::new(),
+            source_bridges: OnceLock::new(),
             inner_classes: nesting.inner_classes,
             top_level: Some(nesting.top_level),
             permitted: Vec::new(),
@@ -373,7 +426,16 @@ impl<'a> Pool<'a> {
                     reader.take(3)?;
                     Constant::Other
                 }
-                9..=12 | 17 | 18 => {
+                tag @ (10 | 11) => Constant::Method {
+                    is_of_interface: tag == 11,
+                    class: reader.u2()?,
+                    name_and_type: reader.u2()?,
+                },
+                12 => Constant::NameAndType {
+                    name: reader.u2()?,
+                    descriptor: reader.u2()?,
+                },
+                9 | 17 | 18 => {
                     reader.take(4)?;
                     Constant::Other
                 }
@@ -559,7 +621,7 @@ pub(super) fn read_class(file: &[u8], origin: Origin) -> Decoded<ClassFileRecord
     }
     let mut methods = Vec::new();
     for _ in 0..reader.u2()? {
-        methods.push(read_method(&mut reader, &pool)?);
+        methods.push(read_method(&mut reader, &pool, superclass.as_deref())?);
     }
     if has_duplicate(methods.iter().map(|it| (&*it.name, &*it.descriptor))) {
         return Err("the class file repeats a method".into());
@@ -568,7 +630,6 @@ pub(super) fn read_class(file: &[u8], origin: Origin) -> Decoded<ClassFileRecord
     let (synthetic, methods): (Vec<_>, Vec<_>) = methods
         .into_iter()
         .partition(|it| it.flags & ACC_SYNTHETIC != 0);
-    let bridges = synthetic.into_iter().filter(|it| !it.is_static()).collect();
     let mut class = ClassFileRecord {
         origin,
         flags,
@@ -578,7 +639,8 @@ pub(super) fn read_class(file: &[u8], origin: Origin) -> Decoded<ClassFileRecord
         signature: None,
         fields,
         methods,
-        bridges,
+        synthetic,
+        source_bridges: OnceLock::new(),
         inner_classes: Vec::new(),
         top_level: None,
         permitted: Vec::new(),
@@ -665,10 +727,16 @@ fn read_constant(index: u16, pool: &Pool<'_>, descriptor: &str) -> Decoded<Const
     })
 }
 
-fn read_method<'a>(reader: &mut Reader<'a>, pool: &Pool<'a>) -> Decoded<MethodRecord> {
+fn read_method<'a>(
+    reader: &mut Reader<'a>,
+    pool: &Pool<'a>,
+    superclass: Option<&str>,
+) -> Decoded<MethodRecord> {
     let mut flags = reader.u2()?;
-    let name = pool.text(reader.u2()?)?;
-    let descriptor = pool.text(reader.u2()?)?;
+    let name_and_type = (reader.u2()?, reader.u2()?);
+    let name = pool.text(name_and_type.0)?;
+    let descriptor = pool.text(name_and_type.1)?;
+    let mut code = None;
     let mut signature = None;
     let mut exceptions = Vec::new();
     let mut preview = false;
@@ -678,10 +746,20 @@ fn read_method<'a>(reader: &mut Reader<'a>, pool: &Pool<'a>) -> Decoded<MethodRe
             b"Synthetic" => flags |= ACC_SYNTHETIC,
             b"Exceptions" => exceptions = pool.classes(content)?,
             b"RuntimeInvisibleAnnotations" => preview |= has_preview_mark(content, pool)?,
+            b"Code" => {
+                code = Some(content.clone());
+                return Ok(());
+            }
             _ => return Ok(()),
         }
         content.end("attribute")
     })?;
+    let is_bridge = flags & (ACC_SYNTHETIC | ACC_STATIC) == ACC_SYNTHETIC;
+    let call = match code.filter(|_| is_bridge) {
+        // Other code, also malformed code, makes no difference for the declarations.
+        Some(code) => read_bridge_call(code, pool, superclass, &name, &descriptor).ok(),
+        None => None,
+    };
     let is_static = flags & ACC_STATIC != 0;
     let signature = parse_method(&descriptor, signature.as_deref(), is_static)?;
     if name == "<init>" && (is_static || signature.result.is_some()) {
@@ -698,8 +776,163 @@ fn read_method<'a>(reader: &mut Reader<'a>, pool: &Pool<'a>) -> Decoded<MethodRe
         takes_enclosing: false,
         descriptor,
         exceptions,
+        call: call.flatten(),
         preview,
     })
+}
+
+/// Read the `Code` attribute of an instance method that only calls another method called
+/// `name` on `this`, with its own parameters. It can cast them and the result if the
+/// other method has another descriptor.
+fn read_bridge_call(
+    mut attribute: Reader<'_>,
+    pool: &Pool<'_>,
+    superclass: Option<&str>,
+    name: &str,
+    descriptor: &str,
+) -> Decoded<Option<BridgeCall>> {
+    // The sizes of the stack and of the local variables.
+    attribute.take(4)?;
+    let mut code = attribute.sized()?;
+    // A handler can change the result.
+    let has_handlers = attribute.u2()? != 0;
+    let signature = parse_method(descriptor, None, false)?;
+    if has_handlers || !code.skip_load(OperandKind::Reference, 0)? {
+        return Ok(None);
+    }
+    let mut slot = 1;
+    let mut has_casts = false;
+    for parameter in &signature.parameters {
+        let kind = OperandKind::of(&parameter.erased);
+        if !code.skip_load(kind, slot)? {
+            return Ok(None);
+        }
+        has_casts |= code.skip_casts()?;
+        slot += match kind {
+            OperandKind::Long | OperandKind::Double => 2,
+            OperandKind::Int | OperandKind::Float | OperandKind::Reference => 1,
+        };
+    }
+    let opcode = code.u1()?;
+    let Constant::Method {
+        is_of_interface,
+        class: target,
+        name_and_type,
+    } = pool.get(code.u2()?)
+    else {
+        return Ok(None);
+    };
+    let (
+        Constant::Class(target),
+        Constant::NameAndType {
+            name: called,
+            descriptor: called_descriptor,
+        },
+    ) = (pool.get(target), pool.get(name_and_type))
+    else {
+        return Ok(None);
+    };
+    let target = pool.text(target)?;
+    let start = match opcode {
+        INVOKEVIRTUAL => SearchStart::Object(target),
+        INVOKEINTERFACE => {
+            // The number of argument slots, and a zero.
+            code.take(2)?;
+            SearchStart::Object(target)
+        }
+        INVOKESPECIAL if is_of_interface => SearchStart::Interface(target),
+        INVOKESPECIAL if superclass == Some(&*target) => SearchStart::Superclass,
+        _ => return Ok(None),
+    };
+    has_casts |= code.skip_casts()?;
+    let result = signature.result.as_ref();
+    let end = result.map_or(RETURN, |it| OperandKind::of(&it.erased).return_opcode());
+    if pool.text(called)? != name || code.bytes != [end] {
+        return Ok(None);
+    }
+    let called = pool.text(called_descriptor)?;
+    if has_casts && called == descriptor {
+        return Ok(None);
+    }
+    Ok(Some(BridgeCall {
+        start,
+        descriptor: called,
+    }))
+}
+
+const WIDE: u8 = 0xc4;
+const RETURN: u8 = 0xb1;
+const INVOKEVIRTUAL: u8 = 0xb6;
+const INVOKESPECIAL: u8 = 0xb7;
+const INVOKEINTERFACE: u8 = 0xb9;
+const CHECKCAST: u8 = 0xc0;
+
+/// The types that the instructions for local variables distinguish, in the order of the
+/// opcodes.
+#[derive(Clone, Copy)]
+enum OperandKind {
+    Int,
+    Long,
+    Float,
+    Double,
+    Reference,
+}
+
+impl OperandKind {
+    fn of(ty: &ErasedType) -> Self {
+        match (&ty.element, ty.dims) {
+            (Element::Class(_), _) | (_, 1..) => Self::Reference,
+            (Element::Primitive(primitive), 0) => match primitive {
+                Primitive::Long => Self::Long,
+                Primitive::Float => Self::Float,
+                Primitive::Double => Self::Double,
+                Primitive::Boolean
+                | Primitive::Byte
+                | Primitive::Short
+                | Primitive::Char
+                | Primitive::Int => Self::Int,
+            },
+        }
+    }
+
+    /// `iload` and the instructions for the other types.
+    fn load_opcode(self) -> u8 {
+        0x15 + self as u8
+    }
+
+    /// `iload_0` and the instructions for the other types.
+    fn first_load_opcode(self) -> u8 {
+        0x1a + 4 * self as u8
+    }
+
+    /// `ireturn` and the instructions for the other types.
+    fn return_opcode(self) -> u8 {
+        0xac + self as u8
+    }
+}
+
+impl Reader<'_> {
+    /// Pass over the instruction that loads the local variable `slot`, if it is the next one.
+    fn skip_load(&mut self, kind: OperandKind, slot: u16) -> Decoded<bool> {
+        let opcode = self.u1()?;
+        let load = kind.load_opcode();
+        Ok(if opcode == load {
+            u16::from(self.u1()?) == slot
+        } else if opcode == WIDE {
+            self.u1()? == load && self.u2()? == slot
+        } else {
+            slot < 4 && u16::from(opcode) == u16::from(kind.first_load_opcode()) + slot
+        })
+    }
+
+    /// Pass over casts of the value on the stack, and tell whether there is one.
+    fn skip_casts(&mut self) -> Decoded<bool> {
+        let before = self.bytes.len();
+        while self.bytes.first() == Some(&CHECKCAST) {
+            self.take(3)?;
+        }
+        Ok(self.bytes.len() != before)
+    }
 }
 
 fn has_preview_mark(reader: &mut Reader<'_>, pool: &Pool<'_>) -> Decoded<bool> {

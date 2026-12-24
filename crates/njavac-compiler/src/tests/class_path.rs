@@ -59,7 +59,9 @@ impl Drop for Root {
 pub(super) fn jdk() -> Library {
     let mut classes = standard_classes();
     classes.push(ClassSpec::new(PUBLIC, "request/Other"));
-    classes.push(ClassSpec::new(PUBLIC, "java/lang/Object").method(PRIVATE, "wait0", "(J)V"));
+    let object = ClassSpec::new(PUBLIC, "java/lang/Object");
+    let object = object.method(PROTECTED, "clone", "()Ljava/lang/Object;");
+    classes.push(object.method(PRIVATE, "wait0", "(J)V"));
     for name in ["logging/internal/Other", "logging/internal/Other$In"] {
         classes.push(ClassSpec::new(PUBLIC, name).inner(
             PUBLIC | STATIC,
@@ -509,8 +511,12 @@ fn a_generic_method_disappears_only_if_it_is_certainly_overridden() {
         subclass("p/Same", "Lp/A<Ljava/lang/Object;>;", object),
         subclass("p/Wild", "Lp/A<Lp/List<*>;>;", list).signed("(Lp/List<*>;)V"),
         subclass("p/Erased", "Lp/A<Lp/List<Ljava/lang/String;>;>;", list),
-        // Each of these leaves both methods.
-        // Valid if `p.A` was compiled again after this class.
+        subclass(
+            "p/Generic",
+            "<U:Ljava/lang/Object;>Lp/A<Ljava/lang/String;>;",
+            text,
+        ),
+        // These have both methods. The first is valid if `p.A` was compiled again later.
         subclass("p/Later", "Lp/A<Ljava/lang/String;>;", object),
         subclass(
             "p/OtherArgument",
@@ -518,18 +524,13 @@ fn a_generic_method_disappears_only_if_it_is_certainly_overridden() {
             list,
         )
         .signed("(Lp/List<*>;)V"),
-        subclass(
-            "p/Generic",
-            "<U:Ljava/lang/Object;>Lp/A<Ljava/lang/String;>;",
-            text,
-        ),
         ClassSpec::new(PUBLIC, "p/RawParent")
             .extends("p/Between")
             .method(PUBLIC, "m", text),
         ClassSpec::new(PUBLIC, "p/Between")
             .extends("p/A")
             .signed("<U:Ljava/lang/Object;>Lp/A<Ljava/lang/String;>;"),
-        // `V` is a type parameter of an enclosing class.
+        // `V` is declared nowhere.
         subclass("p/Inner", "Lp/A<TV;>;", text),
     ]);
     let library = root.library(&["d"]);
@@ -539,14 +540,24 @@ fn a_generic_method_disappears_only_if_it_is_certainly_overridden() {
         ("Same", object),
         ("Erased", list),
         ("Wild", list),
+        ("Generic", text),
     ] {
         let expected = [format!("virtual p/{class}.m:{descriptor}")];
         assert_eq!(references(&library, &source(class)), expected, "{class}");
     }
-    for class in ["OtherArgument", "Later", "Generic", "RawParent", "Inner"] {
+    let generic = "a generic or inaccessible type in a call of method `m` is unsupported";
+    let undecided =
+        "class files that leave open which methods `m` a class inherits are unsupported";
+    for (class, message) in [
+        ("OtherArgument", generic),
+        ("Later", generic),
+        ("RawParent", generic),
+        ("Inner", undecided),
+    ] {
         match compile(&library, &[&source(class)]) {
             Err(CompileError::Source(error)) => {
                 assert_eq!(error.diagnostic.code, UnsupportedSemantic, "{class}");
+                assert_eq!(error.diagnostic.message, message, "{class}");
             }
             other => panic!("{class}: {other:?}"),
         }
@@ -572,6 +583,8 @@ fn an_inaccessible_generic_method_does_not_replace_an_accessible_one() {
     match compile(&root.library(&["d"]), &[source]) {
         Err(CompileError::Source(error)) => {
             assert_eq!(error.diagnostic.code, UnsupportedSemantic);
+            let expected = "a generic or inaccessible type in a call of method `m` is unsupported";
+            assert_eq!(error.diagnostic.message, expected);
         }
         other => panic!("{other:?}"),
     }

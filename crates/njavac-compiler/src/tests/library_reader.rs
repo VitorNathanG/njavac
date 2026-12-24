@@ -1,12 +1,13 @@
 use std::sync::Barrier;
 
+use super::class_path::Root;
 use super::{Recorder, compile};
 use crate::diagnostic::{CompileError, DiagnosticCode};
-use crate::library::{Access, ConstantRecord, Library, LibraryError};
+use crate::library::{Access, ConstantRecord, Library, LibraryError, SearchStart};
 use crate::test_library::{
-    ABSTRACT, ClassSpec, FINAL, INTERFACE, ImageFile, PRIVATE, PROTECTED, PUBLIC, Resource, STATIC,
-    SYNTHETIC, Tables, Value, failing, library_of, library_of_file, library_of_image, resources,
-    standard, standard_classes,
+    ABSTRACT, ClassSpec, Code, FINAL, INTERFACE, ImageFile, PRIVATE, PROTECTED, PUBLIC, Resource,
+    STATIC, SYNTHETIC, Tables, Value, failing, library_of, library_of_file, library_of_image,
+    resources, standard, standard_classes,
 };
 use crate::{CompilePhase, CompiledUnit, SourceUnit, compile_observed};
 
@@ -62,18 +63,19 @@ fn a_class_file_keeps_its_declarations() {
     );
     assert!(!class.preview);
     let signature = class.signature.as_ref().unwrap();
-    assert_eq!(signature.parameters, ["T", "U"]);
-    let arguments: Vec<_> = signature
-        .supertypes
-        .iter()
-        .map(|it| {
-            it.arguments
-                .iter()
-                .map(|it| it.variable.clone())
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    assert_eq!(arguments, [vec![], vec![], vec![Some(("T".to_owned(), 0))]]);
+    let names: Vec<_> = signature.parameters.iter().map(|it| &*it.name).collect();
+    assert_eq!(names, ["T", "U"]);
+    let [superclass, serializable, comparable] = &signature.supertypes[..] else {
+        panic!("{:?}", signature.supertypes);
+    };
+    assert!(superclass.is_empty() && serializable.is_empty());
+    let [level] = &comparable[..] else {
+        panic!("{comparable:?}");
+    };
+    assert_eq!(
+        (level.name_length, level.arguments.len()),
+        ("java/lang/Comparable".len(), 1)
+    );
 
     let fields: Vec<_> = class
         .fields
@@ -151,6 +153,125 @@ fn a_class_file_keeps_its_declarations() {
             ("java/lang/Sample$1", None, None, 0),
         ]
     );
+}
+
+#[test]
+fn the_method_that_a_bridge_calls_is_recognized() {
+    const ALL: &str = "(IJFDLjava/lang/Object;[I)J";
+    let loads = [
+        0x2a, 0x1b, 0x20, 0x17, 4, 0xc4, 0x18, 0, 5, 0x19, 7, 0x19, 8,
+    ];
+    const CAST: [u8; 3] = [0xc0, 0, 1];
+    let with_cast = [&loads[..], &CAST].concat();
+    let code = |loads: &[u8], target: [&str; 3], end: &[u8]| Code {
+        loads: loads.to_vec(),
+        opcode: 0xb7,
+        is_of_interface: false,
+        target: target.map(str::to_owned),
+        end: end.to_vec(),
+    };
+    let own = ["p/A", "m", ALL];
+    let called = |flags: u16, descriptor: &str, code: Code, major: u16| {
+        let mut class = ClassSpec::new(PUBLIC, "p/Sample")
+            .extends("p/A")
+            .method(flags, "m", descriptor)
+            .code(code);
+        class.major = major;
+        let root = Root::with(&[class]);
+        let record = root.library(&["d"]).find("p/Sample");
+        let record = record.unwrap().unwrap();
+        let mut methods = record.synthetic.iter().chain(&record.methods);
+        let call = methods.next().unwrap().call.clone();
+        call.map(|it| (it.start, it.descriptor))
+    };
+    let expected = |start, descriptor: &str| Some((start, descriptor.to_owned()));
+    let bridge = PUBLIC | SYNTHETIC;
+    for major in [48, 69] {
+        let found = called(bridge, ALL, code(&loads, own, &[0xad]), major);
+        assert_eq!(found, expected(SearchStart::Superclass, ALL), "{major}");
+    }
+    let other = ["p/Sample", "m", "()J"];
+    let interface = SearchStart::Interface("p/Sample".to_owned());
+    let this = SearchStart::Object("p/Sample".to_owned());
+    for (opcode, is_of_interface, end, start) in [
+        (0xb7, true, &[0xad][..], interface),
+        (0xb6, false, &[0xad], this.clone()),
+        (0xb9, true, &[9, 0, 0xad], this),
+    ] {
+        let code = Code {
+            opcode,
+            is_of_interface,
+            ..code(&with_cast, other, end)
+        };
+        assert_eq!(called(bridge, ALL, code, 69), expected(start, "()J"));
+    }
+    for (descriptor, opcode) in [
+        ("()V", 0xb1),
+        ("()Z", 0xac),
+        ("()F", 0xae),
+        ("()D", 0xaf),
+        ("()[J", 0xb0),
+    ] {
+        let target = ["p/A", "m", descriptor];
+        let found = called(bridge, descriptor, code(&[0x2a], target, &[opcode]), 69);
+        assert_eq!(
+            found,
+            expected(SearchStart::Superclass, descriptor),
+            "{descriptor}"
+        );
+    }
+    // A bridge can cast the result, but one with the same descriptor does not need to.
+    let cast_result = [&CAST[..], &[0xad]].concat();
+    let found = called(bridge, ALL, code(&loads, own, &cast_result), 69);
+    assert_eq!(found, None);
+    let target = ["p/A", "m", "()J"];
+    let found = called(bridge, ALL, code(&loads, target, &cast_result), 69);
+    assert_eq!(found, expected(SearchStart::Superclass, "()J"));
+    let swapped = [0x2a, 0x1b, 0x20, 0x17, 4, 0x18, 5, 0x19, 8, 0x19, 7];
+    for (what, flags, code) in [
+        ("a visible method", PUBLIC, code(&loads, own, &[0xad])),
+        (
+            "a static method",
+            bridge | STATIC,
+            code(&loads, own, &[0xad]),
+        ),
+        (
+            "another name",
+            bridge,
+            code(&loads, ["p/A", "n", ALL], &[0xad]),
+        ),
+        (
+            "a private method of its own class",
+            bridge,
+            code(&loads, ["p/Sample", "m", ALL], &[0xad]),
+        ),
+        (
+            "a class above the superclass",
+            bridge,
+            code(&loads, ["p/Above", "m", ALL], &[0xad]),
+        ),
+        ("swapped arguments", bridge, code(&swapped, own, &[0xad])),
+        (
+            "a missing argument",
+            bridge,
+            code(&loads[..11], own, &[0xad]),
+        ),
+        (
+            "another call before it",
+            bridge,
+            code(&[&loads[..], &[0xb8, 0, 1]].concat(), own, &[0xad]),
+        ),
+        (
+            "another call after it",
+            bridge,
+            code(&loads, own, &[0xb8, 0, 1, 0xad]),
+        ),
+        ("another return", bridge, code(&loads, own, &[0xac])),
+        ("more code", bridge, code(&loads, own, &[0, 0xad])),
+        ("no return", bridge, code(&loads, own, &[])),
+    ] {
+        assert_eq!(called(flags, ALL, code, 69), None, "{what}");
+    }
 }
 
 #[test]
@@ -308,19 +429,13 @@ fn a_malformed_image_is_a_library_failure() {
         ),
         (
             with_class(&|it| {
-                *it = it.clone().signed("<T::I>Ljava/lang/Object;");
+                *it = ClassSpec::new(PUBLIC, &it.name).signed("<T::I>Ljava/lang/Object;");
             }),
             "java/lang/Sample: the class file has a malformed descriptor or signature",
         ),
         (
             with_class(&|it| {
-                *it = it.clone().signed("<T:[I>Ljava/lang/Object;");
-            }),
-            "java/lang/Sample: the class file has a malformed descriptor or signature",
-        ),
-        (
-            with_class(&|it| {
-                *it = it.clone().signed("Ljava/lang/Comparable<*>;");
+                *it = ClassSpec::new(PUBLIC, &it.name).signed("<T:[I>Ljava/lang/Object;");
             }),
             "java/lang/Sample: the class file has a malformed descriptor or signature",
         ),

@@ -276,7 +276,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// Whether the class file of an interface has a method that is neither abstract nor static.
     fn has_code(&self, interface: &Supertype) -> bool {
         let record = &interface.record;
-        let mut methods = record.methods.iter().chain(&record.bridges);
+        let mut methods = record.methods.iter().chain(&record.synthetic);
         methods.any(|it| it.flags & (ACC_ABSTRACT | ACC_STATIC) == 0)
             || self
                 .class

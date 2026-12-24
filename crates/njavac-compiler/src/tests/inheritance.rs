@@ -868,6 +868,12 @@ fn class_files_without_a_needed_bridge_are_refused() {
         ClassSpec::new(PUBLIC, "p/Bridged")
             .extends("p/New")
             .method(PUBLIC, "<init>", "()V")
+            .method(PUBLIC | SYNTHETIC, "make", OBJECT)
+            .passes_on(STRING),
+        // What this method does is not known.
+        ClassSpec::new(PUBLIC, "p/Unread")
+            .extends("p/New")
+            .method(PUBLIC, "<init>", "()V")
             .method(PUBLIC | SYNTHETIC, "make", OBJECT),
         ClassSpec::new(PUBLIC, "p/Above")
             .extends("p/New")
@@ -887,7 +893,7 @@ fn class_files_without_a_needed_bridge_are_refused() {
             (
                 UnsupportedSemantic,
                 "inheriting the method `make` that overrides that of `p.Old` without a bridge is unsupported",
-                &["class ¦X extends p.New {}"],
+                &["class ¦X extends p.New {}", "class ¦X extends p.Unread {}"],
             ),
             (
                 UnsupportedSemantic,

@@ -5,7 +5,7 @@ use crate::diagnostic::CompileError;
 use crate::diagnostic::DiagnosticCode::{SemanticError, UnsupportedSemantic, UnsupportedSyntax};
 use crate::library::Library;
 use crate::test_library::{
-    ABSTRACT, ClassSpec, FINAL, INTERFACE, PRIVATE, PUBLIC, STATIC, SYNTHETIC, Value,
+    ABSTRACT, ClassSpec, Code, FINAL, INTERFACE, PRIVATE, PUBLIC, STATIC, SYNTHETIC, Value,
 };
 
 const VOID: &str = "()V";
@@ -44,15 +44,14 @@ fn class_files() -> (Root, Library) {
         interface("l/Right").implements(&["l/Default"]),
         default("l/Bridged", STRING)
             .implements(&["l/Obj"])
-            .method(PUBLIC | SYNTHETIC, "m", OBJECT),
-        ClassSpec::new(PUBLIC, "q/B")
-            .extends("p/A")
-            .method(PUBLIC, "<init>", VOID),
-        ClassSpec::new(PUBLIC, "p/C")
-            .extends("q/B")
-            .method(PUBLIC, "<init>", VOID)
-            .method(PUBLIC, "m", STRING),
+            .method(PUBLIC | SYNTHETIC, "m", OBJECT)
+            .passes_on(STRING),
         interface("l/Secret").method(PRIVATE, "m", VOID),
+        interface("l/NarrowBridged")
+            .implements(&["l/Obj"])
+            .method(DECLARED, "m", STRING)
+            .method(PUBLIC | SYNTHETIC, "m", OBJECT)
+            .passes_on(STRING),
         one("l/Task", "()Ljava/lang/Runnable;"),
         ClassSpec::new(PUBLIC, "l/Mixed")
             .method(PUBLIC, "<init>", VOID)
@@ -69,7 +68,14 @@ fn class_files() -> (Root, Library) {
             .extends("l/Inner")
             .implements(&["l/Left"])
             .method(PRIVATE, "size", "(I)I")
-            .method(PUBLIC | SYNTHETIC, "size", "()I"),
+            .method(PUBLIC | SYNTHETIC, "size", "()I")
+            .code(Code {
+                loads: vec![0x2a],
+                opcode: 0xb7,
+                is_of_interface: false,
+                target: ["l/Inner", "size", "()I"].map(str::to_owned),
+                end: vec![0xac],
+            }),
         // Exceptions.
         ClassSpec::new(PUBLIC, "l/Failure").extends("java/lang/Exception"),
         ClassSpec::new(PUBLIC, "l/Fault").extends("java/lang/Exception"),
@@ -126,14 +132,16 @@ fn class_files() -> (Root, Library) {
             .signed("Ll/Base<Ljava/lang/CharSequence;>;")
             .method(PUBLIC, "<init>", VOID)
             .method(PUBLIC, "put", PUT_TEXT)
-            .method(PUBLIC | SYNTHETIC, "put", PUT_OBJECT),
+            .method(PUBLIC | SYNTHETIC, "put", PUT_OBJECT)
+            .passes_on(PUT_TEXT),
         ClassSpec::new(PUBLIC, "l/TextBaseWithString")
             .extends("l/Base")
             .signed("Ll/Base<Ljava/lang/CharSequence;>;")
             .method(PUBLIC, "<init>", VOID)
             .method(PUBLIC, "put", PUT_TEXT)
             .method(PUBLIC, "put", PUT_STRING)
-            .method(PUBLIC | SYNTHETIC, "put", PUT_OBJECT),
+            .method(PUBLIC | SYNTHETIC, "put", PUT_OBJECT)
+            .passes_on(PUT_TEXT),
         interface("l/Quiet")
             .signed(generic)
             .method(PUBLIC, "put", PUT_OBJECT)
@@ -155,7 +163,8 @@ fn class_files() -> (Root, Library) {
             .method(PUBLIC, "<init>", VOID)
             .method(PUBLIC, "put", "(Ljava/lang/Number;)Ljava/lang/String;")
             .signed("(TT;)Ljava/lang/String;")
-            .method(PUBLIC | SYNTHETIC, "put", PUT_OBJECT),
+            .method(PUBLIC | SYNTHETIC, "put", PUT_OBJECT)
+            .passes_on("(Ljava/lang/Number;)Ljava/lang/String;"),
         ClassSpec::new(PUBLIC, "l/NumbersOnly")
             .extends("l/Numbers")
             .signed("Ll/Numbers<Ljava/lang/Number;>;")
@@ -185,7 +194,6 @@ fn class_files() -> (Root, Library) {
                 "(Ljava/lang/String;Ljava/lang/Object;)Ljava/lang/String;",
             )
             .signed("<U:Ljava/lang/Object;>(Ljava/lang/String;TU;)Ljava/lang/String;"),
-        // The type argument of an enclosing class is not known.
         nest_in(
             "l/Outer2",
             ClassSpec::new(PUBLIC, "l/Outer2").signed(generic),
@@ -278,7 +286,8 @@ fn class_files() -> (Root, Library) {
                 PUBLIC | SYNTHETIC,
                 "put",
                 "(Ljava/lang/String;Ljava/lang/Object;)Ljava/lang/String;",
-            ),
+            )
+            .passes_on("(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/String;"),
         // Implementations with known type arguments.
         interface("l/PutsString").method(DECLARED, "put", PUT_STRING),
         interface("l/PutsObject").method(DECLARED, "put", PUT_OBJECT),
@@ -292,7 +301,8 @@ fn class_files() -> (Root, Library) {
             .signed("Lp/Words<Ljava/lang/CharSequence;>;")
             .method(PUBLIC, "<init>", VOID)
             .method(PUBLIC, "put", PUT_TEXT)
-            .method(PUBLIC | SYNTHETIC, "put", PUT_OBJECT),
+            .method(PUBLIC | SYNTHETIC, "put", PUT_OBJECT)
+            .passes_on(PUT_TEXT),
         ClassSpec::new(PUBLIC, "q/Hidden")
             .signed(generic)
             .method(PUBLIC, "<init>", VOID)
@@ -304,7 +314,8 @@ fn class_files() -> (Root, Library) {
             .method(PUBLIC, "<init>", VOID)
             .method(PUBLIC, "put", PUT_STRING)
             .method(0, "put", PUT_TEXT)
-            .method(SYNTHETIC, "put", PUT_OBJECT),
+            .method(SYNTHETIC, "put", PUT_OBJECT)
+            .passes_on(PUT_TEXT),
         ClassSpec::new(PUBLIC, "q/Words")
             .extends("p/Words")
             .signed("Lp/Words<Ljava/lang/String;>;")
@@ -413,6 +424,7 @@ fn the_clause_names_interfaces() {
                 "class `X` inherits `l.Sink` with different type arguments",
                 &[
                     "abstract class ¦X implements l.Strings, l.Texts {}",
+                    "abstract class ¦X implements l.Strings, l.Texts { public String put(String s) { return s; } }",
                     "abstract class ¦X implements l.RawSink, l.Strings {}",
                     "abstract class ¦X extends Y implements l.Texts {} abstract class Y implements l.Strings {}",
                 ],
@@ -498,6 +510,14 @@ fn methods_of_interfaces_are_implemented() {
     refuse(
         &library,
         &[
+            (
+                SemanticError,
+                "class `X` does not implement the abstract method `m` of `Y`",
+                &[
+                    // The `default` method does not implement the one of the superclass.
+                    "class ¦X extends Y implements l.Default {} abstract class Y { public abstract void m(); }",
+                ],
+            ),
             (
                 SemanticError,
                 "class `X` does not implement the abstract method `m` of `l.Void`",
@@ -601,6 +621,13 @@ fn methods_of_interfaces_are_implemented() {
             ),
             (
                 UnsupportedSemantic,
+                "inheriting `same` with different generic results from `l.Same` and `Y` is unsupported",
+                &[
+                    "abstract class ¦X extends Y implements l.Same {} abstract class Y { public abstract String same(Object o); }",
+                ],
+            ),
+            (
+                UnsupportedSemantic,
                 "implementing `m` of `l.ToTexts` with another generic result is unsupported",
                 &["class ¦X extends l.MakesStrings implements l.ToTexts {}"],
             ),
@@ -692,11 +719,6 @@ fn a_method_with_the_erased_parameters_of_an_interface_method_must_override_it()
                 ],
             ),
             (
-                UnsupportedSemantic,
-                "inheriting the generic method `put` from `l.WithValue` and `l.OfString` is unsupported",
-                &["class ¦X extends l.WithString implements l.OfString {}"],
-            ),
-            (
                 SemanticError,
                 "`put` has the erased parameters of a method of `l.Keep` that it does not override",
                 &[
@@ -710,18 +732,8 @@ fn a_method_with_the_erased_parameters_of_an_interface_method_must_override_it()
             ),
             (
                 UnsupportedSemantic,
-                "overriding the generic method `put` is unsupported",
+                "class files that leave open which methods `put` a class inherits are unsupported",
                 &["class X implements l.Cycle { public String ¦put(Object o) { return null; } }"],
-            ),
-            (
-                UnsupportedSemantic,
-                "inheriting the generic method `put` from `l.KeepBase` and `l.KeepText` is unsupported",
-                &["class ¦X extends l.KeepNames implements l.KeepText {}"],
-            ),
-            (
-                UnsupportedSemantic,
-                "inheriting the generic method `put` from `l.Outer2.In` and `l.DefaultPut` is unsupported",
-                &["class ¦X extends l.OfOuter implements l.DefaultPut {}"],
             ),
             (
                 SemanticError,
@@ -809,10 +821,21 @@ fn bridges_have_the_descriptors_of_the_interface_methods() {
             "class X extends l.NumbersOnly implements l.PutsNumber {}".to_owned(),
             &[],
         ),
-        // The class file overrides a method with package access and has no bridge.
+        // The type argument of the enclosing class gives the parameter.
         (
-            "package q; public class X extends S implements l.Obj {} class S extends p.C {} | package p; public class A { Object m() { return null; } }".to_owned(),
-            &["1 m()Ljava/lang/Object; -> special q/S.m()Ljava/lang/String;"],
+            "class X extends l.OfOuter implements l.DefaultPut {}".to_owned(),
+            &["1 put(Ljava/lang/String;)Ljava/lang/String; -> special l/OfOuter.put(Ljava/lang/Object;)Ljava/lang/String;"],
+        ),
+        // Methods with type parameters of their own.
+        (
+            "class X extends l.WithString implements l.OfString {}".to_owned(),
+            &["1 put(Ljava/lang/String;Ljava/lang/Object;)Ljava/lang/String; -> special l/WithString.put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/String;"],
+        ),
+        ("class X extends l.KeepNames implements l.KeepText {}".to_owned(), &[]),
+        // The interface has a bridge, which one of another interface could replace.
+        (
+            "class X extends A implements l.NarrowBridged {} class A { public String m() { return null; } }".to_owned(),
+            &["1 m()Ljava/lang/Object; -> special A.m()Ljava/lang/String;"],
         ),
         (
             "class X implements l.KeepStrings { public String put(String s) { return s; } }".to_owned(),
@@ -843,10 +866,11 @@ fn bridges_have_the_descriptors_of_the_interface_methods() {
             "class X extends q.OwnTexts implements l.Strings {}".to_owned(),
             &["1 put(Ljava/lang/Object;)Ljava/lang/String; -> special q/OwnTexts.put(Ljava/lang/String;)Ljava/lang/String;"],
         ),
-        // `W.m` overrides the method with package access through that of `Y`.
+        // `W.m` overrides the method with package access through that of `Y`, whose bridge
+        // calls it.
         (
             "package p; public class X extends q.W implements l.Obj {} | package q; public class W extends p.Y { public String m() { return null; } } | package p; public class Y extends Z { public String m() { return null; } } | package p; public class Z { Object m() { return null; } }".to_owned(),
-            &["1 m()Ljava/lang/Object; -> special q/W.m()Ljava/lang/String;"],
+            &[],
         ),
         (
             "class X extends l.Names implements l.PutsString {}".to_owned(),
@@ -896,6 +920,11 @@ fn calls_name_the_class_or_the_interface() {
         (
             "class C { void f(X x) { x.m(); } } abstract class X extends Y implements l.DefaultObj {} abstract class Y { public abstract String m(); }".to_owned(),
             &["virtual X.m:()Ljava/lang/String;"],
+        ),
+        // Only the default method accepts the arguments, and each class overrides both.
+        (
+            "class C { void f(X x) { x.m(null, null); } } abstract class X extends Y implements I {} interface I { default void m(String... a) {} } abstract class Y { public abstract void m(String[] a); }".to_owned(),
+            &["virtual X.m:([Ljava/lang/String;)V"],
         ),
         (
             "class C implements l.Default { void f() { m(); this.m(); } }".to_owned(),
@@ -964,6 +993,173 @@ fn calls_name_the_class_or_the_interface() {
 }
 
 #[test]
+fn calls_for_which_the_jvm_finds_another_method_are_refused() {
+    const ANY: &str = "(Ljava/lang/Object;)V";
+    const TEXT: &str = "(Ljava/lang/String;)V";
+    let passes_on = |class, is_of_interface| Code {
+        loads: vec![0x2a],
+        opcode: 0xb7,
+        is_of_interface,
+        target: [class, "m", VOID].map(str::to_owned),
+        end: vec![0xb1],
+    };
+    let root = Root::with(&[
+        // Methods with the descriptors of bridges that are older than they are.
+        open("p/Any").method(PUBLIC, "m", ANY),
+        open("p/Static").method(PUBLIC | STATIC, "m", ANY),
+        open("p/Final").method(PUBLIC | FINAL, "n", OBJECT),
+        open("p/FinalSynthetic").method(PUBLIC | FINAL | SYNTHETIC, "n", OBJECT),
+        open("p/BelowFinal")
+            .extends("p/Final")
+            .method(PUBLIC, "n", STRING),
+        open("p/Bridged")
+            .method(PUBLIC, "m", TEXT)
+            .method(PUBLIC | SYNTHETIC, "m", ANY)
+            .passes_on(TEXT),
+        open("p/AnyBridged")
+            .extends("p/Any")
+            .method(PUBLIC, "m", TEXT)
+            .method(PUBLIC | SYNTHETIC, "m", ANY)
+            .passes_on(TEXT),
+        open("p/StaticBridged")
+            .extends("p/Static")
+            .method(PUBLIC, "m", TEXT)
+            .method(PUBLIC | SYNTHETIC, "m", ANY)
+            .passes_on(TEXT),
+        interface("p/Default").method(PUBLIC, "m", ANY),
+        interface("p/DefaultBridged")
+            .implements(&["p/Default"])
+            .method(PUBLIC, "m", TEXT)
+            .method(PUBLIC | SYNTHETIC, "m", ANY)
+            .passes_on(TEXT),
+        // Bridges that make methods of other classes accessible.
+        ClassSpec::new(0, "p/Hidden")
+            .method(PUBLIC, "<init>", VOID)
+            .method(PUBLIC, "m", VOID),
+        open("p/Shown")
+            .extends("p/Hidden")
+            .method(PUBLIC | SYNTHETIC, "m", VOID)
+            .code(passes_on("p/Hidden", false)),
+        open("p/Below").extends("p/Shown"),
+        ClassSpec::new(INTERFACE | ABSTRACT, "p/HiddenDefault").method(PUBLIC, "m", VOID),
+        open("p/ShownDefault")
+            .implements(&["p/HiddenDefault"])
+            .method(PUBLIC | SYNTHETIC, "m", VOID)
+            .code(passes_on("p/HiddenDefault", true)),
+        // The method became static after the bridge was compiled.
+        ClassSpec::new(0, "p/HiddenStatic").method(PUBLIC | STATIC, "m", VOID),
+        open("p/ShownStatic")
+            .extends("p/HiddenStatic")
+            .method(PUBLIC | SYNTHETIC, "m", VOID)
+            .code(passes_on("p/HiddenStatic", false)),
+        interface("p/StaticOfInterface").method(PUBLIC | STATIC, "m", VOID),
+        interface("p/DefaultVoid").method(PUBLIC, "m", VOID),
+    ]);
+    let library = root.library(&["d"]);
+    refuse(
+        &library,
+        &[(
+            UnsupportedSemantic,
+            "a call of method `m` for which the JVM finds another method with its descriptor is unsupported",
+            &[
+                "class X { void f(p.AnyBridged x, Object o) { x.¦m(o); } }",
+                "class X extends p.AnyBridged { public void m(Object o) { super.¦m(o); } }",
+                "class X implements p.DefaultBridged { public void m(Object o) { p.DefaultBridged.super.¦m(o); } public void m(String s) { } }",
+                "class X { void f(Object o) { p.StaticBridged.¦m(o); } }",
+                "class X { void f() { p.ShownStatic.¦m(); } }",
+                "import static p.StaticBridged.m; class X { void f(Object o) { ¦m(o); } }",
+                "class X { void f(p.DefaultBridged x, Object o) { x.¦m(o); } }",
+                "class X extends Y { public void m(String[] a) {} void f() { super.¦m(null, null); } } abstract class Y extends Z implements I {} interface I { default void m(String... a) {} } abstract class Z { public abstract void m(String[] a); }",
+            ],
+        )],
+    );
+    // The same methods, inherited by a class of the source.
+    refuse(
+        &library,
+        &[
+            (
+                UnsupportedSemantic,
+                "inheriting the default method `m` of `p.Default` for which the JVM finds a method of a superclass is unsupported",
+                &[
+                    "class ¦X extends p.Bridged implements p.Default { }",
+                    "class ¦X extends Y { } abstract class Y extends p.Bridged implements p.Default { }",
+                ],
+            ),
+            (
+                UnsupportedSemantic,
+                "inheriting the method `m` of `p.Any` for which the JVM finds another method with its descriptor is unsupported",
+                &["class ¦X extends p.AnyBridged { }"],
+            ),
+            (
+                UnsupportedSemantic,
+                "inheriting the method `m` of `p.Default` for which the JVM finds another method with its descriptor is unsupported",
+                &["class ¦X implements p.DefaultBridged { }"],
+            ),
+            // The method became final after its subclass was compiled.
+            (
+                UnsupportedSemantic,
+                "overriding the final method `n` of `p.Final` only in the JVM is unsupported",
+                &["class ¦X extends p.BelowFinal implements I { } interface I { Object n(); }"],
+            ),
+            (
+                UnsupportedSemantic,
+                "overriding the final method `n` of `p.FinalSynthetic` only in the JVM is unsupported",
+                &["class ¦X extends p.FinalSynthetic { public Object n() { return null; } }"],
+            ),
+            // The bridge that makes `m` accessible is in the package of `A`.
+            (
+                UnsupportedSemantic,
+                "inheriting the method `m` of `p.A` for which the JVM finds another method with its descriptor is unsupported",
+                &[
+                    "package p; public class Host extends q.Outer { public static class ¦X extends S { } } | package p; public class A { void m() { } } | package q; public class Outer { protected static class S extends p.A { public S() { } public void m() { } } }",
+                ],
+            ),
+        ],
+    );
+    accept(
+        &library,
+        "class X extends p.Shown implements p.DefaultVoid { }",
+    );
+    accept(
+        &library,
+        "abstract class X extends p.Bridged implements p.Default { }",
+    );
+    for (program, expected) in [
+        (
+            "class X { void f(p.AnyBridged x) { x.m(\"\"); } }",
+            "virtual p/AnyBridged.m:(Ljava/lang/String;)V",
+        ),
+        (
+            "import static p.Static.m; class X { void f(Object o) { m(o); } }",
+            "static p/Static.m:(Ljava/lang/Object;)V",
+        ),
+        (
+            "class X { void f(p.Shown x) { x.m(); } }",
+            "virtual p/Shown.m:()V",
+        ),
+        (
+            "class X extends p.Shown { void f() { super.m(); } }",
+            "special p/Shown.m:()V",
+        ),
+        (
+            "class X extends p.Below { void f() { super.m(); } }",
+            "special p/Below.m:()V",
+        ),
+        (
+            "class X { void f(p.ShownDefault x) { x.m(); } }",
+            "virtual p/ShownDefault.m:()V",
+        ),
+        (
+            "class X implements p.StaticOfInterface, p.DefaultVoid { void f() { m(); } }",
+            "virtual X.m:()V",
+        ),
+    ] {
+        let class = &accept(&library, program)[0];
+        assert_eq!(references_of(class), [expected], "{program}");
+    }
+}
+
+#[test]
 fn methods_that_the_jvm_would_not_find_are_refused() {
     let (_root, library) = class_files();
     let call = "a call of method `m` of an interface beside one of a superclass that is not inherited or accessible is unsupported";
@@ -982,6 +1178,8 @@ fn methods_that_the_jvm_would_not_find_are_refused() {
                     "abstract class X extends l.Mixed implements l.Obj { void f() { ¦m(); } }",
                     "package q; public abstract class X extends p.Y implements l.Void {} | package p; public class Y { void m() {} static void f(q.X x) { x.¦m(); } }",
                     "package p; public abstract class X extends Y implements l.Void {} abstract class Y { protected abstract void m(); } | package q; class Q { void f(p.X x) { x.¦m(); } }",
+                    // Only the class around the call inherits the `protected` method.
+                    "package q; public abstract class X extends p.Y implements l.Void { class In { void f() { ¦m(); } } } | package p; public abstract class Y { protected abstract void m(); }",
                 ],
             ),
             (

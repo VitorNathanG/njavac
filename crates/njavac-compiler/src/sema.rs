@@ -69,7 +69,8 @@ use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::java_string::JavaString;
 use crate::library::{
     ACC_ABSTRACT, ACC_FINAL, ACC_STATIC, ACC_SYNCHRONIZED, ACC_VARARGS, Access, Body, FieldRecord,
-    JAVA_LANG_CLASS, Library, LibraryError, MethodRecord, SERIALIZABLE, Selection, Supertype,
+    JAVA_LANG_CLASS, Library, LibraryError, MethodRecord, Origin, SERIALIZABLE, Selection,
+    Supertype,
 };
 use crate::span::Span;
 use accessor::{Accessors, NAME_PREFIX};
@@ -1311,7 +1312,7 @@ fn name_accessors(
     if !accessors.is_empty() {
         for class in members.declared {
             for ty in classes.supertypes(ClassType::Source(class.id))? {
-                let methods = ty.record.methods.iter().chain(&ty.record.bridges);
+                let methods = ty.record.methods.iter().chain(&ty.record.synthetic);
                 let names = methods.map(|it| &it.name);
                 taken.extend(names.filter(|it| it.starts_with(NAME_PREFIX)).cloned());
             }
@@ -1412,16 +1413,26 @@ fn analyze_once<'l>(
         let checked = scopes[position].check_static_imports(unit, members);
         checked.map_err(|error| error.in_unit(position))?;
     }
-    let mut bridges = Vec::with_capacity(program.classes.len());
-    for (class, own) in program.classes.iter().zip(&all_members) {
+    let mut bridges: Vec<Option<Vec<Bridge>>> = Vec::new();
+    bridges.resize_with(program.classes.len(), || None);
+    for own in &all_members {
         // A class that is left out has no known supertypes.
-        bridges.push(if classes.has_supertypes(own.id) {
-            let checked = overriding::check_methods(class, own.id, members);
-            checked.map_err(|error| error.in_unit(class.unit))?
-        } else {
-            Vec::new()
-        });
+        if !classes.has_supertypes(own.id) {
+            continue;
+        }
+        // The check of a class needs the bridges of its supertypes, which come after it.
+        for ty in classes.supertypes(ClassType::Source(own.id))?.iter().rev() {
+            let id = (ty.record.origin == Origin::Source).then(|| classes.find(&ty.record.name));
+            if let Some(id) = id.flatten()
+                && bridges[id.index()].is_none()
+            {
+                let class = &program.classes[id.index()];
+                let checked = overriding::check_methods(class, id, members);
+                bridges[id.index()] = Some(checked.map_err(|error| error.in_unit(class.unit))?);
+            }
+        }
     }
+    let bridges: Vec<_> = bridges.into_iter().map(Option::unwrap_or_default).collect();
 
     let bodies = class_bodies(&classes, program.classes.len())?;
     let class_scopes = scopes_of_bodies(program, &classes, &scopes, &bodies);

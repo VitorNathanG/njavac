@@ -232,6 +232,13 @@ fn methods_with_a_body_are_checked_against_others() {
                     "package p; class ¦X extends q.Y implements I {} | package p; interface I { default void m() {} } | package q; public class Y { void m() {} }",
                 ],
             ),
+            (
+                UnsupportedSemantic,
+                "inheriting the default method `m` of `p.J` beside one with package access of a superclass is unsupported",
+                &[
+                    "package p; class ¦X extends Z {} abstract class Z extends q.Y implements J {} interface I { Object m(); } interface J extends I { default String m() { return null; } } | package q; public class Y { Object m() { return null; } }",
+                ],
+            ),
         ],
     );
 }

@@ -200,6 +200,7 @@ mod tests {
     mod inner_classes;
     mod interface_methods;
     mod interfaces;
+    mod library_members;
     mod library_reader;
     mod library_rules;
     mod lines;

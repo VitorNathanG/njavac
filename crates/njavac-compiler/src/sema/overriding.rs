@@ -1,20 +1,23 @@
 //! The rules on methods that override, hide, or implement others (JLS 25 §8.4.8), and the
 //! bridge methods that a class needs.
 
-use super::inheritance::{check_inherited_methods, overrides};
+use super::inheritance::{
+    check_inherited_methods, check_run_methods, check_type_arguments, names_of_interfaces,
+    overrides, repeated_names,
+};
 use super::library_member::{
     erased_parameters, is_abstract, redeclares_object_method, to_type, unpermitted_exception,
 };
-use super::member::Members;
+use super::member::{Members, undecided_methods};
 use super::subtyping::is_erased_subtype;
 use super::{CONSTRUCTOR_NAME, CallReceiver, MethodHeader, ResolvedInvocation};
 use crate::ast::{Class, ClassId, ClassKind, ClassMember, ClassTable, ClassType, Type, Visibility};
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
-use crate::fxhash::FxHashSet;
+use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::{
-    ACC_ABSTRACT, ACC_FINAL, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, KnownType,
-    LibraryError, Member, MethodRecord, Origin, Supertype, is_inherited, is_overridable,
-    is_supertype, methods, types_above_parents,
+    ACC_ABSTRACT, ACC_FINAL, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, BridgeCall,
+    ClassFileRecord, LibraryError, Member, MethodRecord, NamedMethods, Origin, SearchStart,
+    SeenType, Supertype, is_overridable, is_supertype, methods,
 };
 use crate::span::Span;
 
@@ -34,6 +37,20 @@ pub(crate) struct Bridge {
     pub(crate) exceptions: Vec<String>,
 }
 
+impl Bridge {
+    /// The method as the JVM finds it in `class`.
+    fn record(&self, class: &str) -> MethodRecord {
+        let start = match self.receiver {
+            CallReceiver::Super => SearchStart::Superclass,
+            _ => SearchStart::Object(class.to_owned()),
+        };
+        let descriptor = self.target.descriptor().to_owned();
+        let call = BridgeCall { start, descriptor };
+        let (name, descriptor) = (self.method.member(), self.method.descriptor());
+        MethodRecord::bridge(self.access, name.to_owned(), descriptor.to_owned(), call)
+    }
+}
+
 const ACCESS: u16 = ACC_PUBLIC | ACC_PROTECTED | ACC_PRIVATE;
 
 /// Check the methods of `class` against those of its supertypes. Return its bridges in an
@@ -51,13 +68,26 @@ pub(super) fn check_methods(
     });
     let headers = &members.of(id).method_headers;
     let mut bridges: Vec<Bridge> = Vec::new();
-    for ((header, own), span) in headers.iter().zip(&types[0].record.methods).zip(spans) {
+    let mut names: FxHashMap<&str, NamedMethods<'_>> = FxHashMap::default();
+    let methods = headers.iter().zip(&types[0].record.methods).zip(spans);
+    for (own_position, ((header, own), span)) in methods.enumerate() {
+        let own_member = Member {
+            owner: 0,
+            position: own_position,
+            method: own,
+        };
         let first_bridge = bridges.len();
         let mut descriptors = vec![own.descriptor.as_str()];
         let mut overloaded: Vec<&MethodRecord> = Vec::new();
         for (owner, ty) in types.iter().enumerate().skip(1) {
             let methods = ty.record.methods.iter().enumerate();
             for (position, other) in methods.filter(|(_, it)| it.name == own.name) {
+                let named = names.entry(&own.name);
+                let named = &*named.or_insert_with(|| NamedMethods::new(types, &own.name));
+                if !named.is_decided() {
+                    check_type_arguments(class, id, classes, types)?;
+                    return Err(undecided_methods(&own.name, span));
+                }
                 let is_direct = is_overridable(types, owner, other.flags, 0);
                 let member = Member {
                     owner,
@@ -66,18 +96,18 @@ pub(super) fn check_methods(
                 };
                 // The static methods of an interface are not members of the class.
                 if ty.record.is_interface() && other.is_static()
-                    || !is_direct && !is_overridden_by_member(types, &member)
+                    || !is_direct && !is_overridden_by_member(types, named, &member)
                 {
                     continue;
                 }
-                if !has_signature_of(own, ty, other, span)? {
+                if !has_signature_of(named, &own_member, &ty.record, &member, span)? {
                     overloaded.push(other);
                     continue;
                 }
                 if !is_direct {
                     continue;
                 }
-                check_override(classes, header, own, ty, other, span)?;
+                check_override(classes, header, own, ty, named, &member, span)?;
                 if !own.is_static() && !descriptors.contains(&other.descriptor.as_str()) {
                     descriptors.push(&other.descriptor);
                     let class = ClassType::Source(id);
@@ -107,20 +137,72 @@ pub(super) fn check_methods(
     }
     // A superclass that is not abstract leaves nothing open.
     let superclass = classes.record(classes.superclass(id))?;
-    if !classes.parents(id).interfaces.is_empty() || superclass.is_some_and(is_abstract) {
-        check_inherited_methods(class, id, classes, types, &mut bridges)?;
+    let inherits_open_methods =
+        !classes.parents(id).interfaces.is_empty() || superclass.is_some_and(is_abstract);
+    if inherits_open_methods {
+        check_inherited_methods(class, id, classes, types, &mut names, &mut bridges)?;
         check_abstract_methods(class, classes, id, types)?;
     }
-    check_inherited_bridges(class, classes, id, types)?;
+    let first_access_bridge = bridges.len();
     if class.visibility == Visibility::Public {
-        add_access_bridges(classes, id, types, &mut bridges)?;
+        add_access_bridges(classes, id, class.name_span, types, &mut bridges)?;
     }
+    let known = bridges.iter().map(|it| it.record(&types[0].record.name));
+    let known = types[0].record.source_bridges.set(known.collect());
+    known.expect("a class is checked once");
+    check_final_methods(class, types)?;
+    let is_below_class_file = types
+        .iter()
+        .any(|it| !it.record.is_interface() && it.record.origin == Origin::ClassPath);
+    let mut checked = if is_below_class_file {
+        repeated_names(types)
+    } else if inherits_open_methods {
+        names_of_interfaces(types)
+    } else {
+        Vec::new()
+    };
+    for bridge in &bridges[first_access_bridge..] {
+        let mut declared = types.iter().flat_map(|it| &it.record.methods);
+        let method = declared.find(|it| it.name == bridge.method.member());
+        let name = method.map(|it| it.name.as_str());
+        checked.extend(name.filter(|it| !checked.contains(it)));
+    }
+    check_run_methods(class, id, classes, types, &checked, &mut names)?;
     Ok(bridges)
+}
+
+/// Check that no method or bridge of the class overrides a `final` one of a superclass, for which
+/// the JVM refuses to load the class (JVMS 25 §5.3.5). The language does not see synthetic
+/// methods.
+fn check_final_methods(class: &Class, types: &[Supertype]) -> SemaResult<()> {
+    let is_instance = |it: &&MethodRecord| it.flags & (ACC_STATIC | ACC_PRIVATE) == 0;
+    let superclasses = types.iter().enumerate().skip(1);
+    for (owner, ty) in superclasses.filter(|(_, ty)| !ty.record.is_interface()) {
+        let methods = ty.record.jvm_methods().filter(is_instance);
+        let fixed = methods
+            .filter(|it| it.flags & ACC_FINAL != 0 && is_overridable(types, owner, it.flags, 0));
+        for method in fixed {
+            let mut own = types[0].record.jvm_methods().filter(is_instance);
+            if own.any(|it| it.name == method.name && it.descriptor == method.descriptor) {
+                let message = format!(
+                    "overriding the final method `{}` of `{}` only in the JVM is unsupported",
+                    method.name,
+                    ty.record.source_name()
+                );
+                return Err(Diagnostic::unsupported_semantic(class.name_span, message).into());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether a method of a superclass that the class at the start of `types` can override
 /// overrides `other`, which has package access in another package.
-fn is_overridden_by_member(types: &[Supertype], other: &Member<'_>) -> bool {
+fn is_overridden_by_member(
+    types: &[Supertype],
+    named: &NamedMethods<'_>,
+    other: &Member<'_>,
+) -> bool {
     let mut supertypes = types[..other.owner].iter().enumerate().skip(1);
     supertypes.any(|(owner, ty)| {
         let methods = ty.record.methods.iter().enumerate();
@@ -132,13 +214,13 @@ fn is_overridden_by_member(types: &[Supertype], other: &Member<'_>) -> bool {
                 method,
             };
             is_overridable(types, owner, method.flags, 0)
-                && overrides(types, &member, other) != Some(false)
+                && overrides(types, named, &member, other) != Some(false)
         })
     })
 }
 
 /// The part of a method descriptor before the result.
-fn parameters_of(descriptor: &str) -> &str {
+pub(super) fn parameters_of(descriptor: &str) -> &str {
     descriptor.split(')').next().unwrap_or(descriptor)
 }
 
@@ -150,43 +232,35 @@ fn unsupported_override(own: &MethodRecord, span: Span) -> SemaError {
     Diagnostic::unsupported_semantic(span, message).into()
 }
 
-/// Whether the signature of `own`, which has no type arguments, is that of `other`, which
-/// the supertype `ty` declares, or its erasure (JLS 25 §8.4.2).
+/// Whether the signature of `own`, a method of the source, is a subsignature of that of
+/// `other`, which `owner` declares.
 fn has_signature_of(
-    own: &MethodRecord,
-    ty: &Supertype,
-    other: &MethodRecord,
+    named: &NamedMethods<'_>,
+    own: &Member<'_>,
+    owner: &ClassFileRecord,
+    other: &Member<'_>,
     span: Span,
 ) -> SemaResult<bool> {
-    let parameters = &other.signature.parameters;
-    let own_parameters = &own.signature.parameters;
-    if own_parameters.len() != parameters.len() {
-        return Ok(false);
-    }
-    let mut is_known = true;
-    for (own, other_parameter) in own_parameters.iter().zip(parameters) {
-        match ty.substitute(other_parameter, &other.signature.type_parameters) {
-            Some((erased, _)) if erased == own.erased => {}
-            Some(_) => {
-                let mut pairs = own_parameters.iter().zip(parameters);
-                if pairs.all(|(own, other)| own.erased == other.erased) {
-                    // JLS 25 §8.4.8.3
-                    let message = format!(
-                        "`{}` has the erased parameters of a method of `{}` that it does not override",
-                        other.name,
-                        ty.record.source_name()
-                    );
-                    return Err(Diagnostic::semantic(span, message).into());
-                }
+    match named.is_subsignature(0, own, other) {
+        Some(true) => Ok(true),
+        Some(false) => {
+            let parameters = own.method.signature.parameters.iter();
+            let others = other.method.signature.parameters.iter();
+            if !parameters
+                .map(|it| &it.erased)
+                .eq(others.map(|it| &it.erased))
+            {
                 return Ok(false);
             }
-            None => is_known = false,
+            // JLS 25 §8.4.8.3
+            let message = format!(
+                "`{}` has the erased parameters of a method of `{}` that it does not override",
+                other.method.name,
+                owner.source_name()
+            );
+            Err(Diagnostic::semantic(span, message).into())
         }
-    }
-    if is_known {
-        Ok(true)
-    } else {
-        Err(unsupported_override(own, span))
+        None => Err(unsupported_override(own.method, span)),
     }
 }
 
@@ -197,9 +271,11 @@ fn check_override(
     header: &MethodHeader,
     own: &MethodRecord,
     ty: &Supertype,
-    other: &MethodRecord,
+    named: &NamedMethods<'_>,
+    member: &Member<'_>,
     span: Span,
 ) -> SemaResult<()> {
+    let other = member.method;
     let refuse = |problem: &str| {
         let class = ty.record.source_name();
         let message = format!("method `{}` {problem} of `{class}`", own.name);
@@ -219,15 +295,15 @@ fn check_override(
     if unpermitted_exception(classes, &own.exceptions, &other.exceptions)?.is_some() {
         return refuse("throws a checked exception that is not permitted by the method");
     }
-    let (result, other_result) = match (&own.signature.result, &other.signature.result) {
+    let result = match (&own.signature.result, &other.signature.result) {
         (None, None) => return Ok(()),
-        (Some(result), Some(other_result)) => (result, other_result),
+        (Some(result), Some(_)) => result,
         _ => return refuse("has another result than the method"),
     };
-    match ty.substitute(other_result, &other.signature.type_parameters) {
-        Some((erased, _)) if erased == result.erased => Ok(()),
+    match named.result(member) {
+        Some(known) if known.erased == result.erased => Ok(()),
         // Only the erasure can take the place of a type parameter of the method itself.
-        _ if other.signature.has_own_result() => Err(unsupported_override(own, span)),
+        Some(known) if known.ty.is_of_method() => Err(unsupported_override(own, span)),
         Some(known) => match overridden_result(classes, header.return_type, &known)? {
             Some(true) => Ok(()),
             Some(false) => refuse("has another result than the method"),
@@ -242,13 +318,13 @@ fn check_override(
 pub(super) fn overridden_result(
     classes: &ClassTable<'_>,
     result: Type,
-    (erased, arguments): &KnownType,
+    other: &SeenType,
 ) -> Result<Option<bool>, LibraryError> {
-    let erased = to_type(classes, erased)?;
+    let erased = to_type(classes, &other.erased)?;
     if !(erased.is_reference() && is_erased_subtype(classes, result, erased)?) {
         return Ok(Some(false));
     }
-    Ok(arguments.is_empty().then_some(true))
+    Ok((!other.ty.has_arguments()).then_some(true))
 }
 
 fn access_rank(flags: u16) -> u8 {
@@ -284,28 +360,21 @@ fn check_abstract_methods(
         if !method.is_abstract() || !names.insert(&method.name) {
             continue;
         }
-        for member in methods(types, &method.name) {
+        let Some(members) = NamedMethods::new(types, &method.name).not_replaced() else {
+            return Err(undecided_methods(&method.name, class.name_span));
+        };
+        for member in members {
             let owner = &types[member.owner].record;
             if !member.method.is_abstract()
                 || closed
                     .is_some_and(|it| it == member.owner || is_supertype(types, member.owner, it))
                 || has_implementation(types, member.owner, member.method)
-                || has_generic_implementation(types, member.owner, member.method)
                 || owner.is_interface() && redeclares_object_method(classes, member.method)?
             {
                 continue;
             }
             let method = &member.method.name;
             let owner_name = owner.source_name();
-            // A method with package access of another package has no implementation here.
-            if is_inherited(types, member.owner, member.method.flags)
-                && can_have_implementation(types, member.owner, member.method)
-            {
-                let message = format!(
-                    "implementing the generic method `{method}` of `{owner_name}` is unsupported"
-                );
-                return Err(Diagnostic::unsupported_semantic(class.name_span, message).into());
-            }
             let message = format!(
                 "class `{}` does not implement the abstract method `{method}` of `{owner_name}`",
                 class.name
@@ -314,105 +383,6 @@ fn check_abstract_methods(
         }
     }
     Ok(())
-}
-
-/// Refuse a superclass from a class file that inherits or declares a method that overrides
-/// one with another descriptor, without a bridge. Such class files were compiled against
-/// other versions of each other. A source superclass has been checked itself.
-fn check_inherited_bridges(
-    class: &Class,
-    classes: &ClassTable<'_>,
-    id: ClassId,
-    types: &[Supertype],
-) -> SemaResult<()> {
-    if !matches!(classes.superclass(id), ClassType::Library(_)) {
-        return Ok(());
-    }
-    // The superclass is the first of the direct supertypes.
-    let has_superclass = &types_above_parents(types)[0];
-    let types_of_superclass = types
-        .iter()
-        .enumerate()
-        .filter(|(it, _)| has_superclass[*it]);
-    for (owner, ty) in types_of_superclass {
-        for method in &ty.record.methods {
-            if method.flags & (ACC_STATIC | ACC_PRIVATE) == 0
-                && method.name != CONSTRUCTOR_NAME
-                && lacks_bridge(types, owner, method)
-            {
-                let message = format!(
-                    "inheriting the method `{}` that overrides that of `{}` without a bridge is unsupported",
-                    method.name,
-                    ty.record.source_name()
-                );
-                return Err(Diagnostic::unsupported_semantic(class.name_span, message).into());
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Whether a superclass has a method that overrides or implements `method` of the type at
-/// `owner` with another descriptor, and no class has a method with the descriptor of
-/// `method` that calls it.
-fn lacks_bridge(types: &[Supertype], owner: usize, method: &MethodRecord) -> bool {
-    let is_interface = types[owner].record.is_interface();
-    let is_override = |position: usize, it: &MethodRecord| {
-        it.name == method.name
-            && it.descriptor != method.descriptor
-            && it.flags & (ACC_STATIC | ACC_PRIVATE) == 0
-            && (!it.is_abstract() || types[position].record.origin == Origin::Source)
-            && it.signature.parameters.len() == method.signature.parameters.len()
-            && (!is_interface || it.flags & ACC_PUBLIC != 0)
-            && (is_interface
-                || position < owner
-                    && is_inherited(&types[position..], owner - position, method.flags))
-            && is_inherited(types, position, it.flags)
-            && has_equal_parameters(&types[position], it, &types[owner], method)
-    };
-    let classes = || {
-        let types = types.iter().enumerate();
-        types.filter(|(_, ty)| !ty.record.is_interface())
-    };
-    let Some((overriding, _)) = classes().find(|(position, ty)| {
-        let mut methods = ty.record.methods.iter();
-        methods.any(|it| is_override(*position, it))
-    }) else {
-        return false;
-    };
-    // The check of a source class adds the bridges for its own supertypes.
-    if types[overriding].record.origin == Origin::Source && is_supertype(types, owner, overriding) {
-        return false;
-    }
-    let is_same =
-        |name: &str, descriptor: &str| name == method.name && descriptor == method.descriptor;
-    // A bridge in a superclass of the overriding class calls the overriding method, too.
-    !classes().any(|(position, ty)| {
-        let mut bridges = ty.record.bridges.iter();
-        let mut methods = ty.record.methods.iter();
-        bridges.any(|it| is_same(&it.name, &it.descriptor))
-            || position <= overriding && methods.any(|it| is_same(&it.name, &it.descriptor))
-    })
-}
-
-/// Whether two methods certainly have the same erased parameters in the class at the start
-/// of the supertypes.
-fn has_equal_parameters(
-    ty: &Supertype,
-    method: &MethodRecord,
-    other_ty: &Supertype,
-    other: &MethodRecord,
-) -> bool {
-    let erased = |ty: &Supertype, method: &MethodRecord, position: usize| {
-        let signature = &method.signature;
-        let parameter = &signature.parameters[position];
-        let known = ty.substitute(parameter, &signature.type_parameters)?;
-        Some(known.0)
-    };
-    (0..method.signature.parameters.len()).all(|position| {
-        let own = erased(ty, method, position);
-        own.is_some() && own == erased(other_ty, other, position)
-    })
 }
 
 /// Whether the first class with a method like `method`, with an equal descriptor,
@@ -446,52 +416,13 @@ fn has_implementation(types: &[Supertype], owner: usize, method: &MethodRecord) 
     })
 }
 
-/// Whether a class has a method that implements `method` of the interface at `owner` with
-/// the type arguments in the class at the start of `types`.
-fn has_generic_implementation(types: &[Supertype], owner: usize, method: &MethodRecord) -> bool {
-    let is_generic = |it: &MethodRecord| !it.signature.type_parameters.is_empty();
-    types[owner].record.is_interface()
-        && !is_generic(method)
-        && types.iter().enumerate().any(|(position, ty)| {
-            !ty.record.is_interface()
-                && ty.record.methods.iter().any(|it| {
-                    it.name == method.name
-                        && it.flags & (ACC_ABSTRACT | ACC_STATIC) == 0
-                        && it.flags & ACC_PUBLIC != 0
-                        && it.signature.parameters.len() == method.signature.parameters.len()
-                        && !is_generic(it)
-                        && is_inherited(types, position, it.flags)
-                        && has_equal_parameters(ty, it, &types[owner], method)
-                })
-        })
-}
-
-/// Whether a class or a subinterface has a method that can implement `method`, which the
-/// type at `owner` declares, for some type arguments.
-fn can_have_implementation(types: &[Supertype], owner: usize, method: &MethodRecord) -> bool {
-    let is_generic = |it: &MethodRecord| {
-        let signature = &it.signature;
-        let mut parameters = signature.parameters.iter();
-        !signature.type_parameters.is_empty() || parameters.any(|it| it.mentions_variable)
-    };
-    let types = types.iter().enumerate().filter(|(position, ty)| {
-        !ty.record.is_interface() || is_supertype(types, owner, *position)
-    });
-    let mut methods = types.flat_map(|(_, ty)| &ty.record.methods);
-    methods.any(|it| {
-        it.name == method.name
-            && it.flags & (ACC_ABSTRACT | ACC_STATIC) == 0
-            && it.signature.parameters.len() == method.signature.parameters.len()
-            && (is_generic(it) || is_generic(method))
-    })
-}
-
 /// Add bridges for the public methods that the public class `id` inherits from a class that
 /// is not public, whose members reflection cannot use. A public class between the two has
 /// them already.
 fn add_access_bridges(
     classes: &ClassTable<'_>,
     id: ClassId,
+    span: Span,
     types: &[Supertype],
     bridges: &mut Vec<Bridge>,
 ) -> SemaResult<()> {
@@ -507,8 +438,13 @@ fn add_access_bridges(
             if !is_new || flags != ACC_PUBLIC || method.name == CONSTRUCTOR_NAME {
                 continue;
             }
-            let mut inherited = methods(types, &method.name).into_iter();
-            if inherited.any(|it| (it.owner, it.position) == (owner, position)) {
+            let Some(inherited) = methods(types, &method.name) else {
+                return Err(undecided_methods(&method.name, span));
+            };
+            if inherited
+                .iter()
+                .any(|it| (it.owner, it.position) == (owner, position))
+            {
                 bridges.push(Bridge {
                     access: ACC_PUBLIC,
                     method: invocation(classes, ClassType::Source(id), method)?,

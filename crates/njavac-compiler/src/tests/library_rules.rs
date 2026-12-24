@@ -668,7 +668,7 @@ fn members_that_cannot_be_selected_are_refused() {
         ),
         (
             UnsupportedSemantic,
-            "a generic or inaccessible type in a call of method `put` is unsupported",
+            "class files that leave open which methods `put` a class inherits are unsupported",
             &["void f(Deepest d) { d.¦put(null); }"],
         ),
         (

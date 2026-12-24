@@ -1,12 +1,15 @@
-//! The supertypes of a class and the methods it has from them.
+//! The supertypes of a class and the type arguments that they have.
 
 use std::sync::Arc;
 
 use super::class_file::MAX_NESTING;
-use super::signature::{TypeArgument, TypeParameter};
+use super::generic::{
+    GenericElement, GenericType, LevelArguments, Substitution, TypeArgument, all_equal,
+};
+use super::signature::TypeParameter;
 use super::{
-    ACC_ABSTRACT, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, ClassFileRecord, ErasedType,
-    JAVA_LANG_OBJECT, Kind, Library, LibraryError, MethodRecord, Origin, TypeUse,
+    ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ClassFileRecord, ErasedType, JAVA_LANG_OBJECT, Kind,
+    Library, LibraryError, Origin,
 };
 
 /// A class or one of its supertypes.
@@ -16,15 +19,18 @@ pub(crate) struct Supertype {
     /// The positions of the superclass and superinterfaces in the list. They are
     /// greater than that of this type.
     pub(crate) parents: Vec<usize>,
-    /// Whether it is a raw type (JLS 25 §4.8).
-    is_raw: bool,
-    /// The type argument for each type parameter, or `None` if it is not known. A raw
-    /// type has none.
-    arguments: Vec<(String, Option<KnownType>)>,
+    /// How this type names each of its `parents`.
+    pub(super) links: Vec<Link>,
+    pub(super) scope: Scope,
 }
 
-/// The erasure of a type, and its type arguments.
-pub(crate) type KnownType = (ErasedType, Vec<TypeArgument>);
+/// How a class names a direct supertype.
+#[derive(Debug)]
+pub(super) enum Link {
+    Raw,
+    /// With these types for the type parameters in scope in the supertype.
+    Typed(Substitution),
+}
 
 /// The source classes by their binary names. They take the place of those of the library.
 #[derive(Clone, Copy)]
@@ -99,48 +105,191 @@ pub(super) fn supertypes(
         .map(|record| Supertype {
             record,
             parents: Vec::new(),
-            is_raw: false,
-            arguments: Vec::new(),
+            links: Vec::new(),
+            scope: Scope::default(),
         })
         .collect();
-    let mut substituted = vec![false; types.len()];
-    // The source cannot name type arguments, so the first type is raw if it or a class that
-    // encloses it has type parameters.
-    types[0].is_raw = is_in_generic_class(library, class, source.has)?;
+    for ty in &mut types {
+        ty.scope = Scope::of(library, &ty.record, source.has)?;
+    }
     for position in 0..types.len() {
         let record = Arc::clone(&types[position].record);
         let declared = record.signature.as_ref();
-        // The supertypes of a raw type are raw too (JLS 25 §4.8).
-        let is_raw = types[position].is_raw || !substituted[position] && record.is_generic();
-        types[position].is_raw = is_raw;
         for (nth, name) in direct_supertypes(&record).enumerate() {
             let Some(parent) = types.iter().position(|it| it.record.name == name) else {
                 continue;
             };
+            let arguments = declared.and_then(|it| it.supertypes.get(nth));
+            let arguments = arguments.map_or(&[][..], |it| it.as_slice());
+            let link = link(library, &types[parent], arguments, &types[position].scope)?;
             types[position].parents.push(parent);
-            let named = declared.and_then(|it| it.supertypes.get(nth));
-            let arguments = named.map_or(&[][..], |it| it.arguments.as_slice());
-            // So is an inner class of a raw type.
-            let has_outer_arguments = !is_raw && named.is_some_and(|it| it.has_outer_arguments);
-            if !has_outer_arguments && !types[parent].record.is_interface() {
-                types[parent].is_raw =
-                    is_in_generic_class(library, &types[parent].record, source.has)?;
-            }
-            let parameters = types[parent].record.signature.as_ref();
-            let parameters = parameters.map_or(&[][..], |it| it.parameters.as_slice());
-            if !is_raw
-                && !substituted[parent]
-                && !arguments.is_empty()
-                && arguments.len() == parameters.len()
-            {
-                types[parent].arguments = std::iter::zip(parameters, arguments)
-                    .map(|(it, argument)| (it.clone(), types[position].substitute(argument, &[])))
-                    .collect();
-                substituted[parent] = true;
-            }
+            types[position].links.push(link);
         }
     }
     Ok(types)
+}
+
+/// How a class with the type parameters `own` in scope names a direct supertype with
+/// `arguments`.
+fn link(
+    library: &Library,
+    supertype: &Supertype,
+    arguments: &[LevelArguments],
+    own: &Scope,
+) -> Result<Link, LibraryError> {
+    let (record, scope) = (&supertype.record, &supertype.scope);
+    // The type is raw if an enclosing class has type parameters. Its file is needed to know.
+    if arguments.is_empty() && scope.has_outer_parameters(library, record)? {
+        return Ok(Link::Raw);
+    }
+    let mut substitution = Vec::new();
+    for (class, parameters) in &scope.levels {
+        let mut levels = arguments.iter();
+        let level = levels.find(|it| record.name.get(..it.name_length) == Some(&**class));
+        let level = level.map_or(&[][..], |it| it.arguments.as_slice());
+        if level.len() != parameters.len() {
+            return Ok(Link::Raw);
+        }
+        let is_outer = **class != *record.name;
+        for (parameter, argument) in parameters.iter().zip(level) {
+            let ty = match argument {
+                TypeArgument::Exact(ty) if is_outer && ty.has_type_parameter() => {
+                    GenericType::UNKNOWN
+                }
+                TypeArgument::Exact(ty) => own.resolve(ty),
+                // No supertype has such an argument (JLS 25 §8.1.5).
+                TypeArgument::Unbounded | TypeArgument::Extends(_) | TypeArgument::Super(_) => {
+                    GenericType::UNKNOWN
+                }
+            };
+            substitution.push((Arc::clone(&parameter.name), ty));
+        }
+    }
+    Ok(Link::Typed(substitution))
+}
+
+/// The type parameters in scope in a class (JLS 25 §6.3).
+#[derive(Debug, Default)]
+pub(super) struct Scope {
+    /// The binary names of the class and of its enclosing instances that have type
+    /// parameters, from the inside out.
+    levels: Vec<(Arc<str>, Vec<TypeParameter>)>,
+    /// The enclosing class whose file is missing. The search ends there.
+    missing: Option<String>,
+    /// Each type parameter as a type.
+    pub(super) types: Substitution,
+}
+
+impl Scope {
+    fn of(
+        library: &Library,
+        class: &ClassFileRecord,
+        is_source: &dyn Fn(&str) -> bool,
+    ) -> Result<Self, LibraryError> {
+        let mut scope = Self::default();
+        let mut add = |class: &ClassFileRecord| {
+            let parameters = class.signature.as_ref().map(|it| &it.parameters);
+            if let Some(parameters) = parameters.filter(|it| !it.is_empty()) {
+                let level = (class.name.as_str().into(), parameters.clone());
+                scope.levels.push(level);
+            }
+        };
+        add(class);
+        let mut next = enclosing_file(class, is_source);
+        // A malformed class file can make a class its own outer class.
+        for _ in 0..MAX_NESTING {
+            let Some(name) = next else {
+                break;
+            };
+            let Some(outer) = library.find(&name)? else {
+                scope.missing = Some(name);
+                break;
+            };
+            add(&outer);
+            next = enclosing_file(&outer, is_source);
+        }
+        scope.types = scope.own_types();
+        Ok(scope)
+    }
+
+    /// Whether the class can have a raw type, which it has if it or one of its enclosing
+    /// instances has type parameters.
+    pub(super) fn has_raw_type(&self) -> bool {
+        !self.levels.is_empty() || self.missing.is_some()
+    }
+
+    /// Whether an enclosing instance of `class`, which has this scope, has type parameters.
+    fn has_outer_parameters(
+        &self,
+        library: &Library,
+        class: &ClassFileRecord,
+    ) -> Result<bool, LibraryError> {
+        if self.levels.iter().any(|(it, _)| **it != *class.name) {
+            return Ok(true);
+        }
+        match &self.missing {
+            Some(name) => library.require(name).map(|it| it.is_generic()),
+            None => Ok(false),
+        }
+    }
+
+    /// The type with the types of the type parameters in place of their names.
+    pub(super) fn resolve(&self, ty: &GenericType) -> GenericType {
+        let mut ty = ty.clone();
+        ty.forget_outer_parameters();
+        ty.substitute(&self.types)
+    }
+
+    fn own_types(&self) -> Substitution {
+        let mut types = Vec::new();
+        for (level, (_, parameters)) in self.levels.iter().enumerate() {
+            for parameter in parameters {
+                let name = Arc::clone(&parameter.name);
+                let ty = match self.erasure(level, parameter) {
+                    Some(erased) => GenericType {
+                        element: GenericElement::Variable {
+                            name: Arc::clone(&name),
+                            erased,
+                        },
+                        dims: 0,
+                    },
+                    None => GenericType::UNKNOWN,
+                };
+                types.push((name, ty));
+            }
+        }
+        types
+    }
+
+    /// The erasure of a type parameter of the class at `level` (JLS 25 §4.6).
+    fn erasure<'s>(
+        &'s self,
+        mut level: usize,
+        mut parameter: &'s TypeParameter,
+    ) -> Option<ErasedType> {
+        let count: usize = self.levels.iter().map(|(_, it)| it.len()).sum();
+        // The bounds of a malformed signature can form a cycle.
+        for _ in 0..count {
+            let bound = parameter.bounds.first()?;
+            let GenericElement::Named(name) = &bound.element else {
+                return bound.erasure(&[]);
+            };
+            let mut outwards = self.levels.iter().enumerate().skip(level);
+            (level, parameter) = outwards.find_map(|(level, (_, parameters))| {
+                let mut parameters = parameters.iter();
+                Some((level, parameters.find(|it| it.name == *name)?))
+            })?;
+        }
+        None
+    }
+}
+
+/// The name of the class of the enclosing instance. There is none if this is a source class,
+/// which has no type parameters, and neither have the classes around it.
+fn enclosing_file(class: &ClassFileRecord, is_source: &dyn Fn(&str) -> bool) -> Option<String> {
+    let name = class.enclosing_instance()?;
+    let is_replaced = class.origin != Origin::Jdk && is_source(name);
+    (!is_replaced).then(|| name.to_owned())
 }
 
 /// Whether an inner class is a member of a class with type parameters, directly or through
@@ -150,48 +299,47 @@ pub(super) fn is_in_generic_class(
     class: &ClassFileRecord,
     is_source: &dyn Fn(&str) -> bool,
 ) -> Result<bool, LibraryError> {
-    let outer_file = |class: &ClassFileRecord| {
-        let name = class.enclosing_instance()?;
-        // A source class has no type parameters, and neither have the classes around it.
-        let is_replaced = class.origin != Origin::Jdk && is_source(name);
-        (!is_replaced).then(|| name.to_owned())
-    };
-    let mut next = outer_file(class);
-    // A malformed class file can make a class its own outer class.
-    for _ in 0..MAX_NESTING {
-        let Some(name) = next else {
-            return Ok(false);
-        };
-        let outer = library.require(&name)?;
-        if outer.is_generic() {
-            return Ok(true);
-        }
-        next = outer_file(&outer);
-    }
-    Ok(false)
+    Scope::of(library, class, is_source)?.has_outer_parameters(library, class)
 }
 
 /// A supertype that others give different type arguments, or of which one names the raw type
 /// (JLS 25 §8.1.5).
 pub(crate) fn conflicting_supertype(types: &[Supertype]) -> Option<&Supertype> {
-    types.iter().find_map(|ty| {
-        let declared = ty.record.signature.as_ref();
-        let mut parents = direct_supertypes(&ty.record).enumerate();
-        parents.find_map(|(nth, name)| {
-            let parent = types.iter().find(|it| it.record.name == name)?;
-            let named = declared.and_then(|it| it.supertypes.get(nth));
-            let named = named.filter(|_| !ty.is_raw);
-            let arguments = named.map_or(&[][..], |it| it.arguments.as_slice());
-            let is_equal = arguments.len() == parent.arguments.len() && {
-                let mut pairs = arguments.iter().zip(&parent.arguments);
-                pairs.all(|(own, (_, known))| {
-                    let own = ty.substitute(own, &[]);
-                    own.is_none() || known.is_none() || own == *known
-                })
+    // The first way to each type.
+    let mut uses: Vec<Option<Link>> = types.iter().map(|_| None).collect();
+    uses[0] = Some(Link::Typed(types[0].scope.types.clone()));
+    for (position, ty) in types.iter().enumerate() {
+        let used = uses[position].take();
+        let used = used.expect("a subtype comes before each supertype");
+        for (&parent, link) in ty.parents.iter().zip(&ty.links) {
+            let supertype = &types[parent];
+            let found = match (link, &used) {
+                (Link::Raw, _) => Link::Raw,
+                (Link::Typed(_), Link::Raw) if supertype.scope.has_raw_type() => Link::Raw,
+                (Link::Typed(link), Link::Raw) => Link::Typed(link.clone()),
+                (Link::Typed(link), Link::Typed(used)) => {
+                    let link = link.iter();
+                    let link = link.map(|(name, ty)| (Arc::clone(name), ty.substitute(used)));
+                    Link::Typed(link.collect())
+                }
             };
-            (parent.record.is_generic() && !is_equal).then_some(parent)
-        })
-    })
+            let Some(known) = &uses[parent] else {
+                uses[parent] = Some(found);
+                continue;
+            };
+            let is_equal = match (known, &found) {
+                (Link::Raw, Link::Raw) => Some(true),
+                (Link::Typed(known), Link::Typed(found)) => {
+                    all_equal(known, found, |(_, a), (_, b)| a.equals(b))
+                }
+                _ => Some(false),
+            };
+            if supertype.record.is_generic() && is_equal == Some(false) {
+                return Some(supertype);
+            }
+        }
+    }
+    None
 }
 
 /// For each direct supertype of the class at the start of `types`, without `Object`, whether
@@ -238,137 +386,6 @@ impl Supertype {
         }
         found
     }
-
-    /// The type of a method parameter or type argument in this class, after the type
-    /// arguments of the class are put in place of its type parameters. The result is
-    /// `None` for a type parameter of an enclosing class. The type parameters `hiding` of
-    /// a method hide those of the class, and the result for them is the erasure of the
-    /// bound.
-    pub(crate) fn substitute(&self, ty: &TypeUse, hiding: &[TypeParameter]) -> Option<KnownType> {
-        // The members of a raw type have erased types (JLS 25 §4.8).
-        let arguments = if self.is_raw {
-            &[]
-        } else {
-            ty.arguments.as_slice()
-        };
-        let declared = || (ty.erased.clone(), arguments.to_vec());
-        let Some((mut variable, dims)) = ty.variable.as_ref().map(|(name, dims)| (name, dims))
-        else {
-            return Some(declared());
-        };
-        let mut bounds = 0;
-        while let Some(parameter) = hiding.iter().find(|it| it.name == *variable) {
-            let Some(bound) = &parameter.bound else {
-                return Some(declared());
-            };
-            // Only a malformed signature has a cycle of bounds.
-            if bounds == hiding.len() {
-                return None;
-            }
-            bounds += 1;
-            variable = bound;
-        }
-        if let Some((_, argument)) = self.arguments.iter().find(|(name, _)| name == variable) {
-            let (erased, mut arguments) = argument.clone()?;
-            let dims = erased.dims.checked_add(*dims)?;
-            if bounds != 0 {
-                arguments.clear();
-            }
-            return Some((ErasedType { dims, ..erased }, arguments));
-        }
-        self.is_raw.then(declared)
-    }
-}
-
-/// A method and the position of the type that declares it.
-#[derive(Clone, Copy)]
-pub(crate) struct Member<'t> {
-    pub(crate) owner: usize,
-    /// The position among the methods of that type.
-    pub(crate) position: usize,
-    pub(crate) method: &'t MethodRecord,
-}
-
-/// The methods named `name` of the class whose supertypes are `types`, without those
-/// that another one overrides or hides (JLS 25 §8.4.8), and without static methods of
-/// superinterfaces. A method is kept if it is not certain that another one replaces it.
-pub(crate) fn methods<'t>(types: &'t [Supertype], name: &str) -> Vec<Member<'t>> {
-    let mut members: Vec<Member<'t>> = Vec::new();
-    for (owner, ty) in types.iter().enumerate() {
-        let methods = ty.record.methods.iter().enumerate();
-        for (position, method) in methods.filter(|(_, it)| it.name == name) {
-            let is_inherited = owner == 0 || !ty.record.is_interface() || {
-                method.flags & (ACC_STATIC | ACC_PRIVATE) == 0
-            };
-            if is_inherited {
-                members.push(Member {
-                    owner,
-                    position,
-                    method,
-                });
-            }
-        }
-    }
-    // The methods of one class do not override each other.
-    if members.iter().any(|it| it.owner != members[0].owner) {
-        let parameters: Vec<Option<Vec<KnownType>>> = members
-            .iter()
-            .map(|it| {
-                let signature = &it.method.signature;
-                let parameters = signature.parameters.iter();
-                let hiding = &signature.type_parameters;
-                parameters
-                    .map(|ty| types[it.owner].substitute(ty, hiding))
-                    .collect()
-            })
-            .collect();
-        // Whether the signature of `other` is certainly a subsignature of that of the
-        // member at `position` (JLS 25 §8.4.2).
-        let is_subsignature = |other: usize, position: usize| {
-            let signature = &members[other].method.signature;
-            let is_generic = !signature.type_parameters.is_empty()
-                || signature.parameters.iter().any(|it| it.mentions_variable);
-            if is_generic {
-                return false;
-            }
-            let (Some(others), Some(own)) = (&parameters[other], &parameters[position]) else {
-                return false;
-            };
-            let declared = |it: usize| {
-                let parameters = members[it].method.signature.parameters.iter();
-                parameters.map(|ty| &ty.erased)
-            };
-            let is_erased = || others.iter().all(|(_, arguments)| arguments.is_empty());
-            others.iter().map(|it| &it.0).eq(own.iter().map(|it| &it.0))
-                // With equal descriptors too, both name the same method in a class file.
-                && (others == own || is_erased() || declared(other).eq(declared(position)))
-        };
-        let without = |candidates: &[usize], replaces: Replaces| -> Vec<usize> {
-            let is_replaced = |position: usize| {
-                candidates.iter().any(|&other| {
-                    members[other].owner != members[position].owner
-                        && is_subsignature(other, position)
-                        && replaces(types, &members[other], &members[position])
-                })
-            };
-            let candidates = candidates.iter().copied();
-            candidates.filter(|&it| !is_replaced(it)).collect()
-        };
-        // An overridden method is not inherited, so it implements nothing.
-        let all: Vec<_> = (0..members.len()).collect();
-        let kept = without(&without(&all, overrides), implements);
-        return kept.into_iter().map(|it| members[it]).collect();
-    }
-    members
-}
-
-/// Whether the first member takes the place of the second, which has the same parameters.
-type Replaces = fn(&[Supertype], &Member<'_>, &Member<'_>) -> bool;
-
-/// Whether `other` overrides or hides `member` in a subtype of its class.
-fn overrides(types: &[Supertype], other: &Member<'_>, member: &Member<'_>) -> bool {
-    is_supertype(types, member.owner, other.owner)
-        && is_overridable(types, member.owner, member.method.flags, other.owner)
 }
 
 /// Whether a method in the class at `subclass` can override or hide one with `flags` of
@@ -381,17 +398,6 @@ pub(crate) fn is_overridable(
 ) -> bool {
     let is_same_package = || types[owner].record.package() == types[subclass].record.package();
     flags & ACC_PRIVATE == 0 && (flags & (ACC_PUBLIC | ACC_PROTECTED) != 0 || is_same_package())
-}
-
-/// Whether `other` is an inherited method of a class that implements the interface method
-/// `member`.
-fn implements(types: &[Supertype], other: &Member<'_>, member: &Member<'_>) -> bool {
-    let class = &types[other.owner].record;
-    let flags = other.method.flags;
-    types[member.owner].record.is_interface()
-        && !class.is_interface()
-        && flags & (ACC_ABSTRACT | ACC_PRIVATE) == 0
-        && is_inherited(types, other.owner, flags)
 }
 
 /// Whether the class at the start of `types` has a member with `flags` that the class at

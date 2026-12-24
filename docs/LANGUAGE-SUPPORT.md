@@ -112,7 +112,7 @@ final class Savings extends Account {
 - `super(...)` selects a constructor of the superclass with the overload rules of methods. A constructor without a call of `super` or `this`, and the implicit constructor, select the constructor for a call without arguments, which can have variable arity.
 - An inherited constant field is a constant expression as `K` or `C.K`. `super.K` is none, but its value replaces the field (§13.1, §15.29).
 - An inherited member is named in the class file with the class that the source uses to select it (§13.1), except for the methods that `Object` declares.
-- A method that overrides one with another erased parameter or result type gets a bridge method. A `public` class also gets one for each `public` instance method that it inherits from a superclass that is not `public`, unless the method is `final` or `abstract`, so that reflection can call it. A superclass from a class file that lacks such a bridge, because it was compiled against another version of its supertypes, returns `NJS1001`.
+- A method that overrides one with another erased parameter or result type gets a bridge method. A `public` class also gets one for each `public` instance method that it inherits from a superclass that is not `public`, unless the method is `final` or `abstract`, so that reflection can call it. If a superclass from a class file lacks such a bridge, because it was compiled against another version of its supertypes, the class returns `NJS1001`, unless it gets a bridge itself that leads to the right method.
 
 ## Interfaces
 
@@ -154,7 +154,7 @@ class Stars implements CharSequence, Runnable {
 - `I.super.m(...)` calls the `default` method that `I` declares or inherits, where `I` is a direct superinterface of the class or interface that contains the code (§15.12). It returns `NJS0001` if another direct supertype is a subtype of `I` or overrides the method, if the method is `abstract`, which includes the methods of `Object`, and in a static context or in the arguments of `this(...)` or `super(...)`. No variable hides the name before `.super`. In an interface, `super` without a name returns `NJS0001`. A `static` method after `I.super` returns `NJS1001`. For `C.super` with the name of a class, see [Inner Classes](#inner-classes).
 - The initializer of a field that is no constant runs when a program first reads such a field of the interface that declares it, or calls one of its `static` methods. Creating an instance of a class initializes an interface only if it has a method with a body that is not `static` (§12.4.1; see [Known Issues](KNOWN-ISSUES.md) for `private` ones).
 - A class gets a bridge method for each interface method that its own or inherited method implements with another erased parameter or result type, and an interface for each one that a method declared in it overrides so. An interface of the class path with a `default` method that lacks such a bridge returns `NJS1001`.
-- The JVM also finds superclass methods that the class does not inherit, and would run the wrong method or fail. A call, an inherited `default` method, or a bridge for which that is the case returns `NJS1001`; see [Known `javac` Bugs](JAVAC-BUGS.md).
+- The JVM also finds superclass methods that the class does not inherit, and bridge methods of class files that were compiled against another version of their supertypes. It would run the wrong method or fail. A call through a class or interface of the source or the class path, a class that inherits such a method, or a bridge for which that is the case returns `NJS1001`; see [Known `javac` Bugs](JAVAC-BUGS.md). A call is checked for the class or interface through which it is made, not for the class of the object; see [Known Issues](KNOWN-ISSUES.md).
 
 ## Member Classes
 
@@ -349,9 +349,10 @@ The class path is a list of directories and JAR files, in which the class `p.C` 
 These valid programs return `NJS1001`:
 
 - a call for which an accessible candidate has type parameters, or a parameter type with a type variable or a type argument other than `?`; a member whose result or field type mentions a type variable;
-- a call for which a class file has a method with type parameters or type variables of which it is not certain that another one overrides it, also through a raw supertype;
+- a call or an override of `m`, or a class that inherits it, where class files leave open which methods named `m` a class inherits, for example because a `Signature` omits parameters or the class file of an enclosing class is missing (see [Known Issues](KNOWN-ISSUES.md));
 - preview classes and members, a library member class whose binary name a source class has, such as `A$S`, and a class file with the binary name of a source member or local class. A class file whose supertype has the binary name of a local or anonymous source class, or of one inside it, is an error of the class path;
-- `extends` and `implements` with a type that has type parameters or with a sealed one that permits the class, and a method that may override or implement one with type parameters or with type variables whose arguments are not known, or whose result type is a subclass of a parameterized one;
+- `extends` and `implements` with a type that has type parameters or with a sealed one that permits the class;
+- a method that overrides one whose result is a type parameter of the overridden method, unless its own result is the erasure of that; and a method whose result type is a subclass of the parameterized result type of the method that it overrides;
 - outside an [assignment or argument](#boxing-and-unboxing), `?:` over two types of which neither converts to the other and that share an interface that their common superclass does not implement; `==` and `!=` if one type converts to the other and the wider one has type parameters, as with two values of `Class`; and `switch` over a library type other than `Byte`, `Short`, `Character`, and `Integer`.
 
 ## Arrays

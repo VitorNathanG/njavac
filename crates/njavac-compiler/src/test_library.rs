@@ -38,7 +38,23 @@ struct Member {
     signature: Option<String>,
     constant: Option<Value>,
     exceptions: Vec<String>,
+    code: Option<Code>,
     preview: bool,
+}
+
+/// The code of a method that calls another one.
+#[derive(Clone, Debug)]
+pub(crate) struct Code {
+    /// The instructions before the call.
+    pub(crate) loads: Vec<u8>,
+    /// That of the call.
+    pub(crate) opcode: u8,
+    /// Whether the constant names a method of an interface.
+    pub(crate) is_of_interface: bool,
+    /// The class, name, and descriptor of the called method.
+    pub(crate) target: [String; 3],
+    /// The instructions after the call.
+    pub(crate) end: Vec<u8>,
 }
 
 /// The declarations of a class file. Methods that describe a member change the one
@@ -118,6 +134,7 @@ impl ClassSpec {
             signature: None,
             constant: None,
             exceptions: Vec::new(),
+            code: None,
             preview: false,
         }
     }
@@ -131,6 +148,35 @@ impl ClassSpec {
     pub(crate) fn method(mut self, flags: u16, name: &str, descriptor: &str) -> Self {
         self.methods.push(Self::member(flags, name, descriptor));
         self.last_is_field = Some(false);
+        self
+    }
+
+    /// Let the method, whose parameters have class types, cast them and call the one with
+    /// its name and `descriptor` on `this`.
+    pub(crate) fn passes_on(mut self, descriptor: &str) -> Self {
+        let class = self.name.clone();
+        let is_of_interface = self.flags & INTERFACE != 0;
+        let method = self.last().expect("a method was added");
+        let (parameters, result) = method.descriptor.split_once(')').unwrap();
+        let mut loads = vec![0x2a];
+        for (_, load) in parameters.matches(';').zip(0x2b..=0x2d) {
+            loads.extend([load, 0xc0, 0, 1]);
+        }
+        // The call through an interface ends with the number of arguments and a zero.
+        let arguments = u8::try_from(loads.len().div_ceil(4)).unwrap();
+        let mut end = if is_of_interface {
+            vec![arguments, 0]
+        } else {
+            Vec::new()
+        };
+        end.push(if result == "V" { 0xb1 } else { 0xb0 });
+        method.code = Some(Code {
+            loads,
+            opcode: if is_of_interface { 0xb9 } else { 0xb6 },
+            is_of_interface,
+            target: [class, method.name.clone(), descriptor.to_owned()],
+            end,
+        });
         self
     }
 
@@ -169,6 +215,11 @@ impl ClassSpec {
         self
     }
 
+    pub(crate) fn code(mut self, code: Code) -> Self {
+        self.last().expect("a method was added").code = Some(code);
+        self
+    }
+
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut pool = Pool::default();
         let mut body = Vec::new();
@@ -188,6 +239,9 @@ impl ClassSpec {
                 push(&mut body, pool.text(&member.name));
                 push(&mut body, pool.text(&member.descriptor));
                 let mut attributes = pool.common(member.signature.as_deref(), member.preview, 0);
+                if let Some(code) = &member.code {
+                    attributes.push(("Code", pool.code(code)));
+                }
                 if has_mark {
                     attributes.push(("Synthetic", Vec::new()));
                 }
@@ -342,6 +396,22 @@ impl Pool {
                 self.tagged(8, &text.to_be_bytes())
             }
         }
+    }
+
+    fn code(&mut self, code: &Code) -> Vec<u8> {
+        let [class, name, descriptor] = &code.target;
+        let (name, descriptor) = (self.text(name), self.text(descriptor));
+        let (class, member) = (self.class(class), self.pair(12, name, descriptor));
+        let method = self.pair(if code.is_of_interface { 11 } else { 10 }, class, member);
+        let [high, low] = method.to_be_bytes();
+        let instructions = [&code.loads[..], &[code.opcode, high, low], &code.end].concat();
+        let length = u32::try_from(instructions.len()).unwrap().to_be_bytes();
+        // The sizes before the instructions, and the handlers and attributes after them.
+        [&[0, 9, 0, 9], &length[..], &instructions, &[0; 4]].concat()
+    }
+
+    fn pair(&mut self, tag: u8, first: u16, second: u16) -> u16 {
+        self.tagged(tag, &[first.to_be_bytes(), second.to_be_bytes()].concat())
     }
 
     /// The attributes that every declaration can have. One that readers do not know

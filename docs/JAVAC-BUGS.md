@@ -2085,7 +2085,7 @@ public class X extends q.B implements I {
 }
 ```
 
-- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`. `X` gets a bridge method `Object m()` that calls `B.m`, and the bridge overrides `A.m` in the JVM, so `java -Xverify:all p.X` prints `B`. The same happens to an overload if `X` extends a class of another package that extends `p.Y`: `p.Z` declares `int compareTo(Object)`, its subclass `p.Y` declares `public int compareTo(Delayed)`, and `X` implements `java.util.concurrent.Delayed`. A call of `Z.compareTo` with a `String` then throws `java.lang.ClassCastException`, although JLS 25 §8.4.8.3 forbids `X`.
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`. `X` gets a bridge method `Object m()` that calls `B.m`, and the bridge overrides `A.m` in the JVM, so `java -Xverify:all p.X` prints `B`. The same happens to an overload if `X` extends a class of another package that extends `p.Y`: `p.Z` declares `int compareTo(Object)`, its subclass `p.Y` declares `public int compareTo(Delayed)`, and `X` implements `java.util.concurrent.Delayed`. A call of `Z.compareTo` with a `String` then throws `java.lang.ClassCastException`, although JLS 25 §8.4.8.3 forbids `X`. No interface is needed if `q.B` is a `protected static` member class with a `public void m()`, `A.m` has the same descriptor, and `X` is a `public` member class of a class in `p` that extends the class around `q.B`: `X` gets a bridge that makes `B.m` accessible, and the program runs `B.m`.
 - Required `njavac` behavior: print `A`, or refuse `X`; refuse the class with the overload.
 - Current `njavac` status: returns `NJS1001` for `X`, verified by compiler tests.
 
@@ -2258,6 +2258,127 @@ class StaticSuper implements Helper {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `1`.
 - Required `njavac` behavior: accept the call, or refuse it as unsupported.
+- Current `njavac` status: returns `NJS1001`, verified by compiler tests.
+
+#### Call Selects a `default` Method That a Subinterface Overrides (JLS 25 §8.4.8, §15.12.2.1)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: `Middle` inherits `Fixed.m`, which overrides the first method of `Base` from `Middle` (JLS 25 §8.4.8.1). So `Below` does not inherit that method from `Base`, although it names the interface again (§8.4.8). `Fixed.m` has no variable arity, and only the second method of `Base` can take two arguments.
+- Minimal reproducer (`ReplacedDefaultMethod.java`):
+
+```java
+public class ReplacedDefaultMethod {
+    interface Base {
+        default String m(String... texts) { return "Base"; }
+        default String m(Object... objects) { return "Object"; }
+    }
+    interface Fixed extends Base {
+        default String m(String[] texts) { return "Fixed"; }
+    }
+    static class Middle implements Fixed {}
+    static class Below extends Middle implements Base {}
+    public static void main(String[] args) {
+        System.out.println(new Below().m("x", "y"));
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0` and selects the first method of `Base`, so the program prints `Fixed`. It also selects such a method if the superclass is raw and has replaced the method with its type arguments. The same happens if a type of the class path between the class of the call and `Base` was compiled before the `default` method was added, and has a method with this signature that is `private`, `static` in an interface, or has package access. With package access, the call can end with `IllegalAccessError`.
+- Required `njavac` behavior: select the second method of `Base`, so that the program prints `Object`.
+- Current `njavac` status: implemented (`corpus/divergences/ReplacedDefaultMethod.java`).
+
+#### Class Refused Although Its Superclass Implements an Abstract Package-Access Method (JLS 25 §8.1.1.1, §8.4.8.1)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: in `B`, both methods of `A` have the signature `m(String)`. `B` has only the concrete one (JLS 25 §8.4.8), which overrides the `abstract` one from `B` (§8.4.8.1). So `C` does not have to be `abstract` (§8.1.1.1).
+- Minimal reproducer (`p/A.java`, `p/B.java`, and `q/C.java`):
+
+```java
+package p;
+public abstract class A<T> {
+    abstract String m(T t);
+    public String m(String s) { return "String"; }
+}
+```
+
+```java
+package p;
+public abstract class B extends A<String> {}
+```
+
+```java
+package q;
+public class C extends p.B {}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `1` with `C is not abstract and does not override abstract method m(String) in A`.
+- Required `njavac` behavior: accept `C`.
+- Current `njavac` status: accepts `C` below class files of `A` and `B`, verified by compiler tests.
+
+#### `super.m()` Runs a Method That the Superclass Does Not Inherit (JLS 25 §8.2, §15.12.2)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: `q.B` does not inherit `A.m`, which has package access in another package (JLS 25 §8.2), but it inherits `I.m`. So `super.m()` in a subclass selects `I.m` (§15.12.2).
+- Minimal reproducer (`p/A.java`, `q/B.java`, and `p/C.java`):
+
+```java
+package p;
+public class A { String m() { return "A"; } }
+```
+
+```java
+package q;
+interface I { default String m() { return "I"; } }
+public abstract class B extends p.A implements I {}
+```
+
+```java
+package p;
+public class C extends q.B {
+    public String m() { return "C"; }
+    String f() { return super.m(); }
+    public static void main(String[] args) { System.out.println(new C().f()); }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and the program prints `A`.
+- Required `njavac` behavior: run `I.m`, or refuse the call.
+- Current `njavac` status: returns `NJS1001`, verified by compiler tests.
+
+#### Call in a Nested Class Fails for an Interface Method Beside a `protected` One (JLS 25 §15.12.4.3)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: `X` inherits `m()` from `p.A` and from `I`. The body of `In` can access both, because it is inside a subclass of `p.A` (JLS 25 §6.6.2), so the call is valid and runs the method of `Y`.
+- Minimal reproducer (`p/A.java`, `q/I.java`, `q/X.java`, and `q/Y.java`):
+
+```java
+package p;
+public abstract class A { protected abstract void m(); }
+```
+
+```java
+package q;
+public interface I { void m(); }
+```
+
+```java
+package q;
+public abstract class X extends p.A implements I {
+    class In { void f() { m(); } }
+    void g() { new In().f(); }
+}
+```
+
+```java
+package q;
+public class Y extends X {
+    public void m() { System.out.println("Y"); }
+    public static void main(String[] args) { new Y().g(); }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0` and writes no accessor. The JVM finds the method of `p.A`, which `In` cannot access itself, so the program ends with `IllegalAccessError`.
+- Required `njavac` behavior: print `Y`, or refuse the call.
 - Current `njavac` status: returns `NJS1001`, verified by compiler tests.
 
 #### Explicit `static` Modifier Accepted on Local Types When Preceded by Another Modifier or Annotation (JLS 25 §14.3)

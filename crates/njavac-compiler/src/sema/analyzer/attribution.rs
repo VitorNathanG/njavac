@@ -7,9 +7,9 @@ use std::fmt;
 
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::{
-    ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, ClassFileRecord, JAVA_LANG_CLASS,
-    JAVA_LANG_OBJECT, JAVA_LANG_THROWABLE, LibraryError, Member, MethodRecord, Origin, Selection,
-    Supertype, is_inherited, is_supertype,
+    ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, Access, ClassFileRecord, JAVA_LANG_CLASS,
+    JAVA_LANG_OBJECT, JAVA_LANG_THROWABLE, JvmMethod, LibraryError, Member, MethodRecord,
+    NamedMethods, Origin, Selection, Supertype, is_inherited, is_supertype,
 };
 use crate::span::Span;
 
@@ -18,12 +18,11 @@ use super::super::constants::{
     BooleanFlow, CompileConstant, ConcatFact, ConstantFact, PrimitiveConstant, eval_boolean_flow,
     eval_constant,
 };
-use super::super::inheritance::is_overridden_beside;
 use super::super::library_member::{
     erased_parameters, is_abstract, is_permitted, is_signature_polymorphic, parameter_types,
     result_type,
 };
-use super::super::member::{Denied, Found, FoundMethod};
+use super::super::member::{Denied, Found, FoundMethod, undecided_methods};
 use super::super::overriding::invocation;
 use super::super::subtyping::{
     Support, conditional_reference_type, is_castable, is_interface, is_loosely_applicable,
@@ -383,11 +382,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if chosen.method.is_private() {
             return Ok(());
         }
-        let descriptor = match &chosen.method {
-            MethodCandidate::Declared { header, .. } => &header.descriptor,
-            MethodCandidate::Library { method, .. } => &method.descriptor,
+        let Some(descriptor) = chosen.method.descriptor() else {
             // An interface has the public methods of `Object` as abstract ones (§9.2).
-            MethodCandidate::Inherited(_) => return Err(abstract_super_call(callee).into()),
+            return Err(abstract_super_call(callee).into());
         };
         let classes = self.class.classes;
         let types = classes.supertypes(ClassType::Source(self.class.this_class()))?;
@@ -397,9 +394,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let mut methods = ty.record.methods.iter().enumerate();
             let (position, method) = methods.find(|(_, it)| {
                 it.name == name.text
-                    && it.descriptor == *descriptor
-                    && it.flags & (ACC_STATIC | ACC_PRIVATE) == 0
-                    && (owner == position || is_supertype(types, owner, position))
+                    && it.descriptor == descriptor
+                    && self.is_method(&chosen.method, &ty.record, it)
             })?;
             Some(Member {
                 owner,
@@ -408,9 +404,16 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             })
         });
         let member = member.expect("the interface has the chosen method");
-        if is_overridden_beside(types, position, &member) {
-            let message = format!("another direct supertype overrides {callee}");
-            return Err(Diagnostic::semantic(name.span, message).into());
+        let named = NamedMethods::new(types, &name.text);
+        for &direct in types[0].parents.iter().filter(|it| **it != position) {
+            match named.is_replaced_in(direct, &member) {
+                Some(false) => {}
+                Some(true) => {
+                    let message = format!("another direct supertype overrides {callee}");
+                    return Err(Diagnostic::semantic(name.span, message).into());
+                }
+                None => return Err(undecided_methods(&name.text, name.span)),
+            }
         }
         Ok(())
     }
@@ -1541,6 +1544,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             .class
             .all
             .find_methods(class, &name.text, Some(argument_count), access)?;
+        if found.is_undecided {
+            return Err(undecided_methods(&name.text, name.span));
+        }
         let mut candidates = Candidates {
             usable: self.candidates_of(class, found.usable)?,
             denied: found.denied,
@@ -1615,7 +1621,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
         let access = self.scope.access;
         let found = self.class.all.find_methods(class, name, None, access)?;
-        Ok(!found.usable.is_empty())
+        Ok(found.is_undecided || !found.usable.is_empty())
     }
 
     /// The imported static methods that a call of `name` with `argument_count` arguments
@@ -1676,6 +1682,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let access = Access::outside(self.scope.unit.package());
         let all = self.class.all;
         let found = all.find_methods(owner, &name.text, None, access)?;
+        if found.is_undecided {
+            return Err(undecided_methods(&name.text, name.span));
+        }
         let mut methods = found.usable;
         methods.retain(|method| method.is_static());
         Ok(methods)
@@ -1922,65 +1931,158 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         })
     }
 
-    /// Check that the JVM finds the instance method that a call through `class` selects. It
-    /// searches the superclasses before the interfaces, also for methods that the class does
-    /// not inherit or the code cannot use (JVMS 25 §5.4.3.3).
+    /// Whether `candidate` is the method `found` of `record`, which has its name and descriptor.
+    fn is_method(
+        &self,
+        candidate: &MethodCandidate<'_>,
+        record: &ClassFileRecord,
+        found: &MethodRecord,
+    ) -> bool {
+        match candidate {
+            MethodCandidate::Library { method, .. } => std::ptr::eq(*method, found),
+            MethodCandidate::Declared { header, .. } => {
+                let class = self.class.all.source_class(record);
+                let headers = class.map(|it| &self.class.all.of(it).method_headers);
+                let mut headers = headers.into_iter().flatten();
+                headers.any(|it| std::ptr::eq(it, *header))
+            }
+            MethodCandidate::Inherited(_) => false,
+        }
+    }
+
+    /// Check that the JVM runs the method that the call selects. In class files that were
+    /// compiled against other versions of each other, it can find another one with the
+    /// descriptor, also one that the class does not inherit or the code cannot use.
+    /// Outside `resolve_method_call`, whose stack frame repeats for nested calls.
     #[inline(never)]
     fn check_resolution(
         &self,
         qualifier: MethodQualifier,
-        class: ClassType,
         name: &Name,
-        descriptor: &str,
+        chosen: &Chosen<'_>,
     ) -> SemaResult<()> {
         let classes = self.class.classes;
+        let Some(descriptor) = chosen.method.descriptor() else {
+            return Ok(());
+        };
+        let class = chosen.method.owner();
         if let ClassType::Source(id) = class
             && !classes.has_supertypes(id)
         {
             return Ok(());
         }
-        let is_checked = classes
-            .record(class)?
-            .is_some_and(|it| it.origin != Origin::Jdk && !it.is_interface());
-        if !is_checked {
+        // The classes of the JDK are of one version.
+        let Some(record) = classes.record(class)?.filter(|it| it.origin != Origin::Jdk) else {
             return Ok(());
-        }
-        let types = classes.supertypes(class)?;
-        if !types.iter().any(|it| it.record.is_interface()) {
-            return Ok(());
-        }
-        let access = self.method_access(qualifier)?;
-        let is_named = |it: &&MethodRecord| it.name == name.text;
-        let mut superclasses = types.iter().enumerate();
-        let found = superclasses.find_map(|(owner, ty)| {
-            let record = &ty.record;
-            if record.is_interface() {
-                return None;
-            }
-            let is_usable = |it: &MethodRecord| {
-                is_inherited(types, owner, it.flags) && access.permits(record, it.flags)
-            };
-            let methods = record.methods.iter().chain(&record.bridges);
-            let mut methods = methods.filter(is_named);
-            let method = methods.find(|it| it.descriptor == descriptor);
-            method.map(is_usable)
-        });
-        let is_usable = match found {
-            Some(is_usable) => is_usable,
-            None => {
-                let object = classes.library().library().require(JAVA_LANG_OBJECT)?;
-                let mut methods = object.methods.iter().filter(is_named);
-                !methods.any(|it| it.descriptor == descriptor && it.flags & ACC_PRIVATE != 0)
-            }
         };
-        if is_usable {
+        let types = classes.supertypes(class)?;
+        let is_interface = |owner: usize| types[owner].record.is_interface();
+        let is_chosen =
+            |it: JvmMethod<'_>| self.is_method(&chosen.method, &types[it.owner].record, it.method);
+        let found = JvmMethod::find(types, &name.text, descriptor);
+        let is_usable = if record.is_interface() {
+            true
+        } else if let Some(it) = found.filter(|it| !is_interface(it.owner)) {
+            let (class, flags) = (&types[it.owner].record, it.method.flags);
+            // An accessor is chosen for the selected method, so the code calls another one itself.
+            let access = self.method_access(qualifier)?;
+            let innermost = access.bodies.len().checked_sub(1);
+            let access = innermost.map_or(access, |it| access.of_body(it));
+            is_chosen(it) || is_inherited(types, it.owner, flags) && access.permits(class, flags)
+        } else {
+            // A method of `Object` comes before those of interfaces.
+            let object = classes.library().library().require(JAVA_LANG_OBJECT)?;
+            !object.methods.iter().any(|it| {
+                let is_public = it.flags & ACC_PUBLIC != 0;
+                !is_public && it.name == name.text && it.descriptor == descriptor
+            })
+        };
+        let is_abstract = chosen.method.is_abstract();
+        // The class can have several methods with one signature, of which the call selects one
+        // (JLS 25 §15.12.2.5).
+        let is_alternative = |it: JvmMethod<'_>| {
+            let mut others = chosen.others.iter();
+            others.any(|other| self.is_method(other, &types[it.owner].record, it.method))
+        };
+        let runs_chosen = |it: JvmMethod<'_>| {
+            is_chosen(it)
+                || it.method.flags & (ACC_PRIVATE | ACC_STATIC) == 0
+                    && (is_abstract && it.method.is_abstract() || is_alternative(it))
+        };
+        let is_same = is_usable
+            && match found {
+                _ if chosen.method.is_static() => found.is_some_and(is_chosen),
+                None => is_abstract,
+                // A bridge can pass the call on.
+                Some(it) => {
+                    let path = it.path(types);
+                    path.take_while(|it| it.method.descriptor == descriptor)
+                        .any(runs_chosen)
+                }
+            };
+        // A call through `super` does not run the method that the object has.
+        let is_through_super = matches!(
+            qualifier,
+            MethodQualifier::Super
+                | MethodQualifier::EnclosingSuper(_)
+                | MethodQualifier::SuperOf(_)
+        );
+        if is_same
+            || is_usable
+                && !is_through_super
+                && self.is_implemented_with(chosen, types, name, found)?
+        {
             return Ok(());
         }
-        let message = format!(
-            "a call of method `{}` of an interface beside one of a superclass that is not inherited or accessible is unsupported",
-            name.text
-        );
+        let is_of_interface = types.iter().any(|ty| {
+            let mut methods = ty.record.methods.iter();
+            ty.record.is_interface()
+                && methods.any(|it| {
+                    it.name == name.text
+                        && it.descriptor == descriptor
+                        && self.is_method(&chosen.method, &ty.record, it)
+                })
+        });
+        let message = if !is_usable && is_of_interface {
+            format!(
+                "a call of method `{}` of an interface beside one of a superclass that is not inherited or accessible is unsupported",
+                name.text
+            )
+        } else {
+            format!(
+                "a call of method `{}` for which the JVM finds another method with its descriptor is unsupported",
+                name.text
+            )
+        };
         Err(Diagnostic::unsupported_semantic(name.span, message).into())
+    }
+
+    /// Whether `found` is an abstract method of the class with the signature of the selected
+    /// default method, although it does not accept the arguments. The method that an object has
+    /// for it overrides both.
+    fn is_implemented_with(
+        &self,
+        chosen: &Chosen<'_>,
+        types: &[Supertype],
+        name: &Name,
+        found: Option<JvmMethod<'_>>,
+    ) -> SemaResult<bool> {
+        let Some(found) = found.filter(|it| it.method.is_abstract()) else {
+            return Ok(false);
+        };
+        if chosen.method.is_static() {
+            return Ok(false);
+        }
+        let (class, access) = (chosen.method.owner(), self.scope.access);
+        let members = self
+            .class
+            .all
+            .find_methods(class, &name.text, None, access)?;
+        let members = self.candidates_of(class, members.usable)?;
+        Ok(members.iter().any(|it| {
+            it.params() == chosen.method.params()
+                && self.is_method(it, &types[found.owner].record, found.method)
+        }))
     }
 
     /// The call of a method and the type of its expression.
@@ -2124,18 +2226,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             }
         };
         let classes = self.class.classes;
-        let descriptor = match &chosen.method {
-            MethodCandidate::Declared { header, .. } if !header.is_static => {
-                Some(&*header.descriptor)
-            }
-            MethodCandidate::Library { method, .. } if !method.is_static() => {
-                Some(&*method.descriptor)
-            }
-            _ => None,
-        };
-        if let Some(descriptor) = descriptor {
-            self.check_resolution(qualifier, class, name, descriptor)?;
-        }
+        self.check_resolution(qualifier, name, &chosen)?;
         self.check_exceptions(&chosen, callee)?;
         let is_polymorphic = chosen.method.is_signature_polymorphic(classes)?;
         let (invocation, arguments, result) = match chosen.method {
@@ -2897,6 +2988,15 @@ impl MethodCandidate<'_> {
                 *owner
             }
             MethodCandidate::Inherited(_) => ClassType::Object,
+        }
+    }
+
+    /// The descriptor of a method that a class other than `Object` declares.
+    fn descriptor(&self) -> Option<&str> {
+        match self {
+            MethodCandidate::Declared { header, .. } => Some(&header.descriptor),
+            MethodCandidate::Library { method, .. } => Some(&method.descriptor),
+            MethodCandidate::Inherited(_) => None,
         }
     }
 

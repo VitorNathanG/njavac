@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use super::JAVA_LANG_OBJECT;
 use super::class_file::MAX_NESTING;
+use super::generic::{GenericElement, GenericType, LevelArguments, TypeArgument};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Primitive {
@@ -36,48 +37,27 @@ pub(crate) struct ErasedType {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TypeUse {
     pub(crate) erased: ErasedType,
-    /// The type variable that is the element type, and the array dimensions on it.
-    pub(crate) variable: Option<(String, u8)>,
+    /// The type, if it mentions a type variable or has type arguments.
+    pub(crate) generic: Option<Box<GenericType>>,
     /// Whether the type mentions a type variable.
     pub(crate) mentions_variable: bool,
     /// Whether the type has a type argument other than `?`.
     pub(crate) has_type_argument: bool,
-    /// The type arguments of the element type, after those of the classes that enclose it.
-    pub(crate) arguments: Vec<TypeArgument>,
 }
 
-/// A type argument (JLS 25 §4.5.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum TypeArgument {
-    Exact(TypeUse),
-    /// `?`
-    Unbounded,
-    /// `? extends` with this bound.
-    Extends(TypeUse),
-    /// `? super` with this bound.
-    Super(TypeUse),
-}
-
-#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct TypeParameter {
-    pub(crate) name: String,
-    /// The type variable that is the bound, if it is one.
-    pub(crate) bound: Option<String>,
-}
-
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct SupertypeUse {
-    pub(crate) arguments: Vec<TypeUse>,
-    /// Whether a class that encloses the supertype has type arguments.
-    pub(crate) has_outer_arguments: bool,
+    pub(crate) name: Arc<str>,
+    /// The bounds. There is at least one, which is `Object` if none is declared.
+    pub(crate) bounds: Vec<GenericType>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ClassSignature {
-    /// The names of the type parameters.
-    pub(crate) parameters: Vec<String>,
-    /// The superclass and then each superinterface.
-    pub(crate) supertypes: Vec<SupertypeUse>,
+    pub(crate) parameters: Vec<TypeParameter>,
+    /// The type arguments of the superclass and then of each superinterface, for each class
+    /// that the type names with some.
+    pub(crate) supertypes: Vec<Vec<LevelArguments>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -86,24 +66,50 @@ pub(crate) struct MethodSignature {
     pub(crate) parameters: Vec<TypeUse>,
     /// `None` for `void`.
     pub(crate) result: Option<TypeUse>,
+    /// Whether the signature leaves out parameters of the descriptor, which `parameters` has.
+    pub(crate) omits_parameters: bool,
 }
 
 impl MethodSignature {
-    /// Whether the result is a type parameter of the method or an array of one.
-    pub(crate) fn has_own_result(&self) -> bool {
-        let variable = self.result.as_ref().and_then(|it| it.variable.as_ref());
-        variable.is_some_and(|(name, _)| self.type_parameters.iter().any(|it| it.name == *name))
+    /// Tell the type parameters of the method, which hide those of classes, from the others.
+    fn bind(&mut self) {
+        let parameters = self.type_parameters.iter();
+        let names: Vec<Arc<str>> = parameters.map(|it| it.name.clone()).collect();
+        if names.is_empty() {
+            return;
+        }
+        let bind = |ty: &mut GenericType| ty.bind(&names);
+        let parameters = self.type_parameters.iter_mut();
+        parameters.flat_map(|it| &mut it.bounds).for_each(bind);
+        let types = self.parameters.iter_mut().chain(&mut self.result);
+        types
+            .filter_map(|it| it.generic.as_deref_mut())
+            .for_each(bind);
+    }
+
+    /// Whether the types are those of the descriptor.
+    pub(crate) fn is_erased(&self) -> bool {
+        let mut types = self.parameters.iter().chain(&self.result);
+        self.type_parameters.is_empty()
+            && !self.omits_parameters
+            && types.all(|it| it.generic.is_none())
     }
 }
 
-impl TypeArgument {
-    /// The type that the argument names, or that is its bound.
-    fn named(&self) -> Option<&TypeUse> {
-        match self {
-            TypeArgument::Exact(ty) | TypeArgument::Extends(ty) | TypeArgument::Super(ty) => {
-                Some(ty)
-            }
-            TypeArgument::Unbounded => None,
+impl TypeUse {
+    pub(super) fn to_generic(&self) -> GenericType {
+        match &self.generic {
+            Some(generic) => (**generic).clone(),
+            None => GenericType::of_erased(&self.erased),
+        }
+    }
+}
+
+impl ErasedType {
+    pub(super) fn object() -> Self {
+        Self {
+            element: Element::Class(JAVA_LANG_OBJECT.into()),
+            dims: 0,
         }
     }
 }
@@ -188,19 +194,24 @@ impl<'a> Parser<'a> {
         }
         let mut ty = TypeUse {
             erased: ErasedType {
-                element: Element::Class(JAVA_LANG_OBJECT.into()),
                 dims,
+                ..ErasedType::object()
             },
-            variable: None,
+            generic: None,
             mentions_variable: false,
             has_type_argument: false,
-            arguments: Vec::new(),
         };
+        let mut element = None;
         if self.eat('L') {
-            let name = self.class(&mut ty, nesting)?;
-            ty.erased.element = Element::Class(name.into());
+            let name = self.name()?.to_owned();
+            let (name, levels) = self.levels(name, nesting, &mut ty)?;
+            ty.erased.element = Element::Class(Arc::clone(&name));
+            element = (!levels.is_empty()).then_some(GenericElement::Class {
+                name,
+                arguments: Some(levels),
+            });
         } else if self.is_signature() && self.eat('T') {
-            ty.variable = Some((self.name()?.to_owned(), dims));
+            element = Some(GenericElement::Named(self.name()?.into()));
             ty.mentions_variable = true;
             self.expect(';')?;
         } else {
@@ -218,21 +229,26 @@ impl<'a> Parser<'a> {
             self.text = &self.text[1..];
             ty.erased.element = Element::Primitive(primitive);
         }
+        ty.generic = element.map(|element| Box::new(GenericType { element, dims }));
         Ok(ty)
     }
 
-    /// The rest of a class type after its `L`. Returns the binary name.
-    fn class(&mut self, ty: &mut TypeUse, nesting: u32) -> Decoded<String> {
-        let mut name = self.name()?.to_owned();
+    /// The rest of a class type after the name of its first class. Returns the binary name and
+    /// the type arguments, and sets the marks of `ty`.
+    fn levels(
+        &mut self,
+        mut name: String,
+        nesting: u32,
+        ty: &mut TypeUse,
+    ) -> Decoded<(Arc<str>, Vec<LevelArguments>)> {
+        let mut levels = Vec::new();
         while self.is_signature() {
             if self.eat('<') {
-                self.arguments(nesting, |argument| {
-                    if let Some(named) = argument.named() {
-                        ty.has_type_argument = true;
-                        ty.mentions_variable |= named.mentions_variable;
-                    }
-                    ty.arguments.push(argument);
-                })?;
+                let arguments = self.arguments(nesting, ty)?;
+                levels.push(LevelArguments {
+                    name_length: name.len(),
+                    arguments,
+                });
             }
             if !self.eat('.') {
                 break;
@@ -241,17 +257,18 @@ impl<'a> Parser<'a> {
             name.push_str(self.name()?);
         }
         self.expect(';')?;
-        Ok(name)
+        Ok((name.into(), levels))
     }
 
-    /// Type arguments after their `<`.
-    fn arguments(&mut self, nesting: u32, mut visit: impl FnMut(TypeArgument)) -> Decoded<()> {
+    /// Type arguments after their `<`. Sets the marks of `ty`, which has them.
+    fn arguments(&mut self, nesting: u32, ty: &mut TypeUse) -> Decoded<Vec<TypeArgument>> {
+        let mut arguments = Vec::new();
         loop {
             if self.eat('*') {
-                visit(TypeArgument::Unbounded);
+                arguments.push(TypeArgument::Unbounded);
             } else {
                 let kind = if self.eat('+') {
-                    TypeArgument::Extends
+                    TypeArgument::extending
                 } else if self.eat('-') {
                     TypeArgument::Super
                 } else {
@@ -263,10 +280,12 @@ impl<'a> Parser<'a> {
                 {
                     return malformed();
                 }
-                visit(kind(argument));
+                ty.has_type_argument = true;
+                ty.mentions_variable |= argument.mentions_variable;
+                arguments.push(kind(argument.to_generic()));
             }
             if self.eat('>') {
-                return Ok(());
+                return Ok(arguments);
             }
         }
     }
@@ -278,23 +297,23 @@ impl<'a> Parser<'a> {
             return Ok(parameters);
         }
         loop {
-            let name = self.name()?.to_owned();
+            let name = self.name()?.into();
             self.expect(':')?;
-            // An empty class bound is followed by the interface bounds, if any. The first
-            // bound gives the erasure (JLS 25 §4.6).
-            let mut first = None;
+            // An empty class bound is followed by the interface bounds, if any.
+            let mut bounds = Vec::new();
             if self.text.starts_with(['L', 'T']) {
-                first = Some(self.ty(0)?);
+                bounds.push(self.ty(0)?.to_generic());
             }
             while self.eat(':') {
                 if !self.text.starts_with(['L', 'T']) {
                     return malformed();
                 }
-                let bound = self.ty(0)?;
-                first.get_or_insert(bound);
+                bounds.push(self.ty(0)?.to_generic());
             }
-            let bound = first.and_then(|it| it.variable).map(|(name, _)| name);
-            parameters.push(TypeParameter { name, bound });
+            if bounds.is_empty() {
+                bounds.push(GenericType::of_erased(&ErasedType::object()));
+            }
+            parameters.push(TypeParameter { name, bounds });
             if self.eat('>') {
                 return Ok(parameters);
             }
@@ -308,35 +327,18 @@ pub(super) fn parse_class(signature: &str) -> Decoded<ClassSignature> {
         form: Form::Signature,
     };
     let parameters = parser.type_parameters()?;
-    let parameters = parameters.into_iter().map(|it| it.name).collect();
     let mut supertypes = Vec::new();
     loop {
         parser.expect('L')?;
-        parser.name()?;
-        let mut supertype = SupertypeUse::default();
-        loop {
-            // The arguments of a member class follow those of its outer class.
-            if parser.eat('<') {
-                let mut wildcard = false;
-                parser.arguments(0, |argument| match argument {
-                    TypeArgument::Exact(ty)
-                    | TypeArgument::Extends(ty)
-                    | TypeArgument::Super(ty) => supertype.arguments.push(ty),
-                    TypeArgument::Unbounded => wildcard = true,
-                })?;
-                if wildcard {
-                    return malformed();
-                }
-            }
-            if !parser.eat('.') {
-                break;
-            }
-            supertype.has_outer_arguments |= !supertype.arguments.is_empty();
-            supertype.arguments.clear();
-            parser.name()?;
-        }
-        parser.expect(';')?;
-        supertypes.push(supertype);
+        let name = parser.name()?.to_owned();
+        let mut supertype = TypeUse {
+            erased: ErasedType::object(),
+            generic: None,
+            mentions_variable: false,
+            has_type_argument: false,
+        };
+        let (_, levels) = parser.levels(name, 0, &mut supertype)?;
+        supertypes.push(levels);
         if parser.text.is_empty() {
             return Ok(ClassSignature {
                 parameters,
@@ -382,7 +384,8 @@ pub(super) fn parse_method(
         return Ok(erased);
     };
     let mut generic = method(signature, Form::Signature)?;
-    generic.parameters = if generic.parameters.len() == erased.parameters.len() {
+    generic.omits_parameters = generic.parameters.len() != erased.parameters.len();
+    generic.parameters = if !generic.omits_parameters {
         std::iter::zip(generic.parameters, erased.parameters)
             .map(|(generic, erased)| with_erasure(generic, erased.erased))
             .collect::<Decoded<_>>()?
@@ -407,7 +410,13 @@ pub(super) fn parse_method(
 }
 
 fn with_erasure(generic: TypeUse, erased: ErasedType) -> Decoded<TypeUse> {
-    if generic.variable.is_none() && generic.erased != erased {
+    let is_variable = generic.generic.as_ref().is_some_and(|it| {
+        matches!(
+            it.element,
+            GenericElement::Named(_) | GenericElement::OfMethod(_)
+        )
+    });
+    if !is_variable && generic.erased != erased {
         return malformed();
     }
     Ok(TypeUse { erased, ..generic })
@@ -434,42 +443,70 @@ fn method(text: &str, form: Form) -> Decoded<MethodSignature> {
         parser.ty(0)?;
     }
     parser.end()?;
-    Ok(MethodSignature {
+    let mut signature = MethodSignature {
         type_parameters,
         parameters,
         result,
-    })
+        omits_parameters: false,
+    };
+    signature.bind();
+    Ok(signature)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{TypeArgument, parse_field};
+    use std::sync::Arc;
+
+    use super::super::generic::{GenericElement, GenericType, TypeArgument};
+    use super::{TypeUse, parse_field};
+
+    fn levels(ty: &GenericType) -> Vec<(&str, &[TypeArgument])> {
+        let GenericElement::Class {
+            name,
+            arguments: Some(levels),
+        } = &ty.element
+        else {
+            panic!("{ty:?}");
+        };
+        let levels = levels.iter();
+        levels
+            .map(|it| (&name[..it.name_length], &*it.arguments))
+            .collect()
+    }
+
+    fn variable(name: &str, dims: u8) -> GenericType {
+        GenericType {
+            element: GenericElement::Named(Arc::from(name)),
+            dims,
+        }
+    }
 
     #[test]
     fn a_signature_keeps_the_type_arguments_of_each_class() {
         let map = "Lp/Map<Lp/Key<*>;[TT;>.Entry<+[Lp/A;-Lp/B<+TU;>;>;";
         let ty = parse_field("[Lp/Map$Entry;", Some(&format!("[{map}"))).unwrap();
         assert!(ty.mentions_variable && ty.has_type_argument);
-        let [
-            TypeArgument::Exact(key),
-            TypeArgument::Exact(variable),
-            TypeArgument::Extends(upper),
-            TypeArgument::Super(lower),
-        ] = ty.arguments.as_slice()
-        else {
-            panic!("{:?}", ty.arguments);
+        let generic = ty.generic.as_ref().unwrap();
+        assert_eq!(generic.dims, 1);
+        let [("p/Map", outer), ("p/Map$Entry", own)] = levels(generic)[..] else {
+            panic!("{generic:?}");
         };
-        assert_eq!(key.arguments, [TypeArgument::Unbounded]);
-        assert!(!key.has_type_argument);
-        assert_eq!(variable.variable, Some(("T".to_owned(), 1)));
-        assert_eq!(*upper, parse_field("[Lp/A;", None).unwrap());
-        assert_eq!(lower.erased, parse_field("Lp/B;", None).unwrap().erased);
-        let [TypeArgument::Extends(bound)] = lower.arguments.as_slice() else {
-            panic!("{:?}", lower.arguments);
+        let [TypeArgument::Exact(key), TypeArgument::Exact(array)] = outer else {
+            panic!("{outer:?}");
         };
-        assert_eq!(bound.variable, Some(("U".to_owned(), 0)));
+        assert_eq!(levels(key), [("p/Key", &[TypeArgument::Unbounded][..])]);
+        assert_eq!(*array, variable("T", 1));
+        let [TypeArgument::Extends(upper), TypeArgument::Super(lower)] = own else {
+            panic!("{own:?}");
+        };
+        let plain = |descriptor| parse_field(descriptor, None).unwrap();
+        assert_eq!(*upper, plain("[Lp/A;").to_generic());
+        let bound = TypeArgument::Extends(variable("U", 0));
+        assert_eq!(levels(lower), [("p/B", &[bound][..])]);
 
-        let plain = parse_field("Lp/A;", Some("Lp/A;")).unwrap();
-        assert!(plain.arguments.is_empty());
+        let marks = |it: &TypeUse| (it.mentions_variable, it.has_type_argument);
+        let key = parse_field("Lp/Key;", Some("Lp/Key<*>;")).unwrap();
+        assert_eq!(marks(&key), (false, false));
+        assert_eq!(parse_field("Lp/A;", Some("Lp/A;")).unwrap(), plain("Lp/A;"));
     }
 }

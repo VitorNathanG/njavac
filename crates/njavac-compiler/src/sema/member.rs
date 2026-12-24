@@ -5,11 +5,12 @@ use super::library_member::redeclares_object_method;
 use super::scope::Scope;
 use super::{ClassMembers, FieldId, FieldInfo, MethodHeader};
 use crate::ast::{ClassId, ClassTable, ClassType, Name};
-use crate::diagnostic::{Diagnostic, SemaResult};
+use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::library::{
     ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, ClassFileRecord, FieldRecord, LibraryError,
     MethodRecord, Origin, Supertype, is_inherited, methods,
 };
+use crate::span::Span;
 
 /// The classes of a program and the members that the source declares.
 #[derive(Clone, Copy)]
@@ -88,6 +89,8 @@ pub(super) struct Found<T> {
     pub(super) usable: Vec<T>,
     /// If there is none, a member that the code cannot use.
     pub(super) denied: Option<Denied>,
+    /// Whether the class has members with the name, but it cannot be decided which ones.
+    pub(super) is_undecided: bool,
 }
 
 impl<T> Found<T> {
@@ -95,6 +98,7 @@ impl<T> Found<T> {
         Self {
             usable: Vec::new(),
             denied: None,
+            is_undecided: false,
         }
     }
 
@@ -116,6 +120,14 @@ impl<T> Found<T> {
             });
         }
     }
+}
+
+/// The refusal of the methods `name` of a class of which it cannot be decided which ones it has.
+pub(super) fn undecided_methods(name: &str, span: Span) -> SemaError {
+    let message = format!(
+        "class files that leave open which methods `{name}` a class inherits are unsupported"
+    );
+    Diagnostic::unsupported_semantic(span, message).into()
 }
 
 /// The access of a member that keeps code from using it, and the class that declares it.
@@ -300,7 +312,10 @@ impl<'a> Members<'a> {
             return Ok(found);
         }
         let types = self.classes.supertypes(class)?;
-        let members = methods(types, name);
+        let Some(members) = methods(types, name) else {
+            found.is_undecided = true;
+            return Ok(found);
+        };
         found.usable.reserve_exact(members.len());
         for member in members {
             let class = &types[member.owner].record;
@@ -310,7 +325,6 @@ impl<'a> Members<'a> {
                 None => FoundMethod::Library(member.method),
             };
             if accepts(method)
-                && is_inherited(types, member.owner, flags)
                 && !(class.is_interface() && redeclares_object_method(self.classes, member.method)?)
             {
                 found.add(class, flags, method, access);
@@ -328,7 +342,8 @@ impl<'a> Members<'a> {
     ) -> Result<bool, LibraryError> {
         let fields = self.find_fields(class, name, access)?;
         let methods = self.find_methods(class, name, None, access)?;
-        Ok(fields.usable.into_iter().any(|it| self.is_static(it))
+        Ok(methods.is_undecided
+            || fields.usable.into_iter().any(|it| self.is_static(it))
             || methods.usable.into_iter().any(FoundMethod::is_static))
     }
 
