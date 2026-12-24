@@ -1,12 +1,13 @@
 //! What the class names of a source unit refer to.
 
+use super::SourceType;
 use super::header::Header;
 use super::library_member::{declared_member, member_classes, member_classes_among};
 use super::member::{Members, has_recorded_field};
 use super::static_import::StaticImport;
 use crate::ast::{
     Class, ClassId, ClassTable, ClassType, ExprArena, ExprId, ExprKind, Import, Name,
-    QualifiedName, Type, Unit, join_package,
+    QualifiedName, Unit, join_package,
 };
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::fxhash::FxHashMap;
@@ -205,7 +206,7 @@ impl UnitScope {
                     name.span,
                     format!(
                         "`{}` has no accessible static member `{}`",
-                        Type::Class(class).source_name(members.classes),
+                        SourceType::Class(class).source_name(members.classes),
                         name.text
                     ),
                 )

@@ -2,12 +2,12 @@
 //! constructor of an inner class takes (JLS 25 §8.1.3).
 
 use super::{ActiveTarget, MethodAnalyzer, unknown_symbol};
-use crate::ast::{ClassId, ClassType, ExprArena, ExprId, ExprKind, Name, QualifiedName, Type};
+use crate::ast::{ClassId, ClassType, ExprArena, ExprId, ExprKind, Name, QualifiedName};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::InnerClassRecord;
-use crate::sema::EnclosingInstance;
 use crate::sema::library_member::member_classes;
 use crate::sema::subtyping::is_reference_subtype;
+use crate::sema::{EnclosingInstance, SourceType};
 use crate::span::Span;
 
 impl MethodAnalyzer<'_, '_, '_> {
@@ -72,7 +72,9 @@ impl MethodAnalyzer<'_, '_, '_> {
     pub(super) fn use_field_instance(&mut self, class: ClassId, field: ActiveTarget) {
         let constant = match field {
             ActiveTarget::Field { id, .. } => self.class.fields[id.index()].constant_value(),
-            ActiveTarget::LibraryField(id) => self.expr_facts.library_field(id).constant.as_ref(),
+            ActiveTarget::LibraryField(id, _) => {
+                self.expr_facts.library_field(id).constant.as_ref()
+            }
             ActiveTarget::Local(_) | ActiveTarget::ArrayElement(_) => {
                 unreachable!("the target is a field")
             }
@@ -84,7 +86,10 @@ impl MethodAnalyzer<'_, '_, '_> {
 
     /// Validate `name.this` (JLS 25 §15.8.4).
     #[inline(never)]
-    pub(super) fn validate_qualified_this(&mut self, name: &QualifiedName) -> SemaResult<Type> {
+    pub(super) fn validate_qualified_this(
+        &mut self,
+        name: &QualifiedName,
+    ) -> SemaResult<SourceType> {
         let span = name.span();
         let class = self.scope.resolve_class(name, span)?;
         let refuse = |message: String| Err(Diagnostic::semantic(span, message).into());
@@ -100,7 +105,7 @@ impl MethodAnalyzer<'_, '_, '_> {
             ));
         }
         self.use_instance(target);
-        Ok(Type::Class(class))
+        Ok(SourceType::Class(class))
     }
 
     /// Whether `expr` is `C.this` for the innermost class `C`, parenthesized or not.
@@ -124,7 +129,7 @@ impl MethodAnalyzer<'_, '_, '_> {
         let ty = self.validate_expr_value(qualifier, span, exprs)?;
         self.require_accessible_type(ty, name)?;
         let member = match ty {
-            Type::Class(class) => self.scope.member_class(class, name)?,
+            SourceType::Class(class) => self.scope.member_class(class, name)?,
             _ => None,
         };
         let member = member.ok_or_else(|| unknown_symbol(name))?;
@@ -218,8 +223,8 @@ impl MethodAnalyzer<'_, '_, '_> {
             return Err(Diagnostic::semantic(span, message).into());
         };
         self.require_accessible_type(ty, &name)?;
-        let outer = Type::Class(outer);
-        if !matches!(ty, Type::Class(_)) || !is_reference_subtype(classes, ty, outer)? {
+        let outer = SourceType::Class(outer);
+        if !matches!(ty, SourceType::Class(_)) || !is_reference_subtype(classes, ty, outer)? {
             let message = format!(
                 "the enclosing instance of `{}` must be a `{}`, not a `{}`",
                 name.text,

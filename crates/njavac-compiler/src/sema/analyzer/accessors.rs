@@ -3,7 +3,7 @@
 
 use super::MethodAnalyzer;
 use super::attribution::{Callee, MethodCandidate};
-use crate::ast::{ClassId, ClassMember, ClassType, ExprId, Name, Type};
+use crate::ast::{ClassId, ClassMember, ClassType, ExprId, Name};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::{
     ACC_ABSTRACT, ACC_PROTECTED, ACC_STATIC, Access, LibraryError, MethodRecord, SERIALIZABLE,
@@ -11,7 +11,7 @@ use crate::library::{
 };
 use crate::sema::accessor::{AccessedMember, FieldUse};
 use crate::sema::member::FoundField;
-use crate::sema::{FieldAccess, MethodHeader, ResolvedCall, ResolvedVar};
+use crate::sema::{FieldAccess, MethodHeader, ResolvedCall, ResolvedVar, SourceType};
 
 /// The declaration of a static member.
 #[derive(Clone, Copy)]
@@ -312,7 +312,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if is_super || !permission.is_in_subclass() {
             Ok(permission)
         } else {
-            self.class.access_through(Type::Class(class))
+            self.class.access_through(SourceType::Class(class))
         }
     }
 }

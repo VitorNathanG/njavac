@@ -5,7 +5,7 @@
 use super::CallReceiver;
 use super::library_member::{to_type, unpermitted_exception};
 use super::overriding::{Bridge, invocation, overridden_result, used_exceptions};
-use super::subtyping::is_reference_subtype;
+use super::subtyping::is_erased_subtype;
 use crate::ast::{ArrayElement, Class, ClassId, ClassKind, ClassTable, ClassType, Type};
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::fxhash::FxHashSet;
@@ -435,7 +435,7 @@ impl Inheritance<'_> {
             return Ok(None);
         }
         if own.0 == other.0 {
-            let is_certain = own.1 == other.1 || own.1.is_none() || other.1.is_none();
+            let is_certain = own.1 == other.1 || own.1.is_empty() || other.1.is_empty();
             return Ok(is_certain.then_some(true));
         }
         Ok(overridden_result(
@@ -631,7 +631,7 @@ impl Inheritance<'_> {
         let (result, target_result) = (method.return_type(), target.return_type());
         let casts_result = !result.is_void()
             && result != target_result
-            && !is_reference_subtype(classes, target_result, result)?;
+            && !is_erased_subtype(classes, target_result, result)?;
         let parameters = method
             .parameter_types()
             .iter()

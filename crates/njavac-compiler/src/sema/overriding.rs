@@ -3,10 +3,10 @@
 
 use super::inheritance::{check_inherited_methods, overrides};
 use super::library_member::{
-    is_abstract, redeclares_object_method, to_type, unpermitted_exception,
+    erased_parameters, is_abstract, redeclares_object_method, to_type, unpermitted_exception,
 };
 use super::member::Members;
-use super::subtyping::is_reference_subtype;
+use super::subtyping::is_erased_subtype;
 use super::{CONSTRUCTOR_NAME, CallReceiver, MethodHeader, ResolvedInvocation};
 use crate::ast::{Class, ClassId, ClassKind, ClassMember, ClassTable, ClassType, Type, Visibility};
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
@@ -242,13 +242,13 @@ fn check_override(
 pub(super) fn overridden_result(
     classes: &ClassTable<'_>,
     result: Type,
-    (erased, spelling): &KnownType,
+    (erased, arguments): &KnownType,
 ) -> Result<Option<bool>, LibraryError> {
     let erased = to_type(classes, erased)?;
-    if !(erased.is_reference() && is_reference_subtype(classes, result, erased)?) {
+    if !(erased.is_reference() && is_erased_subtype(classes, result, erased)?) {
         return Ok(Some(false));
     }
-    Ok(spelling.is_none().then_some(true))
+    Ok(arguments.is_empty().then_some(true))
 }
 
 fn access_rank(flags: u16) -> u8 {
@@ -540,14 +540,11 @@ pub(super) fn invocation(
     owner: ClassType,
     method: &MethodRecord,
 ) -> Result<ResolvedInvocation, LibraryError> {
-    let signature = &method.signature;
-    let parameters = signature.parameters.iter();
-    let parameters = parameters.map(|it| to_type(classes, &it.erased));
-    let result = match &signature.result {
+    let result = match &method.signature.result {
         Some(result) => to_type(classes, &result.erased)?,
         None => Type::Void,
     };
-    let parameters = parameters.collect::<Result<_, _>>()?;
+    let parameters = erased_parameters(classes, method)?;
     let name = method.name.clone();
     Ok(ResolvedInvocation::new(
         classes, owner, name, parameters, result,

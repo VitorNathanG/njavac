@@ -4,7 +4,7 @@ use super::{MethodAnalyzer, intersect};
 use crate::ast::{ExprArena, ExprId, PrimitiveType, Type};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::{JAVA_LANG_ASSERTION_ERROR, JAVA_LANG_THROWABLE};
-use crate::sema::{ASSERTIONS_DISABLED, ResolvedInvocation};
+use crate::sema::{ASSERTIONS_DISABLED, ResolvedInvocation, SourceType};
 use crate::span::Span;
 
 impl MethodAnalyzer<'_, '_, '_> {
@@ -33,7 +33,7 @@ impl MethodAnalyzer<'_, '_, '_> {
             .class
             .own_fields()
             .iter()
-            .any(|it| it.name == ASSERTIONS_DISABLED && it.ty.is_boolean())
+            .any(|it| it.name == ASSERTIONS_DISABLED && it.source_type.is_boolean())
         {
             let message = format!(
                 "an assertion beside a `boolean` field `{ASSERTIONS_DISABLED}` is unsupported"
@@ -55,10 +55,12 @@ impl MethodAnalyzer<'_, '_, '_> {
 
 /// The parameter type of the constructor of `AssertionError` that takes a message of the type
 /// `ty`.
-fn message_parameter(ty: Type) -> Type {
+fn message_parameter(ty: SourceType) -> Type {
     match ty {
-        Type::Primitive(PrimitiveType::Byte | PrimitiveType::Short) => PrimitiveType::Int.into(),
-        Type::Primitive(_) => ty,
+        SourceType::Primitive(PrimitiveType::Byte | PrimitiveType::Short) => {
+            PrimitiveType::Int.into()
+        }
+        SourceType::Primitive(_) => ty.erasure(),
         _ => Type::object(),
     }
 }

@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 
-use crate::ast::{BinOp, CmpOp, ExprArena, ExprId, ExprKind, LogOp, PrimitiveType, Type, UnaryOp};
+use super::SourceType;
+use crate::ast::{BinOp, CmpOp, ExprArena, ExprId, ExprKind, LogOp, PrimitiveType, UnaryOp};
 use crate::java_string::JavaString;
 
 use super::schubfach;
@@ -301,7 +302,7 @@ impl BooleanFlow {
 pub(super) fn eval_boolean_flow(
     exprs: &ExprArena,
     expr: ExprId,
-    ty: Type,
+    ty: SourceType,
     constant: Option<PrimitiveConstant>,
     child_flow: &impl Fn(ExprId) -> BooleanFlow,
 ) -> BooleanFlow {
@@ -358,7 +359,7 @@ pub(super) fn eval_boolean_flow(
 pub(super) fn eval_constant<'a>(
     exprs: &ExprArena,
     expr: ExprId,
-    result_ty: Type,
+    result_ty: SourceType,
     child_constant: &impl Fn(ExprId) -> &'a ConstantFact,
     var_constant: &impl Fn(ExprId) -> Option<CompileConstant>,
 ) -> ConstantFact {
@@ -488,7 +489,7 @@ pub(super) fn fold_unary(op: UnaryOp, inner: &ConstantFact) -> ConstantFact {
 
 /// Of the casts to a reference type, only one of a constant to `String` is constant
 /// (JLS 25 §15.29).
-pub(super) fn fold_reference_cast(target: Type, inner: &ConstantFact) -> ConstantFact {
+pub(super) fn fold_reference_cast(target: SourceType, inner: &ConstantFact) -> ConstantFact {
     match inner {
         ConstantFact::Value(value @ CompileConstant::String(_)) if target.is_string() => {
             ConstantFact::Value(value.clone())
@@ -623,7 +624,7 @@ pub(super) fn fold_logical(op: LogOp, left: &ConstantFact, right: &ConstantFact)
 }
 
 pub(super) fn fold_conditional(
-    result_ty: Type,
+    result_ty: SourceType,
     cond_fact: &ConstantFact,
     then_fact: &ConstantFact,
     else_fact: &ConstantFact,
@@ -643,7 +644,7 @@ pub(super) fn fold_conditional(
             match (selected, result_ty) {
                 (AbruptConstant, _) => AbruptConstant,
                 (NonConstant, _) => unreachable!("filtered above"),
-                (Value(CompileConstant::Primitive(value)), Type::Primitive(target))
+                (Value(CompileConstant::Primitive(value)), SourceType::Primitive(target))
                     if matches!(value, PrimitiveConstant::Boolean(_))
                         == (target == PrimitiveType::Boolean) =>
                 {
@@ -921,7 +922,7 @@ mod tests {
         let queries = Cell::new(0);
 
         let three_fact = ConstantFact::Value(CompileConstant::Primitive(PrimitiveConstant::Int(3)));
-        let int_ty: Type = PrimitiveType::Int.into();
+        let int_ty: SourceType = PrimitiveType::Int.into();
         let value = eval_constant(
             &exprs,
             product,
@@ -1028,7 +1029,7 @@ mod tests {
             else_expr: r,
         });
 
-        let int_ty: Type = PrimitiveType::Int.into();
+        let int_ty: SourceType = PrimitiveType::Int.into();
         let eval = |expr, lf: &ConstantFact, rf: &ConstantFact| {
             eval_constant(
                 &exprs,
@@ -1326,7 +1327,7 @@ mod tests {
 
         // Conditional constant folding: result_ty conversion, String folding, unevaluated abrupt arms, and panic-free guards.
         let eval_cond =
-            |result_ty: Type, cf: &ConstantFact, tf: &ConstantFact, ef: &ConstantFact| {
+            |result_ty: SourceType, cf: &ConstantFact, tf: &ConstantFact, ef: &ConstantFact| {
                 eval_constant(
                     &exprs,
                     cond_expr,
@@ -1438,7 +1439,7 @@ mod tests {
         // String conditional folding (including AbruptConstant condition propagation).
         assert_eq!(
             eval_cond(
-                Type::string(),
+                SourceType::string(),
                 &p(PrimitiveConstant::Boolean(true)),
                 &s("a"),
                 &s("b"),
@@ -1446,12 +1447,12 @@ mod tests {
             s("a")
         );
         assert_eq!(
-            eval_cond(Type::string(), &AbruptConstant, &s("a"), &s("b"),),
+            eval_cond(SourceType::string(), &AbruptConstant, &s("a"), &s("b"),),
             AbruptConstant
         );
         assert_eq!(
             eval_cond(
-                Type::string(),
+                SourceType::string(),
                 &p(PrimitiveConstant::Boolean(true)),
                 &s("ok"),
                 &AbruptConstant,
@@ -1460,7 +1461,7 @@ mod tests {
         );
         assert_eq!(
             eval_cond(
-                Type::string(),
+                SourceType::string(),
                 &p(PrimitiveConstant::Boolean(true)),
                 &s("a"),
                 &NonConstant,
@@ -1469,7 +1470,7 @@ mod tests {
         );
         assert_eq!(
             eval_cond(
-                Type::object(),
+                SourceType::object(),
                 &p(PrimitiveConstant::Boolean(true)),
                 &s("a"),
                 &s("b"),
@@ -1477,7 +1478,7 @@ mod tests {
             NonConstant
         );
         assert_eq!(
-            eval_cond(Type::object(), &AbruptConstant, &s("a"), &s("b")),
+            eval_cond(SourceType::object(), &AbruptConstant, &s("a"), &s("b")),
             NonConstant
         );
         assert_eq!(
@@ -1505,7 +1506,7 @@ mod tests {
         );
         assert_eq!(
             eval_cond(
-                Type::Void,
+                SourceType::Void,
                 &p(PrimitiveConstant::Boolean(true)),
                 &p(PrimitiveConstant::Int(1)),
                 &p(PrimitiveConstant::Int(2)),
@@ -1529,8 +1530,8 @@ mod tests {
             op: UnaryOp::Plus,
             expr: ch,
         });
-        let char_ty: Type = PrimitiveType::Char.into();
-        let int_ty: Type = PrimitiveType::Int.into();
+        let char_ty: SourceType = PrimitiveType::Char.into();
+        let int_ty: SourceType = PrimitiveType::Int.into();
         let char_fact = eval_constant(&exprs, ch, char_ty, &|_| unreachable!(), &|_| None);
         assert_eq!(char_fact, p(PrimitiveConstant::Char(65)));
         assert_eq!(
@@ -1700,10 +1701,10 @@ mod tests {
             expr: left,
         });
 
-        let bool_ty: Type = PrimitiveType::Boolean.into();
-        let int_ty: Type = PrimitiveType::Int.into();
+        let bool_ty: SourceType = PrimitiveType::Boolean.into();
+        let int_ty: SourceType = PrimitiveType::Int.into();
 
-        let eval = |expr, ty: Type, c, l, r| {
+        let eval = |expr, ty: SourceType, c, l, r| {
             eval_boolean_flow(&exprs, expr, ty, None, &|child| {
                 if child == cond {
                     c

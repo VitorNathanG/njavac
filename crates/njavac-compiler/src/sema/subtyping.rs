@@ -1,9 +1,8 @@
 //! Conversions between reference types, and between primitive and reference types.
 
 use std::cmp::Ordering;
-use std::num::NonZeroU8;
 
-use super::primitive_widens_to;
+use super::{SourceType, primitive_widens_to};
 use crate::ast::{ArrayElement, ClassTable, ClassType, PrimitiveType, Type};
 use crate::fxhash::FxHashMap;
 use crate::library::{
@@ -70,8 +69,8 @@ fn is_array_supertype(classes: &ClassTable<'_>, sup: ClassType) -> bool {
     }
 }
 
-/// Reference subtyping (JLS 25 §4.10.2, §4.10.3) over `null`, classes, and arrays.
-pub(super) fn is_reference_subtype(classes: &ClassTable<'_>, sub: Type, sup: Type) -> Answer {
+/// Subtyping of erased types (JLS 25 §4.10.2, §4.10.3) over `null`, classes, and arrays.
+pub(super) fn is_erased_subtype(classes: &ClassTable<'_>, sub: Type, sup: Type) -> Answer {
     match (sub, sup) {
         (Type::Null, _) => Ok(sup.is_reference_or_null()),
         (Type::Class(sub), Type::Class(sup)) => is_class_subtype(classes, sub, sup),
@@ -95,11 +94,20 @@ pub(super) fn is_reference_subtype(classes: &ClassTable<'_>, sub: Type, sup: Typ
     }
 }
 
+/// Reference subtyping (JLS 25 §4.10.2, §4.10.3) over `null`, classes, and arrays.
+pub(super) fn is_reference_subtype(
+    classes: &ClassTable<'_>,
+    sub: SourceType,
+    sup: SourceType,
+) -> Answer {
+    is_erased_subtype(classes, sub.erasure(), sup.erasure())
+}
+
 /// The class of the library that `ty` is or has as array element.
-fn library_class(ty: Type) -> Option<LibraryClassId> {
+fn library_class(ty: SourceType) -> Option<LibraryClassId> {
     match ty {
-        Type::Class(ClassType::Library(class)) => Some(class),
-        Type::Array(array) => match array.element() {
+        SourceType::Class(ClassType::Library(class)) => Some(class),
+        SourceType::Array(array) => match array.element() {
             ArrayElement::Class(ClassType::Library(class)) => Some(class),
             _ => None,
         },
@@ -108,7 +116,7 @@ fn library_class(ty: Type) -> Option<LibraryClassId> {
 }
 
 /// Whether `ty` is a class of the library or an array of one.
-pub(super) fn uses_library(ty: Type) -> bool {
+pub(super) fn uses_library(ty: SourceType) -> bool {
     library_class(ty).is_some()
 }
 
@@ -126,10 +134,10 @@ pub(super) enum Support {
 /// type arguments and is unsupported.
 pub(super) fn reference_comparison(
     classes: &ClassTable<'_>,
-    a: Type,
-    b: Type,
+    a: SourceType,
+    b: SourceType,
 ) -> Result<Support, LibraryError> {
-    if a == Type::Null || b == Type::Null {
+    if a == SourceType::Null || b == SourceType::Null {
         return Ok(Support::Valid);
     }
     let wider = if is_reference_subtype(classes, a, b)? {
@@ -153,17 +161,17 @@ pub(super) fn reference_comparison(
 /// Whether a cast converts a value of the class, interface, array, or `null` type
 /// `from` to `to` (JLS 25 §5.5). Type arguments are not known here, so they are not
 /// compared.
-pub(super) fn is_castable(classes: &ClassTable<'_>, from: Type, to: Type) -> Answer {
+pub(super) fn is_castable(classes: &ClassTable<'_>, from: SourceType, to: SourceType) -> Answer {
     if is_reference_subtype(classes, from, to)? || is_reference_subtype(classes, to, from)? {
         return Ok(true);
     }
     match (from, to) {
-        (Type::Array(from), Type::Array(to)) => {
+        (SourceType::Array(from), SourceType::Array(to)) => {
             // Primitive component types have no subtypes, so they must be equal.
             let (from, to) = (from.component_type(), to.component_type());
             Ok(from == to || is_castable(classes, from, to)?)
         }
-        (Type::Class(from), Type::Class(to)) => {
+        (SourceType::Class(from), SourceType::Class(to)) => {
             let mut disjointness = Disjointness {
                 classes,
                 known: FxHashMap::default(),
@@ -256,9 +264,13 @@ impl Disjointness<'_, '_> {
 }
 
 /// JLS 25 §15.12.2.2 strict invocation applicability / parameter specificity.
-pub(super) fn is_strict_applicable(classes: &ClassTable<'_>, arg: Type, param: Type) -> Answer {
+pub(super) fn is_strict_applicable(
+    classes: &ClassTable<'_>,
+    arg: SourceType,
+    param: SourceType,
+) -> Answer {
     match (arg, param) {
-        (Type::Primitive(a), Type::Primitive(p)) => Ok(primitive_widens_to(a, p)),
+        (SourceType::Primitive(a), SourceType::Primitive(p)) => Ok(primitive_widens_to(a, p)),
         (a, p) if a.is_reference_or_null() && p.is_reference_or_null() => {
             is_reference_subtype(classes, a, p)
         }
@@ -268,24 +280,27 @@ pub(super) fn is_strict_applicable(classes: &ClassTable<'_>, arg: Type, param: T
 
 /// Whether an argument converts to a parameter in a loose invocation context, by boxing and
 /// widening or by unboxing and widening (JLS 25 §5.3).
-pub(super) fn is_loosely_applicable(classes: &ClassTable<'_>, arg: Type, param: Type) -> Answer {
+pub(super) fn is_loosely_applicable(
+    classes: &ClassTable<'_>,
+    arg: SourceType,
+    param: SourceType,
+) -> Answer {
     match (arg, param) {
-        (Type::Primitive(value), Type::Class(_)) => {
+        (SourceType::Primitive(value), SourceType::Class(_)) => {
             let wrapper = classes.class_type(value.wrapper_name())?;
-            is_reference_subtype(classes, Type::Class(wrapper), param)
+            is_reference_subtype(classes, SourceType::Class(wrapper), param)
         }
-        (Type::Class(_), Type::Primitive(param)) => {
+        (SourceType::Class(_), SourceType::Primitive(param)) => {
             Ok(unboxed_type(classes, arg).is_some_and(|it| primitive_widens_to(it, param)))
         }
         _ => is_strict_applicable(classes, arg, param),
     }
 }
 
-/// Whether `ty` is an interface.
-pub(super) fn is_interface(classes: &ClassTable<'_>, ty: Type) -> bool {
-    match ty {
-        Type::Class(ClassType::Library(class)) => classes.library().record(class).is_interface(),
-        Type::Class(ClassType::Source(class)) => classes.is_interface(class),
+pub(super) fn is_interface(classes: &ClassTable<'_>, class: ClassType) -> bool {
+    match class {
+        ClassType::Library(class) => classes.library().record(class).is_interface(),
+        ClassType::Source(class) => classes.is_interface(class),
         _ => false,
     }
 }
@@ -302,8 +317,8 @@ const PRIMITIVE_TYPES: [PrimitiveType; 8] = [
 ];
 
 /// The type of the values that `ty` boxes, if it is a wrapper class (JLS 25 §5.1.8).
-pub(super) fn unboxed_type(classes: &ClassTable<'_>, ty: Type) -> Option<PrimitiveType> {
-    let Type::Class(ClassType::Library(class)) = ty else {
+pub(super) fn unboxed_type(classes: &ClassTable<'_>, ty: SourceType) -> Option<PrimitiveType> {
+    let SourceType::Class(ClassType::Library(class)) = ty else {
         return None;
     };
     let name = classes.library().record(class).name.as_str();
@@ -316,13 +331,13 @@ pub(super) fn unboxed_type(classes: &ClassTable<'_>, ty: Type) -> Option<Primiti
 /// `long[][]` yield an array whose component is `Object & Cloneable & Serializable`.
 pub(crate) fn conditional_reference_type(
     classes: &ClassTable<'_>,
-    a: Type,
-    b: Type,
-) -> Result<Option<Type>, LibraryError> {
-    if a == Type::Null {
+    a: SourceType,
+    b: SourceType,
+) -> Result<Option<SourceType>, LibraryError> {
+    if a == SourceType::Null {
         return Ok(Some(b));
     }
-    if b == Type::Null {
+    if b == SourceType::Null {
         return Ok(Some(a));
     }
     let has_library_type = uses_library(a) || uses_library(b);
@@ -336,37 +351,41 @@ pub(crate) fn conditional_reference_type(
             break x;
         }
         match (x, y) {
-            (Type::Array(ax), Type::Array(ay)) => {
+            (SourceType::Array(ax), SourceType::Array(ay)) => {
                 (x, y) = (ax.component_type(), ay.component_type());
                 if x.as_primitive().is_some() || y.as_primitive().is_some() {
                     if has_library_type {
                         return Ok(None);
                     }
-                    break Type::cloneable_serializable();
+                    break SourceType::Class(ClassType::CloneableSerializable);
                 }
                 shared_dims += 1;
             }
             (
-                Type::Class(x @ (ClassType::String | ClassType::Library(_) | ClassType::Source(_))),
-                Type::Class(y @ (ClassType::String | ClassType::Library(_) | ClassType::Source(_))),
+                SourceType::Class(
+                    x @ (ClassType::String | ClassType::Library(_) | ClassType::Source(_)),
+                ),
+                SourceType::Class(
+                    y @ (ClassType::String | ClassType::Library(_) | ClassType::Source(_)),
+                ),
             ) => match common_superclass(classes, &[x, y])? {
-                Some(class) => break Type::Class(class),
+                Some(class) => break SourceType::Class(class),
                 None => return Ok(None),
             },
             _ if has_library_type => return Ok(None),
             // Against an array or the common supertype of arrays.
-            (Type::Class(class @ ClassType::Source(class_id)), _)
-            | (_, Type::Class(class @ ClassType::Source(class_id))) => {
+            (SourceType::Class(class @ ClassType::Source(class_id)), _)
+            | (_, SourceType::Class(class @ ClassType::Source(class_id))) => {
                 if classes.is_interface(class_id)
                     || is_class_subtype(classes, class, ClassType::Serializable)?
                     || has_supertype(classes, class, CLONEABLE)?
                 {
                     return Ok(None);
                 }
-                break Type::object();
+                break SourceType::object();
             }
             // `String` against an array or another array's common supertype.
-            _ => break Type::serializable(),
+            _ => break SourceType::Class(ClassType::Serializable),
         }
     };
     Ok(Some(wrap_dims(merged, shared_dims)))
@@ -378,7 +397,7 @@ pub(crate) fn common_superclass(
     classes: &ClassTable<'_>,
     all: &[ClassType],
 ) -> Result<Option<ClassType>, LibraryError> {
-    if all.iter().any(|&it| is_interface(classes, Type::Class(it))) {
+    if all.iter().any(|&it| is_interface(classes, it)) {
         return Ok(None);
     }
     let has_none = |class: &ClassType| matches!(class, ClassType::Source(class) if !classes.has_supertypes(*class));
@@ -426,16 +445,16 @@ pub(crate) fn common_superclass(
 }
 
 /// Add `extra` array dimensions around a reference type.
-fn wrap_dims(ty: Type, extra: u8) -> Type {
+fn wrap_dims(ty: SourceType, extra: u8) -> SourceType {
     let (element, dims) = match ty {
-        Type::Class(class) => (class.into(), 0),
-        Type::Array(array) => (array.element(), array.dims()),
-        Type::Void | Type::Null | Type::Primitive(_) => {
+        SourceType::Class(class) => (class.into(), 0),
+        SourceType::Array(array) => (array.element(), array.dims()),
+        SourceType::Void | SourceType::Null | SourceType::Primitive(_) => {
             panic!("cannot add array dimensions to {ty:?}")
         }
     };
     let total = dims
         .checked_add(extra)
         .expect("merged array type exceeds the dimensions of its operands");
-    NonZeroU8::new(total).map_or(ty, |dims| Type::array(element, dims))
+    SourceType::with_dims(element, total)
 }

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use super::class_file::MAX_NESTING;
-use super::signature::TypeParameter;
+use super::signature::{TypeArgument, TypeParameter};
 use super::{
     ACC_ABSTRACT, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, ClassFileRecord, ErasedType,
     JAVA_LANG_OBJECT, Kind, Library, LibraryError, MethodRecord, Origin, TypeUse,
@@ -23,8 +23,8 @@ pub(crate) struct Supertype {
     arguments: Vec<(String, Option<KnownType>)>,
 }
 
-/// The erasure of a type, and its spelling if it is parameterized.
-pub(crate) type KnownType = (ErasedType, Option<String>);
+/// The erasure of a type, and its type arguments.
+pub(crate) type KnownType = (ErasedType, Vec<TypeArgument>);
 
 /// The source classes by their binary names. They take the place of those of the library.
 #[derive(Clone, Copy)]
@@ -246,8 +246,12 @@ impl Supertype {
     /// bound.
     pub(crate) fn substitute(&self, ty: &TypeUse, hiding: &[TypeParameter]) -> Option<KnownType> {
         // The members of a raw type have erased types (JLS 25 §4.8).
-        let spelling = || ty.parameterized.clone().filter(|_| !self.is_raw);
-        let declared = || (ty.erased.clone(), spelling());
+        let arguments = if self.is_raw {
+            &[]
+        } else {
+            ty.arguments.as_slice()
+        };
+        let declared = || (ty.erased.clone(), arguments.to_vec());
         let Some((mut variable, dims)) = ty.variable.as_ref().map(|(name, dims)| (name, dims))
         else {
             return Some(declared());
@@ -265,10 +269,12 @@ impl Supertype {
             variable = bound;
         }
         if let Some((_, argument)) = self.arguments.iter().find(|(name, _)| name == variable) {
-            let (erased, spelling) = argument.clone()?;
+            let (erased, mut arguments) = argument.clone()?;
             let dims = erased.dims.checked_add(*dims)?;
-            let spelling = spelling.filter(|_| bounds == 0);
-            return Some((ErasedType { dims, ..erased }, spelling));
+            if bounds != 0 {
+                arguments.clear();
+            }
+            return Some((ErasedType { dims, ..erased }, arguments));
         }
         self.is_raw.then(declared)
     }
@@ -332,7 +338,7 @@ pub(crate) fn methods<'t>(types: &'t [Supertype], name: &str) -> Vec<Member<'t>>
                 let parameters = members[it].method.signature.parameters.iter();
                 parameters.map(|ty| &ty.erased)
             };
-            let is_erased = || others.iter().all(|(_, spelling)| spelling.is_none());
+            let is_erased = || others.iter().all(|(_, arguments)| arguments.is_empty());
             others.iter().map(|it| &it.0).eq(own.iter().map(|it| &it.0))
                 // With equal descriptors too, both name the same method in a class file.
                 && (others == own || is_erased() || declared(other).eq(declared(position)))

@@ -4,9 +4,9 @@
 use super::{
     AnonymousCreation, Assignments, Environment, MethodAnalyzer, OuterVariable, VisibleVariable,
 };
-use crate::ast::{ClassId, ExprArena, ExprId, LocalContext, Name, Type};
+use crate::ast::{ClassId, ExprArena, ExprId, LocalContext, Name};
 use crate::diagnostic::{Diagnostic, SemaResult};
-use crate::sema::ResolvedVar;
+use crate::sema::{ResolvedVar, SourceType};
 use crate::span::Span;
 
 impl<'c> MethodAnalyzer<'_, 'c, '_> {
@@ -71,7 +71,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let handler = self.handlers.iter().find(|it| it.is_for(id));
             let variable = OuterVariable {
                 name: local.name.clone(),
-                ty: local.ty,
+                ty: local.source_type,
                 constant: local.constant.clone(),
                 class: self.class.this_class(),
                 rethrown: handler.map(|it| it.rethrown().to_vec()),
@@ -88,7 +88,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         name: &Name,
         class: ClassId,
         variable: VisibleVariable,
-    ) -> SemaResult<Type> {
+    ) -> SemaResult<SourceType> {
         let refuse = |problem: &str| {
             let message = format!("local `{}` {problem}", name.text);
             Err(Diagnostic::semantic(name.span, message).into())

@@ -1626,6 +1626,7 @@ mod tests {
         ISTORE, ISTORE_0, LALOAD, LASTORE, LCONST_0, LDC2_W, LNEG, LRETURN, LSHL, POP, POP2,
         PrimitiveArrayCode, RETURN, SALOAD, SASTORE,
     };
+    use crate::sema::SourceType;
     use crate::sema::subtyping::conditional_reference_type;
     use crate::test_library::standard;
 
@@ -3155,13 +3156,13 @@ mod tests {
         );
     }
 
-    fn reference_universe(source: ClassId) -> Vec<Type> {
+    fn reference_universe(source: ClassId) -> Vec<SourceType> {
         let mut types = vec![
-            Type::object(),
-            Type::string(),
-            Type::serializable(),
-            Type::cloneable_serializable(),
-            Type::Class(ClassType::Source(source)),
+            SourceType::Class(ClassType::Object),
+            SourceType::Class(ClassType::String),
+            SourceType::Class(ClassType::Serializable),
+            SourceType::Class(ClassType::CloneableSerializable),
+            SourceType::Class(ClassType::Source(source)),
         ];
         for dims in [1, 2, 3, 254, 255] {
             types.extend(
@@ -3170,7 +3171,7 @@ mod tests {
                     PrimitiveType::Long,
                     PrimitiveType::Boolean,
                 ]
-                .map(|ty| Type::Array(array_type(ty, dims))),
+                .map(|ty| SourceType::with_dims(ty.into(), dims)),
             );
             types.extend(
                 [
@@ -3180,7 +3181,7 @@ mod tests {
                     ClassType::CloneableSerializable,
                     ClassType::Source(source),
                 ]
-                .map(|class| Type::Array(array_type(class, dims))),
+                .map(|class| SourceType::with_dims(class.into(), dims)),
             );
         }
         types
@@ -3200,16 +3201,17 @@ mod tests {
         };
         for &a in &universe {
             for &b in &universe {
+                let erased = b.erasure();
                 let merged = conditional_reference_type(&classes, a, b)
                     .unwrap()
-                    .map(verifier);
+                    .map(|it| verifier(it.erasure()));
                 let (from, to) = (
-                    StackValue::from_type(a).unwrap(),
-                    StackValue::from_type(b).unwrap(),
+                    StackValue::from_type(a.erasure()).unwrap(),
+                    StackValue::from_type(erased).unwrap(),
                 );
                 assert_eq!(
                     from.is_assignable_to(&to, &classes),
-                    merged == Some(verifier(b)),
+                    merged == Some(verifier(erased)),
                     "{a:?} to {b:?}"
                 );
             }

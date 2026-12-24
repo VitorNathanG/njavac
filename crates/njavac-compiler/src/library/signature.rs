@@ -42,9 +42,20 @@ pub(crate) struct TypeUse {
     pub(crate) mentions_variable: bool,
     /// Whether the type has a type argument other than `?`.
     pub(crate) has_type_argument: bool,
-    /// The spelling of the element type in the signature if it has type arguments, also
-    /// if they are `?`.
-    pub(crate) parameterized: Option<String>,
+    /// The type arguments of the element type, after those of the classes that enclose it.
+    pub(crate) arguments: Vec<TypeArgument>,
+}
+
+/// A type argument (JLS 25 §4.5.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TypeArgument {
+    Exact(TypeUse),
+    /// `?`
+    Unbounded,
+    /// `? extends` with this bound.
+    Extends(TypeUse),
+    /// `? super` with this bound.
+    Super(TypeUse),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -82,6 +93,18 @@ impl MethodSignature {
     pub(crate) fn has_own_result(&self) -> bool {
         let variable = self.result.as_ref().and_then(|it| it.variable.as_ref());
         variable.is_some_and(|(name, _)| self.type_parameters.iter().any(|it| it.name == *name))
+    }
+}
+
+impl TypeArgument {
+    /// The type that the argument names, or that is its bound.
+    fn named(&self) -> Option<&TypeUse> {
+        match self {
+            TypeArgument::Exact(ty) | TypeArgument::Extends(ty) | TypeArgument::Super(ty) => {
+                Some(ty)
+            }
+            TypeArgument::Unbounded => None,
+        }
     }
 }
 
@@ -171,13 +194,10 @@ impl<'a> Parser<'a> {
             variable: None,
             mentions_variable: false,
             has_type_argument: false,
-            parameterized: None,
+            arguments: Vec::new(),
         };
         if self.eat('L') {
-            let start = self.text;
             let name = self.class(&mut ty, nesting)?;
-            let spelling = &start[..start.len() - self.text.len()];
-            ty.parameterized = spelling.contains('<').then(|| spelling.to_owned());
             ty.erased.element = Element::Class(name.into());
         } else if self.is_signature() && self.eat('T') {
             ty.variable = Some((self.name()?.to_owned(), dims));
@@ -207,10 +227,11 @@ impl<'a> Parser<'a> {
         while self.is_signature() {
             if self.eat('<') {
                 self.arguments(nesting, |argument| {
-                    if let Some(argument) = argument {
+                    if let Some(named) = argument.named() {
                         ty.has_type_argument = true;
-                        ty.mentions_variable |= argument.mentions_variable;
+                        ty.mentions_variable |= named.mentions_variable;
                     }
+                    ty.arguments.push(argument);
                 })?;
             }
             if !self.eat('.') {
@@ -223,20 +244,26 @@ impl<'a> Parser<'a> {
         Ok(name)
     }
 
-    /// Type arguments after their `<`. The wildcard `?` is passed as `None`.
-    fn arguments(&mut self, nesting: u32, mut visit: impl FnMut(Option<TypeUse>)) -> Decoded<()> {
+    /// Type arguments after their `<`.
+    fn arguments(&mut self, nesting: u32, mut visit: impl FnMut(TypeArgument)) -> Decoded<()> {
         loop {
             if self.eat('*') {
-                visit(None);
+                visit(TypeArgument::Unbounded);
             } else {
-                let _wildcard = self.eat('+') || self.eat('-');
+                let kind = if self.eat('+') {
+                    TypeArgument::Extends
+                } else if self.eat('-') {
+                    TypeArgument::Super
+                } else {
+                    TypeArgument::Exact
+                };
                 let argument = self.ty(nesting + 1)?;
                 if argument.erased.dims == 0
                     && matches!(argument.erased.element, Element::Primitive(_))
                 {
                     return malformed();
                 }
-                visit(Some(argument));
+                visit(kind(argument));
             }
             if self.eat('>') {
                 return Ok(());
@@ -292,8 +319,10 @@ pub(super) fn parse_class(signature: &str) -> Decoded<ClassSignature> {
             if parser.eat('<') {
                 let mut wildcard = false;
                 parser.arguments(0, |argument| match argument {
-                    Some(argument) => supertype.arguments.push(argument),
-                    None => wildcard = true,
+                    TypeArgument::Exact(ty)
+                    | TypeArgument::Extends(ty)
+                    | TypeArgument::Super(ty) => supertype.arguments.push(ty),
+                    TypeArgument::Unbounded => wildcard = true,
                 })?;
                 if wildcard {
                     return malformed();
@@ -410,4 +439,37 @@ fn method(text: &str, form: Form) -> Decoded<MethodSignature> {
         parameters,
         result,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TypeArgument, parse_field};
+
+    #[test]
+    fn a_signature_keeps_the_type_arguments_of_each_class() {
+        let map = "Lp/Map<Lp/Key<*>;[TT;>.Entry<+[Lp/A;-Lp/B<+TU;>;>;";
+        let ty = parse_field("[Lp/Map$Entry;", Some(&format!("[{map}"))).unwrap();
+        assert!(ty.mentions_variable && ty.has_type_argument);
+        let [
+            TypeArgument::Exact(key),
+            TypeArgument::Exact(variable),
+            TypeArgument::Extends(upper),
+            TypeArgument::Super(lower),
+        ] = ty.arguments.as_slice()
+        else {
+            panic!("{:?}", ty.arguments);
+        };
+        assert_eq!(key.arguments, [TypeArgument::Unbounded]);
+        assert!(!key.has_type_argument);
+        assert_eq!(variable.variable, Some(("T".to_owned(), 1)));
+        assert_eq!(*upper, parse_field("[Lp/A;", None).unwrap());
+        assert_eq!(lower.erased, parse_field("Lp/B;", None).unwrap().erased);
+        let [TypeArgument::Extends(bound)] = lower.arguments.as_slice() else {
+            panic!("{:?}", lower.arguments);
+        };
+        assert_eq!(bound.variable, Some(("U".to_owned(), 0)));
+
+        let plain = parse_field("Lp/A;", Some("Lp/A;")).unwrap();
+        assert!(plain.arguments.is_empty());
+    }
 }

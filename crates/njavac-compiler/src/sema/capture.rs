@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 
+use super::SourceType;
 use super::constants::CompileConstant;
 use crate::ast::{Class, ClassId, ClassTable, ClassType, Name, Type};
 use crate::diagnostic::{CompileError, Diagnostic, SemaError};
@@ -18,7 +19,7 @@ pub(crate) struct VariableId(u32);
 /// A local variable or parameter that is in scope at a local or anonymous class.
 pub(super) struct OuterVariable {
     pub(super) name: String,
-    pub(super) ty: Type,
+    pub(super) ty: SourceType,
     /// The value of a constant variable, which no object keeps.
     pub(super) constant: Option<CompileConstant>,
     /// The class in whose member it is declared.
@@ -43,7 +44,9 @@ pub(super) struct AnonymousCreation<'a> {
     /// The name of the type before the body.
     pub(super) name: &'a Name,
     /// The parameters of the superclass constructor, which that of the class has too.
-    pub(super) params: Vec<Type>,
+    pub(super) params: Vec<SourceType>,
+    /// The parameters in the declaration of the superclass constructor.
+    pub(super) super_params: Vec<Type>,
     /// Whether the constructor takes the enclosing instance for the superclass before `params`.
     pub(super) has_qualifier: bool,
     /// The checked exceptions that the initializers can throw.

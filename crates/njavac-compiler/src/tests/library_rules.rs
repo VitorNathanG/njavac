@@ -80,6 +80,10 @@ static MEMBERS: LazyLock<Library> = LazyLock::new(|| {
             .signed("(TT;)V")
             .method(PUBLIC, "addedPlain", "(ILjava/lang/String;)V")
             .signed("(Ljava/lang/String;)V")
+            .method(PUBLIC, "addedWild", "(ILjava/lang/Comparable;)V")
+            .signed("(Ljava/lang/Comparable<*>;)V")
+            .method(PUBLIC, "addedKnown", "(ILjava/lang/Comparable;)V")
+            .signed("(Ljava/lang/Comparable<Ljava/lang/String;>;)V")
             .method(PUBLIC, "secrets", "([Lhidden/Stream;)V")
             .method(PUBLIC, "resultAndException", "()Ljava/lang/Object;")
             .signed("()TT;")
@@ -392,10 +396,11 @@ fn references_name_the_qualifying_type() {
             &["virtual java/lang/Maker.clone:()Ljava/lang/Object;"],
         ),
         (
-            "void f(Sub s) { s.arity(1); s.addedPlain(1, null); }",
+            "void f(Sub s) { s.arity(1); s.addedPlain(1, null); s.addedWild(1, \"a\"); }",
             &[
                 "virtual java/lang/Sub.arity:(I)V",
                 "virtual java/lang/Sub.addedPlain:(ILjava/lang/String;)V",
+                "virtual java/lang/Sub.addedWild:(ILjava/lang/Comparable;)V",
             ],
         ),
         (
@@ -655,6 +660,11 @@ fn members_that_cannot_be_selected_are_refused() {
             UnsupportedSemantic,
             "a generic or inaccessible type in a call of method `added` is unsupported",
             &["void f(Sub s) { s.¦added(1, null); }"],
+        ),
+        (
+            UnsupportedSemantic,
+            "a generic or inaccessible type in a call of method `addedKnown` is unsupported",
+            &["void f(Sub s) { s.¦addedKnown(1, null); }"],
         ),
         (
             UnsupportedSemantic,

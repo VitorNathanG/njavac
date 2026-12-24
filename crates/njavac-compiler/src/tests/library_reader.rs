@@ -319,6 +319,12 @@ fn a_malformed_image_is_a_library_failure() {
             "java/lang/Sample: the class file has a malformed descriptor or signature",
         ),
         (
+            with_class(&|it| {
+                *it = it.clone().signed("Ljava/lang/Comparable<*>;");
+            }),
+            "java/lang/Sample: the class file has a malformed descriptor or signature",
+        ),
+        (
             with_class(&|it| *it = it.clone().field(PUBLIC, "x", "Q")),
             "java/lang/Sample: the class file has a malformed descriptor or signature",
         ),

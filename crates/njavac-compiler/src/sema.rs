@@ -35,6 +35,7 @@ mod overriding;
 mod qualified;
 mod schubfach;
 mod scope;
+mod source_type;
 mod static_import;
 pub(crate) mod subtyping;
 
@@ -54,7 +55,6 @@ use constants::{
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
-use std::num::NonZeroU8;
 use std::ops::Range;
 
 use crate::ast::{
@@ -80,6 +80,7 @@ use library_member::{LibraryField, is_throwable, library_field, unpermitted_exce
 use member::{FoundField, Members, NamedVariable};
 use qualified::{FoundSuperclasses, QualifiedSuperclasses};
 use scope::{Scope, UnitScope};
+pub(crate) use source_type::SourceType;
 use static_import::ImportedField;
 use subtyping::{Support, conditional_reference_type, is_interface, reference_comparison};
 
@@ -181,7 +182,9 @@ pub struct FieldInfo {
     pub(crate) declaration: Span,
     pub(crate) visibility: Visibility,
     pub(crate) finality: Finality,
+    /// The erasure of the declared type.
     pub(crate) ty: Type,
+    source_type: SourceType,
     pub(crate) member_order: MemberOrder,
     pub(crate) init: Option<VarInit>,
     /// Set before the bodies are analyzed that can use the field.
@@ -233,12 +236,15 @@ pub struct MethodHeader {
     /// The class of the enclosing instance that a constructor of an inner class takes before
     /// its declared parameters (JLS 25 §13.1).
     pub(crate) outer: Option<ClassId>,
-    /// The declared parameters.
+    /// The erasures of the declared parameters.
     pub(crate) params: Vec<Type>,
+    source_params: Vec<SourceType>,
     /// The parameters of a constructor for the captured variables of its class, which follow the
     /// declared ones. They are known after the bodies.
     pub(crate) captured: Vec<Type>,
+    /// The erasure of the declared result.
     pub(crate) return_type: Type,
+    source_return_type: SourceType,
     pub(crate) descriptor: String,
     /// The binary names of the classes of the `throws` clause.
     pub(crate) exceptions: Vec<String>,
@@ -284,7 +290,9 @@ impl MethodHeader {
 pub struct LocalInfo {
     pub name: String,
     pub declaration: Span,
+    /// The erasure of the declared type.
     pub ty: Type,
+    source_type: SourceType,
     pub(crate) finality: Finality,
     pub(crate) constant: Option<CompileConstant>,
     pub(crate) init_conversion: Option<ValueConversion>,
@@ -396,7 +404,7 @@ pub(crate) enum ValueConversion {
 }
 
 impl ValueConversion {
-    pub(crate) fn from_convertible(source: Type, target: Type) -> Self {
+    pub(crate) fn from_convertible(source: SourceType, target: SourceType) -> Self {
         match (source.as_primitive(), target.as_primitive()) {
             (Some(s), Some(t)) => ValueConversion::Primitive(Conversion::new(s, t)),
             (None, None) => {
@@ -475,7 +483,7 @@ impl ArrayInitFacts {
 /// declared locals and exception parameters indexed by `LocalDeclId`, and what the analysis
 /// of the bodies tells about fields and classes.
 struct ExprFacts {
-    types: Vec<Option<Type>>,
+    types: Vec<Option<SourceType>>,
     attributions: Vec<ExpressionAttribution>,
     constants: Vec<Option<ConstantFact>>,
     boolean_flows: Vec<Option<BooleanFlow>>,
@@ -554,7 +562,7 @@ impl ExprFacts {
     fn record_common(
         &mut self,
         index: usize,
-        ty: Type,
+        ty: SourceType,
         constant: ConstantFact,
         boolean_flow: BooleanFlow,
     ) {
@@ -581,7 +589,7 @@ impl ExprFacts {
     fn record_expr(
         &mut self,
         expr: ExprId,
-        ty: Type,
+        ty: SourceType,
         attribution: DirectAttribution,
         constant: ConstantFact,
         boolean_flow: BooleanFlow,
@@ -616,7 +624,7 @@ impl ExprFacts {
     fn record_call(
         &mut self,
         expr: ExprId,
-        ty: Type,
+        ty: SourceType,
         call: ResolvedCall,
         constant: ConstantFact,
         boolean_flow: BooleanFlow,
@@ -685,16 +693,16 @@ impl ExprFacts {
 
     /// Replace the type that a reference conditional expression in an argument has until the
     /// method of the call is known.
-    fn set_argument_type(&mut self, expr: ExprId, ty: Type) {
+    fn set_argument_type(&mut self, expr: ExprId, ty: SourceType) {
         let previous = self.types[expr.index()].replace(ty);
         assert_eq!(
             previous,
-            Some(Type::object()),
+            Some(SourceType::object()),
             "the type of the conditional is set already"
         );
     }
 
-    fn expr_type(&self, expr: ExprId) -> Type {
+    fn expr_type(&self, expr: ExprId) -> SourceType {
         self.types
             .get(expr.index())
             .copied()
@@ -973,7 +981,7 @@ impl ResolvedInvocation {
             parameter_types,
             captured: Vec::new(),
             return_type,
-            has_interface_owner: is_interface(classes, Type::Class(owner)),
+            has_interface_owner: is_interface(classes, owner),
         }
     }
 
@@ -1089,7 +1097,7 @@ pub(crate) struct Arguments {
 
 impl Arguments {
     /// Arguments of `types` for the parameters of these types, one for each.
-    fn fixed(types: &[Type], parameters: &[Type]) -> Self {
+    fn fixed(types: &[SourceType], parameters: &[SourceType]) -> Self {
         assert_eq!(types.len(), parameters.len());
         let types = types.iter().zip(parameters);
         Self {
@@ -1621,7 +1629,7 @@ fn captured_variables(
                 let variable = captures.variable(id);
                 let is_taken = |name: &str| {
                     captured.iter().any(|it| it.field == name)
-                        || has_field(classes, fields, supertypes, name, variable.ty)
+                        || has_field(classes, fields, supertypes, name, variable.ty.erasure())
                 };
                 let name = format!("val${}", variable.name);
                 let names = (1..).map(|number: usize| format!("{name}${number}"));
@@ -1629,7 +1637,7 @@ fn captured_variables(
                 let field = names.find(|it| !is_taken(it));
                 captured.push(CapturedVariable {
                     id,
-                    ty: variable.ty,
+                    ty: variable.ty.erasure(),
                     field: field.expect("there are more numbers than fields"),
                 });
             }
@@ -2126,19 +2134,19 @@ impl<'a> ClassContext<'a> {
     }
 
     /// How a value of type `ty` selects a member (JLS 25 §6.6.2.1).
-    fn access_through(&self, ty: Type) -> Result<Access<'a>, LibraryError> {
+    fn access_through(&self, ty: SourceType) -> Result<Access<'a>, LibraryError> {
         let types = match ty {
-            Type::Class(class) => self.classes.supertypes(class)?,
+            SourceType::Class(class) => self.classes.supertypes(class)?,
             _ => &[],
         };
         Ok(self.scope.access.with(Selection::Through(types)))
     }
 
     /// Whether the analyzed class can use the members of a value of type `ty`.
-    fn is_accessible_type(&self, ty: Type) -> Result<bool, LibraryError> {
+    fn is_accessible_type(&self, ty: SourceType) -> Result<bool, LibraryError> {
         let class = match ty {
-            Type::Class(class) => Some(class),
-            Type::Array(array) => match array.element() {
+            SourceType::Class(class) => Some(class),
+            SourceType::Array(array) => match array.element() {
                 ArrayElement::Class(class) => Some(class),
                 ArrayElement::Primitive(_) => None,
             },
@@ -2220,7 +2228,7 @@ fn has_variable_arity(params: &[Param]) -> bool {
     params.last().is_some_and(|it| it.is_variable_arity)
 }
 
-fn resolve_params(params: &[Param], scope: Scope<'_>) -> SemaResult<Vec<Type>> {
+fn resolve_params(params: &[Param], scope: Scope<'_>) -> SemaResult<Vec<SourceType>> {
     params
         .iter()
         .map(|param| resolve_declared_type(&param.ty, 0, scope))
@@ -2240,11 +2248,16 @@ fn resolve_exceptions(throws: &[QualifiedName], scope: Scope<'_>) -> SemaResult<
 /// The class of exceptions that `name` denotes.
 fn resolve_exception(name: &QualifiedName, scope: Scope<'_>) -> SemaResult<ClassType> {
     let class = scope.resolve_class(name, name.span())?;
-    if !is_throwable(scope.classes, Type::Class(class))? {
+    if !is_throwable(scope.classes, SourceType::Class(class))? {
         let message = format!("`{}` is not a subclass of `Throwable`", name.name.text);
         return Err(Diagnostic::semantic(name.span(), message).into());
     }
     Ok(class)
+}
+
+/// The types that a descriptor has for `types`.
+fn erasures(types: &[SourceType]) -> Vec<Type> {
+    types.iter().map(|it| it.erasure()).collect()
 }
 
 fn method_descriptor(
@@ -2267,10 +2280,11 @@ fn constructor_header(
     classes: &ClassTable<'_>,
     visibility: Visibility,
     outer: Option<ClassId>,
-    params: Vec<Type>,
+    params: Vec<SourceType>,
     is_variable_arity: bool,
     exceptions: Vec<String>,
 ) -> MethodHeader {
+    let erased = erasures(&params);
     MethodHeader {
         name: CONSTRUCTOR_NAME.to_owned(),
         visibility,
@@ -2282,14 +2296,16 @@ fn constructor_header(
         descriptor: method_descriptor(
             classes,
             outer.map(ClassType::Source),
-            &params,
+            &erased,
             &[],
             Type::Void,
         ),
         outer,
-        params,
+        params: erased,
+        source_params: params,
         captured: Vec::new(),
         return_type: Type::Void,
+        source_return_type: SourceType::Void,
         exceptions,
     }
 }
@@ -2397,7 +2413,8 @@ fn collect_class_headers<'a>(
                         declaration: decl.name.span,
                         visibility: field.modifiers.visibility(),
                         finality,
-                        ty,
+                        ty: ty.erasure(),
+                        source_type: ty,
                         member_order,
                         init: decl.init,
                         constant_value: OnceCell::new(),
@@ -2442,12 +2459,14 @@ fn collect_class_headers<'a>(
                 }
 
                 let return_type = match &method.return_type {
-                    ReturnTypeSyntax::Void(_) => Type::Void,
+                    ReturnTypeSyntax::Void(_) => SourceType::Void,
                     ReturnTypeSyntax::Type(ty) => resolve_declared_type(ty, 0, scope)?,
                 };
 
                 let params = resolve_params(&method.params, scope)?;
-                let descriptor = method_descriptor(classes, None, &params, &[], return_type);
+                let erased = erasures(&params);
+                let result = return_type.erasure();
+                let descriptor = method_descriptor(classes, None, &erased, &[], result);
 
                 let id = MethodId(method_headers.len());
                 method_headers.push(MethodHeader {
@@ -2459,9 +2478,11 @@ fn collect_class_headers<'a>(
                     is_abstract: matches!(method.body, MethodBody::Abstract),
                     is_variable_arity: has_variable_arity(&method.params),
                     outer: None,
-                    params,
+                    params: erased,
+                    source_params: params,
                     captured: Vec::new(),
-                    return_type,
+                    return_type: result,
+                    source_return_type: return_type,
                     descriptor,
                     exceptions: resolve_exceptions(&method.throws, scope)?,
                 });
@@ -2545,21 +2566,30 @@ fn check_signatures(
 }
 
 /// Resolve a declaration's type together with the bracket pairs after its name.
-fn resolve_declared_type(ty: &TypeSyntax, extra_dims: u32, scope: Scope<'_>) -> SemaResult<Type> {
+fn resolve_declared_type(
+    ty: &TypeSyntax,
+    extra_dims: u32,
+    scope: Scope<'_>,
+) -> SemaResult<SourceType> {
     let dims = ty.dims.saturating_add(extra_dims as usize);
     resolve_type(&ty.base, dims, ty.span, scope)
 }
 
 /// Resolve a base type with `dims` array dimensions. An unsupported base is
 /// reported before the JVMS 25 §4.3.2 limit of 255 dimensions.
-fn resolve_type(base: &TypeBase, dims: usize, span: Span, scope: Scope<'_>) -> SemaResult<Type> {
+fn resolve_type(
+    base: &TypeBase,
+    dims: usize,
+    span: Span,
+    scope: Scope<'_>,
+) -> SemaResult<SourceType> {
     let element = match base {
         TypeBase::Primitive(ty) => ArrayElement::from(*ty),
         TypeBase::Named(name) => scope.resolve_class(name, span)?.into(),
     };
     let dims = u8::try_from(dims)
         .map_err(|_| Diagnostic::codegen(span, "array type exceeds JVM 255-dimension limit"))?;
-    Ok(NonZeroU8::new(dims).map_or_else(|| element.into(), |dims| Type::array(element, dims)))
+    Ok(SourceType::with_dims(element, dims))
 }
 
 /// Check a method that hides or overrides one of `Object` (JLS 25 §8.4.3.3, §8.4.8, §9.2).
@@ -2569,16 +2599,16 @@ fn validate_object_method_rules(
     method: &MethodHeader,
     span: Span,
 ) -> SemaResult<()> {
-    const INT: Type = Type::Primitive(PrimitiveType::Int);
-    const LONG: Type = Type::Primitive(PrimitiveType::Long);
+    const INT: SourceType = SourceType::Primitive(PrimitiveType::Int);
+    const LONG: SourceType = SourceType::Primitive(PrimitiveType::Long);
     let name = method.name.as_str();
     let error = |message| Err(Diagnostic::semantic(span, message).into());
-    let result = method.return_type;
+    let result = method.source_return_type;
     let is_default = class.is_interface()
         && !(method.is_static || method.is_abstract || method.visibility == Visibility::Private);
     // The parameters as a message writes them, whether the method is `protected` in
     // `Object`, and whether its result fits. A `final` method has nothing to compare.
-    let overridden = match (name, method.params.as_slice()) {
+    let overridden = match (name, method.source_params.as_slice()) {
         ("getClass" | "notify" | "notifyAll" | "wait", []) | ("wait", [LONG] | [LONG, INT]) => None,
         ("toString", []) => Some(("", false, result.is_string())),
         ("hashCode", []) => Some(("", false, result == INT)),
@@ -2678,7 +2708,7 @@ fn resolve_constant_values(
                 .ok()
         }
 
-        fn is_comparable(&mut self, a: Type, b: Type) -> bool {
+        fn is_comparable(&mut self, a: SourceType, b: SourceType) -> bool {
             let comparison = reference_comparison(self.classes, a, b);
             self.answer(comparison) == Some(Support::Valid)
         }
@@ -2731,13 +2761,13 @@ fn resolve_constant_values(
             owner: ClassType,
             field: FoundField<'a>,
             span: Span,
-        ) -> Option<(Type, ConstantFact)> {
+        ) -> Option<(SourceType, ConstantFact)> {
             let (ty, constant) = match field {
-                FoundField::Source(id) => (self.fields[id.0].ty, self.resolve_field(id)),
+                FoundField::Source(id) => (self.fields[id.0].source_type, self.resolve_field(id)),
                 FoundField::Library(record) => {
                     let field = library_field(self.classes, owner, record, span);
-                    let field = self.found(field)?;
-                    (field.ty, field.constant)
+                    let (field, ty) = self.found(field)?;
+                    (ty, field.constant)
                 }
             };
             Some((
@@ -2750,7 +2780,7 @@ fn resolve_constant_values(
             &mut self,
             root: ExprId,
             user: FieldId,
-        ) -> Option<(Type, ConstantFact)> {
+        ) -> Option<(SourceType, ConstantFact)> {
             enum Work {
                 Eval(ExprId),
                 FinishParen,
@@ -2759,7 +2789,7 @@ fn resolve_constant_values(
             }
 
             let mut work = vec![Work::Eval(root)];
-            let mut values: Vec<(Type, ConcatFact)> = Vec::new();
+            let mut values: Vec<(SourceType, ConcatFact)> = Vec::new();
 
             while let Some(step) = work.pop() {
                 match step {
@@ -2793,7 +2823,7 @@ fn resolve_constant_values(
                         let (rt_ty, rf) = values.pop().expect("missing right binary operand");
                         let (lt_ty, lf) = values.pop().expect("missing left binary operand");
                         if op == BinOp::Add && (lt_ty.is_string() || rt_ty.is_string()) {
-                            values.push((Type::string(), ConcatFact::combine(lf, rf)));
+                            values.push((SourceType::string(), ConcatFact::combine(lf, rf)));
                         } else {
                             let (lt, rt) = (lt_ty.as_primitive()?, rt_ty.as_primitive()?);
                             let (ConcatFact::Fact(lf), ConcatFact::Fact(rf)) = (lf, rf) else {
@@ -2853,14 +2883,20 @@ fn resolve_constant_values(
             let Some(VarInit::Expr(init)) = field.init else {
                 return None;
             };
-            if field.finality != Finality::NonBlankFinal || !field.ty.is_primitive_or_string() {
+            if field.finality != Finality::NonBlankFinal
+                || !field.source_type.is_primitive_or_string()
+            {
                 return None;
             }
             match self.eval_expr(init, field.id) {
-                Some((expr_ty, ConstantFact::Value(c))) => match (field.ty, c) {
-                    (Type::Primitive(target_prim), CompileConstant::Primitive(prim_val)) => {
-                        if primitive_converts(field.ty, expr_ty)
-                            || is_implicit_constant_narrowing(field.ty, expr_ty, Some(prim_val))
+                Some((expr_ty, ConstantFact::Value(c))) => match (field.source_type, c) {
+                    (SourceType::Primitive(target_prim), CompileConstant::Primitive(prim_val)) => {
+                        if primitive_converts(field.source_type, expr_ty)
+                            || is_implicit_constant_narrowing(
+                                field.source_type,
+                                expr_ty,
+                                Some(prim_val),
+                            )
                         {
                             Some(CompileConstant::Primitive(prim_val.convert(target_prim)))
                         } else {
@@ -2878,7 +2914,7 @@ fn resolve_constant_values(
             }
         }
 
-        fn eval_expr(&mut self, expr: ExprId, user: FieldId) -> Option<(Type, ConstantFact)> {
+        fn eval_expr(&mut self, expr: ExprId, user: FieldId) -> Option<(SourceType, ConstantFact)> {
             use ConstantFact::{NonConstant, Value};
             match &self.exprs[expr] {
                 ExprKind::IntLit(v) => Some((
@@ -2905,14 +2941,15 @@ fn resolve_constant_values(
                     PrimitiveType::Boolean.into(),
                     Value(CompileConstant::Primitive(PrimitiveConstant::Boolean(*v))),
                 )),
-                ExprKind::NullLit => Some((Type::Null, NonConstant)),
+                ExprKind::NullLit => Some((SourceType::Null, NonConstant)),
                 ExprKind::CharLit(v) => Some((
                     PrimitiveType::Char.into(),
                     Value(CompileConstant::Primitive(PrimitiveConstant::Char(*v))),
                 )),
-                ExprKind::StringLit(s) => {
-                    Some((Type::string(), Value(CompileConstant::String(s.clone()))))
-                }
+                ExprKind::StringLit(s) => Some((
+                    SourceType::string(),
+                    Value(CompileConstant::String(s.clone())),
+                )),
                 ExprKind::Name(name) => {
                     let user_field = &self.fields[user.0];
                     let (owner, field) = match self.simple_name(name, user_field.owner)?? {
@@ -2929,7 +2966,7 @@ fn resolve_constant_values(
                             && target.is_static == user_field.is_static
                             && target.member_order >= user_field.member_order
                         {
-                            return Some((target.ty, NonConstant));
+                            return Some((target.source_type, NonConstant));
                         }
                     }
                     self.field_fact(owner, field, name.span)
@@ -3151,7 +3188,7 @@ impl<'l> Analysis<'l> {
     }
 
     pub fn expr_type(&self, expr: ExprId) -> Type {
-        self.expr_facts.expr_type(expr)
+        self.expr_facts.expr_type(expr).erasure()
     }
 
     pub(crate) fn box_conversion(&self, expr: ExprId) -> Option<BoxConversion> {
@@ -3259,16 +3296,16 @@ fn primitive_widens_to(source: PrimitiveType, target: PrimitiveType) -> bool {
         )
 }
 
-fn is_numeric(ty: Type) -> bool {
+fn is_numeric(ty: SourceType) -> bool {
     ty.as_primitive().is_some_and(PrimitiveType::is_numeric)
 }
 
-fn is_integral(ty: Type) -> bool {
+fn is_integral(ty: SourceType) -> bool {
     ty.as_primitive().is_some_and(PrimitiveType::is_integral)
 }
 
 /// Whether a primitive value converts to another primitive type without a cast.
-fn primitive_converts(target: Type, source: Type) -> bool {
+fn primitive_converts(target: SourceType, source: SourceType) -> bool {
     match (target.as_primitive(), source.as_primitive()) {
         (Some(target), Some(source)) => primitive_widens_to(source, target),
         _ => false,
@@ -3278,8 +3315,8 @@ fn primitive_converts(target: Type, source: Type) -> bool {
 /// Accept Java's implicit constant narrowing only when attribution can evaluate
 /// an int-family constant and its value fits the target.
 fn is_implicit_constant_narrowing(
-    target: Type,
-    source: Type,
+    target: SourceType,
+    source: SourceType,
     constant: Option<PrimitiveConstant>,
 ) -> bool {
     let Some(target) = target.as_primitive() else {
@@ -3377,8 +3414,6 @@ fn binary_promote(a: PrimitiveType, b: PrimitiveType) -> PrimitiveType {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU8;
-
     use crate::ast::{
         ArrayElement, ClassMember, ClassTable, ClassType, ExprKind, LocalDeclId, LocalDeclarator,
         MethodBody, MethodDecl, MethodModifiers, PrimitiveType, ReturnTypeSyntax, Stmt, StmtKind,
@@ -3386,7 +3421,9 @@ mod tests {
     };
 
     use super::subtyping::{Support, conditional_reference_type};
-    use super::{ClassMembers, Conversion, ExpressionAttribution, MethodHeader, analyze};
+    use super::{
+        ClassMembers, Conversion, ExpressionAttribution, MethodHeader, SourceType, analyze,
+    };
     use crate::test_library::standard;
 
     fn primitive_conversion(
@@ -3453,14 +3490,13 @@ mod tests {
         let is_subtype =
             |sub, sup| super::subtyping::is_reference_subtype(&table, sub, sup).unwrap();
         let [object, string, serializable, cloneable] = [
-            Type::object(),
-            Type::string(),
-            Type::serializable(),
-            Type::cloneable_serializable(),
+            SourceType::object(),
+            SourceType::string(),
+            SourceType::Class(ClassType::Serializable),
+            SourceType::Class(ClassType::CloneableSerializable),
         ];
-        let source = Type::Class(source_class);
-        let array =
-            |element: ArrayElement, dims: u8| Type::array(element, NonZeroU8::new(dims).unwrap());
+        let source = SourceType::Class(source_class);
+        let array = SourceType::with_dims;
         let classes = [
             ClassType::Object,
             ClassType::String,
@@ -3468,7 +3504,7 @@ mod tests {
             ClassType::CloneableSerializable,
             source_class,
         ];
-        let int = Type::Primitive(PrimitiveType::Int);
+        let int = SourceType::Primitive(PrimitiveType::Int);
 
         for (sub, supertypes) in [
             (object, &[object][..]),
@@ -3484,14 +3520,14 @@ mod tests {
                     "{sub:?} <: {sup:?}"
                 );
             }
-            assert!(is_subtype(Type::Null, sub));
-            assert!(!is_subtype(sub, Type::Null));
+            assert!(is_subtype(SourceType::Null, sub));
+            assert!(!is_subtype(sub, SourceType::Null));
             assert!(!is_subtype(sub, int));
             assert!(!is_subtype(int, sub));
             assert!(!is_subtype(sub, array(PrimitiveType::Int.into(), 1)));
         }
-        assert!(is_subtype(Type::Null, Type::Null));
-        assert!(!is_subtype(Type::Null, int));
+        assert!(is_subtype(SourceType::Null, SourceType::Null));
+        assert!(!is_subtype(SourceType::Null, int));
 
         let mut elements: Vec<ArrayElement> = classes.map(ArrayElement::Class).into();
         elements.extend([PrimitiveType::Int, PrimitiveType::Short].map(ArrayElement::Primitive));
@@ -3504,8 +3540,8 @@ mod tests {
         for &sub in &elements {
             for sub_dims in 1..=3 {
                 let sub_ty = array(sub, sub_dims);
-                assert!(is_subtype(Type::Null, sub_ty));
-                assert!(!is_subtype(sub_ty, Type::Null));
+                assert!(is_subtype(SourceType::Null, sub_ty));
+                assert!(!is_subtype(sub_ty, SourceType::Null));
                 for (class, expected) in [
                     (object, true),
                     (string, false),
@@ -3556,8 +3592,7 @@ mod tests {
     #[test]
     fn conditional_types_of_reference_operands_match_hand_written_results() {
         let (table, source_class) = table_with_class();
-        let array =
-            |element: ArrayElement, dims: u8| Type::array(element, NonZeroU8::new(dims).unwrap());
+        let array = SourceType::with_dims;
         let ints = |dims| array(PrimitiveType::Int.into(), dims);
         let longs = |dims| array(PrimitiveType::Long.into(), dims);
         let strings = |dims| array(ClassType::String.into(), dims);
@@ -3565,17 +3600,17 @@ mod tests {
         let serializables = |dims| array(ClassType::Serializable.into(), dims);
         let cloneables = |dims| array(ClassType::CloneableSerializable.into(), dims);
         let sources = |dims| array(source_class.into(), dims);
-        let source = Type::Class(source_class);
+        let source = SourceType::Class(source_class);
         let [object, string, serializable, cloneable] = [
-            Type::object(),
-            Type::string(),
-            Type::serializable(),
-            Type::cloneable_serializable(),
+            SourceType::object(),
+            SourceType::string(),
+            SourceType::Class(ClassType::Serializable),
+            SourceType::Class(ClassType::CloneableSerializable),
         ];
         for (a, b, expected) in [
-            (Type::Null, Type::Null, Type::Null),
-            (Type::Null, string, string),
-            (Type::Null, ints(2), ints(2)),
+            (SourceType::Null, SourceType::Null, SourceType::Null),
+            (SourceType::Null, string, string),
+            (SourceType::Null, ints(2), ints(2)),
             (string, string, string),
             (string, object, object),
             (string, serializable, serializable),
@@ -3606,7 +3641,7 @@ mod tests {
             (ints(2), cloneables(1), cloneables(1)),
             (ints(255), longs(255), cloneables(254)),
             (ints(255), strings(254), serializables(254)),
-            (Type::Null, source, source),
+            (SourceType::Null, source, source),
             (source, source, source),
             (source, object, object),
             (source, string, object),
@@ -3635,22 +3670,29 @@ mod tests {
     #[test]
     fn equality_accepts_only_operands_that_a_cast_could_relate() {
         let (table, source_class) = table_with_class();
-        let array =
-            |element: ArrayElement, dims: u8| Type::array(element, NonZeroU8::new(dims).unwrap());
-        let source = Type::Class(source_class);
+        let array = SourceType::with_dims;
+        let source = SourceType::Class(source_class);
         let sources = |dims| array(source_class.into(), dims);
         let strings = |dims| array(ClassType::String.into(), dims);
         let cloneables = |dims| array(ClassType::CloneableSerializable.into(), dims);
         for (a, b, expected) in [
             (source, source, true),
-            (source, Type::serializable(), true),
-            (source, Type::cloneable_serializable(), true),
-            (sources(1), Type::serializable(), true),
+            (source, SourceType::Class(ClassType::Serializable), true),
+            (
+                source,
+                SourceType::Class(ClassType::CloneableSerializable),
+                true,
+            ),
+            (sources(1), SourceType::Class(ClassType::Serializable), true),
             (sources(1), cloneables(1), true),
             (sources(2), cloneables(1), true),
             (sources(2), cloneables(2), true),
             (strings(1), cloneables(1), false),
-            (Type::string(), Type::cloneable_serializable(), false),
+            (
+                SourceType::string(),
+                SourceType::Class(ClassType::CloneableSerializable),
+                false,
+            ),
         ] {
             let expected = if expected {
                 Support::Valid
@@ -3666,8 +3708,8 @@ mod tests {
 
     #[test]
     fn dense_fact_layouts_stay_compact() {
-        assert!(std::mem::size_of::<Type>() <= 4);
-        assert!(std::mem::size_of::<Option<Type>>() <= 4);
+        assert!(std::mem::size_of::<SourceType>() <= 4);
+        assert!(std::mem::size_of::<Option<SourceType>>() <= 4);
         assert_eq!(std::mem::size_of::<ExprKind>(), 48);
         assert_eq!(std::mem::size_of::<ExpressionAttribution>(), 8);
     }
@@ -3937,8 +3979,10 @@ mod tests {
                 is_variable_arity: false,
                 outer: None,
                 params: Vec::new(),
+                source_params: Vec::new(),
                 captured: Vec::new(),
                 return_type: Type::Void,
+                source_return_type: SourceType::Void,
                 descriptor: "()V".into(),
                 exceptions: Vec::new(),
             };
@@ -4002,11 +4046,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             shared_facts.expr_type(m1_first),
-            Type::Primitive(PrimitiveType::Long)
+            SourceType::Primitive(PrimitiveType::Long)
         );
         assert_eq!(
             shared_facts.expr_type(m2_first),
-            Type::Primitive(PrimitiveType::Int)
+            SourceType::Primitive(PrimitiveType::Int)
         );
         assert_eq!(shared_facts.calls.len(), 2);
         assert_eq!(shared_facts.call(m1_call).invocation().descriptor(), "(Z)V");
@@ -4015,12 +4059,12 @@ mod tests {
 
     /// A call with one argument that needs no conversion.
     fn call_with(argument: PrimitiveType) -> super::ResolvedCall {
-        let argument = Type::Primitive(argument);
+        let argument = SourceType::Primitive(argument);
         let invocation = super::ResolvedInvocation::new(
             &ClassTable::default(),
             ClassType::Object,
             "println",
-            vec![argument],
+            vec![argument.erasure()],
             Type::Void,
         );
         let arguments = super::Arguments::fixed(&[argument], &[argument]);
@@ -4044,7 +4088,7 @@ mod tests {
         for _ in 0..2 {
             facts.record_call(
                 call_expr,
-                Type::Void,
+                SourceType::Void,
                 int_call(),
                 super::ConstantFact::NonConstant,
                 super::BooleanFlow::Dynamic,
@@ -4074,14 +4118,14 @@ mod tests {
         let (expr, mut facts) = revisit_fixture();
         facts.record_call(
             expr,
-            Type::Void,
+            SourceType::Void,
             call_with(PrimitiveType::Int),
             super::ConstantFact::NonConstant,
             super::BooleanFlow::Dynamic,
         );
         facts.record_call(
             expr,
-            Type::Void,
+            SourceType::Void,
             call_with(PrimitiveType::Long),
             super::ConstantFact::NonConstant,
             super::BooleanFlow::Dynamic,
@@ -4094,14 +4138,14 @@ mod tests {
         let (expr, mut facts) = revisit_fixture();
         facts.record_call(
             expr,
-            Type::Void,
+            SourceType::Void,
             call_with(PrimitiveType::Int),
             super::ConstantFact::NonConstant,
             super::BooleanFlow::Dynamic,
         );
         facts.record_expr(
             expr,
-            Type::Void,
+            SourceType::Void,
             super::DirectAttribution::Leaf,
             super::ConstantFact::NonConstant,
             super::BooleanFlow::Dynamic,
@@ -4114,14 +4158,14 @@ mod tests {
         let (expr, mut facts) = revisit_fixture();
         facts.record_expr(
             expr,
-            Type::Void,
+            SourceType::Void,
             super::DirectAttribution::Leaf,
             super::ConstantFact::NonConstant,
             super::BooleanFlow::Dynamic,
         );
         facts.record_call(
             expr,
-            Type::Void,
+            SourceType::Void,
             call_with(PrimitiveType::Int),
             super::ConstantFact::NonConstant,
             super::BooleanFlow::Dynamic,

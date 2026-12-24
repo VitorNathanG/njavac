@@ -1,13 +1,13 @@
 //! Exceptions that the analyzed code throws and catches (JLS 25 §11.2, §14.18, §14.20).
 
-use crate::ast::{CatchClause, ClassType, ExprArena, ExprId, ExprKind, Stmt, Synchronized, Type};
+use crate::ast::{CatchClause, ClassType, ExprArena, ExprId, ExprKind, Stmt, Synchronized};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::JAVA_LANG_THROWABLE;
 use crate::span::Span;
 
 use super::super::library_member::{is_checked, is_permitted, is_throwable};
 use super::super::subtyping::{common_superclass, is_class_subtype};
-use super::super::{Finality, LocalId, ResolvedVar, resolve_exception};
+use super::super::{Finality, LocalId, ResolvedVar, SourceType, resolve_exception};
 use super::{DaDuState, Jump, LocalBitSet, MethodAnalyzer, Permitted, intersect};
 
 /// A `try` block that is being analyzed.
@@ -95,7 +95,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         }
         let thrown = match (self.rethrown(expr, exprs), ty) {
             (Some(rethrown), _) => rethrown,
-            (None, Type::Class(class)) => vec![class],
+            (None, SourceType::Class(class)) => vec![class],
             (None, _) => Vec::new(),
         };
         for exception in thrown {
@@ -113,7 +113,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         exprs: &ExprArena,
     ) -> SemaResult<bool> {
         let ty = self.validate_expr_value(statement.object, span, exprs)?;
-        if !matches!(ty, Type::Class(_) | Type::Array(_)) {
+        if !matches!(ty, SourceType::Class(_) | SourceType::Array(_)) {
             let message = "`synchronized` requires a value of a reference type";
             return Err(Diagnostic::semantic(span, message).into());
         }
@@ -423,9 +423,9 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         &self,
         clause: &CatchClause,
         caught: &[ClassType],
-    ) -> SemaResult<Type> {
+    ) -> SemaResult<SourceType> {
         if let [class] = *caught {
-            return Ok(Type::Class(class));
+            return Ok(SourceType::Class(class));
         }
         let bound = common_superclass(self.class.classes, caught)?;
         let bound = bound.ok_or_else(|| {
@@ -434,6 +434,6 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
                 "the common type of the caught exceptions is unsupported",
             )
         })?;
-        Ok(Type::Class(bound))
+        Ok(SourceType::Class(bound))
     }
 }

@@ -1,12 +1,12 @@
 //! Resources of `try` statements (JLS 25 §14.20.3) and effectively final variables (§4.12.4).
 
-use crate::ast::{ExprArena, ExprId, Name, Resource, TryResource, Type};
+use crate::ast::{ExprArena, ExprId, Name, Resource, TryResource};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::{JAVA_LANG_AUTO_CLOSEABLE, JAVA_LANG_THROWABLE};
 use crate::span::Span;
 
 use super::super::subtyping::is_reference_subtype;
-use super::super::{ClosedResource, Finality, ResolvedVar};
+use super::super::{ClosedResource, Finality, ResolvedVar, SourceType};
 use super::attribution::{MethodQualifier, ResultUse};
 use super::{Assignments, MethodAnalyzer};
 
@@ -43,11 +43,11 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
     fn validate_close(
         &mut self,
         statement: &TryResource,
-        ty: Type,
+        ty: SourceType,
         exprs: &ExprArena,
     ) -> SemaResult<()> {
         let classes = self.class.classes;
-        let closeable = Type::Class(classes.class_type(JAVA_LANG_AUTO_CLOSEABLE)?);
+        let closeable = SourceType::Class(classes.class_type(JAVA_LANG_AUTO_CLOSEABLE)?);
         if !ty.is_reference() || !is_reference_subtype(classes, ty, closeable)? {
             let message = format!(
                 "a resource of type `{}` is not an `AutoCloseable`",
@@ -60,7 +60,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
             span: statement.span,
         };
         self.require_accessible_type(ty, &name)?;
-        let call = self.resolve_method_call(
+        let (call, _) = self.resolve_method_call(
             MethodQualifier::Expression(ty),
             &name,
             &[],
@@ -68,7 +68,10 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
             exprs,
             ResultUse::Discarded,
         )?;
-        let closed = ClosedResource { ty, call };
+        let closed = ClosedResource {
+            ty: ty.erasure(),
+            call,
+        };
         self.closed_resources.insert(statement.id, closed);
         Ok(())
     }

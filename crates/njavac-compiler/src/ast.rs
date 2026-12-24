@@ -1783,7 +1783,7 @@ impl ArrayType {
     }
 }
 
-/// One Java semantic type.
+/// An erased type, the type of `null`, or one of the two types of `ClassType` that only `?:` has.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Type {
     Void,
@@ -1800,14 +1800,6 @@ impl Type {
 
     pub fn string() -> Self {
         Type::Class(ClassType::String)
-    }
-
-    pub fn serializable() -> Self {
-        Type::Class(ClassType::Serializable)
-    }
-
-    pub fn cloneable_serializable() -> Self {
-        Type::Class(ClassType::CloneableSerializable)
     }
 
     pub fn array(element: impl Into<ArrayElement>, dims: NonZeroU8) -> Self {
@@ -1832,25 +1824,8 @@ impl Type {
         self == Type::Void
     }
 
-    pub fn primitive(self) -> PrimitiveType {
-        self.as_primitive()
-            .expect("reference type used as a primitive")
-    }
-
-    pub fn is_boolean(self) -> bool {
-        self == Type::Primitive(PrimitiveType::Boolean)
-    }
-
-    pub fn is_object(self) -> bool {
-        self == Type::object()
-    }
-
     pub fn is_string(self) -> bool {
         self == Type::string()
-    }
-
-    pub fn is_array(self) -> bool {
-        matches!(self, Type::Array(_))
     }
 
     pub fn is_reference(self) -> bool {
@@ -1859,10 +1834,6 @@ impl Type {
 
     pub fn is_reference_or_null(self) -> bool {
         self.is_reference() || self == Type::Null
-    }
-
-    pub fn is_primitive_or_string(self) -> bool {
-        matches!(self, Type::Primitive(_)) || self.is_string()
     }
 
     pub fn width(self) -> u16 {

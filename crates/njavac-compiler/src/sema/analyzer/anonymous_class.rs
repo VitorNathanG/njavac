@@ -7,17 +7,19 @@ use crate::ast::{
     ClassId, ClassType, ExprArena, ExprId, LocalContext, Name, NewObjectExpr, Type, Visibility,
 };
 use crate::diagnostic::{Diagnostic, SemaResult};
-use crate::sema::library_member::is_checked;
+use crate::sema::library_member::{is_checked, parameter_types};
 use crate::sema::subtyping::is_class_subtype;
 use crate::sema::{
     Arguments, CONSTRUCTOR_NAME, CallReceiver, DirectAttribution, EnclosingInstance, ResolvedCall,
-    ResolvedInvocation, ValueConversion, constructor_header,
+    ResolvedInvocation, SourceType, ValueConversion, constructor_header,
 };
 use crate::span::Span;
 
 /// The constructor that the one of an anonymous class calls.
 struct SuperclassConstructor {
-    params: Vec<Type>,
+    params: Vec<SourceType>,
+    /// The parameters in its declaration, which the descriptor has.
+    erased_params: Vec<Type>,
     is_variable_arity: bool,
     /// The arguments of the creation for these parameters.
     arguments: Arguments,
@@ -35,7 +37,7 @@ impl MethodAnalyzer<'_, '_, '_> {
         position: usize,
         span: Span,
         exprs: &ExprArena,
-    ) -> SemaResult<Type> {
+    ) -> SemaResult<SourceType> {
         let classes = self.class.classes;
         let class = classes.at(position);
         let name = &new_object.class.name;
@@ -56,18 +58,19 @@ impl MethodAnalyzer<'_, '_, '_> {
                 for &arg in args {
                     self.validate_argument(arg, span, exprs)?;
                 }
-                let ty = Type::Class(superclass);
+                let ty = SourceType::Class(superclass);
                 self.record_expr_facts(expr, exprs, ty, DirectAttribution::Leaf);
                 return Ok(ty);
             }
             assert_eq!(classes.superclass(class), superclass);
             let outer = classes.enclosing_instance(superclass)?;
             let outer = outer.expect("the superclass is an inner class");
-            qualifier_type = Some(Type::Class(outer));
+            qualifier_type = Some(SourceType::Class(outer));
         }
         let selected = self.select_anonymous_superclass(class, name, args, span, exprs)?;
         let SuperclassConstructor {
             params,
+            erased_params,
             is_variable_arity,
             mut arguments,
             exceptions: mut thrown,
@@ -76,6 +79,7 @@ impl MethodAnalyzer<'_, '_, '_> {
         let creation = AnonymousCreation {
             name,
             params,
+            super_params: erased_params,
             has_qualifier: qualifier_type.is_some(),
             thrown: RefCell::default(),
         };
@@ -110,7 +114,7 @@ impl MethodAnalyzer<'_, '_, '_> {
         let user = (this_class, !self.has_this);
         let captures = &mut self.expr_facts.captures;
         captures.add_creation(classes, user, class, span);
-        let ty = Type::Class(class_type);
+        let ty = SourceType::Class(class_type);
         self.record_call(expr, ty, call, exprs);
         Ok(ty)
     }
@@ -128,11 +132,12 @@ impl MethodAnalyzer<'_, '_, '_> {
         let classes = self.class.classes;
         let superclass = classes.superclass(class);
         let caller = ConstructorCaller::AnonymousClass(class);
-        let (call, is_variable_arity, exceptions) = match superclass {
+        let (call, params, is_variable_arity, exceptions) = match superclass {
             ClassType::Object => {
                 return match args {
                     [] => Ok(SuperclassConstructor {
                         params: Vec::new(),
+                        erased_params: Vec::new(),
                         is_variable_arity: false,
                         arguments: Arguments::fixed(&[], &[]),
                         exceptions: Vec::new(),
@@ -151,7 +156,13 @@ impl MethodAnalyzer<'_, '_, '_> {
                     self.select_constructor(source, name, args, caller, span, exprs)?;
                 let headers = &self.class.all.of(source).constructor_headers;
                 let selected = &headers[id.0];
-                (call, selected.is_variable_arity, &selected.exceptions)
+                let params = selected.source_params.clone();
+                (
+                    call,
+                    params,
+                    selected.is_variable_arity,
+                    &selected.exceptions,
+                )
             }
             _ => {
                 let call =
@@ -162,14 +173,21 @@ impl MethodAnalyzer<'_, '_, '_> {
                     it.name == CONSTRUCTOR_NAME && it.descriptor == call.invocation().descriptor()
                 });
                 let selected = selected.expect("the class has the selected constructor");
-                (call, selected.is_variable_arity(), &selected.exceptions)
+                let params = parameter_types(classes, selected)?;
+                let params = params.expect("a selected constructor has known parameters");
+                (
+                    call,
+                    params,
+                    selected.is_variable_arity(),
+                    &selected.exceptions,
+                )
             }
         };
         let exceptions = exceptions.iter().map(|it| classes.class_type(it));
         let exceptions = exceptions.collect::<Result<_, _>>()?;
-        let params = call.invocation().parameter_types().to_vec();
         Ok(SuperclassConstructor {
             params,
+            erased_params: call.invocation().parameter_types().to_vec(),
             is_variable_arity,
             arguments: call.arguments,
             exceptions,
@@ -208,13 +226,12 @@ impl MethodAnalyzer<'_, '_, '_> {
         let classes = self.class.classes;
         let class = self.class.this_class();
         let superclass = classes.superclass(class);
-        let params = creation.params.clone();
         let invocation = ResolvedInvocation::with_outer(
             classes,
             superclass,
             CONSTRUCTOR_NAME,
             classes.enclosing_instance(superclass)?,
-            params,
+            creation.super_params.clone(),
             Type::Void,
         );
         let arguments = Arguments::fixed(&creation.params, &creation.params);

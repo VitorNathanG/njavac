@@ -37,8 +37,8 @@ use super::{
     ASSERTIONS_DISABLED, Arguments, ArrayInitFacts, CallReceiver, ClassContext, ClosedResource,
     ConstructorCall, ConstructorId, ConstructorInfo, EnclosingInstance, ExprFacts, FieldAccess,
     FieldId, Finality, LibraryFieldId, LocalId, LocalInfo, MemberOrder, MethodHeader, MethodInfo,
-    ResolvedCall, ResolvedInvocation, ResolvedVar, SwitchDispatch, SwitchPlan, ValueConversion,
-    fits_integral_target, java_string_hash, resolve_declared_type,
+    ResolvedCall, ResolvedInvocation, ResolvedVar, SourceType, SwitchDispatch, SwitchPlan,
+    ValueConversion, fits_integral_target, java_string_hash, resolve_declared_type,
 };
 
 /// Dense active-scope index for DA/DU tracking. Indices `0..blank_final_count`
@@ -67,15 +67,15 @@ enum ActiveTarget {
         /// Whether anything but `this` qualifies the field, or another class declares it.
         qualified: bool,
     },
-    /// A field of a library class. It is always initialized.
-    LibraryField(LibraryFieldId),
+    /// A field of a library class with its type here. It is always initialized.
+    LibraryField(LibraryFieldId, SourceType),
     /// An array element of this type: never `final` and always initialized.
-    ArrayElement(Type),
+    ArrayElement(SourceType),
 }
 
 enum AnalyzerMode {
     /// A method, or a constructor, whose return type is `void`.
-    Method { return_type: Type },
+    Method { return_type: SourceType },
     /// A field initializer or an initializer block.
     Initializer { current_order: MemberOrder },
 }
@@ -406,7 +406,7 @@ pub(super) fn analyze_constructor(
         (decl.params.as_slice(), decl.body.as_slice())
     });
     let mut analyzer = MethodAnalyzer::new_constructor(class, &header.exceptions, expr_facts);
-    analyzer.declare_params(params, &header.params)?;
+    analyzer.declare_params(params, &header.source_params)?;
 
     let call_index = stmts
         .iter()
@@ -563,12 +563,12 @@ pub(super) fn analyze_method(
     );
     let mut analyzer = MethodAnalyzer::new_method(
         class,
-        header.return_type,
+        header.source_return_type,
         Permitted::Clause(&header.exceptions),
         !header.is_static,
         expr_facts,
     );
-    analyzer.declare_params(&method.params, &header.params)?;
+    analyzer.declare_params(&method.params, &header.source_params)?;
     let mut jls_reachable = true;
     match &method.body {
         MethodBody::Block { stmts, .. } => {
@@ -628,7 +628,7 @@ struct MethodAnalyzer<'a, 'c, 'm> {
     is_omitted: bool,
     /// The operand of the last cast that was reached, without parentheses, and the type of
     /// the cast. It stays set, because an expression is the operand of one cast at most.
-    cast_operand: Option<(ExprId, Type)>,
+    cast_operand: Option<(ExprId, SourceType)>,
     /// The next expression that has a context for a reference conditional expression.
     poly_expr: Option<(ExprId, PolyContext)>,
     locals: Vec<LocalInfo>,
@@ -665,7 +665,7 @@ struct MethodAnalyzer<'a, 'c, 'm> {
 impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     fn new_method(
         class: &'c ClassContext<'c>,
-        return_type: Type,
+        return_type: SourceType,
         permitted: Permitted<'c>,
         has_this: bool,
         expr_facts: &'a mut ExprFacts,
@@ -727,7 +727,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     }
 
     /// Declare the parameters, which are assigned on entry.
-    fn declare_params(&mut self, params: &[Param], types: &[Type]) -> SemaResult<()> {
+    fn declare_params(&mut self, params: &[Param], types: &[SourceType]) -> SemaResult<()> {
         for (param, &ty) in params.iter().zip(types) {
             let finality = if param.is_final {
                 Finality::NonBlankFinal
@@ -741,8 +741,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     }
 
     /// The type of `this`.
-    fn this_type(&self) -> Type {
-        Type::Class(ClassType::Source(self.class.this_class()))
+    fn this_type(&self) -> SourceType {
+        SourceType::Class(ClassType::Source(self.class.this_class()))
     }
 
     /// An analyzer for a constructor with this `throws` clause, before the constructor call.
@@ -752,7 +752,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         expr_facts: &'a mut ExprFacts,
     ) -> Self {
         let permitted = Permitted::Clause(clause);
-        let mut analyzer = Self::new_method(class, Type::Void, permitted, true, expr_facts);
+        let mut analyzer = Self::new_method(class, SourceType::Void, permitted, true, expr_facts);
         analyzer.track_blank_finals(false);
         analyzer.early_construction = true;
         analyzer.has_outer_parameter = true;
@@ -770,7 +770,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             None if is_static => Permitted::Clause(&[]),
             None => Permitted::Constructors(&class.members.constructor_headers),
         };
-        let mut analyzer = Self::new_method(class, Type::Void, permitted, !is_static, expr_facts);
+        let mut analyzer =
+            Self::new_method(class, SourceType::Void, permitted, !is_static, expr_facts);
         analyzer.track_blank_finals(is_static);
         analyzer
     }
@@ -818,7 +819,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                             current_order: field.member_order,
                         };
                         let conversion =
-                            self.validate_var_init(init, field.ty, decl.span, exprs)?;
+                            self.validate_var_init(init, field.source_type, decl.span, exprs)?;
                         self.expr_facts.field_conversions[field.id.index()] = Some(conversion);
                     }
                 }
@@ -901,7 +902,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     /// The name of `class`, as if it occurred at `span`.
     fn class_name_at(&self, class: ClassType, span: Span) -> Name {
         Name {
-            text: Type::Class(class).source_name(self.class.classes),
+            text: SourceType::Class(class).source_name(self.class.classes),
             span,
         }
     }
@@ -1020,7 +1021,12 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         self.flow.truncate_above(scope.active_base);
     }
 
-    fn declare(&mut self, name: &Name, ty: Type, finality: Finality) -> SemaResult<ResolvedLocal> {
+    fn declare(
+        &mut self,
+        name: &Name,
+        ty: SourceType,
+        finality: Finality,
+    ) -> SemaResult<ResolvedLocal> {
         if self
             .scopes
             .iter()
@@ -1042,7 +1048,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         self.locals.push(LocalInfo {
             name: name.text.clone(),
             declaration: name.span,
-            ty,
+            ty: ty.erasure(),
+            source_type: ty,
             finality,
             constant: None,
             init_conversion: None,
@@ -1099,13 +1106,12 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     qualified: is_qualified || !self.class.is_own_field(field),
                 };
                 let var = ResolvedVar::Field { id, owner, access };
-                (target, var, info.ty, is_inherited)
+                (target, var, info.source_type, is_inherited)
             }
             FoundField::Library(record) => {
-                let field = library_field(self.class.classes, owner, record, name.span)?;
-                let ty = field.ty;
+                let (field, ty) = library_field(self.class.classes, owner, record, name.span)?;
                 let id = self.expr_facts.library_field_id(field);
-                let target = ActiveTarget::LibraryField(id);
+                let target = ActiveTarget::LibraryField(id, ty);
                 let own = self.class.classes.record(owner)?;
                 let is_inherited =
                     !own.is_some_and(|it| it.fields.iter().any(|it| std::ptr::eq(it, record)));
@@ -1149,7 +1155,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         self.check_unqualified_field_context(class, field, name, is_simple_assign)?;
         let is_enclosing = class != self.class.this_class() && !self.class.all.is_static(field);
         let (access, permission) = if is_enclosing {
-            let through = self.class.access_through(Type::Class(owner))?;
+            let through = self.class.access_through(SourceType::Class(owner))?;
             (FieldAccess::Enclosing(class), through)
         } else {
             (FieldAccess::Direct, self.scope.access)
@@ -1255,7 +1261,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     /// subclass of the selector's type (JLS 25 §14.11.1).
     fn is_unsupported_selector(
         &self,
-        ty: Type,
+        ty: SourceType,
         groups: &[SwitchGroup],
         exprs: &ExprArena,
     ) -> SemaResult<bool> {
@@ -1264,7 +1270,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         }
         let has_subclasses = matches!(
             ty,
-            Type::Class(
+            SourceType::Class(
                 ClassType::Object | ClassType::Serializable | ClassType::CloneableSerializable
             )
         );
@@ -1294,7 +1300,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         Ok(false)
     }
 
-    fn read_name(&mut self, expr: ExprId, name: &Name) -> SemaResult<Type> {
+    fn read_name(&mut self, expr: ExprId, name: &Name) -> SemaResult<SourceType> {
         if let Some(local) = self.lookup_local(&name.text) {
             self.expr_facts
                 .record_variable(expr, ResolvedVar::Local(local.id));
@@ -1312,17 +1318,16 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         }
     }
 
-    fn target_type(&self, target: ActiveTarget) -> Type {
+    fn target_type(&self, target: ActiveTarget) -> SourceType {
         match target {
             ActiveTarget::Local(local) => self.local_type(local.id),
-            ActiveTarget::Field { id, .. } => self.class.fields[id.index()].ty,
-            ActiveTarget::LibraryField(id) => self.expr_facts.library_field(id).ty,
-            ActiveTarget::ArrayElement(ty) => ty,
+            ActiveTarget::Field { id, .. } => self.class.fields[id.index()].source_type,
+            ActiveTarget::LibraryField(_, ty) | ActiveTarget::ArrayElement(ty) => ty,
         }
     }
 
-    fn local_type(&self, id: LocalId) -> Type {
-        self.locals[id.0].ty
+    fn local_type(&self, id: LocalId) -> SourceType {
+        self.locals[id.0].source_type
     }
 
     /// Assign the value of a parameter or of the initializer to a local.
@@ -1366,7 +1371,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             ActiveTarget::Field {
                 qualified: true, ..
             }
-            | ActiveTarget::LibraryField(_)
+            | ActiveTarget::LibraryField(..)
             | ActiveTarget::ArrayElement(_) => {}
         }
     }
@@ -1396,7 +1401,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             ActiveTarget::Field {
                 qualified: true, ..
             }
-            | ActiveTarget::LibraryField(_)
+            | ActiveTarget::LibraryField(..)
             | ActiveTarget::ArrayElement(_) => return,
         };
         let Some(&loop_idx) = self.active_loops.last() else {
@@ -1445,7 +1450,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 }
                 Ok(())
             }
-            ActiveTarget::LibraryField(id) => {
+            ActiveTarget::LibraryField(id, _) => {
                 let field = self.expr_facts.library_field(id);
                 if field.is_final {
                     return Err(Diagnostic::semantic(
@@ -1484,7 +1489,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             ActiveTarget::Field {
                 qualified: true, ..
             }
-            | ActiveTarget::LibraryField(_)
+            | ActiveTarget::LibraryField(..)
             | ActiveTarget::ArrayElement(_) => Ok(()),
         }
     }
@@ -1517,7 +1522,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             ActiveTarget::Field {
                 qualified: true, ..
             }
-            | ActiveTarget::LibraryField(_)
+            | ActiveTarget::LibraryField(..)
             | ActiveTarget::ArrayElement(_) => Ok(()),
         }
     }
@@ -1537,7 +1542,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 let constant = match init {
                     VarInit::Expr(expr) if decl.is_final => {
                         match (target, self.expr_facts.expr_constant(expr)) {
-                            (Type::Primitive(p), Some(CompileConstant::Primitive(val))) => {
+                            (SourceType::Primitive(p), Some(CompileConstant::Primitive(val))) => {
                                 Some(CompileConstant::Primitive(val.convert(p)))
                             }
                             (t, Some(CompileConstant::String(s))) if t.is_string() => {
@@ -1561,7 +1566,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     fn validate_var_init(
         &mut self,
         init: VarInit,
-        target: Type,
+        target: SourceType,
         span: Span,
         exprs: &ExprArena,
     ) -> SemaResult<ValueConversion> {
@@ -1577,18 +1582,18 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     fn validate_array_init(
         &mut self,
         id: ArrayInitId,
-        target: Type,
+        target: SourceType,
         exprs: &ExprArena,
     ) -> SemaResult<()> {
         let init = &self.class.array_inits[id];
-        let Some(array_type) = target.as_array() else {
+        let (Some(array), Type::Array(array_type)) = (target.as_array(), target.erasure()) else {
             return Err(Diagnostic::semantic(
                 init.span,
                 "illegal initializer for a non-array type",
             )
             .into());
         };
-        let component = array_type.component_type();
+        let component = array.component_type();
         let mut element_conversions = Vec::with_capacity(init.elements.len());
         for &element in &init.elements {
             element_conversions.push(self.validate_var_init(element, component, init.span, exprs)?);
@@ -2407,20 +2412,17 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU8;
     use std::sync::LazyLock;
 
     use super::{ActiveIndex, LocalBitSet, MethodAnalyzer};
-    use crate::ast::{
-        ArrayElement, ArrayInitArena, ClassTable, ClassType, Name, PrimitiveType, Type,
-    };
+    use crate::ast::{ArrayElement, ArrayInitArena, ClassTable, ClassType, Name, PrimitiveType};
     use crate::sema::member::Members;
     use crate::sema::scope::{Scope, UnitScope};
-    use crate::sema::{ClassContext, ClassMembers, ExprFacts, Finality};
+    use crate::sema::{ClassContext, ClassMembers, ExprFacts, Finality, SourceType};
     use crate::span::Span;
 
-    fn string_array() -> Type {
-        Type::array(ArrayElement::Class(ClassType::String), NonZeroU8::MIN)
+    fn string_array() -> SourceType {
+        SourceType::with_dims(ArrayElement::Class(ClassType::String), 1)
     }
 
     fn empty_class_ctx<'a>(

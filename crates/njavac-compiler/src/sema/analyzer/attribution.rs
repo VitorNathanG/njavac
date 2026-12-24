@@ -3,9 +3,7 @@ use crate::ast::{
     Name, NewArrayExpr, NewArrayKind, NewObjectExpr, PrimitiveType, QualifiedName,
     ReturnTypeSyntax, Type, TypeSyntax, UnaryOp, Visibility,
 };
-use std::borrow::Cow;
 use std::fmt;
-use std::num::NonZeroU8;
 
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::{
@@ -22,9 +20,11 @@ use super::super::constants::{
 };
 use super::super::inheritance::is_overridden_beside;
 use super::super::library_member::{
-    is_abstract, is_permitted, is_signature_polymorphic, parameter_types, result_type,
+    erased_parameters, is_abstract, is_permitted, is_signature_polymorphic, parameter_types,
+    result_type,
 };
 use super::super::member::{Denied, Found, FoundMethod};
+use super::super::overriding::invocation;
 use super::super::subtyping::{
     Support, conditional_reference_type, is_castable, is_interface, is_loosely_applicable,
     is_reference_subtype, is_strict_applicable, reference_comparison, unboxed_type,
@@ -33,9 +33,9 @@ use super::super::{
     Arguments, BinaryExpressionFacts, BoxConversion, CONSTRUCTOR_NAME, CallReceiver,
     CompoundAssignmentFacts, ConditionalFacts, ConditionalKind, ConstructorId, Conversion,
     DirectAttribution, EnclosingInstance, ExprFacts, FieldAccess, MethodHeader, ResolvedCall,
-    ResolvedInvocation, ResolvedVar, ValueConversion, binary_promote, conditional_numeric_type,
-    is_implicit_constant_narrowing, is_integral, is_numeric, primitive_widens_to, resolve_type,
-    select_chain_root, unary_promote,
+    ResolvedInvocation, ResolvedVar, SourceType, ValueConversion, binary_promote,
+    conditional_numeric_type, erasures, is_implicit_constant_narrowing, is_integral, is_numeric,
+    primitive_widens_to, resolve_type, select_chain_root, unary_promote,
 };
 use super::{
     ActiveTarget, BoolFlowState, ConstructorCaller, DaDuState, MethodAnalyzer, NamedVariable,
@@ -47,7 +47,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         &self,
         exprs: &ExprArena,
         expr: ExprId,
-        ty: Type,
+        ty: SourceType,
     ) -> (ConstantFact, BooleanFlow) {
         let constant = eval_constant(
             exprs,
@@ -100,7 +100,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         &mut self,
         expr: ExprId,
         exprs: &ExprArena,
-        ty: Type,
+        ty: SourceType,
         attribution: DirectAttribution,
     ) -> ConstantFact {
         let (constant, flow) = self.eval_expr_facts(exprs, expr, ty);
@@ -128,7 +128,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         expr: ExprId,
         span: Span,
         exprs: &ExprArena,
-    ) -> SemaResult<Type> {
+    ) -> SemaResult<SourceType> {
         let (ty, _) = self.validate_expr(expr, span, exprs)?;
         Ok(ty)
     }
@@ -137,18 +137,12 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     pub(super) fn record_call(
         &mut self,
         expr: ExprId,
-        ty: Type,
+        ty: SourceType,
         call: ResolvedCall,
         exprs: &ExprArena,
     ) {
         let (constant, flow) = self.eval_expr_facts(exprs, expr, ty);
         self.expr_facts.record_call(expr, ty, call, constant, flow);
-    }
-
-    fn record_method_call(&mut self, expr: ExprId, call: ResolvedCall, exprs: &ExprArena) -> Type {
-        let return_type = call.invocation().return_type();
-        self.record_call(expr, return_type, call, exprs);
-        return_type
     }
 
     fn resolve_target(
@@ -217,7 +211,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.early_construction = early_construction;
         let receiver = receiver?;
         self.require_accessible_type(receiver, name)?;
-        if let Type::Class(class) = receiver {
+        if let SourceType::Class(class) = receiver {
             let access = FieldAccess::Expression;
             let target = self.resolve_member_field(expr, class, name, access, !is_this, usage)?;
             if is_own
@@ -253,7 +247,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Check that members of a value of type `ty` can be used (JLS 25 §6.6.1).
-    pub(super) fn require_accessible_type(&self, ty: Type, name: &Name) -> SemaResult<()> {
+    pub(super) fn require_accessible_type(&self, ty: SourceType, name: &Name) -> SemaResult<()> {
         if self.class.is_accessible_type(ty)? {
             return Ok(());
         }
@@ -339,7 +333,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             Err(Diagnostic::semantic(span, message).into())
         };
         let this_class = ClassType::Source(self.class.this_class());
-        if !is_interface(classes, Type::Class(class)) {
+        if !is_interface(classes, class) {
             let mut enclosing = self.scope.enclosing_classes();
             let Some(object) = enclosing.find(|&it| ClassType::Source(it) == class) else {
                 return refuse("is neither a superinterface nor a class around the code");
@@ -451,7 +445,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         expr: ExprId,
         span: Span,
         exprs: &ExprArena,
-    ) -> SemaResult<(Type, Option<BoolFlowState>)> {
+    ) -> SemaResult<(SourceType, Option<BoolFlowState>)> {
         match &exprs[expr] {
             ExprKind::IntLit(_)
             | ExprKind::LongLit(_)
@@ -465,16 +459,16 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     ExprKind::LongLit(_) => PrimitiveType::Long.into(),
                     ExprKind::FloatLit(_) => PrimitiveType::Float.into(),
                     ExprKind::DoubleLit(_) => PrimitiveType::Double.into(),
-                    ExprKind::NullLit => Type::Null,
+                    ExprKind::NullLit => SourceType::Null,
                     ExprKind::CharLit(_) => PrimitiveType::Char.into(),
-                    ExprKind::StringLit(_) => Type::string(),
+                    ExprKind::StringLit(_) => SourceType::string(),
                     _ => unreachable!(),
                 };
                 self.record_expr_facts(expr, exprs, ty, DirectAttribution::Leaf);
                 Ok((ty, None))
             }
             ExprKind::BoolLit(value) => {
-                let ty: Type = PrimitiveType::Boolean.into();
+                let ty: SourceType = PrimitiveType::Boolean.into();
                 self.record_expr_facts(expr, exprs, ty, DirectAttribution::Leaf);
                 let bool_state = self.const_bool_flow(*value, self.flow.clone());
                 Ok((ty, Some(bool_state)))
@@ -561,7 +555,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             }
             ExprKind::InstanceOf { expr: inner, ty } => {
                 let attribution = self.validate_instance_of(ty, *inner, span, exprs)?;
-                let ty: Type = PrimitiveType::Boolean.into();
+                let ty: SourceType = PrimitiveType::Boolean.into();
                 let constant = self.record_expr_facts(expr, exprs, ty, attribution);
                 Ok(self.finish_leaf_expr(ty, constant))
             }
@@ -579,7 +573,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     let right_ty = self.unboxed(*right, right_ty);
                     self.validate_compare(*op, left_ty, right_ty, span)?
                 };
-                let ty: Type = PrimitiveType::Boolean.into();
+                let ty: SourceType = PrimitiveType::Boolean.into();
                 let constant = self.record_expr_facts(expr, exprs, ty, attribution);
                 Ok(self.finish_leaf_expr(ty, constant))
             }
@@ -614,23 +608,28 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         expr: ExprId,
         ty: &ReturnTypeSyntax,
         exprs: &ExprArena,
-    ) -> SemaResult<Type> {
+    ) -> SemaResult<SourceType> {
         let named = match ty {
-            ReturnTypeSyntax::Void(_) => Type::Void,
+            ReturnTypeSyntax::Void(_) => SourceType::Void,
             ReturnTypeSyntax::Type(ty) => resolve_type(&ty.base, ty.dims, ty.span, self.scope)?,
         };
-        let class = Type::Class(self.class.classes.class_type(JAVA_LANG_CLASS)?);
-        self.record_expr_facts(expr, exprs, class, DirectAttribution::ClassLiteral(named));
+        let class = SourceType::Class(self.class.classes.class_type(JAVA_LANG_CLASS)?);
+        self.record_expr_facts(
+            expr,
+            exprs,
+            class,
+            DirectAttribution::ClassLiteral(named.erasure()),
+        );
         Ok(class)
     }
 
     fn validate_cast_operand(
         &mut self,
         operand: ExprId,
-        target: Type,
+        target: SourceType,
         span: Span,
         exprs: &ExprArena,
-    ) -> SemaResult<Type> {
+    ) -> SemaResult<SourceType> {
         self.cast_operand = Some((exprs.unwrap_parens(operand), target));
         self.validate_expr_value(operand, span, exprs)
     }
@@ -644,12 +643,12 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         inner: ExprId,
         span: Span,
         exprs: &ExprArena,
-    ) -> SemaResult<Type> {
+    ) -> SemaResult<SourceType> {
         let target = resolve_type(&ty.base, ty.dims, ty.span, self.scope)?;
         let source = self.validate_cast_operand(inner, target, span, exprs)?;
         let source = match source {
-            Type::Primitive(primitive) => {
-                let boxed = Type::Class(self.wrapper(primitive)?);
+            SourceType::Primitive(primitive) => {
+                let boxed = SourceType::Class(self.wrapper(primitive)?);
                 if !is_reference_subtype(self.class.classes, boxed, target)? {
                     return Err(self.incompatible(source, target, span).into());
                 }
@@ -659,8 +658,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         };
         self.require_castable(source, target, span)?;
         // The verifier gives `null` no class, so its cast is kept.
-        let is_checked =
-            source == Type::Null || !is_reference_subtype(self.class.classes, source, target)?;
+        let is_checked = source == SourceType::Null
+            || !is_reference_subtype(self.class.classes, source, target)?;
         let attribution = if is_checked {
             DirectAttribution::CheckCast
         } else {
@@ -682,10 +681,15 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let source = self.validate_expr_value(inner, span, exprs)?;
         let target = resolve_type(&ty.base, ty.dims, ty.span, self.scope)?;
         self.require_castable(source, target, span)?;
-        Ok(DirectAttribution::InstanceOf(target))
+        Ok(DirectAttribution::InstanceOf(target.erasure()))
     }
 
-    fn require_castable(&self, source: Type, target: Type, span: Span) -> SemaResult<()> {
+    fn require_castable(
+        &self,
+        source: SourceType,
+        target: SourceType,
+        span: Span,
+    ) -> SemaResult<()> {
         let classes = self.class.classes;
         if source.is_reference_or_null() && is_castable(classes, source, target)? {
             return Ok(());
@@ -693,7 +697,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Err(self.incompatible(source, target, span).into())
     }
 
-    fn incompatible(&self, source: Type, target: Type, span: Span) -> Diagnostic {
+    fn incompatible(&self, source: SourceType, target: SourceType, span: Span) -> Diagnostic {
         let classes = self.class.classes;
         let message = format!(
             "incompatible types: `{}` cannot be converted to `{}`",
@@ -714,18 +718,19 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         expr: ExprId,
         source: PrimitiveType,
         primitive: PrimitiveType,
-    ) -> Result<Type, LibraryError> {
+    ) -> Result<SourceType, LibraryError> {
         let wrapper = self.wrapper(primitive)?;
         let value = Conversion::new(source, primitive);
         let conversion = BoxConversion::Boxing { value, wrapper };
         self.expr_facts.record_box_conversion(expr, conversion);
-        Ok(Type::Class(wrapper))
+        Ok(SourceType::Class(wrapper))
     }
 
     /// Unbox `expr` if its type `ty` is a wrapper class (JLS 25 §5.1.8). Returns the type of
     /// the converted value.
-    pub(super) fn unboxed(&mut self, expr: ExprId, ty: Type) -> Type {
-        let (Type::Class(wrapper), Some(value)) = (ty, unboxed_type(self.class.classes, ty)) else {
+    pub(super) fn unboxed(&mut self, expr: ExprId, ty: SourceType) -> SourceType {
+        let (SourceType::Class(wrapper), Some(value)) = (ty, unboxed_type(self.class.classes, ty))
+        else {
             return ty;
         };
         let conversion = BoxConversion::Unboxing {
@@ -743,7 +748,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         expr: ExprId,
         span: Span,
         exprs: &ExprArena,
-    ) -> SemaResult<Type> {
+    ) -> SemaResult<SourceType> {
         let ty = self.validate_expr_value(expr, span, exprs)?;
         Ok(self.unboxed(expr, ty))
     }
@@ -753,10 +758,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     fn unboxed_for_cast(
         &mut self,
         operand: ExprId,
-        source: Type,
+        source: SourceType,
         target: PrimitiveType,
         span: Span,
-    ) -> SemaResult<Type> {
+    ) -> SemaResult<SourceType> {
         if source.as_primitive().is_some() {
             return Ok(source);
         }
@@ -767,7 +772,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             return Ok(self.unboxed(operand, source));
         }
         let wrapper = self.wrapper(target)?;
-        if source == Type::Null || !is_castable(self.class.classes, source, Type::Class(wrapper))? {
+        if source == SourceType::Null
+            || !is_castable(self.class.classes, source, SourceType::Class(wrapper))?
+        {
             return Err(self.incompatible(source, target.into(), span).into());
         }
         let conversion = BoxConversion::Unboxing {
@@ -803,7 +810,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     pub(super) fn validate_assigned(
         &mut self,
         expr: ExprId,
-        target: Type,
+        target: SourceType,
         span: Span,
         exprs: &ExprArena,
     ) -> SemaResult<ValueConversion> {
@@ -819,7 +826,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         expr: ExprId,
         span: Span,
         exprs: &ExprArena,
-    ) -> SemaResult<Type> {
+    ) -> SemaResult<SourceType> {
         self.poly_expr = Some((exprs.unwrap_parens(expr), PolyContext::Argument));
         self.validate_expr_value(expr, span, exprs)
     }
@@ -831,7 +838,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         root: ExprId,
         span: Span,
         exprs: &ExprArena,
-    ) -> SemaResult<(Type, Option<BoolFlowState>)> {
+    ) -> SemaResult<(SourceType, Option<BoolFlowState>)> {
         let mut steps = Vec::new();
         let mut base = root;
         while let ExprKind::Select {
@@ -891,7 +898,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 self.require_accessible_type(ty, name)?;
             }
             ty = match (&exprs[step], ty) {
-                (ExprKind::Select { qualifier, name }, Type::Class(class)) => {
+                (ExprKind::Select { qualifier, name }, SourceType::Class(class)) => {
                     let is_this = is_this(exprs, *qualifier);
                     let access = FieldAccess::Expression;
                     let usage = FieldUse::Read;
@@ -930,11 +937,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     fn apply_index(
         &mut self,
         expr: ExprId,
-        array_ty: Type,
+        array_ty: SourceType,
         index: ExprId,
         span: Span,
         exprs: &ExprArena,
-    ) -> SemaResult<Type> {
+    ) -> SemaResult<SourceType> {
         let Some(array) = array_ty.as_array() else {
             return Err(Diagnostic::semantic(span, "array required for indexing").into());
         };
@@ -951,7 +958,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         new_array: &NewArrayExpr,
         span: Span,
         exprs: &ExprArena,
-    ) -> SemaResult<Type> {
+    ) -> SemaResult<SourceType> {
         let dims = match &new_array.kind {
             NewArrayKind::Dims {
                 dim_exprs,
@@ -979,9 +986,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         inner: ExprId,
         span: Span,
         exprs: &ExprArena,
-    ) -> SemaResult<(Type, Option<BoolFlowState>)> {
+    ) -> SemaResult<(SourceType, Option<BoolFlowState>)> {
         let inner_bool = self.validate_condition(inner, span, exprs, "unary `!`")?;
-        let ty: Type = PrimitiveType::Boolean.into();
+        let ty: SourceType = PrimitiveType::Boolean.into();
         let attribution = DirectAttribution::Operand(Conversion::new(
             PrimitiveType::Boolean,
             PrimitiveType::Boolean,
@@ -1001,7 +1008,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         inner: ExprId,
         span: Span,
         exprs: &ExprArena,
-    ) -> SemaResult<(Type, Option<BoolFlowState>)> {
+    ) -> SemaResult<(SourceType, Option<BoolFlowState>)> {
         let inner_ty = self.validate_operand(inner, span, exprs)?;
         match op {
             UnaryOp::Plus => self.require_numeric(inner_ty, span, "unary `+`")?,
@@ -1009,7 +1016,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             UnaryOp::BitNot => self.require_integral(inner_ty, span, "unary `~`")?,
             UnaryOp::Not => unreachable!("handled above"),
         }
-        let promoted: Type = unary_promote(inner_ty.primitive()).into();
+        let promoted: SourceType = unary_promote(inner_ty.primitive()).into();
         let attribution =
             DirectAttribution::Operand(Conversion::new(inner_ty.primitive(), promoted.primitive()));
         self.record_expr_facts(expr, exprs, promoted, attribution);
@@ -1025,7 +1032,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         root: ExprId,
         span: Span,
         exprs: &ExprArena,
-    ) -> SemaResult<(Type, Option<BoolFlowState>)> {
+    ) -> SemaResult<(SourceType, Option<BoolFlowState>)> {
         enum Work {
             Eval(ExprId),
             FinishParen(ExprId),
@@ -1048,7 +1055,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             if let Some(attr) = pending_attr {
                 expr_facts.record_expr(
                     expr,
-                    Type::string(),
+                    SourceType::string(),
                     attr,
                     ConstantFact::NonConstant,
                     BooleanFlow::Dynamic,
@@ -1066,7 +1073,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             if let Some(attr) = pending_attr {
                 expr_facts.record_expr(
                     expr,
-                    Type::string(),
+                    SourceType::string(),
                     attr,
                     fact.clone(),
                     BooleanFlow::Dynamic,
@@ -1076,7 +1083,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
 
         let mut work = vec![Work::Eval(root)];
-        let mut stack: Vec<(ExprId, Type, ConcatFact, Option<DirectAttribution>)> = Vec::new();
+        let mut stack: Vec<(ExprId, SourceType, ConcatFact, Option<DirectAttribution>)> =
+            Vec::new();
 
         while let Some(step) = work.pop() {
             match step {
@@ -1127,7 +1135,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     let is_concat =
                         op == BinOp::Add && (left_ty.is_string() || right_ty.is_string());
                     let (ty, attribution) = if is_concat {
-                        (Type::string(), DirectAttribution::StringConcat)
+                        (SourceType::string(), DirectAttribution::StringConcat)
                     } else {
                         let left_ty = self.unboxed(left_expr, left_ty);
                         let right_ty = self.unboxed(right_expr, right_ty);
@@ -1180,7 +1188,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         expr: ExprId,
         span: Span,
         exprs: &ExprArena,
-    ) -> SemaResult<(Type, Option<BoolFlowState>)> {
+    ) -> SemaResult<(SourceType, Option<BoolFlowState>)> {
         let ExprKind::Logical { op, left, right } = exprs[expr] else {
             unreachable!()
         };
@@ -1212,7 +1220,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             ),
         };
 
-        let ty: Type = PrimitiveType::Boolean.into();
+        let ty: SourceType = PrimitiveType::Boolean.into();
         let attribution = DirectAttribution::Binary(BinaryExpressionFacts {
             left: Conversion::new(PrimitiveType::Boolean, PrimitiveType::Boolean),
             right: Conversion::new(PrimitiveType::Boolean, PrimitiveType::Boolean),
@@ -1235,7 +1243,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         expr: ExprId,
         span: Span,
         exprs: &ExprArena,
-    ) -> SemaResult<(Type, Option<BoolFlowState>)> {
+    ) -> SemaResult<(SourceType, Option<BoolFlowState>)> {
         let ExprKind::Conditional {
             cond,
             then_expr,
@@ -1299,7 +1307,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let else_bool = split(else_bool, else_after);
             let when_true = intersect(then_bool.when_true, &else_bool.when_true);
             let when_false = intersect(then_bool.when_false, &else_bool.when_false);
-            let ty: Type = PrimitiveType::Boolean.into();
+            let ty: SourceType = PrimitiveType::Boolean.into();
             let facts = ConditionalFacts {
                 then_conv: Conversion::new(PrimitiveType::Boolean, PrimitiveType::Boolean),
                 else_conv: Conversion::new(PrimitiveType::Boolean, PrimitiveType::Boolean),
@@ -1323,7 +1331,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             self.expr_facts.expr_primitive_constant(then_expr),
             self.expr_facts.expr_primitive_constant(else_expr),
         );
-        let ty: Type = result_prim.into();
+        let ty: SourceType = result_prim.into();
         let facts = ConditionalFacts {
             then_conv: Conversion::new(then_prim, result_prim),
             else_conv: Conversion::new(else_prim, result_prim),
@@ -1335,8 +1343,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
 
     /// The type of the primitive value of a boolean or numeric expression, which can have a
     /// wrapper class as its type `ty` (JLS 25 §15.25).
-    fn primitive_value(&self, expr: ExprId, ty: Type, exprs: &ExprArena) -> Option<PrimitiveType> {
-        if let Type::Primitive(primitive) = ty {
+    fn primitive_value(
+        &self,
+        expr: ExprId,
+        ty: SourceType,
+        exprs: &ExprArena,
+    ) -> Option<PrimitiveType> {
+        if let SourceType::Primitive(primitive) = ty {
             return Some(primitive);
         }
         let value = unboxed_type(self.class.classes, ty)?;
@@ -1350,10 +1363,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     #[inline(never)]
     fn reference_conditional_type(
         &mut self,
-        arms: [(ExprId, Type); 2],
+        arms: [(ExprId, SourceType); 2],
         context: Option<PolyContext>,
         span: Span,
-    ) -> SemaResult<Type> {
+    ) -> SemaResult<SourceType> {
         match context {
             Some(PolyContext::Assignment(target)) => {
                 for (arm, ty) in arms {
@@ -1362,13 +1375,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 return Ok(target);
             }
             // The parameter gives the type when the method is known.
-            Some(PolyContext::Argument) => return Ok(Type::object()),
+            Some(PolyContext::Argument) => return Ok(SourceType::object()),
             None => {}
         }
-        let mut types = [Type::Null; 2];
+        let mut types = [SourceType::Null; 2];
         for (boxed, (_, ty)) in types.iter_mut().zip(arms) {
             *boxed = match ty {
-                Type::Primitive(primitive) => Type::Class(self.wrapper(primitive)?),
+                SourceType::Primitive(primitive) => SourceType::Class(self.wrapper(primitive)?),
                 _ => ty,
             };
         }
@@ -1378,7 +1391,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             return Err(Diagnostic::unsupported_semantic(span, message).into());
         };
         for (arm, ty) in arms {
-            if let Type::Primitive(primitive) = ty {
+            if let SourceType::Primitive(primitive) = ty {
                 self.box_value(arm, primitive, primitive)?;
             }
         }
@@ -1390,7 +1403,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         expr: ExprId,
         span: Span,
         exprs: &ExprArena,
-    ) -> SemaResult<(Type, Option<BoolFlowState>)> {
+    ) -> SemaResult<(SourceType, Option<BoolFlowState>)> {
         let ExprKind::Assign { target, value } = exprs[expr] else {
             unreachable!()
         };
@@ -1415,7 +1428,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         expr: ExprId,
         span: Span,
         exprs: &ExprArena,
-    ) -> SemaResult<(Type, Option<BoolFlowState>)> {
+    ) -> SemaResult<(SourceType, Option<BoolFlowState>)> {
         let ExprKind::CompoundAssign { op, target, value } = exprs[expr] else {
             unreachable!()
         };
@@ -1454,7 +1467,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         target: ExprId,
         span: Span,
         exprs: &ExprArena,
-    ) -> SemaResult<(Type, Option<BoolFlowState>)> {
+    ) -> SemaResult<(SourceType, Option<BoolFlowState>)> {
         let var = self.resolve_target(target, span, exprs, FieldUse::Update)?;
         self.require_target_writable(var, span)?;
         self.require_target_assigned(var, span)?;
@@ -1492,7 +1505,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
     }
 
-    fn finish_leaf_expr(&self, ty: Type, constant: ConstantFact) -> (Type, Option<BoolFlowState>) {
+    fn finish_leaf_expr(
+        &self,
+        ty: SourceType,
+        constant: ConstantFact,
+    ) -> (SourceType, Option<BoolFlowState>) {
         if !ty.is_boolean() {
             return (ty, None);
         }
@@ -1529,8 +1546,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             denied: found.denied,
         };
         // An interface has only the public methods of `Object` (JLS 25 §9.2).
-        let has_protected = access.permits_protected_of_object()
-            && !is_interface(self.class.classes, Type::Class(class));
+        let has_protected =
+            access.permits_protected_of_object() && !is_interface(self.class.classes, class);
         let declared_count = candidates.usable.len();
         for method in OBJECT_METHODS.iter() {
             let is_overridden = candidates.usable[..declared_count]
@@ -1588,7 +1605,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// only the public methods of `Object` (JLS 25 §9.2).
     fn has_method(&self, id: ClassId, name: &str) -> SemaResult<bool> {
         let class = ClassType::Source(id);
-        let is_interface = is_interface(self.class.classes, Type::Class(class));
+        let is_interface = is_interface(self.class.classes, class);
         if self.class.all.of(id).methods_by_name.contains_key(name)
             || OBJECT_METHODS
                 .iter()
@@ -1732,7 +1749,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         chosen: &Chosen<'_>,
         args: &[ExprId],
         operands: &[Operand],
-        types: &mut [Type],
+        types: &mut [SourceType],
         exprs: &ExprArena,
     ) -> SemaResult<()> {
         let classes = self.class.classes;
@@ -1748,12 +1765,16 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 // The type of a poly expression is its target type (§15.25.3): that of the
                 // parameter, or of its components in an invocation with variable arity.
                 (true, true) => {
-                    let objects = Type::array(ClassType::Object, NonZeroU8::MIN);
+                    let objects = SourceType::with_dims(ClassType::Object.into(), 1);
                     let mut is_array = args.len() == 1;
                     for operand in operands {
                         is_array = is_array && is_strict_applicable(classes, operand.ty, objects)?;
                     }
-                    if is_array { objects } else { Type::object() }
+                    if is_array {
+                        objects
+                    } else {
+                        SourceType::object()
+                    }
                 }
             };
             for operand in operands {
@@ -1770,7 +1791,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
 
     /// Give a reference conditional expression, the parentheses around it, and those among its
     /// operands the type `ty`.
-    fn set_conditional_type(&mut self, mut expr: ExprId, ty: Type, exprs: &ExprArena) {
+    fn set_conditional_type(&mut self, mut expr: ExprId, ty: SourceType, exprs: &ExprArena) {
         if !self.expr_facts.is_reference_kind(exprs.unwrap_parens(expr)) {
             return;
         }
@@ -1890,7 +1911,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
 
     fn method_access(&self, qualifier: MethodQualifier) -> SemaResult<Access<'c>> {
         Ok(match qualifier {
-            MethodQualifier::ClassName(class) => self.class.access_through(Type::Class(class))?,
+            MethodQualifier::ClassName(class) => {
+                self.class.access_through(SourceType::Class(class))?
+            }
             MethodQualifier::Expression(ty) => self.class.access_through(ty)?,
             MethodQualifier::None
             | MethodQualifier::Super
@@ -1960,6 +1983,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Err(Diagnostic::unsupported_semantic(name.span, message).into())
     }
 
+    /// The call of a method and the type of its expression.
     pub(super) fn resolve_method_call(
         &mut self,
         qualifier: MethodQualifier,
@@ -1968,7 +1992,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         span: Span,
         exprs: &ExprArena,
         result_use: ResultUse,
-    ) -> SemaResult<ResolvedCall> {
+    ) -> SemaResult<(ResolvedCall, SourceType)> {
         let this_class = self.class.this_class();
         let mut is_imported = false;
         let class = match qualifier {
@@ -1989,9 +2013,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 self.require_initialized_this(span)?;
                 interface
             }
-            MethodQualifier::ClassName(class) | MethodQualifier::Expression(Type::Class(class)) => {
-                class
-            }
+            MethodQualifier::ClassName(class)
+            | MethodQualifier::Expression(SourceType::Class(class)) => class,
             // The members of an array are those of `Object`, apart from its own.
             MethodQualifier::Expression(_) => ClassType::Object,
         };
@@ -2071,7 +2094,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 unreachable!("a call of a static method through `I.super` is refused")
             }
             // JLS 25 §15.12.3
-            (MethodQualifier::Expression(ty), true) if is_interface(self.class.classes, ty) => {
+            (MethodQualifier::Expression(_), true) if is_interface(self.class.classes, class) => {
                 return Err(Diagnostic::semantic(
                     name.span,
                     format!("static {callee} of an interface can be called only through its name"),
@@ -2115,16 +2138,17 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
         self.check_exceptions(&chosen, callee)?;
         let is_polymorphic = chosen.method.is_signature_polymorphic(classes)?;
-        let (owner, member, params, return_type) = match chosen.method {
+        let (invocation, arguments, result) = match chosen.method {
             MethodCandidate::Declared { owner, header } => {
                 let call = ResolvedCall::declared(
                     classes,
                     owner,
                     receiver,
                     header,
-                    arg_types.passed_to(&header.params),
+                    arg_types.passed_to(&header.source_params),
                 );
-                return self.through_accessor(host, call, is_static, is_super);
+                let call = self.through_accessor(host, call, is_static, is_super)?;
+                return Ok((call, header.source_return_type));
             }
             MethodCandidate::Library {
                 owner,
@@ -2132,27 +2156,36 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 params,
             } => {
                 let result = library_result.expect("the result of a library method is known");
-                let name = Cow::Owned(method.name.clone());
                 if is_polymorphic {
                     let params = self.polymorphic_parameters(callee, &arg_types.types)?;
                     let result = result_use.of_polymorphic(result);
-                    (owner, name, params, result)
+                    let name = method.name.clone();
+                    let erased = erasures(&params);
+                    let invocation =
+                        ResolvedInvocation::new(classes, owner, name, erased, result.erasure());
+                    (invocation, arg_types.passed_to(&params), result)
                 } else {
                     let params = params.expect("a chosen method has known parameters");
-                    (owner, name, params, result)
+                    let invocation = invocation(classes, owner, method)?;
+                    (invocation, arg_types.passed_to(&params), result)
                 }
             }
             MethodCandidate::Inherited(method) => match method.call {
                 ObjectMethodCall::Supported { return_type } => {
-                    let params = method.params.to_vec();
-                    let member = Cow::Borrowed(method.name);
                     // Each interface has the public methods of `Object` (JLS 25 §9.2).
-                    let owner = if is_interface(classes, Type::Class(class)) {
+                    let owner = if is_interface(classes, class) {
                         class
                     } else {
                         ClassType::Object
                     };
-                    (owner, member, params, return_type)
+                    let invocation = ResolvedInvocation::new(
+                        classes,
+                        owner,
+                        method.name,
+                        erasures(method.params),
+                        return_type.erasure(),
+                    );
+                    (invocation, arg_types.passed_to(method.params), return_type)
                 }
                 ObjectMethodCall::Unsupported => {
                     return Err(Diagnostic::unsupported_semantic(
@@ -2163,10 +2196,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 }
             },
         };
-        let arguments = arg_types.passed_to(&params);
-        let invocation = ResolvedInvocation::new(classes, owner, member, params, return_type);
         let call = ResolvedCall::new(receiver, invocation, arguments);
-        self.through_accessor(host, call, is_static, is_super)
+        let call = self.through_accessor(host, call, is_static, is_super)?;
+        Ok((call, result))
     }
 
     /// The parameter types of a call of a signature polymorphic method, which are those of
@@ -2176,19 +2208,19 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     fn polymorphic_parameters(
         &self,
         callee: Callee<'_>,
-        arg_types: &[Type],
-    ) -> SemaResult<Vec<Type>> {
+        arg_types: &[SourceType],
+    ) -> SemaResult<Vec<SourceType>> {
         let classes = self.class.classes;
         let mut slots = 1;
         let mut params = Vec::with_capacity(arg_types.len());
         for &ty in arg_types {
-            let param = if ty == Type::Null {
-                Type::Class(classes.class_type("java/lang/Void")?)
+            let param = if ty == SourceType::Null {
+                SourceType::Class(classes.class_type("java/lang/Void")?)
             } else {
                 named_type(classes, ty)?
             };
             slots += match param {
-                Type::Primitive(PrimitiveType::Long | PrimitiveType::Double) => 2,
+                SourceType::Primitive(PrimitiveType::Long | PrimitiveType::Double) => 2,
                 _ => 1,
             };
             params.push(param);
@@ -2286,7 +2318,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             class,
             CONSTRUCTOR_NAME,
             outer,
-            params,
+            erased_parameters(classes, method)?,
             Type::Void,
         );
         Ok(ResolvedCall::new(caller.receiver(), invocation, arguments))
@@ -2355,14 +2387,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         captures.add_creation(self.class.classes, user, class, span);
         let index = headers
             .iter()
-            .position(|header| header.params == chosen.method.params())
+            .position(|header| header.source_params == chosen.method.params())
             .expect("selected constructor is declared");
         let call = ResolvedCall::declared(
             self.class.classes,
             owner,
             caller.receiver(),
             &headers[index],
-            arg_types.passed_to(&headers[index].params),
+            arg_types.passed_to(&headers[index].source_params),
         );
         Ok((ConstructorId(index), call))
     }
@@ -2373,7 +2405,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         new_object: &NewObjectExpr,
         span: Span,
         exprs: &ExprArena,
-    ) -> SemaResult<Type> {
+    ) -> SemaResult<SourceType> {
         if let Some(position) = new_object.body {
             return self.validate_anonymous_class(expr, new_object, position, span, exprs);
         }
@@ -2420,7 +2452,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 unreachable!("no name denotes a conditional result type")
             }
         };
-        let ty = Type::Class(class_type);
+        let ty = SourceType::Class(class_type);
         self.record_call(expr, ty, call.with_enclosing(enclosing), exprs);
         Ok(ty)
     }
@@ -2433,10 +2465,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         span: Span,
         exprs: &ExprArena,
         result: ResultUse,
-    ) -> SemaResult<Type> {
+    ) -> SemaResult<SourceType> {
         let (qualifier, method_name) = match &exprs[target] {
             ExprKind::Name(method_name) => {
-                let call = self.resolve_method_call(
+                let (call, ty) = self.resolve_method_call(
                     MethodQualifier::None,
                     method_name,
                     args,
@@ -2444,7 +2476,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     exprs,
                     result,
                 )?;
-                return Ok(self.record_method_call(expr, call, exprs));
+                self.record_call(expr, ty, call, exprs);
+                return Ok(ty);
             }
             ExprKind::Select { qualifier, name } => (*qualifier, name),
             other => panic!("parser produced an invalid call target: {other:?}"),
@@ -2465,9 +2498,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 .map(|(class, _)| MethodQualifier::ClassName(class)),
         };
         if let Some(method_qualifier) = method_qualifier {
-            let call =
+            let (call, ty) =
                 self.resolve_method_call(method_qualifier, method_name, args, span, exprs, result)?;
-            return Ok(self.record_method_call(expr, call, exprs));
+            self.record_call(expr, ty, call, exprs);
+            return Ok(ty);
         }
 
         let receiver = self.validate_expr_value(qualifier, span, exprs)?;
@@ -2487,7 +2521,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             )
             .into());
         }
-        let call = self.resolve_method_call(
+        let (call, ty) = self.resolve_method_call(
             MethodQualifier::Expression(receiver),
             method_name,
             args,
@@ -2495,17 +2529,18 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             exprs,
             result,
         )?;
-        Ok(self.record_method_call(expr, call, exprs))
+        self.record_call(expr, ty, call, exprs);
+        Ok(ty)
     }
 
     /// Validate an operator other than string concatenation, whose operands are unboxed.
     fn validate_binary(
         &self,
         op: BinOp,
-        left: Type,
-        right: Type,
+        left: SourceType,
+        right: SourceType,
         span: Span,
-    ) -> SemaResult<(Type, DirectAttribution)> {
+    ) -> SemaResult<(SourceType, DirectAttribution)> {
         if matches!(op, BinOp::And | BinOp::Or | BinOp::Xor)
             && left.is_boolean()
             && right.is_boolean()
@@ -2553,8 +2588,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
 
     fn validate_reference_equality(
         &self,
-        left: Type,
-        right: Type,
+        left: SourceType,
+        right: SourceType,
         span: Span,
     ) -> SemaResult<DirectAttribution> {
         let classes = self.class.classes;
@@ -2581,8 +2616,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     fn validate_compare(
         &self,
         op: CmpOp,
-        left: Type,
-        right: Type,
+        left: SourceType,
+        right: SourceType,
         span: Span,
     ) -> SemaResult<DirectAttribution> {
         if matches!(op, CmpOp::Eq | CmpOp::Ne) {
@@ -2611,8 +2646,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// Convert `expr`, of the type `source`, in an assignment context (JLS 25 §5.2).
     fn convert_assigned(
         &mut self,
-        target: Type,
-        source: Type,
+        target: SourceType,
+        source: SourceType,
         expr: ExprId,
         span: Span,
     ) -> SemaResult<ValueConversion> {
@@ -2621,7 +2656,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
         // Only a constant can be narrowed, also before it is boxed.
         let narrowed = match target {
-            Type::Class(_) => unboxed_type(self.class.classes, target),
+            SourceType::Class(_) => unboxed_type(self.class.classes, target),
             _ => target.as_primitive(),
         };
         let constant = self.expr_facts.expr_primitive_constant(expr);
@@ -2652,16 +2687,18 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// `target`.
     fn convert_loosely(
         &mut self,
-        target: Type,
-        source: Type,
+        target: SourceType,
+        source: SourceType,
         expr: ExprId,
-    ) -> Result<Option<Type>, LibraryError> {
+    ) -> Result<Option<SourceType>, LibraryError> {
         if !is_loosely_applicable(self.class.classes, source, target)? {
             return Ok(None);
         }
         Ok(Some(match (source, target) {
-            (Type::Primitive(value), Type::Class(_)) => self.box_value(expr, value, value)?,
-            (Type::Class(_), Type::Primitive(_)) => self.unboxed(expr, source),
+            (SourceType::Primitive(value), SourceType::Class(_)) => {
+                self.box_value(expr, value, value)?
+            }
+            (SourceType::Class(_), SourceType::Primitive(_)) => self.unboxed(expr, source),
             _ => source,
         }))
     }
@@ -2669,8 +2706,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     pub(super) fn require_compound(
         &self,
         op: BinOp,
-        target: Type,
-        source: Type,
+        target: SourceType,
+        source: SourceType,
         span: Span,
     ) -> SemaResult<CompoundAssignmentFacts> {
         let valid = if op.is_shift() {
@@ -2705,7 +2742,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
     }
 
-    fn require_numeric(&self, ty: Type, span: Span, context: &str) -> SemaResult<()> {
+    fn require_numeric(&self, ty: SourceType, span: Span, context: &str) -> SemaResult<()> {
         if is_numeric(ty) {
             Ok(())
         } else {
@@ -2713,7 +2750,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
     }
 
-    fn require_integral(&self, ty: Type, span: Span, context: &str) -> SemaResult<()> {
+    fn require_integral(&self, ty: SourceType, span: Span, context: &str) -> SemaResult<()> {
         if is_integral(ty) {
             Ok(())
         } else {
@@ -2722,7 +2759,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Require a type that unary numeric promotion turns into `int`.
-    fn require_int_promotable(&self, ty: Type, span: Span, context: &str) -> SemaResult<()> {
+    fn require_int_promotable(&self, ty: SourceType, span: Span, context: &str) -> SemaResult<()> {
         if is_integral(ty) && unary_promote(ty.primitive()) == PrimitiveType::Int {
             Ok(())
         } else {
@@ -2782,7 +2819,7 @@ enum QualifiedSuper {
 #[derive(Clone, Copy)]
 pub(super) enum PolyContext {
     /// An assignment context with this type.
-    Assignment(Type),
+    Assignment(SourceType),
     Argument,
 }
 
@@ -2800,7 +2837,7 @@ pub(super) enum MethodQualifier {
     /// The name of a class.
     ClassName(ClassType),
     /// An expression of this type.
-    Expression(Type),
+    Expression(SourceType),
 }
 
 /// The methods or constructors that a call can select, whatever the types are.
@@ -2839,16 +2876,16 @@ pub(super) enum MethodCandidate<'c> {
         owner: ClassType,
         method: &'c MethodRecord,
         /// Nothing if a parameter is generic or inaccessible.
-        params: Option<Vec<Type>>,
+        params: Option<Vec<SourceType>>,
     },
     Inherited(&'static ObjectMethod),
 }
 
 impl MethodCandidate<'_> {
     /// The parameter types, or none if they are undecidable.
-    fn params(&self) -> &[Type] {
+    fn params(&self) -> &[SourceType] {
         match self {
-            MethodCandidate::Declared { header, .. } => &header.params,
+            MethodCandidate::Declared { header, .. } => &header.source_params,
             MethodCandidate::Library { params, .. } => params.as_deref().unwrap_or_default(),
             MethodCandidate::Inherited(method) => method.params,
         }
@@ -2912,7 +2949,7 @@ impl MethodCandidate<'_> {
     }
 
     /// The type of the parameter for the argument at `position`.
-    fn parameter_type(&self, position: usize, phase: Phase) -> Type {
+    fn parameter_type(&self, position: usize, phase: Phase) -> SourceType {
         match phase {
             Phase::Strict | Phase::Loose => self.params()[position],
             Phase::VariableArity => variable_arity_type(self.params(), position),
@@ -3029,7 +3066,7 @@ struct Operand {
     position: usize,
     /// The operand, with parentheses around it.
     expr: ExprId,
-    ty: Type,
+    ty: SourceType,
 }
 
 /// The number of the arguments that have these operands. Each has at least one.
@@ -3039,7 +3076,7 @@ fn argument_count(operands: &[Operand]) -> usize {
 
 /// The type that a descriptor names for `ty`, with `Serializable` in place of the types
 /// that only a conditional expression has.
-fn named_type(classes: &ClassTable<'_>, ty: Type) -> Result<Type, LibraryError> {
+fn named_type(classes: &ClassTable<'_>, ty: SourceType) -> Result<SourceType, LibraryError> {
     let named = |class: ClassType| match class {
         ClassType::Serializable | ClassType::CloneableSerializable => {
             classes.class_type("java/io/Serializable")
@@ -3047,12 +3084,12 @@ fn named_type(classes: &ClassTable<'_>, ty: Type) -> Result<Type, LibraryError> 
         class => Ok(class),
     };
     Ok(match ty {
-        Type::Class(class) => Type::Class(named(class)?),
-        Type::Array(array) => match array.element() {
-            ArrayElement::Class(class) => Type::Array(array.with_element(named(class)?)),
+        SourceType::Class(class) => SourceType::Class(named(class)?),
+        SourceType::Array(array) => match array.element() {
+            ArrayElement::Class(class) => SourceType::Array(array.with_element(named(class)?)),
             ArrayElement::Primitive(_) => ty,
         },
-        Type::Void | Type::Null | Type::Primitive(_) => ty,
+        SourceType::Void | SourceType::Null | SourceType::Primitive(_) => ty,
     })
 }
 
@@ -3062,7 +3099,7 @@ pub(super) enum ResultUse {
     /// The call is a statement, or in the initializer or update of a `for`.
     Discarded,
     /// The call is the operand of a cast to this type.
-    Cast(Type),
+    Cast(SourceType),
     Value,
 }
 
@@ -3072,10 +3109,10 @@ impl ResultUse {
     }
 
     /// The result type of a call of a method that declares `result` (JLS 25 §15.12.3).
-    fn of_polymorphic(self, result: Type) -> Type {
+    fn of_polymorphic(self, result: SourceType) -> SourceType {
         match self {
-            _ if result != Type::object() => result,
-            ResultUse::Discarded => Type::Void,
+            _ if result != SourceType::object() => result,
+            ResultUse::Discarded => SourceType::Void,
             ResultUse::Cast(target) => target,
             ResultUse::Value => result,
         }
@@ -3103,13 +3140,13 @@ enum Phase {
 
 /// The types of the arguments of a call after boxing and unboxing.
 struct ArgumentTypes {
-    types: Vec<Type>,
+    types: Vec<SourceType>,
     is_variable_arity: bool,
 }
 
 impl ArgumentTypes {
     /// The arguments for these parameters.
-    fn passed_to(self, parameters: &[Type]) -> Arguments {
+    fn passed_to(self, parameters: &[SourceType]) -> Arguments {
         if !self.is_variable_arity {
             return Arguments::fixed(&self.types, parameters);
         }
@@ -3127,10 +3164,10 @@ impl ArgumentTypes {
 }
 
 /// The type of the variable arity parameter for the argument at `position` (JLS 25 §15.12.2.4).
-fn variable_arity_type(parameters: &[Type], position: usize) -> Type {
+fn variable_arity_type(parameters: &[SourceType], position: usize) -> SourceType {
     match parameters.split_last() {
         Some((_, fixed)) if position < fixed.len() => fixed[position],
-        Some((Type::Array(last), _)) => last.component_type(),
+        Some((SourceType::Array(last), _)) => last.component_type(),
         _ => unreachable!("a variable arity parameter is an array"),
     }
 }
@@ -3180,7 +3217,7 @@ fn preferred_candidate(
     let mut results = Vec::with_capacity(candidates.len());
     for candidate in candidates {
         let result = match candidate {
-            MethodCandidate::Declared { header, .. } => Some(header.return_type),
+            MethodCandidate::Declared { header, .. } => Some(header.source_return_type),
             MethodCandidate::Library { method, .. } => result_type(classes, method)?,
             MethodCandidate::Inherited(_) => None,
         };
@@ -3205,7 +3242,7 @@ fn preferred_candidate(
 /// An instance method of `java.lang.Object`.
 pub(in crate::sema) struct ObjectMethod {
     pub(in crate::sema) name: &'static str,
-    pub(in crate::sema) params: &'static [Type],
+    pub(in crate::sema) params: &'static [SourceType],
     pub(in crate::sema) is_void: bool,
     /// Whether the method is `protected`. Then a class can call it only through
     /// its own type.
@@ -3216,12 +3253,16 @@ pub(in crate::sema) struct ObjectMethod {
 }
 
 pub(in crate::sema) enum ObjectMethodCall {
-    Supported { return_type: Type },
+    Supported { return_type: SourceType },
     Unsupported,
 }
 
 impl ObjectMethod {
-    const fn supported(name: &'static str, params: &'static [Type], return_type: Type) -> Self {
+    const fn supported(
+        name: &'static str,
+        params: &'static [SourceType],
+        return_type: SourceType,
+    ) -> Self {
         Self {
             name,
             params,
@@ -3243,7 +3284,7 @@ impl ObjectMethod {
         }
     }
 
-    const fn wait(params: &'static [Type]) -> Self {
+    const fn wait(params: &'static [SourceType]) -> Self {
         Self {
             name: "wait",
             params,
@@ -3251,20 +3292,20 @@ impl ObjectMethod {
             is_protected: false,
             exceptions: &["java/lang/InterruptedException"],
             call: ObjectMethodCall::Supported {
-                return_type: Type::Void,
+                return_type: SourceType::Void,
             },
         }
     }
 
     const fn protected(
         name: &'static str,
-        return_type: Type,
+        return_type: SourceType,
         exceptions: &'static [&'static str],
     ) -> Self {
         Self {
             name,
             params: &[],
-            is_void: matches!(return_type, Type::Void),
+            is_void: matches!(return_type, SourceType::Void),
             is_protected: true,
             exceptions,
             call: ObjectMethodCall::Supported { return_type },
@@ -3273,28 +3314,28 @@ impl ObjectMethod {
 }
 
 pub(in crate::sema) static OBJECT_METHODS: [ObjectMethod; 11] = [
-    ObjectMethod::supported("toString", &[], Type::Class(ClassType::String)),
+    ObjectMethod::supported("toString", &[], SourceType::Class(ClassType::String)),
     ObjectMethod::supported(
         "equals",
-        &[Type::Class(ClassType::Object)],
-        Type::Primitive(PrimitiveType::Boolean),
+        &[SourceType::Class(ClassType::Object)],
+        SourceType::Primitive(PrimitiveType::Boolean),
     ),
-    ObjectMethod::supported("hashCode", &[], Type::Primitive(PrimitiveType::Int)),
+    ObjectMethod::supported("hashCode", &[], SourceType::Primitive(PrimitiveType::Int)),
     ObjectMethod::unsupported("getClass", false),
     ObjectMethod::unsupported("notify", true),
     ObjectMethod::unsupported("notifyAll", true),
     ObjectMethod::wait(&[]),
-    ObjectMethod::wait(&[Type::Primitive(PrimitiveType::Long)]),
+    ObjectMethod::wait(&[SourceType::Primitive(PrimitiveType::Long)]),
     ObjectMethod::wait(&[
-        Type::Primitive(PrimitiveType::Long),
-        Type::Primitive(PrimitiveType::Int),
+        SourceType::Primitive(PrimitiveType::Long),
+        SourceType::Primitive(PrimitiveType::Int),
     ]),
     ObjectMethod::protected(
         "clone",
-        Type::Class(ClassType::Object),
+        SourceType::Class(ClassType::Object),
         &["java/lang/CloneNotSupportedException"],
     ),
-    ObjectMethod::protected("finalize", Type::Void, &[JAVA_LANG_THROWABLE]),
+    ObjectMethod::protected("finalize", SourceType::Void, &[JAVA_LANG_THROWABLE]),
 ];
 
 enum OverloadError {

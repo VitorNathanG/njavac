@@ -2,10 +2,10 @@
 
 use std::num::NonZeroU8;
 
-use super::CONSTRUCTOR_NAME;
 use super::analyzer::{OBJECT_METHODS, ObjectMethodCall};
 use super::constants::{CompileConstant, PrimitiveConstant};
 use super::subtyping::is_reference_subtype;
+use super::{CONSTRUCTOR_NAME, SourceType};
 use crate::ast::{ArrayElement, ClassTable, ClassType, PrimitiveType, Type};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::java_string::JavaString;
@@ -63,7 +63,19 @@ pub fn object_difference(library: &Library) -> Result<Option<String>, LibraryErr
 
 /// The type that `erased` describes, also if code cannot use it.
 pub(super) fn to_type(classes: &ClassTable<'_>, erased: &ErasedType) -> Result<Type, LibraryError> {
-    let element = match &erased.element {
+    let element = element(classes, &erased.element)?;
+    Ok(NonZeroU8::new(erased.dims)
+        .map_or_else(|| element.into(), |dims| Type::array(element, dims)))
+}
+
+/// The type that a declaration without type variables has in the source language.
+fn declared_type(classes: &ClassTable<'_>, ty: &TypeUse) -> Result<SourceType, LibraryError> {
+    let element = element(classes, &ty.erased.element)?;
+    Ok(SourceType::with_dims(element, ty.erased.dims))
+}
+
+fn element(classes: &ClassTable<'_>, element: &Element) -> Result<ArrayElement, LibraryError> {
+    Ok(match element {
         Element::Primitive(primitive) => ArrayElement::Primitive(match primitive {
             Primitive::Boolean => PrimitiveType::Boolean,
             Primitive::Byte => PrimitiveType::Byte,
@@ -75,9 +87,7 @@ pub(super) fn to_type(classes: &ClassTable<'_>, erased: &ErasedType) -> Result<T
             Primitive::Double => PrimitiveType::Double,
         }),
         Element::Class(name) => ArrayElement::Class(classes.class_type(name)?),
-    };
-    Ok(NonZeroU8::new(erased.dims)
-        .map_or_else(|| element.into(), |dims| Type::array(element, dims)))
+    })
 }
 
 /// Whether the element of `ty` is a class whose values this compiler lets pass. Values of
@@ -105,11 +115,11 @@ fn is_supported_element(classes: &ClassTable<'_>, ty: &TypeUse) -> Result<bool, 
 
 /// The type of a member that is used, unless it is generic or an inaccessible one of the
 /// JDK.
-fn used_type(classes: &ClassTable<'_>, ty: &TypeUse) -> Result<Option<Type>, LibraryError> {
+fn used_type(classes: &ClassTable<'_>, ty: &TypeUse) -> Result<Option<SourceType>, LibraryError> {
     if ty.mentions_variable || !is_supported_element(classes, ty)? {
         return Ok(None);
     }
-    to_type(classes, &ty.erased).map(Some)
+    declared_type(classes, ty).map(Some)
 }
 
 /// A field that an expression selects. `owner` is the class that the reference in
@@ -118,19 +128,20 @@ fn used_type(classes: &ClassTable<'_>, ty: &TypeUse) -> Result<Option<Type>, Lib
 pub(crate) struct LibraryField {
     pub(crate) owner: ClassType,
     pub(crate) name: String,
+    /// The erasure of the declared type, which the descriptor has.
     pub(crate) ty: Type,
     pub(crate) is_static: bool,
     pub(crate) is_final: bool,
     pub(crate) constant: Option<CompileConstant>,
 }
 
-/// The field `field` as a member of `owner`.
+/// The field `field` as a member of `owner`, and the type of an expression that selects it.
 pub(super) fn library_field(
     classes: &ClassTable<'_>,
     owner: ClassType,
     field: &FieldRecord,
     span: Span,
-) -> SemaResult<LibraryField> {
+) -> SemaResult<(LibraryField, SourceType)> {
     let ty = used_type(classes, &field.ty)?.filter(|_| !field.preview);
     let Some(ty) = ty else {
         return Err(Diagnostic::unsupported_semantic(
@@ -140,17 +151,18 @@ pub(super) fn library_field(
         .into());
     };
     let is_final = field.flags & ACC_FINAL != 0;
-    Ok(LibraryField {
+    let field = LibraryField {
         owner,
         name: field.name.clone(),
-        ty,
+        ty: to_type(classes, &field.ty.erased)?,
         is_static: field.is_static(),
         is_final,
         constant: field
             .constant
             .as_ref()
             .and_then(|value| constant(ty, value)),
-    })
+    };
+    Ok((field, ty))
 }
 
 /// The member classes `name` of `class` that code with `access` can use. One that the class
@@ -244,7 +256,7 @@ fn declared_class<'t>(record: &'t ClassFileRecord, name: &str) -> Option<&'t Inn
 }
 
 /// The value of a `ConstantValue` as a constant of type `ty`.
-fn constant(ty: Type, value: &ConstantRecord) -> Option<CompileConstant> {
+fn constant(ty: SourceType, value: &ConstantRecord) -> Option<CompileConstant> {
     let primitive = match value {
         ConstantRecord::String(units) => {
             return ty
@@ -291,12 +303,22 @@ impl MethodRecord {
     }
 }
 
+/// The parameter types in the descriptor of `method`, without the enclosing instance of an
+/// inner class.
+pub(super) fn erased_parameters(
+    classes: &ClassTable<'_>,
+    method: &MethodRecord,
+) -> Result<Vec<Type>, LibraryError> {
+    let parameters = method.signature.parameters.iter();
+    parameters.map(|it| to_type(classes, &it.erased)).collect()
+}
+
 /// The parameter types, unless the method is generic or one of them is generic or an
 /// inaccessible class of the JDK.
 pub(super) fn parameter_types(
     classes: &ClassTable<'_>,
     method: &MethodRecord,
-) -> Result<Option<Vec<Type>>, LibraryError> {
+) -> Result<Option<Vec<SourceType>>, LibraryError> {
     if !method.signature.type_parameters.is_empty() {
         return Ok(None);
     }
@@ -328,12 +350,12 @@ pub(super) fn is_signature_polymorphic(owner: &ClassFileRecord, method: &MethodR
 pub(super) fn result_type(
     classes: &ClassTable<'_>,
     method: &MethodRecord,
-) -> Result<Option<Type>, LibraryError> {
+) -> Result<Option<SourceType>, LibraryError> {
     if method.preview {
         return Ok(None);
     }
     match &method.signature.result {
-        None => Ok(Some(Type::Void)),
+        None => Ok(Some(SourceType::Void)),
         Some(ty) => used_type(classes, ty),
     }
 }
@@ -368,9 +390,10 @@ pub(super) fn is_permitted(
 }
 
 /// Whether a value of type `ty` can be thrown (JLS 25 §14.18).
-pub(super) fn is_throwable(classes: &ClassTable<'_>, ty: Type) -> Result<bool, LibraryError> {
+pub(super) fn is_throwable(classes: &ClassTable<'_>, ty: SourceType) -> Result<bool, LibraryError> {
     let throwable = classes.class_type(JAVA_LANG_THROWABLE)?;
-    Ok(ty.is_reference_or_null() && is_reference_subtype(classes, ty, Type::Class(throwable))?)
+    Ok(ty.is_reference_or_null()
+        && is_reference_subtype(classes, ty, SourceType::Class(throwable))?)
 }
 
 /// Whether `exception` is a checked exception class (JLS 25 §11.1.1).
