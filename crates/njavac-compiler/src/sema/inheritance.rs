@@ -1,11 +1,12 @@
-//! The rules on the methods that a class with superinterfaces or an abstract superclass
-//! inherits (JLS 25 §8.4.8.3, §8.4.8.4), and its bridges for those of the superclass.
+//! The rules on the methods that a class or interface with superinterfaces or an abstract
+//! superclass inherits (JLS 25 §8.4.8.3, §8.4.8.4, §9.4.1), and its bridges for those of the
+//! superclass.
 
 use super::CallReceiver;
 use super::library_member::{is_checked, to_type};
 use super::overriding::{Bridge, invocation, overridden_result};
 use super::subtyping::is_reference_subtype;
-use crate::ast::{ArrayElement, Class, ClassId, ClassTable, ClassType, Extensibility, Type};
+use crate::ast::{ArrayElement, Class, ClassId, ClassKind, ClassTable, ClassType, Type};
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::fxhash::FxHashSet;
 use crate::library::{
@@ -53,7 +54,8 @@ pub(super) fn check_inherited_methods(
     let has_interfaces = !classes.parents(id).interfaces.is_empty();
     if has_interfaces && let Some(ty) = conflicting_supertype(types) {
         return Err(inheritance.refuse(format!(
-            "class `{}` inherits `{}` with different type arguments",
+            "{} `{}` inherits `{}` with different type arguments",
+            class.noun(),
             class.name,
             ty.record.name.replace('/', ".")
         )));
@@ -213,7 +215,9 @@ impl Inheritance<'_> {
             .filter(|it| self.is_interface(it.owner) && !it.method.is_static())
             .collect();
         self.check_erasures(&members, &of_interfaces, &declared)?;
-        self.check_object_method(name, &members, &of_interfaces)?;
+        if !self.class.is_interface() {
+            self.check_object_method(name, &members, &of_interfaces)?;
+        }
         for member in &members {
             let is_implementation = member.owner != 0
                 && !self.is_interface(member.owner)
@@ -443,7 +447,8 @@ impl Inheritance<'_> {
             let mut defaults = equal.iter().filter(|it| !it.method.is_abstract());
             if defaults.any(|it| is_new(it)) && equal.iter().all(|it| is_interface(it)) {
                 return Err(self.refuse(format!(
-                    "class `{}` inherits a default method `{name}` and another one from {}",
+                    "{} `{}` inherits a default method `{name}` and another one from {}",
+                    self.class.noun(),
                     self.class.name,
                     owners()
                 )));
@@ -496,9 +501,7 @@ impl Inheritance<'_> {
             });
             for method in std::iter::once(default).chain(overridden) {
                 let descriptor = &method.method.descriptor;
-                if self.class.extensibility != Extensibility::Abstract
-                    && self.captures(name, descriptor)
-                {
+                if self.class.kind != ClassKind::Abstract && self.captures(name, descriptor) {
                     return Err(self.unsupported(format!(
                         "inheriting the default method `{name}` of `{}` beside one with package access of a superclass is unsupported",
                         self.name_of(default.owner)

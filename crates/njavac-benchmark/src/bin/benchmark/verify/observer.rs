@@ -1584,7 +1584,7 @@ pub(super) fn mutate_major_version(base: &[u8], major: u16) -> Result<Vec<u8>, S
     Ok(out)
 }
 
-fn mutate_class_access_flags(
+pub(super) fn mutate_class_access_flags(
     base: &[u8],
     transform: impl FnOnce(u16) -> u16,
 ) -> Result<Vec<u8>, String> {

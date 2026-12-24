@@ -22,9 +22,9 @@ use image::Image;
 
 pub(crate) use access::{Access, Selection};
 pub(crate) use class_file::{
-    ACC_ABSTRACT, ACC_FINAL, ACC_NATIVE, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC,
-    ACC_SYNTHETIC, ClassFileRecord, ConstantRecord, FieldRecord, InnerClassRecord, MethodRecord,
-    Origin,
+    ACC_ABSTRACT, ACC_FINAL, ACC_INTERFACE, ACC_NATIVE, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC,
+    ACC_STATIC, ACC_SYNTHETIC, ClassFileRecord, ConstantRecord, FieldRecord, InnerClassRecord,
+    MethodRecord, Origin,
 };
 pub(crate) use hierarchy::{
     KnownType, Member, SourceClasses, Supertype, conflicting_supertype, direct_supertypes,

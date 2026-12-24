@@ -380,7 +380,7 @@ fn the_clause_names_interfaces() {
             ),
             (
                 SemanticError,
-                "`Sealed` is sealed and does not permit this class",
+                "`Sealed` is sealed and does not permit this type",
                 &["class X implements ¦l.Sealed {}"],
             ),
             (
@@ -1080,7 +1080,7 @@ fn a_class_is_converted_to_its_interfaces() {
         &library,
         &[(
             UnsupportedSemantic,
-            "a conditional expression over unrelated library types is unsupported",
+            "a conditional expression over unrelated types is unsupported",
             &[
                 "class X { Object f(boolean c, A a, B b) { ¦return c ? a : b; } } class A implements Runnable { public void run() {} } class B implements Runnable { public void run() {} }",
             ],

@@ -3,7 +3,7 @@
 //!
 //! Declares the classes in the order of the program (JLS 25 §7.6), resolves the package
 //! and the imports of each unit (JLS 25 §7.4, §7.5), then the superclasses and
-//! superinterfaces (JLS 25 §8.1.4, §8.1.5), collects the field, constructor, and method headers of all classes in that
+//! superinterfaces (JLS 25 §8.1.4, §8.1.5, §9.1.3), collects the field, constructor, and method headers of all classes in that
 //! order (validating duplicate members, `Object` hiding/override rules, and the JVMS 25
 //! §4.3.3 255 parameter-slot limit), checks them against the inherited members (JLS 25
 //! §8.4.8), pre-resolves acyclic `final` `ConstantValue` expressions, validates field initialization (JLS 25 §8.3.3 forward references
@@ -1364,8 +1364,11 @@ fn recorded_members(
     for class in all_members.iter().map(|members| members.id) {
         if classes.has_supertypes(class) {
             is_recorded[class.index()] = true;
-            if let ClassType::Source(superclass) = classes.superclass(class) {
-                is_recorded[superclass.index()] = true;
+            let parents = classes.parents(class);
+            for parent in parents.interfaces.iter().chain([&parents.superclass]) {
+                if let ClassType::Source(parent) = parent {
+                    is_recorded[parent.index()] = true;
+                }
             }
         }
     }
@@ -1473,8 +1476,10 @@ fn declare_class(
         return Err(Diagnostic::semantic(
             class.name_span,
             format!(
-                "class `{}` is public, should be declared in a file named `{}.java`",
-                class.name, class.name
+                "{} `{}` is public, should be declared in a file named `{}.java`",
+                class.noun(),
+                class.name,
+                class.name
             ),
         )
         .into());
@@ -1545,7 +1550,7 @@ fn analyze_class_bodies(
             ClassMember::Field(_) | ClassMember::StaticInit(_) | ClassMember::InstanceInit(_) => {}
         }
     }
-    if constructors.is_empty() {
+    if constructors.is_empty() && !class.is_interface() {
         constructors.push(analyzer::analyze_constructor(
             None,
             class.name_span,
@@ -1916,7 +1921,7 @@ fn collect_class_headers<'a>(
 
     check_signatures(class, &constructor_headers, &method_headers)?;
 
-    if constructor_headers.is_empty() {
+    if constructor_headers.is_empty() && !class.is_interface() {
         // JLS 25 §8.8.9.
         constructor_headers.push(constructor_header(classes, class.visibility(), Vec::new()));
     }
@@ -1958,7 +1963,7 @@ fn check_signatures(
             }
             ClassMember::Method(method) => {
                 let header = methods.next().expect("each method has a header");
-                validate_object_method_rules(header, method.name.span)?;
+                validate_object_method_rules(class, header, method.name.span)?;
                 if !seen_methods.insert((&header.name, &header.params)) {
                     return Err(Diagnostic::semantic(
                         method.name.span,
@@ -1992,7 +1997,11 @@ fn resolve_type(base: &TypeBase, dims: usize, span: Span, scope: Scope<'_>) -> S
 }
 
 /// Check a method that hides or overrides one of `Object` (JLS 25 §8.4.3.3, §8.4.8).
-fn validate_object_method_rules(method: &MethodHeader, span: Span) -> SemaResult<()> {
+fn validate_object_method_rules(
+    class: &Class,
+    method: &MethodHeader,
+    span: Span,
+) -> SemaResult<()> {
     const INT: Type = Type::Primitive(PrimitiveType::Int);
     const LONG: Type = Type::Primitive(PrimitiveType::Long);
     let name = method.name.as_str();
@@ -2007,6 +2016,8 @@ fn validate_object_method_rules(method: &MethodHeader, span: Span) -> SemaResult
         ("equals", [parameter]) if parameter.is_object() => {
             Some(("Object", false, result.is_boolean()))
         }
+        // An interface has only the public methods of `Object` (JLS 25 §9.2).
+        ("clone" | "finalize", []) if class.is_interface() => return Ok(()),
         ("clone", []) => Some(("", true, result.is_reference())),
         ("finalize", []) => Some(("", true, result.is_void())),
         _ => return Ok(()),

@@ -266,10 +266,13 @@ pub(super) fn is_strict_applicable(classes: &ClassTable<'_>, arg: Type, param: T
     }
 }
 
-/// Whether `ty` is an interface of the library.
+/// Whether `ty` is an interface.
 pub(super) fn is_interface(classes: &ClassTable<'_>, ty: Type) -> bool {
-    matches!(ty, Type::Class(ClassType::Library(class))
-        if classes.library().record(class).is_interface())
+    match ty {
+        Type::Class(ClassType::Library(class)) => classes.library().record(class).is_interface(),
+        Type::Class(ClassType::Source(class)) => classes.is_interface(class),
+        _ => false,
+    }
 }
 
 /// Whether `ty` is one of the classes that box a primitive value.
@@ -355,9 +358,10 @@ pub(crate) fn conditional_reference_type(
             },
             _ if has_library_type => return Ok(None),
             // Against an array or the common supertype of arrays.
-            (Type::Class(class @ ClassType::Source(_)), _)
-            | (_, Type::Class(class @ ClassType::Source(_))) => {
-                if is_class_subtype(classes, class, ClassType::Serializable)?
+            (Type::Class(class @ ClassType::Source(class_id)), _)
+            | (_, Type::Class(class @ ClassType::Source(class_id))) => {
+                if classes.is_interface(class_id)
+                    || is_class_subtype(classes, class, ClassType::Serializable)?
                     || has_supertype(classes, class, CLONEABLE)?
                 {
                     return Ok(None);

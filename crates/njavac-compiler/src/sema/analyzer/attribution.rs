@@ -1004,7 +1004,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let Some(ty) = ty else {
                 return Err(Diagnostic::unsupported_semantic(
                     span,
-                    "a conditional expression over unrelated library types is unsupported",
+                    "a conditional expression over unrelated types is unsupported",
                 )
                 .into());
             };
@@ -1195,6 +1195,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             usable: self.candidates_of(class, found.usable)?,
             denied: found.denied,
         };
+        // An interface has only the public methods of `Object` (JLS 25 §9.2).
+        let has_protected = access.selection != Selection::Other
+            && !is_interface(self.class.classes, Type::Class(class));
         let declared_count = candidates.usable.len();
         for method in OBJECT_METHODS.iter() {
             let is_overridden = candidates.usable[..declared_count]
@@ -1203,7 +1206,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             if method.name != name.text || method.params.len() != argument_count || is_overridden {
                 continue;
             }
-            if method.is_protected && access.selection == Selection::Other {
+            if method.is_protected && !has_protected {
                 candidates.denied.get_or_insert_with(|| Denied {
                     access: "protected",
                     class: "java.lang.Object".to_owned(),
@@ -1236,14 +1239,17 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Whether the analyzed class has a method `name`, which shadows the imported ones
-    /// (JLS 25 §15.12.1).
+    /// (JLS 25 §15.12.1). An interface has only the public methods of `Object` (§9.2).
     fn has_method(&self, name: &str) -> SemaResult<bool> {
+        let class = ClassType::Source(self.class.this_class());
+        let is_interface = is_interface(self.class.classes, Type::Class(class));
         if self.class.members.methods_by_name.contains_key(name)
-            || OBJECT_METHODS.iter().any(|method| method.name == name)
+            || OBJECT_METHODS
+                .iter()
+                .any(|method| method.name == name && !(is_interface && method.is_protected))
         {
             return Ok(true);
         }
-        let class = ClassType::Source(self.class.this_class());
         let access = self.class.scope.access;
         let found = self.class.all.find_methods(class, name, None, access)?;
         Ok(!found.usable.is_empty())

@@ -83,8 +83,11 @@ fn is_class_assignable(class: ClassType, expected: ClassType, classes: &ClassTab
     if class == ClassType::String && matches!(expected, ClassType::Source(_)) {
         return false;
     }
-    let is_interface = matches!(expected, ClassType::Library(expected)
-        if classes.library().record(expected).is_interface());
+    let is_interface = match expected {
+        ClassType::Library(expected) => classes.library().record(expected).is_interface(),
+        ClassType::Source(expected) => classes.is_interface(expected),
+        _ => false,
+    };
     let is_subclass = || {
         let expected = expected.internal_name(classes);
         let types = classes.supertypes(class);

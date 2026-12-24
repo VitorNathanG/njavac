@@ -255,6 +255,7 @@ pub(super) fn gen_bridge(
         }
         let opcode = match bridge.receiver {
             CallReceiver::Super => INVOKESPECIAL,
+            _ if target.has_interface_owner() => INVOKEINTERFACE,
             _ => INVOKEVIRTUAL,
         };
         g.emit_method_call(opcode, target)?;

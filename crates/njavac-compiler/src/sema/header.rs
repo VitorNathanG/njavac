@@ -1,4 +1,5 @@
-//! The superclasses and superinterfaces of the source classes (JLS 25 §8.1.4, §8.1.5).
+//! The superclasses and superinterfaces of the source classes (JLS 25 §8.1.4, §8.1.5,
+//! §9.1.3).
 
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
@@ -470,7 +471,8 @@ impl Headers<'_> {
         let first = reached.into_iter().find(on_cycle).unwrap_or(class);
         let span = self.span_of_clauses(first);
         let message = format!(
-            "class `{}` depends on itself through its supertypes",
+            "{} `{}` depends on itself through its supertypes",
+            self.source_classes[first.index()].noun(),
             self.classes.source_name(first)
         );
         self.error_in(first, Diagnostic::semantic(span, message).into())
@@ -532,14 +534,18 @@ impl Headers<'_> {
             let message = format!("`{source_name}` {reason}");
             Err(Diagnostic::semantic(span, message).into())
         };
+        const IS_INTERFACE: &str = "is an interface";
         const NO_INTERFACE: &str = "is a class, but an interface is expected";
         let record = match parent {
             // Its record needs its supertypes.
-            ClassType::Source(_) if kind == Kind::Interface => return refuse(NO_INTERFACE),
-            ClassType::Source(parent) if self.classes.is_final(parent) => {
-                return refuse("is final");
+            ClassType::Source(source) => {
+                return match (kind, self.classes.is_interface(source)) {
+                    (Kind::Class, true) => refuse(IS_INTERFACE),
+                    (Kind::Interface, false) => refuse(NO_INTERFACE),
+                    _ if self.classes.is_final(source) => refuse("is final"),
+                    _ => Ok(parent),
+                };
             }
-            ClassType::Source(_) => return Ok(parent),
             _ => self.classes.record(parent)?,
         };
         let Some(record) = record else {
@@ -551,7 +557,7 @@ impl Headers<'_> {
         let own_name = self.classes.internal_name(class);
         let is_permitted = record.permitted.iter().any(|it| it == own_name);
         match (kind, record.is_interface()) {
-            (Kind::Class, true) => return refuse("is an interface"),
+            (Kind::Class, true) => return refuse(IS_INTERFACE),
             (Kind::Interface, false) => return refuse(NO_INTERFACE),
             _ => {}
         }
@@ -562,7 +568,7 @@ impl Headers<'_> {
             return refuse("cannot be extended directly");
         }
         if !record.permitted.is_empty() && !is_permitted {
-            return refuse("is sealed and does not permit this class");
+            return refuse("is sealed and does not permit this type");
         }
         let own_entry = record.own_inner_class();
         if own_entry.is_some_and(|it| it.flags & ACC_STATIC == 0) {
@@ -577,6 +583,9 @@ impl Headers<'_> {
         };
         let message = match kind {
             Kind::Class => format!("extending the {property} class `{source_name}` is unsupported"),
+            Kind::Interface if self.classes.is_interface(class) => {
+                format!("extending the {property} interface `{source_name}` is unsupported")
+            }
             Kind::Interface => {
                 format!("implementing the {property} interface `{source_name}` is unsupported")
             }

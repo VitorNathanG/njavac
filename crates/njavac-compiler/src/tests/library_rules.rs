@@ -1078,7 +1078,7 @@ fn reference_conversions_follow_the_class_files() {
         ),
         (
             UnsupportedSemantic,
-            "a conditional expression over unrelated library types is unsupported",
+            "a conditional expression over unrelated types is unsupported",
             &[
                 "Object f(boolean b, Integer i, Long l) { ¦return b ? i : l; }",
                 "void f(boolean b, int[] i, long[] l, Half h) { Object ¦o = b ? b ? i : l : h; }",

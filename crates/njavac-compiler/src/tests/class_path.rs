@@ -77,8 +77,9 @@ pub(super) fn compile(
     sources: &[&str],
 ) -> Result<Vec<CompiledUnit>, CompileError> {
     let name = |source: &str| {
-        let class = source.split("class ").nth(1).unwrap_or("X");
-        format!("{}.java", class.split(' ').next().unwrap())
+        let mut words = source.split(' ');
+        words.find(|it| matches!(*it, "class" | "interface"));
+        format!("{}.java", words.next().unwrap_or("X"))
     };
     let names: Vec<_> = sources.iter().map(|source| name(source)).collect();
     let units: Vec<_> = sources

@@ -1317,7 +1317,7 @@ public class Y extends X {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0` and emits `invokevirtual q/X.m`. The JVM searches the superclasses before the interfaces (JVMS 25 §5.4.3.3) and finds `A.m`, so `java -Xverify:all q.Y` prints `A`. If `A.m` is `private` or not accessible at the call, such a call throws `IllegalAccessError`; the `private` methods of `Object`, such as `wait0(long)`, count too.
 - Required `njavac` behavior: call `Y.m`, so that the program prints `Y`, or refuse the call.
-- Current `njavac` status: returns `NJS1001` for such a call if the interface is a class file, verified by compiler tests.
+- Current `njavac` status: returns `NJS1001` for such a call, verified by compiler tests.
 
 #### Inherited `default` Method Fails Beside a Package-Access Superclass Method (JLS 25 §8.4.8, §15.12.4.4)
 
@@ -1380,7 +1380,7 @@ public class X extends q.B implements I {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`. `X` gets a bridge method `Object m()` that calls `B.m`, and the bridge overrides `A.m` in the JVM, so `java -Xverify:all p.X` prints `B`. The same happens to an overload if `X` extends a class of another package that extends `p.Y`: `p.Z` declares `int compareTo(Object)`, its subclass `p.Y` declares `public int compareTo(Delayed)`, and `X` implements `java.util.concurrent.Delayed`. A call of `Z.compareTo` with a `String` then throws `java.lang.ClassCastException`, although JLS 25 §8.4.8.3 forbids `X`.
 - Required `njavac` behavior: print `A`, or refuse `X`; refuse the class with the overload.
-- Current `njavac` status: returns `NJS1001` for `X` if the interface is a class file, verified by compiler tests.
+- Current `njavac` status: returns `NJS1001` for `X`, verified by compiler tests.
 
 #### Erasure Clash Through a Package-Access Method Accepted in Another Package (JLS 25 §8.4.8.1, §8.4.8.3)
 

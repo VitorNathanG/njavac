@@ -1,8 +1,8 @@
 //! Recursive-descent parser: tokens -> AST.
 //!
 //! Parses the supported subset: package and import declarations, and top-level
-//! classes holding constructors, methods, fields, initializer blocks, and empty `;`
-//! declarations. Method and initializer
+//! classes and interfaces holding constructors, methods, fields, initializer blocks,
+//! and empty `;` declarations. Method and initializer
 //! bodies contain blocks, empty statements, multi-declarator primitive,
 //! reference, and array local declarations (optionally `final`), `if`/`else`,
 //! `while`, `do-while`, basic `for`, labeled statements, `break`/`continue`,
@@ -20,11 +20,12 @@ mod expression;
 mod statement;
 
 use crate::ast::{
-    ArrayInit, ArrayInitArena, ArrayInitId, Class, ClassMember, ConstructorDecl, ExprArena, ExprId,
-    ExprKind, Extensibility, FieldDecl, FieldDeclarator, FieldModifiers, Import, InitializerBlock,
-    MethodBody, MethodDecl, MethodKind, MethodModifiers, Modifier, ModifierKind, Name, Param,
-    PrimitiveType, Program, QualifiedName, ReturnTypeSyntax, TypeBase, TypeSyntax, Unit, VarInit,
-    Visibility, validate_constructor_modifiers, validate_no_duplicate_or_conflicting_access,
+    ArrayInit, ArrayInitArena, ArrayInitId, Class, ClassKind, ClassMember, ConstructorDecl,
+    ExprArena, ExprId, ExprKind, FieldDecl, FieldDeclarator, FieldModifiers, Import,
+    InitializerBlock, MethodBody, MethodDecl, MethodKind, MethodModifiers, Modifier, ModifierKind,
+    Name, Param, PrimitiveType, Program, QualifiedName, ReturnTypeSyntax, TypeBase, TypeSyntax,
+    Unit, VarInit, Visibility, validate_constructor_modifiers,
+    validate_no_duplicate_or_conflicting_access,
 };
 use crate::diagnostic::{CompileResult, Diagnostic, UnitDiagnostic};
 use crate::lexer::{Token, TokenKind};
@@ -240,15 +241,28 @@ impl Parser {
     }
 
     // class -> { `public` | `abstract` | `final` } `class` Name
-    //          [ `extends` name ] [ `implements` name { `,` name } ] `{` member* `}`
+    //          [ `extends` name ] [ `implements` names ] `{` member* `}`
+    //        | { `public` | `abstract` } `interface` Name [ `extends` names ] `{` member* `}`
+    // names -> name { `,` name }
     fn class(&mut self) -> CompileResult<Class> {
         let start = self.span();
         let (mut is_public, mut is_final, mut is_abstract) = (false, false, false);
+        let mut final_span = start;
         loop {
             let flag = match self.peek() {
                 TokenKind::Public => &mut is_public,
-                TokenKind::Final => &mut is_final,
+                TokenKind::Final => {
+                    final_span = self.span();
+                    &mut is_final
+                }
                 TokenKind::Ident(name) if name == "abstract" => &mut is_abstract,
+                // `non` starts `non-sealed`.
+                TokenKind::Ident(name) if matches!(&**name, "sealed" | "non" | "strictfp") => {
+                    return Err(Diagnostic::unsupported_syntax(
+                        self.span(),
+                        "`sealed`, `non-sealed`, and `strictfp` types are unsupported",
+                    ));
+                }
                 _ => break,
             };
             if std::mem::replace(flag, true) {
@@ -262,13 +276,25 @@ impl Parser {
             }
             self.bump();
         }
-        let extensibility = match (is_abstract, is_final) {
-            (true, _) => Extensibility::Abstract,
-            (false, true) => Extensibility::Final,
-            (false, false) => Extensibility::Open,
-        };
         let line = self.line();
-        self.expect(&TokenKind::Class)?;
+        let is_interface = self.is_at_word("interface");
+        let kind = match (is_interface, is_abstract, is_final) {
+            (true, _, true) => {
+                return Err(Diagnostic::parse(
+                    final_span,
+                    "modifier `final` not allowed on interface",
+                ));
+            }
+            (true, _, false) => ClassKind::Interface,
+            (false, true, _) => ClassKind::Abstract,
+            (false, false, true) => ClassKind::Final,
+            (false, false, false) => ClassKind::Open,
+        };
+        if is_interface {
+            self.bump();
+        } else {
+            self.expect(&TokenKind::Class)?;
+        }
         let (name, name_span) = self.expect_ident_spanned()?;
         if !is_valid_type_ident(&name) {
             return Err(Diagnostic::parse(
@@ -276,14 +302,24 @@ impl Parser {
                 format!("`{name}` cannot be used as a class name"),
             ));
         }
-        let superclass = if self.is_at_word("extends") {
+        if matches!(self.peek(), TokenKind::Lt) {
+            return Err(Diagnostic::unsupported_syntax(
+                self.span(),
+                "type parameters are unsupported",
+            ));
+        }
+        let superclass = if !is_interface && self.is_at_word("extends") {
             self.bump();
             Some(self.type_name()?)
         } else {
             None
         };
         let mut interfaces = Vec::new();
-        if self.is_at_word("implements") {
+        if self.is_at_word(if is_interface {
+            "extends"
+        } else {
+            "implements"
+        }) {
             self.bump();
             interfaces.push(self.type_name()?);
             while matches!(self.peek(), TokenKind::Comma) {
@@ -296,7 +332,7 @@ impl Parser {
         let mut members = Vec::new();
         self.skip_semicolons();
         while !matches!(self.peek(), TokenKind::RBrace) {
-            members.push(self.class_member(&name, extensibility)?);
+            members.push(self.class_member(&name, kind)?);
             self.skip_semicolons();
         }
         self.expect(&TokenKind::RBrace)?;
@@ -306,7 +342,7 @@ impl Parser {
             unit: self.unit,
             span,
             is_public,
-            extensibility,
+            kind,
             name,
             name_span,
             superclass,
@@ -326,11 +362,7 @@ impl Parser {
         modifiers
     }
 
-    fn class_member(
-        &mut self,
-        class_name: &str,
-        class: Extensibility,
-    ) -> CompileResult<ClassMember> {
+    fn class_member(&mut self, class_name: &str, class: ClassKind) -> CompileResult<ClassMember> {
         let start = self.span();
         let line = self.line();
         let modifiers = self.scan_member_modifiers();
@@ -338,6 +370,18 @@ impl Parser {
             .map_err(|(s, m)| Diagnostic::parse(s, m))?;
 
         match self.peek() {
+            TokenKind::LBrace if class == ClassKind::Interface => {
+                return Err(Diagnostic::parse(
+                    self.span(),
+                    "an interface cannot have initializer blocks",
+                ));
+            }
+            TokenKind::Default if class == ClassKind::Interface => {
+                return Err(Diagnostic::unsupported_syntax(
+                    self.span(),
+                    "default methods are unsupported",
+                ));
+            }
             TokenKind::LBrace => {
                 let member = match modifiers.as_slice() {
                     [] => ClassMember::InstanceInit,
@@ -393,7 +437,9 @@ impl Parser {
                 ));
             }
             TokenKind::Ident(ident)
-                if ident == class_name && matches!(self.peek_kind(1), TokenKind::LParen) =>
+                if class != ClassKind::Interface
+                    && ident == class_name
+                    && matches!(self.peek_kind(1), TokenKind::LParen) =>
             {
                 let visibility = validate_constructor_modifiers(&modifiers)
                     .map_err(|(s, m)| Diagnostic::parse(s, m))?;
@@ -421,6 +467,18 @@ impl Parser {
                 ty.add_dims(extra_dims, self.previous_span());
             }
             self.refuse_throws_clause()?;
+            if class == ClassKind::Interface {
+                let modifiers = interface_method_modifiers(&modifiers)?;
+                self.expect(&TokenKind::Semicolon)?;
+                return Ok(ClassMember::Method(MethodDecl {
+                    span: start.join(self.previous_span()),
+                    modifiers,
+                    return_type,
+                    name,
+                    params,
+                    body: MethodBody::Abstract,
+                }));
+            }
 
             let has_body = match self.peek() {
                 TokenKind::LBrace => true,
@@ -468,14 +526,24 @@ impl Parser {
             }
             ReturnTypeSyntax::Type(ty) => ty,
         };
-        let field_mods =
-            FieldModifiers::validate(&modifiers).map_err(|(s, m)| Diagnostic::parse(s, m))?;
+        let field_mods = if class == ClassKind::Interface {
+            FieldModifiers::of_interface(&modifiers)
+        } else {
+            FieldModifiers::validate(&modifiers)
+        };
+        let field_mods = field_mods.map_err(|(s, m)| Diagnostic::parse(s, m))?;
         let mut declarators = Vec::new();
         let mut cur_name = name;
         let mut cur_line = self.tokens[self.pos - 1].line;
         loop {
             let extra_dims = self.parse_array_dims()?;
             let init = self.optional_declarator_init()?;
+            if init.is_none() && class == ClassKind::Interface {
+                return Err(Diagnostic::parse(
+                    cur_name.span,
+                    "a field of an interface needs an initializer",
+                ));
+            }
             declarators.push(FieldDeclarator {
                 span: cur_name.span.join(self.previous_span()),
                 line: cur_line,
@@ -720,6 +788,27 @@ impl Parser {
         let i = (self.pos + n).min(self.tokens.len() - 1);
         &self.tokens[i].kind
     }
+}
+
+/// The modifiers of an `abstract` method of an interface. The other kinds of methods are
+/// unsupported.
+fn interface_method_modifiers(modifiers: &[Modifier]) -> CompileResult<MethodModifiers> {
+    let unsupported = modifiers.iter().find(|it| {
+        matches!(
+            it.kind,
+            ModifierKind::Static | ModifierKind::Private | ModifierKind::Strictfp
+        )
+    });
+    if let Some(modifier) = unsupported {
+        return Err(Diagnostic::unsupported_syntax(
+            modifier.span,
+            format!(
+                "`{}` interface methods are unsupported",
+                modifier.kind.as_str()
+            ),
+        ));
+    }
+    MethodModifiers::of_interface(modifiers).map_err(|(s, m)| Diagnostic::parse(s, m))
 }
 
 fn check_type_name(name: &Name) -> CompileResult<()> {

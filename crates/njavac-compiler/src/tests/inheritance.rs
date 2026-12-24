@@ -239,7 +239,7 @@ fn a_class_header_is_checked() {
             ),
             (
                 SemanticError,
-                "`Few` is sealed and does not permit this class",
+                "`Few` is sealed and does not permit this type",
                 &["class X extends ¦p.Few {}"],
             ),
             (
@@ -795,14 +795,15 @@ pub(super) fn bridges(class: &DecodedFullClass) -> Vec<String> {
             continue;
         }
         let mut code = method.code.iter();
-        let at = code.rposition(|it| matches!(it, 0xb6 | 0xb7)).unwrap();
+        let at = code
+            .rposition(|it| matches!(it, 0xb6 | 0xb7 | 0xb9))
+            .unwrap();
         let index = u16::from_be_bytes([method.code[at + 1], method.code[at + 2]]);
-        let kind = if method.code[at] == 0xb6 {
-            "virtual"
-        } else {
-            "special"
+        let (kind, (owner, name, descriptor)) = match method.code[at] {
+            0xb6 => ("virtual", class.pool.methodref(index)),
+            0xb7 => ("special", class.pool.methodref(index)),
+            _ => ("interface", class.pool.interface_methodref(index)),
         };
-        let (owner, name, descriptor) = class.pool.methodref(index);
         let flags = method.access_flags & !BRIDGE;
         found.push(format!(
             "{flags} {}{} -> {kind} {owner}.{name}{descriptor}",
@@ -986,7 +987,7 @@ fn types_follow_the_superclasses() {
         "Object f(boolean b, E e, String s) { ¦return b ? e : s; }",
         "Object f(boolean b, G e, int[] s) { ¦return b ? e : s; }",
     ] {
-        let message = "a conditional expression over unrelated library types is unsupported";
+        let message = "a conditional expression over unrelated types is unsupported";
         let program = format!("class X {{ {body} }} {family}");
         refuse(&library, &[(UnsupportedSemantic, message, &[&program])]);
     }

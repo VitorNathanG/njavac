@@ -1,6 +1,6 @@
 //! Abstract syntax tree for the supported Java subset.
 //!
-//! The subset is top-level classes with an optional superclass and superinterfaces, holding
+//! The subset is top-level interfaces, and classes with an optional superclass and superinterfaces, holding
 //! constructors, methods, fields, and initializer blocks in textual declaration order. Bodies hold blocks, empty
 //! statements, multi-declarator local declarations (optionally `final`),
 //! `if`/`else`, `while`, `do-while`, basic `for`, labeled statements,
@@ -26,9 +26,9 @@ use std::sync::Arc;
 use crate::fxhash::FxHashMap;
 use crate::java_string::JavaString;
 use crate::library::{
-    ACC_ABSTRACT, ACC_FINAL, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ClassFileRecord, FieldRecord,
-    JAVA_LANG_OBJECT, JAVA_LANG_STRING, Library, LibraryClassId, LibraryError, MethodRecord,
-    SourceClasses, Supertype, UsedClasses,
+    ACC_ABSTRACT, ACC_FINAL, ACC_INTERFACE, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC,
+    ClassFileRecord, FieldRecord, JAVA_LANG_OBJECT, JAVA_LANG_STRING, Library, LibraryClassId,
+    LibraryError, MethodRecord, SourceClasses, Supertype, UsedClasses,
 };
 use crate::span::Span;
 
@@ -179,6 +179,28 @@ pub struct FieldModifiers {
 }
 
 impl FieldModifiers {
+    /// Those of a field of an interface, which it has also without the words (JLS 25 §9.3).
+    pub fn of_interface(modifiers: &[Modifier]) -> Result<Self, (Span, String)> {
+        let is_allowed = |kind| {
+            matches!(
+                kind,
+                ModifierKind::Public | ModifierKind::Static | ModifierKind::Final
+            )
+        };
+        if let Some(other) = modifiers.iter().find(|it| !is_allowed(it.kind)) {
+            let modifier = other.kind.as_str();
+            let message = format!("modifier `{modifier}` not allowed on interface field");
+            return Err((other.span, message));
+        }
+        Ok(Self {
+            visibility: Visibility::Public,
+            is_static: true,
+            is_final: true,
+            is_transient: false,
+            is_volatile: false,
+        })
+    }
+
     pub fn validate(modifiers: &[Modifier]) -> Result<Self, (Span, String)> {
         let mut visibility = None;
         let mut is_static = false;
@@ -268,12 +290,29 @@ pub enum MethodKind {
 }
 
 impl MethodModifiers {
+    /// Those of an `abstract` method of an interface, which it has also without the words
+    /// (JLS 25 §9.4).
+    pub fn of_interface(modifiers: &[Modifier]) -> Result<Self, (Span, String)> {
+        let is_allowed = |kind| matches!(kind, ModifierKind::Public | ModifierKind::Abstract);
+        if let Some(other) = modifiers.iter().find(|it| !is_allowed(it.kind)) {
+            let modifier = other.kind.as_str();
+            let message = format!("modifier `{modifier}` not allowed on interface method");
+            return Err((other.span, message));
+        }
+        Ok(Self {
+            visibility: Visibility::Public,
+            is_static: false,
+            is_final: false,
+            is_synchronized: false,
+        })
+    }
+
     /// Validate the modifiers of a method in a class against each other and the presence
     /// of a body (JLS 25 §8.4.3, §8.4.7).
     pub fn validate(
         modifiers: &[Modifier],
         has_body: bool,
-        class: Extensibility,
+        class: ClassKind,
         fallback_span: Span,
     ) -> Result<(Self, MethodKind), (Span, String)> {
         let mut visibility = None;
@@ -297,7 +336,7 @@ impl MethodModifiers {
                 ModifierKind::Synchronized => set_flag(&mut is_synchronized, m)?,
                 ModifierKind::Strictfp => set_flag(&mut is_strictfp, m)?,
                 ModifierKind::Abstract => {
-                    if class != Extensibility::Abstract {
+                    if class != ClassKind::Abstract {
                         return Err((
                             m.span,
                             "abstract method is not allowed in a non-abstract class".to_string(),
@@ -500,28 +539,31 @@ pub enum ReturnTypeSyntax {
     Type(TypeSyntax),
 }
 
-/// Whether a class can have subclasses and instances of its own.
+/// What a declaration declares, and whether it can have subtypes and instances of its own.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Extensibility {
+pub enum ClassKind {
     Open,
     Abstract,
     Final,
+    Interface,
 }
 
-/// `[public] [abstract | final] class Name [extends Superclass] [implements Interfaces] { ... }`.
+/// `[public] [abstract | final] class Name [extends Superclass] [implements Interfaces] { ... }`
+/// or `[public] [abstract] interface Name [extends Interfaces] { ... }`.
 #[derive(Debug)]
 pub struct Class {
     /// The position of its source unit, which its spans and lines refer to.
     pub unit: usize,
     pub span: Span,
     pub is_public: bool,
-    pub extensibility: Extensibility,
+    pub kind: ClassKind,
     pub name: String,
     pub name_span: Span,
     pub superclass: Option<QualifiedName>,
-    /// The types that `implements` names.
+    /// The types that `implements` names, or `extends` of an interface.
     pub interfaces: Vec<QualifiedName>,
-    /// Source line of the `class` keyword, used by the implicit constructor.
+    /// Source line of the `class` or `interface` keyword, used by the implicit constructor
+    /// and the bridge methods.
     pub line: u32,
     /// Declared fields, constructors, methods, and initializer blocks in exact
     /// textual order.
@@ -531,12 +573,26 @@ pub struct Class {
 impl Class {
     /// The flags that the class file has for the modifiers.
     pub fn flags(&self) -> u16 {
-        let extensibility = match self.extensibility {
-            Extensibility::Open => 0,
-            Extensibility::Abstract => ACC_ABSTRACT,
-            Extensibility::Final => ACC_FINAL,
+        let kind = match self.kind {
+            ClassKind::Open => 0,
+            ClassKind::Abstract => ACC_ABSTRACT,
+            ClassKind::Final => ACC_FINAL,
+            ClassKind::Interface => ACC_INTERFACE | ACC_ABSTRACT,
         };
-        self.visibility().flags() | extensibility
+        self.visibility().flags() | kind
+    }
+
+    pub fn is_interface(&self) -> bool {
+        self.kind == ClassKind::Interface
+    }
+
+    /// How a message calls the declaration.
+    pub fn noun(&self) -> &'static str {
+        if self.is_interface() {
+            "interface"
+        } else {
+            "class"
+        }
     }
 
     /// The access of the class, which its implicit constructor shares.
@@ -1028,6 +1084,10 @@ impl<'l> ClassTable<'l> {
 
     pub(crate) fn is_final(&self, id: ClassId) -> bool {
         self.entries[id.index()].flags & ACC_FINAL != 0
+    }
+
+    pub(crate) fn is_interface(&self, id: ClassId) -> bool {
+        self.entries[id.index()].flags & ACC_INTERFACE != 0
     }
 }
 

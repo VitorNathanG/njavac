@@ -193,10 +193,9 @@ fn plan_class(
 
     let mut methods = Vec::with_capacity(info.constructors.len() + info.methods.len() + 1);
     let mut constructors = info.constructors.iter();
-    let has_implicit_constructor = !class
-        .members
-        .iter()
-        .any(|member| matches!(member, ClassMember::Constructor(_)));
+    let is_constructor = |member| matches!(member, &ClassMember::Constructor(_));
+    let has_implicit_constructor =
+        !class.is_interface() && !class.members.iter().any(is_constructor);
     if has_implicit_constructor {
         let constructor = constructors.next().expect("implicit constructor analysis");
         methods.push(lowering::gen_constructor(
@@ -253,7 +252,7 @@ fn plan_class(
     }
 
     let (cp, bootstrap_methods) = lowering.into_parts();
-    let acc_super = 0x0020;
+    let acc_super = if class.is_interface() { 0 } else { 0x0020 };
     let mut class_file = ClassFile::new(
         class.flags() | acc_super,
         analysis.classes().internal_name(info.id).to_owned(),
@@ -1509,7 +1508,7 @@ mod tests {
                 unit: 0,
                 span: Span::new(0, 90),
                 is_public: true,
-                extensibility: crate::ast::Extensibility::Open,
+                kind: crate::ast::ClassKind::Open,
                 name: "OutOfOrder".into(),
                 name_span: Span::new(0, 10),
                 superclass: None,

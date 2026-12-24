@@ -189,6 +189,7 @@ mod tests {
     mod member_classes;
     mod objects;
     mod packages;
+    mod source_interfaces;
     mod static_imports;
     mod units;
 

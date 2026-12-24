@@ -4,8 +4,8 @@ use std::process::Command;
 use njavac_observe::{ClassSet, Termination};
 
 use super::observer::{
-    ClassLayout, SELF_TEST_TIMEOUT_MS, mutate_first_line_start_pc, mutate_major_version,
-    mutate_member, mutate_member_flags, require, utf8_index,
+    ClassLayout, SELF_TEST_TIMEOUT_MS, mutate_class_access_flags, mutate_first_line_start_pc,
+    mutate_major_version, mutate_member, mutate_member_flags, require, utf8_index,
 };
 use super::{compile_reference, write_source};
 use crate::Config;
@@ -34,8 +34,16 @@ class SetUnused implements java.io.Serializable, Cloneable {
     int h(int i) { return i; }
     static int main(String[] args) { return 0; }
 }
+interface SetShape { int SIDES = new int[4].length; Object copy(); }
+interface SetSquare extends SetShape { String copy(); }
 ";
 const UNUSED: &str = "SetUnused";
+const INTERFACE: u16 = 0x0200;
+const ABSTRACT: u16 = 0x0400;
+/// Has a field and an initializer.
+const SHAPE: &str = "SetShape";
+/// Has a method and its bridge.
+const SQUARE: &str = "SetSquare";
 
 /// Check reference compilation, and the comparison and execution of programs of
 /// several classes.
@@ -98,6 +106,17 @@ fn verify_refused_candidates(
     })?;
     let nameless_field = mutate_member(unused, "k", "I", |header| header.name = 0)?;
     let instance_clinit = mutate_member_flags(unused, "<clinit>", "()V", |flags| flags & !0x0008)?;
+    let shape = class(program, SHAPE)?;
+    let square = class(program, SQUARE)?;
+    let shape_flags = |change: u16| mutate_class_access_flags(shape, |flags| flags ^ change);
+    let method_flags = |descriptor, change: u16| {
+        mutate_member_flags(square, "copy", descriptor, |flags| flags ^ change)
+    };
+    // With the flags of a bridge, so that only the name is wrong.
+    let interface_constructor = mutate_member_flags(unused, "<init>", "(I)V", |_| 0x1041)?;
+    let interface_constructor =
+        mutate_class_access_flags(&interface_constructor, |_| INTERFACE | ABSTRACT)?;
+    let interface_constructor = mutate_member_flags(&interface_constructor, "k", "I", |_| 0x0019)?;
     let right = class(program, "SetRight")?;
     // The first instruction of its `main`, `sipush`, takes three bytes.
     let line_inside_instruction =
@@ -166,6 +185,71 @@ fn verify_refused_candidates(
             "SetRight: LineNumberTable start_pc 1",
         ),
         (
+            with(program, SHAPE, &shape_flags(ABSTRACT)?),
+            "SetShape: invalid interface flags 0x0200",
+        ),
+        (
+            with(program, SHAPE, &shape_flags(0x0010)?),
+            "SetShape: invalid interface flags 0x0610",
+        ),
+        (
+            with(program, SHAPE, &shape_flags(0x0020)?),
+            "SetShape: invalid interface flags 0x0620",
+        ),
+        (
+            with(
+                program,
+                "SetRight",
+                &mutate_class_access_flags(right, |_| INTERFACE | ABSTRACT)?,
+            ),
+            "SetRight: interface extends SetBase",
+        ),
+        (
+            with(
+                program,
+                SHAPE,
+                &mutate_member_flags(shape, "SIDES", "I", |flags| flags & !0x0010)?,
+            ),
+            "SetShape: invalid interface field SIDES (flags=0x0009)",
+        ),
+        (
+            with(program, UNUSED, &interface_constructor),
+            "SetUnused: invalid interface method <init>(I)V (flags=0x1041, hasCode=true)",
+        ),
+        (
+            with(
+                program,
+                SQUARE,
+                &method_flags("()Ljava/lang/String;", 0x0001)?,
+            ),
+            "SetSquare: invalid interface method copy()Ljava/lang/String; (flags=0x0400, hasCode=false)",
+        ),
+        // The bridge without the mark of one.
+        (
+            with(
+                program,
+                SQUARE,
+                &method_flags("()Ljava/lang/Object;", 0x0040)?,
+            ),
+            "SetSquare: invalid interface method copy()Ljava/lang/Object; (flags=0x1001, hasCode=true)",
+        ),
+        (
+            with(
+                program,
+                SQUARE,
+                &method_flags("()Ljava/lang/Object;", 0x1000)?,
+            ),
+            "SetSquare: invalid interface method copy()Ljava/lang/Object; (flags=0x0041, hasCode=true)",
+        ),
+        (
+            with(
+                program,
+                SHAPE,
+                &mutate_member_flags(shape, "<clinit>", "()V", |flags| flags & !0x0008)?,
+            ),
+            "SetShape: invalid <clinit> method shape",
+        ),
+        (
             with(program, UNUSED, &broken_code(unused)?),
             "SetUnused: java.lang.VerifyError",
         ),
@@ -181,6 +265,17 @@ fn verify_refused_candidates(
             || format!("candidate was not refused with {expected:?}: {pair:?}"),
         )?;
     }
+
+    let interface_entry = class(program, ENTRY)?;
+    let interface_entry = mutate_class_access_flags(interface_entry, |_| INTERFACE | ABSTRACT)?;
+    let interface_entry = with(program, ENTRY, &interface_entry);
+    let interface_entry = observer.observe_candidate(ENTRY, &interface_entry)?;
+    require(
+        interface_entry.termination == Termination::LoadFailed
+            && interface_entry.detail
+                == "structural: SetMain: entry class must not be an interface (flags=0x0600)",
+        || format!("interface as the entry class was not refused: {interface_entry:?}"),
+    )?;
 
     let no_entry = observer.observe_candidate(ENTRY, &without(program, ENTRY))?;
     require(

@@ -6,7 +6,7 @@ use super::library_member::{is_abstract, redeclares_object_method, to_type};
 use super::member::Members;
 use super::subtyping::is_reference_subtype;
 use super::{CONSTRUCTOR_NAME, CallReceiver, MethodHeader, ResolvedInvocation};
-use crate::ast::{Class, ClassId, ClassMember, ClassTable, ClassType, Extensibility, Type};
+use crate::ast::{Class, ClassId, ClassKind, ClassMember, ClassTable, ClassType, Type};
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::fxhash::FxHashSet;
 use crate::library::{
@@ -260,7 +260,7 @@ fn check_abstract_methods(
     id: ClassId,
     types: &[Supertype],
 ) -> SemaResult<()> {
-    if class.extensibility == Extensibility::Abstract {
+    if matches!(class.kind, ClassKind::Abstract | ClassKind::Interface) {
         return Ok(());
     }
     // A superclass that is not abstract implements all methods of its supertypes.

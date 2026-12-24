@@ -96,10 +96,13 @@ public final class Observe {
     private static final int ACC_PROTECTED = 0x0004;
     private static final int ACC_STATIC = 0x0008;
     private static final int ACC_FINAL = 0x0010;
+    private static final int ACC_SUPER = 0x0020;
+    private static final int ACC_BRIDGE = 0x0040;
     private static final int ACC_VARARGS = 0x0080;
     private static final int ACC_NATIVE = 0x0100;
     private static final int ACC_INTERFACE = 0x0200;
     private static final int ACC_ABSTRACT = 0x0400;
+    private static final int ACC_SYNTHETIC = 0x1000;
     private static final int ACCESS_FLAGS = ACC_PUBLIC | ACC_PRIVATE | ACC_PROTECTED;
 
     private static final PrintStream NULL_STREAM =
@@ -404,10 +407,36 @@ public final class Observe {
         return flags;
     }
 
+    private static String validateInterfaceHeader(ClassModel model) {
+        int flags = model.flags().flagsMask();
+        if ((flags & (ACC_ABSTRACT | ACC_FINAL | ACC_SUPER)) != ACC_ABSTRACT) {
+            return String.format("invalid interface flags 0x%04x", flags);
+        }
+        String superclass = model.superclass().map(type -> type.asInternalName()).orElse("nothing");
+        if (!"java/lang/Object".equals(superclass)) {
+            return "interface extends " + superclass;
+        }
+        for (FieldModel field : model.fields()) {
+            int fieldFlags = field.flags().flagsMask();
+            if (fieldFlags != (ACC_PUBLIC | ACC_STATIC | ACC_FINAL)) {
+                return String.format("invalid interface field %s (flags=0x%04x)",
+                        field.fieldName().stringValue(), fieldFlags);
+            }
+        }
+        return null;
+    }
+
     private static String validateClassShape(ClassModel model, boolean isEntry) {
         int classFlags = model.flags().flagsMask();
-        if ((classFlags & ACC_INTERFACE) != 0) {
-            return String.format("class must not be an interface (flags=0x%04x)", classFlags);
+        boolean isInterface = (classFlags & ACC_INTERFACE) != 0;
+        if (isInterface) {
+            if (isEntry) {
+                return String.format("entry class must not be an interface (flags=0x%04x)", classFlags);
+            }
+            String error = validateInterfaceHeader(model);
+            if (error != null) {
+                return error;
+            }
         }
         boolean isAbstractClass = (classFlags & ACC_ABSTRACT) != 0;
         if (isAbstractClass && (classFlags & ACC_FINAL) != 0) {
@@ -424,6 +453,18 @@ public final class Observe {
             int flags = method.flags().flagsMask();
             boolean hasCode = method.code().isPresent();
             boolean isAbstract = (flags & ACC_ABSTRACT) != 0;
+
+            if (isInterface && !"<clinit>".equals(methodName)) {
+                int expected = hasCode
+                        ? ACC_PUBLIC | ACC_BRIDGE | ACC_SYNTHETIC
+                        : ACC_PUBLIC | ACC_ABSTRACT;
+                if (flags != expected || "<init>".equals(methodName)) {
+                    return String.format(
+                            "invalid interface method %s%s (flags=0x%04x, hasCode=%b)",
+                            methodName, desc, flags, hasCode);
+                }
+                continue;
+            }
 
             if (isAbstract
                     && (hasCode
@@ -485,7 +526,7 @@ public final class Observe {
             }
         }
 
-        if (constructors.isEmpty()) {
+        if (!isInterface && constructors.isEmpty()) {
             return "missing <init> constructor";
         }
         if (isEntry && mainCount == 0) {
