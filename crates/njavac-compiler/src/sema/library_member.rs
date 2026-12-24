@@ -91,8 +91,11 @@ fn is_supported_element(classes: &ClassTable<'_>, ty: &TypeUse) -> Result<bool, 
     }
     let library = classes.library().library();
     Ok(match classes.find(name) {
-        // The JDK can have a hidden class with the name of a source class.
-        Some(class) => !library.is_jdk_package(classes.package(class))?,
+        // The JDK can have a hidden class with the name of a source class, and a class file does
+        // not mean a local class.
+        Some(class) => {
+            !classes.is_in_local(class) && !library.is_jdk_package(classes.package(class))?
+        }
         None => {
             library.require(name)?.origin == Origin::ClassPath
                 || library.is_accessible(name, Access::outside(""))?

@@ -16,6 +16,12 @@ public class InnerClassInitialization {
         }
     }
 
+    class Third {
+        static {
+            System.out.println("third initialized");
+        }
+    }
+
     public static void main(String[] args) {
         outer(true).new First();
         try {
@@ -23,5 +29,6 @@ public class InnerClassInitialization {
         } catch (NullPointerException e) {
             System.out.println("no second");
         }
+        outer(true).new Third() { };
     }
 }

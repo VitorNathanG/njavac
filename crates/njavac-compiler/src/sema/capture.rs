@@ -42,8 +42,10 @@ pub(super) struct Environment<'a> {
 pub(super) struct AnonymousCreation<'a> {
     /// The name of the type before the body.
     pub(super) name: &'a Name,
-    /// The parameters, which are those of the superclass constructor.
+    /// The parameters of the superclass constructor, which that of the class has too.
     pub(super) params: Vec<Type>,
+    /// Whether the constructor takes the enclosing instance for the superclass before `params`.
+    pub(super) has_qualifier: bool,
     /// The checked exceptions that the initializers can throw.
     pub(super) thrown: RefCell<Vec<ClassType>>,
 }

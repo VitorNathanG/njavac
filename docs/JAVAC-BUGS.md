@@ -1142,6 +1142,12 @@ public class InnerClassInitialization {
         }
     }
 
+    class Third {
+        static {
+            System.out.println("third initialized");
+        }
+    }
+
     public static void main(String[] args) {
         outer(true).new First();
         try {
@@ -1149,13 +1155,55 @@ public class InnerClassInitialization {
         } catch (NullPointerException e) {
             System.out.println("no second");
         }
+        outer(true).new Third() { };
     }
 }
 ```
 
-- Observed pinned GraalVM CE `25.0.2` behavior: `javac` emits the `new` instruction before the code of the qualifier, so the program prints `first initialized` before `qualifier`, and `second initialized` although no object of `Second` is created.
-- Required `njavac` behavior: evaluate and check the qualifier first, so that the program prints `qualifier`, `first initialized`, `qualifier`, and `no second`.
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` emits the `new` instruction before the code of the qualifier, so the program prints `first initialized` before `qualifier`, and `second initialized` although no object of `Second` is created. The same happens with a class body, as for `Third`.
+- Required `njavac` behavior: evaluate and check the qualifier first, so that the program prints `qualifier`, `first initialized`, `qualifier`, `no second`, `qualifier`, and `third initialized`.
 - Current `njavac` status: implemented (`corpus/divergences/InnerClassInitialization.java`).
+
+#### Parameter Type of the Constructor of an Anonymous Class After a Qualified `new` (JLS 25 §15.9.5.1)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: if the superclass `S` of an anonymous class is an inner class, the first formal parameter of the anonymous constructor represents the enclosing instance with respect to `S`. By JLS 25 §15.9.5.1 its type is the class that immediately encloses the declaration of `S`.
+- Minimal reproducer (`QualifierParameterType.java`):
+
+```java
+public class QualifierParameterType {
+    static class Outer {
+        String name = "outer";
+
+        class Inner {
+            String text() {
+                return "inner of " + name;
+            }
+        }
+    }
+
+    static class Heir extends Outer {
+        String own() {
+            return this.new Inner() {
+                String text() {
+                    return super.text() + " in " + name;
+                }
+            }.text();
+        }
+    }
+
+    public static void main(String[] args) throws ClassNotFoundException {
+        System.out.println(new Heir().own());
+        System.out.println(new Heir().new Inner() { }.text());
+        Class type = Class.forName("QualifierParameterType$1");
+        System.out.println(type.getDeclaredConstructors()[0]);
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: the parameter has the type of the qualifier expression, so the program prints `QualifierParameterType$1(QualifierParameterType$Heir)`.
+- Required `njavac` behavior: use the class that declares `Inner`, so that the program prints `QualifierParameterType$1(QualifierParameterType$Outer)`.
+- Current `njavac` status: implemented (`corpus/divergences/QualifierParameterType.java`).
 
 #### Enclosing Instance of a Class That Is Not Inherited (JLS 25 §8.2, §15.9.2)
 

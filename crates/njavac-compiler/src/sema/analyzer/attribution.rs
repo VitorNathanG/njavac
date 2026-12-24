@@ -97,7 +97,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         (constant, flow)
     }
 
-    fn record_expr_facts(
+    pub(super) fn record_expr_facts(
         &mut self,
         expr: ExprId,
         exprs: &ExprArena,
@@ -2045,7 +2045,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let class = &new_object.class;
         let name = &class.name;
         let class_type = match new_object.qualifier {
-            Some(qualifier) => self.resolve_inner_class(qualifier, name, span, exprs)?,
+            Some(qualifier) => {
+                ClassType::Source(self.resolve_inner_class(qualifier, name, span, exprs)?)
+            }
             None => self.scope.resolve_class(class, class.span())?,
         };
         let (call, class_type) = match class_type {

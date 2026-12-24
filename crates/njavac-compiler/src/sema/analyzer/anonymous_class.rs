@@ -10,13 +10,14 @@ use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::sema::library_member::is_checked;
 use crate::sema::subtyping::is_class_subtype;
 use crate::sema::{
-    CONSTRUCTOR_NAME, CallReceiver, ResolvedCall, ResolvedInvocation, constructor_header,
+    CONSTRUCTOR_NAME, CallReceiver, DirectAttribution, EnclosingInstance, ResolvedCall,
+    ResolvedInvocation, constructor_header,
 };
 use crate::span::Span;
 
 impl MethodAnalyzer<'_, '_, '_> {
-    /// Validate `new T(args) { ... }`, where the anonymous class is at `position` of the
-    /// program (JLS 25 §15.9.5).
+    /// Validate `new T(args) { ... }` or `e.new T(args) { ... }`, where the anonymous class is at
+    /// `position` of the program (JLS 25 §15.9.5).
     #[inline(never)]
     pub(super) fn validate_anonymous_class(
         &mut self,
@@ -36,12 +37,32 @@ impl MethodAnalyzer<'_, '_, '_> {
             return Err(Diagnostic::unsupported_semantic(name.span, message).into());
         }
         let args = &new_object.args;
+        let mut qualifier_type = None;
+        if let Some(qualifier) = new_object.qualifier {
+            let unknown_before = self.expr_facts.superclasses.unknown_count();
+            let superclass = self.resolve_inner_class(qualifier, name, span, exprs)?;
+            if !classes.has_supertypes(class) {
+                let found = &mut self.expr_facts.superclasses;
+                found.add(position, superclass.index(), unknown_before);
+                for &arg in args {
+                    self.validate_expr_value(arg, span, exprs)?;
+                }
+                let ty = Type::Class(ClassType::Source(superclass));
+                self.record_expr_facts(expr, exprs, ty, DirectAttribution::Leaf);
+                return Ok(ty);
+            }
+            assert_eq!(classes.superclass(class), ClassType::Source(superclass));
+            let outer = classes.instance_outer(superclass);
+            let outer = outer.expect("the superclass is an inner class");
+            qualifier_type = Some(Type::Class(ClassType::Source(outer)));
+        }
         let (params, mut thrown) =
             self.select_anonymous_superclass(class, name, args, span, exprs)?;
 
         let creation = AnonymousCreation {
             name,
             params,
+            has_qualifier: qualifier_type.is_some(),
             thrown: RefCell::default(),
         };
         let environment = self.environment(class, Some(&creation));
@@ -52,19 +73,24 @@ impl MethodAnalyzer<'_, '_, '_> {
             thrown.push(exception);
         }
 
+        let mut types: Vec<Type> = args
+            .iter()
+            .map(|&it| self.expr_facts.expr_type(it))
+            .collect();
+        let mut params = creation.params;
+        if let Some(ty) = qualifier_type {
+            params.insert(0, ty);
+            types.insert(0, ty);
+        }
         let header = constructor_header(
             classes,
             Visibility::PackagePrivate,
             classes.instance_outer(class),
-            creation.params,
+            params,
             self.throws_clause(thrown)?,
         );
         let this_class = self.class.this_class();
         let enclosing = self.implicit_instance(class, Some(this_class), name)?;
-        let types: Vec<Type> = args
-            .iter()
-            .map(|&it| self.expr_facts.expr_type(it))
-            .collect();
         let class_type = ClassType::Source(class);
         let receiver = CallReceiver::NewObject;
         let call = ResolvedCall::declared(classes, class_type, receiver, &header, &types);
@@ -174,6 +200,7 @@ impl MethodAnalyzer<'_, '_, '_> {
         );
         let call = ResolvedCall::new(CallReceiver::This, invocation, &creation.params);
         let enclosing = match source {
+            Some(_) if creation.has_qualifier => Some(EnclosingInstance::Parameter),
             Some(source) => self.implicit_instance(source, classes.outer(class), creation.name)?,
             None => None,
         };

@@ -15,7 +15,8 @@
 //! The constants and bodies of a local or anonymous class are analyzed where the code around
 //! declares it, because they can use its variables (JLS 25 §6.3). This analysis also gives the
 //! constructor header of an anonymous class (JLS 25 §15.9.5.1). The variables that each of
-//! these classes captures are known after all bodies.
+//! these classes captures are known after all bodies. It also gives the superclass of the class
+//! in `e.new In() { }`, and is then repeated with it.
 //!
 //! Attribution records each expression's static type, selected operand
 //! conversions and promoted types, constant values, boolean flows, and resolved
@@ -31,6 +32,7 @@ mod inheritance;
 mod library_member;
 mod member;
 mod overriding;
+mod qualified;
 mod schubfach;
 mod scope;
 mod static_import;
@@ -76,6 +78,7 @@ use capture::{AnonymousCreation, Captures, Environment, OuterVariable};
 pub(crate) use capture::{CapturedVariable, VariableId};
 use library_member::{LibraryField, is_throwable, library_field, unpermitted_exception};
 use member::{FoundField, Members, NamedVariable};
+use qualified::{FoundSuperclasses, QualifiedSuperclasses};
 use scope::{Scope, UnitScope};
 use static_import::ImportedField;
 use subtyping::{Support, conditional_reference_type, is_interface, reference_comparison};
@@ -448,6 +451,7 @@ struct ExprFacts {
     captures: Captures,
     /// The analyzed bodies of each class.
     class_bodies: Vec<Option<ClassBodies>>,
+    superclasses: FoundSuperclasses,
 }
 
 impl ExprFacts {
@@ -476,6 +480,7 @@ impl ExprFacts {
             field_conversions: vec![None; field_count],
             captures: Captures::default(),
             class_bodies: std::iter::repeat_with(|| None).take(class_count).collect(),
+            superclasses: FoundSuperclasses::default(),
         }
     }
 
@@ -925,6 +930,11 @@ impl ResolvedInvocation {
         self.owner
     }
 
+    /// The class of the enclosing instance that the constructor of an inner class takes.
+    pub(crate) fn outer(&self) -> Option<ClassId> {
+        self.outer
+    }
+
     pub(crate) fn has_interface_owner(&self) -> bool {
         self.has_interface_owner
     }
@@ -972,6 +982,9 @@ pub(crate) enum EnclosingInstance {
     Current(ClassId),
     /// The value of the qualifier expression, which must not be null.
     Qualifier,
+    /// The first parameter of the constructor of an anonymous class, which passes it to that of
+    /// the superclass (JLS 25 §15.9.5.1).
+    Parameter,
 }
 
 /// What an invocation puts on the stack below its arguments.
@@ -1221,7 +1234,8 @@ fn source_basename(source_file: &str) -> &str {
 
 /// Analyze a parsed program, given the path of each source unit: the packages and
 /// classes (JLS 25 §7.1, §7.6), the imports of every unit, the superclasses and
-/// superinterfaces, the member headers of every class, the constant fields, then the bodies of every class.
+/// superinterfaces, the member headers of every class, the constant fields, then the bodies of
+/// every class. This is repeated while a body gives the superclass of an anonymous class.
 pub fn analyze<'l>(
     program: &Program,
     source_files: &[&str],
@@ -1231,13 +1245,38 @@ pub fn analyze<'l>(
         .iter()
         .map(|path| source_basename(path).to_owned())
         .collect();
-    let mut classes = declare_classes(program, &source_files, library)?;
+    let mut superclasses = QualifiedSuperclasses::unknown(&program.classes);
+    loop {
+        match analyze_once(program, &source_files, library, &superclasses)? {
+            Pass::Complete(analysis) => return Ok(*analysis),
+            Pass::Incomplete(found) => {
+                superclasses = superclasses.with(&program.classes, found);
+            }
+        }
+    }
+}
+
+/// The result of one analysis of a program.
+enum Pass<'l> {
+    Complete(Box<Analysis<'l>>),
+    /// The analysis did not know the superclasses of some classes. Its errors do not count,
+    /// because they can follow from that.
+    Incomplete(FoundSuperclasses),
+}
+
+fn analyze_once<'l>(
+    program: &Program,
+    source_files: &[String],
+    library: &'l Library,
+    superclasses: &QualifiedSuperclasses,
+) -> Result<Pass<'l>, CompileError> {
+    let mut classes = declare_classes(program, source_files, library)?;
     let mut scopes = Vec::with_capacity(program.units.len());
     for (position, unit) in program.units.iter().enumerate() {
         let scope = UnitScope::new(unit, &program.classes, &classes);
         scopes.push(scope.map_err(|error| error.in_unit(position))?);
     }
-    header::resolve_headers(&program.classes, &scopes, &classes)?;
+    header::resolve_headers(&program.classes, &scopes, &classes, superclasses)?;
     for (position, unit) in program.units.iter().enumerate() {
         let own_classes = &program.classes[unit.classes.clone()];
         let imported = scopes[position].import_static_classes(unit, own_classes, &classes);
@@ -1247,7 +1286,11 @@ pub fn analyze<'l>(
     let mut all_members = Vec::with_capacity(program.classes.len());
     let bodies = class_bodies(&classes, program.classes.len())?;
     let class_scopes = scopes_of_bodies(program, &classes, &scopes, &bodies);
-    for (class, scope) in program.classes.iter().zip(class_scopes) {
+    for (position, (class, scope)) in program.classes.iter().zip(class_scopes).enumerate() {
+        if superclasses.leaves_out(position) {
+            all_members.push(ClassMembers::empty(classes.at(position)));
+            continue;
+        }
         let members = collect_class_headers(class, scope, &mut fields);
         all_members.push(members.map_err(|error| error.in_unit(class.unit))?);
     }
@@ -1264,6 +1307,7 @@ pub fn analyze<'l>(
     }
     let mut bridges = Vec::with_capacity(program.classes.len());
     for (class, own) in program.classes.iter().zip(&all_members) {
+        // A class that is left out has no known supertypes.
         bridges.push(if classes.has_supertypes(own.id) {
             let checked = overriding::check_methods(class, own.id, members);
             checked.map_err(|error| error.in_unit(class.unit))?
@@ -1304,8 +1348,13 @@ pub fn analyze<'l>(
     }
     for context in &contexts {
         let analyzed = context.analyze_bodies(&program.exprs, &mut facts);
-        let unit = context.source_class().unit;
-        analyzed.map_err(|error| error.in_unit(unit))?;
+        if facts.superclasses.is_complete() {
+            let unit = context.source_class().unit;
+            analyzed.map_err(|error| error.in_unit(unit))?;
+        }
+    }
+    if !facts.superclasses.is_complete() {
+        return Ok(Pass::Incomplete(facts.superclasses));
     }
 
     for (members, bodies) in all_members.iter_mut().zip(&mut facts.class_bodies) {
@@ -1388,14 +1437,14 @@ pub fn analyze<'l>(
         )
         .collect();
 
-    Ok(Analysis {
+    Ok(Pass::Complete(Box::new(Analysis {
         arena_identity: program.exprs.identity(),
-        source_files,
+        source_files: source_files.to_vec(),
         classes,
         expr_facts: facts,
         fields,
         class_analyses,
-    })
+    })))
 }
 
 /// The name of the field with the enclosing instance of `class`, if `class` is an inner class
@@ -2133,7 +2182,6 @@ fn constructor_header(
     }
 }
 
-#[cfg(test)]
 impl ClassMembers<'_> {
     /// A class without members, not even a constructor.
     fn empty(id: ClassId) -> Self {

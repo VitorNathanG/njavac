@@ -419,7 +419,7 @@ impl Parser {
         Ok(self.expr(ExprKind::Super(name), line))
     }
 
-    /// Parse `new In(args)` of `qualifier.new In(args)`.
+    /// Parse `new In(args)` of `qualifier.new In(args)`, and the body if there is one.
     #[inline(never)]
     fn qualified_creation(&mut self, qualifier: ExprId) -> CompileResult<ExprId> {
         if matches!(self.exprs[qualifier], ExprKind::Super(_)) {
@@ -448,13 +448,7 @@ impl Parser {
     ) -> CompileResult<ExprId> {
         let args = self.arguments()?;
         let body = match self.peek() {
-            TokenKind::LBrace if qualifier.is_some() => {
-                return Err(Diagnostic::unsupported_syntax(
-                    self.span(),
-                    "an anonymous class after a qualified `new` is unsupported",
-                ));
-            }
-            TokenKind::LBrace => Some(self.anonymous_class(&class)?),
+            TokenKind::LBrace => Some(self.anonymous_class(&class, qualifier.is_some())?),
             _ => None,
         };
         let new_object = Box::new(NewObjectExpr {

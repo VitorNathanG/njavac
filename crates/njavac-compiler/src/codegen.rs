@@ -1515,6 +1515,7 @@ mod tests {
                 name: "OutOfOrder".into(),
                 name_span: Span::new(0, 10),
                 superclass: None,
+                has_qualifier: false,
                 interfaces: Vec::new(),
                 line: 1,
                 has_assertion: false,

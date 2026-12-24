@@ -12,6 +12,7 @@ use crate::library::{
     ACC_FINAL, ACC_STATIC, Body, ClassFileRecord, JAVA_LANG_OBJECT, Kind, LibraryError, Origin,
     SourceClasses, Supertype, direct_supertypes,
 };
+use crate::sema::qualified::QualifiedSuperclasses;
 use crate::span::Span;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -30,6 +31,7 @@ pub(super) struct Headers<'a> {
     classes: &'a ClassTable<'a>,
     source_classes: &'a [Class],
     scopes: &'a [UnitScope],
+    qualified: &'a QualifiedSuperclasses,
     states: Vec<Cell<State>>,
     /// The source classes on which each class directly depends (JLS 25 §8.1.4).
     dependencies: Vec<RefCell<Vec<ClassId>>>,
@@ -109,11 +111,12 @@ fn clauses(class: &Class) -> impl Iterator<Item = (Option<Kind>, &QualifiedName)
     superclass.chain(interfaces)
 }
 
-/// Resolve the direct supertypes of each source class.
+/// Resolve the direct supertypes of each source class that `qualified` does not leave out.
 pub(super) fn resolve_headers(
     source_classes: &[Class],
     scopes: &[UnitScope],
     classes: &ClassTable<'_>,
+    qualified: &QualifiedSuperclasses,
 ) -> Result<(), CompileError> {
     if source_classes
         .iter()
@@ -125,9 +128,13 @@ pub(super) fn resolve_headers(
         classes,
         source_classes,
         scopes,
-        states: source_classes
-            .iter()
-            .map(|_| Cell::new(State::Open))
+        qualified,
+        // A class that is left out keeps no supertypes, whatever leads to it.
+        states: (0..source_classes.len())
+            .map(|position| match qualified.leaves_out(position) {
+                true => Cell::new(State::Complete),
+                false => Cell::new(State::Open),
+            })
             .collect(),
         dependencies: source_classes.iter().map(|_| RefCell::default()).collect(),
         error: RefCell::default(),
@@ -397,6 +404,10 @@ impl Headers<'_> {
         let source = SourceClasses {
             has: &|name| self.classes.find(name).is_some(),
             record_of: &record_of,
+            is_in_local: &|name| {
+                let class = self.classes.find(name);
+                class.is_some_and(|it| self.classes.is_in_local(it))
+            },
         };
         library.supertypes(&record, source)
     }
@@ -458,14 +469,23 @@ impl Headers<'_> {
         let library = self.classes.library().library();
         let mut known: FxHashSet<String> = FxHashSet::default();
         known.insert(JAVA_LANG_OBJECT.to_owned());
-        let mut open: Vec<String> = direct_supertypes(record).map(str::to_owned).collect();
-        while let Some(name) = open.pop() {
+        let named_by = |record: &ClassFileRecord| -> Vec<(String, String)> {
+            let names = direct_supertypes(record);
+            names
+                .map(|it| (record.name.clone(), it.to_owned()))
+                .collect()
+        };
+        let mut open = named_by(record);
+        while let Some((subtype, name)) = open.pop() {
             if let Some(class) = self.classes.find(&name) {
+                if self.classes.is_in_local(class) {
+                    return Err(library.local_supertype(&subtype, &name));
+                }
                 found.push(class);
             } else if known.insert(name.clone()) {
                 let record = library.require(&name)?;
                 if record.origin != Origin::Jdk {
-                    open.extend(direct_supertypes(&record).map(str::to_owned));
+                    open.extend(named_by(&record));
                 }
             }
         }
@@ -519,7 +539,11 @@ impl Headers<'_> {
         for (expected, name) in clauses(source) {
             // An import that was undecided for one name does not concern the next one.
             is_unsure |= self.unsure.borrow_mut().remove(&class);
-            let (kind, parent) = self.find_parent(class, &bodies, expected, name)?;
+            let parent = match self.qualified.superclass(class.index()) {
+                Some(position) => ClassType::Source(self.classes.at(position)),
+                None => self.resolve_parent(class, &bodies, name)?,
+            };
+            let kind = self.check_parent(class, parent, expected, name)?;
             match kind {
                 Kind::Class => parents.superclass = parent,
                 Kind::Interface if parents.interfaces.contains(&parent) => {
@@ -535,23 +559,32 @@ impl Headers<'_> {
         Ok(parents)
     }
 
-    /// The type that `name` in a clause of `class` names, and its kind, which must be the
-    /// `expected` one.
-    fn find_parent(
+    /// The type that `name` in a clause of `class` names.
+    fn resolve_parent(
         &self,
         class: ClassId,
         bodies: &[Body<'_>],
-        expected: Option<Kind>,
         name: &QualifiedName,
-    ) -> SemaResult<(Kind, ClassType)> {
+    ) -> SemaResult<ClassType> {
         let unit = &self.scopes[self.source_classes[class.index()].unit];
         let header = Header {
             headers: self,
             class,
         };
         let scope = Scope::in_header(self.classes, unit, header, class, bodies);
+        scope.resolve_class(name, name.span())
+    }
+
+    /// Check that `class` can extend or implement `parent`, called `name`. Return its kind,
+    /// which must be the `expected` one.
+    fn check_parent(
+        &self,
+        class: ClassId,
+        parent: ClassType,
+        expected: Option<Kind>,
+        name: &QualifiedName,
+    ) -> SemaResult<Kind> {
         let span = name.span();
-        let parent = scope.resolve_class(name, span)?;
         let source_name = &name.name.text;
         let refuse = |reason: &str| {
             let message = format!("`{source_name}` {reason}");
@@ -578,7 +611,7 @@ impl Headers<'_> {
             return refuse("is final");
         }
         let Some(record) = record else {
-            return Ok((kind, parent));
+            return Ok(kind);
         };
         let own_name = self.classes.internal_name(class);
         let is_permitted = record.permitted.iter().any(|it| it == own_name);
@@ -601,7 +634,7 @@ impl Headers<'_> {
         } else if record.is_generic() {
             "generic"
         } else {
-            return Ok((kind, parent));
+            return Ok(kind);
         };
         let message = match kind {
             Kind::Class => format!("extending the {property} class `{source_name}` is unsupported"),

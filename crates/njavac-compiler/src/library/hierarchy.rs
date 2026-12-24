@@ -32,6 +32,8 @@ pub(crate) struct SourceClasses<'f> {
     pub(crate) has: &'f dyn Fn(&str) -> bool,
     /// The declarations of a class, whose supertypes cannot change after this.
     pub(crate) record_of: &'f dyn Fn(&str) -> Option<Arc<ClassFileRecord>>,
+    /// Whether the class is local or anonymous or in one, so that no class file can mean it.
+    pub(crate) is_in_local: &'f dyn Fn(&str) -> bool,
 }
 
 /// The class and its supertypes, each once and before its own supertypes, without
@@ -67,6 +69,9 @@ pub(super) fn supertypes(
         visit.next += 1;
         if name == JAVA_LANG_OBJECT && kind == Kind::Class {
             continue;
+        }
+        if visit.record.origin == Origin::ClassPath && (source.is_in_local)(&name) {
+            return Err(library.local_supertype(&visit.record.name, &name));
         }
         // The JDK extends no class of a program, also if one has the same name.
         let own = if is_jdk {

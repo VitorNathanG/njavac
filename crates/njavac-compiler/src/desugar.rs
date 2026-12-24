@@ -132,8 +132,8 @@ pub(crate) enum Step<'a> {
 
 pub(crate) enum ConstructorArguments<'a> {
     Expressions(&'a [ExprId]),
-    /// The parameters of the constructor with the call, in an anonymous class (JLS 25
-    /// §15.9.5.1).
+    /// The parameters of the constructor of an anonymous class that take the arguments of the
+    /// creation expression (JLS 25 §15.9.5.1).
     Parameters,
 }
 

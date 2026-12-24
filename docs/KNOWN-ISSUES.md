@@ -269,7 +269,7 @@ Mitigation: names of ordinary length cost one table lookup per segment. Remove w
 
 ## Damaged or crafted class files
 
-Affected scope and observable limit: the reader in `crates/njavac-compiler/src/library/` detects cut and malformed files, but does not check every rule on the relation between valid parts of an image or class file. It accepts a `Signature` whose parameters or supertypes do not match the class file, so a diagnostic can name the source instead of the file (Impact 3, Frequency 1). A `Signature` that breaks the grammar makes the class unusable, although the JVM ignores it (Impact 5, Frequency 1). So does a member class whose own file does not list it in `InnerClasses`, as JVMS 25 §4.7.6 requires (Impact 4, Frequency 1). A crafted file can also cost much time or memory: many methods with one name are compared in pairs, and long type parameter lists expand to several hundred times their size (Impact 7, Frequency 1).
+Affected scope and observable limit: the reader in `crates/njavac-compiler/src/library/` detects cut and malformed files, but does not check every rule on the relation between valid parts of an image or class file. It accepts a `Signature` whose parameters or supertypes do not match the class file, so a diagnostic can name the source instead of the file (Impact 3, Frequency 1). A `Signature` that breaks the grammar makes the class unusable, although the JVM ignores it (Impact 5, Frequency 1). So does a member class whose own file does not list it in `InnerClasses`, as JVMS 25 §4.7.6 requires (Impact 4, Frequency 1). A method whose exceptions or result type have the binary name of a local or anonymous source class, such as `A$1`, is not refused. The source class is used instead, so the exception can be reported as unhandled or not, depending on the order of the methods (Impact 4, Frequency 1). A crafted file can also cost much time or memory: many methods with one name are compared in pairs, and long type parameter lists expand to several hundred times their size (Impact 7, Frequency 1).
 
 Evidence: static trace; time and memory are estimates. Frequencies are estimates over supported compilations. All classes of `java.base` in the pinned JDK are read correctly, except `jdk/internal/module/SystemModulesMap`, whose class file has another major version and is refused.
 
@@ -471,6 +471,22 @@ Affected scope and observable limit: if a parameter of the superclass constructo
 Evidence: compared the class files of one program with pinned GraalVM CE `25.0.2`. The frequency is an estimate over supported programs.
 
 Mitigation: JLS 25 §15.9.5.1 gives these parameters no modifier. Remove when a program needs the flag.
+
+## Repeated analysis for anonymous classes after a qualified `new`
+
+Affected scope and observable limit: `e.new In() { ... }` finds the superclass while the code around it is analyzed, so the whole program is analyzed again. One more analysis is enough for most programs. Another one is needed for each level of such expressions in the bodies or the qualifiers of others, and wherever the code handles a checked exception that only the constructor of `In` or the body throws, or uses at once a member that only the body declares, as in `e.new In() { int x; }.x` (Impact 2, Frequency 2).
+
+Evidence: static trace of `analyze` in `crates/njavac-compiler/src/sema.rs`. The frequency is an estimate over supported programs: it needs many of these expressions that depend on each other.
+
+Mitigation: there is at most one analysis per such expression and one more, and a program without them has one. Remove when a program is measured in which the repetition matters.
+
+## Parameter for the qualifier not marked as mandated
+
+Affected scope and observable limit: the constructor of the class of `e.new In() { }` has a parameter for `e`. Outside a static context JLS 25 §13.1 asks for the flag `mandated`. `njavac` writes the parameter without flags, and in a static context no `MethodParameters`, both as the reference compiler does. So `Parameter.isImplicit()` returns `false` (Impact 1, Frequency 1).
+
+Evidence: compared class files with pinned GraalVM CE `25.0.2`. The frequency is an estimate over supported programs, which must inspect that constructor by reflection.
+
+Mitigation: the result is that of the reference compiler. Remove when the parameter is marked.
 
 ## Captured value of an object created in an object of another iteration
 

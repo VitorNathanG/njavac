@@ -364,6 +364,7 @@ impl Parser {
             name,
             name_span,
             superclass,
+            has_qualifier: false,
             interfaces,
             line,
             members: Vec::new(),
@@ -382,9 +383,13 @@ impl Parser {
         }
     }
 
-    /// The anonymous class whose body follows `new name(args)`.
+    /// The anonymous class whose body follows `new name(args)` or `e.new name(args)`.
     #[inline(never)]
-    fn anonymous_class(&mut self, name: &QualifiedName) -> CompileResult<usize> {
+    fn anonymous_class(
+        &mut self,
+        name: &QualifiedName,
+        has_qualifier: bool,
+    ) -> CompileResult<usize> {
         self.class_body(Class {
             unit: self.unit,
             outer: self.member.map(|it| it.class),
@@ -396,6 +401,7 @@ impl Parser {
             name: format!("<anonymous {}>", name.name.text),
             name_span: name.span(),
             superclass: Some(name.clone()),
+            has_qualifier,
             interfaces: Vec::new(),
             line: self.line(),
             members: Vec::new(),

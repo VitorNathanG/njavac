@@ -120,7 +120,7 @@ impl MethodAnalyzer<'_, '_, '_> {
         name: &Name,
         span: Span,
         exprs: &ExprArena,
-    ) -> SemaResult<ClassType> {
+    ) -> SemaResult<ClassId> {
         let ty = self.validate_expr_value(qualifier, span, exprs)?;
         self.require_accessible_type(ty, name)?;
         let member = match ty {
@@ -141,10 +141,10 @@ impl MethodAnalyzer<'_, '_, '_> {
             let message = format!("`{}` is static and takes no enclosing instance", name.text);
             return Err(Diagnostic::semantic(name.span, message).into());
         }
-        if !matches!(member, ClassType::Source(_)) {
-            return Err(library_inner_class(name).into());
+        match member {
+            ClassType::Source(class) => Ok(class),
+            _ => Err(library_inner_class(name).into()),
         }
-        Ok(member)
     }
 
     /// The enclosing instance for `inner`, called `name`, without a qualifier: that of the

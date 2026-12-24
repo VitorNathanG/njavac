@@ -32,5 +32,7 @@ public class InnerAcrossPackages extends Shelf {
         System.out.println(new Loose(shelf));
         Shelf.Box box = shelf.new Box(9);
         System.out.println(box);
+        System.out.println(shelf.new Lid(3) {
+        }.covered());
     }
 }

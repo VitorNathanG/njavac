@@ -581,9 +581,19 @@ impl<'a, 'm> Gen<'a, 'm> {
         call: &ResolvedCall,
         args: &[ExprId],
     ) -> Result<(), CodegenError> {
-        let conversions = call.argument_conversions();
+        self.gen_arguments_after(0, call, args)
+    }
+
+    /// Evaluate the arguments of a call of which the first `passed` are on the stack already.
+    fn gen_arguments_after(
+        &mut self,
+        passed: usize,
+        call: &ResolvedCall,
+        args: &[ExprId],
+    ) -> Result<(), CodegenError> {
+        let conversions = &call.argument_conversions()[passed..];
         assert_eq!(args.len(), conversions.len(), "resolved call arity changed");
-        let parameters = call.invocation().parameter_types();
+        let parameters = &call.invocation().parameter_types()[passed..];
         for (&argument, (&conversion, &parameter)) in
             args.iter().zip(conversions.iter().zip(parameters))
         {
@@ -621,18 +631,21 @@ impl<'a, 'm> Gen<'a, 'm> {
             self.gen_enclosing_qualifier(qualifier)?;
         }
         self.emitter.emit(Emission::new_object(index, class))?;
-        match call.enclosing() {
-            Some(EnclosingInstance::Qualifier) => {
-                self.emit_op(DUP_X1)?;
+        if new_object.qualifier.is_some() {
+            self.emit_op(DUP_X1)?;
+            self.emit_op(SWAP)?;
+        } else {
+            self.emit_op(DUP)?;
+        }
+        if let Some(EnclosingInstance::Current(outer)) = call.enclosing() {
+            self.emit_instance(outer)?;
+            if new_object.qualifier.is_some() {
                 self.emit_op(SWAP)?;
             }
-            Some(EnclosingInstance::Current(outer)) => {
-                self.emit_op(DUP)?;
-                self.emit_instance(outer)?;
-            }
-            None => self.emit_op(DUP)?,
         }
-        self.gen_arguments(call, &new_object.args)?;
+        // The constructor of an anonymous class has a parameter for the qualifier.
+        let is_argument = new_object.qualifier.is_some() && new_object.body.is_some();
+        self.gen_arguments_after(usize::from(is_argument), call, &new_object.args)?;
         self.emit_constructor_call(constructor)
     }
 

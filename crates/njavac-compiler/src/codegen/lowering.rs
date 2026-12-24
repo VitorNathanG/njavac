@@ -395,13 +395,19 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
             Some(EnclosingInstance::Qualifier) => {
                 self.gen_enclosing_qualifier(qualifier.expect("the call has a qualifier"))?
             }
+            Some(EnclosingInstance::Parameter) => {
+                let outer = call.invocation().outer();
+                let outer = outer.expect("the superclass is an inner class");
+                self.emit_parameter(0, Type::Class(ClassType::Source(outer)))?;
+            }
             None => {}
         }
         match args {
             ConstructorArguments::Expressions(args) => self.gen_arguments(call, args)?,
             ConstructorArguments::Parameters => {
+                let first = usize::from(call.enclosing() == Some(EnclosingInstance::Parameter));
                 for (index, &ty) in call.invocation().parameter_types().iter().enumerate() {
-                    self.emit_parameter(index, ty)?;
+                    self.emit_parameter(first + index, ty)?;
                 }
                 self.emit_captured_arguments(call.invocation())?;
             }

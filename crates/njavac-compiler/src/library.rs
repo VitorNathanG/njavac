@@ -236,6 +236,13 @@ impl Library {
         }
     }
 
+    /// The error of a class file that has the name of a local or anonymous source class, or of
+    /// one inside it, as its supertype. It means another class with that name.
+    pub(crate) fn local_supertype(&self, class: &str, supertype: &str) -> LibraryError {
+        let reason = format!("{class}: the supertype {supertype} is a local class of the source");
+        self.error_of(class, reason)
+    }
+
     /// The class with the binary name `name`, with slashes, or `None` if the library
     /// has no such class.
     pub(crate) fn find(&self, name: &str) -> Result<Option<Arc<ClassFileRecord>>, LibraryError> {

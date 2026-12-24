@@ -668,6 +668,7 @@ fn an_object_of_a_local_class_needs_the_context_of_the_declaration() {
                 "calling a constructor of `X.In` where the variable `p`, which the class uses, cannot be referenced is unsupported",
                 &[
                     "class A { void f(int p) { class X { class In { int g() { return p; } } } class Y { static void h(X x) { ¦x.new In(); } } } }",
+                    "class A { void f(int p) { class X { class In { int g() { return p; } } } class Y { static void h(X x) { ¦x.new In() {}; } } } }",
                 ],
             ),
         ],

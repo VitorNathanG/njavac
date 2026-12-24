@@ -739,6 +739,9 @@ pub struct Class {
     /// The type that `extends` names, or the class or interface before the arguments and the
     /// body of an anonymous class.
     pub superclass: Option<QualifiedName>,
+    /// Whether the class is that of `e.new In() { }`. The type of `e` decides then what
+    /// `superclass` names.
+    pub has_qualifier: bool,
     /// The types that `implements` names, or `extends` of an interface.
     pub interfaces: Vec<QualifiedName>,
     /// Source line of the `class` or `interface` keyword, or of the `{` of an anonymous class,
@@ -1109,6 +1112,7 @@ impl<'l> ClassTable<'l> {
                 let class = self.find(name)?;
                 Some(Arc::clone(self.source_record(class)))
             },
+            is_in_local: &|name| self.find(name).is_some_and(|it| self.is_in_local(it)),
         };
         match class {
             ClassType::Library(class) => self.library.supertypes(class, source),
@@ -1447,6 +1451,11 @@ impl<'l> ClassTable<'l> {
     /// class (JLS 25 §8.1.3).
     pub(crate) fn instance_outer(&self, class: ClassId) -> Option<ClassId> {
         self.entries[class.index()].instance_outer
+    }
+
+    /// Whether `class` is a local or anonymous class, or in one.
+    pub(crate) fn is_in_local(&self, class: ClassId) -> bool {
+        self.local_scope(self.unit_of_analysis(class)).is_some()
     }
 
     /// The place of `class`, if it is a local or anonymous class.

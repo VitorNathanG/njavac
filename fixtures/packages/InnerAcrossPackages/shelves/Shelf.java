@@ -24,6 +24,10 @@ public class Shelf {
         public Lid() {
         }
 
+        protected Lid(int more) {
+            size += more;
+        }
+
         public int covered() {
             return size * 100;
         }

@@ -1,6 +1,6 @@
 //! Classes that an object creation expression declares.
 
-use super::class_path::{Root, compile};
+use super::class_path::{Root, compile, library_failure};
 use super::inheritance::{accept, method, refuse};
 use super::library_rules::method_references;
 use super::{DecodedFullClass, decode_full_class, desugar::assert_class_lowered};
@@ -9,7 +9,7 @@ use crate::diagnostic::DiagnosticCode::{
 };
 use crate::library::Library;
 use crate::test_library::{
-    ABSTRACT, ClassSpec, FINAL, INTERFACE, PROTECTED, PUBLIC, SYNTHETIC, library_of_file,
+    ABSTRACT, ClassSpec, FINAL, INTERFACE, PROTECTED, PUBLIC, STATIC, SYNTHETIC, library_of_file,
 };
 
 fn class_files() -> (Root, Library) {
@@ -380,11 +380,6 @@ fn declarations_are_checked() {
             ),
             (
                 UnsupportedSyntax,
-                "an anonymous class after a qualified `new` is unsupported",
-                &["class A { class In {} Object f(A a) { return a.new In() ¦{}; } }"],
-            ),
-            (
-                UnsupportedSyntax,
                 "parameterized type is unsupported",
                 &["class A { Object f = new ¦Comparable<A>() {}; }"],
             ),
@@ -589,4 +584,205 @@ fn hidden_parameters_count_for_the_limit_of_parameters() {
             &[&program(254, "void f()")],
         )],
     );
+    // The value of the qualifier counts too.
+    let qualified = |method: &str| {
+        let program = program(253, method);
+        program
+            .replace("static class T", "class T")
+            .replace("new ¦T", "a.new ¦T")
+    };
+    accept(&library, &qualified("static void f(A a)").replace('¦', ""));
+    refuse(
+        &library,
+        &[(
+            CodegenError,
+            "method requires more than 255 parameter slots",
+            &[&qualified("void f(A a)")],
+        )],
+    );
+}
+
+#[test]
+fn the_constructor_takes_the_qualifier_before_the_arguments() {
+    let (_root, library) = class_files();
+    let inner = "class O { O self() { return this; } class In { In(long a) {} In() {} } } class S extends O {}";
+    for (program, name, expected) in [
+        (
+            "class A { static Object f(O o) { return o.new In() {}; } }",
+            "A$1",
+            "(LO;)V",
+        ),
+        (
+            "class A { Object f(O o) { return o.new In(1) {}; } }",
+            "A$1",
+            "(LA;LO;J)V",
+        ),
+        (
+            "class A { int q; Object f(O o, int p) { return o.new In(1) { int g() { return p + q; } }; } }",
+            "A$1",
+            "this$0 val$p (LA;LO;JI)V",
+        ),
+        // The type is the class around `In`, not that of the expression.
+        (
+            "class A { static Object f(S s) { return s.new In() {}; } }",
+            "A$1",
+            "(LO;)V",
+        ),
+        // The qualifier belongs to the code around the class.
+        (
+            "class A { Object f(O o) { return new O() { O self() { return o; } }.self().new In() {}; } }",
+            "A$2",
+            "(LA;LO;)V",
+        ),
+        (
+            "class A { A(Object x) {} A(O o) { this(o.new In() {}); } }",
+            "A$1",
+            "(LO;)V",
+        ),
+        (
+            "class A { Object f(O o) { return o.new In() { Object g() { return o.new In() {}; } }; } }",
+            "A$1$1",
+            "(LA$1;LO;)V",
+        ),
+    ] {
+        let program = format!("{inner} {program}");
+        let classes = accept(&library, &program);
+        assert_eq!(hidden(&classes, name), expected, "{program}");
+        assert_eq!(class(&classes, name).super_class, "O$In", "{program}");
+    }
+}
+
+#[test]
+fn a_qualifier_has_the_type_that_the_bodies_in_it_give() {
+    let (_root, library) = class_files();
+    // `Mk.self` returns an `A`, whose `In` is abstract, and the overriding method a `B`.
+    let classes = "class A { abstract class In { abstract int g(); } class Mk { A self() { return null; } } } \
+         class B extends A { class In { int h() { return 2; } } }";
+    let accepted = [
+        "new A().new Mk() { B self() { return null; } }.self().new In() { int z() { return h(); } }.z()",
+        "new A().new Mk() { int x; }.x",
+        "new A().new Mk() { int g() { return new A().new Mk() { int y; }.y; } }.g()",
+        "new A().new Mk() { class C { int x; } int g() { return new C().x; } }.g()",
+    ];
+    for expression in accepted {
+        let program = format!("{classes} class M {{ int f() {{ return {expression}; }} }}");
+        accept(&library, &program);
+    }
+    // The class around the expression is the superclass, or the one around that.
+    for program in [
+        "class O { class In { Object f(O o) { return o.new In() {}; } } }",
+        "class O { class In { Object f() { return O.this.new In() { Object g() { return O.this.new In() {}; } }; } } }",
+    ] {
+        accept(&library, program);
+    }
+}
+
+#[test]
+fn an_anonymous_class_after_a_qualified_new_is_checked() {
+    let (_root, library) = class_files();
+    refuse(
+        &library,
+        &[
+            (
+                SemanticError,
+                "`In` is static and takes no enclosing instance",
+                &["class A { static class In {} Object f(A a) { return a.new ¦In() {}; } }"],
+            ),
+            (
+                SemanticError,
+                "`In` is final",
+                &["class A { final class In {} Object f(A a) { return a.new ¦In() {}; } }"],
+            ),
+            (
+                SemanticError,
+                "duplicate field `x`",
+                &[
+                    "class A { class In {} Object f(A a) { return a.new In() { int x, ¦x; }; } }",
+                    // The error that a class with an unknown superclass causes does not count.
+                    "class A { class In {} int f(A a) { return a.new In() { int y; }.y; } Object g(A a) { return a.new In() { int x, ¦x; }; } }",
+                ],
+            ),
+            (
+                SemanticError,
+                "cannot find symbol `q`",
+                &[
+                    "class A { class In {} Object f(A a) { return a.new In() { int g() { return ¦q; } }; } }",
+                    "class A { class In { In(int x) {} } Object f(A a) { return a.new In(¦q) {}; } }",
+                    "class A { class In {} Object f(A a) { return ¦q.new In() {}; } }",
+                    "class A { class In {} class B { Object g(A a) { return a.new In() {}; } int h() { return ¦q; } } }",
+                ],
+            ),
+            (
+                UnsupportedSemantic,
+                "an anonymous class before the constructor call is unsupported",
+                &[
+                    "class A { class In {} A(Object o) {} A(A a) { Object o = a.new ¦In() {}; this(o); } }",
+                ],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_class_file_does_not_extend_a_local_class_of_the_source() {
+    let root = Root::with(&[
+        ClassSpec::new(PUBLIC, "X")
+            .method(PUBLIC, "<init>", "()V")
+            .extends("A$1"),
+        ClassSpec::new(PUBLIC, "Y")
+            .method(PUBLIC, "<init>", "()V")
+            .extends("X"),
+        ClassSpec::new(PUBLIC, "Z")
+            .method(PUBLIC, "<init>", "()V")
+            .extends("A$1L$M"),
+        ClassSpec::new(PUBLIC, "W").field(PUBLIC, "f", "LA$1;"),
+    ]);
+    let library = root.library(&["d"]);
+    let qualified = "class In {} static int h() { return 1; } Object f(A a) { return a.new In() { int x = h(); }; }";
+    let first = "X: the supertype A$1 is a local class of the source";
+    for (members, user, reason) in [
+        (qualified, "class B extends X {}", first),
+        (qualified, "class B extends Y {}", first),
+        (
+            qualified,
+            "class B { int g(Y y) { return y.hashCode(); } }",
+            first,
+        ),
+        ("Object f = new Object() {};", "class B extends X {}", first),
+        (
+            "void f() { class L { class M {} } }",
+            "class B extends Z {}",
+            "Z: the supertype A$1L$M is a local class of the source",
+        ),
+    ] {
+        let program = format!("class A {{ {members} }} {user}");
+        assert_eq!(library_failure(&library, &program).1, reason, "{program}");
+    }
+    refuse(
+        &library,
+        &[(
+            UnsupportedSemantic,
+            "the type of field `f` is unsupported",
+            &["class A { Object f = new Object() {}; Object g(W w) { return w.¦f; } }"],
+        )],
+    );
+    // The first class that `W$X` names as an outer one is `A$1`.
+    let nested = PUBLIC | STATIC;
+    let root = Root::with(&[
+        ClassSpec::new(PUBLIC, "W")
+            .method(PUBLIC, "<init>", "()V")
+            .inner(nested, "W$X", Some("W"), Some("X")),
+        ClassSpec::new(PUBLIC, "W$X")
+            .method(PUBLIC, "<init>", "()V")
+            .inner(nested, "W$X", Some("W"), Some("X"))
+            .inner(nested, "W", Some("A$1"), Some("W")),
+    ]);
+    let program = "class A { class In {} Object f(A a) { return a.new In() { int x = hashCode(); void g() {} }; } } class Z extends W.X {}";
+    let classes = accept(&root.library(&["d"]), program);
+    let anonymous = class(&classes, "A$1");
+    assert_eq!(anonymous.super_class, "A$In");
+    assert_eq!(anonymous.fields.len(), 1);
+    method(anonymous, "g", "()V");
+    // The class file is no part of the program.
+    accept(&library, &format!("class A {{ {qualified} }}"));
 }

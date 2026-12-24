@@ -23,6 +23,14 @@ public class TraceNullQualifier {
         } catch (NullPointerException e) {
             e.printStackTrace();
         }
+        try {
+            none()
+                .new Inner(
+                    3) {
+                };
+        } catch (NullPointerException e) {
+            e.printStackTrace();
+        }
         none()
             .new Inner(
                 2);
