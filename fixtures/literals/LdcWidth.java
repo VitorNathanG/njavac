@@ -25,5 +25,6 @@ public class LdcWidth {
         System.out.println(f256);
         System.out.println(i257);
         System.out.println("ldc_w_probe");
+        System.out.println(LdcWidth.class);
     }
 }

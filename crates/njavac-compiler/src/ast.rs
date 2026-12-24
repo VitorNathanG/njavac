@@ -580,7 +580,7 @@ impl TypeSyntax {
     }
 }
 
-/// Unresolved return type of a method declaration.
+/// Unresolved return type of a method declaration, or type of a class literal.
 #[derive(Debug)]
 pub enum ReturnTypeSyntax {
     Void(Span),
@@ -1823,6 +1823,8 @@ pub enum ExprKind {
     CharLit(u16),
     /// A string literal decoded to lossless UTF-16 code units.
     StringLit(JavaString),
+    /// A class literal `Type.class` or `void.class`.
+    ClassLiteral(Box<ReturnTypeSyntax>),
     /// A reference to a local variable, parameter, or field by name.
     Name(Name),
     /// The current object, `this`.

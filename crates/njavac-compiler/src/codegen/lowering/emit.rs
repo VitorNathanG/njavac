@@ -1,7 +1,7 @@
 use super::super::CodegenError;
 use super::super::stack::{StackTy, StackValue};
 use super::variable::{FieldReference, SelectedField};
-use crate::ast::{BinOp, ClassType, PrimitiveType, Type};
+use crate::ast::{BinOp, ClassType, ExprId, PrimitiveType, Type};
 use crate::java_string::JavaString;
 use crate::library::JAVA_LANG_THROWABLE;
 use crate::sema::{CompileConstant, Conversion, PrimitiveConstant, ResolvedInvocation};
@@ -107,7 +107,32 @@ impl<'m> Gen<'_, 'm> {
         self.emit_ldc(idx, stack_value(Type::string()))
     }
 
-    /// `ldc`/`ldc_w` of a single-word pool entry (Integer/Float/String).
+    pub(super) fn gen_class_literal(&mut self, expr: ExprId) -> Result<(), CodegenError> {
+        let value = stack_value(self.analysis.expr_type(expr));
+        let wrapper = match self.analysis.class_literal_type(expr) {
+            Type::Void => "java/lang/Void",
+            Type::Primitive(ty) => match ty {
+                PrimitiveType::Boolean => "java/lang/Boolean",
+                PrimitiveType::Byte => "java/lang/Byte",
+                PrimitiveType::Char => "java/lang/Character",
+                PrimitiveType::Short => "java/lang/Short",
+                PrimitiveType::Int => "java/lang/Integer",
+                PrimitiveType::Long => "java/lang/Long",
+                PrimitiveType::Float => "java/lang/Float",
+                PrimitiveType::Double => "java/lang/Double",
+            },
+            ty => {
+                let index = self.class_index(ty)?;
+                return self.emit_ldc(index, value);
+            }
+        };
+        let cp = &mut self.lowering.cp;
+        let index = cp.fieldref(wrapper, "TYPE", "Ljava/lang/Class;")?;
+        self.emitter.emit(Emission::get_static(index, value))?;
+        Ok(())
+    }
+
+    /// `ldc`/`ldc_w` of a single-word pool entry (Integer/Float/String/Class).
     pub(super) fn emit_ldc(&mut self, idx: u16, value: StackValue) -> Result<(), CodegenError> {
         if idx <= 0xff {
             self.emitter.emit(Emission::push(

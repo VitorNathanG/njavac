@@ -527,8 +527,7 @@ struct Scope {
 enum Assignments {
     /// Only its initializer does, or it is a parameter.
     Initializer,
-    /// It has no initializer, and is definitely unassigned before each assignment, or before each
-    /// compound one in code that never runs.
+    /// It has no initializer, and is definitely unassigned before each assignment.
     WhereUnassigned,
     Repeated,
 }

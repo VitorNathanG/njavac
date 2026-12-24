@@ -365,7 +365,7 @@ fn source_classes_hide_the_implicitly_imported_ones_in_every_class() {
 }
 
 /// The members and classes that the code of `method` names, in order.
-fn member_operands(class: &DecodedFullClass, method: &str) -> Vec<String> {
+pub(super) fn member_operands(class: &DecodedFullClass, method: &str) -> Vec<String> {
     let method = class
         .methods
         .iter()
@@ -386,6 +386,7 @@ fn member_operands(class: &DecodedFullClass, method: &str) -> Vec<String> {
                     let (owner, name, descriptor) = class.pool.methodref(index());
                     Some(format!("{owner}.{name}{descriptor}"))
                 }
+                0x12 => Some(class.pool.class_name(method.code[at + 1].into()).to_owned()),
                 0xbb | 0xbd => Some(class.pool.class_name(index()).to_owned()),
                 _ => None,
             }

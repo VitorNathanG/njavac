@@ -533,7 +533,10 @@ impl Parser {
     fn starts_local_decl(&self) -> bool {
         match self.peek() {
             TokenKind::Final => true,
-            kind if is_primitive_type(kind) => true,
+            // Only a class literal has `.` after a primitive type or its brackets.
+            kind if is_primitive_type(kind) => {
+                !matches!(self.peek_kind(self.after_brackets(1)), TokenKind::Dot)
+            }
             TokenKind::Ident(name) if !is_disallowed_ident(name) => {
                 let mut offset = 1;
                 while matches!(self.peek_kind(offset), TokenKind::Dot)
@@ -541,15 +544,23 @@ impl Parser {
                 {
                     offset += 2;
                 }
-                while matches!(self.peek_kind(offset), TokenKind::LBracket)
-                    && matches!(self.peek_kind(offset + 1), TokenKind::RBracket)
-                {
-                    offset += 2;
-                }
-                matches!(self.peek_kind(offset), TokenKind::Ident(_))
+                matches!(
+                    self.peek_kind(self.after_brackets(offset)),
+                    TokenKind::Ident(_)
+                )
             }
             _ => false,
         }
+    }
+
+    /// The offset of the first token after the `[]` pairs at `offset`.
+    fn after_brackets(&self, mut offset: usize) -> usize {
+        while matches!(self.peek_kind(offset), TokenKind::LBracket)
+            && matches!(self.peek_kind(offset + 1), TokenKind::RBracket)
+        {
+            offset += 2;
+        }
+        offset
     }
 
     fn next_local_decl_id(&mut self) -> LocalDeclId {

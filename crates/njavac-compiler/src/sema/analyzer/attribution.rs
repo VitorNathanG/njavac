@@ -1,7 +1,7 @@
 use crate::ast::{
     ArrayElement, BinOp, ClassId, ClassTable, ClassType, CmpOp, ExprArena, ExprId, ExprKind, LogOp,
-    Name, NewArrayExpr, NewArrayKind, NewObjectExpr, PrimitiveType, QualifiedName, Type,
-    TypeSyntax, UnaryOp,
+    Name, NewArrayExpr, NewArrayKind, NewObjectExpr, PrimitiveType, QualifiedName,
+    ReturnTypeSyntax, Type, TypeSyntax, UnaryOp,
 };
 use std::borrow::Cow;
 use std::fmt;
@@ -9,9 +9,9 @@ use std::num::NonZeroU8;
 
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::library::{
-    ACC_PRIVATE, ACC_STATIC, Access, ClassFileRecord, InnerClassRecord, JAVA_LANG_OBJECT,
-    JAVA_LANG_THROWABLE, LibraryError, Member, MethodRecord, Origin, Selection, Supertype,
-    is_inherited, is_supertype,
+    ACC_PRIVATE, ACC_STATIC, Access, ClassFileRecord, InnerClassRecord, JAVA_LANG_CLASS,
+    JAVA_LANG_OBJECT, JAVA_LANG_THROWABLE, LibraryError, Member, MethodRecord, Origin, Selection,
+    Supertype, is_inherited, is_supertype,
 };
 use crate::span::Span;
 
@@ -428,6 +428,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 let bool_state = self.const_bool_flow(*value, self.flow.clone());
                 Ok((ty, Some(bool_state)))
             }
+            ExprKind::ClassLiteral(ty) => {
+                let ty = self.validate_class_literal(expr, ty, exprs)?;
+                Ok((ty, None))
+            }
             ExprKind::Name(name) => {
                 let ty = self.read_name(expr, name)?;
                 let constant = self.record_expr_facts(expr, exprs, ty, DirectAttribution::Leaf);
@@ -538,6 +542,25 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 Ok(self.finish_leaf_expr(return_type, constant))
             }
         }
+    }
+
+    /// Validate a class literal (JLS 25 §15.8.2). Its type is `Class`, without the argument.
+    #[inline(never)]
+    fn validate_class_literal(
+        &mut self,
+        expr: ExprId,
+        ty: &ReturnTypeSyntax,
+        exprs: &ExprArena,
+    ) -> SemaResult<Type> {
+        let named = match ty {
+            ReturnTypeSyntax::Void(_) => Type::Void,
+            ReturnTypeSyntax::Type(ty) => {
+                resolve_type(&ty.base, ty.dims, ty.span, self.class.scope)?
+            }
+        };
+        let class = Type::Class(self.class.classes.class_type(JAVA_LANG_CLASS)?);
+        self.record_expr_facts(expr, exprs, class, DirectAttribution::ClassLiteral(named));
+        Ok(class)
     }
 
     fn validate_cast_operand(

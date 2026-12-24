@@ -833,6 +833,7 @@ impl<'a, 'm> Gen<'a, 'm> {
                 self.gen_array_clone(expr, *target)
             }
             ExprKind::Name(_) | ExprKind::Select { .. } => self.gen_variable_read(expr),
+            ExprKind::ClassLiteral(_) => self.gen_class_literal(expr),
             ExprKind::This => self.emit_this(),
             ExprKind::Super(_) => panic!("`super` is only a qualifier"),
             ExprKind::NewObject(new_object) => self.gen_new_object(expr, &new_object.args),

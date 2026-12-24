@@ -276,6 +276,8 @@ fn a_class_file_lists_the_member_classes_that_it_names() {
     let source = "package p; import p.A.Both; class C { p.A.Inner x; \
         Object f() { return new p.B.S.Deep(); } }";
     assert_eq!(listed(&library, source), ["p/A$S", "p/A$S$Deep"]);
+    let source = "package p; class C { Object a = p.A.S.class; Object b = p.B.S.Deep[].class; }";
+    assert_eq!(listed(&library, source), ["p/A$S"]);
 }
 
 #[test]

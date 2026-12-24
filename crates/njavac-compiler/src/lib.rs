@@ -186,6 +186,7 @@ mod tests {
     mod archives;
     mod arrays;
     mod casts;
+    mod class_literals;
     mod class_path;
     mod classes;
     mod concat;
@@ -1004,6 +1005,13 @@ mod tests {
                 _ => false,
             }),
             "expected LDC_W for String constant at index >= 258"
+        );
+        assert!(
+            insns.iter().any(|insn| matches!(
+                *insn,
+                DecodedInsn::LdcW(idx) if matches!(decoded.pool.get(idx), classfile::DecodedEntry::Class(_))
+            )),
+            "expected LDC_W for a class literal"
         );
     }
 

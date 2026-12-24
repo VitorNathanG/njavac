@@ -278,13 +278,13 @@ Evidence: static trace. Frequencies are estimates over supported compilations: t
 
 Mitigation: each call names a method that exists and accepts the arguments. Remove when parameter types keep whether they are parameterized.
 
-## Casts and comparisons between parameterizations not refused
+## Conversions and comparisons between parameterizations not refused
 
-Affected scope and observable limit: the compiler does not keep the type arguments of a library value. JLS 25 §5.5 and §15.21.3 refuse a cast, `instanceof`, or `==` between types with provably distinct parameterizations of one generic class, such as from a value of the type `Comparable<String>` to `Integer`, or `==` of a `List<String>` and a `Set<Integer>`. They are accepted, and the program behaves as after a cast through `Object` (Impact 2, Frequency 1). `==` stays refused if one type is a subtype of a generic one.
+Affected scope and observable limit: the compiler does not keep the type arguments of a library value. JLS 25 §5.5 and §15.21.3 refuse a cast, `instanceof`, or `==` between types with provably distinct parameterizations of one generic class, such as from a value of the type `Comparable<String>` to `Integer`, or `==` of a `List<String>` and a `Set<Integer>`. They are accepted, and the program behaves as after a cast through `Object` (Impact 2, Frequency 1). Also a value can be assigned or passed to another parameterization, such as `Integer.class` to a library field of the type `Class<String>` (§5.2; Impact 2, Frequency 1). `==` stays refused if one type is a subtype of a generic one.
 
-Evidence: `is_castable` in `crates/njavac-compiler/src/sema/subtyping.rs` compares erased types. The frequency is an estimate over supported programs.
+Evidence: `is_castable` and the subtype test in `crates/njavac-compiler/src/sema/subtyping.rs` compare erased types. The frequencies are estimates over supported programs.
 
-Mitigation: valid programs are not affected, and the JVM checks each cast. Revisit with generics. Remove when casting contexts compare type arguments.
+Mitigation: valid programs are not affected, and the JVM checks each cast, but no assignment. Revisit with generics. Remove when casts, comparisons, and assignments compare type arguments.
 
 ## Interface methods added without recompiling the subtypes, as in `javac`
 

@@ -759,21 +759,11 @@ impl Parser {
 
     /// Consume a primitive type keyword.
     fn primitive_type(&mut self) -> CompileResult<PrimitiveType> {
-        let ty = match self.peek() {
-            TokenKind::Int => PrimitiveType::Int,
-            TokenKind::Long => PrimitiveType::Long,
-            TokenKind::Float => PrimitiveType::Float,
-            TokenKind::Double => PrimitiveType::Double,
-            TokenKind::Boolean => PrimitiveType::Boolean,
-            TokenKind::Char => PrimitiveType::Char,
-            TokenKind::Byte => PrimitiveType::Byte,
-            TokenKind::Short => PrimitiveType::Short,
-            other => {
-                return Err(Diagnostic::parse(
-                    self.span(),
-                    format!("expected a type, found {:?}", other),
-                ));
-            }
+        let Some(ty) = primitive_type_of(self.peek()) else {
+            return Err(Diagnostic::parse(
+                self.span(),
+                format!("expected a type, found {:?}", self.peek()),
+            ));
         };
         self.bump();
         Ok(ty)
@@ -796,18 +786,22 @@ fn check_type_name(name: &Name) -> CompileResult<()> {
     ))
 }
 
-fn is_primitive_type(k: &TokenKind) -> bool {
-    matches!(
-        k,
-        TokenKind::Int
-            | TokenKind::Long
-            | TokenKind::Float
-            | TokenKind::Double
-            | TokenKind::Boolean
-            | TokenKind::Char
-            | TokenKind::Byte
-            | TokenKind::Short
-    )
+fn primitive_type_of(kind: &TokenKind) -> Option<PrimitiveType> {
+    Some(match kind {
+        TokenKind::Int => PrimitiveType::Int,
+        TokenKind::Long => PrimitiveType::Long,
+        TokenKind::Float => PrimitiveType::Float,
+        TokenKind::Double => PrimitiveType::Double,
+        TokenKind::Boolean => PrimitiveType::Boolean,
+        TokenKind::Char => PrimitiveType::Char,
+        TokenKind::Byte => PrimitiveType::Byte,
+        TokenKind::Short => PrimitiveType::Short,
+        _ => return None,
+    })
+}
+
+fn is_primitive_type(kind: &TokenKind) -> bool {
+    primitive_type_of(kind).is_some()
 }
 
 fn member_modifier_kind(k: &TokenKind) -> Option<ModifierKind> {

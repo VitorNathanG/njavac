@@ -335,6 +335,7 @@ enum ExpressionAttribution {
     ArrayClone,
     CheckCast,
     InstanceOf(Type),
+    ClassLiteral(Type),
     Call(CallId),
 }
 
@@ -354,6 +355,8 @@ enum DirectAttribution {
     CheckCast,
     /// `instanceof` with this type.
     InstanceOf(Type),
+    /// The class literal of this type, which can be `void`.
+    ClassLiteral(Type),
 }
 
 /// Resolved type and per-element conversions of one array initializer. Nested
@@ -474,6 +477,7 @@ impl ExprFacts {
             DirectAttribution::ArrayClone => ExpressionAttribution::ArrayClone,
             DirectAttribution::CheckCast => ExpressionAttribution::CheckCast,
             DirectAttribution::InstanceOf(ty) => ExpressionAttribution::InstanceOf(ty),
+            DirectAttribution::ClassLiteral(ty) => ExpressionAttribution::ClassLiteral(ty),
         };
         match self.attributions[index] {
             ExpressionAttribution::Missing => self.attributions[index] = expected,
@@ -638,6 +642,13 @@ impl ExprFacts {
         match self.expression_attribution(expr) {
             ExpressionAttribution::InstanceOf(ty) => ty,
             other => panic!("expected the facts of `instanceof`, found {other:?}"),
+        }
+    }
+
+    fn class_literal_type(&self, expr: ExprId) -> Type {
+        match self.expression_attribution(expr) {
+            ExpressionAttribution::ClassLiteral(ty) => ty,
+            other => panic!("expected the facts of a class literal, found {other:?}"),
         }
     }
 
@@ -2284,7 +2295,8 @@ fn resolve_constant_values(
                     let folded = fold_conditional(result_ty, &cf, &tf, &ef);
                     Some((result_ty, folded))
                 }
-                ExprKind::This
+                ExprKind::ClassLiteral(_)
+                | ExprKind::This
                 | ExprKind::Super(_)
                 | ExprKind::NewObject(_)
                 | ExprKind::Index { .. }
@@ -2410,6 +2422,11 @@ impl<'l> Analysis<'l> {
     /// The type that the `instanceof` expression `expr` names.
     pub(crate) fn tested_type(&self, expr: ExprId) -> Type {
         self.expr_facts.tested_type(expr)
+    }
+
+    /// The type in a class literal, which can be `void`.
+    pub(crate) fn class_literal_type(&self, expr: ExprId) -> Type {
+        self.expr_facts.class_literal_type(expr)
     }
 
     pub(crate) fn array_init(&self, id: ArrayInitId) -> &ArrayInitFacts {

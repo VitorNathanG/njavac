@@ -818,7 +818,8 @@ impl Instruction {
                 matches!(
                     value,
                     StackValue::Primitive(StackTy::Int | StackTy::Float)
-                        | StackValue::Class(ClassType::String)
+                        // Any class of the library, of which only `java.lang.Class` has constants.
+                        | StackValue::Class(ClassType::String | ClassType::Library(_))
                 )
             }
             Instruction::U16 { opcode: LDC2_W, .. } => matches!(

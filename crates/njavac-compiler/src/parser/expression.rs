@@ -1,11 +1,15 @@
 use super::statement::TypeLookahead;
-use super::{Parser, is_disallowed_ident, is_primitive_type, is_reserved_word};
+use super::{
+    Parser, check_type_name, is_disallowed_ident, is_primitive_type, is_reserved_word,
+    primitive_type_of,
+};
 use crate::ast::{
     BinOp, CmpOp, ExprId, ExprKind, LogOp, Name, NewArrayExpr, NewArrayKind, NewObjectExpr,
-    QualifiedName, TypeBase, TypeSyntax, UnaryOp, UpdateForm, UpdateOp,
+    QualifiedName, ReturnTypeSyntax, TypeBase, TypeSyntax, UnaryOp, UpdateForm, UpdateOp,
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::lexer::TokenKind;
+use crate::span::Span;
 
 impl Parser {
     pub(super) fn expression(&mut self) -> CompileResult<ExprId> {
@@ -192,6 +196,7 @@ impl Parser {
     }
 
     // primary -> literal | '(' expression ')' | name [args] | 'this' | creation
+    //          | primitive_type ('[' ']')* '.' 'class' | 'void' '.' 'class'
     fn primary(&mut self) -> CompileResult<ExprId> {
         let token = self.bump();
         let expr = match token.kind {
@@ -229,7 +234,17 @@ impl Parser {
                 token.line,
             )?,
             TokenKind::New => self.creation(token.line)?,
+            TokenKind::Void => {
+                let ty = ReturnTypeSyntax::Void(token.span);
+                self.class_literal(ty, token.line)?
+            }
             other => {
+                if let Some(ty) = primitive_type_of(&other)
+                    && matches!(self.peek(), TokenKind::Dot | TokenKind::LBracket)
+                {
+                    let base = TypeBase::Primitive(ty);
+                    return self.class_literal_of_type(base, token.span, token.line);
+                }
                 return Err(Diagnostic::parse(
                     token.span,
                     format!("unexpected token in expression: {:?}", other),
@@ -266,14 +281,21 @@ impl Parser {
         self.optional_call(target)
     }
 
-    /// Parse `[index]`, `.name`, and `.name(args)` suffixes without resolving any
-    /// component. Sema owns name, target, and overload resolution. Kept apart
-    /// from `postfix` so operands without a suffix do not pay for its frame.
+    /// Parse `[index]`, `.name`, and `.name(args)` suffixes, and the rest of the class
+    /// literal of a named type, without resolving any component. Sema owns name, target,
+    /// and overload resolution. Kept apart from `postfix` so operands without a suffix do
+    /// not pay for its frame.
     #[inline(never)]
     fn access_suffixes(&mut self, mut expr: ExprId) -> CompileResult<ExprId> {
         loop {
             let line = self.line();
             match self.peek() {
+                TokenKind::LBracket if matches!(self.peek_kind(1), TokenKind::RBracket) => {
+                    expr = self.named_class_literal(expr, line)?;
+                }
+                TokenKind::Dot if matches!(self.peek_kind(1), TokenKind::Class) => {
+                    expr = self.named_class_literal(expr, line)?;
+                }
                 TokenKind::LBracket => {
                     self.bump();
                     let index = self.expression()?;
@@ -300,6 +322,44 @@ impl Parser {
                 _ => return Ok(expr),
             }
         }
+    }
+
+    /// Parse what follows the name of the class or interface in a class literal, which was
+    /// parsed as the expression `name`.
+    fn named_class_literal(&mut self, name: ExprId, line: u32) -> CompileResult<ExprId> {
+        let Some(name) = self.dotted_name(name) else {
+            return Err(Diagnostic::parse(
+                self.span(),
+                "only the name of a type can precede `[]` or `.class`",
+            ));
+        };
+        check_type_name(&name.name)?;
+        let first = name.qualifier.first().unwrap_or(&name.name);
+        let span = first.span.join(name.name.span);
+        self.class_literal_of_type(TypeBase::Named(name), span, line)
+    }
+
+    #[inline(never)]
+    fn class_literal_of_type(
+        &mut self,
+        base: TypeBase,
+        span: Span,
+        line: u32,
+    ) -> CompileResult<ExprId> {
+        let mut ty = TypeSyntax {
+            base,
+            dims: 0,
+            span,
+        };
+        let dims = self.parse_array_dims()?;
+        ty.add_dims(dims, self.previous_span());
+        self.class_literal(ReturnTypeSyntax::Type(ty), line)
+    }
+
+    fn class_literal(&mut self, ty: ReturnTypeSyntax, line: u32) -> CompileResult<ExprId> {
+        self.expect(&TokenKind::Dot)?;
+        self.expect(&TokenKind::Class)?;
+        Ok(self.expr(ExprKind::ClassLiteral(Box::new(ty)), line))
     }
 
     /// Whether a `super` follows that neither calls a constructor nor is part of a method
