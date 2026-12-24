@@ -544,7 +544,9 @@ impl<'a> Scope<'a> {
     /// the class path, or a visible one of the JDK. The JDK adds no class to a package of
     /// the source, nor to the unnamed one, so it is not asked for these.
     fn class_of(self, package: &str, name: &str) -> SemaResult<PackageMember> {
-        if let Some(class) = self.classes.find_in(package, name) {
+        let binary_name = join_package(package, name);
+        let source_class = self.classes.find(&binary_name);
+        if let Some(class) = source_class.filter(|&it| self.classes.outer(it).is_none()) {
             return Ok(if self.classes.is_accessible(class, self.access) {
                 PackageMember::Class(ClassType::Source(class))
             } else {
@@ -561,13 +563,12 @@ impl<'a> Scope<'a> {
         let is_class_path_only = package.is_empty()
             || self.classes.is_source_package(package)
             || library.library().is_class_path_package(package)?;
-        let name = join_package(package, name);
         // The source class is a member or local class, which no package has.
-        let is_replaced = self.classes.find(&name).is_some();
+        let is_replaced = source_class.is_some();
         let found = if is_class_path_only {
-            library.find_on_class_path(&name)?
+            library.find_on_class_path(&binary_name)?
         } else {
-            library.find(&name)?
+            library.find(&binary_name)?
         };
         let Some(class) = found else {
             return Ok(PackageMember::Missing);
@@ -753,13 +754,15 @@ impl<'a> Scope<'a> {
         }
         parts.push((first, root));
         parts.reverse();
-        let segments: Vec<&Name> = parts.iter().map(|&(name, _)| name).collect();
-        let found = match self.find_simple(&first.text, first.span)? {
-            Some(class) => Some((class, 1)),
-            None => self.find_by_package(&segments)?,
+        let (mut class, mut len) = match self.find_simple(&first.text, first.span)? {
+            Some(class) => (class, 1),
+            None => {
+                let segments: Vec<&Name> = parts.iter().map(|&(name, _)| name).collect();
+                let found = self.find_by_package(&segments)?;
+                found.ok_or_else(|| missing(first.span, &dotted(&segments)))?
+            }
         };
-        let (mut class, mut len) = found.ok_or_else(|| missing(first.span, &dotted(&segments)))?;
-        while let Some(name) = segments.get(len) {
+        while let Some(&(name, _)) = parts.get(len) {
             if has_recorded_field(self.classes, class, &name.text, self.access)? {
                 break;
             }

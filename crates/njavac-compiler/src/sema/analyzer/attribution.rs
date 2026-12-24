@@ -3461,8 +3461,10 @@ fn most_specific(
             applicable.push(position);
         }
     }
-    if applicable.is_empty() {
-        return Ok(Err(OverloadError::NoneApplicable));
+    match applicable[..] {
+        [] => return Ok(Err(OverloadError::NoneApplicable)),
+        [only] => return Ok(Ok(only)),
+        _ => {}
     }
     let count = argument_count(operands);
     let mut best = Vec::new();

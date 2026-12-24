@@ -2308,7 +2308,9 @@ fn method_descriptor(
     captured: &[Type],
     return_type: Type,
 ) -> String {
-    let mut descriptor = String::from("(");
+    // Long enough for most descriptors.
+    let mut descriptor = String::with_capacity(48);
+    descriptor.push('(');
     for param in all_parameter_types(outer, params, captured) {
         param.write_descriptor(classes, &mut descriptor);
     }
