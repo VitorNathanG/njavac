@@ -737,7 +737,35 @@ public class NestedNullOperand {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` accepts `UnboxedNullOperand.java`, which prints `1`, and throws `NullPointerException` at the assignment if the condition is false. `NestedNullOperand.java` compiles, prints `1`, and throws `NullPointerException` in `pick(1)`, because the inner conditional is unboxed.
 - Required `njavac` behavior: reject `UnboxedNullOperand.java` with `NJS0001`, and print `1` and `null` for `NestedNullOperand.java`.
-- Current `njavac` status: implemented (`corpus/divergences/UnboxedNullOperand.java` and `corpus/divergences/NestedNullOperand.java`).
+- The same classification changes the method that a call selects: `select(n == 0 ? 1 : n == 1 ? null : (Integer) 1)` with `select(int)` and `select(Integer)` selects `select(int)` under `javac`, although a reference conditional with a `null` operand does not convert to `int` (§15.12.2.2, §15.12.2.3).
+- Current `njavac` status: implemented (`UnboxedNullOperand.java`, `NestedNullOperand.java`, and `NullOperandOfArgument.java` in `corpus/divergences/`).
+
+#### Numeric and Boolean Operands of `?:` Classified Together (JLS 25 §15.25, §15.25.3, §15.12.2.2)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: under JLS 25 §15.25, a conditional with a numeric and a boolean operand is a reference conditional. As an argument it is compatible with a parameter type if each operand is (§15.25.3), so `select(c ? 1 : true, i)` applies to no method with a reference type as first parameter by strict invocation (§15.12.2.2), as for `select(c ? 1 : "a", i)`.
+- Minimal reproducer (`MixedOperandsOfArgument.java`):
+
+```java
+public class MixedOperandsOfArgument {
+    static String select(Object o, Integer i) {
+        return "Object, Integer";
+    }
+
+    static String select(Comparable c, int i) {
+        return "Comparable, int";
+    }
+
+    public static void main(String[] args) {
+        Integer i = 1;
+        System.out.println(select(args.length == 0 ? 1 : true, i));
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` accepts the program and selects `select(Object, Integer)`. With `"a"` in place of `true`, it reports `error: reference to select is ambiguous`.
+- Required `njavac` behavior: report the ambiguity with `NJS0001` in both cases. Both methods apply by loose invocation, and neither is more specific (§15.12.2.5).
+- Current `njavac` status: implemented (`corpus/divergences/MixedOperandsOfArgument.java`).
 
 #### Context-Dependent `?:` Classification With Wrapper-Bounded Type Variables (JLS 25 §15.25)
 
@@ -2979,8 +3007,8 @@ class PolySigBox {
 ```
 
 - Observed pinned GraalVM CE `25.0.2` behavior: both `ov(...)` calls and `mh.invokeExact(1)` compile, while all four `mh.invoke` and `mh.invokeExact` calls on poly `?:` and `switch` fail with `error: method invoke in class MethodHandle cannot be applied to given types` (and the `invokeExact` equivalent), reporting `bad type in conditional expression: int cannot be converted to Object` and the matching `switch` and `boolean` equivalents.
-- Required `njavac` behavior: allow boxing inside poly `?:` and `switch` arguments passed to signature-polymorphic methods unless published JLS 25 §15.12.2.4 specifies a carve-out.
-- Current `njavac` status: returns `NJS1001` for such a conditional, until Boxing, Unboxing, and Varargs in [Roadmap](ROADMAP.md). The `switch` arguments need Switch Expressions, Records, Sealed Hierarchies, Pattern Matching, and Unnamed `_` (Switch Expressions) in [Roadmap](ROADMAP.md).
+- Required `njavac` behavior: allow boxing inside poly `?:` and `switch` arguments passed to signature-polymorphic methods.
+- Current `njavac` status: implemented for `?:` (`corpus/divergences/PolySigBox.java`). The `switch` arguments need Switch Expressions, Records, Sealed Hierarchies, Pattern Matching, and Unnamed `_` (Switch Expressions) in [Roadmap](ROADMAP.md).
 
 ### Qualified Static Field Forward Reference Rejected in Enum Constant Arguments (JLS 25 §8.3.3, §8.9.1, §8.9.2)
 
@@ -3053,6 +3081,6 @@ Items below are not classified as standalone JLS 25 / JVMS 25 `javac` bytecode-l
 - All minimal reproducers in the first two sections are verified against the pinned GraalVM CE `25.0.2` Docker image via `javac`, `javap`, and `java -Xverify:all`; supplementary controls, variant sweeps, and paired observations in the third section were verified empirically against the same pinned image.
 - Direct verification against the published Oracle JLS 25 / JVMS 25 specification text and official OpenJDK JBS issue records remains pending across all entries except published Oracle JLS 25 §15.29 (covering `ShortCircuitDivZero` and the §15.29 constant-expression rules in `LongUshrConst` and `BoolCastDa`), §4.9 (covering the `?:` over array types), §8.4.8.3, §9.2, §9.4.1.2, and §15.12.3 (covering interface methods, `I.super.m()`, and signature polymorphic calls), §15.12.2.2, §15.12.2.4, §15.25, and §15.25.3 (covering `?:` arguments of such calls), and §15.8.3 (covering early-construction `this.staticField = expr`; other cited JLS/JVMS clauses and OpenJDK JBS records remain pending, and cited JBS open/closed statuses and fix versions are point-in-time summaries subject to change).
 - Polarity-pending clauses, javadocs, and JBS resolutions needing direct official verification:
-  - JLS 25 and JVMS 25 clauses: JLS 25 §4.5.1 / §4.7 / §15.10.1 (`? extends Object` reifiability and generic array creation), §4.12.4 (dead-branch assignments and effectively-final status), §5.1.6.2 and §5.5 (narrowing reference conversion from `Object` and raw types to `G<? extends U>` matching `G`'s declared upper bound `U`), §5.1.8 and §15.25.1–§15.25.2 (wrapper-bounded type variables in `?:`), §5.3 / §15.28.1 (boxing in poly `?:` and `switch` arguments of signature polymorphic calls, and `switch` arguments of the null type), §6.5.6.1 and §14.11.1 (normative three-context list versus right-hand-side gloss for simple expression-name capture conversion in standalone `?:` / `switch` operands and simple-name wildcard `switch` selectors), §7.7.2 (`package-info.java`-only `exports`), §8.9.1 / §8.9.2 (qualified static field forward references in enum constant arguments), §9.6.4.2 and JVMS 25 §4.7.20.1 (binary retention and `localvar_target` representation of unnamed pattern `LOCAL_VARIABLE` type annotations; `catch` `EXCEPTION_PARAMETER` `0x42` is unconditionally required), §15.13.3 / §15.27.2 (void-targeted `@PolymorphicSignature` method references versus expression lambdas), and §16.1.6 (`finally` updates on exiting `yield` across `switch` expression types).
+  - JLS 25 and JVMS 25 clauses: JLS 25 §4.5.1 / §4.7 / §15.10.1 (`? extends Object` reifiability and generic array creation), §4.12.4 (dead-branch assignments and effectively-final status), §5.1.6.2 and §5.5 (narrowing reference conversion from `Object` and raw types to `G<? extends U>` matching `G`'s declared upper bound `U`), §5.1.8 and §15.25.1–§15.25.2 (wrapper-bounded type variables in `?:`), §5.3 / §15.28.1 (boxing in poly `switch` arguments of signature polymorphic calls, and `switch` arguments of the null type), §6.5.6.1 and §14.11.1 (normative three-context list versus right-hand-side gloss for simple expression-name capture conversion in standalone `?:` / `switch` operands and simple-name wildcard `switch` selectors), §7.7.2 (`package-info.java`-only `exports`), §8.9.1 / §8.9.2 (qualified static field forward references in enum constant arguments), §9.6.4.2 and JVMS 25 §4.7.20.1 (binary retention and `localvar_target` representation of unnamed pattern `LOCAL_VARIABLE` type annotations; `catch` `EXCEPTION_PARAMETER` `0x42` is unconditionally required), §15.13.3 / §15.27.2 (void-targeted `@PolymorphicSignature` method references versus expression lambdas), and §16.1.6 (`finally` updates on exiting `yield` across `switch` expression types).
   - OpenJDK JBS and JDK javadoc records: `JDK-8347912` (`package-info.java`-only `exports`), `JDK-8294461` / `JDK-8299849` (dead-branch effectively-final assignments), `JDK-8373719` (early-construction `this`/`super` field-access specification clarification), `JDK-8396674` (automatic module JAR containing an unnamed-package class), and JDK 25 `SwitchBootstraps.typeSwitch` `invocationName` javadoc (distinct from confirmed `JDK-8363917` on `SwitchBootstraps.enumSwitch`).
 - Confirmed-polarity entries awaiting verbatim wording verification: JLS 25 §4.5.1 (`Comparable<? super Number>` provably-distinct upper-bound-only wording), §14.11.1 (parenthesized qualified enum case constants), §15.10.3 (capture conversion on array access expressions), §15.11.2 (early-construction `super.Identifier` prohibition for `static` fields in `PrologueSuperStatic`), §16.2.7 / §16.2.10 / §16.2.12 (post-loop blank-`final` DU after `if (false)` inside `while` and `for`), and JVMS 25 §4.10.1.9 (`putfield` predicate wording).

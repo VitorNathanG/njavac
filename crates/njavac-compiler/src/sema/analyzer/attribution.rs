@@ -27,7 +27,7 @@ use super::super::library_member::{
 };
 use super::super::member::{Denied, Found, FoundMethod};
 use super::super::subtyping::{
-    Support, conditional_reference_type, could_box, is_castable, is_interface,
+    Support, conditional_reference_type, is_castable, is_interface, is_loosely_applicable,
     is_reference_subtype, is_strict_applicable, reference_comparison, unboxed_type,
 };
 use super::super::{
@@ -1355,19 +1355,20 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         context: Option<PolyContext>,
         span: Span,
     ) -> SemaResult<Type> {
-        if let Some(PolyContext::Assignment(target)) = context {
-            for (arm, ty) in arms {
-                self.convert_assigned(target, ty, arm, span)?;
+        match context {
+            Some(PolyContext::Assignment(target)) => {
+                for (arm, ty) in arms {
+                    self.convert_assigned(target, ty, arm, span)?;
+                }
+                return Ok(target);
             }
-            return Ok(target);
+            // The parameter gives the type when the method is known.
+            Some(PolyContext::Argument) => return Ok(Type::object()),
+            None => {}
         }
         let mut types = [Type::Null; 2];
         for (boxed, (_, ty)) in types.iter_mut().zip(arms) {
             *boxed = match ty {
-                Type::Primitive(_) if context.is_some() => {
-                    let message = "boxing in a conditional argument is unsupported";
-                    return Err(Diagnostic::unsupported_semantic(span, message).into());
-                }
                 Type::Primitive(primitive) => Type::Class(self.wrapper(primitive)?),
                 _ => ty,
             };
@@ -1667,8 +1668,106 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         for &arg in args {
             arg_types.push(self.validate_argument(arg, span, exprs)?);
         }
-        let chosen = self.select_overload(candidates, callee, &arg_types)?;
+        let mut operands = Vec::with_capacity(args.len());
+        for (position, &arg) in args.iter().enumerate() {
+            self.add_operands(position, arg, exprs, &mut operands);
+        }
+        let chosen = self.select_overload(candidates, callee, &operands)?;
+        self.convert_arguments(&chosen.method, args, &operands, &mut arg_types, exprs)?;
         Ok((chosen, arg_types))
+    }
+
+    /// Add the operands of the argument `expr` at `position`: those of a reference conditional
+    /// expression, or else the argument.
+    fn add_operands(
+        &self,
+        position: usize,
+        expr: ExprId,
+        exprs: &ExprArena,
+        operands: &mut Vec<Operand>,
+    ) {
+        let inner = exprs.unwrap_parens(expr);
+        if let ExprKind::Conditional {
+            then_expr,
+            else_expr,
+            ..
+        } = exprs[inner]
+            && self.expr_facts.is_reference_kind(inner)
+        {
+            self.add_operands(position, then_expr, exprs, operands);
+            self.add_operands(position, else_expr, exprs, operands);
+            return;
+        }
+        let ty = self.expr_facts.expr_type(expr);
+        operands.push(Operand { position, expr, ty });
+    }
+
+    /// Convert the arguments for the chosen `method`, and set `types` to their types after
+    /// boxing and unboxing.
+    /// Outside `select_candidate`, whose stack frame repeats for nested calls.
+    #[inline(never)]
+    fn convert_arguments(
+        &mut self,
+        method: &MethodCandidate<'_>,
+        args: &[ExprId],
+        operands: &[Operand],
+        types: &mut [Type],
+        exprs: &ExprArena,
+    ) -> SemaResult<()> {
+        let classes = self.class.classes;
+        let is_polymorphic = method.is_signature_polymorphic(classes)?;
+        for operands in operands.chunk_by(|a, b| a.position == b.position) {
+            let position = operands[0].position;
+            let arg = args[position];
+            let is_conditional = operands.len() > 1;
+            let param = match (is_polymorphic, is_conditional) {
+                (false, _) => method.params()[position],
+                // The parameter has the type of the argument (JLS 25 §15.12.3).
+                (true, false) => continue,
+                // The type of a poly expression is its target type (§15.25.3): that of the
+                // parameter, or of its components in an invocation with variable arity.
+                (true, true) => {
+                    let objects = Type::array(ClassType::Object, NonZeroU8::MIN);
+                    let mut is_array = args.len() == 1;
+                    for operand in operands {
+                        is_array = is_array && is_strict_applicable(classes, operand.ty, objects)?;
+                    }
+                    if is_array { objects } else { Type::object() }
+                }
+            };
+            for operand in operands {
+                let converted = self.convert_loosely(param, operand.ty, operand.expr)?;
+                types[position] = converted.expect("the argument converts to the parameter");
+            }
+            if is_conditional {
+                self.set_conditional_type(arg, param, exprs);
+                types[position] = param;
+            }
+        }
+        Ok(())
+    }
+
+    /// Give a reference conditional expression, the parentheses around it, and those among its
+    /// operands the type `ty`.
+    fn set_conditional_type(&mut self, mut expr: ExprId, ty: Type, exprs: &ExprArena) {
+        if !self.expr_facts.is_reference_kind(exprs.unwrap_parens(expr)) {
+            return;
+        }
+        while let ExprKind::Paren(inner) = exprs[expr] {
+            self.expr_facts.set_argument_type(expr, ty);
+            expr = inner;
+        }
+        self.expr_facts.set_argument_type(expr, ty);
+        let ExprKind::Conditional {
+            then_expr,
+            else_expr,
+            ..
+        } = exprs[expr]
+        else {
+            unreachable!("the expression is a conditional one")
+        };
+        self.set_conditional_type(then_expr, ty, exprs);
+        self.set_conditional_type(else_expr, ty, exprs);
     }
 
     /// Outside `select_candidate`, whose stack frame repeats for nested calls.
@@ -1677,7 +1776,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         &self,
         mut candidates: Vec<MethodCandidate<'c>>,
         callee: Callee<'_>,
-        arg_types: &[Type],
+        operands: &[Operand],
     ) -> SemaResult<Chosen<'c>> {
         let unsupported = |reason: &str| {
             Diagnostic::unsupported_semantic(
@@ -1698,15 +1797,19 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 others: Vec::new(),
             });
         }
-        match select_strict_overload(classes, &candidates, arg_types)? {
+        let mut selected = most_specific(classes, &candidates, operands, is_strict_applicable)?;
+        if matches!(selected, Err(OverloadError::NoneApplicable)) {
+            selected = most_specific(classes, &candidates, operands, is_loosely_applicable)?;
+        }
+        match selected {
             Ok(chosen) => Ok(Chosen {
                 method: candidates.swap_remove(chosen),
                 others: Vec::new(),
             }),
             Err(OverloadError::NoneApplicable) => {
                 for candidate in &candidates {
-                    if candidate.is_loosely_applicable(classes, arg_types)? {
-                        return Err(unsupported("boxing or variable arity").into());
+                    if candidate.is_applicable_by_variable_arity(classes, operands)? {
+                        return Err(unsupported("variable arity").into());
                     }
                 }
                 Err(Diagnostic::semantic(
@@ -1992,7 +2095,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 let result = library_result.expect("the result of a library method is known");
                 let name = Cow::Owned(method.name.clone());
                 if is_polymorphic {
-                    let params = self.polymorphic_parameters(callee, args, &arg_types, exprs)?;
+                    let params = self.polymorphic_parameters(callee, &arg_types)?;
                     let result = result_use.of_polymorphic(result);
                     (owner, name, params, result)
                 } else {
@@ -2033,29 +2136,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     fn polymorphic_parameters(
         &self,
         callee: Callee<'_>,
-        args: &[ExprId],
         arg_types: &[Type],
-        exprs: &ExprArena,
     ) -> SemaResult<Vec<Type>> {
         let classes = self.class.classes;
         let mut slots = 1;
-        let mut params = Vec::with_capacity(args.len());
-        for (&arg, &ty) in args.iter().zip(arg_types) {
-            let is_poly = matches!(
-                exprs[exprs.unwrap_parens(arg)],
-                ExprKind::Conditional { .. }
-            ) && ty.is_reference_or_null()
-                && self.primitive_value(arg, ty, exprs).is_none();
-            let param = if is_poly {
-                // The type of a poly expression is its target type (§15.25.3): that of the
-                // parameter, or of its components in an invocation with variable arity.
-                let objects = Type::array(ClassType::Object, NonZeroU8::MIN);
-                if args.len() == 1 && is_strict_applicable(classes, ty, objects)? {
-                    objects
-                } else {
-                    Type::object()
-                }
-            } else if ty == Type::Null {
+        let mut params = Vec::with_capacity(arg_types.len());
+        for &ty in arg_types {
+            let param = if ty == Type::Null {
                 Type::Class(classes.class_type("java/lang/Void")?)
             } else {
                 named_type(classes, ty)?
@@ -2461,21 +2548,25 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         expr: ExprId,
         span: Span,
     ) -> SemaResult<ValueConversion> {
-        if is_strict_applicable(self.class.classes, source, target)? {
-            return Ok(ValueConversion::from_convertible(source, target));
+        if let Some(converted) = self.convert_loosely(target, source, expr)? {
+            return Ok(ValueConversion::from_convertible(converted, target));
         }
-        if is_implicit_constant_narrowing(
-            target,
-            source,
-            self.expr_facts.expr_primitive_constant(expr),
-        ) {
-            return Ok(ValueConversion::Primitive(Conversion::new(
-                source.primitive(),
-                target.primitive(),
-            )));
-        }
-        if let Some(conversion) = self.box_assigned(target, source, expr)? {
-            return Ok(conversion);
+        // Only a constant can be narrowed, also before it is boxed.
+        let narrowed = match target {
+            Type::Class(_) => unboxed_type(self.class.classes, target),
+            _ => target.as_primitive(),
+        };
+        let constant = self.expr_facts.expr_primitive_constant(expr);
+        if let Some(narrowed) =
+            narrowed.filter(|&it| is_implicit_constant_narrowing(it.into(), source, constant))
+        {
+            let value = source.primitive();
+            if target.is_reference() {
+                self.box_value(expr, value, narrowed)?;
+                return Ok(ValueConversion::Reference);
+            }
+            let conversion = Conversion::new(value, narrowed);
+            return Ok(ValueConversion::Primitive(conversion));
         }
         Err(Diagnostic::semantic(
             span,
@@ -2488,41 +2579,23 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         .into())
     }
 
-    /// Convert `expr` in an assignment context by boxing or unboxing, if the types permit it.
-    fn box_assigned(
+    /// Convert `expr`, of the type `source`, as in a loose invocation context if the types
+    /// permit it (JLS 25 §5.3). Returns the type after boxing or unboxing, which widens to
+    /// `target`.
+    fn convert_loosely(
         &mut self,
         target: Type,
         source: Type,
         expr: ExprId,
-    ) -> Result<Option<ValueConversion>, LibraryError> {
-        let classes = self.class.classes;
-        match (source, target) {
-            (Type::Primitive(value), Type::Class(_)) => {
-                let wrapper = Type::Class(self.wrapper(value)?);
-                if is_reference_subtype(classes, wrapper, target)? {
-                    self.box_value(expr, value, value)?;
-                    return Ok(Some(ValueConversion::Reference));
-                }
-                let constant = self.expr_facts.expr_primitive_constant(expr);
-                let Some(boxed) = unboxed_type(classes, target)
-                    .filter(|&it| is_implicit_constant_narrowing(it.into(), source, constant))
-                else {
-                    return Ok(None);
-                };
-                self.box_value(expr, value, boxed)?;
-                Ok(Some(ValueConversion::Reference))
-            }
-            (Type::Class(_), Type::Primitive(target)) => {
-                let value = unboxed_type(classes, source);
-                let Some(value) = value.filter(|&it| primitive_widens_to(it, target)) else {
-                    return Ok(None);
-                };
-                self.unboxed(expr, source);
-                let conversion = Conversion::new(value, target);
-                Ok(Some(ValueConversion::Primitive(conversion)))
-            }
-            _ => Ok(None),
+    ) -> Result<Option<Type>, LibraryError> {
+        if !is_loosely_applicable(self.class.classes, source, target)? {
+            return Ok(None);
         }
+        Ok(Some(match (source, target) {
+            (Type::Primitive(value), Type::Class(_)) => self.box_value(expr, value, value)?,
+            (Type::Class(_), Type::Primitive(_)) => self.unboxed(expr, source),
+            _ => source,
+        }))
     }
 
     pub(super) fn require_compound(
@@ -2803,33 +2876,37 @@ impl MethodCandidate<'_> {
         Ok(owner.is_some_and(|it| is_signature_polymorphic(it, method)))
     }
 
-    /// Whether boxing or variable arity could make this candidate applicable (JLS 25
-    /// §15.12.2.3, §15.12.2.4).
-    fn is_loosely_applicable(
+    /// Whether this candidate is applicable by variable arity invocation (JLS 25 §15.12.2.4).
+    fn is_applicable_by_variable_arity(
         &self,
         classes: &ClassTable<'_>,
-        args: &[Type],
+        operands: &[Operand],
     ) -> Result<bool, LibraryError> {
-        let converts = |params: &mut dyn Iterator<Item = Type>| {
-            for (&arg, param) in args.iter().zip(params) {
-                if !could_box(classes, arg, param) && !is_strict_applicable(classes, arg, param)? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        };
-        let params = self.params();
-        if params.len() == args.len() && converts(&mut params.iter().copied())? {
-            return Ok(true);
-        }
-        let Some((Type::Array(last), fixed)) =
-            params.split_last().filter(|_| self.is_variable_arity())
+        let Some((Type::Array(last), fixed)) = self
+            .params()
+            .split_last()
+            .filter(|_| self.is_variable_arity())
         else {
             return Ok(false);
         };
-        let repeated = std::iter::repeat(last.component_type());
-        converts(&mut fixed.iter().copied().chain(repeated))
+        for operand in operands {
+            let param = fixed.get(operand.position).copied();
+            let param = param.unwrap_or_else(|| last.component_type());
+            if !is_loosely_applicable(classes, operand.ty, param)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
+}
+
+/// An expression whose value an argument can have.
+struct Operand {
+    /// The position of the argument.
+    position: usize,
+    /// The operand, with parentheses around it.
+    expr: ExprId,
+    ty: Type,
 }
 
 /// The type that a descriptor names for `ty`, with `Serializable` in place of the types
@@ -3054,36 +3131,45 @@ enum OverloadError {
     Ambiguous,
 }
 
-/// The position of the most specific candidate that is applicable by strict
-/// invocation (JLS 25 §15.12.2.2, §15.12.2.5).
-fn select_strict_overload(
+/// The position of the most specific candidate to whose parameters `converts` permits to
+/// convert all operands (JLS 25 §15.12.2.5).
+fn most_specific(
     classes: &ClassTable<'_>,
     candidates: &[MethodCandidate<'_>],
-    args: &[Type],
+    operands: &[Operand],
+    converts: fn(&ClassTable<'_>, Type, Type) -> Result<bool, LibraryError>,
 ) -> Result<Result<usize, OverloadError>, LibraryError> {
-    let converts = |from: &[Type], to: &[Type]| {
+    let count = operands.last().map_or(0, |it| it.position + 1);
+    let mut applicable = Vec::new();
+    'candidates: for (position, candidate) in candidates.iter().enumerate() {
+        let params = candidate.params();
+        if params.len() != count {
+            continue;
+        }
+        for operand in operands {
+            if !converts(classes, operand.ty, params[operand.position])? {
+                continue 'candidates;
+            }
+        }
+        applicable.push(position);
+    }
+    if applicable.is_empty() {
+        return Ok(Err(OverloadError::NoneApplicable));
+    }
+    let is_subtype = |from: &[Type], to: &[Type]| {
         for (&from, &to) in from.iter().zip(to) {
             if !is_strict_applicable(classes, from, to)? {
                 return Ok::<_, LibraryError>(false);
             }
         }
-        Ok(from.len() == to.len())
+        Ok(true)
     };
-    let mut applicable = Vec::new();
-    for (position, candidate) in candidates.iter().enumerate() {
-        if converts(args, candidate.params())? {
-            applicable.push(position);
-        }
-    }
-    if applicable.is_empty() {
-        return Ok(Err(OverloadError::NoneApplicable));
-    }
     let mut most_specific = None;
     for &position in &applicable {
         let mut is_most_specific = true;
         for &other in &applicable {
             is_most_specific &=
-                converts(candidates[position].params(), candidates[other].params())?;
+                is_subtype(candidates[position].params(), candidates[other].params())?;
         }
         if is_most_specific && let Some(first) = most_specific.replace(position) {
             return Ok(Err(OverloadError::SameParameters(first, position)));

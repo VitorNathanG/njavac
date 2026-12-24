@@ -1705,7 +1705,7 @@ mod tests {
     fn reference_bytecode_null_stack_frames_and_null_branches() {
         use super::instruction::{IF_ACMPEQ, IF_ACMPNE, IFNONNULL, IFNULL};
 
-        // Live-null across branch and dynamic `c ? null : null` emit exact VerificationType::Null frames.
+        // A null below a branch keeps the null type. A conditional has that of the parameter.
         for (src, expected_stacks) in [
             (
                 "public class X { static void take(String s, int n) {} public static void main(String[] args) { boolean c = args == null; take(null, c ? 1 : 2); } }",
@@ -1722,7 +1722,7 @@ mod tests {
                     vec![],
                     vec![VerificationType::Integer],
                     vec![],
-                    vec![VerificationType::Null],
+                    vec![VerificationType::Object("java/lang/String".into())],
                 ],
             ),
             (

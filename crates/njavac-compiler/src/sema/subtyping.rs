@@ -266,6 +266,21 @@ pub(super) fn is_strict_applicable(classes: &ClassTable<'_>, arg: Type, param: T
     }
 }
 
+/// Whether an argument converts to a parameter in a loose invocation context, by boxing and
+/// widening or by unboxing and widening (JLS 25 §5.3).
+pub(super) fn is_loosely_applicable(classes: &ClassTable<'_>, arg: Type, param: Type) -> Answer {
+    match (arg, param) {
+        (Type::Primitive(value), Type::Class(_)) => {
+            let wrapper = classes.class_type(value.wrapper_name())?;
+            is_reference_subtype(classes, Type::Class(wrapper), param)
+        }
+        (Type::Class(_), Type::Primitive(param)) => {
+            Ok(unboxed_type(classes, arg).is_some_and(|it| primitive_widens_to(it, param)))
+        }
+        _ => is_strict_applicable(classes, arg, param),
+    }
+}
+
 /// Whether `ty` is an interface.
 pub(super) fn is_interface(classes: &ClassTable<'_>, ty: Type) -> bool {
     match ty {
@@ -294,26 +309,6 @@ pub(super) fn unboxed_type(classes: &ClassTable<'_>, ty: Type) -> Option<Primiti
     let name = classes.library().record(class).name.as_str();
     let mut types = PRIMITIVE_TYPES.into_iter();
     types.find(|it| it.wrapper_name() == name)
-}
-
-/// Whether a conversion between these types could be a boxing or unboxing conversion.
-pub(super) fn could_box(classes: &ClassTable<'_>, a: Type, b: Type) -> bool {
-    let reference = match (a, b) {
-        (Type::Primitive(_), reference) | (reference, Type::Primitive(_)) => reference,
-        _ => return false,
-    };
-    match reference {
-        Type::Class(
-            ClassType::Object | ClassType::Serializable | ClassType::CloneableSerializable,
-        ) => true,
-        Type::Class(ClassType::Library(class)) => {
-            let record = classes.library().record(class);
-            record.is_interface()
-                || record.name == "java/lang/Number"
-                || unboxed_type(classes, reference).is_some()
-        }
-        _ => false,
-    }
 }
 
 /// Type of a reference conditional (JLS 25 §15.25.3), or `None` if it is

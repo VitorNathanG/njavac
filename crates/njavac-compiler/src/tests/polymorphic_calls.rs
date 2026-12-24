@@ -208,9 +208,7 @@ fn other_calls_follow_the_ordinary_rules() {
     );
     let row = |body: &str| program(&format!("{body} return s;"));
     accept(&LIBRARY, &row("n = (int) (c ? v.get() : v.get());"));
-    let arity = |name: &str| {
-        format!("boxing or variable arity in a call of method `{name}` is unsupported")
-    };
+    let arity = |name: &str| format!("variable arity in a call of method `{name}` is unsupported");
     refuse(
         &LIBRARY,
         &[

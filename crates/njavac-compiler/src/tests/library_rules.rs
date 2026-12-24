@@ -915,11 +915,11 @@ fn nested_classes_in_the_constant_pool_are_listed() {
 }
 
 #[test]
-fn boxing_in_a_call_is_refused_as_unsupported() {
+fn variable_arity_is_refused_as_unsupported() {
     assert_refused(&[
         (
             UnsupportedSemantic,
-            "boxing or variable arity in a call of method `printf` is unsupported",
+            "variable arity in a call of method `printf` is unsupported",
             &[
                 "void f() { System.out.¦printf(\"%d\", 5); }",
                 "void f() { System.out.¦printf(\"%d\"); }",
@@ -927,35 +927,69 @@ fn boxing_in_a_call_is_refused_as_unsupported() {
         ),
         (
             UnsupportedSemantic,
-            "boxing or variable arity in a call of method `format` is unsupported",
+            "variable arity in a call of method `format` is unsupported",
             &["void f() { String.¦format(\"%d\", 5); }"],
         ),
         (
             UnsupportedSemantic,
-            "boxing or variable arity in a call of method `formatted` is unsupported",
+            "variable arity in a call of method `formatted` is unsupported",
             &["void f() { \"%d\".¦formatted(5); }"],
         ),
+    ]);
+}
+
+#[test]
+fn arguments_are_boxed_only_if_no_method_applies_without() {
+    let called = |members: &str| references(members).pop().expect("a method is called");
+    for (members, descriptor) in [
         (
-            UnsupportedSemantic,
-            "boxing or variable arity in a call of method `g` is unsupported",
+            "void g(long l) {} void g(Integer i) {} void f() { g(1); }",
+            "(J)V",
+        ),
+        (
+            "void g(Object o) {} void g(int i) {} void f(Integer i) { g(i); }",
+            "(Ljava/lang/Object;)V",
+        ),
+        (
+            "void g(Object o) {} void g(Number n) {} void f() { g(1); }",
+            "(Ljava/lang/Number;)V",
+        ),
+        (
+            "void g(long l) {} void g(int i) {} void f(Integer i) { g(i); }",
+            "(I)V",
+        ),
+        (
+            "void g(int i) {} void g(Object o) {} void f(boolean b) { g(b ? 1 : null); }",
+            "(Ljava/lang/Object;)V",
+        ),
+        (
+            "void g(CharSequence s) {} void g(Object o) {} void f(boolean b, StringBuilder s) { g(b ? \"a\" : s); }",
+            "(Ljava/lang/CharSequence;)V",
+        ),
+    ] {
+        let method = called(members);
+        assert_eq!(method, format!("virtual C.g:{descriptor}"), "{members}");
+    }
+    assert_refused(&[
+        (
+            SemanticError,
+            "no suitable overload found for method `g`",
             &[
-                "void g(Object o) {} void f() { ¦g(1); }",
-                "void g(int i) {} void f(Integer i) { ¦g(i); }",
+                "void g(byte b) {} void f() { ¦g(1); }",
+                "void g(short s) {} void f(Integer i) { ¦g(i); }",
+                "void g(int i) {} void f() { ¦g(null); }",
+                "void g(int i) {} void f(Object o) { ¦g(o); }",
+                "void g(int i) {} void f(boolean b, Integer i) { ¦g(b ? i : null); }",
+                "void g(Number n) {} void f(boolean b) { ¦g(b ? 1 : \"a\"); }",
             ],
         ),
         (
-            UnsupportedSemantic,
-            "boxing or variable arity in a call of method `equals` is unsupported",
+            SemanticError,
+            "reference to method `g` is ambiguous",
             &[
-                "void f() { Object.¦equals(1); }",
-                "boolean f(Object o) { return o.¦equals(1); }",
-                "boolean f(int[] a) { return a.¦equals(1); }",
+                "void g(Number n) {} void g(Comparable c) {} void f() { ¦g(1); }",
+                "void g(Object o, Integer i) {} void g(Comparable c, int i) {} void f(boolean b, Integer i) { ¦g(b ? 1 : \"a\", i); }",
             ],
-        ),
-        (
-            UnsupportedSemantic,
-            "boxing or variable arity in a call of constructor `C` is unsupported",
-            &["C(Number n) {} void f() { new ¦C(1); }"],
         ),
     ]);
 }

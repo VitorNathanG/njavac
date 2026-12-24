@@ -8,8 +8,8 @@ JLS 25 and JVMS 25 are normative; confirmed reference GraalVM CE `25.0.2` `javac
 
 ```mermaid
 flowchart TD
-    Desugar["Typed-AST Desugar Seam"] --> BoxVarargs["Boxing, Unboxing, and Varargs"]
-    BoxVarargs --> Generics["Generics, Wildcards, Core JLS 18 Inference, Enhanced for, var"]
+    Desugar["Typed-AST Desugar Seam"] --> Varargs["Varargs"]
+    Varargs --> Generics["Generics, Wildcards, Core JLS 18 Inference, Enhanced for, var"]
     Generics --> Enums["Enums and SwitchBootstraps.enumSwitch"]
     Enums --> Annotations["Annotations, package-info, Receiver Params, JSR 308"]
     Annotations --> Lambdas["Lambdas, Method References, LambdaMetafactory"]
@@ -30,10 +30,10 @@ Bytecode lowering remains direct with no SSA and no generic optimizing IR. The s
 
 Execute one cohesive milestone per cycle in strict JLS/JVMS dependency order. Every milestone compiles, passes `java.lang.classfile` structural verification and JVM `-Xverify:all`, and executes with observable behavioral verification under `make test` and `make ci`. Each milestone is strictly acyclic and grows `fixtures/` with programs that both compilers accept, and `corpus/` with programs that are refused or on which the compilers differ. "Corpus" below means both directories.
 
-### Boxing, Unboxing, and Varargs
+### Varargs
 
-- Varargs (`T...`, `ACC_VARARGS`), call-site array packing in `desugar`, and full JLS 15.12.2 three-mode overload resolution (strict invocation, loose invocation with boxing/unboxing, variable-arity invocation) plus `f(null)` array-vs-element disambiguation. Boxing in `?:` arguments of signature polymorphic methods, per `PolySigBox` in [Known `javac` Bugs](JAVAC-BUGS.md).
-- Exit criteria: corpus verifies boxed and unboxed arguments, and tricky strict/loose/varargs overload and ambiguity diagnostics.
+- Varargs (`T...`, `ACC_VARARGS`), call-site array packing in `desugar`, and variable arity invocation as the third phase of JLS 15.12.2 overload resolution, plus `f(null)` array-vs-element disambiguation.
+- Exit criteria: corpus verifies packed arguments, and tricky strict/loose/varargs overload and ambiguity diagnostics.
 
 ### Generics, Wildcards, Core JLS 18 Inference, Enhanced `for`, and Local `var`
 

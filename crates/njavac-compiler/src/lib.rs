@@ -1176,8 +1176,7 @@ mod tests {
 
         // NJS1001 (UnsupportedSemantic)
         for body in [
-            "boolean c = true; System.out.println(c ? \"a\" : 1);",
-            "boolean c = true; System.out.println(c ? true : 1);",
+            "System.out.printf(\"%d\", 1);",
             "switch (args) { default: break; }",
         ] {
             assert_code(&wrap_main(body), DiagnosticCode::UnsupportedSemantic);

@@ -6,24 +6,24 @@ These are current active compiler, diagnostic, and verification limitations acce
 
 Affected scope and observable limit: recursive descent in `parser` (including `TypeLookahead` generic arguments and record patterns), `sema` (including reverse-ordered `static final` `ConstantValue` chains), `codegen`, and boxed AST drop (`ast`) relies on the host thread stack without an explicit nesting cap. Valid or invalid inputs nested thousands of levels deep (such as deeply nested `do ... while (false);`, long flat additive chains in runtime arithmetic, long reverse-ordered `static final` chains, source classes that each extend a member class qualified by the next one, member classes inside each other, or nested generic/record lookahead prefixes), and class files with such a chain of sealed types in a cast, can abort the compiler process with a Rust stack overflow instead of returning a structured `Diagnostic`. Because one command compiles its files as one program, the abort leaves no class file for any of them.
 
-Evidence: static inspection across `crates/njavac-compiler/src/{ast.rs,parser/,sema/,codegen/}`, plus the smallest aborting sizes measured in the pinned Linux container with an 8 MiB main-thread stack (to about 1%):
+Evidence: static inspection across `crates/njavac-compiler/src/{ast.rs,parser/,sema/,codegen/}`, plus the smallest aborting sizes measured in the pinned Linux container with an 8 MiB main-thread stack (to about 1% in release and 20 levels in debug):
 
 | Shape | Release | Debug |
 | --- | --- | --- |
-| Concatenation in nested call arguments `q(q("s" + 1) + 1)` | 1,820 | 309 |
-| Plain nested calls `q(q(s))` | 2,140 | 521 |
-| Nested `try` statements with `catch` and `finally` | 2,900 | 162 |
-| Nested array creations `new int[]{new int[]{1}[0]}[0]` | 3,180 | 408 |
-| Nested `try` statements with `catch`, `finally`, or a resource; each resource of a list counts | 3,630 | 320 |
-| `else if` chain, nested blocks | 3,765 | 349 |
-| Chained `?:` | 4,350 | 616 |
-| Nested object creations `new X(new X(null))` | 2,780 | 678 |
-| Flat `a.clone().clone()` chain | 4,500 | 773 |
-| Nested `synchronized` statements | 5,460 | 375 |
-| Flat `&&` chain | 5,465 | 689 |
-| Nested indexing `a[a[0]]` | 6,020 | 729 |
-| Nested parenthesized `(a - (a - ...))` | 7,720 | 1,153 |
-| Flat `a + a + ...` | 15,970 | 5,463 |
+| Concatenation in nested call arguments `q(q("s" + 1) + 1)` | 1,760 | 220 |
+| Plain nested calls `q(q(s))` | 2,040 | 340 |
+| Nested object creations `new X(new X(null))` | 2,580 | 460 |
+| Nested `try` statements with `catch` and `finally` | 2,880 | 180 |
+| Nested array creations `new int[]{new int[]{1}[0]}[0]` | 3,180 | 320 |
+| Nested `try` statements with `catch`, `finally`, or a resource; each resource of a list counts | 3,300 | 340 |
+| `else if` chain, nested blocks | 3,960 | 440 |
+| Flat `a.clone().clone()` chain | 4,000 | 580 |
+| Nested `synchronized` statements | 5,140 | 420 |
+| Chained `?:` | 5,640 | 540 |
+| Flat `&&` chain | 5,720 | 620 |
+| Nested indexing `a[a[0]]` | 6,100 | 580 |
+| Nested parenthesized `(a - (a - ...))` | 7,720 | 1,020 |
+| Flat `a + a + ...` | 18,160 | 4,080 |
 | Nested array initializer braces `{{...}}` | 37,520 | 4,936 |
 
 A `finally` block whose jump runs the next outer `finally` block adds up the depth of all of them. `try` statements whose `finally` blocks hold a `return` in 20 nested blocks abort from about 980 nested statements on in a release build, and from about 116 in a debug build.
@@ -183,7 +183,7 @@ Mitigation: deterministic refusal via `NJC0001`; the reference compiler also ref
 
 ## Operands unboxed as early as in `javac`
 
-Affected scope and observable limit: an operand of a wrapper class is unboxed right after its own evaluation. With a null `Integer n`, `n + f()`, `n += f()`, and `a[n] = f()` throw `NullPointerException` before `f()` runs, and `a[9] = n` does so before the check of the index. JLS 25 §15.7.2 and §15.26 evaluate the operands first, and name the conversion after that.
+Affected scope and observable limit: an operand of a wrapper class is unboxed right after its own evaluation. With a null `Integer n`, `n + f()`, `n += f()`, `a[n] = f()`, and `m(n, f())` with an `int` parameter throw `NullPointerException` before `f()` runs, and `a[9] = n` does so before the check of the index. JLS 25 §15.7.2, §15.12.4.5, and §15.26 evaluate the operands first, and name the conversion after that.
 
 Evidence: executed reproducers; both compilers behave alike. Impact 2: the order of a side effect and an exception can differ from a literal reading. Frequency 1 (estimate over supported compilations): needs a null wrapper object and a side effect or a second failure in the same expression.
 

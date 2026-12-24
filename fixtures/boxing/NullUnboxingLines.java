@@ -95,6 +95,11 @@ public class NullUnboxingLines {
                 (
                     none)++;
                 break;
+            case 16:
+                i = Math.max(
+                    i,
+                    none);
+                break;
             default:
                 Object text = "text";
                 i = (int)
@@ -103,7 +108,7 @@ public class NullUnboxingLines {
     }
 
     public static void main(String[] args) {
-        for (int test = 0; test < 17; test++) {
+        for (int test = 0; test < 18; test++) {
             try {
                 run(test);
             } catch (NullPointerException | ClassCastException | ArithmeticException e) {

@@ -11,7 +11,7 @@ use crate::sema::library_member::is_checked;
 use crate::sema::subtyping::is_class_subtype;
 use crate::sema::{
     CONSTRUCTOR_NAME, CallReceiver, DirectAttribution, EnclosingInstance, ResolvedCall,
-    ResolvedInvocation, constructor_header,
+    ResolvedInvocation, ValueConversion, constructor_header,
 };
 use crate::span::Span;
 
@@ -56,7 +56,7 @@ impl MethodAnalyzer<'_, '_, '_> {
             let outer = outer.expect("the superclass is an inner class");
             qualifier_type = Some(Type::Class(outer));
         }
-        let (params, mut thrown) =
+        let (params, mut conversions, mut thrown) =
             self.select_anonymous_superclass(class, name, args, span, exprs)?;
 
         let creation = AnonymousCreation {
@@ -73,14 +73,10 @@ impl MethodAnalyzer<'_, '_, '_> {
             thrown.push(exception);
         }
 
-        let mut types: Vec<Type> = args
-            .iter()
-            .map(|&it| self.expr_facts.expr_type(it))
-            .collect();
         let mut params = creation.params;
         if let Some(ty) = qualifier_type {
             params.insert(0, ty);
-            types.insert(0, ty);
+            conversions.insert(0, ValueConversion::Reference);
         }
         let header = constructor_header(
             classes,
@@ -93,8 +89,8 @@ impl MethodAnalyzer<'_, '_, '_> {
         let enclosing = self.implicit_instance(ClassType::Source(class), Some(this_class), name)?;
         let class_type = ClassType::Source(class);
         let receiver = CallReceiver::NewObject;
-        let call = ResolvedCall::declared(classes, class_type, receiver, &header, &types);
-        let call = call.with_enclosing(enclosing);
+        let call = ResolvedCall::declared(classes, class_type, receiver, &header, &header.params);
+        let call = call.with_conversions(conversions).with_enclosing(enclosing);
         self.expr_facts.set_anonymous_constructor(class, header);
         let user = (this_class, !self.has_this);
         let captures = &mut self.expr_facts.captures;
@@ -105,7 +101,8 @@ impl MethodAnalyzer<'_, '_, '_> {
     }
 
     /// Select the superclass constructor that the constructor of the anonymous class `class`
-    /// calls. Return its parameters and its exceptions.
+    /// calls. Return its parameters, the conversions of the arguments to them, and its
+    /// exceptions.
     fn select_anonymous_superclass(
         &mut self,
         class: ClassId,
@@ -113,14 +110,14 @@ impl MethodAnalyzer<'_, '_, '_> {
         args: &[ExprId],
         span: Span,
         exprs: &ExprArena,
-    ) -> SemaResult<(Vec<Type>, Vec<ClassType>)> {
+    ) -> SemaResult<(Vec<Type>, Vec<ValueConversion>, Vec<ClassType>)> {
         let classes = self.class.classes;
         let superclass = classes.superclass(class);
         let caller = ConstructorCaller::AnonymousClass(class);
         let (call, exceptions) = match superclass {
             ClassType::Object => {
                 return match args {
-                    [] => Ok((Vec::new(), Vec::new())),
+                    [] => Ok((Vec::new(), Vec::new(), Vec::new())),
                     _ if classes.parents(class).interfaces.is_empty() => {
                         Err(object_takes_no_arguments(name.span).into())
                     }
@@ -150,7 +147,8 @@ impl MethodAnalyzer<'_, '_, '_> {
         };
         let exceptions = exceptions.iter().map(|it| classes.class_type(it));
         let exceptions = exceptions.collect::<Result<_, _>>()?;
-        Ok((call.invocation().parameter_types().to_vec(), exceptions))
+        let params = call.invocation().parameter_types().to_vec();
+        Ok((params, call.argument_conversions, exceptions))
     }
 
     /// The checked exceptions among `thrown` without those that others include.

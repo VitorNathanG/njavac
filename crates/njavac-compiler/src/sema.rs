@@ -669,6 +669,17 @@ impl ExprFacts {
         bodies.expect("the class is analyzed").anonymous_header = Some(header);
     }
 
+    /// Replace the type that a reference conditional expression in an argument has until the
+    /// method of the call is known.
+    fn set_argument_type(&mut self, expr: ExprId, ty: Type) {
+        let previous = self.types[expr.index()].replace(ty);
+        assert_eq!(
+            previous,
+            Some(Type::object()),
+            "the type of the conditional is set already"
+        );
+    }
+
     fn expr_type(&self, expr: ExprId) -> Type {
         self.types
             .get(expr.index())
@@ -1091,6 +1102,16 @@ impl ResolvedCall {
     fn with_enclosing(self, enclosing: Option<EnclosingInstance>) -> Self {
         assert_eq!(self.invocation.outer.is_some(), enclosing.is_some());
         Self { enclosing, ..self }
+    }
+
+    /// The call with these conversions of its arguments, which are not of the types of the
+    /// parameters.
+    fn with_conversions(self, argument_conversions: Vec<ValueConversion>) -> Self {
+        assert_eq!(self.argument_conversions.len(), argument_conversions.len());
+        Self {
+            argument_conversions,
+            ..self
+        }
     }
 
     /// Select a method or constructor that the source declares, as a member of `owner`.
