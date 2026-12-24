@@ -1,6 +1,7 @@
 //! The rules on methods that override, hide, or implement others (JLS 25 §8.4.8), and the
 //! bridge methods that a class needs.
 
+use super::inheritance::{check_inherited_methods, overrides};
 use super::library_member::{is_abstract, redeclares_object_method, to_type};
 use super::member::Members;
 use super::subtyping::is_reference_subtype;
@@ -9,8 +10,9 @@ use crate::ast::{Class, ClassId, ClassMember, ClassTable, ClassType, Extensibili
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::fxhash::FxHashSet;
 use crate::library::{
-    ACC_ABSTRACT, ACC_FINAL, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, LibraryError,
-    MethodRecord, Origin, Supertype, is_inherited, is_overridable, is_supertype, methods,
+    ACC_ABSTRACT, ACC_FINAL, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, KnownType,
+    LibraryError, Member, MethodRecord, Origin, Supertype, is_inherited, is_overridable,
+    is_supertype, methods, types_above_parents,
 };
 use crate::span::Span;
 
@@ -22,6 +24,8 @@ pub(crate) struct Bridge {
     /// The method that it overrides, as a method of the class with the bridge.
     pub(crate) method: ResolvedInvocation,
     pub(crate) target: ResolvedInvocation,
+    /// Whether the result of the target needs a cast to that of the method.
+    pub(crate) casts_result: bool,
     /// `This`, or `Super` for a method of the superclass.
     pub(crate) receiver: CallReceiver,
 }
@@ -48,15 +52,25 @@ pub(super) fn check_methods(
         let mut descriptors = vec![own.descriptor.as_str()];
         let mut overloaded: Vec<&MethodRecord> = Vec::new();
         for (owner, ty) in types.iter().enumerate().skip(1) {
-            for other in ty.record.methods.iter().filter(|it| it.name == own.name) {
+            let methods = ty.record.methods.iter().enumerate();
+            for (position, other) in methods.filter(|(_, it)| it.name == own.name) {
+                let is_direct = is_overridable(types, owner, other.flags, 0);
+                let member = Member {
+                    owner,
+                    position,
+                    method: other,
+                };
                 // The static methods of an interface are not members of the class.
                 if ty.record.is_interface() && other.is_static()
-                    || !is_overridable(types, owner, other.flags, 0)
+                    || !is_direct && !is_overridden_by_member(types, &member)
                 {
                     continue;
                 }
                 if !has_signature_of(own, ty, other, span)? {
                     overloaded.push(other);
+                    continue;
+                }
+                if !is_direct {
                     continue;
                 }
                 check_override(classes, header, own, ty, other, span)?;
@@ -67,6 +81,7 @@ pub(super) fn check_methods(
                         access: own.flags & ACCESS,
                         method: invocation(classes, class, other)?,
                         target: invocation(classes, class, own)?,
+                        casts_result: false,
                         receiver: CallReceiver::This,
                     });
                 }
@@ -85,12 +100,36 @@ pub(super) fn check_methods(
             return Err(Diagnostic::semantic(span, message).into());
         }
     }
-    check_abstract_methods(class, classes, id, types)?;
+    // A superclass that is not abstract leaves nothing open.
+    let superclass = classes.record(classes.superclass(id))?;
+    if !classes.parents(id).interfaces.is_empty() || superclass.is_some_and(is_abstract) {
+        check_inherited_methods(class, id, classes, types, &mut bridges)?;
+        check_abstract_methods(class, classes, id, types)?;
+    }
     check_inherited_bridges(class, classes, id, types)?;
     if class.is_public {
         add_access_bridges(classes, id, types, &mut bridges)?;
     }
     Ok(bridges)
+}
+
+/// Whether a method of a superclass that the class at the start of `types` can override
+/// overrides `other`, which has package access in another package.
+fn is_overridden_by_member(types: &[Supertype], other: &Member<'_>) -> bool {
+    let mut supertypes = types[..other.owner].iter().enumerate().skip(1);
+    supertypes.any(|(owner, ty)| {
+        let methods = ty.record.methods.iter().enumerate();
+        let mut methods = methods.filter(|(_, it)| it.name == other.method.name);
+        methods.any(|(position, method)| {
+            let member = Member {
+                owner,
+                position,
+                method,
+            };
+            is_overridable(types, owner, method.flags, 0)
+                && overrides(types, &member, other) != Some(false)
+        })
+    })
 }
 
 /// The part of a method descriptor before the result.
@@ -177,30 +216,31 @@ fn check_override(
         (Some(result), Some(other_result)) => (result, other_result),
         _ => return refuse("has another result than the method"),
     };
-    let is_own_variable = |(name, _): &(String, u8)| {
-        let parameters = &other.signature.type_parameters;
-        parameters.contains(name)
-    };
-    let known = ty.substitute(other_result, &other.signature.type_parameters);
-    let is_known = !other_result.variable.as_ref().is_some_and(is_own_variable);
-    match known.filter(|_| is_known) {
+    match ty.substitute(other_result, &other.signature.type_parameters) {
         Some((erased, _)) if erased == result.erased => Ok(()),
-        Some((erased, spelling)) => {
-            let erased = to_type(classes, &erased)?;
-            if !(erased.is_reference()
-                && is_reference_subtype(classes, header.return_type, erased)?)
-            {
-                return refuse("has another result than the method");
-            }
-            // It can be a subtype of another parameterization.
-            if spelling.is_some() {
-                return Err(unsupported_override(own, span));
-            }
-            Ok(())
-        }
-        None if other_result.erased == result.erased => Ok(()),
+        // Only the erasure can take the place of a type parameter of the method itself.
+        _ if other.signature.has_own_result() => Err(unsupported_override(own, span)),
+        Some(known) => match overridden_result(classes, header.return_type, &known)? {
+            Some(true) => Ok(()),
+            Some(false) => refuse("has another result than the method"),
+            None => Err(unsupported_override(own, span)),
+        },
         None => Err(unsupported_override(own, span)),
     }
+}
+
+/// Whether a method with the result `result` can override one with another erased result, if
+/// that is certain. A class can be a subtype of another parameterization.
+pub(super) fn overridden_result(
+    classes: &ClassTable<'_>,
+    result: Type,
+    (erased, spelling): &KnownType,
+) -> Result<Option<bool>, LibraryError> {
+    let erased = to_type(classes, erased)?;
+    if !(erased.is_reference() && is_reference_subtype(classes, result, erased)?) {
+        return Ok(Some(false));
+    }
+    Ok(spelling.is_none().then_some(true))
 }
 
 fn access_rank(flags: u16) -> u8 {
@@ -214,17 +254,23 @@ fn access_rank(flags: u16) -> u8 {
 
 /// Check that the class at the start of `types` has no abstract method, unless it is
 /// abstract itself (JLS 25 §8.1.1.1).
-/// A superclass that is not abstract has none.
 fn check_abstract_methods(
     class: &Class,
     classes: &ClassTable<'_>,
     id: ClassId,
     types: &[Supertype],
 ) -> SemaResult<()> {
-    let superclass = classes.record(classes.superclass(id))?;
-    if class.extensibility == Extensibility::Abstract || !superclass.is_some_and(is_abstract) {
+    if class.extensibility == Extensibility::Abstract {
         return Ok(());
     }
+    // A superclass that is not abstract implements all methods of its supertypes.
+    let superclass = classes.record(classes.superclass(id))?;
+    let closed = superclass
+        .filter(|it| !is_abstract(it))
+        .and_then(|superclass| {
+            let mut positions = types.iter();
+            positions.position(|it| it.record.name == superclass.name)
+        });
     let mut names: FxHashSet<&str> = FxHashSet::default();
     for method in types.iter().flat_map(|ty| &ty.record.methods) {
         if !method.is_abstract() || !names.insert(&method.name) {
@@ -233,7 +279,10 @@ fn check_abstract_methods(
         for member in methods(types, &method.name) {
             let owner = &types[member.owner].record;
             if !member.method.is_abstract()
+                || closed
+                    .is_some_and(|it| it == member.owner || is_supertype(types, member.owner, it))
                 || has_implementation(types, member.owner, member.method)
+                || has_generic_implementation(types, member.owner, member.method)
                 || owner.is_interface() && redeclares_object_method(classes, member.method)?
             {
                 continue;
@@ -268,10 +317,16 @@ fn check_inherited_bridges(
     id: ClassId,
     types: &[Supertype],
 ) -> SemaResult<()> {
-    if matches!(classes.superclass(id), ClassType::Source(_)) {
+    if !matches!(classes.superclass(id), ClassType::Library(_)) {
         return Ok(());
     }
-    for (owner, ty) in types.iter().enumerate().skip(1) {
+    // The superclass is the first of the direct supertypes.
+    let has_superclass = &types_above_parents(types)[0];
+    let types_of_superclass = types
+        .iter()
+        .enumerate()
+        .filter(|(it, _)| has_superclass[*it]);
+    for (owner, ty) in types_of_superclass {
         for method in &ty.record.methods {
             if method.flags & (ACC_STATIC | ACC_PRIVATE) == 0
                 && method.name != CONSTRUCTOR_NAME
@@ -327,7 +382,7 @@ fn lacks_bridge(types: &[Supertype], owner: usize, method: &MethodRecord) -> boo
     !classes().any(|(position, ty)| {
         let mut bridges = ty.record.bridges.iter();
         let mut methods = ty.record.methods.iter();
-        bridges.any(|(name, descriptor)| is_same(name, descriptor))
+        bridges.any(|it| is_same(&it.name, &it.descriptor))
             || position <= overriding && methods.any(|it| is_same(&it.name, &it.descriptor))
     })
 }
@@ -383,6 +438,26 @@ fn has_implementation(types: &[Supertype], owner: usize, method: &MethodRecord) 
     })
 }
 
+/// Whether a class has a method that implements `method` of the interface at `owner` with
+/// the type arguments in the class at the start of `types`.
+fn has_generic_implementation(types: &[Supertype], owner: usize, method: &MethodRecord) -> bool {
+    let is_generic = |it: &MethodRecord| !it.signature.type_parameters.is_empty();
+    types[owner].record.is_interface()
+        && !is_generic(method)
+        && types.iter().enumerate().any(|(position, ty)| {
+            !ty.record.is_interface()
+                && ty.record.methods.iter().any(|it| {
+                    it.name == method.name
+                        && it.flags & (ACC_ABSTRACT | ACC_STATIC) == 0
+                        && it.flags & ACC_PUBLIC != 0
+                        && it.signature.parameters.len() == method.signature.parameters.len()
+                        && !is_generic(it)
+                        && is_inherited(types, position, it.flags)
+                        && has_equal_parameters(ty, it, &types[owner], method)
+                })
+        })
+}
+
 /// Whether a class or a subinterface has a method that can implement `method`, which the
 /// type at `owner` declares, for some type arguments.
 fn can_have_implementation(types: &[Supertype], owner: usize, method: &MethodRecord) -> bool {
@@ -430,6 +505,7 @@ fn add_access_bridges(
                     access: ACC_PUBLIC,
                     method: invocation(classes, ClassType::Source(id), method)?,
                     target: invocation(classes, classes.superclass(id), method)?,
+                    casts_result: false,
                     receiver: CallReceiver::Super,
                 });
             }
@@ -439,7 +515,7 @@ fn add_access_bridges(
 }
 
 /// The call of `method` as a member of `owner`.
-fn invocation(
+pub(super) fn invocation(
     classes: &ClassTable<'_>,
     owner: ClassType,
     method: &MethodRecord,

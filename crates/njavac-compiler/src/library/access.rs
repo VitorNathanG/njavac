@@ -21,7 +21,8 @@ pub(crate) struct Access<'a> {
     pub(crate) package: &'a str,
     /// The binary name of the class whose body has the code.
     pub(crate) class: Option<&'a str>,
-    /// This class and its supertypes, or nothing if it extends `Object`.
+    /// This class and its supertypes, or nothing if it has no supertype other than
+    /// `Object`.
     pub(crate) supertypes: &'a [Supertype],
     pub(crate) selection: Selection,
 }

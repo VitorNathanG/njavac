@@ -1,30 +1,31 @@
-//! The superclasses of the source classes (JLS 25 §8.1.4).
+//! The superclasses and superinterfaces of the source classes (JLS 25 §8.1.4, §8.1.5).
 
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use super::scope::{Scope, UnitScope};
-use crate::ast::{Class, ClassId, ClassTable, ClassType, QualifiedName};
+use crate::ast::{Class, ClassId, ClassTable, ClassType, Parents, QualifiedName};
 use crate::diagnostic::{CompileError, Diagnostic, SemaError, SemaResult};
 use crate::fxhash::FxHashSet;
 use crate::library::{
-    ACC_FINAL, ACC_STATIC, ClassFileRecord, JAVA_LANG_OBJECT, LibraryError, Origin, Supertype,
-    direct_supertypes,
+    ACC_FINAL, ACC_STATIC, ClassFileRecord, JAVA_LANG_OBJECT, Kind, LibraryError, Origin,
+    SourceClasses, Supertype, direct_supertypes,
 };
+use crate::span::Span;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     Open,
-    /// The `extends` clause is being resolved.
+    /// Its clauses are being resolved.
     InProgress,
     Resolved,
-    /// The superclasses of all its supertypes are resolved too, without a cycle.
+    /// The clauses of all its supertypes are resolved too, without a cycle.
     Complete,
 }
 
-/// The `extends` clauses of a program. One is resolved when the name in another one or an
-/// import needs the members of its class.
-pub(super) struct Superclasses<'a> {
+/// The `extends` and `implements` clauses of a program. Those of a class are resolved
+/// together, when the name in another one or an import needs the members of the class.
+pub(super) struct Headers<'a> {
     classes: &'a ClassTable<'a>,
     source_classes: &'a [Class],
     scopes: &'a [UnitScope],
@@ -41,10 +42,10 @@ pub(super) struct Superclasses<'a> {
     import_depth: Cell<u32>,
 }
 
-/// The `extends` clause of `class` that is being resolved.
+/// A clause of `class` that is being resolved.
 #[derive(Clone, Copy)]
 pub(super) struct Header<'a> {
-    superclasses: &'a Superclasses<'a>,
+    headers: &'a Headers<'a>,
     class: ClassId,
 }
 
@@ -52,32 +53,32 @@ impl Header<'_> {
     /// Resolve what is needed to find the members of `class`, which qualifies a name in
     /// the clause.
     pub(super) fn require_qualifier(self, class: ClassType) -> SemaResult<()> {
-        self.superclasses.add_dependencies(self.class, class)?;
-        self.superclasses.complete(class)
+        self.headers.add_dependencies(self.class, class)?;
+        self.headers.complete(class)
     }
 
     /// The supertypes of `class`, whose members an import gives, if some of them are not
-    /// known yet, which is possible because an import is no dependency. A class whose clause
-    /// is not resolved has no superclass then.
+    /// known yet, which is possible because an import is no dependency. A class whose clauses
+    /// are not resolved has no supertypes then.
     pub(super) fn known_supertypes(
         self,
         class: ClassType,
     ) -> Result<Option<Vec<Supertype>>, LibraryError> {
-        let superclasses = self.superclasses;
-        let depth = superclasses.import_depth.get();
-        superclasses.import_depth.set(depth + 1);
-        let known = match superclasses.complete(class) {
+        let headers = self.headers;
+        let depth = headers.import_depth.get();
+        headers.import_depth.set(depth + 1);
+        let known = match headers.complete(class) {
             Ok(()) => Ok(None),
-            Err(SemaError::Source(_)) => superclasses.known_supertypes(class).map(Some),
+            Err(SemaError::Source(_)) => headers.known_supertypes(class).map(Some),
             Err(SemaError::Library(error)) => Err(*error),
         };
-        superclasses.import_depth.set(depth);
+        headers.import_depth.set(depth);
         // An error in a clause is found again when its own class is resolved.
-        superclasses.error.take();
+        headers.error.take();
         let known = known?;
         if known.is_some() {
-            superclasses.unsure.borrow_mut().insert(self.class);
-            superclasses.is_undecided.set(true);
+            headers.unsure.borrow_mut().insert(self.class);
+            headers.is_undecided.set(true);
         }
         Ok(known)
     }
@@ -85,28 +86,35 @@ impl Header<'_> {
     /// Check that the lookup of an import by name, which gave no class, did not miss one. A
     /// class that is found in another scope could be the wrong one (JLS 25 §6.4.1).
     pub(super) fn require_known_imports(self) -> SemaResult<()> {
-        let superclasses = self.superclasses;
-        if superclasses.unsure.borrow().contains(&self.class) {
-            Err(superclasses.undecided(self.class))
+        let headers = self.headers;
+        if headers.unsure.borrow().contains(&self.class) {
+            Err(headers.undecided(self.class))
         } else {
             Ok(())
         }
     }
 }
 
-/// Resolve the superclass of each source class.
-pub(super) fn resolve_superclasses(
+/// The names in the clauses of `class`, each with the kind of type that it must name.
+fn clauses(class: &Class) -> impl Iterator<Item = (Kind, &QualifiedName)> {
+    let superclass = class.superclass.iter().map(|name| (Kind::Class, name));
+    let interfaces = class.interfaces.iter().map(|name| (Kind::Interface, name));
+    superclass.chain(interfaces)
+}
+
+/// Resolve the direct supertypes of each source class.
+pub(super) fn resolve_headers(
     source_classes: &[Class],
     scopes: &[UnitScope],
     classes: &ClassTable<'_>,
 ) -> Result<(), CompileError> {
     if source_classes
         .iter()
-        .all(|class| class.superclass.is_none())
+        .all(|class| clauses(class).next().is_none())
     {
         return Ok(());
     }
-    let superclasses = Superclasses {
+    let headers = Headers {
         classes,
         source_classes,
         scopes,
@@ -124,12 +132,12 @@ pub(super) fn resolve_superclasses(
         let scope = Scope::outside(classes, &scopes[class.unit]);
         scope.own_class(&class.name)
     });
-    superclasses.resolve_all(ids.collect())
+    headers.resolve_all(ids.collect())
 }
 
-impl Superclasses<'_> {
-    /// Resolve the clauses of `open`. One that is undecided waits for the others. If all of
-    /// them wait, they are resolved with what is known and checked at the end.
+impl Headers<'_> {
+    /// Resolve the clauses of `open`. A class that is undecided waits for the others. If all
+    /// of them wait, they are resolved with what is known and checked at the end.
     fn resolve_all(&self, mut open: Vec<ClassId>) -> Result<(), CompileError> {
         while !open.is_empty() {
             let mut waiting = Vec::new();
@@ -156,10 +164,10 @@ impl Superclasses<'_> {
                 continue;
             }
             match self.find(class) {
-                Ok(superclass) => {
+                Ok(parents) => {
                     let is_unsure = self.unsure.borrow_mut().remove(&class);
                     let dependencies = self.dependencies[class.index()].take();
-                    found.push((class, superclass, dependencies, is_unsure));
+                    found.push((class, parents, dependencies, is_unsure));
                 }
                 Err(error) => {
                     let known = self.error.take();
@@ -170,17 +178,17 @@ impl Superclasses<'_> {
         if let Some(error) = first_error.filter(|_| found.is_empty()) {
             return Err(error);
         }
-        for (class, superclass, dependencies, is_unsure) in found {
+        for (class, parents, dependencies, is_unsure) in found {
             if is_unsure {
                 self.unsure.borrow_mut().insert(class);
             }
             self.dependencies[class.index()].replace(dependencies);
-            self.store(class, superclass);
+            self.store(class, parents);
         }
         Ok(())
     }
 
-    /// Resolve the clause of `class` and those that it needs, unless they are undecided. An
+    /// Resolve the clauses of `class` and those that they need, unless they are undecided. An
     /// error is not certain then, because a name can have another meaning later.
     fn attempt(&self, class: ClassId) -> Result<bool, CompileError> {
         self.is_undecided.set(false);
@@ -201,10 +209,9 @@ impl Superclasses<'_> {
         let mut unsure: Vec<ClassId> = self.unsure.take().into_iter().collect();
         unsure.sort_by_key(|class| class.index());
         for class in unsure {
-            let name = self.source_classes[class.index()].superclass.as_ref();
-            let found = self.find_superclass(class, name.expect("the class has a clause"));
+            let found = self.find_parents(class);
             let found = found.map_err(|error| self.error_of(class, error))?;
-            if found != self.classes.superclass(class) {
+            if found != *self.classes.parents(class) {
                 return Err(self.error_of(class, self.undecided(class)));
             }
         }
@@ -212,13 +219,20 @@ impl Superclasses<'_> {
     }
 
     fn undecided(&self, class: ClassId) -> SemaError {
-        let name = self.source_classes[class.index()].superclass.as_ref();
-        let span = name.expect("the class has a clause").span();
+        let span = self.span_of_clauses(class);
         let message = format!(
-            "the superclass of `{}` depends on imports between classes whose superclasses need each other, which is unsupported",
+            "the supertypes of `{}` depend on imports between classes whose supertypes need each other, which is unsupported",
             self.classes.source_name(class)
         );
         Diagnostic::unsupported_semantic(span, message).into()
+    }
+
+    /// The first name in the clauses of `class`, or the name of a class without clauses.
+    fn span_of_clauses(&self, class: ClassId) -> Span {
+        let class = &self.source_classes[class.index()];
+        clauses(class)
+            .next()
+            .map_or(class.name_span, |(_, name)| name.span())
     }
 
     fn error_of(&self, class: ClassId, error: SemaError) -> CompileError {
@@ -233,8 +247,8 @@ impl Superclasses<'_> {
         error
     }
 
-    /// Resolve the superclass of each source class among `class` and its supertypes, and
-    /// that of each one that they need.
+    /// Resolve the clauses of each source class among `class` and its supertypes, and those
+    /// that they need.
     fn complete(&self, class: ClassType) -> SemaResult<()> {
         for class in self.source_supertypes(class)? {
             self.complete_source(class)?;
@@ -287,43 +301,42 @@ impl Superclasses<'_> {
         }
         // Imports of imports would take exponential time, and their classes are resolved
         // later anyway.
-        if self.source_classes[class.index()].superclass.is_some() && self.import_depth.get() > 1 {
+        let mut names = clauses(&self.source_classes[class.index()]);
+        if names.next().is_some() && self.import_depth.get() > 1 {
             self.is_undecided.set(true);
             return Err(self.undecided(class));
         }
-        let superclass = self.find(class)?;
+        let parents = self.find(class)?;
         if self.unsure.borrow_mut().remove(&class) {
             self.dependencies[class.index()].take();
             return Err(self.error_in(class, self.undecided(class)));
         }
-        self.store(class, superclass);
+        self.store(class, parents);
         Ok(())
     }
 
-    /// The superclass that the clause of the open class `class` names. The class stays
-    /// open.
-    fn find(&self, class: ClassId) -> SemaResult<ClassType> {
-        let Some(name) = &self.source_classes[class.index()].superclass else {
-            return Ok(ClassType::Object);
-        };
+    /// The types that the clauses of the open class `class` name. The class stays open.
+    fn find(&self, class: ClassId) -> SemaResult<Parents> {
         let state = &self.states[class.index()];
         state.set(State::InProgress);
-        let superclass = self.find_superclass(class, name).and_then(|superclass| {
-            self.add_dependencies(class, superclass)?;
-            self.add_enclosing_dependencies(class, superclass)?;
-            Ok(superclass)
+        let parents = self.find_parents(class).and_then(|parents| {
+            for &parent in std::iter::once(&parents.superclass).chain(&parents.interfaces) {
+                self.add_dependencies(class, parent)?;
+                self.add_enclosing_dependencies(class, parent)?;
+            }
+            Ok(parents)
         });
         state.set(State::Open);
-        superclass.map_err(|error| {
+        parents.map_err(|error| {
             self.unsure.borrow_mut().remove(&class);
             self.dependencies[class.index()].take();
             self.error_in(class, error)
         })
     }
 
-    fn store(&self, class: ClassId, superclass: ClassType) {
-        if superclass != ClassType::Object {
-            self.classes.set_superclass(class, superclass);
+    fn store(&self, class: ClassId, parents: Parents) {
+        if parents != Parents::NONE {
+            self.classes.set_parents(class, parents);
         }
         self.states[class.index()].set(State::Resolved);
     }
@@ -340,7 +353,13 @@ impl Superclasses<'_> {
                 continue;
             }
             match self.resolve(class) {
-                Ok(()) => open.extend(self.source_supertypes(self.classes.superclass(class))?),
+                Ok(()) => {
+                    let parents = self.classes.parents(class);
+                    open.extend(self.source_supertypes(parents.superclass)?);
+                    for &interface in &parents.interfaces {
+                        open.extend(self.source_supertypes(interface)?);
+                    }
+                }
                 Err(SemaError::Source(_)) => {}
                 Err(SemaError::Library(error)) => return Err(*error),
             }
@@ -349,7 +368,7 @@ impl Superclasses<'_> {
         if known.iter().any(|it| self.reachable(*it).contains(it)) {
             return Ok(Vec::new());
         }
-        let find_source = |name: &str| {
+        let record_of = |name: &str| {
             let class = self.classes.find(name)?;
             Some(if is_open(class) {
                 let flags = self.source_classes[class.index()].flags();
@@ -358,6 +377,7 @@ impl Superclasses<'_> {
                     name.to_owned(),
                     flags,
                     superclass,
+                    Vec::new(),
                 ))
             } else {
                 Arc::clone(self.classes.source_record(class))
@@ -365,11 +385,15 @@ impl Superclasses<'_> {
         };
         let library = self.classes.library().library();
         let name = class.internal_name(self.classes);
-        let record = match find_source(name) {
+        let record = match record_of(name) {
             Some(record) => record,
             None => library.require(name)?,
         };
-        library.supertypes(&record, &find_source)
+        let source = SourceClasses {
+            has: &|name| self.classes.find(name).is_some(),
+            record_of: &record_of,
+        };
+        library.supertypes(&record, source)
     }
 
     fn add_dependencies(&self, class: ClassId, on: ClassType) -> Result<(), LibraryError> {
@@ -380,18 +404,18 @@ impl Superclasses<'_> {
         Ok(())
     }
 
-    /// Add the classes that enclose the superclass, which qualify its name whether or not the
-    /// clause spells them (JLS 25 §8.1.4).
+    /// Add the classes that enclose the direct supertype `parent`, which qualify its name
+    /// whether or not the clause spells them (JLS 25 §8.1.4).
     fn add_enclosing_dependencies(
         &self,
         class: ClassId,
-        superclass: ClassType,
+        parent: ClassType,
     ) -> Result<(), LibraryError> {
-        // A source class is a top-level class, and its record needs its superclass.
-        if matches!(superclass, ClassType::Source(_)) {
+        // A source class is a top-level class, and its record needs its supertypes.
+        if matches!(parent, ClassType::Source(_)) {
             return Ok(());
         }
-        let Some(record) = self.classes.record(superclass)? else {
+        let Some(record) = self.classes.record(parent)? else {
             return Ok(());
         };
         let entries = &record.inner_classes;
@@ -444,11 +468,9 @@ impl Superclasses<'_> {
         reached.sort_by_key(|class| class.index());
         let on_cycle = |it: &ClassId| self.reachable(*it).contains(&class);
         let first = reached.into_iter().find(on_cycle).unwrap_or(class);
-        let declaration = &self.source_classes[first.index()];
-        let superclass = declaration.superclass.as_ref();
-        let span = superclass.map_or(declaration.name_span, QualifiedName::span);
+        let span = self.span_of_clauses(first);
         let message = format!(
-            "class `{}` depends on itself through its superclass",
+            "class `{}` depends on itself through its supertypes",
             self.classes.source_name(first)
         );
         self.error_in(first, Diagnostic::semantic(span, message).into())
@@ -468,36 +490,70 @@ impl Superclasses<'_> {
         reached
     }
 
-    /// The class that the clause `extends name` of `class` names.
-    fn find_superclass(&self, class: ClassId, name: &QualifiedName) -> SemaResult<ClassType> {
+    fn find_parents(&self, class: ClassId) -> SemaResult<Parents> {
+        let mut parents = Parents::NONE;
+        let mut is_unsure = false;
+        for (kind, name) in clauses(&self.source_classes[class.index()]) {
+            // An import that was undecided for one name does not concern the next one.
+            is_unsure |= self.unsure.borrow_mut().remove(&class);
+            let parent = self.find_parent(class, kind, name)?;
+            match kind {
+                Kind::Class => parents.superclass = parent,
+                Kind::Interface if parents.interfaces.contains(&parent) => {
+                    let message = format!("`{}` is named twice", name.name.text);
+                    return Err(Diagnostic::semantic(name.span(), message).into());
+                }
+                Kind::Interface => parents.interfaces.push(parent),
+            }
+        }
+        if is_unsure {
+            self.unsure.borrow_mut().insert(class);
+        }
+        Ok(parents)
+    }
+
+    /// The type that `name` in a clause of `class` names, which must have `kind`.
+    fn find_parent(
+        &self,
+        class: ClassId,
+        kind: Kind,
+        name: &QualifiedName,
+    ) -> SemaResult<ClassType> {
         let unit = &self.scopes[self.source_classes[class.index()].unit];
         let header = Header {
-            superclasses: self,
+            headers: self,
             class,
         };
         let scope = Scope::in_header(self.classes, unit, header);
         let span = name.span();
-        let superclass = scope.resolve_class(name, span)?;
+        let parent = scope.resolve_class(name, span)?;
         let source_name = &name.name.text;
         let refuse = |reason: &str| {
             let message = format!("`{source_name}` {reason}");
             Err(Diagnostic::semantic(span, message).into())
         };
-        let record = match superclass {
-            ClassType::Source(superclass) if self.classes.is_final(superclass) => {
+        const NO_INTERFACE: &str = "is a class, but an interface is expected";
+        let record = match parent {
+            // Its record needs its supertypes.
+            ClassType::Source(_) if kind == Kind::Interface => return refuse(NO_INTERFACE),
+            ClassType::Source(parent) if self.classes.is_final(parent) => {
                 return refuse("is final");
             }
-            // Its record needs its superclass.
-            ClassType::Source(_) => return Ok(superclass),
-            _ => self.classes.record(superclass)?,
+            ClassType::Source(_) => return Ok(parent),
+            _ => self.classes.record(parent)?,
         };
         let Some(record) = record else {
-            return Ok(superclass);
+            return match kind {
+                Kind::Class => Ok(parent),
+                Kind::Interface => refuse(NO_INTERFACE),
+            };
         };
         let own_name = self.classes.internal_name(class);
         let is_permitted = record.permitted.iter().any(|it| it == own_name);
-        if record.is_interface() {
-            return refuse("is an interface");
+        match (kind, record.is_interface()) {
+            (Kind::Class, true) => return refuse("is an interface"),
+            (Kind::Interface, false) => return refuse(NO_INTERFACE),
+            _ => {}
         }
         if record.flags & ACC_FINAL != 0 {
             return refuse("is final");
@@ -512,14 +568,19 @@ impl Superclasses<'_> {
         if own_entry.is_some_and(|it| it.flags & ACC_STATIC == 0) {
             return refuse("is an inner class, which needs an enclosing instance");
         }
-        let kind = if is_permitted {
+        let property = if is_permitted {
             "sealed"
         } else if record.is_generic() {
             "generic"
         } else {
-            return Ok(superclass);
+            return Ok(parent);
         };
-        let message = format!("extending the {kind} class `{source_name}` is unsupported");
+        let message = match kind {
+            Kind::Class => format!("extending the {property} class `{source_name}` is unsupported"),
+            Kind::Interface => {
+                format!("implementing the {property} interface `{source_name}` is unsupported")
+            }
+        };
         Err(Diagnostic::unsupported_semantic(span, message).into())
     }
 }

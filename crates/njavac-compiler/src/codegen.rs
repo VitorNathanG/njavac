@@ -271,6 +271,10 @@ fn plan_class(
             .push(Attribute::BootstrapMethods(bootstrap_methods));
     }
     class_file.nested_classes = nested_classes;
+    let interfaces = &analysis.classes().parents(info.id).interfaces;
+    let interfaces = interfaces.iter();
+    let interfaces = interfaces.map(|it| it.internal_name(analysis.classes()).to_owned());
+    class_file.interfaces = interfaces.collect();
     Ok(ClassPlan {
         unit: class.unit,
         name: analysis.classes().source_name(info.id),
@@ -1509,6 +1513,7 @@ mod tests {
                 name: "OutOfOrder".into(),
                 name_span: Span::new(0, 10),
                 superclass: None,
+                interfaces: Vec::new(),
                 line: 1,
                 members: vec![ClassMember::Method(MethodDecl {
                     span: Span::new(0, 80),

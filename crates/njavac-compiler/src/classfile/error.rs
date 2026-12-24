@@ -3,6 +3,7 @@ use std::fmt;
 /// Class-file tables whose serialized count is a 16-bit unsigned integer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TableKind {
+    Interfaces,
     Fields,
     Methods,
     ClassAttributes,
@@ -21,6 +22,7 @@ pub enum TableKind {
 impl TableKind {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Interfaces => "interfaces",
             Self::Fields => "fields",
             Self::Methods => "methods",
             Self::ClassAttributes => "class attributes",
@@ -122,6 +124,10 @@ mod tests {
         );
 
         let table_cases = [
+            (
+                TableKind::Interfaces,
+                "interfaces count 65536 exceeds 65535",
+            ),
             (TableKind::Fields, "fields count 65536 exceeds 65535"),
             (TableKind::Methods, "methods count 65536 exceeds 65535"),
             (

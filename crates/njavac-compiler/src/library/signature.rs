@@ -48,20 +48,41 @@ pub(crate) struct TypeUse {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TypeParameter {
+    pub(crate) name: String,
+    /// The type variable that is the bound, if it is one.
+    pub(crate) bound: Option<String>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct SupertypeUse {
+    pub(crate) arguments: Vec<TypeUse>,
+    /// Whether a class that encloses the supertype has type arguments.
+    pub(crate) has_outer_arguments: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ClassSignature {
     /// The names of the type parameters.
     pub(crate) parameters: Vec<String>,
-    /// The type arguments of the superclass and then of each superinterface.
-    pub(crate) supertype_arguments: Vec<Vec<TypeUse>>,
+    /// The superclass and then each superinterface.
+    pub(crate) supertypes: Vec<SupertypeUse>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct MethodSignature {
-    /// The names of the type parameters.
-    pub(crate) type_parameters: Vec<String>,
+    pub(crate) type_parameters: Vec<TypeParameter>,
     pub(crate) parameters: Vec<TypeUse>,
     /// `None` for `void`.
     pub(crate) result: Option<TypeUse>,
+}
+
+impl MethodSignature {
+    /// Whether the result is a type parameter of the method or an array of one.
+    pub(crate) fn has_own_result(&self) -> bool {
+        let variable = self.result.as_ref().and_then(|it| it.variable.as_ref());
+        variable.is_some_and(|(name, _)| self.type_parameters.iter().any(|it| it.name == *name))
+    }
 }
 
 type Decoded<T> = Result<T, String>;
@@ -223,8 +244,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// The names of the type parameters, if there are any.
-    fn type_parameters(&mut self) -> Decoded<Vec<String>> {
+    /// The type parameters, if there are any.
+    fn type_parameters(&mut self) -> Decoded<Vec<TypeParameter>> {
         let mut parameters = Vec::new();
         if !self.eat('<') {
             return Ok(parameters);
@@ -232,17 +253,21 @@ impl<'a> Parser<'a> {
         loop {
             let name = self.name()?.to_owned();
             self.expect(':')?;
-            // An empty class bound is followed by the interface bounds, if any.
+            // An empty class bound is followed by the interface bounds, if any. The first
+            // bound gives the erasure (JLS 25 §4.6).
+            let mut first = None;
             if self.text.starts_with(['L', 'T']) {
-                self.ty(0)?;
+                first = Some(self.ty(0)?);
             }
             while self.eat(':') {
                 if !self.text.starts_with(['L', 'T']) {
                     return malformed();
                 }
-                self.ty(0)?;
+                let bound = self.ty(0)?;
+                first.get_or_insert(bound);
             }
-            parameters.push(name);
+            let bound = first.and_then(|it| it.variable).map(|(name, _)| name);
+            parameters.push(TypeParameter { name, bound });
             if self.eat('>') {
                 return Ok(parameters);
             }
@@ -256,18 +281,18 @@ pub(super) fn parse_class(signature: &str) -> Decoded<ClassSignature> {
         form: Form::Signature,
     };
     let parameters = parser.type_parameters()?;
-    let mut supertype_arguments = Vec::new();
+    let parameters = parameters.into_iter().map(|it| it.name).collect();
+    let mut supertypes = Vec::new();
     loop {
         parser.expect('L')?;
         parser.name()?;
-        let mut arguments = Vec::new();
+        let mut supertype = SupertypeUse::default();
         loop {
             // The arguments of a member class follow those of its outer class.
             if parser.eat('<') {
-                arguments.clear();
                 let mut wildcard = false;
                 parser.arguments(0, |argument| match argument {
-                    Some(argument) => arguments.push(argument),
+                    Some(argument) => supertype.arguments.push(argument),
                     None => wildcard = true,
                 })?;
                 if wildcard {
@@ -277,15 +302,16 @@ pub(super) fn parse_class(signature: &str) -> Decoded<ClassSignature> {
             if !parser.eat('.') {
                 break;
             }
-            arguments.clear();
+            supertype.has_outer_arguments |= !supertype.arguments.is_empty();
+            supertype.arguments.clear();
             parser.name()?;
         }
         parser.expect(';')?;
-        supertype_arguments.push(arguments);
+        supertypes.push(supertype);
         if parser.text.is_empty() {
             return Ok(ClassSignature {
                 parameters,
-                supertype_arguments,
+                supertypes,
             });
         }
     }

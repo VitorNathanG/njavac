@@ -412,6 +412,16 @@ fn references_name_the_qualifying_type() {
             "int f(Shut s) { return s.greet(); }",
             &["virtual java/lang/Shut.greet:()I"],
         ),
+        // Several inherited methods with one signature are called as one.
+        (
+            "int f(Twice t, TwiceByClass c, TwiceReopened r, Lower l) { return t.greet() + c.greet() + r.greet() + l.greet(); }",
+            &[
+                "virtual java/lang/Twice.greet:()I",
+                "virtual java/lang/TwiceByClass.greet:()I",
+                "virtual java/lang/TwiceReopened.greet:()I",
+                "interface java/lang/Lower.greet:()I",
+            ],
+        ),
         // The array of a variable-arity method.
         (
             "String f(String s, Object[] a) { return String.format(s, a); }",
@@ -660,16 +670,6 @@ fn members_that_cannot_be_selected_are_refused() {
             UnsupportedSemantic,
             "the result or declaration of method `resultAndException` is unsupported",
             &["void f(Sub s) { s.¦resultAndException(); }"],
-        ),
-        (
-            UnsupportedSemantic,
-            "a repeated declaration in a call of method `greet` is unsupported",
-            &[
-                "void f(Twice t) { t.¦greet(); }",
-                "void f(TwiceByClass t) { t.¦greet(); }",
-                "void f(TwiceReopened t) { t.¦greet(); }",
-                "void f(Lower l) { l.¦greet(); }",
-            ],
         ),
         (
             SemanticError,

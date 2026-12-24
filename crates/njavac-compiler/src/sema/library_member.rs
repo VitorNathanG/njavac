@@ -162,7 +162,7 @@ pub(super) fn member_classes<'t>(
 ) -> Result<Vec<&'t InnerClassRecord>, LibraryError> {
     // A source class declares no member classes.
     if let ClassType::Source(class) = class {
-        if !classes.has_superclass(class) {
+        if !classes.has_supertypes(class) {
             return Ok(Vec::new());
         }
     } else if let Some(record) = classes.record(class)?
@@ -299,18 +299,25 @@ pub(super) fn throws_checked(
     method: &MethodRecord,
 ) -> Result<bool, LibraryError> {
     for exception in &method.exceptions {
-        let supertypes = classes.supertypes(classes.class_type(exception)?)?;
-        let is_unchecked = supertypes.iter().any(|it| {
-            matches!(
-                it.record.name.as_str(),
-                "java/lang/RuntimeException" | "java/lang/Error"
-            )
-        });
-        if !is_unchecked {
+        if is_checked(classes, classes.class_type(exception)?)? {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// Whether `exception` is a checked exception class (JLS 25 §11.1.1).
+pub(super) fn is_checked(
+    classes: &ClassTable<'_>,
+    exception: ClassType,
+) -> Result<bool, LibraryError> {
+    let mut supertypes = classes.supertypes(exception)?.iter();
+    Ok(!supertypes.any(|it| {
+        matches!(
+            it.record.name.as_str(),
+            "java/lang/RuntimeException" | "java/lang/Error"
+        )
+    }))
 }
 
 pub(super) fn is_abstract(record: &ClassFileRecord) -> bool {

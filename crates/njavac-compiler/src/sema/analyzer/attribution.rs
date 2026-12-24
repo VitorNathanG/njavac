@@ -7,7 +7,8 @@ use std::fmt;
 
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::library::{
-    ACC_STATIC, Access, ClassFileRecord, InnerClassRecord, LibraryError, MethodRecord, Selection,
+    ACC_PRIVATE, ACC_STATIC, Access, ClassFileRecord, InnerClassRecord, JAVA_LANG_OBJECT,
+    LibraryError, MethodRecord, Origin, Selection, is_inherited,
 };
 use crate::span::Span;
 
@@ -16,7 +17,8 @@ use super::super::constants::{
     eval_constant,
 };
 use super::super::library_member::{
-    is_abstract, is_potentially_applicable, parameter_types, result_type, throws_checked,
+    is_abstract, is_checked, is_potentially_applicable, parameter_types, result_type,
+    throws_checked,
 };
 use super::super::member::{Denied, Found, FoundMethod};
 use super::super::subtyping::{
@@ -238,8 +240,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         is_qualified: bool,
     ) -> SemaResult<ActiveTarget> {
         // Only a subclass can use a field because of the selecting type.
-        let has_superclass = self.class.classes.has_superclass(self.class.this_class());
-        let permission = if access == FieldAccess::Super || !has_superclass {
+        let has_supertypes = self.class.classes.has_supertypes(self.class.this_class());
+        let permission = if access == FieldAccess::Super || !has_supertypes {
             self.class.scope.access
         } else {
             self.class.access_through(Type::Class(class))?
@@ -1302,7 +1304,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         span: Span,
         exprs: &ExprArena,
         in_value_context: bool,
-    ) -> SemaResult<(MethodCandidate<'c>, Vec<Type>)> {
+    ) -> SemaResult<(Chosen<'c>, Vec<Type>)> {
         let candidates = usable_candidates(candidates, callee, args.len())?;
         if in_value_context && candidates.iter().all(MethodCandidate::is_void) {
             return Err(
@@ -1324,7 +1326,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         mut candidates: Vec<MethodCandidate<'c>>,
         callee: Callee<'_>,
         arg_types: &[Type],
-    ) -> SemaResult<MethodCandidate<'c>> {
+    ) -> SemaResult<Chosen<'c>> {
         let unsupported = |reason: &str| {
             Diagnostic::unsupported_semantic(
                 callee.name.span,
@@ -1336,7 +1338,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
         let classes = self.class.classes;
         match select_strict_overload(classes, &candidates, arg_types)? {
-            Ok(chosen) => Ok(candidates.swap_remove(chosen)),
+            Ok(chosen) => Ok(Chosen {
+                method: candidates.swap_remove(chosen),
+                others: Vec::new(),
+            }),
             Err(OverloadError::NoneApplicable) => {
                 for candidate in &candidates {
                     if candidate.is_loosely_applicable(classes, arg_types)? {
@@ -1353,7 +1358,15 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             Err(OverloadError::SameParameters(first, second))
                 if candidates[first].owner() == candidates[second].owner() =>
             {
-                Err(unsupported("a repeated declaration").into())
+                let parameters = candidates[first].params().to_vec();
+                candidates.retain(|it| it.params() == parameters);
+                match preferred_candidate(classes, &candidates)? {
+                    Some(preferred) => Ok(Chosen {
+                        method: candidates.swap_remove(preferred),
+                        others: candidates,
+                    }),
+                    None => Err(unsupported("a repeated declaration").into()),
+                }
             }
             Err(OverloadError::SameParameters(..) | OverloadError::Ambiguous) => {
                 Err(Diagnostic::semantic(
@@ -1374,21 +1387,86 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         name: &Name,
         argument_count: usize,
     ) -> SemaResult<Candidates<'c>> {
-        let access = match qualifier {
-            MethodQualifier::None
-                if self.class.scope.unit.has_static_imports()
-                    && !self.has_method(&name.text)? =>
-            {
-                return Ok(Candidates {
-                    usable: self.imported_candidates(name, argument_count)?,
-                    denied: None,
-                });
-            }
+        if matches!(qualifier, MethodQualifier::None)
+            && self.class.scope.unit.has_static_imports()
+            && !self.has_method(&name.text)?
+        {
+            return Ok(Candidates {
+                usable: self.imported_candidates(name, argument_count)?,
+                denied: None,
+            });
+        }
+        let access = self.method_access(qualifier)?;
+        self.method_candidates(class, name, argument_count, access)
+    }
+
+    fn method_access(&self, qualifier: MethodQualifier) -> SemaResult<Access<'c>> {
+        Ok(match qualifier {
             MethodQualifier::ClassName(class) => self.class.access_through(Type::Class(class))?,
             MethodQualifier::Expression(ty) => self.class.access_through(ty)?,
-            _ => self.class.scope.access,
+            MethodQualifier::None | MethodQualifier::Super => self.class.scope.access,
+        })
+    }
+
+    /// Check that the JVM finds the instance method that a call through `class` selects. It
+    /// searches the superclasses before the interfaces, also for methods that the class does
+    /// not inherit or the code cannot use (JVMS 25 §5.4.3.3).
+    #[inline(never)]
+    fn check_resolution(
+        &self,
+        qualifier: MethodQualifier,
+        class: ClassType,
+        name: &Name,
+        descriptor: &str,
+    ) -> SemaResult<()> {
+        let classes = self.class.classes;
+        if let ClassType::Source(id) = class
+            && !classes.has_supertypes(id)
+        {
+            return Ok(());
+        }
+        let is_checked = classes
+            .record(class)?
+            .is_some_and(|it| it.origin != Origin::Jdk && !it.is_interface());
+        if !is_checked {
+            return Ok(());
+        }
+        let types = classes.supertypes(class)?;
+        if !types.iter().any(|it| it.record.is_interface()) {
+            return Ok(());
+        }
+        let access = self.method_access(qualifier)?;
+        let is_named = |it: &&MethodRecord| it.name == name.text;
+        let mut superclasses = types.iter().enumerate();
+        let found = superclasses.find_map(|(owner, ty)| {
+            let record = &ty.record;
+            if record.is_interface() {
+                return None;
+            }
+            let is_usable = |it: &MethodRecord| {
+                is_inherited(types, owner, it.flags) && access.permits(record, it.flags)
+            };
+            let methods = record.methods.iter().chain(&record.bridges);
+            let mut methods = methods.filter(is_named);
+            let method = methods.find(|it| it.descriptor == descriptor);
+            method.map(is_usable)
+        });
+        let is_usable = match found {
+            Some(is_usable) => is_usable,
+            None => {
+                let object = classes.library().library().require(JAVA_LANG_OBJECT)?;
+                let mut methods = object.methods.iter().filter(is_named);
+                !methods.any(|it| it.descriptor == descriptor && it.flags & ACC_PRIVATE != 0)
+            }
         };
-        self.method_candidates(class, name, argument_count, access)
+        if is_usable {
+            return Ok(());
+        }
+        let message = format!(
+            "a call of method `{}` of an interface beside one of a superclass that is not inherited or accessible is unsupported",
+            name.text
+        );
+        Err(Diagnostic::unsupported_semantic(name.span, message).into())
     }
 
     fn resolve_method_call(
@@ -1417,7 +1495,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let (chosen, arg_types) =
             self.select_candidate(candidates, callee, args, span, exprs, in_value_context)?;
 
-        let library_result = match &chosen {
+        let library_result = match &chosen.method {
             MethodCandidate::Library { method, .. } => {
                 let result = result_type(self.class.classes, method)?;
                 Some(result.ok_or_else(|| {
@@ -1429,7 +1507,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             }
             _ => None,
         };
-        let receiver = match (qualifier, chosen.is_static()) {
+        let receiver = match (qualifier, chosen.method.is_static()) {
             (
                 MethodQualifier::None | MethodQualifier::ClassName(_) | MethodQualifier::Super,
                 true,
@@ -1469,7 +1547,20 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             }
         };
         let classes = self.class.classes;
-        let (owner, member, params, return_type) = match chosen {
+        let descriptor = match &chosen.method {
+            MethodCandidate::Declared { header, .. } if !header.is_static => {
+                Some(&*header.descriptor)
+            }
+            MethodCandidate::Library { method, .. } if !method.is_static() => {
+                Some(&*method.descriptor)
+            }
+            _ => None,
+        };
+        if let Some(descriptor) = descriptor {
+            self.check_resolution(qualifier, class, name, descriptor)?;
+        }
+        let throws = chosen.throws_checked(classes)?;
+        let (owner, member, params, return_type) = match chosen.method {
             MethodCandidate::Declared { owner, header } => {
                 return Ok(ResolvedCall::declared(
                     classes, owner, receiver, header, &arg_types,
@@ -1480,7 +1571,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 method,
                 params,
             } => {
-                if throws_checked(classes, method)? {
+                if throws {
                     return Err(unreported_exception(callee).into());
                 }
                 let result = library_result.expect("the result of a library method is known");
@@ -1567,7 +1658,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         };
         let (chosen, arg_types) =
             self.select_candidate(candidates, callee, args, span, exprs, false)?;
-        let MethodCandidate::Library { method, params, .. } = chosen else {
+        let MethodCandidate::Library { method, params, .. } = chosen.method else {
             unreachable!("the candidates are constructors of a library class")
         };
         if method.preview {
@@ -1636,7 +1727,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             self.select_candidate(candidates, callee, args, span, exprs, false)?;
         let index = headers
             .iter()
-            .position(|header| header.params == chosen.params())
+            .position(|header| header.params == chosen.method.params())
             .expect("selected constructor is declared");
         let call = ResolvedCall::declared(
             self.class.classes,
@@ -2130,6 +2221,14 @@ impl MethodCandidate<'_> {
         }
     }
 
+    /// The exceptions that a method of a class file declares.
+    fn exceptions(&self) -> &[String] {
+        match self {
+            MethodCandidate::Library { method, .. } => &method.exceptions,
+            MethodCandidate::Declared { .. } | MethodCandidate::Inherited(_) => &[],
+        }
+    }
+
     fn is_void(&self) -> bool {
         match self {
             MethodCandidate::Declared { header, .. } => header.return_type.is_void(),
@@ -2173,6 +2272,72 @@ impl MethodCandidate<'_> {
         let repeated = std::iter::repeat(last.component_type());
         converts(&mut fixed.iter().copied().chain(repeated))
     }
+}
+
+/// The method that a call selects.
+struct Chosen<'c> {
+    method: MethodCandidate<'c>,
+    /// The other abstract and default methods with its signature that the class inherits.
+    others: Vec<MethodCandidate<'c>>,
+}
+
+impl Chosen<'_> {
+    /// One of several inherited methods counts as abstract (JLS 25 §15.12.2.5).
+    fn is_abstract(&self) -> bool {
+        self.method.is_abstract() || !self.others.is_empty()
+    }
+
+    /// Whether the call can throw a checked exception. One of several inherited methods
+    /// throws what each of them permits (JLS 25 §15.12.2.5).
+    fn throws_checked(&self, classes: &ClassTable<'_>) -> Result<bool, LibraryError> {
+        let all = || std::iter::once(&self.method).chain(&self.others);
+        for exception in all().flat_map(MethodCandidate::exceptions) {
+            let exception = classes.class_type(exception)?;
+            if !is_checked(classes, exception)? {
+                continue;
+            }
+            let supertypes = classes.supertypes(exception)?;
+            let is_permitted = |it: &MethodCandidate<'_>| {
+                let mut permitted = it.exceptions().iter();
+                permitted.any(|name| supertypes.iter().any(|ty| ty.record.name == *name))
+            };
+            if all().all(is_permitted) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// The position of the candidate whose result can take the place of those of all others,
+/// which have its parameters (JLS 25 §15.12.2.5).
+fn preferred_candidate(
+    classes: &ClassTable<'_>,
+    candidates: &[MethodCandidate<'_>],
+) -> Result<Option<usize>, LibraryError> {
+    let mut results = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        let result = match candidate {
+            MethodCandidate::Declared { header, .. } => Some(header.return_type),
+            MethodCandidate::Library { method, .. } => result_type(classes, method)?,
+            MethodCandidate::Inherited(_) => None,
+        };
+        let Some(result) = result.filter(|_| !candidate.is_static()) else {
+            return Ok(None);
+        };
+        results.push(result);
+    }
+    'candidates: for (position, &result) in results.iter().enumerate() {
+        for &other in &results {
+            let is_substitutable = result == other
+                || other.is_reference() && is_reference_subtype(classes, result, other)?;
+            if !is_substitutable {
+                continue 'candidates;
+            }
+        }
+        return Ok(Some(position));
+    }
+    Ok(None)
 }
 
 /// An instance method of `java.lang.Object`.

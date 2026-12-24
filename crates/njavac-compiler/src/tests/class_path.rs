@@ -59,6 +59,7 @@ impl Drop for Root {
 fn jdk() -> Library {
     let mut classes = standard_classes();
     classes.push(ClassSpec::new(PUBLIC, "request/Other"));
+    classes.push(ClassSpec::new(PUBLIC, "java/lang/Object").method(PRIVATE, "wait0", "(J)V"));
     for name in ["logging/internal/Other", "logging/internal/Other$In"] {
         classes.push(ClassSpec::new(PUBLIC, name).inner(
             PUBLIC | STATIC,
@@ -460,10 +461,16 @@ fn a_method_that_is_not_inherited_does_not_implement_one_of_an_interface() {
         abstract_class("q/B").extends("p/A").implements(&["p/I"]),
         abstract_class("p/C").extends("q/B"),
     ]);
-    // Only the interface gives `p.C` the method with the exact parameter.
+    // Only the interface gives `p.C` the method with the exact parameter, but the JVM
+    // finds that of `p.A`.
     let source = "package p; class X { void f(C c) { c.m(\"\"); } }";
-    let expected = [format!("virtual p/C.m:{text}")];
-    assert_eq!(references(&root.library(&["d"]), source), expected);
+    let error =
+        crate::test_library::source_error(compile(&root.library(&["d"]), &[source]).unwrap_err());
+    assert_eq!(error.code, UnsupportedSemantic);
+    assert_eq!(
+        error.message,
+        "a call of method `m` of an interface beside one of a superclass that is not inherited or accessible is unsupported"
+    );
 }
 
 #[test]

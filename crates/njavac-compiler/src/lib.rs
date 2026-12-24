@@ -182,6 +182,7 @@ mod tests {
     mod class_path;
     mod classes;
     mod inheritance;
+    mod interfaces;
     mod library_reader;
     mod library_rules;
     mod lines;
@@ -732,6 +733,7 @@ mod tests {
         access_flags: u16,
         this_class: String,
         super_class: String,
+        interfaces: Vec<String>,
         fields: Vec<DecodedField>,
         methods: Vec<DecodedMethod>,
         source_file: Option<String>,
@@ -756,8 +758,10 @@ mod tests {
         let access_flags = c.u16();
         let this_class = pool.class_name(c.u16()).to_string();
         let super_class = pool.class_name(c.u16()).to_string();
-        let interfaces_count = usize::from(c.u16());
-        let _ = c.take(interfaces_count * 2);
+        let interfaces_count = c.u16();
+        let interfaces = (0..interfaces_count)
+            .map(|_| pool.class_name(c.u16()).to_string())
+            .collect();
 
         let fields_count = usize::from(c.u16());
         let mut fields = Vec::with_capacity(fields_count);
@@ -872,6 +876,7 @@ mod tests {
             access_flags,
             this_class,
             super_class,
+            interfaces,
             fields,
             methods,
             source_file,

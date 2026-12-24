@@ -239,7 +239,8 @@ impl Parser {
         }
     }
 
-    // class -> { `public` | `abstract` | `final` } `class` Name [ `extends` name ] `{` member* `}`
+    // class -> { `public` | `abstract` | `final` } `class` Name
+    //          [ `extends` name ] [ `implements` name { `,` name } ] `{` member* `}`
     fn class(&mut self) -> CompileResult<Class> {
         let start = self.span();
         let (mut is_public, mut is_final, mut is_abstract) = (false, false, false);
@@ -281,11 +282,14 @@ impl Parser {
         } else {
             None
         };
+        let mut interfaces = Vec::new();
         if self.is_at_word("implements") {
-            return Err(Diagnostic::unsupported_syntax(
-                self.span(),
-                "implements clause is unsupported",
-            ));
+            self.bump();
+            interfaces.push(self.type_name()?);
+            while matches!(self.peek(), TokenKind::Comma) {
+                self.bump();
+                interfaces.push(self.type_name()?);
+            }
         }
         self.expect(&TokenKind::LBrace)?;
 
@@ -306,6 +310,7 @@ impl Parser {
             name,
             name_span,
             superclass,
+            interfaces,
             line,
             members,
         })

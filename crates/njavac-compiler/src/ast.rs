@@ -1,7 +1,7 @@
 //! Abstract syntax tree for the supported Java subset.
 //!
-//! The subset is top-level classes with an optional superclass, holding constructors,
-//! methods, fields, and initializer blocks in textual declaration order. Bodies hold blocks, empty
+//! The subset is top-level classes with an optional superclass and superinterfaces, holding
+//! constructors, methods, fields, and initializer blocks in textual declaration order. Bodies hold blocks, empty
 //! statements, multi-declarator local declarations (optionally `final`),
 //! `if`/`else`, `while`, `do-while`, basic `for`, labeled statements,
 //! `break`/`continue`, `return`, classic `switch`, constructor calls, and statement
@@ -28,7 +28,7 @@ use crate::java_string::JavaString;
 use crate::library::{
     ACC_ABSTRACT, ACC_FINAL, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ClassFileRecord, FieldRecord,
     JAVA_LANG_OBJECT, JAVA_LANG_STRING, Library, LibraryClassId, LibraryError, MethodRecord,
-    Supertype, UsedClasses,
+    SourceClasses, Supertype, UsedClasses,
 };
 use crate::span::Span;
 
@@ -508,7 +508,7 @@ pub enum Extensibility {
     Final,
 }
 
-/// `[public] [abstract | final] class Name [extends Superclass] { ... }`.
+/// `[public] [abstract | final] class Name [extends Superclass] [implements Interfaces] { ... }`.
 #[derive(Debug)]
 pub struct Class {
     /// The position of its source unit, which its spans and lines refer to.
@@ -519,6 +519,8 @@ pub struct Class {
     pub name: String,
     pub name_span: Span,
     pub superclass: Option<QualifiedName>,
+    /// The types that `implements` names.
+    pub interfaces: Vec<QualifiedName>,
     /// Source line of the `class` keyword, used by the implicit constructor.
     pub line: u32,
     /// Declared fields, constructors, methods, and initializer blocks in exact
@@ -727,11 +729,27 @@ struct ClassEntry {
     /// The binary name with slashes.
     name: String,
     flags: u16,
-    /// Nothing as long as it is not resolved, and for `Object`.
-    superclass: OnceCell<ClassType>,
+    /// Nothing as long as the class is not resolved, and for one without clauses.
+    parents: OnceCell<Parents>,
     /// The declarations, made when they are first needed.
     record: OnceCell<Arc<ClassFileRecord>>,
     supertypes: OnceCell<Vec<Supertype>>,
+}
+
+/// The direct supertypes of a source class.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Parents {
+    pub(crate) superclass: ClassType,
+    /// The direct superinterfaces in textual order.
+    pub(crate) interfaces: Vec<ClassType>,
+}
+
+impl Parents {
+    /// Those of a class without clauses.
+    pub(crate) const NONE: Self = Self {
+        superclass: ClassType::Object,
+        interfaces: Vec::new(),
+    };
 }
 
 /// The fields and the methods without the constructors that a source class declares, in
@@ -795,15 +813,18 @@ impl<'l> ClassTable<'l> {
     /// The class itself and then each of its supertypes once, without `Object`. The type
     /// of a conditional expression that is no class has none.
     pub(crate) fn supertypes(&self, class: ClassType) -> Result<&[Supertype], LibraryError> {
-        let find_source = |name: &str| {
-            let class = self.find(name)?;
-            Some(Arc::clone(self.source_record(class)))
+        let source = SourceClasses {
+            has: &|name| self.find(name).is_some(),
+            record_of: &|name| {
+                let class = self.find(name)?;
+                Some(Arc::clone(self.source_record(class)))
+            },
         };
         match class {
-            ClassType::Library(class) => self.library.supertypes(class, &find_source),
+            ClassType::Library(class) => self.library.supertypes(class, source),
             ClassType::String => {
                 let class = self.library.require(JAVA_LANG_STRING)?;
-                self.library.supertypes(class, &find_source)
+                self.library.supertypes(class, source)
             }
             ClassType::Source(class) => {
                 let entry = &self.entries[class.index()];
@@ -811,7 +832,7 @@ impl<'l> ClassTable<'l> {
                     return Ok(known);
                 }
                 let library = self.library.library();
-                let found = library.supertypes(self.source_record(class), &find_source)?;
+                let found = library.supertypes(self.source_record(class), source)?;
                 Ok(entry.supertypes.get_or_init(|| found))
             }
             ClassType::Object | ClassType::Serializable | ClassType::CloneableSerializable => {
@@ -847,34 +868,45 @@ impl<'l> ClassTable<'l> {
         })
     }
 
-    /// The superclass, which is `Object` until it is set.
-    pub(crate) fn superclass(&self, class: ClassId) -> ClassType {
-        let superclass = self.entries[class.index()].superclass.get();
-        superclass.copied().unwrap_or(ClassType::Object)
+    /// The direct supertypes, which are those of a class without clauses until they are set.
+    pub(crate) fn parents(&self, class: ClassId) -> &Parents {
+        static NONE: Parents = Parents::NONE;
+        let parents = self.entries[class.index()].parents.get();
+        parents.unwrap_or(&NONE)
     }
 
-    /// Set the superclass of a class whose supertypes nobody has asked for.
-    pub(crate) fn set_superclass(&self, class: ClassId, superclass: ClassType) {
+    pub(crate) fn superclass(&self, class: ClassId) -> ClassType {
+        self.parents(class).superclass
+    }
+
+    /// Set the direct supertypes of a class whose supertypes nobody has asked for.
+    pub(crate) fn set_parents(&self, class: ClassId, parents: Parents) {
         let entry = &self.entries[class.index()];
         assert!(
             entry.record.get().is_none(),
-            "the superclass is used already"
+            "the supertypes are used already"
         );
-        let superclass = entry.superclass.set(superclass);
-        superclass.expect("a class has one superclass");
+        let parents = entry.parents.set(parents);
+        parents.expect("the supertypes are set once");
     }
 
     pub(crate) fn source_record(&self, class: ClassId) -> &Arc<ClassFileRecord> {
         let entry = &self.entries[class.index()];
         entry.record.get_or_init(|| {
-            let superclass = self.superclass(class).internal_name(self).to_owned();
-            let record = ClassFileRecord::declared(entry.name.clone(), entry.flags, superclass);
-            Arc::new(record)
+            let name_of = |class: &ClassType| class.internal_name(self).to_owned();
+            let parents = self.parents(class);
+            Arc::new(ClassFileRecord::declared(
+                entry.name.clone(),
+                entry.flags,
+                name_of(&parents.superclass),
+                parents.interfaces.iter().map(name_of).collect(),
+            ))
         })
     }
 
-    pub(crate) fn has_superclass(&self, class: ClassId) -> bool {
-        self.superclass(class) != ClassType::Object
+    /// Whether the class has a supertype other than `Object`.
+    pub(crate) fn has_supertypes(&self, class: ClassId) -> bool {
+        *self.parents(class) != Parents::NONE
     }
 
     /// Whether class files can have source classes as supertypes.
@@ -953,7 +985,7 @@ impl<'l> ClassTable<'l> {
         self.entries.push(ClassEntry {
             name,
             flags,
-            superclass: OnceCell::new(),
+            parents: OnceCell::new(),
             record: OnceCell::new(),
             supertypes: OnceCell::new(),
         });

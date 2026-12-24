@@ -1,6 +1,6 @@
 use std::sync::Barrier;
 
-use super::{Recorder, compile, source_error};
+use super::{Recorder, compile};
 use crate::diagnostic::{CompileError, DiagnosticCode};
 use crate::library::{Access, ConstantRecord, Library, LibraryError};
 use crate::test_library::{
@@ -64,9 +64,14 @@ fn a_class_file_keeps_its_declarations() {
     let signature = class.signature.as_ref().unwrap();
     assert_eq!(signature.parameters, ["T", "U"]);
     let arguments: Vec<_> = signature
-        .supertype_arguments
+        .supertypes
         .iter()
-        .map(|it| it.iter().map(|it| it.variable.clone()).collect::<Vec<_>>())
+        .map(|it| {
+            it.arguments
+                .iter()
+                .map(|it| it.variable.clone())
+                .collect::<Vec<_>>()
+        })
         .collect();
     assert_eq!(arguments, [vec![], vec![], vec![Some(("T".to_owned(), 0))]]);
 
@@ -724,9 +729,7 @@ fn interfaces_with_many_paths_between_them_are_searched_once() {
     }
     classes.extend(["A", "B"].map(|side| interface(format!("java/lang/{side}64"), &[])));
     let library = library_of(&classes);
-    let error = compile_with("class C { int f(Both b) { return b.greet(); } }", &library);
-    let error = source_error(error.unwrap_err());
-    assert_eq!(error.code, DiagnosticCode::UnsupportedSemantic);
+    compile_with("class C { int f(Both b) { return b.greet(); } }", &library).unwrap();
 }
 
 #[test]

@@ -4,7 +4,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use super::{ClassFileRecord, FindSource, InnerClassRecord, Library, LibraryError, Supertype};
+use super::{ClassFileRecord, InnerClassRecord, Library, LibraryError, SourceClasses, Supertype};
 use crate::fxhash::FxHashMap;
 
 /// A class of the library, valid in the [`UsedClasses`] that issued it. Stored as
@@ -116,13 +116,13 @@ impl<'l> UsedClasses<'l> {
     pub(crate) fn supertypes(
         &self,
         id: LibraryClassId,
-        find_source: FindSource<'_>,
+        source: SourceClasses<'_>,
     ) -> Result<&[Supertype], LibraryError> {
         let class = self.get(id);
         if let Some(known) = class.supertypes.get() {
             return Ok(known);
         }
-        let found = self.library.supertypes(&class.record, find_source)?;
+        let found = self.library.supertypes(&class.record, source)?;
         Ok(class.supertypes.get_or_init(|| found))
     }
 

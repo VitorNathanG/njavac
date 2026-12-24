@@ -12,7 +12,7 @@ use crate::test_library::{
 };
 
 /// Add the entry for the class `name` that `outer` declares.
-fn nest_in(outer: &str, class: ClassSpec, flags: u16, name: &str) -> ClassSpec {
+pub(super) fn nest_in(outer: &str, class: ClassSpec, flags: u16, name: &str) -> ClassSpec {
     class.inner(flags, &format!("{outer}${name}"), Some(outer), Some(name))
 }
 
@@ -108,7 +108,7 @@ fn sources(program: &str) -> Vec<&str> {
 }
 
 /// The classes of a program, whose files are separated by `|`.
-fn accept(library: &Library, program: &str) -> Vec<DecodedFullClass> {
+pub(super) fn accept(library: &Library, program: &str) -> Vec<DecodedFullClass> {
     let units =
         compile(library, &sources(program)).unwrap_or_else(|error| panic!("{program}: {error:?}"));
     let classes = units.iter().flat_map(|unit| &unit.classes);
@@ -116,7 +116,7 @@ fn accept(library: &Library, program: &str) -> Vec<DecodedFullClass> {
 }
 
 /// Check that each program is refused at its `¦`.
-fn refuse(library: &Library, rows: &[(DiagnosticCode, &str, &[&str])]) {
+pub(super) fn refuse(library: &Library, rows: &[(DiagnosticCode, &str, &[&str])]) {
     let mut wrong = Vec::new();
     for (code, message, programs) in rows {
         for marked in *programs {
@@ -140,7 +140,11 @@ fn refuse(library: &Library, rows: &[(DiagnosticCode, &str, &[&str])]) {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-fn method<'c>(class: &'c DecodedFullClass, name: &str, descriptor: &str) -> &'c DecodedMethod {
+pub(super) fn method<'c>(
+    class: &'c DecodedFullClass,
+    name: &str,
+    descriptor: &str,
+) -> &'c DecodedMethod {
     let mut methods = class.methods.iter();
     methods
         .find(|it| it.name == name && it.descriptor == descriptor)
@@ -217,7 +221,7 @@ fn a_class_header_is_checked() {
             ),
             (
                 SemanticError,
-                "class `X` depends on itself through its superclass",
+                "class `X` depends on itself through its supertypes",
                 &[
                     "class X extends ¦X {}",
                     "class X extends ¦Y {} class Y extends Z {} class Z extends X {}",
@@ -227,7 +231,7 @@ fn a_class_header_is_checked() {
             ),
             (
                 SemanticError,
-                "class `p.Low` depends on itself through its superclass",
+                "class `p.Low` depends on itself through its supertypes",
                 &[
                     "package p; public class Low extends ¦p.Mid {}",
                     "package p; import p.Mid.In; public class Low extends ¦In {}",
@@ -261,11 +265,6 @@ fn a_class_header_is_checked() {
                 UnsupportedSemantic,
                 "extending the generic class `Box` is unsupported",
                 &["class X extends ¦g.Box {}"],
-            ),
-            (
-                UnsupportedSyntax,
-                "implements clause is unsupported",
-                &["class X ¦implements Runnable {}"],
             ),
             (
                 UnsupportedSyntax,
@@ -787,40 +786,36 @@ fn inherited_constants_are_constants_by_their_simple_and_class_names() {
     );
 }
 
+/// The flags of each bridge of the class, its name, and the method that it calls.
+pub(super) fn bridges(class: &DecodedFullClass) -> Vec<String> {
+    const BRIDGE: u16 = 0x1040;
+    let mut found = Vec::new();
+    for method in &class.methods {
+        if method.access_flags & BRIDGE != BRIDGE {
+            continue;
+        }
+        let mut code = method.code.iter();
+        let at = code.rposition(|it| matches!(it, 0xb6 | 0xb7)).unwrap();
+        let index = u16::from_be_bytes([method.code[at + 1], method.code[at + 2]]);
+        let kind = if method.code[at] == 0xb6 {
+            "virtual"
+        } else {
+            "special"
+        };
+        let (owner, name, descriptor) = class.pool.methodref(index);
+        let flags = method.access_flags & !BRIDGE;
+        found.push(format!(
+            "{flags} {}{} -> {kind} {owner}.{name}{descriptor}",
+            method.name, method.descriptor
+        ));
+    }
+    found
+}
+
 #[test]
 fn bridges_call_the_method_with_the_other_descriptor() {
     let (_root, library) = class_files();
-    const BRIDGE: u16 = 0x1040;
-    let (synthetic, y) = (
-        |program: &str| {
-            let class = &accept(&library, program)[0];
-            let methods = class
-                .methods
-                .iter()
-                .filter(|it| it.access_flags & BRIDGE == BRIDGE);
-            let found = methods.map(|it| {
-                let at = it
-                    .code
-                    .iter()
-                    .rposition(|it| matches!(it, 0xb6 | 0xb7))
-                    .unwrap();
-                let index = u16::from_be_bytes([it.code[at + 1], it.code[at + 2]]);
-                let kind = if it.code[at] == 0xb6 {
-                    "virtual"
-                } else {
-                    "special"
-                };
-                let (owner, name, descriptor) = class.pool.methodref(index);
-                let flags = it.access_flags & !BRIDGE;
-                format!(
-                    "{flags} {}{} -> {kind} {owner}.{name}{descriptor}",
-                    it.name, it.descriptor
-                )
-            });
-            found.collect::<Vec<_>>()
-        },
-        "class Y { Object m(int a, long b) { return null; } }",
-    );
+    let y = "class Y { Object m(int a, long b) { return null; } }";
     for (program, expected) in [
         (
             format!("class X extends Y {{ protected String m(int a, long b) {{ return null; }} }} {y}"),
@@ -861,7 +856,7 @@ fn bridges_call_the_method_with_the_other_descriptor() {
             &["1 m()Ljava/lang/Object; -> virtual p/X.m()Ljava/lang/String;"],
         ),
     ] {
-        assert_eq!(synthetic(&program), expected, "{program}");
+        assert_eq!(bridges(&accept(&library, &program)[0]), expected, "{program}");
     }
     let program = "class Y { Object m(String a) { return null; } }\nclass X\n    extends Y {\n  String m(String a) { return a; }\n  static int s = 1;\n}";
     let class = &accept(&library, program)[1];
@@ -1073,7 +1068,7 @@ fn an_import_through_a_subclass_gives_the_class_to_extend() {
         }
     }
     // Each of the two classes would have to extend the class that the other one inherits.
-    let message = "the superclass of `b.B` depends on imports between classes whose superclasses need each other, which is unsupported";
+    let message = "the supertypes of `b.B` depend on imports between classes whose supertypes need each other, which is unsupported";
     let row = "package b; import static b.A.In; public class B extends ¦In { static int In; } | package b; import static b.B.In; public class A extends In { static int In; } | package b; public class In extends q.Apart {}";
     refuse(&library, &[(UnsupportedSemantic, message, &[row])]);
     refuse(
@@ -1081,14 +1076,14 @@ fn an_import_through_a_subclass_gives_the_class_to_extend() {
         &[
             (
                 SemanticError,
-                "class `b.B` depends on itself through its superclass",
+                "class `b.B` depends on itself through its supertypes",
                 &[
-                    "package b; import static q.Own.In; public class B extends ¦In {} | package b; public class In {}",
+                    "package b; import static q.Own.In; public class B extends ¦In implements Runnable {} | package b; public class In {}",
                 ],
             ),
             (
                 SemanticError,
-                "class `b.Util` depends on itself through its superclass",
+                "class `b.Util` depends on itself through its supertypes",
                 &[
                     "package b; import static b.Util.*; public class B extends Thread {} | package b; public class Util extends ¦V {} | package b; public class V extends Util {}",
                 ],
@@ -1132,7 +1127,7 @@ fn superclasses_do_not_depend_on_the_order_of_the_files() {
     let [a, b] = [source("A", "B", "p.K"), source("B", "A", "r.K")];
     for (class, first, second) in [("A", &a, &b), ("B", &b, &a)] {
         let message = format!(
-            "the superclass of `b.{class}` depends on imports between classes whose superclasses need each other, which is unsupported"
+            "the supertypes of `b.{class}` depend on imports between classes whose supertypes need each other, which is unsupported"
         );
         let program = format!("{} | {second}", first.replace("extends ", "extends ¦"));
         refuse(&library, &[(UnsupportedSemantic, &message, &[&program])]);

@@ -41,7 +41,7 @@ class Helper {
 }
 ```
 
-- Each class becomes one class file. A class can be `public` and `abstract` or `final`, and can extend another one as described in [Superclasses](#superclasses). Classes have no `implements`, type parameters, annotations, nested types, or other modifiers.
+- Each class becomes one class file. A class can be `public` and `abstract` or `final`, and can extend another one as described in [Superclasses](#superclasses). It can implement library interfaces as described in [Interfaces of Classes](#interfaces-of-classes). Classes have no type parameters, annotations, nested types, or other modifiers.
 - After stripping any leading `/` or `\` path prefix from `source_file`, the basename must end in `.java`, and a `public` class must have that name without the suffix (JLS 25 §7.6; `NJS0001` on mismatch), so a file has at most one. The basename is emitted in `SourceFile`.
 - Files are compiled together as one program. The scope of a class is every file of its package (JLS 25 §6.3): classes use each other whatever the order of the files and of the text, as described in [Several Classes](#several-classes). Two classes with the same name in one package return `NJS0001` (JLS 25 §7.6), and more than 65,536 classes return `NJS1001`.
 - `main` is optional (empty classes and utility classes compile cleanly) and may be overloaded with other supported signatures (`static int main(int x)`, `static void main(Object o)`, or `static void main(int[] a)` alongside `public static void main(String[] args)`).
@@ -103,7 +103,7 @@ final class Savings extends Account {
 ```
 
 - A class can extend a source class or a library class. A missing, inaccessible, or `final` class, an interface, an inner class, `Enum`, `Record`, a sealed class that does not permit the class, and a class that depends on itself return `NJS0001` (JLS 25 §8.1.4). A class of the class path can have a superclass in the source files.
-- Fields, methods, and member classes are inherited as described in JLS 25 §8.2: never `private` ones, and those with package access only if every class between the two is in the package. An own field hides inherited ones with its name. Inherited member classes are in scope in the class body, but not in the `extends` clause.
+- Fields, methods, and member classes are inherited as described in JLS 25 §8.2: never `private` ones, and those with package access only if every class between the two is in the package. An own field hides inherited ones with its name. Inherited member classes are in scope in the class body, but not in the `extends` and `implements` clauses.
 - A method that overrides or hides another one is checked for `static`, `final`, access, and result type (`NJS0001`, §8.4.8). A method with package access is overridden from its package, also if a class of another package is between the two classes; see [Known `javac` Bugs](JAVAC-BUGS.md). A class that is not `abstract` and has an abstract method without an implementation returns `NJS0001`.
 - A `protected` member of a class in another package is accessible in its subclasses: a static one always, and an instance member by its simple name, through `super`, or through an expression of the class that contains the code or of a subclass of it. A `protected` constructor can be called there only by `super(...)` (§6.6.2).
 - An `abstract` class can have `abstract` methods, and need not implement the inherited ones. `new` with such a class returns `NJS0001` (§15.9.1). An `abstract` method can override one with a body, which a subclass then has to implement again.
@@ -112,6 +112,24 @@ final class Savings extends Account {
 - An inherited constant field is a constant expression as `K` or `C.K`. `super.K` is none, but its value replaces the field (§13.1, §15.29).
 - An inherited member is named in the class file with the class that the source uses to select it (§13.1), except for the methods that `Object` declares.
 - A method that overrides one with another erased parameter or result type gets a bridge method. A `public` class also gets one for each `public` instance method that it inherits from a superclass that is not `public`, unless the method is `final` or `abstract`, so that reflection can call it. A superclass from a class file that lacks such a bridge, because it was compiled against another version of its supertypes, returns `NJS1001`.
+
+## Interfaces of Classes
+
+```java
+class Stars implements CharSequence, Runnable {
+    public int length() { return 3; }
+    public char charAt(int index) { return '*'; }
+    public CharSequence subSequence(int start, int end) { return "***".subSequence(start, end); }
+    public void run() { System.out.println(length()); }
+}
+```
+
+- `implements` names library interfaces. A class, an inaccessible interface, one that is named twice, a sealed one that does not permit the class, and one through which the class depends on itself return `NJS0001` (JLS 25 §8.1.5), and so do supertypes that contain one interface with different type arguments. Interfaces cannot be declared yet.
+- A class inherits the constants, `abstract` and `default` methods, and member classes of its interfaces, but no static methods (§8.2). A field name that stands for two inherited fields returns `NJS0001` where it is used.
+- If an interface has a method with the signature of one that the class declares or inherits with a body from its superclass, the latter must be `public`, not static, have a suitable result type, and declare no additional checked exceptions (`NJS0001`, §8.4.8.3). `clone()` and `finalize()` of `Object` are not `public` and implement nothing.
+- Two inherited methods with one signature need results of which one can replace the other. If one of them is a `default` method, the class or its superclass must have a method for both (`NJS0001`, §8.4.8.4). Results that differ only in type arguments return `NJS1001`. A call selects the method with the most specific result (§15.12.2.5).
+- A class gets a bridge method for each interface method that its own or inherited method implements with another erased parameter or result type. An interface of the class path with a `default` method that lacks such a bridge returns `NJS1001`.
+- The JVM also finds superclass methods that the class does not inherit, and would run the wrong method or fail. A call, an inherited `default` method, or a bridge for which that is the case returns `NJS1001`; see [Known `javac` Bugs](JAVAC-BUGS.md).
 
 ## Packages and Imports
 
@@ -180,10 +198,9 @@ These valid programs return `NJS1001`:
 
 - boxing and unboxing in any place, such as `Object o = 1;`, `int x = Integer.valueOf(1);`, or `System.out.printf("%d", 5)`, and calls that pass separate arguments for a parameter of variable arity;
 - a call for which an accessible candidate has type parameters, or a parameter type with a type variable or a type argument other than `?`; a member whose result or field type mentions a type variable;
-- a call of a method that a class or interface inherits from two supertypes of which none overrides the other, unless a superclass implements it;
 - a call for which a class file has a method with type parameters or type variables of which it is not certain that another one overrides it, also through a raw supertype;
 - preview classes and members, and a member class whose binary name a source class has, such as `A$S`;
-- `extends` with a class that has type parameters or with a sealed class that permits the subclass, and a method that may override or implement one with type parameters or type variables, or whose result type is a subclass of a parameterized one;
+- `extends` and `implements` with a type that has type parameters or with a sealed one that permits the class, and a method that may override or implement one with type parameters or with type variables whose arguments are not known, or whose result type is a subclass of a parameterized one;
 - `?:` over two types of which neither converts to the other and that share an interface that their common superclass does not implement, `==` and `!=` if one type converts to the other and the wider one has type parameters, as with two values of `Class`, and `switch` over a library type.
 
 ## Arrays
@@ -272,8 +289,8 @@ Space, tab, form feed (`0x0C`), `LF`, `CR`, `CRLF`, optional trailing `SUB` (`0x
 
 ## Deliberate Refusals and Excluded Areas
 
-Deliberate subset refusals use `NJP1001` (unimplemented statement keywords `throw`, `try`, `synchronized`, `assert`; `implements`, `ClassName.super`, `ClassName.this`, `x.new T()`, anonymous class bodies, nested `class`/`interface`/`enum`/`record`, generic member declarations, parameterized member types, `throws` clauses, varargs `...`, `new`, casts, and `instanceof` with a parameterized type; patterns after `instanceof`; `import module`; unnamed local variable declarations `int _ = ...;`; enhanced `for`; `switch` arrow rules `->`, comma-separated `case` constants, `case null` / `case null, default`, and Java 25 `switch` type/record/guarded pattern labels; expression-position `switch (...)`; and `@`; standalone `?`, `:`, `->`, `::`, and `...` return `NJP0001`) and `NJS1001` (`super(...)` or `this(...)` after another statement, an assignment to a `final` field in their arguments, a `clone()` override that returns another reference type than `Object`, `transient`/`volatile`/`synchronized`/`strictfp`/`native` members, `getClass()`, `notify()`, and `notifyAll()`, `default`-only `switch` over a reference other than `String`, mixed primitive/reference or boolean/numeric `?:` arms, and the uses of library classes listed in [Library Classes](#library-classes)). A member access or call on `null` (such as `null.toString()`), the `clone()` and `finalize()` of `Object` on a value of a class that does not extend the current one (protected access), and calls to `wait` and to the inherited `clone()` and `finalize()`, whose checked exceptions cannot be handled yet, return `NJS0001`; `NJC1001` is currently unused (reserved for unsupported backend shapes). Permanent JVMS hard limits return `NJC0001`, and other out-of-subset inputs fail closed with a deterministic `NJL0001`, `NJP0001`, or `NJS0001`.
+Deliberate subset refusals use `NJP1001` (unimplemented statement keywords `throw`, `try`, `synchronized`, `assert`; `implements` with type arguments, `ClassName.super`, `ClassName.this`, `x.new T()`, anonymous class bodies, nested `class`/`interface`/`enum`/`record`, generic member declarations, parameterized member types, `throws` clauses, varargs `...`, `new`, casts, and `instanceof` with a parameterized type; patterns after `instanceof`; `import module`; unnamed local variable declarations `int _ = ...;`; enhanced `for`; `switch` arrow rules `->`, comma-separated `case` constants, `case null` / `case null, default`, and Java 25 `switch` type/record/guarded pattern labels; expression-position `switch (...)`; and `@`; standalone `?`, `:`, `->`, `::`, and `...` return `NJP0001`) and `NJS1001` (`super(...)` or `this(...)` after another statement, an assignment to a `final` field in their arguments, a `clone()` override that returns another reference type than `Object`, `transient`/`volatile`/`synchronized`/`strictfp`/`native` members, `getClass()`, `notify()`, and `notifyAll()`, `default`-only `switch` over a reference other than `String`, mixed primitive/reference or boolean/numeric `?:` arms, and the uses of library classes listed in [Library Classes](#library-classes)). A member access or call on `null` (such as `null.toString()`), the `clone()` and `finalize()` of `Object` on a value of a class that does not extend the current one (protected access), and calls to `wait` and to the inherited `clone()` and `finalize()`, whose checked exceptions cannot be handled yet, return `NJS0001`; `NJC1001` is currently unused (reserved for unsupported backend shapes). Permanent JVMS hard limits return `NJC0001`, and other out-of-subset inputs fail closed with a deterministic `NJL0001`, `NJP0001`, or `NJS0001`.
 
-Java 25 language features beyond the surface above are not yet implemented and are planned in [Roadmap](ROADMAP.md): enhanced `for`, `switch` expressions, exceptions, synchronization, assertions, generics, annotation syntax and bytecode metadata, lambdas, records, enums, interfaces, sealed hierarchies, pattern matching, unnamed `_`, modules, and finalized Java 25 JEPs.
+Java 25 language features beyond the surface above are not yet implemented and are planned in [Roadmap](ROADMAP.md): enhanced `for`, `switch` expressions, exceptions, synchronization, assertions, generics, annotation syntax and bytecode metadata, lambdas, records, enums, interface declarations, sealed hierarchies, pattern matching, unnamed `_`, modules, and finalized Java 25 JEPs.
 
 Permanently excluded from scope: JSR 269 annotation processing (`javax.annotation.processing`, `-processor`) and `--enable-preview` preview features.

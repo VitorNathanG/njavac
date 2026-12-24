@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use super::class_file::MAX_NESTING;
+use super::signature::TypeParameter;
 use super::{
     ACC_ABSTRACT, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, ClassFileRecord, ErasedType,
     JAVA_LANG_OBJECT, Kind, Library, LibraryError, MethodRecord, Origin, TypeUse,
@@ -14,6 +16,8 @@ pub(crate) struct Supertype {
     /// The positions of the superclass and superinterfaces in the list. They are
     /// greater than that of this type.
     parents: Vec<usize>,
+    /// Whether it is a raw type (JLS 25 §4.8).
+    is_raw: bool,
     /// The type argument for each type parameter, or `None` if it is not known. A raw
     /// type has none.
     arguments: Vec<(String, Option<KnownType>)>,
@@ -22,15 +26,20 @@ pub(crate) struct Supertype {
 /// The erasure of a type, and its spelling if it is parameterized.
 pub(crate) type KnownType = (ErasedType, Option<String>);
 
-/// The source class with a binary name. It takes the place of one of the library.
-pub(crate) type FindSource<'f> = &'f dyn Fn(&str) -> Option<Arc<ClassFileRecord>>;
+/// The source classes by their binary names. They take the place of those of the library.
+#[derive(Clone, Copy)]
+pub(crate) struct SourceClasses<'f> {
+    pub(crate) has: &'f dyn Fn(&str) -> bool,
+    /// The declarations of a class, whose supertypes cannot change after this.
+    pub(crate) record_of: &'f dyn Fn(&str) -> Option<Arc<ClassFileRecord>>,
+}
 
 /// The class and its supertypes, each once and before its own supertypes, without
 /// `Object`.
 pub(super) fn supertypes(
     library: &Library,
     class: &Arc<ClassFileRecord>,
-    find_source: FindSource<'_>,
+    source: SourceClasses<'_>,
 ) -> Result<Vec<Supertype>, LibraryError> {
     struct Visit {
         record: Arc<ClassFileRecord>,
@@ -60,8 +69,12 @@ pub(super) fn supertypes(
             continue;
         }
         // The JDK extends no class of a program, also if one has the same name.
-        let source = if is_jdk { None } else { find_source(&name) };
-        let record = match source {
+        let own = if is_jdk {
+            None
+        } else {
+            (source.record_of)(&name)
+        };
+        let record = match own {
             Some(record) => record,
             None => library.require(&name)?,
         };
@@ -81,24 +94,32 @@ pub(super) fn supertypes(
         .map(|record| Supertype {
             record,
             parents: Vec::new(),
+            is_raw: false,
             arguments: Vec::new(),
         })
         .collect();
     let mut substituted = vec![false; types.len()];
+    // The source cannot name type arguments, so the first type is raw if it or a class that
+    // encloses it has type parameters.
+    types[0].is_raw = is_in_generic_class(library, class, source)?;
     for position in 0..types.len() {
         let record = Arc::clone(&types[position].record);
         let declared = record.signature.as_ref();
-        // The supertypes of a raw type are raw too (JLS 25 §4.8). The source cannot name
-        // type arguments, so the first type is raw if it has parameters.
-        let is_raw = !substituted[position] && declared.is_some_and(|it| !it.parameters.is_empty());
+        // The supertypes of a raw type are raw too (JLS 25 §4.8).
+        let is_raw = types[position].is_raw || !substituted[position] && record.is_generic();
+        types[position].is_raw = is_raw;
         for (nth, name) in direct_supertypes(&record).enumerate() {
             let Some(parent) = types.iter().position(|it| it.record.name == name) else {
                 continue;
             };
             types[position].parents.push(parent);
-            let arguments = declared
-                .and_then(|it| it.supertype_arguments.get(nth))
-                .map_or(&[][..], Vec::as_slice);
+            let named = declared.and_then(|it| it.supertypes.get(nth));
+            let arguments = named.map_or(&[][..], |it| it.arguments.as_slice());
+            // So is an inner class of a raw type.
+            let has_outer_arguments = !is_raw && named.is_some_and(|it| it.has_outer_arguments);
+            if !has_outer_arguments && !types[parent].record.is_interface() {
+                types[parent].is_raw = is_in_generic_class(library, &types[parent].record, source)?;
+            }
             let parameters = types[parent].record.signature.as_ref();
             let parameters = parameters.map_or(&[][..], |it| it.parameters.as_slice());
             if !is_raw
@@ -114,6 +135,74 @@ pub(super) fn supertypes(
         }
     }
     Ok(types)
+}
+
+/// Whether an inner class is a member of a class with type parameters, directly or through
+/// other inner classes.
+fn is_in_generic_class(
+    library: &Library,
+    class: &Arc<ClassFileRecord>,
+    source: SourceClasses<'_>,
+) -> Result<bool, LibraryError> {
+    let mut class = Arc::clone(class);
+    // A malformed class file can make a class its own outer class.
+    for _ in 0..MAX_NESTING {
+        let own = class.own_inner_class();
+        let own = own.filter(|it| it.flags & ACC_STATIC == 0);
+        let Some(name) = own.and_then(|it| it.outer.as_deref()) else {
+            return Ok(false);
+        };
+        // A source class has no type parameters and no enclosing class.
+        if class.origin != Origin::Jdk && (source.has)(name) {
+            return Ok(false);
+        }
+        let outer = library.require(name)?;
+        if outer.is_generic() {
+            return Ok(true);
+        }
+        class = outer;
+    }
+    Ok(false)
+}
+
+/// A supertype that others give different type arguments, or of which one names the raw type
+/// (JLS 25 §8.1.5).
+pub(crate) fn conflicting_supertype(types: &[Supertype]) -> Option<&Supertype> {
+    types.iter().find_map(|ty| {
+        let declared = ty.record.signature.as_ref();
+        let mut parents = direct_supertypes(&ty.record).enumerate();
+        parents.find_map(|(nth, name)| {
+            let parent = types.iter().find(|it| it.record.name == name)?;
+            let named = declared.and_then(|it| it.supertypes.get(nth));
+            let named = named.filter(|_| !ty.is_raw);
+            let arguments = named.map_or(&[][..], |it| it.arguments.as_slice());
+            let is_equal = arguments.len() == parent.arguments.len() && {
+                let mut pairs = arguments.iter().zip(&parent.arguments);
+                pairs.all(|(own, (_, known))| {
+                    let own = ty.substitute(own, &[]);
+                    own.is_none() || known.is_none() || own == *known
+                })
+            };
+            (parent.record.is_generic() && !is_equal).then_some(parent)
+        })
+    })
+}
+
+/// For each direct supertype of the class at the start of `types`, without `Object`, whether
+/// it is or has the supertype at each position.
+pub(crate) fn types_above_parents(types: &[Supertype]) -> Vec<Vec<bool>> {
+    let above = |&parent: &usize| {
+        let mut reached = vec![false; types.len()];
+        reached[parent] = true;
+        for position in parent..types.len() {
+            if reached[position] {
+                let parents = &types[position].parents;
+                parents.iter().for_each(|&parent| reached[parent] = true);
+            }
+        }
+        reached
+    };
+    types[0].parents.iter().map(above).collect()
 }
 
 /// The superclass and then the superinterfaces.
@@ -147,24 +236,35 @@ impl Supertype {
     /// The type of a method parameter or type argument in this class, after the type
     /// arguments of the class are put in place of its type parameters. The result is
     /// `None` for a type parameter of an enclosing class. The type parameters `hiding` of
-    /// a method hide those of the class.
-    pub(crate) fn substitute(&self, ty: &TypeUse, hiding: &[String]) -> Option<KnownType> {
-        let declared = || (ty.erased.clone(), ty.parameterized.clone());
-        let Some((variable, dims)) = &ty.variable else {
+    /// a method hide those of the class, and the result for them is the erasure of the
+    /// bound.
+    pub(crate) fn substitute(&self, ty: &TypeUse, hiding: &[TypeParameter]) -> Option<KnownType> {
+        // The members of a raw type have erased types (JLS 25 §4.8).
+        let spelling = || ty.parameterized.clone().filter(|_| !self.is_raw);
+        let declared = || (ty.erased.clone(), spelling());
+        let Some((mut variable, dims)) = ty.variable.as_ref().map(|(name, dims)| (name, dims))
+        else {
             return Some(declared());
         };
-        if hiding.contains(variable) {
-            return Some(declared());
+        let mut bounds = 0;
+        while let Some(parameter) = hiding.iter().find(|it| it.name == *variable) {
+            let Some(bound) = &parameter.bound else {
+                return Some(declared());
+            };
+            // Only a malformed signature has a cycle of bounds.
+            if bounds == hiding.len() {
+                return None;
+            }
+            bounds += 1;
+            variable = bound;
         }
         if let Some((_, argument)) = self.arguments.iter().find(|(name, _)| name == variable) {
             let (erased, spelling) = argument.clone()?;
             let dims = erased.dims.checked_add(*dims)?;
+            let spelling = spelling.filter(|_| bounds == 0);
             return Some((ErasedType { dims, ..erased }, spelling));
         }
-        // Without arguments a type parameter of the class itself is that of a raw type.
-        let signature = self.record.signature.as_ref();
-        let is_own = signature.is_some_and(|it| it.parameters.contains(variable));
-        is_own.then(declared)
+        self.is_raw.then(declared)
     }
 }
 

@@ -258,6 +258,9 @@ pub(super) fn gen_bridge(
             _ => INVOKEVIRTUAL,
         };
         g.emit_method_call(opcode, target)?;
+        if bridge.casts_result {
+            g.emit_check_cast(method.return_type())?;
+        }
         if method.return_type().is_void() {
             g.emit_op(RETURN)
         } else {

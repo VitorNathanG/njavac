@@ -27,7 +27,8 @@ pub(crate) use class_file::{
     Origin,
 };
 pub(crate) use hierarchy::{
-    FindSource, Supertype, direct_supertypes, is_inherited, is_overridable, is_supertype, methods,
+    KnownType, Member, SourceClasses, Supertype, conflicting_supertype, direct_supertypes,
+    is_inherited, is_overridable, is_supertype, methods, types_above_parents,
 };
 #[cfg(test)]
 pub(crate) use inflate::{checksum, inflate};
@@ -44,7 +45,7 @@ pub(crate) const SERIALIZABLE: &str = "java/io/Serializable";
 const BASE_MODULE: &str = "java.base";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     Class,
     Interface,
 }
@@ -295,14 +296,13 @@ impl Library {
         Ok(class.is_some_and(|class| class.is_public_top_level()))
     }
 
-    /// The class and its supertypes, without `Object`. `find_source` gives the classes
-    /// that take the place of those of the library.
+    /// The class and its supertypes, without `Object`.
     pub(crate) fn supertypes(
         &self,
         class: &Arc<ClassFileRecord>,
-        find_source: FindSource<'_>,
+        source: SourceClasses<'_>,
     ) -> Result<Vec<Supertype>, LibraryError> {
-        hierarchy::supertypes(self, class, find_source)
+        hierarchy::supertypes(self, class, source)
     }
 
     /// A class that another class names, so that its absence is a failure.

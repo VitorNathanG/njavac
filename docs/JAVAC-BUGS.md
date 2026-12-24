@@ -1287,6 +1287,154 @@ public class Main {
 - Required `njavac` behavior: reject the call with `NJS0001`.
 - Current `njavac` status: rejects the call as required, verified by compiler tests.
 
+#### Call Selects an Interface Method but Runs an Unrelated Superclass Method (JLS 25 §8.2, §15.12.4)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: `X` does not inherit `A.m`, which has package access in another package (JLS 25 §8.2), so `x.m()` in `A` selects `I.m` (§15.12.2), which `Y.m` implements (§15.12.4.4).
+- Minimal reproducer (`p/A.java`, `q/X.java`, and `q/Y.java`):
+
+```java
+package p;
+public class A {
+    String m() { return "A"; }
+    public static String call(q.X x) { return x.m(); }
+}
+```
+
+```java
+package q;
+interface I { String m(); }
+public abstract class X extends p.A implements I {}
+```
+
+```java
+package q;
+public class Y extends X {
+    public String m() { return "Y"; }
+    public static void main(String[] args) { System.out.println(call(new Y())); }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0` and emits `invokevirtual q/X.m`. The JVM searches the superclasses before the interfaces (JVMS 25 §5.4.3.3) and finds `A.m`, so `java -Xverify:all q.Y` prints `A`. If `A.m` is `private` or not accessible at the call, such a call throws `IllegalAccessError`; the `private` methods of `Object`, such as `wait0(long)`, count too.
+- Required `njavac` behavior: call `Y.m`, so that the program prints `Y`, or refuse the call.
+- Current `njavac` status: returns `NJS1001` for such a call if the interface is a class file, verified by compiler tests.
+
+#### Inherited `default` Method Fails Beside a Package-Access Superclass Method (JLS 25 §8.4.8, §15.12.4.4)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: `X` does not inherit `A.m`, which has package access in another package, but it inherits the `default` method `I.m` (JLS 25 §8.4.8), which `i.m()` runs (§15.12.4.4).
+- Minimal reproducer (`p/A.java` and `q/X.java`):
+
+```java
+package p;
+public class A {
+    void m() {}
+}
+```
+
+```java
+package q;
+interface I { default void m() { System.out.println("I"); } }
+public class X extends p.A implements I {
+    public static void main(String[] args) {
+        I i = new X();
+        i.m();
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and `java -Xverify:all q.X` throws `java.lang.IllegalAccessError`, because the JVM selects `A.m` for the call through the interface (JVMS 25 §5.4.6).
+- Required `njavac` behavior: run `I.m`, or refuse `X`.
+- Current `njavac` status: returns `NJS1001` for `X` if the interface is a class file, verified by compiler tests.
+
+#### Bridge for an Inherited Implementation Replaces a Package-Access Method (JLS 25 §8.4.8.1, §15.12.4.4)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: `B.m` does not override `A.m`, which has package access in another package (JLS 25 §8.4.8.1), and `X` declares no method. So `a.m()` runs `A.m` (§15.12.4.4).
+- Minimal reproducer (`p/A.java`, `q/B.java`, and `p/X.java`):
+
+```java
+package p;
+public class A {
+    Object m() { return "A"; }
+}
+```
+
+```java
+package q;
+public class B extends p.A {
+    public String m() { return "B"; }
+}
+```
+
+```java
+package p;
+interface I { Object m(); }
+public class X extends q.B implements I {
+    public static void main(String[] args) {
+        A a = new X();
+        System.out.println(a.m());
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`. `X` gets a bridge method `Object m()` that calls `B.m`, and the bridge overrides `A.m` in the JVM, so `java -Xverify:all p.X` prints `B`. The same happens to an overload if `X` extends a class of another package that extends `p.Y`: `p.Z` declares `int compareTo(Object)`, its subclass `p.Y` declares `public int compareTo(Delayed)`, and `X` implements `java.util.concurrent.Delayed`. A call of `Z.compareTo` with a `String` then throws `java.lang.ClassCastException`, although JLS 25 §8.4.8.3 forbids `X`.
+- Required `njavac` behavior: print `A`, or refuse `X`; refuse the class with the overload.
+- Current `njavac` status: returns `NJS1001` for `X` if the interface is a class file, verified by compiler tests.
+
+#### Erasure Clash Through a Package-Access Method Accepted in Another Package (JLS 25 §8.4.8.1, §8.4.8.3)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: `C.put` overrides `A.put(T)`, whose erasure is `put(Object)`. `X.put(Object)` has that erasure, but its signature is not a subsignature of that of `C.put`, a member of the superclass that is accessible from `X`. So `X` is an error (JLS 25 §8.4.8.3). The same holds for a method of an interface or its bridge in place of `X.put`.
+- Minimal reproducer (`p/A.java`, `p/C.java`, and `q/X.java`):
+
+```java
+package p;
+public class A<T> {
+    String put(T t) { return "A"; }
+    public static String call(A<CharSequence> a) { return a.put("s"); }
+}
+```
+
+```java
+package p;
+public class C extends A<CharSequence> {
+    public String put(CharSequence s) { return "C"; }
+}
+```
+
+```java
+package q;
+public class X extends p.C {
+    public String put(Object o) { return "X"; }
+    public static void main(String[] args) { System.out.println(p.A.call(new X())); }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`. `X.put(Object)` replaces the bridge method of `C`, so `java -Xverify:all q.X` prints `X`, although `X.put` does not override `A.put`.
+- Required `njavac` behavior: reject `X` with `NJS0001`.
+- Current `njavac` status: rejects `X` as required if `A` and `C` are class files, verified by compiler tests.
+
+#### `super.m()` Accepted for an Abstract Superclass Method Beside a `default` Method (JLS 25 §15.12.2.5, §15.12.3)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: `X` inherits the `abstract` method `Y.m` and the `default` method `D.m` with the same signature. The most specific method is then considered to be `abstract` (JLS 25 §15.12.2.5), and `super.m()` must not select an `abstract` method (§15.12.3).
+- Minimal reproducer (`Z.java`):
+
+```java
+interface D { default void m() {} }
+abstract class Y { public abstract void m(); }
+abstract class X extends Y implements D {}
+class Z extends X {
+    public void m() { super.m(); }
+    public static void main(String[] args) { new Z().m(); }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and `java -Xverify:all Z` throws `java.lang.AbstractMethodError`.
+- Required `njavac` behavior: reject the call with `NJS0001`.
+- Current `njavac` status: rejects the call as required if the interface is a class file, verified by compiler tests.
+
 #### Inherited Superclass Method Bypasses Erasure-Clash Checks Against Generic Interface `default` Method (JLS 25 §8.4.8.1, §8.4.8.3)
 
 - OpenJDK JBS: None confirmed.
@@ -1308,7 +1456,7 @@ public class ErasureClashDefault {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac -Xlint:all` exits `0` with zero warnings and emits no bridge method on `B`; `java -Xverify:all ErasureClashDefault` throws `java.lang.ClassCastException: class java.lang.Integer cannot be cast to class java.lang.String`. Variants also trigger generic-parameter `ClassCastException`, uncaught checked `IOException`, `IllegalAccessError` (protected/package-private `A.m`), and dispatch divergence on covariant `A.m`. Controls removing `default` or declaring `m(Object)` directly in `B` reject properly.
 - Required `njavac` behavior: reject with `NJS0001` per JLS 25 §8.4.8.3.
-- Current `njavac` status: affects Inheritance, Interfaces, Polymorphism, Bridges, and `@PolymorphicSignature`; Generics in [Roadmap](ROADMAP.md).
+- Current `njavac` status: returns `NJP1001` for `B`, because `implements` takes no type arguments yet. A class that inherits `I<String>` through an interface of the class path returns `NJS0001` as required, verified by compiler tests. The rest is planned with Generics in [Roadmap](ROADMAP.md).
 
 #### Superclass `private` Method Erroneously Rejected Against Interface Method When a Supertype Is Raw (JLS 25 §8.4.8, §8.4.8.1)
 
@@ -1326,7 +1474,7 @@ class RawPrivateImpl {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `1` with `error: m() in B cannot implement m() in I` (`attempting to assign weaker access privileges; was public`). The same rejection occurs for `private static`, abstract interface methods, raw interfaces with non-generic superclasses, and indirect raw supertypes. Parameterized `extends B<String>` compiles cleanly.
 - Required `njavac` behavior: ignore `private` superclass methods during override/implementation checks and accept `RawPrivateImpl.java`.
-- Current `njavac` status: affects Inheritance, Interfaces, Polymorphism, Bridges, and `@PolymorphicSignature`; Generics in [Roadmap](ROADMAP.md).
+- Current `njavac` status: accepts such a class if the raw superclass is that of a class file, verified by compiler tests. The program itself needs Generics in [Roadmap](ROADMAP.md).
 
 #### `I.super.m()` Accepted for Implicitly Declared `Object` Methods on Empty Interfaces (JLS 25 §9.2, §15.12.3)
 

@@ -17,7 +17,13 @@ impl ClassFile {
         body.u16(self.access_flags);
         body.u16(this_idx);
         body.u16(super_idx);
-        body.u16(0); // interfaces_count
+        body.u16(checked_u16_count(
+            TableKind::Interfaces,
+            self.interfaces.len(),
+        )?);
+        for interface in &self.interfaces {
+            body.u16(cp.class(interface)?);
+        }
 
         body.u16(checked_u16_count(TableKind::Fields, self.fields.len())?);
         for field in &self.fields {
@@ -912,6 +918,7 @@ mod tests {
 
         // Exact 65_535 count passes in checked_u16_count and serialized LineNumberTable.
         for kind in [
+            TableKind::Interfaces,
             TableKind::Fields,
             TableKind::Methods,
             TableKind::ClassAttributes,
@@ -953,6 +960,7 @@ mod tests {
             access_flags: 0x0021,
             this_class: "Sample".into(),
             super_class: "java/lang/Object".into(),
+            interfaces: Vec::new(),
             nested_classes: Vec::new(),
             fields: (0..65_536).map(|_| Field::new(0x0008, "", "I")).collect(),
             methods: Vec::new(),
@@ -970,6 +978,7 @@ mod tests {
             access_flags: 0x0021,
             this_class: "Sample".into(),
             super_class: "java/lang/Object".into(),
+            interfaces: Vec::new(),
             nested_classes: Vec::new(),
             fields: vec![Field {
                 access_flags: 0x0018,
@@ -995,6 +1004,7 @@ mod tests {
             access_flags: 0x0021,
             this_class: "Sample".into(),
             super_class: "java/lang/Object".into(),
+            interfaces: Vec::new(),
             nested_classes: Vec::new(),
             fields: (0..65_535).map(|_| Field::new(0x0008, "f", "I")).collect(),
             methods: Vec::new(),
@@ -1006,6 +1016,7 @@ mod tests {
             access_flags: 0x0021,
             this_class: "Sample".into(),
             super_class: "java/lang/Object".into(),
+            interfaces: Vec::new(),
             nested_classes: Vec::new(),
             fields: Vec::new(),
             methods: (0..65_536)
@@ -1030,6 +1041,7 @@ mod tests {
             access_flags: 0x0021,
             this_class: "Sample".into(),
             super_class: "java/lang/Object".into(),
+            interfaces: Vec::new(),
             nested_classes: Vec::new(),
             fields: Vec::new(),
             methods: Vec::new(),
@@ -1620,6 +1632,7 @@ mod tests {
             access_flags: 0x0021,
             this_class: "Sample".into(),
             super_class: "java/lang/Object".into(),
+            interfaces: Vec::new(),
             nested_classes: Vec::new(),
             fields: vec![Field {
                 access_flags: 0x0018,
@@ -1643,6 +1656,7 @@ mod tests {
             access_flags: 0x0021,
             this_class: "Sample".into(),
             super_class: "java/lang/Object".into(),
+            interfaces: Vec::new(),
             nested_classes: Vec::new(),
             fields: vec![Field {
                 access_flags: 0x0018,
@@ -1948,6 +1962,7 @@ mod tests {
             access_flags: 0x0021,
             this_class: "Sample".into(),
             super_class: "java/lang/Object".into(),
+            interfaces: Vec::new(),
             nested_classes: Vec::new(),
             fields: Vec::new(),
             methods: Vec::new(),

@@ -129,7 +129,7 @@ fn recorded_fields(types: &[Supertype], name: &str) -> impl Iterator<Item = (usi
 }
 
 /// Whether a class with member classes has a field `name` that code with `access` can use.
-/// A source class that extends `Object` has no member classes.
+/// A source class without supertypes has no member classes.
 pub(super) fn has_recorded_field(
     classes: &ClassTable<'_>,
     class: ClassType,
@@ -137,7 +137,7 @@ pub(super) fn has_recorded_field(
     access: Access<'_>,
 ) -> Result<bool, LibraryError> {
     let types = match class {
-        ClassType::Source(class) if !classes.has_superclass(class) => return Ok(false),
+        ClassType::Source(class) if !classes.has_supertypes(class) => return Ok(false),
         _ => classes.supertypes(class)?,
     };
     Ok(recorded_fields(types, name).any(|(owner, position)| {
@@ -174,7 +174,7 @@ impl<'a> Members<'a> {
         let own_field = match class {
             ClassType::Source(id) => {
                 let own_field = self.of(id).field_by_name.get(name).copied();
-                if own_field.is_none() && !self.classes.has_superclass(id) {
+                if own_field.is_none() && !self.classes.has_supertypes(id) {
                     return Ok(found);
                 }
                 own_field
@@ -241,7 +241,7 @@ impl<'a> Members<'a> {
             |method: FoundMethod<'_>| argument_count.is_none_or(|count| method.accepts(count));
         let mut found = Found::nothing();
         if let ClassType::Source(id) = class
-            && !self.classes.has_superclass(id)
+            && !self.classes.has_supertypes(id)
             && let Some(record) = self.classes.record(class)?
         {
             let members = self.of(id);

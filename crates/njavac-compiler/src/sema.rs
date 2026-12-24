@@ -2,8 +2,8 @@
 //! pre-resolution, overload selection, and expression typing.
 //!
 //! Declares the classes in the order of the program (JLS 25 §7.6), resolves the package
-//! and the imports of each unit (JLS 25 §7.4, §7.5), then the superclasses (JLS 25
-//! §8.1.4), collects the field, constructor, and method headers of all classes in that
+//! and the imports of each unit (JLS 25 §7.4, §7.5), then the superclasses and
+//! superinterfaces (JLS 25 §8.1.4, §8.1.5), collects the field, constructor, and method headers of all classes in that
 //! order (validating duplicate members, `Object` hiding/override rules, and the JVMS 25
 //! §4.3.3 255 parameter-slot limit), checks them against the inherited members (JLS 25
 //! §8.4.8), pre-resolves acyclic `final` `ConstantValue` expressions, validates field initialization (JLS 25 §8.3.3 forward references
@@ -18,6 +18,8 @@
 
 mod analyzer;
 mod constants;
+mod header;
+mod inheritance;
 mod library_member;
 mod member;
 mod overriding;
@@ -25,7 +27,6 @@ mod schubfach;
 mod scope;
 mod static_import;
 pub(crate) mod subtyping;
-mod superclass;
 
 pub(crate) use constants::{
     BooleanFlow, CompileConstant, PrimitiveConstant, compile_constant_to_utf16,
@@ -1218,8 +1219,8 @@ fn source_basename(source_file: &str) -> &str {
 }
 
 /// Analyze a parsed program, given the path of each source unit: the packages and
-/// classes (JLS 25 §7.1, §7.6), the imports of every unit, the superclasses, the member
-/// headers of every class, the constant fields, then the bodies of every class.
+/// classes (JLS 25 §7.1, §7.6), the imports of every unit, the superclasses and
+/// superinterfaces, the member headers of every class, the constant fields, then the bodies of every class.
 pub fn analyze<'l>(
     program: &Program,
     source_files: &[&str],
@@ -1235,7 +1236,7 @@ pub fn analyze<'l>(
         let scope = UnitScope::new(unit, &program.classes, &classes);
         scopes.push(scope.map_err(|error| error.in_unit(position))?);
     }
-    superclass::resolve_superclasses(&program.classes, &scopes, &classes)?;
+    header::resolve_headers(&program.classes, &scopes, &classes)?;
     for (position, unit) in program.units.iter().enumerate() {
         let own_classes = &program.classes[unit.classes.clone()];
         let imported = scopes[position].import_static_classes(unit, own_classes, &classes);
@@ -1264,7 +1265,7 @@ pub fn analyze<'l>(
     }
     let mut bridges = Vec::with_capacity(program.classes.len());
     for (class, own) in program.classes.iter().zip(&all_members) {
-        bridges.push(if classes.has_superclass(own.id) {
+        bridges.push(if classes.has_supertypes(own.id) {
             let checked = overriding::check_methods(class, own.id, members);
             checked.map_err(|error| error.in_unit(class.unit))?
         } else {
@@ -1361,7 +1362,7 @@ fn recorded_members(
 ) -> Vec<SourceMembers> {
     let mut is_recorded = vec![classes.has_class_path(); all_members.len()];
     for class in all_members.iter().map(|members| members.id) {
-        if classes.has_superclass(class) {
+        if classes.has_supertypes(class) {
             is_recorded[class.index()] = true;
             if let ClassType::Source(superclass) = classes.superclass(class) {
                 is_recorded[superclass.index()] = true;

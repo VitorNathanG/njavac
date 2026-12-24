@@ -7,7 +7,7 @@ use crate::correctness::OwnedTempRoot;
 
 /// Files that only the reference compiler can compile. `p.Leaf` extends a class of another
 /// package, which extends one of its own.
-const HIERARCHY: [(&str, &str); 7] = [
+const HIERARCHY: [(&str, &str); 11] = [
     (
         "p/Base.java",
         r#"package p;
@@ -93,6 +93,27 @@ public abstract class Floor<T> extends r.Ground {
 }
 "#,
     ),
+    (
+        "p/Label.java",
+        r#"package p;
+public interface Label {
+    Object label();
+    default Object twice() { return label() + "+" + label(); }
+}
+"#,
+    ),
+    (
+        "p/Badge.java",
+        "package p; public interface Badge extends Label { String label(); String get(); }\n",
+    ),
+    (
+        "p/Value.java",
+        "package p; public class Value<T> { protected T value; public T get() { return value; } }\n",
+    ),
+    (
+        "p/Word.java",
+        "package p; public class Word extends Value<String> { public Word() { value = \"word\"; } }\n",
+    ),
 ];
 
 /// A class whose subclass is a class file while the class itself is in the source.
@@ -148,7 +169,7 @@ public class Tally extends Counter {
 ];
 
 /// Files that use the others.
-const USERS: [(&str, &str); 5] = [
+const USERS: [(&str, &str); 6] = [
     (
         "Main.java",
         r#"import static r.Counter.half;
@@ -170,7 +191,7 @@ class Main {
         System.out.println(base.m(1) + " " + Leaf.s(1) + " " + Base.s(1) + " " + Base.take(null));
         Object hidden = leaf.hidden;
         System.out.println(hidden + " " + leaf.NAME + " " + kind(4) + kind(5) + kind(6));
-        System.out.println(java.lang.Math.max(1, 2) + " " + p.Inside.all() + " " + r.Near.own() + r.Roof.all() + q.Score.all());
+        System.out.println(java.lang.Math.max(1, 2) + " " + p.Inside.all() + " " + r.Near.own() + r.Roof.all() + q.Score.all() + r.Card.all());
         Nested.Item item = new Item().grow();
         Shape shape = leaf;
         Side side = Base.side();
@@ -232,6 +253,31 @@ public class Score extends r.Tally {
         r.Counter counter = new Score();
         return " " + counter.add(1).value + new Score().add(2).extra;
     }
+}
+"#,
+    ),
+    (
+        "r/Card.java",
+        r#"package r;
+class Plain extends p.Word {
+    public String label() { return "plain"; }
+    public String twice() { return "two"; }
+}
+public class Card extends Plain implements p.Badge {
+    static String all(p.Label label, p.Badge badge, Plain plain) {
+        return " " + label.label() + label.twice() + badge.label() + badge.twice() + badge.get()
+            + plain.label() + plain.twice();
+    }
+    public static String all() {
+        Low low = new Low();
+        return all(new Card(), new Card(), new Card()) + all(low, low, low) + all(new Other(), low, low);
+    }
+}
+class Low extends Card {
+    public String label() { return "low"; }
+}
+class Other implements p.Label {
+    public String label() { return "other"; }
 }
 "#,
     ),

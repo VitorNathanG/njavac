@@ -1,9 +1,9 @@
 //! What the class names of a source unit refer to.
 
+use super::header::Header;
 use super::library_member::{declared_class, member_classes, member_classes_among};
 use super::member::{Members, has_recorded_field};
 use super::static_import::StaticImport;
-use super::superclass::Header;
 use crate::ast::{
     Class, ClassId, ClassTable, ClassType, ExprArena, ExprId, ExprKind, Import, Name,
     QualifiedName, Type, Unit, join_package,
@@ -46,10 +46,11 @@ pub(super) struct Scope<'a> {
     pub(super) unit: &'a UnitScope,
     /// What a member needs so that the place can use it. The selection is `Own`.
     pub(super) access: Access<'a>,
-    /// The class whose body has the place, unless it extends `Object`. Its inherited
-    /// member classes are in scope.
+    /// The class whose body has the place, if it has a supertype other than `Object`. Its
+    /// inherited member classes are in scope.
     subclass: Option<ClassId>,
-    /// The `extends` clause that is the place, while the superclasses are resolved.
+    /// The `extends` or `implements` clause that is the place, while the supertypes are
+    /// resolved.
     header: Option<Header<'a>>,
 }
 
@@ -160,7 +161,7 @@ impl UnitScope {
     }
 
     /// Import the member classes that the static imports by name of `unit` give, once the
-    /// superclasses are known.
+    /// supertypes are known.
     pub(super) fn import_static_classes(
         &mut self,
         unit: &Unit,
@@ -364,14 +365,14 @@ impl<'a> Scope<'a> {
         }
     }
 
-    /// The body of `class`, once the superclasses are known.
+    /// The body of `class`, once the supertypes are known.
     pub(super) fn body(
         classes: &'a ClassTable<'a>,
         unit: &'a UnitScope,
         class: ClassId,
     ) -> Result<Self, LibraryError> {
-        let has_superclass = classes.has_superclass(class);
-        let supertypes = if has_superclass {
+        let has_supertypes = classes.has_supertypes(class);
+        let supertypes = if has_supertypes {
             classes.supertypes(ClassType::Source(class))?
         } else {
             &[]
@@ -385,7 +386,7 @@ impl<'a> Scope<'a> {
                 supertypes,
                 selection: Selection::Own,
             },
-            subclass: has_superclass.then_some(class),
+            subclass: has_supertypes.then_some(class),
             header: None,
         })
     }

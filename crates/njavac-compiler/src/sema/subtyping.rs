@@ -25,7 +25,7 @@ fn is_class_subtype(classes: &ClassTable<'_>, sub: ClassType, sup: ClassType) ->
     match (sub, sup) {
         // `String` is final.
         (ClassType::Object, _) | (_, ClassType::Object | ClassType::String) => Ok(false),
-        (ClassType::Source(sub), _) if !classes.has_superclass(sub) => Ok(false),
+        (ClassType::Source(sub), _) if !classes.has_supertypes(sub) => Ok(false),
         // The JDK extends no class of a program.
         (ClassType::String, ClassType::Source(_)) => Ok(false),
         (ClassType::Library(sub), ClassType::Source(_))
@@ -381,9 +381,9 @@ fn common_superclass(
     if is_interface(classes, Type::Class(a)) || is_interface(classes, Type::Class(b)) {
         return Ok(None);
     }
-    let extends_object =
-        |class| matches!(class, ClassType::Source(class) if !classes.has_superclass(class));
-    if extends_object(a) || extends_object(b) {
+    let has_none =
+        |class| matches!(class, ClassType::Source(class) if !classes.has_supertypes(class));
+    if has_none(a) || has_none(b) {
         return Ok(Some(ClassType::Object));
     }
     let others = classes.supertypes(b)?;

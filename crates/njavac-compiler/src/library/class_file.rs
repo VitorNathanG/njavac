@@ -55,8 +55,8 @@ pub(crate) struct ClassFileRecord {
     pub(crate) signature: Option<ClassSignature>,
     pub(crate) fields: Vec<FieldRecord>,
     pub(crate) methods: Vec<MethodRecord>,
-    /// The names and descriptors of the synthetic instance methods.
-    pub(crate) bridges: Vec<(String, String)>,
+    /// The synthetic instance methods.
+    pub(crate) bridges: Vec<MethodRecord>,
     pub(crate) inner_classes: Vec<InnerClassRecord>,
     /// The permitted direct subclasses and subinterfaces. Only a sealed one has any.
     pub(crate) permitted: Vec<String>,
@@ -170,13 +170,18 @@ pub(crate) enum ConstantRecord {
 
 impl ClassFileRecord {
     /// A source class whose members are not known yet.
-    pub(crate) fn declared(name: String, flags: u16, superclass: String) -> Self {
+    pub(crate) fn declared(
+        name: String,
+        flags: u16,
+        superclass: String,
+        interfaces: Vec<String>,
+    ) -> Self {
         Self {
             origin: Origin::Source,
             flags,
             name,
             superclass: Some(superclass),
-            interfaces: Vec::new(),
+            interfaces,
             signature: None,
             fields: Vec::new(),
             methods: Vec::new(),
@@ -503,8 +508,7 @@ pub(super) fn read_class(file: &[u8], origin: Origin) -> Decoded<ClassFileRecord
     let (synthetic, methods): (Vec<_>, Vec<_>) = methods
         .into_iter()
         .partition(|it| it.flags & ACC_SYNTHETIC != 0);
-    let bridges = synthetic.into_iter().filter(|it| !it.is_static());
-    let bridges = bridges.map(|it| (it.name, it.descriptor)).collect();
+    let bridges = synthetic.into_iter().filter(|it| !it.is_static()).collect();
     let mut class = ClassFileRecord {
         origin,
         flags,
