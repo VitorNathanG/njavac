@@ -1,10 +1,11 @@
 use crate::ast::{
-    BinOp, ClassId, ClassTable, ClassType, CmpOp, ExprArena, ExprId, ExprKind, LogOp, Name,
-    NewArrayExpr, NewArrayKind, NewObjectExpr, PrimitiveType, QualifiedName, Type, TypeSyntax,
-    UnaryOp,
+    ArrayElement, BinOp, ClassId, ClassTable, ClassType, CmpOp, ExprArena, ExprId, ExprKind, LogOp,
+    Name, NewArrayExpr, NewArrayKind, NewObjectExpr, PrimitiveType, QualifiedName, Type,
+    TypeSyntax, UnaryOp,
 };
 use std::borrow::Cow;
 use std::fmt;
+use std::num::NonZeroU8;
 
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::library::{
@@ -19,8 +20,8 @@ use super::super::constants::{
 };
 use super::super::inheritance::is_overridden_beside;
 use super::super::library_member::{
-    is_abstract, is_checked, is_potentially_applicable, parameter_types, result_type,
-    throws_checked,
+    is_abstract, is_checked, is_potentially_applicable, is_signature_polymorphic, parameter_types,
+    result_type, throws_checked,
 };
 use super::super::member::{Denied, Found, FoundMethod};
 use super::super::subtyping::{
@@ -336,7 +337,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             MethodCandidate::Declared { header, .. } => &header.descriptor,
             MethodCandidate::Library { method, .. } => &method.descriptor,
             // An interface has the public methods of `Object` as abstract ones (§9.2).
-            _ => return Err(abstract_super_call(callee).into()),
+            MethodCandidate::Inherited(_) => return Err(abstract_super_call(callee).into()),
         };
         let classes = self.class.classes;
         let types = classes.supertypes(ClassType::Source(self.class.this_class()))?;
@@ -479,8 +480,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 Ok((ty, inner_bool))
             }
             ExprKind::Cast { ty, expr: inner } => {
-                let source = self.validate_expr_value(*inner, span, exprs)?;
                 let target = (*ty).into();
+                let source = self.validate_cast_operand(*inner, target, span, exprs)?;
                 if could_box(self.class.classes, source, target) {
                     return Err(boxing_unsupported(span));
                 }
@@ -525,7 +526,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             }
             ExprKind::Update { target, .. } => self.validate_update(expr, *target, span, exprs),
             ExprKind::Call { target, args } => {
-                let return_type = self.validate_call(expr, *target, args, span, exprs, true)?;
+                let result = match self.cast_operand {
+                    Some((operand, target)) if operand == expr => ResultUse::Cast(target),
+                    _ => ResultUse::Value,
+                };
+                let return_type = self.validate_call(expr, *target, args, span, exprs, result)?;
                 if return_type.is_void() {
                     return Err(Diagnostic::semantic(
                         span,
@@ -540,6 +545,17 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
     }
 
+    fn validate_cast_operand(
+        &mut self,
+        operand: ExprId,
+        target: Type,
+        span: Span,
+        exprs: &ExprArena,
+    ) -> SemaResult<Type> {
+        self.cast_operand = Some((exprs.unwrap_parens(operand), target));
+        self.validate_expr_value(operand, span, exprs)
+    }
+
     /// Validate a cast to a class, interface, or array type (JLS 25 §15.16).
     #[inline(never)]
     fn validate_reference_cast(
@@ -551,7 +567,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         exprs: &ExprArena,
     ) -> SemaResult<Type> {
         let target = resolve_type(&ty.base, ty.dims, ty.span, self.class.scope)?;
-        let source = self.validate_expr_value(inner, span, exprs)?;
+        let source = self.validate_cast_operand(inner, target, span, exprs)?;
         if could_box(self.class.classes, source, target) {
             return Err(boxing_unsupported(span));
         }
@@ -1453,6 +1469,15 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             return Err(unsupported("a generic or inaccessible type").into());
         }
         let classes = self.class.classes;
+        // The parameter `Object...` accepts all arguments, and no other method has the name.
+        if let [candidate] = &candidates[..]
+            && candidate.is_signature_polymorphic(classes)?
+        {
+            return Ok(Chosen {
+                method: candidates.swap_remove(0),
+                others: Vec::new(),
+            });
+        }
         match select_strict_overload(classes, &candidates, arg_types)? {
             Ok(chosen) => Ok(Chosen {
                 method: candidates.swap_remove(chosen),
@@ -1594,7 +1619,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         args: &[ExprId],
         span: Span,
         exprs: &ExprArena,
-        in_value_context: bool,
+        result_use: ResultUse,
     ) -> SemaResult<ResolvedCall> {
         let class = match qualifier {
             MethodQualifier::None => ClassType::Source(self.class.this_class()),
@@ -1615,7 +1640,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             name,
         };
         let (chosen, arg_types) =
-            self.select_candidate(candidates, callee, args, span, exprs, in_value_context)?;
+            self.select_candidate(candidates, callee, args, span, exprs, result_use.is_value())?;
 
         if let MethodQualifier::SuperOf(interface) = qualifier {
             self.check_super_interface_call(interface, name, &chosen)?;
@@ -1684,6 +1709,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             self.check_resolution(qualifier, class, name, descriptor)?;
         }
         let throws = chosen.throws_checked(classes)?;
+        let is_polymorphic = chosen.method.is_signature_polymorphic(classes)?;
         let (owner, member, params, return_type) = match chosen.method {
             MethodCandidate::Declared { owner, header } => {
                 return Ok(ResolvedCall::declared(
@@ -1699,8 +1725,15 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     return Err(unreported_exception(callee).into());
                 }
                 let result = library_result.expect("the result of a library method is known");
-                let params = params.expect("a chosen method has known parameters");
-                (owner, Cow::Owned(method.name.clone()), params, result)
+                let name = Cow::Owned(method.name.clone());
+                if is_polymorphic {
+                    let params = self.polymorphic_parameters(callee, args, &arg_types, exprs)?;
+                    let result = result_use.of_polymorphic(result);
+                    (owner, name, params, result)
+                } else {
+                    let params = params.expect("a chosen method has known parameters");
+                    (owner, name, params, result)
+                }
             }
             MethodCandidate::Inherited(method) => match method.call {
                 ObjectMethodCall::Supported { return_type } => {
@@ -1726,6 +1759,73 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         };
         let invocation = ResolvedInvocation::new(classes, owner, member, params, return_type);
         Ok(ResolvedCall::new(receiver, invocation, &arg_types))
+    }
+
+    /// The parameter types of a call of a signature polymorphic method, which are those of
+    /// the arguments (JLS 25 §15.12.3).
+    /// Outside `resolve_method_call`, whose stack frame repeats for nested calls.
+    #[inline(never)]
+    fn polymorphic_parameters(
+        &self,
+        callee: Callee<'_>,
+        args: &[ExprId],
+        arg_types: &[Type],
+        exprs: &ExprArena,
+    ) -> SemaResult<Vec<Type>> {
+        let classes = self.class.classes;
+        let mut slots = 1;
+        let mut params = Vec::with_capacity(args.len());
+        for (&arg, &ty) in args.iter().zip(arg_types) {
+            let is_poly = matches!(
+                exprs[exprs.unwrap_parens(arg)],
+                ExprKind::Conditional { .. }
+            ) && ty.is_reference_or_null()
+                && !self.is_unboxable(arg, exprs)?;
+            let param = if is_poly {
+                // The type of a poly expression is its target type (§15.25.3): that of the
+                // parameter, or of its components in an invocation with variable arity.
+                let objects = Type::array(ClassType::Object, NonZeroU8::MIN);
+                if args.len() == 1 && is_strict_applicable(classes, ty, objects)? {
+                    objects
+                } else {
+                    Type::object()
+                }
+            } else if ty == Type::Null {
+                Type::Class(classes.class_type("java/lang/Void")?)
+            } else {
+                named_type(classes, ty)?
+            };
+            slots += match param {
+                Type::Primitive(PrimitiveType::Long | PrimitiveType::Double) => 2,
+                _ => 1,
+            };
+            params.push(param);
+        }
+        if slots > 255 {
+            let message = format!("a call of {callee} requires more than 255 parameter slots");
+            return Err(Diagnostic::codegen(callee.name.span, message).into());
+        }
+        Ok(params)
+    }
+
+    /// Whether `expr` is a numeric or boolean expression with a wrapper type. A conditional
+    /// is one only if both operands are (JLS 25 §15.25).
+    fn is_unboxable(&self, expr: ExprId, exprs: &ExprArena) -> Result<bool, LibraryError> {
+        let mut pending = vec![expr];
+        while let Some(expr) = pending.pop() {
+            let expr = exprs.unwrap_parens(expr);
+            if let ExprKind::Conditional {
+                then_expr,
+                else_expr,
+                ..
+            } = exprs[expr]
+            {
+                pending.extend([then_expr, else_expr]);
+            } else if !is_wrapper(self.class.classes, self.expr_facts.expr_type(expr)) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Select a constructor of a library class for `new` or `super(args)`.
@@ -1920,7 +2020,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         args: &[ExprId],
         span: Span,
         exprs: &ExprArena,
-        in_value_context: bool,
+        result: ResultUse,
     ) -> SemaResult<Type> {
         let (qualifier, method_name) = match &exprs[target] {
             ExprKind::Name(method_name) => {
@@ -1930,7 +2030,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     args,
                     span,
                     exprs,
-                    in_value_context,
+                    result,
                 )?;
                 return Ok(self.record_method_call(expr, call, exprs));
             }
@@ -1950,14 +2050,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 .map(|(class, _)| MethodQualifier::ClassName(class)),
         };
         if let Some(method_qualifier) = method_qualifier {
-            let call = self.resolve_method_call(
-                method_qualifier,
-                method_name,
-                args,
-                span,
-                exprs,
-                in_value_context,
-            )?;
+            let call =
+                self.resolve_method_call(method_qualifier, method_name, args, span, exprs, result)?;
             return Ok(self.record_method_call(expr, call, exprs));
         }
 
@@ -1984,7 +2078,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             args,
             span,
             exprs,
-            in_value_context,
+            result,
         )?;
         Ok(self.record_method_call(expr, call, exprs))
     }
@@ -2390,6 +2484,14 @@ impl MethodCandidate<'_> {
         }
     }
 
+    fn is_signature_polymorphic(&self, classes: &ClassTable<'_>) -> Result<bool, LibraryError> {
+        let MethodCandidate::Library { owner, method, .. } = self else {
+            return Ok(false);
+        };
+        let owner = classes.record(*owner)?;
+        Ok(owner.is_some_and(|it| is_signature_polymorphic(it, method)))
+    }
+
     /// Whether boxing or variable arity could make this candidate applicable (JLS 25
     /// §15.12.2.3, §15.12.2.4).
     fn is_loosely_applicable(
@@ -2416,6 +2518,51 @@ impl MethodCandidate<'_> {
         };
         let repeated = std::iter::repeat(last.component_type());
         converts(&mut fixed.iter().copied().chain(repeated))
+    }
+}
+
+/// The type that a descriptor names for `ty`, with `Serializable` in place of the types
+/// that only a conditional expression has.
+fn named_type(classes: &ClassTable<'_>, ty: Type) -> Result<Type, LibraryError> {
+    let named = |class: ClassType| match class {
+        ClassType::Serializable | ClassType::CloneableSerializable => {
+            classes.class_type("java/io/Serializable")
+        }
+        class => Ok(class),
+    };
+    Ok(match ty {
+        Type::Class(class) => Type::Class(named(class)?),
+        Type::Array(array) => match array.element() {
+            ArrayElement::Class(class) => Type::Array(array.with_element(named(class)?)),
+            ArrayElement::Primitive(_) => ty,
+        },
+        Type::Void | Type::Null | Type::Primitive(_) => ty,
+    })
+}
+
+/// The context of a call, which gives a signature polymorphic method its result type.
+#[derive(Clone, Copy)]
+pub(super) enum ResultUse {
+    /// The call is a statement, or in the initializer or update of a `for`.
+    Discarded,
+    /// The call is the operand of a cast to this type.
+    Cast(Type),
+    Value,
+}
+
+impl ResultUse {
+    fn is_value(self) -> bool {
+        !matches!(self, ResultUse::Discarded)
+    }
+
+    /// The result type of a call of a method that declares `result` (JLS 25 §15.12.3).
+    fn of_polymorphic(self, result: Type) -> Type {
+        match self {
+            _ if result != Type::object() => result,
+            ResultUse::Discarded => Type::Void,
+            ResultUse::Cast(target) => target,
+            ResultUse::Value => result,
+        }
     }
 }
 

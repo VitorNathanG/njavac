@@ -190,6 +190,7 @@ mod tests {
     mod member_classes;
     mod objects;
     mod packages;
+    mod polymorphic_calls;
     mod source_interfaces;
     mod static_imports;
     mod units;

@@ -1233,6 +1233,11 @@ impl ArrayType {
         self.dims.get()
     }
 
+    /// An array type with the same number of dimensions.
+    pub fn with_element(self, element: impl Into<ArrayElement>) -> Self {
+        Self::new(element.into(), self.dims)
+    }
+
     /// The type of `a[i]` for an array `a` of this type.
     pub fn component_type(self) -> Type {
         match NonZeroU8::new(self.dims.get() - 1) {
@@ -1243,11 +1248,10 @@ impl ArrayType {
 
     /// This type with its element class erased as the verifier sees it.
     pub fn erased(self) -> Self {
-        let element = match self.element {
-            ArrayElement::Class(class) => ArrayElement::Class(class.erased()),
-            element @ ArrayElement::Primitive(_) => element,
-        };
-        Self::new(element, self.dims)
+        match self.element {
+            ArrayElement::Class(class) => self.with_element(class.erased()),
+            ArrayElement::Primitive(_) => self,
+        }
     }
 
     pub fn write_descriptor(self, classes: &ClassTable<'_>, out: &mut String) {

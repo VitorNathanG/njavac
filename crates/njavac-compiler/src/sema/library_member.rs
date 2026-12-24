@@ -276,15 +276,25 @@ pub(super) fn parameter_types(
         .collect()
 }
 
+/// Whether the types of a call of `method`, which `owner` declares, come from the call
+/// (JLS 25 §15.12.3).
+pub(super) fn is_signature_polymorphic(owner: &ClassFileRecord, method: &MethodRecord) -> bool {
+    owner.origin == Origin::Jdk
+        && matches!(
+            owner.name.as_str(),
+            "java/lang/invoke/MethodHandle" | "java/lang/invoke/VarHandle"
+        )
+        && method.flags & ACC_NATIVE != 0
+        && method.is_variable_arity()
+        && method.descriptor.starts_with("([Ljava/lang/Object;)")
+}
+
 /// The result type of a chosen method, unless a call of it is unsupported.
 pub(super) fn result_type(
     classes: &ClassTable<'_>,
     method: &MethodRecord,
 ) -> Result<Option<Type>, LibraryError> {
-    // The descriptor of a signature polymorphic method comes from the call
-    // (JLS 25 §15.12.3).
-    let is_polymorphic = method.flags & ACC_NATIVE != 0 && method.is_variable_arity();
-    if method.preview || is_polymorphic {
+    if method.preview {
         return Ok(None);
     }
     match &method.signature.result {

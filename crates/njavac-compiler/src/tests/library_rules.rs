@@ -6,8 +6,8 @@ use crate::codegen::decode_instructions_with_pc;
 use crate::diagnostic::DiagnosticCode::{self, SemanticError, UnsupportedSemantic};
 use crate::library::Library;
 use crate::test_library::{
-    ABSTRACT, ClassSpec, FINAL, INTERFACE, NATIVE, PRIVATE, PROTECTED, PUBLIC, STATIC, SYNTHETIC,
-    VARARGS, Value, library_of, library_of_file, standard_classes,
+    ABSTRACT, ClassSpec, FINAL, INTERFACE, PRIVATE, PROTECTED, PUBLIC, STATIC, SYNTHETIC, VARARGS,
+    Value, library_of, library_of_file, standard_classes,
 };
 
 /// The standard classes and some with the members that single rules need.
@@ -53,11 +53,6 @@ static MEMBERS: LazyLock<Library> = LazyLock::new(|| {
             .signed("()TT;")
             .method(PUBLIC, "soon", "()V")
             .preview()
-            .method(
-                PUBLIC | NATIVE | VARARGS,
-                "invoke",
-                "([Ljava/lang/Object;)Ljava/lang/Object;",
-            )
             .method(PUBLIC, "unchecked", "()V")
             .throws(&["java/lang/ArithmeticException", "java/lang/Error"])
             .method(PUBLIC, "pick", "(Ljava/lang/Object;)V")
@@ -823,11 +818,6 @@ fn members_that_cannot_be_selected_are_refused() {
             UnsupportedSemantic,
             "the result or declaration of method `soon` is unsupported",
             &["void f(Sub s) { s.¦soon(); }", "void f() { Sub.¦soon(); }"],
-        ),
-        (
-            UnsupportedSemantic,
-            "the result or declaration of method `invoke` is unsupported",
-            &["void f(Sub s, Object[] a) { s.¦invoke(a); }"],
         ),
         (
             UnsupportedSemantic,

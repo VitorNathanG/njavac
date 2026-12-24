@@ -409,7 +409,7 @@ pub(crate) struct ModuleSpec {
 const BASE: ModuleSpec = ModuleSpec {
     name: "java.base",
     packages: &[],
-    exports: &["java/lang", "java/io", "java/util"],
+    exports: &["java/lang", "java/lang/invoke", "java/io", "java/util"],
     resolution: None,
 };
 

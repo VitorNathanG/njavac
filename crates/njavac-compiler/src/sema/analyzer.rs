@@ -2,6 +2,8 @@ mod attribution;
 
 pub(super) use attribution::{OBJECT_METHODS, ObjectMethodCall};
 
+use attribution::ResultUse;
+
 use std::collections::BTreeMap;
 
 use crate::ast::{
@@ -570,6 +572,9 @@ struct MethodAnalyzer<'a, 'c, 'm> {
     /// Whether the analyzed code runs before the constructor call returns, when
     /// `this` is uninitialized.
     early_construction: bool,
+    /// The operand of the last cast that was reached, without parentheses, and the type of
+    /// the cast. It stays set, because an expression is the operand of one cast at most.
+    cast_operand: Option<(ExprId, Type)>,
     locals: Vec<LocalInfo>,
     resolutions: FxHashMap<Span, ResolvedVar>,
     return_conversions: FxHashMap<Span, ValueConversion>,
@@ -636,6 +641,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             mode: AnalyzerMode::Method { return_type },
             has_this,
             early_construction: false,
+            cast_operand: None,
             locals: Vec::new(),
             resolutions: FxHashMap::default(),
             return_conversions: FxHashMap::default(),
@@ -1629,7 +1635,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     ) -> SemaResult<()> {
         match &exprs[expr] {
             ExprKind::Call { target, args } => {
-                let _ = self.validate_call(expr, *target, args, span, exprs, false)?;
+                let _ =
+                    self.validate_call(expr, *target, args, span, exprs, ResultUse::Discarded)?;
                 Ok(())
             }
             ExprKind::NewObject(_)

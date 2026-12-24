@@ -167,9 +167,9 @@ Evidence: executed reproducers; `{:?}` formatting in `crates/njavac-compiler/src
 
 Mitigation: every case is refused before class-file emission. Revisit when adding multi-error recovery. Remove when tokens print in Java spelling and unsupported forms return `NJS1001` or `NJP1001` with the name of the missing feature.
 
-## Array types above 255 dimensions refused in unreachable code
+## Array types above 255 dimensions and calls above 255 slots refused in unreachable code
 
-Affected scope and observable limit: a local declaration or array creation whose type has more than 255 dimensions returns `NJC0001` even in code the reference compiler does not emit, for example inside `if (false)`, after `if (true) return;`, in an unselected constant `?:` arm, or in an operand skipped by `false &&`. The reference compiler accepts those programs, because no class-file descriptor is written.
+Affected scope and observable limit: a local declaration or array creation whose type has more than 255 dimensions returns `NJC0001` even in code the reference compiler does not emit, for example inside `if (false)`, after `if (true) return;`, in an unselected constant `?:` arm, or in an operand skipped by `false &&`. The reference compiler accepts those programs, because no class-file descriptor is written. The same holds for a call of a signature polymorphic method with more than 255 parameter slots (Impact 4, Frequency 1).
 
 Evidence: executed differential reproducers for the listed positions; `resolve_type` in `crates/njavac-compiler/src/sema.rs` checks the limit when it resolves a type. Impact 5: avoidable structured refusal. Frequency 1 (estimate over supported compilations): requires more than 255 bracket pairs in dead code.
 
@@ -314,11 +314,10 @@ Mitigation: the last two end the compilation with the reason, and the first two 
 
 ## Rare class paths
 
-Affected scope and observable limit: four uses of a class path differ from the reference compiler or the specification:
+Affected scope and observable limit: three uses of a class path differ from the reference compiler or the specification:
 - On a file system that ignores case, the directory `p` also answers for a package `P`, so `import P.*;` is accepted. A class found there is refused, because its file declares another name (Impact 3, Frequency 1). A source class `a.Order` is refused as a clash if the class path has a package `a.order` (Impact 5, Frequency 2).
 - If a class has a superclass whose own superclass is missing, a field that the first superclass declares is refused with the missing class as the reason (Impact 4, Frequency 1). So is every simple name after an import of the member classes on demand of such a class, unless a class of the package or an import by name gives it (Impact 4, Frequency 1). In the opposite direction, a string concatenation, a `?:`, and an unused static import on demand are accepted although a superclass is missing (Impact 1, Frequency 1).
 - An expression can name a class whose name is no valid type identifier, such as `p.A.record.k` with a member class `record`, although JLS 25 §6.5.2 does not count it (Impact 3, Frequency 1).
-- A `native` method with the single parameter `Object...` in a class of the class path is treated like the signature polymorphic ones of the JDK (JLS 25 §15.12.3) and refused (Impact 4, Frequency 1).
 
 Evidence: executed reproducers for the missing superclasses, and static traces for the others. Frequencies are estimates over supported compilations.
 
