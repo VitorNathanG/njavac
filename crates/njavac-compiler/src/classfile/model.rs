@@ -196,7 +196,7 @@ pub enum Attribute {
     SourceFile(String),
     BootstrapMethods(Vec<BootstrapMethod>),
     InnerClasses(Vec<InnerClass>),
-    /// Where a local class is declared.
+    /// Where a local or anonymous class is declared.
     EnclosingMethod {
         /// The internal name of the innermost class around the declaration.
         class: String,

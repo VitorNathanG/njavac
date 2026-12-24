@@ -41,7 +41,7 @@ pub struct Name {
 }
 
 /// A name of one or more identifiers, such as `a.b.C`.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct QualifiedName {
     /// The identifiers before the last one.
     pub qualifier: Vec<Name>,
@@ -693,7 +693,7 @@ impl ClassModifiers {
     }
 }
 
-/// Where the body of a class declares a local class or interface.
+/// Where the body of a class has a local or anonymous class.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct LocalPlace {
     /// The position of the member with the declaration among [`Class::members`].
@@ -701,6 +701,18 @@ pub struct LocalPlace {
     /// The position in the program of the local class that the same member declares before and
     /// that is in scope. If there are several, it is the last one.
     pub previous: Option<usize>,
+    pub kind: LocalKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LocalKind {
+    /// Declared by a statement.
+    Named,
+    /// The body of an object creation expression (JLS 25 §15.9.5).
+    Anonymous,
+    /// An anonymous class in the arguments or the qualifier of a constructor call, where the
+    /// object of the class around it is not constructed (JLS 25 §8.8.7).
+    InConstructorCall,
 }
 
 /// `modifiers class Name [extends Superclass] [implements Interfaces] { ... }` or
@@ -710,9 +722,9 @@ pub struct Class {
     /// The position of its source unit, which its spans and lines refer to.
     pub unit: usize,
     /// The position in the program of the class whose body declares it, if it is a member
-    /// class or a local one.
+    /// class, a local one, or an anonymous one.
     pub outer: Option<usize>,
-    /// Present for a local class.
+    /// Present for a local or anonymous class.
     pub local: Option<LocalPlace>,
     /// Whether it is static, explicitly or implicitly (JLS 25 §8.5.1, §9.5, §14.3).
     pub is_static: bool,
@@ -720,13 +732,17 @@ pub struct Class {
     /// The access, which the implicit constructor shares.
     pub visibility: Visibility,
     pub kind: ClassKind,
+    /// The simple name, or what messages call an anonymous class.
     pub name: String,
+    /// For an anonymous class, that of the type which it extends or implements.
     pub name_span: Span,
+    /// The type that `extends` names, or the class or interface before the arguments and the
+    /// body of an anonymous class.
     pub superclass: Option<QualifiedName>,
     /// The types that `implements` names, or `extends` of an interface.
     pub interfaces: Vec<QualifiedName>,
-    /// Source line of the `class` or `interface` keyword, used by the implicit constructor
-    /// and the bridge methods.
+    /// Source line of the `class` or `interface` keyword, or of the `{` of an anonymous class,
+    /// used by the implicit constructor and the bridge methods.
     pub line: u32,
     /// Declared fields, constructors, methods, and initializer blocks in exact
     /// textual order, without the member classes.
@@ -736,6 +752,10 @@ pub struct Class {
 }
 
 impl Class {
+    pub fn is_anonymous(&self) -> bool {
+        self.local.is_some_and(|it| it.kind != LocalKind::Named)
+    }
+
     /// Whether the member at `position` runs without an instance of the class.
     pub fn is_static_member(&self, position: usize) -> bool {
         match &self.members[position] {
@@ -964,7 +984,7 @@ struct ClassEntry {
     /// The class of the immediately enclosing instance, if it is an inner class with one (JLS 25
     /// §8.1.3).
     instance_outer: Option<ClassId>,
-    /// Present for a local class.
+    /// Present for a local or anonymous class.
     local: Option<LocalScope>,
     /// The nested classes among those that enclose it, each after its own enclosing one, the
     /// class itself if it is nested, and its member classes.
@@ -985,13 +1005,23 @@ impl ClassEntry {
     }
 }
 
-/// The place of a local class.
+/// The place of a local or anonymous class.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LocalScope {
     /// The next local class outwards that is in scope there in the same member.
     pub(crate) previous: Option<ClassId>,
-    /// Whether it is declared in a static context (JLS 25 §8.1.3).
-    pub(crate) is_static_context: bool,
+    pub(crate) context: LocalContext,
+}
+
+/// Which objects the code around a local or anonymous class has.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum LocalContext {
+    /// One of the class that contains the declaration.
+    Instance,
+    /// None of that class, but those of the classes around it: in a constructor call, which is
+    /// no static context (JLS 25 §8.1.3, §8.8.7).
+    ConstructorCall,
+    Static,
 }
 
 /// The direct supertypes of a source class.
@@ -1277,35 +1307,42 @@ impl<'l> ClassTable<'l> {
 
     /// Declare a local class in a member of `outer`. `flags` are those of the declaration, and
     /// `taken` are the binary names of other classes of the source, which can be declared later.
+    /// An anonymous class has no simple name.
     pub(crate) fn declare_local(
         &mut self,
         outer: ClassId,
-        simple_name: &str,
+        simple_name: Option<&str>,
+        source_name: &str,
         flags: u16,
         scope: LocalScope,
         taken: &FxHashSet<String>,
     ) -> Result<ClassId, ClassTableError> {
-        if self.is_enclosing_name(outer, simple_name)
-            || self.find_local(scope.previous, simple_name).is_some()
-        {
+        if simple_name.is_some_and(|name| {
+            self.is_enclosing_name(outer, name) || self.find_local(scope.previous, name).is_some()
+        }) {
             return Err(ClassTableError::Duplicate);
         }
         let outer_name = self.internal_name(outer);
+        let suffix = simple_name.unwrap_or_default();
         // JLS 25 §13.1 leaves the number open.
-        let mut names = (1..).map(|number: u32| format!("{outer_name}${number}{simple_name}"));
+        let mut names = (1..).map(|number: u32| format!("{outer_name}${number}{suffix}"));
         let name = names.find(|it| !self.by_name.contains_key(it) && !taken.contains(it));
         let entry = InnerClassRecord {
             class: name.expect("there are more numbers than classes"),
             outer: None,
-            name: Some(simple_name.to_owned()),
+            name: simple_name.map(str::to_owned),
             flags,
         };
-        let class = self.add_nested(outer, simple_name.to_owned(), entry)?;
+        let class = self.add_nested(outer, source_name.to_owned(), entry)?;
+        let instance_outer = match scope.context {
+            _ if flags & ACC_STATIC != 0 => None,
+            LocalContext::Instance => Some(outer),
+            LocalContext::ConstructorCall => self.instance_outer(outer),
+            LocalContext::Static => None,
+        };
         let own = &mut self.entries[class.index()];
         own.local = Some(scope);
-        if flags & ACC_STATIC == 0 && !scope.is_static_context {
-            own.instance_outer = Some(outer);
-        }
+        own.instance_outer = instance_outer;
         Ok(class)
     }
 
@@ -1399,7 +1436,7 @@ impl<'l> ClassTable<'l> {
         ClassId(index.to_ne_bytes())
     }
 
-    /// The class whose body declares `class`, if it is a member class or a local one.
+    /// The class whose body declares `class`, if it is a nested class.
     pub(crate) fn outer(&self, class: ClassId) -> Option<ClassId> {
         self.entries[class.index()].outer
     }
@@ -1410,9 +1447,18 @@ impl<'l> ClassTable<'l> {
         self.entries[class.index()].instance_outer
     }
 
-    /// The place of `class`, if it is a local class.
+    /// The place of `class`, if it is a local or anonymous class.
     pub(crate) fn local_scope(&self, class: ClassId) -> Option<LocalScope> {
         self.entries[class.index()].local
+    }
+
+    /// Whether the objects of `class` can use what the code around the class can: no static
+    /// context begins at the class (JLS 25 §8.1.3).
+    pub(crate) fn continues_context(&self, class: ClassId) -> bool {
+        self.instance_outer(class).is_some()
+            || self
+                .local_scope(class)
+                .is_some_and(|it| it.context == LocalContext::ConstructorCall)
     }
 
     /// The class `name` among `innermost` and the local classes that are in scope before it in
@@ -2213,13 +2259,16 @@ pub enum VarInit {
     ArrayInit(ArrayInitId),
 }
 
-/// An object creation expression `new C(args)` or `qualifier.new C(args)`.
+/// An object creation expression `new C(args)`, `new C(args) { ... }`, or
+/// `qualifier.new C(args)`.
 #[derive(Debug)]
 pub struct NewObjectExpr {
     /// The enclosing instance. With it, `class` is a simple name.
     pub qualifier: Option<ExprId>,
     pub class: QualifiedName,
     pub args: Vec<ExprId>,
+    /// The position in the program of the anonymous class that a body declares.
+    pub body: Option<usize>,
 }
 
 /// An array creation expression.

@@ -12,9 +12,10 @@
 //! initializers and initializer blocks once for all constructors, and analyzes each
 //! constructor and method body.
 //!
-//! The constants and bodies of a local class are analyzed where the code around declares
-//! it, because they can use its variables (JLS 25 §6.3). The variables that each local class
-//! captures are known after all bodies.
+//! The constants and bodies of a local or anonymous class are analyzed where the code around
+//! declares it, because they can use its variables (JLS 25 §6.3). This analysis also gives the
+//! constructor header of an anonymous class (JLS 25 §15.9.5.1). The variables that each of
+//! these classes captures are known after all bodies.
 //!
 //! Attribution records each expression's static type, selected operand
 //! conversions and promoted types, constant values, boolean flows, and resolved
@@ -52,9 +53,10 @@ use std::ops::Range;
 
 use crate::ast::{
     ArrayElement, ArrayInitArena, ArrayInitId, ArrayType, BinOp, Class, ClassId, ClassMember,
-    ClassTable, ClassTableError, ClassType, CmpOp, ExprArena, ExprId, ExprKind, LocalDeclId,
-    LocalScope, MethodBody, Name, Param, PrimitiveType, Program, QualifiedName, ReturnTypeSyntax,
-    SourceMembers, Type, TypeBase, TypeSyntax, UnaryOp, Unit, VarInit, Visibility, join_package,
+    ClassTable, ClassTableError, ClassType, CmpOp, ExprArena, ExprId, ExprKind, LocalContext,
+    LocalDeclId, LocalKind, LocalScope, MethodBody, Name, Param, PrimitiveType, Program,
+    QualifiedName, ReturnTypeSyntax, SourceMembers, Type, TypeBase, TypeSyntax, UnaryOp, Unit,
+    VarInit, Visibility, join_package,
 };
 use crate::diagnostic::{CompileError, Diagnostic, SemaError, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
@@ -65,8 +67,8 @@ use crate::library::{
 };
 use crate::span::Span;
 use analyzer::{AnalyzedConstructor, OBJECT_METHODS};
+use capture::{AnonymousCreation, Captures, Environment, OuterVariable};
 pub(crate) use capture::{CapturedVariable, VariableId};
-use capture::{Captures, Environment, OuterVariable};
 use library_member::{LibraryField, is_throwable, library_field, unpermitted_exception};
 use member::{FoundField, Members, NamedVariable};
 use scope::{Scope, UnitScope};
@@ -119,7 +121,7 @@ pub(crate) struct MemberOrder(usize);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ResolvedVar {
     Local(LocalId),
-    /// A local variable of the code around a local class.
+    /// A local variable of the code around a local or anonymous class.
     Outer(VariableId),
     Field {
         id: FieldId,
@@ -597,6 +599,11 @@ impl ExprFacts {
         self.array_inits[id.0 as usize]
             .as_ref()
             .unwrap_or_else(|| panic!("sema did not attribute array initializer {id:?}"))
+    }
+
+    fn set_anonymous_constructor(&mut self, class: ClassId, header: MethodHeader) {
+        let bodies = self.class_bodies[class.index()].as_mut();
+        bodies.expect("the class is analyzed").anonymous_header = Some(header);
     }
 
     fn expr_type(&self, expr: ExprId) -> Type {
@@ -1252,6 +1259,17 @@ pub fn analyze<'l>(
         analyzed.map_err(|error| error.in_unit(unit))?;
     }
 
+    for (members, bodies) in all_members.iter_mut().zip(&mut facts.class_bodies) {
+        let bodies = bodies.as_mut().expect("the analysis reaches each class");
+        members
+            .constructor_headers
+            .extend(bodies.anonymous_header.take());
+    }
+    let members = Members {
+        classes: &classes,
+        declared: &all_members,
+        fields: &fields,
+    };
     let captured = captured_variables(&program.classes, &classes, members, &facts.captures)?;
     let mut outer_fields = Vec::with_capacity(all_members.len());
     for members in &all_members {
@@ -1329,7 +1347,8 @@ pub fn analyze<'l>(
 }
 
 /// The name of the field with the enclosing instance of `class`, if `class` is an inner class
-/// and has the field. The number is that of the enclosing instances of the enclosing instance.
+/// and has the field. The number is that of the classes around the enclosing instance without a
+/// static context between.
 fn outer_field(
     classes: &ClassTable<'_>,
     class: ClassId,
@@ -1348,10 +1367,10 @@ fn outer_field(
     if !is_read && !supertypes.iter().any(|it| it.record.name == SERIALIZABLE) {
         return Ok(None);
     }
-    let further = std::iter::successors(classes.instance_outer(outer), |&it| {
-        classes.instance_outer(it)
+    let around = std::iter::successors(Some(outer), |&it| {
+        classes.outer(it).filter(|_| classes.continues_context(it))
     });
-    let mut name = format!("this${}", further.count());
+    let mut name = format!("this${}", around.count() - 1);
     let ty = Type::Class(ClassType::Source(outer));
     while has_field(classes, own_fields, supertypes, &name, ty) {
         name.push('$');
@@ -1414,15 +1433,19 @@ fn captured_variables(
                     field: field.expect("there are more numbers than fields"),
                 });
             }
-            check_captured_slots(&source_classes[position], own, &captured)?;
+        }
+        let class = &source_classes[position];
+        if !captured.is_empty() || class.is_anonymous() {
+            check_hidden_slots(class, own, &captured)?;
         }
         all.push(captured);
     }
     Ok(all)
 }
 
-/// Enforce the JVMS 25 §4.3.3 limit for the constructors of a class with captured variables.
-fn check_captured_slots(
+/// Enforce the JVMS 25 §4.3.3 limit for the constructors of an anonymous class, or of one with
+/// captured variables.
+fn check_hidden_slots(
     class: &Class,
     members: &ClassMembers<'_>,
     captured: &[CapturedVariable],
@@ -1618,11 +1641,19 @@ fn declare_class(
     let flags = class.declared_flags();
     let declared = match (outer, class.local) {
         (Some(outer), Some(place)) => {
+            let context = match place.kind {
+                LocalKind::InConstructorCall => LocalContext::ConstructorCall,
+                _ if program_classes[outer.index()].is_static_member(place.member) => {
+                    LocalContext::Static
+                }
+                _ => LocalContext::Instance,
+            };
             let scope = LocalScope {
                 previous: place.previous.map(|position| classes.at(position)),
-                is_static_context: program_classes[outer.index()].is_static_member(place.member),
+                context,
             };
-            classes.declare_local(outer, &class.name, flags, scope, taken)
+            let simple_name = (!class.is_anonymous()).then_some(&*class.name);
+            classes.declare_local(outer, simple_name, &class.name, flags, scope, taken)
         }
         (Some(outer), None) => classes.declare_member(outer, &class.name, flags),
         (None, _) => classes.declare(package, &class.name, flags),
@@ -1666,6 +1697,9 @@ fn declare_class(
 struct ClassBodies {
     clinit: Option<MethodInfo>,
     instance_init: analyzer::InstanceInit,
+    /// The header of the constructor of an anonymous class, which depends on the expression
+    /// that declares the class.
+    anonymous_header: Option<MethodHeader>,
     /// The declared constructors in textual order, or the implicit one.
     constructors: Vec<AnalyzedConstructor>,
     methods: Vec<MethodInfo>,
@@ -1745,7 +1779,14 @@ fn analyze_class_bodies(
             ClassMember::Field(_) | ClassMember::StaticInit(_) | ClassMember::InstanceInit(_) => {}
         }
     }
-    if constructors.is_empty() && !class.is_interface() {
+    if let Some(creation) = context.anonymous_creation() {
+        constructors.push(analyzer::analyze_anonymous_constructor(
+            creation,
+            context,
+            &instance_init,
+            expr_facts,
+        )?);
+    } else if constructors.is_empty() && !class.is_interface() {
         constructors.push(analyzer::analyze_constructor(
             None,
             class.name_span,
@@ -1781,6 +1822,7 @@ fn analyze_class_bodies(
         assertion_status,
         clinit,
         instance_init,
+        anonymous_header: None,
         constructors,
         methods,
     })
@@ -1800,13 +1842,13 @@ pub(super) struct ClassContext<'a> {
     /// The declaration and the scope of the body of every class.
     source_classes: &'a [Class],
     scopes: &'a [Scope<'a>],
-    /// The variables around the innermost local class, if the analyzed class is one or is in
-    /// one.
+    /// The variables around the innermost local or anonymous class, if the analyzed class is one
+    /// or is in one.
     environment: Option<&'a Environment<'a>>,
 }
 
 impl<'a> ClassContext<'a> {
-    /// The context of `class`, which is in no local class outside `environment`.
+    /// The context of `class`, which is in no local or anonymous class outside `environment`.
     fn of_class(self, class: ClassId, environment: Option<&'a Environment<'a>>) -> Self {
         Self {
             scope: self.scopes[class.index()],
@@ -1814,6 +1856,12 @@ impl<'a> ClassContext<'a> {
             environment,
             ..self
         }
+    }
+
+    /// The expression that declares the class, if it is anonymous.
+    fn anonymous_creation(&self) -> Option<&'a AnonymousCreation<'a>> {
+        let own = self.environment.filter(|it| it.class == self.this_class());
+        own?.creation
     }
 
     fn source_class(&self) -> &'a Class {
@@ -1825,12 +1873,14 @@ impl<'a> ClassContext<'a> {
         for class in self.classes.with_member_classes(self.this_class()) {
             let context = self.of_class(class, self.environment);
             let bodies = analyze_class_bodies(context.source_class(), &context, exprs, facts)?;
-            facts.class_bodies[class.index()] = Some(bodies);
+            let known = facts.class_bodies[class.index()].replace(bodies);
+            assert!(known.is_none(), "each class is analyzed once");
         }
         Ok(())
     }
 
-    /// Analyze the local class of `environment`, which the code of this class declares.
+    /// Analyze the local or anonymous class of `environment`, which the code of this class
+    /// declares.
     fn analyze_local_class(
         &self,
         environment: &Environment<'_>,
@@ -1911,7 +1961,8 @@ pub(super) struct ClassMembers<'a> {
     /// The positions of its fields among those of the program.
     fields: Range<usize>,
     field_by_name: FxHashMap<&'a str, FieldId>,
-    /// The declared constructors, or the implicit one.
+    /// The declared constructors, or the implicit one. That of an anonymous class is added after
+    /// the bodies.
     constructor_headers: Vec<MethodHeader>,
     method_headers: Vec<MethodHeader>,
     methods_by_name: FxHashMap<&'a str, Vec<MethodId>>,
@@ -2212,7 +2263,7 @@ fn collect_class_headers<'a>(
 
     check_signatures(classes, class, &constructor_headers, &method_headers)?;
 
-    if constructor_headers.is_empty() && !class.is_interface() {
+    if constructor_headers.is_empty() && !class.is_interface() && !class.is_anonymous() {
         // JLS 25 §8.8.9.
         constructor_headers.push(constructor_header(
             classes,

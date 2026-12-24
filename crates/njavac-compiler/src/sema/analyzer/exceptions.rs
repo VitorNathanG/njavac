@@ -187,6 +187,10 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
                 }
                 is_reported
             }
+            Permitted::All(thrown) => {
+                thrown.borrow_mut().push(exception);
+                true
+            }
         };
         if is_reported {
             return Ok(());

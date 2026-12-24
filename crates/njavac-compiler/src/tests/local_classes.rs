@@ -528,7 +528,7 @@ fn a_variable_of_the_enclosing_code_is_assigned_once_before_the_class() {
         &[
             (
                 SemanticError,
-                "the local `p`, which a local class uses, is neither `final` nor effectively final",
+                "the local `p`, which a class in its scope uses, is neither `final` nor effectively final",
                 &[
                     "class A { void f() { int p = 1; p = 2; class X { int g() { return ¦p; } } } }",
                     "class A { void f() { int p = 1; class X { int g() { return ¦p; } } p++; } }",
@@ -539,7 +539,7 @@ fn a_variable_of_the_enclosing_code_is_assigned_once_before_the_class() {
             ),
             (
                 SemanticError,
-                "cannot assign a value to local `p` in a local class",
+                "cannot assign a value to local `p` in a class in its scope",
                 &[
                     "class A { void f(int p) { class X { void g() { ¦p = 2; } } } }",
                     "class A { void f(int p) { class X { void g() { ¦p++; } } } }",

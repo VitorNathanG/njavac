@@ -439,7 +439,7 @@ impl Parser {
         self.new_object(Some(qualifier), class, line)
     }
 
-    /// Parse the arguments of an object creation expression.
+    /// Parse the arguments of an object creation expression, and the body if there is one.
     fn new_object(
         &mut self,
         qualifier: Option<ExprId>,
@@ -447,16 +447,21 @@ impl Parser {
         line: u32,
     ) -> CompileResult<ExprId> {
         let args = self.arguments()?;
-        if matches!(self.peek(), TokenKind::LBrace) {
-            return Err(Diagnostic::unsupported_syntax(
-                self.span(),
-                "anonymous class body is unsupported",
-            ));
-        }
+        let body = match self.peek() {
+            TokenKind::LBrace if qualifier.is_some() => {
+                return Err(Diagnostic::unsupported_syntax(
+                    self.span(),
+                    "an anonymous class after a qualified `new` is unsupported",
+                ));
+            }
+            TokenKind::LBrace => Some(self.anonymous_class(&class)?),
+            _ => None,
+        };
         let new_object = Box::new(NewObjectExpr {
             qualifier,
             class,
             args,
+            body,
         });
         Ok(self.expr(ExprKind::NewObject(new_object), line))
     }

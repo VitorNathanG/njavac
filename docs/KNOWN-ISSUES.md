@@ -399,13 +399,45 @@ Evidence: compared the fields of 36 programs with pinned GraalVM CE `25.0.2`. Th
 
 Mitigation: the programs behave the same otherwise. Remove when the analysis and the code generation share one rule for code that is omitted.
 
-## Hidden parameters of local classes
+## Hidden parameters of local and anonymous classes
 
-Affected scope and observable limit: the constructors of a local class take the captured variables in the order of their declarations, each class has its own copy of each variable that it or a class inside it uses, and a use in code that never runs counts. The reference compiler uses the order of the first uses, and reads some variables from the class around instead of copying them. So `Constructor.getParameterTypes()`, `Class.getDeclaredFields()`, and the default `serialVersionUID` of a `Serializable` local class can differ (Impact 3, Frequency 2). An object that the classes of one compiler serialized cannot be read with those of the other.
+Affected scope and observable limit: the constructors of a local or anonymous class take the captured variables in the order of their declarations, each class has its own copy of each variable that it or a class inside it uses, and a use in code that never runs counts. The reference compiler uses the order of the first uses, and reads some variables from the class around instead of copying them. So `Constructor.getParameterTypes()`, `Class.getDeclaredFields()`, and the default `serialVersionUID` of such a `Serializable` class can differ (Impact 3, Frequency 2). An object that the classes of one compiler serialized cannot be read with those of the other.
 
 Evidence: compared generated programs with pinned GraalVM CE `25.0.2`. The harness compares the types of these parameters without their order, and refuses a program in which only one compiler copies a variable. The frequency is an estimate over supported programs: only reflection on constructors, or serialization of local classes without a declared `serialVersionUID`.
 
 Mitigation: the order is deterministic, and JLS 25 §13.1 leaves it open. Remove when a program needs the order of the reference compiler.
+
+## Numbers of anonymous classes in the arguments of another one
+
+Affected scope and observable limit: `njavac` numbers anonymous classes in the order of the text, but those in the arguments of `new T(...) { }` before the class itself. The reference compiler does the same unless the argument is a method call, as in `new T(new U() { }.m()) { }`. Then the class itself gets the lower number, so `Class.getName()` differs (Impact 2, Frequency 1).
+
+Evidence: compared eight programs with pinned GraalVM CE `25.0.2`. The frequency is an estimate over supported programs.
+
+Mitigation: the numbers are deterministic, and JLS 25 §13.1 leaves them open. Remove when a program needs the numbers of the reference compiler.
+
+## Class file of an anonymous class in an operand that never runs
+
+Affected scope and observable limit: `njavac` writes the class file of an anonymous class in the right operand of `false && ...` or `true || ...`. The reference compiler writes none, but keeps the number, so the files and `Class.getNestMembers()` differ (Impact 2, Frequency 1). Both write the class in an excluded operand of `?:` and in `if (false)`.
+
+Evidence: compared the class files of seven programs with pinned GraalVM CE `25.0.2`. The frequency is an estimate over supported programs.
+
+Mitigation: no code loads the class. Remove when `sema` leaves out the classes in these operands.
+
+## Harness checks for anonymous classes
+
+Affected scope and observable limit: no self-test of the harness shows that it refuses a wrong exception or a wrong `InnerClasses` entry of an anonymous class, and it compares the constructor that `EnclosingMethod` names without the order of its parameters. A later change of the harness, or a wrong descriptor there, could stay unnoticed (Impact 4, Frequency 0).
+
+Evidence: static trace of `declarationFlags` in `tools/Observe.java` and of `verify_nests` in `crates/njavac-benchmark/src/bin/benchmark/verify/class_sets.rs`. The compiler takes the descriptor from the header of the constructor itself.
+
+Mitigation: unit tests check the attributes of anonymous classes in the class file. Remove when the harness compares the name with the constructors of the enclosing class of the same side, and has a self-test for each rule.
+
+## `final` parameters of an anonymous constructor
+
+Affected scope and observable limit: if a parameter of the superclass constructor is declared `final`, the reference compiler marks the parameter of the anonymous constructor as `final` too, if the class has an enclosing instance. `njavac` does not, so `Parameter.getModifiers()` differs (Impact 1, Frequency 1).
+
+Evidence: compared the class files of one program with pinned GraalVM CE `25.0.2`. The frequency is an estimate over supported programs.
+
+Mitigation: JLS 25 §15.9.5.1 gives these parameters no modifier. Remove when a program needs the flag.
 
 ## Captured value of an object created in an object of another iteration
 
@@ -415,25 +447,28 @@ Evidence: two programs printed the same with pinned GraalVM CE `25.0.2`. The fre
 
 Mitigation: both compilers agree. Remove when the specification settles the case.
 
-## Blank `final` field read in a local class before its assignment
+## Blank `final` field read in a local or anonymous class before its assignment
 
-Affected scope and observable limit: a local class in a constructor or initializer can read a blank `final` field of the enclosing class by its simple name before the field is assigned: `class A { final int x; A() { class L { int g() { return x; } } x = 1; } }`. JLS 25 §16.9 asks for a definite assignment before the class only for the fields of the class itself, but the general text of §16 can be read as a refusal. `njavac` accepts the program like the reference compiler, and `g()` returns `0` if it runs before the assignment (Impact 2, Frequency 1).
+Affected scope and observable limit: a local or anonymous class in a constructor or initializer can read a blank `final` field of the enclosing class by its simple name before the field is assigned: `class A { final int x; A() { class L { int g() { return x; } } x = 1; } }`. JLS 25 §16.9 asks for a definite assignment before the class only for the fields of the class itself, but the general text of §16 can be read as a refusal. `njavac` accepts the program like the reference compiler, and `g()` returns `0` if it runs before the assignment (Impact 2, Frequency 1).
 
 Evidence: executed with both compilers. The frequency is an estimate over supported programs.
 
 Mitigation: both compilers agree. Remove when the text of §16 settles the case.
 
-## Quadratic work for many local classes
+## Quadratic work for many local or anonymous classes
 
-Affected scope and observable limit: four steps repeat work for each local class. The search for the number in the binary name tries all smaller numbers, the search for a name walks the local classes in scope, each local class copies the names of the variables in scope, and the search for the captured variables visits all object creations again for each step in a chain of classes (Impact 2, Frequency 1).
+Affected scope and observable limit: four steps repeat work for each local or anonymous class. The search for the number in the binary name tries all smaller numbers, the search for a name walks the local classes in scope, each local class copies the names of the variables in scope, and the search for the captured variables visits all object creations again for each step in a chain of classes (Impact 2, Frequency 1).
 
 Evidence: 4,000 local classes with one name in one class take 420 ms, and 1,000 take 35 ms. The other steps are a static trace of `find_local` in `crates/njavac-compiler/src/ast.rs`, and of `sema/analyzer/local_class.rs` and `sema/capture.rs`. The frequency is an estimate over supported programs: only generated classes have thousands of local classes.
 
 Mitigation: each visit is one lookup or comparison. Remove when each step visits a local class once.
 
-## Rare differences for local classes
+## Rare differences for local and anonymous classes
 
 - A class whose name has a `$`, such as `A$1X$M`, can have the binary name of a member class `M` of a local class `X`. Such a program returns `NJS0001` as with the reference compiler, although another number for `X` would avoid the clash (Impact 4, Frequency 1).
+- The number of a local or anonymous class can give it the binary name of a member class that follows it, if both are inside another local or anonymous class: `new Object() { class M { Object p = new Object() {}; } class M$1 {} }`. The program returns `NJS0001`, while the reference compiler takes the next number (Impact 4, Frequency 1).
+- If two files have names with `$` that look like generated ones, such as a local class `B$1` in `A` and a class `A$1B` around an anonymous one, the order of the files decides the numbers (Impact 2, Frequency 1).
+- An anonymous class of a sealed library class returns `NJS1001` instead of `NJS0001` if that class permits the generated name (Impact 1, Frequency 1).
 - `a.new In<>()` returns `NJP0001` instead of `NJP1001` (Impact 1, Frequency 1).
 
 Evidence: executed reproducers. The frequencies are estimates over supported programs.

@@ -4,8 +4,9 @@ use super::{
 };
 use crate::ast::{
     CatchClause, ClassPlace, ConstructorCallee, ExprId, ExprKind, ForCond, ForExpr, ForInit,
-    ForStmt, LocalDecl, LocalDeclId, LocalDeclarator, Name, Resource, Stmt, StmtKind, SwitchGroup,
-    SwitchLabel, Synchronized, TryResource, validate_no_duplicate_or_conflicting_access,
+    ForStmt, LocalDecl, LocalDeclId, LocalDeclarator, LocalKind, Name, Resource, Stmt, StmtKind,
+    SwitchGroup, SwitchLabel, Synchronized, TryResource,
+    validate_no_duplicate_or_conflicting_access,
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::lexer::{Token, TokenKind};
@@ -41,6 +42,7 @@ impl Parser {
     fn statement_inner(&mut self, allow_local_decl: bool) -> CompileResult<Stmt> {
         let line = self.line();
         let start = self.span();
+        let first_class = self.classes.len();
         let kind = match self.peek() {
             TokenKind::Semicolon => {
                 self.bump();
@@ -118,6 +120,7 @@ impl Parser {
                 let paren_line = self.line();
                 let args = self.arguments()?;
                 self.expect(&TokenKind::Semicolon)?;
+                self.enter_constructor_call(first_class);
                 StmtKind::ConstructorCall {
                     callee,
                     qualifier: None,
@@ -144,7 +147,7 @@ impl Parser {
             _ => {
                 let expr = self.expression()?;
                 let kind = if matches!(self.peek(), TokenKind::Dot) && self.is_primary(expr) {
-                    self.qualified_constructor_call(expr)?
+                    self.qualified_constructor_call(expr, first_class)?
                 } else {
                     StmtKind::Expr(expr)
                 };
@@ -192,17 +195,37 @@ impl Parser {
     }
 
     // `. super (<args>)` after `qualifier`, at which the expression ends
+    /// `first_class` is the number of classes before the qualifier.
     #[inline(never)]
-    fn qualified_constructor_call(&mut self, qualifier: ExprId) -> CompileResult<StmtKind> {
+    fn qualified_constructor_call(
+        &mut self,
+        qualifier: ExprId,
+        first_class: usize,
+    ) -> CompileResult<StmtKind> {
         self.expect(&TokenKind::Dot)?;
         self.bump();
         let paren_line = self.line();
+        let args = self.arguments()?;
+        self.enter_constructor_call(first_class);
         Ok(StmtKind::ConstructorCall {
             callee: ConstructorCallee::Super,
             qualifier: Some(qualifier),
-            args: self.arguments()?,
+            args,
             paren_line,
         })
+    }
+
+    /// Record that the anonymous classes from `first` on are in a constructor call. Those in
+    /// the bodies of others have their objects around them.
+    fn enter_constructor_call(&mut self, first: usize) {
+        let member = self.member.expect("a statement is in a member");
+        for class in &mut self.classes[first..] {
+            if class.outer == Some(member.class)
+                && let Some(place) = &mut class.local
+            {
+                place.kind = LocalKind::InConstructorCall;
+            }
+        }
     }
 
     fn block(&mut self) -> CompileResult<StmtKind> {

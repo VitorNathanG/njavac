@@ -6,7 +6,7 @@ use crate::diagnostic::CompileResult;
 use crate::library::JAVA_LANG_STRING;
 use crate::sema::{
     BooleanFlow, CallReceiver, CompileConstant, Conversion, EnclosingInstance, LocalId,
-    PrimitiveConstant, ResolvedCall, SwitchDispatch, ValueConversion,
+    PrimitiveConstant, ResolvedCall, ResolvedInvocation, SwitchDispatch, ValueConversion,
 };
 use crate::span::Span;
 
@@ -586,7 +586,15 @@ impl<'a, 'm> Gen<'a, 'm> {
         {
             self.gen_converted_value(argument, conversion, parameter)?;
         }
-        for variable in self.analysis.captured_arguments(call.invocation()) {
+        self.emit_captured_arguments(call.invocation())
+    }
+
+    /// Load the captured variables that a call passes behind its arguments.
+    pub(super) fn emit_captured_arguments(
+        &mut self,
+        invocation: &ResolvedInvocation,
+    ) -> Result<(), CodegenError> {
+        for variable in self.analysis.captured_arguments(invocation) {
             self.emit_captured(variable.id)?;
         }
         Ok(())

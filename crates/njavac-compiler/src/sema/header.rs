@@ -96,10 +96,16 @@ impl Header<'_> {
     }
 }
 
-/// The names in the clauses of `class`, each with the kind of type that it must name.
-fn clauses(class: &Class) -> impl Iterator<Item = (Kind, &QualifiedName)> {
-    let superclass = class.superclass.iter().map(|name| (Kind::Class, name));
-    let interfaces = class.interfaces.iter().map(|name| (Kind::Interface, name));
+/// The names in the clauses of `class`, each with the kind of type that it must name. The type
+/// before the body of an anonymous class can have both kinds.
+fn clauses(class: &Class) -> impl Iterator<Item = (Option<Kind>, &QualifiedName)> {
+    let of_superclass = (!class.is_anonymous()).then_some(Kind::Class);
+    let superclass = class
+        .superclass
+        .iter()
+        .map(move |name| (of_superclass, name));
+    let interfaces = class.interfaces.iter();
+    let interfaces = interfaces.map(|name| (Some(Kind::Interface), name));
     superclass.chain(interfaces)
 }
 
@@ -510,10 +516,10 @@ impl Headers<'_> {
             }
             bodies = self.classes.bodies(outer)?;
         }
-        for (kind, name) in clauses(source) {
+        for (expected, name) in clauses(source) {
             // An import that was undecided for one name does not concern the next one.
             is_unsure |= self.unsure.borrow_mut().remove(&class);
-            let parent = self.find_parent(class, &bodies, kind, name)?;
+            let (kind, parent) = self.find_parent(class, &bodies, expected, name)?;
             match kind {
                 Kind::Class => parents.superclass = parent,
                 Kind::Interface if parents.interfaces.contains(&parent) => {
@@ -529,14 +535,15 @@ impl Headers<'_> {
         Ok(parents)
     }
 
-    /// The type that `name` in a clause of `class` names, which must have `kind`.
+    /// The type that `name` in a clause of `class` names, and its kind, which must be the
+    /// `expected` one.
     fn find_parent(
         &self,
         class: ClassId,
         bodies: &[Body<'_>],
-        kind: Kind,
+        expected: Option<Kind>,
         name: &QualifiedName,
-    ) -> SemaResult<ClassType> {
+    ) -> SemaResult<(Kind, ClassType)> {
         let unit = &self.scopes[self.source_classes[class.index()].unit];
         let header = Header {
             headers: self,
@@ -550,33 +557,31 @@ impl Headers<'_> {
             let message = format!("`{source_name}` {reason}");
             Err(Diagnostic::semantic(span, message).into())
         };
-        const IS_INTERFACE: &str = "is an interface";
-        const NO_INTERFACE: &str = "is a class, but an interface is expected";
         let record = match parent {
             // Its record needs its supertypes.
-            ClassType::Source(source) => {
-                return match (kind, self.classes.is_interface(source)) {
-                    (Kind::Class, true) => refuse(IS_INTERFACE),
-                    (Kind::Interface, false) => refuse(NO_INTERFACE),
-                    _ if self.classes.is_final(source) => refuse("is final"),
-                    _ => Ok(parent),
-                };
-            }
+            ClassType::Source(_) => None,
             _ => self.classes.record(parent)?,
         };
+        let is_interface = match parent {
+            ClassType::Source(source) => self.classes.is_interface(source),
+            _ => record.is_some_and(|it| it.is_interface()),
+        };
+        let kind = match (expected, is_interface) {
+            (Some(Kind::Class), true) => return refuse("is an interface"),
+            (Some(Kind::Interface), false) => {
+                return refuse("is a class, but an interface is expected");
+            }
+            (_, true) => Kind::Interface,
+            (_, false) => Kind::Class,
+        };
+        if matches!(parent, ClassType::Source(source) if self.classes.is_final(source)) {
+            return refuse("is final");
+        }
         let Some(record) = record else {
-            return match kind {
-                Kind::Class => Ok(parent),
-                Kind::Interface => refuse(NO_INTERFACE),
-            };
+            return Ok((kind, parent));
         };
         let own_name = self.classes.internal_name(class);
         let is_permitted = record.permitted.iter().any(|it| it == own_name);
-        match (kind, record.is_interface()) {
-            (Kind::Class, true) => return refuse(IS_INTERFACE),
-            (Kind::Interface, false) => return refuse(NO_INTERFACE),
-            _ => {}
-        }
         if record.flags & ACC_FINAL != 0 {
             return refuse("is final");
         }
@@ -596,7 +601,7 @@ impl Headers<'_> {
         } else if record.is_generic() {
             "generic"
         } else {
-            return Ok(parent);
+            return Ok((kind, parent));
         };
         let message = match kind {
             Kind::Class => format!("extending the {property} class `{source_name}` is unsupported"),

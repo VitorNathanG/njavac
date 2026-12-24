@@ -82,7 +82,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
                 }
                 return Ok(());
             }
-            // Each use in a local class is checked.
+            // Each use in a class in the scope is checked.
             Some(ResolvedVar::Outer(_)) => return Ok(()),
             Some(ResolvedVar::Field { id, .. }) => {
                 self.class.fields[id.index()].finality != Finality::Mutable

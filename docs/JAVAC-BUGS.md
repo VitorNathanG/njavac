@@ -385,7 +385,7 @@ public class Sub extends PubMid {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, emits `d1/PkgBase.SF` and `d1/PkgBase.sm` inside `d2/Sub$StaticNested.class` (instead of `d2/Sub`), and `java -Xverify:all d2.Sub` fails with `java.lang.IllegalAccessError: failed to access class d1.PkgBase from class d2.Sub$StaticNested`. Under separate recompilation when a public intermediate superclass hides `SF` or `sm()`, `StaticNested` silently accesses the wrong hidden member.
 - Required `njavac` behavior: emit `d2/Sub` as the `Fieldref` / `Methodref` qualifying owner per JLS 25 §13.1.
-- Current `njavac` status: implemented for member and local classes (`corpus/divergences/InheritedByEnclosing`); still affects anonymous classes in [Roadmap](ROADMAP.md).
+- Current `njavac` status: implemented (`corpus/divergences/InheritedByEnclosing`).
 
 #### `TypeName.super` Static Member Access Emits Declaring Class Instead of Superclass (JLS 25 §13.1)
 
@@ -1300,6 +1300,73 @@ public class CapturedInConstructor {
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` crashes with `java.lang.AssertionError` in `Lower.loadFreevar`. The program compiles if `Late` uses the variable directly, or if a method contains `Early`.
 - Required `njavac` behavior: accept the program and print `3`.
 - Current `njavac` status: implemented (`corpus/divergences/CapturedInConstructor.java`).
+
+#### Class That Extends a Later Capturing Member Class of Its Enclosing Class (JLS 25 §8.1.3, §15.9.5)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: JLS 25 §15.9.5 permits an anonymous class to extend any accessible class in scope, and §6.3 has a member class in scope in the whole body, also before its declaration.
+- Minimal reproducer (`ExtendsLaterCapturing.java`):
+
+```java
+public class ExtendsLaterCapturing {
+    static void run(int captured) {
+        class Outer {
+            int read() {
+                return new Late() {
+                }.value();
+            }
+
+            class Late extends Outer {
+                int value() {
+                    return captured;
+                }
+            }
+        }
+        System.out.println(new Outer().read());
+    }
+
+    public static void main(String[] args) {
+        run(5);
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`. The constructor of the anonymous class reads the field `val$captured` of its own object before the constructor of the superclass runs, so the program throws `VerifyError`. A local or member class in place of the anonymous one has the same defect. The program is correct if `Late` does not extend `Outer`.
+- Required `njavac` behavior: accept the program and print `5`.
+- Current `njavac` status: implemented (`corpus/divergences/ExtendsLaterCapturing.java`).
+
+#### Superclass Name in a Block Skips a Local Class (JLS 25 §6.3, §6.4.1)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: by JLS 25 §6.3 the scope of a local class includes the blocks inside its block, and by §6.4.1 it shadows a member class of the same name there.
+- Minimal reproducer (`ExtendsShadowingLocal.java`):
+
+```java
+public class ExtendsShadowingLocal {
+    static class Base {
+        String name() {
+            return "member";
+        }
+    }
+
+    public static void main(String[] args) {
+        class Base {
+            String name() {
+                return "local";
+            }
+        }
+        {
+            class Derived extends Base {
+            }
+            System.out.println(new Derived().name());
+        }
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and the program prints `member`. The defect needs a block or `switch` between the two local classes, and concerns only the names after `extends` and `implements`: `new Base()` in the block denotes the local class. For `interface Derived extends Base`, `javac` accepts the program although the local `Base` is a class.
+- Required `njavac` behavior: print `local`.
+- Current `njavac` status: implemented (`corpus/divergences/ExtendsShadowingLocal.java`).
 
 #### Captured Variable Not Reachable in a `static` Class (JLS 25 §8.8.7.1, §15.9.2)
 
@@ -2648,7 +2715,7 @@ class EffFinalDead {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac -Xlint:all` exits `0` with zero warnings, keeping `e`, `x`, and `ac` effectively final for precise rethrow (§11.2.2), lambda capture (§15.27.2), and `try-with-resources` `VariableAccess` (§14.20.3). Explicit `final int x = 1; if (false) { x = 2; }` and a non-constant `boolean` condition `if (cond) { x = 2; }` still reject properly.
 - Required `njavac` behavior: follow literal JLS 25 §4.12.4 (rejecting assignments to initialized locals or parameters inside constant-dead branches for effectively-final status with `NJS0001`) unless direct confirmation of `JDK-8294461` / `JDK-8299849` and published JLS 25 §4.12.4 ratifies `javac 25.0.2`'s dead-branch exemption.
-- Current `njavac` status: implemented for the precise rethrow of `catch` parameters (`corpus/divergences/EffFinalDead.java`), for resources (`corpus/divergences/ResourceDeadAssignment.java`), and for local classes (`corpus/divergences/CapturedDeadAssignment.java`); still affects Lambdas and Method References in [Roadmap](ROADMAP.md).
+- Current `njavac` status: implemented for the precise rethrow of `catch` parameters (`corpus/divergences/EffFinalDead.java`), for resources (`corpus/divergences/ResourceDeadAssignment.java`), and for local and anonymous classes (`corpus/divergences/CapturedDeadAssignment.java`); still affects Lambdas and Method References in [Roadmap](ROADMAP.md).
 
 ### `@PolymorphicSignature` Rejects Boxing Inside Poly `?:` and `switch` Arguments (JLS 25 §15.12.2.4, §15.25.3, §15.28.1, §5.3)
 

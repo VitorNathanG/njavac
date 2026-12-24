@@ -183,6 +183,7 @@ fn emit(plans: Vec<ClassPlan>, unit_count: usize) -> Result<Vec<CompiledUnit>, C
 
 #[cfg(test)]
 mod tests {
+    mod anonymous_classes;
     mod archives;
     mod arrays;
     mod assertions;

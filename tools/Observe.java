@@ -70,6 +70,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
@@ -510,7 +511,7 @@ public final class Observe {
      * {@code <clinit>}. The key of a method has the exceptions that it declares, and
      * the flags of its parameters if the class file has them and it is no bridge method.
      * The classes of the nest have no flags of their own there. The order of the captured
-     * variables of a local class is left to the compiler, so it does not count. The class file
+     * variables of a local or anonymous class is left to the compiler, so it does not count. The class file
      * of a class does not tell how many of them the constructor that encloses it has, so the
      * enclosing constructor is compared without the order of all its parameters.
      */
@@ -543,7 +544,7 @@ public final class Observe {
                 flags.put(
                         "method " + name
                                 + ("<init>".equals(name) ? sortLastParameters(type, captured) : type)
-                                + parameterFlags(method) + exceptions(method),
+                                + parameterFlags(method) + exceptions(method, isAnonymous(model)),
                         method.flags().flagsMask());
             }
         }
@@ -552,7 +553,7 @@ public final class Observe {
             for (InnerClassInfo entry : attribute.classes()) {
                 String inner = entry.innerClass().asInternalName();
                 String outer = entry.outerClass().map(type -> type.asInternalName()).orElse("");
-                boolean isLocalInside = outer.isEmpty() && entry.innerName().isPresent()
+                boolean isLocalInside = outer.isEmpty() && (entry.flagsMask() & ACC_SYNTHETIC) == 0
                         && inner.startsWith(self + "$");
                 if (self.equals(inner) || self.equals(outer) || isLocalInside) {
                     String name = entry.innerName().map(text -> text.stringValue()).orElse("");
@@ -595,6 +596,14 @@ public final class Observe {
         return "(" + String.join("", parameters) + ")" + parsed.returnType().descriptorString();
     }
 
+    private static boolean isAnonymous(ClassModel model) {
+        return model.findAttribute(Attributes.innerClasses())
+                .map(attribute -> attribute.classes().stream()
+                        .anyMatch(entry -> entry.innerClass().equals(model.thisClass())
+                                && entry.innerName().isEmpty()))
+                .orElse(false);
+    }
+
     private static String declarationKey(FieldModel field) {
         return "field " + field.fieldName().stringValue() + " " + field.fieldType().stringValue();
     }
@@ -610,10 +619,14 @@ public final class Observe {
                 .orElse("");
     }
 
-    private static String exceptions(MethodModel method) {
+    /** The constructor of an anonymous class has no clause that gives the order. */
+    private static String exceptions(MethodModel method, boolean isAnonymousClass) {
+        boolean hasClause = !isAnonymousClass
+                || !"<init>".equals(method.methodName().stringValue());
         return method.findAttribute(Attributes.exceptions())
                 .map(attribute -> attribute.exceptions().stream()
                         .map(type -> type.asInternalName())
+                        .sorted(hasClause ? (left, right) -> 0 : Comparator.naturalOrder())
                         .collect(Collectors.joining(", ", " throws ", "")))
                 .orElse("");
     }

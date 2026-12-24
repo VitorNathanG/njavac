@@ -31,13 +31,13 @@ pub struct LoweredClass<'a> {
     pub(crate) instance_initializers: Vec<Initializer<'a>>,
     /// The flags of the field that tells whether assertions are disabled, if the class has it.
     pub(crate) assertion_field: Option<u16>,
-    /// For a local class.
+    /// For a local or anonymous class.
     pub(crate) enclosing_method: Option<EnclosingMethod<'a>>,
     /// In the order of the class file.
     pub(crate) methods: Vec<LoweredMethod<'a>>,
 }
 
-/// Where the declaration of a local class is (JVMS 25 §4.7.7).
+/// Where the declaration of a local or anonymous class is (JVMS 25 §4.7.7).
 #[derive(Clone, Copy)]
 pub(crate) struct EnclosingMethod<'a> {
     pub(crate) class: ClassId,
@@ -98,7 +98,7 @@ pub(crate) enum Step<'a> {
         call: &'a ResolvedCall,
         /// The enclosing instance in `qualifier.super(args)`.
         qualifier: Option<ExprId>,
-        args: &'a [ExprId],
+        args: ConstructorArguments<'a>,
         line: u32,
         /// The line of the opening parenthesis, if the source has the call.
         paren_line: Option<u32>,
@@ -121,6 +121,13 @@ pub(crate) enum Step<'a> {
         bridge: &'a Bridge,
         line: u32,
     },
+}
+
+pub(crate) enum ConstructorArguments<'a> {
+    Expressions(&'a [ExprId]),
+    /// The parameters of the constructor with the call, in an anonymous class (JLS 25
+    /// §15.9.5.1).
+    Parameters,
 }
 
 pub(crate) enum Initializer<'a> {
@@ -297,12 +304,16 @@ fn field_initializers<'a>(
     })
 }
 
-/// The constructor of a class that declares none (JLS 25 §8.8.9).
+/// The constructor of a class that declares none (JLS 25 §8.8.9, §15.9.5.1).
 fn implicit_constructor<'a>(class: &'a Class, info: &'a ConstructorInfo) -> LoweredMethod<'a> {
     let call = Step::ConstructorCall {
         call: info.call.resolved(),
         qualifier: None,
-        args: &[],
+        args: if class.is_anonymous() {
+            ConstructorArguments::Parameters
+        } else {
+            ConstructorArguments::Expressions(&[])
+        },
         line: class.line,
         paren_line: None,
         span: class.name_span,
@@ -334,7 +345,7 @@ fn declared_constructor<'a>(
             let call = Step::ConstructorCall {
                 call: resolved,
                 qualifier: *qualifier,
-                args,
+                args: ConstructorArguments::Expressions(args),
                 line: *line,
                 paren_line: Some(*paren_line),
                 span: *span,
@@ -346,7 +357,7 @@ fn declared_constructor<'a>(
             let call = Step::ConstructorCall {
                 call: resolved,
                 qualifier: None,
-                args: &[],
+                args: ConstructorArguments::Expressions(&[]),
                 line: decl.open_line,
                 paren_line: None,
                 span: decl.name_span,
@@ -396,8 +407,13 @@ fn constructor<'a>(
             ACC_MANDATED
         };
         parameter_flags.push(ACC_FINAL | origin);
-        let declared = decl.into_iter().flat_map(|it| &it.params);
-        parameter_flags.extend(declared.map(|it| if it.is_final { ACC_FINAL } else { 0 }));
+        match decl {
+            Some(decl) => {
+                let is_final = decl.params.iter().map(|it| it.is_final);
+                parameter_flags.extend(is_final.map(|it| if it { ACC_FINAL } else { 0 }));
+            }
+            None => parameter_flags.extend(info.header.params.iter().map(|_| 0)),
+        }
         let captured = info.header.captured.iter();
         parameter_flags.extend(captured.map(|_| ACC_FINAL | ACC_SYNTHETIC));
     }

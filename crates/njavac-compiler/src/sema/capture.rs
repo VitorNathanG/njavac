@@ -1,20 +1,21 @@
-//! The local variables around local classes: those that the code of a class can name, and
-//! those whose values its objects keep (JLS 25 §6.5.6.1, §8.1.3).
+//! The local variables around local and anonymous classes: those that the code of a class can
+//! name, and those whose values its objects keep (JLS 25 §6.5.6.1, §8.1.3).
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 use super::constants::CompileConstant;
-use crate::ast::{Class, ClassId, ClassTable, ClassType, Type};
+use crate::ast::{Class, ClassId, ClassTable, ClassType, Name, Type};
 use crate::diagnostic::{CompileError, Diagnostic, SemaError};
 use crate::fxhash::FxHashMap;
 use crate::span::Span;
 
-/// Identity of a local variable or parameter that is in scope at a local class. The order is
-/// that of the declarations, among the variables that one class can name.
+/// Identity of a local variable or parameter that is in scope at a local or anonymous class. The
+/// order is that of the declarations, among the variables that one class can name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct VariableId(u32);
 
-/// A local variable or parameter that is in scope at a local class.
+/// A local variable or parameter that is in scope at a local or anonymous class.
 pub(super) struct OuterVariable {
     pub(super) name: String,
     pub(super) ty: Type,
@@ -26,12 +27,25 @@ pub(super) struct OuterVariable {
     pub(super) rethrown: Option<Vec<ClassType>>,
 }
 
-/// The variables of the enclosing code that are in scope at a local class.
+/// The variables of the enclosing code that are in scope at a local or anonymous class.
 pub(super) struct Environment<'a> {
     pub(super) class: ClassId,
     pub(super) variables: FxHashMap<String, VisibleVariable>,
-    /// That of the innermost local class around the declaration.
+    /// That of the innermost local or anonymous class around the declaration.
     pub(super) parent: Option<&'a Environment<'a>>,
+    /// Present for an anonymous class.
+    pub(super) creation: Option<&'a AnonymousCreation<'a>>,
+}
+
+/// What the expression that declares an anonymous class decides about its constructor (JLS 25
+/// §15.9.5.1).
+pub(super) struct AnonymousCreation<'a> {
+    /// The name of the type before the body.
+    pub(super) name: &'a Name,
+    /// The parameters, which are those of the superclass constructor.
+    pub(super) params: Vec<Type>,
+    /// The checked exceptions that the initializers can throw.
+    pub(super) thrown: RefCell<Vec<ClassType>>,
 }
 
 #[derive(Clone, Copy)]
@@ -184,8 +198,7 @@ impl Captures {
         }
         between.all(|class| {
             !classes.is_interface(class)
-                && (classes.instance_outer(class).is_some()
-                    || classes.outer(class) == Some(declaring))
+                && (classes.continues_context(class) || classes.outer(class) == Some(declaring))
         })
     }
 

@@ -1,5 +1,7 @@
 use crate::ast::StmtKind;
-use crate::desugar::{BodyKind, End, Initializer, LoweredMethod, Step, desugar};
+use crate::desugar::{
+    BodyKind, ConstructorArguments, End, Initializer, LoweredMethod, Step, desugar,
+};
 use crate::sema::EnclosingInstance;
 use crate::span::Span;
 use crate::test_library::standard;
@@ -43,13 +45,20 @@ impl Printer<'_> {
                 paren_line,
                 span,
             } => {
-                assert_eq!(call.invocation().parameter_types().len(), args.len());
+                let parameters = call.invocation().parameter_types().len();
+                let arguments = match args {
+                    ConstructorArguments::Expressions(args) => {
+                        assert_eq!(parameters, args.len());
+                        ""
+                    }
+                    ConstructorArguments::Parameters => " with the parameters",
+                };
                 assert_eq!(
                     call.enclosing() == Some(EnclosingInstance::Qualifier),
                     qualifier.is_some()
                 );
                 let text = self.text(*span);
-                format!("call {text} @{line} ({paren_line:?})")
+                format!("call {text} @{line} ({paren_line:?}){arguments}")
             }
             Step::InstanceInitializers => "initializers".to_owned(),
             Step::StaticInitializer(it) => self.initializer(it),
@@ -100,7 +109,12 @@ fn assert_lowered(source: &str, initializers: &[&str], methods: &[&str]) {
 }
 
 /// Check the instance initializers and the methods of the class at `position` of `source`.
-fn assert_class_lowered(source: &str, position: usize, initializers: &[&str], methods: &[&str]) {
+pub(super) fn assert_class_lowered(
+    source: &str,
+    position: usize,
+    initializers: &[&str],
+    methods: &[&str],
+) {
     let tokens = crate::lexer::lex(source).unwrap();
     let program = crate::parser::parse(vec![tokens]).unwrap();
     let analysis = crate::sema::analyze(&program, &["C.java"], standard()).unwrap();

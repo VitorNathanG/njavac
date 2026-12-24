@@ -341,16 +341,10 @@ fn object_creation_selects_a_constructor() {
     );
     assert_rejections(
         UnsupportedSyntax,
-        &[
-            (
-                "anonymous class body is unsupported",
-                &["void f() { new Negative() {}; }"],
-            ),
-            (
-                "parameterized type is unsupported",
-                &["void f() { new Negative<>(); }"],
-            ),
-        ],
+        &[(
+            "parameterized type is unsupported",
+            &["void f() { new Negative<>(); }"],
+        )],
     );
     for body in [
         "C(C a) {} C(Object a) {} void f() { new C(null); }",

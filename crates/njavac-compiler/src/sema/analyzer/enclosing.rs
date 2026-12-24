@@ -17,6 +17,26 @@ impl MethodAnalyzer<'_, '_, '_> {
         self.reached_classes().any(|it| it == target)
     }
 
+    /// Whether no static context is between the code and the body of `target`, which is around
+    /// it. The code can still lack an instance of `target`, in a constructor call of it.
+    pub(super) fn shares_context(&self, target: ClassId) -> bool {
+        let classes = self.class.classes;
+        let this_class = Some(self.class.this_class()).filter(|_| self.has_this);
+        let mut around = std::iter::successors(this_class, |&it| {
+            classes.outer(it).filter(|_| classes.continues_context(it))
+        });
+        around.any(|it| it == target)
+    }
+
+    /// Why the code does not reach an instance of `target`, which is around it.
+    pub(super) fn why_unreachable(&self, target: ClassId) -> &'static str {
+        if self.shares_context(target) {
+            "before the constructor call returns"
+        } else {
+            "from a static context"
+        }
+    }
+
     /// The classes of which the code has an instance, the own one first.
     fn reached_classes(&self) -> impl Iterator<Item = ClassId> {
         let this_class = Some(self.class.this_class()).filter(|_| self.has_this);
@@ -67,19 +87,17 @@ impl MethodAnalyzer<'_, '_, '_> {
     pub(super) fn validate_qualified_this(&mut self, name: &QualifiedName) -> SemaResult<Type> {
         let span = name.span();
         let class = self.scope.resolve_class(name, span)?;
-        let refuse = |problem: &str| {
-            let message = format!("`{}{problem}", name.name.text);
-            Err(Diagnostic::semantic(span, message).into())
-        };
+        let refuse = |message: String| Err(Diagnostic::semantic(span, message).into());
+        let simple_name = &name.name.text;
         let mut enclosing = self.scope.enclosing_classes();
         let Some(target) = enclosing.find(|&it| ClassType::Source(it) == class) else {
-            return refuse("` does not enclose the code");
+            return refuse(format!("`{simple_name}` does not enclose the code"));
         };
-        if !self.reaches_instance(target) {
-            return refuse(".this` cannot be referenced from a static context");
-        }
         if !self.has_instance(target) {
-            return refuse(".this` cannot be referenced before the constructor call returns");
+            let problem = self.why_unreachable(target);
+            return refuse(format!(
+                "`{simple_name}.this` cannot be referenced {problem}"
+            ));
         }
         self.use_instance(target);
         Ok(Type::Class(class))

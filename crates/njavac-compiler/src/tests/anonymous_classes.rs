@@ -1,0 +1,592 @@
+//! Classes that an object creation expression declares.
+
+use super::class_path::{Root, compile};
+use super::inheritance::{accept, method, refuse};
+use super::library_rules::method_references;
+use super::{DecodedFullClass, decode_full_class, desugar::assert_class_lowered};
+use crate::diagnostic::DiagnosticCode::{
+    CodegenError, ParseError, SemanticError, UnsupportedSemantic, UnsupportedSyntax,
+};
+use crate::library::Library;
+use crate::test_library::{
+    ABSTRACT, ClassSpec, FINAL, INTERFACE, PROTECTED, PUBLIC, SYNTHETIC, library_of_file,
+};
+
+fn class_files() -> (Root, Library) {
+    let root = Root::with(&[
+        ClassSpec::new(PUBLIC | ABSTRACT, "l/Open")
+            .method(PROTECTED, "<init>", "(I)V")
+            .method(PUBLIC, "<init>", "()V")
+            .method(0, "<init>", "(J)V"),
+        ClassSpec::new(PUBLIC, "l/Throwing")
+            .method(PROTECTED, "<init>", "()V")
+            .throws(&["java/io/IOException"]),
+        ClassSpec::new(PUBLIC, "l/Checked")
+            .extends("java/lang/Exception")
+            .method(PUBLIC, "<init>", "()V"),
+        ClassSpec::new(PUBLIC, "l/Missing")
+            .extends("java/io/IOException")
+            .method(PUBLIC, "<init>", "()V"),
+        ClassSpec::new(PUBLIC | INTERFACE | ABSTRACT, "l/Generic")
+            .signed("<T:Ljava/lang/Object;>Ljava/lang/Object;"),
+    ]);
+    let library = root.library(&["d"]);
+    (root, library)
+}
+
+fn class<'c>(classes: &'c [DecodedFullClass], name: &str) -> &'c DecodedFullClass {
+    let mut classes = classes.iter();
+    classes.find(|it| it.this_class == name).expect(name)
+}
+
+/// The synthetic fields and the descriptor of the constructor.
+fn hidden(classes: &[DecodedFullClass], name: &str) -> String {
+    let class = class(classes, name);
+    let fields = class.fields.iter();
+    let fields = fields.filter(|it| it.access_flags == FINAL | SYNTHETIC);
+    let mut parts: Vec<String> = fields.map(|it| it.name.clone()).collect();
+    let mut constructors = class.methods.iter().filter(|it| it.name == "<init>");
+    let constructor = constructors.next().expect("a class has a constructor");
+    assert!(constructors.next().is_none());
+    assert_eq!(constructor.access_flags, 0);
+    parts.push(constructor.descriptor.clone());
+    parts.join(" ")
+}
+
+#[test]
+fn anonymous_classes_have_numbers_and_name_their_method() {
+    let (_root, library) = class_files();
+    let source = "package r; class A { \
+         Object f = new Object() { Object g = new Object() {}; }; \
+         static class T { T(Object o) {} } \
+         A() { new T(new Runnable() { public void run() {} }) {}; } \
+         static { new Object() {}; } \
+         static void m() { class X { Object h() { return new Object() {}; } } } }";
+    let units = compile(&library, &[source]).unwrap();
+    let own = |name: &str| Some(name.to_owned());
+    let expected = [
+        ("r/A$1", "java/lang/Object", "r/A", None),
+        ("r/A$1$1", "java/lang/Object", "r/A$1", None),
+        // The body of the argument begins first.
+        ("r/A$2", "java/lang/Object", "r/A", own("<init>()V")),
+        ("r/A$3", "r/A$T", "r/A", own("<init>()V")),
+        ("r/A$4", "java/lang/Object", "r/A", None),
+        (
+            "r/A$1X$1",
+            "java/lang/Object",
+            "r/A$1X",
+            own("h()Ljava/lang/Object;"),
+        ),
+    ];
+    for (name, superclass, outer, place) in expected {
+        let mut classes = units[0].classes.iter();
+        let class = classes.find(|it| it.binary_name.replace('.', "/") == name);
+        let bytes = &class.expect(name).bytes;
+        let class = decode_full_class(bytes);
+        assert_eq!(class.super_class, superclass);
+        assert_eq!(class.access_flags, 0x20);
+        assert_eq!(class.enclosing_method, Some((outer.to_owned(), place)));
+        assert_eq!(class.nest_host.as_deref(), Some("r/A"));
+        let has_interface = name == "r/A$2";
+        let interfaces = has_interface.then_some("java/lang/Runnable");
+        assert_eq!(class.interfaces, Vec::from_iter(interfaces));
+        let record = library_of_file(name, bytes.clone()).find(name).unwrap();
+        let record = record.unwrap();
+        let entry = record.own_inner_class().unwrap();
+        assert_eq!((&entry.outer, &entry.name, entry.flags), (&None, &None, 0));
+    }
+}
+
+#[test]
+fn a_number_skips_the_names_of_other_source_classes() {
+    let (_root, library) = class_files();
+    let source = "class A { Object f = new Object() {}; } class A$1 {} class A$2 {}";
+    let names: Vec<String> = accept(&library, source)
+        .into_iter()
+        .map(|it| it.this_class)
+        .collect();
+    assert_eq!(names, ["A", "A$3", "A$1", "A$2"]);
+}
+
+#[test]
+fn the_constructor_passes_its_parameters_to_the_superclass() {
+    assert_class_lowered(
+        "class C { C(final int a, long b) {}
+ Object f(int q) {
+  return
+   new C(q, 2) { int g() { return q; } };
+ }
+}",
+        1,
+        &[],
+        &[
+            "0x0 <init>(LC;IJI)V [8010, 0, 0, 1010] at `C`:4: outer instance @4, captured variables @4, call `C`:4 @4 (None) with the parameters, initializers, 0 statements; return None",
+            "0x0 g()I at `g`:4: 1 statements; unreachable",
+        ],
+    );
+}
+
+#[test]
+fn a_class_takes_an_instance_and_variables_where_the_code_has_them() {
+    let (_root, library) = class_files();
+    for (program, name, expected) in [
+        (
+            "class A { Object f() { return new Object() {}; } }",
+            "A$1",
+            "(LA;)V",
+        ),
+        (
+            "class A { Object f() { return new Object() { A g() { return A.this; } }; } }",
+            "A$1",
+            "this$0 (LA;)V",
+        ),
+        (
+            "class A { static Object f(int p) { return new Object() { int g() { return p; } }; } }",
+            "A$1",
+            "val$p (I)V",
+        ),
+        (
+            "class A { static Object f = new Object() {}; }",
+            "A$1",
+            "()V",
+        ),
+        ("interface I { Object K = new Object() {}; }", "I$1", "()V"),
+        (
+            "interface I { default Object f() { return new Object() {}; } }",
+            "I$1",
+            "(LI;)V",
+        ),
+        // What the superclass captures.
+        (
+            "class A { static void f(int p) { class T { T(long q) {} int g() { return p; } } new T(1) {}; } }",
+            "A$1",
+            "val$p (JI)V",
+        ),
+        // A constant is no captured variable.
+        (
+            "class A { static void f() { final int c = 1; new Object() { int g() { return c; } }; } }",
+            "A$1",
+            "()V",
+        ),
+        // An inner superclass gets its instance from those around.
+        (
+            "class A { class T {} class B { Object f() { return new T() {}; } } }",
+            "A$B$1",
+            "(LA$B;)V",
+        ),
+    ] {
+        assert_eq!(
+            hidden(&accept(&library, program), name),
+            expected,
+            "{program}"
+        );
+    }
+}
+
+#[test]
+fn a_constructor_call_gives_the_instance_around_its_class() {
+    let (_root, library) = class_files();
+    for (program, name, expected) in [
+        (
+            "class A { int f; class B { B(Object o) {} B() { this(new Object() { int g() { return f; } }); } } }",
+            "A$B$1",
+            "this$0 (LA;)V",
+        ),
+        (
+            "class A { A(Object o) {} A() { this(new Object() {}); } }",
+            "A$1",
+            "()V",
+        ),
+        // The parameters of the constructor, and the variables around its class.
+        (
+            "class A { void f(int v) { class B { B(Object o) {} B(int p) { this(new Object() { int g() { return v + p; } }); } } } }",
+            "A$1B$1",
+            "val$v val$p (LA;II)V",
+        ),
+        (
+            "class A { static void f(int v) { class B { B(Object o) {} B() { this(new Object() { int g() { return v; } }); } } } }",
+            "A$1B$1",
+            "val$v (I)V",
+        ),
+        (
+            "class A { static void f(int v) { class T { int g() { return v; } } class B { B(T o) {} B() { this(new T() {}); } } } }",
+            "A$1B$1",
+            "val$v (I)V",
+        ),
+        // The qualifier of `super`.
+        (
+            "class A { class In {} class B extends In { B() { new Object() { A g() { return A.this; } }.g().super(); } } }",
+            "A$B$1",
+            "this$0 (LA;)V",
+        ),
+        // The body of an argument has its own objects.
+        (
+            "class A { int x; class B { B(Object o) {} B() { this(new Object() { int y; Object g() { return new Object() { int h() { return x + y; } }; } }); } } }",
+            "A$B$1$1",
+            "this$2 (LA$B$1;)V",
+        ),
+    ] {
+        assert_eq!(
+            hidden(&accept(&library, program), name),
+            expected,
+            "{program}"
+        );
+    }
+    refuse(
+        &library,
+        &[
+            (
+                SemanticError,
+                "`A.this` cannot be referenced before the constructor call returns",
+                &[
+                    "class A { A(Object o) {} A() { this(new Object() { A g() { return ¦A.this; } }); } }",
+                    "class A { A(Object o) {} A() { this(new Object() { Object g() { return new Object() { A h() { return ¦A.this; } }; } }); } }",
+                ],
+            ),
+            (
+                SemanticError,
+                "non-static field `q` cannot be referenced before the constructor call returns",
+                &[
+                    "class A { int q; A(Object o) {} A() { this(new Object() { int g() { return ¦q; } }); } }",
+                ],
+            ),
+            (
+                SemanticError,
+                "non-static method `q` cannot be referenced before the constructor call returns",
+                &[
+                    "class A { void q() {} A(Object o) {} A() { this(new Object() { void g() { ¦q(); } }); } }",
+                ],
+            ),
+            (
+                SemanticError,
+                "`In` is an inner class, which needs an enclosing instance",
+                &["class A { class In {} A(Object o) {} A() { this(new ¦In() {}); } }"],
+            ),
+            (
+                UnsupportedSemantic,
+                "an anonymous class before the constructor call is unsupported",
+                &["class A { A(Object o) {} A() { Object o = new ¦Object() {}; this(o); } }"],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn the_superclass_constructor_is_called_for_the_anonymous_class() {
+    let (_root, library) = class_files();
+    let program = "class A { void f(byte b) { new l.Open(b) {}; new l.Open() {}; } }";
+    let classes = accept(&library, program);
+    let expected = "special l/Open.<init>:(I)V";
+    let constructor = method(class(&classes, "A$1"), "<init>", "(LA;I)V");
+    let references = method_references(class(&classes, "A$1"), constructor);
+    assert!(references.contains(&expected.to_owned()), "{references:?}");
+    for program in [
+        "class A { static class T { private T(int x) {} } void f() { new T(1) {}; } }",
+        "class A { void f() { abstract class T { abstract int g(); } new T() { int g() { return 1; } }.g(); } }",
+        "package p; class A { void f() { new q.B(1) {}; } } | package q; public class B { protected B(int x) {} }",
+    ] {
+        accept(&library, program);
+    }
+    refuse(
+        &library,
+        &[(
+            SemanticError,
+            "constructor `B` has package access in `q.B`",
+            &[
+                "package p; class A { void f() { new q.¦B(1) {}; } } | package q; public class B { B(int x) {} }",
+            ],
+        )],
+    );
+}
+
+#[test]
+fn the_expression_has_the_type_of_the_class() {
+    let (_root, library) = class_files();
+    for program in [
+        "class A { int f() { return new Object() { int y = 1; }.y + new Object() { int g() { return 2; } }.g(); } }",
+        "class A { Runnable f() { return new Thread() { public void run() {} }; } }",
+        "class A { static long g(Object o) { return 1; } static int g(Runnable r) { return 2; } \
+             int f() { return g(new Runnable() { public void run() {} }); } }",
+        "class A { Object f(boolean b) { return b ? new Object() {} : new Object() {}; } }",
+        "class A { String f() { return \"\" + new Object() {}; } }",
+        "class A { Runnable f() { return (Runnable) new Object() {}; } }",
+    ] {
+        accept(&library, program);
+    }
+    refuse(
+        &library,
+        &[
+            (
+                SemanticError,
+                "cannot assign `<anonymous Object>` to `Runnable`",
+                &["class A { Runnable f() { ¦return new Object() { public void run() {} }; } }"],
+            ),
+            (
+                UnsupportedSemantic,
+                "a conditional expression over unrelated types is unsupported",
+                &[
+                    "class A { Object f(boolean b) { ¦return b ? new Runnable() { public void run() {} } : new Runnable() { public void run() {} }; } }",
+                ],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn declarations_are_checked() {
+    let (_root, library) = class_files();
+    refuse(
+        &library,
+        &[
+            (
+                SemanticError,
+                "`F` is final",
+                &["class A { static final class F {} Object f = new ¦F() {}; }"],
+            ),
+            (
+                SemanticError,
+                "an anonymous class of an interface takes no arguments",
+                &["class A { Object f = new ¦Runnable(1) { public void run() {} }; }"],
+            ),
+            (
+                SemanticError,
+                "the constructor of `java.lang.Object` takes no arguments",
+                &["class A { Object f = new ¦Object(1) {}; }"],
+            ),
+            (
+                SemanticError,
+                "cannot find symbol `Missing`",
+                &["class A { Object f = new ¦Missing() {}; }"],
+            ),
+            (
+                SemanticError,
+                "duplicate field `a`",
+                &["class A { Object f = new Object() { int a, ¦a; }; }"],
+            ),
+            (
+                SemanticError,
+                "variable `a` might not have been initialized",
+                &["class A { Object f = new Object() { final int ¦a; }; }"],
+            ),
+            (
+                SemanticError,
+                "initializer must be able to complete normally",
+                &["class A { Object f = new Object() { ¦{ throw new RuntimeException(); } }; }"],
+            ),
+            (
+                UnsupportedSemantic,
+                "implementing the generic interface `Generic` is unsupported",
+                &["class A { Object f = new ¦l.Generic() {}; }"],
+            ),
+            (
+                UnsupportedSyntax,
+                "an anonymous class after a qualified `new` is unsupported",
+                &["class A { class In {} Object f(A a) { return a.new In() ¦{}; } }"],
+            ),
+            (
+                UnsupportedSyntax,
+                "parameterized type is unsupported",
+                &["class A { Object f = new ¦Comparable<A>() {}; }"],
+            ),
+            (
+                ParseError,
+                "expected identifier, found LParen",
+                &["class A { Object f = new Object() { Object¦() {} }; }"],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn the_body_sees_what_is_around_the_expression() {
+    let (_root, library) = class_files();
+    for program in [
+        // A local class in scope, as the superclass and in the body.
+        "class A { void f() { class L {} new L() { L g() { return new L(); } }; } }",
+        // Fields that are declared later.
+        "class A { int f = new Object() { int g() { return h; } }.g(); int h = 1; }",
+        // An assignment in the arguments.
+        "class A { A(int x) {} static void f() { int p; new A(p = 1) { int g() { return p; } }; } }",
+        "class A { final int x; A() { x = 1; new Object() { int g() { return x; } }; } }",
+        // The class can have a variable or class with a name from around it.
+        "class A { void f(int p) { new Object() { void g() { long p = 1; class f {} } }; } }",
+        "class A { int f(int x) { switch (x) { case 1: final int k = 1; return new Object() { int g(int y) { switch (y) { case k: return 2; } return 3; } }.g(1); } return 0; } }",
+    ] {
+        accept(&library, program);
+    }
+    refuse(
+        &library,
+        &[
+            (
+                SemanticError,
+                "the local `p`, which a class in its scope uses, is neither `final` nor effectively final",
+                &["class A { void f(int p) { p++; new Object() { int g() { return ¦p; } }; } }"],
+            ),
+            (
+                SemanticError,
+                "local `p` might not have been initialized before the class",
+                &[
+                    "class A { void f() { int p; new Object() { int g() { return ¦p; } }; } }",
+                    "class A { void f(boolean b) { int p; Object o = b && (p = 1) > 0 ? \"\" : new Object() { int g() { return ¦p; } }; } }",
+                ],
+            ),
+            (
+                SemanticError,
+                "cannot assign a value to final variable `x`",
+                &["class A { final int x; A() { new Object() { void g() { ¦x = 1; } }; x = 2; } }"],
+            ),
+            (
+                SemanticError,
+                "`A.this` cannot be referenced from a static context",
+                &["class A { static Object f = new Object() { A g() { return ¦A.this; } }; }"],
+            ),
+            (
+                SemanticError,
+                "`In` is an inner class, which needs an enclosing instance",
+                &["class A { class In {} static Object f() { return new ¦In() {}; } }"],
+            ),
+            (
+                SemanticError,
+                "the local class `X` cannot be created or extended from another static context",
+                &[
+                    "class A { static void f() { class X {} class Y { static void g() { new ¦X() {}; } } } }",
+                ],
+            ),
+            (
+                SemanticError,
+                "cannot assign a value to local `p` in a class in its scope",
+                &["class A { void f(int p) { new Object() { void g() { ¦p = 2; } }; } }"],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn the_expression_throws_what_the_initializers_and_the_superclass_throw() {
+    let (_root, library) = class_files();
+    let throwing = "static int g() throws java.io.IOException { return 1; }";
+    let declared = |classes: &[DecodedFullClass], descriptor: &str| {
+        let constructor = method(class(classes, "A$1"), "<init>", descriptor);
+        constructor.exceptions.clone().unwrap_or_default()
+    };
+    for (body, exceptions) in [
+        ("new l.Throwing() {};", &["java/io/IOException"][..]),
+        ("new Object() { int x = g(); };", &["java/io/IOException"]),
+        ("new Object() { { g(); } };", &["java/io/IOException"]),
+        (
+            "new Object() { static int x = g(); };",
+            &["java/io/IOException"],
+        ),
+        (
+            "new Object() { { if (g() > 1) throw new l.Checked(); } };",
+            &["java/io/IOException", "l/Checked"],
+        ),
+        // The class of one exception includes another one.
+        (
+            "new Object() { { if (g() > 1) throw new l.Missing(); } };",
+            &["java/io/IOException"],
+        ),
+        (
+            "new Object() { { if (hashCode() > 1) throw new l.Missing(); g(); } };",
+            &["java/io/IOException"],
+        ),
+        (
+            "new Object() { { if (hashCode() > 1) throw new Error(); } };",
+            &[],
+        ),
+        (
+            "new Object() { { try { g(); } catch (java.io.IOException e) {} } };",
+            &[],
+        ),
+    ] {
+        let program =
+            format!("class A {{ {throwing} static void f() throws Exception {{ {body} }} }}");
+        assert_eq!(
+            declared(&accept(&library, &program), "()V"),
+            exceptions,
+            "{body}"
+        );
+    }
+    let program = format!(
+        "class A {{ {throwing} void f() {{ try {{ new Object() {{ int x = g(); }}; }} catch (java.io.IOException e) {{}} }} }}"
+    );
+    accept(&library, &program);
+    let unreported = |body: &str| format!("class A {{ {throwing} {body} }}");
+    refuse(
+        &library,
+        &[
+            (
+                SemanticError,
+                "unreported checked exception thrown by an initializer of the class body",
+                &[
+                    &unreported("void f() { new ¦Object() { int x = g(); }; }"),
+                    &unreported("Object f = new ¦Object() { { g(); } };"),
+                ],
+            ),
+            (
+                SemanticError,
+                "unreported checked exception thrown by constructor `Throwing`",
+                &["class A { void f() { new l.¦Throwing() {}; } }"],
+            ),
+            (
+                SemanticError,
+                "unreported checked exception thrown by method `g`",
+                &[&unreported(
+                    "void f() { new Object() { void h() { ¦g(); } }; }",
+                )],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_class_is_declared_wherever_its_expression_is() {
+    let (_root, library) = class_files();
+    for (body, count) in [
+        ("if (false) { new Object() {}; }", 1),
+        ("Object o = false ? new Object() {} : null;", 1),
+        ("try { f(); } finally { new Object() {}; }", 1),
+        (
+            "Object[][] o = { { new Object() {} }, { new Object() {} } };",
+            2,
+        ),
+        (
+            "for (Object o = new Object() {}; o == null; o = new Object() {}) { }",
+            2,
+        ),
+        ("assert new Object() {} != null : new Object() {};", 2),
+        ("synchronized (new Object() {}) { }", 1),
+        ("throw new RuntimeException() {};", 1),
+        (
+            "int x = new int[] { 1 }[new Object() { int g() { return 0; } }.g()];",
+            1,
+        ),
+    ] {
+        let program = format!("class A {{ void f() {{ {body} }} }}");
+        assert_eq!(accept(&library, &program).len(), 1 + count, "{body}");
+    }
+}
+
+#[test]
+fn hidden_parameters_count_for_the_limit_of_parameters() {
+    let (_root, library) = class_files();
+    let program = |count: usize, method: &str| {
+        let parameters: Vec<String> = (0..count).map(|it| format!("int p{it}")).collect();
+        let arguments = vec!["0"; count].join(", ");
+        let parameters = parameters.join(", ");
+        format!(
+            "class A {{ static class T {{ T({parameters}) {{}} }} {method} {{ new ¦T({arguments}) {{}}; }} }}"
+        )
+    };
+    for accepted in [program(254, "static void f()"), program(253, "void f()")] {
+        accept(&library, &accepted.replace('¦', ""));
+    }
+    refuse(
+        &library,
+        &[(
+            CodegenError,
+            "method requires more than 255 parameter slots",
+            &[&program(254, "void f()")],
+        )],
+    );
+}

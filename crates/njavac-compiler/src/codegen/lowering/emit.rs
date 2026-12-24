@@ -286,8 +286,8 @@ impl<'m> Gen<'_, 'm> {
         }
     }
 
-    /// Load a variable that a local class captures: from the variable itself, or from the
-    /// parameter or the field of a class that captures it, too.
+    /// Load a variable that a local or anonymous class captures: from the variable itself, or
+    /// from the parameter or the field of a class that captures it, too.
     pub(super) fn emit_captured(&mut self, id: VariableId) -> Result<(), CodegenError> {
         if let Some(local) = self.info.outer_variable(id) {
             return self.emit_load_local(local);

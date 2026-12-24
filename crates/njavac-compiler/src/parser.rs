@@ -23,9 +23,9 @@ mod statement;
 use crate::ast::{
     ArrayInit, ArrayInitArena, ArrayInitId, Class, ClassKind, ClassMember, ClassModifiers,
     ClassPlace, ConstructorDecl, ExprArena, ExprId, ExprKind, FieldDecl, FieldDeclarator,
-    FieldModifiers, Import, InitializerBlock, LocalPlace, MethodBody, MethodDecl, MethodKind,
-    MethodModifiers, Modifier, ModifierKind, Name, Param, PrimitiveType, Program, QualifiedName,
-    ReturnTypeSyntax, TypeBase, TypeSyntax, Unit, VarInit, Visibility,
+    FieldModifiers, Import, InitializerBlock, LocalKind, LocalPlace, MethodBody, MethodDecl,
+    MethodKind, MethodModifiers, Modifier, ModifierKind, Name, Param, PrimitiveType, Program,
+    QualifiedName, ReturnTypeSyntax, TypeBase, TypeSyntax, Unit, VarInit, Visibility,
     validate_constructor_modifiers, validate_no_duplicate_or_conflicting_access,
 };
 use crate::diagnostic::{CompileResult, Diagnostic, UnitDiagnostic};
@@ -292,8 +292,8 @@ impl Parser {
     //        | modifiers `interface` Name [ `extends` names ] body
     // names -> name { `,` name }
     // body -> `{` { member | class | `;` } `}`
-    /// The declaration after `modifiers`, which start at `start`. Add it and then the classes in
-    /// it to those of the program, and return its position.
+    /// The declaration after `modifiers`, which start at `start`. Return its position in the
+    /// program.
     fn class(
         &mut self,
         start: Span,
@@ -352,21 +352,11 @@ impl Parser {
                 interfaces.push(self.type_name()?);
             }
         }
-        self.expect(&TokenKind::LBrace)?;
-
-        // The classes in the body follow the class, which gets its members at the end.
-        let position = self.classes.len();
-        let enclosing = self.member;
-        let first_expr = self.exprs.len();
-        self.classes.push(Class {
+        let is_local = place == ClassPlace::InBlock;
+        self.class_body(Class {
             unit: self.unit,
-            outer: enclosing.map(|it| it.class),
-            local: enclosing
-                .filter(|_| place == ClassPlace::InBlock)
-                .map(|it| LocalPlace {
-                    member: it.position,
-                    previous: it.last_local,
-                }),
+            outer: self.member.map(|it| it.class),
+            local: is_local.then(|| self.local_place(LocalKind::Named)),
             span: start,
             is_static,
             visibility,
@@ -377,8 +367,52 @@ impl Parser {
             interfaces,
             line,
             members: Vec::new(),
-            exprs: self.exprs.range_from(first_expr),
-        });
+            exprs: self.exprs.range_from(self.exprs.len()),
+        })
+    }
+
+    /// The current place in a class member.
+    fn local_place(&self, kind: LocalKind) -> LocalPlace {
+        let member = self.member.expect("the code is in a member");
+        LocalPlace {
+            member: member.position,
+            previous: member.last_local,
+            kind,
+        }
+    }
+
+    /// The anonymous class whose body follows `new name(args)`.
+    #[inline(never)]
+    fn anonymous_class(&mut self, name: &QualifiedName) -> CompileResult<usize> {
+        self.class_body(Class {
+            unit: self.unit,
+            outer: self.member.map(|it| it.class),
+            local: Some(self.local_place(LocalKind::Anonymous)),
+            span: name.span(),
+            is_static: false,
+            visibility: Visibility::PackagePrivate,
+            kind: ClassKind::Open,
+            name: format!("<anonymous {}>", name.name.text),
+            name_span: name.span(),
+            superclass: Some(name.clone()),
+            interfaces: Vec::new(),
+            line: self.line(),
+            members: Vec::new(),
+            exprs: self.exprs.range_from(self.exprs.len()),
+        })
+    }
+
+    /// Parse the body of `class`, whose span is that of its header. Add it and then the classes
+    /// in it to those of the program, and return its position.
+    fn class_body(&mut self, class: Class) -> CompileResult<usize> {
+        self.expect(&TokenKind::LBrace)?;
+
+        // The classes in the body follow the class, which gets its members at the end.
+        let position = self.classes.len();
+        let enclosing = self.member;
+        let first_expr = self.exprs.len();
+        let start = class.span;
+        self.classes.push(class);
         let mut members = Vec::new();
         self.skip_semicolons();
         while !matches!(self.peek(), TokenKind::RBrace) {

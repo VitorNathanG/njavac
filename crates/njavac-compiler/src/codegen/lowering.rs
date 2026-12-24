@@ -19,7 +19,9 @@ use crate::classfile::{
     Attribute, BootstrapMethod, ClassfileError, CodeAttribute, ConstantPool, Method as CfMethod,
     TableKind,
 };
-use crate::desugar::{Body, BodyKind, End, Initializer, LoweredClass, LoweredMethod, Step};
+use crate::desugar::{
+    Body, BodyKind, ConstructorArguments, End, Initializer, LoweredClass, LoweredMethod, Step,
+};
 use crate::diagnostic::CompileResult;
 use crate::fxhash::FxHashMap;
 use crate::sema::{
@@ -380,7 +382,7 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
         &mut self,
         call: &ResolvedCall,
         qualifier: Option<ExprId>,
-        args: &[ExprId],
+        args: &ConstructorArguments<'_>,
         paren_line: Option<u32>,
     ) -> Result<(), CodegenError> {
         self.emit_this()?;
@@ -391,11 +393,25 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
             }
             None => {}
         }
-        self.gen_arguments(call, args)?;
+        match args {
+            ConstructorArguments::Expressions(args) => self.gen_arguments(call, args)?,
+            ConstructorArguments::Parameters => {
+                for (index, &ty) in call.invocation().parameter_types().iter().enumerate() {
+                    self.emit_parameter(index, ty)?;
+                }
+                self.emit_captured_arguments(call.invocation())?;
+            }
+        }
         if let Some(line) = paren_line {
             self.mark_line(line);
         }
         self.emit_constructor_call(call.invocation())
+    }
+
+    /// Load the declared parameter at `index` of a method whose body the source does not have.
+    fn emit_parameter(&mut self, index: usize, ty: Type) -> Result<(), CodegenError> {
+        let slot = self.slots[index].expect("a parameter has a slot");
+        self.emit_load(slot, ty)
     }
 
     /// Call the target of `bridge` with the parameters, and return its result.
@@ -404,8 +420,7 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
         self.emit_this()?;
         let parameters = method.parameter_types().iter();
         for (index, (&ty, &expected)) in parameters.zip(target.parameter_types()).enumerate() {
-            let slot = self.slots[index].expect("a parameter has a slot");
-            self.emit_load(slot, ty)?;
+            self.emit_parameter(index, ty)?;
             if ty != expected {
                 self.emit_check_cast(expected)?;
             }

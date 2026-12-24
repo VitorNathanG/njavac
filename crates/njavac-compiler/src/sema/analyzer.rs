@@ -1,3 +1,4 @@
+mod anonymous_class;
 mod assertions;
 mod attribution;
 mod enclosing;
@@ -10,6 +11,7 @@ pub(super) use attribution::{OBJECT_METHODS, ObjectMethodCall};
 use attribution::ResultUse;
 use exceptions::{Handler, TryBlock, innermost_finally};
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use crate::ast::{
@@ -22,7 +24,7 @@ use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::java_string::JavaString;
 use crate::span::Span;
 
-use super::capture::{Environment, OuterVariable, VariableId, VisibleVariable};
+use super::capture::{AnonymousCreation, Environment, OuterVariable, VariableId, VisibleVariable};
 use super::constants::{CompileConstant, PrimitiveConstant};
 use super::library_member::library_field;
 use super::member::{FoundField, NamedVariable};
@@ -326,6 +328,29 @@ pub(super) fn analyze_instance_init(
     })
 }
 
+/// The code that calls a constructor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConstructorCaller {
+    /// An object creation expression without a body.
+    Creation,
+    /// `this(...)` or `super(...)`.
+    Constructor,
+    /// The constructor of this anonymous class. The arguments are those of the expression with
+    /// its body (JLS 25 §15.9.5.1).
+    AnonymousClass(ClassId),
+}
+
+impl ConstructorCaller {
+    fn receiver(self) -> CallReceiver {
+        match self {
+            ConstructorCaller::Creation => CallReceiver::NewObject,
+            ConstructorCaller::Constructor | ConstructorCaller::AnonymousClass(_) => {
+                CallReceiver::This
+            }
+        }
+    }
+}
+
 /// The checked exceptions that a body may throw (JLS 25 §11.2.3).
 #[derive(Clone, Copy)]
 enum Permitted<'c> {
@@ -333,6 +358,8 @@ enum Permitted<'c> {
     Clause(&'c [String]),
     /// What the clause of each of these constructors permits.
     Constructors(&'c [MethodHeader]),
+    /// All of them, which are added here: in the initializers of an anonymous class.
+    All(&'c RefCell<Vec<ClassType>>),
 }
 
 /// The analysis of one constructor, before it is joined with its header.
@@ -376,16 +403,7 @@ pub(super) fn analyze_constructor(
     let (params, stmts) = decl.map_or((&[][..], &[][..]), |decl| {
         (decl.params.as_slice(), decl.body.as_slice())
     });
-    let mut analyzer = MethodAnalyzer::new_method(
-        class,
-        Type::Void,
-        Permitted::Clause(&header.exceptions),
-        true,
-        expr_facts,
-    );
-    analyzer.track_blank_finals(false);
-    analyzer.early_construction = true;
-    analyzer.has_outer_parameter = true;
+    let mut analyzer = MethodAnalyzer::new_constructor(class, &header.exceptions, expr_facts);
     analyzer.declare_params(params, &header.params)?;
 
     let call_index = stmts
@@ -465,6 +483,25 @@ pub(super) fn analyze_constructor(
     })
 }
 
+/// Analyze the constructor of an anonymous class, which passes its parameters to the superclass
+/// constructor (JLS 25 §15.9.5.1).
+pub(super) fn analyze_anonymous_constructor(
+    creation: &AnonymousCreation<'_>,
+    class: &ClassContext<'_>,
+    instance_init: &InstanceInit,
+    expr_facts: &mut ExprFacts,
+) -> SemaResult<AnalyzedConstructor> {
+    let mut analyzer = MethodAnalyzer::new_constructor(class, &[], expr_facts);
+    let call = analyzer.anonymous_super_call(creation)?;
+    analyzer.finish_super_call(instance_init);
+    analyzer.require_blank_fields_assigned(None)?;
+    Ok(AnalyzedConstructor {
+        body: analyzer.finish()?,
+        call: ConstructorCall::Super(call),
+        alternate: None,
+    })
+}
+
 /// Reject a constructor that reaches itself through `this(...)` calls (JLS 25
 /// §8.8.7.1).
 pub(super) fn check_constructor_cycles(constructors: &[AnalyzedConstructor]) -> SemaResult<()> {
@@ -485,6 +522,11 @@ pub(super) fn check_constructor_cycles(constructors: &[AnalyzedConstructor]) -> 
         }
     }
     Ok(())
+}
+
+fn object_takes_no_arguments(span: Span) -> Diagnostic {
+    let message = "the constructor of `java.lang.Object` takes no arguments";
+    Diagnostic::semantic(span, message)
 }
 
 fn unknown_symbol(name: &Name) -> Diagnostic {
@@ -698,16 +740,30 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         Type::Class(ClassType::Source(self.class.this_class()))
     }
 
+    /// An analyzer for a constructor with this `throws` clause, before the constructor call.
+    fn new_constructor(
+        class: &'c ClassContext<'c>,
+        clause: &'c [String],
+        expr_facts: &'a mut ExprFacts,
+    ) -> Self {
+        let permitted = Permitted::Clause(clause);
+        let mut analyzer = Self::new_method(class, Type::Void, permitted, true, expr_facts);
+        analyzer.track_blank_finals(false);
+        analyzer.early_construction = true;
+        analyzer.has_outer_parameter = true;
+        analyzer
+    }
+
     /// An analyzer for the static or the instance initializers.
     fn new_initializer(
         class: &'c ClassContext<'c>,
         is_static: bool,
         expr_facts: &'a mut ExprFacts,
     ) -> Self {
-        let permitted = if is_static {
-            Permitted::Clause(&[])
-        } else {
-            Permitted::Constructors(&class.members.constructor_headers)
+        let permitted = match class.anonymous_creation() {
+            Some(creation) => Permitted::All(&creation.thrown),
+            None if is_static => Permitted::Clause(&[]),
+            None => Permitted::Constructors(&class.members.constructor_headers),
         };
         let mut analyzer = Self::new_method(class, Type::Void, permitted, !is_static, expr_facts);
         analyzer.track_blank_finals(is_static);
@@ -860,8 +916,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             self.use_instance(outer);
             EnclosingInstance::Current(outer)
         });
-        let receiver = CallReceiver::This;
-        let (id, call) = self.select_constructor(class, &name, args, receiver, span, exprs)?;
+        let caller = ConstructorCaller::Constructor;
+        let (id, call) = self.select_constructor(class, &name, args, caller, span, exprs)?;
         for field in self.class.own_fields() {
             self.require_field_unassigned(field.id, span)?;
         }
@@ -881,27 +937,23 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         exprs: &ExprArena,
     ) -> SemaResult<ResolvedCall> {
         let class = self.class.classes.superclass(self.class.this_class());
-        let receiver = CallReceiver::This;
+        let caller = ConstructorCaller::Constructor;
         let enclosing = self.superclass_instance(class, qualifier, span, exprs)?;
         match class {
             ClassType::Object if args.is_empty() => {
                 let constructor = ResolvedInvocation::object_constructor(self.class.classes);
-                Ok(ResolvedCall::new(receiver, constructor, &[]))
+                Ok(ResolvedCall::new(caller.receiver(), constructor, &[]))
             }
-            ClassType::Object => Err(Diagnostic::semantic(
-                span,
-                "the constructor of `java.lang.Object` takes no arguments",
-            )
-            .into()),
+            ClassType::Object => Err(object_takes_no_arguments(span).into()),
             ClassType::Source(source) => {
                 let name = self.class_name_at(class, span);
                 let (_, call) =
-                    self.select_constructor(source, &name, args, receiver, span, exprs)?;
+                    self.select_constructor(source, &name, args, caller, span, exprs)?;
                 Ok(call.with_enclosing(enclosing))
             }
             _ => {
                 let name = self.class_name_at(class, span);
-                self.select_library_constructor(class, &name, args, receiver, span, exprs)
+                self.select_library_constructor(class, &name, args, caller, span, exprs)
             }
         }
     }
@@ -1121,8 +1173,9 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             return Err(Diagnostic::semantic(
                 name.span,
                 format!(
-                    "non-static field `{}` cannot be referenced from a static context",
-                    name.text
+                    "non-static field `{}` cannot be referenced {}",
+                    name.text,
+                    self.why_unreachable(class)
                 ),
             )
             .into());

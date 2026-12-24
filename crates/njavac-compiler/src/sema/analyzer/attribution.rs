@@ -38,8 +38,8 @@ use super::super::{
 };
 use super::enclosing::{library_inner_class, needs_instance};
 use super::{
-    ActiveTarget, BoolFlowState, DaDuState, MethodAnalyzer, NamedVariable, OuterTarget, intersect,
-    unknown_symbol,
+    ActiveTarget, BoolFlowState, ConstructorCaller, DaDuState, MethodAnalyzer, NamedVariable,
+    OuterTarget, intersect, object_takes_no_arguments, unknown_symbol,
 };
 
 impl<'c> MethodAnalyzer<'_, 'c, '_> {
@@ -126,7 +126,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Record a call whose expression has type `ty`.
-    fn record_call(&mut self, expr: ExprId, ty: Type, call: ResolvedCall, exprs: &ExprArena) {
+    pub(super) fn record_call(
+        &mut self,
+        expr: ExprId,
+        ty: Type,
+        call: ResolvedCall,
+        exprs: &ExprArena,
+    ) {
         let (constant, flow) = self.eval_expr_facts(exprs, expr, ty);
         self.expr_facts.record_call(expr, ty, call, constant, flow);
     }
@@ -156,7 +162,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     OuterTarget::Field(target) => Ok(target),
                     OuterTarget::Variable(..) => {
                         let message = format!(
-                            "cannot assign a value to local `{}` in a local class",
+                            "cannot assign a value to local `{}` in a class in its scope",
                             name.text
                         );
                         Err(Diagnostic::semantic(name.span, message).into())
@@ -1710,7 +1716,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         };
         if let Some(class) = enclosing {
             if !self.reaches_instance(class) {
-                return Err(static_context(callee).into());
+                let problem = self.why_unreachable(class);
+                return Err(missing_instance(callee, problem).into());
             }
             self.use_instance(class);
         }
@@ -1767,7 +1774,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             }
             (MethodQualifier::None, false) if self.has_this => CallReceiver::This,
             (MethodQualifier::None | MethodQualifier::ClassName(_), false) => {
-                return Err(static_context(callee).into());
+                return Err(missing_instance(callee, "from a static context").into());
             }
         };
         let classes = self.class.classes;
@@ -1907,7 +1914,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         class: ClassType,
         name: &Name,
         args: &[ExprId],
-        receiver: CallReceiver,
+        caller: ConstructorCaller,
         span: Span,
         exprs: &ExprArena,
     ) -> SemaResult<ResolvedCall> {
@@ -1921,13 +1928,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             }
             return Err(needs_instance(name).into());
         }
-        require_instantiable(record, name, receiver)?;
+        require_instantiable(record, name, caller)?;
         let constructors = record
             .methods
             .iter()
             .filter(|it| it.name == CONSTRUCTOR_NAME && is_potentially_applicable(it, args.len()));
         let mut found = Found::nothing();
-        let access = self.constructor_access(receiver);
+        let access = self.constructor_access(caller);
         for constructor in constructors {
             let method = FoundMethod::Library(constructor);
             found.add(record, constructor.flags, method, access);
@@ -1956,7 +1963,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let params = params.expect("a chosen constructor has known parameters");
         let invocation =
             ResolvedInvocation::new(classes, class, CONSTRUCTOR_NAME, params, Type::Void);
-        Ok(ResolvedCall::new(receiver, invocation, &arg_types))
+        Ok(ResolvedCall::new(caller.receiver(), invocation, &arg_types))
     }
 
     /// Check that the analyzed code may throw the exceptions of a call (JLS 25 §11.2.1).
@@ -1969,13 +1976,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok(())
     }
 
-    /// A `protected` constructor of another package can be called only with `super(...)`
-    /// (JLS 25 §6.6.2.2).
-    fn constructor_access(&self, receiver: CallReceiver) -> Access<'c> {
-        self.scope.access.with(match receiver {
-            CallReceiver::NewObject => Selection::New,
-            _ => Selection::Own,
-        })
+    /// A `protected` constructor of another package can be called only with `super(...)`, or
+    /// for an anonymous class (JLS 25 §6.6.2.2).
+    fn constructor_access(&self, caller: ConstructorCaller) -> Access<'c> {
+        match caller {
+            ConstructorCaller::Creation => self.scope.access.with(Selection::New),
+            ConstructorCaller::Constructor => self.scope.access,
+            ConstructorCaller::AnonymousClass(class) => self.class.scopes[class.index()].access,
+        }
     }
 
     /// Validate the arguments and select a constructor of `class`. Return its identifier and the
@@ -1985,7 +1993,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         class: ClassId,
         name: &Name,
         args: &[ExprId],
-        receiver: CallReceiver,
+        caller: ConstructorCaller,
         span: Span,
         exprs: &ExprArena,
     ) -> SemaResult<(ConstructorId, ResolvedCall)> {
@@ -1993,9 +2001,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let owner = ClassType::Source(class);
         let record = self.class.classes.record(owner)?;
         let record = record.expect("a source class has a record");
-        require_instantiable(record, name, receiver)?;
+        require_instantiable(record, name, caller)?;
         let mut found = Found::nothing();
-        let access = self.constructor_access(receiver);
+        let access = self.constructor_access(caller);
         for header in headers.iter().filter(|it| it.params.len() == args.len()) {
             found.add(record, header.flags(), FoundMethod::Source(header), access);
         }
@@ -2010,7 +2018,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let (chosen, arg_types) =
             self.select_candidate(candidates, callee, args, span, exprs, false)?;
         self.check_exceptions(&chosen, callee)?;
-        let user = (self.class.this_class(), !self.has_this);
+        let user = match caller {
+            ConstructorCaller::AnonymousClass(class) => (class, false),
+            _ => (self.class.this_class(), !self.has_this),
+        };
         let captures = &mut self.expr_facts.captures;
         captures.add_creation(self.class.classes, user, class, span);
         let index = headers
@@ -2020,7 +2031,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let call = ResolvedCall::declared(
             self.class.classes,
             owner,
-            receiver,
+            caller.receiver(),
             &headers[index],
             &arg_types,
         );
@@ -2034,6 +2045,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         span: Span,
         exprs: &ExprArena,
     ) -> SemaResult<Type> {
+        if let Some(position) = new_object.body {
+            return self.validate_anonymous_class(expr, new_object, position, span, exprs);
+        }
         let class = &new_object.class;
         let name = &class.name;
         let class_type = match new_object.qualifier {
@@ -2053,7 +2067,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     class,
                     name,
                     &new_object.args,
-                    CallReceiver::NewObject,
+                    ConstructorCaller::Creation,
                     span,
                     exprs,
                 )?;
@@ -2064,18 +2078,12 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 let call = ResolvedCall::new(CallReceiver::NewObject, invocation, &[]);
                 (call, class_type)
             }
-            ClassType::Object => {
-                return Err(Diagnostic::semantic(
-                    name.span,
-                    "the constructor of `java.lang.Object` takes no arguments",
-                )
-                .into());
-            }
+            ClassType::Object => return Err(object_takes_no_arguments(name.span).into()),
             ClassType::String | ClassType::Library(_) => {
                 let args = &new_object.args;
-                let receiver = CallReceiver::NewObject;
+                let caller = ConstructorCaller::Creation;
                 let call =
-                    self.select_library_constructor(class_type, name, args, receiver, span, exprs)?;
+                    self.select_library_constructor(class_type, name, args, caller, span, exprs)?;
                 (call, class_type)
             }
             ClassType::Serializable | ClassType::CloneableSerializable => {
@@ -2429,8 +2437,8 @@ fn needs_accessor(member: Callee<'_>) -> Diagnostic {
     Diagnostic::unsupported_semantic(member.name.span, message)
 }
 
-fn static_context(callee: Callee<'_>) -> Diagnostic {
-    let message = format!("non-static {callee} cannot be referenced from a static context");
+fn missing_instance(callee: Callee<'_>, problem: &str) -> Diagnostic {
+    let message = format!("non-static {callee} cannot be referenced {problem}");
     Diagnostic::semantic(callee.name.span, message)
 }
 
@@ -2893,9 +2901,9 @@ fn is_this(exprs: &ExprArena, expr: ExprId) -> bool {
 fn require_instantiable(
     class: &ClassFileRecord,
     name: &Name,
-    receiver: CallReceiver,
+    caller: ConstructorCaller,
 ) -> SemaResult<()> {
-    if receiver == CallReceiver::NewObject && is_abstract(class) {
+    if caller == ConstructorCaller::Creation && is_abstract(class) {
         let message = format!("`{}` is abstract and cannot be instantiated", name.text);
         return Err(Diagnostic::semantic(name.span, message).into());
     }

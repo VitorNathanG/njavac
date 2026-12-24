@@ -1,7 +1,10 @@
-//! Local classes and the variables around them (JLS 25 §14.3, §8.1.3).
+//! Local classes, and the variables around local and anonymous classes (JLS 25 §14.3,
+//! §8.1.3).
 
-use super::{Assignments, Environment, MethodAnalyzer, OuterVariable, VisibleVariable};
-use crate::ast::{ClassId, ExprArena, ExprId, Name, Type};
+use super::{
+    AnonymousCreation, Assignments, Environment, MethodAnalyzer, OuterVariable, VisibleVariable,
+};
+use crate::ast::{ClassId, ExprArena, ExprId, LocalContext, Name, Type};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::sema::ResolvedVar;
 use crate::span::Span;
@@ -21,12 +24,27 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
         let class = self.class.classes.at(position);
         self.scope.local_class = Some(class);
+        let environment = self.environment(class, None);
+        self.class
+            .analyze_local_class(&environment, exprs, self.expr_facts)
+    }
+
+    /// The variables that the code of `class`, which is declared here, can name.
+    pub(super) fn environment<'e>(
+        &mut self,
+        class: ClassId,
+        creation: Option<&'e AnonymousCreation<'e>>,
+    ) -> Environment<'e>
+    where
+        'c: 'e,
+    {
         self.add_outer_variables();
         let ids = &self.outer_variables;
         let mut environment = Environment {
             class,
             variables: Default::default(),
             parent: self.class.environment,
+            creation,
         };
         for scope in &self.scopes {
             for (name, local) in &scope.symbols {
@@ -38,8 +56,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 environment.variables.insert(name.clone(), variable);
             }
         }
-        self.class
-            .analyze_local_class(&environment, exprs, self.expr_facts)
+        environment
     }
 
     /// Give each local in scope an identity that code of local classes can use.
@@ -64,7 +81,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
     }
 
-    /// Read `variable`, which is around the local class `class`, as the name `expr`.
+    /// Read `variable`, which is around the local or anonymous class `class`, as the name `expr`.
     pub(super) fn read_outer_variable(
         &mut self,
         expr: ExprId,
@@ -77,7 +94,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             Err(Diagnostic::semantic(name.span, message).into())
         };
         // The members of an interface are in a static context (JLS 25 §8.1.3).
-        if !self.reaches_instance(class) || self.class.classes.is_interface(class) {
+        if !self.shares_context(class) || self.class.classes.is_interface(class) {
             return refuse("cannot be referenced from a static context");
         }
         if !variable.is_assigned {
@@ -106,7 +123,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let local = self.outer_variables[position].1;
             if self.assignments[local.0] == Assignments::Repeated {
                 let message = format!(
-                    "the local `{}`, which a local class uses, is neither `final` nor effectively final",
+                    "the local `{}`, which a class in its scope uses, is neither `final` nor effectively final",
                     self.locals[local.0].name
                 );
                 return Err(Diagnostic::semantic(span, message).into());
@@ -127,7 +144,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 return false;
             }
             let scope = classes.local_scope(current);
-            is_static = scope.is_some_and(|it| it.is_static_context);
+            is_static = scope.is_some_and(|it| it.context == LocalContext::Static);
             let outer = classes.outer(current);
             current = outer.expect("the class of the code encloses it");
         }
