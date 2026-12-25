@@ -15,7 +15,7 @@ use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::{
     ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, Access, ErasedType, JAVA_LANG_OBJECT,
     JvmMethod, LibraryError, Member, NamedMethods, Selection, Supertype, any_holds,
-    conflicting_supertype, is_overridable, is_supertype, types_above_parents,
+    conflicting_supertype, is_supertype, types_above_parents,
 };
 use std::cell::LazyCell;
 use std::ops::Deref;
@@ -127,66 +127,9 @@ pub(super) fn check_type_arguments(
     Ok(())
 }
 
-/// Whether `member` overrides `other` of a supertype of its class, directly or through the
-/// methods of classes between them (JLS 25 §8.4.8.1).
-pub(super) fn overrides(
-    types: &[Supertype],
-    named: &NamedMethods<'_>,
-    member: &Member<'_>,
-    other: &Member<'_>,
-) -> Certain {
-    if !is_supertype(types, other.owner, member.owner) || other.method.flags & ACC_PRIVATE != 0 {
-        return Some(false);
-    }
-    let has_signature = named.is_subsignature(member.owner, member, other);
-    if has_signature == Some(false)
-        || is_overridable(types, other.owner, other.method.flags, member.owner)
-    {
-        return has_signature;
-    }
-    // Only a method with package access gets here, so `other` is in a class. Collect the
-    // methods that override it, from its class down, and whether that is certain.
-    let mut overriding = vec![(*other, true)];
-    for owner in (member.owner + 1..other.owner).rev() {
-        let methods = types[owner].record.methods.iter().enumerate();
-        for (position, method) in methods.filter(|(_, it)| it.name == other.method.name) {
-            let between = Member {
-                owner,
-                position,
-                method,
-            };
-            if !is_supertype(types, other.owner, owner) {
-                continue;
-            }
-            let is_certain = match named.is_subsignature(owner, &between, other) {
-                Some(false) => continue,
-                it => it == Some(true),
-            };
-            if let Some(through) = replaces_any(types, owner, &overriding) {
-                overriding.push((between, is_certain && through));
-            }
-        }
-    }
-    match replaces_any(types, member.owner, &overriding) {
-        Some(true) => has_signature,
-        Some(false) => None,
-        None => Some(false),
-    }
-}
-
 /// Whether the erased parameters of two methods are equal.
 fn has_equal_erasure(a: &Member<'_>, b: &Member<'_>) -> bool {
     parameters_of(&a.method.descriptor) == parameters_of(&b.method.descriptor)
-}
-
-/// Whether a method in the class at `owner` can override one of `methods`, and whether
-/// that is certain for one of them.
-fn replaces_any(types: &[Supertype], owner: usize, methods: &[(Member<'_>, bool)]) -> Option<bool> {
-    let replaced = methods.iter().filter(|(it, _)| {
-        is_supertype(types, it.owner, owner)
-            && is_overridable(types, it.owner, it.method.flags, owner)
-    });
-    replaced.map(|(_, is_certain)| *is_certain).max()
 }
 
 impl<'a> Inheritance<'a> {
@@ -247,7 +190,7 @@ impl<'a> Inheritance<'a> {
                 && !member.method.is_abstract();
             for other in of_interfaces.iter().filter(|_| is_implementation) {
                 if !self.is_checked_before(member.owner, other.owner)
-                    && named.is_subsignature(0, member, other) == Some(true)
+                    && named.is_subsignature(member, other) == Some(true)
                 {
                     self.check_implementation(named, member, other)?;
                     self.add_bridge(named, member, other, bridges)?;
@@ -346,10 +289,7 @@ impl<'a> Inheritance<'a> {
             of_classes().filter(|it| it.owner >= method.owner && !it.method.is_abstract());
         for other in concrete {
             let replacing = of_classes().filter(|it| it.owner < other.owner);
-            let is_replaced = any_holds(replacing.map(|it| {
-                let is_overridden = overrides(self.types, named, it, other);
-                is_overridden.or_else(|| has_equal_erasure(it, other).then_some(true))
-            }))?;
+            let is_replaced = any_holds(replacing.map(|it| self.takes_place(named, it, other)))?;
             if !is_replaced && self.takes_place(named, other, method)? {
                 return Some(*other);
             }
@@ -357,33 +297,25 @@ impl<'a> Inheritance<'a> {
         Some(*method)
     }
 
-    /// Whether `member` overrides or implements `other` in one of the types that have both.
-    /// A raw type can hide this from its subclasses. Without an answer, methods with one
-    /// erasure do, because a class cannot have both otherwise (JLS 25 §8.4.8.3).
+    /// Whether an object of the class runs `member` or a method that overrides it for a call of
+    /// `other`. A class that does not inherit `member`, or a raw type, can hide this from its
+    /// subclasses. Without an answer, methods with one erasure do, because a class cannot have
+    /// both otherwise (JLS 25 §8.4.8.3).
     fn takes_place(
         &self,
         named: &NamedMethods<'_>,
         member: &Member<'_>,
         other: &Member<'_>,
     ) -> Certain {
-        let types = self.types;
-        let is_between_classes = !self.is_interface(other.owner);
-        let by_class = is_between_classes.then(|| overrides(types, named, member, other));
-        let is_possible = !is_between_classes
-            || is_overridable(types, other.owner, other.method.flags, member.owner);
-        let has_both = |&it: &usize| {
-            let has = |owner| owner == it || is_supertype(types, owner, it);
-            let is_member = |method| named.can_have(it, method);
-            has(other.owner) && has(member.owner) && is_member(member) && is_member(other)
-        };
-        // Types without type parameters are the same in each class.
-        let is_erased = |it: &Member<'_>| it.method.signature.is_erased();
-        let is_uniform = is_erased(member) && is_erased(other);
-        let positions = (0..types.len()).filter(|_| is_possible).filter(has_both);
-        let positions = positions.take(if is_uniform { 1 } else { types.len() });
-        let in_types = positions.map(|it| named.is_subsignature(it, member, other));
-        any_holds(by_class.into_iter().chain(in_types))
-            .or_else(|| has_equal_erasure(member, other).then_some(true))
+        // A `default` method beside an abstract one of a superclass acts as if it were abstract
+        // (JLS 25 §8.4.8.4).
+        let is_beside = !self.is_interface(member.owner)
+            && member.method.is_abstract()
+            && self.is_interface(other.owner);
+        let is_equivalent = is_beside.then(|| named.are_equivalent_members(member, other));
+        let overrides = std::iter::once_with(|| named.overrides_in_any(member, other));
+        let answer = any_holds(overrides.chain(is_equivalent));
+        answer.or_else(|| has_equal_erasure(member, other).then_some(true))
     }
 
     /// Refuse the class because its objects run another method than `member` for a call of
@@ -458,27 +390,23 @@ impl<'a> Inheritance<'a> {
         path.any(|it| std::ptr::eq(it.method, member.method))
     }
 
-    /// The erased parameters of `member` and of the methods that it overrides.
+    /// The erased parameters of `member` and of the methods that it overrides, and whether it is
+    /// certain that it does.
     fn erasures(
         &self,
         named: &NamedMethods<'_>,
         member: &Member<'_>,
         declared: &[Member<'_>],
-    ) -> Vec<Vec<ErasedType>> {
-        // A class can override the methods of its interfaces with inherited ones (JLS 25
-        // §8.4.8.1).
-        let is_of_class = !self.is_interface(member.owner);
-        let overridden = declared.iter().filter(|it| {
-            overrides(self.types, named, member, it) != Some(false)
-                || is_of_class
-                    && self.is_interface(it.owner)
-                    && named.is_subsignature(0, member, it) == Some(true)
+    ) -> Vec<(Vec<ErasedType>, bool)> {
+        let overridden = declared.iter().filter_map(|it| {
+            let is_overridden = named.overrides_in_any(member, it);
+            (is_overridden != Some(false)).then_some((it, is_overridden == Some(true)))
         });
-        std::iter::once(member)
+        std::iter::once((member, true))
             .chain(overridden)
-            .map(|it| {
+            .map(|(it, is_certain)| {
                 let parameters = it.method.signature.parameters.iter();
-                parameters.map(|it| it.erased.clone()).collect()
+                (parameters.map(|it| it.erased.clone()).collect(), is_certain)
             })
             .collect()
     }
@@ -508,9 +436,9 @@ impl<'a> Inheritance<'a> {
         &self,
         named: &NamedMethods<'_>,
         member: &Member<'_>,
-        erasures: &impl Deref<Target = Vec<Vec<ErasedType>>>,
+        erasures: &impl Deref<Target = Vec<(Vec<ErasedType>, bool)>>,
         other: &Member<'_>,
-        others: &impl Deref<Target = Vec<Vec<ErasedType>>>,
+        others: &impl Deref<Target = Vec<(Vec<ErasedType>, bool)>>,
     ) -> SemaResult<()> {
         if self.is_checked_before(member.owner, other.owner) {
             return Ok(());
@@ -519,20 +447,26 @@ impl<'a> Inheritance<'a> {
         // have one (JLS 25 §8.4.8.3, §8.4.8.4).
         let is_implementation = !self.is_interface(member.owner) && !member.method.is_abstract();
         let has_signature = if is_implementation {
-            named.is_subsignature(0, member, other)
+            named.is_subsignature(member, other)
         } else {
             named.is_equivalent(member, other)
         };
         if has_signature == Some(true) {
             return Ok(());
         }
-        let is_replaced = others.iter().any(|it| erasures.contains(it));
-        if !is_replaced && has_signature.is_some() {
+        let pairs = erasures
+            .iter()
+            .flat_map(|a| others.iter().map(move |b| (a, b)));
+        let equal = pairs.filter(|((a, _), (b, _))| a == b);
+        let is_replaced = any_holds(
+            equal.map(|((_, is_first), (_, is_second))| (*is_first && *is_second).then_some(true)),
+        );
+        if is_replaced == Some(false) && has_signature.is_some() {
             return Ok(());
         }
         let (name, owner) = (&member.method.name, self.name_of(member.owner));
         let other_owner = self.name_of(other.owner);
-        Err(match has_signature {
+        Err(match has_signature.and(is_replaced) {
             None => self.unsupported(format!(
                 "inheriting the generic method `{name}` from `{owner}` and `{other_owner}` is unsupported"
             )),
@@ -685,7 +619,7 @@ impl<'a> Inheritance<'a> {
                     method.name == *name
                         && method.descriptor == *descriptor
                         && method.flags & access == 0
-                        && overrides(self.types, named, member, &other) != Some(true)
+                        && named.overrides(0, member, &other) != Some(true)
                 })
         });
         if is_replaced {

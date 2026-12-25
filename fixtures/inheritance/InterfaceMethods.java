@@ -37,6 +37,12 @@ public class InterfaceMethods {
         System.out.println(new PlainText("").blank() + " " + new PlainText("ab").blank());
         System.out.println(new PrivateNames().open() + " " + new PrivateNames().secret());
         System.out.println(new LeafPath().path(3));
+
+        // The abstract method of a superclass stands for both default methods.
+        FullCrate crate = new FullCrate();
+        FirstStock first = crate;
+        SecondStock second = crate;
+        System.out.println(crate.stock() + " " + first.stock() + " " + second.stock());
     }
 }
 
@@ -276,3 +282,27 @@ interface RightPath extends RootPath {
 }
 
 class LeafPath implements LeftPath, RightPath {}
+
+interface FirstStock {
+    default Object stock() {
+        return "first";
+    }
+}
+
+interface SecondStock {
+    default Object stock() {
+        return "second";
+    }
+}
+
+abstract class CountedStock {
+    public abstract Integer stock();
+}
+
+abstract class StockedCrate extends CountedStock implements FirstStock, SecondStock {}
+
+class FullCrate extends StockedCrate {
+    public Integer stock() {
+        return 7;
+    }
+}

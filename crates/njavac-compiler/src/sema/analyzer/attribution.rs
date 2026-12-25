@@ -411,7 +411,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let member = member.expect("the interface has the chosen method");
         let named = NamedMethods::new(types, &name.text);
         for &direct in types[0].parents.iter().filter(|it| **it != position) {
-            match named.is_replaced_in(direct, &member) {
+            match named.is_overridden(direct, &member) {
                 Some(false) => {}
                 Some(true) => {
                     let message = format!("another direct supertype overrides {callee}");

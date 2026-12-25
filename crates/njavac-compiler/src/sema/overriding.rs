@@ -3,7 +3,7 @@
 
 use super::inheritance::{
     Certain, check_inherited_methods, check_run_methods, check_type_arguments, names_of_interfaces,
-    overrides, repeated_names,
+    repeated_names,
 };
 use super::library_member::{
     erased_parameters, erased_signature, has_unpermitted_exception, is_abstract, to_type,
@@ -17,7 +17,8 @@ use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::{
     ACC_ABSTRACT, ACC_FINAL, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, BridgeCall,
     ClassFileRecord, Element, LibraryError, Member, MethodRecord, NamedMethods, Origin,
-    SearchStart, SeenType, Supertype, certainly_converts, is_overridable, is_supertype, methods,
+    SearchStart, SeenType, Supertype, any_holds, certainly_converts, is_overridable, is_supertype,
+    methods,
 };
 use crate::span::Span;
 
@@ -92,7 +93,7 @@ pub(super) fn check_methods(
         }
         let first_bridge = bridges.len();
         let mut bridged: Vec<&str> = Vec::new();
-        let mut overloaded: Vec<&MethodRecord> = Vec::new();
+        let mut overloaded: Vec<(&MethodRecord, bool)> = Vec::new();
         for (owner, ty) in types.iter().enumerate().skip(1) {
             for (position, other) in ty.record.methods_named(&own.name) {
                 let named = names.entry(&own.name);
@@ -108,13 +109,20 @@ pub(super) fn check_methods(
                     method: other,
                 };
                 // The static methods of an interface are not members of the class.
-                if ty.record.is_interface() && other.is_static()
-                    || !is_direct && !is_overridden_by_member(types, named, &member)
-                {
+                if ty.record.is_interface() && other.is_static() {
                     continue;
                 }
-                if !has_signature_of(named, &own_member, &ty.record, &member, span)? {
-                    overloaded.push(other);
+                let is_seen = if is_direct {
+                    Some(true)
+                } else {
+                    is_overridden_by_direct(types, named, &member)
+                };
+                if is_seen == Some(false) {
+                    continue;
+                }
+                let is_certain = is_seen == Some(true);
+                if !has_signature_of(named, &own_member, &ty.record, &member, is_certain, span)? {
+                    overloaded.push((other, is_certain));
                     continue;
                 }
                 if !is_direct {
@@ -138,11 +146,15 @@ pub(super) fn check_methods(
             }
         }
         // A bridge also replaces an unrelated method with its descriptor (JLS 25 §8.4.8.3).
-        let is_replaced = |other: &&MethodRecord| {
+        let is_replaced = |other: &MethodRecord| {
             let mut new = bridges[first_bridge..].iter();
             new.any(|it| parameters_of(it.method.descriptor()) == parameters_of(&other.descriptor))
         };
-        if overloaded.iter().any(is_replaced) {
+        let replaced = overloaded.iter().filter(|(it, _)| is_replaced(it));
+        if let Some(is_certain) = replaced.map(|(_, it)| *it).max() {
+            if !is_certain {
+                return Err(unsupported_override(own, span));
+            }
             let message = format!(
                 "`{}` overrides a method with the erased parameters of another one",
                 own.name
@@ -156,7 +168,7 @@ pub(super) fn check_methods(
         !classes.parents(id).interfaces.is_empty() || is_abstract(superclass);
     if inherits_open_methods {
         check_inherited_methods(class, id, classes, types, &mut names, &mut bridges)?;
-        check_abstract_methods(class, classes, id, types)?;
+        check_abstract_methods(class, classes, id, types, &mut names)?;
     }
     let first_access_bridge = bridges.len();
     if class.visibility == Visibility::Public {
@@ -242,26 +254,16 @@ fn check_final_methods(class: &Class, types: &[Supertype]) -> SemaResult<()> {
     Ok(())
 }
 
-/// Whether a method of a superclass that the class at the start of `types` can override
-/// overrides `other`, which has package access in another package.
-fn is_overridden_by_member(
+/// Whether a method that the class at the start of `types` can override itself overrides
+/// `other`, which has package access in another package.
+fn is_overridden_by_direct(
     types: &[Supertype],
     named: &NamedMethods<'_>,
     other: &Member<'_>,
-) -> bool {
-    let mut supertypes = types[..other.owner].iter().enumerate().skip(1);
-    supertypes.any(|(owner, ty)| {
-        let mut methods = ty.record.methods_named(&other.method.name);
-        methods.any(|(position, method)| {
-            let member = Member {
-                owner,
-                position,
-                method,
-            };
-            is_overridable(types, owner, method.flags, 0)
-                && overrides(types, named, &member, other) != Some(false)
-        })
-    })
+) -> Certain {
+    let seen = named.seen().into_iter().map(|(it, _)| it);
+    let direct = seen.filter(|it| is_overridable(types, it.owner, it.method.flags, 0));
+    any_holds(direct.map(|it| named.overrides_in_any(&it, other)))
 }
 
 /// The part of a method descriptor before the result.
@@ -278,15 +280,17 @@ fn unsupported_override(own: &MethodRecord, span: Span) -> SemaError {
 }
 
 /// Whether the signature of `own`, a method of the source, is a subsignature of that of
-/// `other`, which `owner` declares.
+/// `other`, which `owner` declares. If `is_certain` does not hold, it is open whether equal
+/// erasures are an error.
 fn has_signature_of(
     named: &NamedMethods<'_>,
     own: &Member<'_>,
     owner: &ClassFileRecord,
     other: &Member<'_>,
+    is_certain: bool,
     span: Span,
 ) -> SemaResult<bool> {
-    match named.is_subsignature(0, own, other) {
+    match named.is_subsignature(own, other) {
         Some(true) => Ok(true),
         Some(false) => {
             let parameters = own.method.signature.parameters.iter();
@@ -296,6 +300,9 @@ fn has_signature_of(
                 .eq(others.map(|it| &it.erased))
             {
                 return Ok(false);
+            }
+            if !is_certain {
+                return Err(unsupported_override(own.method, span));
             }
             // JLS 25 §8.4.8.3
             let message = format!(
@@ -417,11 +424,12 @@ fn access_rank(flags: u16) -> u8 {
 
 /// Check that the class at the start of `types` has no abstract method, unless it is
 /// abstract itself (JLS 25 §8.1.1.1).
-fn check_abstract_methods(
+fn check_abstract_methods<'t>(
     class: &Class,
     classes: &ClassTable<'_>,
     id: ClassId,
-    types: &[Supertype],
+    types: &'t [Supertype],
+    names: &mut FxHashMap<&'t str, NamedMethods<'t>>,
 ) -> SemaResult<()> {
     if matches!(class.kind, ClassKind::Abstract | ClassKind::Interface) {
         return Ok(());
@@ -434,22 +442,37 @@ fn check_abstract_methods(
         let mut supertypes = types.iter();
         supertypes.position(|it| it.record.name == superclass.name)
     };
-    let mut names: FxHashSet<&str> = FxHashSet::default();
+    let mut checked: FxHashSet<&str> = FxHashSet::default();
+    let mut open: Option<&MethodRecord> = None;
     for method in types.iter().flat_map(|ty| &ty.record.methods) {
-        if !method.is_abstract() || !names.insert(&method.name) {
+        if !method.is_abstract() || !checked.insert(&method.name) {
             continue;
         }
-        let Some(members) = NamedMethods::new(types, &method.name).not_replaced() else {
-            return Err(undecided_methods(&method.name, class.name_span));
-        };
-        for member in members {
+        let named = names
+            .entry(&method.name)
+            .or_insert_with(|| NamedMethods::new(types, &method.name));
+        for (member, is_member) in named.seen() {
             let owner = &types[member.owner].record;
-            if !member.method.is_abstract()
-                || closed
-                    .is_some_and(|it| it == member.owner || is_supertype(types, member.owner, it))
-                || has_implementation(types, member.owner, member.method)
-            {
+            let is_closed = closed
+                .is_some_and(|it| it == member.owner || is_supertype(types, member.owner, it));
+            if !member.method.is_abstract() || is_closed {
                 continue;
+            }
+            // A class of another package does not have a method with package access, but its
+            // objects need an implementation.
+            let is_missing = match is_member {
+                Some(false) if member.has_package_access() => {
+                    named.is_overridden_in_any(&member).map(|it| !it)
+                }
+                is_member => is_member,
+            };
+            match is_missing {
+                Some(true) => {}
+                Some(false) => continue,
+                None => {
+                    open.get_or_insert(member.method);
+                    continue;
+                }
             }
             let method = &member.method.name;
             let owner_name = owner.source_name();
@@ -460,37 +483,8 @@ fn check_abstract_methods(
             return Err(Diagnostic::semantic(class.name_span, message).into());
         }
     }
-    Ok(())
-}
-
-/// Whether the first class with a method like `method`, with an equal descriptor,
-/// implements it, or a default method of a subinterface overrides it. The type at `owner`
-/// declares `method`.
-fn has_implementation(types: &[Supertype], owner: usize, method: &MethodRecord) -> bool {
-    let is_like = |it: &&MethodRecord| {
-        it.name == method.name && it.descriptor == method.descriptor && !it.is_static()
-    };
-    let has_default = types[..owner].iter().enumerate().any(|(position, ty)| {
-        let mut methods = ty.record.methods.iter().filter(is_like);
-        ty.record.is_interface()
-            && methods.any(|it| !it.is_abstract() && it.flags & ACC_PRIVATE == 0)
-            && is_supertype(types, owner, position)
-    });
-    if has_default {
-        return true;
-    }
-    let classes = types
-        .iter()
-        .enumerate()
-        .filter(|(_, ty)| !ty.record.is_interface());
-    let mut found = classes.filter_map(|(position, ty)| {
-        let method = ty.record.methods.iter().find(is_like)?;
-        Some((position, method))
-    });
-    found.next().is_some_and(|(position, it)| {
-        !it.is_abstract()
-            && (types[owner].record.is_interface() && it.flags & ACC_PUBLIC != 0
-                || position < owner && is_overridable(types, owner, method.flags, position))
+    open.map_or(Ok(()), |it| {
+        Err(undecided_methods(&it.name, class.name_span))
     })
 }
 

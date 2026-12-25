@@ -372,6 +372,16 @@ fn a_class_does_not_have_what_its_supertypes_replaced() {
             STRINGS,
         ),
         (
+            "private method of an interface that the class names again",
+            "interface J
+               varargs m([{S})V
+               varargs m([{O})V
+             interface L : - J
+               private varargs m([{S})V
+             class C : - L J",
+            STRINGS,
+        ),
+        (
             "private method of an interface",
             "interface J
                varargs m([{S})V
@@ -527,17 +537,17 @@ fn a_name_without_an_answer_is_refused_where_the_answer_matters() {
     assert_eq!(refusal(&library, source), undecided);
     // The import finds a member, so its name is not an error.
     compile(&library, &["import static p.B.m; class X { }"]).unwrap();
-    // It is open whether the `private` method overrides that of `J`.
+    // The class does not have the method with package access, whatever overrides it.
     let (_root, library) = class_path(
-        "interface J
-           varargs m([{S})V
-           varargs m([{O})V
-         interface L : - J
-           private varargs m([{S})V
-         class C : - L J",
+        "class p/A
+           package m([{S}I)V = ([{S})V
+         class q/M : p/A
+         class p/B : q/M
+           m([{S}I)V
+           m({S})V",
     );
-    let source = "class X { void f(C c) { c.m(\"\", \"\"); } }";
-    assert_eq!(refusal(&library, source), undecided);
+    let source = "class X { void f(p.B b) { b.m(\"\"); } }";
+    assert_eq!(called(&library, source), "(Ljava/lang/String;)V");
     // The class could need a method that calls the one of the superclass.
     let (_root, library) = class_path(
         "class p/A
@@ -545,6 +555,7 @@ fn a_name_without_an_answer_is_refused_where_the_answer_matters() {
          package class p/B : p/A
            m([{S}I)V",
     );
+    // The JVM runs the right method, whichever of the two signatures is meant.
     compile(&library, &["package p; class X extends B { }"]).unwrap();
     let source = "package p; public class X extends B { }";
     assert_eq!(refusal(&library, source), undecided);
@@ -839,6 +850,75 @@ fn an_abstract_method_with_package_access_can_be_implemented_by_its_class() {
 }
 
 #[test]
+fn a_method_overrides_from_the_class_that_shows_it() {
+    // The raw type `R` erases the parameter of the method of `A`, but not that of `B`.
+    let (_root, library) = class_path(
+        "abstract class p/A = <T:{O}>{O}
+           package abstract m({O})V = (TT;)V
+         abstract class p/B : p/A = <U:{O}>Lp/A<{S}>;
+           package abstract m({S})V
+           package bridge m({O})V > ({S})V
+         abstract class p/R : p/B
+         interface p/I
+           abstract m({O})V",
+    );
+    let missing = "class `X` does not implement the abstract method `m` of `p.B`";
+    let expected = (SemanticError, missing.to_owned());
+    assert_eq!(refusal(&library, "class X extends p.R { }"), expected);
+    let source = "package p; class X extends R { void m(String s) { } }";
+    compile(&library, &[source]).unwrap();
+    // The method of `B` has the erasure of that of `A`, too (JLS 25 §8.4.8.3).
+    let source = "package p; abstract class X extends R implements I { }";
+    let erasure =
+        "`m` of `p.B` has the erased parameters of a method of `p.I` that it does not override";
+    let expected = (SemanticError, erasure.to_owned());
+    assert_eq!(refusal(&library, source), expected);
+    // The class gets a bridge with the descriptor of the method of `A`, which that of `B`
+    // overrides already.
+    let (_root, library) = class_path(
+        "class p/A
+           package m(){O}
+         class p/B : p/A
+           m(){S}
+         interface p/I
+           abstract m(){O}",
+    );
+    let source = "package p; class X extends B implements I { }";
+    compile(&library, &[source]).unwrap();
+}
+
+#[test]
+fn an_error_that_needs_an_unknown_signature_is_unsupported() {
+    // Whether the method of `B` overrides that of `A`, which has the erasure of that of `I`, is
+    // unknown.
+    let overriding = "class p/A
+           package m({O}I)V = ({O})V
+         class q/M : p/A
+         class p/B : q/M
+           m({S}I)V
+         interface I
+           abstract m({O}I)V";
+    // Whether the method of `B` implements that of `A` is unknown.
+    let implementing = "abstract class A
+           abstract m([{S}I)V = ([{S})V
+         abstract class B : A
+           m([{S}I)V";
+    let generic = "inheriting the generic method `m` from `p.B` and `I` is unsupported";
+    for (classes, source, message) in [
+        (
+            overriding,
+            "abstract class X extends p.B implements I { }",
+            generic,
+        ),
+        (implementing, "class X extends B { }", UNDECIDED),
+    ] {
+        let (_root, library) = class_path(classes);
+        let expected = (UnsupportedSemantic, message.to_owned());
+        assert_eq!(refusal(&library, source), expected, "{source}");
+    }
+}
+
+#[test]
 fn a_static_class_keeps_the_arguments_of_a_nested_superclass() {
     let (_root, library) = class_path(
         "class Outer = <T:{O}>{O}
@@ -1062,6 +1142,55 @@ fn the_method_that_runs_is_found_across_packages_and_raw_types() {
            m()V",
     );
     compile(&library, &["class X extends q.C { }"]).unwrap();
+    // The method of `q.D` replaces that of `p.A` through that of `p.B`, but not that of `p.C`.
+    let through_class_above = "class p/A
+           package m()V
+         class p/B : p/A
+           m()V
+         class p/C : p/B
+           package m()V
+         class q/D : p/C
+           package m()V";
+    // Neither method of `p` implements that of `I`.
+    let two_with_package_access = "interface I
+           abstract m()V
+         class p/A
+           package m()V
+         class p/B : p/A
+           package m()V";
+    // Both methods have one signature in `C`, which inherits both.
+    let two_inherited = "class A
+           m({S})V
+         class B : A = <T:{O}>LA;
+           m({O})V = (TT;)V
+         class C : B = LB<{S}>;";
+    for (classes, source) in [
+        (through_class_above, "class X extends q.D { }"),
+        (
+            two_with_package_access,
+            "abstract class X extends p.B implements I { }",
+        ),
+        (two_inherited, "class X extends C { }"),
+    ] {
+        let (_root, library) = class_path(classes);
+        compile(&library, &[source]).unwrap_or_else(|error| panic!("{source}: {error:?}"));
+    }
+    // The bridge for the interface makes the method of `B` run in place of that of `A`.
+    let (_root, library) = class_path(
+        "class A = <T:{O}>{O}
+           m({O})V = (TT;)V
+         class B : A = <T:{O}>LA<TT;>;
+           m({S})V
+         class C : B = LB<{S}>;
+         interface I = <T:{O}>{O}
+           abstract m({O})V = (TT;)V
+         interface J : - I = {O}LI<{S}>;",
+    );
+    let expected = (UnsupportedSemantic, other("A"));
+    assert_eq!(
+        refusal(&library, "class X extends C implements J { }"),
+        expected
+    );
     // Without the bridge, the two classes have separate methods.
     let (_root, library) = class_path(separate);
     compile(

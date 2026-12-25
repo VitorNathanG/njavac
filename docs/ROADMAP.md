@@ -8,7 +8,7 @@ JLS 25 and JVMS 25 are normative; confirmed reference GraalVM CE `25.0.2` `javac
 
 ```mermaid
 flowchart TD
-    Structure["Override relation, bridge rule"] --> Arguments["Type arguments of library classes, intersections, capture"]
+    Structure["Checks of inherited methods, bridge rule"] --> Arguments["Type arguments of library classes, intersections, capture"]
     Arguments --> Declarations["Type arguments in the source, generic declarations, enhanced for"]
     Declarations --> Generics["Compatibility check, Core JLS 18 Inference, var"]
     Generics --> Enums["Enums and SwitchBootstraps.enumSwitch"]
@@ -37,7 +37,7 @@ Such an entry names the code that goes away with it, and is complete only when t
 
 ### Structure for Generics
 
-- One relation for overriding (JLS 8.4.8.1, 9.4.1.1): each class keeps the pairs of overriding and overridden methods. It replaces the repeated decisions in `replaces_any`, `is_overridden_by_member`, `takes_place`, and `has_implementation`. The checks of inherited methods (JLS 8.4.8.3, 8.4.8.4) then apply to every class.
+- The checks of inherited methods (JLS 8.4.8.3, 8.4.8.4) for every class, also for one that names no interface or only gives its superclass new type arguments. They use the relation between overriding and overridden methods, and replace `is_checked_before`.
 - Bridges from one rule: a class gets a bridge for each descriptor under which the JVM does not reach the method that the language selects. It replaces the generators in `check_methods`, `add_bridge`, the flag `casts_result`, and the refusals of `check_run_methods` that a bridge can prevent. Bridges for access that only reflection shows stay separate.
 - Captured variables: a class inside a local class reads the value through the object that has it where the creating code has none, in place of the refusal in `has_value` for `x.new In()`.
 - Exit criteria: the named code is deleted, the entries on it in [Known Issues](KNOWN-ISSUES.md) are removed, and the class files change only where an entry permits it.
