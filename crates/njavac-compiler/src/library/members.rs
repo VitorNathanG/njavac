@@ -1,11 +1,11 @@
 //! The methods that a class has from its supertypes (JLS 25 §8.4.8, §9.4.1).
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use super::generic::{GenericSignature, GenericType, MemberTypes, Substitution, any_holds};
-use super::hierarchy::{Link, Scope, Supertype, is_inherited};
+use super::hierarchy::{Link, Scope, Supertype, View, is_inherited, views_of};
 use super::signature::{ErasedType, MethodSignature};
 use super::{ACC_ABSTRACT, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ClassFileRecord, MethodRecord};
 use crate::fxhash::FxHashMap;
@@ -39,6 +39,8 @@ type KnownMethods = Option<Rc<[MemberPosition]>>;
 #[derive(Debug)]
 pub(crate) struct Hierarchy {
     pub(crate) types: Vec<Supertype>,
+    /// How the raw type of the class sees each of them, and how one with type arguments does.
+    views: [OnceCell<Vec<View>>; 2],
     methods: RefCell<FxHashMap<String, KnownMethods>>,
 }
 
@@ -46,8 +48,16 @@ impl Hierarchy {
     pub(crate) fn new(types: Vec<Supertype>) -> Self {
         Self {
             types,
+            views: Default::default(),
             methods: RefCell::default(),
         }
+    }
+
+    /// How a type of the class sees the one at `position`. It is raw if the class has type
+    /// parameters and `has_arguments` does not hold.
+    pub(crate) fn view(&self, has_arguments: bool, position: usize) -> View {
+        let views = &self.views[usize::from(has_arguments)];
+        views.get_or_init(|| views_of(&self.types, has_arguments))[position]
     }
 
     /// The methods named `name` that the class has, in the order of the types and then of the
@@ -349,7 +359,7 @@ impl<'t> NamedMethods<'t> {
             let of_others = inherited.len();
             for seen in &self.seen[parent] {
                 let types = match link {
-                    Link::Raw => seen.raw.clone(),
+                    Link::Raw | Link::WrongNumber => seen.raw.clone(),
                     Link::Typed(substitution) => seen.types.substitute(substitution),
                 };
                 let owner = &self.types[seen.member.owner].record;

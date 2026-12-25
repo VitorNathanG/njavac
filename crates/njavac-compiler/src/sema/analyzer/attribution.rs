@@ -26,13 +26,13 @@ use super::super::member::{Denied, Found, FoundMethod, undecided_methods};
 use super::super::overriding::invocation;
 use super::super::subtyping::{
     Support, conditional_reference_type, is_castable, is_interface, is_loosely_applicable,
-    is_reference_subtype, is_strict_applicable, reference_comparison, unboxed_type,
+    is_reference_subtype, is_strict_applicable, is_subtype, reference_comparison, unboxed_type,
 };
 use super::super::{
-    Arguments, BinaryExpressionFacts, BoxConversion, CONSTRUCTOR_NAME, CallReceiver,
+    Arguments, BinaryExpressionFacts, BoxConversion, CONSTRUCTOR_NAME, CallReceiver, ClassUse,
     CompoundAssignmentFacts, ConditionalFacts, ConditionalKind, ConstructorId, Conversion,
     DirectAttribution, EnclosingInstance, ExprFacts, FieldAccess, MethodHeader, ResolvedCall,
-    ResolvedInvocation, ResolvedVar, SourceType, ValueConversion, binary_promote,
+    ResolvedInvocation, ResolvedVar, SourceType, TypeArguments, ValueConversion, binary_promote,
     conditional_numeric_type, erasures, is_implicit_constant_narrowing, is_integral, is_numeric,
     primitive_widens_to, resolve_type, select_chain_root, unary_promote,
 };
@@ -195,6 +195,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             && part == qualifier
         {
             let access = FieldAccess::Direct;
+            let class = ClassUse::named(class);
             return self.resolve_member_field(expr, class, name, access, true, usage);
         }
         if let ExprKind::Super(interface) = &exprs[qualifier] {
@@ -210,7 +211,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.early_construction = early_construction;
         let receiver = receiver?;
         self.require_accessible_type(receiver, name)?;
-        if let SourceType::Class(class) = receiver {
+        if let SourceType::Class(class, arguments) = receiver {
+            let class = ClassUse { class, arguments };
             let access = FieldAccess::Expression;
             let target = self.resolve_member_field(expr, class, name, access, !is_this, usage)?;
             if is_own
@@ -266,14 +268,15 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     fn resolve_member_field(
         &mut self,
         expr: ExprId,
-        class: ClassType,
+        searched: ClassUse,
         name: &Name,
         access: FieldAccess,
         is_qualified: bool,
         usage: FieldUse,
     ) -> SemaResult<ActiveTarget> {
+        let class = searched.class;
         let permission = self.field_permission(class, access)?;
-        let field = self.class.all.find_field(class, name, permission)?;
+        let field = self.class.all.find_field(searched, name, permission)?;
         let field = field.ok_or_else(|| unknown_symbol(name))?;
         if access == FieldAccess::Direct && !self.class.all.is_static(field) {
             return Err(Diagnostic::semantic(
@@ -317,7 +320,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let superclass = self.class.classes.superclass(object);
             (superclass, FieldAccess::EnclosingSuper(object))
         };
-        self.resolve_member_field(expr, class, name, access, true, usage)
+        self.resolve_member_field(expr, ClassUse::named(class), name, access, true, usage)
     }
 
     /// What `name` denotes in `name.super`: a class around the code, of which it has an instance,
@@ -604,7 +607,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
     }
 
-    /// Validate a class literal (JLS 25 §15.8.2). Its type is `Class`, without the argument.
+    /// Validate a class literal (JLS 25 §15.8.2). Its type is `Class` with an argument.
     #[inline(never)]
     fn validate_class_literal(
         &mut self,
@@ -616,7 +619,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             ReturnTypeSyntax::Void(_) => SourceType::Void,
             ReturnTypeSyntax::Type(ty) => resolve_type(&ty.base, ty.dims, ty.span, self.scope)?,
         };
-        let class = SourceType::Class(self.class.classes.class_type(JAVA_LANG_CLASS)?);
+        let class = self.class.classes.class_type(JAVA_LANG_CLASS)?;
+        let class = SourceType::Class(class, TypeArguments::Unknown);
         self.record_expr_facts(
             expr,
             exprs,
@@ -651,7 +655,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let source = self.validate_cast_operand(inner, target, span, exprs)?;
         let source = match source {
             SourceType::Primitive(primitive) => {
-                let boxed = SourceType::Class(self.wrapper(primitive)?);
+                let boxed = SourceType::class(self.wrapper(primitive)?);
                 if !is_reference_subtype(self.class.classes, boxed, target)? {
                     return Err(self.incompatible(source, target, span).into());
                 }
@@ -726,13 +730,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let value = Conversion::new(source, primitive);
         let conversion = BoxConversion::Boxing { value, wrapper };
         self.expr_facts.record_box_conversion(expr, conversion);
-        Ok(SourceType::Class(wrapper))
+        Ok(SourceType::class(wrapper))
     }
 
     /// Unbox `expr` if its type `ty` is a wrapper class (JLS 25 §5.1.8). Returns the type of
     /// the converted value.
     pub(super) fn unboxed(&mut self, expr: ExprId, ty: SourceType) -> SourceType {
-        let (SourceType::Class(wrapper), Some(value)) = (ty, unboxed_type(self.class.classes, ty))
+        let (SourceType::Class(wrapper, _), Some(value)) =
+            (ty, unboxed_type(self.class.classes, ty))
         else {
             return ty;
         };
@@ -776,7 +781,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
         let wrapper = self.wrapper(target)?;
         if source == SourceType::Null
-            || !is_castable(self.class.classes, source, SourceType::Class(wrapper))?
+            || !is_castable(self.class.classes, source, SourceType::class(wrapper))?
         {
             return Err(self.incompatible(source, target.into(), span).into());
         }
@@ -875,7 +880,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let target = match (class, &exprs[base]) {
                 (Some((class, _)), _) => self.resolve_member_field(
                     step,
-                    class,
+                    ClassUse::named(class),
                     name,
                     FieldAccess::Direct,
                     true,
@@ -901,7 +906,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 self.require_accessible_type(ty, name)?;
             }
             ty = match (&exprs[step], ty) {
-                (ExprKind::Select { qualifier, name }, SourceType::Class(class)) => {
+                (ExprKind::Select { qualifier, name }, SourceType::Class(class, arguments)) => {
+                    let class = ClassUse { class, arguments };
                     let is_this = is_this(exprs, *qualifier);
                     let access = FieldAccess::Expression;
                     let usage = FieldUse::Read;
@@ -1384,7 +1390,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let mut types = [SourceType::Null; 2];
         for (boxed, (_, ty)) in types.iter_mut().zip(arms) {
             *boxed = match ty {
-                SourceType::Primitive(primitive) => SourceType::Class(self.wrapper(primitive)?),
+                SourceType::Primitive(primitive) => SourceType::class(self.wrapper(primitive)?),
                 _ => ty,
             };
         }
@@ -1535,15 +1541,16 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// `class` can select (JLS 25 §15.12.2.1), if `access` permits them.
     fn method_candidates(
         &self,
-        class: ClassType,
+        searched: ClassUse,
         name: &Name,
         argument_count: usize,
         access: Access<'_>,
     ) -> SemaResult<Candidates<'c>> {
-        let found = self
-            .class
-            .all
-            .find_methods(class, &name.text, Some(argument_count), access)?;
+        let class = searched.class;
+        let found =
+            self.class
+                .all
+                .find_methods(searched, &name.text, Some(argument_count), access)?;
         if found.is_undecided {
             return Err(undecided_methods(&name.text, name.span));
         }
@@ -1584,10 +1591,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         for method in methods {
             candidates.push(match method {
                 FoundMethod::Source(header) => MethodCandidate::Declared { owner, header },
-                FoundMethod::Library(method) => MethodCandidate::Library {
+                FoundMethod::Library { method, is_erased } => MethodCandidate::Library {
                     owner,
                     method,
-                    params: parameter_types(self.class.classes, method)?,
+                    is_erased,
+                    params: parameter_types(self.class.classes, method, is_erased)?,
                 },
             });
         }
@@ -1620,6 +1628,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             return Ok(true);
         }
         let access = self.scope.access;
+        let class = ClassUse::named(class);
         let found = self.class.all.find_methods(class, name, None, access)?;
         Ok(found.is_undecided || !found.usable.is_empty())
     }
@@ -1681,7 +1690,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     fn static_methods(&self, owner: ClassType, name: &Name) -> SemaResult<Vec<FoundMethod<'c>>> {
         let access = Access::outside(self.scope.unit.package());
         let all = self.class.all;
-        let found = all.find_methods(owner, &name.text, None, access)?;
+        let found = all.find_methods(ClassUse::named(owner), &name.text, None, access)?;
         if found.is_undecided {
             return Err(undecided_methods(&name.text, name.span));
         }
@@ -1847,6 +1856,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 method: candidates.swap_remove(0),
                 others: Vec::new(),
                 phase: Phase::Strict,
+                result: None,
             });
         }
         let mut phase = Phase::Strict;
@@ -1866,6 +1876,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     method,
                     others: Vec::new(),
                     phase,
+                    result: None,
                 })
             }
             Err(OverloadError::NoneApplicable) => Err(Diagnostic::semantic(
@@ -1883,17 +1894,21 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                         && (phase != Phase::VariableArity || it.is_variable_arity())
                 });
                 match preferred_candidate(classes, &candidates)? {
-                    Some(preferred) => {
+                    Some((preferred, result)) => {
                         let method = candidates.swap_remove(preferred);
                         self.require_accessible_component(&method, phase, callee)?;
                         Ok(Chosen {
                             method,
                             others: candidates,
                             phase,
+                            result: Some(result),
                         })
                     }
-                    None => Err(unsupported("a repeated declaration").into()),
+                    None => Err(unsupported("several declarations with one signature").into()),
                 }
+            }
+            Err(OverloadError::Undecided) => {
+                Err(unsupported("a generic or inaccessible type").into())
             }
             Err(OverloadError::SameParameters(..) | OverloadError::Ambiguous) => {
                 Err(Diagnostic::semantic(
@@ -1915,13 +1930,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         argument_count: usize,
     ) -> SemaResult<Candidates<'c>> {
         let access = self.method_access(qualifier)?;
+        let class = qualifier.searched(class);
         self.method_candidates(class, name, argument_count, access)
     }
 
     fn method_access(&self, qualifier: MethodQualifier) -> SemaResult<Access<'c>> {
         Ok(match qualifier {
             MethodQualifier::ClassName(class) => {
-                self.class.access_through(SourceType::Class(class))?
+                self.class.access_through(SourceType::class(class))?
             }
             MethodQualifier::Expression(ty) => self.class.access_through(ty)?,
             MethodQualifier::None
@@ -2030,7 +2046,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if is_same
             || is_usable
                 && !is_through_super
-                && self.is_implemented_with(chosen, types, name, found)?
+                && self.is_implemented_with(
+                    chosen,
+                    qualifier.searched(class),
+                    types,
+                    name,
+                    found,
+                )?
         {
             return Ok(());
         }
@@ -2063,6 +2085,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     fn is_implemented_with(
         &self,
         chosen: &Chosen<'_>,
+        class: ClassUse,
         types: &[Supertype],
         name: &Name,
         found: Option<JvmMethod<'_>>,
@@ -2073,14 +2096,15 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if chosen.method.is_static() {
             return Ok(false);
         }
-        let (class, access) = (chosen.method.owner(), self.scope.access);
+        let access = self.scope.access;
         let members = self
             .class
             .all
             .find_methods(class, &name.text, None, access)?;
-        let members = self.candidates_of(class, members.usable)?;
+        let members = self.candidates_of(class.class, members.usable)?;
+        let params = erasures(chosen.method.params());
         Ok(members.iter().any(|it| {
-            it.params() == chosen.method.params()
+            erasures(it.params()) == params
                 && self.is_method(it, &types[found.owner].record, found.method)
         }))
     }
@@ -2116,7 +2140,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 interface
             }
             MethodQualifier::ClassName(class)
-            | MethodQualifier::Expression(SourceType::Class(class)) => class,
+            | MethodQualifier::Expression(SourceType::Class(class, _)) => class,
             // The members of an array are those of `Object`, apart from its own.
             MethodQualifier::Expression(_) => ClassType::Object,
         };
@@ -2167,14 +2191,17 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             self.check_super_interface_call(interface, name, &chosen)?;
         }
         let library_result = match &chosen.method {
-            MethodCandidate::Library { method, .. } => {
-                let result = result_type(self.class.classes, method)?;
-                Some(result.ok_or_else(|| {
+            MethodCandidate::Library {
+                method, is_erased, ..
+            } => {
+                let result = result_type(self.class.classes, method, *is_erased)?;
+                let result = result.ok_or_else(|| {
                     Diagnostic::unsupported_semantic(
                         name.span,
                         format!("the result or declaration of {callee} is unsupported"),
                     )
-                })?)
+                })?;
+                Some(result)
             }
             _ => None,
         };
@@ -2229,6 +2256,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.check_resolution(qualifier, name, &chosen)?;
         self.check_exceptions(&chosen, callee)?;
         let is_polymorphic = chosen.method.is_signature_polymorphic(classes)?;
+        let call_type = chosen.result;
         let (invocation, arguments, result) = match chosen.method {
             MethodCandidate::Declared { owner, header } => {
                 let call = ResolvedCall::declared(
@@ -2239,14 +2267,16 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     arg_types.passed_to(&header.source_params),
                 );
                 let call = self.through_accessor(host, call, is_static, is_super)?;
-                return Ok((call, header.source_return_type));
+                return Ok((call, call_type.unwrap_or(header.source_return_type)));
             }
             MethodCandidate::Library {
                 owner,
                 method,
                 params,
+                ..
             } => {
                 let result = library_result.expect("the result of a library method is known");
+                let result = call_type.unwrap_or(result);
                 if is_polymorphic {
                     let params = self.polymorphic_parameters(callee, &arg_types.types)?;
                     let result = result_use.of_polymorphic(result);
@@ -2306,7 +2336,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let mut params = Vec::with_capacity(arg_types.len());
         for &ty in arg_types {
             let param = if ty == SourceType::Null {
-                SourceType::Class(classes.class_type("java/lang/Void")?)
+                SourceType::class(classes.class_type("java/lang/Void")?)
             } else {
                 named_type(classes, ty)?
             };
@@ -2366,7 +2396,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let mut found = Found::nothing();
         let access = self.constructor_access(caller);
         for constructor in constructors {
-            let method = FoundMethod::Library(constructor);
+            let method = self
+                .class
+                .all
+                .library_method(ClassUse::named(class), 0, constructor)?;
             found.add(record, constructor.flags, method, access);
         }
         let outer = classes.enclosing_instance(class)?;
@@ -2543,7 +2576,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 unreachable!("no name denotes a conditional result type")
             }
         };
-        let ty = SourceType::Class(class_type);
+        let ty = SourceType::class(class_type);
         self.record_call(expr, ty, call.with_enclosing(enclosing), exprs);
         Ok(ty)
     }
@@ -2747,7 +2780,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
         // Only a constant can be narrowed, also before it is boxed.
         let narrowed = match target {
-            SourceType::Class(_) => unboxed_type(self.class.classes, target),
+            SourceType::Class(_, _) => unboxed_type(self.class.classes, target),
             _ => target.as_primitive(),
         };
         let constant = self.expr_facts.expr_primitive_constant(expr);
@@ -2786,10 +2819,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             return Ok(None);
         }
         Ok(Some(match (source, target) {
-            (SourceType::Primitive(value), SourceType::Class(_)) => {
+            (SourceType::Primitive(value), SourceType::Class(_, _)) => {
                 self.box_value(expr, value, value)?
             }
-            (SourceType::Class(_), SourceType::Primitive(_)) => self.unboxed(expr, source),
+            (SourceType::Class(_, _), SourceType::Primitive(_)) => self.unboxed(expr, source),
             _ => source,
         }))
     }
@@ -2931,6 +2964,18 @@ pub(super) enum MethodQualifier {
     Expression(SourceType),
 }
 
+impl MethodQualifier {
+    /// `class`, in which the call searches the method, as the qualifier names it.
+    fn searched(self, class: ClassType) -> ClassUse {
+        match self {
+            MethodQualifier::Expression(SourceType::Class(_, arguments)) => {
+                ClassUse { class, arguments }
+            }
+            _ => ClassUse::named(class),
+        }
+    }
+}
+
 /// The methods or constructors that a call can select, whatever the types are.
 struct Candidates<'c> {
     usable: Vec<MethodCandidate<'c>>,
@@ -2966,7 +3011,9 @@ pub(super) enum MethodCandidate<'c> {
     Library {
         owner: ClassType,
         method: &'c MethodRecord,
-        /// Nothing if a parameter is generic or inaccessible.
+        /// Whether it has erased types, as a member of a raw type (JLS 25 §4.8).
+        is_erased: bool,
+        /// Nothing if a parameter is inaccessible, or generic and not erased.
         params: Option<Vec<SourceType>>,
     },
     Inherited(&'static ObjectMethod),
@@ -3089,25 +3136,34 @@ impl MethodCandidate<'_> {
     }
 
     /// Whether this candidate is more specific than `other`, or as specific, for `count`
-    /// arguments (JLS 25 §15.12.2.5). Both are applicable in `phase`.
+    /// arguments (JLS 25 §15.12.2.5). Both are applicable in `phase`. Nothing if the class
+    /// files leave it open.
     fn is_more_specific(
         &self,
         classes: &ClassTable<'_>,
         other: &Self,
         mut count: usize,
         phase: Phase,
-    ) -> Result<bool, LibraryError> {
+    ) -> Result<Option<bool>, LibraryError> {
         if phase == Phase::VariableArity && other.params().len() == count + 1 {
             count += 1;
         }
+        let mut is_decided = true;
         for position in 0..count {
             let from = self.parameter_type(position, phase);
             let to = other.parameter_type(position, phase);
-            if !is_strict_applicable(classes, from, to)? {
-                return Ok(false);
+            let is_as_specific = if from.is_reference() && to.is_reference() {
+                is_subtype(classes, from, to)?
+            } else {
+                Some(is_strict_applicable(classes, from, to)?)
+            };
+            match is_as_specific {
+                Some(true) => {}
+                Some(false) => return Ok(Some(false)),
+                None => is_decided = false,
             }
         }
-        Ok(true)
+        Ok(is_decided.then_some(true))
     }
 
     fn is_abstract(&self) -> bool {
@@ -3184,7 +3240,7 @@ fn named_type(classes: &ClassTable<'_>, ty: SourceType) -> Result<SourceType, Li
         class => Ok(class),
     };
     Ok(match ty {
-        SourceType::Class(class) => SourceType::Class(named(class)?),
+        SourceType::Class(class, _) => SourceType::class(named(class)?),
         SourceType::Array(array) => match array.element() {
             ArrayElement::Class(class) => SourceType::Array(array.with_element(named(class)?)),
             ArrayElement::Primitive(_) => ty,
@@ -3225,6 +3281,8 @@ struct Chosen<'c> {
     /// The other abstract and default methods with its signature that the class inherits.
     others: Vec<MethodCandidate<'c>>,
     phase: Phase,
+    /// The type of the call, if the results of `others` have a part in it.
+    result: Option<SourceType>,
 }
 
 /// How the arguments of a call are matched with the parameters of a method.
@@ -3309,16 +3367,18 @@ fn as_strs(names: &[String]) -> Vec<&str> {
 }
 
 /// The position of the candidate whose result can take the place of those of all others,
-/// which have its parameters (JLS 25 §15.12.2.5).
+/// which have its parameters, and the type of the call (JLS 25 §15.12.2.5).
 fn preferred_candidate(
     classes: &ClassTable<'_>,
     candidates: &[MethodCandidate<'_>],
-) -> Result<Option<usize>, LibraryError> {
+) -> Result<Option<(usize, SourceType)>, LibraryError> {
     let mut results = Vec::with_capacity(candidates.len());
     for candidate in candidates {
         let result = match candidate {
             MethodCandidate::Declared { header, .. } => Some(header.source_return_type),
-            MethodCandidate::Library { method, .. } => result_type(classes, method)?,
+            MethodCandidate::Library {
+                method, is_erased, ..
+            } => result_type(classes, method, *is_erased)?,
             MethodCandidate::Inherited(_) => None,
         };
         let Some(result) = result.filter(|_| !candidate.is_static()) else {
@@ -3326,17 +3386,56 @@ fn preferred_candidate(
         };
         results.push(result);
     }
-    'candidates: for (position, &result) in results.iter().enumerate() {
-        for &other in &results {
-            let is_substitutable = result == other
-                || other.is_reference() && is_reference_subtype(classes, result, other)?;
-            if !is_substitutable {
-                continue 'candidates;
+    match substitutable_result(&results, |a, b| is_subtype(classes, a, b))? {
+        Substitutable::At(position) => return Ok(Some((position, results[position]))),
+        Substitutable::None => {}
+        Substitutable::Undecided => return Ok(None),
+    }
+    // An unchecked conversion makes a raw result substitutable for one with type arguments
+    // (§8.4.5). The arguments can then remain in the type of the call.
+    let erased = |a, b| is_reference_subtype(classes, a, b).map(Some);
+    Ok(match substitutable_result(&results, erased)? {
+        Substitutable::At(position) => {
+            let result = results[position].with_arguments(TypeArguments::Unknown);
+            Some((position, result))
+        }
+        Substitutable::None | Substitutable::Undecided => None,
+    })
+}
+
+/// The first result that can take the place of all others.
+enum Substitutable {
+    At(usize),
+    None,
+    /// The class files leave it open.
+    Undecided,
+}
+
+fn substitutable_result(
+    results: &[SourceType],
+    is_subtype: impl Fn(SourceType, SourceType) -> Result<Option<bool>, LibraryError>,
+) -> Result<Substitutable, LibraryError> {
+    let mut found = Substitutable::None;
+    'results: for (position, &result) in results.iter().enumerate() {
+        let mut is_decided = true;
+        for &other in results {
+            let is_substitutable = if other.is_reference() {
+                is_subtype(result, other)?
+            } else {
+                Some(result == other)
+            };
+            match is_substitutable {
+                Some(true) => {}
+                Some(false) => continue 'results,
+                None => is_decided = false,
             }
         }
-        return Ok(Some(position));
+        if is_decided {
+            return Ok(Substitutable::At(position));
+        }
+        found = Substitutable::Undecided;
     }
-    Ok(None)
+    Ok(found)
 }
 
 /// An instance method of `java.lang.Object`.
@@ -3414,10 +3513,10 @@ impl ObjectMethod {
 }
 
 pub(in crate::sema) static OBJECT_METHODS: [ObjectMethod; 11] = [
-    ObjectMethod::supported("toString", &[], SourceType::Class(ClassType::String)),
+    ObjectMethod::supported("toString", &[], SourceType::class(ClassType::String)),
     ObjectMethod::supported(
         "equals",
-        &[SourceType::Class(ClassType::Object)],
+        &[SourceType::class(ClassType::Object)],
         SourceType::Primitive(PrimitiveType::Boolean),
     ),
     ObjectMethod::supported("hashCode", &[], SourceType::Primitive(PrimitiveType::Int)),
@@ -3432,7 +3531,7 @@ pub(in crate::sema) static OBJECT_METHODS: [ObjectMethod; 11] = [
     ]),
     ObjectMethod::protected(
         "clone",
-        SourceType::Class(ClassType::Object),
+        SourceType::class(ClassType::Object),
         &["java/lang/CloneNotSupportedException"],
     ),
     ObjectMethod::protected("finalize", SourceType::Void, &[JAVA_LANG_THROWABLE]),
@@ -3444,6 +3543,8 @@ enum OverloadError {
     /// parameter types.
     SameParameters(usize, usize),
     Ambiguous,
+    /// The class files leave open which candidate is the most specific one.
+    Undecided,
 }
 
 /// The position of the most specific candidate that is applicable in `phase`, the only one
@@ -3473,8 +3574,15 @@ fn most_specific(
         let mut is_maximal = true;
         for &other in &applicable {
             let other = &candidates[other];
-            is_maximal &= candidate.is_more_specific(classes, other, count, phase)?
-                || !other.is_more_specific(classes, candidate, count, phase)?;
+            let is_as_specific = candidate.is_more_specific(classes, other, count, phase)?;
+            if is_as_specific == Some(true) {
+                continue;
+            }
+            match other.is_more_specific(classes, candidate, count, phase)? {
+                Some(false) => {}
+                Some(true) if is_as_specific.is_some() => is_maximal = false,
+                _ => return Ok(Err(OverloadError::Undecided)),
+            }
         }
         if is_maximal {
             best.push(position);

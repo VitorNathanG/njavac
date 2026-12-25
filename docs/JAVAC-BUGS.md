@@ -704,7 +704,32 @@ public class RawParamRun {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: in `RawParamLub.java`, only `condRawFirst` and `swRawFirst` fail (`error: incompatible types: Object cannot be converted to Integer`), while both param-first methods compile cleanly. In `RawParamRun.java`, `javac -Xlint:unchecked` emits only one `[unchecked]` warning on `raw.add("boom")` and zero `[unchecked]` warnings on `?:`, emits `checkcast java/lang/Integer`, and `java -Xverify:all RawParamRun` throws `java.lang.ClassCastException: class java.lang.String cannot be cast to class java.lang.Integer`. A raw subtype (`ArrayList` vs `List<String>`) throws `ClassCastException` in both operand orders.
 - Required `njavac` behavior: compute `lub` symmetrically using subtyping so mixed raw/parameterized arms widen to the raw type (rejecting both orders of `RawParamLub.java` with `NJS0001`).
-- Current `njavac` status: affects Generics; Switch Expressions, Records, Sealed Hierarchies, Pattern Matching, and Unnamed `_` (Switch Expressions) in [Roadmap](ROADMAP.md).
+- Current `njavac` status: selecting a generic member of such a `?:` returns `NJS1001` in both orders; the rest affects Generics; Switch Expressions, Records, Sealed Hierarchies, Pattern Matching, and Unnamed `_` (Switch Expressions) in [Roadmap](ROADMAP.md).
+
+#### Members Above a Non-Generic Superclass of a Raw Type Erased (JLS 25 §4.8)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: JLS 25 §4.8 gives a raw type the erasures of its supertypes. A class without type parameters is its own erasure, so its supertypes are the ones that it declares (§4.10.2) and the members keep their types, as Example 4.8-2 states for "members inherited from a non-generic supertype".
+- Minimal reproducer (`RawThroughPlain.java`):
+
+```java
+class Base<T> { T value; T get() { return value; } }
+class Mid extends Base<String> { }
+class Low<T> extends Mid { }
+public class RawThroughPlain {
+    static void f(Object o) { System.out.println("object"); }
+    static void f(String s) { System.out.println("string"); }
+    public static void main(String[] args) {
+        Low low = new Low();
+        f(low.get());
+        f(low.value);
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and the program prints `object` twice. With `Mid` as the type of the variable it prints `string` twice.
+- Required `njavac` behavior: give the members of `Base<String>` their types with `String`, so that the program prints `string` twice.
+- Current `njavac` status: such a member returns `NJS1001`, verified by compiler tests. The program itself needs Generics in [Roadmap](ROADMAP.md).
 
 #### `null` Operand of `?:` Classified as Numeric or Boolean (JLS 25 §15.25, §15.25.3, §5.2)
 
@@ -2283,9 +2308,55 @@ public class ReplacedDefaultMethod {
 }
 ```
 
-- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0` and selects the first method of `Base`, so the program prints `Fixed`. It also selects such a method if the superclass is raw and has replaced the method with its type arguments. The same happens if a type of the class path between the class of the call and `Base` was compiled before the `default` method was added, and has a method with this signature that is `private`, `static` in an interface, or has package access. With package access, the call can end with `IllegalAccessError`.
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0` and selects the first method of `Base`, so the program prints `Fixed`. It also selects such a method if the superclass or the type of the expression before the `.` is raw and the class has replaced the method with its type arguments. For example, `B<U>` declares `m(U)` and implements an interface with the `default` method `<V extends String> m(V)`. `C<T> extends B<String>` has only `B.m`, but `javac` also finds the `default` method for an expression of the raw type `C`. The same happens if a type of the class path between the class of the call and `Base` was compiled before the `default` method was added, and has a method with this signature that is `private`, `static` in an interface, or has package access. With package access, the call can end with `IllegalAccessError`.
 - Required `njavac` behavior: select the second method of `Base`, so that the program prints `Object`.
 - Current `njavac` status: implemented (`corpus/divergences/ReplacedDefaultMethod.java`).
+
+#### `default` Method Beside an Inherited `abstract` One Not Found (JLS 25 §8.4.8, §15.12.2.5)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: only a concrete method that a class inherits from its superclass keeps it from inheriting a `default` method with the same signature (JLS 25 §8.4.8). `Middle.m` is `abstract` and does not override `Texts.m`, as `Middle` does not implement `Texts`. So `Both` has both methods. Only `Texts.m` and `Sequences.m(CharSequence...)` have variable arity, and the first is more specific (§15.12.2.5).
+- Minimal reproducer (`DefaultBesideAbstract.java`):
+
+```java
+interface Texts {
+    default String m(String... values) {
+        return "Texts";
+    }
+}
+
+abstract class Sequences {
+    public String m(String[] values) {
+        return "Sequences(String[])";
+    }
+
+    public String m(CharSequence... values) {
+        return "Sequences(CharSequence...)";
+    }
+}
+
+abstract class Middle extends Sequences {
+    public abstract String m(String[] values);
+}
+
+abstract class Both extends Middle implements Texts {
+}
+
+public class DefaultBesideAbstract extends Both {
+    public String m(String[] values) {
+        return "own";
+    }
+
+    public static void main(String[] args) {
+        Both both = new DefaultBesideAbstract();
+        System.out.println(both.m("x", "y"));
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0` and selects `Sequences.m(CharSequence...)`, so the program prints `Sequences(CharSequence...)`.
+- Required `njavac` behavior: select `Texts.m`. The object overrides it, so the program prints `own`.
+- Current `njavac` status: selects the method as required, verified by `corpus/divergences/DefaultBesideAbstract.java`.
 
 #### Class Refused Although Its Superclass Implements an Abstract Package-Access Method (JLS 25 §8.1.1.1, §8.4.8.1)
 

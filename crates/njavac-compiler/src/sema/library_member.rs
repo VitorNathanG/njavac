@@ -5,7 +5,7 @@ use std::num::NonZeroU8;
 use super::analyzer::{OBJECT_METHODS, ObjectMethodCall};
 use super::constants::{CompileConstant, PrimitiveConstant};
 use super::subtyping::is_reference_subtype;
-use super::{CONSTRUCTOR_NAME, SourceType};
+use super::{CONSTRUCTOR_NAME, SourceType, TypeArguments};
 use crate::ast::{ArrayElement, ClassTable, ClassType, PrimitiveType, Type};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::java_string::JavaString;
@@ -33,7 +33,7 @@ pub fn object_difference(library: &Library) -> Result<Option<String>, LibraryErr
         let mut position = None;
         for (index, method) in declared.iter().enumerate() {
             if method.name == expected.name
-                && parameter_types(classes, method)?.as_deref() == Some(expected.params)
+                && parameter_types(classes, method, false)?.as_deref() == Some(expected.params)
             {
                 position = Some(index);
             }
@@ -44,7 +44,7 @@ pub fn object_difference(library: &Library) -> Result<Option<String>, LibraryErr
         let method = declared.swap_remove(position);
         let has_known_result = match expected.call {
             ObjectMethodCall::Supported { return_type } => {
-                result_type(classes, method)? == Some(return_type)
+                result_type(classes, method, false)? == Some(return_type)
             }
             ObjectMethodCall::Unsupported => true,
         };
@@ -68,7 +68,7 @@ pub(super) fn to_type(classes: &ClassTable<'_>, erased: &ErasedType) -> Result<T
         .map_or_else(|| element.into(), |dims| Type::array(element, dims)))
 }
 
-/// The type that a declaration without type variables has in the source language.
+/// The erasure of a declared type, as a type of the source language.
 fn declared_type(classes: &ClassTable<'_>, ty: &TypeUse) -> Result<SourceType, LibraryError> {
     let element = element(classes, &ty.erased.element)?;
     Ok(SourceType::with_dims(element, ty.erased.dims))
@@ -113,13 +113,23 @@ fn is_supported_element(classes: &ClassTable<'_>, ty: &TypeUse) -> Result<bool, 
     })
 }
 
-/// The type of a member that is used, unless it is generic or an inaccessible one of the
-/// JDK.
-fn used_type(classes: &ClassTable<'_>, ty: &TypeUse) -> Result<Option<SourceType>, LibraryError> {
-    if ty.mentions_variable || !is_supported_element(classes, ty)? {
+/// The type of a member that is used. If the class that has the member sees the declaring one
+/// raw, `is_erased` holds, and the type is the erasure (JLS 25 §4.8). Nothing for an inaccessible
+/// type of the JDK, or for one that mentions a type variable and is not erased.
+fn used_type(
+    classes: &ClassTable<'_>,
+    ty: &TypeUse,
+    is_erased: bool,
+) -> Result<Option<SourceType>, LibraryError> {
+    if ty.mentions_variable && !is_erased || !is_supported_element(classes, ty)? {
         return Ok(None);
     }
-    declared_type(classes, ty).map(Some)
+    let erasure = declared_type(classes, ty)?;
+    Ok(Some(if ty.generic.is_some() && !is_erased {
+        erasure.with_arguments(TypeArguments::Unknown)
+    } else {
+        erasure
+    }))
 }
 
 /// A field that an expression selects. `owner` is the class that the reference in
@@ -135,14 +145,16 @@ pub(crate) struct LibraryField {
     pub(crate) constant: Option<CompileConstant>,
 }
 
-/// The field `field` as a member of `owner`, and the type of an expression that selects it.
+/// The field `field` as a member of `owner`, and the type of an expression that selects it,
+/// which is the erased one if `is_erased` holds.
 pub(super) fn library_field(
     classes: &ClassTable<'_>,
     owner: ClassType,
     field: &FieldRecord,
+    is_erased: bool,
     span: Span,
 ) -> SemaResult<(LibraryField, SourceType)> {
-    let ty = used_type(classes, &field.ty)?.filter(|_| !field.preview);
+    let ty = used_type(classes, &field.ty, is_erased)?.filter(|_| !field.preview);
     let Some(ty) = ty else {
         return Err(Diagnostic::unsupported_semantic(
             span,
@@ -286,7 +298,7 @@ pub(super) fn redeclares_object_method(
     for known in &OBJECT_METHODS {
         if known.name == method.name
             && !known.is_protected
-            && parameter_types(classes, method)?.as_deref() == Some(known.params)
+            && parameter_types(classes, method, false)?.as_deref() == Some(known.params)
         {
             return Ok(true);
         }
@@ -314,21 +326,23 @@ pub(super) fn erased_parameters(
 }
 
 /// The parameter types, unless the method is generic or one of them is generic or an
-/// inaccessible class of the JDK.
+/// inaccessible class of the JDK. If `is_erased` holds, they are the erased ones, and the
+/// method has no type parameters.
 pub(super) fn parameter_types(
     classes: &ClassTable<'_>,
     method: &MethodRecord,
+    is_erased: bool,
 ) -> Result<Option<Vec<SourceType>>, LibraryError> {
-    if !method.signature.type_parameters.is_empty() {
+    if !is_erased && !method.signature.type_parameters.is_empty() {
         return Ok(None);
     }
     let parameters = method.signature.parameters.iter();
     parameters
         .map(|ty| {
-            if ty.has_type_argument {
+            if ty.has_type_argument && !is_erased {
                 return Ok(None);
             }
-            used_type(classes, ty)
+            used_type(classes, ty, is_erased)
         })
         .collect()
 }
@@ -346,17 +360,19 @@ pub(super) fn is_signature_polymorphic(owner: &ClassFileRecord, method: &MethodR
         && method.descriptor.starts_with("([Ljava/lang/Object;)")
 }
 
-/// The result type of a chosen method, unless a call of it is unsupported.
+/// The result type of a chosen method, unless a call of it is unsupported. It is the erased
+/// one if `is_erased` holds.
 pub(super) fn result_type(
     classes: &ClassTable<'_>,
     method: &MethodRecord,
+    is_erased: bool,
 ) -> Result<Option<SourceType>, LibraryError> {
     if method.preview {
         return Ok(None);
     }
     match &method.signature.result {
         None => Ok(Some(SourceType::Void)),
-        Some(ty) => used_type(classes, ty),
+        Some(ty) => used_type(classes, ty, is_erased),
     }
 }
 
@@ -393,7 +409,7 @@ pub(super) fn is_permitted(
 pub(super) fn is_throwable(classes: &ClassTable<'_>, ty: SourceType) -> Result<bool, LibraryError> {
     let throwable = classes.class_type(JAVA_LANG_THROWABLE)?;
     Ok(ty.is_reference_or_null()
-        && is_reference_subtype(classes, ty, SourceType::Class(throwable))?)
+        && is_reference_subtype(classes, ty, SourceType::class(throwable))?)
 }
 
 /// Whether `exception` is a checked exception class (JLS 25 §11.1.1).

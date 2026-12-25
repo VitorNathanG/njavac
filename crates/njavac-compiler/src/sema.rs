@@ -81,7 +81,7 @@ use library_member::{LibraryField, is_throwable, library_field, unpermitted_exce
 use member::{FoundField, Members, NamedVariable};
 use qualified::{FoundSuperclasses, QualifiedSuperclasses};
 use scope::{Scope, UnitScope};
-pub(crate) use source_type::SourceType;
+pub(crate) use source_type::{ClassUse, SourceType, TypeArguments};
 use static_import::ImportedField;
 use subtyping::{Support, conditional_reference_type, is_interface, reference_comparison};
 
@@ -2177,7 +2177,7 @@ impl<'a> ClassContext<'a> {
     /// How a value of type `ty` selects a member (JLS 25 §6.6.2.1).
     fn access_through(&self, ty: SourceType) -> Result<Access<'a>, LibraryError> {
         let types = match ty {
-            SourceType::Class(class) => self.classes.supertypes(class)?,
+            SourceType::Class(class, _) => self.classes.supertypes(class)?,
             _ => &[],
         };
         Ok(self.scope.access.with(Selection::Through(types)))
@@ -2186,7 +2186,7 @@ impl<'a> ClassContext<'a> {
     /// Whether the analyzed class can use the members of a value of type `ty`.
     fn is_accessible_type(&self, ty: SourceType) -> Result<bool, LibraryError> {
         let class = match ty {
-            SourceType::Class(class) => Some(class),
+            SourceType::Class(class, _) => Some(class),
             SourceType::Array(array) => match array.element() {
                 ArrayElement::Class(class) => Some(class),
                 ArrayElement::Primitive(_) => None,
@@ -2289,7 +2289,7 @@ fn resolve_exceptions(throws: &[QualifiedName], scope: Scope<'_>) -> SemaResult<
 /// The class of exceptions that `name` denotes.
 fn resolve_exception(name: &QualifiedName, scope: Scope<'_>) -> SemaResult<ClassType> {
     let class = scope.resolve_class(name, name.span())?;
-    if !is_throwable(scope.classes, SourceType::Class(class))? {
+    if !is_throwable(scope.classes, SourceType::class(class))? {
         let message = format!("`{}` is not a subclass of `Throwable`", name.name.text);
         return Err(Diagnostic::semantic(name.span(), message).into());
     }
@@ -2807,8 +2807,8 @@ fn resolve_constant_values(
         ) -> Option<(SourceType, ConstantFact)> {
             let (ty, constant) = match field {
                 FoundField::Source(id) => (self.fields[id.0].source_type, self.resolve_field(id)),
-                FoundField::Library(record) => {
-                    let field = library_field(self.classes, owner, record, span);
+                FoundField::Library { field, is_erased } => {
+                    let field = library_field(self.classes, owner, field, is_erased, span);
                     let (field, ty) = self.found(field)?;
                     (ty, field.constant)
                 }
@@ -3018,7 +3018,11 @@ fn resolve_constant_values(
                     let user = self.fields[user.0].owner;
                     let owner = self.qualifier_class(*qualifier, user)?;
                     let access = self.scopes[user.index()].access;
-                    let field = self.found(self.members.find_field(owner, name, access))??;
+                    let field = self.found(self.members.find_field(
+                        ClassUse::named(owner),
+                        name,
+                        access,
+                    ))??;
                     let (ty, fact) = self.field_fact(owner, field, name.span)?;
                     let is_static = self.members.is_static(field);
                     Some((ty, if is_static { fact } else { NonConstant }))
@@ -3535,10 +3539,10 @@ mod tests {
         let [object, string, serializable, cloneable] = [
             SourceType::object(),
             SourceType::string(),
-            SourceType::Class(ClassType::Serializable),
-            SourceType::Class(ClassType::CloneableSerializable),
+            SourceType::class(ClassType::Serializable),
+            SourceType::class(ClassType::CloneableSerializable),
         ];
-        let source = SourceType::Class(source_class);
+        let source = SourceType::class(source_class);
         let array = SourceType::with_dims;
         let classes = [
             ClassType::Object,
@@ -3643,12 +3647,12 @@ mod tests {
         let serializables = |dims| array(ClassType::Serializable.into(), dims);
         let cloneables = |dims| array(ClassType::CloneableSerializable.into(), dims);
         let sources = |dims| array(source_class.into(), dims);
-        let source = SourceType::Class(source_class);
+        let source = SourceType::class(source_class);
         let [object, string, serializable, cloneable] = [
             SourceType::object(),
             SourceType::string(),
-            SourceType::Class(ClassType::Serializable),
-            SourceType::Class(ClassType::CloneableSerializable),
+            SourceType::class(ClassType::Serializable),
+            SourceType::class(ClassType::CloneableSerializable),
         ];
         for (a, b, expected) in [
             (SourceType::Null, SourceType::Null, SourceType::Null),
@@ -3714,26 +3718,26 @@ mod tests {
     fn equality_accepts_only_operands_that_a_cast_could_relate() {
         let (table, source_class) = table_with_class();
         let array = SourceType::with_dims;
-        let source = SourceType::Class(source_class);
+        let source = SourceType::class(source_class);
         let sources = |dims| array(source_class.into(), dims);
         let strings = |dims| array(ClassType::String.into(), dims);
         let cloneables = |dims| array(ClassType::CloneableSerializable.into(), dims);
         for (a, b, expected) in [
             (source, source, true),
-            (source, SourceType::Class(ClassType::Serializable), true),
+            (source, SourceType::class(ClassType::Serializable), true),
             (
                 source,
-                SourceType::Class(ClassType::CloneableSerializable),
+                SourceType::class(ClassType::CloneableSerializable),
                 true,
             ),
-            (sources(1), SourceType::Class(ClassType::Serializable), true),
+            (sources(1), SourceType::class(ClassType::Serializable), true),
             (sources(1), cloneables(1), true),
             (sources(2), cloneables(1), true),
             (sources(2), cloneables(2), true),
             (strings(1), cloneables(1), false),
             (
                 SourceType::string(),
-                SourceType::Class(ClassType::CloneableSerializable),
+                SourceType::class(ClassType::CloneableSerializable),
                 false,
             ),
         ] {
@@ -3751,8 +3755,8 @@ mod tests {
 
     #[test]
     fn dense_fact_layouts_stay_compact() {
-        assert!(std::mem::size_of::<SourceType>() <= 4);
-        assert!(std::mem::size_of::<Option<SourceType>>() <= 4);
+        assert!(std::mem::size_of::<SourceType>() <= 8);
+        assert!(std::mem::size_of::<Option<SourceType>>() <= 8);
         assert_eq!(std::mem::size_of::<ExprKind>(), 48);
         assert_eq!(std::mem::size_of::<ExpressionAttribution>(), 8);
     }

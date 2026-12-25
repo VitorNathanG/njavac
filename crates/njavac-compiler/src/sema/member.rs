@@ -3,12 +3,12 @@
 use super::capture::{Environment, VisibleVariable};
 use super::library_member::redeclares_object_method;
 use super::scope::Scope;
-use super::{ClassMembers, FieldId, FieldInfo, MethodHeader};
+use super::{ClassMembers, ClassUse, FieldId, FieldInfo, MethodHeader, TypeArguments};
 use crate::ast::{ClassId, ClassTable, ClassType, Name};
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::library::{
     ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, ClassFileRecord, FieldRecord, LibraryError,
-    MethodRecord, Origin, Supertype, is_inherited,
+    MethodRecord, Origin, Supertype, View, is_inherited,
 };
 use crate::span::Span;
 
@@ -25,7 +25,11 @@ pub(super) struct Members<'a> {
 #[derive(Clone, Copy)]
 pub(super) enum FoundField<'a> {
     Source(FieldId),
-    Library(&'a FieldRecord),
+    Library {
+        field: &'a FieldRecord,
+        /// Whether it has an erased type, as a member of a raw type (JLS 25 §4.8).
+        is_erased: bool,
+    },
 }
 
 impl FoundField<'_> {
@@ -33,8 +37,8 @@ impl FoundField<'_> {
     pub(super) fn is_same(self, other: Self) -> bool {
         match (self, other) {
             (FoundField::Source(id), FoundField::Source(other)) => id == other,
-            (FoundField::Library(record), FoundField::Library(other)) => {
-                std::ptr::eq(record, other)
+            (FoundField::Library { field, .. }, FoundField::Library { field: other, .. }) => {
+                std::ptr::eq(field, other)
             }
             _ => false,
         }
@@ -54,7 +58,12 @@ pub(super) enum NamedVariable<'a> {
 #[derive(Clone, Copy)]
 pub(super) enum FoundMethod<'a> {
     Source(&'a MethodHeader),
-    Library(&'a MethodRecord),
+    Library {
+        method: &'a MethodRecord,
+        /// Whether it has erased types and no type parameters, as a member of a raw type
+        /// (JLS 25 §4.8).
+        is_erased: bool,
+    },
 }
 
 impl FoundMethod<'_> {
@@ -65,21 +74,21 @@ impl FoundMethod<'_> {
     fn flags(self) -> u16 {
         match self {
             FoundMethod::Source(header) => header.flags(),
-            FoundMethod::Library(record) => record.flags,
+            FoundMethod::Library { method, .. } => method.flags,
         }
     }
 
     pub(super) fn parameter_count(self) -> usize {
         match self {
             FoundMethod::Source(header) => header.params.len(),
-            FoundMethod::Library(record) => record.signature.parameters.len(),
+            FoundMethod::Library { method, .. } => method.signature.parameters.len(),
         }
     }
 
     pub(super) fn accepts(self, argument_count: usize) -> bool {
         match self {
             FoundMethod::Source(header) => header.is_potentially_applicable(argument_count),
-            FoundMethod::Library(record) => record.is_potentially_applicable(argument_count),
+            FoundMethod::Library { method, .. } => method.is_potentially_applicable(argument_count),
         }
     }
 }
@@ -195,14 +204,55 @@ impl<'a> Members<'a> {
         })
     }
 
+    /// Whether a type of `class` sees the one at `position` of its hierarchy raw.
+    fn sees_raw(self, class: ClassUse, position: usize) -> Result<bool, LibraryError> {
+        // A class without type parameters is not raw itself, also if a supertype is missing.
+        let record = self.classes.record(class.class)?;
+        if position == 0 && record.is_some_and(|it| !it.is_generic()) {
+            return Ok(false);
+        }
+        let has_arguments = class.arguments == TypeArguments::Unknown;
+        let hierarchy = self.classes.hierarchy(class.class)?;
+        Ok(hierarchy.is_some_and(|it| it.view(has_arguments, position) == View::Raw))
+    }
+
+    /// `field`, which the class at `position` of the hierarchy of `class` declares.
+    fn library_field(
+        self,
+        class: ClassUse,
+        position: usize,
+        field: &'a FieldRecord,
+    ) -> Result<FoundField<'a>, LibraryError> {
+        let is_erased =
+            field.ty.generic.is_some() && !field.is_static() && self.sees_raw(class, position)?;
+        Ok(FoundField::Library { field, is_erased })
+    }
+
+    /// `method`, which the class at `position` of the hierarchy of `class` declares. One with
+    /// parameters that its signature leaves out has erased types only if they are known: as the
+    /// constructor of an inner class.
+    pub(super) fn library_method(
+        self,
+        class: ClassUse,
+        position: usize,
+        method: &'a MethodRecord,
+    ) -> Result<FoundMethod<'a>, LibraryError> {
+        let is_erased = !method.signature.is_erased()
+            && !method.is_static()
+            && (!method.signature.omits_parameters || method.takes_enclosing)
+            && self.sees_raw(class, position)?;
+        Ok(FoundMethod::Library { method, is_erased })
+    }
+
     /// The fields `name` of `class` that code with `access` can use. The supertypes are
     /// needed only if the class does not declare one itself.
     pub(super) fn find_fields(
         self,
-        class: ClassType,
+        searched: ClassUse,
         name: &str,
         access: Access<'_>,
     ) -> Result<Found<FoundField<'a>>, LibraryError> {
+        let class = searched.class;
         let mut found = Found::nothing();
         let own_field = match class {
             ClassType::Source(id) => {
@@ -223,7 +273,8 @@ impl<'a> Members<'a> {
             return Ok(found);
         } else if record.fields.iter().any(|it| it.name == name) {
             for field in record.fields.iter().filter(|it| it.name == name) {
-                found.add(record, field.flags, FoundField::Library(field), access);
+                let member = self.library_field(searched, 0, field)?;
+                found.add(record, field.flags, member, access);
             }
             return Ok(found);
         }
@@ -233,7 +284,7 @@ impl<'a> Members<'a> {
             let record = &class.fields[position];
             let field = match self.source_class(class) {
                 Some(class) => FoundField::Source(self.of(class).field_at(position)),
-                None => FoundField::Library(record),
+                None => self.library_field(searched, owner, record)?,
             };
             if is_inherited(types, owner, record.flags) {
                 found.add(class, record.flags, field, access);
@@ -245,7 +296,7 @@ impl<'a> Members<'a> {
     /// The field `name` of `class` that code with `access` can use.
     pub(super) fn find_field(
         self,
-        class: ClassType,
+        class: ClassUse,
         name: &Name,
         access: Access<'_>,
     ) -> SemaResult<Option<FoundField<'a>>> {
@@ -272,7 +323,11 @@ impl<'a> Members<'a> {
         name: &Name,
     ) -> SemaResult<Option<NamedVariable<'a>>> {
         for class in scope.enclosing_classes() {
-            let found = self.find_field(ClassType::Source(class), name, scope.access)?;
+            let found = self.find_field(
+                ClassUse::named(ClassType::Source(class)),
+                name,
+                scope.access,
+            )?;
             if let Some(field) = found {
                 return Ok(Some(NamedVariable::Field(class, field)));
             }
@@ -290,11 +345,12 @@ impl<'a> Members<'a> {
     /// that code with `access` can use (JLS 25 §15.12.2.1).
     pub(super) fn find_methods(
         self,
-        class: ClassType,
+        searched: ClassUse,
         name: &str,
         argument_count: Option<usize>,
         access: Access<'_>,
     ) -> Result<Found<FoundMethod<'a>>, LibraryError> {
+        let class = searched.class;
         let accepts =
             |method: FoundMethod<'_>| argument_count.is_none_or(|count| method.accepts(count));
         let mut found = Found::nothing();
@@ -325,7 +381,7 @@ impl<'a> Members<'a> {
             let flags = record.flags;
             let method = match self.source_class(class) {
                 Some(class) => FoundMethod::Source(&self.of(class).method_headers[member.position]),
-                None => FoundMethod::Library(record),
+                None => self.library_method(searched, member.owner, record)?,
             };
             if accepts(method)
                 && !(class.is_interface() && redeclares_object_method(self.classes, record)?)
@@ -343,6 +399,7 @@ impl<'a> Members<'a> {
         name: &str,
         access: Access<'_>,
     ) -> Result<bool, LibraryError> {
+        let class = ClassUse::named(class);
         let fields = self.find_fields(class, name, access)?;
         let methods = self.find_methods(class, name, None, access)?;
         Ok(methods.is_undecided
@@ -353,7 +410,7 @@ impl<'a> Members<'a> {
     pub(super) fn field_flags(self, field: FoundField<'_>) -> u16 {
         match field {
             FoundField::Source(id) => self.fields[id.index()].flags(),
-            FoundField::Library(record) => record.flags,
+            FoundField::Library { field, .. } => field.flags,
         }
     }
 
@@ -361,14 +418,14 @@ impl<'a> Members<'a> {
     pub(super) fn is_constant(self, field: FoundField<'_>) -> bool {
         match field {
             FoundField::Source(id) => self.fields[id.index()].constant_value().is_some(),
-            FoundField::Library(record) => record.constant.is_some(),
+            FoundField::Library { field, .. } => field.constant.is_some(),
         }
     }
 
     pub(super) fn is_static(self, field: FoundField<'_>) -> bool {
         match field {
             FoundField::Source(id) => self.fields[id.index()].is_static,
-            FoundField::Library(record) => record.is_static(),
+            FoundField::Library { field, .. } => field.is_static(),
         }
     }
 }

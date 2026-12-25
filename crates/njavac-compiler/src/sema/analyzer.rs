@@ -742,7 +742,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
 
     /// The type of `this`.
     fn this_type(&self) -> SourceType {
-        SourceType::Class(ClassType::Source(self.class.this_class()))
+        SourceType::class(ClassType::Source(self.class.this_class()))
     }
 
     /// An analyzer for a constructor with this `throws` clause, before the constructor call.
@@ -902,7 +902,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     /// The name of `class`, as if it occurred at `span`.
     fn class_name_at(&self, class: ClassType, span: Span) -> Name {
         Name {
-            text: SourceType::Class(class).source_name(self.class.classes),
+            text: SourceType::class(class).source_name(self.class.classes),
             span,
         }
     }
@@ -1108,8 +1108,12 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 let var = ResolvedVar::Field { id, owner, access };
                 (target, var, info.source_type, is_inherited)
             }
-            FoundField::Library(record) => {
-                let (field, ty) = library_field(self.class.classes, owner, record, name.span)?;
+            FoundField::Library {
+                field: record,
+                is_erased,
+            } => {
+                let classes = self.class.classes;
+                let (field, ty) = library_field(classes, owner, record, is_erased, name.span)?;
                 let id = self.expr_facts.library_field_id(field);
                 let target = ActiveTarget::LibraryField(id, ty);
                 let own = self.class.classes.record(owner)?;
@@ -1155,7 +1159,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         self.check_unqualified_field_context(class, field, name, is_simple_assign)?;
         let is_enclosing = class != self.class.this_class() && !self.class.all.is_static(field);
         let (access, permission) = if is_enclosing {
-            let through = self.class.access_through(SourceType::Class(owner))?;
+            let through = self.class.access_through(SourceType::class(owner))?;
             (FieldAccess::Enclosing(class), through)
         } else {
             (FieldAccess::Direct, self.scope.access)
@@ -1271,7 +1275,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         let has_subclasses = matches!(
             ty,
             SourceType::Class(
-                ClassType::Object | ClassType::Serializable | ClassType::CloneableSerializable
+                ClassType::Object | ClassType::Serializable | ClassType::CloneableSerializable,
+                _,
             )
         );
         if !has_subclasses {
@@ -1289,7 +1294,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         Some(NamedVariable::Outer(..)) => None,
                         None => self.class.imported_field(name)?.map(|it| it.field),
                     };
-                    matches!(field, Some(FoundField::Library(record)) if record.constant.is_none())
+                    matches!(field, Some(FoundField::Library { field, .. }) if field.constant.is_none())
                 }
                 _ => false,
             };

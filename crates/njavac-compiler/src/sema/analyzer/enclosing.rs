@@ -105,7 +105,7 @@ impl MethodAnalyzer<'_, '_, '_> {
             ));
         }
         self.use_instance(target);
-        Ok(SourceType::Class(class))
+        Ok(SourceType::class(class))
     }
 
     /// Whether `expr` is `C.this` for the innermost class `C`, parenthesized or not.
@@ -129,7 +129,7 @@ impl MethodAnalyzer<'_, '_, '_> {
         let ty = self.validate_expr_value(qualifier, span, exprs)?;
         self.require_accessible_type(ty, name)?;
         let member = match ty {
-            SourceType::Class(class) => self.scope.member_class(class, name)?,
+            SourceType::Class(class, _) => self.scope.member_class(class, name)?,
             _ => None,
         };
         let member = member.ok_or_else(|| unknown_symbol(name))?;
@@ -223,8 +223,8 @@ impl MethodAnalyzer<'_, '_, '_> {
             return Err(Diagnostic::semantic(span, message).into());
         };
         self.require_accessible_type(ty, &name)?;
-        let outer = SourceType::Class(outer);
-        if !matches!(ty, SourceType::Class(_)) || !is_reference_subtype(classes, ty, outer)? {
+        let outer = SourceType::class(outer);
+        if !matches!(ty, SourceType::Class(_, _)) || !is_reference_subtype(classes, ty, outer)? {
             let message = format!(
                 "the enclosing instance of `{}` must be a `{}`, not a `{}`",
                 name.text,

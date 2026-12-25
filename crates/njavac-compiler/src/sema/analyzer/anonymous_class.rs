@@ -58,14 +58,14 @@ impl MethodAnalyzer<'_, '_, '_> {
                 for &arg in args {
                     self.validate_argument(arg, span, exprs)?;
                 }
-                let ty = SourceType::Class(superclass);
+                let ty = SourceType::class(superclass);
                 self.record_expr_facts(expr, exprs, ty, DirectAttribution::Leaf);
                 return Ok(ty);
             }
             assert_eq!(classes.superclass(class), superclass);
             let outer = classes.enclosing_instance(superclass)?;
             let outer = outer.expect("the superclass is an inner class");
-            qualifier_type = Some(SourceType::Class(outer));
+            qualifier_type = Some(SourceType::class(outer));
         }
         let selected = self.select_anonymous_superclass(class, name, args, span, exprs)?;
         let SuperclassConstructor {
@@ -114,7 +114,7 @@ impl MethodAnalyzer<'_, '_, '_> {
         let user = (this_class, !self.has_this);
         let captures = &mut self.expr_facts.captures;
         captures.add_creation(classes, user, class, span);
-        let ty = SourceType::Class(class_type);
+        let ty = SourceType::class(class_type);
         self.record_call(expr, ty, call, exprs);
         Ok(ty)
     }
@@ -173,7 +173,7 @@ impl MethodAnalyzer<'_, '_, '_> {
                     it.name == CONSTRUCTOR_NAME && it.descriptor == call.invocation().descriptor()
                 });
                 let selected = selected.expect("the class has the selected constructor");
-                let params = parameter_types(classes, selected)?;
+                let params = parameter_types(classes, selected, false)?;
                 let params = params.expect("a selected constructor has known parameters");
                 (
                     call,

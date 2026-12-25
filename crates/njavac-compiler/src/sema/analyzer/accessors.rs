@@ -11,7 +11,7 @@ use crate::library::{
 };
 use crate::sema::accessor::{AccessedMember, FieldUse};
 use crate::sema::member::FoundField;
-use crate::sema::{FieldAccess, MethodHeader, ResolvedCall, ResolvedVar, SourceType};
+use crate::sema::{ClassUse, FieldAccess, MethodHeader, ResolvedCall, ResolvedVar, SourceType};
 
 /// The declaration of a static member.
 #[derive(Clone, Copy)]
@@ -45,7 +45,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             _ => permission,
         };
         let host = self.permitting_class(permission, |access| {
-            let found = members.find_fields(class, &name.text, access)?;
+            let found = members.find_fields(ClassUse::named(class), &name.text, access)?;
             Ok(found.usable.iter().any(|it| it.is_same(field)))
         })?;
         if let Some(host) = host
@@ -84,7 +84,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 return Ok(access.permits_protected_of_object());
             }
             let members = self.class.all;
-            let found = members.find_methods(class, &callee.name.text, None, access)?;
+            let found =
+                members.find_methods(ClassUse::named(class), &callee.name.text, None, access)?;
             let found = self.candidates_of(class, found.usable)?;
             Ok(found.iter().any(|it| it.is_same(method)))
         })?;
@@ -250,7 +251,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     let mut headers = self.class.all.of(class).method_headers.iter();
                     headers.any(|it| std::ptr::eq(it, header))
                 }
-                (StaticMember::Field(FoundField::Library(field)), None) => {
+                (StaticMember::Field(FoundField::Library { field, .. }), None) => {
                     ty.record.fields.iter().any(|it| std::ptr::eq(it, field))
                 }
                 (StaticMember::Library(method), None) => {
@@ -312,7 +313,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if is_super || !permission.is_in_subclass() {
             Ok(permission)
         } else {
-            self.class.access_through(SourceType::Class(class))
+            self.class.access_through(SourceType::class(class))
         }
     }
 }

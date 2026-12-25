@@ -1,5 +1,6 @@
 //! The static members that a source unit imports (JLS 25 §7.5.3, §7.5.4).
 
+use super::ClassUse;
 use super::member::{FoundField, Members};
 use super::scope::Scope;
 use crate::ast::{ClassType, Name};
@@ -43,7 +44,9 @@ impl<'a> Members<'a> {
             let mut found: Option<ImportedField<'a>> = None;
             for import in scope.unit.static_imports(&name.text, is_by_name) {
                 let owner = import.class;
-                let fields = self.find_fields(owner, &name.text, access)?.usable;
+                let fields = self
+                    .find_fields(ClassUse::named(owner), &name.text, access)?
+                    .usable;
                 for field in fields.into_iter().filter(|&it| self.is_static(it)) {
                     if found.is_some_and(|found| !found.field.is_same(field)) {
                         return Err(Diagnostic::semantic(

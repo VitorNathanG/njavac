@@ -1163,11 +1163,7 @@ fn reference_conversions_follow_the_class_files() {
         (
             UnsupportedSemantic,
             "this comparison of library types is unsupported",
-            &[
-                "boolean f() { ¦return Integer.TYPE == Long.TYPE; }",
-                "boolean f(Comparable c, Integer i) { ¦return i == c; }",
-                "boolean f(Comparable[] c, Integer[] i) { ¦return i == c; }",
-            ],
+            &["boolean f() { ¦return Integer.TYPE == Long.TYPE; }"],
         ),
         (
             SemanticError,

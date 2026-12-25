@@ -95,7 +95,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         }
         let thrown = match (self.rethrown(expr, exprs), ty) {
             (Some(rethrown), _) => rethrown,
-            (None, SourceType::Class(class)) => vec![class],
+            (None, SourceType::Class(class, _)) => vec![class],
             (None, _) => Vec::new(),
         };
         for exception in thrown {
@@ -113,7 +113,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         exprs: &ExprArena,
     ) -> SemaResult<bool> {
         let ty = self.validate_expr_value(statement.object, span, exprs)?;
-        if !matches!(ty, SourceType::Class(_) | SourceType::Array(_)) {
+        if !matches!(ty, SourceType::Class(_, _) | SourceType::Array(_)) {
             let message = "`synchronized` requires a value of a reference type";
             return Err(Diagnostic::semantic(span, message).into());
         }
@@ -425,7 +425,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         caught: &[ClassType],
     ) -> SemaResult<SourceType> {
         if let [class] = *caught {
-            return Ok(SourceType::Class(class));
+            return Ok(SourceType::class(class));
         }
         let bound = common_superclass(self.class.classes, caught)?;
         let bound = bound.ok_or_else(|| {
@@ -434,6 +434,6 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
                 "the common type of the caught exceptions is unsupported",
             )
         })?;
-        Ok(SourceType::Class(bound))
+        Ok(SourceType::class(bound))
     }
 }

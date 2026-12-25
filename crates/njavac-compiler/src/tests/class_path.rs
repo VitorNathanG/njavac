@@ -374,11 +374,16 @@ fn a_missing_superclass_matters_only_where_it_is_needed() {
     let root = Root::with(&[ClassSpec::new(PUBLIC, "p/A")
         .extends("p/Base")
         .method(PUBLIC, "<init>", "()V")
+        .method(PUBLIC, "<init>", "(Ljava/lang/Class;)V")
+        .signed("(Ljava/lang/Class<*>;)V")
         .field(PUBLIC, "x", "I")
+        .field(PUBLIC, "type", "Ljava/lang/Class;")
+        .signed("Ljava/lang/Class<Ljava/lang/String;>;")
         .method(PUBLIC, "m", "()V")]);
     let library = root.library(&["d"]);
-    let source = "class X { Object f() { int i = new p.A().x; return new p.A(); } }";
-    assert!(compile(&library, &[source]).is_ok());
+    let source = "class X { Object f(Class c) { \
+                  int i = new p.A().x; Object type = new p.A().type; return new p.A(c); } }";
+    compile(&library, &[source]).expect("the superclass is not needed");
     for body in ["a.m();", "int i = a.y;"] {
         let source = format!("class X {{ void f(p.A a) {{ {body} }} }}");
         let expected = (None, "p/Base: the class is missing".to_owned());
@@ -545,13 +550,16 @@ fn a_generic_method_disappears_only_if_it_is_certainly_overridden() {
         let expected = [format!("virtual p/{class}.m:{descriptor}")];
         assert_eq!(references(&library, &source(class)), expected, "{class}");
     }
+    // It has the method of `p.A` too, with the erased parameter.
+    let raw_parent = "class X { void f(p.RawParent a, Object o) { a.m(o); } }";
+    let expected = [format!("virtual p/RawParent.m:{object}")];
+    assert_eq!(references(&library, raw_parent), expected);
     let generic = "a generic or inaccessible type in a call of method `m` is unsupported";
     let undecided =
         "class files that leave open which methods `m` a class inherits are unsupported";
     for (class, message) in [
         ("OtherArgument", generic),
         ("Later", generic),
-        ("RawParent", generic),
         ("Inner", undecided),
     ] {
         match compile(&library, &[&source(class)]) {

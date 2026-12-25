@@ -211,6 +211,7 @@ mod tests {
     mod objects;
     mod packages;
     mod polymorphic_calls;
+    mod raw_types;
     mod resources;
     mod source_interfaces;
     mod static_imports;

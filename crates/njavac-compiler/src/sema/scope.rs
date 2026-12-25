@@ -206,7 +206,7 @@ impl UnitScope {
                     name.span,
                     format!(
                         "`{}` has no accessible static member `{}`",
-                        SourceType::Class(class).source_name(members.classes),
+                        SourceType::class(class).source_name(members.classes),
                         name.text
                     ),
                 )

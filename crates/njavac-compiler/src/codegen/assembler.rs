@@ -3158,11 +3158,11 @@ mod tests {
 
     fn reference_universe(source: ClassId) -> Vec<SourceType> {
         let mut types = vec![
-            SourceType::Class(ClassType::Object),
-            SourceType::Class(ClassType::String),
-            SourceType::Class(ClassType::Serializable),
-            SourceType::Class(ClassType::CloneableSerializable),
-            SourceType::Class(ClassType::Source(source)),
+            SourceType::class(ClassType::Object),
+            SourceType::class(ClassType::String),
+            SourceType::class(ClassType::Serializable),
+            SourceType::class(ClassType::CloneableSerializable),
+            SourceType::class(ClassType::Source(source)),
         ];
         for dims in [1, 2, 3, 254, 255] {
             types.extend(
