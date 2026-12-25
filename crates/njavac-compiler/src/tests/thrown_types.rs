@@ -1,8 +1,9 @@
-use super::class_path::{Root, compile};
+use super::class_path::compile;
 use super::decode_full_class;
-use super::library_members::{class_path, refusal};
+use super::library_members::refusal;
 use crate::diagnostic::DiagnosticCode::SemanticError;
 use crate::library::Library;
+use crate::test_library::class_files::{Root, class_path};
 
 const UNREPORTED: &str = "unreported checked exception thrown by method `m`";
 const NEVER_THROWN: &str = "the `try` block never throws `IOException`";

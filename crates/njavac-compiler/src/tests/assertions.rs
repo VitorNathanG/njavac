@@ -1,9 +1,9 @@
-use super::class_path::{Root, jdk};
 use super::classes::member_operands;
 use super::exceptions::{accept_members, refuse_members};
 use super::inheritance::{accept, refuse};
 use crate::codegen::decode_instructions_with_pc;
 use crate::diagnostic::DiagnosticCode::{ParseError, UnsupportedSemantic};
+use crate::test_library::class_files::{Root, jdk};
 use crate::test_library::{ClassSpec, PUBLIC, STATIC};
 
 const FIELD: &str = "$assertionsDisabled:Z";

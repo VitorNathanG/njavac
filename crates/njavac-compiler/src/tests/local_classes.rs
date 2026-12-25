@@ -1,13 +1,14 @@
 //! Classes and interfaces that code declares, and the variables around them.
 
 use super::DecodedFullClass;
-use super::class_path::{Root, compile};
+use super::class_path::compile;
 use super::inheritance::{accept, method, refuse};
 use super::library_rules::{method_references, references_of};
 use crate::diagnostic::DiagnosticCode::{
     CodegenError, ParseError, SemanticError, UnsupportedSemantic, UnsupportedSyntax,
 };
 use crate::library::Library;
+use crate::test_library::class_files::Root;
 use crate::test_library::{
     ABSTRACT, ClassSpec, FINAL, INTERFACE, PROTECTED, PUBLIC, STATIC, SYNTHETIC, library_of_file,
     source_error,

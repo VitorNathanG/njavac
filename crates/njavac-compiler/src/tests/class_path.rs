@@ -1,5 +1,5 @@
+use crate::test_library::class_files::Root;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::decode_full_class;
 use super::library_rules::references_of;
@@ -7,73 +7,10 @@ use crate::diagnostic::CompileError;
 use crate::diagnostic::DiagnosticCode::{SemanticError, UnsupportedSemantic};
 use crate::library::Library;
 use crate::test_library::{
-    ABSTRACT, ClassSpec, FINAL, INTERFACE, PRIVATE, PROTECTED, PUBLIC, STATIC, SYNTHETIC, Tables,
-    VARARGS, Value, resources, standard_classes,
+    ABSTRACT, ClassSpec, FINAL, INTERFACE, PRIVATE, PROTECTED, PUBLIC, STATIC, SYNTHETIC, VARARGS,
+    Value,
 };
 use crate::{CompiledUnit, SourceUnit};
-
-/// A directory with subdirectories for class paths, deleted when dropped.
-pub(super) struct Root(pub(super) PathBuf);
-
-impl Root {
-    pub(super) fn new() -> Self {
-        static SERIAL: AtomicUsize = AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "njavac-test-class-path-{}-{}",
-            std::process::id(),
-            SERIAL.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-
-    /// Write a file, for a class `p/C` in the directory `d` to `d/p/C.class`.
-    pub(super) fn write(&self, name: &str, bytes: &[u8]) -> PathBuf {
-        let path = self.0.join(name);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, bytes).unwrap();
-        path
-    }
-
-    pub(super) fn with(classes: &[ClassSpec]) -> Self {
-        let root = Self::new();
-        for class in classes {
-            root.write(&format!("d/{}.class", class.name), &class.encode());
-        }
-        root
-    }
-
-    pub(super) fn library(&self, directories: &[&str]) -> Library {
-        let directories = directories.iter().map(|it| self.0.join(it)).collect();
-        jdk().with_class_path(directories)
-    }
-}
-
-impl Drop for Root {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// The standard library with a class in a hidden and in an unresolved package.
-pub(super) fn jdk() -> Library {
-    let mut classes = standard_classes();
-    classes.push(ClassSpec::new(PUBLIC, "request/Other"));
-    for name in ["logging/internal/Other", "logging/internal/Other$In"] {
-        classes.push(ClassSpec::new(PUBLIC, name).inner(
-            PUBLIC | STATIC,
-            "logging/internal/Other$In",
-            Some("logging/internal/Other"),
-            Some("In"),
-        ));
-    }
-    // Both have code, but only one has an initializer, of which the JVM ignores the other flags.
-    let interface =
-        |name: &str| ClassSpec::new(PUBLIC | INTERFACE | ABSTRACT, name).method(PUBLIC, "d", "()V");
-    classes.push(interface("java/util/Quiet"));
-    classes.push(interface("java/util/Loud").method(STATIC | SYNTHETIC, "<clinit>", "()V"));
-    crate::test_library::library_of_image(&Tables::new(&resources(&classes)).encode())
-}
 
 /// Compile files that have the names of their classes.
 pub(super) fn compile(

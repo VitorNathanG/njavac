@@ -1,5 +1,7 @@
 //! Class files and images of a small library, for tests without a JDK.
 
+pub(crate) mod class_files;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::LazyLock;

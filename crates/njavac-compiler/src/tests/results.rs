@@ -1,6 +1,7 @@
 use super::class_path::{compile, references};
-use super::library_members::{class_path, refusal};
+use super::library_members::refusal;
 use crate::diagnostic::DiagnosticCode::{SemanticError, UnsupportedSemantic};
+use crate::test_library::class_files::class_path;
 
 /// `L` has one type parameter and `M` has two. The other classes give them types.
 const TYPES: &str = "

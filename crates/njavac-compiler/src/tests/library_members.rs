@@ -1,11 +1,9 @@
-use super::class_path::{Root, compile, references};
-use super::inheritance::{accept, method, nest_in, refuse};
+use super::class_path::{compile, references};
+use super::inheritance::{accept, method, refuse};
 use crate::diagnostic::CompileError;
 use crate::diagnostic::DiagnosticCode::{self, SemanticError, UnsupportedSemantic};
 use crate::library::Library;
-use crate::test_library::{
-    ABSTRACT, ClassSpec, INTERFACE, PRIVATE, PUBLIC, STATIC, SYNTHETIC, VARARGS,
-};
+use crate::test_library::class_files::class_path;
 
 const UNDECIDED: &str =
     "class files that leave open which methods `m` a class inherits are unsupported";
@@ -13,113 +11,6 @@ const GENERIC: &str = "a generic or inaccessible type in a call of method `m` is
 const NOT_INHERITED: &str = "a call of method `m` of an interface beside one of a superclass that is not inherited or accessible is unsupported";
 const ERASED: &str = "has the erased parameters of a method of";
 const OTHER_METHOD: &str = "a call of method `m` for which the JVM finds another method with its descriptor is unsupported";
-
-/// A class path from lines such as these, where `-` is `Object`, the types after `=` are
-/// signatures, and a class with `$` in its name is a member class, which the class before it
-/// declares. Its constructor takes the enclosing instance unless it is `static`. A class or method
-/// is `public` unless it is `package` or `private`, and a method has a body unless it is
-/// `abstract`. `bridge` makes it synthetic, and it calls the method with the descriptor after `>`.
-/// `{O}`, `{C}`, `{S}`, and `{I}` stand for `Object`, `CharSequence`, `String`, and `Integer`:
-///
-/// ```text
-/// class D : Outer$In I = LOuter<{S}>.In;LI;
-///   varargs m([{O})V = ([TE;)V
-///   run()V throws java/lang/Exception,java/lang/Error = ()V^TE;^Ljava/lang/Error;
-/// ```
-pub(super) fn class_path(text: &str) -> (Root, Library) {
-    let text = text
-        .replace("{O}", "Ljava/lang/Object;")
-        .replace("{C}", "Ljava/lang/CharSequence;")
-        .replace("{S}", "Ljava/lang/String;")
-        .replace("{I}", "Ljava/lang/Integer;");
-    let mut classes: Vec<ClassSpec> = Vec::new();
-    for line in text.lines().map(str::trim).filter(|it| !it.is_empty()) {
-        let (line, signature) = match line.split_once(" = ") {
-            Some((line, signature)) => (line, Some(signature)),
-            None => (line, None),
-        };
-        let (line, called) = match line.split_once(" > ") {
-            Some((line, called)) => (line, Some(called)),
-            None => (line, None),
-        };
-        let (line, thrown) = match line.split_once(" throws ") {
-            Some((line, thrown)) => (line, Some(thrown)),
-            None => (line, None),
-        };
-        let words: Vec<&str> = line.split(' ').collect();
-        if let Some(at) = words
-            .iter()
-            .position(|it| ["class", "interface"].contains(it))
-        {
-            let name = words[at + 1];
-            let mut flags = if words[0] == "package" { 0 } else { PUBLIC };
-            if words[at] == "interface" {
-                flags |= INTERFACE | ABSTRACT;
-            } else if words[0] == "abstract" {
-                flags |= ABSTRACT;
-            }
-            let mut spec = ClassSpec::new(flags, name);
-            if let Some((outer, simple)) = name.rsplit_once('$') {
-                let is_static = words[0] == "static";
-                let flags = flags & PUBLIC | if is_static { STATIC } else { 0 };
-                spec = nest_in(outer, spec, flags, simple);
-                if let Some(at) = classes.iter().position(|it| it.name == outer) {
-                    let declaring = classes.remove(at);
-                    classes.insert(at, nest_in(outer, declaring, flags, simple));
-                }
-            }
-            // A colon comes before the supertypes.
-            if let Some((superclass, interfaces)) = words.get(at + 3..).and_then(<[_]>::split_first)
-            {
-                if *superclass != "-" {
-                    spec = spec.extends(superclass);
-                }
-                spec = spec.implements(interfaces);
-            }
-            if let Some(signature) = signature {
-                spec = spec.signed(signature);
-            }
-            if words[at] == "class" {
-                let enclosing = name.rsplit_once('$').filter(|_| words[0] != "static");
-                let parameter = enclosing.map(|(outer, _)| format!("L{outer};"));
-                let descriptor = format!("({})V", parameter.unwrap_or_default());
-                spec = spec.method(PUBLIC, "<init>", &descriptor);
-            }
-            classes.push(spec);
-        } else {
-            let (method, modifiers) = words.split_last().unwrap();
-            let is_not_public = modifiers.contains(&"package") || modifiers.contains(&"private");
-            let mut flags = if is_not_public { 0 } else { PUBLIC };
-            for modifier in modifiers {
-                flags |= match *modifier {
-                    "private" => PRIVATE,
-                    "static" => STATIC,
-                    "abstract" => ABSTRACT,
-                    "varargs" => VARARGS,
-                    "bridge" => SYNTHETIC,
-                    "package" => 0,
-                    other => panic!("{other}"),
-                };
-            }
-            let (name, _) = method.split_once('(').unwrap();
-            let mut spec = classes.pop().unwrap();
-            spec = spec.method(flags, name, &method[name.len()..]);
-            if let Some(signature) = signature {
-                spec = spec.signed(signature);
-            }
-            if let Some(thrown) = thrown {
-                spec = spec.throws(&thrown.split(',').collect::<Vec<_>>());
-            }
-            if let Some(called) = called {
-                spec = spec.passes_on(called);
-            }
-            classes.push(spec);
-        }
-    }
-    let root = Root::with(&classes);
-    let library = root.library(&["d"]);
-    (root, library)
-}
 
 /// The descriptor of the method `m` that the method `f` of a source calls.
 fn called(library: &Library, source: &str) -> String {

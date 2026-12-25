@@ -1,4 +1,4 @@
-use super::class_path::{Root, compile};
+use super::class_path::compile;
 use super::library_rules::references_of;
 use super::{DecodedFullClass, DecodedMethod, decode_full_class};
 use crate::diagnostic::CompileError;
@@ -6,15 +6,11 @@ use crate::diagnostic::DiagnosticCode::{
     self, ParseError, SemanticError, UnsupportedSemantic, UnsupportedSyntax,
 };
 use crate::library::Library;
+use crate::test_library::class_files::{Root, nest_in};
 use crate::test_library::{
     ABSTRACT, ClassSpec, FINAL, INTERFACE, PROTECTED, PUBLIC, STATIC, SYNTHETIC, Value, library_of,
     standard_classes,
 };
-
-/// Add the entry for the class `name` that `outer` declares.
-pub(super) fn nest_in(outer: &str, class: ClassSpec, flags: u16, name: &str) -> ClassSpec {
-    class.inner(flags, &format!("{outer}${name}"), Some(outer), Some(name))
-}
 
 /// Class files in the packages `p` and `g`.
 fn class_files() -> (Root, Library) {

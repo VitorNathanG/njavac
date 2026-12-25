@@ -1,8 +1,8 @@
-use super::class_path::{Root, jdk};
 use super::exceptions::{accept_members, handlers_of, refuse_members};
 use super::inheritance::{accept, refuse};
 use crate::diagnostic::DiagnosticCode::{ParseError, SemanticError, UnsupportedSyntax};
 use crate::library::JAVA_LANG_AUTO_CLOSEABLE;
+use crate::test_library::class_files::{Root, jdk};
 use crate::test_library::{ClassSpec, FINAL, PUBLIC, STATIC};
 
 #[test]

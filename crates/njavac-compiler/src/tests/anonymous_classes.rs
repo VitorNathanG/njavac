@@ -1,6 +1,6 @@
 //! Classes that an object creation expression declares.
 
-use super::class_path::{Root, compile, library_failure};
+use super::class_path::{compile, library_failure};
 use super::inheritance::{accept, method, refuse};
 use super::library_rules::method_references;
 use super::{DecodedFullClass, decode_full_class, desugar::assert_class_lowered};
@@ -8,6 +8,7 @@ use crate::diagnostic::DiagnosticCode::{
     CodegenError, ParseError, SemanticError, UnsupportedSemantic, UnsupportedSyntax,
 };
 use crate::library::Library;
+use crate::test_library::class_files::Root;
 use crate::test_library::{
     ABSTRACT, ClassSpec, FINAL, INTERFACE, PROTECTED, PUBLIC, STATIC, SYNTHETIC, library_of_file,
 };

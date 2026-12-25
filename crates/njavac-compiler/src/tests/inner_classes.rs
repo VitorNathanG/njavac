@@ -1,6 +1,5 @@
 //! Member classes without `static`, whose objects have an enclosing instance.
 
-use super::class_path::Root;
 use super::inheritance::{accept, method, refuse};
 use super::library_rules::{method_references, references_of};
 use super::{DecodedFullClass, DecodedMethod};
@@ -8,6 +7,7 @@ use crate::diagnostic::DiagnosticCode::{
     CodegenError, ParseError, SemanticError, UnsupportedSemantic,
 };
 use crate::library::Library;
+use crate::test_library::class_files::Root;
 use crate::test_library::{
     ABSTRACT, ClassSpec, FINAL, INTERFACE, PROTECTED, PUBLIC, STATIC, SYNTHETIC,
 };

@@ -1,8 +1,8 @@
-use super::class_path::jdk;
 use super::exceptions::{accept_members, handlers_of, refuse_members};
 use super::inheritance::{accept, refuse};
 use crate::codegen::decode_instructions_with_pc;
 use crate::diagnostic::DiagnosticCode::ParseError;
+use crate::test_library::class_files::jdk;
 
 #[test]
 fn a_synchronized_statement_locks_a_reference() {

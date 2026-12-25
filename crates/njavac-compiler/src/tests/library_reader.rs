@@ -1,6 +1,6 @@
+use crate::test_library::class_files::Root;
 use std::sync::Barrier;
 
-use super::class_path::Root;
 use super::{Recorder, compile};
 use crate::diagnostic::{CompileError, DiagnosticCode};
 use crate::library::{Access, ConstantRecord, Library, LibraryError, SearchStart};

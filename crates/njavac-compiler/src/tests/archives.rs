@@ -1,6 +1,7 @@
+use crate::test_library::class_files::Root;
 use std::path::PathBuf;
 
-use super::class_path::{Root, compile, library_failure, references};
+use super::class_path::{compile, library_failure, references};
 use crate::library::{checksum, inflate};
 use crate::test_library::{ClassSpec, PUBLIC, STATIC};
 

@@ -1,7 +1,7 @@
-use super::class_path::jdk;
 use super::exceptions::{accept_members, handlers_in, handlers_of, refuse_members};
 use super::inheritance::refuse;
 use crate::diagnostic::DiagnosticCode::CodegenError;
+use crate::test_library::class_files::jdk;
 
 #[test]
 fn exceptions_leave_if_the_finally_block_completes() {

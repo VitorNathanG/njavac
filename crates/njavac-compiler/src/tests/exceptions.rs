@@ -1,10 +1,10 @@
-use super::class_path::{Root, jdk};
 use super::inheritance::{accept, method, refuse};
 use super::{DecodedFrame, DecodedFullClass};
 use crate::classfile::VerificationType;
 use crate::codegen::decode_instructions_with_pc;
 use crate::diagnostic::DiagnosticCode::{ParseError, SemanticError, UnsupportedSyntax};
 use crate::library::Library;
+use crate::test_library::class_files::{Root, jdk};
 use crate::test_library::{ClassSpec, PUBLIC};
 
 /// `E` and `F` are checked, `F` is a subclass of `E`, `G` is an unrelated one, and `U` is unchecked.

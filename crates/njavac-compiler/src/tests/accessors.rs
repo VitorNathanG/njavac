@@ -1,11 +1,11 @@
 //! The methods through which code uses members that only a class around it can use.
 
 use super::DecodedFullClass;
-use super::class_path::Root;
 use super::inheritance::{accept, refuse};
 use super::library_rules::{method_references, references_of};
 use crate::diagnostic::DiagnosticCode::{SemanticError, UnsupportedSemantic};
 use crate::library::Library;
+use crate::test_library::class_files::Root;
 use crate::test_library::{
     ABSTRACT, ClassSpec, FINAL, INTERFACE, PRIVATE, PROTECTED, PUBLIC, STATIC, SYNTHETIC, Value,
 };

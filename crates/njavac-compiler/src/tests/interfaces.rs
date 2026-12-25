@@ -1,9 +1,10 @@
-use super::class_path::{Root, compile};
-use super::inheritance::{accept, bridges, method, nest_in, refuse};
+use super::class_path::compile;
+use super::inheritance::{accept, bridges, method, refuse};
 use super::library_rules::references_of;
 use crate::diagnostic::CompileError;
 use crate::diagnostic::DiagnosticCode::{SemanticError, UnsupportedSemantic, UnsupportedSyntax};
 use crate::library::Library;
+use crate::test_library::class_files::{Root, nest_in};
 use crate::test_library::{
     ABSTRACT, ClassSpec, Code, FINAL, INTERFACE, PRIVATE, PUBLIC, STATIC, SYNTHETIC, Value,
 };

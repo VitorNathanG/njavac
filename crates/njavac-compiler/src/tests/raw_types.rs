@@ -1,9 +1,10 @@
 //! Members of raw types (JLS 25 §4.8).
 
-use super::class_path::{Root, compile, references};
+use super::class_path::{compile, references};
 use super::inheritance::accept;
 use super::library_rules::references_of;
 use crate::diagnostic::DiagnosticCode::{self, SemanticError, UnsupportedSemantic};
+use crate::test_library::class_files::Root;
 use crate::test_library::{ABSTRACT, ClassSpec, INTERFACE, PUBLIC, STATIC, VARARGS, source_error};
 
 const OBJECT: &str = "Ljava/lang/Object;";

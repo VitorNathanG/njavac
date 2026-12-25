@@ -1,11 +1,12 @@
 //! Members whose types mention the type parameters of a supertype (JLS 25 §4.5.2), and the casts
 //! of their values.
 
-use super::class_path::{Root, compile};
+use super::class_path::compile;
 use super::inheritance::{accept, refuse};
 use super::library_rules::{method_references, references_and_arrays, references_of};
 use crate::diagnostic::DiagnosticCode::{SemanticError, UnsupportedSemantic};
 use crate::library::Library;
+use crate::test_library::class_files::Root;
 use crate::test_library::{ABSTRACT, ClassSpec, INTERFACE, PROTECTED, PUBLIC, STATIC, VARARGS};
 
 const OBJECT: &str = "Ljava/lang/Object;";

@@ -2,10 +2,11 @@
 
 use super::class_path::compile;
 use super::inheritance::{accept, refuse};
-use super::library_members::{class_path, refusal};
+use super::library_members::refusal;
 use super::library_rules::references_of;
 use crate::diagnostic::DiagnosticCode::UnsupportedSemantic;
 use crate::library::Library;
+use crate::test_library::class_files::class_path;
 
 const NAME: &str = "a type with type arguments from its enclosing class is unsupported";
 

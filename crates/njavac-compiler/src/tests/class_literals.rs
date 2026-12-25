@@ -1,8 +1,8 @@
-use super::class_path::jdk;
 use super::classes::member_operands;
 use super::exceptions::{accept_members, refuse_members};
 use super::inheritance::{accept, refuse};
 use crate::diagnostic::DiagnosticCode::{CodegenError, ParseError};
+use crate::test_library::class_files::jdk;
 
 #[test]
 fn a_class_literal_is_a_primary_that_starts_with_a_type() {

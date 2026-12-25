@@ -1,6 +1,6 @@
 //! The member classes of source classes.
 
-use super::class_path::{Root, compile};
+use super::class_path::compile;
 use super::inheritance::{accept, bridges, method, refuse};
 use super::library_rules::references_of;
 use super::{CompiledClass, DecodedFullClass, decode_full_class};
@@ -8,6 +8,7 @@ use crate::diagnostic::DiagnosticCode::{
     ParseError, SemanticError, UnsupportedSemantic, UnsupportedSyntax,
 };
 use crate::library::Library;
+use crate::test_library::class_files::Root;
 use crate::test_library::{
     ABSTRACT, ClassSpec, FINAL, INTERFACE, PRIVATE, PROTECTED, PUBLIC, STATIC, Value,
     library_of_file,
