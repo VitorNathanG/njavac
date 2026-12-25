@@ -51,7 +51,15 @@ const CLASSES: &str = "
     class Closed : - java/lang/AutoCloseable = <X:Ljava/lang/Exception;>{O}Ljava/lang/AutoCloseable;
       close()V throws java/lang/Exception = ()V^TX;
     class Quiet : Closed = LClosed<Ljava/lang/RuntimeException;>;
+    class Odd = <X:Ljava/lang/Exception;:LI;>{O}
+      m()V throws java/lang/Exception = ()V^TX;
+    interface Cmp = <T:{O}>{O}
+    class E : java/io/IOException Cmp = Ljava/io/IOException;LCmp<LE;>;
+    class Odder = <X:Ljava/lang/Exception;:LCmp<TX;>;>{O}
+      m()V throws java/lang/Exception = ()V^TX;
     class V
+      odd()LOdd; = ()LOdd<+Ljava/io/IOException;>;
+      odder()LOdder; = ()LOdder<+LE;>;
       runs()[LA; = ()[LA<Ljava/lang/RuntimeException;>;
       io()LA; = ()LA<Ljava/io/IOException;>;
       run()LA; = ()LA<Ljava/lang/RuntimeException;>;
@@ -176,8 +184,12 @@ fn a_value_throws_what_its_type_arguments_give() {
             Some("the `try` block never throws `InterruptedException`"),
         ),
         ("v.run().m()", io, Some(NEVER_THROWN)),
-        // A wildcard does not tell the class.
-        ("v.wild().m()", io, Some(UNREPORTED)),
+        // The bounds of a wildcard tell the class.
+        ("v.wild().m()", io, None),
+        ("v.wild().m()", "", Some(UNREPORTED)),
+        ("v.odd().m()", io, None),
+        // The bounds have different type arguments, so that they give no type.
+        ("v.odder().m()", io, Some(UNREPORTED)),
         ("v.any().m()", io, Some(UNREPORTED)),
         ("v.sup().m()", io, Some(UNREPORTED)),
         // An unchecked conversion of an argument keeps the class, which has no type arguments.

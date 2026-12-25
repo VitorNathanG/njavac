@@ -8,6 +8,7 @@ use crate::span::Span;
 use super::super::subtyping::is_reference_subtype;
 use super::super::{ClosedResource, Finality, ResolvedVar, SourceType};
 use super::attribution::{MethodQualifier, ResultUse};
+use super::type_variables::MemberKind;
 use super::{Assignments, MethodAnalyzer};
 
 impl<'m> MethodAnalyzer<'_, '_, 'm> {
@@ -65,6 +66,9 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
             span,
         };
         self.require_accessible_type(ty, &name)?;
+        if let Resource::Variable(expr) = statement.resource {
+            self.require_no_private_member(expr, ty, &name, MemberKind::Method, exprs)?;
+        }
         let (call, _) = self.resolve_method_call(
             MethodQualifier::Expression(ty),
             &name,

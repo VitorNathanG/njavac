@@ -188,6 +188,7 @@ mod tests {
     mod archives;
     mod arrays;
     mod assertions;
+    mod captured_values;
     mod casts;
     mod class_literals;
     mod class_path;

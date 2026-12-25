@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{
-    ABSTRACT, ClassSpec, INTERFACE, PRIVATE, PUBLIC, STATIC, SYNTHETIC, Tables, VARARGS,
+    ABSTRACT, ClassSpec, FINAL, INTERFACE, PRIVATE, PUBLIC, STATIC, SYNTHETIC, Tables, VARARGS,
     library_of_image, resources, standard_classes,
 };
 use crate::library::Library;
@@ -82,10 +82,12 @@ pub(crate) fn nest_in(outer: &str, class: ClassSpec, flags: u16, name: &str) -> 
 /// declares. Its constructor takes the enclosing instance unless it is `static`. A class or method
 /// is `public` unless it is `package` or `private`, and a method has a body unless it is
 /// `abstract`. `bridge` makes it synthetic, and it calls the method with the descriptor after `>`.
-/// `{O}`, `{C}`, `{S}`, and `{I}` stand for `Object`, `CharSequence`, `String`, and `Integer`:
+/// A field has its descriptor after its name, and can be `final`. `{O}`, `{C}`, `{S}`, and `{I}`
+/// stand for `Object`, `CharSequence`, `String`, and `Integer`:
 ///
 /// ```text
 /// class D : Outer$In I = LOuter<{S}>.In;LI;
+///   field v {O} = TE;
 ///   varargs m([{O})V = ([TE;)V
 ///   run()V throws java/lang/Exception,java/lang/Error = ()V^TE;^Ljava/lang/Error;
 /// ```
@@ -149,6 +151,14 @@ pub(crate) fn class_path(text: &str) -> (Root, Library) {
                 spec = spec.method(PUBLIC, "<init>", &descriptor);
             }
             classes.push(spec);
+        } else if let [modifiers @ .., "field", name, descriptor] = &words[..] {
+            let is_final = modifiers.contains(&"final");
+            let flags = if is_final { PUBLIC | FINAL } else { PUBLIC };
+            let mut spec = classes.pop().unwrap().field(flags, name, descriptor);
+            if let Some(signature) = signature {
+                spec = spec.signed(signature);
+            }
+            classes.push(spec);
         } else {
             let (method, modifiers) = words.split_last().unwrap();
             let is_not_public = modifiers.contains(&"package") || modifiers.contains(&"private");
@@ -182,4 +192,19 @@ pub(crate) fn class_path(text: &str) -> (Root, Library) {
     let root = Root::with(&classes);
     let library = root.library(&["d"]);
     (root, library)
+}
+
+/// The descriptor of the type with the signature `signature`.
+pub(crate) fn erased(signature: &str) -> String {
+    let mut depth = 0;
+    let mut erased = String::new();
+    for it in signature.replace(">.", ">$").chars() {
+        match it {
+            '<' => depth += 1,
+            '>' => depth -= 1,
+            _ if depth == 0 => erased.push(it),
+            _ => {}
+        }
+    }
+    erased
 }

@@ -2,11 +2,12 @@
 
 use super::SourceType;
 use super::library_member::{can_be_in_class_file, declared_type};
-use super::subtyping::{class_of, is_reference_subtype, parts};
+use super::subtyping::{class_of, is_reference_subtype, parts, unboxed_type};
 use crate::ast::{ClassTable, ClassType, ClassUse, TypeArguments};
 use crate::library::{
-    GenericElement, GenericType, LevelArguments, LibraryError, Substitution, TypeArgument, View,
-    all_hold, any_holds, arguments_in_scope, arguments_of_supertype, bounds_of_parameter,
+    Capture, GenericElement, GenericType, LevelArguments, LibraryError, Substitution, Supertype,
+    TypeArgument, View, all_hold, any_holds, arguments_in_scope, arguments_of_supertype,
+    bounds_of_parameter, is_simple_capture, position_in_scope, types_of_parameters,
 };
 
 /// How many types one question can compare and produce. The supertypes of a class can have ever
@@ -60,6 +61,19 @@ impl Relation {
             (No, No) => No,
         }
     }
+
+    /// That to an intersection type, if the type converts to two of its parts like this. It must
+    /// convert to both.
+    fn and(self, other: Self) -> Self {
+        use Relation::{Either, No, Subtype, Unchecked, Undecided};
+        match (self, other) {
+            (No, _) | (_, No) => No,
+            (Undecided, _) | (_, Undecided) => Undecided,
+            (Unchecked, _) | (_, Unchecked) => Unchecked,
+            (Either, _) | (_, Either) => Either,
+            (Subtype, Subtype) => Subtype,
+        }
+    }
 }
 
 /// How the reference or `null` type `from` converts to the reference type `to`.
@@ -71,11 +85,30 @@ pub(super) fn relation(
     if !is_reference_subtype(classes, from, to)? {
         return Ok(Relation::No);
     }
-    // The type is raw or not generic. The parts of an intersection are not compared.
-    if to.arguments() == TypeArguments::None || from == SourceType::Null {
+    if from == SourceType::Null {
         return Ok(Relation::Subtype);
     }
+    if to.arguments() == TypeArguments::None {
+        return match parts(classes, to) {
+            Some(parts) => relation_to_parts(classes, from, &parts),
+            // The type is raw or not generic.
+            None => Ok(Relation::Subtype),
+        };
+    }
     relation_to_arguments(classes, from, to)
+}
+
+#[inline(never)]
+fn relation_to_parts(
+    classes: &ClassTable<'_>,
+    from: SourceType,
+    parts: &[SourceType],
+) -> Result<Relation, LibraryError> {
+    let mut found = Relation::Subtype;
+    for &part in parts {
+        found = found.and(relation(classes, from, part)?);
+    }
+    Ok(found)
 }
 
 /// `relation` to a type with type arguments, or that can have some, of whose erasure `from` is a
@@ -111,6 +144,48 @@ fn relation_to_arguments(
         }
     }
     Ok(found)
+}
+
+/// The bounds that give a value the type of a captured type variable (JLS 25 §4.4, §4.9): one, or
+/// several that an intersection type has. Nothing if they are not known or no intersection type
+/// can have them, or if one of several is a wrapper class, whose value would be unboxed.
+pub(super) fn bounds_of_value(
+    classes: &ClassTable<'_>,
+    capture: &Capture,
+    position: usize,
+) -> Result<Option<Vec<GenericType>>, LibraryError> {
+    let mut question = Question {
+        classes,
+        work: MAX_WORK,
+        depth: 0,
+    };
+    let Some(bounds) = question.least_bounds(capture, position) else {
+        return Ok(None);
+    };
+    if bounds.len() > 1 {
+        let mut classes_among = 0;
+        for bound in &bounds {
+            let Some(ty) = erased(classes, bound)?.filter(|_| bound.dims == 0) else {
+                return Ok(None);
+            };
+            if unboxed_type(classes, ty).is_some() {
+                return Ok(None);
+            }
+            let class = class_of(ty).expect("a bound is a class or interface");
+            classes_among += usize::from(!classes.record(class)?.is_interface());
+        }
+        if classes_among > 1 {
+            return Ok(None);
+        }
+    }
+    for (at, bound) in bounds.iter().enumerate() {
+        for other in &bounds[at + 1..] {
+            if !question.agree_on_supertypes([bound, other])? {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(bounds))
 }
 
 /// A class with the type arguments of a type that names it.
@@ -160,7 +235,7 @@ struct Question<'c, 'l> {
     depth: usize,
 }
 
-impl Question<'_, '_> {
+impl<'c> Question<'c, '_> {
     /// How a type of the class `from` converts to one of `to`, which is the same class or a
     /// supertype of it and can have type arguments. Arrays of them with as many dimensions
     /// convert in the same way.
@@ -220,13 +295,18 @@ impl Question<'_, '_> {
             let Some(pairs) = paired(from_levels, to_levels) else {
                 return Ok(None);
             };
+            let class = || Some(&self.classes.supertypes(from.class).ok()?[0]);
+            // Few types need the class to tell this.
+            let is_simple =
+                is_simple_capture(None, from_levels) || is_simple_capture(class(), from_levels);
             let classes = self.classes;
             let answers = pairs.enumerate().map(|(nth, (own, other))| {
-                let bounds = || {
-                    let types = classes.supertypes(from.class).ok()?;
-                    bounds_of_parameter(&types[0], from_levels, nth)
+                let bounds = |left: &mut usize| {
+                    let class = &classes.supertypes(from.class).ok()?[0];
+                    let position = position_in_scope(class, from_levels, nth)?;
+                    bounds_of_parameter(class, from_levels, position, left)
                 };
-                self.contains(other, own, &bounds)
+                self.contains_captured(other, own, is_simple, &bounds)
             });
             return Ok(all_hold(answers));
         };
@@ -238,21 +318,48 @@ impl Question<'_, '_> {
         let (Some(own), Some(others)) = (own, others) else {
             return Ok(None);
         };
+        let from_levels = from.list.unwrap_or_default();
+        let is_simple = is_simple_capture(Some(&types[0]), from_levels);
         let pairs = own.iter().zip(others);
-        Ok(all_hold(pairs.map(|((own, bounds), other)| {
-            self.contains(other, own, &|| Some(*bounds))
+        Ok(all_hold(pairs.map(|((own, position), other)| {
+            let bounds =
+                |left: &mut usize| bounds_of_parameter(&types[0], from_levels, (*position)?, left);
+            self.contains_captured(other, own, is_simple, &bounds)
         })))
     }
 
-    /// Whether the type argument `argument` contains `other` (JLS 25 §4.5.1). A wildcard as
-    /// `other` stands for the type variable of its capture (§5.1.10). `bounds` gives those of the
-    /// type parameter for which it was written. This can read class files, and gives nothing if
-    /// one is missing or damaged.
-    fn contains<'b>(
+    /// `contains` for the type argument `other` of a type whose wildcards are captured, and
+    /// whether that capture is simple. If it is not, there can be more subtypes than the bounds
+    /// tell.
+    fn contains_captured(
         &mut self,
         argument: &TypeArgument,
         other: &TypeArgument,
-        bounds: &dyn Fn() -> Option<&'b [GenericType]>,
+        is_simple: bool,
+        bounds: &dyn Fn(&mut usize) -> Option<Vec<GenericType>>,
+    ) -> Option<bool> {
+        let found = self.contains(argument, other, bounds);
+        if is_simple || found != Some(false) {
+            return found;
+        }
+        let is_certain = match (argument, other) {
+            (_, TypeArgument::Exact(_)) => argument.is_closed() && other.is_closed(),
+            // The type variable is new, and no other type.
+            (TypeArgument::Exact(_), _) => true,
+            _ => false,
+        };
+        is_certain.then_some(false)
+    }
+
+    /// Whether the type argument `argument` contains `other` (JLS 25 §4.5.1). A wildcard as
+    /// `other` stands for the type variable of its capture (§5.1.10), which is in no other type.
+    /// `bounds` gives the declared bounds of its type parameter and takes work from the number.
+    /// This can read class files, and gives nothing if one is missing or damaged.
+    fn contains(
+        &mut self,
+        argument: &TypeArgument,
+        other: &TypeArgument,
+        bounds: &dyn Fn(&mut usize) -> Option<Vec<GenericType>>,
     ) -> Option<bool> {
         use TypeArgument::{Exact, Extends, Super, Unbounded};
         match (argument, other) {
@@ -263,20 +370,23 @@ impl Question<'_, '_> {
             (Extends(bound), Exact(other)) => self.is_subtype(other, bound),
             (Extends(bound), Extends(other)) => match self.is_subtype(other, bound) {
                 Some(true) => Some(true),
-                found => any_holds([found, self.has_subtype(bounds(), bound)]),
+                found => {
+                    let declared = bounds(&mut self.work);
+                    any_holds([found, self.has_subtype(declared, bound)])
+                }
             },
-            (Extends(bound), Unbounded | Super(_)) => self.has_subtype(bounds(), bound),
+            (Extends(bound), Unbounded | Super(_)) => {
+                let declared = bounds(&mut self.work);
+                self.has_subtype(declared, bound)
+            }
             (Super(bound), Exact(other) | Super(other)) => self.is_subtype(bound, other),
         }
     }
 
-    /// Whether one of the bounds of a type parameter is a subtype of `ty`, so that a type variable
-    /// with these bounds is one (JLS 25 §4.10.2). The type parameters in them are not known.
-    fn has_subtype(&mut self, bounds: Option<&[GenericType]>, ty: &GenericType) -> Option<bool> {
-        any_holds(bounds?.iter().map(|bound| {
-            let bound = bound.produce(&Substitution::new(), &mut self.work)?;
-            self.is_subtype(&bound, ty)
-        }))
+    /// Whether one of `bounds` is a subtype of `ty`, so that a type variable with these bounds is
+    /// one (JLS 25 §4.10.2).
+    fn has_subtype(&mut self, bounds: Option<Vec<GenericType>>, ty: &GenericType) -> Option<bool> {
+        any_holds(bounds?.iter().map(|bound| self.is_subtype(bound, ty)))
     }
 
     /// Whether `? super` with this bound is `ty`. The reference compiler takes both as one type if
@@ -296,9 +406,191 @@ impl Question<'_, '_> {
         }
         self.work = self.work.checked_sub(1)?;
         self.depth += 1;
-        let found = self.of_types(ty, other);
+        let found = if ty.is_of_captured_variable() || other.is_of_captured_variable() {
+            self.is_variable_subtype(ty, other)
+        } else {
+            self.of_types(ty, other).map_or(None, Relation::is_subtype)
+        };
         self.depth -= 1;
-        found.map_or(None, Relation::is_subtype)
+        found
+    }
+
+    /// `is_subtype` if one of the types is a captured type variable or an array of one
+    /// (JLS 25 §4.10.2, §4.10.3).
+    fn is_variable_subtype(&mut self, ty: &GenericType, other: &GenericType) -> Option<bool> {
+        let above = if let GenericElement::Captured(capture, position) = &ty.element {
+            // This needs no bound.
+            let objects = SourceType::with_dims(ClassType::Object.into(), ty.dims);
+            let classes = self.classes;
+            if let Ok(Some(other)) = erased(classes, other)
+                && is_reference_subtype(classes, objects, other) == Ok(true)
+            {
+                return Some(true);
+            }
+            let bounds = self.upper_bounds(capture, *position);
+            any_holds(bounds.into_iter().map(|bound| {
+                let mut bound = bound?;
+                bound.dims = bound.dims.checked_add(ty.dims)?;
+                self.is_subtype(&bound, other)
+            }))
+        } else {
+            Some(false)
+        };
+        if above == Some(true) {
+            return above;
+        }
+        let below = if let GenericElement::Captured(capture, position) = &other.element {
+            self.is_below_variable(ty, capture, *position, other.dims)
+        } else {
+            Some(false)
+        };
+        // Both can be one variable.
+        let can_be_one = [ty, other].iter().all(|it| it.is_of_captured_variable());
+        any_holds([above, below]).filter(|found| *found || !can_be_one)
+    }
+
+    /// Whether `ty` is a subtype of the lower bound of a captured type variable, or an array of
+    /// one with `dims` dimensions of an array of it.
+    fn is_below_variable(
+        &mut self,
+        ty: &GenericType,
+        capture: &Capture,
+        position: usize,
+        dims: u8,
+    ) -> Option<bool> {
+        let is_known = !matches!(ty.element, GenericElement::Unknown);
+        let Some(component_dims) = ty.dims.checked_sub(dims) else {
+            return is_known.then_some(false);
+        };
+        let component = GenericType {
+            dims: component_dims,
+            ..ty.clone()
+        };
+        match self.wildcard(capture, position)? {
+            TypeArgument::Super(bound) => self.is_subtype(&component, &bound),
+            _ => is_known.then_some(false),
+        }
+    }
+
+    /// The wildcard for which a captured type variable stands.
+    fn wildcard(&self, capture: &Capture, position: usize) -> Option<TypeArgument> {
+        let class = self.captured_class(capture)?;
+        let arguments = arguments_in_scope(class, &capture.arguments)?;
+        arguments.get(position).copied().cloned()
+    }
+
+    fn captured_class(&self, capture: &Capture) -> Option<&'c Supertype> {
+        let class = self.classes.class_type(&capture.class).ok()?;
+        self.classes.supertypes(class).ok()?.first()
+    }
+
+    /// The upper bounds of a captured type variable (JLS 25 §5.1.10), first that of the wildcard.
+    /// The last one is missing if the declared ones are not known.
+    fn upper_bounds(&mut self, capture: &Capture, position: usize) -> Vec<Option<GenericType>> {
+        let mut bounds = Vec::new();
+        if let Some(TypeArgument::Extends(bound)) = self.wildcard(capture, position) {
+            bounds.push(Some(bound));
+        }
+        let class = self.captured_class(capture);
+        let declared = class.and_then(|class| {
+            bounds_of_parameter(class, &capture.arguments, position, &mut self.work)
+        });
+        match declared {
+            Some(declared) => bounds.extend(declared.into_iter().map(Some)),
+            None => bounds.push(None),
+        }
+        bounds
+    }
+
+    /// The upper bounds of a captured type variable without those of which another one is a
+    /// subtype. Nothing if this is not known.
+    fn least_bounds(&mut self, capture: &Capture, position: usize) -> Option<Vec<GenericType>> {
+        let mut least: Vec<GenericType> = Vec::new();
+        let mut open = self.upper_bounds(capture, position);
+        open.reverse();
+        while let Some(bound) = open.pop() {
+            let bound = bound?;
+            self.work = self.work.checked_sub(1)?;
+            if bound.dims == 0
+                && let GenericElement::Captured(capture, position) = &bound.element
+            {
+                let bounds = self.upper_bounds(capture, *position);
+                open.extend(bounds.into_iter().rev());
+                continue;
+            }
+            let mut is_needed = true;
+            for known in &least {
+                is_needed &= !self.is_subtype(known, &bound)?;
+            }
+            if is_needed {
+                let mut kept = Vec::with_capacity(least.len() + 1);
+                for known in least {
+                    if !self.is_subtype(&bound, &known)? {
+                        kept.push(known);
+                    }
+                }
+                kept.push(bound);
+                least = kept;
+            }
+        }
+        Some(least)
+    }
+
+    /// Whether it is certain that no generic class or interface is a supertype of both types with
+    /// different type arguments (JLS 25 §4.4).
+    fn agree_on_supertypes(&mut self, [a, b]: [&GenericType; 2]) -> Result<bool, LibraryError> {
+        let classes = self.classes;
+        let (a_type, b_type) = (erased(classes, a)?, erased(classes, b)?);
+        let (Some(a_class), Some(b_class)) = (a_type.and_then(class_of), b_type.and_then(class_of))
+        else {
+            return Ok(false);
+        };
+        let (a_types, b_types) = (classes.supertypes(a_class)?, classes.supertypes(b_class)?);
+        let (a, b) = (Use::of_generic(a_class, a), Use::of_generic(b_class, b));
+        for (at, ty) in a_types.iter().enumerate() {
+            let name = &ty.record.name;
+            let Some(other_at) = b_types.iter().position(|it| it.record.name == *name) else {
+                continue;
+            };
+            if !classes.has_raw_type(classes.class_type(name)?)? {
+                continue;
+            }
+            let own = self.types_for_supertype(a, at)?;
+            let others = self.types_for_supertype(b, other_at)?;
+            let (Some(own), Some(others)) = (own, others) else {
+                return Ok(false);
+            };
+            let mut pairs = own.iter().zip(&others);
+            if !pairs.all(|((_, a), (_, b))| self.are_equal(a, b) == Some(true)) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The types that the capture of `from` gives the type parameters in scope in its supertype at
+    /// `position`, if they are known.
+    fn types_for_supertype(
+        &mut self,
+        from: Use<'_>,
+        position: usize,
+    ) -> Result<Option<Substitution>, LibraryError> {
+        let class = &self.classes.supertypes(from.class)?[0];
+        let (view, seen) = self
+            .classes
+            .seen(from.with_arguments(from.arguments), position)?;
+        if view != View::NotRaw {
+            return Ok(None);
+        }
+        let own = from.list.and_then(|it| types_of_parameters(class, it));
+        let (Some(own), Some(seen)) = (own, &seen.substitution) else {
+            return Ok(None);
+        };
+        let types = seen.iter().map(|(name, ty)| {
+            let ty = ty.produce(&own, &mut self.work)?;
+            Some((name.clone(), ty))
+        });
+        Ok(types.collect())
     }
 
     fn of_types(&mut self, from: &GenericType, to: &GenericType) -> Result<Relation, LibraryError> {
@@ -346,7 +638,7 @@ impl Question<'_, '_> {
             },
         ) = (&a.element, &b.element)
         else {
-            return a.equals(b);
+            return self.are_equal_elements(a, b);
         };
         if a.dims != b.dims || name != other_name {
             return Some(false);
@@ -356,6 +648,32 @@ impl Question<'_, '_> {
             return Some(false);
         }
         all_hold(paired(levels, others)?.map(|(a, b)| self.are_equal_arguments(a, b)))
+    }
+
+    /// `are_equal` if one of the types is not of a class.
+    fn are_equal_elements(&mut self, a: &GenericType, b: &GenericType) -> Option<bool> {
+        let (capture, position, dims, other) = match (&a.element, &b.element) {
+            (GenericElement::Captured(capture, position), GenericElement::Class { .. }) => {
+                (capture, *position, a.dims, b)
+            }
+            (GenericElement::Class { .. }, GenericElement::Captured(capture, position)) => {
+                (capture, *position, b.dims, a)
+            }
+            _ => return a.equals(b),
+        };
+        let Some(dims) = other.dims.checked_sub(dims) else {
+            return Some(false);
+        };
+        match self.wildcard(capture, position)? {
+            TypeArgument::Super(bound) => {
+                let other = GenericType {
+                    dims,
+                    ..other.clone()
+                };
+                self.is_only_type_above(&bound, &other)
+            }
+            _ => Some(false),
+        }
     }
 
     fn are_equal_arguments(&mut self, a: &TypeArgument, b: &TypeArgument) -> Option<bool> {
@@ -411,7 +729,7 @@ mod tests {
     use crate::library::Library;
     use crate::sema::SourceType;
     use crate::sema::library_member::{MemberView, parameter_types};
-    use crate::test_library::class_files::class_path;
+    use crate::test_library::class_files::{class_path, erased};
 
     const CLASSES: &str = "
         interface Coll = <E:{O}>{O}
@@ -444,6 +762,9 @@ mod tests {
         class Out$In = <U::LList<*>;>{O}
         class Broken : gone/Base = <T:{O}>Lgone/Base;
         class Far = <T:LGone;>{O}
+        class FarColl : - Coll = <T:LGone;>{O}LColl<TT;>;
+        class Hide = <T:{O}U::LList<TT;>;>{O}
+        class Hide$In = <T:{O}>{O}
         class Sink = <T:{O}U::LList<-LColl<+TT;>;>;>{O}
         class Loop = <T::Ljava/lang/Comparable<-LLoop<+Ljava/lang/Comparable<-LLoop<*>;>;>;>;>{O}
         class Use";
@@ -472,21 +793,6 @@ mod tests {
             (from, to)
         });
         check(&classes, &types.collect::<Vec<_>>());
-    }
-
-    /// The descriptor for a signature of a class type or an array of one.
-    fn erased(signature: &str) -> String {
-        let mut depth = 0;
-        let mut erased = String::new();
-        for it in signature.replace(">.", ">$").chars() {
-            match it {
-                '<' => depth += 1,
-                '>' => depth -= 1,
-                _ if depth == 0 => erased.push(it),
-                _ => {}
-            }
-        }
-        erased
     }
 
     #[test]
@@ -528,16 +834,19 @@ mod tests {
             ("LLists<*>;", "LLists<+LColl<+{C}>;>;", Subtype),
             ("LLists<+LList<*>;>;", "LLists<+LList<{S}>;>;", Subtype),
             ("LLists<*>;", "LLists<+LList<{I}>;>;", No),
-            // Type parameters in a bound are not known.
+            // The type parameters in a bound have the types of the capture.
             ("LRecs<*>;", "LRecs<+Ljava/lang/Comparable<*>;>;", Subtype),
-            (
-                "LRecs<*>;",
-                "LRecs<+Ljava/lang/Comparable<{I}>;>;",
-                Undecided,
-            ),
+            ("LRecs<*>;", "LRecs<+Ljava/lang/Comparable<{I}>;>;", No),
             ("LRecs<*>;", "LRecs<+{I}>;", No),
-            ("LPar<**>;", "LPar<*+{I}>;", Undecided),
-            ("LSink<{O}*>;", "LSink<{O}+LList<-LColl<*>;>;>;", Undecided),
+            ("LPar<**>;", "LPar<*+{I}>;", No),
+            // A capture that says more than its type variables.
+            ("LPar<*-{I}>;", "LPar<-{I}*>;", Undecided),
+            ("LPar<*-{I}>;", "LPar<{S}*>;", No),
+            ("LPar<{I}-{I}>;", "LPar<{S}*>;", No),
+            ("LPar<*-{I}>;", "LPar<*-{I}>;", Subtype),
+            ("LPar<*-{I}>;", "LPar<+Ljava/lang/Number;*>;", Subtype),
+            ("LBroken<-{S}>;", "LBroken<-{I}>;", Undecided),
+            ("LSink<{O}*>;", "LSink<{O}+LList<-LColl<*>;>;>;", Subtype),
             // The bounds are those of the class that names the wildcard.
             ("LFlip<**>;", "LN<+{C}+Ljava/lang/Number;>;", Subtype),
             ("LFlip<**>;", "LN<+Ljava/lang/Number;*>;", No),
@@ -548,6 +857,17 @@ mod tests {
                 Subtype,
             ),
             ("LOut<**>.In<*>;", "LOut<+{C}*>.In<*>;", No),
+            // The bound names the type parameter that the inner class hides.
+            (
+                "LHide<{S}*>.In<{I}>;",
+                "LHide<{S}+LList<{S}>;>.In<{I}>;",
+                Subtype,
+            ),
+            (
+                "LHide<{S}*>.In<{I}>;",
+                "LHide<{S}+LList<{I}>;>.In<{I}>;",
+                No,
+            ),
             // Each nested type and each element of an array is captured.
             (
                 "LList<LNum<*>;>;",
@@ -601,11 +921,11 @@ mod tests {
             ("LFixed<{I}>;", "LColl<{S}>;", Subtype),
             ("LRows<{S}>;", "LColl<LList<{S}>;>;", Subtype),
             ("LRows<{S}>;", "LColl<LList<{I}>;>;", No),
-            ("LRows<+{S}>;", "LColl<LList<{S}>;>;", Undecided),
+            ("LRows<+{S}>;", "LColl<LList<{S}>;>;", No),
             ("LRows<+{S}>;", "LColl<LColl<{S}>;>;", No),
             ("LRows<+{S}>;", "LColl<+LColl<*>;>;", Subtype),
             ("LGrid<{S}>;", "LColl<[{S}>;", Subtype),
-            ("LGrid<+{S}>;", "LColl<+[{C}>;", Undecided),
+            ("LGrid<+{S}>;", "LColl<+[{C}>;", Subtype),
             ("LGrid<+{S}>;", "LColl<+[{O}>;", Subtype),
             ("LGrid<+{S}>;", "LColl<+Ljava/io/Serializable;>;", Subtype),
             ("LSwap<{S}{I}>;", "LN<{I}{S}>;", Subtype),
@@ -722,8 +1042,8 @@ mod tests {
         let rows: &[(&str, &str, &str, Relation)] = &[
             (raw, "LNames;", "LColl<{S}>;", Subtype),
             (raw, "LNames;", "LColl<{I}>;", Unchecked),
-            (raw, "LRecs<*>;", integers, Either),
-            ("LNames;", "LRecs<*>;", integers, Undecided),
+            (raw, "LFarColl<*>;", integers, Either),
+            ("LNames;", "LFarColl<*>;", integers, Undecided),
             ("LNames;", "LList<{I}>;", "LColl<{C}>;", No),
         ];
         let pairs: Vec<_> = rows
@@ -748,21 +1068,55 @@ mod tests {
     }
 
     #[test]
+    fn a_type_converts_to_each_part_of_an_intersection() {
+        let raw = "LRawNames;";
+        let integers = "LColl<+Ljava/lang/Comparable<{I}>;>;";
+        let rows: &[(&str, &str, &str, Relation)] = &[
+            ("LNames;", "LColl<{S}>;", "LColl<*>;", Subtype),
+            (raw, "LColl<{S}>;", "LColl<{I}>;", Unchecked),
+            ("LNames;", "LColl<{S}>;", "LColl<{I}>;", No),
+            ("LFarColl<*>;", "LColl<*>;", integers, Undecided),
+        ];
+        let pairs: Vec<_> = rows
+            .iter()
+            .flat_map(|(from, a, b, _)| [(*from, *a), (*from, *b)])
+            .collect();
+        with_types(&pairs, |classes, types| {
+            for (row, types) in rows.iter().zip(types.chunks(2)) {
+                let part = |ty: SourceType| -> ClassUse { ty.as_class().unwrap() };
+                for (a, b) in [(0, 1), (1, 0)] {
+                    let intersection = Intersection {
+                        class: part(types[a].1),
+                        interfaces: vec![part(types[b].1)],
+                    };
+                    let id = classes.add_intersection(intersection).unwrap();
+                    let to = SourceType::Intersection(id);
+                    let found = relation(classes, types[0].0, to).unwrap();
+                    assert_eq!(found, row.3, "{row:?}");
+                    // Each part of the target has its own part of the source.
+                    assert_eq!(relation(classes, to, to).unwrap(), Subtype, "{row:?}");
+                }
+            }
+        });
+    }
+
+    #[test]
     fn the_answers_for_two_parts_give_one() {
-        for (a, b, expected) in [
-            (Subtype, Unchecked, Subtype),
-            (Subtype, Either, Subtype),
-            (Subtype, Undecided, Subtype),
-            (Subtype, No, Subtype),
-            (Either, Unchecked, Either),
-            (Either, Undecided, Either),
-            (Either, No, Either),
-            (Unchecked, Undecided, Either),
-            (Unchecked, No, Unchecked),
-            (Undecided, No, Undecided),
+        for (a, b, or, and) in [
+            (Subtype, Subtype, Subtype, Subtype),
+            (Subtype, Unchecked, Subtype, Unchecked),
+            (Subtype, Either, Subtype, Either),
+            (Subtype, Undecided, Subtype, Undecided),
+            (Subtype, No, Subtype, No),
+            (Either, Unchecked, Either, Unchecked),
+            (Either, Undecided, Either, Undecided),
+            (Either, No, Either, No),
+            (Unchecked, Undecided, Either, Undecided),
+            (Unchecked, No, Unchecked, No),
+            (Undecided, No, Undecided, No),
         ] {
-            assert_eq!(a.or(b), expected, "{a:?} {b:?}");
-            assert_eq!(b.or(a), expected, "{b:?} {a:?}");
+            assert_eq!((a.or(b), a.and(b)), (or, and), "{a:?} {b:?}");
+            assert_eq!((b.or(a), b.and(a)), (or, and), "{b:?} {a:?}");
         }
     }
 }

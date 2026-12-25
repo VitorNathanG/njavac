@@ -87,6 +87,7 @@ public class RawTypes {
         System.out.println(number.compareTo(7) + " " + (number == Integer.valueOf(5)));
         System.out.println(environment.get("") + " " + (environment.size() > 0));
         System.out.println(type.cast("text") + " " + type.isInstance(1) + type.getSimpleName());
+        System.out.println(String.class.getInterfaces()[0].cast("interface"));
     }
 
     public static void main(String[] args) {

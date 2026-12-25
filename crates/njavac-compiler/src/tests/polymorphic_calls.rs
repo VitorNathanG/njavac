@@ -6,7 +6,7 @@ use crate::codegen::decode_instructions_with_pc;
 use crate::diagnostic::DiagnosticCode::{CodegenError, SemanticError, UnsupportedSemantic};
 use crate::library::Library;
 use crate::test_library::{
-    ABSTRACT, ClassSpec, FINAL, NATIVE, PUBLIC, VARARGS, library_of, standard_classes,
+    ABSTRACT, ClassSpec, FINAL, NATIVE, PUBLIC, STATIC, VARARGS, library_of, standard_classes,
 };
 
 static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
@@ -23,6 +23,12 @@ static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
             .method(NATIVE_VARARGS, "compareAndSet", &of_objects("Z"))
             .method(PUBLIC | VARARGS, "plain", &of_objects("V")),
         ClassSpec::new(PUBLIC | FINAL, "java/lang/Void"),
+        ClassSpec::new(PUBLIC, "java/lang/Kept")
+            .signed("<T:Ljava/lang/Object;>Ljava/lang/Object;")
+            .method(PUBLIC | STATIC, "any", "()Ljava/lang/Kept;")
+            .signed("()Ljava/lang/Kept<+Ljava/lang/Integer;>;")
+            .method(PUBLIC, "get", "()Ljava/lang/Object;")
+            .signed("()TT;"),
         ClassSpec::new(PUBLIC, "java/lang/Natives")
             .method(
                 PUBLIC | NATIVE | VARARGS,
@@ -220,6 +226,11 @@ fn other_calls_follow_the_ordinary_rules() {
     refuse(
         &LIBRARY,
         &[
+            (
+                UnsupportedSemantic,
+                "this call with a value whose type is a type variable is unsupported",
+                &[&row("v.set(1, Kept.any().get¦());")],
+            ),
             (
                 SemanticError,
                 "cannot assign `Object` to `int`",

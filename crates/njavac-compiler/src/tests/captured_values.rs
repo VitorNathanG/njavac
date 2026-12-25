@@ -1,0 +1,643 @@
+//! Values whose type is a type variable of a capture (JLS 25 §4.4, §4.10.2, §5.1.10) or has one.
+
+use super::class_path::references;
+use super::inheritance::accept;
+use super::library_members::refusal;
+use crate::diagnostic::DiagnosticCode::{SemanticError, UnsupportedSemantic};
+use crate::library::Library;
+use crate::test_library::class_files::{Root, class_path, erased};
+
+const CLASSES: &str = "
+    interface Coll = <E:{O}>{O}
+      abstract get(){O} = ()TE;
+    interface List : - Coll = <E:{O}>{O}LColl<TE;>;
+    interface Cmp = <T:{O}>{O}
+    interface Map = <K:{O}V:{O}>{O}
+    interface Left
+      abstract left()I
+    interface Right
+    class Thing
+      own()I
+    package class p/Hidden
+    class Box = <T:{O}>{O}
+      field v {O} = TT;
+      final field last {O} = TT;
+      get(){O} = ()TT;
+      get(LList;){O} = (LList<{S}>;)TT;
+      pick(LList;){O} = (LList<*>;)TT;
+      list()LList; = ()LList<TT;>;
+      lists()LList; = ()LList<LList<TT;>;>;
+      arrays()LList; = ()LList<[TT;>;
+      orders()LList; = ()LList<LCmp<-TT;>;>;
+      wild()LList; = ()LList<+TT;>;
+      map()LMap; = ()LMap<TT;LList<TT;>;>;
+      array()[{O} = ()[TT;
+      self()LBox; = ()LBox<TT;>;
+      sup()LBox; = ()LBox<-TT;>;
+      set({O})V = (TT;)V
+      same(LList;)V = (LList<TT;>;)V
+      into(LColl;)V = (LColl<-TT;>;)V
+      from(LColl;)V = (LColl<+TT;>;)V
+      two(LColl;)V = (LColl<TT;>;)V
+      two(LList;)V = (LList<TT;>;)V
+    class Grid : Box = <E:{O}>LBox<[TE;>;
+    class Two = <A:{O}B:{O}>{O}
+      flip()LTwo; = ()LTwo<TB;TA;>;
+      map()LMap; = ()LMap<TA;TB;>;
+      grow()LTwo; = ()LTwo<-LMap<TA;TB;>;-LMap<TA;TB;>;>;
+    class Num = <T:Ljava/lang/Number;>{O}
+      field v Ljava/lang/Number; = TT;
+      get()Ljava/lang/Number; = ()TT;
+      list()LList; = ()LList<TT;>;
+    class Lefts = <T::LLeft;>{O}
+      get()LLeft; = ()TT;
+    class Both = <T::LLeft;:LRight;>{O}
+      get()LLeft; = ()TT;
+    class Self = <T::LLeft;:LColl<TT;>;>{O}
+      get()LLeft; = ()TT;
+    interface OneColl : - Coll = <E:{O}>{O}LColl<TE;>;
+    interface OtherColl : - Coll = <E:{O}>{O}LColl<TE;>;
+    class Colls = <T::LOneColl<TT;>;:LOtherColl<TT;>;>{O}
+      get()LOneColl; = ()TT;
+    class Fixed = <T:{I}>{O}
+      get(){I} = ()TT;
+    class FixedText = <T:{S}>{O}
+      get(){S} = ()TT;
+    class Moved = <T:Ljava/lang/Number;>{O}
+      get(){S} = ()TT;
+    class Pair = <A:{O}B::LList<TA;>;>{O}
+      take(LList;)V = (LList<TA;>;)V
+      take({O})V
+    class Rec = <T::LCmp<TT;>;>{O}
+      get()LCmp; = ()TT;
+      list()LList; = ()LList<TT;>;
+    class Par = <A:{O}B:TA;>{O}
+      first(){O} = ()TA;
+      second(){O} = ()TB;
+      firsts()LList; = ()LList<TA;>;
+      seconds()LList; = ()LList<TB;>;
+    class Foo = <T:{O}>{O}
+      par()LPar; = ()LPar<TT;-{I}>;
+      array()LBox; = ()LBox<+[TT;>;
+      four()LFour; = ()LFour<TT;-TT;>;
+    class Four = <A:{O}B:Ljava/lang/Number;>{O}
+      firsts()LList; = ()LList<TA;>;
+      others()LList; = ()LList<{S}>;
+    class Lost = <T:LGone;>{O}
+      arrays()LList; = ()LList<[TT;>;
+      list()LList; = ()LList<TT;>;
+    class Outer = <T:Ljava/lang/Number;>{O}
+      in()LOuter$In; = ()LOuter<-TT;>.In<TT;>;
+    class Outer$In = <U:{O}>{O}
+    interface GetOf = <T:{O}>{O}
+      abstract m(){O} = ()TT;
+    interface GetText
+      abstract m(){O} = (){O}
+    interface AlsoOf = <T:{O}>{O}
+      abstract m(){O} = ()TT;
+    interface Twice : - GetOf AlsoOf = <T:{O}>{O}LGetOf<TT;>;LAlsoOf<TT;>;
+    interface Below : - AlsoOf GetOf = <A:Ljava/lang/Number;:LCmp<*>;B:TA;>{O}LAlsoOf<TB;>;LGetOf<TA;>;
+    interface Above : - GetOf AlsoOf = <A:Ljava/lang/Number;:LCmp<*>;B:TA;>{O}LGetOf<TA;>;LAlsoOf<TB;>;
+    interface Mixed : - GetOf GetText = <T:{O}>{O}LGetOf<TT;>;LGetText;
+    class Use
+      any()LBox; = ()LBox<*>;
+      all()[LList; = ()[LList<{S}>;
+      fixed()LFixed; = ()LFixed<*>;
+      colls()LColls; = ()LColls<*>;
+      itself()LSelf; = ()LSelf<*>;
+      comparable()Ljava/lang/Comparable; = ()Ljava/lang/Comparable<*>;
+      fixedText()LFixedText; = ()LFixedText<*>;
+      moved()LMoved; = ()LMoved<*>;
+      pair()LPair; = ()LPair<*-LList<{I}>;>;
+      parInt()LPar; = ()LPar<+{I}*>;
+      twice()LTwice; = ()LTwice<+{I}>;
+      below()LBelow; = ()LBelow<*+LCmp<{S}>;>;
+      above()LAbove; = ()LAbove<*+LCmp<{S}>;>;
+      ownLeft()LLefts; = ()LLefts<+LX;>;
+      resource()LBox; = ()LBox<+LR;>;
+      ints()LBox; = ()LBox<+{I}>;
+      strs()LBox; = ()LBox<+{S}>;
+      flags()LBox; = ()LBox<+Ljava/lang/Boolean;>;
+      shorts()LBox; = ()LBox<+Ljava/lang/Short;>;
+      sup()LBox; = ()LBox<-{I}>;
+      own()LBox; = ()LBox<+LX;>;
+      arrays()LBox; = ()LBox<+[{I}>;
+      supArrays()LBox; = ()LBox<-[{I}>;
+      grid()LGrid; = ()LGrid<+{S}>;
+      hidden()LBox; = ()LBox<+Lp/Hidden;>;
+      lists()LBox; = ()LBox<+LList<{S}>;>;
+      num()LNum; = ()LNum<*>;
+      numInt()LNum; = ()LNum<+{I}>;
+      fixedNumber()LFixed; = ()LFixed<+Ljava/lang/Number;>;
+      numSame()LNum; = ()LNum<+Ljava/lang/Number;>;
+      numSup()LNum; = ()LNum<-{I}>;
+      numCmp()LNum; = ()LNum<+LCmp<{I}>;>;
+      numText()LNum; = ()LNum<+{S}>;
+      things()LLefts; = ()LLefts<+LThing;>;
+      wrapped()LLefts; = ()LLefts<+{I}>;
+      both()LBoth; = ()LBoth<*>;
+      rec()LRec; = ()LRec<*>;
+      recInt()LRec; = ()LRec<+LCmp<{I}>;>;
+      par()LPar; = ()LPar<**>;
+      parSup()LPar; = ()LPar<*-{I}>;
+      parObject()LPar; = ()LPar<{O}-{I}>;
+      foo()LFoo; = ()LFoo<*>;
+      lost()LLost; = ()LLost<*>;
+      outer()LOuter; = ()LOuter<*>;
+      two()LTwo; = ()LTwo<-{S}+{I}>;
+      mixed()LMixed; = ()LMixed<+{S}>;
+      objects()LList; = ()LList<{O}>;
+      numbers()LList; = ()LList<Ljava/lang/Number;>;
+      integers()LList; = ()LList<{I}>;
+      strings()LList; = ()LList<{S}>;
+    class Take
+      static integer({I})V";
+
+/// Whether a method with a parameter of some type accepts an argument.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Answer {
+    Yes,
+    /// The method with `Object` is selected.
+    No,
+    /// It is not known whether the argument converts.
+    Refused,
+    /// The type of the argument is not known.
+    Untyped,
+}
+
+use Answer::{No, Refused, Untyped, Yes};
+
+/// Check for each row whether a method with a parameter of the type in the middle, which stands
+/// beside one with `Object`, accepts the value of the expression.
+fn check(rows: &[(&str, &str, Answer)]) {
+    let mut classes = CLASSES.to_owned();
+    for (position, (_, ty, _)) in rows.iter().enumerate() {
+        classes += &format!(
+            "\n static over{position}({})V = ({ty})V\n static over{position}({{O}})V",
+            erased(ty)
+        );
+    }
+    let (_root, library) = class_path(&classes);
+    let mut wrong = Vec::new();
+    for (position, (value, ty, expected)) in rows.iter().enumerate() {
+        let source = in_method(&format!("Take.over{position}({value});"));
+        let found = if matches!(expected, Refused | Untyped) {
+            let (code, message) = refusal(&library, &source);
+            assert_eq!(code, UnsupportedSemantic, "{value}: {message}");
+            if message.contains(&format!("in a call of method `over{position}`")) {
+                Refused
+            } else {
+                assert!(
+                    message.contains("the result or declaration of"),
+                    "{message}"
+                );
+                Untyped
+            }
+        } else {
+            let references = references(&library, &source);
+            if references
+                .last()
+                .unwrap()
+                .ends_with("(Ljava/lang/Object;)V")
+            {
+                No
+            } else {
+                Yes
+            }
+        };
+        if found != *expected {
+            wrong.push((value, ty, found));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+fn in_method(code: &str) -> String {
+    format!(
+        "class X {{ X() {{ }} private int secret; private void hide() {{ }} \
+         private void mix(int a) {{ }} void mix(long a) {{ }} void open() {{ }} int shown; \
+         private class In {{ }} class Out {{ }} \
+         void f(Use u, List raw, List[] raws, boolean c, boolean d, Integer integer) {{ {code} }} }}"
+    )
+}
+
+fn library() -> (Root, Library) {
+    class_path(CLASSES)
+}
+
+fn accepted(library: &Library, codes: &[&str]) {
+    for code in codes {
+        references(library, &in_method(code));
+    }
+}
+
+fn unsupported(library: &Library, message: &str, codes: &[&str]) {
+    for code in codes {
+        let found = refusal(library, &in_method(code));
+        assert_eq!(found.0, UnsupportedSemantic, "{code}: {}", found.1);
+        assert!(found.1.contains(message), "{code}: {}", found.1);
+    }
+}
+
+/// The types of the checked casts in the method `f` with `code`.
+fn casts(library: &Library, code: &str) -> Vec<String> {
+    references(library, &in_method(code))
+        .into_iter()
+        .filter_map(|it| it.strip_prefix("checkcast ").map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn a_value_has_the_bounds_of_its_type_variable() {
+    check(&[
+        ("u.any().get()", "{S}", No),
+        ("u.ints().get()", "{I}", Yes),
+        ("u.ints().v", "{I}", Yes),
+        ("u.ints().get()", "{S}", No),
+        ("u.ints().get()", "Ljava/lang/Comparable<{I}>;", Yes),
+        ("u.ints().get()", "Ljava/lang/Comparable<{S}>;", No),
+        ("u.lists().get()", "LColl<{S}>;", Yes),
+        ("u.lists().get()", "LColl<{I}>;", No),
+        // A lower bound does not tell what a value is.
+        ("u.sup().get()", "{I}", No),
+        ("u.num().get()", "Ljava/lang/Number;", Yes),
+        ("u.numSup().get()", "Ljava/lang/Number;", Yes),
+        ("u.numSup().get()", "{I}", No),
+        // The bound of the wildcard is below, above, equal to, and beside the declared one.
+        ("u.numInt().get()", "{I}", Yes),
+        ("u.fixedNumber().get()", "{I}", Yes),
+        ("u.numSame().get()", "Ljava/lang/Number;", Yes),
+        ("u.numCmp().get()", "Ljava/lang/Number;", Yes),
+        ("u.numCmp().v", "LCmp<{I}>;", Yes),
+        ("u.numCmp().get()", "LCmp<{S}>;", No),
+        // The method whose result is a subtype of the other result, in both orders.
+        ("u.below().m()", "LCmp<{S}>;", Yes),
+        ("u.above().m()", "LCmp<{S}>;", Yes),
+        ("u.above().m()", "LCmp<{I}>;", No),
+        ("u.things().get()", "LLeft;", Yes),
+        ("u.things().get()", "LThing;", Yes),
+        ("u.both().get()", "LRight;", Yes),
+        ("u.both().get()", "LThing;", No),
+        ("u.rec().get()", "LCmp<+LCmp<*>;>;", Yes),
+        ("u.rec().get()", "LCmp<{I}>;", No),
+        // The bound is another variable.
+        ("u.par().second()", "{S}", No),
+        ("u.parInt().second()", "{I}", Yes),
+        // A variable for a type argument of another call.
+        ("u.ints().self().get()", "{I}", Yes),
+        ("u.ints().list().get()", "{I}", Yes),
+        ("u.ints().sup().get()", "{I}", No),
+        ("u.two().flip().map()", "LMap<+{I}-{S}>;", Yes),
+    ]);
+}
+
+#[test]
+fn type_arguments_with_a_type_variable_are_compared_by_its_bounds() {
+    check(&[
+        ("u.num().list()", "LList<+Ljava/lang/Number;>;", Yes),
+        ("u.num().list()", "LList<+{S}>;", No),
+        ("u.num().list()", "LList<Ljava/lang/Number;>;", No),
+        ("u.ints().list()", "LList<+Ljava/lang/Number;>;", Yes),
+        ("u.ints().list()", "LList<*>;", Yes),
+        ("u.ints().list()", "LList<{I}>;", No),
+        ("u.ints().list()", "LList<-{I}>;", No),
+        ("u.ints().list()", "LColl<+{I}>;", Yes),
+        ("u.sup().list()", "LList<-{I}>;", Yes),
+        ("u.sup().list()", "LList<-Ljava/lang/Number;>;", No),
+        ("u.sup().list()", "LList<Ljava/lang/Number;>;", No),
+        // The reference compiler can take a variable and its lower bound as one type, so they are
+        // not compared.
+        ("u.sup().list()", "LList<{I}>;", Refused),
+        ("u.supArrays().list()", "LList<[{I}>;", Refused),
+        ("u.supArrays().list()", "LList<[{S}>;", No),
+        ("u.sup().list()", "LList<+Ljava/lang/Number;>;", No),
+        ("u.numSup().list()", "LList<+Ljava/lang/Number;>;", Yes),
+        ("u.numSup().list()", "LList<-{I}>;", Yes),
+        ("u.rec().list()", "LList<+LCmp<*>;>;", Yes),
+        ("u.rec().list()", "LList<+LCmp<{I}>;>;", No),
+        // The variable is inside another type.
+        ("u.ints().lists()", "LList<+LList<+{I}>;>;", Yes),
+        ("u.ints().lists()", "LList<+LList<{I}>;>;", No),
+        ("u.ints().wild()", "LList<+{I}>;", Yes),
+        ("u.ints().wild()", "LList<+{S}>;", No),
+        ("u.sup().arrays()", "LList<-[{I}>;", Yes),
+        ("u.ints().arrays()", "LList<+[{I}>;", Yes),
+        ("u.ints().arrays()", "LList<+[{S}>;", No),
+        ("u.any().arrays()", "LList<+[{O}>;", Yes),
+        ("u.lost().arrays()", "LList<+[{O}>;", Yes),
+        ("u.sup().arrays()", "LList<-{I}>;", No),
+        ("u.strs().orders()", "LList<-LCmp<{S}>;>;", Yes),
+        ("u.sup().orders()", "LList<-LCmp<{S}>;>;", No),
+        ("u.ints().map()", "LMap<+{I}+LList<+{I}>;>;", Yes),
+        ("u.ints().map()", "LMap<+{I}+LList<+{S}>;>;", No),
+        // A bound is another type parameter.
+        ("u.par().seconds()", "LList<+{S}>;", No),
+    ]);
+}
+
+#[test]
+fn a_capture_that_says_more_than_its_type_variables_has_no_answer() {
+    check(&[
+        // `Integer` is below the first variable.
+        ("u.parSup().firsts()", "LList<-{I}>;", Refused),
+        ("u.foo().par().firsts()", "LList<-{I}>;", Refused),
+        // The bound of the second type parameter names the first one.
+        ("u.foo().par().seconds()", "LList<-{I}>;", Refused),
+        ("u.parObject().seconds()", "LList<-{I}>;", Refused),
+        // The first type argument is below `Number`.
+        (
+            "u.foo().four().firsts()",
+            "LList<+Ljava/lang/Number;>;",
+            Refused,
+        ),
+        ("u.foo().four().others()", "LList<{S}>;", Yes),
+        // The type argument of the enclosing class is not known.
+        ("u.outer().in()", "LOuter<*>.In<+{S}>;", Refused),
+        // The class file of the bound is missing.
+        ("u.lost().list()", "LList<*>;", Yes),
+        ("u.lost().list()", "LList<+Ljava/lang/Number;>;", Refused),
+    ]);
+}
+
+#[test]
+fn two_type_variables_with_one_description_are_not_known_to_be_equal() {
+    let (_root, library) = library();
+    let message = "a generic or inaccessible type in a call of method";
+    unsupported(
+        &library,
+        message,
+        &[
+            "u.ints().same(u.ints().list());",
+            "u.ints().from(u.ints().list());",
+            "u.ints().self().same(u.ints().list());",
+            // A parameter whose type is a type variable.
+            "u.ints().set(1);",
+            "u.sup().set(1);",
+            // Two methods of one value have one type variable, but this is not known.
+            "u.ints().two(raw);",
+            // The lower bound of the second type variable is below the bound with the first one.
+            "u.pair().take(u.integers());",
+        ],
+    );
+    accepted(
+        &library,
+        &[
+            "u.sup().from(u.integers());",
+            "u.sup().into(u.objects());",
+            // `Integer` is between the two type variables.
+            "u.sup().from(u.ints().list());",
+            "u.ints().into(u.integers());",
+            "u.ints().into(u.numbers());",
+        ],
+    );
+    for code in [
+        "u.sup().from(u.numbers());",
+        "u.ints().same(u.strs().list());",
+        "u.ints().into(u.strings());",
+        "u.ints().same(u.integers());",
+    ] {
+        assert_eq!(
+            refusal(&library, &in_method(code)).0,
+            SemanticError,
+            "{code}"
+        );
+    }
+    // The captured types double with each call.
+    let calls = ".grow()".repeat(40);
+    accepted(&library, &[&format!("u.two(){calls}.flip();")]);
+}
+
+#[test]
+fn a_value_without_one_type_is_refused() {
+    let (_root, library) = library();
+    unsupported(
+        &library,
+        "the result or declaration of method",
+        &[
+            // The bounds are two classes, disagree, or are an array.
+            "u.numText().get();",
+            "u.recInt().get();",
+            "u.arrays().get();",
+            // It is open whether the arguments of the common supertype are equal.
+            "u.colls().get();",
+            // The class files are of different versions.
+            "u.moved().get();",
+            // An element of a list of arrays of a type variable.
+            "u.ints().arrays().get();",
+            // One of several bounds is a wrapper class.
+            "u.wrapped().get();",
+            // An array of a type variable.
+            "u.ints().array();",
+            "u.grid().get();",
+            "u.foo().array().get();",
+        ],
+    );
+    unsupported(
+        &library,
+        "a value of the inaccessible type `p.Hidden` is unsupported",
+        &["Object o = u.hidden().get();"],
+    );
+    // Only one of the inherited methods has a type variable as its result.
+    unsupported(
+        &library,
+        "several declarations with one signature in a call of method `m` is unsupported",
+        &["Object o = u.mixed().m();"],
+    );
+    unsupported(
+        &library,
+        "the result of an unchecked call of method `get` is unsupported",
+        &["u.ints().get(raw);"],
+    );
+    // The argument can be raw.
+    unsupported(
+        &library,
+        "the result of an unchecked call of method `pick` is unsupported",
+        &["u.ints().pick((c ? raws : u.all())[0]);"],
+    );
+    accepted(&library, &["int i = u.ints().get(u.strings());"]);
+}
+
+#[test]
+fn a_value_is_cast_to_its_type() {
+    let (_root, library) = library();
+    let integer = "java/lang/Integer";
+    for (code, expected) in [
+        ("u.ints().get();", &[][..]),
+        ("Object o = u.ints().get();", &[]),
+        ("Object o = u.any().get();", &[]),
+        ("int i = u.ints().get();", &[integer]),
+        ("long i = u.ints().v;", &[integer]),
+        ("Take.integer(u.ints().get());", &[integer]),
+        ("Take.integer(c ? u.ints().get() : null);", &[integer]),
+        ("int i = u.num().get().intValue();", &[]),
+        ("int i = u.numInt().get().intValue();", &[integer]),
+        ("int i = u.numCmp().get().intValue();", &[]),
+        ("int i = u.things().get().left();", &["Thing"]),
+        ("int i = u.things().get().own();", &["Thing"]),
+        ("boolean b = u.flags().get();", &["java/lang/Boolean"]),
+        ("String s = \"a\" + u.strs().get();", &["java/lang/String"]),
+        (
+            "String s = \"a\"; s += u.strs().get();",
+            &["java/lang/String"],
+        ),
+        // Each operand of a reference conditional converts to the target.
+        ("Object o = c ? u.ints().get() : 2.5;", &[]),
+        ("Object o = c ? (u.numInt().get()) : 'a';", &[]),
+        // A wildcard in the type does not keep the value from being unboxed.
+        ("int i = (int) u.comparable();", &[integer]),
+    ] {
+        assert_eq!(casts(&library, code), expected, "{code}");
+    }
+}
+
+#[test]
+fn a_type_variable_is_not_its_bound() {
+    let (_root, library) = library();
+    accepted(
+        &library,
+        &[
+            // Contexts that unbox the value.
+            "int i = u.numInt().v;",
+            "boolean b = u.ints().get() == 1;",
+            "int i = -u.ints().get() + u.ints().get() * 2;",
+            "if (c && !u.flags().get()) { }",
+            "while (u.flags().get()) { }",
+            "int i = new int[2][u.ints().get()].length;",
+            "long l = (long) u.ints().get();",
+            // The operands have one class without a target, too.
+            "Object o = (c ? u.strs().get() : \"a\").length();",
+            "String s = u.strs().get() + \"a\";",
+        ],
+    );
+    unsupported(
+        &library,
+        "a conditional expression with a value whose type is a type variable is unsupported",
+        &[
+            "Object o = (c ? u.ints().get() : 1) + 1;",
+            "Object o = (c ? u.fixed().get() : 1).toString();",
+            "boolean b = (c ? u.numInt().get() : u.numInt().get()) == 1;",
+            "Object o = (c ? 1 : (u.numInt().v)).toString();",
+            "Object o = (c ? u.ints().get() : integer).toString();",
+            "int i = (int) (c ? u.ints().get() : 'c');",
+        ],
+    );
+    unsupported(
+        &library,
+        "an addition of a value whose type is a type variable is unsupported",
+        &[
+            "Object o = u.strs().get() + 1;",
+            "Object o = 1 + u.strs().get();",
+            "Object o = u.fixedText().get() + 1;",
+            "Object o = (c ? null : u.strs().get()) + 1;",
+            "Object o = u.strs().get(); o += u.strs().get();",
+        ],
+    );
+    unsupported(
+        &library,
+        "a switch over a value whose type is a type variable is unsupported",
+        &[
+            "switch (u.strs().get()) { default: }",
+            "switch (u.numInt().v) { default: }",
+            "switch (u.fixed().get()) { default: }",
+            // Both inherited methods have the type variable as their result.
+            "switch (u.twice().m()) { default: }",
+            "switch ((c ? u.ints().get() : null)) { default: }",
+        ],
+    );
+    unsupported(
+        &library,
+        "an assignment to field `v` is unsupported",
+        &[
+            "u.ints().v = 1;",
+            "u.ints().v++;",
+            "u.ints().v += 1;",
+            "u.strs().v += \"a\";",
+        ],
+    );
+}
+
+#[test]
+fn the_targets_of_a_nested_conditional_are_not_its_type() {
+    let (_root, library) = library();
+    // The inner conditional is no numeric operand, so its value is not promoted.
+    for code in [
+        "Object o = c ? (d ? u.ints().get() : integer) : 2.5;",
+        "Object o = c ? (d ? u.ints().get() : 1) : 2.5;",
+    ] {
+        let found = references(&library, &in_method(code));
+        assert!(
+            !found.iter().any(|it| it.contains("Value:")),
+            "{code}: {found:?}"
+        );
+    }
+    accepted(
+        &library,
+        &["short s = c ? (d ? u.shorts().get() : 1) : 'a';"],
+    );
+}
+
+#[test]
+fn private_members_of_a_bound_are_not_selected() {
+    let (_root, library) = library();
+    unsupported(
+        &library,
+        "of the bound of a type variable is unsupported",
+        &[
+            "u.own().get().hide();",
+            "u.own().v.hide();",
+            "(c ? u.own().get() : null).hide();",
+            "u.own().get().mix(1);",
+            "int i = u.own().get().secret;",
+            "u.own().get().secret = 1;",
+            "u.own().get().secret++;",
+            "u.own().get().new In();",
+        ],
+    );
+    accepted(
+        &library,
+        &[
+            "u.own().get().open();",
+            "u.own().get().new Out();",
+            "u.own().get().shown = u.own().get().shown;",
+            "X x = u.own().get(); x.hide();",
+            "u.ownLeft().get().mix(1);",
+        ],
+    );
+    // An intersection type has no private members.
+    for code in [
+        "u.ownLeft().get().hide();",
+        "int i = u.ownLeft().get().secret;",
+    ] {
+        let found = refusal(&library, &in_method(code));
+        assert_eq!(found.0, SemanticError, "{code}: {}", found.1);
+    }
+    let resource = |close: &str| {
+        format!(
+            "class R implements AutoCloseable {{ public void close() {{ }} {close} }} \
+             class X {{ void f(Use u) {{ try (u.resource().last) {{ }} }} }}"
+        )
+    };
+    accept(&library, &resource("void close(int a) { }"));
+    let (code, message) = refusal(&library, &resource("private void close(int a) { }"));
+    assert_eq!(code, UnsupportedSemantic, "{message}");
+    assert!(message.contains("private member `close`"), "{message}");
+}
+
+#[test]
+fn two_values_of_a_conditional_have_different_type_variables() {
+    check(&[
+        (
+            "(c ? u.ints().list() : u.ints().list()).get()",
+            "{I}",
+            Untyped,
+        ),
+        ("(c ? u.ints().list() : null).get()", "{I}", Yes),
+        ("u.itself().get()", "LLeft;", Yes),
+        ("(c ? u.sup() : u.sup()).list()", "LList<-{I}>;", Refused),
+        ("(c ? u.ints() : u.ints()).list()", "LList<+{I}>;", Yes),
+        ("(c ? u.integers() : u.integers()).get()", "{I}", Yes),
+        ("(c ? u.strs().get() : u.strs().get())", "{S}", Yes),
+        // Each operand converts to the type of the parameter.
+        ("c ? u.sup().list() : u.sup().list()", "LList<-{I}>;", Yes),
+    ]);
+}

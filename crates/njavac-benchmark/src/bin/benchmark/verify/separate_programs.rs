@@ -7,7 +7,7 @@ use crate::correctness::OwnedTempRoot;
 
 /// Files that only the reference compiler can compile. `p.Leaf` extends a class of another
 /// package, which extends one of its own.
-const HIERARCHY: [(&str, &str); 16] = [
+const HIERARCHY: [(&str, &str); 17] = [
     (
         "p/Base.java",
         r#"package p;
@@ -281,6 +281,69 @@ public class Cells {
 }
 "#,
     ),
+    (
+        "s/Open.java",
+        r#"package s;
+import java.util.*;
+@SuppressWarnings("unchecked")
+public class Open {
+    public interface Named { default String name() { return "named "; } }
+    public static class Person implements Named {
+        public String greet() { return "hello "; }
+    }
+    public static class Plain { public String plain() { return "plain "; } }
+    public static class Both extends Plain implements Named {}
+    public static class Box<T> {
+        public T value;
+        Box(Object value) { this.value = (T) value; }
+        public T get() { return value; }
+        public List<T> list() { return new ArrayList<>(Arrays.asList(value)); }
+        public Box<? super T> above() { return this; }
+        public Map<T, List<T>> map() { return new HashMap<>(Map.of(value, list())); }
+        public String into(Collection<? super T> target) { target.add(value); return "into " + target; }
+        public String from(Collection<? extends T> source) { return "from " + source; }
+        public String from(Object source) { return "object " + source; }
+    }
+    public static class Of<T extends Named> extends Box<T> {
+        Of(Object value) { super(value); }
+        public T own() { return value; }
+    }
+    public static class Sum<T extends Number & Comparable<T>> extends Box<T> {
+        Sum(Object value) { super(value); }
+        public T own() { return value; }
+    }
+    public static class Failing<X extends Exception> {
+        private final X exception;
+        Failing(X exception) { this.exception = exception; }
+        public void run() throws X { throw exception; }
+    }
+    public final Box<? extends Integer> number;
+    public final Box<? extends String> text;
+    public final Box<? extends Boolean> flag;
+    public final Box<? super Integer> above = new Box<Number>(8);
+    public final Box<?> any;
+    public final Of<? extends Person> person = new Of<>(new Person());
+    public final Of<? extends Plain> plain = new Of<Both>(new Both());
+    public final Of<?> named = new Of<>(new Person());
+    public final Sum<?> sum = new Sum<>(2.5);
+    public final Failing<? extends java.io.IOException> failing = new Failing<>(new java.io.IOException("failed "));
+    public final List<Integer> integers = new ArrayList<>(List.of(1));
+    public final List<Number> numbers = new ArrayList<>(List.of(2));
+    public Open(Object value) {
+        number = new Box<>(value);
+        text = new Box<>(value);
+        flag = new Box<>(value);
+        any = new Box<>(value);
+    }
+    public static String over(List<? extends Number> list) { return "numbers "; }
+    public static String over(Object value) { return "object "; }
+    public static String below(List<? super Integer> list) { return "above "; }
+    public static String below(Object value) { return "object "; }
+    public static String nested(Map<? extends Integer, ? extends List<? extends Integer>> map) { return "nested "; }
+    public static String nested(Object value) { return "object "; }
+}
+"#,
+    ),
 ];
 
 /// A class whose subclass is a class file while the class itself is in the source.
@@ -350,7 +413,7 @@ public class Tree {
 ];
 
 /// Files that use the others.
-const USERS: [(&str, &str); 9] = [
+const USERS: [(&str, &str); 10] = [
     (
         "Main.java",
         r#"import static r.Counter.half;
@@ -375,6 +438,7 @@ class Main {
         System.out.println(java.lang.Math.max(1, 2) + " " + p.Inside.all() + " " + r.Near.own() + r.Roof.all() + q.Score.all() + r.Card.all());
         System.out.println(Contents.all());
         System.out.println(Values.all());
+        System.out.println(Captures.all());
         System.out.println(q.Villa.all());
         Nested.Item item = new Item().grow();
         Shape shape = leaf;
@@ -703,6 +767,77 @@ class Values {
             for (int v = 0; v < values.length; v++) {
                 String found;
                 try { found = use(k, values[v]); if (found == null) return text; }
+                catch (ClassCastException e) { found = "CCE"; }
+                catch (NullPointerException e) { found = "NPE"; }
+                text += " " + found;
+            }
+        }
+    }
+}
+"#,
+    ),
+    (
+        "Captures.java",
+        r#"import s.Open;
+class Captures {
+    static String over(Object o) { return "object " + o; }
+    static String over(Integer o) { return "integer " + o; }
+    static String over(String o) { return "text " + o; }
+    static String wide(long value) { return "long " + value; }
+    static String truth(boolean value) { return "truth " + value; }
+    static String whole(Object value) { return "whole " + value; }
+    static String use(int kind, Open o) {
+        boolean c = kind >= 0;
+        Object kept;
+        switch (kind) {
+            case 0: int i = o.number.get(); return "" + i;
+            case 1: long l = o.number.value; return "" + l;
+            case 2: boolean b = o.flag.get(); return "" + b;
+            case 3: kept = o.number.get(); return "kept " + kept;
+            case 4: return over(o.number.get());
+            case 5: return over((o.text.value));
+            case 6: return over(o.any.get());
+            case 7: return wide(o.number.get()) + truth(o.flag.get());
+            case 8: return "a" + o.text.get();
+            case 9: String s = "s"; s += o.text.get(); return s;
+            case 10: kept = c ? o.number.get() : 2.5; return "" + kept;
+            case 11: kept = c ? (o.number.get()) : 1; return "" + kept;
+            case 12: return whole(c ? o.number.get() : 2.5);
+            case 13: int n = c ? o.number.get() : 1; return "" + n;
+            case 14: kept = c ? (c ? o.number.get() : 1) : 2.5; return "" + kept;
+            case 15: return "" + (o.number.get() + 1) + -o.number.value;
+            case 16: return "" + (o.number.get() == 7) + (o.number.get() == null);
+            case 17: if (!o.flag.get()) return "no"; return "yes";
+            case 18: return "" + new int[9][o.number.get()].length;
+            case 19: return "" + (long) o.number.get();
+            case 20: return over(c ? o.number.get() : null);
+            case 21: return "" + (c ? o.text.get() : "b").length();
+            case 22: o.number.get(); return "unused";
+            default: return null;
+        }
+    }
+    static String steps(Open o) {
+        try { o.failing.run(); return "not thrown"; }
+        catch (java.io.IOException e) { return e.getMessage(); }
+    }
+    static String all() {
+        Open open = new Open(7);
+        Number sum = open.sum.own();
+        Comparable compared = open.sum.own();
+        String text = steps(open) + open.person.own().greet() + open.person.get().name()
+            + open.plain.own().plain() + open.plain.own().name() + open.named.own().name()
+            + sum + compared + open.sum.own().intValue() + over(open.above.get())
+            + Open.over(open.number.list()) + Open.over(open.text.list()) + Open.over(open.sum.list())
+            + Open.below(open.above.list()) + Open.below(open.number.list()) + Open.below(open.number.above().list())
+            + Open.nested(open.number.map()) + Open.nested(open.text.map())
+            + open.number.into(open.integers) + open.number.into(open.numbers)
+            + open.above.from(open.integers) + open.above.from(open.numbers);
+        Object[] values = {7, "x", true, null};
+        for (int k = 0; ; k++) {
+            text += "\n" + k;
+            for (int v = 0; v < values.length; v++) {
+                String found;
+                try { found = use(k, new Open(values[v])); if (found == null) return text; }
                 catch (ClassCastException e) { found = "CCE"; }
                 catch (NullPointerException e) { found = "NPE"; }
                 text += " " + found;

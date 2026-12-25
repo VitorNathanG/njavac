@@ -20,7 +20,7 @@ use super::super::constants::{
     eval_constant,
 };
 use super::super::library_member::{
-    MemberView, declaring_position, erased_parameters, is_abstract, is_permitted,
+    MemberView, ValueType, declaring_position, erased_parameters, is_abstract, is_permitted,
     is_signature_polymorphic, parameter_types, result_type, thrown_exceptions,
 };
 use super::super::member::{Denied, Found, FoundMethod, undecided_methods};
@@ -29,7 +29,7 @@ use super::super::relation::{Relation, relation};
 use super::super::subtyping::{
     Support, is_castable, is_erased_subtype, is_interface, is_loosely_applicable,
     is_reference_subtype, is_strict_applicable, least_upper_bound, reference_comparison,
-    unboxed_type,
+    type_of_two_values, unboxed_type,
 };
 use super::super::{
     Arguments, ArrayType, CONSTRUCTOR_NAME, CallReceiver, ConditionalKind, ConstructorId,
@@ -38,6 +38,7 @@ use super::super::{
     binary_promote, conditional_numeric_type, erasures, is_implicit_constant_narrowing,
     is_integral, is_numeric, primitive_widens_to, resolve_type, select_chain_root, unary_promote,
 };
+use super::type_variables::MemberKind;
 use super::{
     ActiveTarget, BoolFlowState, ConstructorCaller, DaDuState, MethodAnalyzer, NamedVariable,
     OuterTarget, intersect, object_takes_no_arguments, unknown_symbol,
@@ -145,21 +146,25 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.expr_facts.record_call(expr, ty, call, constant, flow);
     }
 
-    /// Record the call of a method, whose expression has type `ty`.
+    /// Record the call of a method, whose expression has the type of `value`. Returns that.
     fn record_method_call(
         &mut self,
         expr: ExprId,
-        ty: SourceType,
+        value: ValueType,
         call: ResolvedCall,
         span: Span,
         result: ResultUse,
         exprs: &ExprArena,
-    ) -> SemaResult<()> {
+    ) -> SemaResult<SourceType> {
+        let ty = value.ty;
+        if value.is_variable {
+            self.record_variable_type(expr);
+        }
         if !matches!(result, ResultUse::Discarded) {
             self.record_member_value(expr, call.invocation().return_type(), ty, span)?;
         }
         self.record_call(expr, ty, call, exprs);
-        Ok(())
+        Ok(ty)
     }
 
     fn resolve_target(
@@ -235,10 +240,15 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.early_construction = early_construction;
         let receiver = receiver?;
         self.require_accessible_type(receiver, name)?;
+        self.require_no_private_member(qualifier, receiver, name, MemberKind::Field, exprs)?;
         if receiver.is_class_or_intersection() {
             let access = FieldAccess::Expression;
             let target =
                 self.resolve_member_field(expr, receiver, name, access, !is_this, usage)?;
+            if self.is_of_type_variable(expr, exprs) {
+                let message = format!("an assignment to field `{}` is unsupported", name.text);
+                return Err(Diagnostic::unsupported_semantic(name.span, message).into());
+            }
             if is_own
                 && self.early_construction
                 && let Some(NamedVariable::Field(_, field)) = self.class.variable_in_scope(name)?
@@ -923,8 +933,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             self.validate_expr_value(base, exprs)?
         };
         for &step in steps.iter().rev() {
-            if let ExprKind::Select { name, .. } = &exprs[step] {
+            if let ExprKind::Select { qualifier, name } = &exprs[step] {
                 self.require_accessible_type(ty, name)?;
+                let kind = MemberKind::Field;
+                self.require_no_private_member(*qualifier, ty, name, kind, exprs)?;
             }
             ty = match &exprs[step] {
                 ExprKind::Select { qualifier, name } if ty.is_class_or_intersection() => {
@@ -1154,12 +1166,16 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                         stack.pop().expect("missing right binary operand");
                     let (left_expr, left_ty, left_val, left_attr) =
                         stack.pop().expect("missing left binary operand");
-                    let is_concat =
-                        op == BinOp::Add && (left_ty.is_string() || right_ty.is_string());
+                    let is_concat = op == BinOp::Add
+                        && (self.is_string_operand(left_expr, left_ty, exprs)
+                            || self.is_string_operand(right_expr, right_ty, exprs));
                     let (ty, attribution) = if is_concat {
                         (SourceType::string(), DirectAttribution::StringConcat)
                     } else {
                         let operands = [(left_expr, left_ty), (right_expr, right_ty)];
+                        if op == BinOp::Add {
+                            self.require_no_string_variable(operands, exprs)?;
+                        }
                         let ty = self.validate_binary(op, operands, exprs.span(expr))?;
                         (ty.into(), DirectAttribution::Binary(ty))
                     };
@@ -1361,11 +1377,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         ty: SourceType,
         exprs: &ExprArena,
     ) -> Option<PrimitiveType> {
-        if let Some(primitive) = ty.as_primitive() {
-            return Some(primitive);
-        }
-        let value = unboxed_type(self.class.classes, ty)?;
-        let is_reference = self.expr_facts.is_reference_kind(exprs.unwrap_parens(expr));
+        let value = match ty.as_primitive() {
+            Some(primitive) => primitive,
+            None => unboxed_type(self.class.classes, ty)?,
+        };
+        // A reference conditional can have a primitive target.
+        let is_reference = self.expr_facts.is_reference_kind(exprs.unwrap_parens(expr))
+            || self.is_of_type_variable(expr, exprs);
         (!is_reference).then_some(value)
     }
 
@@ -1389,7 +1407,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             }
             // The parameter gives the type when the method is known.
             Some(PolyContext::Argument) => return Ok(SourceType::object()),
-            None => {}
+            None => self.require_no_wrapper_variable(arms, exprs)?,
         }
         let mut types = [SourceType::Null; 2];
         for (boxed, (_, ty)) in types.iter_mut().zip(arms) {
@@ -1403,6 +1421,17 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let message = "a conditional expression whose operands have an inaccessible common superclass is unsupported";
             return Err(Diagnostic::unsupported_semantic(exprs.span(expr), message).into());
         };
+        let ty = if types[0] == types[1] {
+            type_of_two_values(self.class.classes, ty)?
+        } else {
+            ty
+        };
+        let is_variable = |(arm, _): (ExprId, SourceType)| self.is_of_type_variable(arm, exprs);
+        if types[1] == SourceType::Null && is_variable(arms[0])
+            || types[0] == SourceType::Null && is_variable(arms[1])
+        {
+            self.record_variable_type(expr);
+        }
         for (arm, source) in arms {
             if let SourceType::Primitive(primitive) = source {
                 self.box_value(arm, primitive, primitive)?;
@@ -1454,7 +1483,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let source_ty = self.validate_expr_value(value, exprs)?;
         let is_concat = op == BinOp::Add
             && (target_ty.is_string()
-                || source_ty.is_string()
+                || self.is_string_operand(value, source_ty, exprs)
                     && is_strict_applicable(self.class.classes, source_ty, target_ty)?);
         let attribution = if is_concat {
             if !source_ty.is_string() {
@@ -1462,6 +1491,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             }
             DirectAttribution::StringConcat
         } else {
+            if op == BinOp::Add {
+                self.require_no_string_variable([(target, target_ty), (value, source_ty)], exprs)?;
+            }
             self.record_field_value(exprs.unwrap_parens(target), var, span)?;
             let variable = self.value_type(target_ty);
             let source = self.value_type(source_ty);
@@ -2230,7 +2262,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         args: &[ExprId],
         exprs: &ExprArena,
         result_use: ResultUse,
-    ) -> SemaResult<(ResolvedCall, SourceType)> {
+    ) -> SemaResult<(ResolvedCall, ValueType)> {
         let this_class = self.class.this_class();
         let mut is_imported = false;
         let class = match qualifier {
@@ -2391,11 +2423,21 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 let call =
                     ResolvedCall::declared(classes, owner, receiver, header, arg_types.arguments());
                 let call = self.through_accessor(host, call, is_static, is_super)?;
-                return Ok((call, call_type.unwrap_or(header.source_return_type)));
+                let value = call_type.unwrap_or(header.source_return_type.into());
+                return Ok((call, value));
             }
             MethodCandidate::Library { method, .. } => {
                 let result = library_result.expect("the result of a library method is known");
-                let mut result = call_type.unwrap_or(result);
+                let value = call_type.unwrap_or(result);
+                let is_erased = matches!(conversion, Relation::Unchecked | Relation::Either);
+                if value.is_variable && is_erased {
+                    return Err(Diagnostic::unsupported_semantic(
+                        name.span,
+                        format!("the result of an unchecked call of {callee} is unsupported"),
+                    )
+                    .into());
+                }
+                let mut result = value.ty;
                 // An unchecked conversion erases the type of the call (JLS 25 §15.12.2.6).
                 if conversion == Relation::Unchecked {
                     result = result.with_arguments(TypeArguments::None);
@@ -2405,6 +2447,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     result = result.with_arguments(TypeArguments::Perhaps);
                 }
                 if is_polymorphic {
+                    // The descriptor has the erasure of the type variable, which is that of its
+                    // first bound and can differ from the type of the value (JLS 25 §15.12.3).
+                    for &arg in args {
+                        self.require_no_type_variable(arg, "this call with", exprs)?;
+                    }
                     let params = self.polymorphic_parameters(callee, &arg_types.types)?;
                     let result = result_use.of_polymorphic(result);
                     let name = method.name.clone();
@@ -2416,9 +2463,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                         erased,
                         result.erasure(self.class.classes),
                     );
-                    (invocation, arg_types.arguments(), result)
+                    (invocation, arg_types.arguments(), result.into())
                 } else {
                     let invocation = invocation(classes, owner, method)?;
+                    let result = ValueType {
+                        ty: result,
+                        ..value
+                    };
                     (invocation, arg_types.arguments(), result)
                 }
             }
@@ -2700,15 +2751,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     ) -> SemaResult<SourceType> {
         let (qualifier, method_name) = match &exprs[target] {
             ExprKind::Name(method_name) => {
-                let (call, ty) = self.resolve_method_call(
+                let (call, value) = self.resolve_method_call(
                     MethodQualifier::None,
                     method_name,
                     args,
                     exprs,
                     result,
                 )?;
-                self.record_method_call(expr, ty, call, method_name.span, result, exprs)?;
-                return Ok(ty);
+                return self.record_method_call(expr, value, call, method_name.span, result, exprs);
             }
             ExprKind::Select { qualifier, name } => (*qualifier, name),
             other => panic!("parser produced an invalid call target: {other:?}"),
@@ -2736,14 +2786,15 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 .map(|(class, _)| MethodQualifier::ClassName(class)),
         };
         if let Some(method_qualifier) = method_qualifier {
-            let (call, ty) =
+            let (call, value) =
                 self.resolve_method_call(method_qualifier, method_name, args, exprs, result)?;
-            self.record_method_call(expr, ty, call, method_name.span, result, exprs)?;
-            return Ok(ty);
+            return self.record_method_call(expr, value, call, method_name.span, result, exprs);
         }
 
         let receiver = self.validate_expr_value(qualifier, exprs)?;
         self.require_accessible_type(receiver, method_name)?;
+        let kind = MemberKind::Method;
+        self.require_no_private_member(qualifier, receiver, method_name, kind, exprs)?;
         if receiver.is_array() && method_name.text == "clone" && args.is_empty() {
             self.record_expr_facts(expr, exprs, receiver, DirectAttribution::ArrayClone);
             return Ok(receiver);
@@ -2759,15 +2810,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             )
             .into());
         }
-        let (call, ty) = self.resolve_method_call(
+        let (call, value) = self.resolve_method_call(
             MethodQualifier::Expression(receiver),
             method_name,
             args,
             exprs,
             result,
         )?;
-        self.record_method_call(expr, ty, call, method_name.span, result, exprs)?;
-        Ok(ty)
+        self.record_method_call(expr, value, call, method_name.span, result, exprs)
     }
 
     /// Validate an operator other than string concatenation, and convert its operands. Returns
@@ -3498,7 +3548,7 @@ struct Chosen<'c> {
     others: Vec<MethodCandidate<'c>>,
     phase: Phase,
     /// The type of the call, if the results of `others` have a part in it.
-    result: Option<SourceType>,
+    result: Option<ValueType>,
     /// Whether an argument needs an unchecked conversion, or can need one.
     conversion: Relation,
 }
@@ -3611,21 +3661,28 @@ impl<'c> Chosen<'c> {
 /// The position of the candidate whose result can take the place of those of all others,
 /// which have its parameters, and the type of the call (JLS 25 §15.12.2.5). If it is not known
 /// which candidate that is, the type covers the results of all that it can be. Nothing if a
-/// candidate is `static`, a result is not known, or none can take the place of the others.
+/// candidate is `static`, a result is not known, none can take the place of the others, or only
+/// some are type variables, which can differ from their bounds.
 fn preferred_candidate(
     classes: &ClassTable<'_>,
     candidates: &[MethodCandidate<'_>],
-) -> Result<Option<(usize, SourceType)>, LibraryError> {
+) -> Result<Option<(usize, ValueType)>, LibraryError> {
+    let mut variables = 0;
     let mut results = Vec::with_capacity(candidates.len());
     for candidate in candidates {
         let result = match candidate {
-            MethodCandidate::Declared { header, .. } => Some(header.source_return_type),
+            MethodCandidate::Declared { header, .. } => Some(header.source_return_type.into()),
             MethodCandidate::Library { method, view, .. } => result_type(classes, method, *view)?,
         };
         let Some(result) = result.filter(|_| !candidate.is_static()) else {
             return Ok(None);
         };
-        results.push(result);
+        variables += usize::from(result.is_variable);
+        results.push(result.ty);
+    }
+    let is_variable = variables > 0;
+    if is_variable && variables < results.len() {
+        return Ok(None);
     }
     let mut possible = Vec::new();
     'results: for (position, &result) in results.iter().enumerate() {
@@ -3650,7 +3707,11 @@ fn preferred_candidate(
             is_certain &= found == Relation::Subtype && is_known;
         }
         if is_certain {
-            return Ok(Some((position, result)));
+            let value = ValueType {
+                ty: result,
+                is_variable,
+            };
+            return Ok(Some((position, value)));
         }
         possible.push(position);
     }
@@ -3665,12 +3726,19 @@ fn preferred_candidate(
     };
     let arguments = if others.iter().all(|&it| results[it] == result) {
         result.arguments()
+    } else if possible
+        .iter()
+        .any(|&it| results[it].intersection().is_some())
+    {
+        // No type covers intersection types with different type arguments.
+        return Ok(None);
     } else if possible.iter().all(has_arguments) {
         TypeArguments::Given
     } else {
         TypeArguments::Perhaps
     };
-    Ok(Some((first, result.with_arguments(arguments))))
+    let ty = result.with_arguments(arguments);
+    Ok(Some((first, ValueType { ty, is_variable })))
 }
 
 enum OverloadError {

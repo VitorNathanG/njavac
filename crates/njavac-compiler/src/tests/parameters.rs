@@ -118,7 +118,8 @@ fn type_arguments_select_the_method() {
         ("u.typed().same(u.strings());", list),
         ("u.typed().add(u.wild());", coll),
         ("u.typed().add(u.ints());", object),
-        // The type argument of the holder is not known, but a raw type converts to each one.
+        ("u.holder().add(u.strings());", object),
+        // The type argument of the holder has no lower bound, but a raw type converts to each one.
         ("u.holder().add(raw);", coll),
         // Each type is a subtype of `Object`.
         ("u.holder().above(u.objects());", list),
@@ -198,17 +199,6 @@ fn other_type_arguments_are_refused() {
             "(c ? ofs : u.ofs()).r().get();",
             UnsupportedSemantic,
             "the result or declaration of",
-        ),
-        // The unknown types of the value and of the parameter can differ.
-        (
-            "u.holder().same(u.holder().own());",
-            UnsupportedSemantic,
-            undecided,
-        ),
-        (
-            "u.holder().add(u.strings());",
-            UnsupportedSemantic,
-            undecided,
         ),
         ("u.holder().same(u.any());", SemanticError, no_method),
         // The receiver can be raw, and then the method accepts the argument.

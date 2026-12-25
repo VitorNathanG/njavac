@@ -311,7 +311,7 @@ Mitigation: the user chooses the JDK and the class path, and none of these cases
 ## `throws` with a type parameter read as its bound
 
 Affected scope and observable limit: for `class A<X extends Exception> { void m() throws X }`, a call `a.m()` counts as throwing `Exception` where the class that `X` stands for is not known, so a handler for the thrown class alone is not enough (JLS 25 §8.2, §11.2.1). That applies to these values and members:
-- a value with a wildcard, such as `A<? extends IOException>`;
+- a value with a wildcard whose bounds give no type for a value, as described [below](#values-whose-type-is-a-type-variable-of-a-capture);
 - a value that can have a raw type, and one whose type arguments are not known, such as a `?:` over `A<RuntimeException>` and a subclass of it;
 - a method or constructor of an inner class that throws a type parameter of the enclosing class, and a member that the inner class inherits from a class such as `A<RuntimeException>`;
 - a member of a class that reaches `A` in two ways, of which one goes through an inner class of a generic class or whose class files come from different versions;
@@ -319,15 +319,15 @@ Affected scope and observable limit: for `class A<X extends Exception> { void m(
 
 A `catch` clause around such a call can also be accepted although nothing in the block throws its class (§11.2.3).
 
-Evidence: executed reproducer with both compilers for the wildcard, and static traces for the others. Impact 4: a valid program is refused. Frequency 1 (estimate over supported compilations): few classes have a type parameter for an exception. For the accepted `catch` clause: Impact 2, Frequency 1.
+Evidence: a compiler test for the wildcard, and static traces for the others. Impact 4: a valid program is refused. Frequency 1 (estimate over supported compilations): few classes have a type parameter for an exception. For the accepted `catch` clause: Impact 2, Frequency 1.
 
-Mitigation: no wrong class file is written, and a call is accepted with a handler for `Exception`. Remove the wildcards with capture, the values when their type arguments are known, the inner classes when they have the type arguments of their enclosing instance, and the type parameter of a method when its bounds are those of the class that inherits it.
+Mitigation: no wrong class file is written, and a call is accepted with a handler for `Exception`. Remove the wildcards when each capture gives a type, the values when their type arguments are known, the inner classes when they have the type arguments of their enclosing instance, and the type parameter of a method when its bounds are those of the class that inherits it.
 
 ## Checks of values that do not have their declared type
 
-Affected scope and observable limit: a value from a class file can have another class than its type says, after an unchecked cast in the class that stores it (heap pollution, JLS 25 §4.12.2). The specification permits a `ClassCastException` where such a value is used, but does not say at which uses. `njavac` throws it where the reference compiler does, with two differences. An operand of a `?:` whose type is an intersection is checked against its own type, and by the reference compiler against the first part of the intersection. A field that is a resource, as in `try (this.value)`, is checked against its own type, and by the reference compiler only against `AutoCloseable`.
+Affected scope and observable limit: a value from a class file can have another class than its type says, after an unchecked cast in the class that stores it (heap pollution, JLS 25 §4.12.2). The specification permits a `ClassCastException` where such a value is used, but does not say at which uses. `njavac` throws it where the reference compiler does, with three differences. An operand of a `?:` whose type is an intersection is checked against its own type, and by the reference compiler against the first part of the intersection. A field that is a resource, as in `try (this.value)`, is checked against its own type, and by the reference compiler only against `AutoCloseable`. A value whose type is a type variable with several bounds, such as `get()` for a `Num<? extends Comparable<Integer>>` with `class Num<T extends Number>`, is cast to the class of the intersection if its descriptor does not have that type already, and by the reference compiler to the bound that the use needs.
 
-Evidence: executed comparison for the operands of `?:`, and a static trace for the resource. Impact 2: an exception for a value that is wrong already. Frequency 1 (estimate over supported compilations).
+Evidence: executed comparisons for the operands of `?:` and the type variables, and a static trace for the resource. Impact 2: an exception for a value that is wrong already. Frequency 1 (estimate over supported compilations).
 
 Mitigation: programs without unchecked casts are not affected. Remove an item when the class files check the same type.
 
@@ -357,7 +357,7 @@ Mitigation: the constructor that is called exists and accepts the arguments. Rem
 
 ## Values that can have a raw type
 
-Affected scope and observable limit: a value can have a raw type or one with type arguments, without the compiler knowing which. That is a `?:` with one raw operand, and the result of a call to which such a value is passed for a parameter with type arguments (JLS 25 §15.12.2.6). So is an object that `e.new In()` creates if `e` has type arguments for the enclosing class of `In`, and a value of the type `Outer<String>.In` can be in the same state when it is seen as a supertype. So can the result of a call for which several `abstract` or `default` methods have one signature, if it is not certain which result is a subtype of all others (§15.12.2.5), as for `List<T>`, the raw `List`, and `List<String>` where `T` is not known. For such values, these valid programs return `NJS1001`:
+Affected scope and observable limit: a value can have a raw type or one with type arguments, without the compiler knowing which. That is a `?:` with one raw operand, and the result of a call to which such a value is passed for a parameter with type arguments (JLS 25 §15.12.2.6). So is an object that `e.new In()` creates if `e` has type arguments for the enclosing class of `In`, and a value of the type `Outer<String>.In` can be in the same state when it is seen as a supertype. So can the result of a call for which several `abstract` or `default` methods have one signature, if it is not certain which result is a subtype of all others (§15.12.2.5), as for `List<T>`, the raw `List`, and `List<String>` where the type arguments of the value do not tell what `T` is. For such values, these valid programs return `NJS1001`:
 - A member whose type depends on the answer, such as `(c ? map : System.getenv()).get("a")` with a raw `map` (Impact 4, Frequency 2).
 - A field, result, or parameter whose type is a type parameter of a generic supertype, such as `get()` for a value of the class `D<T> extends Base<String>`. A call is refused if one of its candidates has such a parameter, or one such as `List<String>` (Impact 4, Frequency 1).
 - A call with candidates of different classes that have parameters such as `List<?>`, also where the raw type and the other one select the same method (Impact 4, Frequency 1).
@@ -365,21 +365,25 @@ Affected scope and observable limit: a value can have a raw type or one with typ
 
 Evidence: executed reproducers with both compilers for the first two items and for one call of the third, a test for `toArray()`, and a static trace for the other call of the last. Frequencies are estimates over supported compilations.
 
-Mitigation: no wrong class file is written, and a variable for the value gives it the raw type. Remove `?:` and the results of calls with such arguments when a `?:` has the type of JLS 25 §15.25.3, those of methods with one signature when capture tells which result counts, and the inner classes when they have the type arguments of their enclosing instance.
+Mitigation: no wrong class file is written, and a variable for the value gives it the raw type. Remove `?:` and the results of calls with such arguments when a `?:` has the type of JLS 25 §15.25.3, those of methods with one signature when the type arguments of each value are known, and the inner classes when they have the type arguments of their enclosing instance.
 
 ## Calls whose type arguments are not compared to the end
 
 Affected scope and observable limit: these valid calls return `NJS1001`:
-- The value has a wildcard, and a type parameter in the bound of its type parameter decides, as for a `P<?, ?>` and a parameter `P<?, ? extends Number>` with `class P<A extends Number, B extends A>` (Impact 4, Frequency 1).
-- The value has a wildcard inside a type argument, and the parameter has the bound of the type parameter there, as for a `List<Q<?>>` and the parameters `List<Q<? extends Number>>` and `Object` of two methods, with `class Q<T extends Number>`. Only the second method applies (JLS 25 §4.5.1), and the reference compiler selects the first, per `BoundAsWildcard` in [Known `javac` Bugs](JAVAC-BUGS.md) (Impact 4, Frequency 1).
+- The type of the value has an argument `? super L` that tells more than the bounds of the type variables do. That can be so if `L`, or the bound of the type parameter, mentions a type variable, as for a `Pair<?, ? super List<Integer>>` with `class Pair<A, B extends List<A>>`: `List<Integer>` is a subtype of `B` and of `List<A>` (JLS 25 §4.10.2). The wildcards of such a type are then not known. The same holds for `? super L` if the class file of a superclass is missing, also where the answer is certainly no (Impact 4, Frequency 1).
+- Two methods of one value have parameters that mention one type variable, as `m(Collection<T>)` and `m(List<T>)` for a `Box<? extends Number>` and an argument of the raw type `List`. It is not known that the type variable is the same, so neither method is more specific (Impact 4, Frequency 1).
+- The value has an argument `? super X`, or one that is a type variable of a capture with the lower bound `X`, as `list()` with the result `List<T>` for a `Box<? super X>`, and the parameter has the argument `X`, per `SuperObjectAsObject` in [Known `javac` Bugs](JAVAC-BUGS.md) (Impact 4, Frequency 1).
+- The value has a wildcard inside a type argument, and the parameter has the bound of the type parameter there, as for a `List<Q<?>>` and the parameters `List<Q<? extends Number>>` and `Object` of two methods, with `class Q<T extends Number>`. Only the second method applies (JLS 25 §4.5.1), and the reference compiler selects the first, per `BoundAsWildcard` in [Known `javac` Bugs](JAVAC-BUGS.md). Two different arguments with `? extends` are not told apart there either, as in a `List<List<? extends String>>` for a parameter `List<List<? extends CharSequence>>` (Impact 4, Frequency 1).
 - The file of a class that the comparison needs is missing or damaged, and the types are not equal. That is the class of a type argument, one of its supertypes, or, for a value with a wildcard, a bound of the type parameter or a supertype of the class of the value (Impact 4, Frequency 1).
 - The comparison visits more than 4,096 types or 50 supertypes inside each other, as for some recursive type arguments or bounds with `? super`, or a type has more than 1,024 types as arguments (Impact 4, Frequency 1).
 - The program uses more than 65,535 different lists of type arguments, counting those of all parameters of the methods that it names. Then also a member of a later value can be refused (Impact 4, Frequency 1).
 - The call selects a `default` method, the class has an `abstract` one with equal erased parameters, and the class files do not tell whether both have one signature, as for a parameter `Outer<T>.In` (Impact 4, Frequency 1).
 
-Evidence: compiler tests for the first four items, but not for a damaged file, and a static trace for the rest. Frequencies are estimates over supported compilations.
+An argument with the type of another expression with wildcards, as in `numbers.addAll(numbers.subList(0, 1))` for a `List<? extends Number>`, does not fit, because the type variables differ. The call returns `NJS1001` instead of `NJS0001` (Impact 1, Frequency 2), also if another method applies, such as one with a parameter `Object`, and the call is valid (Impact 4, Frequency 1).
 
-Mitigation: no wrong class file is written. In the first three items, and if the comparison visits too many types, an argument of the raw type is accepted. Remove the first item with captured type variables, the second when it is decided whether such types are equal, the third when a class without a readable file can be compared, the fourth and fifth when these limits are gone, and the last when the comparison of signatures covers the type arguments of enclosing classes.
+Evidence: compiler tests for the first six items, but not for a damaged file, and a static trace for the rest. Frequencies are estimates over supported compilations.
+
+Mitigation: no wrong class file is written. Except in the second item and the last two, and for a type with too many types as arguments, an argument of the raw type is accepted. Remove the first item when the comparison uses all supertypes of a type variable, the second and the arguments with the type of another expression when each capture has an identity, the third and fourth when it is decided whether such types are equal, the fifth when a class without a readable file can be compared, the sixth and seventh when these limits are gone, and the last when the comparison of signatures covers the type arguments of enclosing classes.
 
 ## Conversions of raw types that JLS 25 leaves out
 
@@ -404,14 +408,14 @@ Mitigation: no wrong class file is written. Remove when the behavior of the refe
 
 ## Member calls refused on intersection types
 
-Affected scope and observable limit: a `?:` or the parameter of a `catch` clause can have an intersection type (JLS 25 §4.9). These valid uses of such a value are refused:
+Affected scope and observable limit: a `?:`, the parameter of a `catch` clause, or a value whose type is a type variable with several bounds can have an intersection type (JLS 25 §4.9). These valid uses of such a value are refused:
 - A method of an interface whose descriptor a class above the operands has too, if the code cannot use that one because it has package access in another package, or is `protected` and `abstract`. The call returns `NJS1001`, as for a value of a single `abstract` class. A `protected` method with a body replaces that of the interface, so such a call is invalid (see [Known `javac` Bugs](JAVAC-BUGS.md)).
 - A method that an inaccessible interface declares as `default` and an accessible one as `abstract` or `default`. The call returns `NJS1001`, because the inaccessible one is no candidate, but the JVM takes both into account.
 - A `public` method of a class with package access in another package, also if an accessible interface declares it or it overrides one of `Object`, such as `toString()`. The call returns `NJS0001`, because the class of the intersection, which has the method, is not accessible. The class file of the reference compiler names this class, and the call throws an `IllegalAccessError`.
 - A `default` method that the class of the intersection inherits beside a `private` method of a superclass with its descriptor, although another part has it too. The reference names the class, in which the JVM finds the `private` one, and the call returns `NJS1001`.
 - `(c ? a : b).new In()`, and `(c ? a : b).super()` with the enclosing instance of a superclass, return `NJS1001`. The reference compiler refuses the first one, too, although the class of the intersection can have the member class `In`.
 
-Evidence: compiler tests for each item, except for the `protected` method, two `default` methods, and the methods that the class shares with an interface or `Object`, which are static traces. Impact 4: avoidable refusal. Frequency 1 (estimate over supported compilations): each needs an unusual pair of supertypes or an unassigned conditional as an enclosing instance.
+Evidence: compiler tests for each item, except for the `protected` method, two `default` methods, and the methods that the class shares with an interface or `Object`, which are static traces. Impact 4: avoidable refusal. Frequency 1 (estimate over supported compilations): each needs an unusual pair of supertypes, or an unassigned conditional or a type variable with several bounds as an enclosing instance.
 
 Mitigation: no wrong class file is written, and a variable of the interface type, or of the class for the last item, accepts the value. Remove an item when the program compiles.
 
@@ -422,6 +426,29 @@ Affected scope and observable limit: for two public classes of a package that sh
 Evidence: executed reproducer for the length; `is_accessible_type` in `crates/njavac-compiler/src/sema.rs` asks for the class of the intersection. Impact 4: avoidable refusal with the code for an invalid program. Frequency 1 (estimate over supported compilations): needs such a superclass and a member of the array of an unassigned conditional.
 
 Mitigation: assign the conditional to a variable of an array type first. Remove when an array can be used if a part of the intersection type of its elements is accessible.
+
+## Values whose type is a type variable of a capture
+
+Affected scope and observable limit: a member of a value with wildcards can have a type variable as its type (JLS 25 §5.1.10), such as `get()` for a `Box<? extends Number>`. The value has the type of the bounds. A type variable as the type of a parameter or of an assigned field is [unsupported](LANGUAGE-SUPPORT.md). These valid programs return `NJS1001`, too:
+- A value whose type is an array of a type variable, such as `array()` for a `Box<? extends Integer>` with `T[] array()` (Impact 4, Frequency 1).
+- The value of a member, if two of the bounds have one generic supertype whose type arguments are not certainly equal, such as `get()` for a `Rec<? extends Integer>` with `class Rec<T extends Comparable<T>>`, or for a `Key<?>` with `class Key<T extends Enum<T> & Comparable<T>>` (Impact 4, Frequency 2).
+- The value of a member, if a bound is an array or an inaccessible class of the JDK, if there are several bounds and one is a wrapper class or they cannot be compared because a class file is missing or the types are too large, or if the type of the value has a `? super L` that tells more than the bounds, as described [above](#calls-whose-type-arguments-are-not-compared-to-the-end) (Impact 4, Frequency 1).
+- A `?:` without a target of which one operand has a type variable with a wrapper class as its bound, and the other one such a type variable, too, a primitive type, or a wrapper class, as in `(c ? ints.get() : 1).toString()`. It is a reference `?:` (§5.1.8, §15.25), but the reference compiler refuses this example, per `CondTVar` in [Known `javac` Bugs](JAVAC-BUGS.md) (Impact 4, Frequency 1).
+- A member of a value with several bounds, if its type names a type parameter of one of them, such as `n.get().compareTo(5)` for a `Num<? extends Comparable<Integer>>` with `class Num<T extends Number>` (Impact 4, Frequency 1).
+- A `switch` without constants over such a value, as in `switch (strs.get()) { default: }` for a `Box<? extends String>` (§14.11) (Impact 2, Frequency 1).
+- An argument whose type is a type variable for a signature polymorphic method such as `VarHandle.set` (Impact 4, Frequency 1).
+- A call whose result is a type variable, if an argument needs an unchecked conversion (Impact 4, Frequency 1).
+- A call for which several inherited methods have one signature, if only some of the results are type variables, or if the results are intersection types and the type arguments do not tell which is a subtype of the others (Impact 4, Frequency 1).
+- A member of a `?:` of which both operands have the same type, if that has `? super` or mentions a type variable, such as `(c ? sup : sup).get()` for a `Box<? super Integer>`. Its type arguments are not known (Impact 4, Frequency 1).
+- A method, field, or inner class that is selected from such a value, if the bound is a class of the source with a `private` member of the name. The type variable does not have that member (§4.4), so only a call of another method with the name is valid (Impact 4, Frequency 1).
+
+An addition such as `strs.get() + 1`, a `switch` with constants over such a value, and `++` on a field with such a type are errors (§14.11.1, §15.14.2, §15.18). They return `NJS1001` instead of `NJS0001` (Impact 1, Frequency 2).
+
+A numeric, equality, or logical operator, an index, an array dimension, and a condition accept such a value if the bound is a wrapper class, as in `ints.get() + 1`. JLS 25 §5.6 and §15 name only unboxing there, which a type variable does not have (§5.1.8). The reference compiler accepts them, too (Impact 2, Frequency 2).
+
+Evidence: executed comparisons with both compilers, and compiler tests, but only a static trace for bounds that are inaccessible classes of the JDK, too large, or without a class file. The frequencies are estimates over supported compilations.
+
+Mitigation: no wrong class file is written, and a cast to the class, as in `(Integer) ints.get()`, gives the value a type without a type variable where its member is accepted. Remove the first three items when each capture has an identity, that on `?:` with two equal types when a `?:` has the type of JLS 25 §15.25.3, and the others when the source can declare type variables. Remove the paragraph on operators when the specification permits unboxing there, or when both compilers refuse it.
 
 ## Conversions and comparisons between parameterizations not refused
 

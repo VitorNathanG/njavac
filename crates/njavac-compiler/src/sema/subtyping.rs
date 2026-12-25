@@ -11,7 +11,7 @@ use crate::ast::{
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::{
     ACC_FINAL, Access, CLONEABLE, ClassFileRecord, JAVA_LANG_OBJECT, LibraryClassId, LibraryError,
-    Origin, SERIALIZABLE, View,
+    Origin, SERIALIZABLE, TypeArgument, View,
 };
 
 type Answer = Result<bool, LibraryError>;
@@ -463,26 +463,73 @@ pub(crate) fn least_upper_bound(
             minimal.push(part.as_class().expect("each supertype is a class"));
         }
     }
-    let class = minimal
-        .iter()
-        .position(|it| !is_interface(classes, it.class));
-    let class = match (class, &*minimal) {
-        (Some(position), _) => minimal.remove(position),
-        (None, &[_]) => minimal.remove(0),
-        (None, _) => ClassUse::named(ClassType::Object),
-    };
+    let intersection = intersection_of(classes, minimal);
+    let class = intersection.class;
     let record = classes.record(class.class)?;
     let library = classes.library().library();
     if record.origin == Origin::Jdk && !library.is_accessible(&record.name, Access::outside(""))? {
         return Ok(None);
     }
-    if minimal.is_empty() {
+    if intersection.interfaces.is_empty() {
         return Ok(Some(SourceType::Class(class.class, class.arguments)));
     }
-    minimal.sort_by_key(|it| it.class.internal_name(classes));
-    let interfaces = minimal;
-    let id = classes.add_intersection(Intersection { class, interfaces })?;
+    let id = classes.add_intersection(intersection)?;
     Ok(Some(SourceType::Intersection(id)))
+}
+
+/// The intersection of the types `parts`, of which none is a supertype of another one and at most
+/// one is a class. A single interface takes the place of the class.
+pub(super) fn intersection_of(classes: &ClassTable<'_>, mut parts: Vec<ClassUse>) -> Intersection {
+    let class = parts.iter().position(|it| !is_interface(classes, it.class));
+    let class = match (class, &*parts) {
+        (Some(position), _) => parts.remove(position),
+        (None, &[_]) => parts.remove(0),
+        (None, _) => ClassUse::named(ClassType::Object),
+    };
+    parts.sort_by_key(|it| it.class.internal_name(classes));
+    Intersection {
+        class,
+        interfaces: parts,
+    }
+}
+
+/// The type of a conditional expression whose operands both have the type `ty` and are not `null`.
+/// They have different type variables of captures, so that type arguments with one, and those that
+/// the capture of `? super` gives, are not known (JLS 25 §4.10.4, §15.25.3).
+pub(super) fn type_of_two_values(
+    classes: &ClassTable<'_>,
+    ty: SourceType,
+) -> Result<SourceType, LibraryError> {
+    let without_variables = |ty: SourceType| {
+        let TypeArguments::Known(id) = ty.arguments() else {
+            return ty;
+        };
+        let levels = classes.arguments(id);
+        let mut arguments = levels.iter().flat_map(|it| &it.arguments);
+        let is_shared = |it: &TypeArgument| match it {
+            TypeArgument::Exact(ty) | TypeArgument::Extends(ty) => !ty.has_captured_variable(),
+            TypeArgument::Super(_) => false,
+            TypeArgument::Unbounded => true,
+        };
+        if arguments.all(is_shared) {
+            ty
+        } else {
+            ty.with_arguments(TypeArguments::Given)
+        }
+    };
+    let SourceType::Intersection(id) = ty else {
+        return Ok(without_variables(ty));
+    };
+    let intersection = classes.intersection(id);
+    let part = |it: ClassUse| ClassUse {
+        class: it.class,
+        arguments: without_variables(SourceType::Class(it.class, it.arguments)).arguments(),
+    };
+    let id = classes.add_intersection(Intersection {
+        class: part(intersection.class),
+        interfaces: intersection.interfaces.iter().copied().map(part).collect(),
+    })?;
+    Ok(SourceType::Intersection(id))
 }
 
 /// `ty`, which all `types` have as a supertype after erasure, as they see it: raw if each of them

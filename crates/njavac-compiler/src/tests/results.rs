@@ -216,7 +216,6 @@ fn parameter_for(results: &[&str], use_: &str) -> Result<String, String> {
 fn the_type_of_a_call_covers_the_result_of_each_method_that_can_be_preferred() {
     let text = Ok("(Ljava/lang/String;)V".to_owned());
     let object = Ok("(Ljava/lang/Object;)V".to_owned());
-    let unknown = Err("the result or declaration of method `get` is unsupported".to_owned());
     let conflict = "several declarations with one signature in a call of method `m` is unsupported";
     let conflict = Err(conflict.to_owned());
     for (results, use_, expected) in [
@@ -232,10 +231,10 @@ fn the_type_of_a_call_covers_the_result_of_each_method_that_can_be_preferred() {
         // `List<String>` is no `Coll<Integer>`, to which the raw type converts.
         (&["LList<{S}>;", "LList;", "LColl<{I}>;"], ".get()", &object),
         (&["LList<{S}>;", "LColl<{I}>;"], "", &conflict),
-        // It is not known whether `T` is `String`.
-        (&["LG<TT;>;", "LG;", "LG<{S}>;"], ".names().get()", &unknown),
-        (&["LG;", "LG<TT;>;", "LG<{S}>;"], ".names().get()", &unknown),
-        (&["LG<TT;>;", "LG<{S}>;"], ".names().get()", &text),
+        // `T` is not `String`, so only the raw type can take the place of the others.
+        (&["LG<TT;>;", "LG;", "LG<{S}>;"], ".names().get()", &object),
+        (&["LG;", "LG<TT;>;", "LG<{S}>;"], ".names().get()", &object),
+        (&["LG<TT;>;", "LG<{S}>;"], "", &conflict),
         // The results are one type, or one is possible.
         (&["LMap<{S}TT;>;", "LMap<{S}TT;>;"], ".key()", &text),
         (&["LHash<{S}TT;>;", "LMap<{S}TT;>;"], ".key()", &text),

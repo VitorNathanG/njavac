@@ -5,17 +5,22 @@ use std::num::NonZeroU8;
 
 use super::SourceType;
 use super::constants::{CompileConstant, PrimitiveConstant};
-use super::subtyping::{class_of, is_class_subtype, is_erased_subtype, is_reference_subtype};
+use super::relation::bounds_of_value;
+use super::subtyping::{
+    class_of, intersection_of, is_class_subtype, is_erased_subtype, is_interface,
+    is_reference_subtype,
+};
 use crate::ast::{
     ArrayElement, ClassId, ClassTable, ClassType, ClassUse, PrimitiveType, Type, TypeArguments,
 };
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::java_string::JavaString;
 use crate::library::{
-    ACC_ABSTRACT, ACC_FINAL, ACC_NATIVE, ACC_SYNTHETIC, Access, ClassFileRecord, ConstantRecord,
-    Element, ErasedType, FieldRecord, GenericType, InnerClassRecord, JAVA_LANG_OBJECT,
-    JAVA_LANG_STRING, JAVA_LANG_THROWABLE, LibraryError, MethodRecord, MethodSignature, Origin,
-    Primitive, Substitution, Supertype, TypeUse, View, is_inherited, types_of_parameters,
+    ACC_ABSTRACT, ACC_FINAL, ACC_NATIVE, ACC_SYNTHETIC, Access, Capture, ClassFileRecord,
+    ConstantRecord, Element, ErasedType, FieldRecord, GenericElement, GenericType,
+    InnerClassRecord, JAVA_LANG_OBJECT, JAVA_LANG_STRING, JAVA_LANG_THROWABLE, LibraryError,
+    MethodRecord, MethodSignature, Origin, Primitive, Substitution, Supertype, TypeUse, View,
+    is_inherited, types_of_parameters,
 };
 use crate::span::Span;
 
@@ -172,17 +177,33 @@ fn is_supported_element(classes: &ClassTable<'_>, ty: &Element) -> Result<bool, 
     })
 }
 
-/// The type of a member that is used (JLS 25 §4.5.2), without its type arguments. Nothing for an
-/// inaccessible type of the JDK, or for a type variable whose type is not known.
+/// The type that `view` gives for the type of a member, if that is a type variable or an array of
+/// one and the view is known.
+fn type_of_parameter(
+    classes: &ClassTable<'_>,
+    ty: &TypeUse,
+    view: MemberView<'_>,
+) -> Result<Option<GenericType>, LibraryError> {
+    let generic = ty.generic.as_ref();
+    let generic = generic.filter(|it| it.is_of_parameter() && view.view == View::NotRaw);
+    generic.map(|it| view.substitute(classes, it)).transpose()
+}
+
+/// The type of a member that is used (JLS 25 §4.5.2), without its type arguments. `given` is the
+/// one from `type_of_parameter`. Nothing for an inaccessible type of the JDK, or for a type
+/// variable whose type is not known.
 fn used_type(
     classes: &ClassTable<'_>,
     ty: &TypeUse,
+    given: Option<&GenericType>,
     view: MemberView<'_>,
 ) -> Result<Option<SourceType>, LibraryError> {
     let substituted = match &ty.generic {
         Some(generic) if generic.is_of_parameter() && !view.is_raw() => {
-            let found = substituted_type(classes, ty, generic, view)?;
-            let Some(found) = found else {
+            let given = given
+                .map(|it| substituted_type(classes, ty, it))
+                .transpose()?;
+            let Some(found) = given.flatten() else {
                 return Ok(None);
             };
             Some(found)
@@ -209,7 +230,7 @@ fn used_type(
     }))
 }
 
-/// The erasure of the type that `view` gives for `generic`, the type variable or array of one that
+/// The erasure of the type `ty`, which stands for the type variable or array of one that
 /// `declared` names, and whether it has type arguments. Nothing if it is not known or not within
 /// its bound, as class files of different versions can have it.
 // Few members have such a type, and each candidate of a call needs the function that calls this.
@@ -217,13 +238,8 @@ fn used_type(
 fn substituted_type(
     classes: &ClassTable<'_>,
     declared: &TypeUse,
-    generic: &GenericType,
-    view: MemberView<'_>,
+    ty: &GenericType,
 ) -> Result<Option<(ErasedType, bool)>, LibraryError> {
-    if view.view == View::Undecided {
-        return Ok(None);
-    }
-    let ty = view.substitute(classes, generic)?;
     let Some(erased) = ty.erasure(&[]) else {
         return Ok(None);
     };
@@ -232,24 +248,133 @@ fn substituted_type(
     Ok(is_in_bound.then(|| (erased, ty.has_arguments())))
 }
 
-/// The type of the value of a member, which `used_type` gives without its type arguments.
-fn value_type(
+/// The type of a member that is used, which `used_type` gives without its type arguments. Nothing
+/// for a type variable.
+fn known_type(
     classes: &ClassTable<'_>,
     ty: &TypeUse,
+    given: Option<&GenericType>,
     view: MemberView<'_>,
 ) -> Result<Option<SourceType>, LibraryError> {
-    let used = used_type(classes, ty, view)?;
+    let used = used_type(classes, ty, given, view)?;
     let (Some(used), Some(generic)) = (used, &ty.generic) else {
         return Ok(used);
     };
     if used.arguments() != TypeArguments::Given {
         return Ok(Some(used));
     }
-    let substituted = view.substitute(classes, generic)?;
-    let arguments = substituted.arguments().map(<[_]>::to_vec);
+    let substituted;
+    let known = if let Some(given) = given {
+        given
+    } else {
+        substituted = view.substitute(classes, generic)?;
+        &substituted
+    };
+    let arguments = known.arguments().map(<[_]>::to_vec);
     Ok(Some(arguments.map_or(used, |it| {
         used.with_arguments(classes.add_arguments(it))
     })))
+}
+
+/// The type of the value of a member.
+#[derive(Clone, Copy)]
+pub(super) struct ValueType {
+    pub(super) ty: SourceType,
+    /// Whether the value has a captured type variable as its type, of which `ty` has the bounds.
+    pub(super) is_variable: bool,
+}
+
+impl From<SourceType> for ValueType {
+    fn from(ty: SourceType) -> Self {
+        Self {
+            ty,
+            is_variable: false,
+        }
+    }
+}
+
+/// The type of the value of a member that an expression uses (JLS 25 §15.11.1, §15.12.3), unless
+/// it is unsupported.
+fn value_type(
+    classes: &ClassTable<'_>,
+    ty: &TypeUse,
+    view: MemberView<'_>,
+) -> Result<Option<ValueType>, LibraryError> {
+    let given = type_of_parameter(classes, ty, view)?;
+    if let Some(given) = &given
+        && let GenericElement::Captured(capture, position) = &given.element
+    {
+        if given.dims != 0 {
+            return Ok(None);
+        }
+        let ty = variable_type(classes, &ty.erased, capture, *position)?;
+        return Ok(ty.map(|ty| ValueType {
+            ty,
+            is_variable: true,
+        }));
+    }
+    Ok(known_type(classes, ty, given.as_ref(), view)?.map(ValueType::from))
+}
+
+/// The type of a value whose type is a captured type variable: its bound, or an intersection type
+/// of several. The member is declared with the erased type `declared`, and at least one bound is
+/// within that if the class files are of one version.
+// Few values have such a type, and each call of a library method needs the function that calls
+// this.
+#[inline(never)]
+fn variable_type(
+    classes: &ClassTable<'_>,
+    declared: &ErasedType,
+    capture: &Capture,
+    position: usize,
+) -> Result<Option<SourceType>, LibraryError> {
+    let Some(bounds) = bounds_of_value(classes, capture, position)? else {
+        return Ok(None);
+    };
+    let declared = to_type(classes, declared)?;
+    let mut is_in_bound = false;
+    let mut parts = Vec::with_capacity(bounds.len());
+    for bound in &bounds {
+        let Some(part) = bound_type(classes, bound)? else {
+            return Ok(None);
+        };
+        let erased = Type::Class(part.class);
+        is_in_bound |= is_erased_subtype(classes, erased, declared)?;
+        parts.push(part);
+    }
+    if !is_in_bound {
+        return Ok(None);
+    }
+    Ok(Some(if let [part] = parts[..] {
+        SourceType::Class(part.class, part.arguments)
+    } else {
+        SourceType::Intersection(classes.add_intersection(intersection_of(classes, parts))?)
+    }))
+}
+
+/// The class type of a bound, or nothing for one that is unsupported.
+fn bound_type(
+    classes: &ClassTable<'_>,
+    bound: &GenericType,
+) -> Result<Option<ClassUse>, LibraryError> {
+    let erased = bound.erasure(&[]).filter(|it| it.dims == 0);
+    let (Some(erased), Some(arguments)) = (erased, bound.arguments()) else {
+        return Ok(None);
+    };
+    if !is_supported_element(classes, &erased.element)? {
+        return Ok(None);
+    }
+    let ty = declared_type(classes, &erased)?.as_class();
+    let ty = ty.expect("a bound is a class or interface");
+    let has_arguments = !arguments.is_empty() && classes.has_raw_type(ty.class)?;
+    Ok(Some(ClassUse {
+        class: ty.class,
+        arguments: if has_arguments {
+            classes.add_arguments(arguments.to_vec())
+        } else {
+            TypeArguments::None
+        },
+    }))
 }
 
 /// A field that an expression selects. `owner` is the class that the reference in
@@ -265,16 +390,16 @@ pub(crate) struct LibraryField {
     pub(crate) constant: Option<CompileConstant>,
 }
 
-/// The field `field` as a member of `owner`, and the type of an expression that selects it.
+/// The field `field` as a member of `owner`, and the type of an expression that reads it.
 pub(super) fn library_field(
     classes: &ClassTable<'_>,
     owner: ClassType,
     field: &FieldRecord,
     view: MemberView<'_>,
     span: Span,
-) -> SemaResult<(LibraryField, SourceType)> {
-    let ty = value_type(classes, &field.ty, view)?.filter(|_| !field.preview);
-    let Some(ty) = ty else {
+) -> SemaResult<(LibraryField, ValueType)> {
+    let value = value_type(classes, &field.ty, view)?;
+    let Some(value) = value.filter(|_| !field.preview) else {
         return Err(Diagnostic::unsupported_semantic(
             span,
             format!("the type of field `{}` is unsupported", field.name),
@@ -291,9 +416,9 @@ pub(super) fn library_field(
         constant: field
             .constant
             .as_ref()
-            .and_then(|value| constant(ty, value)),
+            .and_then(|constant_value| constant(value.ty, constant_value)),
     };
-    Ok((field, ty))
+    Ok((field, value))
 }
 
 /// The member classes `name` of `class` that code with `access` can use. One that the class
@@ -442,7 +567,7 @@ pub(super) fn parameter_types(
                 // The signature can leave out parameters, so that type arguments are not known.
                 let is_known = view.is_raw() || !ty.has_type_argument;
                 return if is_known {
-                    used_type(classes, ty, view)
+                    used_type(classes, ty, None, view)
                 } else {
                     Ok(None)
                 };
@@ -451,7 +576,8 @@ pub(super) fn parameter_types(
                 return Ok(None);
             }
             let is_of_parameter = generic.is_of_parameter();
-            let value = value_type(classes, ty, view)?;
+            let given = type_of_parameter(classes, ty, view)?;
+            let value = known_type(classes, ty, given.as_ref(), view)?;
             Ok(match value.map(SourceType::arguments) {
                 Some(TypeArguments::Given) if ty.has_type_argument || is_of_parameter => None,
                 // There is no room for the list with `?`, which the type has if it is not raw.
@@ -482,12 +608,12 @@ pub(super) fn result_type(
     classes: &ClassTable<'_>,
     method: &MethodRecord,
     view: MemberView<'_>,
-) -> Result<Option<SourceType>, LibraryError> {
+) -> Result<Option<ValueType>, LibraryError> {
     if method.preview {
         return Ok(None);
     }
     match &method.signature.result {
-        None => Ok(Some(SourceType::Void)),
+        None => Ok(Some(SourceType::Void.into())),
         Some(ty) => value_type(classes, ty, view),
     }
 }
@@ -534,7 +660,21 @@ fn thrown_class(
         substitution: seen.substitution.as_ref(),
         receiver,
     };
-    let class = view.substitute(classes, parameter)?.erasure(&[]);
+    let ty = view.substitute(classes, parameter)?;
+    if ty.dims == 0
+        && let GenericElement::Captured(capture, position) = &ty.element
+    {
+        let bounds = bounds_of_value(classes, capture, *position)?;
+        for bound in bounds.into_iter().flatten() {
+            if let Some(ClassUse { class, .. }) = bound_type(classes, &bound)?
+                && !is_interface(classes, class)
+            {
+                return Ok(Some(class.internal_name(classes).to_owned()));
+            }
+        }
+        return Ok(None);
+    }
+    let class = ty.erasure(&[]);
     Ok(class.and_then(|it| match it.element {
         Element::Class(name) if it.dims == 0 => Some(name.to_string()),
         Element::Class(_) | Element::Primitive(_) => None,

@@ -403,8 +403,6 @@ fn members_without_a_known_type_are_refused() {
             // One way to `Get` is raw.
             "p.Mixed m) { m.¦get();",
             "p.Outside o) { o.¦get();",
-            "p.Values x) { x.wild.¦get();",
-            "p.Values x) { x.wild.bases().¦get();",
             "p.Values x) { x.other.¦get();",
             "p.Values x) { x.bound.¦get();",
         ],
@@ -417,10 +415,6 @@ fn members_without_a_known_type_are_refused() {
             "the result or declaration of method `get` is unsupported",
             &[local],
         )],
-    );
-    refused(
-        "the type of field `v` is unsupported",
-        &["p.Values x) { Object o = x.wild.¦v;"],
     );
     refused(
         "a value of the inaccessible type `p.Hidden` is unsupported here",

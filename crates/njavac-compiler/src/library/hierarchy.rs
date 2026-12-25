@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use super::class_file::MAX_NESTING;
 use super::generic::{
-    GenericElement, GenericType, LevelArguments, Substitution, TypeArgument, all_equal,
+    Capture, GenericElement, GenericType, LevelArguments, Substitution, TypeArgument, all_equal,
 };
 use super::signature::TypeParameter;
 use super::{
@@ -339,7 +339,7 @@ pub(crate) fn certainly_converts(
     if is_raw {
         // Type arguments can be chosen that give each one of the other type.
         let is_free = |ty: &GenericType| {
-            let mut parameters = scope.levels.iter().flat_map(|(_, parameters)| parameters);
+            let mut parameters = scope.parameters();
             let GenericElement::Variable { name, .. } = &ty.element else {
                 return false;
             };
@@ -355,37 +355,75 @@ pub(crate) fn certainly_converts(
 }
 
 /// The types that a type of `class` with the type arguments `levels` gives the type parameters in
-/// its scope. That of a parameter with a wildcard is not known. Nothing if the numbers differ, as
-/// for class files of different versions.
+/// its scope. For a wildcard this is the type variable of its capture (JLS 25 §5.1.10), or an
+/// unknown type if the capture is not simple. Nothing if the numbers differ, as for class files of
+/// different versions.
 pub(crate) fn types_of_parameters(
     class: &Supertype,
     levels: &[LevelArguments],
 ) -> Option<Substitution> {
     let arguments = arguments_in_scope(class, levels)?;
-    let parameters = class.scope.levels.iter();
-    let parameters = parameters.flat_map(|(_, parameters)| parameters);
-    let types = arguments.into_iter().map(|it| match it {
-        TypeArgument::Exact(ty) => ty.clone(),
-        TypeArgument::Unbounded | TypeArgument::Extends(_) | TypeArgument::Super(_) => {
-            GenericType::UNKNOWN
+    let is_simple = is_simple_capture(Some(class), levels);
+    let mut capture = None;
+    let arguments = arguments.into_iter().enumerate();
+    let types = arguments.map(|(position, argument)| match argument {
+        TypeArgument::Exact(ty) if is_simple || !ty.has_captured_variable() => ty.clone(),
+        TypeArgument::Unbounded | TypeArgument::Extends(_) | TypeArgument::Super(_)
+            if is_simple =>
+        {
+            let capture = capture.get_or_insert_with(|| {
+                Arc::new(Capture {
+                    class: class.record.name.as_str().into(),
+                    arguments: levels.to_vec(),
+                })
+            });
+            GenericType {
+                element: GenericElement::Captured(Arc::clone(capture), position),
+                dims: 0,
+            }
         }
+        _ => GenericType::UNKNOWN,
     });
-    let names = parameters.map(|it| Arc::clone(&it.name));
+    let names = class.scope.parameters().map(|it| Arc::clone(&it.name));
     Some(names.zip(types).collect())
+}
+
+/// Whether the bounds of the type variables tell all that is known of them after the capture of a
+/// type of `class` with the type arguments `levels`. The variable of `? super L` is above `L` and
+/// below the declared bounds, so that `L` is a subtype of these (JLS 25 §4.10.2). This says
+/// something new if `L` or a bound has a type variable: with `Par<A, B extends A>`, `Integer` is a
+/// subtype of the first variable of `Par<?, ? super Integer>`. If `class` or a part of the types is
+/// not known, it can do so.
+pub(crate) fn is_simple_capture(class: Option<&Supertype>, levels: &[LevelArguments]) -> bool {
+    let mut arguments = levels.iter().flat_map(|it| &it.arguments);
+    if !arguments.any(|it| matches!(it, TypeArgument::Super(_))) {
+        return true;
+    }
+    let Some(class) = class else {
+        return false;
+    };
+    let Some(arguments) = arguments_in_scope(class, levels) else {
+        return false;
+    };
+    let mut pairs = arguments.into_iter().zip(class.scope.parameters());
+    pairs.all(|(argument, parameter)| {
+        !matches!(argument, TypeArgument::Super(_))
+            || parameter.bounds.iter().all(GenericType::is_object)
+            || argument.is_closed() && parameter.bounds.iter().all(GenericType::is_closed)
+    })
 }
 
 /// The type arguments that a type of `class` has for the supertype that it sees as `seen`, for
 /// each type parameter in scope there. `levels` are those of the type, if they are known. A
-/// wildcard that the class passes on stays one, and stands for the type variable of its capture
-/// (JLS 25 §5.1.10). It comes with the bounds of the type parameter of `class` for which it was
-/// written, and another type argument without any. Nothing if they are not known, or if this takes
-/// more than `left`.
-pub(crate) fn arguments_of_supertype<'a>(
-    class: &'a Supertype,
+/// wildcard that the class passes on stays one, and comes with the position of its type parameter
+/// among all in the scope of `class`. Nothing if they are not known, or if this takes more than
+/// `left`.
+pub(crate) fn arguments_of_supertype(
+    class: &Supertype,
     levels: Option<&[LevelArguments]>,
     seen: &SeenSupertype,
     left: &mut usize,
-) -> Option<Vec<(TypeArgument, &'a [GenericType])>> {
+) -> Option<Vec<(TypeArgument, Option<usize>)>> {
     let own = levels.and_then(|levels| {
         let types = types_of_parameters(class, levels)?;
         Some((arguments_in_scope(class, levels)?, types))
@@ -401,35 +439,55 @@ pub(crate) fn arguments_of_supertype<'a>(
     let types = seen.substitution.as_ref()?.iter();
     types
         .map(|(_, ty)| {
-            Some(match passed_on(ty) {
-                Some(position) => {
-                    let argument = own[position].produce(&Substitution::new(), left)?;
-                    let mut parameters = class.scope.levels.iter().flat_map(|(_, it)| it);
-                    (argument, &parameters.nth(position)?.bounds[..])
-                }
-                None => (TypeArgument::Exact(ty.produce(&own_types, left)?), &[][..]),
-            })
+            let position = passed_on(ty);
+            let argument = match position {
+                Some(position) => own[position].produce(&Substitution::new(), left)?,
+                None => TypeArgument::Exact(ty.produce(&own_types, left)?),
+            };
+            Some((argument, position))
         })
         .collect()
 }
 
-/// The bounds of the type parameter of `class` to which the type argument at `position` of all in
-/// `levels` belongs. Nothing if the numbers differ, as for class files of different versions.
-pub(crate) fn bounds_of_parameter<'a>(
-    class: &'a Supertype,
+/// The declared bounds of the type parameter at `position` of all in the scope of `class`, with
+/// the types that a type with the type arguments `levels` gives the type parameters in them.
+/// Nothing if the numbers differ, as for class files of different versions, or if this takes more
+/// than `left`.
+pub(crate) fn bounds_of_parameter(
+    class: &Supertype,
     levels: &[LevelArguments],
-    mut position: usize,
-) -> Option<&'a [GenericType]> {
-    arguments_in_scope(class, levels)?;
-    for level in levels {
-        if position < level.arguments.len() {
-            let mut scope = class.scope.levels.iter();
-            let (_, parameters) = scope.find(|(name, _)| name.len() == level.name_length)?;
-            return Some(&parameters[position].bounds);
+    position: usize,
+    left: &mut usize,
+) -> Option<Vec<GenericType>> {
+    let mut types = types_of_parameters(class, levels)?;
+    let mut inner = 0;
+    for (_, parameters) in &class.scope.levels {
+        if let Some(parameter) = parameters.get(position - inner) {
+            // The bound does not see the type parameters of inner classes.
+            types.drain(..inner);
+            let bounds = parameter.bounds.iter().map(|bound| {
+                let mut bound = bound.clone();
+                bound.forget_outer_parameters();
+                bound.produce(&types, left)
+            });
+            return bounds.collect();
         }
-        position -= level.arguments.len();
+        inner += parameters.len();
     }
     None
+}
+
+/// The position among all type parameters in the scope of `class` of the one to which the type
+/// argument at `position` of all in `levels` belongs.
+pub(crate) fn position_in_scope(
+    class: &Supertype,
+    levels: &[LevelArguments],
+    position: usize,
+) -> Option<usize> {
+    let mut all = levels.iter().flat_map(|it| &it.arguments);
+    let argument = all.nth(position)?;
+    let mut in_scope = arguments_in_scope(class, levels)?.into_iter();
+    in_scope.position(|it| std::ptr::eq(it, argument))
 }
 
 /// The type arguments `levels` of a type of `class` for each type parameter in its scope. Nothing
@@ -495,6 +553,11 @@ impl Scope {
         }
         scope.types = scope.own_types();
         Ok(scope)
+    }
+
+    /// All type parameters in scope, from the inside out.
+    fn parameters(&self) -> impl Iterator<Item = &TypeParameter> {
+        self.levels.iter().flat_map(|(_, parameters)| parameters)
     }
 
     /// Whether the class can have a raw type, which it has if it or one of its enclosing

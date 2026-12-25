@@ -32,12 +32,14 @@ pub(crate) use class_file::{
 };
 pub(crate) use dispatch::JvmMethod;
 pub(crate) use generic::{
-    GenericElement, GenericType, LevelArguments, Substitution, TypeArgument, all_hold, any_holds,
+    Capture, GenericElement, GenericType, LevelArguments, Substitution, TypeArgument, all_hold,
+    any_holds,
 };
 pub(crate) use hierarchy::{
     SeenSupertype, SourceClasses, Supertype, View, arguments_in_scope, arguments_of_supertype,
     bounds_of_parameter, certainly_converts, conflicting_supertype, direct_supertypes,
-    is_inherited, is_overridable, is_supertype, types_of_parameters,
+    is_inherited, is_overridable, is_simple_capture, is_supertype, position_in_scope,
+    types_of_parameters,
 };
 #[cfg(test)]
 pub(crate) use inflate::{checksum, inflate};

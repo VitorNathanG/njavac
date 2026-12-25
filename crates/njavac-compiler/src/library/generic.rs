@@ -33,7 +33,19 @@ pub(crate) enum GenericElement {
     },
     /// The type parameter at this position of the method.
     OfMethod(usize),
+    /// The type variable that the capture gives the type parameter at this position of all in
+    /// scope in the class (JLS 25 §5.1.10). Each capture makes other variables, so that two with
+    /// this description need not be the same.
+    Captured(Arc<Capture>, usize),
     Unknown,
+}
+
+/// A type whose wildcards are captured.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Capture {
+    /// The binary name of the class with slashes.
+    pub(crate) class: Arc<str>,
+    pub(crate) arguments: Vec<LevelArguments>,
 }
 
 /// The type arguments of a class or of one that encloses it.
@@ -101,6 +113,15 @@ fn are_contained(own: &[LevelArguments], other: &[LevelArguments]) -> bool {
     own.len() == other.len() && own.iter().zip(other).all(is_contained)
 }
 
+impl GenericElement {
+    fn is_parameter(&self) -> bool {
+        matches!(
+            self,
+            Self::Named(_) | Self::Variable { .. } | Self::OfMethod(_)
+        )
+    }
+}
+
 impl GenericType {
     pub(super) const UNKNOWN: Self = Self::unknown(0);
 
@@ -158,12 +179,13 @@ impl GenericType {
             GenericElement::Primitive(_)
             | GenericElement::Named(_)
             | GenericElement::Variable { .. }
-            | GenericElement::OfMethod(_) => false,
+            | GenericElement::OfMethod(_)
+            | GenericElement::Captured(..) => false,
         }
     }
 
     /// The erasure (JLS 25 §4.6) in a method whose type parameters have `bounds`, if it is
-    /// known.
+    /// known. That of a captured type variable needs its bounds.
     pub(crate) fn erasure(&self, bounds: &[Vec<GenericType>]) -> Option<ErasedType> {
         let mut ty = self;
         // The bounds of malformed signatures can form a cycle.
@@ -181,7 +203,9 @@ impl GenericType {
                     ty = bounds[*position].first()?;
                     continue;
                 }
-                GenericElement::Named(_) | GenericElement::Unknown => return None,
+                GenericElement::Named(_)
+                | GenericElement::Captured(..)
+                | GenericElement::Unknown => return None,
             };
             return Some(ErasedType { element, dims });
         }
@@ -190,30 +214,44 @@ impl GenericType {
 
     /// Whether the type is a type parameter or an array of one.
     pub(crate) fn is_of_parameter(&self) -> bool {
-        matches!(
-            self.element,
-            GenericElement::Named(_)
-                | GenericElement::Variable { .. }
-                | GenericElement::OfMethod(_)
-        )
+        self.element.is_parameter()
     }
 
     /// Whether a type parameter is anywhere in the type.
     pub(crate) fn has_type_parameter(&self) -> bool {
-        let arguments = match &self.element {
+        self.has_element(&GenericElement::is_parameter)
+    }
+
+    /// Whether the type is a captured type variable or an array of one.
+    pub(crate) fn is_of_captured_variable(&self) -> bool {
+        matches!(self.element, GenericElement::Captured(..))
+    }
+
+    /// Whether a captured type variable is anywhere in the type.
+    pub(crate) fn has_captured_variable(&self) -> bool {
+        self.has_element(&|it| matches!(it, GenericElement::Captured(..)))
+    }
+
+    /// Whether each part of the type is known and none is a type parameter or a type variable.
+    pub(super) fn is_closed(&self) -> bool {
+        !self.has_element(&|it| match it {
+            GenericElement::Primitive(_) => false,
+            GenericElement::Class { arguments, .. } => arguments.is_none(),
             GenericElement::Named(_)
             | GenericElement::Variable { .. }
-            | GenericElement::OfMethod(_) => return true,
-            GenericElement::Primitive(_) | GenericElement::Unknown => return false,
-            GenericElement::Class { arguments, .. } => arguments,
-        };
-        let mut arguments = arguments.iter().flatten().flat_map(|it| &it.arguments);
-        arguments.any(|it| match it {
-            TypeArgument::Exact(ty) | TypeArgument::Extends(ty) | TypeArgument::Super(ty) => {
-                ty.has_type_parameter()
-            }
-            TypeArgument::Unbounded => false,
+            | GenericElement::OfMethod(_)
+            | GenericElement::Captured(..)
+            | GenericElement::Unknown => true,
         })
+    }
+
+    /// Whether `test` holds for the element of the type or of one in its type arguments.
+    fn has_element(&self, test: &impl Fn(&GenericElement) -> bool) -> bool {
+        test(&self.element)
+            || self.arguments().is_some_and(|levels| {
+                let mut arguments = levels.iter().flat_map(|it| &it.arguments);
+                arguments.any(|it| it.bound().is_some_and(|it| it.has_element(test)))
+            })
     }
 
     /// Make each type argument of an enclosing class unknown that has a type parameter. The
@@ -319,8 +357,14 @@ impl GenericType {
                     arguments: Some(produced),
                 }
             }
-            element => {
-                *left = left.checked_sub(1)?;
+            element @ (GenericElement::Class {
+                arguments: None, ..
+            }
+            | GenericElement::Primitive(_)
+            | GenericElement::OfMethod(_)
+            | GenericElement::Captured(..)
+            | GenericElement::Unknown) => {
+                self.count(left)?;
                 element.clone()
             }
         };
@@ -333,12 +377,20 @@ impl GenericType {
     /// Take the number of types and wildcards from `left`.
     fn count(&self, left: &mut usize) -> Option<()> {
         *left = left.checked_sub(1)?;
-        let GenericElement::Class {
-            arguments: Some(levels),
-            ..
-        } = &self.element
-        else {
-            return Some(());
+        let levels = match &self.element {
+            GenericElement::Class {
+                arguments: Some(levels),
+                ..
+            } => levels,
+            GenericElement::Captured(capture, _) => &capture.arguments,
+            GenericElement::Class {
+                arguments: None, ..
+            }
+            | GenericElement::Primitive(_)
+            | GenericElement::Named(_)
+            | GenericElement::Variable { .. }
+            | GenericElement::OfMethod(_)
+            | GenericElement::Unknown => return Some(()),
         };
         levels
             .iter()
@@ -393,12 +445,28 @@ impl GenericType {
                 GenericElement::Variable { name, .. },
                 GenericElement::Variable { name: other, .. },
             ) => Some(name == other),
+            (a @ GenericElement::Captured(..), b @ GenericElement::Captured(..)) => {
+                (a != b).then_some(false)
+            }
             (a, b) => Some(a == b),
         }
     }
 }
 
 impl TypeArgument {
+    /// The type of the argument or the bound of the wildcard.
+    fn bound(&self) -> Option<&GenericType> {
+        match self {
+            Self::Exact(ty) | Self::Extends(ty) | Self::Super(ty) => Some(ty),
+            Self::Unbounded => None,
+        }
+    }
+
+    /// Whether each part is known and none is a type parameter or a type variable.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.bound().is_none_or(GenericType::is_closed)
+    }
+
     /// Whether it is certain that this argument contains `other` (JLS 25 §4.5.1).
     pub(super) fn certainly_contains(&self, other: &Self) -> bool {
         matches!(self, Self::Unbounded) || self.equals(other) == Some(true)

@@ -1,6 +1,7 @@
 //! The instances of enclosing classes that code of an inner class has, and those that a
 //! constructor of an inner class takes (JLS 25 §8.1.3).
 
+use super::type_variables::MemberKind;
 use super::{ActiveTarget, MethodAnalyzer, unknown_symbol};
 use crate::ast::{ClassId, ClassType, ClassUse, ExprArena, ExprId, ExprKind, Name, QualifiedName};
 use crate::diagnostic::{Diagnostic, SemaResult};
@@ -141,6 +142,7 @@ impl MethodAnalyzer<'_, '_, '_> {
     ) -> SemaResult<ClassUse> {
         let ty = self.validate_expr_value(qualifier, exprs)?;
         self.require_enclosing_type(ty, name)?;
+        self.require_no_private_member(qualifier, ty, name, MemberKind::Class, exprs)?;
         let member = match ty.as_class() {
             Some(it) => self.scope.created_member(it, name)?,
             None => None,

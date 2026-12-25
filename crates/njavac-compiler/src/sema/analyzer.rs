@@ -7,6 +7,7 @@ mod exceptions;
 mod intersections;
 mod local_class;
 mod resources;
+mod type_variables;
 
 use attribution::{PolyContext, ResultUse};
 use exceptions::{Handler, TryBlock, innermost_finally};
@@ -1107,7 +1108,11 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 view,
             } => {
                 let classes = self.class.classes;
-                let (field, ty) = library_field(classes, owner, record, view, name.span)?;
+                let (field, value) = library_field(classes, owner, record, view, name.span)?;
+                if value.is_variable {
+                    self.record_variable_type(expr);
+                }
+                let ty = value.ty;
                 let id = self.expr_facts.library_field_id(field);
                 let target = ActiveTarget::LibraryField(id, ty);
                 let own = self.class.classes.record(owner)?;
@@ -2117,6 +2122,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 }
 
                 let declared_ty = self.validate_expr_value(*selector, exprs)?;
+                self.require_no_type_variable(*selector, "a switch over", exprs)?;
                 let selector_ty = match unboxed_type(self.class.classes, declared_ty) {
                     Some(
                         PrimitiveType::Byte
