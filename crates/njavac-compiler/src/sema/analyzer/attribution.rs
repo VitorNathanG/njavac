@@ -332,9 +332,15 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
         let host = self.field_host(class, field, name, access, permission)?;
         let mut target = self.record_field(expr, field, class, access, name, is_qualified)?;
-        if usage == FieldUse::Assign
-            && let ActiveTarget::LibraryField(_, FieldType::Variable { upper, lower }) = &mut target
+        if let ActiveTarget::LibraryField(_, FieldType::Variable { upper, lower }) = &mut target
             && let FoundField::Library { field, view } = field
+            && match usage {
+                FieldUse::Read => false,
+                FieldUse::Assign => true,
+                // A numeric or boolean result must be within the lower bound. That of a
+                // concatenation is cast to the upper bounds instead.
+                FieldUse::Update => unboxed_type(self.class.classes, *upper).is_some(),
+            }
         {
             *lower = lower_bound_of_field(self.class.classes, field, *upper, view)?;
         }
@@ -1527,11 +1533,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             match converts {
                 Some(true) => {}
                 Some(false) => {
-                    let ty = operand.ty.source_name(classes);
-                    let message = format!(
-                        "cannot assign `{ty}` to a field whose type is a type variable of a wildcard"
-                    );
-                    return Err(Diagnostic::semantic(exprs.span(operand.expr), message).into());
+                    let span = exprs.span(operand.expr);
+                    return Err(self.not_within_variable(operand.ty, span).into());
                 }
                 None => is_decided = false,
             }
@@ -1561,6 +1564,36 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok((relation(classes, string, upper)? == Relation::Subtype).then_some(true))
     }
 
+    /// Check that `update`, a numeric compound assignment to `target` or an increment or decrement
+    /// of it, can store its boxed result (JLS 25 §5.5, §15.15.1). If the type of `target` is a type
+    /// variable, the result has the wrapper class that bounds it, and `update` is recorded as a
+    /// value of the type variable.
+    fn require_storable_result(
+        &mut self,
+        update: ExprId,
+        target: ActiveTarget,
+        span: Span,
+    ) -> SemaResult<()> {
+        let ActiveTarget::LibraryField(id, FieldType::Variable { upper, lower }) = target else {
+            return Ok(());
+        };
+        let classes = self.class.classes;
+        let is_storable = lower.map(|it| it.has_subtype(classes, upper)).transpose()?;
+        match is_storable.flatten() {
+            Some(true) => self.record_variable_type(update),
+            Some(false) => return Err(self.not_within_variable(upper, span).into()),
+            None => return Err(self.unsupported_assignment(id, span).into()),
+        }
+        Ok(())
+    }
+
+    fn not_within_variable(&self, ty: SourceType, span: Span) -> Diagnostic {
+        let ty = ty.source_name(self.class.classes);
+        let message =
+            format!("cannot assign `{ty}` to a field whose type is a type variable of a wildcard");
+        Diagnostic::semantic(span, message)
+    }
+
     fn unsupported_assignment(&self, field: LibraryFieldId, span: Span) -> Diagnostic {
         let name = &self.expr_facts.library_field(field).name;
         let message = format!("an assignment to field `{name}` is unsupported");
@@ -1584,21 +1617,17 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let is_string = op == BinOp::Add && self.is_string_operand(value, source_ty, exprs);
         let is_concat =
             if let ActiveTarget::LibraryField(id, FieldType::Variable { upper, .. }) = var {
-                let castable = if is_string {
-                    self.is_string_castable(upper)?
-                } else {
-                    None
-                };
-                match castable {
-                    Some(true) => {}
-                    Some(false) => {
-                        let span = exprs.span(value);
-                        return Err(self.incompatible(source_ty, upper, span).into());
+                if is_string {
+                    match self.is_string_castable(upper)? {
+                        Some(true) => self.record_variable_type(expr),
+                        Some(false) => {
+                            let span = exprs.span(value);
+                            return Err(self.incompatible(source_ty, upper, span).into());
+                        }
+                        None => return Err(self.unsupported_assignment(id, span).into()),
                     }
-                    None => return Err(self.unsupported_assignment(id, span).into()),
                 }
-                self.record_variable_type(expr);
-                true
+                is_string
             } else {
                 op == BinOp::Add && target_ty.is_string()
                     || is_string && is_strict_applicable(self.class.classes, source_ty, target_ty)?
@@ -1622,6 +1651,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     .incompatible(promoted.into(), target_ty, exprs.span(value))
                     .into());
             }
+            self.require_storable_result(expr, var, span)?;
             self.convert_operand(value, source_ty, right_operand_type(op, promoted));
             self.convert_updated(expr, exprs.unwrap_parens(target), target_ty, promoted);
             DirectAttribution::Compound(promoted)
@@ -1643,12 +1673,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let var = self.resolve_target(target, exprs, FieldUse::Update)?;
         self.require_target_writable(var, span)?;
         self.require_target_assigned(var, span)?;
-        if let ActiveTarget::LibraryField(id, FieldType::Variable { .. }) = var {
-            return Err(self.unsupported_assignment(id, span).into());
-        }
         let target_ty = self.target_type(var);
         let value_ty = self.value_type(target_ty);
         self.require_numeric(value_ty, exprs.span(expr), "increment/decrement operator")?;
+        self.require_storable_result(expr, var, span)?;
         self.require_target_blank_final_unassigned(var, span)?;
         let promoted = unary_promote(value_ty.primitive());
         self.record_field_value(exprs.unwrap_parens(target), var, span)?;

@@ -49,6 +49,13 @@ const CLASSES: &str = "
       get()Ljava/lang/Number; = ()TT;
       list()LList; = ()LList<TT;>;
     class NumBox : Box = <T:Ljava/lang/Number;>LBox<TT;>;
+    class Whole = <T:{I}>{O}
+      field v {I} = TT;
+    class Small = <T:Ljava/lang/Short;>{O}
+      field v Ljava/lang/Short; = TT;
+    class Flag = <T:Ljava/lang/Boolean;>{O}
+      field v Ljava/lang/Boolean; = TT;
+    class WholeBox : Box = <T:{I}>LBox<TT;>;
     class Holder = <T:{O}>{O}
       field box LBox; = LBox<TT;>;
     class Sorted = <T::Ljava/lang/Comparable<TT;>;>{O}
@@ -136,6 +143,10 @@ const CLASSES: &str = "
       rights()LBox; = ()LBox<+LRight;>;
       box()LBox; = ()LBox<{I}>;
       numBox()LNumBox; = ()LNumBox<-{I}>;
+      whole()LWhole; = ()LWhole<-{I}>;
+      small()LSmall; = ()LSmall<-Ljava/lang/Short;>;
+      flag()LFlag; = ()LFlag<-Ljava/lang/Boolean;>;
+      wholeBox()LWholeBox; = ()LWholeBox<-{I}>;
       holder()LHolder; = ()LHolder<-{I}>;
       sorted()LSorted; = ()LSorted<*>;
       chars()LChars; = ()LChars<*>;
@@ -493,6 +504,8 @@ fn a_value_is_cast_to_its_type() {
         ("int i = u.things().get().own();", &["Thing"]),
         ("boolean b = u.flags().get();", &["java/lang/Boolean"]),
         // The field has the type `Object` in its class file.
+        ("int i = u.wholeBox().v++;", &[integer]),
+        ("u.wholeBox().v += 1;", &[integer]),
         ("u.numBox().v = u.box().v;", &[]),
         (
             "u.numBox().v = c ? u.box().v : null;",
@@ -524,6 +537,9 @@ fn a_type_variable_is_not_its_bound() {
             "boolean b = u.ints().get() == 1;",
             "int i = -u.ints().get() + u.ints().get() * 2;",
             "if (c && !u.flags().get()) { }",
+            "int i = 1 << u.ints().get();",
+            "int i = (new int[3])[u.ints().get()];",
+            "assert u.flags().get();",
             "while (u.flags().get()) { }",
             "int i = new int[2][u.ints().get()].length;",
             "long l = (long) u.ints().get();",
@@ -542,6 +558,8 @@ fn a_type_variable_is_not_its_bound() {
             "Object o = (c ? 1 : (u.numInt().v)).toString();",
             "Object o = (c ? u.ints().get() : integer).toString();",
             "int i = (int) (c ? u.ints().get() : 'c');",
+            "Object o = (c ? u.whole().v++ : 1).toString();",
+            "Object o = (c ? (u.whole().v += 1) : 1).toString();",
         ],
     );
     unsupported(
@@ -555,6 +573,8 @@ fn a_type_variable_is_not_its_bound() {
             "Object o = u.strs().get(); o += u.strs().get();",
             "Object o = (u.strs().v = null) + 1;",
             "Object o = (u.strs().v += \"a\") + 1;",
+            "u.strs().v += 1;",
+            "u.any().v += u.strs().v;",
         ],
     );
     unsupported(
@@ -567,17 +587,6 @@ fn a_type_variable_is_not_its_bound() {
             // Both inherited methods have the type variable as their result.
             "switch (u.twice().m()) { default: }",
             "switch ((c ? u.ints().get() : null)) { default: }",
-        ],
-    );
-    unsupported(
-        &library,
-        "an assignment to field `v` is unsupported",
-        &[
-            "u.ints().v++;",
-            "u.ints().v += 1;",
-            // `String` as a bound does not make the addition a concatenation.
-            "u.strs().v += 1;",
-            "u.any().v += u.strs().v;",
         ],
     );
 }
@@ -673,6 +682,36 @@ fn a_concatenation_is_cast_to_the_type_variable_of_the_field() {
         ("u.texts().v += \"a\"", "{S}", No),
         ("u.strs().v += \"a\"", "{S}", Yes),
     ]);
+}
+
+#[test]
+fn an_update_stores_only_values_within_the_lower_bound() {
+    let (_root, library) = library();
+    accepted(
+        &library,
+        &[
+            "u.whole().v++;",
+            "int i = --u.whole().v;",
+            "u.whole().v <<= 1L;",
+            "u.small().v++;",
+            "u.flag().v &= c;",
+        ],
+    );
+    for (code, message) in [
+        ("u.ints().v++;", "whose type is a type variable"),
+        ("u.ints().v += 1;", "whose type is a type variable"),
+        // The result is not narrowed before it is boxed.
+        ("u.small().v += 1;", "incompatible types"),
+        ("u.whole().v += 1L;", "incompatible types"),
+        ("u.flag().v++;", "increment/decrement operator"),
+        // The bound is `Object`.
+        ("u.sup().v += 1;", "invalid compound assignment operands"),
+        ("u.sup().v++;", "increment/decrement operator"),
+    ] {
+        let found = refusal(&library, &in_method(code));
+        assert_eq!(found.0, SemanticError, "{code}: {}", found.1);
+        assert!(found.1.contains(message), "{code}: {}", found.1);
+    }
 }
 
 #[test]

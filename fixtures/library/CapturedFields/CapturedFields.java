@@ -1,3 +1,4 @@
+import slots.Counter;
 import slots.Limited;
 import slots.Slot;
 
@@ -57,5 +58,34 @@ public class CapturedFields {
         } catch (NullPointerException e) {
             System.out.println("no slot");
         }
+
+        updates();
+    }
+
+    static void updates() {
+        // The field has the type of the bound in its class file.
+        System.out.println(++Counter.next().count);
+        System.out.println(Counter.next().count += 2);
+        Counter.next().count <<= 1L;
+        System.out.println(Counter.shared.count + " uses " + Counter.uses());
+
+        // The field has the type `Object` in its class file.
+        System.out.println(Counter.next().value++);
+        System.out.println(Counter.next().value-- - 1);
+        int value = Counter.shared.value *= 3;
+        System.out.println(value + " " + Counter.shared.value + " uses " + Counter.uses());
+
+        try {
+            Counter.missing().count += one();
+        } catch (NullPointerException e) {
+            System.out.println("no counter");
+        }
+        Counter.shared.count = null;
+        try {
+            --Counter.shared.count;
+        } catch (NullPointerException e) {
+            System.out.println("no count");
+        }
+        System.out.println(Counter.shared.count);
     }
 }

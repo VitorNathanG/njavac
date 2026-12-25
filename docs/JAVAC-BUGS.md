@@ -1168,7 +1168,7 @@ class CondTVarPrint {
 }
 ```
 
-- Observed pinned GraalVM CE `25.0.2` behavior: `CondTVar.java` compiles with exit `0` and prints `NPE null NPE null` (`var` unboxes `null` while `Object` assignment preserves `null` without unboxing); `CondTVarPrint.java` fails with `error: reference to println is ambiguous` on both calls (`println(double)` vs `println(Object)`, and `println(boolean)` vs `println(Object)`).
+- Observed pinned GraalVM CE `25.0.2` behavior: `CondTVar.java` compiles with exit `0` and prints `NPE null NPE null` (`var` unboxes `null` while `Object` assignment preserves `null` without unboxing); `CondTVarPrint.java` fails with `error: reference to println is ambiguous` on both calls (`println(double)` vs `println(Object)`, and `println(boolean)` vs `println(Object)`). With `class Num<T extends Integer>` and a `Num<? super Integer> n`, the target `Object` does not preserve the operand if that is the field, an assignment to it, or an update of it: `Object o = c ? n.v : 2.5` stores a `Double`. With the method call `n.get()` as the operand it stores the `Integer`.
 - Required `njavac` behavior: classify `?:` identically regardless of enclosing context as a reference conditional: only a type with an unboxing conversion is convertible to a numeric type (§5.1.8), and a type variable has none. `CondTVar.java` returns `NJS0001` at `byte eb = v`; without that variable it prints `null null null null`. `CondTVarPrint.java` returns `NJS0001`, as with the reference compiler.
 - Current `njavac` status: implemented for values of class files whose type is a type variable of a capture, verified by compiler tests and by executed programs: with a target, each operand converts on its own. Without one, the `?:` returns `NJS1001` if both operands other than `null` are such type variables or have a primitive type or a wrapper class. Type variables of the source follow with Generic declarations, and the program `CondTVar.java` with Invocation inference and local types, in [Roadmap](ROADMAP.md).
 
@@ -1307,9 +1307,26 @@ class CapturedIncrement {
 }
 ```
 
-- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `4` with `java.lang.AssertionError: T.intValue` at `Symbol$MethodSymbol.<init>(Symbol.java:1985)`, also for a `Num<? extends Integer>`. It accepts the prefix form `--n.v`, and `v++` inside `Num`, although both have a type variable as their operand.
-- Required `njavac` behavior: never crash. By the text each of these forms is an error (`NJS0001`).
-- Current `njavac` status: refuses `++`, `--` and the numeric compound assignments to such a field with `NJS1001`, verified by compiler tests on fields of class files; the rule follows with Library types in [Roadmap](ROADMAP.md).
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `4` with `java.lang.AssertionError: T.intValue` at `Symbol$MethodSymbol.<init>(Symbol.java:1985)`, also for a `Num<? extends Integer>`. If the class is in another package than the code, it reports `error: Integer.intValue() is defined in an inaccessible class or interface` instead (`corpus/divergences/PostfixOfCapturedType`). It accepts the prefix form `--n.v`, `v++` inside `Num`, and `v++` if `Num` inherits the field from a class with an unbounded type parameter. It also accepts these forms without a lower bound, as in `++box.v` for a `Box<? extends Integer>`: they store an `Integer` in a variable of a type of which `Integer` is no subtype (`corpus/divergences/IncrementBelowWildcard`). It refuses the equivalent `box.v += 1` and `box.v = box.v + 1`.
+- Required `njavac` behavior: by the text each of these forms is an error. As with the other operators, `njavac` reads such a value as its bound does ([Known Issues](KNOWN-ISSUES.md#values-whose-type-is-a-type-variable-of-a-capture)), and accepts an update only if the boxed result is a subtype of the type variable. So `n.v++` and `--n.v` are accepted for `Num<? super Integer>`, and return `NJS0001` for `Num<? extends Integer>` and inside `Num`.
+- Current `njavac` status: implemented for fields of class files, verified by compiler tests, the fixture `CapturedFields`, and both corpus programs. The reproducer and `v++` inside `Num` follow with Generic declarations in [Roadmap](ROADMAP.md).
+
+#### Constant Narrowed for a Variable Whose Type Is a Type Variable (JLS 25 §5.2)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: an assignment context narrows a constant of the type `int` if the variable has the type `byte`, `short`, `char`, `Byte`, `Short`, or `Character` (JLS 25 §5.2). A type variable is none of them, whatever its bound.
+- Minimal reproducer (`NarrowedConstant.java`):
+
+```java
+class NarrowedConstant {
+    static class Small<T extends Short> { T v; }
+    static void set(Small<? super Short> s) { s.v = 1; }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` accepts the program and stores a `Short`. It refuses `box.v = 1` for a `Box<? super Short>` with an unbounded `T`.
+- Required `njavac` behavior: return `NJS0001` for both.
+- Current `njavac` status: implemented for fields of class files (`corpus/divergences/NarrowedConstantOfCapturedType`). The reproducer follows with Generic declarations in [Roadmap](ROADMAP.md).
 
 #### Member of a Conditional Whose Least Upper Bound Is Not Accessible Fails (JLS 25 §15.25.3, §4.10.4, §13.1, §6.6.1)
 

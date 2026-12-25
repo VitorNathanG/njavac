@@ -83,7 +83,7 @@ enum FieldType {
     Variable {
         /// The upper bounds as one type.
         upper: SourceType,
-        /// Nothing if it is not known, and for a use that is no simple assignment.
+        /// Nothing if it is not known, and for a use that does not depend on it.
         lower: Option<LowerBound>,
     },
 }
