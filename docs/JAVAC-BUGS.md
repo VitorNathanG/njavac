@@ -46,7 +46,7 @@ public class SurrBsStr {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0` and `java -Xverify:all SurrBsStr` prints `len=2 c0=d800 c1=a` instead of length `7`. The same parity shift corrupts text blocks, falsely rejects `"\uD800\\\u005c\u005c"` (`error: illegal escape character` and `unclosed string literal`) and `"\uD800\\\u006e"` (`error: illegal escape character`), and breaks line comments carrying trailing text such as `// \uD800\\u000a class Bad {` (leaking `class Bad {` onto a new line with `error: reached end of file while parsing`). Controls `"\uD7FF\\u006e"` and `"\uDC00\\u006e"` retain length `7`.
 - Required `njavac` behavior: track raw backslash parity uniformly after high-surrogate escapes (so `SurrBsStr` produces length `7`).
-- Current `njavac` status: implemented in `crates/njavac-compiler/src/lexer.rs` across full JLS 25 §3.3 pre-lex Unicode escape translation (resetting raw backslash parity unconditionally after decoded escapes, including high surrogates), verified by compiler tests and the live `-Xverify:all` `JlsFirstUnicodeSurrogateBackslash` boundary check; text blocks will inherit the same pre-lex pass when Lexical, Platform, Multi-Error Recovery, and `javac` CLI Completeness lands in [Roadmap](ROADMAP.md).
+- Current `njavac` status: implemented in `crates/njavac-compiler/src/lexer.rs` across full JLS 25 §3.3 pre-lex Unicode escape translation (resetting raw backslash parity unconditionally after decoded escapes, including high surrogates), verified by compiler tests and the live `-Xverify:all` `JlsFirstUnicodeSurrogateBackslash` boundary check; text blocks will inherit the same pre-lex pass when Common forms lands in [Roadmap](ROADMAP.md).
 
 #### Supplementary Ignorable Characters Not Ignored in Identifier Equality (JLS 25 §3.8)
 
@@ -70,7 +70,7 @@ class SuppIgnDup {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `SuppIgnRef.java` fails with `error: cannot find symbol` (`variable a?b`), while `SuppIgnDup.java` compiles with exit `0` and emits two distinct fields `ab` and `a\uDB40\uDC01b` (rendered as `a?b` under `LC_ALL=C`; raw UTF-8 U+E0001 behaves identically).
 - Required `njavac` behavior: ignore supplementary identifier-ignorable code points when comparing identifiers (accept `SuppIgnRef.java`, reject `SuppIgnDup.java` with `NJS0001`).
-- Current `njavac` status: affects Lexical, Platform, Multi-Error Recovery, and `javac` CLI Completeness in [Roadmap](ROADMAP.md) (Unicode 16.0 identifiers).
+- Current `njavac` status: affects Common forms in [Roadmap](ROADMAP.md) (Unicode 16.0 identifiers).
 
 #### BMP Ignorable Characters Accepted Inside and After Keywords, Literals, `var`, `_`, and Contextual Keywords While Rejecting `i\u200Bf` (JLS 25 §3.8, §3.9)
 
@@ -107,7 +107,7 @@ non\u200b-sealed class IgnNonSealedSub extends IgnNonSealed {}
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `IgnKw.java` compiles with exit `0` and prints `IgnKw=42`; `IgnKwId.java` fails with `error: <identifier> expected` (rejecting the valid identifier `i\u200Bf`); `IgnNonSealed.java` compiles with exit `0` and emits a non-`final`, non-`sealed` subclass (also reproduced with `non-seal\u200bed`, `non-sealed\u200b`, `nu\u0000ll`, `v\u200Bar`, and `wh\u200ben`, where the contextual-keyword cases represent a lower-impact literal §3.9 divergence alongside the unambiguous `IgnKw`/`IgnKwId` defect).
 - Required `njavac` behavior: classify keywords, literals, `_`, and contextual keywords before ignorable-character normalization (reject `IgnKw.java` and `IgnNonSealed.java`; accept `IgnKwId.java`).
-- Current `njavac` status: affects Lexical, Platform, Multi-Error Recovery, and `javac` CLI Completeness in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Common forms; Sealed hierarchies in [Roadmap](ROADMAP.md).
 
 #### Off-by-One Rejection of 65,535-Byte ASCII Constant Strings, Concatenations, and Text Blocks (JVMS 25 §4.4.7, JLS 25 §3.10.5, §3.10.6, §15.29)
 
@@ -130,7 +130,7 @@ public class Ascii65534Plus1 {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: both fail with `error: constant string too long` (exit `1`), as does a 65,535-`a` text block. Controls with 65,534 ASCII `a` characters and 65,535-byte multi-byte Modified UTF-8 strings (21,845 U+4E00 chars or 32,767 `\u0000` plus `"a"`) compile, emit `CONSTANT_Utf8_info` with `length = 65535`, and run cleanly; 65,536-byte Modified UTF-8 fails with `error: UTF8 representation for string ... is too long for the constant pool`.
 - Required `njavac` behavior: enforce the exact 65,535 Modified UTF-8 byte boundary (accept 65,535-byte ASCII constant strings, concatenations, and text blocks; reject 65,536 bytes or more).
-- Current `njavac` status: 65,535-byte ASCII constant string literals, constant string concatenations, and `static final String` `ConstantValue` fields are implemented and verified in `njavac` (accepting 65,535 Modified UTF-8 bytes and rejecting 65,536+ bytes with `NJC0001`, verified by classfile/compiler unit tests and live `-Xverify:all` boundary checks `AsciiString65535`, `AsciiConstantValue65535`, and `AsciiConcat65535`); text blocks inherit `classfile`'s 65,535-byte Modified UTF-8 limit when Lexical, Platform, Multi-Error Recovery, and `javac` CLI Completeness lands in [Roadmap](ROADMAP.md).
+- Current `njavac` status: 65,535-byte ASCII constant string literals, constant string concatenations, and `static final String` `ConstantValue` fields are implemented and verified in `njavac` (accepting 65,535 Modified UTF-8 bytes and rejecting 65,536+ bytes with `NJC0001`, verified by classfile/compiler unit tests and live `-Xverify:all` boundary checks `AsciiString65535`, `AsciiConstantValue65535`, and `AsciiConcat65535`); text blocks inherit `classfile`'s 65,535-byte Modified UTF-8 limit when Common forms lands in [Roadmap](ROADMAP.md).
 
 ### Constant Expressions and Conversions
 
@@ -177,7 +177,7 @@ class CapUnbox {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `1`, rejecting all six `fail`-prefixed methods with `error: incompatible types: ... cannot be converted to int`, while accepting `okWildWrap`, `okWildDouble`, `okRaw`, `okTypeVar`, and `okInter` with zero unchecked warnings (same failure across all 8 primitive types on `Comparable<?>`).
 - Required `njavac` behavior: allow narrowing reference conversion followed by unboxing whenever the source reference type has a narrowing reference conversion (§5.1.6.1) to the primitive's wrapper class (JLS 25 §5.5 restricts the `null` type separately to casts to reference types, keeping `(int) null` and `(boolean) null` as compile-time errors, while separately allowing unboxing (§5.1.8) optionally preceded by a widening reference conversion (§5.1.5) for wrapper-bounded type variables or intersections and optionally followed by a widening primitive conversion (§5.1.2), such as `(long) integerObj` or `(long) t` where `t` has type `T` with `<T extends Integer>`; see the paired spec-gap note below regarding `Comparable<? super Number>`).
-- Current `njavac` status: implemented for values of class files, such as a field of the type `Comparable<?>` or a value whose type is a type variable of a capture. Provably distinct type arguments are not refused yet. Types of the source with type arguments follow with Generics in [Roadmap](ROADMAP.md).
+- Current `njavac` status: implemented for values of class files, such as a field of the type `Comparable<?>` or a value whose type is a type variable of a capture. Provably distinct type arguments are not refused yet. Types of the source with type arguments follow with Parameterized types in source in [Roadmap](ROADMAP.md).
 
 #### Cast Accepted From a Sealed Type That Reaches a Class on Two Paths (JLS 25 §5.1.6.1, §5.5, §15.20.2)
 
@@ -492,7 +492,7 @@ public class MrefOwner {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` emits `REF_invokeInterface s1/I.m:()V` (`InterfaceMethodref`) instead of `s1/C.m:()V`.
 - Required `njavac` behavior: emit `REF_invokeVirtual` (`Methodref`) with qualifying owner `s1/C` per JLS 25 §13.1 (checking serializable enum method-reference compatibility, which triggered the `JDK-8300623` revert of `JDK-8295975`).
-- Current `njavac` status: affects Lambdas and Method References in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Lambdas in [Roadmap](ROADMAP.md).
 
 #### Private Field Read Through an Intersection Type (JLS 25 §4.9, §8.2, §8.3)
 
@@ -554,7 +554,7 @@ public class P { public static E provider() { return E.A; } }
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, emits a `provides` entry mapping `p/E` to `p/P` in `module-info.class`, and `ServiceLoader.load(p.E.class).findFirst()` returns `Optional[A]` from an unnamed module. Control `uses p.E;` fails with `error: the service definition is an enum: E`.
 - Required `njavac` behavior: reject `enum` service types in `provides` directives (`NJS0001`).
-- Current `njavac` status: affects Java 25 Finalized Features and Module System (JPMS) in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Modules in [Roadmap](ROADMAP.md).
 
 #### `provides` Accepts Non-Static Inner Class Provider With `public static provider()` (JLS 25 §7.7.4)
 
@@ -585,7 +585,7 @@ public class Outer {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0` and emits a `provides` entry mapping `p/S` to `p/Outer$Inner` in `module-info.class` (control without `provider()` fails with `error: the service implementation is an inner class: Outer.Inner`).
 - Required `njavac` behavior: reject non-static inner classes in `provides ... with ...` even when they declare `public static provider()` (`NJS0001`).
-- Current `njavac` status: affects Java 25 Finalized Features and Module System (JPMS) in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Modules in [Roadmap](ROADMAP.md).
 
 #### `provides` Skips Enclosing-Type Access Checks on Service Provider Type (JLS 25 §6.5.5.2, §6.6.1, §7.7.4)
 
@@ -614,7 +614,7 @@ public class Outer {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0` with only a warning that the service interface is neither exported nor used (also accepts package-private enclosing types). Controls `uses p.Outer.PrivMid.PubS;` and `provides p.Outer.PrivMid.PubS with ...` (for a service interface nested inside `PrivMid`) fail with `error: PrivMid has private access in Outer`.
 - Required `njavac` behavior: enforce enclosing-type accessibility on `provides` provider types (`NJS0001`).
-- Current `njavac` status: affects Java 25 Finalized Features and Module System (JPMS) in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Modules in [Roadmap](ROADMAP.md).
 
 ### Generics, Type Inference, Overloads, Conditionals, and Arrays
 
@@ -642,7 +642,7 @@ public class UncheckedThrowsErasure {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac -Xlint:unchecked` exits `0` (emitting four `[unchecked]` warnings from `List` to `List<E>`: two unchecked conversion warnings and two unchecked method invocation warnings across `sneaky` and `badReturn`), `badReturn` emits `invokestatic g:(Ljava/util/List;)Ljava/lang/Exception;` followed by `checkcast java/lang/RuntimeException`, and `java -Xverify:all UncheckedThrowsErasure` prints `sneaky=java.io.IOException` and `badReturn=java.lang.ClassCastException`. Controls without `throws E` (or returning a distinct `T extends Number`) properly erase to `Exception` / `Number`.
 - Required `njavac` behavior: erase both the return type and `throws` types on unchecked generic invocations (rejecting `badReturn` and requiring `Exception` handling in `sneaky`).
-- Current `njavac` status: affects Generics in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Invocation inference and local types in [Roadmap](ROADMAP.md).
 
 #### Lambda or Method-Reference Parameter of Captured Wildcard Type Infers Upper Bound `Object` Instead of `CAP#1` (JLS 25 §18.2.1, §18.2.2, §5.1.10)
 
@@ -665,7 +665,7 @@ public class CaptureLambdaInfer {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `testWildcardHelper` compiles cleanly, while `testLambda` and `testMethodRef` fail with `error: incompatible types: inference variable T has incompatible bounds` (`equality constraints: CAP#1`, `lower bounds: Object`).
 - Required `njavac` behavior: accept `testLambda` and `testMethodRef` by keeping the captured type variable `CAP#1` intact during reduction.
-- Current `njavac` status: affects Generics; Lambdas and Method References in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Lambdas in [Roadmap](ROADMAP.md).
 
 #### Method Reference Omits Capture Conversion on Return Type (JLS 25 §15.13.2)
 
@@ -686,7 +686,7 @@ interface MrefReturnCapture {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `methodRef()` is accepted while equivalent `lambda()` fails with `error: incompatible types: X<X<CAP#1>> cannot be converted to X<X<?>>`.
 - Required `njavac` behavior: apply capture conversion to method-reference return types (rejecting both `methodRef()` and `lambda()` with `NJS0001`).
-- Current `njavac` status: affects Lambdas and Method References in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Lambdas in [Roadmap](ROADMAP.md).
 
 #### Inner Classes of Type Parameters Treated and Emitted as Raw Types (JLS 25 §4.4, §4.5, §4.8, JVMS 25 §4.7.9)
 
@@ -721,7 +721,7 @@ class RawInnerSigOk {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `RawInnerSigErr.java` fails with `error: incompatible types: Object cannot be converted to E` on `return x.val;` because `T.Inner` is treated as a raw type whose member `val` erases to `Object`; `RawInnerSigOk.java` compiles with exit `0` and emits the raw method signature `Signature: (LRawInnerSigOk$Outer$Inner;)LRawInnerSigOk$Outer$Inner;` on `RawInnerSigOk$Use.id` instead of parameterizing the enclosing `LRawInnerSigOk$Outer<TE;>.Inner;`.
 - Required `njavac` behavior: resolve inner classes qualified by a bounded type variable using the bound's parameterization (accepting `RawInnerSigErr.java` and emitting a parameterized enclosing `Signature` on `RawInnerSigOk$Use.id`).
-- Current `njavac` status: affects Generics in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Generic declarations in [Roadmap](ROADMAP.md).
 
 #### Unchecked Conversion Allowed in Method Type-Argument Bound Checking (JLS 25 §15.12.2.2, §15.12.2.3, §18.2.2–§18.2.3, §18.3.1, §18.5.1)
 
@@ -743,7 +743,7 @@ public class UncheckedMethodBound {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `testExplicit`, `testFbound`, and `testInferred` compile with only `[unchecked]` warnings; only `testControl` fails with `explicit type argument Object does not conform to declared bound(s) Number`.
 - Required `njavac` behavior: enforce subtyping on method type-argument bounds (reject `testExplicit`, `testFbound`, and `testInferred` with `NJS0001`).
-- Current `njavac` status: affects Generics in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Generic declarations; Invocation inference and local types in [Roadmap](ROADMAP.md).
 
 #### Standalone `?:` and `switch` Expression Least Upper Bound (`lub`) Treats Raw Types as Assignable to Parameterized Types (JLS 25 §15.25.3, §15.28.1, §4.10.4)
 
@@ -776,8 +776,8 @@ public class RawParamRun {
 ```
 
 - Observed pinned GraalVM CE `25.0.2` behavior: in `RawParamLub.java`, only `condRawFirst` and `swRawFirst` fail (`error: incompatible types: Object cannot be converted to Integer`), while both param-first methods compile cleanly. In `RawParamRun.java`, `javac -Xlint:unchecked` emits only one `[unchecked]` warning on `raw.add("boom")` and zero `[unchecked]` warnings on `?:`, emits `checkcast java/lang/Integer`, and `java -Xverify:all RawParamRun` throws `java.lang.ClassCastException: class java.lang.String cannot be cast to class java.lang.Integer`. A raw subtype (`ArrayList` vs `List<String>`) throws `ClassCastException` in both operand orders.
-- Required `njavac` behavior: compute `lub` symmetrically using subtyping so mixed raw/parameterized arms widen to the raw type (rejecting both orders of `RawParamLub.java` with `NJS0001`).
-- Current `njavac` status: selecting a generic member of such a `?:` returns `NJS1001` in both orders; the rest affects Generics; Switch Expressions, Records, Sealed Hierarchies, Pattern Matching, and Unnamed `_` (Switch Expressions) in [Roadmap](ROADMAP.md).
+- Required `njavac` behavior: compute `lub` symmetrically using subtyping so mixed raw/parameterized arms widen to the raw type (rejecting both orders of `RawParamLub.java`, and `RawParamRun.java`, with `NJS0001`).
+- Current `njavac` status: selecting a generic member of such a `?:` returns `NJS1001` in both orders; the rest affects Library types; Invocation inference and local types; Switch expressions in [Roadmap](ROADMAP.md).
 
 #### Unchecked Conversion of an Argument for `?` Keeps the Result Type (JLS 25 §15.12.2.6, §5.1.9)
 
@@ -933,7 +933,7 @@ public class RawThroughPlain {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and the program prints `object` twice. With `Mid` as the type of the variable it prints `string` twice.
 - Required `njavac` behavior: give the members of `Base<String>` their types with `String`, so that the program prints `string` twice.
-- Current `njavac` status: members of class files have these types, verified by compiler tests. The program itself needs Generics in [Roadmap](ROADMAP.md).
+- Current `njavac` status: members of class files have these types, verified by compiler tests. The program itself needs Generic declarations in [Roadmap](ROADMAP.md).
 
 #### `null` Operand of `?:` Classified as Numeric or Boolean (JLS 25 §15.25, §15.25.3, §5.2)
 
@@ -1076,8 +1076,8 @@ class CondTVarPrint {
 ```
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `CondTVar.java` compiles with exit `0` and prints `NPE null NPE null` (`var` unboxes `null` while `Object` assignment preserves `null` without unboxing); `CondTVarPrint.java` fails with `error: reference to println is ambiguous` on both calls (`println(double)` vs `println(Object)`, and `println(boolean)` vs `println(Object)`).
-- Required `njavac` behavior: classify `?:` identically regardless of enclosing context as a reference conditional: only a type with an unboxing conversion is convertible to a numeric type (§5.1.8), and a type variable has none.
-- Current `njavac` status: implemented for values of class files whose type is a type variable of a capture, verified by compiler tests and by executed programs: with a target, each operand converts on its own. Without one, the `?:` returns `NJS1001` if both operands other than `null` are such type variables or have a primitive type or a wrapper class. Type variables of the source follow with Generics in [Roadmap](ROADMAP.md).
+- Required `njavac` behavior: classify `?:` identically regardless of enclosing context as a reference conditional: only a type with an unboxing conversion is convertible to a numeric type (§5.1.8), and a type variable has none. `CondTVar.java` returns `NJS0001` at `byte eb = v`; without that variable it prints `null null null null`. `CondTVarPrint.java` returns `NJS0001`, as with the reference compiler.
+- Current `njavac` status: implemented for values of class files whose type is a type variable of a capture, verified by compiler tests and by executed programs: with a target, each operand converts on its own. Without one, the `?:` returns `NJS1001` if both operands other than `null` are such type variables or have a primitive type or a wrapper class. Type variables of the source follow with Generic declarations, and the program `CondTVar.java` with Invocation inference and local types, in [Roadmap](ROADMAP.md).
 
 #### `@PolymorphicSignature` Poly `cond ? null : null` Emits `Ljava/lang/Void;` Contradicting Poly Target Typing (JLS 25 §15.12.2.2, §15.12.2.4, §15.12.3, §15.25.3, §15.28.1)
 
@@ -1102,7 +1102,7 @@ class PolySigNull {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac -Xlint:all` exits `0` with zero warnings. For 1-argument `switch (k) { default -> null; }`, it emits `MethodHandle.invokeExact:([Ljava/lang/Object;)V` (consistent with strict fixed-arity target `Object[]`, matching `cond ? new String[0] : null` and `switch` arms containing `new String[0]` and `null`), while 2-argument `VarHandle.set` emits `(Ljava/lang/Void;Ljava/lang/Object;)V` (matching `cond ? "a" : "b"` -> `Ljava/lang/Object;`). In contrast, `cond ? null : null` emits `Ljava/lang/Void;` in both 1-argument and 2-argument positions alongside standalone `null` and `(null)` (three `MethodHandle.invokeExact:(Ljava/lang/Void;)V` calls plus `VarHandle.set:(Ljava/lang/Void;Ljava/lang/Void;)V`). With an `Integer i`, `vh.set(null, cond ? i : null)` likewise emits `Ljava/lang/Integer;` for the conditional; a `VarHandle` with exact invocation behavior shows the difference.
 - Required `njavac` behavior: encode standalone null-typed arguments (`null` and `(null)`) as `Ljava/lang/Void;` per JLS 25 §15.8.5 and §15.12.3, and apply uniform invocation target typing to poly `cond ? null : null`, `cond ? i : null`, and `switch (k) { default -> null; }`: `Object[]` for a sole argument that converts to it (§15.12.2.2), otherwise `Object` (§15.12.2.4). Only the wording of §15.28.1 for `switch` awaits confirmation (see Verification Limits).
-- Current `njavac` status: writes `Object`, or `Object[]` for a sole argument that converts to it, for a conditional with `null` operands, also for `cond ? i : null`; verified by compiler tests on `VarHandle`. The `switch` arguments need Switch Expressions, Records, Sealed Hierarchies, Pattern Matching, and Unnamed `_` (Switch Expressions) in [Roadmap](ROADMAP.md).
+- Current `njavac` status: writes `Object`, or `Object[]` for a sole argument that converts to it, for a conditional with `null` operands, also for `cond ? i : null`; verified by compiler tests on `VarHandle`. The `switch` arguments need Switch expressions in [Roadmap](ROADMAP.md).
 
 #### Indirect Cyclic Type-Variable Bound Through an Array Type Crashes `javac` With `StackOverflowError` (JLS 25 §4.4)
 
@@ -1116,7 +1116,7 @@ class CyclicArrayBound<A extends B, B extends A[]> {}
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `3` with `java.lang.StackOverflowError` cycling through `Types.erasure`, `Type$StructuralTypeMapping.visitArrayType`, and `Types$14.visitTypeVar` (direct `<K extends K[]>` exits `1` cleanly).
 - Required `njavac` behavior: detect invalid array/cyclic bounds and emit `NJP0001` or `NJS0001`.
-- Current `njavac` status: affects Generics in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Generic declarations in [Roadmap](ROADMAP.md).
 
 #### Exponential `O(2^N)` Compile-Time Hang on Parameterized Class With Nested Generic Array Field (JLS 25 §10.1, JVMS 25 §4.3.2)
 
@@ -1133,7 +1133,7 @@ class GenericArrayExp {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: compile time doubles per added dimension (~4x per +2 dimensions: 20 dimensions 55 ms, 22 dimensions 168 ms, 24 dimensions 633 ms, 26 dimensions 2410 ms; concrete `String` with 255 `[]` pairs compiles in 13 ms in the same run). At 255 dimensions, `timeout 6 javac GenericArrayExp.java` exits `124` with empty output.
 - Required `njavac` behavior: compare array component types linearly in dimension count (avoiding exponential recursion).
-- Current `njavac` status: affects Generics in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Generic declarations in [Roadmap](ROADMAP.md).
 
 #### Over-255-Dimension Array Types Accepted in Generic Type Arguments (JVMS 25 §4.3.2, §4.7.9.1)
 
@@ -1153,7 +1153,7 @@ public class ArrayDims256 {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, emits a `Signature` attribute containing 256 `[` characters (which `javap -v -p` prints while exiting `1` with `Error: illegal array depth value`), and `java -Xverify:all ArrayDims256` throws `java.lang.UnsupportedOperationException: java.lang.IllegalArgumentException` inside `Class.arrayType` / `Array.newArray`. Controls using a 256-dimension `int` array type argument in `implements Comparable` and `var e = f.get(0);` reject with `error: array type has too many dimensions`.
 - Required `njavac` behavior: reject array types exceeding 255 dimensions uniformly in generic type arguments (`NJS0001` or classfile limit diagnostic).
-- Current `njavac` status: affects Generics in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Parameterized types in source in [Roadmap](ROADMAP.md).
 
 #### Array Access Expressions Omit Capture Conversion in Standalone `?:` and `switch` Operands (JLS 25 §15.10.3, §15.11.1, §15.12.3, §15.25.3, §15.28.1, §4.10.4)
 
@@ -1180,7 +1180,7 @@ class ArrayAccessCapture {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` rejects `(cond ? box.f : box.f).add(1)` and `(cond ? get() : get()).add(1)` (`error: incompatible types: int cannot be converted to CAP#1`, `CAP#1 extends Object from capture of ? extends Object`), while accepting all four `arr[0]` forms (`cond ? arr[0] : arr[0]`, `cond ? box.f : arr[0]`, `cond ? get() : arr[0]`, and `rSwitch`/`cSwitch`; similarly, passing `arr[0]` to a two-argument generic method `sameL(arr[0], arr[0])` reports uncaptured `found: List<? super Integer>,List<? super Integer>`, whereas passing a local variable reports `found: List<CAP#1>,List<CAP#2>`).
 - Required `njavac` behavior: apply capture conversion (§5.1.10) to value-position array access expressions consistently with field accesses and method invocations per JLS 25 §15.10.3 (rejecting all five `.add(1)` calls and `cSwitch` with `NJS0001`).
-- Current `njavac` status: affects Generics; Switch Expressions, Records, Sealed Hierarchies, Pattern Matching, and Unnamed `_` (Switch Expressions) in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Library types; Switch expressions in [Roadmap](ROADMAP.md).
 
 #### Member Access or Reference Indexing on a Constant-Folded `null` Conditional Crashes `javac` With `AssertionError` (JLS 25 §15.25.3)
 
@@ -1200,6 +1200,42 @@ public class NullCondLength {
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `4` with `java.lang.AssertionError: Invalid pool entry` at `Type.poolTag(Type.java:129)`. The crash also occurs with `(false ? a : null).length`, `.clone()`, `(true ? null : s).length()`, `.toString()`, `.equals(...)`, or `.hashCode()` on a `String`, a field access or call on the enclosing class such as `(true ? null : c).f`, nested conditionals, and conditions that `javac` folds although they are not constant expressions, such as `true || c`. Loading an element of an array of references, as in `(true ? null : strings)[0]` and `(true ? null : int2d)[0][0] = 5`, fails with a bare `AssertionError`. Controls with a runtime condition, with one-dimensional primitive indexing, with a plain store to a reference element, or with the conditional stored in a local first compile cleanly.
 - Required `njavac` behavior: accept these expressions with the type of the other operand and throw `NullPointerException` at run time.
 - Current `njavac` status: implemented for `.length`, `.clone()`, indexing, members of source classes, and members of `String` and other library classes (verified by compiler tests and the live `-Xverify:all` `JlsFirstNullCondArrayLength`, `JlsFirstNullCondArrayClone`, `JlsFirstNullCondRefArrayIndex`, `JlsFirstNullCondField`, `JlsFirstNullCondFieldStore`, `JlsFirstNullCondFieldUpdate`, `JlsFirstNullCondCall`, `JlsFirstNullCondStringCall`, and `JlsFirstNullCondStringToString` boundary checks; `corpus/divergences/NullCondLength.java` also checks the crash).
+
+#### Postfix `++` on a Field Whose Type Is a Captured Type Variable Crashes `javac` (JLS 25 §15.14.2, §15.15.1, §5.1.8, §5.1.10)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: the operand of `++` must be a variable of a type that is convertible to a numeric type (JLS 25 §15.14.2, §15.15.1). Only a type with an unboxing conversion is (§5.1.8), and a type variable has none, whatever its bound.
+- Minimal reproducer (`CapturedIncrement.java`):
+
+```java
+class CapturedIncrement {
+    static class Num<T extends Integer> { T v; }
+    static void up(Num<? super Integer> n) { n.v++; }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `4` with `java.lang.AssertionError: T.intValue` at `Symbol$MethodSymbol.<init>(Symbol.java:1985)`, also for a `Num<? extends Integer>`. It accepts the prefix form `--n.v`, and `v++` inside `Num`, although both have a type variable as their operand.
+- Required `njavac` behavior: never crash. By the text each of these forms is an error (`NJS0001`).
+- Current `njavac` status: refuses every assignment to such a field with `NJS1001`, verified by compiler tests on fields of class files; the rule follows with Library types in [Roadmap](ROADMAP.md).
+
+#### Member of a Conditional Whose Least Upper Bound Is Not Accessible Fails (JLS 25 §15.25.3, §4.10.4, §13.1, §6.6.1)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: the type of the conditional is the least upper bound of both operands (JLS 25 §15.25.3, §4.10.4), an intersection of which `CharSequence` is an accessible part with the member `length()`. The reference in the class file must name a class or interface that the code can access.
+- Minimal reproducer (`InaccessibleLub.java`):
+
+```java
+public class InaccessibleLub {
+    static int f(boolean c, StringBuilder a, StringBuffer b) { return (c ? a : b).length(); }
+    public static void main(String[] args) {
+        System.out.println(f(true, new StringBuilder("ab"), null));
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` compiles the program with a reference to `java.lang.AbstractStringBuilder.length()`, and the program fails with `java.lang.IllegalAccessError: failed to access class java.lang.AbstractStringBuilder`.
+- Required `njavac` behavior: print `2`, with a call through `CharSequence`.
+- Current `njavac` status: returns `NJS1001`; affects Remaining refusals of valid programs in [Roadmap](ROADMAP.md).
 
 ### String Concatenation, Definite Assignment, Exceptions, and Loops
 
@@ -1297,7 +1333,7 @@ public class ConcatSupertypeVerify {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac -Xlint:all` exits `0` with zero warnings on non-generic left-hand-side types, emits intermediate `invokedynamic` chunks returning `Ljava/lang/Object;` feeding a combining call expecting `(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;`, and `java -Xverify:all ConcatSupertypeVerify` fails with `java.lang.VerifyError: Bad type on operand stack` (`Type 'java/lang/Object' (current frame, stack[1]) is not assignable to 'java/lang/String'`). Also reproduces on `Comparable<?>`, `CharSequence`, `Serializable`, generic `<T>` (with an `[unchecked]` cast warning), and chunked `long` chains; controls with 198 `s` operands, a `String` left-hand side, or `o = o + ...` pass.
 - Required `njavac` behavior: emit `Ljava/lang/String;` as the return descriptor for every intermediate concatenation chunk (passing `-Xverify:all` and printing `200`).
-- Current `njavac` status: implemented for `+=` with a target of any supertype of `String` and for elements of `Object[]` and of the `Serializable` array that a `?:` can produce (every concatenation chunk emits `Ljava/lang/String;` as its return descriptor, verified by compiler tests and the live `-Xverify:all` `ChunkedObjectCompoundConcat` and `ChunkedObjectArrayConcat` boundary checks); type variables follow with Generics in [Roadmap](ROADMAP.md).
+- Current `njavac` status: implemented for `+=` with a target of any supertype of `String` and for elements of `Object[]` and of the `Serializable` array that a `?:` can produce (every concatenation chunk emits `Ljava/lang/String;` as its return descriptor, verified by compiler tests and the live `-Xverify:all` `ChunkedObjectCompoundConcat` and `ChunkedObjectArrayConcat` boundary checks); type variables follow with Generic declarations in [Roadmap](ROADMAP.md).
 
 #### Boolean `switch` Expression With `try`/`finally` `yield` Allows Blank-`final` Double-Assignment and Breaks Definite Assignment (JLS 25 §4.12.4, §16.1.6, §16.2.15)
 
@@ -1344,7 +1380,7 @@ class SwitchFinallyYieldDa {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `SwitchFinallyYieldDu.java` compiles with exit `0` (also for blank `final` locals, instance fields, lambda capture, and throwing default arms) and `java -Xverify:all SwitchFinallyYieldDu` prints `f=1`, `e=2`, `m=2`, executing two `putstatic` writes to `x` in `<clinit>` (reversing case order or removing the vacuous/throwing second arm rejects with `error: variable x might already have been assigned`). In `SwitchFinallyYieldDa.java`, `boxedSwitch` and `intSwitch` (as well as `Object` and `String` `switch` expressions) compile cleanly, while `boolSwitch` fails with `error: variable x might not have been initialized` (and reassigning a blank `final` after `boolSwitch` also fails with `might already have been assigned`).
 - Required `njavac` behavior: track `finally` assignments uniformly across exiting `yield` paths regardless of `switch` expression type, unconditionally rejecting blank-`final` double-assignment (`NJS0001`) in `SwitchFinallyYieldDu.java` and handling primitive `boolean` identically to `Boolean`, `int`, `Object`, and `String` in `SwitchFinallyYieldDa.java` (final uniform accept-versus-reject definite-assignment polarity across all `switch` expression types awaits direct confirmation of published JLS 25 §16.1.6 wording; see Verification Limits).
-- Current `njavac` status: affects Switch Expressions, Records, Sealed Hierarchies, Pattern Matching, and Unnamed `_` (Switch Expressions) in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Switch expressions in [Roadmap](ROADMAP.md).
 
 #### `try (this)` and `try (Outer.this)` Accepted Despite `VariableAccess` Grammar (JLS 25 §14.20.3)
 
@@ -1384,7 +1420,7 @@ class PreciseRethrowLambda {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `1` with `error: unreported exception Throwable; must be caught or declared to be thrown` (assigning `Task<IOException> f = () -> { throw t; }; runTask(f);` or passing explicit `<IOException>` compiles cleanly).
 - Required `njavac` behavior: propagate precise-rethrow exception sets into lambda `throws`-bound inference and accept `PreciseRethrowLambda.java`.
-- Current `njavac` status: affects Generics; Lambdas and Method References in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Lambdas in [Roadmap](ROADMAP.md).
 
 #### Pattern Variables Escaping Basic `for` (and Assignment-in-`while`) Conditions Cause `VerifyError` and False DA/DU Errors (JLS 25 §6.3.2.3, §6.3.2.5, §16.2.10, §16.2.12, §16.1.8, JVMS 25 §4.10.1.9)
 
@@ -1445,7 +1481,7 @@ public class WhileAssignPat {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `ForPatVerify.java` compiles with zero warnings under `-Xlint:all` and fails `java -Xverify:all ForPatVerify` with `java.lang.VerifyError: Bad local variable type` (`Type top (current frame, locals[3]) is not assignable to integer` at `@25: iload_3`); `ForPatFinalDu.java` falsely fails with `error: variable x might already have been assigned`; `ForPatUninit.java` and `WhileAssignPat.java` falsely fail with `error: variable s might not have been initialized`. Controls using `while` without assignment in the condition or adding an unmatched `for` init count behave per spec.
 - Required `njavac` behavior: keep DA/DU slots disjoint per variable (reject `ForPatVerify.java` with `NJS0001`; accept `ForPatFinalDu.java`, `ForPatUninit.java`, and `WhileAssignPat.java`).
-- Current `njavac` status: affects Switch Expressions, Records, Sealed Hierarchies, Pattern Matching, and Unnamed `_` (Pattern Matching) in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Patterns and unnamed variables in [Roadmap](ROADMAP.md).
 
 ### Inheritance, Interfaces, and Nested Types
 
@@ -2392,7 +2428,7 @@ public class ErasureClashDefault {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac -Xlint:all` exits `0` with zero warnings and emits no bridge method on `B`; `java -Xverify:all ErasureClashDefault` throws `java.lang.ClassCastException: class java.lang.Integer cannot be cast to class java.lang.String`. Variants also trigger generic-parameter `ClassCastException`, uncaught checked `IOException`, `IllegalAccessError` (protected/package-private `A.m`), and dispatch divergence on covariant `A.m`. Controls removing `default` or declaring `m(Object)` directly in `B` reject properly.
 - Required `njavac` behavior: reject with `NJS0001` per JLS 25 §8.4.8.3.
-- Current `njavac` status: returns `NJP1001` for `B`, because `implements` takes no type arguments yet. A class that inherits `I<String>` through an interface of the class path, or both methods from a superclass of the class path, returns `NJS0001` as required, verified by compiler tests. The rest is planned with Generics in [Roadmap](ROADMAP.md).
+- Current `njavac` status: returns `NJP1001` for `B`, because `implements` takes no type arguments yet. A class that inherits `I<String>` through an interface of the class path, or both methods from a superclass of the class path, returns `NJS0001` as required, verified by compiler tests. The rest is planned with Parameterized types in source; Generic declarations in [Roadmap](ROADMAP.md).
 
 #### Superclass `private` Method Erroneously Rejected Against Interface Method When a Supertype Is Raw (JLS 25 §8.4.8, §8.4.8.1)
 
@@ -2410,7 +2446,7 @@ class RawPrivateImpl {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `1` with `error: m() in B cannot implement m() in I` (`attempting to assign weaker access privileges; was public`). The same rejection occurs for `private static`, abstract interface methods, raw interfaces with non-generic superclasses, and indirect raw supertypes. Parameterized `extends B<String>` compiles cleanly.
 - Required `njavac` behavior: ignore `private` superclass methods during override/implementation checks and accept `RawPrivateImpl.java`.
-- Current `njavac` status: accepts such a class if the raw superclass is that of a class file, verified by compiler tests. The program itself needs Generics in [Roadmap](ROADMAP.md).
+- Current `njavac` status: accepts such a class if the raw superclass is that of a class file, verified by compiler tests. The program itself needs Generic declarations in [Roadmap](ROADMAP.md).
 
 #### Overridden Superclass Method Checked Against an Interface Method (JLS 25 §8.4.8)
 
@@ -2676,7 +2712,7 @@ public class StaticLocalType {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, sets `ACC_STATIC` on `InnerClasses` (preventing capture of outer/local variables), and prints `1`. The same bypass applies to `@Deprecated static interface`, `@Deprecated static enum`, `@Deprecated static record`, `abstract static class`, and `strictfp static class`. Leading `static class C {}` fails to parse.
 - Required `njavac` behavior: reject explicit `static` on all local type declarations (`NJS0001` or `NJP0001`).
-- Current `njavac` status: implemented for classes and interfaces (`corpus/divergences/StaticLocalType.java`).
+- Current `njavac` status: implemented for classes and interfaces (`corpus/divergences/StaticLocalType.java`). The enum, record, annotated and `strictfp` forms are planned with Enums; Annotations and receivers; Records; Platform and command line in [Roadmap](ROADMAP.md).
 
 ### Annotations, JSR 308, Lambdas, and Method References
 
@@ -2718,7 +2754,7 @@ public class BridgeTypeAnns {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `Sub.f(Object)` copies `location=[TYPE_ARGUMENT(0)]` onto erased `Object`, and `SubNest.g(Object)` copies `TYPE_ARGUMENT(0)` and `TYPE_ARGUMENT(1)` onto `Object` plus `THROWS` `@TA(8)` onto `Exceptions: [java/io/IOException]`, printing `bridge=true ex=[@BridgeTypeAnns.TA(8) java.io.IOException]` alongside `bridge=false ex=[@BridgeTypeAnns.TA(8) java.io.FileNotFoundException]`.
 - Required `njavac` behavior: emit only structurally valid `type_path` and `THROWS` type annotations on synthetic bridges (or omit erased/mismatched ones).
-- Current `njavac` status: affects Generics (bridges); Annotations (JSR 308) in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Annotations and receivers in [Roadmap](ROADMAP.md).
 
 #### Compact Record Constructor Emits Invalid `FIELD` (`0x13`) `target_type` in `method_info` `RuntimeVisibleTypeAnnotations` (JVMS 25 §4.7.20, JLS 25 §8.10.4.2, §9.7.4)
 
@@ -2743,7 +2779,7 @@ public record CompactRecordTA(List<@TA String> a) {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javap -v -p` on `public CompactRecordTA(java.util.List<java.lang.String>);` shows `0: ... FIELD, location=[TYPE_ARGUMENT(0)]` inside `<init>`, and `java -Xverify:all CompactRecordTA` prints `java.util.List<java.lang.String>` (silently dropping `@TA`). On nested qualified types such as `@A Out.@B In.@C Deep`, only the outermost annotation emits `METHOD_FORMAL_PARAMETER` while nested annotations emit `FIELD`. Implicit canonical constructors emit valid `METHOD_FORMAL_PARAMETER`, and explicit canonical constructors emit valid `METHOD_FORMAL_PARAMETER` for annotations written directly on their parameters.
 - Required `njavac` behavior: emit `target_type` `0x16` (`METHOD_FORMAL_PARAMETER`) on compact record constructor parameter type annotations.
-- Current `njavac` status: affects Annotations (JSR 308); Switch Expressions, Records, Sealed Hierarchies, Pattern Matching, and Unnamed `_` (Records) in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Records in [Roadmap](ROADMAP.md).
 
 #### `@Target(TYPE_USE)`-Only Annotation Accepted on `var` Lambda Parameters and Enhanced `for` (JLS 25 §9.7.4)
 
@@ -2770,7 +2806,7 @@ class VarTypeUseTarget {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac -Xlint:all` exits `0` with zero warnings, emits `RuntimeVisibleTypeAnnotations` (`METHOD_FORMAL_PARAMETER`) on the explicit-type lambda (`fExplicit`), and omits `RuntimeVisibleTypeAnnotations` on both the `var` lambda parameter (`fVar`) and the enhanced-`for` variable. Local `@TA var lv = "hi";`, `try (@TA var r = ...)`, and record pattern `R(@TA var x)` reject properly.
 - Required `njavac` behavior: reject `@Target(TYPE_USE)`-only annotations on `var` in lambda parameters and enhanced `for` with `NJS0001`.
-- Current `njavac` status: affects Annotations (JSR 308); Generics (`var`); Lambdas and Method References in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Annotations and receivers; Lambdas in [Roadmap](ROADMAP.md).
 
 #### `RuntimeVisibleTypeAnnotations` Omitted on Unnamed `catch`, Multi-Catch, and Pattern Variables (JVMS 25 §4.7.20, JLS 25 §9.6.4.2, §9.7.4)
 
@@ -2810,7 +2846,7 @@ class UnnamedCatchTypeAnn {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: under `javac -g`, `namedCatch` emits `EXCEPTION_PARAMETER` (`exception_index=0`), `namedMultiCatch` emits `EXCEPTION_PARAMETER` (`exception_index=0` and `1`), `plainInst` emits `INSTANCEOF`, and `namedInst`, `namedRec`, and `namedCase` emit `LOCAL_VARIABLE` in `RuntimeVisibleTypeAnnotations`, whereas `unnamedCatch`, `unnamedMultiCatch`, `unnamedInst`, `unnamedRec`, and `unnamedCase` all omit `RuntimeVisibleTypeAnnotations` entirely (unnamed locals, unnamed `try-with-resources` resources, and unnamed lambda parameters still emit `LOCAL_VARIABLE`, `RESOURCE_VARIABLE`, and `METHOD_FORMAL_PARAMETER`).
 - Required `njavac` behavior: emit `EXCEPTION_PARAMETER` (`0x42`) in `RuntimeVisibleTypeAnnotations` and `RuntimeInvisibleTypeAnnotations` unconditionally for `RUNTIME`- and `CLASS`-retained `TYPE_USE` annotations on unnamed `catch` and multi-catch parameters; defer final unnamed pattern `LOCAL_VARIABLE` (`0x40`) emission polarity (including JVMS 25 §4.7.20.1 empty `localvar_target` `table_length = 0` versus live-slot representation when unnamed patterns require no local slot) until published JLS 25 §9.6.4.2 and JVMS 25 §4.7.20.1 are confirmed directly (see Verification Limits).
-- Current `njavac` status: affects Annotations (JSR 308); Switch Expressions, Records, Sealed Hierarchies, Pattern Matching, and Unnamed `_` (Unnamed `_`) in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Patterns and unnamed variables in [Roadmap](ROADMAP.md).
 
 #### Qualified Receiver Parameter Name Accepted on Instance Methods (JLS 25 §8.4.1)
 
@@ -2830,7 +2866,7 @@ class QualifiedReceiver {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0` on all three instance methods (and equivalent enum, interface, static-nested, and local-class instance methods). Controls `void m(QualifiedReceiver Other.this)` and `void m(Inner QualifiedReceiver.this)` inside `Inner` reject properly.
 - Required `njavac` behavior: require bare `this` on instance-method receiver parameters (`NJS0001` or `NJP0001`).
-- Current `njavac` status: affects Annotations (receiver parameters) in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Annotations and receivers in [Roadmap](ROADMAP.md).
 
 #### Annotated Array Constructor Reference Crashes `javac` With `AssertionError` (JLS 25 §15.13, §9.7.4)
 
@@ -2853,7 +2889,7 @@ public class AnnotatedArrayCtorRef {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` crashes with exit `4` (`java.lang.AssertionError` at `Type.addMetadata(Type.java:388)`). Same crash for `@A int @B []::new`. Single-side `@A String[]::new` and `String @B []::new` compile cleanly.
 - Required `njavac` behavior: accept `@A String @B []::new` and emit valid `CONSTRUCTOR_REFERENCE` type annotations.
-- Current `njavac` status: affects Annotations (JSR 308); Lambdas and Method References in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Lambdas in [Roadmap](ROADMAP.md).
 
 #### Parser Rejects Type-Annotated Qualified Method and Constructor References (JLS 25 §15.13)
 
@@ -2877,7 +2913,7 @@ class QualifiedTypeAnnMref {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `1` with `error: <identifier> expected` on both lines (also rejects `Outer<@A String>.@B Inner::m`).
 - Required `njavac` behavior: parse and accept type-annotated qualified method and constructor references.
-- Current `njavac` status: affects Annotations (JSR 308); Lambdas and Method References in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Lambdas in [Roadmap](ROADMAP.md).
 
 #### Intersection-Type Bound Ordering Mismatch Causes `BootstrapMethodError` (JLS 25 §15.27, §4.9, `LambdaMetafactory`)
 
@@ -2905,7 +2941,7 @@ public class IntersectionBoundOrder {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac -Xlint:all` exits `0` with zero warnings, emits `samMethodType=(LIntersectionBoundOrder$Y;)V` and `instantiatedMethodType=(LIntersectionBoundOrder$X;)V`, and `java -Xverify:all IntersectionBoundOrder` fails with `java.lang.BootstrapMethodError` caused by `java.lang.invoke.LambdaConversionException: Type mismatch for dynamic parameter 0: interface IntersectionBoundOrder$X is not a subtype of interface IntersectionBoundOrder$Y`.
 - Required `njavac` behavior: adapt or bridge lambda parameter descriptors when erased intersection bound orders differ so `LambdaMetafactory` linkage succeeds.
-- Current `njavac` status: affects Lambdas and Method References in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Lambdas in [Roadmap](ROADMAP.md).
 
 #### Explicit Type Arguments on Method Reference Fail to Eliminate Inapplicable Overload (JLS 25 §15.13.1, §15.12.2.1)
 
@@ -2935,7 +2971,7 @@ class ExplicitTypeArgMrefCtrl {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `ExplicitTypeArgMref.java` accepts `testControl()` cleanly while rejecting `use(this::<String>m)` with `error: reference to use is ambiguous` (`both method use(Runnable) in ExplicitTypeArgMref and method use(Action) in ExplicitTypeArgMref match`) plus an invalid-method-reference diagnostic reporting `wrong number of type arguments; required 2` (with an unformatted `compiler message file broken` key). `ExplicitTypeArgMrefCtrl.java` confirms `Runnable r = this::<String>m;` is incompatible (`wrong number of type arguments; required 2`).
 - Required `njavac` behavior: apply explicit method-reference type arguments during overload applicability checking so `use(this::<String>m)` resolves unambiguously to `use(Action)`.
-- Current `njavac` status: affects Lambdas and Method References; Generics in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Lambdas in [Roadmap](ROADMAP.md).
 
 #### Multiple Serializable Method References to Same Target With Distinct Signatures Fail Deserialization (`Serializable`, `SerializedLambda`, JLS 25 §15.13.3)
 
@@ -2966,7 +3002,7 @@ public class SerMrefDistinctSig {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, `$deserializeLambda$` omits `getInstantiatedMethodType()` matching between the two `altMetafactory` sites sharing `Object::toString`, and `java -Xverify:all SerMrefDistinctSig` throws `java.lang.ClassCastException: class java.lang.Object cannot be cast to class java.lang.String`.
 - Required `njavac` behavior: discriminate `$deserializeLambda$` branches using `getInstantiatedMethodType()` (printing `java.lang.Object@...`).
-- Current `njavac` status: affects Lambdas and Method References (`Serializable` lambdas) in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Lambdas (`Serializable` lambdas) in [Roadmap](ROADMAP.md).
 
 #### Bound Serializable Method References on Sibling Subclasses Fail Deserialization (`Serializable`, `SerializedLambda`, JLS 25 §15.13.3)
 
@@ -3002,7 +3038,7 @@ public class SerMrefSibling {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, both branches in `$deserializeLambda$` match `getImplClass().equals("SerMrefSibling$Base")` (casting to `SubA` first), and `java -Xverify:all SerMrefSibling` throws `java.io.InvalidObjectException: ReflectiveOperationException during deserialization` caused by `java.lang.ClassCastException: class SerMrefSibling$SubB cannot be cast to class SerMrefSibling$SubA`.
 - Required `njavac` behavior: discriminate bound sibling references in `$deserializeLambda$` using captured receiver information or distinct synthetic target methods so `r2` deserializes cleanly.
-- Current `njavac` status: affects Lambdas and Method References (`Serializable` lambdas) in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Lambdas (`Serializable` lambdas) in [Roadmap](ROADMAP.md).
 
 #### Undetected User `lambda$main$0` Collision Emits Duplicate Method (`ClassFormatError`, JVMS 25 §4.6)
 
@@ -3023,9 +3059,36 @@ public class LambdaNameCollision {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, emits two `lambda$main$0()V` methods, and `java -Xverify:all LambdaNameCollision` fails with `java.lang.ClassFormatError: Duplicate method name "lambda$main$0" with signature "()V" in class file LambdaNameCollision`.
 - Required `njavac` behavior: disambiguate synthetic lambda method names against existing class member names so `LambdaNameCollision.java` compiles and runs cleanly.
-- Current `njavac` status: affects Lambdas and Method References in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Lambdas in [Roadmap](ROADMAP.md).
 
 ### Pattern Matching, Switch Expressions, Sealed Hierarchies, Unnamed `_`, and Java 25 Features
+
+#### Pattern `switch` Over an Enum Keeps the Wrong Arm After It Ran During Initialization (JLS 25 §14.11.1.2, §14.11.3, §15.28.2, §12.4.2)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: an enum constant as a label applies if the selector value is that constant (JLS 25 §14.11.1.2). The rule has no exception for a value that exists before the initialization of its enum is complete.
+- Minimal reproducer (`EnumEarly.java`):
+
+```java
+public class EnumEarly {
+    enum E {
+        A, B;
+        E() { log(this); }
+    }
+    static void log(E e) { System.out.println("early " + e.name() + " " + Use.pattern(e)); }
+    static class Use {
+        static int pattern(E e) { return switch (e) { case A -> 1; case B -> 2; case E x -> 4; }; }
+    }
+    public static void main(String[] args) {
+        E first = E.A;
+        System.out.println("late A " + Use.pattern(E.A) + " B " + Use.pattern(E.B));
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: prints `early A 4`, `early B 4` and `late A 4 B 4`. `SwitchBootstraps.enumSwitch` looks up each constant once and keeps the failure, so the call site takes the wrong arm for the rest of the program. `typeSwitch` with `EnumDesc` labels, as for `case E.A` over an interface, does the same. A `switch` without patterns prints the right values if the enum is a member of the same top-level class. Over an enum in another file it throws `ExceptionInInitializerError` and then `NoClassDefFoundError` for the rest of the program, because its `$SwitchMap` class calls `values()` too early.
+- Required `njavac` behavior: print `early A 1`, `early B 2` and `late A 1 B 2`, in all of these forms.
+- Current `njavac` status: affects Enums; Patterns and unnamed variables in [Roadmap](ROADMAP.md).
 
 #### Exhaustive `switch` Over `sealed` and `non-sealed` Diamond Hierarchy Rejected (JLS 25 §14.11.1.1)
 
@@ -3046,7 +3109,7 @@ public class SealedDiamondSwitch {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `1` with `error: the switch expression does not cover all possible input values`.
 - Required `njavac` behavior: accept `SealedDiamondSwitch.java` and print `1`.
-- Current `njavac` status: affects Switch Expressions, Records, Sealed Hierarchies, Pattern Matching, and Unnamed `_` (Sealed Hierarchies) in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Patterns and unnamed variables in [Roadmap](ROADMAP.md).
 
 #### Record-Pattern Exhaustiveness Rejects Exhaustive Array/Supertype Arm After Covariant Array Arm (JLS 25 §14.11.1.1, §14.30.3)
 
@@ -3068,7 +3131,29 @@ public class RecordArrayExhaust {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac -Xlint:all` exits `1` with `error: the switch expression does not cover all possible input values` (same for `Box(Object a)`, `Box(var a)`, a two-dimensional `Object[][]` record component preceded by `String[][]`, and a generic record instantiated with `CharSequence[]` preceded by `String[]`). Controls with a single `Box(Object[] a)`, a guard on `Box(String[] a)`, or a non-record `switch` over an `Object[]` selector compile cleanly.
 - Required `njavac` behavior: accept `RecordArrayExhaust.java` per JLS 25 §14.11.1.1.
-- Current `njavac` status: affects Switch Expressions, Records, Sealed Hierarchies, Pattern Matching, and Unnamed `_` (Pattern Matching) in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Patterns and unnamed variables in [Roadmap](ROADMAP.md).
+
+#### Assignment to a Field in a `when` Guard Refused (JLS 25 §14.11.1)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: a guard may use a local variable, formal parameter or exception parameter from outside only if it is `final` or effectively final, and a blank `final` variable only if it is definitely assigned before the guard (JLS 25 §14.11.1). No rule restricts the assignment to a field that is not `final`.
+- Minimal reproducer (`GuardAssignsField.java`):
+
+```java
+class GuardAssignsField {
+    int n;
+    void f(Object o) {
+        switch (o) {
+            case String s when (n = n + 1) > 0 -> {}
+            default -> {}
+        }
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `error: cannot assign to n, as it was not declared inside the guard`, also for `this.n = 1`, `n++`, a `static` field and a field of another object. It accepts `(a[0] = 1) > 0` for an array `a` that is a field.
+- Required `njavac` behavior: accept `GuardAssignsField.java`.
+- Current `njavac` status: affects Patterns and unnamed variables in [Roadmap](ROADMAP.md).
 
 #### Switch `when` Guard Omits Checked-Exception and Reachability Checks (JLS 25 §11.2.1, §11.2.2, §11.2.3, §14.22)
 
@@ -3107,7 +3192,7 @@ public class SwitchGuardReach {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `SwitchGuardEx.java` compiles with exit `0` and throws uncaught checked `java.io.IOException: sneaky` at runtime (wrapping it in `try { ... } catch (IOException e)` fails with `error: exception IOException is never thrown in body of corresponding try statement`); `SwitchGuardReach.java` compiles with exit `0` despite dead code after `yield true;`.
 - Required `njavac` behavior: enforce checked-exception and reachability rules inside `when` guards (rejecting both reproducers with `NJS0001`).
-- Current `njavac` status: affects Switch Expressions, Records, Sealed Hierarchies, Pattern Matching, and Unnamed `_` (Pattern Matching) in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Patterns and unnamed variables in [Roadmap](ROADMAP.md).
 
 #### Type Parameter Shadowing Record Name in Record Pattern Crashes `javac` With `ClassCastException` (JLS 25 §6.4.1, §14.30.1)
 
@@ -3126,7 +3211,7 @@ class ShadowRecordPattern {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` crashes with exit `4` (`java.lang.ClassCastException: class com.sun.tools.javac.code.Symbol$TypeVariableSymbol cannot be cast to class com.sun.tools.javac.code.Symbol$ClassSymbol` at `Attr.visitRecordPattern(Attr.java:4269)`).
 - Required `njavac` behavior: emit `NJS0001` cleanly when a type parameter shadows a record class in a record pattern.
-- Current `njavac` status: affects Switch Expressions, Records, Sealed Hierarchies, Pattern Matching, and Unnamed `_` (Pattern Matching) in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Patterns and unnamed variables in [Roadmap](ROADMAP.md).
 
 #### Parenthesized Qualified Enum Constants Accepted in `switch` Labels While Unqualified Forms Reject (JLS 25 §14.11.1)
 
@@ -3169,7 +3254,7 @@ class ParensEnumUnqual {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `ParensEnum.java` compiles under `javac -Xlint:all` with exit `0` and zero warnings and prints `1,2,1`, while `ParensEnumUnqual.java` fails with `error: cannot find symbol` and `error: an enum switch constant case label must be an enumeration constant`.
 - Required `njavac` behavior: reject parenthesized enum constants (both qualified `(E.A)` and unqualified `(A)`) in `switch` case labels with `NJS0001` per JLS 25 §14.11.1.
-- Current `njavac` status: affects Enums; Switch Expressions, Records, Sealed Hierarchies, Pattern Matching, and Unnamed `_` (Switch Expressions) in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Enums; Patterns and unnamed variables in [Roadmap](ROADMAP.md).
 
 #### Guarded `case _ when` Accepted and Multi-Label `case _, ...` Parsed as a `CasePattern` (JLS 25 §3.9, §14.11.1, §14.30.1)
 
@@ -3194,7 +3279,7 @@ public class CaseUnderscoreWhen {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac --release 25` exits `0` with zero warnings and emits an unconditional `typeSwitch` with `Objects.requireNonNull` (printing `str=1` and `null=java.lang.NullPointerException`). Multi-label `case String _, _ when o != null -> 1;` compiles cleanly, and `case _, String s -> 1; default -> 2;` parses `_` as a `CasePattern` (bypassing `underscore not allowed here`, whereas bare `case _ -> 1;` rejects properly).
 - Required `njavac` behavior: reject bare `_` as a top-level `CasePattern` in all `switch` labels (`NJP0001` or `NJS0001`).
-- Current `njavac` status: affects Switch Expressions, Records, Sealed Hierarchies, Pattern Matching, and Unnamed `_` (Unnamed `_`) in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Patterns and unnamed variables in [Roadmap](ROADMAP.md).
 
 #### Modifiers and Annotations on Bare `case _ ->` Accepted Without `when`, Skipping Annotation Checks (JLS 25 §14.11.1, §14.30.1, §9.7.4)
 
@@ -3211,7 +3296,7 @@ class CaseAnnotatedUnderscore {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac -Xlint:all` exits `0` with zero warnings, compiles both as unconditional `typeSwitch` patterns, and skips resolving `@DoesNotExist` (same bypass for wrong-target annotations like `@Target(ElementType.PARAMETER)` and ill-typed annotation elements).
 - Required `njavac` behavior: reject modifiers/annotations on bare `case _` (`NJP0001` or `NJS0001`).
-- Current `njavac` status: affects Switch Expressions, Records, Sealed Hierarchies, Pattern Matching, and Unnamed `_` (Unnamed `_`) in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Patterns and unnamed variables in [Roadmap](ROADMAP.md).
 
 #### Modifiers and Annotations on Bare `_` Accepted in Record Patterns, Dropping Checks (JLS 25 §14.30.1, §9.7.4)
 
@@ -3233,7 +3318,7 @@ class RecordAnnotatedUnderscore {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac -Xlint:all` exits `0` with zero warnings, silently discarding `final`, unresolved `@DoesNotExist`, wrong-target `@FA`, and duplicate non-repeatable `@FA` (controls `R(public _)` and `R(@FA String _)` reject properly).
 - Required `njavac` behavior: reject modifiers and annotations on bare `_` component patterns (`NJP0001` or `NJS0001`).
-- Current `njavac` status: affects Switch Expressions, Records, Sealed Hierarchies, Pattern Matching, and Unnamed `_` (Unnamed `_`) in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Patterns and unnamed variables in [Roadmap](ROADMAP.md).
 
 #### JEP 513 `super.f = expr` Accepted in Early Construction Context for Hidden Instance Fields and `static` Superclass Fields (JLS 25 §8.8.7, §15.11.2, JVMS 25 §4.10.1.9)
 
@@ -3271,7 +3356,7 @@ public class PrologueSuperStatic extends SStatic {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `PrologueSuperField.java` compiles with exit `0`, emits `putfield S.f:I` on `uninitializedThis` before `invokespecial S.<init>`, and `java -Xverify:all PrologueSuperField` fails with `java.lang.VerifyError: Bad type on operand stack in putfield` (`Type uninitializedThis (current frame, stack[0]) is not assignable to 'S'`); the same error occurs when `f` has a different type (`String` vs `int`) or sits in a grandparent class, whereas a control without subclass field `f` rejects `super.f = 2` for an instance field. `PrologueSuperStatic.java` compiles under `javac -Xlint:static` with exit `0` and only `warning: [static]`, emits `putstatic` on `SStatic.f`, and prints `2` at runtime (likewise when the subclass also declares `int f`), while reading `int x = super.f;` in the same prologue fails with `cannot reference super before supertype constructor has been called`.
 - Required `njavac` behavior: reject all `super.f = expr` field assignments (both instance and `static`) in early construction contexts with `NJS0001`.
-- Current `njavac` status: affects Java 25 Finalized Features and Module System (JEP 513) in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Flexible constructor bodies in [Roadmap](ROADMAP.md).
 
 #### JEP 513 Chained Field Assignment in Early Construction Context Crashes `javac` With `NullPointerException` (JLS 25 §8.8.7)
 
@@ -3292,7 +3377,7 @@ class PrologueChainedAssign {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` crashes with exit `4` (`java.lang.NullPointerException` at `Types.eraseNotNeeded(Types.java:2409)` via `Resolve.isAllowedEarlyReference(Resolve.java:3977)`). Same crash for `super.a.x = 2;` and `PrologueChainedAssign.this.a.x = 2;`.
 - Required `njavac` behavior: reject chained field writes through current-class `this`, `super`, or `TypeName.this` in early construction contexts with `NJS0001` (`Outer.this.a.x = 2` inside an inner-class constructor prologue remains valid under JEP 513).
-- Current `njavac` status: affects Java 25 Finalized Features and Module System (JEP 513) in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Flexible constructor bodies in [Roadmap](ROADMAP.md).
 
 #### JEP 512 Compact Source File Parser Rejects Uninitialized Multi-Variable Fields and C-Style Array Fields (JLS 25 §7.3)
 
@@ -3314,7 +3399,7 @@ void main() {}
 
 - Observed pinned GraalVM CE `25.0.2` behavior: both fail with `error: class, interface, annotation type, enum, record, method or field expected` (exit `1`), as does initialized C-style `int a[] = {1}; void main() {}`, whereas `int a = 1, b; void main() {}` and `int[] a; void main() {}` compile cleanly.
 - Required `njavac` behavior: parse and accept all valid JLS 25 `FieldDeclaration` forms in compact source files.
-- Current `njavac` status: affects Java 25 Finalized Features and Module System (JEP 512) in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Module imports and compact source files in [Roadmap](ROADMAP.md).
 
 ## Provisional and Literal-Specification Divergences
 
@@ -3368,7 +3453,7 @@ class BoundedWildcardReif {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac -Xlint:unchecked` rejects `new Box<? extends Number>[1]` and `new BoxL<? extends List<String>>[1]` with `error: generic array creation` (treating both types as non-reifiable per §4.7 and §15.10.1), while accepting all four narrowing casts from `Object` and raw `Box`/`BoxL` with zero `[unchecked]` warnings and accepting both `instanceof` checks.
 - Required `njavac` behavior: unconditionally reject generic array creation on `Box<? extends Number>` and `BoxL<? extends List<String>>` with `NJS0001` per JLS 25 §4.7 and §15.10.1, reject `o instanceof Box<? extends Number>` and `o instanceof BoxL<? extends List<String>>` with `NJS0001` per §5.1.6.2 and §15.20.2, and emit `[unchecked]` warnings on all four narrowing and raw casts per §5.1.6.2 and §5.5, unless direct confirmation of published JLS 25 §5.1.6.2 and §5.5 wording establishes a type-parameter upper-bound exception (see Verification Limits).
-- Current `njavac` status: affects Generics in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Parameterized types in source; Generic declarations; Diagnostics and warnings (`[unchecked]`) in [Roadmap](ROADMAP.md).
 
 ### `exports` Rejects Packages Containing Only `package-info.java` (JLS 25 §7.7.2, §7.4.1)
 
@@ -3389,7 +3474,7 @@ package only;
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac -Xpkginfo:always` exits `1` with `error: package is empty or does not exist: only` (whereas `opens only;` exits `0` with `warning: [opens] package is empty or does not exist: only`).
 - Required `njavac` behavior: defer final acceptance polarity (accepting `package-info.java`-only `exports` per literal JLS 25 §7.7.2 versus matching `javac 25.0.2`'s empty-package rejection) until `JDK-8347912`'s closure resolution and published JLS 25 §7.7.2 are confirmed directly (if accepted, emitted module metadata must remain valid for runtime module packaging; see Verification Limits).
-- Current `njavac` status: affects Java 25 Finalized Features and Module System (JPMS) in [Roadmap](ROADMAP.md).
+- Current `njavac` status: affects Modules in [Roadmap](ROADMAP.md).
 
 ### Assignments Inside Constant-Dead Branches Preserve Effectively-Final Status (JLS 25 §4.12.4, §11.2.2, §14.20.3, §15.27.2)
 
@@ -3420,7 +3505,7 @@ class EffFinalDead {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac -Xlint:all` exits `0` with zero warnings, keeping `e`, `x`, and `ac` effectively final for precise rethrow (§11.2.2), lambda capture (§15.27.2), and `try-with-resources` `VariableAccess` (§14.20.3). Explicit `final int x = 1; if (false) { x = 2; }` and a non-constant `boolean` condition `if (cond) { x = 2; }` still reject properly.
 - Required `njavac` behavior: follow literal JLS 25 §4.12.4 (rejecting assignments to initialized locals or parameters inside constant-dead branches for effectively-final status with `NJS0001`) unless direct confirmation of `JDK-8294461` / `JDK-8299849` and published JLS 25 §4.12.4 ratifies `javac 25.0.2`'s dead-branch exemption.
-- Current `njavac` status: implemented for the precise rethrow of `catch` parameters (`corpus/divergences/EffFinalDead.java`), for resources (`corpus/divergences/ResourceDeadAssignment.java`), and for local and anonymous classes (`corpus/divergences/CapturedDeadAssignment.java`); still affects Lambdas and Method References in [Roadmap](ROADMAP.md).
+- Current `njavac` status: implemented for the precise rethrow of `catch` parameters (`corpus/divergences/EffFinalDead.java`), for resources (`corpus/divergences/ResourceDeadAssignment.java`), and for local and anonymous classes (`corpus/divergences/CapturedDeadAssignment.java`); still affects Lambdas in [Roadmap](ROADMAP.md).
 
 ### `@PolymorphicSignature` Rejects Boxing Inside Poly `?:` and `switch` Arguments (JLS 25 §15.12.2.4, §15.25.3, §15.28.1, §5.3)
 
@@ -3446,7 +3531,7 @@ class PolySigBox {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: both `ov(...)` calls and `mh.invokeExact(1)` compile, while all four `mh.invoke` and `mh.invokeExact` calls on poly `?:` and `switch` fail with `error: method invoke in class MethodHandle cannot be applied to given types` (and the `invokeExact` equivalent), reporting `bad type in conditional expression: int cannot be converted to Object` and the matching `switch` and `boolean` equivalents.
 - Required `njavac` behavior: allow boxing inside poly `?:` and `switch` arguments passed to signature-polymorphic methods.
-- Current `njavac` status: implemented for `?:` (`corpus/divergences/PolySigBox.java`). The `switch` arguments need Switch Expressions, Records, Sealed Hierarchies, Pattern Matching, and Unnamed `_` (Switch Expressions) in [Roadmap](ROADMAP.md).
+- Current `njavac` status: implemented for `?:` (`corpus/divergences/PolySigBox.java`). The `switch` arguments need Switch expressions in [Roadmap](ROADMAP.md).
 
 ### Qualified Static Field Forward Reference Rejected in Enum Constant Arguments (JLS 25 §8.3.3, §8.9.1, §8.9.2)
 

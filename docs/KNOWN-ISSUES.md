@@ -586,7 +586,7 @@ The check sees the classes of the compilation. If only some of them are replaced
 
 Evidence: JVMS 25 §5.5 and the class files. The reference compiler has the same defects for all its accessors. The frequencies are estimates over supported programs.
 
-Mitigation: a program for which the early initialization itself is visible with the classes of the compilation returns `NJS1001`, and instance members are not affected. Remove when `desugar` can emit classes of its own, and a synthetic subclass of the declaring class has the method.
+Mitigation: a program for which the early initialization itself is visible with the classes of the compilation returns `NJS1001`, and instance members are not affected. Remove when an access keeps the order of initialization and cannot deadlock. A synthetic subclass of the declaring class is not enough: its initialization waits for the superclass, while the thread that initializes the superclass can wait for it (JVMS 25 §5.5).
 
 ## `C.super` in constructor call arguments accepted as in `javac`
 
@@ -707,6 +707,15 @@ Mitigation: each visit is one lookup or comparison. Remove when each step visits
 Evidence: executed reproducers. The frequencies are estimates over supported programs.
 
 Mitigation: the refusals are deterministic. Remove each entry when the case is handled.
+
+## Rare refusals of valid class files and large compilations
+
+- A class whose method overrides, only for the JVM, a `final` method of a superclass returns `NJS1001` (Impact 2, Frequency 1).
+- More than 65,536 classes in one compilation return `NJS1001` (Impact 2, Frequency 1).
+
+Evidence: static trace of `check_final_methods` in `sema/overriding.rs` and of `declare_class` in `sema.rs`. The frequencies are estimates over supported programs.
+
+Mitigation: both refusals are deterministic. Remove each entry when the case is accepted.
 
 ## Parameters of bridge methods not marked as synthetic
 
