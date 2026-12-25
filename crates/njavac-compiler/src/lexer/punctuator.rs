@@ -78,13 +78,30 @@ impl Lexer<'_> {
                 ));
             }
             _ => {
-                return Err(Diagnostic::lexical(
-                    self.span_from(start),
-                    format!("unexpected character: {}", format_unit(u)),
-                ));
+                self.pos = start;
+                return Err(self.unexpected_character());
             }
         };
         Ok(kind)
+    }
+
+    fn unexpected_character(&mut self) -> Diagnostic {
+        let start = self.pos;
+        let found = self.peek_char();
+        let unit = self.bump();
+        let shown = match found {
+            Some(c) => {
+                if c.len_utf16() == 2 {
+                    self.bump();
+                }
+                format!("{c:?}")
+            }
+            None => format_unit(unit),
+        };
+        Diagnostic::lexical(
+            self.span_from(start),
+            format!("unexpected character: {shown}"),
+        )
     }
 
     /// `op=` if the next unit is `=`, else `op`.

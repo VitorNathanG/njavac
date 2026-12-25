@@ -15,14 +15,19 @@
 
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::span::Span;
+use std::borrow::Cow;
 
 mod floating_point;
+mod identifier;
 mod literal;
 mod punctuator;
 mod text_block;
 mod token;
 
 pub use token::{Token, TokenKind};
+
+/// It is ignored as the last character of a source (JLS 25 §3.5).
+const SUB: char = '\x1a';
 
 /// Tokenize `source` into a flat token stream terminated by a single `Eof`.
 pub fn lex(source: &str) -> CompileResult<Vec<Token>> {
@@ -206,6 +211,22 @@ impl Lexer<'_> {
         self.buf.unit(self.pos + 1)
     }
 
+    /// The character here, if it is not a surrogate without its pair.
+    #[inline(always)]
+    fn peek_char(&self) -> Option<char> {
+        let unit = self.peek()?;
+        match ascii_byte(unit) {
+            Some(byte) => Some(char::from(byte)),
+            None => self.wide_char(unit),
+        }
+    }
+
+    #[inline(never)]
+    fn wide_char(&self, unit: u16) -> Option<char> {
+        let units = [Some(unit), self.peek2()].into_iter().flatten();
+        char::decode_utf16(units).next()?.ok()
+    }
+
     #[inline(always)]
     fn current_line(&self) -> u32 {
         match &self.buf {
@@ -258,7 +279,7 @@ impl Lexer<'_> {
                     return Ok(tokens);
                 }
                 // JLS 25 §3.5: ignore one optional trailing ASCII SUB (0x1A) at EOF.
-                Some(0x001A) if self.peek2().is_none() => {
+                Some(u) if u == SUB as u16 && self.peek2().is_none() => {
                     self.bump();
                     tokens.push(Token {
                         kind: TokenKind::Eof,
@@ -280,7 +301,7 @@ impl Lexer<'_> {
                 || (u == u16::from(b'.') && self.peek2().is_some_and(is_ascii_digit))
             {
                 self.number()?
-            } else if is_ident_start(u) {
+            } else if self.peek_char().is_some_and(identifier::is_start) {
                 self.ident_or_keyword()
             } else {
                 self.punct()?
@@ -343,26 +364,33 @@ impl Lexer<'_> {
 
     fn ident_or_keyword(&mut self) -> TokenKind {
         let start = self.pos;
-        while let Some(u) = self.peek() {
-            if is_ident_continue(u) {
-                self.bump();
-            } else {
+        let mut has_ignored = false;
+        while let Some(c) = self.peek_char() {
+            let ends_source = c == SUB && self.peek2().is_none();
+            if ends_source || !identifier::is_part(c) {
                 break;
             }
+            has_ignored |= identifier::is_ignored(c);
+            for _ in 0..c.len_utf16() {
+                self.bump();
+            }
         }
-        match &self.buf {
+        let text = match &self.buf {
             SourceBuf::Ascii(bytes) => {
-                let text = std::str::from_utf8(&bytes[start..self.pos]).unwrap();
-                keyword_kind(text).unwrap_or_else(|| TokenKind::Ident(text.to_owned()))
+                Cow::Borrowed(std::str::from_utf8(&bytes[start..self.pos]).unwrap())
             }
             SourceBuf::Translated { units, .. } => {
-                let mut text = String::with_capacity(self.pos - start);
-                for &u in &units[start..self.pos] {
-                    text.push(u as u8 as char);
-                }
-                keyword_kind(&text).unwrap_or(TokenKind::Ident(text))
+                Cow::Owned(String::from_utf16(&units[start..self.pos]).unwrap())
             }
-        }
+        };
+        // A word is reserved only if it is written without ignored characters (JLS 25 §3.9).
+        keyword_kind(&text).unwrap_or_else(|| {
+            let mut name = text.into_owned();
+            if has_ignored {
+                name.retain(|c| !identifier::is_ignored(c));
+            }
+            TokenKind::Ident(name)
+        })
     }
 }
 
@@ -435,14 +463,6 @@ fn is_ascii_digit(u: u16) -> bool {
     ascii_byte(u).is_some_and(|b| b.is_ascii_digit())
 }
 
-fn is_ident_start(u: u16) -> bool {
-    ascii_byte(u).is_some_and(|b| b.is_ascii_alphabetic() || b == b'_' || b == b'$')
-}
-
-fn is_ident_continue(u: u16) -> bool {
-    ascii_byte(u).is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
-}
-
 /// Format a UTF-16 code unit safely for diagnostics without panicking on
 /// unpaired surrogates.
 pub(super) fn format_unit(u: u16) -> String {
@@ -455,6 +475,7 @@ pub(super) fn format_unit(u: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::diagnostic::DiagnosticCode;
     use crate::java_string::JavaString;
 
     #[test]
@@ -472,6 +493,68 @@ mod tests {
         let expected = source.split_whitespace().map(|it| format!("`{it}`"));
         let expected: Vec<_> = expected.chain(["the end of the file".to_owned()]).collect();
         assert_eq!(displayed, expected);
+    }
+
+    /// The kinds of the tokens before the end, and their texts in the source.
+    fn words(source: &str) -> Vec<(TokenKind, &str)> {
+        let mut tokens = lex(source).unwrap_or_else(|it| panic!("{source:?}: {it:?}"));
+        assert_eq!(tokens.pop().unwrap().kind, TokenKind::Eof);
+        let text = |span: Span| &source[span.start..span.end];
+        let word = |it: Token| (it.kind, text(it.span));
+        tokens.into_iter().map(word).collect()
+    }
+
+    #[test]
+    fn a_word_goes_on_with_each_character_of_an_identifier() {
+        for (word, name) in [
+            // The source has ASCII characters only.
+            ("i\x01f", "if"),
+            ("_\x7f", "_"),
+            ("a\x1ab", "ab"),
+            // An ignored character makes a name of a reserved word.
+            ("cl\u{200b}ass", "class"),
+            ("_\u{200b}", "_"),
+            ("tr\\u200bue", "true"),
+            // Only those up to U+FFFF are left out.
+            ("a\u{200b}\\uDB40\\uDC01b", "a\u{e0001}b"),
+            ("cl\u{e0001}ass", "cl\u{e0001}ass"),
+            // No character is cut to a byte or to one of its surrogates.
+            ("int\\u0120x", "int\u{120}x"),
+            ("\u{1d49c}b\u{1d49c}", "\u{1d49c}b\u{1d49c}"),
+            ("\\uD835\\uDC9Cb\\uD835\\uuDC9C", "\u{1d49c}b\u{1d49c}"),
+        ] {
+            let source = format!("int {word}=if");
+            let expected = [
+                (TokenKind::Int, "int"),
+                (TokenKind::Ident(name.to_owned()), word),
+                (TokenKind::Assign, "="),
+                (TokenKind::If, "if"),
+            ];
+            assert_eq!(words(&source), expected, "{source:?}");
+        }
+        for end in ["\x1a", "\\u001a"] {
+            assert_eq!(words(&format!("int{end}")), [(TokenKind::Int, "int")]);
+        }
+    }
+
+    #[test]
+    fn a_character_that_starts_no_token_is_an_error() {
+        for (before, found, shown) in [
+            ("", "\u{200b}", r"'\u{200b}'"),
+            ("", "\u{661}", "'\u{661}'"),
+            ("a", "\u{b2}", "'\u{b2}'"),
+            ("a", r"\uD835", "U+D835"),
+            ("", r"\uDC9C", "U+DC9C"),
+            ("", "\u{1f600}", "'\u{1f600}'"),
+            ("a", r"\uD83D\uDE00", "'\u{1f600}'"),
+        ] {
+            let source = format!("{before}{found}x");
+            let error = lex(&source).unwrap_err();
+            assert_eq!(error.code, DiagnosticCode::LexicalError);
+            assert_eq!(error.message, format!("unexpected character: {shown}"));
+            let place = Span::new(before.len(), before.len() + found.len());
+            assert_eq!(error.span, place, "{source:?}");
+        }
     }
 
     #[test]
@@ -511,7 +594,7 @@ mod tests {
         // SourceBuf::Ascii fast path and SourceBuf::Translated match token-for-token
         // across LF, CRLF, bare CR, repeated CR, and form feed.
         let ascii_src = "public class X {\r\n    String\x0cs = \"hi\";\r    Object o = null;\r\r    int k = 1;\n    \
-                         String t = \"\"\" \t\x0c\r\n  a\r   b \\\r\n  c\n  \\\r  d\"\"\"; int l;}\n";
+                         String i\x01f = \"\"\" \t\x0c\r\n  a\r   b \\\r\n  c\n  \\\r  d\"\"\"; int l;}\n";
         let translated_src = format!("{ascii_src}/* \\u0041 */");
         let ascii_toks = lex(ascii_src).unwrap();
         let trans_toks = lex(&translated_src).unwrap();

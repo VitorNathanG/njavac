@@ -3680,7 +3680,7 @@ public class MethodOps {
             );
         }
 
-        // NJL0001: pre-lex Unicode escapes, literal escapes, char/string limits, SUB, non-ASCII idents.
+        // NJL0001: pre-lex Unicode escapes, literal escapes, char/string limits, SUB.
         for src in [
             wrap_main("String s = \"\\u005cu0041\";"),
             wrap_main("String s = \"\\u000a\";"),
@@ -3696,12 +3696,7 @@ public class MethodOps {
             "public class Negative {\x1a int x; }".to_string(),
             "public class Negative {}\x1a ".to_string(),
             "public class Negative {}\x1a\x1a".to_string(),
-            wrap_main("int café = 1;"),
-            wrap_main("int \\u00e9 = 1;"),
-            wrap_main("int \\u0161 = 1;"),
-            wrap_main("int\\u0120x = 1;"),
             wrap_main("String s = \"\\u005c\\u0174\";"),
-            wrap_main("String ok = \"😀\"; int bad = café;"),
             wrap_main("/* 😀 */ char c = '\\u000a';"),
         ] {
             let err =
@@ -3718,7 +3713,6 @@ public class MethodOps {
         for (surrogate_src, expected_unit) in [
             (wrap_main("String s = \"\\u005c\\uD800\";"), "U+D800"),
             (wrap_main("int \\uD800 = 1;"), "U+D800"),
-            (wrap_main("😀"), "U+D83D"),
         ] {
             let err = compile(&surrogate_src, "Negative.java").unwrap_err();
             assert_eq!(err.code, DiagnosticCode::LexicalError);
@@ -3735,9 +3729,10 @@ public class MethodOps {
             );
             let _ = err.render("Negative.java", &surrogate_src);
         }
-        // Downstream NJS0001 rendering on supplementary StringLit and Unicode-escaped identifier.
+        // Downstream NJS0001 rendering on supplementary StringLit and on identifiers outside ASCII or with escapes.
         for src in [
             wrap_main("int x = \"😀\";"),
+            wrap_main("String ok = \"😀\"; int bad = café;"),
             wrap_main("int \\u0061 = \"x\";"),
         ] {
             let err = compile(&src, "Negative.java").unwrap_err();

@@ -98,6 +98,21 @@ fn local_classes_have_numbered_names_and_name_their_method() {
 }
 
 #[test]
+fn class_names_have_characters_outside_ascii() {
+    // The declaration has a character that the name of the file leaves out.
+    let source = "public class Caf\u{200b}\u{e9} { class \u{540d} { } \
+                  void f() { class \u{3a9} { } new Object() { }; } }";
+    let (_root, library) = class_files();
+    let classes = crate::compile(source, "Caf\u{e9}.java", &library).unwrap();
+    let names: Vec<_> = classes
+        .iter()
+        .map(|it| super::decode_full_class(&it.bytes).this_class)
+        .collect();
+    let expected = ["", "$\u{540d}", "$1\u{3a9}", "$1"].map(|it| format!("Caf\u{e9}{it}"));
+    assert_eq!(names, expected);
+}
+
+#[test]
 fn a_class_file_lists_the_local_classes_in_its_code() {
     let (_root, library) = class_files();
     let source = "package r; class A { static class B { void f() { class X { class M {} } } } void f(B b) {} }";
