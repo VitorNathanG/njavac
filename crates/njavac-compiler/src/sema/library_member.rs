@@ -16,8 +16,8 @@ use crate::ast::{
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::java_string::JavaString;
 use crate::library::{
-    ACC_ABSTRACT, ACC_FINAL, ACC_NATIVE, ACC_SYNTHETIC, Access, Capture, ClassFileRecord,
-    ConstantRecord, Element, ErasedType, FieldRecord, GenericElement, GenericType,
+    ACC_ABSTRACT, ACC_FINAL, ACC_NATIVE, ACC_SYNTHETIC, Access, Capture, CaptureId,
+    ClassFileRecord, ConstantRecord, Element, ErasedType, FieldRecord, GenericElement, GenericType,
     InnerClassRecord, JAVA_LANG_OBJECT, JAVA_LANG_STRING, JAVA_LANG_THROWABLE, LibraryError,
     MethodRecord, MethodSignature, Origin, Primitive, Substitution, Supertype, TypeUse, View,
     is_inherited, types_of_parameters,
@@ -104,7 +104,8 @@ pub(super) struct MemberView<'a> {
     /// The types that the class of the receiver gives the type parameters of the declaring one,
     /// if they are known. They can name type parameters of the class of the receiver.
     pub(super) substitution: Option<&'a Substitution>,
-    pub(super) receiver: ClassUse,
+    /// The type of the receiver and its capture, unless the member does not depend on them.
+    pub(super) receiver: Option<(ClassUse, CaptureId)>,
 }
 
 impl MemberView<'_> {
@@ -112,10 +113,7 @@ impl MemberView<'_> {
     pub(super) const DECLARED: Self = Self {
         view: View::NotRaw,
         substitution: None,
-        receiver: ClassUse {
-            class: ClassType::Object,
-            arguments: TypeArguments::None,
-        },
+        receiver: None,
     };
 
     /// Whether the member has erased types and no type parameters (JLS 25 §4.8).
@@ -137,12 +135,13 @@ impl MemberView<'_> {
         if !ty.has_type_parameter() {
             return Ok(ty);
         }
-        let own_types = match self.receiver.arguments {
-            TypeArguments::Known(id) => {
-                let class = &classes.supertypes(self.receiver.class)?[0];
-                types_of_parameters(class, &classes.arguments(id))
-            }
-            TypeArguments::None | TypeArguments::Given | TypeArguments::Perhaps => None,
+        let own_types = if let Some((receiver, capture)) = self.receiver
+            && let TypeArguments::Known(id) = receiver.arguments
+        {
+            let class = &classes.supertypes(receiver.class)?[0];
+            types_of_parameters(class, &classes.arguments(id), capture)
+        } else {
+            None
         };
         Ok(ty.substitute(&own_types.unwrap_or(nothing)))
     }
@@ -626,10 +625,7 @@ impl LowerBound {
 /// A parameter whose type is a type variable of the capture of the receiver, or an array of one.
 #[derive(Clone, Debug)]
 pub(super) struct VariableParameter {
-    /// The variable, or the array of it. In the parameters that the methods of one receiver have,
-    /// equal descriptions stand for one variable: a type that is captured and mentions a variable
-    /// of an earlier capture has a longer description than that. This is not so for the parts of
-    /// an intersection type, of which each is captured, but they give no such parameters.
+    /// The variable, or the array of it.
     pub(super) ty: GenericType,
     /// The upper bounds as one type, with the dimensions of the array.
     pub(super) upper: SourceType,
@@ -842,7 +838,7 @@ fn thrown_class(
     let view = MemberView {
         view,
         substitution: seen.substitution.as_ref(),
-        receiver,
+        receiver: Some((receiver, classes.new_capture(receiver))),
     };
     let ty = view.substitute(classes, parameter)?;
     if ty.dims == 0

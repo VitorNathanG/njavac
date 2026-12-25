@@ -494,8 +494,7 @@ pub(super) fn intersection_of(classes: &ClassTable<'_>, mut parts: Vec<ClassUse>
 }
 
 /// The type of a conditional expression whose operands both have the type `ty` and are not `null`.
-/// They have different type variables of captures, so that type arguments with one, and those that
-/// the capture of `? super` gives, are not known (JLS 25 §4.10.4, §15.25.3).
+/// The type arguments that the capture of `? super` gives are not known (JLS 25 §4.10.4, §15.25.3).
 pub(super) fn type_of_two_values(
     classes: &ClassTable<'_>,
     ty: SourceType,
@@ -506,12 +505,7 @@ pub(super) fn type_of_two_values(
         };
         let levels = classes.arguments(id);
         let mut arguments = levels.iter().flat_map(|it| &it.arguments);
-        let is_shared = |it: &TypeArgument| match it {
-            TypeArgument::Exact(ty) | TypeArgument::Extends(ty) => !ty.has_captured_variable(),
-            TypeArgument::Super(_) => false,
-            TypeArgument::Unbounded => true,
-        };
-        if arguments.all(is_shared) {
+        if arguments.all(|it| !matches!(it, TypeArgument::Super(_))) {
             ty
         } else {
             ty.with_arguments(TypeArguments::Given)

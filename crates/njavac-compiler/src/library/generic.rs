@@ -34,15 +34,25 @@ pub(crate) enum GenericElement {
     /// The type parameter at this position of the method.
     OfMethod(usize),
     /// The type variable that the capture gives the type parameter at this position of all in
-    /// scope in the class (JLS 25 §5.1.10). Each capture makes other variables, so that two with
-    /// this description need not be the same, unless the methods of one receiver have them.
+    /// scope in the class (JLS 25 §5.1.10).
     Captured(Arc<Capture>, usize),
     Unknown,
+}
+
+/// Tells the type variables of different capture conversions apart (JLS 25 §5.1.10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CaptureId {
+    /// That of the type in which an expression selects a member, by its number among those of the
+    /// statement.
+    Selection(u32),
+    /// That of a type in a comparison, by its number there.
+    Comparison(u32),
 }
 
 /// A type whose wildcards are captured.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Capture {
+    pub(crate) id: CaptureId,
     /// The binary name of the class with slashes.
     pub(crate) class: Arc<str>,
     pub(crate) arguments: Vec<LevelArguments>,
@@ -228,7 +238,7 @@ impl GenericType {
     }
 
     /// Whether a captured type variable is anywhere in the type.
-    pub(crate) fn has_captured_variable(&self) -> bool {
+    pub(super) fn has_captured_variable(&self) -> bool {
         self.has_element(&|it| matches!(it, GenericElement::Captured(..)))
     }
 
@@ -445,9 +455,6 @@ impl GenericType {
                 GenericElement::Variable { name, .. },
                 GenericElement::Variable { name: other, .. },
             ) => Some(name == other),
-            (a @ GenericElement::Captured(..), b @ GenericElement::Captured(..)) => {
-                (a != b).then_some(false)
-            }
             (a, b) => Some(a == b),
         }
     }

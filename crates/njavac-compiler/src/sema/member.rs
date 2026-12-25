@@ -7,8 +7,8 @@ use super::{ClassMembers, FieldId, FieldInfo, MethodHeader};
 use crate::ast::{ClassId, ClassTable, ClassType, ClassUse, Name};
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::library::{
-    ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, ClassFileRecord, FieldRecord, JAVA_LANG_OBJECT,
-    LibraryError, MethodRecord, Origin, Supertype, View, is_inherited,
+    ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, CaptureId, ClassFileRecord, FieldRecord,
+    JAVA_LANG_OBJECT, LibraryError, MethodRecord, Origin, Supertype, View, is_inherited,
 };
 use crate::span::Span;
 
@@ -230,7 +230,12 @@ impl<'a> Members<'a> {
     }
 
     /// How a type of `class` sees the members of the one at `position` of its hierarchy.
-    fn member_view(self, class: ClassUse, position: usize) -> Result<MemberView<'a>, LibraryError> {
+    fn member_view(
+        self,
+        class: ClassUse,
+        capture: CaptureId,
+        position: usize,
+    ) -> Result<MemberView<'a>, LibraryError> {
         let classes = self.classes;
         // The supertypes can be missing, and only the type parameters of the class itself need
         // them.
@@ -248,7 +253,7 @@ impl<'a> Members<'a> {
         Ok(MemberView {
             view: own_view.unwrap_or(view),
             substitution: seen.substitution.as_ref(),
-            receiver: class,
+            receiver: Some((class, capture)),
         })
     }
 
@@ -256,11 +261,12 @@ impl<'a> Members<'a> {
     fn library_field(
         self,
         class: ClassUse,
+        capture: CaptureId,
         position: usize,
         field: &'a FieldRecord,
     ) -> Result<FoundField<'a>, LibraryError> {
         let view = if field.ty.generic.is_some() && !field.is_static() {
-            self.member_view(class, position)?
+            self.member_view(class, capture, position)?
         } else {
             MemberView::DECLARED
         };
@@ -271,6 +277,7 @@ impl<'a> Members<'a> {
     pub(super) fn library_method(
         self,
         class: ClassUse,
+        capture: CaptureId,
         position: usize,
         declaring: &ClassFileRecord,
         method: &'a MethodRecord,
@@ -280,7 +287,7 @@ impl<'a> Members<'a> {
             && !method.is_static()
             && method.signature.unmatched.is_none();
         let view = if has_view {
-            self.member_view(class, position)?
+            self.member_view(class, capture, position)?
         } else {
             MemberView::DECLARED
         };
@@ -301,6 +308,7 @@ impl<'a> Members<'a> {
         access: Access<'_>,
     ) -> Result<Found<FoundField<'a>>, LibraryError> {
         let class = searched.class;
+        let capture = self.classes.new_capture(searched);
         let mut found = Found::nothing();
         let own_field = match class {
             ClassType::Source(id) => {
@@ -319,7 +327,7 @@ impl<'a> Members<'a> {
             return Ok(found);
         } else if record.fields.iter().any(|it| it.name == name) {
             for field in record.fields.iter().filter(|it| it.name == name) {
-                let member = self.library_field(searched, 0, field)?;
+                let member = self.library_field(searched, capture, 0, field)?;
                 found.add(record, field.flags, member, access);
             }
             return Ok(found);
@@ -330,7 +338,7 @@ impl<'a> Members<'a> {
             let record = &class.fields[position];
             let field = match self.source_class(class) {
                 Some(class) => FoundField::Source(self.of(class).field_at(position)),
-                None => self.library_field(searched, owner, record)?,
+                None => self.library_field(searched, capture, owner, record)?,
             };
             if is_inherited(types, owner, record.flags) {
                 found.add(class, record.flags, field, access);
@@ -388,6 +396,7 @@ impl<'a> Members<'a> {
         access: Access<'_>,
     ) -> Result<Found<FoundMethod<'a>>, LibraryError> {
         let class = searched.class;
+        let capture = self.classes.new_capture(searched);
         let accepts =
             |method: FoundMethod<'_>| argument_count.is_none_or(|count| method.accepts(count));
         let mut found = Found::nothing();
@@ -403,7 +412,7 @@ impl<'a> Members<'a> {
             let flags = record.flags;
             let method = match self.source_class(class) {
                 Some(class) => FoundMethod::Source(&self.of(class).method_headers[member.position]),
-                None => self.library_method(searched, member.owner, class, record)?,
+                None => self.library_method(searched, capture, member.owner, class, record)?,
             };
             if accepts(method) {
                 found.add(class, flags, method, access);

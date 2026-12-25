@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use super::class_file::MAX_NESTING;
 use super::generic::{
-    Capture, GenericElement, GenericType, LevelArguments, Substitution, TypeArgument, all_equal,
+    Capture, CaptureId, GenericElement, GenericType, LevelArguments, Substitution, TypeArgument,
+    all_equal,
 };
 use super::signature::TypeParameter;
 use super::{
@@ -324,7 +325,8 @@ pub(crate) fn certainly_converts(
     let itself = if own_levels.is_empty() {
         scope.named(&types[0].record, true)
     } else {
-        let Some(own_types) = types_of_parameters(&types[0], own_levels) else {
+        let Some(own_types) = types_of_parameters(&types[0], own_levels, CaptureId::Comparison(0))
+        else {
             return false;
         };
         Link::Typed(own_types)
@@ -355,12 +357,13 @@ pub(crate) fn certainly_converts(
 }
 
 /// The types that a type of `class` with the type arguments `levels` gives the type parameters in
-/// its scope. For a wildcard this is the type variable of its capture (JLS 25 §5.1.10), or an
+/// its scope. For a wildcard this is the type variable of the capture `id` (JLS 25 §5.1.10), or an
 /// unknown type if the capture is not simple. Nothing if the numbers differ, as for class files of
 /// different versions.
 pub(crate) fn types_of_parameters(
     class: &Supertype,
     levels: &[LevelArguments],
+    id: CaptureId,
 ) -> Option<Substitution> {
     let arguments = arguments_in_scope(class, levels)?;
     let is_simple = is_simple_capture(Some(class), levels);
@@ -373,6 +376,7 @@ pub(crate) fn types_of_parameters(
         {
             let capture = capture.get_or_insert_with(|| {
                 Arc::new(Capture {
+                    id,
                     class: class.record.name.as_str().into(),
                     arguments: levels.to_vec(),
                 })
@@ -416,16 +420,17 @@ pub(crate) fn is_simple_capture(class: Option<&Supertype>, levels: &[LevelArgume
 /// The type arguments that a type of `class` has for the supertype that it sees as `seen`, for
 /// each type parameter in scope there. `levels` are those of the type, if they are known. A
 /// wildcard that the class passes on stays one, and comes with the position of its type parameter
-/// among all in the scope of `class`. Nothing if they are not known, or if this takes more than
-/// `left`.
+/// among all in the scope of `class`. Other types have the type variables of the capture `id`.
+/// Nothing if they are not known, or if this takes more than `left`.
 pub(crate) fn arguments_of_supertype(
     class: &Supertype,
     levels: Option<&[LevelArguments]>,
     seen: &SeenSupertype,
+    id: CaptureId,
     left: &mut usize,
 ) -> Option<Vec<(TypeArgument, Option<usize>)>> {
     let own = levels.and_then(|levels| {
-        let types = types_of_parameters(class, levels)?;
+        let types = types_of_parameters(class, levels, id)?;
         Some((arguments_in_scope(class, levels)?, types))
     });
     let (own, own_types) = own.unwrap_or_default();
@@ -450,16 +455,18 @@ pub(crate) fn arguments_of_supertype(
 }
 
 /// The declared bounds of the type parameter at `position` of all in the scope of `class`, with
-/// the types that a type with the type arguments `levels` gives the type parameters in them.
+/// the types that a type with the type arguments `levels` and the capture `id` gives the type
+/// parameters in them.
 /// Nothing if the numbers differ, as for class files of different versions, or if this takes more
 /// than `left`.
 pub(crate) fn bounds_of_parameter(
     class: &Supertype,
     levels: &[LevelArguments],
     position: usize,
+    id: CaptureId,
     left: &mut usize,
 ) -> Option<Vec<GenericType>> {
-    let mut types = types_of_parameters(class, levels)?;
+    let mut types = types_of_parameters(class, levels, id)?;
     let mut inner = 0;
     for (_, parameters) in &class.scope.levels {
         if let Some(parameter) = parameters.get(position - inner) {

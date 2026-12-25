@@ -27,9 +27,10 @@ use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::java_string::JavaString;
 use crate::library::{
     ACC_ABSTRACT, ACC_FINAL, ACC_INTERFACE, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC,
-    Access, Body, ClassFileRecord, FieldRecord, Hierarchy, InnerClassRecord, JAVA_LANG_OBJECT,
-    JAVA_LANG_STRING, LevelArguments, Library, LibraryClassId, LibraryError, MethodNames,
-    MethodRecord, Nesting, Origin, SeenSupertype, SourceClasses, Supertype, UsedClasses, View,
+    Access, Body, CaptureId, ClassFileRecord, FieldRecord, Hierarchy, InnerClassRecord,
+    JAVA_LANG_OBJECT, JAVA_LANG_STRING, LevelArguments, Library, LibraryClassId, LibraryError,
+    MethodNames, MethodRecord, Nesting, Origin, SeenSupertype, SourceClasses, Supertype,
+    UsedClasses, View,
 };
 use crate::span::{Anchor, Span};
 
@@ -1004,6 +1005,8 @@ pub struct ClassTable<'l> {
     /// The class or interface that an intersection type induces in a package.
     induced: RefCell<FxHashMap<(IntersectionId, String), ClassType>>,
     arguments: RefCell<Interned<Vec<LevelArguments>>>,
+    /// The number of the next capture.
+    next_capture: Cell<u32>,
 }
 
 /// The different values of one kind in a compilation, in the order of their first use.
@@ -1164,6 +1167,7 @@ impl<'l> ClassTable<'l> {
             intersections: RefCell::default(),
             induced: RefCell::default(),
             arguments: RefCell::default(),
+            next_capture: Cell::new(0),
         }
     }
 
@@ -1235,6 +1239,25 @@ impl<'l> ClassTable<'l> {
         id.map_or(TypeArguments::Given, |id| {
             TypeArguments::Known(ArgumentsId(id))
         })
+    }
+
+    /// The identity of the capture of `ty`, a type in which an expression selects members. Without
+    /// known type arguments it has no type variables, and any identity will do.
+    pub(crate) fn new_capture(&self, ty: ClassUse) -> CaptureId {
+        let number = self.next_capture.get();
+        if let TypeArguments::Known(_) = ty.arguments {
+            self.next_capture.set(number + 1);
+        }
+        CaptureId::Selection(number)
+    }
+
+    pub(crate) fn next_capture(&self) -> u32 {
+        self.next_capture.get()
+    }
+
+    /// Make `number` that of the next capture, and return the one that it replaces.
+    pub(crate) fn replace_next_capture(&self, number: u32) -> u32 {
+        self.next_capture.replace(number)
     }
 
     /// Whether a type of `class` can be raw or have type arguments (JLS 25 §4.8). Its supertypes

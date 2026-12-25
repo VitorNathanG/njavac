@@ -5,8 +5,8 @@ use super::library_member::{VariableParameter, can_be_in_class_file, declared_ty
 use super::subtyping::{class_of, is_interface, is_reference_subtype, parts, unboxed_type};
 use crate::ast::{ClassTable, ClassType, ClassUse, TypeArguments};
 use crate::library::{
-    Capture, GenericElement, GenericType, LevelArguments, LibraryError, Substitution, Supertype,
-    TypeArgument, View, all_hold, any_holds, arguments_in_scope, arguments_of_supertype,
+    Capture, CaptureId, GenericElement, GenericType, LevelArguments, LibraryError, Substitution,
+    Supertype, TypeArgument, View, all_hold, any_holds, arguments_in_scope, arguments_of_supertype,
     bounds_of_parameter, is_simple_capture, position_in_scope, types_of_parameters,
 };
 
@@ -291,6 +291,8 @@ impl<'a> Use<'a> {
 /// types do not tell it or the work is too much.
 struct Question<'c, 'l> {
     classes: &'c ClassTable<'l>,
+    /// How many types it has captured.
+    captures: u32,
     work: usize,
     depth: usize,
 }
@@ -299,9 +301,15 @@ impl<'c, 'l> Question<'c, 'l> {
     fn new(classes: &'c ClassTable<'l>) -> Self {
         Self {
             classes,
+            captures: 0,
             work: MAX_WORK,
             depth: 0,
         }
+    }
+
+    fn new_capture(&mut self) -> CaptureId {
+        self.captures += 1;
+        CaptureId::Comparison(self.captures)
     }
 
     /// How a type of the class `from` converts to one of `to`, which is the same class or a
@@ -356,6 +364,7 @@ impl<'c, 'l> Question<'c, 'l> {
         if all.all(|it| *it == TypeArgument::Unbounded) {
             return Ok(Some(true));
         }
+        let id = self.new_capture();
         let Some(position) = position else {
             let Some(from_levels) = from.list else {
                 return Ok(None);
@@ -372,7 +381,7 @@ impl<'c, 'l> Question<'c, 'l> {
                 let bounds = |left: &mut usize| {
                     let class = &classes.supertypes(from.class).ok()?[0];
                     let position = position_in_scope(class, from_levels, nth)?;
-                    bounds_of_parameter(class, from_levels, position, left)
+                    bounds_of_parameter(class, from_levels, position, id, left)
                 };
                 self.contains_captured(other, own, is_simple, &bounds)
             });
@@ -381,7 +390,7 @@ impl<'c, 'l> Question<'c, 'l> {
         let types = self.classes.supertypes(from.class)?;
         let given = from.with_arguments(TypeArguments::Given);
         let (_, seen) = self.classes.seen(given, position)?;
-        let own = arguments_of_supertype(&types[0], from.list, seen, &mut self.work);
+        let own = arguments_of_supertype(&types[0], from.list, seen, id, &mut self.work);
         let others = arguments_in_scope(&types[position], to_levels);
         let (Some(own), Some(others)) = (own, others) else {
             return Ok(None);
@@ -390,8 +399,9 @@ impl<'c, 'l> Question<'c, 'l> {
         let is_simple = is_simple_capture(Some(&types[0]), from_levels);
         let pairs = own.iter().zip(others);
         Ok(all_hold(pairs.map(|((own, position), other)| {
-            let bounds =
-                |left: &mut usize| bounds_of_parameter(&types[0], from_levels, (*position)?, left);
+            let bounds = |left: &mut usize| {
+                bounds_of_parameter(&types[0], from_levels, (*position)?, id, left)
+            };
             self.contains_captured(other, own, is_simple, &bounds)
         })))
     }
@@ -434,6 +444,8 @@ impl<'c, 'l> Question<'c, 'l> {
             (Unbounded, _) => Some(true),
             (Exact(ty), Exact(other)) => self.are_equal(other, ty),
             (Exact(_), Extends(_) | Unbounded) | (Super(_), Extends(_) | Unbounded) => Some(false),
+            // The type variable of `other` is new.
+            (Exact(ty), Super(_)) if ty.is_of_captured_variable() => Some(false),
             (Exact(ty), Super(bound)) => self.is_only_type_above(bound, ty),
             (Extends(bound), Exact(other)) => self.is_subtype(other, bound),
             (Extends(bound), Extends(other)) => match self.is_subtype(other, bound) {
@@ -512,9 +524,7 @@ impl<'c, 'l> Question<'c, 'l> {
         } else {
             Some(false)
         };
-        // Both can be one variable.
-        let can_be_one = [ty, other].iter().all(|it| it.is_of_captured_variable());
-        any_holds([above, below]).filter(|found| *found || !can_be_one)
+        any_holds([above, below])
     }
 
     /// Whether `ty` is a subtype of the lower bound of a captured type variable, or an array of
@@ -561,7 +571,13 @@ impl<'c, 'l> Question<'c, 'l> {
         }
         let class = self.captured_class(capture);
         let declared = class.and_then(|class| {
-            bounds_of_parameter(class, &capture.arguments, position, &mut self.work)
+            bounds_of_parameter(
+                class,
+                &capture.arguments,
+                position,
+                capture.id,
+                &mut self.work,
+            )
         });
         match declared {
             Some(declared) => bounds.extend(declared.into_iter().map(Some)),
@@ -654,13 +670,14 @@ impl<'c, 'l> Question<'c, 'l> {
         position: usize,
     ) -> Result<Option<Substitution>, LibraryError> {
         let class = &self.classes.supertypes(from.class)?[0];
+        let id = self.new_capture();
         let (view, seen) = self
             .classes
             .seen(from.with_arguments(from.arguments), position)?;
         if view != View::NotRaw {
             return Ok(None);
         }
-        let own = from.list.and_then(|it| types_of_parameters(class, it));
+        let own = from.list.and_then(|it| types_of_parameters(class, it, id));
         let (Some(own), Some(seen)) = (own, &seen.substitution) else {
             return Ok(None);
         };

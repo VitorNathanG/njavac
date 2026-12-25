@@ -2710,8 +2710,12 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             .filter(|it| it.name == CONSTRUCTOR_NAME && it.is_potentially_applicable(args.len()));
         let mut found = Found::nothing();
         let access = self.constructor_access(caller);
+        let capture = classes.new_capture(ty);
         for constructor in constructors {
-            let method = self.class.all.library_method(ty, 0, record, constructor)?;
+            let method = self
+                .class
+                .all
+                .library_method(ty, capture, 0, record, constructor)?;
             found.add(record, constructor.flags, method, access);
         }
         let outer = classes.enclosing_instance(class)?;

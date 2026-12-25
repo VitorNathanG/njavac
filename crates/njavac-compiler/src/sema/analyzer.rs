@@ -463,7 +463,9 @@ pub(super) fn analyze_constructor(
     let (call, alternate) = match explicit_call {
         Some((_, _, _, span)) if !jls_reachable => return Err(unreachable_statement(span).into()),
         Some((ConstructorCallee::This, _, args, span)) => {
+            let around = analyzer.start_captures();
             let (target, call) = analyzer.validate_alternate_call(args, span, exprs)?;
+            class.classes.replace_next_capture(around);
             (ConstructorCall::This(call), Some((target, span)))
         }
         _ => {
@@ -472,7 +474,9 @@ pub(super) fn analyze_constructor(
                 None => (None, &[][..], name_span),
             };
             let unassigned = analyzer.flow.du.clone();
+            let around = analyzer.start_captures();
             let call = analyzer.validate_super_call(qualifier, args, span, exprs)?;
+            class.classes.replace_next_capture(around);
             assigns_in_arguments = analyzer.assigns_blank_field(&unassigned);
             analyzer.finish_super_call(instance_init);
             (ConstructorCall::Super(call), None)
@@ -645,6 +649,9 @@ struct MethodAnalyzer<'a, 'c, 'm> {
     /// Whether the analyzed code runs before the constructor call returns, when
     /// `this` is uninitialized.
     early_construction: bool,
+    /// The number of the first capture in a statement. The body of a class that is inside an
+    /// expression has other numbers than the captures before it in that expression.
+    first_capture: u32,
     /// Whether the code is in a constructor and not in an initializer, so that it has the
     /// enclosing instance of an inner class as a parameter.
     has_outer_parameter: bool,
@@ -701,6 +708,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             permitted,
             has_this,
             early_construction: false,
+            first_capture: class.classes.next_capture(),
             has_outer_parameter: false,
             is_omitted: false,
             cast_operand: None,
@@ -842,7 +850,9 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         self.mode = AnalyzerMode::Initializer {
                             current_order: field.member_order,
                         };
+                        let around = self.start_captures();
                         self.validate_var_init(init, field.source_type, exprs)?;
+                        self.class.classes.replace_next_capture(around);
                     }
                 }
                 ClassMember::StaticInit(block) | ClassMember::InstanceInit(block) => {
@@ -1809,7 +1819,17 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         exprs: &ExprArena,
         jls_reachable: bool,
     ) -> SemaResult<bool> {
-        self.validate_stmt_with_label(stmt, exprs, jls_reachable, None)
+        let around = self.start_captures();
+        let result = self.validate_stmt_with_label(stmt, exprs, jls_reachable, None);
+        self.class.classes.replace_next_capture(around);
+        result
+    }
+
+    /// Start the numbers of the captures again for a statement, or for an expression outside of
+    /// one. The types of its values get into no other one, and the types with a number stay few
+    /// this way. Return the number with which the code around goes on.
+    fn start_captures(&self) -> u32 {
+        self.class.classes.replace_next_capture(self.first_capture)
     }
 
     /// Validate the statements of a scope. Return whether the last one can complete normally.

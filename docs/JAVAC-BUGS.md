@@ -781,7 +781,7 @@ public class UncheckedKeepsResult {
 #### `? super X` Taken as the Type `X` (JLS 25 §4.5.1, §4.10.2)
 
 - OpenJDK JBS: None confirmed.
-- Specification rule: only the type `X` itself is contained in the type argument `X` (JLS 25 §4.5.1). The type `Comparator<? super Object>` is therefore no subtype of `Comparator<Object>` (§4.10.2), although `Object` has no other supertype.
+- Specification rule: only the type `X` itself is contained in the type argument `X` (JLS 25 §4.5.1). The type `Comparator<? super Object>` is therefore no subtype of `Comparator<Object>` (§4.10.2), although `Object` has no other supertype. The capture of `Bin<? super Number>` with `class Bin<T extends Number>` has a new type variable (§5.1.10), also if `Number` is both of its bounds.
 - Minimal reproducer (`SuperObjectAsObject.java`):
 
 ```java
@@ -799,9 +799,9 @@ public class SuperObjectAsObject {
 }
 ```
 
-- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and `java -Xverify:all SuperObjectAsObject` prints `Comparator<Object>`.
-- Required `njavac` behavior: select `over(Object)`, and reject the call of `nested` with `NJS0001`.
-- Current `njavac` status: where the types are equal but for `? super`, the call returns `NJS1001`, verified by compiler tests with classes from class files.
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and `java -Xverify:all SuperObjectAsObject` prints `Comparator<Object>`. With the methods `items()` of the type `List<T>`, `put(List<T>)` and `put(Object)` in `Bin`, the call `bin.put(bin.items())` runs `put(List<T>)` (`CaptureAboveItsBound.java`).
+- Required `njavac` behavior: select `over(Object)` and `put(Object)`, and reject the call of `nested` with `NJS0001`.
+- Current `njavac` status: implemented for the type variables of two captures, verified by compiler tests and a corpus program. Where the types are equal but for `? super`, as in `SuperObjectAsObject.java`, the call returns `NJS1001`, verified by compiler tests with classes from class files.
 
 #### Lower Bound of One Captured Type Variable Not Used for Another One (JLS 25 §4.10.2, §5.1.10)
 

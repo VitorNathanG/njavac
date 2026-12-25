@@ -22,6 +22,7 @@ const CLASSES: &str = "
     class Box = <T:{O}>{O}
       field v {O} = TT;
       final field last {O} = TT;
+      field items LList; = LList<TT;>;
       get(){O} = ()TT;
       get(LList;){O} = (LList<{S}>;)TT;
       pick(LList;){O} = (LList<*>;)TT;
@@ -39,15 +40,26 @@ const CLASSES: &str = "
       from(LColl;)V = (LColl<+TT;>;)V
       two(LColl;)V = (LColl<TT;>;)V
       two(LList;)V = (LList<TT;>;)V
+      eat(LList;)V = (LList<TT;>;)V
+      eat({O})V
+      nest({O}LList;)V = ({O}LList<TT;>;)V
+      nest({O}{O})V
     class Grid : Box = <E:{O}>LBox<[TE;>;
     class Two = <A:{O}B:{O}>{O}
       flip()LTwo; = ()LTwo<TB;TA;>;
       map()LMap; = ()LMap<TA;TB;>;
+      one(LColl;)V = (LColl<TA;>;)V
+      one(LList;)V = (LList<TB;>;)V
       grow()LTwo; = ()LTwo<-LMap<TA;TB;>;-LMap<TA;TB;>;>;
     class Num = <T:Ljava/lang/Number;>{O}
       field v Ljava/lang/Number; = TT;
       get()Ljava/lang/Number; = ()TT;
       list()LList; = ()LList<TT;>;
+      eat(LList;)V = (LList<TT;>;)V
+      eat({O})V
+    class Rows : - Coll = <E:{O}>{O}LColl<LList<TE;>;>;
+      take(LColl;)V = (LColl<LList<TE;>;>;)V
+      take({O})V
     class NumBox : Box = <T:Ljava/lang/Number;>LBox<TT;>;
     class Whole = <T:{I}>{O}
       field v {I} = TT;
@@ -135,6 +147,7 @@ const CLASSES: &str = "
       flags()LBox; = ()LBox<+Ljava/lang/Boolean;>;
       shorts()LBox; = ()LBox<+Ljava/lang/Short;>;
       sup()LBox; = ()LBox<-{I}>;
+      rows()LRows; = ()LRows<*>;
       supByte()LBox; = ()LBox<-Ljava/lang/Byte;>;
       supList()LBox; = ()LBox<-LList<{S}>;>;
       supGone()LBox; = ()LBox<-LGone;>;
@@ -162,6 +175,7 @@ const CLASSES: &str = "
       fixedNumber()LFixed; = ()LFixed<+Ljava/lang/Number;>;
       numSame()LNum; = ()LNum<+Ljava/lang/Number;>;
       numSup()LNum; = ()LNum<-{I}>;
+      numTop()LNum; = ()LNum<-Ljava/lang/Number;>;
       numCmp()LNum; = ()LNum<+LCmp<{I}>;>;
       numText()LNum; = ()LNum<+{S}>;
       things()LLefts; = ()LLefts<+LThing;>;
@@ -178,6 +192,7 @@ const CLASSES: &str = "
       two()LTwo; = ()LTwo<-{S}+{I}>;
       mixed()LMixed; = ()LMixed<+{S}>;
       objects()LList; = ()LList<{O}>;
+      lower()LList; = ()LList<-{I}>;
       numbers()LList; = ()LList<Ljava/lang/Number;>;
       integers()LList; = ()LList<{I}>;
       strings()LList; = ()LList<{S}>;
@@ -309,6 +324,8 @@ fn a_value_has_the_bounds_of_its_type_variable() {
         ("u.things().get()", "LThing;", Yes),
         ("u.both().get()", "LRight;", Yes),
         ("u.both().get()", "LThing;", No),
+        // Both bounds have the variable itself as the type argument of their common supertype.
+        ("u.colls().get()", "LOtherColl<+LColl<*>;>;", Yes),
         ("u.rec().get()", "LCmp<+LCmp<*>;>;", Yes),
         ("u.rec().get()", "LCmp<{I}>;", No),
         // The bound is another variable.
@@ -391,22 +408,51 @@ fn a_capture_that_says_more_than_its_type_variables_has_no_answer() {
 }
 
 #[test]
-fn two_type_variables_with_one_description_are_not_known_to_be_equal() {
+fn each_selection_of_a_member_has_its_own_type_variables() {
     let (_root, library) = library();
-    let message = "a generic or inaccessible type in a call of method";
-    unsupported(
-        &library,
-        message,
-        &[
-            "u.ints().same(u.ints().list());",
-            "u.ints().from(u.ints().list());",
-            "u.ints().self().same(u.ints().list());",
-            // Two methods of one value have one type variable, but this is not known.
-            "u.ints().two(raw);",
-            // The lower bound of the second type variable is below the bound with the first one.
-            "u.pair().take(u.integers());",
-        ],
-    );
+    let list = "(LList;)V";
+    let object = "(Ljava/lang/Object;)V";
+    for (code, descriptor) in [
+        // The methods that one selection finds have the same variable.
+        ("u.any().two(raw);", list),
+        ("u.ints().two(raw);", list),
+        ("u.sup().two(raw);", list),
+        ("u.box().eat(u.box().list());", list),
+        ("u.any().eat(u.any().list());", object),
+        ("u.ints().eat(u.ints().list());", object),
+        ("u.sup().eat(u.sup().list());", object),
+        ("u.sup().eat(u.lower());", object),
+        ("u.ints().self().eat(u.ints().self().list());", object),
+        ("u.ints().eat(u.ints().items);", object),
+        // The bounds of the variable do not make it another type.
+        ("u.numTop().eat(u.numTop().list());", object),
+        // The argument has a variable of its own in the comparison, too.
+        ("u.rows().take(u.rows());", object),
+        // The body of the class is between the captures.
+        (
+            "u.ints().nest(new Object() { void g() { u.any(); } }, u.ints().list());",
+            "(Ljava/lang/Object;Ljava/lang/Object;)V",
+        ),
+    ] {
+        let references = references(&library, &in_method(code));
+        let selected = references.last().unwrap();
+        assert!(selected.ends_with(descriptor), "{code}: {selected}");
+    }
+    for code in [
+        "u.ints().same(u.ints().list());",
+        "u.ints().from(u.ints().list());",
+        "u.ints().self().same(u.ints().list());",
+        "u.sup().same(u.sup().list());",
+        "u.sup().from(u.numbers());",
+        "u.ints().same(u.strs().list());",
+        "u.ints().into(u.strings());",
+        "u.ints().same(u.integers());",
+        // The type variables of one capture are different, too.
+        "u.two().one(raw);",
+    ] {
+        let found = refusal(&library, &in_method(code));
+        assert_eq!(found.0, SemanticError, "{code}: {}", found.1);
+    }
     accepted(
         &library,
         &[
@@ -418,21 +464,64 @@ fn two_type_variables_with_one_description_are_not_known_to_be_equal() {
             "u.ints().into(u.numbers());",
         ],
     );
-    for code in [
-        "u.sup().from(u.numbers());",
-        "u.ints().same(u.strs().list());",
-        "u.ints().into(u.strings());",
-        "u.ints().same(u.integers());",
-    ] {
-        assert_eq!(
-            refusal(&library, &in_method(code)).0,
-            SemanticError,
-            "{code}"
-        );
-    }
+    // The lower bound of the second type variable is below the bound with the first one.
+    unsupported(
+        &library,
+        "a generic or inaccessible type in a call of method",
+        &["u.pair().take(u.integers());"],
+    );
     // The captured types double with each call.
     let calls = ".grow()".repeat(40);
     accepted(&library, &[&format!("u.two(){calls}.flip();")]);
+}
+
+/// Each capture of `Wide<?>` adds 250 lists of type arguments to those of the program, which can
+/// have 65,536.
+#[test]
+fn the_captures_of_a_statement_do_not_count_for_the_next_one() {
+    use std::fmt::Write as _;
+
+    let mut parameters = String::new();
+    let mut classes = String::from("interface Pair = <A:{O}B:{O}>{O}\n");
+    for position in 0..250 {
+        write!(parameters, "LPair<TT;LK{position};>;").unwrap();
+        writeln!(classes, "interface K{position}").unwrap();
+    }
+    let erased = "LPair;".repeat(250);
+    let (_root, library) = class_path(&format!(
+        "{classes}
+        class Wide = <T:{{O}}>{{O}}
+          static of()LWide; = ()LWide<*>;
+          m({erased})I = ({parameters})I
+        class Base
+          <init>(I)V"
+    ));
+    let call = format!("Wide.of().m({})", vec!["null"; 250].join(", "));
+    let each = |text: &str| -> String {
+        let copies = (0..300).map(|it| text.replace('#', &it.to_string()));
+        copies.collect()
+    };
+
+    let one_statement = format!(
+        "class X {{ int[] f() {{ return new int[] {{ {} }}; }} }}",
+        { each(&format!("{call}, ")) }
+    );
+    let (code, message) = refusal(&library, &one_statement);
+    assert_eq!(code, UnsupportedSemantic, "{message}");
+    assert!(message.contains("in a call of method `m`"), "{message}");
+
+    for program in [
+        each(&format!("class X# {{ void f() {{ {call}; }} }} ")),
+        each(&format!("class X# {{ int f = {call}; }} ")),
+        each(&format!(
+            "class X# extends Base {{ X#() {{ super({call}); }} }} "
+        )),
+        each(&format!(
+            "class X# {{ X#(int a) {{ }} X#() {{ this({call}); }} }} "
+        )),
+    ] {
+        accept(&library, &program);
+    }
 }
 
 #[test]
@@ -446,8 +535,6 @@ fn a_value_without_one_type_is_refused() {
             "u.numText().get();",
             "u.recInt().get();",
             "u.arrays().get();",
-            // It is open whether the arguments of the common supertype are equal.
-            "u.colls().get();",
             // The class files are of different versions.
             "u.moved().get();",
             // An element of a list of arrays of a type variable.
