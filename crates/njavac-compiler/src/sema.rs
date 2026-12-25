@@ -83,7 +83,9 @@ use qualified::{FoundSuperclasses, QualifiedSuperclasses};
 use scope::{Scope, UnitScope};
 pub(crate) use source_type::{ClassUse, SourceType, TypeArguments};
 use static_import::ImportedField;
-use subtyping::{Support, conditional_reference_type, is_interface, reference_comparison};
+use subtyping::{
+    Support, class_of, conditional_reference_type, is_interface, reference_comparison,
+};
 
 /// Internal name of every constructor.
 const CONSTRUCTOR_NAME: &str = "<init>";
@@ -2173,24 +2175,16 @@ impl<'a> ClassContext<'a> {
 
     /// How a value of type `ty` selects a member (JLS 25 §6.6.2.1).
     fn access_through(&self, ty: SourceType) -> Result<Access<'a>, LibraryError> {
-        let types = match ty {
-            SourceType::Class(class, _) => self.classes.supertypes(class)?,
-            _ => &[],
+        let types = match ty.as_class() {
+            Some(it) => self.classes.supertypes(it.class)?,
+            None => &[],
         };
         Ok(self.scope.access.with(Selection::Through(types)))
     }
 
     /// Whether the analyzed class can use the members of a value of type `ty`.
     fn is_accessible_type(&self, ty: SourceType) -> Result<bool, LibraryError> {
-        let class = match ty {
-            SourceType::Class(class, _) => Some(class),
-            SourceType::Array(array) => match array.element() {
-                ArrayElement::Class(class) => Some(class),
-                ArrayElement::Primitive(_) => None,
-            },
-            _ => None,
-        };
-        match class {
+        match class_of(ty) {
             Some(ClassType::Source(class)) => {
                 Ok(self.classes.is_accessible(class, self.scope.access))
             }

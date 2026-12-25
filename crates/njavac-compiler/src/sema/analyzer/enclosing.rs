@@ -127,9 +127,9 @@ impl MethodAnalyzer<'_, '_, '_> {
     ) -> SemaResult<ClassType> {
         let ty = self.validate_expr_value(qualifier, exprs)?;
         self.require_accessible_type(ty, name)?;
-        let member = match ty {
-            SourceType::Class(class, _) => self.scope.member_class(class, name)?,
-            _ => None,
+        let member = match ty.as_class() {
+            Some(it) => self.scope.member_class(it.class, name)?,
+            None => None,
         };
         let member = member.ok_or_else(|| unknown_symbol(name))?;
         if self.class.classes.enclosing_instance(member)?.is_none() {
@@ -224,7 +224,7 @@ impl MethodAnalyzer<'_, '_, '_> {
         };
         self.require_accessible_type(ty, &name)?;
         let outer = SourceType::class(outer);
-        if !matches!(ty, SourceType::Class(_, _)) || !is_reference_subtype(classes, ty, outer)? {
+        if ty.as_class().is_none() || !is_reference_subtype(classes, ty, outer)? {
             let message = format!(
                 "the enclosing instance of `{}` must be a `{}`, not a `{}`",
                 name.text,

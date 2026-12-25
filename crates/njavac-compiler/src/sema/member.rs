@@ -3,7 +3,7 @@
 use super::capture::{Environment, VisibleVariable};
 use super::library_member::redeclares_object_method;
 use super::scope::Scope;
-use super::{ClassMembers, ClassUse, FieldId, FieldInfo, MethodHeader, TypeArguments};
+use super::{ClassMembers, ClassUse, FieldId, FieldInfo, MethodHeader};
 use crate::ast::{ClassId, ClassTable, ClassType, Name};
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::library::{
@@ -211,7 +211,7 @@ impl<'a> Members<'a> {
         if position == 0 && record.is_some_and(|it| !it.is_generic()) {
             return Ok(false);
         }
-        let has_arguments = class.arguments == TypeArguments::Unknown;
+        let has_arguments = class.arguments.are_given();
         let hierarchy = self.classes.hierarchy(class.class)?;
         Ok(hierarchy.is_some_and(|it| it.view(has_arguments, position) == View::Raw))
     }

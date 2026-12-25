@@ -37,7 +37,6 @@ Such an entry names the code that goes away with it, and is complete only when t
 
 ### Structure for Generics
 
-- Matches over type arguments: complete matches replace each equality test on `TypeArguments` and the default arms in `subtyping.rs` and `member.rs`, so that a new form of a type cannot count as raw. The output does not change.
 - One conversion per use: `sema` records a small value with the order cast, unboxing, primitive conversion, boxing, and one function emits it. A compound assignment has one for the load and one for the store. It replaces `ValueConversion`, `BoxConversion`, `is_checked_cast`, `casts_result`, and `boxed_variable`. The output does not change.
 - One walk over supertypes (JLS 4.10.2): it returns all ways to a supertype, and the users combine them. It replaces the separate walks in `views_of`, `NamedMethods::inherited`, and `conflicting_supertype`, which treat a wrong number of type arguments differently.
 - One model of declarations: typed signatures with thrown types (JLS 8.2) are filled from the source and from class files, and descriptors are derived from them. It replaces `recorded_members`, which passes source methods through descriptors, and the three partial tests for return-type-substitutable (JLS 8.4.5).

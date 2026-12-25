@@ -100,7 +100,10 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         let thrown = match (self.rethrown(expr, exprs), ty) {
             (Some(rethrown), _) => rethrown,
             (None, SourceType::Class(class, _)) => vec![class],
-            (None, _) => Vec::new(),
+            (None, SourceType::Null) => Vec::new(),
+            (None, SourceType::Void | SourceType::Primitive(_) | SourceType::Array(_)) => {
+                unreachable!("the value is a `Throwable`")
+            }
         };
         for exception in thrown {
             self.check_exception(exception, statement, &"`throw`")?;
@@ -116,7 +119,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         exprs: &ExprArena,
     ) -> SemaResult<bool> {
         let ty = self.validate_expr_value(statement.object, exprs)?;
-        if !matches!(ty, SourceType::Class(_, _) | SourceType::Array(_)) {
+        if !ty.is_reference() {
             let message = "`synchronized` requires a value of a reference type";
             return Err(Diagnostic::semantic(exprs.span(statement.object), message).into());
         }

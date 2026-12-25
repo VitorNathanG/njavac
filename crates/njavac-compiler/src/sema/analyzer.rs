@@ -1269,13 +1269,12 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         if uses_library(ty) {
             return Ok(true);
         }
-        let has_subclasses = matches!(
-            ty,
-            SourceType::Class(
-                ClassType::Object | ClassType::Serializable | ClassType::CloneableSerializable,
-                _,
+        let has_subclasses = ty.as_class().is_some_and(|it| {
+            matches!(
+                it.class,
+                ClassType::Object | ClassType::Serializable | ClassType::CloneableSerializable
             )
-        );
+        });
         if !has_subclasses {
             return Ok(false);
         }

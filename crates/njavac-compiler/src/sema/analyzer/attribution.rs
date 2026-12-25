@@ -217,8 +217,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.early_construction = early_construction;
         let receiver = receiver?;
         self.require_accessible_type(receiver, name)?;
-        if let SourceType::Class(class, arguments) = receiver {
-            let class = ClassUse { class, arguments };
+        if let Some(class) = receiver.as_class() {
             let access = FieldAccess::Expression;
             let target = self.resolve_member_field(expr, class, name, access, !is_this, usage)?;
             if is_own
@@ -740,13 +739,12 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// Unbox `expr` if its type `ty` is a wrapper class (JLS 25 §5.1.8). Returns the type of
     /// the converted value.
     pub(super) fn unboxed(&mut self, expr: ExprId, ty: SourceType) -> SourceType {
-        let (SourceType::Class(wrapper, _), Some(value)) =
-            (ty, unboxed_type(self.class.classes, ty))
+        let (Some(wrapper), Some(value)) = (ty.as_class(), unboxed_type(self.class.classes, ty))
         else {
             return ty;
         };
         let conversion = BoxConversion::Unboxing {
-            wrapper,
+            wrapper: wrapper.class,
             value,
             is_checked: false,
         };
@@ -900,9 +898,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             if let ExprKind::Select { name, .. } = &exprs[step] {
                 self.require_accessible_type(ty, name)?;
             }
-            ty = match (&exprs[step], ty) {
-                (ExprKind::Select { qualifier, name }, SourceType::Class(class, arguments)) => {
-                    let class = ClassUse { class, arguments };
+            ty = match (&exprs[step], ty.as_class()) {
+                (ExprKind::Select { qualifier, name }, Some(class)) => {
                     let is_this = is_this(exprs, *qualifier);
                     let access = FieldAccess::Expression;
                     let usage = FieldUse::Read;
@@ -913,7 +910,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     self.record_expr_facts(step, exprs, field_ty, DirectAttribution::Leaf);
                     field_ty
                 }
-                (ExprKind::Select { name, .. }, _) => {
+                (ExprKind::Select { name, .. }, None) => {
                     if !ty.is_array() || name.text != "length" {
                         return Err(Diagnostic::semantic(
                             name.span,
@@ -1347,7 +1344,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         ty: SourceType,
         exprs: &ExprArena,
     ) -> Option<PrimitiveType> {
-        if let SourceType::Primitive(primitive) = ty {
+        if let Some(primitive) = ty.as_primitive() {
             return Some(primitive);
         }
         let value = unboxed_type(self.class.classes, ty)?;
@@ -2143,7 +2140,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             | MethodQualifier::ClassName(class)
             | MethodQualifier::Expression(SourceType::Class(class, _)) => class,
             // The members of an array are those of `Object`, apart from its own.
-            MethodQualifier::Expression(_) => ClassType::Object,
+            MethodQualifier::Expression(SourceType::Array(_)) => ClassType::Object,
+            MethodQualifier::Expression(
+                SourceType::Void | SourceType::Null | SourceType::Primitive(_),
+            ) => unreachable!("a method is called on a reference type"),
         };
         let candidates = if is_imported {
             Candidates {
@@ -2777,10 +2777,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             return Ok(ValueConversion::from_convertible(converted, target));
         }
         // Only a constant can be narrowed, also before it is boxed.
-        let narrowed = match target {
-            SourceType::Class(_, _) => unboxed_type(self.class.classes, target),
-            _ => target.as_primitive(),
-        };
+        let narrowed = target
+            .as_primitive()
+            .or_else(|| unboxed_type(self.class.classes, target));
         let constant = self.expr_facts.expr_primitive_constant(expr);
         if let Some(narrowed) =
             narrowed.filter(|&it| is_implicit_constant_narrowing(it.into(), source, constant))
@@ -2821,7 +2820,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 self.box_value(expr, value, value)?
             }
             (SourceType::Class(_, _), SourceType::Primitive(_)) => self.unboxed(expr, source),
-            _ => source,
+            (SourceType::Void | SourceType::Null | SourceType::Array(_), _)
+            | (_, SourceType::Void | SourceType::Null | SourceType::Array(_))
+            | (SourceType::Primitive(_), SourceType::Primitive(_))
+            | (SourceType::Class(_, _), SourceType::Class(_, _)) => source,
         }))
     }
 
@@ -2965,12 +2967,12 @@ pub(super) enum MethodQualifier {
 impl MethodQualifier {
     /// `class`, in which the call searches the method, as the qualifier names it.
     fn searched(self, class: ClassType) -> ClassUse {
-        match self {
-            MethodQualifier::Expression(SourceType::Class(_, arguments)) => {
-                ClassUse { class, arguments }
-            }
-            _ => ClassUse::named(class),
+        if let MethodQualifier::Expression(ty) = self
+            && let Some(named) = ty.as_class()
+        {
+            return ClassUse { class, ..named };
         }
+        ClassUse::named(class)
     }
 }
 

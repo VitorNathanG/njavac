@@ -24,6 +24,17 @@ pub(crate) enum TypeArguments {
     Unknown,
 }
 
+impl TypeArguments {
+    /// Whether the type has type arguments. Without them, it is raw if its class has type
+    /// parameters.
+    pub(super) fn are_given(self) -> bool {
+        match self {
+            TypeArguments::None => false,
+            TypeArguments::Unknown => true,
+        }
+    }
+}
+
 /// A class whose members are searched, with the type arguments of the type that names it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ClassUse {
@@ -139,10 +150,24 @@ impl SourceType {
         }
     }
 
+    /// The class or interface that the type names, with its type arguments.
+    pub(super) fn as_class(self) -> Option<ClassUse> {
+        match self {
+            SourceType::Class(class, arguments) => Some(ClassUse { class, arguments }),
+            SourceType::Void
+            | SourceType::Null
+            | SourceType::Primitive(_)
+            | SourceType::Array(_) => None,
+        }
+    }
+
     pub(super) fn as_array(self) -> Option<SourceArray> {
         match self {
             SourceType::Array(array) => Some(array),
-            _ => None,
+            SourceType::Void
+            | SourceType::Null
+            | SourceType::Primitive(_)
+            | SourceType::Class(_, _) => None,
         }
     }
 
@@ -168,11 +193,14 @@ impl SourceType {
     }
 
     pub(super) fn is_array(self) -> bool {
-        matches!(self, SourceType::Array(_))
+        self.as_array().is_some()
     }
 
     pub(super) fn is_reference(self) -> bool {
-        matches!(self, SourceType::Class(_, _) | SourceType::Array(_))
+        match self {
+            SourceType::Class(_, _) | SourceType::Array(_) => true,
+            SourceType::Void | SourceType::Null | SourceType::Primitive(_) => false,
+        }
     }
 
     pub(super) fn is_reference_or_null(self) -> bool {
@@ -180,7 +208,7 @@ impl SourceType {
     }
 
     pub(super) fn is_primitive_or_string(self) -> bool {
-        matches!(self, SourceType::Primitive(_)) || self.is_string()
+        self.as_primitive().is_some() || self.is_string()
     }
 
     /// The type as a diagnostic writes it.

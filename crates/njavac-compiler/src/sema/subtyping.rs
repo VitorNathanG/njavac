@@ -121,7 +121,7 @@ pub(super) fn is_perhaps_raw(
 }
 
 /// The class of `ty` or of its element.
-fn class_of(ty: SourceType) -> Option<ClassType> {
+pub(super) fn class_of(ty: SourceType) -> Option<ClassType> {
     match ty {
         SourceType::Class(class, _) => Some(class),
         SourceType::Array(array) => match array.element() {
@@ -142,7 +142,7 @@ fn view(
     let name = &classes.library().record(class).name;
     Ok(hierarchy.flatten().map_or(View::NotRaw, |it| {
         let position = it.types.iter().position(|it| it.record.name == *name);
-        let has_arguments = ty.arguments() == TypeArguments::Unknown;
+        let has_arguments = ty.arguments().are_given();
         position.map_or(View::NotRaw, |position| it.view(has_arguments, position))
     }))
 }
@@ -161,25 +161,29 @@ pub(super) fn is_subtype(
     if !is_reference_subtype(classes, sub, sup)? {
         return Ok(Some(false));
     }
-    match (sup.arguments(), library_class(sup)) {
-        (TypeArguments::Unknown, Some(class)) => Ok(match view(classes, sub, class)? {
-            View::Raw => Some(false),
-            View::NotRaw => Some(true),
-            View::Undecided => None,
-        }),
-        _ => Ok(Some(true)),
-    }
+    let class = match sup.arguments() {
+        TypeArguments::None => None,
+        TypeArguments::Unknown => library_class(sup),
+    };
+    let Some(class) = class else {
+        return Ok(Some(true));
+    };
+    Ok(match view(classes, sub, class)? {
+        View::Raw => Some(false),
+        View::NotRaw => Some(true),
+        View::Undecided => None,
+    })
 }
 
 /// The class of the library that `ty` is or has as array element.
 fn library_class(ty: SourceType) -> Option<LibraryClassId> {
-    match ty {
-        SourceType::Class(ClassType::Library(class), _) => Some(class),
-        SourceType::Array(array) => match array.element() {
-            ArrayElement::Class(ClassType::Library(class)) => Some(class),
-            _ => None,
-        },
-        _ => None,
+    match class_of(ty)? {
+        ClassType::Library(class) => Some(class),
+        ClassType::Object
+        | ClassType::String
+        | ClassType::Serializable
+        | ClassType::CloneableSerializable
+        | ClassType::Source(_) => None,
     }
 }
 
@@ -262,7 +266,10 @@ pub(super) fn is_castable(classes: &ClassTable<'_>, from: SourceType, to: Source
             }
             Ok(true)
         }
-        _ => Ok(false),
+        (SourceType::Class(_, _), SourceType::Array(_))
+        | (SourceType::Array(_), SourceType::Class(_, _))
+        | (SourceType::Void | SourceType::Null | SourceType::Primitive(_), _)
+        | (_, SourceType::Void | SourceType::Null | SourceType::Primitive(_)) => Ok(false),
     }
 }
 
@@ -346,12 +353,10 @@ pub(super) fn is_strict_applicable(
     arg: SourceType,
     param: SourceType,
 ) -> Answer {
-    match (arg, param) {
-        (SourceType::Primitive(a), SourceType::Primitive(p)) => Ok(primitive_widens_to(a, p)),
-        (a, p) if a.is_reference_or_null() && p.is_reference_or_null() => {
-            is_reference_subtype(classes, a, p)
-        }
-        _ => Ok(false),
+    match (arg.as_primitive(), param.as_primitive()) {
+        (Some(arg), Some(param)) => Ok(primitive_widens_to(arg, param)),
+        (None, None) => is_reference_subtype(classes, arg, param),
+        (Some(_), None) | (None, Some(_)) => Ok(false),
     }
 }
 
@@ -370,7 +375,12 @@ pub(super) fn is_loosely_applicable(
         (SourceType::Class(_, _), SourceType::Primitive(param)) => {
             Ok(unboxed_type(classes, arg).is_some_and(|it| primitive_widens_to(it, param)))
         }
-        _ => is_strict_applicable(classes, arg, param),
+        (SourceType::Void | SourceType::Null | SourceType::Array(_), _)
+        | (_, SourceType::Void | SourceType::Null | SourceType::Array(_))
+        | (SourceType::Primitive(_), SourceType::Primitive(_))
+        | (SourceType::Class(_, _), SourceType::Class(_, _)) => {
+            is_strict_applicable(classes, arg, param)
+        }
     }
 }
 
@@ -395,7 +405,7 @@ const PRIMITIVE_TYPES: [PrimitiveType; 8] = [
 
 /// The type of the values that `ty` boxes, if it is a wrapper class (JLS 25 §5.1.8).
 pub(super) fn unboxed_type(classes: &ClassTable<'_>, ty: SourceType) -> Option<PrimitiveType> {
-    let SourceType::Class(ClassType::Library(class), _) = ty else {
+    let ClassType::Library(class) = ty.as_class()?.class else {
         return None;
     };
     let name = classes.library().record(class).name.as_str();
@@ -453,8 +463,14 @@ pub(crate) fn conditional_reference_type(
             },
             _ if has_library_type => return Ok(None),
             // Against an array or the common supertype of arrays.
-            (SourceType::Class(class @ ClassType::Source(class_id), _), _)
-            | (_, SourceType::Class(class @ ClassType::Source(class_id), _)) => {
+            (
+                SourceType::Class(class @ ClassType::Source(class_id), _),
+                SourceType::Class(_, _) | SourceType::Array(_),
+            )
+            | (
+                SourceType::Class(_, _) | SourceType::Array(_),
+                SourceType::Class(class @ ClassType::Source(class_id), _),
+            ) => {
                 if classes.is_interface(class_id)
                     || is_class_subtype(classes, class, ClassType::Serializable)?
                     || has_supertype(classes, class, CLONEABLE)?
@@ -464,7 +480,14 @@ pub(crate) fn conditional_reference_type(
                 break SourceType::object();
             }
             // `String` against an array or another array's common supertype.
-            _ => break SourceType::class(ClassType::Serializable),
+            (
+                SourceType::Class(_, _) | SourceType::Array(_),
+                SourceType::Class(_, _) | SourceType::Array(_),
+            ) => break SourceType::class(ClassType::Serializable),
+            (SourceType::Void | SourceType::Null | SourceType::Primitive(_), _)
+            | (_, SourceType::Void | SourceType::Null | SourceType::Primitive(_)) => {
+                unreachable!("the operands have reference types")
+            }
         }
     };
     let merged = wrap_dims(merged, shared_dims);
