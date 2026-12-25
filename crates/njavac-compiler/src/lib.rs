@@ -189,6 +189,7 @@ mod tests {
     mod archives;
     mod arrays;
     mod assertions;
+    mod captured_parameters;
     mod captured_values;
     mod casts;
     mod class_literals;

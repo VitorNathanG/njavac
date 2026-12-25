@@ -945,6 +945,123 @@ public class NestedNullOperand {
 - The same classification changes the method that a call selects: `select(n == 0 ? 1 : n == 1 ? null : (Integer) 1)` with `select(int)` and `select(Integer)` selects `select(int)` under `javac`, although a reference conditional with a `null` operand does not convert to `int` (§15.12.2.2, §15.12.2.3).
 - Current `njavac` status: implemented (`UnboxedNullOperand.java`, `NestedNullOperand.java`, and `NullOperandOfArgument.java` in `corpus/divergences/`).
 
+#### Lower Bound Compared in Place of a Captured Type Variable (JLS 25 §15.12.2.5, §4.10.2, §4.5.2)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: the parameters of a method of a value with wildcards have the captured type variables as their types (JLS 25 §4.5.2). A method is more specific than another one if its parameter types are subtypes of those of the other one (§15.12.2.5). A type variable is a subtype of the types in its bound, and a supertype of its lower bound (§4.10.2). For `? super Integer`, the type variable is therefore no subtype of `Number`, and `Integer` is a subtype of the type variable.
+- Minimal reproducers (`LowerBoundBesideNumber.java` and `LowerBoundAsParameter.java`, each with a library class):
+
+```java
+package capture;
+
+public class Picker<T> {
+    public static Picker<? super Integer> of() {
+        return new Picker<Integer>();
+    }
+
+    public String single(T item) {
+        return "T";
+    }
+
+    public String pick(T item) {
+        return "T";
+    }
+
+    public String pick(Number item) {
+        return "Number";
+    }
+}
+```
+
+```java
+import capture.Picker;
+
+public class LowerBoundBesideNumber {
+    public static void main(String[] args) {
+        Integer five = 5;
+        System.out.println(Picker.of().single(five));
+        System.out.println(Picker.of().pick(five));
+    }
+}
+```
+
+```java
+package capture;
+
+public class Chooser<T> {
+    public static Chooser<? super Integer> of() {
+        return new Chooser<Number>();
+    }
+
+    public String pick(T item) {
+        return "T";
+    }
+
+    public String pick(Integer item) {
+        return "Integer";
+    }
+}
+```
+
+```java
+import capture.Chooser;
+
+public class LowerBoundAsParameter {
+    public static void main(String[] args) {
+        Integer five = 5;
+        System.out.println(Chooser.of().pick(five));
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` accepts `LowerBoundBesideNumber.java`, which prints `T` twice, and refuses `LowerBoundAsParameter.java` with `error: reference to pick is ambiguous`. All observed calls fit one rule: to ask whether a method with a parameter `T` is more specific, `javac` uses the lower bound in its place, or the null type if there is none. So `pick(T)` is also selected before `pick(Comparable<?>)` for `? extends Number` and the argument `null`. In the other direction, and for `T[]` and `T...`, it uses the type variable.
+- Required `njavac` behavior: refuse the call of `pick` in `LowerBoundBesideNumber.java` with `NJS0001`, and print `Integer` for `LowerBoundAsParameter.java`.
+- Current `njavac` status: implemented for classes on the class path (the two programs in `corpus/divergences/`).
+
+#### Array of Another Bound Than the Leftmost One of a Captured Type Variable (JLS 25 §5.1.10, §4.6, §15.12.4.2)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: the capture of `? extends Runnable` for a type parameter with the bound `Comparable<T>` has the bound `Runnable & Comparable<T>` (JLS 25 §5.1.10). The erasure of a type variable is that of its leftmost bound (§4.6), and a call with variable arity creates an array of the erased parameter type (§15.12.4.2).
+- Minimal reproducer (`ArrayOfLeftmostBound.java` with a library class):
+
+```java
+package capture;
+
+public class Sorter<T extends Comparable<T>> {
+    public static Sorter<? extends Runnable> of() {
+        return new Sorter<Task>();
+    }
+
+    @SafeVarargs
+    public final String component(T... items) {
+        return items.getClass().getComponentType().getName();
+    }
+
+    static final class Task implements Runnable, Comparable<Task> {
+        public void run() {}
+
+        public int compareTo(Task other) {
+            return 0;
+        }
+    }
+}
+```
+
+```java
+import capture.Sorter;
+
+public class ArrayOfLeftmostBound {
+    public static void main(String[] args) {
+        System.out.println(Sorter.of().component());
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` creates a `Comparable[]`, and the program prints `java.lang.Comparable`. The observed arrays for interfaces fit an order by their depth in the hierarchy and then by their names: `? extends AutoCloseable` gives an `AutoCloseable[]`. The bound of the wildcard is left out if a declared one is a subtype of it, so `? extends Collection<String>` for `T extends List<String>` gives a `List[]`. For `?` and `T extends Runnable & Comparable<T>`, and for `? extends AutoCloseable` and a type parameter whose bound is another one with several bounds, `javac` creates an `Object[]`.
+- Required `njavac` behavior: create a `Runnable[]` in each case with `Runnable` as the leftmost bound, unless the descriptor has a class such as `Number`, a `Collection[]` for `? extends Collection<String>`, and an `AutoCloseable[]` in the last case. A cast of the array to the erased type of the parameter in the called method, as after `items.clone()`, can then throw a `ClassCastException`, as it does with `javac` for `? extends AutoCloseable` and `T extends Comparable<T>`.
+- The bound that counts must be accessible (§15.12.3). For `? extends Runnable` and `T extends Hidden` with an inaccessible interface `Hidden`, `javac` therefore refuses a call that `njavac` accepts.
+- Current `njavac` status: implemented for classes on the class path (`corpus/divergences/ArrayOfLeftmostBound`).
+
 #### Specificity of Variable Arity Methods With More Parameters (JLS 25 §15.12.2.5)
 
 - OpenJDK JBS: None confirmed.

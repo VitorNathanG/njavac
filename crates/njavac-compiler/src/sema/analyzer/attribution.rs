@@ -20,12 +20,12 @@ use super::super::constants::{
     eval_constant,
 };
 use super::super::library_member::{
-    MemberView, ValueType, declaring_position, erased_parameters, is_abstract, is_permitted,
-    is_signature_polymorphic, parameter_types, result_type, thrown_exceptions,
+    MemberView, ParameterType, ValueType, declaring_position, erased_parameters, is_abstract,
+    is_permitted, is_signature_polymorphic, parameter_types, result_type, thrown_exceptions,
 };
 use super::super::member::{Denied, Found, FoundMethod, undecided_methods};
 use super::super::overriding::invocation;
-use super::super::relation::{Relation, relation};
+use super::super::relation::{Relation, is_parameter_subtype, relation};
 use super::super::subtyping::{
     Support, is_castable, is_erased_subtype, is_interface, is_loosely_applicable,
     is_reference_subtype, is_strict_applicable, least_upper_bound, reference_comparison,
@@ -1760,7 +1760,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     !is_by_name
                         && !known.is_undecidable()
                         && !method.is_undecidable()
-                        && known.params() == method.params()
+                        && known.has_parameters_of(&method)
                 });
                 if !is_shadowed {
                     candidates.push(method);
@@ -1860,7 +1860,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let arg = args[position];
             let is_conditional = operands.len() > 1;
             let param = match (is_polymorphic, is_conditional) {
-                (false, _) => chosen.method.parameter_type(position, chosen.phase),
+                (false, _) => chosen
+                    .method
+                    .parameter_type(position, chosen.phase)
+                    .target(),
                 // The parameter has the type of the argument (JLS 25 §15.12.3).
                 (true, false) => continue,
                 // The type of a poly expression is its target type (§15.25.3): that of the
@@ -1978,9 +1981,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             Err(OverloadError::SameParameters(first, second))
                 if candidates[first].owner() == candidates[second].owner() =>
             {
-                let parameters = candidates[first].params().to_vec();
+                let parameters = candidates[first].parameters();
                 candidates.retain(|it| {
-                    it.params() == parameters
+                    it.parameters() == parameters
                         && (phase != Phase::VariableArity || it.is_variable_arity())
                 });
                 // Type arguments can make different parameters equal. Without exactly one concrete
@@ -2554,7 +2557,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if phase != Phase::VariableArity {
             return Ok(());
         }
-        let component = variable_arity_type(method.params(), method.params().len() - 1);
+        let component = method.last_parameter().component().target();
         if self.class.is_accessible_type(component)? {
             return Ok(());
         }
@@ -2626,6 +2629,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             )
             .into());
         }
+        let params: Option<Vec<_>> = params.iter().map(ParameterType::as_type).collect();
+        let params = params.expect("the class of a constructor has no wildcards");
         let arguments = arg_types.arguments();
         let invocation = ResolvedInvocation::with_outer(
             classes,
@@ -2704,7 +2709,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         captures.add_creation(self.class.classes, user, class, name.span);
         let index = headers
             .iter()
-            .position(|header| header.source_params == chosen.method.params())
+            .position(|header| chosen.method.is_same_method(FoundMethod::Source(header)))
             .expect("selected constructor is declared");
         let call = ResolvedCall::declared(
             self.class.classes,
@@ -3251,17 +3256,46 @@ pub(super) enum MethodCandidate<'c> {
         method: &'c MethodRecord,
         view: MemberView<'c>,
         /// Nothing if the type of a parameter is not known or not supported.
-        params: Option<Vec<SourceType>>,
+        params: Option<Vec<ParameterType>>,
     },
 }
 
 impl MethodCandidate<'_> {
-    /// The parameter types, or none if they are undecidable.
-    fn params(&self) -> &[SourceType] {
+    /// The number of the parameters, which are known.
+    fn parameter_count(&self) -> usize {
         match self {
-            MethodCandidate::Declared { header, .. } => &header.source_params,
-            MethodCandidate::Library { params, .. } => params.as_deref().unwrap_or_default(),
+            MethodCandidate::Declared { header, .. } => header.source_params.len(),
+            MethodCandidate::Library { params, .. } => {
+                params.as_ref().expect("the parameters are known").len()
+            }
         }
+    }
+
+    /// The type of the parameter at `position`, which is known.
+    fn parameter(&self, position: usize) -> ParameterType {
+        match self {
+            MethodCandidate::Declared { header, .. } => {
+                ParameterType::Type(header.source_params[position])
+            }
+            MethodCandidate::Library { params, .. } => {
+                params.as_ref().expect("the parameters are known")[position].clone()
+            }
+        }
+    }
+
+    fn last_parameter(&self) -> ParameterType {
+        self.parameter(self.parameter_count() - 1)
+    }
+
+    fn parameters(&self) -> Vec<ParameterType> {
+        (0..self.parameter_count())
+            .map(|it| self.parameter(it))
+            .collect()
+    }
+
+    fn has_parameters_of(&self, other: &Self) -> bool {
+        self.parameter_count() == other.parameter_count()
+            && (0..self.parameter_count()).all(|it| self.parameter(it) == other.parameter(it))
     }
 
     pub(super) fn owner(&self) -> ClassType {
@@ -3347,10 +3381,12 @@ impl MethodCandidate<'_> {
     }
 
     /// The type of the parameter for the argument at `position`.
-    fn parameter_type(&self, position: usize, phase: Phase) -> SourceType {
-        match phase {
-            Phase::Strict | Phase::Loose => self.params()[position],
-            Phase::VariableArity => variable_arity_type(self.params(), position),
+    fn parameter_type(&self, position: usize, phase: Phase) -> ParameterType {
+        // One with variable arity takes any number of arguments (JLS 25 §15.12.2.4).
+        if phase == Phase::VariableArity && position + 1 >= self.parameter_count() {
+            self.last_parameter().component()
+        } else {
+            self.parameter(position)
         }
     }
 
@@ -3364,7 +3400,7 @@ impl MethodCandidate<'_> {
     ) -> Result<Option<bool>, LibraryError> {
         let count = argument_count(operands);
         let fits = match phase {
-            Phase::Strict | Phase::Loose => count == self.params().len(),
+            Phase::Strict | Phase::Loose => count == self.parameter_count(),
             Phase::VariableArity => {
                 self.is_variable_arity() && self.is_potentially_applicable(count)
             }
@@ -3375,7 +3411,19 @@ impl MethodCandidate<'_> {
         let mut is_decided = true;
         for operand in operands {
             let param = self.parameter_type(operand.position, phase);
-            match argument_relation(classes, operand.ty, param, phase)?.converts() {
+            let fits = match param {
+                ParameterType::Type(param) => {
+                    argument_relation(classes, operand.ty, param, phase)?.converts()
+                }
+                // No unchecked conversion ends at a type variable (JLS 25 §5.1.9).
+                ParameterType::Variable(variable) => match variable.lower {
+                    Some(lower) => {
+                        argument_relation(classes, operand.ty, lower, phase)?.is_subtype()
+                    }
+                    None => Some(operand.ty == SourceType::Null),
+                },
+            };
+            match fits {
                 Some(true) => {}
                 Some(false) => return Ok(Some(false)),
                 None => is_decided = false,
@@ -3394,24 +3442,30 @@ impl MethodCandidate<'_> {
         mut count: usize,
         phase: Phase,
     ) -> Result<Option<bool>, LibraryError> {
-        if phase == Phase::VariableArity && other.params().len() == count + 1 {
+        if phase == Phase::VariableArity && other.parameter_count() == count + 1 {
             count += 1;
         }
         let mut is_decided = true;
         for position in 0..count {
             let from = self.parameter_type(position, phase);
             let to = other.parameter_type(position, phase);
-            let is_as_specific = if !from.is_reference() || !to.is_reference() {
-                Some(is_strict_applicable(classes, from, to)?)
-            } else if from.arguments() == TypeArguments::Perhaps
-                && to.arguments() == TypeArguments::Perhaps
-                && self.is_declared_beside(classes, other)?
-            {
-                // Both parameters are raw, or none is.
-                let from = from.with_arguments(TypeArguments::Given);
-                relation(classes, from, to)?.is_subtype()
-            } else {
-                relation(classes, from, to)?.is_subtype()
+            let is_as_specific = match (from, to) {
+                (ParameterType::Type(from), ParameterType::Type(to)) => {
+                    self.is_type_as_specific(classes, other, from, to)?
+                }
+                (ParameterType::Variable(from), ParameterType::Variable(to)) => {
+                    is_parameter_subtype(classes, &from, &to)?
+                }
+                (ParameterType::Variable(from), ParameterType::Type(to)) if to.is_reference() => {
+                    relation(classes, from.upper, to)?.is_subtype()
+                }
+                (ParameterType::Type(from), ParameterType::Variable(to)) if from.is_reference() => {
+                    match to.lower {
+                        Some(lower) => relation(classes, from, lower)?.is_subtype(),
+                        None => Some(false),
+                    }
+                }
+                _ => Some(false),
             };
             match is_as_specific {
                 Some(true) => {}
@@ -3420,6 +3474,29 @@ impl MethodCandidate<'_> {
             }
         }
         Ok(is_decided.then_some(true))
+    }
+
+    /// Whether the type `from` of a parameter of this method is a subtype of `to`, that of `other`.
+    /// Nothing if the class files leave it open.
+    fn is_type_as_specific(
+        &self,
+        classes: &ClassTable<'_>,
+        other: &Self,
+        from: SourceType,
+        to: SourceType,
+    ) -> Result<Option<bool>, LibraryError> {
+        if !from.is_reference() || !to.is_reference() {
+            return is_strict_applicable(classes, from, to).map(Some);
+        }
+        // Both parameters of one class are raw, or none is.
+        let is_perhaps = |ty: SourceType| ty.arguments() == TypeArguments::Perhaps;
+        let from =
+            if is_perhaps(from) && is_perhaps(to) && self.is_declared_beside(classes, other)? {
+                from.with_arguments(TypeArguments::Given)
+            } else {
+                from
+            };
+        Ok(relation(classes, from, to)?.is_subtype())
     }
 
     /// Whether one class declares this method and `other`, and both or none are `static`.
@@ -3627,15 +3704,6 @@ fn right_operand_type(op: BinOp, promoted: PrimitiveType) -> PrimitiveType {
     }
 }
 
-/// The type of the variable arity parameter for the argument at `position` (JLS 25 §15.12.2.4).
-fn variable_arity_type(parameters: &[SourceType], position: usize) -> SourceType {
-    match parameters.split_last() {
-        Some((_, fixed)) if position < fixed.len() => fixed[position],
-        Some((SourceType::Array(last), _)) => last.component_type(),
-        _ => unreachable!("a variable arity parameter is an array"),
-    }
-}
-
 impl<'c> Chosen<'c> {
     fn only(method: MethodCandidate<'c>, phase: Phase) -> Self {
         Self {
@@ -3653,9 +3721,9 @@ impl<'c> Chosen<'c> {
         if self.phase != Phase::VariableArity {
             return None;
         }
-        let last = self.method.params().last();
-        match last.map(|it| it.erasure(classes)) {
-            Some(Type::Array(array)) => Some(array),
+        let last = self.method.last_parameter().target();
+        match last.erasure(classes) {
+            Type::Array(array) => Some(array),
             _ => unreachable!("a variable arity parameter is an array"),
         }
     }
@@ -3832,10 +3900,10 @@ fn most_specific(
             best.push(position);
         }
     }
-    let params = |position: usize| candidates[position].params();
+    let has_same = |a: usize, b: usize| candidates[a].has_parameters_of(&candidates[b]);
     Ok(match best[..] {
         [position] => Ok(position),
-        [first, second, ..] if best.iter().all(|&it| params(it) == params(first)) => {
+        [first, second, ..] if best.iter().all(|&it| has_same(it, first)) => {
             Err(OverloadError::SameParameters(first, second))
         }
         _ => Err(OverloadError::Ambiguous),

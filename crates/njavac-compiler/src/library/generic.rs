@@ -35,7 +35,7 @@ pub(crate) enum GenericElement {
     OfMethod(usize),
     /// The type variable that the capture gives the type parameter at this position of all in
     /// scope in the class (JLS 25 §5.1.10). Each capture makes other variables, so that two with
-    /// this description need not be the same.
+    /// this description need not be the same, unless the methods of one receiver have them.
     Captured(Arc<Capture>, usize),
     Unknown,
 }

@@ -90,7 +90,7 @@ All authoritative verification runs in Docker through `Makefile` (`make help`):
 
 ### Libraries of fixtures
 
-A directory program of `fixtures/` or `corpus/` can use a library that `njavac` cannot compile, for example a generic class. Its sources are below `class-path`, directly in the directory of the program; the name contains a hyphen, so it can be no package. The reference compiler compiles the library alone. `njavac`, the reference compiler, and the observer then get the same class files, and never the sources. Markers count only in the files of the program. A refused program must use the library on an earlier line that both compilers accept: a missing library would otherwise give the same code at the same line.
+A directory program of `fixtures/` or `corpus/` can use a library that `njavac` cannot compile, for example a generic class. Its sources are below `class-path`, directly in the directory of the program; the name contains a hyphen, so it can be no package. The reference compiler compiles the library alone. `njavac`, the reference compiler, and the observer then get the same class files, and never the sources. Markers count only in the files of the program. A program that `njavac` refuses must use the library on an earlier line that both compilers accept: a missing library would otherwise give the same code at the same line.
 
 The form cannot state:
 

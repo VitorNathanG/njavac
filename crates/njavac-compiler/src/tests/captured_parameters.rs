@@ -1,0 +1,327 @@
+//! Calls of methods with a parameter whose type is a type variable of a capture (JLS 25 §4.5.2,
+//! §5.1.10, §15.12.2), or an array of one.
+
+use super::class_path::{compile, references};
+use super::decode_full_class;
+use super::library_members::refusal;
+use super::library_rules::references_and_arrays;
+use crate::diagnostic::DiagnosticCode::{self, SemanticError, UnsupportedSemantic};
+use crate::library::Library;
+use crate::test_library::class_files::{Root, class_path};
+
+const CLASSES: &str = "
+    interface Coll = <E:{O}>{O}
+    interface List : - Coll = <E:{O}>{O}LColl<TE;>;
+    class Names : - List = {O}LList<{S}>;
+    class RawNames : Names List
+    interface Cmp = <T:{O}>{O}
+    interface Runs
+    package interface p/Hidden
+    interface p/OfHidden = <T::Lp/Hidden;>{O}
+      abstract varargs none([Lp/Hidden;)V = ([TT;)V
+      abstract one(Lp/Hidden;)V = (TT;)V
+    interface ObjectRuns = <T:{O}:LRuns;>{O}
+      abstract varargs any([{O})V = ([TT;)V
+    interface ObjectHidden = <T:{O}:Lp/Hidden;>{O}
+      abstract varargs any([{O})V = ([TT;)V
+    interface OfList = <T::LList<{S}>;>{O}
+      abstract varargs any([LList;)V = ([TT;)V
+    interface OfRuns = <T::LRuns;>{O}
+      abstract varargs none([LRuns;)V = ([TT;)V
+    class Box = <T:{O}>{O}
+      get(){O} = ()TT;
+      set({O})V = (TT;)V
+      array([{O})V = ([TT;)V
+      deep([[{O})V = ([[TT;)V
+      varargs any([{O})V = ([TT;)V
+      varargs arrays([[{O})V = ([[TT;)V
+      num({O})V = (TT;)V
+      num(J)V
+      wide({O})V = (TT;)V
+      wide(Ljava/lang/Number;)V
+      exact({O})V = (TT;)V
+      exact({I})V
+      some([{O})V = ([TT;)V
+      some({O})V
+      varargs own({O})V = (TT;)V
+      varargs own([{O})V = ([TT;)V
+      varargs all([{O})V = ([TT;)V
+      varargs all([Ljava/lang/Number;)V
+      mixed({O}{O})V = (TT;TT;)V
+      mixed(J{O})V = (JTT;)V
+      beside({O})V = (TT;)V
+      beside(LCmp;)V
+      sup()LBox; = ()LBox<-TT;>;
+      supArray()LBox; = ()LBox<-[TT;>;
+    class NumBox : Box = <U:Ljava/lang/Number;>LBox<TU;>;
+    class Rows : Box = <U:{O}>LBox<[TU;>;
+    interface PutOf = <T:{O}>{O}
+      abstract put({O})V = (TT;)V
+    interface AlsoPut = <T:{O}>{O}
+      abstract put({O})V = (TT;)V
+    interface Puts : - PutOf AlsoPut = <T:{O}>{O}LPutOf<TT;>;LAlsoPut<TT;>;
+    class Num = <T:Ljava/lang/Number;>{O}
+      set(Ljava/lang/Number;)V = (TT;)V
+      varargs any([Ljava/lang/Number;)V = ([TT;)V
+    class Sorted = <T::LCmp<TT;>;>{O}
+      set(LCmp;)V = (TT;)V
+      varargs any([LCmp;)V = ([TT;)V
+    class Lists = <T::LList<{S}>;>{O}
+      set(LList;)LList; = (TT;)LList<{S}>;
+    class Meet = <T:LBox<*>;:LRuns;>{O}
+      get()LBox; = ()TT;
+    class Three = <A:{O}B:TA;D:TB;>{O}
+      up([{O}{O})V = ([TA;{O})V
+      up([{O}{S})V = ([TD;{S})V
+      varargs last([{O})V = ([TB;)V
+      cross({O}{S})V = (TA;{S})V
+      cross({O}{O})V = (TB;{O})V
+    abstract class Halves = <A:{O}B:Ljava/lang/Number;>{O}
+      one({O})V = (TA;)V
+      abstract one(Ljava/lang/Number;)V = (TB;)V
+    class HalvesOf = <T:Ljava/lang/Number;>{O}
+      get()LHalves; = ()LHalves<TT;TT;>;
+    class Pair = <A:{O}B:Ljava/lang/Number;>{O}
+      m({O})V = (TA;)V
+      m(Ljava/lang/Number;)V = (TB;)V
+    class Use
+      sup()LBox; = ()LBox<-{I}>;
+      ext()LBox; = ()LBox<+Ljava/lang/Number;>;
+      ints()LBox; = ()LBox<+{I}>;
+      any()LBox; = ()LBox<*>;
+      object()LBox; = ()LBox<-{O}>;
+      strings()LBox; = ()LBox<-LList<{S}>;>;
+      supInts()LBox; = ()LBox<-[I>;
+      rows()LRows; = ()LRows<-{I}>;
+      puts()LPuts; = ()LPuts<-{I}>;
+      num()LNum; = ()LNum<*>;
+      numCmp()LNum; = ()LNum<+LCmp<*>;>;
+      numInt()LNum; = ()LNum<+{I}>;
+      numSup()LNum; = ()LNum<-{I}>;
+      numText()LNum; = ()LNum<-{S}>;
+      sorted()LSorted; = ()LSorted<+LRuns;>;
+      sortedSup()LSorted; = ()LSorted<-{S}>;
+      rawNames()LLists; = ()LLists<-LRawNames;>;
+      meet()LMeet; = ()LMeet<*>;
+      three()LThree; = ()LThree<***>;
+      threeInts()LThree; = ()LThree<+{I}**>;
+      pair()LPair; = ()LPair<**>;
+      pairSup()LPair; = ()LPair<-Ljava/lang/Number;-{I}>;
+      objectRuns()LObjectRuns; = ()LObjectRuns<*>;
+      cmpObjectRuns()LObjectRuns; = ()LObjectRuns<+LCmp<*>;>;
+      objectHidden()LObjectHidden; = ()LObjectHidden<*>;
+      ofList()LOfList; = ()LOfList<+LColl<{S}>;>;
+      ofListObject()LOfList; = ()LOfList<+{O}>;
+      numBox()LNumBox; = ()LNumBox<-{I}>;
+      intBox()LBox; = ()LBox<{I}>;
+      halvesOf()LHalvesOf; = ()LHalvesOf<*>;
+      hidden()Lp/OfHidden; = ()Lp/OfHidden<+LRuns;>;
+      ownHidden()Lp/OfHidden; = ()Lp/OfHidden<*>;
+      hiddenRuns()LOfRuns; = ()LOfRuns<+Lp/Hidden;>;
+      strs()LList; = ()LList<{S}>;
+      strsArray()[LList; = ()[LList<{S}>;";
+
+fn library() -> (Root, Library) {
+    class_path(CLASSES)
+}
+
+fn in_method(code: &str) -> String {
+    format!(
+        "class X {{ void f(Use u, List raw, List[] raws, boolean c, Integer integer, \
+         Number number, Object object, byte small, Names names, RawNames rawNames) {{ {code} }} }}"
+    )
+}
+
+/// Check that each call selects the method with these parameters.
+fn select(library: &Library, rows: &[(&str, &str)]) {
+    for (call, parameters) in rows {
+        let found = references(library, &in_method(&format!("{call};")));
+        let last = found.last().unwrap();
+        assert!(last.contains(&format!("({parameters})")), "{call}: {last}");
+    }
+}
+
+fn refuse(library: &Library, code: DiagnosticCode, message: &str, calls: &[&str]) {
+    for call in calls {
+        let found = refusal(library, &in_method(&format!("{call};")));
+        assert_eq!(found.0, code, "{call}: {}", found.1);
+        assert!(found.1.contains(message), "{call}: {}", found.1);
+    }
+}
+
+const OBJECT: &str = "Ljava/lang/Object;";
+
+#[test]
+fn an_argument_converts_to_the_lower_bound() {
+    let (_root, library) = library();
+    select(
+        &library,
+        &[
+            ("u.sup().set(5)", OBJECT),
+            ("u.sup().set(integer)", OBJECT),
+            ("u.sup().set(null)", OBJECT),
+            ("u.sup().set(c ? 5 : null)", OBJECT),
+            // The value of another type variable counts by its bounds.
+            ("u.sup().set(u.ints().get())", OBJECT),
+            ("u.ext().set(null)", OBJECT),
+            ("u.any().set(null)", OBJECT),
+            ("u.numSup().set(integer)", "Ljava/lang/Number;"),
+            ("u.strings().set(u.strs())", OBJECT),
+            ("u.strings().set(names)", OBJECT),
+            ("u.sup().array(new Integer[0])", "[Ljava/lang/Object;"),
+            ("u.sup().deep(new Integer[0][0])", "[[Ljava/lang/Object;"),
+            ("u.ext().array(null)", "[Ljava/lang/Object;"),
+            ("u.supInts().set(new int[0])", OBJECT),
+            ("u.supInts().array(new int[0][0])", "[Ljava/lang/Object;"),
+            // The conversion is not unchecked, so the result keeps its type arguments.
+            ("u.strings().set(u.rawNames().set(rawNames))", OBJECT),
+            // One type parameter gives two methods one signature.
+            ("u.puts().put(5)", OBJECT),
+            // Two type parameters with other bounds do, and one of the methods is concrete.
+            ("u.halvesOf().get().one(null)", OBJECT),
+        ],
+    );
+    refuse(
+        &library,
+        SemanticError,
+        "no suitable overload found",
+        &[
+            "u.sup().set(object)",
+            "u.sup().set(u.any().get())",
+            "u.sup().set(c ? integer : object)",
+            "u.sup().set(small)",
+            "u.numSup().set(number)",
+            "u.ext().set(5)",
+            "u.ext().set(u.ext().get())",
+            "u.any().set(object)",
+            // An unchecked conversion gives no subtype of the type variable.
+            "u.strings().set(raw)",
+            "u.strings().set(c ? raw : u.strs())",
+            "u.sup().array(new Object[0])",
+            "u.sup().array(new int[0])",
+            "u.ext().array(new Integer[0])",
+            "u.supInts().set(new long[0])",
+        ],
+    );
+}
+
+#[test]
+fn a_type_variable_is_compared_by_its_bounds_with_other_parameters() {
+    let (_root, library) = library();
+    let number = "Ljava/lang/Number;";
+    select(
+        &library,
+        &[
+            ("u.sup().num(5)", "J"),
+            ("u.sup().num(integer)", OBJECT),
+            ("u.ext().wide(null)", OBJECT),
+            ("u.ext().wide(5)", number),
+            ("u.sup().exact(integer)", "Ljava/lang/Integer;"),
+            ("u.ints().exact(null)", OBJECT),
+            ("u.sup().some(null)", "[Ljava/lang/Object;"),
+            ("u.object().own(null)", "[Ljava/lang/Object;"),
+            ("u.ext().all(null, null)", "[Ljava/lang/Object;"),
+            // The bound of a type variable is another one, whose bound is the third one.
+            (
+                "u.three().up(null, null)",
+                "[Ljava/lang/Object;Ljava/lang/String;",
+            ),
+            ("u.pairSup().m(5)", number),
+        ],
+    );
+    refuse(
+        &library,
+        SemanticError,
+        "is ambiguous",
+        &[
+            "u.sup().wide(integer)",
+            "u.ext().beside(null)",
+            "u.any().own(null)",
+            // Both apply by boxing, and no conversion goes between the first parameters.
+            "u.sup().mixed(5, 5)",
+            "u.sup().all(5, 6)",
+            "u.three().cross(null, null)",
+            "u.pair().m(null)",
+        ],
+    );
+}
+
+#[test]
+fn a_call_with_variable_arity_creates_an_array_of_the_erased_type_variable() {
+    let (_root, library) = library();
+    for (call, created) in [
+        ("u.sup().any(5)", "java/lang/Object"),
+        ("u.num().any()", "java/lang/Number"),
+        ("u.numCmp().any()", "java/lang/Number"),
+        // The bound is that of another type variable.
+        ("u.threeInts().last()", "java/lang/Integer"),
+        ("u.numInt().any()", "java/lang/Integer"),
+        // The bound of the wildcard comes before that of the type parameter.
+        ("u.sorted().any()", "Runs"),
+        // The leftmost bound counts, also if another one is a subtype of it.
+        ("u.objectRuns().any()", "java/lang/Object"),
+        ("u.objectHidden().any()", "java/lang/Object"),
+        ("u.cmpObjectRuns().any()", "Cmp"),
+        ("u.ofList().any()", "Coll"),
+        // `? extends Object` is `?`.
+        ("u.ofListObject().any()", "List"),
+        (
+            "u.sup().arrays(new Integer[0], null)",
+            "[Ljava/lang/Object;",
+        ),
+        ("u.rows().any(new Integer[0], null)", "[Ljava/lang/Object;"),
+        ("u.sup().any(5, c ? 6 : null)", "java/lang/Object"),
+    ] {
+        let units = compile(&library, &[&in_method(&format!("{call};"))]).unwrap();
+        let class = decode_full_class(&units[0].classes[0].bytes);
+        let method = class.methods.iter().find(|it| it.name == "f").unwrap();
+        let found = references_and_arrays(&class, method);
+        let expected = format!("anewarray {created}");
+        assert!(found.contains(&expected), "{call}: {found:?}");
+    }
+    refuse(
+        &library,
+        SemanticError,
+        "the element type `p.Hidden` for method `none` is not accessible",
+        // The second one has two interfaces as bounds.
+        &["u.ownHidden().none()", "u.hiddenRuns().none()"],
+    );
+    select(&library, &[("u.hidden().one(null)", "Lp/Hidden;")]);
+}
+
+#[test]
+fn a_value_is_checked_against_the_erased_type_variable() {
+    let (_root, library) = library();
+    for call in ["set", "any"] {
+        let found = references(
+            &library,
+            &in_method(&format!("u.numBox().{call}(u.intBox().get());")),
+        );
+        let expected = "checkcast java/lang/Number".to_owned();
+        assert!(found.contains(&expected), "{call}: {found:?}");
+    }
+}
+
+#[test]
+fn parameters_with_unknown_bounds_are_refused() {
+    let (_root, library) = library();
+    refuse(
+        &library,
+        UnsupportedSemantic,
+        "a generic or inaccessible type in a call of method",
+        &[
+            // The lower bound does not have the type in the descriptor.
+            "u.numText().set(\"\")",
+            "u.numText().any(\"\")",
+            // The bound of the type parameter mentions the type variable.
+            "u.sortedSup().set(null)",
+            // The lower bound is a type variable of another capture, or an array of one.
+            "u.ext().sup().set(null)",
+            "u.ext().supArray().set(null)",
+            // The receiver has two classes as its type.
+            "u.meet().get().set(null)",
+            // The value can have a raw type.
+            "u.strings().set((c ? raws : u.strsArray())[0])",
+        ],
+    );
+}

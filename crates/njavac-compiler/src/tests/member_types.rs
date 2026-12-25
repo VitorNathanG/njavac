@@ -424,10 +424,6 @@ fn members_without_a_known_type_are_refused() {
         ],
     );
     refused(
-        "a generic or inaccessible type in a call of method `set` is unsupported",
-        &["p.Values x) { x.wild.¦set(\"a\");"],
-    );
-    refused(
         "a generic or inaccessible type in a call of method `take` is unsupported",
         &["p.Outside o) { o.¦take(null);"],
     );

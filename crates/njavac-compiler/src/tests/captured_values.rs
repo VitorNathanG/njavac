@@ -34,7 +34,6 @@ const CLASSES: &str = "
       array()[{O} = ()[TT;
       self()LBox; = ()LBox<TT;>;
       sup()LBox; = ()LBox<-TT;>;
-      set({O})V = (TT;)V
       same(LList;)V = (LList<TT;>;)V
       into(LColl;)V = (LColl<-TT;>;)V
       from(LColl;)V = (LColl<+TT;>;)V
@@ -370,9 +369,6 @@ fn two_type_variables_with_one_description_are_not_known_to_be_equal() {
             "u.ints().same(u.ints().list());",
             "u.ints().from(u.ints().list());",
             "u.ints().self().same(u.ints().list());",
-            // A parameter whose type is a type variable.
-            "u.ints().set(1);",
-            "u.sup().set(1);",
             // Two methods of one value have one type variable, but this is not known.
             "u.ints().two(raw);",
             // The lower bound of the second type variable is below the bound with the first one.

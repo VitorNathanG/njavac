@@ -5,7 +5,7 @@ use std::num::NonZeroU8;
 
 use super::SourceType;
 use super::constants::{CompileConstant, PrimitiveConstant};
-use super::relation::bounds_of_value;
+use super::relation::{bounds_of_value, erasure_of_variable, lower_bound};
 use super::subtyping::{
     class_of, intersection_of, is_class_subtype, is_erased_subtype, is_interface,
     is_reference_subtype,
@@ -307,7 +307,8 @@ fn value_type(
         if given.dims != 0 {
             return Ok(None);
         }
-        let ty = variable_type(classes, &ty.erased, capture, *position)?;
+        let bounds = bounds_of_variable(classes, ty, given.dims, capture, *position)?;
+        let ty = bounds.map(|it| type_of_bounds(classes, it)).transpose()?;
         return Ok(ty.map(|ty| ValueType {
             ty,
             is_variable: true,
@@ -316,40 +317,47 @@ fn value_type(
     Ok(known_type(classes, ty, given.as_ref(), view)?.map(ValueType::from))
 }
 
-/// The type of a value whose type is a captured type variable: its bound, or an intersection type
-/// of several. The member is declared with the erased type `declared`, and at least one bound is
-/// within that if the class files are of one version.
-// Few values have such a type, and each call of a library method needs the function that calls
+/// The upper bounds of a captured type variable, first that of its wildcard, without those of which
+/// another one is a subtype. A member with the declared type `declared` has the variable, or an
+/// array of it with `dims` dimensions, as its type. With one bound at least, that is within the
+/// declared type if the class files are of one version. Nothing if the bounds are unsupported.
+// Few values have such a type, and each call of a library method needs the functions that call
 // this.
 #[inline(never)]
-fn variable_type(
+fn bounds_of_variable(
     classes: &ClassTable<'_>,
-    declared: &ErasedType,
+    declared: &TypeUse,
+    dims: u8,
     capture: &Capture,
     position: usize,
-) -> Result<Option<SourceType>, LibraryError> {
+) -> Result<Option<Vec<ClassUse>>, LibraryError> {
     let Some(bounds) = bounds_of_value(classes, capture, position)? else {
         return Ok(None);
     };
-    let declared = to_type(classes, declared)?;
+    let declared = declared_type(classes, &declared.erased)?;
     let mut is_in_bound = false;
     let mut parts = Vec::with_capacity(bounds.len());
     for bound in &bounds {
         let Some(part) = bound_type(classes, bound)? else {
             return Ok(None);
         };
-        let erased = Type::Class(part.class);
-        is_in_bound |= is_erased_subtype(classes, erased, declared)?;
+        let erased = SourceType::with_dims(part.class.into(), dims);
+        is_in_bound |= is_reference_subtype(classes, erased, declared)?;
         parts.push(part);
     }
-    if !is_in_bound {
-        return Ok(None);
-    }
-    Ok(Some(if let [part] = parts[..] {
-        SourceType::Class(part.class, part.arguments)
+    Ok(is_in_bound.then_some(parts))
+}
+
+/// The type of a value that has all types `bounds`: the only one, or an intersection type.
+fn type_of_bounds(
+    classes: &ClassTable<'_>,
+    bounds: Vec<ClassUse>,
+) -> Result<SourceType, LibraryError> {
+    Ok(if let [bound] = bounds[..] {
+        SourceType::Class(bound.class, bound.arguments)
     } else {
-        SourceType::Intersection(classes.add_intersection(intersection_of(classes, parts))?)
-    }))
+        SourceType::Intersection(classes.add_intersection(intersection_of(classes, bounds))?)
+    })
 }
 
 /// The class type of a bound, or nothing for one that is unsupported.
@@ -549,13 +557,138 @@ pub(super) fn erased_parameters(
     parameters.map(|it| to_type(classes, &it.erased)).collect()
 }
 
+/// The type of a parameter of a method that a receiver has.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ParameterType {
+    Type(SourceType),
+    Variable(Box<VariableParameter>),
+}
+
+impl ParameterType {
+    /// The type to which an argument converts, and which the array of a call with variable arity
+    /// has. For a type variable that is its erasure (JLS 25 §5.3, §15.12.4.2), without type
+    /// arguments: the argument is a subtype of the lower bound, so no conversion is unchecked.
+    pub(super) fn target(&self) -> SourceType {
+        match self {
+            ParameterType::Type(ty) => *ty,
+            ParameterType::Variable(variable) => variable.erasure,
+        }
+    }
+
+    /// The type of the components of the parameter, which is an array.
+    pub(super) fn component(&self) -> Self {
+        match self {
+            ParameterType::Type(ty) => ParameterType::Type(component_type(*ty)),
+            ParameterType::Variable(variable) => {
+                let mut ty = variable.ty.clone();
+                ty.dims -= 1;
+                ParameterType::Variable(Box::new(VariableParameter {
+                    ty,
+                    upper: component_type(variable.upper),
+                    lower: variable.lower.map(component_type),
+                    erasure: component_type(variable.erasure),
+                }))
+            }
+        }
+    }
+
+    /// The type, if it is no type variable of a capture and no array of one.
+    pub(super) fn as_type(&self) -> Option<SourceType> {
+        match self {
+            ParameterType::Type(ty) => Some(*ty),
+            ParameterType::Variable(_) => None,
+        }
+    }
+}
+
+fn component_type(ty: SourceType) -> SourceType {
+    let array = ty.as_array().expect("the type is an array");
+    array.component_type()
+}
+
+/// A parameter whose type is a type variable of the capture of the receiver, or an array of one.
+#[derive(Clone, Debug)]
+pub(super) struct VariableParameter {
+    /// The variable, or the array of it. In the parameters that the methods of one receiver have,
+    /// equal descriptions stand for one variable: a type that is captured and mentions a variable
+    /// of an earlier capture has a longer description than that. This is not so for the parts of
+    /// an intersection type, of which each is captured, but they give no such parameters.
+    pub(super) ty: GenericType,
+    /// The upper bounds as one type, with the dimensions of the array.
+    pub(super) upper: SourceType,
+    /// The lower bound, with the dimensions of the array, unless it is the null type.
+    pub(super) lower: Option<SourceType>,
+    /// The erasure of the variable, with the dimensions of the array.
+    erasure: SourceType,
+}
+
+impl PartialEq for VariableParameter {
+    /// Whether both have one type, also if the descriptors differ.
+    fn eq(&self, other: &Self) -> bool {
+        self.ty == other.ty
+    }
+}
+
+impl Eq for VariableParameter {}
+
+/// The type of the parameter `declared` that a receiver gives as `ty`, a captured type variable or
+/// an array of one. Nothing if the bounds do not give the types of the values, or if values within
+/// the lower bound do not have the declared type, as class files of different versions can have it.
+#[inline(never)]
+fn variable_parameter(
+    classes: &ClassTable<'_>,
+    declared: &TypeUse,
+    ty: GenericType,
+    view: MemberView<'_>,
+) -> Result<Option<ParameterType>, LibraryError> {
+    let GenericElement::Captured(capture, position) = &ty.element else {
+        unreachable!("the type is a captured type variable")
+    };
+    let dims = ty.dims;
+    let Some(bounds) = bounds_of_variable(classes, declared, dims, capture, *position)? else {
+        return Ok(None);
+    };
+    let lower = match lower_bound(classes, capture, *position) {
+        None => None,
+        Some(mut lower) => {
+            let Some(all_dims) = lower.dims.checked_add(dims) else {
+                return Ok(None);
+            };
+            lower.dims = all_dims;
+            let Some(lower) = known_type(classes, declared, Some(&lower), view)? else {
+                return Ok(None);
+            };
+            Some(lower)
+        }
+    };
+    let declared = declared_type(classes, &declared.erased)?;
+    let Some(erasure) = erasure_of_variable(classes, declared, dims, capture, *position)? else {
+        return Ok(None);
+    };
+    let mut upper = type_of_bounds(classes, bounds)?;
+    for _ in 0..dims {
+        upper = SourceType::array_of(upper);
+    }
+    if let Some(lower) = lower
+        && !is_reference_subtype(classes, lower, upper)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(ParameterType::Variable(Box::new(VariableParameter {
+        ty,
+        upper,
+        lower,
+        erasure,
+    }))))
+}
+
 /// The parameter types, unless the method is generic, or one of them is an inaccessible class of
 /// the JDK or is not known. A type with `?` for all type arguments is always known.
 pub(super) fn parameter_types(
     classes: &ClassTable<'_>,
     method: &MethodRecord,
     view: MemberView<'_>,
-) -> Result<Option<Vec<SourceType>>, LibraryError> {
+) -> Result<Option<Vec<ParameterType>>, LibraryError> {
     if !view.is_raw() && !method.signature.type_parameters.is_empty() {
         return Ok(None);
     }
@@ -566,26 +699,32 @@ pub(super) fn parameter_types(
             let Some(generic) = generic else {
                 // The signature can leave out parameters, so that type arguments are not known.
                 let is_known = view.is_raw() || !ty.has_type_argument;
-                return if is_known {
-                    used_type(classes, ty, None, view)
-                } else {
-                    Ok(None)
-                };
+                if !is_known {
+                    return Ok(None);
+                }
+                return Ok(used_type(classes, ty, None, view)?.map(ParameterType::Type));
             };
             if ty.has_type_argument && view.view == View::Undecided {
                 return Ok(None);
             }
             let is_of_parameter = generic.is_of_parameter();
             let given = type_of_parameter(classes, ty, view)?;
+            let given = match given {
+                Some(given) if given.is_of_captured_variable() => {
+                    return variable_parameter(classes, ty, given, view);
+                }
+                _ => given,
+            };
             let value = known_type(classes, ty, given.as_ref(), view)?;
-            Ok(match value.map(SourceType::arguments) {
+            let value = match value.map(SourceType::arguments) {
                 Some(TypeArguments::Given) if ty.has_type_argument || is_of_parameter => None,
                 // There is no room for the list with `?`, which the type has if it is not raw.
                 Some(TypeArguments::Given) => {
                     value.map(|it| it.with_arguments(TypeArguments::Perhaps))
                 }
                 _ => value,
-            })
+            };
+            Ok(value.map(ParameterType::Type))
         })
         .collect()
 }

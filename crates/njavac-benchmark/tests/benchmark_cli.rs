@@ -903,37 +903,39 @@ fn the_corpus_reports_each_unexpected_result_of_a_compiler() {
         "[ \"$3 $(cat \"$4/a/Part.class\") $5\" = \"-cp library corpus/divergences/Linked/Linked.java\" ] \
          && printf candidate > \"$2/Linked.class\"",
     );
-    let output = Command::new(env!("CARGO_BIN_EXE_benchmark"))
-        .current_dir(&directory)
-        .args(["--corpus", "corpus/divergences/Linked"])
-        .args(["--javac", "/usr/bin/true"])
-        .arg("--njavac")
-        .arg(&njavac)
-        .arg("--java")
-        .arg(&java)
-        .arg("--observer")
-        .arg(&observer)
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("the reference compiler gives the stated output, too"),
-        "{stderr}"
-    );
-    let requests = std::fs::read(&capture).unwrap();
-    for emitted in [b"candidate".as_slice(), b"reference"] {
-        let mut observation = vec![1u8];
+    let requests = |mode: &str| {
+        Command::new(env!("CARGO_BIN_EXE_benchmark"))
+            .current_dir(&directory)
+            .args([mode, "corpus/divergences/Linked"])
+            .args(["--javac", "/usr/bin/true"])
+            .arg("--njavac")
+            .arg(&njavac)
+            .arg("--java")
+            .arg(&java)
+            .arg("--observer")
+            .arg(&observer)
+            .output()
+            .unwrap();
+        std::fs::read(&capture).unwrap()
+    };
+    let linked = |emitted: &'static [u8]| [("Linked", emitted), ("a.Part", b"library".as_slice())];
+    let reference = linked(b"reference");
+    let candidate = linked(b"candidate");
+    for (mode, opcode, first, second) in [
+        ("--corpus", 1u8, [].as_slice(), candidate.as_slice()),
+        ("--corpus", 1, &[], &reference),
+        ("--no-performance", 0, &reference, &candidate),
+    ] {
+        let mut observation = vec![opcode];
         encode_frame(&mut observation, b"Linked");
-        encode_class_set(&mut observation, &[]);
-        encode_class_set(
-            &mut observation,
-            &[("Linked", emitted), ("a.Part", b"library")],
-        );
+        encode_class_set(&mut observation, first);
+        encode_class_set(&mut observation, second);
+        let requests = requests(mode);
         assert!(
             requests
                 .windows(observation.len())
                 .any(|it| it == observation),
-            "{}",
+            "{mode}: {}",
             String::from_utf8_lossy(&requests)
         );
     }

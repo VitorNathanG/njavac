@@ -1,8 +1,8 @@
 //! How reference types convert to types with type arguments (JLS 25 §4.5.1, §4.10.2, §5.1.9).
 
 use super::SourceType;
-use super::library_member::{can_be_in_class_file, declared_type};
-use super::subtyping::{class_of, is_reference_subtype, parts, unboxed_type};
+use super::library_member::{VariableParameter, can_be_in_class_file, declared_type};
+use super::subtyping::{class_of, is_interface, is_reference_subtype, parts, unboxed_type};
 use crate::ast::{ClassTable, ClassType, ClassUse, TypeArguments};
 use crate::library::{
     Capture, GenericElement, GenericType, LevelArguments, LibraryError, Substitution, Supertype,
@@ -127,11 +127,7 @@ fn relation_to_arguments(
     let to_use = Use::of(to, to_list.as_ref().map(|it| it.as_slice()));
     let of_part = |part: SourceType| {
         let list = known(part.arguments());
-        let mut question = Question {
-            classes,
-            work: MAX_WORK,
-            depth: 0,
-        };
+        let mut question = Question::new(classes);
         question.of_classes(Use::of(part, list.as_ref().map(|it| it.as_slice())), to_use)
     };
     let Some(parts) = parts(classes, from) else {
@@ -154,11 +150,7 @@ pub(super) fn bounds_of_value(
     capture: &Capture,
     position: usize,
 ) -> Result<Option<Vec<GenericType>>, LibraryError> {
-    let mut question = Question {
-        classes,
-        work: MAX_WORK,
-        depth: 0,
-    };
+    let mut question = Question::new(classes);
     let Some(bounds) = question.least_bounds(capture, position) else {
         return Ok(None);
     };
@@ -186,6 +178,77 @@ pub(super) fn bounds_of_value(
         }
     }
     Ok(Some(bounds))
+}
+
+/// The erasure of a captured type variable, or of an array of it with `dims` dimensions, for a
+/// parameter with the type `declared` in the descriptor: that of the leftmost bound (JLS 25 §4.6).
+/// If the descriptor has a class of which that is no subtype, the next bound that is one counts,
+/// because the virtual machine takes no other array there. Nothing if the bounds are not known.
+pub(super) fn erasure_of_variable(
+    classes: &ClassTable<'_>,
+    declared: SourceType,
+    dims: u8,
+    capture: &Capture,
+    position: usize,
+) -> Result<Option<SourceType>, LibraryError> {
+    let Some(bounds) = Question::new(classes).written_bounds(capture, position) else {
+        return Ok(None);
+    };
+    // Each reference passes for one of an interface (JVMS 25 §4.10.1.2).
+    let takes_all = class_of(declared).is_some_and(|it| {
+        is_interface(classes, it) && declared == SourceType::with_dims(it.into(), dims)
+    });
+    for bound in &bounds {
+        let Some(SourceType::Class(class, _)) = erased(classes, bound)? else {
+            return Ok(None);
+        };
+        let erasure = SourceType::with_dims(class.into(), dims);
+        if takes_all || is_reference_subtype(classes, erasure, declared)? {
+            return Ok(Some(erasure));
+        }
+    }
+    Ok(None)
+}
+
+/// The lower bound of a captured type variable, unless it is the null type. The bounds of the
+/// variable are known.
+pub(super) fn lower_bound(
+    classes: &ClassTable<'_>,
+    capture: &Capture,
+    position: usize,
+) -> Option<GenericType> {
+    match Question::new(classes).wildcard(capture, position)? {
+        TypeArgument::Super(bound) => Some(bound),
+        TypeArgument::Unbounded | TypeArgument::Extends(_) | TypeArgument::Exact(_) => None,
+    }
+}
+
+/// Whether `from` is a subtype of `to` (JLS 25 §4.10.2, §4.10.3), for the types of two parameters
+/// that the methods of one receiver have. Nothing if type arguments leave it open.
+pub(super) fn is_parameter_subtype(
+    classes: &ClassTable<'_>,
+    from: &VariableParameter,
+    to: &VariableParameter,
+) -> Result<Option<bool>, LibraryError> {
+    let mut question = Question::new(classes);
+    // The bounds of a variable can be other variables of the receiver.
+    let mut open = vec![from.ty.clone()];
+    while let Some(ty) = open.pop() {
+        if ty == to.ty {
+            return Ok(Some(true));
+        }
+        if let GenericElement::Captured(capture, position) = &ty.element {
+            let bounds = question.upper_bounds(capture, *position).into_iter();
+            open.extend(bounds.flatten().filter_map(|mut bound| {
+                bound.dims = bound.dims.checked_add(ty.dims)?;
+                Some(bound)
+            }));
+        }
+    }
+    match to.lower {
+        Some(lower) => Ok(relation(classes, from.upper, lower)?.is_subtype()),
+        None => Ok(Some(false)),
+    }
 }
 
 /// A class with the type arguments of a type that names it.
@@ -235,7 +298,15 @@ struct Question<'c, 'l> {
     depth: usize,
 }
 
-impl<'c> Question<'c, '_> {
+impl<'c, 'l> Question<'c, 'l> {
+    fn new(classes: &'c ClassTable<'l>) -> Self {
+        Self {
+            classes,
+            work: MAX_WORK,
+            depth: 0,
+        }
+    }
+
     /// How a type of the class `from` converts to one of `to`, which is the same class or a
     /// supertype of it and can have type arguments. Arrays of them with as many dimensions
     /// convert in the same way.
@@ -502,10 +573,10 @@ impl<'c> Question<'c, '_> {
         bounds
     }
 
-    /// The upper bounds of a captured type variable without those of which another one is a
-    /// subtype. Nothing if this is not known.
-    fn least_bounds(&mut self, capture: &Capture, position: usize) -> Option<Vec<GenericType>> {
-        let mut least: Vec<GenericType> = Vec::new();
+    /// The upper bounds of a captured type variable as they are written, with those of another
+    /// type variable in its place. Nothing if they are not known.
+    fn written_bounds(&mut self, capture: &Capture, position: usize) -> Option<Vec<GenericType>> {
+        let mut written = Vec::new();
         let mut open = self.upper_bounds(capture, position);
         open.reverse();
         while let Some(bound) = open.pop() {
@@ -516,8 +587,18 @@ impl<'c> Question<'c, '_> {
             {
                 let bounds = self.upper_bounds(capture, *position);
                 open.extend(bounds.into_iter().rev());
-                continue;
+            } else {
+                written.push(bound);
             }
+        }
+        Some(written)
+    }
+
+    /// The upper bounds of a captured type variable without those of which another one is a
+    /// subtype. Nothing if this is not known.
+    fn least_bounds(&mut self, capture: &Capture, position: usize) -> Option<Vec<GenericType>> {
+        let mut least: Vec<GenericType> = Vec::new();
+        for bound in self.written_bounds(capture, position)? {
             let mut is_needed = true;
             for known in &least {
                 is_needed &= !self.is_subtype(known, &bound)?;
@@ -728,7 +809,7 @@ mod tests {
     use crate::ast::{ClassTable, ClassUse, Intersection, TypeArguments};
     use crate::library::Library;
     use crate::sema::SourceType;
-    use crate::sema::library_member::{MemberView, parameter_types};
+    use crate::sema::library_member::{MemberView, ParameterType, parameter_types};
     use crate::test_library::class_files::{class_path, erased};
 
     const CLASSES: &str = "
@@ -787,7 +868,10 @@ mod tests {
         let methods = methods.iter().filter(|it| it.name != "<init>");
         let types = methods.map(|method| {
             let types = parameter_types(&classes, method, MemberView::DECLARED).unwrap();
-            let [from, to] = types.expect("the types are known")[..] else {
+            let types = types.expect("the types are known");
+            let [Some(from), Some(to)] =
+                types.iter().map(ParameterType::as_type).collect::<Vec<_>>()[..]
+            else {
                 panic!("{}: two parameters", method.name);
             };
             (from, to)
@@ -838,6 +922,7 @@ mod tests {
             ("LRecs<*>;", "LRecs<+Ljava/lang/Comparable<*>;>;", Subtype),
             ("LRecs<*>;", "LRecs<+Ljava/lang/Comparable<{I}>;>;", No),
             ("LRecs<*>;", "LRecs<+{I}>;", No),
+            ("LPar<**>;", "LPar<*+Ljava/lang/Number;>;", Subtype),
             ("LPar<**>;", "LPar<*+{I}>;", No),
             // A capture that says more than its type variables.
             ("LPar<*-{I}>;", "LPar<-{I}*>;", Undecided),
