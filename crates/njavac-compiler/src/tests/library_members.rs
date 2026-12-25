@@ -1168,8 +1168,9 @@ fn a_supertype_with_unknown_arguments_is_neither_raw_nor_typed() {
     let source = "class X { void f(Raw r) { r.m(\"\"); } }";
     assert_eq!(called(&library, source), "(Ljava/lang/Object;)V");
     let source = "class X { void f(Typed t) { t.m(\"\"); } }";
-    let expected = (UnsupportedSemantic, GENERIC.to_owned());
-    assert_eq!(refusal(&library, source), expected);
+    assert_eq!(called(&library, source), "(Ljava/lang/Object;)V");
+    let source = "class X { void f(Typed t) { t.m(new Object()); } }";
+    assert_eq!(refusal(&library, source).0, SemanticError);
 }
 
 #[test]

@@ -31,11 +31,11 @@ use super::super::subtyping::{
     reference_comparison, unboxed_type,
 };
 use super::super::{
-    Arguments, CONSTRUCTOR_NAME, CallReceiver, ConditionalKind, ConstructorId, Conversion,
-    DirectAttribution, EnclosingInstance, ExprFacts, FieldAccess, MemberValue, MethodHeader,
-    ResolvedCall, ResolvedInvocation, ResolvedVar, SourceType, UseConversion, binary_promote,
-    conditional_numeric_type, erasures, is_implicit_constant_narrowing, is_integral, is_numeric,
-    primitive_widens_to, resolve_type, select_chain_root, unary_promote,
+    Arguments, ArrayType, CONSTRUCTOR_NAME, CallReceiver, ConditionalKind, ConstructorId,
+    Conversion, DirectAttribution, EnclosingInstance, ExprFacts, FieldAccess, MemberValue,
+    MethodHeader, ResolvedCall, ResolvedInvocation, ResolvedVar, SourceType, UseConversion,
+    binary_promote, conditional_numeric_type, erasures, is_implicit_constant_narrowing,
+    is_integral, is_numeric, primitive_widens_to, resolve_type, select_chain_root, unary_promote,
 };
 use super::{
     ActiveTarget, BoolFlowState, ConstructorCaller, DaDuState, MethodAnalyzer, NamedVariable,
@@ -1725,15 +1725,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let mut candidates: Vec<MethodCandidate<'c>> = Vec::new();
         let mut by_name = 0;
         for (is_by_name, owner, mut methods) in found {
-            methods.retain(|it| {
-                it.accepts(argument_count)
-                    || is_by_name && shadowable.contains(&it.parameter_count())
+            methods.retain(|&it| {
+                let is_known = candidates.iter().any(|known| known.is_same_method(it));
+                let is_shadowing = is_by_name && shadowable.contains(&it.parameter_count());
+                !is_known && (it.accepts(argument_count) || is_shadowing)
             });
             let methods = self.candidates_of(owner, methods)?;
             for method in methods {
-                if candidates.iter().any(|known| known.is_same(&method)) {
-                    continue;
-                }
                 let is_in_class_file =
                     |it: &MethodCandidate<'_>| matches!(it, MethodCandidate::Library { .. });
                 let shadowing = candidates[..by_name].iter().filter(|known| {
@@ -1805,7 +1803,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.convert_arguments(&chosen, args, &operands, &mut arg_types, exprs)?;
         let arg_types = ArgumentTypes {
             types: arg_types,
-            is_variable_arity: chosen.phase == Phase::VariableArity,
+            array: chosen.created_array(self.class.classes),
         };
         Ok((chosen, arg_types))
     }
@@ -1921,6 +1919,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 format!("{reason} in a call of {callee} is unsupported"),
             )
         };
+        let ambiguous = || {
+            let message = format!("reference to {callee} is ambiguous");
+            Diagnostic::semantic(callee.name.span, message)
+        };
         if candidates.iter().any(MethodCandidate::is_undecidable) {
             return Err(unsupported("a generic or inaccessible type").into());
         }
@@ -1970,6 +1972,17 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     it.params() == parameters
                         && (phase != Phase::VariableArity || it.is_variable_arity())
                 });
+                // The type arguments of a supertype can make different parameters equal, but one of
+                // the methods is the most specific only if the declared ones have equal erasures
+                // (JLS 25 §15.12.2.5). The class has no `abstract` or `default` method with the
+                // signature of a concrete one.
+                let erased = candidates[0].parameter_descriptors();
+                if candidates
+                    .iter()
+                    .any(|it| it.parameter_descriptors() != erased)
+                {
+                    return Err(ambiguous().into());
+                }
                 match preferred_candidate(classes, &candidates)? {
                     Some((preferred, result)) => {
                         let method = candidates.swap_remove(preferred);
@@ -1988,11 +2001,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 Err(unsupported("a generic or inaccessible type").into())
             }
             Err(OverloadError::SameParameters(..) | OverloadError::Ambiguous) => {
-                Err(Diagnostic::semantic(
-                    callee.name.span,
-                    format!("reference to {callee} is ambiguous"),
-                )
-                .into())
+                Err(ambiguous().into())
             }
         }
     }
@@ -2182,7 +2191,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             .class
             .all
             .find_methods(class, &name.text, None, access)?;
-        let members = self.candidates_of(class.class, members.usable)?;
+        let mut members = members.usable;
+        // The classes in the types of others can be missing.
+        members.retain(|it| match it {
+            FoundMethod::Source(_) => true,
+            FoundMethod::Library { method, .. } => std::ptr::eq(*method, found.method),
+        });
+        let members = self.candidates_of(class.class, members)?;
         let params = erasures(self.class.classes, chosen.method.params());
         Ok(members.iter().any(|it| {
             erasures(self.class.classes, it.params()) == params
@@ -3111,7 +3126,7 @@ pub(super) enum MethodCandidate<'c> {
         owner: ClassType,
         method: &'c MethodRecord,
         view: MemberView<'c>,
-        /// Nothing if a parameter is inaccessible, or generic and not erased.
+        /// Nothing if the type of a parameter is not known or not supported.
         params: Option<Vec<SourceType>>,
     },
 }
@@ -3140,18 +3155,24 @@ impl MethodCandidate<'_> {
         }
     }
 
-    /// Whether both are one method, perhaps selected from different classes. Each class
+    /// The part of the descriptor with the parameters.
+    fn parameter_descriptors(&self) -> &str {
+        let descriptor = self.descriptor();
+        let end = descriptor.find(')').expect("a method descriptor");
+        &descriptor[..end]
+    }
+
+    /// Whether this is the method `found`, perhaps selected from another class. Each class
     /// file has one record.
-    pub(super) fn is_same(&self, other: &Self) -> bool {
-        match (self, other) {
-            (
-                MethodCandidate::Declared { header, .. },
-                MethodCandidate::Declared { header: other, .. },
-            ) => std::ptr::eq(*header, *other),
+    pub(super) fn is_same_method(&self, found: FoundMethod<'_>) -> bool {
+        match (self, found) {
+            (MethodCandidate::Declared { header, .. }, FoundMethod::Source(other)) => {
+                std::ptr::eq(*header, other)
+            }
             (
                 MethodCandidate::Library { method, .. },
-                MethodCandidate::Library { method: other, .. },
-            ) => std::ptr::eq(*method, *other),
+                FoundMethod::Library { method: other, .. },
+            ) => std::ptr::eq(*method, other),
             _ => false,
         }
     }
@@ -3404,14 +3425,14 @@ enum Phase {
 /// The types of the arguments of a call.
 struct ArgumentTypes {
     types: Vec<SourceType>,
-    is_variable_arity: bool,
+    array: Option<ArrayType>,
 }
 
 impl ArgumentTypes {
     fn arguments(&self) -> Arguments {
         Arguments {
             count: self.types.len(),
-            is_variable_arity: self.is_variable_arity,
+            array: self.array,
         }
     }
 }
@@ -3436,6 +3457,19 @@ fn variable_arity_type(parameters: &[SourceType], position: usize) -> SourceType
 }
 
 impl Chosen<'_> {
+    /// The type of the array that a call with variable arity creates (JLS 25 §15.12.4.2). The
+    /// one in the descriptor can have wider elements.
+    fn created_array(&self, classes: &ClassTable<'_>) -> Option<ArrayType> {
+        if self.phase != Phase::VariableArity {
+            return None;
+        }
+        let last = self.method.params().last();
+        match last.map(|it| it.erasure(classes)) {
+            Some(Type::Array(array)) => Some(array),
+            _ => unreachable!("a variable arity parameter is an array"),
+        }
+    }
+
     /// One of several inherited methods counts as abstract (JLS 25 §15.12.2.5).
     fn is_abstract(&self) -> bool {
         self.method.is_abstract() || !self.others.is_empty()

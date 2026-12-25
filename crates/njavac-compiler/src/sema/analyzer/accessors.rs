@@ -83,8 +83,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let members = self.class.all;
             let found =
                 members.find_methods(ClassUse::named(class), &callee.name.text, None, access)?;
-            let found = self.candidates_of(class, found.usable)?;
-            Ok(found.iter().any(|it| it.is_same(method)))
+            Ok(found.usable.into_iter().any(|it| method.is_same_method(it)))
         })?;
         let member = match method {
             MethodCandidate::Declared { header, .. } if header.is_static => {

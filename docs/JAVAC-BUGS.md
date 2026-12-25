@@ -729,7 +729,7 @@ public class RawThroughPlain {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and the program prints `object` twice. With `Mid` as the type of the variable it prints `string` twice.
 - Required `njavac` behavior: give the members of `Base<String>` their types with `String`, so that the program prints `string` twice.
-- Current `njavac` status: such a member returns `NJS1001`, verified by compiler tests. The program itself needs Generics in [Roadmap](ROADMAP.md).
+- Current `njavac` status: members of class files have these types, verified by compiler tests. The program itself needs Generics in [Roadmap](ROADMAP.md).
 
 #### `null` Operand of `?:` Classified as Numeric or Boolean (JLS 25 §15.25, §15.25.3, §5.2)
 

@@ -81,7 +81,7 @@ fn a_class_file_keeps_its_declarations() {
         .fields
         .iter()
         .map(|it| {
-            let marks = (it.ty.mentions_variable, it.preview);
+            let marks = (it.ty.generic.is_some(), it.preview);
             (it.flags, it.name.as_str(), it.descriptor.as_str(), marks)
         })
         .collect();
@@ -119,7 +119,7 @@ fn a_class_file_keeps_its_declarations() {
     let exceptions: Vec<_> = method.exceptions.iter().map(|it| &*it.class).collect();
     assert_eq!(exceptions, ["java/lang/Exception", "java/lang/Error"]);
     assert!(!method.signature.type_parameters.is_empty());
-    assert!(method.signature.result.as_ref().unwrap().mentions_variable);
+    assert!(method.signature.result.as_ref().unwrap().generic.is_some());
     let has_arguments: Vec<_> = method
         .signature
         .parameters

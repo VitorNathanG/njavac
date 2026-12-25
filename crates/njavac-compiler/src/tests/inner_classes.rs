@@ -761,7 +761,12 @@ fn inner_class_files() -> (Root, Library) {
             "l/Box$Item",
             "Leaf",
         )
-        .method(PUBLIC, "<init>", "(Ll/Box;)V"),
+        .method(PUBLIC, "<init>", "(Ll/Box;)V")
+        .method(PUBLIC, "<init>", "(Ll/Box;Ljava/lang/Object;)V")
+        .signed("(TT;)V"),
+        ClassSpec::new(PUBLIC, "l/Words")
+            .extends("l/Box")
+            .signed("Ll/Box<Ljava/lang/String;>;"),
         member(
             member(
                 ClassSpec::new(PUBLIC, "l/Box$Item$Leaf"),
@@ -933,6 +938,12 @@ fn uses_of_inner_classes_of_class_files_are_checked() {
                 UnsupportedSemantic,
                 "a generic or inaccessible type in a call of constructor `Bare` is unsupported",
                 &["class X { void f(l.Room o) { o.new ¦Bare(1); } }"],
+            ),
+            // The type arguments of the enclosing class are not known.
+            (
+                UnsupportedSemantic,
+                "a generic or inaccessible type in a call of constructor `Item` is unsupported",
+                &["class X { void f(l.Words o) { o.new ¦Item(\"\"); } }"],
             ),
             (
                 UnsupportedSemantic,

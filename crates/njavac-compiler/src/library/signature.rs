@@ -39,9 +39,8 @@ pub(crate) struct TypeUse {
     pub(crate) erased: ErasedType,
     /// The type, if it mentions a type variable or has type arguments.
     pub(crate) generic: Option<Box<GenericType>>,
-    /// Whether the type mentions a type variable.
-    pub(crate) mentions_variable: bool,
-    /// Whether the type has a type argument other than `?`.
+    /// Whether the type has a type argument other than `?`. In a signature that leaves parameters
+    /// out, whether the type of any parameter has one or is a type variable.
     pub(crate) has_type_argument: bool,
 }
 
@@ -118,7 +117,6 @@ impl TypeUse {
         Self {
             erased,
             generic: None,
-            mentions_variable: false,
             has_type_argument: false,
         }
     }
@@ -233,7 +231,6 @@ impl<'a> Parser<'a> {
             });
         } else if self.is_signature() && self.eat('T') {
             element = Some(GenericElement::Named(self.name()?.into()));
-            ty.mentions_variable = true;
             self.expect(';')?;
         } else {
             let primitive = match self.text.as_bytes().first() {
@@ -302,7 +299,6 @@ impl<'a> Parser<'a> {
                     return malformed();
                 }
                 ty.has_type_argument = true;
-                ty.mentions_variable |= argument.mentions_variable;
                 arguments.push(kind(argument.to_generic()));
             }
             if self.eat('>') {
@@ -413,10 +409,10 @@ pub(super) fn parse_method(
     } else {
         // A signature omits the parameters that the source does not declare, and does
         // not say where they are. Any parameter can then be a generic one.
-        let mentions_variable = generic.parameters.iter().any(|it| it.mentions_variable);
-        let has_type_argument = generic.parameters.iter().any(|it| it.has_type_argument);
+        let has_type_argument = generic.parameters.iter().any(|it| {
+            it.has_type_argument || it.generic.as_ref().is_some_and(|it| it.is_of_parameter())
+        });
         let with_marks = |erased| TypeUse {
-            mentions_variable,
             has_type_argument,
             ..erased
         };
@@ -495,7 +491,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::super::generic::{GenericElement, GenericType, TypeArgument};
-    use super::{TypeUse, parse_field};
+    use super::parse_field;
 
     fn levels(ty: &GenericType) -> Vec<(&str, &[TypeArgument])> {
         let GenericElement::Class {
@@ -522,7 +518,7 @@ mod tests {
     fn a_signature_keeps_the_type_arguments_of_each_class() {
         let map = "Lp/Map<Lp/Key<*>;[TT;>.Entry<+[Lp/A;-Lp/B<+TU;>;>;";
         let ty = parse_field("[Lp/Map$Entry;", Some(&format!("[{map}"))).unwrap();
-        assert!(ty.mentions_variable && ty.has_type_argument);
+        assert!(ty.has_type_argument);
         let generic = ty.generic.as_ref().unwrap();
         assert_eq!(generic.dims, 1);
         let [("p/Map", outer), ("p/Map$Entry", own)] = levels(generic)[..] else {
@@ -541,9 +537,8 @@ mod tests {
         let bound = TypeArgument::Extends(variable("U", 0));
         assert_eq!(levels(lower), [("p/B", &[bound][..])]);
 
-        let marks = |it: &TypeUse| (it.mentions_variable, it.has_type_argument);
         let key = parse_field("Lp/Key;", Some("Lp/Key<*>;")).unwrap();
-        assert_eq!(marks(&key), (false, false));
+        assert!(!key.has_type_argument);
         assert_eq!(parse_field("Lp/A;", Some("Lp/A;")).unwrap(), plain("Lp/A;"));
     }
 }

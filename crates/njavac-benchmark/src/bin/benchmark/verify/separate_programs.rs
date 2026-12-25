@@ -153,6 +153,7 @@ public class Step<X extends Exception> {
     (
         "s/Cell.java",
         r#"package s;
+@SuppressWarnings("unchecked")
 public class Cell<T> {
     public T value;
     public T[] values;
@@ -160,8 +161,12 @@ public class Cell<T> {
     protected T held;
     protected T kept() { return value; }
     public T of(Cell<?> other) { return value; }
+    public String put(T value) { return "put " + (value == null ? "null" : value.getClass().getSimpleName()); }
+    public String pick(T value) { return "own"; }
+    public String pick(java.io.Serializable value) { return "wide"; }
+    public String all(T... values) { return values == null ? "null" : values.getClass().getSimpleName() + values.length; }
+    protected String near(int first, T... values) { return values.getClass().getSimpleName() + values.length; }
     // The value need not have the type `T`.
-    @SuppressWarnings("unchecked")
     public Cell<T> fill(Object value) {
         this.value = (T) value;
         this.held = (T) value;
@@ -176,6 +181,7 @@ public class Cell<T> {
         r#"package s;
 public class Cells {
     public static class Text extends Cell<String> {}
+    public static class Texts extends Cell<String[]> {}
     public static class Chars extends Cell<CharSequence> {}
     public static class Job extends Cell<Runnable> {}
     public static class Count extends Cell<Integer> {}
@@ -507,7 +513,27 @@ class Contents extends Text {
             case 54: return "" + (int) java.lang.invoke.MethodHandles.lookup().findVirtual(String.class, "length", java.lang.invoke.MethodType.methodType(int.class)).invokeExact(t.get());
             case 55: return "" + new Text() { int size() { return kept().length() + held.length(); } Text filled(Object o) { fill(o); return this; } public String toString() { return "" + size(); } }.filled(wrong);
             case 56: return "" + java.util.stream.IntStream.range(0, 4).unordered().sum();
+            case 57: return t.put(t.get());
+            case 58: return j.put(j.value);
+            case 59: return n.put(n.get()) + n.put(n.value + 1);
+            case 60: return t.pick(t.get());
+            case 61: return t.all(t.get()) + t.all(t.get(), "x");
+            case 62: return j.all(j.get(), null);
+            case 63: return t.all(t.values);
+            case 64: return t.put(c ? t.get() : "x");
             default: return null;
+        }
+    }
+    static class Called extends Text {
+        class Inner { String all() { return near(1, "a", "b") + Called.super.near(2) + Called.this.near(3, "c"); } }
+        String some() { return super.all("a") + all() + super.put("a") + new Inner().all(); }
+        static String all(Text t, Texts u, Count n, Size z, boolean c) {
+            return t.all() + t.all("a", null) + t.all((String) null) + t.all((String[]) null) + t.all(new String[3])
+                + u.all(new String[2]) + u.all(new String[1], null) + u.all(new String[4][]) + u.put(new String[0])
+                + n.all(1, 2) + n.put(c ? 1 : 2) + z.all(1, 2.5) + z.put('a' + 1L)
+                + t.pick("a") + t.pick(new StringBuilder()) + new Called().some()
+                + java.util.concurrent.TimeUnit.DAYS.compareTo(java.util.concurrent.TimeUnit.HOURS)
+                + Thread.State.NEW.compareTo(Thread.State.BLOCKED);
         }
     }
     Contents filled(Object wrong) { fill(wrong); return this; }
@@ -516,7 +542,8 @@ class Contents extends Text {
         Pair p = new Pair();
         p.first = 4;
         p.second = "second";
-        String text = p.first + 1 + p.second.length() + over(p.second) + over(p.first);
+        String text = p.first + 1 + p.second.length() + over(p.second) + over(p.first)
+            + Called.all(new Text(), new Texts(), new Count(), new Size(), p.first > 0);
         Object[] values = {"x", 7, new RuntimeException("fault"), new Door(), new Task(), new StringBuilder("sb")};
         for (int k = 0; ; k++) {
             text += "\n" + k;

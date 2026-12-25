@@ -986,22 +986,19 @@ pub(crate) enum CallReceiver {
 pub(crate) struct Arguments {
     /// The number of the expressions.
     count: usize,
-    /// Whether the last parameter takes an array of the values that the other parameters do not
-    /// take (JLS 25 §15.12.4.2).
-    is_variable_arity: bool,
+    /// The type of the array of the values that the other parameters do not take, if the last
+    /// parameter takes one (JLS 25 §15.12.4.2).
+    array: Option<ArrayType>,
 }
 
 impl Arguments {
     /// One argument for each of `count` parameters.
     fn fixed(count: usize) -> Self {
-        Self {
-            count,
-            is_variable_arity: false,
-        }
+        Self { count, array: None }
     }
 
-    pub(crate) fn is_variable_arity(&self) -> bool {
-        self.is_variable_arity
+    pub(crate) fn array(&self) -> Option<ArrayType> {
+        self.array
     }
 }
 
@@ -1022,7 +1019,7 @@ pub(crate) struct ResolvedCall {
 impl ResolvedCall {
     fn new(receiver: CallReceiver, invocation: ResolvedInvocation, arguments: Arguments) -> Self {
         let parameter_count = invocation.parameter_types.len();
-        if arguments.is_variable_arity {
+        if arguments.array.is_some() {
             assert!(arguments.count + 1 >= parameter_count);
         } else {
             assert_eq!(arguments.count, parameter_count);

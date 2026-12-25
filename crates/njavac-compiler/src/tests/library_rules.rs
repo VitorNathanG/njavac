@@ -210,8 +210,19 @@ pub(super) fn references_of(class: &DecodedFullClass) -> Vec<String> {
     method_references(class, method)
 }
 
-/// The members and classes that `method` of `class` refers to, in the order of the code.
+/// The members and classes that `method` of `class` refers to, in the order of the code, without
+/// the classes of the elements of new arrays.
 pub(super) fn method_references(class: &DecodedFullClass, method: &DecodedMethod) -> Vec<String> {
+    let mut found = references_and_arrays(class, method);
+    found.retain(|it| !it.starts_with("anewarray "));
+    found
+}
+
+/// The members and classes that `method` of `class` refers to, in the order of the code.
+pub(super) fn references_and_arrays(
+    class: &DecodedFullClass,
+    method: &DecodedMethod,
+) -> Vec<String> {
     let mut found = Vec::new();
     for (pc, _) in decode_instructions_with_pc(&method.code).unwrap() {
         let pc = usize::from(pc);
@@ -225,12 +236,13 @@ pub(super) fn method_references(class: &DecodedFullClass, method: &DecodedMethod
             0xb7 => "special",
             0xb8 => "static",
             0xb9 => "interface",
+            0xbd => "anewarray",
             0xc0 => "checkcast",
             0xc1 => "instanceof",
             _ => continue,
         };
         let index = u16::from_be_bytes([method.code[pc + 1], method.code[pc + 2]]);
-        if opcode >= 0xc0 {
+        if opcode > 0xb9 {
             found.push(format!("{name} {}", class.pool.class_name(index)));
             continue;
         }

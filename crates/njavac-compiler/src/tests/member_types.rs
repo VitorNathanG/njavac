@@ -3,10 +3,10 @@
 
 use super::class_path::{Root, compile};
 use super::inheritance::{accept, refuse};
-use super::library_rules::{method_references, references_of};
-use crate::diagnostic::DiagnosticCode::UnsupportedSemantic;
+use super::library_rules::{method_references, references_and_arrays, references_of};
+use crate::diagnostic::DiagnosticCode::{SemanticError, UnsupportedSemantic};
 use crate::library::Library;
-use crate::test_library::{ABSTRACT, ClassSpec, INTERFACE, PUBLIC};
+use crate::test_library::{ABSTRACT, ClassSpec, INTERFACE, PROTECTED, PUBLIC, VARARGS};
 
 const OBJECT: &str = "Ljava/lang/Object;";
 
@@ -34,6 +34,26 @@ fn classes() -> Root {
             .signed("()TT;")
             .method(PUBLIC, "set", &format!("({OBJECT})V"))
             .signed("(TT;)V")
+            .method(PUBLIC, "pick", &format!("({OBJECT})I"))
+            .signed("(TT;)I")
+            .method(PUBLIC, "pick", "(Ljava/lang/CharSequence;)I")
+            .method(PUBLIC | VARARGS, "all", &format!("([{OBJECT})V"))
+            .signed("([TT;)V")
+            .method(
+                PUBLIC,
+                "two",
+                &format!("(Ljava/lang/CharSequence;{OBJECT})V"),
+            )
+            .signed("(Ljava/lang/CharSequence;TT;)V")
+            .method(
+                PUBLIC,
+                "two",
+                &format!("({OBJECT}Ljava/lang/CharSequence;)V"),
+            )
+            .signed("(TT;Ljava/lang/CharSequence;)V")
+            .method(PROTECTED, "near", "(I)V")
+            .method(PROTECTED, "near", &format!("({OBJECT}{OBJECT})V"))
+            .signed("(TT;TT;)V")
             .method(PUBLIC, "bases", "()Lp/Base;")
             .signed("()Lp/Base<TT;>;")
             .method(PUBLIC, "of", &format!("(Lp/Base;){OBJECT}"))
@@ -50,9 +70,14 @@ fn classes() -> Root {
         sub("p/OfLocal", "LX$1Own;"),
         sub("p/OfShown", "Lp/Shown;"),
         sub("p/OfText", "Lp/Base<Ljava/lang/String;>;"),
+        sub("p/OfAny", "Lp/Base<*>;"),
         sub("p/OfRaw", "Lp/Base;"),
+        sub("p/OfMissing", "Lgone/Class;").method(PUBLIC, "<init>", "()V"),
         ClassSpec::new(0, "p/Hidden"),
         class("p/Shown").extends("p/Hidden"),
+        class("p/Below")
+            .extends("p/Text")
+            .signed(&format!("<T:{OBJECT}>Lp/Text;")),
         class("p/User").method(PUBLIC, "take", "(Lp/Hidden;)V"),
         // The parameters change places.
         class("p/Two")
@@ -83,7 +108,9 @@ fn classes() -> Root {
         class("p/Bound")
             .signed(&format!("<T:Ljava/lang/Number;>{OBJECT}"))
             .method(PUBLIC, "get", "()Ljava/lang/Number;")
-            .signed("()TT;"),
+            .signed("()TT;")
+            .method(PUBLIC, "take", "(Ljava/lang/Number;)V")
+            .signed("(TT;)V"),
         class("p/Outside")
             .extends("p/Bound")
             .signed(&format!("Lp/Bound<{text}>;")),
@@ -347,7 +374,232 @@ fn members_without_a_known_type_are_refused() {
     );
     refused(
         "a generic or inaccessible type in a call of method `set` is unsupported",
-        &["p.Text t) { t.¦set(\"a\");"],
+        &[
+            "p.OfText t, p.Base b) { t.¦set(b);",
+            "p.OfAny t, p.Base b) { t.¦set(b);",
+            "p.Text t) { t.bases().¦set(\"a\");",
+        ],
+    );
+    refused(
+        "a generic or inaccessible type in a call of method `take` is unsupported",
+        &["p.Outside o) { o.¦take(null);"],
     );
     assert!(compile(&library, &[&within("p.OfHidden h) { h.get();")]).is_ok());
+}
+
+/// Library classes in which the type argument String gives two methods one signature.
+fn with_one_signature() -> Root {
+    let class = |name: &str| ClassSpec::new(PUBLIC | ABSTRACT, name);
+    let interface = |name: &str| ClassSpec::new(PUBLIC | INTERFACE | ABSTRACT, name);
+    let of_text = |name: &str| format!("L{name}<Ljava/lang/String;>;");
+    let parameter = format!("<T:{OBJECT}>{OBJECT}");
+    let generic = |spec: ClassSpec, flags: u16| {
+        let spec = spec.signed(&parameter);
+        spec.method(flags, "m", &format!("({OBJECT})V"))
+            .signed("(TT;)V")
+    };
+    let exact = |spec: ClassSpec, flags: u16| spec.method(flags, "m", "(Ljava/lang/String;)V");
+    let sub = |name: &str, of: &str| class(name).extends(of).signed(&of_text(of));
+    let abstracts = PUBLIC | ABSTRACT;
+    let extending = |name: &str, supertypes: &[&str]| {
+        let types: String = supertypes.iter().map(|it| of_text(it)).collect();
+        let spec = interface(name).implements(supertypes);
+        spec.signed(&format!("{OBJECT}{types}"))
+    };
+    let result = |name: &str, result: &str| {
+        let spec = interface(name).signed(&parameter);
+        spec.method(abstracts, "r", &format!("({OBJECT}){result}"))
+            .signed(&format!("(TT;){result}"))
+    };
+    let mixed = format!("{}Lp/Exact;", of_text("p/Generic"));
+    Root::with(&[
+        exact(generic(class("p/A"), abstracts), PUBLIC),
+        sub("p/ExactIsConcrete", "p/A"),
+        exact(generic(class("p/B"), PUBLIC), abstracts),
+        sub("p/GenericIsConcrete", "p/B"),
+        generic(class("p/C"), PUBLIC),
+        exact(interface("p/Exact"), abstracts),
+        class("p/Inherits")
+            .extends("p/C")
+            .implements(&["p/Exact"])
+            .signed(&format!("{}Lp/Exact;", of_text("p/C"))),
+        exact(generic(class("p/D"), PUBLIC), PUBLIC),
+        sub("p/BothConcrete", "p/D"),
+        exact(generic(interface("p/E"), abstracts), abstracts),
+        extending("p/BothAbstract", &["p/E"]),
+        generic(interface("p/Generic"), abstracts),
+        extending("p/OfText", &["p/Generic"]),
+        interface("p/OfTwo")
+            .implements(&["p/Generic", "p/Exact"])
+            .signed(&format!("{OBJECT}{mixed}")),
+        // A class can have a default method beside an abstract one of its superclass.
+        generic(class("p/F"), abstracts),
+        exact(interface("p/Default"), PUBLIC),
+        class("p/BesideDefault")
+            .extends("p/F")
+            .implements(&["p/Default"])
+            .signed(&format!("{}Lp/Default;", of_text("p/F"))),
+        result("p/Wide", OBJECT),
+        result("p/Narrow", "Ljava/lang/String;"),
+        extending("p/WideFirst", &["p/Wide", "p/Narrow"]),
+        extending("p/NarrowFirst", &["p/Narrow", "p/Wide"]),
+        // Two methods of a class file can differ only in their results.
+        class("p/Results")
+            .method(PUBLIC, "m", &format!("(Ljava/lang/String;){OBJECT}"))
+            .method(PUBLIC, "m", "(Ljava/lang/String;)Ljava/lang/String;"),
+    ])
+}
+
+#[test]
+fn a_call_with_equal_parameters_selects_one_method_or_is_ambiguous() {
+    let root = with_one_signature();
+    let library = root.library(&["d"]);
+    for (code, expected) in [
+        ("p.ExactIsConcrete x) { x.m(\"\");", "(Ljava/lang/String;)V"),
+        (
+            "p.GenericIsConcrete x) { x.m(\"\");",
+            "(Ljava/lang/Object;)V",
+        ),
+        ("p.Inherits x) { x.m(\"\");", "(Ljava/lang/Object;)V"),
+        (
+            "p.WideFirst x) { x.r(\"\").length();",
+            "(Ljava/lang/Object;)Ljava/lang/String;",
+        ),
+        (
+            "p.NarrowFirst x) { x.r(\"\").length();",
+            "(Ljava/lang/Object;)Ljava/lang/String;",
+        ),
+        (
+            "p.Results x) { x.m(\"\").length();",
+            "(Ljava/lang/String;)Ljava/lang/String;",
+        ),
+    ] {
+        let found = references(&library, code);
+        let (_, descriptor) = found[0].split_once(':').unwrap();
+        assert_eq!(descriptor, expected, "{code}");
+    }
+    let classes = ["BothConcrete", "BothAbstract", "OfTwo", "BesideDefault"];
+    let sources = classes.map(|it| format!("class X {{ void f(p.{it} x) {{ x.¦m(\"\"); }} }}"));
+    let mut sources: Vec<&str> = sources.iter().map(String::as_str).collect();
+    sources.push(
+        "interface I { void m(String s); } interface J extends p.OfText, I {} \
+         class X { void f(J x) { x.¦m(\"\"); } }",
+    );
+    let message = "reference to method `m` is ambiguous";
+    refuse(&library, &[(SemanticError, message, &sources)]);
+}
+
+#[test]
+fn arguments_convert_to_the_types_that_the_class_gives_to_its_supertypes() {
+    let root = classes();
+    let library = root.library(&["d"]);
+    let set = |class: &str| format!("virtual p/{class}.set:({OBJECT})V");
+    let all = |class: &str| format!("virtual p/{class}.all:([{OBJECT})V");
+    let array = |class: &str| format!("anewarray {class}");
+    let rows: &[(&str, &[String])] = &[
+        ("p.Text t) { t.set(\"a\");", &[set("Text")]),
+        (
+            "p.Text t) { t.set(t.v);",
+            &[
+                format!("getfield p/Text.v:{OBJECT}"),
+                "checkcast java/lang/String".to_owned(),
+                set("Text"),
+            ],
+        ),
+        (
+            "p.Num n) { n.set(1);",
+            &[
+                "static java/lang/Integer.valueOf:(I)Ljava/lang/Integer;".to_owned(),
+                set("Num"),
+            ],
+        ),
+        // The type of the parameter is String, and more specific than CharSequence.
+        (
+            "p.Text t) { t.pick(\"a\");",
+            &[format!("virtual p/Text.pick:({OBJECT})I")],
+        ),
+        (
+            "p.Base t) { t.pick(\"a\");",
+            &["virtual p/Base.pick:(Ljava/lang/CharSequence;)I".to_owned()],
+        ),
+        // The array has elements of the type of the parameter.
+        (
+            "p.Text t) { t.all();",
+            &[array("java/lang/String"), all("Text")],
+        ),
+        (
+            "p.Text t) { t.all(\"a\", \"b\");",
+            &[array("java/lang/String"), all("Text")],
+        ),
+        (
+            "p.Text t) { t.all((String) null);",
+            &[
+                array("java/lang/String"),
+                "checkcast java/lang/String".to_owned(),
+                all("Text"),
+            ],
+        ),
+        ("p.Text t, String[] a) { t.all(a);", &[all("Text")]),
+        // A class without type parameters keeps its supertypes below a raw type.
+        ("p.Below b) { b.set(\"a\");", &[set("Below")]),
+        (
+            "p.Texts t, String[] a) { t.all(a);",
+            &[array("[Ljava/lang/String;"), all("Texts")],
+        ),
+        (
+            "p.Base t) { t.all(\"a\");",
+            &[array("java/lang/Object"), all("Base")],
+        ),
+        ("p.OfHidden h) { h.set(null);", &[set("OfHidden")]),
+    ];
+    for (code, expected) in rows {
+        let source = format!("class X {{ void f({code} }} }}");
+        let class = &accept(&library, &source)[0];
+        let method = class.methods.iter().find(|it| it.name == "f").unwrap();
+        assert_eq!(references_and_arrays(class, method), *expected, "{code}");
+    }
+    let message = "no suitable overload found for method `set`";
+    let programs: &[&str] = &[
+        "class X { void f(p.Text t, Object o) { t.¦set(o); } }",
+        "class X { void f(p.Num n) { n.¦set(1L); } }",
+        "class X { void f(p.Below b, Object o) { b.¦set(o); } }",
+        "class X extends p.Text { void f() { super.¦set(1); } }",
+    ];
+    let hidden: &[&str] = &["class X { void f(p.OfHidden h) { h.¦all(); } }"];
+    let element = "the element type `p.Hidden` for method `all` is not accessible";
+    refuse(
+        &library,
+        &[
+            (SemanticError, message, programs),
+            (SemanticError, element, hidden),
+            (
+                SemanticError,
+                "reference to method `two` is ambiguous",
+                &["class X { void f(p.Text t) { t.¦two(\"a\", \"b\"); } }"],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn source_classes_call_and_override_the_methods_of_a_typed_supertype() {
+    let root = classes();
+    let library = root.library(&["d"]);
+    let text = "Ljava/lang/String;";
+    // The accessor for one method needs no types of the others, which can be missing.
+    let source = "class X extends p.OfMissing { class In { void f() { near(1); } } }";
+    compile(&library, &[source]).unwrap();
+    // A source class overrides the method, or takes the type from the supertype.
+    let source = "class Y extends p.Text { public void set(String s) {} } class Z extends p.Text {} \
+         class X { static void f(Y y, Z z) { y.set(\"a\"); z.set(\"a\"); } }";
+    let classes = accept(&library, source);
+    let expected = [
+        format!("virtual Y.set:({text})V"),
+        format!("virtual Z.set:({OBJECT})V"),
+    ];
+    let class = classes
+        .iter()
+        .find(|it| it.methods.iter().any(|it| it.name == "f"));
+    let class = class.unwrap();
+    assert_eq!(references_of(class), expected);
 }

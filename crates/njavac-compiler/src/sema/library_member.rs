@@ -358,8 +358,8 @@ pub(super) fn erased_parameters(
     parameters.map(|it| to_type(classes, &it.erased)).collect()
 }
 
-/// The parameter types, unless the method is generic or one of them is generic or an
-/// inaccessible class of the JDK.
+/// The parameter types, unless the method is generic, or one of them has a type argument other
+/// than `?`, is an inaccessible class of the JDK, or is not known.
 pub(super) fn parameter_types(
     classes: &ClassTable<'_>,
     method: &MethodRecord,
@@ -371,10 +371,13 @@ pub(super) fn parameter_types(
     let parameters = method.signature.parameters.iter();
     parameters
         .map(|ty| {
-            if (ty.has_type_argument || ty.mentions_variable) && !view.is_raw() {
+            if ty.has_type_argument && !view.is_raw() {
                 return Ok(None);
             }
-            used_type(classes, ty, view)
+            let is_of_parameter = ty.generic.as_ref().is_some_and(|it| it.is_of_parameter());
+            let used = used_type(classes, ty, view)?;
+            // The arguments that a supertype gives are not known.
+            Ok(used.filter(|it| !(is_of_parameter && it.arguments().are_given())))
         })
         .collect()
 }

@@ -558,7 +558,10 @@ fn a_generic_method_disappears_only_if_it_is_certainly_overridden() {
         "class files that leave open which methods `m` a class inherits are unsupported";
     for (class, message) in [
         ("OtherArgument", generic),
-        ("Later", generic),
+        (
+            "Later",
+            "a call of method `m` for which the JVM finds another method with its descriptor is unsupported",
+        ),
         ("Inner", undecided),
     ] {
         match compile(&library, &[&source(class)]) {
@@ -587,14 +590,8 @@ fn an_inaccessible_generic_method_does_not_replace_an_accessible_one() {
             .signed("<T:Ljava/lang/String;>(TT;)V"),
     ]);
     let source = "class X { void f(p.B b) { b.m(\"\"); } }";
-    match compile(&root.library(&["d"]), &[source]) {
-        Err(CompileError::Source(error)) => {
-            assert_eq!(error.diagnostic.code, UnsupportedSemantic);
-            let expected = "a generic or inaccessible type in a call of method `m` is unsupported";
-            assert_eq!(error.diagnostic.message, expected);
-        }
-        other => panic!("{other:?}"),
-    }
+    let expected = ["virtual p/B.m:(Ljava/lang/Object;)V"];
+    assert_eq!(references(&root.library(&["d"]), source), expected);
 }
 
 #[test]
