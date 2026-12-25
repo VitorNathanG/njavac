@@ -7,7 +7,7 @@ use super::SourceType;
 use super::constants::{CompileConstant, PrimitiveConstant};
 use super::subtyping::{class_of, is_class_subtype, is_erased_subtype, is_reference_subtype};
 use crate::ast::{
-    ArrayElement, ClassTable, ClassType, ClassUse, PrimitiveType, Type, TypeArguments,
+    ArrayElement, ClassId, ClassTable, ClassType, ClassUse, PrimitiveType, Type, TypeArguments,
 };
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::java_string::JavaString;
@@ -68,7 +68,10 @@ pub(super) fn erased_signature(
 }
 
 /// The erased type `ty`, as a type of the source language.
-fn declared_type(classes: &ClassTable<'_>, ty: &ErasedType) -> Result<SourceType, LibraryError> {
+pub(super) fn declared_type(
+    classes: &ClassTable<'_>,
+    ty: &ErasedType,
+) -> Result<SourceType, LibraryError> {
     let element = element(classes, &ty.element)?;
     Ok(SourceType::with_dims(element.into(), ty.dims))
 }
@@ -140,6 +143,16 @@ impl MemberView<'_> {
     }
 }
 
+/// Whether a class file can name the source class. The JDK can have a hidden class with the name of
+/// a source class, and a class file does not mean a local class.
+pub(super) fn can_be_in_class_file(
+    classes: &ClassTable<'_>,
+    class: ClassId,
+) -> Result<bool, LibraryError> {
+    let library = classes.library().library();
+    Ok(!classes.is_in_local(class) && !library.is_jdk_package(classes.package(class))?)
+}
+
 /// Whether the element `ty` is a class whose values this compiler lets pass. Values of
 /// inaccessible classes are valid too, but those of the JDK are unsupported.
 fn is_supported_element(classes: &ClassTable<'_>, ty: &Element) -> Result<bool, LibraryError> {
@@ -151,11 +164,7 @@ fn is_supported_element(classes: &ClassTable<'_>, ty: &Element) -> Result<bool, 
     }
     let library = classes.library().library();
     Ok(match classes.find(name) {
-        // The JDK can have a hidden class with the name of a source class, and a class file does
-        // not mean a local class.
-        Some(class) => {
-            !classes.is_in_local(class) && !library.is_jdk_package(classes.package(class))?
-        }
+        Some(class) => can_be_in_class_file(classes, class)?,
         None => {
             library.require(name)?.origin == Origin::ClassPath
                 || library.is_accessible(name, Access::outside(""))?
@@ -415,8 +424,8 @@ pub(super) fn erased_parameters(
     parameters.map(|it| to_type(classes, &it.erased)).collect()
 }
 
-/// The parameter types, unless the method is generic, or one of them has a type argument other
-/// than `?`, is an inaccessible class of the JDK, or is not known.
+/// The parameter types, unless the method is generic, or one of them is an inaccessible class of
+/// the JDK or is not known. A type with `?` for all type arguments is always known.
 pub(super) fn parameter_types(
     classes: &ClassTable<'_>,
     method: &MethodRecord,
@@ -428,13 +437,29 @@ pub(super) fn parameter_types(
     let parameters = method.signature.parameters.iter();
     parameters
         .map(|ty| {
-            if ty.has_type_argument && !view.is_raw() {
+            let generic = ty.generic.as_ref().filter(|_| !view.is_raw());
+            let Some(generic) = generic else {
+                // The signature can leave out parameters, so that type arguments are not known.
+                let is_known = view.is_raw() || !ty.has_type_argument;
+                return if is_known {
+                    used_type(classes, ty, view)
+                } else {
+                    Ok(None)
+                };
+            };
+            if ty.has_type_argument && view.view == View::Undecided {
                 return Ok(None);
             }
-            let is_of_parameter = ty.generic.as_ref().is_some_and(|it| it.is_of_parameter());
-            let used = used_type(classes, ty, view)?;
-            // No rule compares the type arguments that the parameter then has.
-            Ok(used.filter(|it| !is_of_parameter || it.arguments() == TypeArguments::None))
+            let is_of_parameter = generic.is_of_parameter();
+            let value = value_type(classes, ty, view)?;
+            Ok(match value.map(SourceType::arguments) {
+                Some(TypeArguments::Given) if ty.has_type_argument || is_of_parameter => None,
+                // There is no room for the list with `?`, which the type has if it is not raw.
+                Some(TypeArguments::Given) => {
+                    value.map(|it| it.with_arguments(TypeArguments::Perhaps))
+                }
+                _ => value,
+            })
         })
         .collect()
 }

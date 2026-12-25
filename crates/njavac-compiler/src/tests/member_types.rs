@@ -431,11 +431,7 @@ fn members_without_a_known_type_are_refused() {
     );
     refused(
         "a generic or inaccessible type in a call of method `set` is unsupported",
-        &[
-            "p.OfText t, p.Base b) { t.¦set(b);",
-            "p.OfAny t, p.Base b) { t.¦set(b);",
-            "p.Values x) { x.wild.¦set(\"a\");",
-        ],
+        &["p.Values x) { x.wild.¦set(\"a\");"],
     );
     refused(
         "a generic or inaccessible type in a call of method `take` is unsupported",
@@ -663,11 +659,14 @@ fn a_call_with_equal_parameters_selects_one_method_or_is_ambiguous() {
             (
                 UnsupportedSemantic,
                 "the result or declaration of method `get` is unsupported",
-                &["class X { void f(p.Box b) { p.Typed.made(b).r().¦get(); } }"],
+                &[
+                    "class X { void f(boolean c, p.Made m) { (c ? p.Typed.made(null) : m).r().¦get(); } }",
+                ],
             ),
         ],
     );
-    let source = "class X { void f(p.Box b) { p.Typed.made(b).r().hashCode(); } }";
+    let source =
+        "class X { void f(boolean c, p.Made m) { (c ? p.Typed.made(null) : m).r().hashCode(); } }";
     accept(&library, source);
 }
 
@@ -732,6 +731,9 @@ fn arguments_convert_to_the_types_that_the_class_gives_to_its_supertypes() {
             "p.Base t) { t.all(\"a\");",
             &[array("java/lang/Object"), all("Base")],
         ),
+        // The supertype gives the parameter a type with type arguments.
+        ("p.OfText t, p.Base b) { t.set(b);", &[set("OfText")]),
+        ("p.OfAny t, p.Base b) { t.set(b);", &[set("OfAny")]),
         ("p.OfHidden h) { h.set(null);", &[set("OfHidden")]),
     ];
     for (code, expected) in rows {

@@ -261,6 +261,11 @@ public class Cells {
         }
         public Cell<String>[] cells() { return new Cell[] { text }; }
         public Cell<String> same(Cell<?> cell) { return text; }
+        public Cell<String> typed(Cell<String> cell) { return text; }
+        public String kind(Object value) { return "object "; }
+        public String kind(java.util.List<Integer> list) { return "numbers "; }
+        public String kind(java.util.Collection<? extends CharSequence> texts) { return "texts "; }
+        public String sum(java.util.List<Integer>... lists) { return "lists " + lists.length; }
     }
 }
 "#,
@@ -673,6 +678,10 @@ class Values {
             + of.numbers.remove(0) + of.numbers.contains(7) + of.numbers.add(9) + (of.numbers.get(0) + 1)
             + of.map.get("k").get(1) + of.map.keySet().iterator().next().length()
             + of.map.entrySet().iterator().next().getValue().size() + of.map.containsKey("z") + of.map.size()
+            + of.map.put("n", of.numbers) + of.map.put("raw", new java.util.ArrayList()) + of.map.size()
+            + of.numbers.addAll(of.numbers) + of.numbers.addAll(new java.util.ArrayList()) + of.numbers.size()
+            + of.kind(of.numbers) + of.kind(of.map.keySet()) + of.kind(of.map) + of.kind(of.listed.get())
+            + of.sum(of.numbers, of.map.get("n")) + over(of.typed(of.text).get()) + over(of.typed(new s.Cell()).get())
             + System.getenv().getOrDefault("no such variable", "none").length()
             + Thread.getAllStackTraces().keySet().iterator().next().getName().isEmpty();
         Object[] values = {"x", 7, new StringBuilder("sb"), null};
@@ -718,7 +727,12 @@ fn run(directory: &Path, program: &str, arguments: &[&[&str]]) -> Result<String,
 /// Compile a program in two parts with each compiler, and compare what it prints. Each
 /// compiler reads class files of the other one.
 pub(super) fn verify_separate_programs(java: &str, njavac: &str) -> Result<(), String> {
-    const REFERENCE: &[&str] = &["-m", "jdk.compiler/com.sun.tools.javac.Main", "-proc:none"];
+    const REFERENCE: &[&str] = &[
+        "-m",
+        "jdk.compiler/com.sun.tools.javac.Main",
+        "-proc:none",
+        "-XDsuppressNotes",
+    ];
     let temp = OwnedTempRoot::new("separate-programs")?;
     let root = temp.path();
     for (path, source) in [&HIERARCHY[..], &PLAIN, &USERS].concat() {

@@ -215,6 +215,7 @@ fn parameter_for(results: &[&str], use_: &str) -> Result<String, String> {
 #[test]
 fn the_type_of_a_call_covers_the_result_of_each_method_that_can_be_preferred() {
     let text = Ok("(Ljava/lang/String;)V".to_owned());
+    let object = Ok("(Ljava/lang/Object;)V".to_owned());
     let unknown = Err("the result or declaration of method `get` is unsupported".to_owned());
     let conflict = "several declarations with one signature in a call of method `m` is unsupported";
     let conflict = Err(conflict.to_owned());
@@ -223,12 +224,14 @@ fn the_type_of_a_call_covers_the_result_of_each_method_that_can_be_preferred() {
         (&["LList<{S}>;", "LList;"][..], ".get()", &text),
         (&["LList;", "LList<{S}>;"], ".get()", &text),
         (&["[LList;", "[LList<{S}>;"], "[0].get()", &text),
-        // `List<String>` is no `Coll<Integer>`, to which the raw type converts.
         (
-            &["LList<{S}>;", "LList;", "LColl<{I}>;"],
+            &["LList<*>;", "LList<{S}>;", "LColl<{S}>;"],
             ".get()",
-            &unknown,
+            &text,
         ),
+        // `List<String>` is no `Coll<Integer>`, to which the raw type converts.
+        (&["LList<{S}>;", "LList;", "LColl<{I}>;"], ".get()", &object),
+        (&["LList<{S}>;", "LColl<{I}>;"], "", &conflict),
         // It is not known whether `T` is `String`.
         (&["LG<TT;>;", "LG;", "LG<{S}>;"], ".names().get()", &unknown),
         (&["LG;", "LG<TT;>;", "LG<{S}>;"], ".names().get()", &unknown),
@@ -237,11 +240,7 @@ fn the_type_of_a_call_covers_the_result_of_each_method_that_can_be_preferred() {
         (&["LMap<{S}TT;>;", "LMap<{S}TT;>;"], ".key()", &text),
         (&["LHash<{S}TT;>;", "LMap<{S}TT;>;"], ".key()", &text),
         // `Rows<String>` is a `Coll<List<String>>`.
-        (
-            &["LRows<{S}>;", "LRows;", "LColl<{S}>;"],
-            ".get()",
-            &unknown,
-        ),
+        (&["LRows<{S}>;", "LRows;", "LColl<{S}>;"], ".get()", &object),
         (&["LList;", "LMap;"], "", &conflict),
     ] {
         assert_eq!(parameter_for(results, use_), *expected, "{results:?}");

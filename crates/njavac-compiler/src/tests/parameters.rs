@@ -1,0 +1,314 @@
+//! Calls of methods whose parameters have type arguments (JLS 25 §15.12.2).
+
+use super::class_path::{library_failure, references};
+use super::library_members::refusal;
+use crate::diagnostic::DiagnosticCode::{SemanticError, UnsupportedSemantic};
+use crate::test_library::class_files::class_path;
+
+const CLASSES: &str = "
+    interface Coll = <E:{O}>{O}
+      abstract get(){O} = ()TE;
+      abstract put(LColl;)V = (LColl<+TE;>;)V
+    interface List : - Coll = <E:{O}>{O}LColl<TE;>;
+    interface Names : - List = {O}LList<{S}>;
+    interface Mid : - List = <T:{O}>{O}LList;
+    interface Map = <K:{O}V:{O}>{O}
+      abstract put({O}{O}){O} = (TK;TV;)TV;
+    interface Holder = <T:{O}>{O}
+      abstract text(LList;)V = (LList<{S}>;)V
+      abstract own()LList; = ()LList<TT;>;
+      abstract same(LList;)V = (LList<TT;>;)V
+      abstract add(LColl;)V = (LColl<+TT;>;)V
+      abstract add({O})V
+      abstract above(LList;)V = (LList<-TT;>;)V
+    class Pair = <A:{O}B:{O}>{O}
+    interface Large = <T:{O}>{O}
+      abstract next()LLarge; = ()LLarge<LPair<TT;TT;>;>;
+      abstract box({O})V
+      abstract box(LList;)V = (LList<LPair<TT;TT;>;>;)V
+    class Bag
+      <init>(LList;)V = (LList<{S}>;)V
+    interface Mark
+    interface One
+      abstract m(LList;)LList; = (LList<{S}>;)LList<{S}>;
+    interface Other
+      abstract m(LList;)LList; = (LList<{S}>;)LList<*>;
+    interface Both : - One Other
+    interface AnyOf = <T:{O}>{O}
+      abstract r()LList; = ()LList<*>;
+    interface OneOf
+      abstract r()LList; = ()LList<{S}>;
+    interface Ofs : - AnyOf OneOf = <T:{O}>{O}LAnyOf<TT;>;LOneOf;
+    class Use
+      ofs()LOfs; = ()LOfs<{S}>;
+      lower()LList; = ()LList<-{S}>;
+      strings()LList; = ()LList<{S}>;
+      all()[LList; = ()[LList<{S}>;
+      ints()LList; = ()LList<{I}>;
+      any()LList; = ()LList<*>;
+      objects()LList; = ()LList<{O}>;
+      wild()LList; = ()LList<+{S}>;
+      mid()LMid; = ()LMid<{I}>;
+      map()LMap; = ()LMap<{S}LList<{I}>;>;
+      holder()LHolder; = ()LHolder<+{S}>;
+      typed()LHolder; = ()LHolder<{S}>;
+      large()LLarge; = ()LLarge<{S}>;
+      local()LList; = ()LList<LX$1Own;>;
+    class Take
+      static text(LList;)LList; = (LList<{S}>;)LList<{S}>;
+      static upper(LList;)LList; = (LList<+{C}>;)LList<{S}>;
+      static array([LList;)LList; = ([LList<{S}>;)LList<{S}>;
+      static varargs many([LList;)LList; = ([LList<{S}>;)LList<{S}>;
+      static pair(LList;LList;)LList; = (LList<*>;LList<*>;)LList<{S}>;
+      static two(LList;)V = (LList<{S}>;)V
+      static two(LColl;)V = (LColl<{I}>;)V
+      static spec(LList;)V = (LList<*>;)V
+      static spec(LColl;)V = (LColl<{S}>;)V
+      static sub(LColl;)V = (LColl<*>;)V
+      static sub(LList;)V = (LList<{S}>;)V
+      static num(LColl;)V = (LColl<+{C}>;)V
+      static num(LList;)V = (LList<+{C}>;)V
+      static wide(J)V
+      static wide(Ljava/lang/Comparable;)V = (Ljava/lang/Comparable<{I}>;)V
+      static box({O})V
+      static box(LList;)V = (LList<{S}>;)V
+      static kind({O})V
+      static kind(Ljava/lang/Class;)V = (Ljava/lang/Class<{S}>;)V
+      static mix(LList;LList;)V = (LList<+{C}>;LList<{S}>;)V
+      static mixed(LList;LList;)V = (LList<{S}>;LList<+{C}>;)V
+      static same(Ljava/lang/Comparable;)V = (Ljava/lang/Comparable<{I}>;)V
+      static differs(Ljava/lang/Comparable;)V = (Ljava/lang/Comparable<{S}>;)V
+      static marks(LList;)V = (LList<+LMark;>;)V";
+
+const PROGRAM: &str = "class X {
+    static void o(Object x) { } static void o(String x) { }
+    void f(Use u, List raw, List[] raws, Names names, Holder h, Both b, Ofs ofs, boolean c) {";
+
+#[test]
+fn type_arguments_select_the_method() {
+    let (_root, library) = class_path(CLASSES);
+    let list = "(LList;)V";
+    let coll = "(LColl;)V";
+    let object = "(Ljava/lang/Object;)V";
+    let text = "(Ljava/lang/String;)V";
+    for (body, expected) in [
+        ("Take.two(u.strings());", list),
+        ("Take.two(u.ints());", coll),
+        ("Take.sub(u.strings());", list),
+        ("Take.sub(raw);", list),
+        ("Take.sub(u.ints());", coll),
+        ("Take.num(u.wild());", list),
+        ("Take.box(u.strings());", list),
+        ("Take.box(raw);", list),
+        // The superclass of `Mid<Integer>` is a raw type.
+        ("Take.box(u.mid());", list),
+        ("Take.box(u.ints());", object),
+        ("Take.box(c ? u.strings() : u.ints());", object),
+        ("Take.same(1);", "(Ljava/lang/Comparable;)V"),
+        // A method that applies without boxing comes first.
+        ("Take.wide(1);", "(J)V"),
+        ("new Bag(u.strings());", list),
+        ("u.typed().same(u.strings());", list),
+        ("u.typed().add(u.wild());", coll),
+        ("u.typed().add(u.ints());", object),
+        // The type argument of the holder is not known, but a raw type converts to each one.
+        ("u.holder().add(raw);", coll),
+        // Each type is a subtype of `Object`.
+        ("u.holder().above(u.objects());", list),
+        ("h.text(u.ints());", list),
+        // An unchecked conversion erases the result.
+        ("o(Take.text(u.strings()).get());", text),
+        ("o(Take.text(names).get());", text),
+        ("o(Take.text(null).get());", text),
+        ("o(Take.text(raw).get());", object),
+        ("o(Take.upper(u.wild()).get());", text),
+        ("o(Take.upper(raw).get());", object),
+        ("o(Take.array(raws).get());", object),
+        ("o(Take.many(u.strings(), names).get());", text),
+        ("o(Take.many(u.strings(), raw).get());", object),
+        ("o(Take.many(raw, u.strings()).get());", object),
+        ("o(Take.text(c ? raw : names).get());", object),
+        // Both arguments decide, of which one perhaps needs the conversion.
+        ("o(Take.pair((c ? raws : u.all())[0], raw).get());", object),
+        ("o(Take.pair(raw, (c ? raws : u.all())[0]).get());", object),
+        // Two methods have the signature, and one result is preferred.
+        ("o(b.m(u.strings()).get());", text),
+        ("o(b.m(raw).get());", object),
+    ] {
+        let found = references(&library, &format!("{PROGRAM} {body} }} }}"));
+        let (_, descriptor) = found.last().unwrap().split_once(':').unwrap();
+        assert_eq!(descriptor, expected, "{body}");
+    }
+    let put = references(
+        &library,
+        &format!("{PROGRAM} u.map().put(\"a\", u.ints()); u.map().put(\"a\", raw); }} }}"),
+    );
+    assert_eq!(put.iter().filter(|it| it.contains("Map.put")).count(), 2);
+}
+
+#[test]
+fn other_type_arguments_are_refused() {
+    let (_root, library) = class_path(CLASSES);
+    let no_method = "no suitable overload found for";
+    let is_ambiguous = "is ambiguous";
+    let undecided = "a generic or inaccessible type in a call of";
+    for (body, code, reason) in [
+        ("Take.text(u.ints());", SemanticError, no_method),
+        ("Take.text(u.any());", SemanticError, no_method),
+        ("Take.upper(u.ints());", SemanticError, no_method),
+        (
+            "Take.many(u.strings(), u.ints());",
+            SemanticError,
+            no_method,
+        ),
+        ("Take.differs(1);", SemanticError, no_method),
+        ("new Bag(u.ints());", SemanticError, no_method),
+        ("u.map().put(\"a\", u.strings());", SemanticError, no_method),
+        ("u.strings().put(u.ints());", SemanticError, no_method),
+        // One argument is certainly wrong, whatever the other one is.
+        ("Take.mix(u.any(), u.ints());", SemanticError, no_method),
+        ("Take.mixed(u.ints(), u.any());", SemanticError, no_method),
+        (
+            "Take.mix(u.any(), u.strings());",
+            UnsupportedSemantic,
+            undecided,
+        ),
+        (
+            "Take.mixed(u.strings(), u.any());",
+            UnsupportedSemantic,
+            undecided,
+        ),
+        // An unchecked conversion makes no method more specific.
+        ("Take.two(raw);", SemanticError, is_ambiguous),
+        ("Take.two(null);", SemanticError, is_ambiguous),
+        ("Take.spec(raw);", SemanticError, is_ambiguous),
+        ("Take.spec(names);", SemanticError, is_ambiguous),
+        // The type arguments of a class literal are not known.
+        ("Take.kind(String.class);", UnsupportedSemantic, undecided),
+        ("Take.text(u.lower());", UnsupportedSemantic, undecided),
+        // One of the two results can be raw.
+        (
+            "(c ? ofs : u.ofs()).r().get();",
+            UnsupportedSemantic,
+            "the result or declaration of",
+        ),
+        // The unknown types of the value and of the parameter can differ.
+        (
+            "u.holder().same(u.holder().own());",
+            UnsupportedSemantic,
+            undecided,
+        ),
+        (
+            "u.holder().add(u.strings());",
+            UnsupportedSemantic,
+            undecided,
+        ),
+        ("u.holder().same(u.any());", SemanticError, no_method),
+        // The receiver can be raw, and then the method accepts the argument.
+        (
+            "(c ? h : u.typed()).text(u.ints());",
+            UnsupportedSemantic,
+            undecided,
+        ),
+        // The parameter has too many types.
+        (
+            "u.large().next().next().next().next().next().next().next().next().next()\
+             .box(u.ints());",
+            UnsupportedSemantic,
+            undecided,
+        ),
+        // The class file does not mean the local class.
+        (
+            "class Own implements Mark { } Take.marks(u.local());",
+            UnsupportedSemantic,
+            undecided,
+        ),
+    ] {
+        let (found, message) = refusal(&library, &format!("{PROGRAM} {body} }} }}"));
+        assert_eq!(found, code, "{body}: {message}");
+        assert!(message.contains(reason), "{body}: {message}");
+    }
+}
+
+#[test]
+fn an_import_by_name_hides_only_a_method_with_equal_type_arguments() {
+    let classes = "
+        interface List = <E:{O}>{O}
+        class p/ByName
+          static m(LList;)V = (LList<{S}>;)V
+        class p/Same
+          static m(LList;)V = (LList<{S}>;)V
+        class p/Different
+          static m(LList;)V = (LList<{I}>;)V
+        class Use
+          strings()LList; = ()LList<{S}>;
+          ints()LList; = ()LList<{I}>;";
+    let (_root, library) = class_path(classes);
+    for (on_demand, argument, expected) in [
+        ("Same", "strings", Some("ByName")),
+        ("Same", "ints", None),
+        ("Different", "strings", Some("ByName")),
+        ("Different", "ints", Some("Different")),
+    ] {
+        let source = format!(
+            "import static p.ByName.m; import static p.{on_demand}.*; \
+             class X {{ void f(Use u) {{ m(u.{argument}()); }} }}"
+        );
+        match expected {
+            Some(owner) => {
+                let found = references(&library, &source);
+                assert_eq!(
+                    found.last().unwrap(),
+                    &format!("static p/{owner}.m:(LList;)V")
+                );
+            }
+            None => assert_eq!(refusal(&library, &source).0, SemanticError),
+        }
+    }
+}
+
+#[test]
+fn a_method_that_can_only_hide_others_does_not_need_its_classes() {
+    let classes = "
+        interface List = <E:{O}>{O}
+        class p/ByName
+          static m(LList;Lgone/C;)V = (LList<{S}>;Lgone/C;)V
+        class p/OnDemand
+          static varargs m(I[{O})V";
+    let source = "import static p.ByName.m; import static p.OnDemand.*; \
+                  class X { void f(Object o) { m(1, o, o); } }";
+    let (root, library) = class_path(classes);
+    let expected = "static p/OnDemand.m:(I[Ljava/lang/Object;)V";
+    assert_eq!(references(&library, source).last().unwrap(), expected);
+    let damaged = root.write("d/gone/C.class", b"damaged");
+    let library = root.library(&["d"]);
+    assert_eq!(references(&library, source).last().unwrap(), expected);
+    // A method that the call can select needs them.
+    let source = "import static p.ByName.m; class X { void f(Object o) { m(null, o); } }";
+    assert_eq!(library_failure(&library, source).0, Some(damaged));
+}
+
+/// Class files of different versions can have both methods, of which neither implements the other.
+#[test]
+fn a_method_with_other_type_arguments_is_no_implementation() {
+    let (_root, library) = class_path(
+        "interface List = <E:{O}>{O}
+         abstract class Open = <T:{O}>{O}
+           abstract m(LList;)V = (LList<{I}>;)V
+         interface Finished
+           m(LList;)V = (LList<{S}>;)V
+         abstract class Plain : Open Finished = LOpen<{S}>;LFinished;
+         abstract class Unfinished : Open Finished = <T:{O}>LOpen<TT;>;LFinished;
+         class Use
+           strings()LList; = ()LList<{S}>;",
+    );
+    for class in ["Plain", "Unfinished"] {
+        let source = format!("class X {{ void f({class} p, Use u) {{ p.m(u.strings()); }} }}");
+        let (code, message) = refusal(&library, &source);
+        assert_eq!(code, UnsupportedSemantic, "{class}");
+        assert!(
+            message.contains("the JVM finds another method"),
+            "{class}: {message}"
+        );
+    }
+}

@@ -465,6 +465,8 @@ fn values_have_type_arguments_if_they_are_certainly_not_raw() {
         "p.Outer.In i) { over(i.get());",
         "p.User u) { over(u.gone.get());",
         "p.RawChild r) { over(r.names().get());",
+        // An unchecked conversion of an argument erases the result, also for `Base<?>`.
+        "p.Base b) { over(p.Make.base(b).get());",
         // The raw `Child` converts to `Base<String>`, but not the other way round.
         "p.AB x) { over(x.m().get());",
         "p.BA x) { over(x.m().get());",
@@ -475,12 +477,11 @@ fn values_have_type_arguments_if_they_are_certainly_not_raw() {
     }
     // Nothing depends on arguments that are not known.
     for body in [
-        "p.Base b) { p.Make.base(b).names();",
         "p.Broken b) { p.Make.broken(b).names();",
         "p.Plain.Broken b) { b.own.names();",
         "p.User u) { u.within.names().names();",
         "p.User u) { u.typed.set(null);",
-        "p.Base b, p.Child c) { p.Make.two(b).take(c);",
+        "boolean c, p.TwoLists t, p.Child d) { (c ? p.Make.two(null) : t).take(d);",
     ] {
         let source = format!("class X {{ void f({body} }} }}");
         references(&library, &source);
@@ -501,23 +502,17 @@ fn members_of_types_that_can_be_raw_are_refused() {
                 "boolean c, p.Base b, p.Mid m) { (c ? b : m).get();",
                 "boolean c, p.Base b, p.Mid m) { (c ? m : b).get();",
                 "boolean c, p.Base b, p.User u) { (c ? u.typed : b).get();",
-                "p.Base b) { p.Make.direct(b).get();",
+                "boolean c, p.Direct d) { (c ? p.Make.direct(null) : d).get();",
+                "boolean c, p.Direct d) { (c ? p.Make.direct(null) : d).names().get();",
                 // The argument can need an unchecked conversion.
-                "p.Base b) { p.Make.base(b).get();",
-                "p.Base b) { p.Make.base(p.Make.base(b)).get();",
-                "p.Base b) { p.Make.direct(b).names().get();",
-                "boolean c, p.User u, p.Base b) { p.Make.base(c ? u.typed : b).get();",
-                "p.Base[] b) { p.Make.array(b).get();",
-                "p.Base[] b) { p.Make.many(b).get();",
-                "p.User u, p.Base b) { p.Make.many(u.typed, b).get();",
-                "p.Broken b) { p.Make.broken(b).get();",
+                "boolean c, p.User u, p.Base[] b) { p.Make.base((c ? u.all() : b)[0]).get();",
                 "boolean c, p.WithText[] t, p.WithRaw[] r) { p.Make.x((c ? t : r)[0]).get();",
             ],
         ),
         (
             UnsupportedSemantic,
             set,
-            &["p.Base b) { p.Make.direct(b).set(\"a\");"],
+            &["boolean c, p.Direct d) { (c ? p.Make.direct(null) : d).set(\"a\");"],
         ),
         (
             UnsupportedSemantic,
@@ -528,12 +523,12 @@ fn members_of_types_that_can_be_raw_are_refused() {
         (
             UnsupportedSemantic,
             "a generic or inaccessible type in a call of method `n` is unsupported",
-            &["p.Base b) { p.Make.results(b).n(b);"],
+            &["boolean c, p.Results r, p.Base b) { (c ? p.Make.results(null) : r).n(b);"],
         ),
         (
             UnsupportedSemantic,
             "a generic or inaccessible type in a call of method `take` is unsupported",
-            &["p.Base b, p.OverRaw o) { p.Make.two(b).take(o);"],
+            &["boolean c, p.TwoLists t, p.OverRaw o) { (c ? p.Make.two(null) : t).take(o);"],
         ),
         (UnsupportedSemantic, read, &["p.Twice t) { t.read();"]),
         (

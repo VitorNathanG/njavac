@@ -254,7 +254,6 @@ Affected scope and observable limit: `njavac` follows JLS 25 in the cases below 
 - `i + A + i + B` with a runtime `i` and constants `A` and `B` of 33,000 characters each: `javac` merges the literals into one recipe and refuses it as too long, although each constant fits JVMS 25 §4.4.7 (Impact 2, Frequency 1).
 - `((false ? s : "") + t) == ((false ? s : "") + t)` with a runtime `boolean t = true`: `javac` prints `true`, although §15.18.1 requires newly created strings (Impact 2, Frequency 1).
 - `final int a; try { if (false) { a = 1; return; } } catch (RuntimeException e) { a = 2; }`: `javac` accepts it, although `a` is not definitely unassigned before the `return` (§16.2.15). Without the `return` it refuses the program. It is the same with a jump in a loop, as in `while (b) { if (false) { a = 1; if (b) continue; } } a = 2;`, and without a jump in a `catch` clause before a `finally` clause that assigns `a`, as in `catch (RuntimeException e) { if (false) { a = 1; } } finally { a = 2; }` (Impact 2, Frequency 1).
-- `h.pick(new ArrayList()).get(0)` with `List<String> pick(List<?> l)`: `javac` gives the call the type `List<String>`, although the unchecked conversion of the argument erases it to `List` (§15.12.2.6). An overload for `String` is then called instead of the one for `Object` (Impact 3, Frequency 1).
 - A `SUB` character (`0x1A`) that is not the last input character: `javac` accepts it, although §3.5 ignores it only in last position (Impact 2, Frequency 1).
 - `while (b && false) { y = 3; } y = 7;` with a blank `final int y`: `javac` accepts the second assignment. The catalog entry on dead-branch assignments in loops records only the `if (false)` form (Impact 2, Frequency 1).
 - A class that inherits a method with type parameters and a `default` method of an interface with the same erasure: `javac` accepts it if only the bounds of the type parameters differ (§8.4.8.3). It also accepts it if only the inherited method has type parameters, whether that method is `static` or not (§8.4.8.3, §8.4.8.4). `njavac` finds both only among methods of class files, because source methods have no type parameters (Impact 2, Frequency 1).
@@ -358,14 +357,40 @@ Mitigation: the constructor that is called exists and accepts the arguments. Rem
 
 ## Values that can have a raw type
 
-Affected scope and observable limit: a value can have a raw type or one with type arguments, without the compiler knowing which. That is the result of a call with a raw argument for a parameter such as `List<?>`, whose type JLS 25 §15.12.2.6 erases, and a `?:` with one raw operand. So is an object that `e.new In()` creates if `e` has type arguments for the enclosing class of `In`, and a value of the type `Outer<String>.In` can be in the same state when it is seen as a supertype. So can the result of a call for which several `abstract` or `default` methods have one signature, if it is not certain which result is a subtype of all others (§15.12.2.5), as for `List<String>`, the raw `List`, and `Collection<Integer>`. For `List<String>`, `List<?>`, and `Collection<String>`, the result has type arguments that are not known. For such values, these valid programs return `NJS1001`:
-- A member whose type depends on the answer, such as `h.pick(new ArrayList()).get(0)` with a method `List<String> pick(List<?> l)`, also in nested calls. The reference compiler keeps the type arguments (Impact 4, Frequency 2).
-- A field, result, or parameter whose type is a type parameter of a generic supertype, such as `get()` for a value of the class `D<T> extends Base<String>`. A call is refused if one of its candidates has such a parameter (Impact 4, Frequency 1).
+Affected scope and observable limit: a value can have a raw type or one with type arguments, without the compiler knowing which. That is a `?:` with one raw operand, and the result of a call to which such a value is passed for a parameter with type arguments (JLS 25 §15.12.2.6). So is an object that `e.new In()` creates if `e` has type arguments for the enclosing class of `In`, and a value of the type `Outer<String>.In` can be in the same state when it is seen as a supertype. So can the result of a call for which several `abstract` or `default` methods have one signature, if it is not certain which result is a subtype of all others (§15.12.2.5), as for `List<T>`, the raw `List`, and `List<String>` where `T` is not known. For such values, these valid programs return `NJS1001`:
+- A member whose type depends on the answer, such as `(c ? map : System.getenv()).get("a")` with a raw `map` (Impact 4, Frequency 2).
+- A field, result, or parameter whose type is a type parameter of a generic supertype, such as `get()` for a value of the class `D<T> extends Base<String>`. A call is refused if one of its candidates has such a parameter, or one such as `List<String>` (Impact 4, Frequency 1).
 - A call with candidates of different classes that have parameters such as `List<?>`, also where the raw type and the other one select the same method (Impact 4, Frequency 1).
 
 Evidence: executed reproducers with both compilers for the first two items and for one call of the third. Frequencies are estimates over supported compilations.
 
-Mitigation: no wrong class file is written, and a variable for the value gives it the raw type. Remove the results and `?:` when the applicability of a method tells whether it needs an unchecked conversion, those of methods with one signature when capture and the comparison of type arguments through supertypes tell which result counts, and the inner classes when they have the type arguments of their enclosing instance.
+Mitigation: no wrong class file is written, and a variable for the value gives it the raw type. Remove `?:` and the results of calls with such arguments when a `?:` has the type of JLS 25 §15.25.3, those of methods with one signature when capture tells which result counts, and the inner classes when they have the type arguments of their enclosing instance.
+
+## Calls whose type arguments are not compared to the end
+
+Affected scope and observable limit: these valid calls return `NJS1001`:
+- The value has a wildcard, and the bound of the type parameter or the capture of the wildcard decides, as for a `Q<?>` and a parameter `Q<? extends Number>` with `class Q<T extends Number>` (Impact 4, Frequency 2).
+- A type argument, or one of its supertypes, is a class whose file is missing or damaged, and the types are not equal (Impact 4, Frequency 1).
+- The comparison visits more than 4,096 types or 50 supertypes inside each other, as for some recursive type arguments with `? super`, or a type has more than 1,024 types as arguments (Impact 4, Frequency 1).
+- The program uses more than 65,535 different lists of type arguments, counting those of all parameters of the methods that it names. Then also a member of a later value can be refused (Impact 4, Frequency 1).
+- The call selects a `default` method, the class has an `abstract` one with equal erased parameters, and the class files do not tell whether both have one signature, as for a parameter `Outer<T>.In` (Impact 4, Frequency 1).
+
+Evidence: compiler tests for the first three items, but not for the limit of 50 supertypes, and a static trace for the rest. Frequencies are estimates over supported compilations.
+
+Mitigation: no wrong class file is written. In the first two items, and if the comparison visits too many types, an argument of the raw type is accepted. Remove the first item with capture, the second when a class without a readable file can be compared, the third and fourth when these limits are gone, and the last when the comparison of signatures covers the type arguments of enclosing classes.
+
+## Conversions of raw types that JLS 25 leaves out
+
+Affected scope and observable limit: `njavac` follows the reference compiler where the text of JLS 25 is narrower:
+- `class Mid<T> extends ArrayList`: a `Mid<Integer>` converts to `List<String>`, although §5.3 excludes a chain with two parameterized types of which neither is a subtype of the other.
+- The raw `Outer.In`, and a class that has it as a supertype, converts to `Outer<String>.In`, although §5.1.9 speaks only of generic classes.
+- `interface Rows<E> extends Coll<List<E>>`: among methods with one signature, the raw result `Rows` can take the place of `Coll<String>`, although it converts to no subtype of it (§8.4.5).
+
+A method with such a parameter can be selected instead of one with a wider parameter, and its result is erased. Both compilers run the same method.
+
+Evidence: executed reproducers with the reference compiler, and compiler tests. Impact 2: a call that the text of JLS 25 refuses or decides otherwise is accepted. Frequency 1 (estimate over supported compilations): needs a generic class with a raw supertype, or an inner class of a raw one.
+
+Mitigation: both compilers select the same method. Remove when the specification permits these conversions, or when both compilers refuse them.
 
 ## Concrete method beside an abstract one with its signature
 
@@ -385,7 +410,7 @@ Mitigation: assign the conditional to a variable of an array type first. Remove 
 
 ## Conversions and comparisons between parameterizations not refused
 
-Affected scope and observable limit: the compiler keeps the type arguments of a library value, but does not compare them. JLS 25 §5.5 and §15.21.3 refuse a cast, `instanceof`, or `==` between types with provably distinct parameterizations of one generic class, such as from a value of the type `Comparable<String>` to `Integer`, or `==` of a `List<String>` and a `Set<Integer>`. They are accepted, and the program behaves as after a cast through `Object` (Impact 2, Frequency 1). Also a value can be assigned or passed to another parameterization, such as `Integer.class` to a library field of the type `Class<String>`, or an element of the type `List<Integer>` to a field of the type `List<String>` (§5.2; Impact 2, Frequency 1). `==` is also accepted if one operand has the wider type as a raw type, but type arguments of a common supertype above it are distinct (Impact 2, Frequency 1). `==` with an intersection type is accepted if one operand is a subtype of the other after erasure (Impact 2, Frequency 1). `==` of other types stays refused if one type is a subtype of a generic one that neither operand has as a raw type.
+Affected scope and observable limit: the compiler keeps the type arguments of a library value, but does not compare them in assignments, casts, `instanceof`, and `==`. JLS 25 §5.5 and §15.21.3 refuse a cast, `instanceof`, or `==` between types with provably distinct parameterizations of one generic class, such as from a value of the type `Comparable<String>` to `Integer`, or `==` of a `List<String>` and a `Set<Integer>`. They are accepted, and the program behaves as after a cast through `Object` (Impact 2, Frequency 1). Also a value can be assigned to another parameterization, such as `Integer.class` to a library field of the type `Class<String>`, or an element of the type `List<Integer>` to a field of the type `List<String>` (§5.2; Impact 2, Frequency 1). `==` is also accepted if one operand has the wider type as a raw type, but type arguments of a common supertype above it are distinct (Impact 2, Frequency 1). `==` with an intersection type is accepted if one operand is a subtype of the other after erasure (Impact 2, Frequency 1). `==` of other types stays refused if one type is a subtype of a generic one that neither operand has as a raw type.
 
 Evidence: `is_castable` and the subtype test in `crates/njavac-compiler/src/sema/subtyping.rs` compare erased types. The frequencies are estimates over supported programs.
 

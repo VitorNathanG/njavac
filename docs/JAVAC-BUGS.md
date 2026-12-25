@@ -744,6 +744,54 @@ public class RawParamRun {
 - Required `njavac` behavior: compute `lub` symmetrically using subtyping so mixed raw/parameterized arms widen to the raw type (rejecting both orders of `RawParamLub.java` with `NJS0001`).
 - Current `njavac` status: selecting a generic member of such a `?:` returns `NJS1001` in both orders; the rest affects Generics; Switch Expressions, Records, Sealed Hierarchies, Pattern Matching, and Unnamed `_` (Switch Expressions) in [Roadmap](ROADMAP.md).
 
+#### Unchecked Conversion of an Argument for `?` Keeps the Result Type (JLS 25 §15.12.2.6, §5.1.9)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: if an unchecked conversion was necessary for applicability, the return type of the invocation is the erasure of the declared one (JLS 25 §15.12.2.6). The raw `List` is no subtype of `List<?>` (§4.10.2), so it needs this conversion (§5.1.9). That it causes no unchecked warning does not change the result.
+- Minimal reproducer (`UncheckedKeepsResult.java`):
+
+```java
+import java.util.*;
+
+public class UncheckedKeepsResult {
+    static List<String> pick(List<?> l) { return List.of("a"); }
+    static String over(Object o) { return "Object"; }
+    static String over(String s) { return "String"; }
+    public static void main(String[] args) {
+        System.out.println(over(pick(new ArrayList()).get(0)));
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and `java -Xverify:all UncheckedKeepsResult` prints `String`. With the parameter `List<String>`, it prints `Object`, as §15.12.2.6 requires.
+- Required `njavac` behavior: the call has the type `List`, and the program prints `Object`.
+- Current `njavac` status: implemented for methods of class files, and verified by compiler tests with classes from class files.
+
+#### `? super X` Taken as the Type `X` (JLS 25 §4.5.1, §4.10.2)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: only the type `X` itself is contained in the type argument `X` (JLS 25 §4.5.1). The type `Comparator<? super Object>` is therefore no subtype of `Comparator<Object>` (§4.10.2), although `Object` has no other supertype.
+- Minimal reproducer (`SuperObjectAsObject.java`):
+
+```java
+import java.util.*;
+
+public class SuperObjectAsObject {
+    static String over(Object o) { return "Object"; }
+    static String over(Comparator<Object> c) { return "Comparator<Object>"; }
+    static void nested(List<Comparator<Object>> l) { }
+    static void test(Comparator<? super Object> c, List<Comparator<? super Object>> l) {
+        System.out.println(over(c));
+        nested(l);
+    }
+    public static void main(String[] args) { test(null, null); }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and `java -Xverify:all SuperObjectAsObject` prints `Comparator<Object>`.
+- Required `njavac` behavior: select `over(Object)`, and reject the call of `nested` with `NJS0001`.
+- Current `njavac` status: where the types are equal but for `? super`, the call returns `NJS1001`, verified by compiler tests with classes from class files.
+
 #### Members Above a Non-Generic Superclass of a Raw Type Erased (JLS 25 §4.8)
 
 - OpenJDK JBS: None confirmed.

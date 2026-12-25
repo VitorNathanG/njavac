@@ -482,6 +482,7 @@ fn a_generic_method_disappears_only_if_it_is_certainly_overridden() {
         ("Erased", list),
         ("Wild", list),
         ("Generic", text),
+        ("OtherArgument", object),
     ] {
         let expected = [format!("virtual p/{class}.m:{descriptor}")];
         assert_eq!(references(&library, &source(class)), expected, "{class}");
@@ -490,11 +491,9 @@ fn a_generic_method_disappears_only_if_it_is_certainly_overridden() {
     let raw_parent = "class X { void f(p.RawParent a, Object o) { a.m(o); } }";
     let expected = [format!("virtual p/RawParent.m:{object}")];
     assert_eq!(references(&library, raw_parent), expected);
-    let generic = "a generic or inaccessible type in a call of method `m` is unsupported";
     let undecided =
         "class files that leave open which methods `m` a class inherits are unsupported";
     for (class, message) in [
-        ("OtherArgument", generic),
         (
             "Later",
             "a call of method `m` for which the JVM finds another method with its descriptor is unsupported",

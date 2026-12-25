@@ -60,7 +60,7 @@ pub(crate) enum TypeArgument {
 pub(crate) type Substitution = Vec<(Arc<str>, GenericType)>;
 
 /// Whether all parts hold, where a part without an answer matters only if no part fails.
-pub(super) fn all_hold(answers: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
+pub(crate) fn all_hold(answers: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
     let mut known = Some(true);
     for answer in answers {
         match answer {
@@ -91,7 +91,7 @@ pub(super) fn all_equal<T>(
 
 /// Whether it is certain that each type argument `own` is contained in that of `other`, which
 /// belongs to the same class (JLS 25 §4.5.1).
-pub(crate) fn are_contained(own: &[LevelArguments], other: &[LevelArguments]) -> bool {
+fn are_contained(own: &[LevelArguments], other: &[LevelArguments]) -> bool {
     let is_contained = |(a, b): (&LevelArguments, &LevelArguments)| {
         let mut pairs = a.arguments.iter().zip(&b.arguments);
         a.name_length == b.name_length
@@ -288,7 +288,7 @@ impl GenericType {
     }
 
     /// Like `substitute`, or nothing if this takes more than `left`.
-    fn produce(&self, substitution: &Substitution, left: &mut usize) -> Option<Self> {
+    pub(super) fn produce(&self, substitution: &Substitution, left: &mut usize) -> Option<Self> {
         let element = match &self.element {
             GenericElement::Named(name) | GenericElement::Variable { name, .. } => {
                 let found = substitution.iter().find(|(it, _)| it == name);
@@ -412,7 +412,7 @@ impl TypeArgument {
         }
     }
 
-    fn produce(&self, substitution: &Substitution, left: &mut usize) -> Option<Self> {
+    pub(super) fn produce(&self, substitution: &Substitution, left: &mut usize) -> Option<Self> {
         Some(match self {
             Self::Exact(ty) => Self::Exact(ty.produce(substitution, left)?),
             Self::Extends(ty) => Self::extending(ty.produce(substitution, left)?),

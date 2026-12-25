@@ -213,6 +213,7 @@ mod tests {
     mod nested_classes;
     mod objects;
     mod packages;
+    mod parameters;
     mod polymorphic_calls;
     mod raw_types;
     mod resources;

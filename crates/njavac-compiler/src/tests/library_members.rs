@@ -7,7 +7,6 @@ use crate::test_library::class_files::class_path;
 
 const UNDECIDED: &str =
     "class files that leave open which methods `m` a class inherits are unsupported";
-const GENERIC: &str = "a generic or inaccessible type in a call of method `m` is unsupported";
 const NOT_INHERITED: &str = "a call of method `m` of an interface beside one of a superclass that is not inherited or accessible is unsupported";
 const ERASED: &str = "has the erased parameters of a method of";
 const OTHER_METHOD: &str = "a call of method `m` for which the JVM finds another method with its descriptor is unsupported";
@@ -219,8 +218,8 @@ fn arguments_are_compared_at_every_depth() {
         if is_replaced {
             assert_eq!(called(&library, source), OBJECTS, "{name}");
         } else {
-            // The method of the interface has type arguments in its parameter.
-            let expected = (UnsupportedSemantic, GENERIC.to_owned());
+            // The call selects the method of the interface, and the JVM finds that of `A`.
+            let expected = (UnsupportedSemantic, OTHER_METHOD.to_owned());
             assert_eq!(refusal(&library, source), expected, "{name}");
         }
     }
@@ -522,7 +521,7 @@ fn unknown_types_matter_only_where_they_decide() {
          class E : D I",
     );
     let source = "class X { void f(E e, p.Map a) { e.m(a, a); } }";
-    let expected = (UnsupportedSemantic, GENERIC.to_owned());
+    let expected = (UnsupportedSemantic, OTHER_METHOD.to_owned());
     assert_eq!(refusal(&library, source), expected);
 
     // A supertype has no wildcards as arguments.
@@ -1486,6 +1485,10 @@ fn a_method_with_the_descriptor_of_the_selected_one_can_be_found_first() {
            static access$000({{O}})V
          class Accessing : Accessed
            static bridge access$000({{O}})V
+         interface Taking
+           m({{O}})V
+         abstract class Hiding : - Taking
+           abstract bridge m({{O}})V
          interface Cloning
            abstract clone(){{O}}
          class Cloned : - Cloning"
@@ -1495,6 +1498,7 @@ fn a_method_with_the_descriptor_of_the_selected_one_can_be_found_first() {
         "class X { void f(Below b, p.List a) { b.m(a, a); } }",
         "class X { void f(p.List a) { BelowStatic.m(a, a); } }",
         "class X { void f(Named n, p.List a) { n.m(a, a); } }",
+        "class X { void f(Hiding h) { h.m(null); } }",
     ] {
         let expected = (UnsupportedSemantic, OTHER_METHOD.to_owned());
         assert_eq!(refusal(&library, source), expected, "{source}");

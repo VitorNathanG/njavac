@@ -45,8 +45,6 @@ static MEMBERS: LazyLock<Library> = LazyLock::new(|| {
             .method(PUBLIC, "secret", "(Lhidden/Stream;)V")
             .method(PUBLIC, "generic", "(Ljava/lang/Object;)V")
             .signed("<T:Ljava/lang/Object;>(TT;)V")
-            .method(PUBLIC, "listed", "(Ljava/lang/Comparable;)V")
-            .signed("(Ljava/lang/Comparable<Ljava/lang/String;>;)V")
             .method(PUBLIC, "wild", "(Ljava/lang/Comparable;)V")
             .signed("(Ljava/lang/Comparable<*>;)V")
             .method(PUBLIC, "result", "()Ljava/lang/Object;")
@@ -68,10 +66,6 @@ static MEMBERS: LazyLock<Library> = LazyLock::new(|| {
                 "(Ljava/lang/String;[Ljava/lang/Object;)V",
             )
             .signed("<T:Ljava/lang/Object;>(Ljava/lang/String;[TT;)V")
-            .method(PUBLIC, "upper", "(Ljava/lang/Comparable;)V")
-            .signed("(Ljava/lang/Comparable<+Ljava/lang/Number;>;)V")
-            .method(PUBLIC, "lower", "(Ljava/lang/Comparable;)V")
-            .signed("(Ljava/lang/Comparable<-Ljava/lang/Number;>;)V")
             .method(PUBLIC, "save", "(Ljava/io/Serializable;)V")
             .method(PUBLIC, "arity", "(I)V")
             .method(PUBLIC, "arity", "(ILjava/lang/Object;)V")
@@ -638,16 +632,6 @@ fn members_that_cannot_be_selected_are_refused() {
         ),
         (
             UnsupportedSemantic,
-            "a generic or inaccessible type in a call of method `upper` is unsupported",
-            &["void f(Sub s) { s.¦upper(null); }"],
-        ),
-        (
-            UnsupportedSemantic,
-            "a generic or inaccessible type in a call of method `lower` is unsupported",
-            &["void f(Sub s) { s.¦lower(null); }"],
-        ),
-        (
-            UnsupportedSemantic,
             "the type of field `variable` is unsupported",
             &["void f(Sub s) { Object o = s.¦variable; }"],
         ),
@@ -835,11 +819,6 @@ fn members_that_cannot_be_selected_are_refused() {
             UnsupportedSemantic,
             "a generic or inaccessible type in a call of method `generic` is unsupported",
             &["void f(Sub s) { s.¦generic(s); }"],
-        ),
-        (
-            UnsupportedSemantic,
-            "a generic or inaccessible type in a call of method `listed` is unsupported",
-            &["void f(Sub s) { s.¦listed(null); }"],
         ),
         (
             UnsupportedSemantic,

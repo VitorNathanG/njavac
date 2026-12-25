@@ -367,9 +367,40 @@ pub(crate) fn types_of_parameters(
     Some(names.zip(types).collect())
 }
 
+/// The type arguments that a type of `class` has for the supertype that it sees as `seen`, for
+/// each type parameter in scope there. `levels` are those of the type, if they are known. A
+/// wildcard that the class passes on stays one, and stands for the type variable of its capture
+/// (JLS 25 §5.1.10). Nothing if they are not known, or if this takes more than `left`.
+pub(crate) fn arguments_of_supertype(
+    class: &Supertype,
+    levels: Option<&[LevelArguments]>,
+    seen: &SeenSupertype,
+    left: &mut usize,
+) -> Option<Vec<TypeArgument>> {
+    let own = levels.and_then(|levels| {
+        let types = types_of_parameters(class, levels)?;
+        Some((arguments_in_scope(class, levels)?, types))
+    });
+    let (own, own_types) = own.unwrap_or_default();
+    let passed_on = |ty: &GenericType| {
+        let GenericElement::Variable { name, .. } = &ty.element else {
+            return None;
+        };
+        let position = own_types.iter().position(|(it, _)| it == name);
+        position.filter(|_| ty.dims == 0).map(|it| own[it])
+    };
+    let types = seen.substitution.as_ref()?.iter();
+    types
+        .map(|(_, ty)| match passed_on(ty) {
+            Some(argument) => argument.produce(&Substitution::new(), left),
+            None => ty.produce(&own_types, left).map(TypeArgument::Exact),
+        })
+        .collect()
+}
+
 /// The type arguments `levels` of a type of `class` for each type parameter in its scope. Nothing
 /// if the numbers differ, as for class files of different versions.
-fn arguments_in_scope<'a>(
+pub(crate) fn arguments_in_scope<'a>(
     class: &Supertype,
     levels: &'a [LevelArguments],
 ) -> Option<Vec<&'a TypeArgument>> {

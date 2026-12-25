@@ -85,7 +85,7 @@ pub(super) fn is_erased_subtype(classes: &ClassTable<'_>, sub: Type, sup: Type) 
 /// The types of the parts of an intersection type, or for an array with one as element the arrays
 /// of the parts. Nothing for another type.
 #[inline]
-fn parts(classes: &ClassTable<'_>, ty: SourceType) -> Option<Vec<SourceType>> {
+pub(super) fn parts(classes: &ClassTable<'_>, ty: SourceType) -> Option<Vec<SourceType>> {
     ty.intersection()
         .map(|(id, dims)| arrays_of_parts(classes, id, dims))
 }
@@ -177,32 +177,6 @@ pub(super) fn view(
     let position = supertypes.position(|it| it.record.name == *name);
     let view = position.map(|it| classes.seen(ty, it)).transpose()?;
     Ok(view.map_or(View::NotRaw, |(view, _)| view))
-}
-
-/// Reference subtyping (JLS 25 §4.10.2, §4.10.3) that tells raw types from those with type
-/// arguments: `List<?>` is a subtype of `List`, and not the reverse. Nothing if it is not certain
-/// which of them the types are. Different type arguments are not compared.
-pub(super) fn is_subtype(
-    classes: &ClassTable<'_>,
-    sub: SourceType,
-    sup: SourceType,
-) -> Result<Option<bool>, LibraryError> {
-    if !is_reference_subtype(classes, sub, sup)? {
-        return Ok(Some(false));
-    }
-    let is_perhaps_raw = match sup.arguments() {
-        TypeArguments::None => return Ok(Some(true)),
-        TypeArguments::Given | TypeArguments::Known(_) => false,
-        TypeArguments::Perhaps => true,
-    };
-    let Some(class) = library_class(sup) else {
-        return Ok(Some(true));
-    };
-    Ok(match view(classes, sub, class)? {
-        View::NotRaw => Some(true),
-        View::Raw if !is_perhaps_raw => Some(false),
-        View::Raw | View::Undecided => None,
-    })
 }
 
 /// The class of the library that `ty` is or has as array element.

@@ -10,7 +10,7 @@ use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::library::{
     ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, CLONEABLE, ClassFileRecord, JAVA_LANG_CLASS,
     JAVA_LANG_OBJECT, JvmMethod, LibraryError, Member, MethodRecord, NamedMethods, Origin,
-    SERIALIZABLE, Selection, Supertype, View, are_contained, is_inherited, is_supertype,
+    SERIALIZABLE, Selection, Supertype, is_inherited, is_supertype,
 };
 use crate::span::Span;
 
@@ -25,10 +25,11 @@ use super::super::library_member::{
 };
 use super::super::member::{Denied, Found, FoundMethod, undecided_methods};
 use super::super::overriding::invocation;
+use super::super::relation::{Relation, relation};
 use super::super::subtyping::{
     Support, is_castable, is_erased_subtype, is_interface, is_loosely_applicable,
-    is_reference_subtype, is_strict_applicable, is_subtype, least_upper_bound, library_class,
-    reference_comparison, unboxed_type, view,
+    is_reference_subtype, is_strict_applicable, least_upper_bound, reference_comparison,
+    unboxed_type,
 };
 use super::super::{
     Arguments, ArrayType, CONSTRUCTOR_NAME, CallReceiver, ConditionalKind, ConstructorId,
@@ -450,25 +451,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if chosen.method.is_private() {
             return Ok(());
         }
-        let descriptor = chosen.method.descriptor();
         let classes = self.class.classes;
         let types = classes.supertypes(ClassType::Source(self.class.this_class()))?;
         let position = position_of(classes, types, interface)?;
         let position = position.expect("the interface is a direct supertype");
-        let member = types.iter().enumerate().find_map(|(owner, ty)| {
-            let mut methods = ty.record.methods.iter().enumerate();
-            let (position, method) = methods.find(|(_, it)| {
-                it.name == name.text
-                    && it.descriptor == descriptor
-                    && self.is_method(&chosen.method, &ty.record, it)
-            })?;
-            Some(Member {
-                owner,
-                position,
-                method,
-            })
-        });
-        let member = member.expect("the interface has the chosen method");
+        let member = self.member_of(types, &chosen.method);
         let named = NamedMethods::new(types, &name.text);
         for &direct in types[0].parents.iter().filter(|it| **it != position) {
             match named.is_overridden(direct, &member) {
@@ -1730,7 +1717,17 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 let is_shadowing = is_by_name && shadowable.contains(&it.parameter_count());
                 !is_known && (it.accepts(argument_count) || is_shadowing)
             });
-            let methods = self.candidates_of(owner, methods)?;
+            let (methods, hiding): (Vec<_>, Vec<_>) = methods
+                .into_iter()
+                .partition(|it| it.accepts(argument_count));
+            let mut methods = self.candidates_of(owner, methods)?;
+            for method in hiding {
+                // The call does not need the classes in the types of a method that can only hide
+                // others. Without them it is not known whether it does.
+                if let Ok(known) = self.candidates_of(owner, vec![method]) {
+                    methods.extend(known);
+                }
+            }
             for method in methods {
                 let is_shadowed = candidates[..by_name].iter().any(|known| {
                     !is_by_name
@@ -1782,7 +1779,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             self.add_operands(position, arg, exprs, &mut operands);
         }
         let mut chosen = self.select_overload(candidates, callee, &operands)?;
-        chosen.is_unchecked =
+        chosen.conversion =
             self.convert_arguments(&chosen, args, &operands, &mut arg_types, exprs)?;
         let arg_types = ArgumentTypes {
             types: arg_types,
@@ -1816,8 +1813,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         operands.push(Operand { position, expr, ty });
     }
 
-    /// Convert the arguments for the chosen method, and tell whether one of the conversions can be
-    /// unchecked. Reference conditional expressions among them get their type, also in `types`.
+    /// Convert the arguments for the chosen method, and tell whether one of the conversions is or
+    /// can be unchecked. Reference conditional expressions among them get their type, also in `types`.
     /// Outside `select_candidate`, whose stack frame repeats for nested calls.
     #[inline(never)]
     fn convert_arguments(
@@ -1827,9 +1824,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         operands: &[Operand],
         types: &mut [SourceType],
         exprs: &ExprArena,
-    ) -> SemaResult<bool> {
+    ) -> SemaResult<Relation> {
         let classes = self.class.classes;
-        let mut is_unchecked = false;
+        let mut strongest = Relation::Subtype;
         let is_polymorphic = chosen.method.is_signature_polymorphic(classes)?;
         for operands in operands.chunk_by(|a, b| a.position == b.position) {
             let position = operands[0].position;
@@ -1857,14 +1854,26 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             for operand in operands {
                 let is_converted = self.convert_loosely(param, operand.ty, operand.expr, exprs)?;
                 assert!(is_converted, "the argument converts to the parameter");
-                is_unchecked = is_unchecked || can_be_unchecked(classes, operand.ty, param)?;
+                if param.arguments() == TypeArguments::None {
+                    continue;
+                }
+                match argument_relation(classes, operand.ty, param, chosen.phase)? {
+                    Relation::Unchecked => strongest = Relation::Unchecked,
+                    Relation::Either if strongest == Relation::Subtype => {
+                        strongest = Relation::Either;
+                    }
+                    Relation::Subtype | Relation::Either => {}
+                    Relation::No | Relation::Undecided => {
+                        unreachable!("the chosen method is applicable")
+                    }
+                }
             }
             if is_conditional {
                 self.set_conditional_type(arg, param, exprs);
                 types[position] = param;
             }
         }
-        Ok(is_unchecked)
+        Ok(strongest)
     }
 
     /// Give a reference conditional expression, the parentheses around it, and those among its
@@ -1971,7 +1980,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                             others: candidates,
                             phase,
                             result: Some(result),
-                            is_unchecked: false,
+                            conversion: Relation::Subtype,
                         })
                     }
                     None => Err(unsupported("several declarations with one signature").into()),
@@ -2160,26 +2169,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if is_same
             || is_usable
                 && !is_through_super
-                && self.is_implemented_with(
-                    chosen,
-                    qualifier.searched(class),
-                    types,
-                    name,
-                    found,
-                )?
+                && self.is_implemented_with(&chosen.method, types, found)
         {
             return Ok(());
         }
-        let is_of_interface = types.iter().any(|ty| {
-            let mut methods = ty.record.methods.iter();
-            ty.record.is_interface()
-                && methods.any(|it| {
-                    it.name == name.text
-                        && it.descriptor == descriptor
-                        && self.is_method(&chosen.method, &ty.record, it)
-                })
-        });
-        let message = if !is_usable && is_of_interface {
+        let message = if !is_usable && is_interface(self.member_of(types, &chosen.method).owner) {
             format!(
                 "a call of method `{}` of an interface beside one of a superclass that is not inherited or accessible is unsupported",
                 name.text
@@ -2195,38 +2189,46 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
 
     /// Whether `found` is an abstract method of the class with the signature of the selected
     /// default method, although it does not accept the arguments. The method that an object has
-    /// for it overrides both.
+    /// for it overrides both (JLS 25 §8.4.8.1). The type arguments of the receiver do not matter.
     fn is_implemented_with(
         &self,
-        chosen: &Chosen<'_>,
-        class: ClassUse,
+        chosen: &MethodCandidate<'_>,
         types: &[Supertype],
-        name: &Name,
         found: Option<JvmMethod<'_>>,
-    ) -> SemaResult<bool> {
-        let Some(found) = found.filter(|it| it.method.is_abstract()) else {
-            return Ok(false);
+    ) -> bool {
+        let Some(found) = found.filter(|it| it.method.is_abstract() && !chosen.is_static()) else {
+            return false;
         };
-        if chosen.method.is_static() {
-            return Ok(false);
-        }
-        let access = self.scope.access;
-        let members = self
-            .class
-            .all
-            .find_methods(class, &name.text, None, access)?;
-        let mut members = members.usable;
-        // The classes in the types of others can be missing.
-        members.retain(|it| match it {
-            FoundMethod::Source(_) => true,
-            FoundMethod::Library { method, .. } => std::ptr::eq(*method, found.method),
+        let mut methods = types[found.owner].record.methods.iter();
+        // A synthetic method is none that the class declares.
+        let Some(position) = methods.position(|it| std::ptr::eq(it, found.method)) else {
+            return false;
+        };
+        let found = Member {
+            owner: found.owner,
+            position,
+            method: found.method,
+        };
+        let named = NamedMethods::new(types, chosen.name());
+        named.is_equivalent(&self.member_of(types, chosen), &found) == Some(true)
+    }
+
+    /// The method `candidate`, which one of `types` declares, among theirs.
+    fn member_of<'t>(&self, types: &'t [Supertype], candidate: &MethodCandidate<'_>) -> Member<'t> {
+        let member = types.iter().enumerate().find_map(|(owner, ty)| {
+            let mut methods = ty.record.methods.iter().enumerate();
+            let (position, method) = methods.find(|(_, it)| {
+                it.name == candidate.name()
+                    && it.descriptor == candidate.descriptor()
+                    && self.is_method(candidate, &ty.record, it)
+            })?;
+            Some(Member {
+                owner,
+                position,
+                method,
+            })
         });
-        let members = self.candidates_of(class.class, members)?;
-        let params = erasures(self.class.classes, chosen.method.params());
-        Ok(members.iter().any(|it| {
-            erasures(self.class.classes, it.params()) == params
-                && self.is_method(it, &types[found.owner].record, found.method)
-        }))
+        member.expect("one of the types has the method")
     }
 
     /// The call of a method and the type of its expression.
@@ -2383,7 +2385,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.check_exceptions(&chosen, qualifier.searched(class), callee)?;
         let is_polymorphic = chosen.method.is_signature_polymorphic(classes)?;
         let call_type = chosen.result;
-        let is_unchecked = chosen.is_unchecked;
+        let conversion = chosen.conversion;
         let (invocation, arguments, result) = match chosen.method {
             MethodCandidate::Declared { owner, header } => {
                 let call =
@@ -2394,8 +2396,12 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             MethodCandidate::Library { owner, method, .. } => {
                 let result = library_result.expect("the result of a library method is known");
                 let mut result = call_type.unwrap_or(result);
-                if is_unchecked && result.arguments() != TypeArguments::None {
-                    // The call has the erased type (JLS 25 §15.12.2.6) if the conversion is needed.
+                // An unchecked conversion erases the type of the call (JLS 25 §15.12.2.6).
+                if conversion == Relation::Unchecked {
+                    result = result.with_arguments(TypeArguments::None);
+                } else if conversion == Relation::Either
+                    && result.arguments() != TypeArguments::None
+                {
                     result = result.with_arguments(TypeArguments::Perhaps);
                 }
                 if is_polymorphic {
@@ -3181,6 +3187,13 @@ impl MethodCandidate<'_> {
         }
     }
 
+    fn name(&self) -> &str {
+        match self {
+            MethodCandidate::Declared { header, .. } => &header.name,
+            MethodCandidate::Library { method, .. } => &method.name,
+        }
+    }
+
     fn descriptor(&self) -> &str {
         match self {
             MethodCandidate::Declared { header, .. } => &header.descriptor,
@@ -3256,13 +3269,14 @@ impl MethodCandidate<'_> {
         }
     }
 
-    /// Whether this candidate is applicable to the arguments in `phase`.
+    /// Whether this candidate is applicable to the arguments in `phase`. Nothing if the types leave
+    /// it open.
     fn is_applicable(
         &self,
         classes: &ClassTable<'_>,
         operands: &[Operand],
         phase: Phase,
-    ) -> Result<bool, LibraryError> {
+    ) -> Result<Option<bool>, LibraryError> {
         let count = argument_count(operands);
         let fits = match phase {
             Phase::Strict | Phase::Loose => count == self.params().len(),
@@ -3271,21 +3285,18 @@ impl MethodCandidate<'_> {
             }
         };
         if !fits {
-            return Ok(false);
+            return Ok(Some(false));
         }
+        let mut is_decided = true;
         for operand in operands {
             let param = self.parameter_type(operand.position, phase);
-            let converts = match phase {
-                Phase::Strict => is_strict_applicable(classes, operand.ty, param)?,
-                Phase::Loose | Phase::VariableArity => {
-                    is_loosely_applicable(classes, operand.ty, param)?
-                }
-            };
-            if !converts {
-                return Ok(false);
+            match argument_relation(classes, operand.ty, param, phase)?.converts() {
+                Some(true) => {}
+                Some(false) => return Ok(Some(false)),
+                None => is_decided = false,
             }
         }
-        Ok(true)
+        Ok(is_decided.then_some(true))
     }
 
     /// Whether this candidate is more specific than `other`, or as specific, for `count`
@@ -3305,20 +3316,17 @@ impl MethodCandidate<'_> {
         for position in 0..count {
             let from = self.parameter_type(position, phase);
             let to = other.parameter_type(position, phase);
-            let is_as_specific = if from.arguments() == TypeArguments::Perhaps
+            let is_as_specific = if !from.is_reference() || !to.is_reference() {
+                Some(is_strict_applicable(classes, from, to)?)
+            } else if from.arguments() == TypeArguments::Perhaps
                 && to.arguments() == TypeArguments::Perhaps
                 && self.is_declared_beside(classes, other)?
             {
                 // Both parameters are raw, or none is.
-                let given = |ty: SourceType| ty.with_arguments(TypeArguments::Given);
-                match is_subtype(classes, given(from), given(to))? {
-                    Some(false) if is_reference_subtype(classes, from, to)? => None,
-                    answer => answer,
-                }
-            } else if from.is_reference() && to.is_reference() {
-                is_subtype(classes, from, to)?
+                let from = from.with_arguments(TypeArguments::Given);
+                relation(classes, from, to)?.is_subtype()
             } else {
-                Some(is_strict_applicable(classes, from, to)?)
+                relation(classes, from, to)?.is_subtype()
             };
             match is_as_specific {
                 Some(true) => {}
@@ -3329,7 +3337,7 @@ impl MethodCandidate<'_> {
         Ok(is_decided.then_some(true))
     }
 
-    /// Whether one class declares this method and `other`.
+    /// Whether one class declares this method and `other`, and both or none are `static`.
     #[inline(never)]
     fn is_declared_beside(
         &self,
@@ -3343,6 +3351,9 @@ impl MethodCandidate<'_> {
         else {
             return Ok(false);
         };
+        if method.is_static() != other.is_static() {
+            return Ok(false);
+        }
         let types = classes.supertypes(*owner)?;
         let mut methods = types[declaring_position(types, method)]
             .record
@@ -3405,19 +3416,33 @@ struct Operand {
     ty: SourceType,
 }
 
-/// Whether the conversion of an argument of type `from` to the parameter type `to` can be an
-/// unchecked one (JLS 25 §5.1.9).
-fn can_be_unchecked(
+/// How an argument of type `from` converts to the parameter type `to` in `phase` (JLS 25 §5.3).
+/// Boxing and unboxing do not count as unchecked.
+fn argument_relation(
     classes: &ClassTable<'_>,
     from: SourceType,
     to: SourceType,
-) -> Result<bool, LibraryError> {
-    if to.arguments() == TypeArguments::None {
-        return Ok(false);
+    phase: Phase,
+) -> Result<Relation, LibraryError> {
+    if to.arguments() != TypeArguments::None {
+        let from = match from {
+            SourceType::Primitive(_) if phase == Phase::Strict => return Ok(Relation::No),
+            SourceType::Primitive(value) => {
+                SourceType::class(classes.class_type(value.wrapper_name())?)
+            }
+            _ => from,
+        };
+        return relation(classes, from, to);
     }
-    let class = library_class(to);
-    let seen = class.map(|it| view(classes, from, it)).transpose()?;
-    Ok(seen.is_some_and(|it| it != View::NotRaw))
+    let converts = match phase {
+        Phase::Strict => is_strict_applicable(classes, from, to)?,
+        Phase::Loose | Phase::VariableArity => is_loosely_applicable(classes, from, to)?,
+    };
+    Ok(if converts {
+        Relation::Subtype
+    } else {
+        Relation::No
+    })
 }
 
 /// The number of the arguments that have these operands. Each has at least one.
@@ -3475,8 +3500,8 @@ struct Chosen<'c> {
     phase: Phase,
     /// The type of the call, if the results of `others` have a part in it.
     result: Option<SourceType>,
-    /// Whether an unchecked conversion was or could have been needed for the arguments.
-    is_unchecked: bool,
+    /// Whether an argument needs an unchecked conversion, or can need one.
+    conversion: Relation,
 }
 
 /// How the arguments of a call are matched with the parameters of a method.
@@ -3531,7 +3556,7 @@ impl<'c> Chosen<'c> {
             others: Vec::new(),
             phase,
             result: None,
-            is_unchecked: false,
+            conversion: Relation::Subtype,
         }
     }
 
@@ -3611,15 +3636,19 @@ fn preferred_candidate(
                 continue;
             }
             // A raw result converts to one with type arguments (§8.4.5).
-            let is_substitutable = if other.is_reference() {
-                is_reference_subtype(classes, result, other)?
+            let found = if other.is_reference() {
+                relation(classes, result, other)?
+            } else if result == other {
+                Relation::Subtype
             } else {
-                result == other
+                Relation::No
             };
-            if !is_substitutable {
+            if found == Relation::No {
                 continue 'results;
             }
-            is_certain &= is_certain_subtype(classes, result, other);
+            // A result that can be raw can have any type arguments.
+            let is_known = other.arguments() != TypeArguments::Perhaps;
+            is_certain &= found == Relation::Subtype && is_known;
         }
         if is_certain {
             return Ok(Some((position, result)));
@@ -3645,20 +3674,6 @@ fn preferred_candidate(
     Ok(Some((first, result.with_arguments(arguments))))
 }
 
-/// Whether `ty`, whose erasure is a subtype of that of `other`, is certainly a subtype of `other`
-/// (JLS 25 §4.10.2).
-fn is_certain_subtype(classes: &ClassTable<'_>, ty: SourceType, other: SourceType) -> bool {
-    let erased = |it: SourceType| it.with_arguments(TypeArguments::None);
-    match (ty.arguments(), other.arguments()) {
-        (_, TypeArguments::None) => true,
-        (TypeArguments::Known(own), TypeArguments::Known(others)) => {
-            erased(ty) == erased(other)
-                && are_contained(&classes.arguments(own), &classes.arguments(others))
-        }
-        _ => false,
-    }
-}
-
 enum OverloadError {
     NoneApplicable,
     /// The candidates at these positions are the most specific ones and have the same
@@ -3680,8 +3695,10 @@ fn most_specific(
 ) -> Result<Result<usize, OverloadError>, LibraryError> {
     let mut applicable = Vec::new();
     for (position, candidate) in candidates.iter().enumerate() {
-        if candidate.is_applicable(classes, operands, phase)? {
-            applicable.push(position);
+        match candidate.is_applicable(classes, operands, phase)? {
+            Some(true) => applicable.push(position),
+            Some(false) => {}
+            None => return Ok(Err(OverloadError::Undecided)),
         }
     }
     match applicable[..] {
@@ -3694,7 +3711,7 @@ fn most_specific(
     for &position in &applicable {
         let candidate = &candidates[position];
         let mut is_maximal = true;
-        for &other in &applicable {
+        for &other in applicable.iter().filter(|it| **it != position) {
             let other = &candidates[other];
             let is_as_specific = candidate.is_more_specific(classes, other, count, phase)?;
             if is_as_specific == Some(true) {
