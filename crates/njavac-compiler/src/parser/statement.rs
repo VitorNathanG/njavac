@@ -888,15 +888,13 @@ impl<'a> TypeLookahead<'a> {
             return false;
         }
         self.bump();
-        self.peek().is_some_and(|token| {
-            can_start_java_expr(token)
-                && !matches!(
-                    token,
-                    TokenKind::Plus
-                        | TokenKind::Minus
-                        | TokenKind::PlusPlus
-                        | TokenKind::MinusMinus
-                )
+        self.peek().is_some_and(|token| match token {
+            TokenKind::Plus | TokenKind::Minus | TokenKind::PlusPlus | TokenKind::MinusMinus => {
+                false
+            }
+            // An operand too, whose own error is that it has no `-`.
+            TokenKind::IntMinMag | TokenKind::LongMinMag => true,
+            _ => can_start_java_expr(token),
         })
     }
 

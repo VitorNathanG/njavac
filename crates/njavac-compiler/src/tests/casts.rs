@@ -3,7 +3,9 @@ use std::sync::LazyLock;
 use super::library_rules::references_of;
 use super::{DecodedFullClass, decode_full_class, source_error};
 use crate::diagnostic::Diagnostic;
-use crate::diagnostic::DiagnosticCode::{self, ParseError, SemanticError, UnsupportedSyntax};
+use crate::diagnostic::DiagnosticCode::{
+    self, LexicalError, ParseError, SemanticError, UnsupportedSyntax,
+};
 use crate::library::Library;
 use crate::test_library::{
     ABSTRACT, ClassSpec, FINAL, INTERFACE, PUBLIC, library_of, standard_classes,
@@ -235,6 +237,16 @@ fn a_name_in_parentheses_is_a_type_only_before_an_operand() {
         }
     }
     let refused: &[(DiagnosticCode, &str, &[&str])] = &[
+        (
+            LexicalError,
+            "integer number too large",
+            &["Object x = (Integer) ¦2147483648;"],
+        ),
+        (
+            LexicalError,
+            "long number too large",
+            &["Object x = (Long) ¦9223372036854775808L;"],
+        ),
         (
             SemanticError,
             "cannot find symbol `String`",
