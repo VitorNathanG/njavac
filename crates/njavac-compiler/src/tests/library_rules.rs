@@ -1123,6 +1123,8 @@ fn reference_conversions_follow_the_class_files() {
         "boolean f(Integer i, Number n) { return i == n; }",
         "void f(boolean b, int[] i, long[] l, Maker m, Cloneable c) { Cloneable x = b ? b ? i : l : m; x = b ? b ? i : l : c; }",
         "boolean f(Integer i) { return i == null; }",
+        "Object f(boolean b, int[] i, Long l) { return (Object) (b ? i : l); }",
+        "void f(boolean b, int[] i, long[] l, Half h) { Object o = (Object) (b ? b ? i : l : h); }",
         "boolean f(Comparable c, Class k) { return c == null | k != null; }",
         "boolean f(Integer[] i, Number[] n, Object o) { return i == n && i == o; }",
         "Number f(boolean b, Integer i, Number n) { return b ? i : n; }",
@@ -1174,14 +1176,6 @@ fn reference_conversions_follow_the_class_files() {
             SemanticError,
             "incomparable types: `Integer` and `Long`",
             &["boolean f(Integer i, Long l) { return i ¦== l; }"],
-        ),
-        (
-            UnsupportedSemantic,
-            "a conditional expression over unrelated types is unsupported",
-            &[
-                "Object f(boolean b, int[] i, Long l) { return (Object) (b ¦? i : l); }",
-                "void f(boolean b, int[] i, long[] l, Half h) { Object o = (Object) (b ¦? b ? i : l : h); }",
-            ],
         ),
         (
             UnsupportedSemantic,

@@ -972,14 +972,12 @@ fn types_follow_the_superclasses() {
         );
     }
     for body in [
-        "Object f(boolean b, G g, H h) { return (Object) (b ¦? g : h); }",
-        "Object f(boolean b, g.Text t, g.Raw r) { return (Object) (b ¦? t : r); }",
-        "Object f(boolean b, E e, String s) { return (Object) (b ¦? e : s); }",
-        "Object f(boolean b, G e, int[] s) { return (Object) (b ¦? e : s); }",
+        "Object f(boolean b, G g, H h) { return (Object) (b ? g : h); }",
+        "Object f(boolean b, g.Text t, g.Raw r) { return (Object) (b ? t : r); }",
+        "Object f(boolean b, E e, String s) { return (Object) (b ? e : s); }",
+        "Object f(boolean b, G e, int[] s) { return (Object) (b ? e : s); }",
     ] {
-        let message = "a conditional expression over unrelated types is unsupported";
-        let program = format!("class X {{ {body} }} {family}");
-        refuse(&library, &[(UnsupportedSemantic, message, &[&program])]);
+        accept(&library, &format!("class X {{ {body} }} {family}"));
     }
     // No subclass of a final class can implement the interface.
     refuse(

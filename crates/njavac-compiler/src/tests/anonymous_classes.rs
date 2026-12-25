@@ -308,6 +308,7 @@ fn the_expression_has_the_type_of_the_class() {
         "class A { static long g(Object o) { return 1; } static int g(Runnable r) { return 2; } \
              int f() { return g(new Runnable() { public void run() {} }); } }",
         "class A { Object f(boolean b) { return b ? new Object() {} : new Object() {}; } }",
+        "class A { Object f(boolean b) { return (Object) (b ? new Runnable() { public void run() {} } : new Runnable() { public void run() {} }); } }",
         "class A { String f() { return \"\" + new Object() {}; } }",
         "class A { Runnable f() { return (Runnable) new Object() {}; } }",
     ] {
@@ -315,20 +316,11 @@ fn the_expression_has_the_type_of_the_class() {
     }
     refuse(
         &library,
-        &[
-            (
-                SemanticError,
-                "cannot assign `<anonymous Object>` to `Runnable`",
-                &["class A { Runnable f() { return ¦new Object() { public void run() {} }; } }"],
-            ),
-            (
-                UnsupportedSemantic,
-                "a conditional expression over unrelated types is unsupported",
-                &[
-                    "class A { Object f(boolean b) { return (Object) (b ¦? new Runnable() { public void run() {} } : new Runnable() { public void run() {} }); } }",
-                ],
-            ),
-        ],
+        &[(
+            SemanticError,
+            "cannot assign `<anonymous Object>` to `Runnable`",
+            &["class A { Runnable f() { return ¦new Object() { public void run() {} }; } }"],
+        )],
     );
 }
 

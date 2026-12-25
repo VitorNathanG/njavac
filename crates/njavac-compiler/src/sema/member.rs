@@ -2,8 +2,8 @@
 
 use super::capture::{Environment, VisibleVariable};
 use super::scope::Scope;
-use super::{ClassMembers, ClassUse, FieldId, FieldInfo, MethodHeader};
-use crate::ast::{ClassId, ClassTable, ClassType, Name};
+use super::{ClassMembers, FieldId, FieldInfo, MethodHeader};
+use crate::ast::{ClassId, ClassTable, ClassType, ClassUse, Name};
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::library::{
     ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, ClassFileRecord, FieldRecord, JAVA_LANG_OBJECT,

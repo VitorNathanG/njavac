@@ -213,9 +213,9 @@ Mitigation: results match the reference compiler. Remove when the programs are r
 
 ## `?:` over unrelated array types accepted as in `javac`
 
-Affected scope and observable limit: `c ? new int[1][] : new long[1][]` compiles, with an array of `Object & Cloneable & Serializable` as its type. Read literally, JLS 25 §4.10.4 and §4.9 require a compile-time error, because the candidate bounds are `Cloneable[]` and `Serializable[]` and neither is a subtype of the other. [Known `javac` Bugs](JAVAC-BUGS.md) records the specification gap.
+Affected scope and observable limit: `c ? new int[1][] : new long[1][]` compiles, with an array of `Object & Cloneable & Serializable` as its type. The same holds for one-dimensional arrays whose components share several interfaces, such as `Integer[]` and `String[]`. Read literally, JLS 25 §4.10.4 and §4.9 require a compile-time error, because the candidate bounds are `Cloneable[]` and `Serializable[]` and neither is a subtype of the other. [Known `javac` Bugs](JAVAC-BUGS.md) records the specification gap.
 
-Evidence: executed differential reproducer; `conditional_reference_type` in `crates/njavac-compiler/src/sema/subtyping.rs` peels shared dimensions as the reference compiler does. Impact 2: a program that a literal reading forbids compiles, with the same behavior as under the reference compiler. Frequency 1 (estimate over supported compilations): requires multi-dimensional arrays of different primitive or class element types in one `?:`.
+Evidence: executed differential reproducer; `least_upper_bound` in `crates/njavac-compiler/src/sema/subtyping.rs` peels shared dimensions as the reference compiler does. Impact 2: a program that a literal reading forbids compiles, with the same behavior as under the reference compiler. Frequency 1 (estimate over supported compilations): requires arrays of unrelated component types in one `?:`.
 
 Mitigation: results match the reference compiler. Whether to keep this or to return `NJS0001` is undecided; refusing would reject programs the reference compiler accepts. Remove when the choice is ratified.
 
@@ -341,9 +341,17 @@ Evidence: executed reproducer with both compilers.
 
 Mitigation: no wrong class file is written. Remove when the applicability of a method tells whether it needs an unchecked conversion.
 
+## Length and `clone()` of arrays with an inaccessible common superclass
+
+Affected scope and observable limit: for two public classes of a package that share a superclass and an interface, of which the superclass is not public, `(c ? new A[1] : new B[1]).length` returns `NJS0001` in another package. The same holds for `clone()`. The reference compiler accepts the length.
+
+Evidence: executed reproducer for the length; `is_accessible_type` in `crates/njavac-compiler/src/sema.rs` asks for the class of the intersection. Impact 4: avoidable refusal with the code for an invalid program. Frequency 1 (estimate over supported compilations): needs such a superclass and a member of the array of an unassigned conditional.
+
+Mitigation: assign the conditional to a variable of an array type first. Remove when the access of an intersection type is decided for its members.
+
 ## Conversions and comparisons between parameterizations not refused
 
-Affected scope and observable limit: the compiler does not keep the type arguments of a library value. JLS 25 §5.5 and §15.21.3 refuse a cast, `instanceof`, or `==` between types with provably distinct parameterizations of one generic class, such as from a value of the type `Comparable<String>` to `Integer`, or `==` of a `List<String>` and a `Set<Integer>`. They are accepted, and the program behaves as after a cast through `Object` (Impact 2, Frequency 1). Also a value can be assigned or passed to another parameterization, such as `Integer.class` to a library field of the type `Class<String>` (§5.2; Impact 2, Frequency 1). `==` is also accepted if one operand has the wider type as a raw type, but type arguments of a common supertype above it are distinct (Impact 2, Frequency 1). `==` stays refused if one type is a subtype of a generic one that neither operand has as a raw type.
+Affected scope and observable limit: the compiler does not keep the type arguments of a library value. JLS 25 §5.5 and §15.21.3 refuse a cast, `instanceof`, or `==` between types with provably distinct parameterizations of one generic class, such as from a value of the type `Comparable<String>` to `Integer`, or `==` of a `List<String>` and a `Set<Integer>`. They are accepted, and the program behaves as after a cast through `Object` (Impact 2, Frequency 1). Also a value can be assigned or passed to another parameterization, such as `Integer.class` to a library field of the type `Class<String>` (§5.2; Impact 2, Frequency 1). `==` is also accepted if one operand has the wider type as a raw type, but type arguments of a common supertype above it are distinct (Impact 2, Frequency 1). `==` with an intersection type is accepted if one operand is a subtype of the other after erasure (Impact 2, Frequency 1). `==` of other types stays refused if one type is a subtype of a generic one that neither operand has as a raw type.
 
 Evidence: `is_castable` and the subtype test in `crates/njavac-compiler/src/sema/subtyping.rs` compare erased types. The frequencies are estimates over supported programs.
 

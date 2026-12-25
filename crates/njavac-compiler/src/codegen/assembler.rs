@@ -1618,7 +1618,7 @@ mod tests {
     use std::num::NonZeroU8;
 
     use super::*;
-    use crate::ast::{ArrayElement, ArrayType, ClassId, Type};
+    use crate::ast::{ArrayElement, ArrayType};
     use crate::codegen::instruction::{
         AALOAD, AASTORE, ACONST_NULL, ARRAYLENGTH, BALOAD, BASTORE, CALOAD, CASTORE, DALOAD,
         DASTORE, DCONST_0, DRETURN, DUP, DUP_X2, DUP2, DUP2_X2, FALOAD, FASTORE, FCONST_0, FRETURN,
@@ -1627,7 +1627,7 @@ mod tests {
         PrimitiveArrayCode, RETURN, SALOAD, SASTORE,
     };
     use crate::sema::SourceType;
-    use crate::sema::subtyping::conditional_reference_type;
+    use crate::sema::subtyping::least_upper_bound;
     use crate::test_library::standard;
 
     fn new_emitter() -> Emitter<'static> {
@@ -2962,7 +2962,7 @@ mod tests {
             Ok(vec![StackValue::Class(ClassType::String)])
         );
         assert_eq!(
-            component(array_value(ClassType::Serializable, 1)),
+            component(array_value(ClassType::Object, 1)),
             Ok(vec![object])
         );
         assert!(component(array_value(PrimitiveType::Int, 1)).is_err());
@@ -3156,64 +3156,48 @@ mod tests {
         );
     }
 
-    fn reference_universe(source: ClassId) -> Vec<SourceType> {
-        let mut types = vec![
-            SourceType::class(ClassType::Object),
-            SourceType::class(ClassType::String),
-            SourceType::class(ClassType::Serializable),
-            SourceType::class(ClassType::CloneableSerializable),
-            SourceType::class(ClassType::Source(source)),
-        ];
-        for dims in [1, 2, 3, 254, 255] {
-            types.extend(
-                [
-                    PrimitiveType::Int,
-                    PrimitiveType::Long,
-                    PrimitiveType::Boolean,
-                ]
-                .map(|ty| SourceType::with_dims(ty.into(), dims)),
-            );
-            types.extend(
-                [
-                    ClassType::Object,
-                    ClassType::String,
-                    ClassType::Serializable,
-                    ClassType::CloneableSerializable,
-                    ClassType::Source(source),
-                ]
-                .map(|class| SourceType::with_dims(class.into(), dims)),
-            );
-        }
-        types
+    /// The classes, and the arrays of them.
+    fn with_arrays(elements: &[ClassType]) -> Vec<SourceType> {
+        let dims = [0, 1, 2, 3, 254, 255].into_iter();
+        let arrays = |dims| {
+            let elements = elements.iter();
+            elements.map(move |&it| SourceType::with_dims(it.into(), dims))
+        };
+        dims.flat_map(arrays).collect()
     }
 
     #[test]
     fn assignability_matches_conditional_types() {
         let mut classes = ClassTable::default();
-        let source = classes.declare("", "C", 0).unwrap();
-        let universe = reference_universe(source);
-        let verifier = |ty: Type| {
-            VerificationType::Object(match ty {
-                Type::Class(class) => class.internal_name(&classes).to_owned(),
-                Type::Array(array) => array.internal_name(&classes),
-                Type::Void | Type::Null | Type::Primitive(_) => panic!("not a reference type"),
-            })
-        };
-        for &a in &universe {
-            for &b in &universe {
-                let erased = b.erasure();
-                let merged = conditional_reference_type(&classes, a, b)
-                    .unwrap()
-                    .map(|it| verifier(it.erasure()));
-                let (from, to) = (
-                    StackValue::from_type(a.erasure()).unwrap(),
-                    StackValue::from_type(erased).unwrap(),
-                );
-                assert_eq!(
-                    from.is_assignable_to(&to, &classes),
-                    merged == Some(verifier(erased)),
-                    "{a:?} to {b:?}"
-                );
+        let source = ClassType::Source(classes.declare("", "C", 0).unwrap());
+        let primitives = [
+            PrimitiveType::Int,
+            PrimitiveType::Long,
+            PrimitiveType::Boolean,
+        ];
+        let array = |element: PrimitiveType, dims| SourceType::with_dims(element.into(), dims);
+        let bound = |types: &[SourceType]| least_upper_bound(&classes, types).unwrap().unwrap();
+        let value = |ty: SourceType| StackValue::from_type(ty.erasure(&classes)).unwrap();
+        let widens =
+            |from: SourceType, to: SourceType| value(from).is_assignable_to(&value(to), &classes);
+
+        let mut exact = with_arrays(&[ClassType::Object, ClassType::String, source]);
+        for dims in [1, 2, 3, 254, 255] {
+            exact.extend(primitives.map(|ty| array(ty, dims)));
+        }
+        // Every reference widens to an interface, and to the class of an intersection.
+        let mut others = with_arrays(&[classes.class_type("java/io/Serializable").unwrap()]);
+        others.extend(
+            [1, 2].map(|dims| bound(&[array(primitives[0], dims), array(primitives[1], dims)])),
+        );
+        for &a in exact.iter().chain(&others) {
+            for &b in exact.iter().chain(&others) {
+                let bound = bound(&[a, b]);
+                assert!(widens(a, bound) && widens(b, bound), "{a:?} with {b:?}");
+            }
+            for &b in &exact {
+                let is_bound = value(bound(&[a, b])) == value(b);
+                assert_eq!(widens(a, b), is_bound, "{a:?} to {b:?}");
             }
         }
     }

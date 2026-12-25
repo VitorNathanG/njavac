@@ -1039,7 +1039,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         self.locals.push(LocalInfo {
             name: name.text.clone(),
             declaration: name.span,
-            ty: ty.erasure(),
+            ty: ty.erasure(self.class.classes),
             source_type: ty,
             finality,
             constant: None,
@@ -1250,7 +1250,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     }
 
     /// Whether a `switch` can be valid in a way that the compiler does not decide: its
-    /// selector has a type of the library, or a label can name an enum constant of a
+    /// selector has a type of the library or an intersection type, or a label can name an enum constant of a
     /// subclass of the selector's type (JLS 25 §14.11.1).
     fn is_unsupported_selector(
         &self,
@@ -1258,16 +1258,10 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         groups: &[SwitchGroup],
         exprs: &ExprArena,
     ) -> SemaResult<bool> {
-        if uses_library(ty) {
+        if uses_library(ty) || matches!(ty, SourceType::Intersection(_)) {
             return Ok(true);
         }
-        let has_subclasses = ty.as_class().is_some_and(|it| {
-            matches!(
-                it.class,
-                ClassType::Object | ClassType::Serializable | ClassType::CloneableSerializable
-            )
-        });
-        if !has_subclasses {
+        if ty.as_class().is_none_or(|it| it.class != ClassType::Object) {
             return Ok(false);
         }
         for label in groups.iter().flat_map(|group| &group.labels) {
@@ -1574,7 +1568,9 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         exprs: &ExprArena,
     ) -> SemaResult<()> {
         let init = &self.class.array_inits[id];
-        let (Some(array), Type::Array(array_type)) = (target.as_array(), target.erasure()) else {
+        let (Some(array), Type::Array(array_type)) =
+            (target.as_array(), target.erasure(self.class.classes))
+        else {
             return Err(Diagnostic::semantic(
                 init.span,
                 "illegal initializer for a non-array type",
@@ -2376,14 +2372,14 @@ mod tests {
     use std::sync::LazyLock;
 
     use super::{ActiveIndex, LocalBitSet, MethodAnalyzer};
-    use crate::ast::{ArrayElement, ArrayInitArena, ClassTable, ClassType, Name, PrimitiveType};
+    use crate::ast::{ArrayInitArena, ClassTable, ClassType, Name, PrimitiveType};
     use crate::sema::member::Members;
     use crate::sema::scope::{Scope, UnitScope};
     use crate::sema::{ClassContext, ClassMembers, ExprFacts, Finality, SourceType};
     use crate::span::Span;
 
     fn string_array() -> SourceType {
-        SourceType::with_dims(ArrayElement::Class(ClassType::String), 1)
+        SourceType::with_dims(ClassType::String.into(), 1)
     }
 
     fn empty_class_ctx<'a>(

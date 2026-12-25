@@ -208,10 +208,6 @@ fn array_type_and_conversion_negatives() {
         ("int x = Negative.missing;", "cannot find symbol `missing`"),
         ("int x = 0x1.fp3;", NO_MEMBER),
         ("int x = a.foo;", NO_MEMBER),
-        (
-            "int x = (c ? a : la).length;",
-            "cannot find symbol `length`",
-        ),
         ("int x = \"a\".x;", "cannot find symbol `x`"),
         ("int x = null.x;", NO_MEMBER),
         ("int x = n.length;", NO_MEMBER),
@@ -229,7 +225,7 @@ fn array_type_and_conversion_negatives() {
         ("null.toString();", NOT_REFERENCE),
         ("n.g();", NOT_REFERENCE),
         ("(c ? a : la).clone();", PROTECTED),
-        ("(c ? \"a\" : new int[0]).clone();", PROTECTED),
+        ("(c ? \"a\" : new int[0]).clone();", NO_METHOD),
         ("o.clone();", PROTECTED),
         ("s.clone();", PROTECTED),
         ("o.clone(1);", NO_METHOD),
@@ -376,6 +372,7 @@ fn array_definite_assignment_and_forward_reference_negatives() {
 fn array_unsupported_semantics() {
     for (file, source) in [
         ("Negative.java", with_locals("a.getClass();")),
+        ("Negative.java", with_locals("int x = (c ? a : la).length;")),
         (
             "Negative.java",
             with_locals("switch (a) { default: break; }"),

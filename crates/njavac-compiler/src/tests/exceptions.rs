@@ -3,9 +3,7 @@ use super::inheritance::{accept, method, refuse};
 use super::{DecodedFrame, DecodedFullClass};
 use crate::classfile::VerificationType;
 use crate::codegen::decode_instructions_with_pc;
-use crate::diagnostic::DiagnosticCode::{
-    ParseError, SemanticError, UnsupportedSemantic, UnsupportedSyntax,
-};
+use crate::diagnostic::DiagnosticCode::{ParseError, SemanticError, UnsupportedSyntax};
 use crate::library::Library;
 use crate::test_library::{ClassSpec, PUBLIC};
 
@@ -756,17 +754,10 @@ fn the_type_of_several_alternatives_is_common_to_all() {
         &[
             &format!("{classes} void m() {{ try {{ t(); }} catch (A|B|C x) {{ E y = x; }} }} }}"),
             &format!("{classes} void m() {{ try {{ t(); }} catch (A|C|B x) {{ E y = x; }} }} }}"),
+            &format!(
+                "{classes} void m() throws C {{ try {{ t(); }} catch (A|B x) {{ E y = x; I z = x; }} }} }}"
+            ),
         ],
-    );
-    refuse(
-        &library,
-        &[(
-            UnsupportedSemantic,
-            "the common type of the caught exceptions is unsupported",
-            &[&format!(
-                "{classes} void m() throws C {{ try {{ t(); }} catch (A|B ¦x) {{ }} }} }} | {CLASSES}"
-            )],
-        )],
     );
 }
 

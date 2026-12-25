@@ -2,7 +2,10 @@
 
 use std::num::NonZeroU8;
 
-use crate::ast::{ArrayElement, ArrayType, ClassTable, ClassType, PrimitiveType, Type};
+use crate::ast::{
+    ArrayElement, ArrayType, ClassTable, ClassType, ClassUse, IntersectionId, PrimitiveType, Type,
+    TypeArguments,
+};
 
 /// The type of a variable, member, or expression (JLS 25 §4.1). Descriptors, frames, and
 /// instructions use its erasure.
@@ -12,70 +15,34 @@ pub(crate) enum SourceType {
     Null,
     Primitive(PrimitiveType),
     Class(ClassType, TypeArguments),
+    Intersection(IntersectionId),
     Array(SourceArray),
 }
 
-/// Whether a type has or can have type arguments (JLS 25 §4.5). Which ones is not known.
+/// The type of the innermost components of an array.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum TypeArguments {
-    /// The class has no type parameters, or its name was written without type arguments, which
-    /// makes the type raw (JLS 25 §4.8) unless it is an inner class of a generic one.
-    None,
-    Unknown,
-}
-
-impl TypeArguments {
-    /// Whether the type has type arguments. Without them, it is raw if its class has type
-    /// parameters.
-    pub(super) fn are_given(self) -> bool {
-        match self {
-            TypeArguments::None => false,
-            TypeArguments::Unknown => true,
-        }
-    }
-}
-
-/// A class whose members are searched, with the type arguments of the type that names it.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ClassUse {
-    pub(crate) class: ClassType,
-    pub(crate) arguments: TypeArguments,
-}
-
-impl ClassUse {
-    /// The class that a name without type arguments denotes, or that is around the code.
-    pub(crate) fn named(class: ClassType) -> Self {
-        Self {
-            class,
-            arguments: TypeArguments::None,
-        }
-    }
+pub(crate) enum SourceElement {
+    Primitive(PrimitiveType),
+    Class(ClassType),
+    Intersection(IntersectionId),
 }
 
 /// An array type with `1..=255` dimensions.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct SourceArray {
-    element: ArrayElement,
-    /// Those of the element.
+    element: SourceElement,
+    /// Those of the class of the element. The parts of an intersection have their own.
     arguments: TypeArguments,
     dims: NonZeroU8,
 }
 
 impl SourceArray {
-    pub(super) fn element(self) -> ArrayElement {
+    pub(super) fn element(self) -> SourceElement {
         self.element
     }
 
     pub(super) fn dims(self) -> u8 {
         self.dims.get()
-    }
-
-    /// An array type with the same number of dimensions.
-    pub(super) fn with_element(self, element: impl Into<ArrayElement>) -> Self {
-        Self {
-            element: element.into(),
-            ..self
-        }
     }
 
     /// The type of `a[i]` for an array `a` of this type.
@@ -95,7 +62,10 @@ impl SourceType {
         match self {
             SourceType::Class(class, _) => SourceType::Class(class, arguments),
             SourceType::Array(array) => SourceType::Array(SourceArray { arguments, ..array }),
-            SourceType::Void | SourceType::Null | SourceType::Primitive(_) => self,
+            SourceType::Void
+            | SourceType::Null
+            | SourceType::Primitive(_)
+            | SourceType::Intersection(_) => self,
         }
     }
 
@@ -104,7 +74,10 @@ impl SourceType {
         match self {
             SourceType::Class(_, arguments) => arguments,
             SourceType::Array(array) => array.arguments,
-            SourceType::Void | SourceType::Null | SourceType::Primitive(_) => TypeArguments::None,
+            SourceType::Void
+            | SourceType::Null
+            | SourceType::Primitive(_)
+            | SourceType::Intersection(_) => TypeArguments::None,
         }
     }
 
@@ -117,26 +90,70 @@ impl SourceType {
     }
 
     /// `element` itself if `dims` is zero, or an array of it.
-    pub(crate) fn with_dims(element: ArrayElement, dims: u8) -> Self {
+    pub(crate) fn with_dims(element: SourceElement, dims: u8) -> Self {
         match (NonZeroU8::new(dims), element) {
             (Some(dims), _) => SourceType::Array(SourceArray {
                 element,
                 arguments: TypeArguments::None,
                 dims,
             }),
-            (None, ArrayElement::Primitive(ty)) => SourceType::Primitive(ty),
-            (None, ArrayElement::Class(class)) => SourceType::class(class),
+            (None, SourceElement::Primitive(ty)) => SourceType::Primitive(ty),
+            (None, SourceElement::Class(class)) => SourceType::class(class),
+            (None, SourceElement::Intersection(id)) => SourceType::Intersection(id),
         }
     }
 
-    /// The erasure (JLS 25 §4.6). The two types that only `?:` has stay as they are.
-    pub(crate) fn erasure(self) -> Type {
+    /// The type of an array whose components have the reference type `component`, of which an
+    /// array has fewer than 255 dimensions.
+    pub(super) fn array_of(component: SourceType) -> Self {
+        let (element, dims) = match component {
+            SourceType::Class(class, _) => (class.into(), 0),
+            SourceType::Intersection(id) => (SourceElement::Intersection(id), 0),
+            SourceType::Array(array) => (array.element, array.dims()),
+            SourceType::Void | SourceType::Null | SourceType::Primitive(_) => {
+                unreachable!("the component has a reference type")
+            }
+        };
+        SourceType::with_dims(element, dims + 1).with_arguments(component.arguments())
+    }
+
+    /// The intersection type that this type is or has as array element, and the dimensions of the
+    /// array.
+    #[inline]
+    pub(super) fn intersection(self) -> Option<(IntersectionId, u8)> {
+        match self {
+            SourceType::Intersection(id) => Some((id, 0)),
+            SourceType::Array(array) => match array.element {
+                SourceElement::Intersection(id) => Some((id, array.dims())),
+                SourceElement::Primitive(_) | SourceElement::Class(_) => None,
+            },
+            SourceType::Void
+            | SourceType::Null
+            | SourceType::Primitive(_)
+            | SourceType::Class(_, _) => None,
+        }
+    }
+
+    /// The erasure (JLS 25 §4.6), which class files use. That of an intersection is its class,
+    /// which each value has.
+    #[inline]
+    pub(crate) fn erasure(self, classes: &ClassTable<'_>) -> Type {
         match self {
             SourceType::Void => Type::Void,
             SourceType::Null => Type::Null,
             SourceType::Primitive(ty) => Type::Primitive(ty),
             SourceType::Class(class, _) => Type::Class(class),
-            SourceType::Array(array) => Type::Array(ArrayType::new(array.element, array.dims)),
+            SourceType::Intersection(id) => Type::Class(intersection_class(classes, id)),
+            SourceType::Array(array) => {
+                let element = match array.element {
+                    SourceElement::Primitive(ty) => ArrayElement::Primitive(ty),
+                    SourceElement::Class(class) => ArrayElement::Class(class),
+                    SourceElement::Intersection(id) => {
+                        ArrayElement::Class(intersection_class(classes, id))
+                    }
+                };
+                Type::Array(ArrayType::new(element, array.dims))
+            }
         }
     }
 
@@ -145,6 +162,7 @@ impl SourceType {
             SourceType::Primitive(ty) => Some(ty),
             SourceType::Void
             | SourceType::Class(_, _)
+            | SourceType::Intersection(_)
             | SourceType::Array(_)
             | SourceType::Null => None,
         }
@@ -157,6 +175,7 @@ impl SourceType {
             SourceType::Void
             | SourceType::Null
             | SourceType::Primitive(_)
+            | SourceType::Intersection(_)
             | SourceType::Array(_) => None,
         }
     }
@@ -167,7 +186,8 @@ impl SourceType {
             SourceType::Void
             | SourceType::Null
             | SourceType::Primitive(_)
-            | SourceType::Class(_, _) => None,
+            | SourceType::Class(_, _)
+            | SourceType::Intersection(_) => None,
         }
     }
 
@@ -194,7 +214,7 @@ impl SourceType {
 
     pub(super) fn is_reference(self) -> bool {
         match self {
-            SourceType::Class(_, _) | SourceType::Array(_) => true,
+            SourceType::Class(_, _) | SourceType::Intersection(_) | SourceType::Array(_) => true,
             SourceType::Void | SourceType::Null | SourceType::Primitive(_) => false,
         }
     }
@@ -209,12 +229,51 @@ impl SourceType {
 
     /// The type as a diagnostic writes it.
     pub(super) fn source_name(self, classes: &ClassTable<'_>) -> String {
-        self.erasure().source_name(classes)
+        let Some((id, dims)) = self.intersection() else {
+            return self.erasure(classes).source_name(classes);
+        };
+        let intersection = classes.intersection(id);
+        let parts = intersection.parts().map(|it| it.class);
+        let named = parts.filter(|&it| it != ClassType::Object);
+        let names: Vec<_> = named.map(|it| it.source_name(classes)).collect();
+        let names = names.join(" & ");
+        match dims {
+            0 => names,
+            _ => format!("({names}){}", "[]".repeat(usize::from(dims))),
+        }
+    }
+}
+
+/// The class of an intersection type. A function of its own keeps `erasure` small enough to be
+/// inlined.
+#[inline(never)]
+fn intersection_class(classes: &ClassTable<'_>, id: IntersectionId) -> ClassType {
+    classes.intersection(id).class.class
+}
+
+impl From<PrimitiveType> for SourceElement {
+    fn from(value: PrimitiveType) -> Self {
+        SourceElement::Primitive(value)
+    }
+}
+
+impl From<ClassType> for SourceElement {
+    fn from(value: ClassType) -> Self {
+        SourceElement::Class(value)
     }
 }
 
 impl From<PrimitiveType> for SourceType {
     fn from(value: PrimitiveType) -> Self {
         SourceType::Primitive(value)
+    }
+}
+
+impl From<ArrayElement> for SourceElement {
+    fn from(value: ArrayElement) -> Self {
+        match value {
+            ArrayElement::Primitive(ty) => ty.into(),
+            ArrayElement::Class(class) => class.into(),
+        }
     }
 }

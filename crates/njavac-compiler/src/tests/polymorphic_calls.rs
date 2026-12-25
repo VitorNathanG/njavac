@@ -3,7 +3,7 @@ use std::sync::LazyLock;
 use super::inheritance::{accept, refuse};
 use super::library_rules::references_of;
 use crate::codegen::decode_instructions_with_pc;
-use crate::diagnostic::DiagnosticCode::{CodegenError, SemanticError};
+use crate::diagnostic::DiagnosticCode::{CodegenError, SemanticError, UnsupportedSemantic};
 use crate::library::Library;
 use crate::test_library::{
     ABSTRACT, ClassSpec, FINAL, NATIVE, PUBLIC, VARARGS, library_of, standard_classes,
@@ -98,6 +98,10 @@ fn argument_types_become_parameter_types() {
         ),
         (
             "(c ? new int[1][][] : new String[1][])[0]",
+            "[Ljava/io/Serializable;",
+        ),
+        (
+            "(c ? new int[1][][] : new long[1][][])[0]",
             "[Ljava/io/Serializable;",
         ),
     ] {
@@ -237,6 +241,13 @@ fn other_calls_follow_the_ordinary_rules() {
                 &[
                     &row("Natives m = null; m.¦strings(n);"),
                     &row("Natives m = null; m.¦strings(s, n);"),
+                ],
+            ),
+            (
+                UnsupportedSemantic,
+                "an argument of type `java.io.Serializable & Comparable` in a call of method `set` is unsupported",
+                &[
+                    "class X { void f(boolean c, java.lang.invoke.VarHandle v) { v.¦set((c ? new Integer[1] : new String[1])[0]); } }",
                 ],
             ),
             // The class file has the flag for variable arity, but no array parameter.

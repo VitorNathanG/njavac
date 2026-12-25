@@ -3,7 +3,7 @@
 
 use super::MethodAnalyzer;
 use super::attribution::{Callee, MethodCandidate};
-use crate::ast::{ClassId, ClassMember, ClassType, ExprId, Name};
+use crate::ast::{ClassId, ClassMember, ClassType, ClassUse, ExprId, Name};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::{
     ACC_ABSTRACT, ACC_PROTECTED, ACC_STATIC, Access, ClassFileRecord, LibraryError, MethodRecord,
@@ -11,7 +11,7 @@ use crate::library::{
 };
 use crate::sema::accessor::{AccessedMember, FieldUse};
 use crate::sema::member::FoundField;
-use crate::sema::{ClassUse, FieldAccess, MethodHeader, ResolvedCall, ResolvedVar, SourceType};
+use crate::sema::{FieldAccess, MethodHeader, ResolvedCall, ResolvedVar, SourceType};
 
 /// The declaration of a static member.
 #[derive(Clone, Copy)]

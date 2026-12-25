@@ -228,7 +228,7 @@ impl Library {
             .map_err(|reason| self.error(reason.clone()))
     }
 
-    fn error(&self, reason: String) -> LibraryError {
+    pub(crate) fn error(&self, reason: String) -> LibraryError {
         let path = match &self.source {
             Source::Image(path) => Some(path.clone()),
             Source::Missing(_) => None,

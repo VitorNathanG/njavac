@@ -17,7 +17,7 @@
 //! item, `while` or `do` condition, and expression carries a 1-based source line
 //! so codegen can build the `LineNumberTable` from source positions.
 
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::hash_map::Entry;
 use std::num::NonZeroU8;
 use std::ops::Range;
@@ -992,6 +992,14 @@ pub struct ClassTable<'l> {
     library: UsedClasses<'l>,
     /// The class `Object` alone.
     object: OnceCell<Hierarchy>,
+    intersections: RefCell<Intersections>,
+}
+
+/// The different intersection types of one compilation, in the order of their first use.
+#[derive(Debug, Default)]
+struct Intersections {
+    types: Vec<Arc<Intersection>>,
+    ids: FxHashMap<Arc<Intersection>, IntersectionId>,
 }
 
 #[derive(Debug)]
@@ -1114,6 +1122,7 @@ impl<'l> ClassTable<'l> {
             packages: FxHashMap::default(),
             library: UsedClasses::new(library),
             object: OnceCell::new(),
+            intersections: RefCell::default(),
         }
     }
 
@@ -1121,8 +1130,31 @@ impl<'l> ClassTable<'l> {
         &self.library
     }
 
+    pub(crate) fn intersection(&self, id: IntersectionId) -> Arc<Intersection> {
+        Arc::clone(&self.intersections.borrow().types[id.index()])
+    }
+
+    /// The identifier of an intersection type, which is the same for equal ones.
+    pub(crate) fn add_intersection(
+        &self,
+        intersection: Intersection,
+    ) -> Result<IntersectionId, LibraryError> {
+        let mut known = self.intersections.borrow_mut();
+        if let Some(&id) = known.ids.get(&intersection) {
+            return Ok(id);
+        }
+        let Ok(index) = u16::try_from(known.types.len()) else {
+            let reason = "the program uses too many intersection types";
+            return Err(self.library.library().error(reason.to_owned()));
+        };
+        let id = IntersectionId(index.to_ne_bytes());
+        let intersection = Arc::new(intersection);
+        known.types.push(Arc::clone(&intersection));
+        known.ids.insert(intersection, id);
+        Ok(id)
+    }
+
     /// The class itself and then each of its supertypes once, of which `Object` is the last one.
-    /// The type of a conditional expression that is no class has those of `Object`.
     pub(crate) fn supertypes(&self, class: ClassType) -> Result<&[Supertype], LibraryError> {
         Ok(&self.hierarchy(class)?.types)
     }
@@ -1152,7 +1184,7 @@ impl<'l> ClassTable<'l> {
                 let found = library.supertypes(self.source_record(class), source)?;
                 Ok(entry.hierarchy.get_or_init(|| Hierarchy::new(found)))
             }
-            ClassType::Object | ClassType::Serializable | ClassType::CloneableSerializable => {
+            ClassType::Object => {
                 if let Some(known) = self.object.get() {
                     return Ok(known);
                 }
@@ -1163,17 +1195,14 @@ impl<'l> ClassTable<'l> {
         }
     }
 
-    /// The declarations of a class. The type of a conditional expression that is no class has
-    /// those of `Object`.
+    /// The declarations of a class.
     pub(crate) fn record(&self, class: ClassType) -> Result<&ClassFileRecord, LibraryError> {
         let library = &self.library;
         Ok(match class {
             ClassType::Library(class) => library.record(class),
             ClassType::String => library.record(library.require(JAVA_LANG_STRING)?),
             ClassType::Source(class) => self.source_record(class),
-            ClassType::Object | ClassType::Serializable | ClassType::CloneableSerializable => {
-                library.library().object()?
-            }
+            ClassType::Object => library.library().object()?,
         })
     }
 
@@ -1671,11 +1700,70 @@ pub enum ClassType {
     Source(ClassId),
     /// A class or interface of the library other than `Object` and `String`.
     Library(LibraryClassId),
-    /// `java.io.Serializable`, produced only by reference conditional typing.
-    Serializable,
-    /// `Object & Cloneable & Serializable`, produced only by reference
-    /// conditional typing.
-    CloneableSerializable,
+}
+
+/// Whether a type has or can have type arguments (JLS 25 §4.5). Which ones is not known.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum TypeArguments {
+    /// The class has no type parameters, or its name was written without type arguments, which
+    /// makes the type raw (JLS 25 §4.8) unless it is an inner class of a generic one.
+    None,
+    Unknown,
+}
+
+impl TypeArguments {
+    /// Whether the type has type arguments. Without them, it is raw if its class has type
+    /// parameters.
+    pub(crate) fn are_given(self) -> bool {
+        match self {
+            TypeArguments::None => false,
+            TypeArguments::Unknown => true,
+        }
+    }
+}
+
+/// A class or interface with the type arguments of the type that names it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct ClassUse {
+    pub(crate) class: ClassType,
+    pub(crate) arguments: TypeArguments,
+}
+
+impl ClassUse {
+    /// The class that a name without type arguments denotes, or that is around the code.
+    pub(crate) fn named(class: ClassType) -> Self {
+        Self {
+            class,
+            arguments: TypeArguments::None,
+        }
+    }
+}
+
+/// An intersection type (JLS 25 §4.9) of a class and interfaces, of which none is a supertype of
+/// another one, except that `Object` stands for a missing class.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct Intersection {
+    pub(crate) class: ClassUse,
+    /// In the order of the binary names.
+    pub(crate) interfaces: Vec<ClassUse>,
+}
+
+impl Intersection {
+    /// The class and the interfaces.
+    pub(crate) fn parts(&self) -> impl Iterator<Item = ClassUse> {
+        std::iter::once(self.class).chain(self.interfaces.iter().copied())
+    }
+}
+
+/// Identity of an intersection type in the [`ClassTable`] that issued it. Stored as bytes so
+/// that it does not raise the alignment of the types that hold it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct IntersectionId([u8; 2]);
+
+impl IntersectionId {
+    fn index(self) -> usize {
+        usize::from(u16::from_ne_bytes(self.0))
+    }
 }
 
 impl ClassType {
@@ -1686,30 +1774,18 @@ impl ClassType {
         }
     }
 
-    /// The class that descriptors and frames use for this type. Both conditional
-    /// result types erase to `Object`.
-    pub fn erased(self) -> Self {
-        match self {
-            ClassType::Object | ClassType::Serializable | ClassType::CloneableSerializable => {
-                ClassType::Object
-            }
-            class @ (ClassType::String | ClassType::Source(_) | ClassType::Library(_)) => class,
-        }
-    }
-
-    /// JVM internal name after erasure.
+    /// The binary name with slashes.
     pub fn internal_name<'t>(self, classes: &'t ClassTable<'_>) -> &'t str {
         match self {
             ClassType::String => JAVA_LANG_STRING,
             ClassType::Source(id) => classes.internal_name(id),
             ClassType::Library(id) => &classes.library.record(id).name,
-            ClassType::Object | ClassType::Serializable | ClassType::CloneableSerializable => {
-                JAVA_LANG_OBJECT
-            }
+            ClassType::Object => JAVA_LANG_OBJECT,
         }
     }
 
-    fn source_name(self, classes: &ClassTable<'_>) -> String {
+    /// The class as a diagnostic writes it.
+    pub(crate) fn source_name(self, classes: &ClassTable<'_>) -> String {
         match self {
             ClassType::Object => "Object".to_owned(),
             ClassType::String => "String".to_owned(),
@@ -1719,8 +1795,6 @@ impl ClassType {
                 let name = name.strip_prefix("java/lang/").unwrap_or(name);
                 name.replace(['/', '$'], ".")
             }
-            ClassType::Serializable => "Serializable".to_owned(),
-            ClassType::CloneableSerializable => "Cloneable & Serializable".to_owned(),
         }
     }
 
@@ -1771,14 +1845,6 @@ impl ArrayType {
         }
     }
 
-    /// This type with its element class erased as the verifier sees it.
-    pub fn erased(self) -> Self {
-        match self.element {
-            ArrayElement::Class(class) => self.with_element(class.erased()),
-            ArrayElement::Primitive(_) => self,
-        }
-    }
-
     pub fn write_descriptor(self, classes: &ClassTable<'_>, out: &mut String) {
         for _ in 0..self.dims.get() {
             out.push('[');
@@ -1797,7 +1863,7 @@ impl ArrayType {
     }
 }
 
-/// An erased type, the type of `null`, or one of the two types of `ClassType` that only `?:` has.
+/// An erased type, or the type of `null`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Type {
     Void,
@@ -1878,11 +1944,7 @@ impl Type {
             Type::Array(array) => {
                 let element = Type::from(array.element()).source_name(classes);
                 let dims = "[]".repeat(usize::from(array.dims()));
-                if array.element() == ArrayElement::Class(ClassType::CloneableSerializable) {
-                    format!("({element}){dims}")
-                } else {
-                    format!("{element}{dims}")
-                }
+                format!("{element}{dims}")
             }
         }
     }

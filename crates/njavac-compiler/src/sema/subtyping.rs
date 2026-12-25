@@ -2,12 +2,16 @@
 
 use std::cmp::Ordering;
 
-use super::{SourceType, TypeArguments, primitive_widens_to};
-use crate::ast::{ArrayElement, ClassTable, ClassType, PrimitiveType, Type};
-use crate::fxhash::FxHashMap;
+use super::source_type::SourceElement;
+use super::{SourceType, primitive_widens_to};
+use crate::ast::{
+    ArrayElement, ClassTable, ClassType, ClassUse, Intersection, IntersectionId, PrimitiveType,
+    Type, TypeArguments,
+};
+use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::{
-    ACC_FINAL, Access, CLONEABLE, ClassFileRecord, LibraryClassId, LibraryError, Origin,
-    SERIALIZABLE, Supertype, View,
+    ACC_FINAL, Access, CLONEABLE, ClassFileRecord, JAVA_LANG_OBJECT, LibraryClassId, LibraryError,
+    Origin, SERIALIZABLE, View,
 };
 
 type Answer = Result<bool, LibraryError>;
@@ -32,24 +36,8 @@ pub(crate) fn is_class_subtype(classes: &ClassTable<'_>, sub: ClassType, sup: Cl
         {
             Ok(false)
         }
-        (ClassType::String | ClassType::CloneableSerializable, ClassType::Serializable) => Ok(true),
-        (
-            ClassType::Serializable | ClassType::CloneableSerializable,
-            ClassType::Library(_) | ClassType::Source(_),
-        ) => {
-            let sup = sup.internal_name(classes);
-            Ok(sup == SERIALIZABLE || sub == ClassType::CloneableSerializable && sup == CLONEABLE)
-        }
-        (ClassType::String | ClassType::Serializable, ClassType::CloneableSerializable) => {
-            Ok(false)
-        }
         (_, ClassType::Library(_) | ClassType::Source(_)) => {
             has_supertype(classes, sub, sup.internal_name(classes))
-        }
-        (_, ClassType::Serializable) => has_supertype(classes, sub, SERIALIZABLE),
-        (_, ClassType::CloneableSerializable) => {
-            Ok(has_supertype(classes, sub, SERIALIZABLE)?
-                && has_supertype(classes, sub, CLONEABLE)?)
         }
     }
 }
@@ -58,7 +46,7 @@ pub(crate) fn is_class_subtype(classes: &ClassTable<'_>, sub: ClassType, sup: Cl
 /// and `Serializable`.
 fn is_array_supertype(classes: &ClassTable<'_>, sup: ClassType) -> bool {
     match sup {
-        ClassType::Object | ClassType::Serializable | ClassType::CloneableSerializable => true,
+        ClassType::Object => true,
         ClassType::Library(sup) => {
             matches!(
                 classes.library().record(sup).name.as_str(),
@@ -94,13 +82,47 @@ pub(super) fn is_erased_subtype(classes: &ClassTable<'_>, sub: Type, sup: Type) 
     }
 }
 
-/// Reference subtyping (JLS 25 §4.10.2, §4.10.3) over `null`, classes, and arrays.
+/// The types of the parts of an intersection type, or for an array with one as element the arrays
+/// of the parts. Nothing for another type.
+#[inline]
+fn parts(classes: &ClassTable<'_>, ty: SourceType) -> Option<Vec<SourceType>> {
+    ty.intersection()
+        .map(|(id, dims)| arrays_of_parts(classes, id, dims))
+}
+
+/// A function of its own keeps `parts` small enough to be inlined.
+#[inline(never)]
+fn arrays_of_parts(classes: &ClassTable<'_>, id: IntersectionId, dims: u8) -> Vec<SourceType> {
+    let array = |part: ClassUse| {
+        SourceType::with_dims(part.class.into(), dims).with_arguments(part.arguments)
+    };
+    classes.intersection(id).parts().map(array).collect()
+}
+
+/// Reference subtyping (JLS 25 §4.10.2, §4.10.3) over `null`, classes, intersections, and arrays.
+/// Type arguments are not compared.
 pub(super) fn is_reference_subtype(
     classes: &ClassTable<'_>,
     sub: SourceType,
     sup: SourceType,
 ) -> Answer {
-    is_erased_subtype(classes, sub.erasure(), sup.erasure())
+    if let Some(sup_parts) = parts(classes, sup) {
+        for part in sup_parts {
+            if !is_reference_subtype(classes, sub, part)? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    if let Some(sub_parts) = parts(classes, sub) {
+        for part in sub_parts {
+            if is_reference_subtype(classes, part, sup)? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    is_erased_subtype(classes, sub.erasure(classes), sup.erasure(classes))
 }
 
 /// Whether it is not known if `ty`, which the source names, or its element is raw or has type
@@ -118,24 +140,43 @@ pub(super) fn is_perhaps_raw(
     library.is_in_generic_class(record, &|name| classes.find(name).is_some())
 }
 
-/// The class of `ty` or of its element.
-pub(super) fn class_of(ty: SourceType) -> Option<ClassType> {
+/// The class of `ty` or of its element. An intersection has several.
+fn class_of(ty: SourceType) -> Option<ClassType> {
     match ty {
         SourceType::Class(class, _) => Some(class),
         SourceType::Array(array) => match array.element() {
-            ArrayElement::Class(class) => Some(class),
-            ArrayElement::Primitive(_) => None,
+            SourceElement::Class(class) => Some(class),
+            SourceElement::Primitive(_) | SourceElement::Intersection(_) => None,
         },
-        SourceType::Void | SourceType::Null | SourceType::Primitive(_) => None,
+        SourceType::Void
+        | SourceType::Null
+        | SourceType::Primitive(_)
+        | SourceType::Intersection(_) => None,
     }
 }
 
-/// How `ty`, or its element, sees `class`, which is its class or a supertype of it.
+/// How `ty`, or its element, sees `class`, which is its class or a supertype of it. The parts of
+/// an intersection that have the class must agree.
 fn view(
     classes: &ClassTable<'_>,
     ty: SourceType,
     class: LibraryClassId,
 ) -> Result<View, LibraryError> {
+    if let Some(parts) = parts(classes, ty) {
+        let mut seen = None;
+        for part in parts {
+            let part_class = class_of(part).expect("each part is a class");
+            if !is_class_subtype(classes, part_class, ClassType::Library(class))? {
+                continue;
+            }
+            let part_view = view(classes, part, class)?;
+            if seen.is_some_and(|it| it != part_view) {
+                return Ok(View::Undecided);
+            }
+            seen = Some(part_view);
+        }
+        return Ok(seen.unwrap_or(View::NotRaw));
+    }
     let hierarchy = class_of(ty).map(|it| classes.hierarchy(it)).transpose()?;
     let name = &classes.library().record(class).name;
     Ok(hierarchy.map_or(View::NotRaw, |it| {
@@ -177,11 +218,7 @@ pub(super) fn is_subtype(
 fn library_class(ty: SourceType) -> Option<LibraryClassId> {
     match class_of(ty)? {
         ClassType::Library(class) => Some(class),
-        ClassType::Object
-        | ClassType::String
-        | ClassType::Serializable
-        | ClassType::CloneableSerializable
-        | ClassType::Source(_) => None,
+        ClassType::Object | ClassType::String | ClassType::Source(_) => None,
     }
 }
 
@@ -190,18 +227,20 @@ pub(super) fn uses_library(ty: SourceType) -> bool {
     library_class(ty).is_some()
 }
 
-/// What the language says about the two operands of `==`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What the language says about the two operands of `==`, in the order in which the answers for the
+/// parts of an intersection win over each other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Support {
     Valid,
-    Invalid,
     /// The program can be valid, but the compiler does not decide it.
     Unsupported,
+    Invalid,
 }
 
 /// Whether `==` accepts two reference or `null` operands (JLS 25 §15.21.3): one type
 /// must convert to the other by casting. If the wider type is generic and neither operand
-/// has it as a raw type, that depends on type arguments and is unsupported.
+/// has it as a raw type, that depends on type arguments and is unsupported. An intersection
+/// compares each of its parts, unless one of the types is a subtype of the other.
 pub(super) fn reference_comparison(
     classes: &ClassTable<'_>,
     a: SourceType,
@@ -214,11 +253,20 @@ pub(super) fn reference_comparison(
         b
     } else if is_reference_subtype(classes, b, a)? {
         a
+    } else if let Some((parts, other)) = parts_and_other(classes, a, b) {
+        let mut all = Support::Valid;
+        for part in parts {
+            all = all.max(reference_comparison(classes, part, other)?);
+        }
+        return Ok(all);
     } else if is_castable(classes, a, b)? {
         return Ok(Support::Valid);
     } else {
         return Ok(Support::Invalid);
     };
+    if a.intersection().or(b.intersection()).is_some() {
+        return Ok(Support::Valid);
+    }
     let has_raw = match generic_class(classes, wider) {
         None => true,
         Some(class) => {
@@ -232,16 +280,34 @@ pub(super) fn reference_comparison(
     })
 }
 
+/// The parts of one of two types, if it is an intersection or an array of one, and the other type.
+fn parts_and_other(
+    classes: &ClassTable<'_>,
+    a: SourceType,
+    b: SourceType,
+) -> Option<(Vec<SourceType>, SourceType)> {
+    let of = |ty, other| parts(classes, ty).map(|parts| (parts, other));
+    of(a, b).or_else(|| of(b, a))
+}
+
 /// The class with type parameters that `ty` is or has as array element.
 fn generic_class(classes: &ClassTable<'_>, ty: SourceType) -> Option<LibraryClassId> {
     library_class(ty).filter(|&it| classes.library().record(it).is_generic())
 }
 
-/// Whether a cast converts a value of the class, interface, array, or `null` type
+/// Whether a cast converts a value of the class, interface, intersection, array, or `null` type
 /// `from` to `to` (JLS 25 §5.5). Type arguments are not known here, so they are not
 /// compared.
 pub(super) fn is_castable(classes: &ClassTable<'_>, from: SourceType, to: SourceType) -> Answer {
     if is_reference_subtype(classes, from, to)? || is_reference_subtype(classes, to, from)? {
+        return Ok(true);
+    }
+    if let Some((parts, other)) = parts_and_other(classes, from, to) {
+        for part in parts {
+            if !is_castable(classes, part, other)? {
+                return Ok(false);
+            }
+        }
         return Ok(true);
     }
     match (from, to) {
@@ -255,38 +321,16 @@ pub(super) fn is_castable(classes: &ClassTable<'_>, from: SourceType, to: Source
                 classes,
                 known: FxHashMap::default(),
             };
-            for &from in &declared_parts(classes, from)? {
-                for &to in &declared_parts(classes, to)? {
-                    if disjointness.are_disjoint(from, to)? {
-                        return Ok(false);
-                    }
-                }
-            }
-            Ok(true)
+            Ok(!disjointness.are_disjoint(from, to)?)
         }
         (SourceType::Class(_, _), SourceType::Array(_))
         | (SourceType::Array(_), SourceType::Class(_, _))
+        // The parts of an intersection were compared.
+        | (SourceType::Intersection(_), _)
+        | (_, SourceType::Intersection(_))
         | (SourceType::Void | SourceType::Null | SourceType::Primitive(_), _)
         | (_, SourceType::Void | SourceType::Null | SourceType::Primitive(_)) => Ok(false),
     }
-}
-
-/// The classes and interfaces that a value of type `class` has. Only the type of a
-/// conditional expression can be an intersection.
-fn declared_parts(
-    classes: &ClassTable<'_>,
-    class: ClassType,
-) -> Result<Vec<ClassType>, LibraryError> {
-    let names: &[&str] = match class {
-        ClassType::Serializable => &[SERIALIZABLE],
-        ClassType::CloneableSerializable => &[CLONEABLE, SERIALIZABLE],
-        _ => return Ok(vec![class]),
-    };
-    let library = classes.library();
-    let parts = names
-        .iter()
-        .map(|name| library.require(name).map(ClassType::Library));
-    parts.collect()
 }
 
 /// The answers of one question whether classes and interfaces are disjoint. Sealed
@@ -358,17 +402,23 @@ pub(super) fn is_loosely_applicable(
     param: SourceType,
 ) -> Answer {
     match (arg, param) {
-        (SourceType::Primitive(value), SourceType::Class(_, _)) => {
+        (SourceType::Primitive(value), SourceType::Class(_, _) | SourceType::Intersection(_)) => {
             let wrapper = classes.class_type(value.wrapper_name())?;
             is_reference_subtype(classes, SourceType::class(wrapper), param)
         }
         (SourceType::Class(_, _), SourceType::Primitive(param)) => {
             Ok(unboxed_type(classes, arg).is_some_and(|it| primitive_widens_to(it, param)))
         }
-        (SourceType::Void | SourceType::Null | SourceType::Array(_), _)
+        (
+            SourceType::Void
+            | SourceType::Null
+            | SourceType::Intersection(_)
+            | SourceType::Array(_),
+            _,
+        )
         | (_, SourceType::Void | SourceType::Null | SourceType::Array(_))
         | (SourceType::Primitive(_), SourceType::Primitive(_))
-        | (SourceType::Class(_, _), SourceType::Class(_, _)) => {
+        | (SourceType::Class(_, _), SourceType::Class(_, _) | SourceType::Intersection(_)) => {
             is_strict_applicable(classes, arg, param)
         }
     }
@@ -403,153 +453,122 @@ pub(super) fn unboxed_type(classes: &ClassTable<'_>, ty: SourceType) -> Option<P
     types.find(|it| it.wrapper_name() == name)
 }
 
-/// Type of a reference conditional (JLS 25 §15.25.3), or `None` if it is
-/// unsupported. Array operands merge one dimension at a time, so `int[][]` and
-/// `long[][]` yield an array whose component is `Object & Cloneable & Serializable`.
-pub(crate) fn conditional_reference_type(
+/// The least upper bound (JLS 25 §4.10.4) of reference or `null` types, or `None` if its class, or
+/// the only interface, is one of the JDK that the code cannot name. Arrays merge one dimension at
+/// a time, so `int[][]` and `long[][]` yield an array of `Object & Cloneable & Serializable`.
+pub(crate) fn least_upper_bound(
     classes: &ClassTable<'_>,
-    a: SourceType,
-    b: SourceType,
+    types: &[SourceType],
 ) -> Result<Option<SourceType>, LibraryError> {
-    if a == SourceType::Null {
-        return Ok(Some(b));
+    let mut types = types.to_vec();
+    types.retain(|&it| it != SourceType::Null);
+    if types.is_empty() {
+        return Ok(Some(SourceType::Null));
     }
-    if b == SourceType::Null {
-        return Ok(Some(a));
+    // The parts of an intersection have the type arguments that only its own operands gave them.
+    let single = types.iter().filter(|it| it.intersection().is_none());
+    'next: for &sup in single {
+        for &sub in &types {
+            if !is_reference_subtype(classes, sub, sup)? {
+                continue 'next;
+            }
+        }
+        return with_common_arguments(classes, sup, &types).map(Some);
     }
-    let has_library_type = uses_library(a) || uses_library(b);
-    let (mut x, mut y) = (a, b);
-    let mut shared_dims = 0u8;
-    let merged = loop {
-        if is_reference_subtype(classes, x, y)? {
-            break y;
-        }
-        if is_reference_subtype(classes, y, x)? {
-            break x;
-        }
-        match (x, y) {
-            (SourceType::Array(ax), SourceType::Array(ay)) => {
-                (x, y) = (ax.component_type(), ay.component_type());
-                if x.as_primitive().is_some() || y.as_primitive().is_some() {
-                    if has_library_type {
-                        return Ok(None);
-                    }
-                    break SourceType::class(ClassType::CloneableSerializable);
-                }
-                shared_dims += 1;
-            }
-            (
-                SourceType::Class(
-                    x @ (ClassType::String | ClassType::Library(_) | ClassType::Source(_)),
-                    _,
-                ),
-                SourceType::Class(
-                    y @ (ClassType::String | ClassType::Library(_) | ClassType::Source(_)),
-                    _,
-                ),
-            ) => match common_superclass(classes, &[x, y])? {
-                Some(class) => break SourceType::class(class),
-                None => return Ok(None),
-            },
-            _ if has_library_type => return Ok(None),
-            // Against an array or the common supertype of arrays.
-            (
-                SourceType::Class(class @ ClassType::Source(class_id), _),
-                SourceType::Class(_, _) | SourceType::Array(_),
-            )
-            | (
-                SourceType::Class(_, _) | SourceType::Array(_),
-                SourceType::Class(class @ ClassType::Source(class_id), _),
-            ) => {
-                if classes.is_interface(class_id)
-                    || is_class_subtype(classes, class, ClassType::Serializable)?
-                    || has_supertype(classes, class, CLONEABLE)?
-                {
-                    return Ok(None);
-                }
-                break SourceType::object();
-            }
-            // `String` against an array or another array's common supertype.
-            (
-                SourceType::Class(_, _) | SourceType::Array(_),
-                SourceType::Class(_, _) | SourceType::Array(_),
-            ) => break SourceType::class(ClassType::Serializable),
-            (SourceType::Void | SourceType::Null | SourceType::Primitive(_), _)
-            | (_, SourceType::Void | SourceType::Null | SourceType::Primitive(_)) => {
-                unreachable!("the operands have reference types")
-            }
-        }
+    let component = |ty: &SourceType| {
+        let component = ty.as_array()?.component_type();
+        component.is_reference().then_some(component)
     };
-    let merged = wrap_dims(merged, shared_dims);
-    let Some(class) = generic_class(classes, merged) else {
-        return Ok(Some(merged));
+    if let Some(components) = types.iter().map(component).collect::<Option<Vec<_>>>() {
+        let bound = least_upper_bound(classes, &components)?;
+        return Ok(bound.map(SourceType::array_of));
+    }
+    let shared = shared_supertypes(classes, &types)?;
+    let mut minimal = Vec::with_capacity(shared.len());
+    for &class in &shared {
+        let mut is_implied = false;
+        for &other in &shared {
+            is_implied |= other != class && is_class_subtype(classes, other, class)?;
+        }
+        if !is_implied {
+            let part = with_common_arguments(classes, SourceType::class(class), &types)?;
+            minimal.push(part.as_class().expect("each supertype is a class"));
+        }
+    }
+    let class = minimal
+        .iter()
+        .position(|it| !is_interface(classes, it.class));
+    let class = match (class, &*minimal) {
+        (Some(position), _) => minimal.remove(position),
+        (None, &[_]) => minimal.remove(0),
+        (None, _) => ClassUse::named(ClassType::Object),
     };
-    // It is raw only if both operands have the class as a raw type.
-    let is_raw = view(classes, a, class)? == View::Raw && view(classes, b, class)? == View::Raw;
-    Ok(Some(merged.with_arguments(if is_raw {
-        TypeArguments::None
-    } else {
-        TypeArguments::Unknown
-    })))
-}
-
-/// The least upper bound of classes of which none is a subtype of another, if it is a
-/// class without type parameters whose values this compiler lets pass (JLS 25 §4.10.4).
-pub(crate) fn common_superclass(
-    classes: &ClassTable<'_>,
-    all: &[ClassType],
-) -> Result<Option<ClassType>, LibraryError> {
-    if all.iter().any(|&it| is_interface(classes, it)) {
+    let record = classes.record(class.class)?;
+    let library = classes.library().library();
+    if record.origin == Origin::Jdk && !library.is_accessible(&record.name, Access::outside(""))? {
         return Ok(None);
     }
-    let has_none = |class: &ClassType| matches!(class, ClassType::Source(class) if !classes.has_supertypes(*class));
-    if all.iter().any(has_none) {
-        return Ok(Some(ClassType::Object));
+    if minimal.is_empty() {
+        return Ok(Some(SourceType::Class(class.class, class.arguments)));
     }
-    let (&first, rest) = all.split_first().expect("a bound of at least one class");
-    let mut others = Vec::with_capacity(rest.len());
-    for &class in rest {
-        others.push(classes.supertypes(class)?);
-    }
-    let mut superclass = None;
-    let mut interfaces = Vec::new();
-    for ty in classes.supertypes(first)? {
-        let record = &ty.record;
-        let is_shared = |types: &[Supertype]| types.iter().any(|it| it.record.name == record.name);
-        if !others.iter().all(|types| is_shared(types)) {
-            continue;
-        }
-        if record.is_interface() {
-            interfaces.push(record.name.as_str());
-        } else if superclass.is_none() {
-            // The superclasses are in order.
-            superclass = Some(record);
-        }
-    }
-    let superclass = superclass.expect("every class is an `Object`");
-    let class = classes.class_type(&superclass.name)?;
-    for interface in interfaces {
-        if !has_supertype(classes, class, interface)? {
-            return Ok(None);
-        }
-    }
-    let library = classes.library().library();
-    let is_supported = superclass.origin != Origin::Jdk
-        || library.is_accessible(&superclass.name, Access::outside(""))?;
-    Ok((is_supported && !superclass.is_generic()).then_some(class))
+    minimal.sort_by_key(|it| it.class.internal_name(classes));
+    let interfaces = minimal;
+    let id = classes.add_intersection(Intersection { class, interfaces })?;
+    Ok(Some(SourceType::Intersection(id)))
 }
 
-/// Add `extra` array dimensions around a reference type.
-fn wrap_dims(ty: SourceType, extra: u8) -> SourceType {
-    let (element, dims) = match ty {
-        SourceType::Class(class, _) => (class.into(), 0),
-        SourceType::Array(array) => (array.element(), array.dims()),
-        SourceType::Void | SourceType::Null | SourceType::Primitive(_) => {
-            panic!("cannot add array dimensions to {ty:?}")
-        }
+/// `ty`, which all `types` have as a supertype after erasure, as they see it: raw only if each of
+/// them sees a raw type.
+fn with_common_arguments(
+    classes: &ClassTable<'_>,
+    ty: SourceType,
+    types: &[SourceType],
+) -> Result<SourceType, LibraryError> {
+    let Some(class) = generic_class(classes, ty) else {
+        return Ok(ty);
     };
-    let total = dims
-        .checked_add(extra)
-        .expect("merged array type exceeds the dimensions of its operands");
-    SourceType::with_dims(element, total)
+    for &it in types {
+        if view(classes, it, class)? != View::Raw {
+            return Ok(ty.with_arguments(TypeArguments::Unknown));
+        }
+    }
+    Ok(ty.with_arguments(TypeArguments::None))
+}
+
+/// The erased classes and interfaces that are supertypes of all `types`.
+fn shared_supertypes(
+    classes: &ClassTable<'_>,
+    types: &[SourceType],
+) -> Result<Vec<ClassType>, LibraryError> {
+    let has_none = |ty: &SourceType| {
+        let class = ty.as_class().and_then(|it| it.class.as_source());
+        class.is_some_and(|it| !classes.has_supertypes(it))
+    };
+    if types.iter().any(has_none) {
+        return Ok(vec![ClassType::Object]);
+    }
+    let mut shared: Option<Vec<&str>> = None;
+    for &ty in types {
+        let mut names = Vec::new();
+        let of_type = parts(classes, ty).unwrap_or_else(|| vec![ty]);
+        for part in of_type {
+            match part.as_class() {
+                Some(it) => {
+                    let supertypes = classes.supertypes(it.class)?;
+                    names.extend(supertypes.iter().map(|it| it.record.name.as_str()));
+                }
+                None => names.extend([JAVA_LANG_OBJECT, CLONEABLE, SERIALIZABLE]),
+            }
+        }
+        match &mut shared {
+            Some(shared) => shared.retain(|it| names.contains(it)),
+            None => {
+                let mut known = FxHashSet::default();
+                names.retain(|&it| known.insert(it));
+                shared = Some(names);
+            }
+        }
+    }
+    let shared = shared.into_iter().flatten();
+    shared.map(|it| classes.class_type(it)).collect()
 }

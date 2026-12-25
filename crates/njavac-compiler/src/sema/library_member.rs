@@ -3,10 +3,10 @@
 use std::borrow::Cow;
 use std::num::NonZeroU8;
 
+use super::SourceType;
 use super::constants::{CompileConstant, PrimitiveConstant};
 use super::subtyping::{is_class_subtype, is_reference_subtype};
-use super::{SourceType, TypeArguments};
-use crate::ast::{ArrayElement, ClassTable, ClassType, PrimitiveType, Type};
+use crate::ast::{ArrayElement, ClassTable, ClassType, PrimitiveType, Type, TypeArguments};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::java_string::JavaString;
 use crate::library::{
@@ -68,7 +68,7 @@ pub(super) fn erased_signature(
 /// The erasure of a declared type, as a type of the source language.
 fn declared_type(classes: &ClassTable<'_>, ty: &TypeUse) -> Result<SourceType, LibraryError> {
     let element = element(classes, &ty.erased.element)?;
-    Ok(SourceType::with_dims(element, ty.erased.dims))
+    Ok(SourceType::with_dims(element.into(), ty.erased.dims))
 }
 
 fn element(classes: &ClassTable<'_>, element: &Element) -> Result<ArrayElement, LibraryError> {

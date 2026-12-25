@@ -1876,8 +1876,6 @@ public class X {
         for converted in [
             Type::object(),
             Type::string(),
-            Type::Class(ClassType::Serializable),
-            Type::Class(ClassType::CloneableSerializable),
             Type::Class(ClassType::Source(
                 crate::ast::ClassTable::default()
                     .declare("", "C", 0)

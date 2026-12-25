@@ -28,14 +28,13 @@ impl PrimitiveType {
     }
 }
 
-/// An array type as the verifier sees it: class elements are erased to the name
-/// their descriptor uses, so equal verifier types compare equal here.
+/// An array type as the verifier sees it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(super) struct StackArrayType(ArrayType);
 
 impl StackArrayType {
     pub(super) fn new(ty: ArrayType) -> Self {
-        Self(ty.erased())
+        Self(ty)
     }
 
     pub(super) fn dims(self) -> u8 {
@@ -133,7 +132,7 @@ impl StackValue {
             Type::Void => None,
             Type::Null => Some(StackValue::Null),
             Type::Primitive(primitive) => Some(StackValue::Primitive(primitive.stack())),
-            Type::Class(class) => Some(StackValue::Class(class.erased())),
+            Type::Class(class) => Some(StackValue::Class(class)),
             Type::Array(array) => Some(StackValue::Array(StackArrayType::new(array))),
         }
     }
@@ -196,13 +195,7 @@ mod tests {
     fn array_values_keep_the_verifier_name_of_their_type() {
         let mut classes = ClassTable::default();
         let source = ClassType::Source(classes.declare("", "C", 0).unwrap());
-        for class in [
-            source,
-            ClassType::Object,
-            ClassType::String,
-            ClassType::Serializable,
-            ClassType::CloneableSerializable,
-        ] {
+        for class in [source, ClassType::Object, ClassType::String] {
             for dims in [1, 2, 255] {
                 let ty = ArrayType::new(class.into(), NonZeroU8::new(dims).unwrap());
                 assert_eq!(
@@ -212,14 +205,6 @@ mod tests {
                 );
             }
         }
-        assert_eq!(
-            array(ClassType::Serializable, 2),
-            array(ClassType::Object, 2)
-        );
-        assert_eq!(
-            array(ClassType::CloneableSerializable, 1),
-            array(ClassType::Object, 1)
-        );
         assert_ne!(array(ClassType::String, 1), array(ClassType::Object, 1));
         assert_ne!(array(source, 1), array(ClassType::Object, 1));
     }

@@ -58,10 +58,10 @@ use std::ops::Range;
 
 use crate::ast::{
     ArrayElement, ArrayInitArena, ArrayInitId, ArrayType, BinOp, Class, ClassId, ClassMember,
-    ClassTable, ClassTableError, ClassType, CmpOp, ExprArena, ExprId, ExprKind, LocalContext,
-    LocalDeclId, LocalKind, LocalScope, MethodBody, Name, Param, PrimitiveType, Program,
-    QualifiedName, ReturnTypeSyntax, SourceMembers, Type, TypeBase, TypeSyntax, UnaryOp, Unit,
-    VarInit, Visibility, join_package,
+    ClassTable, ClassTableError, ClassType, ClassUse, CmpOp, ExprArena, ExprId, ExprKind,
+    LocalContext, LocalDeclId, LocalKind, LocalScope, MethodBody, Name, Param, PrimitiveType,
+    Program, QualifiedName, ReturnTypeSyntax, SourceMembers, Type, TypeBase, TypeSyntax, UnaryOp,
+    Unit, VarInit, Visibility, join_package,
 };
 use crate::diagnostic::{CompileError, Diagnostic, SemaError, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
@@ -80,11 +80,10 @@ use library_member::{LibraryField, erased_signature, erased_type, is_throwable, 
 use member::{FoundField, Members, NamedVariable};
 use qualified::{FoundSuperclasses, QualifiedSuperclasses};
 use scope::{Scope, UnitScope};
-pub(crate) use source_type::{ClassUse, SourceType, TypeArguments};
+use source_type::SourceElement;
+pub(crate) use source_type::SourceType;
 use static_import::ImportedField;
-use subtyping::{
-    Support, class_of, conditional_reference_type, is_interface, reference_comparison,
-};
+use subtyping::{Support, is_interface, least_upper_bound, reference_comparison};
 
 /// Internal name of every constructor.
 const CONSTRUCTOR_NAME: &str = "<init>";
@@ -1523,7 +1522,13 @@ fn captured_variables(
                 let variable = captures.variable(id);
                 let is_taken = |name: &str| {
                     captured.iter().any(|it| it.field == name)
-                        || has_field(classes, fields, supertypes, name, variable.ty.erasure())
+                        || has_field(
+                            classes,
+                            fields,
+                            supertypes,
+                            name,
+                            variable.ty.erasure(classes),
+                        )
                 };
                 let name = format!("val${}", variable.name);
                 let names = (1..).map(|number: usize| format!("{name}${number}"));
@@ -1531,7 +1536,7 @@ fn captured_variables(
                 let field = names.find(|it| !is_taken(it));
                 captured.push(CapturedVariable {
                     id,
-                    ty: variable.ty.erasure(),
+                    ty: variable.ty.erasure(classes),
                     field: field.expect("there are more numbers than fields"),
                 });
             }
@@ -2022,7 +2027,15 @@ impl<'a> ClassContext<'a> {
 
     /// Whether the analyzed class can use the members of a value of type `ty`.
     fn is_accessible_type(&self, ty: SourceType) -> Result<bool, LibraryError> {
-        match class_of(ty) {
+        let class = match ty.erasure(self.classes) {
+            Type::Class(class) => Some(class),
+            Type::Array(array) => match array.element() {
+                ArrayElement::Class(class) => Some(class),
+                ArrayElement::Primitive(_) => None,
+            },
+            Type::Void | Type::Null | Type::Primitive(_) => None,
+        };
+        match class {
             Some(ClassType::Source(class)) => {
                 Ok(self.classes.is_accessible(class, self.scope.access))
             }
@@ -2125,8 +2138,8 @@ fn resolve_exception(name: &QualifiedName, scope: Scope<'_>) -> SemaResult<Class
 }
 
 /// The types that a descriptor has for `types`.
-fn erasures(types: &[SourceType]) -> Vec<Type> {
-    types.iter().map(|it| it.erasure()).collect()
+fn erasures(classes: &ClassTable<'_>, types: &[SourceType]) -> Vec<Type> {
+    types.iter().map(|it| it.erasure(classes)).collect()
 }
 
 fn method_descriptor(
@@ -2155,7 +2168,7 @@ fn constructor_header(
     is_variable_arity: bool,
     exceptions: Vec<String>,
 ) -> MethodHeader {
-    let erased = erasures(&params);
+    let erased = erasures(classes, &params);
     MethodHeader {
         name: CONSTRUCTOR_NAME.to_owned(),
         visibility,
@@ -2282,7 +2295,7 @@ fn collect_class_headers<'a>(
                         declaration: decl.name.span,
                         visibility: field.modifiers.visibility(),
                         finality,
-                        ty: ty.erasure(),
+                        ty: ty.erasure(classes),
                         source_type: ty,
                         member_order,
                         init: decl.init,
@@ -2332,8 +2345,8 @@ fn collect_class_headers<'a>(
                 };
 
                 let params = resolve_params(&method.params, scope)?;
-                let erased = erasures(&params);
-                let result = return_type.erasure();
+                let erased = erasures(classes, &params);
+                let result = return_type.erasure(classes);
                 let descriptor = method_descriptor(classes, None, &erased, &[], result);
 
                 method_headers.push(MethodHeader {
@@ -2443,7 +2456,7 @@ fn resolve_type(
     scope: Scope<'_>,
 ) -> SemaResult<SourceType> {
     let element = match base {
-        TypeBase::Primitive(ty) => ArrayElement::from(*ty),
+        TypeBase::Primitive(ty) => SourceElement::from(*ty),
         TypeBase::Named(name) => scope.resolve_class(name, span)?.into(),
     };
     let dims = u8::try_from(dims)
@@ -2864,7 +2877,7 @@ fn resolve_constant_values(
                         )
                         .into()
                     } else if tt.is_reference_or_null() && et.is_reference_or_null() {
-                        let ty = conditional_reference_type(self.classes, tt, et);
+                        let ty = least_upper_bound(self.classes, &[tt, et]);
                         self.answer(ty)??
                     } else {
                         return None;
@@ -2973,7 +2986,7 @@ impl<'l> Analysis<'l> {
     }
 
     pub fn expr_type(&self, expr: ExprId) -> Type {
-        self.expr_facts.expr_type(expr).erasure()
+        self.expr_facts.expr_type(expr).erasure(self.classes())
     }
 
     /// The conversion that the use of `expr` requires, if its value does not stay as it is.
@@ -3192,12 +3205,13 @@ fn binary_promote(a: PrimitiveType, b: PrimitiveType) -> PrimitiveType {
 #[cfg(test)]
 mod tests {
     use crate::ast::{
-        ArrayElement, ClassMember, ClassTable, ClassType, ExprId, ExprKind, LocalDeclId,
-        LocalDeclarator, MethodBody, MethodDecl, MethodModifiers, PrimitiveType, ReturnTypeSyntax,
-        Stmt, StmtKind, Type, VarInit,
+        ClassMember, ClassTable, ClassType, ExprId, ExprKind, LocalDeclId, LocalDeclarator,
+        MethodBody, MethodDecl, MethodModifiers, PrimitiveType, ReturnTypeSyntax, Stmt, StmtKind,
+        Type, VarInit,
     };
 
-    use super::subtyping::{Support, conditional_reference_type};
+    use super::source_type::SourceElement;
+    use super::subtyping::{Support, least_upper_bound};
     use super::{
         ClassMembers, Conversion, ExpressionAttribution, MethodHeader, SourceType, UseConversion,
         analyze,
@@ -3250,26 +3264,31 @@ mod tests {
         (table, ClassType::Source(class))
     }
 
+    /// `java.io.Serializable`, and the intersection type that all arrays have as a supertype.
+    fn array_supertypes(table: &ClassTable<'_>) -> [SourceElement; 2] {
+        let arrays =
+            [PrimitiveType::Int, PrimitiveType::Long].map(|ty| SourceType::with_dims(ty.into(), 1));
+        let Ok(Some(SourceType::Intersection(common))) = least_upper_bound(table, &arrays) else {
+            panic!("the bound of two arrays is an intersection");
+        };
+        let serializable = table.class_type("java/io/Serializable").unwrap();
+        [serializable.into(), SourceElement::Intersection(common)]
+    }
+
     #[test]
     fn reference_subtyping_covers_the_closed_type_universe() {
         let (table, source_class) = table_with_class();
         let is_subtype =
             |sub, sup| super::subtyping::is_reference_subtype(&table, sub, sup).unwrap();
+        let [serializable_element, common_element] = array_supertypes(&table);
         let [object, string, serializable, cloneable] = [
             SourceType::object(),
             SourceType::string(),
-            SourceType::class(ClassType::Serializable),
-            SourceType::class(ClassType::CloneableSerializable),
+            SourceType::with_dims(serializable_element, 0),
+            SourceType::with_dims(common_element, 0),
         ];
         let source = SourceType::class(source_class);
         let array = SourceType::with_dims;
-        let classes = [
-            ClassType::Object,
-            ClassType::String,
-            ClassType::Serializable,
-            ClassType::CloneableSerializable,
-            source_class,
-        ];
         let int = SourceType::Primitive(PrimitiveType::Int);
 
         for (sub, supertypes) in [
@@ -3295,13 +3314,20 @@ mod tests {
         assert!(is_subtype(SourceType::Null, SourceType::Null));
         assert!(!is_subtype(SourceType::Null, int));
 
-        let mut elements: Vec<ArrayElement> = classes.map(ArrayElement::Class).into();
-        elements.extend([PrimitiveType::Int, PrimitiveType::Short].map(ArrayElement::Primitive));
         // Class elements that every array, or every element class, converts to.
         let array_supertypes = [
-            ArrayElement::Class(ClassType::Object),
-            ArrayElement::Class(ClassType::Serializable),
-            ArrayElement::Class(ClassType::CloneableSerializable),
+            ClassType::Object.into(),
+            serializable_element,
+            common_element,
+        ];
+        let elements = [
+            ClassType::Object.into(),
+            ClassType::String.into(),
+            serializable_element,
+            common_element,
+            source_class.into(),
+            PrimitiveType::Int.into(),
+            PrimitiveType::Short.into(),
         ];
         for &sub in &elements {
             for sub_dims in 1..=3 {
@@ -3319,27 +3345,12 @@ mod tests {
                 }
                 for &sup in &elements {
                     for sup_dims in 1..=3 {
-                        use ArrayElement::Class;
-                        use ClassType::{
-                            CloneableSerializable, Object, Serializable, Source, String,
-                        };
+                        let is_primitive = matches!(sub, SourceElement::Primitive(_));
                         let expected = if sub_dims == sup_dims {
                             sub == sup
-                                || matches!(
-                                    (sub, sup),
-                                    (
-                                        Class(
-                                            String
-                                                | Serializable
-                                                | CloneableSerializable
-                                                | Source(_)
-                                        ),
-                                        Class(Object)
-                                    ) | (
-                                        Class(String | CloneableSerializable),
-                                        Class(Serializable)
-                                    )
-                                )
+                                || !is_primitive && sup == ClassType::Object.into()
+                                || sup == serializable_element
+                                    && (sub == ClassType::String.into() || sub == common_element)
                         } else {
                             sub_dims > sup_dims && array_supertypes.contains(&sup)
                         };
@@ -3363,15 +3374,16 @@ mod tests {
         let longs = |dims| array(PrimitiveType::Long.into(), dims);
         let strings = |dims| array(ClassType::String.into(), dims);
         let objects = |dims| array(ClassType::Object.into(), dims);
-        let serializables = |dims| array(ClassType::Serializable.into(), dims);
-        let cloneables = |dims| array(ClassType::CloneableSerializable.into(), dims);
+        let [serializable_element, common_element] = array_supertypes(&table);
+        let serializables = |dims| array(serializable_element, dims);
+        let cloneables = |dims| array(common_element, dims);
         let sources = |dims| array(source_class.into(), dims);
         let source = SourceType::class(source_class);
         let [object, string, serializable, cloneable] = [
             SourceType::object(),
             SourceType::string(),
-            SourceType::class(ClassType::Serializable),
-            SourceType::class(ClassType::CloneableSerializable),
+            SourceType::with_dims(serializable_element, 0),
+            SourceType::with_dims(common_element, 0),
         ];
         for (a, b, expected) in [
             (SourceType::Null, SourceType::Null, SourceType::Null),
@@ -3427,7 +3439,7 @@ mod tests {
             (sources(3), strings(2), serializables(2)),
         ] {
             for (x, y) in [(a, b), (b, a)] {
-                let found = conditional_reference_type(&table, x, y).unwrap();
+                let found = least_upper_bound(&table, &[x, y]).unwrap();
                 assert_eq!(found, Some(expected), "{x:?} with {y:?}");
             }
         }
@@ -3440,25 +3452,18 @@ mod tests {
         let source = SourceType::class(source_class);
         let sources = |dims| array(source_class.into(), dims);
         let strings = |dims| array(ClassType::String.into(), dims);
-        let cloneables = |dims| array(ClassType::CloneableSerializable.into(), dims);
+        let [serializable, common] = array_supertypes(&table);
+        let cloneables = |dims| array(common, dims);
         for (a, b, expected) in [
             (source, source, true),
-            (source, SourceType::class(ClassType::Serializable), true),
-            (
-                source,
-                SourceType::class(ClassType::CloneableSerializable),
-                true,
-            ),
-            (sources(1), SourceType::class(ClassType::Serializable), true),
+            (source, array(serializable, 0), true),
+            (source, cloneables(0), true),
+            (sources(1), array(serializable, 0), true),
             (sources(1), cloneables(1), true),
             (sources(2), cloneables(1), true),
             (sources(2), cloneables(2), true),
             (strings(1), cloneables(1), false),
-            (
-                SourceType::string(),
-                SourceType::class(ClassType::CloneableSerializable),
-                false,
-            ),
+            (SourceType::string(), cloneables(0), false),
         ] {
             let expected = if expected {
                 Support::Valid
@@ -3824,7 +3829,7 @@ mod tests {
             &ClassTable::default(),
             ClassType::Object,
             "println",
-            vec![argument.erasure()],
+            vec![argument.erasure(&ClassTable::default())],
             Type::Void,
         );
         let arguments = super::Arguments::fixed(1);

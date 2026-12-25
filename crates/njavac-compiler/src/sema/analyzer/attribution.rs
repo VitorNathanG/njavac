@@ -1,16 +1,16 @@
 use crate::ast::{
-    ArrayElement, BinOp, ClassId, ClassTable, ClassType, CmpOp, ExprArena, ExprId, ExprKind, LogOp,
+    BinOp, ClassId, ClassTable, ClassType, ClassUse, CmpOp, ExprArena, ExprId, ExprKind, LogOp,
     Name, NewArrayExpr, NewArrayKind, NewObjectExpr, PrimitiveType, QualifiedName,
-    ReturnTypeSyntax, Type, TypeSyntax, UnaryOp, Visibility,
+    ReturnTypeSyntax, Type, TypeArguments, TypeSyntax, UnaryOp, Visibility,
 };
 use std::borrow::Cow;
 use std::fmt;
 
-use crate::diagnostic::{Diagnostic, SemaResult};
+use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::library::{
-    ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, ClassFileRecord, DeclaredException,
-    JAVA_LANG_CLASS, JvmMethod, LibraryError, Member, MethodRecord, NamedMethods, Origin,
-    Selection, Supertype, is_inherited, is_supertype,
+    ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, CLONEABLE, ClassFileRecord, DeclaredException,
+    JAVA_LANG_CLASS, JAVA_LANG_OBJECT, JvmMethod, LibraryError, Member, MethodRecord, NamedMethods,
+    Origin, SERIALIZABLE, Selection, Supertype, is_inherited, is_supertype,
 };
 use crate::span::Span;
 
@@ -26,16 +26,16 @@ use super::super::library_member::{
 use super::super::member::{Denied, Found, FoundMethod, undecided_methods};
 use super::super::overriding::invocation;
 use super::super::subtyping::{
-    Support, conditional_reference_type, is_castable, is_interface, is_loosely_applicable,
-    is_perhaps_raw, is_reference_subtype, is_strict_applicable, is_subtype, reference_comparison,
-    unboxed_type,
+    Support, is_castable, is_interface, is_loosely_applicable, is_perhaps_raw,
+    is_reference_subtype, is_strict_applicable, is_subtype, least_upper_bound,
+    reference_comparison, unboxed_type,
 };
 use super::super::{
-    Arguments, CONSTRUCTOR_NAME, CallReceiver, ClassUse, ConditionalKind, ConstructorId,
-    Conversion, DirectAttribution, EnclosingInstance, ExprFacts, FieldAccess, MethodHeader,
-    ResolvedCall, ResolvedInvocation, ResolvedVar, SourceType, TypeArguments, UseConversion,
-    binary_promote, conditional_numeric_type, erasures, is_implicit_constant_narrowing,
-    is_integral, is_numeric, primitive_widens_to, resolve_type, select_chain_root, unary_promote,
+    Arguments, CONSTRUCTOR_NAME, CallReceiver, ConditionalKind, ConstructorId, Conversion,
+    DirectAttribution, EnclosingInstance, ExprFacts, FieldAccess, MethodHeader, ResolvedCall,
+    ResolvedInvocation, ResolvedVar, SourceType, UseConversion, binary_promote,
+    conditional_numeric_type, erasures, is_implicit_constant_narrowing, is_integral, is_numeric,
+    primitive_widens_to, resolve_type, select_chain_root, unary_promote,
 };
 use super::{
     ActiveTarget, BoolFlowState, ConstructorCaller, DaDuState, MethodAnalyzer, NamedVariable,
@@ -252,8 +252,51 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
     }
 
+    fn unsupported_member(&self, ty: SourceType, name: &Name) -> SemaError {
+        let ty = ty.source_name(self.class.classes);
+        let message = format!(
+            "using `{}` of a value of type `{ty}` is unsupported",
+            name.text
+        );
+        Diagnostic::unsupported_semantic(name.span, message).into()
+    }
+
+    /// The type in which a call on a value of type `ty` searches the method `name`. For an
+    /// intersection (JLS 25 §4.9) that is its class, if no interface has a method with the name.
+    pub(super) fn method_receiver(&self, ty: SourceType, name: &Name) -> SemaResult<SourceType> {
+        let SourceType::Intersection(id) = ty else {
+            return Ok(ty);
+        };
+        let classes = self.class.classes;
+        let intersection = classes.intersection(id);
+        let has_method = |record: &ClassFileRecord, flags| {
+            let mut methods = record.methods.iter();
+            methods.any(|it| it.name == name.text && it.flags & flags == flags)
+        };
+        for interface in &intersection.interfaces {
+            let types = classes.supertypes(interface.class)?;
+            // The last one has the methods that each interface declares implicitly.
+            let (_, declaring) = types
+                .split_last()
+                .expect("a class is a supertype of itself");
+            if declaring.iter().any(|it| has_method(&it.record, 0)) {
+                return Err(self.unsupported_member(ty, name));
+            }
+        }
+        let ClassUse { class, arguments } = intersection.class;
+        // A `private` method is no member of the intersection, but would be found in the class. Only
+        // source code can use one.
+        if class.as_source().is_some() && has_method(classes.record(class)?, ACC_PRIVATE) {
+            return Err(self.unsupported_member(ty, name));
+        }
+        Ok(SourceType::Class(class, arguments))
+    }
+
     /// Check that members of a value of type `ty` can be used (JLS 25 §6.6.1).
     pub(super) fn require_accessible_type(&self, ty: SourceType, name: &Name) -> SemaResult<()> {
+        if let SourceType::Intersection(_) = ty {
+            return Err(self.unsupported_member(ty, name));
+        }
         if self.class.is_accessible_type(ty)? {
             return Ok(());
         }
@@ -618,7 +661,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             expr,
             exprs,
             class,
-            DirectAttribution::ClassLiteral(named.erasure()),
+            DirectAttribution::ClassLiteral(named.erasure(self.class.classes)),
         );
         Ok(class)
     }
@@ -659,7 +702,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let is_checked = source == SourceType::Null
             || !is_reference_subtype(self.class.classes, source, target)?;
         if is_checked {
-            let conversion = UseConversion::Cast(target.erasure());
+            let conversion = UseConversion::Cast(target.erasure(self.class.classes));
             self.expr_facts.record_use_conversion(inner, conversion);
         }
         self.record_expr_facts(expr, exprs, target, DirectAttribution::Leaf);
@@ -677,7 +720,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let source = self.validate_expr_value(inner, exprs)?;
         let target = resolve_type(&ty.base, ty.dims, ty.span, self.scope)?;
         self.require_castable(source, target, exprs.span(inner))?;
-        Ok(DirectAttribution::InstanceOf(target.erasure()))
+        Ok(DirectAttribution::InstanceOf(
+            target.erasure(self.class.classes),
+        ))
     }
 
     fn require_castable(
@@ -1368,9 +1413,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 _ => ty,
             };
         }
-        let ty = conditional_reference_type(self.class.classes, types[0], types[1])?;
+        let ty = least_upper_bound(self.class.classes, &types)?;
         let Some(ty) = ty else {
-            let message = "a conditional expression over unrelated types is unsupported";
+            let message = "a conditional expression whose operands have an inaccessible common superclass is unsupported";
             return Err(Diagnostic::unsupported_semantic(exprs.span(expr), message).into());
         };
         for (arm, ty) in arms {
@@ -2096,9 +2141,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             .all
             .find_methods(class, &name.text, None, access)?;
         let members = self.candidates_of(class.class, members.usable)?;
-        let params = erasures(chosen.method.params());
+        let params = erasures(self.class.classes, chosen.method.params());
         Ok(members.iter().any(|it| {
-            erasures(it.params()) == params
+            erasures(self.class.classes, it.params()) == params
                 && self.is_method(it, &types[found.owner].record, found.method)
         }))
     }
@@ -2134,8 +2179,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             // The members of an array are those of `Object`, apart from its own.
             MethodQualifier::Expression(SourceType::Array(_)) => ClassType::Object,
             MethodQualifier::Expression(
-                SourceType::Void | SourceType::Null | SourceType::Primitive(_),
-            ) => unreachable!("a method is called on a reference type"),
+                SourceType::Void
+                | SourceType::Null
+                | SourceType::Primitive(_)
+                | SourceType::Intersection(_),
+            ) => unreachable!("a method is called on a class or array"),
         };
         let candidates = if is_imported {
             Candidates {
@@ -2270,9 +2318,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     let params = self.polymorphic_parameters(callee, &arg_types.types)?;
                     let result = result_use.of_polymorphic(result);
                     let name = method.name.clone();
-                    let erased = erasures(&params);
-                    let invocation =
-                        ResolvedInvocation::new(classes, owner, name, erased, result.erasure());
+                    let erased = erasures(classes, &params);
+                    let invocation = ResolvedInvocation::new(
+                        classes,
+                        owner,
+                        name,
+                        erased,
+                        result.erasure(self.class.classes),
+                    );
                     (invocation, arg_types.arguments(), result)
                 } else {
                     let invocation = invocation(classes, owner, method)?;
@@ -2301,7 +2354,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let param = if ty == SourceType::Null {
                 SourceType::class(classes.class_type("java/lang/Void")?)
             } else {
-                named_type(classes, ty)?
+                let named = named_type(classes, ty)?;
+                named.ok_or_else(|| {
+                    let ty = ty.source_name(classes);
+                    let message =
+                        format!("an argument of type `{ty}` in a call of {callee} is unsupported");
+                    Diagnostic::unsupported_semantic(callee.name.span, message)
+                })?
             };
             slots += match param {
                 SourceType::Primitive(PrimitiveType::Long | PrimitiveType::Double) => 2,
@@ -2522,9 +2581,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 let caller = ConstructorCaller::Creation;
                 self.select_library_constructor(class_type, name, args, caller, exprs)?
             }
-            ClassType::Serializable | ClassType::CloneableSerializable => {
-                unreachable!("no name denotes a conditional result type")
-            }
         };
         let ty = SourceType::class(class_type);
         self.record_call(expr, ty, call.with_enclosing(enclosing), exprs);
@@ -2584,6 +2640,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
 
         let receiver = self.validate_expr_value(qualifier, exprs)?;
+        let receiver = self.method_receiver(receiver, method_name)?;
         self.require_accessible_type(receiver, method_name)?;
         if receiver.is_array() && method_name.text == "clone" && args.is_empty() {
             self.record_expr_facts(expr, exprs, receiver, DirectAttribution::ArrayClone);
@@ -3158,23 +3215,24 @@ fn argument_count(operands: &[Operand]) -> usize {
     operands.last().map_or(0, |it| it.position + 1)
 }
 
-/// The type that a descriptor names for `ty`, with `Serializable` in place of the types
-/// that only a conditional expression has.
-fn named_type(classes: &ClassTable<'_>, ty: SourceType) -> Result<SourceType, LibraryError> {
-    let named = |class: ClassType| match class {
-        ClassType::Serializable | ClassType::CloneableSerializable => {
-            classes.class_type("java/io/Serializable")
-        }
-        class => Ok(class),
+/// The type that a descriptor names for `ty`, which is `Serializable` for the common type of two
+/// arrays, and an array of it for an array of this type. Nothing for other intersections.
+fn named_type(
+    classes: &ClassTable<'_>,
+    ty: SourceType,
+) -> Result<Option<SourceType>, LibraryError> {
+    let Some((id, dims)) = ty.intersection() else {
+        return Ok(Some(ty));
     };
-    Ok(match ty {
-        SourceType::Class(class, _) => SourceType::class(named(class)?),
-        SourceType::Array(array) => match array.element() {
-            ArrayElement::Class(class) => SourceType::Array(array.with_element(named(class)?)),
-            ArrayElement::Primitive(_) => ty,
-        },
-        SourceType::Void | SourceType::Null | SourceType::Primitive(_) => ty,
-    })
+    let intersection = classes.intersection(id);
+    let names = intersection
+        .parts()
+        .map(|it| it.class.internal_name(classes));
+    if !names.eq([JAVA_LANG_OBJECT, SERIALIZABLE, CLONEABLE]) {
+        return Ok(None);
+    }
+    let class = classes.class_type(SERIALIZABLE)?;
+    Ok(Some(SourceType::with_dims(class.into(), dims)))
 }
 
 /// The context of a call, which gives a signature polymorphic method its result type.

@@ -60,7 +60,7 @@ fn message_parameter(ty: SourceType) -> Type {
         SourceType::Primitive(PrimitiveType::Byte | PrimitiveType::Short) => {
             PrimitiveType::Int.into()
         }
-        SourceType::Primitive(_) => ty.erasure(),
+        SourceType::Primitive(ty) => ty.into(),
         _ => Type::object(),
     }
 }

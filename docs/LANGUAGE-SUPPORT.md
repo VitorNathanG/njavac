@@ -75,7 +75,7 @@ class Helper {
 - `clone()` and `finalize()` of `Object` are accessible only through a class whose body contains the call and the subclasses of that class, unless the other class declares or inherits accessible ones (JLS 25 §6.6.2).
 - A `final` field of another class cannot be assigned. The rules on forward references and on `this(...)` arguments restrict only members of the class that contains the code.
 - `B.K` is a constant expression if `K` is a constant `static` field of `B`. Its value replaces the field, so reading it does not initialize `B` (JLS 25 §12.4.1, §13.1). The value of `e.K` also replaces the field, but `e` is evaluated, which can initialize `B`, and `e.K` is not a constant expression.
-- Two source classes of which none extends the other do not convert to each other, and comparing them with `==` returns `NJS0001`. Outside an [assignment or argument](#boxing-and-unboxing), the type of a conditional over both is their nearest common superclass, if it implements every interface that both share, and over their arrays an array of it. A cast between an interface and another type is valid unless no value can have both types, as with a `final` class that does not implement the interface (§5.1.6.1).
+- Two source classes of which none extends the other do not convert to each other, and comparing them with `==` returns `NJS0001`. Outside an [assignment or argument](#boxing-and-unboxing), a conditional over both has their [least upper bound](#least-upper-bounds) as its type. A cast between an interface and another type is valid unless no value can have both types, as with a `final` class that does not implement the interface (§5.1.6.1).
 
 ## Superclasses
 
@@ -334,7 +334,7 @@ System.out.println(text);
 - A class file that refers to a nested class, as for `Thread.currentThread().getState().name()`, lists it and its enclosing nested classes in `InnerClasses` (JVMS 25 §4.7.6).
 - A class with type parameters, such as `List`, is written without type arguments, which gives a raw type. Its instance methods, fields, and constructors have the erasures of their declared types and no type parameters, so `list.add("x")`, `(String) map.get(key)`, and `new ArrayList(list)` work. A supertype is raw too if each direct subtype of it on the way names it without type arguments or is raw itself. A class without type parameters keeps the type arguments that it writes for its supertypes. Static members keep their declared types (JLS 25 §4.8).
 - The result of a method and the type of a field that have type arguments in a class file, such as `System.getenv()`, keep them unless the member has erased types. A class literal such as `String.class` has type arguments too. A `?:` over a class with type parameters has a raw type only if both operands other than `null` have the class as a raw type. Such a value converts to every type to which one of the raw type does. The type arguments are lost when it is assigned to a variable, so `Map m = System.getenv(); m.get("PATH");` is accepted.
-- A library class and `String` convert to their superclasses and interfaces, and arrays convert accordingly. `==` and `!=` accept two reference types if a cast converts one to the other. If one is a subtype of the other and the wider one has type parameters, one of the two operands must have it as a raw type. Outside an [assignment or argument](#boxing-and-unboxing), a reference `?:` accepts two types if one converts to the other, or if their nearest common superclass implements every interface that both implement and has no type parameters.
+- A library class and `String` convert to their superclasses and interfaces, and arrays convert accordingly. `==` and `!=` accept two reference types if a cast converts one to the other. If one is a subtype of the other and the wider one has type parameters, one of the two operands must have it as a raw type, unless an operand has an intersection type. Outside an [assignment or argument](#boxing-and-unboxing), a reference `?:` has the [least upper bound](#least-upper-bounds) of its operands as its type.
 - The checked exceptions that a library method or constructor declares follow the rules of [Exceptions](#exceptions). An assignment to a `final` field and `new` with an abstract class or an interface, but without a body, return `NJS0001`.
 
 The class path is a list of directories and JAR files, in which the class `p.C` is `p/C.class`:
@@ -356,7 +356,21 @@ These valid programs return `NJS1001`:
 - preview classes and members, a library member class whose binary name a source class has, such as `A$S`, and a class file with the binary name of a source member or local class. A class file whose supertype has the binary name of a local or anonymous source class, or of one inside it, is an error of the class path;
 - `extends` and `implements` with a type that has type parameters or with a sealed one that permits the class;
 - a method that overrides or implements one with a parameterized result type, if it is not certain that its own result type is a subtype or converts to it without a check, as for a class with a bounded type parameter, or a result with another bound than the first one of a type parameter;
-- outside an [assignment or argument](#boxing-and-unboxing), `?:` over two types of which neither converts to the other and that share an interface that their common superclass does not implement; `==` and `!=` if one type converts to the other and neither operand has the wider one as a raw type, as with two class literals; and `switch` over a library type other than `Byte`, `Short`, `Character`, and `Integer`.
+- the uses of a [least upper bound](#least-upper-bounds) that are listed there; `==` and `!=` without an intersection type if one type converts to the other and neither operand has the wider one as a raw type, as with two class literals; and `switch` over a library type other than `Byte`, `Short`, `Character`, and `Integer`.
+
+## Least Upper Bounds
+
+A `?:` outside an [assignment or argument](#boxing-and-unboxing) and the parameter of a `catch` clause with several alternatives have the least upper bound of their operands or alternatives as their type (JLS 25 §4.10.4).
+
+- If all types convert to one of them, that is the bound. The bound of other arrays of references is an array of the bound of their components. Otherwise it consists of the most specific class and interfaces that all types share. If that is more than one, it is an intersection type (§4.9), such as `Serializable & Comparable`.
+- An intersection converts to each of its parts and to their supertypes. A cast, `instanceof`, or `==` accepts it if it accepts each part. It can be thrown, concatenated, and used in `synchronized`. An element of an array of it accepts the values that convert to every part, so `(c ? new Integer[1] : new String[1])[0] = 5` compiles.
+- A method call searches the class of the intersection, which is `Object` if the types share no other one.
+- `NJS1001` is returned for a bound that is none of the operands and whose class, or only interface, is one of the JDK that is not accessible, as for `StringBuilder` and `StringBuffer`.
+- `NJS1001` is also returned for these uses of an intersection:
+  - its fields and member classes;
+  - a call of a method if one of its interfaces has a method with this name, or if its class declares a `private` one;
+  - `switch`;
+  - an argument of a signature polymorphic method, except for the bound of two arrays.
 
 ## Arrays
 
@@ -368,7 +382,7 @@ Arrays of every primitive type, `Object`, `String`, source classes, and library 
 - `a[i]` is supported as a value and as the target of `=`, compound assignment, and prefix or postfix `++`/`--`. The array and index are evaluated once. The index follows the same type rule as a dimension expression. Plain assignment evaluates the right-hand side before the null and bounds checks (JLS 25 §15.26.1); compound assignment reads the element first (§15.26.2).
 - `.length` is an `int` that is neither assignable (`NJS0001`) nor a constant expression. `.clone()` returns the receiver's own array type.
 - Arrays convert to `Object`, `Cloneable`, and `java.io.Serializable`, and covariantly to other array types (`String[]` to `Object[]`, `int[][]` to `Object[]`). Storing an incompatible element throws `ArrayStoreException` at runtime. `==` and `!=` compare array references when a cast could relate the operand types (JLS 25 §15.21.3); for arrays of library classes, the narrower rule in [Library Classes](#library-classes) applies.
-- Outside an [assignment or argument](#boxing-and-unboxing), a reference `?:` whose arms have unrelated array types, none of a library class, takes their least upper bound (`int[]` and `long[]` give `Cloneable & Serializable`, and `int[][]` and `long[][]` give an array of it). `String` and an array give `Serializable`, and `int[][]` and `String[]` give an array of it, whose elements accept `+=` with a `String` operand. A constant condition that selects `null`, as in `(true ? null : a).length`, keeps the array type and throws `NullPointerException` at runtime.
+- Outside an [assignment or argument](#boxing-and-unboxing), a reference `?:` whose arms have unrelated array types takes their [least upper bound](#least-upper-bounds): `int[]` and `long[]` give `Cloneable & Serializable`, and `int[][]` and `long[][]` give an array of it. `String` and an array give `Serializable`, and `int[][]` and `String[]` give an array of it, whose elements accept `+=` with a `String` operand. A constant condition that selects `null`, as in `(true ? null : a).length`, keeps the array type and throws `NullPointerException` at runtime.
 - An array type above 255 dimensions returns `NJC0001`, including in unreachable code.
 
 ## Local Declarations, Scoping, `final`, Definite Assignment, and Reachability
@@ -434,7 +448,7 @@ public class Check {
 - Methods, constructors, and methods of interfaces can have a `throws` clause with subclasses of `Throwable`; another class returns `NJS0001` (JLS 25 §8.4.6). The class file names all of them in the attribute `Exceptions`.
 - A `throw`, a call, or an object creation that can throw a checked exception returns `NJS0001` unless a `catch` clause of an enclosing `try` block or the `throws` clause has its class or a superclass, or a `finally` block discards it (§11.2). The static type of the thrown expression counts, and so does code that never runs, as in `if (false)`.
 - A `catch` clause names subclasses of `Throwable`. `NJS0001` is returned for a class that an earlier clause catches, for alternatives of which one is a subclass of another, and for a checked class other than `Exception` and `Throwable` if the `try` block can throw neither a subclass nor a superclass of it (§11.2.3, §14.20).
-- The parameter of a clause with several alternatives is `final` and has their common superclass as its type. If the alternatives also share an interface that this superclass does not implement, or the superclass is a class of the JDK that is not accessible, the clause returns `NJS1001`.
+- The parameter of a clause with several alternatives is `final` and has their [least upper bound](#least-upper-bounds) as its type.
 - `throw e;` with a parameter `e` of a `catch` clause that is `final` or never assigned throws only what the `try` block can throw and the clause catches, instead of the type of `e` (§11.2.2). An assignment counts wherever it stands in the clause.
 - A `catch` clause can run after any assignment of its `try` block. A variable is therefore assigned there only if it was before the statement, and a blank `final` variable that the block assigns anywhere cannot be assigned again (§16.2.15).
 - A `finally` block runs after the `try` block and the `catch` clauses, however they end: normally, with an exception, or with `return`, `break`, or `continue` (§14.20.2). The value of a `return` is evaluated before. If the `finally` block cannot complete normally, exceptions, jumps, and values of the other blocks are discarded: a checked exception needs no clause, and what only a discarded `break` reaches is unreachable (§11.2.2, §14.22).
@@ -462,7 +476,7 @@ Parentheses, casts, `this`, field accesses, method invocations, and object creat
 | Family | Operators | Operand rules |
 | --- | --- | --- |
 | Assignment | `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `\|=`, `^=`, `<<=`, `>>=`, `>>>=` | right-associative; local, field, or array-element target (optionally parenthesized); `+=` supports numeric operands, `String += <non-void>` (type `String`), and a target of a supertype of `String`, such as `Object` or `CharSequence`, with a `String` operand (type of the target) |
-| Conditional | `?:` | right-associative; `boolean` condition, two `boolean`, two numeric (JLS 25 §15.25.2), or any other (JLS 25 §15.25.3) arms; narrower for [library classes](#library-classes) |
+| Conditional | `?:` | right-associative; `boolean` condition, two `boolean`, two numeric (JLS 25 §15.25.2), or any other (JLS 25 §15.25.3) arms; see [Least Upper Bounds](#least-upper-bounds) |
 | Short-circuit OR | `\|\|` | `boolean` only |
 | Short-circuit AND | `&&` | `boolean` only |
 | Bitwise / logical OR | `\|` | both integral or both `boolean` |

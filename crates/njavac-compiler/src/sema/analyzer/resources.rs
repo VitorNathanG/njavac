@@ -64,16 +64,17 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
             text: "close".to_owned(),
             span,
         };
-        self.require_accessible_type(ty, &name)?;
+        let receiver = self.method_receiver(ty, &name)?;
+        self.require_accessible_type(receiver, &name)?;
         let (call, _) = self.resolve_method_call(
-            MethodQualifier::Expression(ty),
+            MethodQualifier::Expression(receiver),
             &name,
             &[],
             exprs,
             ResultUse::Discarded,
         )?;
         let closed = ClosedResource {
-            ty: ty.erasure(),
+            ty: ty.erasure(self.class.classes),
             call,
         };
         self.closed_resources.insert(statement.id, closed);

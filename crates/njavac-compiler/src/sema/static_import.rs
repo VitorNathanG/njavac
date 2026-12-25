@@ -1,9 +1,8 @@
 //! The static members that a source unit imports (JLS 25 §7.5.3, §7.5.4).
 
-use super::ClassUse;
 use super::member::{FoundField, Members};
 use super::scope::Scope;
-use crate::ast::{ClassType, Name};
+use crate::ast::{ClassType, ClassUse, Name};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::Access;
 

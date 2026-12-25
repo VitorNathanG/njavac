@@ -6,7 +6,7 @@ use crate::library::JAVA_LANG_THROWABLE;
 use crate::span::Span;
 
 use super::super::library_member::{is_checked, is_permitted, is_throwable};
-use super::super::subtyping::{common_superclass, is_class_subtype};
+use super::super::subtyping::{is_class_subtype, least_upper_bound};
 use super::super::{Finality, LocalId, ResolvedVar, SourceType, resolve_exception};
 use super::{DaDuState, Jump, LocalBitSet, MethodAnalyzer, Permitted, intersect};
 
@@ -100,6 +100,10 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         let thrown = match (self.rethrown(expr, exprs), ty) {
             (Some(rethrown), _) => rethrown,
             (None, SourceType::Class(class, _)) => vec![class],
+            // No interface is a `Throwable`.
+            (None, SourceType::Intersection(id)) => {
+                vec![self.class.classes.intersection(id).class.class]
+            }
             (None, SourceType::Null) => Vec::new(),
             (None, SourceType::Void | SourceType::Primitive(_) | SourceType::Array(_)) => {
                 unreachable!("the value is a `Throwable`")
@@ -433,13 +437,12 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         if let [class] = *caught {
             return Ok(SourceType::class(class));
         }
-        let bound = common_superclass(self.class.classes, caught)?;
-        let bound = bound.ok_or_else(|| {
-            Diagnostic::unsupported_semantic(
-                clause.name.span,
-                "the common type of the caught exceptions is unsupported",
-            )
-        })?;
-        Ok(SourceType::class(bound))
+        let types: Vec<_> = caught.iter().map(|&it| SourceType::class(it)).collect();
+        let bound = least_upper_bound(self.class.classes, &types)?;
+        bound.ok_or_else(|| {
+            let message =
+                "a clause for exceptions whose common superclass is not accessible is unsupported";
+            Diagnostic::unsupported_semantic(clause.name.span, message).into()
+        })
     }
 }
