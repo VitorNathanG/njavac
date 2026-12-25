@@ -213,8 +213,7 @@ impl<'m> Gen<'_, 'm> {
             };
             return self.emit_cond_branch(opcode, target);
         }
-        let facts = self.analysis.binary(expr);
-        let opcode = match facts.promoted_type().stack() {
+        let opcode = match self.analysis.binary_type(expr).stack() {
             StackTy::Int => {
                 let right_is_zero = matches!(
                     self.analysis.expr_primitive_constant(right),
@@ -222,23 +221,23 @@ impl<'m> Gen<'_, 'm> {
                 ) || self.analysis.boolean_flow(right).code_free()
                     == Some(false);
                 if right_is_zero {
-                    self.gen_converted_operand(left, facts.left())?;
+                    self.gen_value(left)?;
                     int_zero_branch(op, jump_when)
                 } else {
-                    self.gen_converted_operand(left, facts.left())?;
-                    self.gen_converted_operand(right, facts.right())?;
+                    self.gen_value(left)?;
+                    self.gen_value(right)?;
                     int_icmp_branch(op, jump_when)
                 }
             }
             StackTy::Long => {
-                self.gen_converted_operand(left, facts.left())?;
-                self.gen_converted_operand(right, facts.right())?;
+                self.gen_value(left)?;
+                self.gen_value(right)?;
                 self.emit_op(LCMP)?;
                 int_zero_branch(op, jump_when)
             }
             StackTy::Float => {
-                self.gen_converted_operand(left, facts.left())?;
-                self.gen_converted_operand(right, facts.right())?;
+                self.gen_value(left)?;
+                self.gen_value(right)?;
                 self.emit_op(if matches!(op, CmpOp::Lt | CmpOp::Le) {
                     FCMPG
                 } else {
@@ -247,8 +246,8 @@ impl<'m> Gen<'_, 'm> {
                 int_zero_branch(op, jump_when)
             }
             StackTy::Double => {
-                self.gen_converted_operand(left, facts.left())?;
-                self.gen_converted_operand(right, facts.right())?;
+                self.gen_value(left)?;
+                self.gen_value(right)?;
                 self.emit_op(if matches!(op, CmpOp::Lt | CmpOp::Le) {
                     DCMPG
                 } else {

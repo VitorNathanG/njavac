@@ -34,11 +34,11 @@ use super::scope;
 use super::static_import::ImportedField;
 use super::subtyping::{unboxed_type, uses_library};
 use super::{
-    ASSERTIONS_DISABLED, Arguments, ArrayInitFacts, CallReceiver, ClassContext, ClosedResource,
-    ConstructorCall, ConstructorId, ConstructorInfo, EnclosingInstance, ExprFacts, FieldAccess,
-    FieldId, Finality, LibraryFieldId, LocalId, LocalInfo, MemberOrder, MethodHeader, MethodInfo,
-    ResolvedCall, ResolvedInvocation, ResolvedVar, SourceType, SwitchDispatch, SwitchPlan,
-    ValueConversion, fits_integral_target, java_string_hash, resolve_declared_type,
+    ASSERTIONS_DISABLED, Arguments, CallReceiver, ClassContext, ClosedResource, ConstructorCall,
+    ConstructorId, ConstructorInfo, EnclosingInstance, ExprFacts, FieldAccess, FieldId, Finality,
+    LibraryFieldId, LocalId, LocalInfo, MemberOrder, MethodHeader, MethodInfo, ResolvedCall,
+    ResolvedInvocation, ResolvedVar, SourceType, SwitchDispatch, SwitchPlan, fits_integral_target,
+    java_string_hash, resolve_declared_type,
 };
 
 /// Dense active-scope index for DA/DU tracking. Indices `0..blank_final_count`
@@ -640,7 +640,6 @@ struct MethodAnalyzer<'a, 'c, 'm> {
     outer_variables: Vec<(VariableId, LocalId)>,
     /// The number of uses of outer variables that were recorded before the body.
     first_outer_use: usize,
-    return_conversions: FxHashMap<ExprId, ValueConversion>,
     switch_plans: FxHashMap<ExprId, SwitchPlan>,
     scopes: Vec<Scope>,
     active_vars: Vec<ActiveVar>,
@@ -686,7 +685,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             effectively_final_uses: Vec::new(),
             outer_variables: Vec::new(),
             first_outer_use: expr_facts.captures.use_count(),
-            return_conversions: FxHashMap::default(),
             switch_plans: FxHashMap::default(),
             scopes: vec![Scope {
                 symbols: FxHashMap::default(),
@@ -716,7 +714,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         self.require_final_outer_variables()?;
         Ok(MethodInfo {
             locals: self.locals,
-            return_conversions: self.return_conversions,
             switch_plans: self.switch_plans,
             caught_classes: self.caught_classes,
             closed_resources: self.closed_resources,
@@ -818,8 +815,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         self.mode = AnalyzerMode::Initializer {
                             current_order: field.member_order,
                         };
-                        let conversion = self.validate_var_init(init, field.source_type, exprs)?;
-                        self.expr_facts.field_conversions[field.id.index()] = Some(conversion);
+                        self.validate_var_init(init, field.source_type, exprs)?;
                     }
                 }
                 ClassMember::StaticInit(block) | ClassMember::InstanceInit(block) => {
@@ -950,7 +946,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 Ok(ResolvedCall::new(
                     caller.receiver(),
                     constructor,
-                    Arguments::fixed(&[], &[]),
+                    Arguments::fixed(0),
                 ))
             }
             ClassType::Object => Err(object_takes_no_arguments(span).into()),
@@ -1049,7 +1045,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             source_type: ty,
             finality,
             constant: None,
-            init_conversion: None,
         });
         self.assignments.push(Assignments::WhereUnassigned);
         self.active_vars.push(ActiveVar::Local(id));
@@ -1539,7 +1534,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             let local = self.declare(&item.name, target, finality)?;
             self.expr_facts.record_local(item.id, local.id);
             if let Some(init) = item.init {
-                let conversion = self.validate_var_init(init, target, exprs)?;
+                self.validate_var_init(init, target, exprs)?;
                 let constant = match init {
                     VarInit::Expr(expr) if decl.is_final => {
                         match (target, self.expr_facts.expr_constant(expr)) {
@@ -1554,7 +1549,6 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     }
                     VarInit::Expr(_) | VarInit::ArrayInit(_) => None,
                 };
-                self.locals[local.id.0].init_conversion = Some(conversion);
                 self.locals[local.id.0].constant = constant;
                 self.initialize_local(local);
             }
@@ -1569,13 +1563,10 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         init: VarInit,
         target: SourceType,
         exprs: &ExprArena,
-    ) -> SemaResult<ValueConversion> {
+    ) -> SemaResult<()> {
         match init {
             VarInit::Expr(expr) => self.validate_assigned(expr, target, exprs),
-            VarInit::ArrayInit(id) => {
-                self.validate_array_init(id, target, exprs)?;
-                Ok(ValueConversion::Reference)
-            }
+            VarInit::ArrayInit(id) => self.validate_array_init(id, target, exprs),
         }
     }
 
@@ -1594,17 +1585,10 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             .into());
         };
         let component = array.component_type();
-        let mut element_conversions = Vec::with_capacity(init.elements.len());
         for &element in &init.elements {
-            element_conversions.push(self.validate_var_init(element, component, exprs)?);
+            self.validate_var_init(element, component, exprs)?;
         }
-        self.expr_facts.record_array_init(
-            id,
-            ArrayInitFacts {
-                array_type,
-                element_conversions,
-            },
-        );
+        self.expr_facts.record_array_init(id, array_type);
         Ok(())
     }
 
@@ -1864,13 +1848,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                                 .into());
                             }
                             (false, Some(expr_id)) => {
-                                let conv = self.validate_assigned(*expr_id, return_type, exprs)?;
-                                let previous = self.return_conversions.insert(*expr_id, conv);
-                                assert!(
-                                    previous.is_none(),
-                                    "duplicate return conversion at {:?}",
-                                    stmt.span
-                                );
+                                self.validate_assigned(*expr_id, return_type, exprs)?;
                             }
                         }
                     }
@@ -2521,7 +2499,7 @@ mod tests {
         let mut classes = ClassTable::default();
         let members = [ClassMembers::empty(classes.declare("", "Test", 0).unwrap())];
         let ctx = empty_class_ctx(&classes, &members, &array_inits);
-        let mut expr_facts = ExprFacts::new(0, 0, 0, 1, 0);
+        let mut expr_facts = ExprFacts::new(0, 0, 0, 1);
         let mut analyzer = MethodAnalyzer::new_initializer(&ctx, true, &mut expr_facts);
         let name = |text: &str, start: usize| Name {
             text: text.into(),
@@ -2612,7 +2590,7 @@ mod tests {
         let mut classes = ClassTable::default();
         let members = [ClassMembers::empty(classes.declare("", "Test", 0).unwrap())];
         let ctx = empty_class_ctx(&classes, &members, &array_inits);
-        let mut expr_facts = ExprFacts::new(0, 0, 0, 1, 0);
+        let mut expr_facts = ExprFacts::new(0, 0, 0, 1);
         let mut analyzer = MethodAnalyzer::new_initializer(&ctx, true, &mut expr_facts);
         let args = analyzer
             .declare(

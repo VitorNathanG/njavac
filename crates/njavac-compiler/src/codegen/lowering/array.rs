@@ -1,7 +1,6 @@
 use crate::ast::{
     ArrayInitId, ArrayType, ExprId, ExprKind, NewArrayExpr, NewArrayKind, Type, VarInit,
 };
-use crate::sema::ValueConversion;
 
 use super::super::CodegenError;
 use super::super::instruction::*;
@@ -14,11 +13,10 @@ impl Gen<'_, '_> {
     pub(super) fn gen_var_init(
         &mut self,
         init: VarInit,
-        conversion: ValueConversion,
         expected: Type,
     ) -> Result<(), CodegenError> {
         match init {
-            VarInit::Expr(expr) => self.gen_converted_value(expr, conversion, expected),
+            VarInit::Expr(expr) => self.gen_value_as(expr, expected),
             VarInit::ArrayInit(id) => self.gen_array_init(id),
         }
     }
@@ -50,40 +48,26 @@ impl Gen<'_, '_> {
     }
 
     fn gen_array_init(&mut self, id: ArrayInitId) -> Result<(), CodegenError> {
-        let analysis = self.analysis;
-        let facts = analysis.array_init(id);
-        let array = facts.array_type();
         let elements = &self.array_inits[id].elements;
-        self.gen_array(
-            array,
-            elements,
-            facts.element_conversions(),
-            Self::gen_var_init,
-        )
+        self.gen_array(self.analysis.array_init(id), elements, Self::gen_var_init)
     }
 
-    /// Create an array of `elements`, each of which `gen_element` converts to the type of a
-    /// component.
+    /// Create an array of `elements`, each of which `gen_element` emits as a value of the type of
+    /// a component.
     pub(super) fn gen_array<T: Copy>(
         &mut self,
         array: ArrayType,
         elements: &[T],
-        conversions: &[ValueConversion],
-        gen_element: fn(&mut Self, T, ValueConversion, Type) -> Result<(), CodegenError>,
+        gen_element: fn(&mut Self, T, Type) -> Result<(), CodegenError>,
     ) -> Result<(), CodegenError> {
         let component = array.component_type();
-        assert_eq!(
-            elements.len(),
-            conversions.len(),
-            "the number of elements changed"
-        );
         let length = i32::try_from(elements.len()).expect("the number of elements exceeds i32");
         self.emit_int_const(length)?;
         self.emit_new_array(array)?;
-        for (index, (&element, &conversion)) in (0..).zip(elements.iter().zip(conversions)) {
+        for (index, &element) in (0..).zip(elements) {
             self.emit_op(DUP)?;
             self.emit_int_const(index)?;
-            gen_element(self, element, conversion, component)?;
+            gen_element(self, element, component)?;
             self.emit_op(array_store_op(component))?;
         }
         Ok(())

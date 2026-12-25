@@ -11,7 +11,7 @@ use crate::sema::library_member::{is_checked, parameter_types};
 use crate::sema::subtyping::is_class_subtype;
 use crate::sema::{
     Arguments, CONSTRUCTOR_NAME, CallReceiver, DirectAttribution, EnclosingInstance, ResolvedCall,
-    ResolvedInvocation, SourceType, ValueConversion, constructor_header,
+    ResolvedInvocation, SourceType, constructor_header,
 };
 
 /// The constructor that the one of an anonymous class calls.
@@ -92,7 +92,7 @@ impl MethodAnalyzer<'_, '_, '_> {
         let mut params = creation.params;
         if let Some(ty) = qualifier_type {
             params.insert(0, ty);
-            arguments.conversions.insert(0, ValueConversion::Reference);
+            arguments.count += 1;
         }
         let header = constructor_header(
             classes,
@@ -136,7 +136,7 @@ impl MethodAnalyzer<'_, '_, '_> {
                         params: Vec::new(),
                         erased_params: Vec::new(),
                         is_variable_arity: false,
-                        arguments: Arguments::fixed(&[], &[]),
+                        arguments: Arguments::fixed(0),
                         exceptions: Vec::new(),
                     }),
                     _ if classes.parents(class).interfaces.is_empty() => {
@@ -230,7 +230,7 @@ impl MethodAnalyzer<'_, '_, '_> {
             creation.super_params.clone(),
             Type::Void,
         );
-        let arguments = Arguments::fixed(&creation.params, &creation.params);
+        let arguments = Arguments::fixed(creation.params.len());
         let call = ResolvedCall::new(CallReceiver::This, invocation, arguments);
         let enclosing = match creation.has_qualifier {
             true => Some(EnclosingInstance::Parameter),

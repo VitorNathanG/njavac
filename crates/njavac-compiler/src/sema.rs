@@ -192,7 +192,6 @@ pub struct FieldInfo {
     pub(crate) init: Option<VarInit>,
     /// Set before the bodies are analyzed that can use the field.
     constant_value: OnceCell<Option<CompileConstant>>,
-    pub(crate) init_conversion: Option<ValueConversion>,
 }
 
 impl FieldInfo {
@@ -208,15 +207,6 @@ impl FieldInfo {
     pub(crate) fn constant_value(&self) -> Option<&CompileConstant> {
         let constant = self.constant_value.get();
         constant.expect("the fields are evaluated").as_ref()
-    }
-
-    pub(crate) fn init_conversion(&self) -> ValueConversion {
-        self.init_conversion.unwrap_or_else(|| {
-            panic!(
-                "field `{}` has no recorded initializer conversion",
-                self.name
-            )
-        })
     }
 }
 
@@ -298,7 +288,6 @@ pub struct LocalInfo {
     source_type: SourceType,
     pub(crate) finality: Finality,
     pub(crate) constant: Option<CompileConstant>,
-    pub(crate) init_conversion: Option<ValueConversion>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -312,49 +301,16 @@ impl Conversion {
         Self { source, target }
     }
 
+    pub(crate) fn identity(ty: PrimitiveType) -> Self {
+        Self::new(ty, ty)
+    }
+
     pub(crate) fn source(&self) -> PrimitiveType {
         self.source
     }
 
     pub(crate) fn target(&self) -> PrimitiveType {
         self.target
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct BinaryExpressionFacts {
-    left: Conversion,
-    right: Conversion,
-    promoted_type: PrimitiveType,
-}
-
-impl BinaryExpressionFacts {
-    pub(crate) fn left(&self) -> Conversion {
-        self.left
-    }
-
-    pub(crate) fn right(&self) -> Conversion {
-        self.right
-    }
-
-    pub(crate) fn promoted_type(&self) -> PrimitiveType {
-        self.promoted_type
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct ConditionalFacts {
-    then_conv: Conversion,
-    else_conv: Conversion,
-}
-
-impl ConditionalFacts {
-    pub(crate) fn then_conv(&self) -> Conversion {
-        self.then_conv
-    }
-
-    pub(crate) fn else_conv(&self) -> Conversion {
-        self.else_conv
     }
 }
 
@@ -380,44 +336,45 @@ impl CallId {
     }
 }
 
-/// The conversion of an expression between a primitive type and a wrapper class, which its
-/// context requires (JLS 25 §5.1.7, §5.1.8). An expression keeps its own type; the facts of
-/// its parent are about the converted value.
+/// The conversion of a value that its use requires (JLS 25 §5). An expression keeps its own
+/// type; the facts of its parent are about the converted value.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum BoxConversion {
+pub(crate) enum UseConversion {
+    /// Cast the reference, which is checked at run time.
+    Cast(Type),
+    Primitive(Conversion),
     /// Convert the primitive value, and box the result as `wrapper`.
     Boxing {
         value: Conversion,
         wrapper: ClassType,
     },
-    /// Unbox a `wrapper`. The variable of a compound assignment, `++`, or `--` with this
-    /// conversion gets the result boxed.
+    /// Unbox a `wrapper`, and convert its value.
     Unboxing {
         wrapper: ClassType,
-        value: PrimitiveType,
+        value: Conversion,
         /// Whether the reference has another type and is cast to `wrapper` first.
         is_checked: bool,
     },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum ValueConversion {
-    Primitive(Conversion),
-    Reference,
-}
+impl UseConversion {
+    /// Whether the value stays as it is.
+    fn is_identity(self) -> bool {
+        match self {
+            UseConversion::Primitive(value) => value.source == value.target,
+            UseConversion::Cast(_)
+            | UseConversion::Boxing { .. }
+            | UseConversion::Unboxing { .. } => false,
+        }
+    }
 
-impl ValueConversion {
-    pub(crate) fn from_convertible(source: SourceType, target: SourceType) -> Self {
-        match (source.as_primitive(), target.as_primitive()) {
-            (Some(s), Some(t)) => ValueConversion::Primitive(Conversion::new(s, t)),
-            (None, None) => {
-                assert!(
-                    source.is_reference_or_null() && target.is_reference(),
-                    "no reference conversion: {source:?} -> {target:?}"
-                );
-                ValueConversion::Reference
+    /// The type of the converted value if it is primitive.
+    pub(crate) fn primitive(self) -> Option<PrimitiveType> {
+        match self {
+            UseConversion::Primitive(value) | UseConversion::Unboxing { value, .. } => {
+                Some(value.target)
             }
-            _ => panic!("cannot convert between primitive and reference: {source:?} -> {target:?}"),
+            UseConversion::Cast(_) | UseConversion::Boxing { .. } => None,
         }
     }
 }
@@ -426,17 +383,16 @@ impl ValueConversion {
 enum ExpressionAttribution {
     Missing,
     Leaf,
-    Operand(Conversion),
-    Assign(ValueConversion),
-    Binary(BinaryExpressionFacts),
+    /// A binary operator or comparison whose operands are converted to this type. The distance
+    /// of a shift is an `int`.
+    Binary(PrimitiveType),
     StringConcat,
     RefCompare,
-    Compound(CompoundAssignmentFacts),
-    Conditional(ConditionalFacts),
+    /// A compound assignment, `++`, or `--` that computes in this type.
+    Compound(PrimitiveType),
     RefConditional(ConditionalKind),
     ArrayLength,
     ArrayClone,
-    CheckCast,
     InstanceOf(Type),
     ClassLiteral(Type),
     Call(CallId),
@@ -444,45 +400,25 @@ enum ExpressionAttribution {
 
 enum DirectAttribution {
     Leaf,
-    Operand(Conversion),
-    Assign(ValueConversion),
-    Binary(BinaryExpressionFacts),
+    /// A binary operator or comparison whose operands are converted to this type. The distance
+    /// of a shift is an `int`.
+    Binary(PrimitiveType),
     StringConcat,
     RefCompare,
-    Compound(CompoundAssignmentFacts),
-    Conditional(ConditionalFacts),
+    /// A compound assignment, `++`, or `--` that computes in this type.
+    Compound(PrimitiveType),
     /// A conditional expression whose value is a reference.
     RefConditional(ConditionalKind),
     ArrayLength,
     ArrayClone,
-    /// A cast that is checked at run time.
-    CheckCast,
     /// `instanceof` with this type.
     InstanceOf(Type),
     /// The class literal of this type, which can be `void`.
     ClassLiteral(Type),
 }
 
-/// Resolved type and per-element conversions of one array initializer. Nested
-/// array initializers convert as references.
-#[derive(PartialEq, Eq, Debug)]
-pub(crate) struct ArrayInitFacts {
-    array_type: ArrayType,
-    element_conversions: Vec<ValueConversion>,
-}
-
-impl ArrayInitFacts {
-    pub(crate) fn array_type(&self) -> ArrayType {
-        self.array_type
-    }
-
-    pub(crate) fn element_conversions(&self) -> &[ValueConversion] {
-        &self.element_conversions
-    }
-}
-
 /// Expression facts of a program indexed directly by `ExprId`, paired with a dense
-/// append-only side table for calls, array initializer facts indexed by `ArrayInitId`,
+/// append-only side table for calls, array initializer types indexed by `ArrayInitId`,
 /// declared locals and exception parameters indexed by `LocalDeclId`, and what the analysis
 /// of the bodies tells about fields and classes.
 struct ExprFacts {
@@ -490,19 +426,20 @@ struct ExprFacts {
     attributions: Vec<ExpressionAttribution>,
     constants: Vec<Option<ConstantFact>>,
     boolean_flows: Vec<Option<BooleanFlow>>,
-    box_conversions: FxHashMap<ExprId, BoxConversion>,
+    /// The conversion of each value that does not stay as it is, by the expression.
+    use_conversions: FxHashMap<ExprId, UseConversion>,
+    /// That of the result which a compound assignment, `++`, or `--` stores, by the assignment.
+    store_conversions: FxHashMap<ExprId, UseConversion>,
     /// The variable that each name or member selection denotes.
     variables: Vec<Option<ResolvedVar>>,
     declared_locals: Vec<Option<LocalId>>,
     calls: Vec<ResolvedCall>,
-    array_inits: Vec<Option<ArrayInitFacts>>,
+    array_inits: Vec<Option<ArrayType>>,
     library_fields: Vec<LibraryField>,
     library_field_ids: FxHashMap<(ClassType, String), LibraryFieldId>,
     accessors: Accessors,
     /// For each class, whether code reads the field with its enclosing instance.
     reads_outer_field: Vec<bool>,
-    /// The conversion of the initializer of each field.
-    field_conversions: Vec<Option<ValueConversion>>,
     captures: Captures,
     /// The analyzed bodies of each class.
     class_bodies: Vec<Option<ClassBodies>>,
@@ -515,14 +452,14 @@ impl ExprFacts {
         array_init_count: usize,
         local_decl_count: u32,
         class_count: usize,
-        field_count: usize,
     ) -> Self {
         Self {
             types: vec![None; expr_count],
             attributions: vec![ExpressionAttribution::Missing; expr_count],
             constants: vec![None; expr_count],
             boolean_flows: vec![None; expr_count],
-            box_conversions: FxHashMap::default(),
+            use_conversions: FxHashMap::default(),
+            store_conversions: FxHashMap::default(),
             variables: vec![None; expr_count],
             declared_locals: vec![None; local_decl_count as usize],
             calls: Vec::new(),
@@ -533,7 +470,6 @@ impl ExprFacts {
             library_field_ids: FxHashMap::default(),
             accessors: Accessors::default(),
             reads_outer_field: vec![false; class_count],
-            field_conversions: vec![None; field_count],
             captures: Captures::default(),
             class_bodies: std::iter::repeat_with(|| None).take(class_count).collect(),
             superclasses: FoundSuperclasses::default(),
@@ -601,17 +537,13 @@ impl ExprFacts {
         self.record_common(index, ty, constant, boolean_flow);
         let expected = match attribution {
             DirectAttribution::Leaf => ExpressionAttribution::Leaf,
-            DirectAttribution::Operand(conversion) => ExpressionAttribution::Operand(conversion),
-            DirectAttribution::Assign(conversion) => ExpressionAttribution::Assign(conversion),
-            DirectAttribution::Binary(facts) => ExpressionAttribution::Binary(facts),
+            DirectAttribution::Binary(ty) => ExpressionAttribution::Binary(ty),
             DirectAttribution::StringConcat => ExpressionAttribution::StringConcat,
             DirectAttribution::RefCompare => ExpressionAttribution::RefCompare,
-            DirectAttribution::Compound(facts) => ExpressionAttribution::Compound(facts),
-            DirectAttribution::Conditional(facts) => ExpressionAttribution::Conditional(facts),
+            DirectAttribution::Compound(ty) => ExpressionAttribution::Compound(ty),
             DirectAttribution::RefConditional(kind) => ExpressionAttribution::RefConditional(kind),
             DirectAttribution::ArrayLength => ExpressionAttribution::ArrayLength,
             DirectAttribution::ArrayClone => ExpressionAttribution::ArrayClone,
-            DirectAttribution::CheckCast => ExpressionAttribution::CheckCast,
             DirectAttribution::InstanceOf(ty) => ExpressionAttribution::InstanceOf(ty),
             DirectAttribution::ClassLiteral(ty) => ExpressionAttribution::ClassLiteral(ty),
         };
@@ -663,29 +595,28 @@ impl ExprFacts {
         })
     }
 
-    fn record_box_conversion(&mut self, expr: ExprId, conversion: BoxConversion) {
-        let previous = self.box_conversions.insert(expr, conversion);
-        assert!(
-            previous.is_none_or(|it| it == conversion),
-            "box conversion changed between visits"
-        );
+    fn record_use_conversion(&mut self, expr: ExprId, conversion: UseConversion) {
+        record_conversion(&mut self.use_conversions, expr, conversion);
+    }
+
+    fn record_store_conversion(&mut self, assignment: ExprId, conversion: UseConversion) {
+        record_conversion(&mut self.store_conversions, assignment, conversion);
     }
 
     fn library_field(&self, id: LibraryFieldId) -> &LibraryField {
         &self.library_fields[id.0 as usize]
     }
 
-    fn record_array_init(&mut self, id: ArrayInitId, facts: ArrayInitFacts) {
-        let previous = self.array_inits[id.0 as usize].replace(facts);
+    fn record_array_init(&mut self, id: ArrayInitId, ty: ArrayType) {
+        let previous = self.array_inits[id.0 as usize].replace(ty);
         assert!(
             previous.is_none(),
             "array initializer {id:?} attributed twice"
         );
     }
 
-    fn array_init(&self, id: ArrayInitId) -> &ArrayInitFacts {
+    fn array_init(&self, id: ArrayInitId) -> ArrayType {
         self.array_inits[id.0 as usize]
-            .as_ref()
             .unwrap_or_else(|| panic!("sema did not attribute array initializer {id:?}"))
     }
 
@@ -721,23 +652,9 @@ impl ExprFacts {
             .unwrap_or_else(|| panic!("sema did not record expression attribution for {expr:?}"))
     }
 
-    fn operand_conversion(&self, expr: ExprId) -> Conversion {
+    fn binary_type(&self, expr: ExprId) -> PrimitiveType {
         match self.expression_attribution(expr) {
-            ExpressionAttribution::Operand(conversion) => conversion,
-            _ => panic!("expression {expr:?} has no attributed operand conversion"),
-        }
-    }
-
-    fn assign_conversion(&self, expr: ExprId) -> ValueConversion {
-        match self.expression_attribution(expr) {
-            ExpressionAttribution::Assign(conversion) => conversion,
-            _ => panic!("expression {expr:?} has no attributed assignment conversion"),
-        }
-    }
-
-    fn binary(&self, expr: ExprId) -> BinaryExpressionFacts {
-        match self.expression_attribution(expr) {
-            ExpressionAttribution::Binary(facts) => facts,
+            ExpressionAttribution::Binary(ty) => ty,
             _ => panic!("expression {expr:?} has no attributed binary operands"),
         }
     }
@@ -756,17 +673,10 @@ impl ExprFacts {
         )
     }
 
-    fn compound(&self, expr: ExprId) -> CompoundAssignmentFacts {
+    fn compound_type(&self, expr: ExprId) -> PrimitiveType {
         match self.expression_attribution(expr) {
-            ExpressionAttribution::Compound(facts) => facts,
-            _ => panic!("expression {expr:?} has no attributed compound-assignment facts"),
-        }
-    }
-
-    fn conditional(&self, expr: ExprId) -> ConditionalFacts {
-        match self.expression_attribution(expr) {
-            ExpressionAttribution::Conditional(facts) => facts,
-            _ => panic!("expression {expr:?} has no attributed conditional facts"),
+            ExpressionAttribution::Compound(ty) => ty,
+            _ => panic!("expression {expr:?} has no attributed compound assignment"),
         }
     }
 
@@ -795,13 +705,6 @@ impl ExprFacts {
         matches!(
             self.expression_attribution(expr),
             ExpressionAttribution::ArrayClone
-        )
-    }
-
-    fn is_checked_cast(&self, expr: ExprId) -> bool {
-        matches!(
-            self.expression_attribution(expr),
-            ExpressionAttribution::CheckCast
         )
     }
 
@@ -854,30 +757,21 @@ impl ExprFacts {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct CompoundAssignmentFacts {
-    left: Conversion,
-    right: Conversion,
-    result: Conversion,
-    promoted_type: PrimitiveType,
-}
-
-impl CompoundAssignmentFacts {
-    pub(crate) fn left(&self) -> Conversion {
-        self.left
-    }
-
-    pub(crate) fn right(&self) -> Conversion {
-        self.right
-    }
-
-    pub(crate) fn result(&self) -> Conversion {
-        self.result
-    }
-
-    pub(crate) fn promoted_type(&self) -> PrimitiveType {
-        self.promoted_type
-    }
+/// Record the conversion of one use of a value. An identity conversion has no entry.
+fn record_conversion(
+    conversions: &mut FxHashMap<ExprId, UseConversion>,
+    expr: ExprId,
+    conversion: UseConversion,
+) {
+    let previous = if conversion.is_identity() {
+        conversions.get(&expr).copied()
+    } else {
+        conversions.insert(expr, conversion)
+    };
+    assert!(
+        previous.is_none_or(|it| it == conversion),
+        "conversion of {expr:?} changed between visits"
+    );
 }
 
 /// Dispatch shape for one `switch` statement.
@@ -910,14 +804,11 @@ pub(super) fn java_string_hash(value: &JavaString) -> i32 {
 }
 
 /// Analysis result for one body (a method, a constructor, the instance
-/// initializers, or `<clinit>`): ordered locals, return conversions, and the
-/// cases of each `switch`.
+/// initializers, or `<clinit>`): ordered locals and the cases of each `switch`.
 #[derive(Default)]
 pub struct MethodInfo {
     /// Parameters followed by locals in declaration order.
     pub locals: Vec<LocalInfo>,
-    /// By the returned value.
-    return_conversions: FxHashMap<ExprId, ValueConversion>,
     /// By the selector.
     switch_plans: FxHashMap<ExprId, SwitchPlan>,
     /// The classes that each `catch` clause catches, by its parameter.
@@ -1089,30 +980,22 @@ pub(crate) enum CallReceiver {
 }
 
 /// How a call passes the values of its argument expressions.
-#[derive(PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Arguments {
-    /// The conversions of the expressions, after boxing and unboxing.
-    conversions: Vec<ValueConversion>,
+    /// The number of the expressions.
+    count: usize,
     /// Whether the last parameter takes an array of the values that the other parameters do not
     /// take (JLS 25 §15.12.4.2).
     is_variable_arity: bool,
 }
 
 impl Arguments {
-    /// Arguments of `types` for the parameters of these types, one for each.
-    fn fixed(types: &[SourceType], parameters: &[SourceType]) -> Self {
-        assert_eq!(types.len(), parameters.len());
-        let types = types.iter().zip(parameters);
+    /// One argument for each of `count` parameters.
+    fn fixed(count: usize) -> Self {
         Self {
-            conversions: types
-                .map(|(&ty, &parameter)| ValueConversion::from_convertible(ty, parameter))
-                .collect(),
+            count,
             is_variable_arity: false,
         }
-    }
-
-    pub(crate) fn conversions(&self) -> &[ValueConversion] {
-        &self.conversions
     }
 
     pub(crate) fn is_variable_arity(&self) -> bool {
@@ -1138,9 +1021,9 @@ impl ResolvedCall {
     fn new(receiver: CallReceiver, invocation: ResolvedInvocation, arguments: Arguments) -> Self {
         let parameter_count = invocation.parameter_types.len();
         if arguments.is_variable_arity {
-            assert!(arguments.conversions.len() + 1 >= parameter_count);
+            assert!(arguments.count + 1 >= parameter_count);
         } else {
-            assert_eq!(arguments.conversions.len(), parameter_count);
+            assert_eq!(arguments.count, parameter_count);
         }
         Self {
             receiver,
@@ -1192,30 +1075,14 @@ impl ResolvedCall {
         self.accessor
     }
 
-    pub(crate) fn arguments(&self) -> &Arguments {
-        &self.arguments
+    pub(crate) fn arguments(&self) -> Arguments {
+        self.arguments
     }
 }
 
 impl MethodInfo {
     pub(crate) fn local_by_id(&self, id: LocalId) -> &LocalInfo {
         &self.locals[id.0]
-    }
-
-    pub(crate) fn init_conversion(&self, id: LocalId) -> ValueConversion {
-        let local = self.local_by_id(id);
-        local.init_conversion.unwrap_or_else(|| {
-            panic!(
-                "local `{}` at {:?} has no initializer conversion",
-                local.name, local.declaration
-            )
-        })
-    }
-
-    pub(crate) fn return_conversion(&self, value: ExprId) -> ValueConversion {
-        *self.return_conversions.get(&value).unwrap_or_else(|| {
-            panic!("sema did not record the conversion of the returned {value:?}")
-        })
     }
 
     /// The classes that the `catch` clause with `parameter` catches.
@@ -1469,7 +1336,6 @@ fn analyze_once<'l>(
         program.array_inits.len(),
         program.local_decl_count,
         program.classes.len(),
-        fields.len(),
     );
     let ids = (0..program.classes.len()).map(|position| classes.at(position));
     let is_top_level = |&class: &ClassId| classes.outer(class).is_none();
@@ -1525,10 +1391,6 @@ fn analyze_once<'l>(
         outer_fields.push(outer_field(&classes, members.id, own_fields, is_read)?);
     }
     let accessors = name_accessors(&classes, members, &mut facts.accessors)?;
-    let field_conversions = std::mem::take(&mut facts.field_conversions);
-    for (field, conversion) in fields.iter_mut().zip(field_conversions) {
-        field.init_conversion = conversion;
-    }
     let add_captured = |call: &mut ResolvedCall| {
         if let ClassType::Source(class) = call.invocation.owner
             && !captured[class.index()].is_empty()
@@ -2452,7 +2314,6 @@ fn collect_class_headers<'a>(
                         member_order,
                         init: decl.init,
                         constant_value: OnceCell::new(),
-                        init_conversion: None,
                     });
                     field_by_name.insert(decl.name.text.as_str(), id);
                 }
@@ -3229,25 +3090,24 @@ impl<'l> Analysis<'l> {
         self.expr_facts.expr_type(expr).erasure()
     }
 
-    pub(crate) fn box_conversion(&self, expr: ExprId) -> Option<BoxConversion> {
-        self.expr_facts.box_conversions.get(&expr).copied()
+    /// The conversion that the use of `expr` requires, if its value does not stay as it is.
+    pub(crate) fn use_conversion(&self, expr: ExprId) -> Option<UseConversion> {
+        self.expr_facts.use_conversions.get(&expr).copied()
+    }
+
+    /// The conversion of the result that the compound assignment, `++`, or `--` stores.
+    pub(crate) fn store_conversion(&self, assignment: ExprId) -> Option<UseConversion> {
+        self.expr_facts.store_conversions.get(&assignment).copied()
     }
 
     pub(crate) fn is_unboxed(&self, expr: ExprId) -> bool {
-        let conversion = self.box_conversion(expr);
-        matches!(conversion, Some(BoxConversion::Unboxing { .. }))
+        let conversion = self.use_conversion(expr);
+        matches!(conversion, Some(UseConversion::Unboxing { .. }))
     }
 
-    pub(crate) fn operand_conversion(&self, expr: ExprId) -> Conversion {
-        self.expr_facts.operand_conversion(expr)
-    }
-
-    pub(crate) fn assign_conversion(&self, expr: ExprId) -> ValueConversion {
-        self.expr_facts.assign_conversion(expr)
-    }
-
-    pub(crate) fn binary(&self, expr: ExprId) -> BinaryExpressionFacts {
-        self.expr_facts.binary(expr)
+    /// The type to which a binary operator or comparison converts its operands.
+    pub(crate) fn binary_type(&self, expr: ExprId) -> PrimitiveType {
+        self.expr_facts.binary_type(expr)
     }
 
     pub(crate) fn is_string_concat(&self, expr: ExprId) -> bool {
@@ -3258,12 +3118,9 @@ impl<'l> Analysis<'l> {
         self.expr_facts.is_ref_compare(expr)
     }
 
-    pub(crate) fn compound(&self, expr: ExprId) -> CompoundAssignmentFacts {
-        self.expr_facts.compound(expr)
-    }
-
-    pub(crate) fn conditional(&self, expr: ExprId) -> ConditionalFacts {
-        self.expr_facts.conditional(expr)
+    /// The type in which a compound assignment, `++`, or `--` computes.
+    pub(crate) fn compound_type(&self, expr: ExprId) -> PrimitiveType {
+        self.expr_facts.compound_type(expr)
     }
 
     pub(crate) fn is_ref_conditional(&self, expr: ExprId) -> bool {
@@ -3278,11 +3135,6 @@ impl<'l> Analysis<'l> {
         self.expr_facts.is_array_clone(expr)
     }
 
-    /// Whether the reference cast `expr` can fail at run time.
-    pub(crate) fn is_checked_cast(&self, expr: ExprId) -> bool {
-        self.expr_facts.is_checked_cast(expr)
-    }
-
     /// The type that the `instanceof` expression `expr` names.
     pub(crate) fn tested_type(&self, expr: ExprId) -> Type {
         self.expr_facts.tested_type(expr)
@@ -3293,7 +3145,8 @@ impl<'l> Analysis<'l> {
         self.expr_facts.class_literal_type(expr)
     }
 
-    pub(crate) fn array_init(&self, id: ArrayInitId) -> &ArrayInitFacts {
+    /// The type of the array that an initializer creates.
+    pub(crate) fn array_init(&self, id: ArrayInitId) -> ArrayType {
         self.expr_facts.array_init(id)
     }
 
@@ -3453,37 +3306,25 @@ fn binary_promote(a: PrimitiveType, b: PrimitiveType) -> PrimitiveType {
 #[cfg(test)]
 mod tests {
     use crate::ast::{
-        ArrayElement, ClassMember, ClassTable, ClassType, ExprKind, LocalDeclId, LocalDeclarator,
-        MethodBody, MethodDecl, MethodModifiers, PrimitiveType, ReturnTypeSyntax, Stmt, StmtKind,
-        Type, VarInit,
+        ArrayElement, ClassMember, ClassTable, ClassType, ExprId, ExprKind, LocalDeclId,
+        LocalDeclarator, MethodBody, MethodDecl, MethodModifiers, PrimitiveType, ReturnTypeSyntax,
+        Stmt, StmtKind, Type, VarInit,
     };
 
     use super::subtyping::{Support, conditional_reference_type};
     use super::{
-        ClassMembers, Conversion, ExpressionAttribution, MethodHeader, SourceType, analyze,
+        ClassMembers, Conversion, ExpressionAttribution, MethodHeader, SourceType, UseConversion,
+        analyze,
     };
     use crate::span::Anchor;
     use crate::test_library::standard;
 
-    fn primitive_conversion(
-        conversion: super::ValueConversion,
-        source: PrimitiveType,
-        target: PrimitiveType,
-    ) {
-        match conversion {
-            super::ValueConversion::Primitive(conversion) => {
-                assert_eq!(conversion.source(), source);
-                assert_eq!(conversion.target(), target);
-            }
-            super::ValueConversion::Reference => {
-                panic!("expected primitive conversion, found Reference")
-            }
+    /// The conversion of the primitive value of `expr`.
+    fn conversion(analysis: &super::Analysis<'_>, expr: ExprId) -> Conversion {
+        match analysis.use_conversion(expr) {
+            Some(UseConversion::Primitive(conversion)) => conversion,
+            other => panic!("expected a primitive conversion, found {other:?}"),
         }
-    }
-
-    fn prim_conv(conversion: Conversion, source: PrimitiveType, target: PrimitiveType) {
-        assert_eq!(conversion.source(), source);
-        assert_eq!(conversion.target(), target);
     }
 
     fn main_body(program: &crate::ast::Program) -> &[Stmt] {
@@ -3759,66 +3600,62 @@ mod tests {
         let tokens = crate::lexer::lex(source).unwrap();
         let program = crate::parser::parse(vec![tokens]).unwrap();
         let analysis = analyze(&program, &["X.java"], standard()).unwrap();
-        let info = &analysis.class_analyses[0].methods[0];
         let body = main_body(&program);
 
         let StmtKind::LocalDecl(decl) = &body[0].kind else {
             panic!("expected byte local decl");
         };
-        primitive_conversion(
-            info.init_conversion(analysis.declared_local(decl.declarators[0].id)),
-            PrimitiveType::Int,
-            PrimitiveType::Byte,
-        );
+        let (byte, int) = (PrimitiveType::Byte, PrimitiveType::Int);
+        let (long, double) = (PrimitiveType::Long, PrimitiveType::Double);
+        let constant = expr_init(decl.declarators[0].init);
+        assert_eq!(conversion(&analysis, constant), Conversion::new(int, byte));
 
         let StmtKind::LocalDecl(decl) = &body[2].kind else {
             panic!("expected double local decl");
         };
         let sum = expr_init(decl.declarators[0].init);
-        assert!(matches!(program.exprs[sum], ExprKind::Binary { .. }));
-        let sum_facts = analysis.binary(sum);
-        assert_eq!(sum_facts.promoted_type(), PrimitiveType::Long);
-        prim_conv(sum_facts.left(), PrimitiveType::Byte, PrimitiveType::Long);
-        prim_conv(sum_facts.right(), PrimitiveType::Long, PrimitiveType::Long);
-        primitive_conversion(
-            info.init_conversion(analysis.declared_local(decl.declarators[0].id)),
-            PrimitiveType::Long,
-            PrimitiveType::Double,
-        );
+        let ExprKind::Binary { left, right, .. } = program.exprs[sum] else {
+            panic!("expected a sum");
+        };
+        assert_eq!(analysis.binary_type(sum), long);
+        assert_eq!(conversion(&analysis, left), Conversion::new(byte, long));
+        assert_eq!(analysis.use_conversion(right), None);
+        assert_eq!(conversion(&analysis, sum), Conversion::new(long, double));
 
-        let StmtKind::Expr(compound_expr) = body[3].kind else {
+        let StmtKind::Expr(compound) = body[3].kind else {
             panic!("expected compound assign statement");
         };
-        let compound = analysis.compound(compound_expr);
-        assert_eq!(compound.promoted_type(), PrimitiveType::Long);
-        prim_conv(compound.left(), PrimitiveType::Byte, PrimitiveType::Long);
-        prim_conv(compound.right(), PrimitiveType::Long, PrimitiveType::Long);
-        prim_conv(compound.result(), PrimitiveType::Long, PrimitiveType::Byte);
+        let ExprKind::CompoundAssign { target, value, .. } = program.exprs[compound] else {
+            panic!("expected a compound assignment");
+        };
+        assert_eq!(analysis.compound_type(compound), long);
+        assert_eq!(conversion(&analysis, target), Conversion::new(byte, long));
+        assert_eq!(analysis.use_conversion(value), None);
+        assert_eq!(
+            analysis.store_conversion(compound),
+            Some(UseConversion::Primitive(Conversion::new(long, byte)))
+        );
 
-        let StmtKind::Expr(shift_expr) = body[4].kind else {
+        let StmtKind::Expr(shift) = body[4].kind else {
             panic!("expected shift compound assign statement");
         };
-        let shift = analysis.compound(shift_expr);
-        assert_eq!(shift.promoted_type(), PrimitiveType::Long);
-        prim_conv(shift.left(), PrimitiveType::Long, PrimitiveType::Long);
-        prim_conv(shift.right(), PrimitiveType::Long, PrimitiveType::Long);
-        prim_conv(shift.result(), PrimitiveType::Long, PrimitiveType::Long);
+        let ExprKind::CompoundAssign { target, value, .. } = program.exprs[shift] else {
+            panic!("expected a compound assignment");
+        };
+        assert_eq!(analysis.compound_type(shift), long);
+        assert_eq!(analysis.use_conversion(target), None);
+        assert_eq!(conversion(&analysis, value), Conversion::new(long, int));
+        assert_eq!(analysis.store_conversion(shift), None);
 
         let StmtKind::If { cond, .. } = &body[5].kind else {
             panic!("expected if statement");
         };
-        let comparison = analysis.binary(*cond);
-        assert_eq!(comparison.promoted_type(), PrimitiveType::Double);
-        prim_conv(
-            comparison.left(),
-            PrimitiveType::Byte,
-            PrimitiveType::Double,
-        );
-        prim_conv(
-            comparison.right(),
-            PrimitiveType::Double,
-            PrimitiveType::Double,
-        );
+        let ExprKind::Compare { left, right, .. } = program.exprs[*cond] else {
+            panic!("expected a comparison");
+        };
+        assert_eq!(analysis.binary_type(*cond), double);
+        assert_eq!(conversion(&analysis, left), Conversion::new(byte, double));
+        assert_eq!(analysis.use_conversion(right), None);
 
         let StmtKind::Expr(call_expr) = &body[6].kind else {
             panic!("expected call statement");
@@ -3837,11 +3674,10 @@ mod tests {
             &[Type::Primitive(PrimitiveType::Int)]
         );
         assert_eq!(invocation.return_type(), Type::Void);
-        primitive_conversion(
-            call.arguments().conversions()[0],
-            PrimitiveType::Byte,
-            PrimitiveType::Int,
-        );
+        let ExprKind::Call { args, .. } = &program.exprs[*call_expr] else {
+            panic!("expected a call");
+        };
+        assert_eq!(conversion(&analysis, args[0]), Conversion::new(byte, int));
 
         let StmtKind::Expr(string_call_expr) = &body[7].kind else {
             panic!("expected string call statement");
@@ -3851,10 +3687,10 @@ mod tests {
             string_call.invocation().descriptor(),
             "(Ljava/lang/String;)V"
         );
-        assert_eq!(
-            string_call.arguments().conversions(),
-            &[super::ValueConversion::Reference]
-        );
+        let ExprKind::Call { args, .. } = &program.exprs[*string_call_expr] else {
+            panic!("expected a call");
+        };
+        assert_eq!(analysis.use_conversion(args[0]), None);
 
         let constructor = &analysis.class_analyses[0].constructors[0];
         let super::ConstructorCall::Super(call) = &constructor.call else {
@@ -4065,7 +3901,7 @@ mod tests {
             environment: None,
         };
 
-        let mut shared_facts = super::ExprFacts::new(shared_exprs.len(), 0, 2, 1, 0);
+        let mut shared_facts = super::ExprFacts::new(shared_exprs.len(), 0, 2, 1);
         let _ = super::analyzer::analyze_method(
             &method_one,
             &headers[0],
@@ -4105,14 +3941,14 @@ mod tests {
             vec![argument.erasure()],
             Type::Void,
         );
-        let arguments = super::Arguments::fixed(&[argument], &[argument]);
+        let arguments = super::Arguments::fixed(1);
         super::ResolvedCall::new(super::CallReceiver::None, invocation, arguments)
     }
 
     fn revisit_fixture() -> (crate::ast::ExprId, super::ExprFacts) {
         let mut exprs = crate::ast::ExprArena::default();
         let expr = exprs.alloc(ExprKind::IntLit(0), Anchor::NONE);
-        (expr, super::ExprFacts::new(exprs.len(), 0, 0, 1, 0))
+        (expr, super::ExprFacts::new(exprs.len(), 0, 0, 1))
     }
 
     #[test]
@@ -4120,7 +3956,7 @@ mod tests {
         let mut exprs = crate::ast::ExprArena::default();
         let call_expr = exprs.alloc(ExprKind::IntLit(0), Anchor::NONE);
         let leaf_expr = exprs.alloc(ExprKind::IntLit(1), Anchor::NONE);
-        let mut facts = super::ExprFacts::new(exprs.len(), 0, 0, 1, 0);
+        let mut facts = super::ExprFacts::new(exprs.len(), 0, 0, 1);
         let int_call = || call_with(PrimitiveType::Int);
 
         for _ in 0..2 {

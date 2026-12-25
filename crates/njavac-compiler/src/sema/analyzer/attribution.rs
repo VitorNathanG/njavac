@@ -30,12 +30,11 @@ use super::super::subtyping::{
     unboxed_type,
 };
 use super::super::{
-    Arguments, BinaryExpressionFacts, BoxConversion, CONSTRUCTOR_NAME, CallReceiver, ClassUse,
-    CompoundAssignmentFacts, ConditionalFacts, ConditionalKind, ConstructorId, Conversion,
-    DirectAttribution, EnclosingInstance, ExprFacts, FieldAccess, MethodHeader, ResolvedCall,
-    ResolvedInvocation, ResolvedVar, SourceType, TypeArguments, ValueConversion, binary_promote,
-    conditional_numeric_type, erasures, is_implicit_constant_narrowing, is_integral, is_numeric,
-    primitive_widens_to, resolve_type, select_chain_root, unary_promote,
+    Arguments, CONSTRUCTOR_NAME, CallReceiver, ClassUse, ConditionalKind, ConstructorId,
+    Conversion, DirectAttribution, EnclosingInstance, ExprFacts, FieldAccess, MethodHeader,
+    ResolvedCall, ResolvedInvocation, ResolvedVar, SourceType, TypeArguments, UseConversion,
+    binary_promote, conditional_numeric_type, erasures, is_implicit_constant_narrowing,
+    is_integral, is_numeric, primitive_widens_to, resolve_type, select_chain_root, unary_promote,
 };
 use super::{
     ActiveTarget, BoolFlowState, ConstructorCaller, DaDuState, MethodAnalyzer, NamedVariable,
@@ -546,18 +545,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             ExprKind::Cast { ty, expr: inner } => {
                 let target = (*ty).into();
                 let operand = self.validate_cast_operand(*inner, target, exprs)?;
-                let source = self.unboxed_for_cast(*inner, operand, *ty, exprs.span(*inner))?;
-                if !((is_numeric(source) && is_numeric(target))
-                    || (source.is_boolean() && target.is_boolean()))
-                {
-                    return Err(
-                        Diagnostic::semantic(exprs.span(*inner), "invalid primitive cast").into(),
-                    );
-                }
-                let attribution = DirectAttribution::Operand(Conversion::new(
-                    source.primitive(),
-                    target.primitive(),
-                ));
+                let conversion = self.primitive_cast(operand, *ty, exprs.span(*inner))?;
+                self.expr_facts.record_use_conversion(*inner, conversion);
+                let attribution = DirectAttribution::Leaf;
                 let constant = self.record_expr_facts(expr, exprs, target, attribution);
                 Ok(self.finish_leaf_expr(target, constant))
             }
@@ -581,9 +571,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 let attribution = if is_reference {
                     self.validate_reference_equality(left_ty, right_ty, exprs.span(expr))?
                 } else {
-                    let left_ty = self.unboxed(*left, left_ty);
-                    let right_ty = self.unboxed(*right, right_ty);
-                    self.validate_compare(*op, left_ty, right_ty, exprs.span(expr))?
+                    let operands = [(*left, left_ty), (*right, right_ty)];
+                    self.validate_compare(*op, operands, exprs.span(expr))?
                 };
                 let ty: SourceType = PrimitiveType::Boolean.into();
                 let constant = self.record_expr_facts(expr, exprs, ty, attribution);
@@ -671,12 +660,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         // The verifier gives `null` no class, so its cast is kept.
         let is_checked = source == SourceType::Null
             || !is_reference_subtype(self.class.classes, source, target)?;
-        let attribution = if is_checked {
-            DirectAttribution::CheckCast
-        } else {
-            DirectAttribution::Leaf
-        };
-        self.record_expr_facts(expr, exprs, target, attribution);
+        if is_checked {
+            let conversion = UseConversion::Cast(target.erasure());
+            self.expr_facts.record_use_conversion(inner, conversion);
+        }
+        self.record_expr_facts(expr, exprs, target, DirectAttribution::Leaf);
         Ok(target)
     }
 
@@ -731,25 +719,39 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     ) -> Result<SourceType, LibraryError> {
         let wrapper = self.wrapper(primitive)?;
         let value = Conversion::new(source, primitive);
-        let conversion = BoxConversion::Boxing { value, wrapper };
-        self.expr_facts.record_box_conversion(expr, conversion);
+        let conversion = UseConversion::Boxing { value, wrapper };
+        self.expr_facts.record_use_conversion(expr, conversion);
         Ok(SourceType::class(wrapper))
     }
 
-    /// Unbox `expr` if its type `ty` is a wrapper class (JLS 25 §5.1.8). Returns the type of
-    /// the converted value.
+    /// The type of the value of an operand of type `ty`, which is unboxed if that is a wrapper
+    /// class (JLS 25 §5.1.8).
+    fn value_type(&self, ty: SourceType) -> SourceType {
+        unboxed_type(self.class.classes, ty).map_or(ty, SourceType::from)
+    }
+
+    /// Unbox `expr` if its type `ty` is a wrapper class. Returns the type of the value.
     pub(super) fn unboxed(&mut self, expr: ExprId, ty: SourceType) -> SourceType {
-        let (Some(wrapper), Some(value)) = (ty.as_class(), unboxed_type(self.class.classes, ty))
-        else {
-            return ty;
+        let value = self.value_type(ty);
+        if let Some(value) = value.as_primitive() {
+            self.convert_operand(expr, ty, value);
+        }
+        value
+    }
+
+    /// Convert the value of `expr`, whose type `ty` is primitive or a wrapper class, to
+    /// `target`.
+    fn convert_operand(&mut self, expr: ExprId, ty: SourceType, target: PrimitiveType) {
+        let value = Conversion::new(self.value_type(ty).primitive(), target);
+        let conversion = match ty.as_class() {
+            None => UseConversion::Primitive(value),
+            Some(wrapper) => UseConversion::Unboxing {
+                wrapper: wrapper.class,
+                value,
+                is_checked: false,
+            },
         };
-        let conversion = BoxConversion::Unboxing {
-            wrapper: wrapper.class,
-            value,
-            is_checked: false,
-        };
-        self.expr_facts.record_box_conversion(expr, conversion);
-        value.into()
+        self.expr_facts.record_use_conversion(expr, conversion);
     }
 
     /// Validate an operand of which the context needs a primitive value.
@@ -758,37 +760,41 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok(self.unboxed(expr, ty))
     }
 
-    /// Unbox the operand of a cast to `target` (JLS 25 §5.5). Only a wrapper class permits a
-    /// widening conversion after that. Returns the type of the converted value.
-    fn unboxed_for_cast(
-        &mut self,
-        operand: ExprId,
+    /// The conversion of an operand of type `source` in a cast to `target` (JLS 25 §5.5). Only
+    /// a wrapper class permits a widening conversion after unboxing.
+    fn primitive_cast(
+        &self,
         source: SourceType,
         target: PrimitiveType,
         span: Span,
-    ) -> SemaResult<SourceType> {
-        if source.as_primitive().is_some() {
-            return Ok(source);
-        }
-        if let Some(value) = unboxed_type(self.class.classes, source) {
-            if !primitive_widens_to(value, target) {
-                return Err(self.incompatible(source, target.into(), span).into());
+    ) -> SemaResult<UseConversion> {
+        if let Some(value) = source.as_primitive() {
+            if value.is_numeric() != target.is_numeric() {
+                return Err(Diagnostic::semantic(span, "invalid primitive cast").into());
             }
-            return Ok(self.unboxed(operand, source));
+            return Ok(UseConversion::Primitive(Conversion::new(value, target)));
         }
-        let wrapper = self.wrapper(target)?;
-        if source == SourceType::Null
-            || !is_castable(self.class.classes, source, SourceType::class(wrapper))?
-        {
-            return Err(self.incompatible(source, target.into(), span).into());
-        }
-        let conversion = BoxConversion::Unboxing {
-            wrapper,
-            value: target,
-            is_checked: true,
+        let classes = self.class.classes;
+        let incompatible = || self.incompatible(source, target.into(), span);
+        let unboxed = source.as_class().zip(unboxed_type(classes, source));
+        let (wrapper, value, is_checked) = if let Some((own, value)) = unboxed {
+            if !primitive_widens_to(value, target) {
+                return Err(incompatible().into());
+            }
+            (own.class, value, false)
+        } else {
+            let wrapper = self.wrapper(target)?;
+            let is_null = source == SourceType::Null;
+            if is_null || !is_castable(classes, source, SourceType::class(wrapper))? {
+                return Err(incompatible().into());
+            }
+            (wrapper, target, true)
         };
-        self.expr_facts.record_box_conversion(operand, conversion);
-        Ok(target.into())
+        Ok(UseConversion::Unboxing {
+            wrapper,
+            value: Conversion::new(value, target),
+            is_checked,
+        })
     }
 
     /// Validate a condition, which has the type `boolean` or `Boolean`. The latter has one
@@ -816,7 +822,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         expr: ExprId,
         target: SourceType,
         exprs: &ExprArena,
-    ) -> SemaResult<ValueConversion> {
+    ) -> SemaResult<()> {
         let context = PolyContext::Assignment(target);
         self.poly_expr = Some((exprs.unwrap_parens(expr), context));
         let source = self.validate_expr_value(expr, exprs)?;
@@ -987,11 +993,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     ) -> SemaResult<(SourceType, Option<BoolFlowState>)> {
         let inner_bool = self.validate_condition(inner, exprs, "unary `!`")?;
         let ty: SourceType = PrimitiveType::Boolean.into();
-        let attribution = DirectAttribution::Operand(Conversion::new(
-            PrimitiveType::Boolean,
-            PrimitiveType::Boolean,
-        ));
-        self.record_expr_facts(expr, exprs, ty, attribution);
+        self.record_expr_facts(expr, exprs, ty, DirectAttribution::Leaf);
         let bool_state = BoolFlowState {
             when_true: inner_bool.when_false,
             when_false: inner_bool.when_true,
@@ -1006,7 +1008,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         inner: ExprId,
         exprs: &ExprArena,
     ) -> SemaResult<(SourceType, Option<BoolFlowState>)> {
-        let inner_ty = self.validate_operand(inner, exprs)?;
+        let operand_ty = self.validate_expr_value(inner, exprs)?;
+        let inner_ty = self.value_type(operand_ty);
         let span = exprs.span(expr);
         match op {
             UnaryOp::Plus => self.require_numeric(inner_ty, span, "unary `+`")?,
@@ -1014,11 +1017,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             UnaryOp::BitNot => self.require_integral(inner_ty, span, "unary `~`")?,
             UnaryOp::Not => unreachable!("handled above"),
         }
-        let promoted: SourceType = unary_promote(inner_ty.primitive()).into();
-        let attribution =
-            DirectAttribution::Operand(Conversion::new(inner_ty.primitive(), promoted.primitive()));
-        self.record_expr_facts(expr, exprs, promoted, attribution);
-        Ok((promoted, None))
+        let promoted = unary_promote(inner_ty.primitive());
+        self.convert_operand(inner, operand_ty, promoted);
+        self.record_expr_facts(expr, exprs, promoted.into(), DirectAttribution::Leaf);
+        Ok((promoted.into(), None))
     }
 
     /// Validate any binary/parenthesized expression tree iteratively so deep
@@ -1134,9 +1136,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     let (ty, attribution) = if is_concat {
                         (SourceType::string(), DirectAttribution::StringConcat)
                     } else {
-                        let left_ty = self.unboxed(left_expr, left_ty);
-                        let right_ty = self.unboxed(right_expr, right_ty);
-                        self.validate_binary(op, left_ty, right_ty, exprs.span(expr))?
+                        let operands = [(left_expr, left_ty), (right_expr, right_ty)];
+                        let ty = self.validate_binary(op, operands, exprs.span(expr))?;
+                        (ty.into(), DirectAttribution::Binary(ty))
                     };
                     if matches!(attribution, DirectAttribution::StringConcat) {
                         if left_val.is_constant_value() && right_val.is_constant_value() {
@@ -1217,12 +1219,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         };
 
         let ty: SourceType = PrimitiveType::Boolean.into();
-        let attribution = DirectAttribution::Binary(BinaryExpressionFacts {
-            left: Conversion::new(PrimitiveType::Boolean, PrimitiveType::Boolean),
-            right: Conversion::new(PrimitiveType::Boolean, PrimitiveType::Boolean),
-            promoted_type: PrimitiveType::Boolean,
-        });
-        let constant = self.record_expr_facts(expr, exprs, ty, attribution);
+        let constant = self.record_expr_facts(expr, exprs, ty, DirectAttribution::Leaf);
         let bool_state = self.finalize_bool_flow(
             post_left,
             constant,
@@ -1288,10 +1285,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             self.record_expr_facts(expr, exprs, then_ty, attribution);
             return Ok((then_ty, None));
         }
-        self.unboxed(then_expr, then_ty);
-        self.unboxed(else_expr, else_ty);
-
         if !then_prim.is_numeric() {
+            self.unboxed(then_expr, then_ty);
+            self.unboxed(else_expr, else_ty);
             let split = |state: Option<BoolFlowState>, after: DaDuState| {
                 state.unwrap_or_else(|| BoolFlowState {
                     when_true: after.clone(),
@@ -1303,12 +1299,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let when_true = intersect(then_bool.when_true, &else_bool.when_true);
             let when_false = intersect(then_bool.when_false, &else_bool.when_false);
             let ty: SourceType = PrimitiveType::Boolean.into();
-            let facts = ConditionalFacts {
-                then_conv: Conversion::new(PrimitiveType::Boolean, PrimitiveType::Boolean),
-                else_conv: Conversion::new(PrimitiveType::Boolean, PrimitiveType::Boolean),
-            };
-            let constant =
-                self.record_expr_facts(expr, exprs, ty, DirectAttribution::Conditional(facts));
+            let constant = self.record_expr_facts(expr, exprs, ty, DirectAttribution::Leaf);
             let bool_state = self.finalize_bool_flow(
                 post_cond,
                 constant,
@@ -1327,12 +1318,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             self.expr_facts.expr_primitive_constant(else_expr),
         );
         let ty: SourceType = result_prim.into();
-        let facts = ConditionalFacts {
-            then_conv: Conversion::new(then_prim, result_prim),
-            else_conv: Conversion::new(else_prim, result_prim),
-        };
+        self.convert_operand(then_expr, then_ty, result_prim);
+        self.convert_operand(else_expr, else_ty, result_prim);
         self.flow = intersect(then_after, &else_after);
-        self.record_expr_facts(expr, exprs, ty, DirectAttribution::Conditional(facts));
+        self.record_expr_facts(expr, exprs, ty, DirectAttribution::Leaf);
         Ok((ty, None))
     }
 
@@ -1406,16 +1395,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let var = self.resolve_target(target, exprs, FieldUse::Assign)?;
         self.require_target_writable(var, span)?;
         let target_ty = self.target_type(var);
-        let conversion = self.validate_assigned(value, target_ty, exprs)?;
+        self.validate_assigned(value, target_ty, exprs)?;
         self.require_target_blank_final_unassigned(var, span)?;
         self.record_assignment(var, span);
         self.mark_target_assigned(var);
-        let constant = self.record_expr_facts(
-            expr,
-            exprs,
-            target_ty,
-            DirectAttribution::Assign(conversion),
-        );
+        let constant = self.record_expr_facts(expr, exprs, target_ty, DirectAttribution::Leaf);
         Ok(self.finish_leaf_expr(target_ty, constant))
     }
 
@@ -1440,17 +1424,18 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let attribution = if is_concat {
             DirectAttribution::StringConcat
         } else {
-            let variable = self.unboxed(exprs.unwrap_parens(target), target_ty);
-            let source = self.unboxed(value, source_ty);
-            let facts = self.require_compound(op, variable, source, exprs.span(expr))?;
+            let variable = self.value_type(target_ty);
+            let source = self.value_type(source_ty);
+            let promoted = self.compound_type(op, variable, source, exprs.span(expr))?;
             // The cast of the result to a wrapper class only boxes (JLS 25 §15.26.2, §5.5).
-            let result = facts.promoted_type.into();
-            if target_ty.is_reference() && result != variable {
+            if target_ty.is_reference() && variable != promoted.into() {
                 return Err(self
-                    .incompatible(result, target_ty, exprs.span(value))
+                    .incompatible(promoted.into(), target_ty, exprs.span(value))
                     .into());
             }
-            DirectAttribution::Compound(facts)
+            self.convert_operand(value, source_ty, right_operand_type(op, promoted));
+            self.convert_updated(expr, exprs.unwrap_parens(target), target_ty, promoted);
+            DirectAttribution::Compound(promoted)
         };
         self.require_target_blank_final_unassigned(var, span)?;
         self.record_assignment(var, span);
@@ -1470,20 +1455,42 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.require_target_writable(var, span)?;
         self.require_target_assigned(var, span)?;
         let target_ty = self.target_type(var);
-        let value_ty = self.unboxed(exprs.unwrap_parens(target), target_ty);
+        let value_ty = self.value_type(target_ty);
         self.require_numeric(value_ty, exprs.span(expr), "increment/decrement operator")?;
         self.require_target_blank_final_unassigned(var, span)?;
-        let target_prim = value_ty.primitive();
-        let conversion = Conversion::new(unary_promote(target_prim), target_prim);
+        let promoted = unary_promote(value_ty.primitive());
+        self.convert_updated(expr, exprs.unwrap_parens(target), target_ty, promoted);
         self.record_assignment(var, span);
         self.mark_target_assigned(var);
         self.record_expr_facts(
             expr,
             exprs,
             target_ty,
-            DirectAttribution::Operand(conversion),
+            DirectAttribution::Compound(promoted),
         );
         Ok((target_ty, None))
+    }
+
+    /// Convert the variable `target` of type `ty` to `promoted`, in which `assignment` computes,
+    /// and the result back (JLS 25 §15.26.2).
+    fn convert_updated(
+        &mut self,
+        assignment: ExprId,
+        target: ExprId,
+        ty: SourceType,
+        promoted: PrimitiveType,
+    ) {
+        self.convert_operand(target, ty, promoted);
+        let value = Conversion::new(promoted, self.value_type(ty).primitive());
+        let conversion = match ty.as_class() {
+            None => UseConversion::Primitive(value),
+            Some(wrapper) => UseConversion::Boxing {
+                value,
+                wrapper: wrapper.class,
+            },
+        };
+        self.expr_facts
+            .record_store_conversion(assignment, conversion);
     }
 
     fn finalize_bool_flow(
@@ -1760,8 +1767,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         operands.push(Operand { position, expr, ty });
     }
 
-    /// Convert the arguments for the chosen method, and set `types` to their types after
-    /// boxing and unboxing.
+    /// Convert the arguments for the chosen method. Reference conditional expressions among
+    /// them get their type, also in `types`.
     /// Outside `select_candidate`, whose stack frame repeats for nested calls.
     #[inline(never)]
     fn convert_arguments(
@@ -1798,8 +1805,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 }
             };
             for operand in operands {
-                let converted = self.convert_loosely(param, operand.ty, operand.expr)?;
-                types[position] = converted.expect("the argument converts to the parameter");
+                let is_converted = self.convert_loosely(param, operand.ty, operand.expr)?;
+                assert!(is_converted, "the argument converts to the parameter");
             }
             if is_conditional {
                 self.set_conditional_type(arg, param, exprs);
@@ -2259,22 +2266,12 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let call_type = chosen.result;
         let (invocation, arguments, result) = match chosen.method {
             MethodCandidate::Declared { owner, header } => {
-                let call = ResolvedCall::declared(
-                    classes,
-                    owner,
-                    receiver,
-                    header,
-                    arg_types.passed_to(&header.source_params),
-                );
+                let call =
+                    ResolvedCall::declared(classes, owner, receiver, header, arg_types.arguments());
                 let call = self.through_accessor(host, call, is_static, is_super)?;
                 return Ok((call, call_type.unwrap_or(header.source_return_type)));
             }
-            MethodCandidate::Library {
-                owner,
-                method,
-                params,
-                ..
-            } => {
+            MethodCandidate::Library { owner, method, .. } => {
                 let result = library_result.expect("the result of a library method is known");
                 let result = call_type.unwrap_or(result);
                 if is_polymorphic {
@@ -2284,11 +2281,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     let erased = erasures(&params);
                     let invocation =
                         ResolvedInvocation::new(classes, owner, name, erased, result.erasure());
-                    (invocation, arg_types.passed_to(&params), result)
+                    (invocation, arg_types.arguments(), result)
                 } else {
-                    let params = params.expect("a chosen method has known parameters");
                     let invocation = invocation(classes, owner, method)?;
-                    (invocation, arg_types.passed_to(&params), result)
+                    (invocation, arg_types.arguments(), result)
                 }
             }
             MethodCandidate::Inherited(method) => match method.call {
@@ -2306,7 +2302,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                         erasures(method.params),
                         return_type.erasure(),
                     );
-                    (invocation, arg_types.passed_to(method.params), return_type)
+                    (invocation, arg_types.arguments(), return_type)
                 }
                 ObjectMethodCall::Unsupported => {
                     return Err(Diagnostic::unsupported_semantic(
@@ -2423,7 +2419,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         };
         let (chosen, arg_types) = self.select_candidate(candidates, callee, args, exprs)?;
         self.check_exceptions(&chosen, callee)?;
-        let MethodCandidate::Library { method, params, .. } = chosen.method else {
+        let MethodCandidate::Library { method, .. } = chosen.method else {
             unreachable!("the candidates are constructors of a library class")
         };
         if method.preview {
@@ -2433,8 +2429,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             )
             .into());
         }
-        let params = params.expect("a chosen constructor has known parameters");
-        let arguments = arg_types.passed_to(&params);
+        let arguments = arg_types.arguments();
         let invocation = ResolvedInvocation::with_outer(
             classes,
             class,
@@ -2514,7 +2509,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             owner,
             caller.receiver(),
             &headers[index],
-            arg_types.passed_to(&headers[index].source_params),
+            arg_types.arguments(),
         );
         Ok((ConstructorId(index), call))
     }
@@ -2554,11 +2549,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             }
             ClassType::Object if new_object.args.is_empty() => {
                 let invocation = ResolvedInvocation::object_constructor(self.class.classes);
-                ResolvedCall::new(
-                    CallReceiver::NewObject,
-                    invocation,
-                    Arguments::fixed(&[], &[]),
-                )
+                ResolvedCall::new(CallReceiver::NewObject, invocation, Arguments::fixed(0))
             }
             ClassType::Object => return Err(object_takes_no_arguments(name.span).into()),
             ClassType::String | ClassType::Library(_) => {
@@ -2655,57 +2646,36 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok(ty)
     }
 
-    /// Validate an operator other than string concatenation, whose operands are unboxed.
+    /// Validate an operator other than string concatenation, and convert its operands. Returns
+    /// the type of the result.
     fn validate_binary(
-        &self,
+        &mut self,
         op: BinOp,
-        left: SourceType,
-        right: SourceType,
+        operands: [(ExprId, SourceType); 2],
         span: Span,
-    ) -> SemaResult<(SourceType, DirectAttribution)> {
-        if matches!(op, BinOp::And | BinOp::Or | BinOp::Xor)
-            && left.is_boolean()
-            && right.is_boolean()
-        {
-            return Ok((
-                PrimitiveType::Boolean.into(),
-                DirectAttribution::Binary(BinaryExpressionFacts {
-                    left: Conversion::new(PrimitiveType::Boolean, PrimitiveType::Boolean),
-                    right: Conversion::new(PrimitiveType::Boolean, PrimitiveType::Boolean),
-                    promoted_type: PrimitiveType::Boolean,
-                }),
-            ));
-        }
-        if op.is_shift() {
+    ) -> SemaResult<PrimitiveType> {
+        let [left, right] = operands.map(|(_, ty)| self.value_type(ty));
+        let is_bitwise = matches!(op, BinOp::And | BinOp::Or | BinOp::Xor);
+        let result = if is_bitwise && left.is_boolean() && right.is_boolean() {
+            PrimitiveType::Boolean
+        } else if op.is_shift() {
             self.require_integral(left, span, "shift operator")?;
             self.require_integral(right, span, "shift operator")?;
-            let promoted = unary_promote(left.primitive());
-            let right_promoted = unary_promote(right.primitive());
-            return Ok((
-                promoted.into(),
-                DirectAttribution::Binary(BinaryExpressionFacts {
-                    left: Conversion::new(left.primitive(), promoted),
-                    right: Conversion::new(right.primitive(), right_promoted),
-                    promoted_type: promoted,
-                }),
-            ));
-        }
-        if matches!(op, BinOp::And | BinOp::Or | BinOp::Xor) {
-            self.require_integral(left, span, "bitwise operator")?;
-            self.require_integral(right, span, "bitwise operator")?;
+            unary_promote(left.primitive())
         } else {
-            self.require_numeric(left, span, "arithmetic operator")?;
-            self.require_numeric(right, span, "arithmetic operator")?;
-        }
-        let result = binary_promote(left.primitive(), right.primitive());
-        Ok((
-            result.into(),
-            DirectAttribution::Binary(BinaryExpressionFacts {
-                left: Conversion::new(left.primitive(), result),
-                right: Conversion::new(right.primitive(), result),
-                promoted_type: result,
-            }),
-        ))
+            if is_bitwise {
+                self.require_integral(left, span, "bitwise operator")?;
+                self.require_integral(right, span, "bitwise operator")?;
+            } else {
+                self.require_numeric(left, span, "arithmetic operator")?;
+                self.require_numeric(right, span, "arithmetic operator")?;
+            }
+            binary_promote(left.primitive(), right.primitive())
+        };
+        let [(left, left_ty), (right, right_ty)] = operands;
+        self.convert_operand(left, left_ty, result);
+        self.convert_operand(right, right_ty, right_operand_type(op, result));
+        Ok(result)
     }
 
     fn validate_reference_equality(
@@ -2734,35 +2704,32 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
     }
 
-    /// Validate a comparison of primitive values, whose operands are unboxed.
+    /// Validate a comparison of primitive values, and convert its operands.
     fn validate_compare(
-        &self,
+        &mut self,
         op: CmpOp,
-        left: SourceType,
-        right: SourceType,
+        operands: [(ExprId, SourceType); 2],
         span: Span,
     ) -> SemaResult<DirectAttribution> {
-        if matches!(op, CmpOp::Eq | CmpOp::Ne) {
-            if left.is_boolean() && right.is_boolean() {
-                return Ok(DirectAttribution::Binary(BinaryExpressionFacts {
-                    left: Conversion::new(PrimitiveType::Boolean, PrimitiveType::Boolean),
-                    right: Conversion::new(PrimitiveType::Boolean, PrimitiveType::Boolean),
-                    promoted_type: PrimitiveType::Boolean,
-                }));
-            }
-            if !(is_numeric(left) && is_numeric(right)) {
-                return Err(Diagnostic::semantic(span, "invalid equality operands").into());
-            }
+        let [left, right] = operands.map(|(_, ty)| self.value_type(ty));
+        let is_equality = matches!(op, CmpOp::Eq | CmpOp::Ne);
+        let promoted = if is_equality && left.is_boolean() && right.is_boolean() {
+            PrimitiveType::Boolean
         } else {
-            self.require_numeric(left, span, "relational operator")?;
-            self.require_numeric(right, span, "relational operator")?;
+            if is_equality {
+                if !(is_numeric(left) && is_numeric(right)) {
+                    return Err(Diagnostic::semantic(span, "invalid equality operands").into());
+                }
+            } else {
+                self.require_numeric(left, span, "relational operator")?;
+                self.require_numeric(right, span, "relational operator")?;
+            }
+            binary_promote(left.primitive(), right.primitive())
+        };
+        for (operand, ty) in operands {
+            self.convert_operand(operand, ty, promoted);
         }
-        let promoted = binary_promote(left.primitive(), right.primitive());
-        Ok(DirectAttribution::Binary(BinaryExpressionFacts {
-            left: Conversion::new(left.primitive(), promoted),
-            right: Conversion::new(right.primitive(), promoted),
-            promoted_type: promoted,
-        }))
+        Ok(DirectAttribution::Binary(promoted))
     }
 
     /// Convert `expr`, of the type `source`, in an assignment context (JLS 25 §5.2).
@@ -2772,9 +2739,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         source: SourceType,
         expr: ExprId,
         span: Span,
-    ) -> SemaResult<ValueConversion> {
-        if let Some(converted) = self.convert_loosely(target, source, expr)? {
-            return Ok(ValueConversion::from_convertible(converted, target));
+    ) -> SemaResult<()> {
+        if self.convert_loosely(target, source, expr)? {
+            return Ok(());
         }
         // Only a constant can be narrowed, also before it is boxed.
         let narrowed = target
@@ -2787,10 +2754,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let value = source.primitive();
             if target.is_reference() {
                 self.box_value(expr, value, narrowed)?;
-                return Ok(ValueConversion::Reference);
+            } else {
+                self.convert_operand(expr, source, narrowed);
             }
-            let conversion = Conversion::new(value, narrowed);
-            return Ok(ValueConversion::Primitive(conversion));
+            return Ok(());
         }
         Err(Diagnostic::semantic(
             span,
@@ -2804,36 +2771,32 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Convert `expr`, of the type `source`, as in a loose invocation context if the types
-    /// permit it (JLS 25 §5.3). Returns the type after boxing or unboxing, which widens to
-    /// `target`.
+    /// permit it (JLS 25 §5.3). Returns whether they do.
     fn convert_loosely(
         &mut self,
         target: SourceType,
         source: SourceType,
         expr: ExprId,
-    ) -> Result<Option<SourceType>, LibraryError> {
+    ) -> Result<bool, LibraryError> {
         if !is_loosely_applicable(self.class.classes, source, target)? {
-            return Ok(None);
+            return Ok(false);
         }
-        Ok(Some(match (source, target) {
-            (SourceType::Primitive(value), SourceType::Class(_, _)) => {
-                self.box_value(expr, value, value)?
-            }
-            (SourceType::Class(_, _), SourceType::Primitive(_)) => self.unboxed(expr, source),
-            (SourceType::Void | SourceType::Null | SourceType::Array(_), _)
-            | (_, SourceType::Void | SourceType::Null | SourceType::Array(_))
-            | (SourceType::Primitive(_), SourceType::Primitive(_))
-            | (SourceType::Class(_, _), SourceType::Class(_, _)) => source,
-        }))
+        if let Some(target) = target.as_primitive() {
+            self.convert_operand(expr, source, target);
+        } else if let Some(value) = source.as_primitive() {
+            self.box_value(expr, value, value)?;
+        }
+        Ok(true)
     }
 
-    pub(super) fn require_compound(
+    /// The type in which a compound assignment computes.
+    fn compound_type(
         &self,
         op: BinOp,
         target: SourceType,
         source: SourceType,
         span: Span,
-    ) -> SemaResult<CompoundAssignmentFacts> {
+    ) -> SemaResult<PrimitiveType> {
         let valid = if op.is_shift() {
             is_integral(target) && is_integral(source)
         } else if matches!(op, BinOp::And | BinOp::Or | BinOp::Xor) {
@@ -2842,28 +2805,17 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         } else {
             is_numeric(target) && is_numeric(source)
         };
-        if valid {
-            let promoted = if op.is_shift() {
-                unary_promote(target.primitive())
-            } else if target.is_boolean() {
-                PrimitiveType::Boolean
-            } else {
-                binary_promote(target.primitive(), source.primitive())
-            };
-            let right_target = if op.is_shift() {
-                unary_promote(source.primitive())
-            } else {
-                promoted
-            };
-            Ok(CompoundAssignmentFacts {
-                left: Conversion::new(target.primitive(), promoted),
-                right: Conversion::new(source.primitive(), right_target),
-                result: Conversion::new(promoted, target.primitive()),
-                promoted_type: promoted,
-            })
-        } else {
-            Err(Diagnostic::semantic(span, "invalid compound assignment operands").into())
+        if !valid {
+            let message = "invalid compound assignment operands";
+            return Err(Diagnostic::semantic(span, message).into());
         }
+        Ok(if op.is_shift() {
+            unary_promote(target.primitive())
+        } else if target.is_boolean() {
+            PrimitiveType::Boolean
+        } else {
+            binary_promote(target.primitive(), source.primitive())
+        })
     }
 
     fn require_numeric(&self, ty: SourceType, span: Span, context: &str) -> SemaResult<()> {
@@ -3284,28 +3236,28 @@ enum Phase {
     VariableArity,
 }
 
-/// The types of the arguments of a call after boxing and unboxing.
+/// The types of the arguments of a call.
 struct ArgumentTypes {
     types: Vec<SourceType>,
     is_variable_arity: bool,
 }
 
 impl ArgumentTypes {
-    /// The arguments for these parameters.
-    fn passed_to(self, parameters: &[SourceType]) -> Arguments {
-        if !self.is_variable_arity {
-            return Arguments::fixed(&self.types, parameters);
-        }
-        let types = self.types.iter().enumerate();
+    fn arguments(&self) -> Arguments {
         Arguments {
-            conversions: types
-                .map(|(position, &ty)| {
-                    let parameter = variable_arity_type(parameters, position);
-                    ValueConversion::from_convertible(ty, parameter)
-                })
-                .collect(),
-            is_variable_arity: true,
+            count: self.types.len(),
+            is_variable_arity: self.is_variable_arity,
         }
+    }
+}
+
+/// The type of the right operand of `op`, which computes in the type `promoted`.
+fn right_operand_type(op: BinOp, promoted: PrimitiveType) -> PrimitiveType {
+    // A shift uses only the low bits of the distance, which an `int` has.
+    if op.is_shift() {
+        PrimitiveType::Int
+    } else {
+        promoted
     }
 }
 

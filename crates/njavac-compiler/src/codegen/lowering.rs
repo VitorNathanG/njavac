@@ -539,7 +539,7 @@ impl<'m> Gen<'_, 'm> {
         if !field.is_static {
             self.emit_this()?;
         }
-        self.gen_var_init(value, field.init_conversion(), field.ty)?;
+        self.gen_var_init(value, field.ty)?;
         self.emit_put_field(SelectedField::Source {
             id: field.id,
             owner: ClassType::Source(field.owner),

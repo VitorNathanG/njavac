@@ -164,8 +164,7 @@ impl<'m> Gen<'_, 'm> {
         self.mark_line(line);
         let ty = self.return_type;
         if let Some(value) = value {
-            let conversion = self.info.return_conversion(value);
-            self.gen_converted_value(value, conversion, ty)
+            self.gen_value_as(value, ty)
                 .map_err(|err| err.into_diagnostic(span))?;
         }
         let first_free = self.emitter.first_free_local();
