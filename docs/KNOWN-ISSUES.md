@@ -175,9 +175,9 @@ Mitigation: every case is refused before class-file emission. Revisit when addin
 
 ## Array types above 255 dimensions and calls above 255 slots refused in unreachable code
 
-Affected scope and observable limit: a local declaration or array creation whose type has more than 255 dimensions returns `NJC0001` even in code the reference compiler does not emit, for example inside `if (false)`, after `if (true) return;`, in an unselected constant `?:` arm, or in an operand skipped by `false &&`. The reference compiler accepts those programs, because no class-file descriptor is written. The same holds for a call of a signature polymorphic method with more than 255 parameter slots (Impact 4, Frequency 1).
+Affected scope and observable limit: a local declaration or array creation whose type has more than 255 dimensions returns `NJC0001` even in code the reference compiler does not emit, for example inside `if (false)`, after `if (true) return;`, in an unselected constant `?:` arm, or in an operand skipped by `false &&`. The reference compiler accepts those programs, because no class-file descriptor is written. The same holds for a call of a signature polymorphic method with more than 255 parameter slots.
 
-Evidence: executed differential reproducers for the listed positions; `resolve_type` in `crates/njavac-compiler/src/sema.rs` checks the limit when it resolves a type. Impact 5: avoidable structured refusal. Frequency 1 (estimate over supported compilations): requires more than 255 bracket pairs in dead code.
+Evidence: executed differential reproducers for the listed positions; `resolve_type` in `crates/njavac-compiler/src/sema.rs` checks the limit when it resolves a type. Impact 5: avoidable structured refusal. Frequency 1 (estimate over supported compilations): requires more than 255 bracket pairs, or a call with more than 255 parameter slots, in dead code.
 
 Mitigation: deterministic refusal via `NJC0001`; the reference compiler also refuses such types in reachable code. Revisit when refining dead-code emission. Remove when the limit is checked only where a descriptor or instruction is emitted and each listed position passes boundary verification.
 
@@ -186,6 +186,14 @@ Mitigation: deterministic refusal via `NJC0001`; the reference compiler also ref
 Affected scope and observable limit: an operand of a wrapper class is unboxed right after its own evaluation. With a null `Integer n`, `n + f()`, `n += f()`, `a[n] = f()`, and `m(n, f())` with an `int` parameter throw `NullPointerException` before `f()` runs, and `a[9] = n` does so before the check of the index. JLS 25 §15.7.2, §15.12.4.5, and §15.26 evaluate the operands first, and name the conversion after that.
 
 Evidence: executed reproducers; both compilers behave alike. Impact 2: the order of a side effect and an exception can differ from a literal reading. Frequency 1 (estimate over supported compilations): needs a null wrapper object and a side effect or a second failure in the same expression.
+
+Mitigation: results match the reference compiler. Remove when the order is confirmed or changed.
+
+## Operands of a concatenation converted as early as in `javac`
+
+Affected scope and observable limit: an operand of a string concatenation is converted to a string right after its own evaluation. With `StringBuilder b = new StringBuilder("a")`, `b + ("" + b.append("b"))` gives `aab`. JLS 25 §15.7.2 evaluates the operands before any part of the operation, and read literally that gives `abab`. §15.18.1 does not name the time of the conversion.
+
+Evidence: executed reproducer; both compilers behave alike. Impact 2: the text of a changed object can differ from a literal reading. Frequency 1 (estimate over supported compilations): a later operand must change an object that an earlier one gives.
 
 Mitigation: results match the reference compiler. Remove when the order is confirmed or changed.
 
@@ -269,7 +277,7 @@ Mitigation: each visit is one table lookup. Remove when the check visits only th
 
 ## Member classes named like a method or an inaccessible field
 
-Affected scope and observable limit: for a class `A` with a member class `S` and a method `S`, or, in a class file, a field `S` that is not accessible, `A.S.k` selects `k` from the member class. By the text of JLS 25 §6.5.2 the method or field makes `A.S` an expression name, which is an error. The reference compiler selects the member class too (Impact 4, Frequency 1).
+Affected scope and observable limit: for a class `A` with a member class `S` and a method `S`, or, in a class file, a field `S` that is not accessible, `A.S.k` selects `k` from the member class. By the text of JLS 25 §6.5.2 the method or field makes `A.S` an expression name, which is an error. The reference compiler selects the member class too (Impact 2, Frequency 1).
 
 Evidence: executed reproducers with both compilers. The frequency is an estimate over supported compilations: a member class must have the exact name of such a member.
 
@@ -278,9 +286,9 @@ Mitigation: the program behaves as with the reference compiler. Remove when such
 ## Name clashes with the JDK, and packages without classes
 
 Affected scope and observable limit: four programs on the edge of the package rules of JLS 25 §7 compile:
-- A source class whose full name is that of a JDK package, such as a class `util` in a package `java`, although §7.1 forbids it. The reference compiler accepts it too (Impact 4, Frequency 1).
-- A source package whose full name is that of a JDK class, such as `package java.lang.String;`, although §7.1 forbids it. The reference compiler refuses it (Impact 4, Frequency 1).
-- An import `p.A.*` if the class path has a class and a package `p.A`, although §7.1 forbids it. It gives the classes of the package, but the name `p.A.X` gives a member class (Impact 4, Frequency 1).
+- A source class whose full name is that of a JDK package, such as a class `util` in a package `java`, although §7.1 forbids it. The reference compiler accepts it too (Impact 2, Frequency 1).
+- A source package whose full name is that of a JDK class, such as `package java.lang.String;`, although §7.1 forbids it. The reference compiler refuses it (Impact 2, Frequency 1).
+- An import `p.A.*` if the class path has a class and a package `p.A`, although §7.1 forbids it. It gives the classes of the package, but the name `p.A.X` gives a member class (Impact 2, Frequency 1).
 - An import on demand of a package that only files without classes declare. The package is observable under §7.4.3, but the reference compiler refuses the import (Impact 2, Frequency 1).
 
 Evidence: executed reproducers with both compilers. Frequencies are estimates over supported compilations.
@@ -321,7 +329,7 @@ Mitigation: the call names a method that exists and accepts the arguments. The m
 
 ## `?` in a parameter of an inner class constructor not distinguished
 
-Affected scope and observable limit: the constructor of an inner class can have a signature in its class file that leaves out the enclosing instance. Its parameter types are then read without their type arguments, so overload selection treats `List` and `List<?>` as one type. With the constructors `In(List<?>, Object)` and `In(List, String)`, the call `o.new In(new ArrayList(), "x")` is accepted, although it is ambiguous (JLS 25 §15.12.2.5). Impact 4: an invalid program is accepted. Frequency 1 (estimate over supported compilations): one inner class must declare such a pair.
+Affected scope and observable limit: the constructor of an inner class can have a signature in its class file that leaves out the enclosing instance. Its parameter types are then read without their type arguments, so overload selection treats `List` and `List<?>` as one type. With the constructors `In(List<?>, Object)` and `In(List, String)`, the call `o.new In(new ArrayList(), "x")` is accepted, although it is ambiguous (JLS 25 §15.12.2.5). Impact 2: an invalid program is accepted. Frequency 1 (estimate over supported compilations): one inner class must declare such a pair.
 
 Evidence: executed reproducer with both compilers.
 
@@ -329,7 +337,7 @@ Mitigation: the constructor that is called exists and accepts the arguments. Rem
 
 ## Result after an unchecked conversion of an argument
 
-Affected scope and observable limit: if a raw type is passed for a parameter such as `List<?>`, JLS 25 §15.12.2.6 erases the type of the result. `h.pick(new ArrayList()).get(0)` with a method `List<String> pick(List<?> l)` returns `NJS1001` instead. The reference compiler keeps the type arguments of the result. Impact 3: a valid program is refused, and a variable for the result avoids it. Frequency 2 (estimate over supported compilations).
+Affected scope and observable limit: if a raw type is passed for a parameter such as `List<?>`, JLS 25 §15.12.2.6 erases the type of the result. `h.pick(new ArrayList()).get(0)` with a method `List<String> pick(List<?> l)` returns `NJS1001` instead. The reference compiler keeps the type arguments of the result. Impact 4: a valid program is refused, and a variable for the result avoids it. Frequency 2 (estimate over supported compilations).
 
 Evidence: executed reproducer with both compilers.
 
@@ -360,7 +368,7 @@ Mitigation: the last two end the compilation with the reason, and the first two 
 Affected scope and observable limit: three uses of a class path differ from the reference compiler or the specification:
 - On a file system that ignores case, the directory `p` also answers for a package `P`, so `import P.*;` is accepted. A class found there is refused, because its file declares another name (Impact 3, Frequency 1). A source class `a.Order` is refused as a clash if the class path has a package `a.order` (Impact 5, Frequency 2).
 - If a class has a superclass whose own superclass is missing, a field that the first superclass declares is refused with the missing class as the reason (Impact 4, Frequency 1). If a class with type parameters has a missing superclass, so are its own fields and constructors whose types have type arguments, such as `List<String> names`, and a comparison such as `(c ? a : b) == null` with two operands of the class (Impact 4, Frequency 1). So is every simple name after an import of the member classes on demand of such a class, unless a class of the package or an import by name gives it (Impact 4, Frequency 1). In the opposite direction, a string concatenation, a `?:` over classes without type parameters, and an unused static import on demand are accepted although a superclass is missing (Impact 1, Frequency 1).
-- An expression can name a class whose name is no valid type identifier, such as `p.A.record.k` with a member class `record`, although JLS 25 §6.5.2 does not count it (Impact 3, Frequency 1).
+- An expression can name a class whose name is no valid type identifier, such as `p.A.record.k` with a member class `record`, although JLS 25 §6.5.2 does not count it (Impact 2, Frequency 1).
 
 Evidence: executed reproducers for the missing superclasses, and static traces for the others. Frequencies are estimates over supported compilations.
 
@@ -371,20 +379,20 @@ Mitigation: no wrong class file is written in any of these cases. Remove each it
 Affected scope and observable limit: the following uses of `extends` and `implements` differ from the reference compiler or the specification, or are slow:
 - A bridge method that overrides several methods with different `throws` clauses can name the exceptions of another one of them than with the reference compiler. Only reflection shows it (Impact 2, Frequency 1).
 - An `abstract` class that inherits an `abstract` method of a superclass and a `default` method with another result type has no bridge method, unlike with the reference compiler. Each class that implements the method has it, so only reflection shows the difference (Impact 1, Frequency 1).
-- If the `extends` and `implements` clauses of classes need imports from each other so that none can be resolved first, the program can return `NJS1001`, or `NJS0001` for a name that is not found or for a cycle that does not exist, also if the clauses have a consistent result. The reference compiler can give such classes other supertypes in another order of the source files (Impact 3, Frequency 1).
+- If the `extends` and `implements` clauses of classes need imports from each other so that none can be resolved first, the program can return `NJS1001`, or `NJS0001` for a name that is not found or for a cycle that does not exist, also if the clauses have a consistent result. The reference compiler can give such classes other supertypes in another order of the source files (Impact 4, Frequency 1).
 - If a clause names an unsupported type and one that is an error, as in `implements Comparable, String`, the first one gives the error code (Impact 1, Frequency 1).
-- A cycle through the class that qualifies the name of a supertype is not found if a class file contains that name: `b.B` can extend `p.L` from a class file, which extends `q.Own.In`, although `q.Own` extends `b.B`. The same applies if only the import of another class whose clause is resolved later gives the class that qualifies the name (Impact 3, Frequency 1).
+- A cycle through the class that qualifies the name of a supertype is not found if a class file contains that name: `b.B` can extend `p.L` from a class file, which extends `q.Own.In`, although `q.Own` extends `b.B`. The same applies if only the import of another class whose clause is resolved later gives the class that qualifies the name (Impact 2, Frequency 1).
 - The time to resolve the supertypes grows with the cube of the number of classes if all of them import static members on demand from each other: 30 such classes compile in 0.03 s and 100 in 1 s (Impact 4, Frequency 1).
-- A public class with a superclass that is not public is refused if the signature of an inherited public method names a class that is not on the class path. The reference compiler crashes on this program (Impact 3, Frequency 1).
+- A public class with a superclass that is not public is refused if the signature of an inherited public method names a class that is not on the class path. The reference compiler crashes on this program (Impact 4, Frequency 1).
 - An `abstract` class that no subclass can implement is accepted, as by the reference compiler, although JLS 25 §8.1.1.1 forbids it: `q.B` declares `public abstract int m()` and extends `p.A`, which declares `abstract void m()` with package access (Impact 2, Frequency 1).
 - An abstract method is not reported if a class file between its class and the subclass is not `abstract`, because it was compiled against another version of that class, also if the subclass has a `default` method with the signature. The reference compiler accepts the case without the `default` method too, and the call throws `AbstractMethodError` (Impact 8, Frequency 1).
 - A `static` method that was added to a superclass is not reported if an `abstract` class file between them implements an interface with an instance method of that signature, although it hides that method (JLS 25 §8.4.8.2). A call through the interface throws `AbstractMethodError` (Impact 8, Frequency 1).
 - An `abstract` class that inherits two methods with equal type parameters, of which one has a type parameter as its result and the other a type with other arguments than the bound, is accepted, although no result replaces the other (JLS 25 §8.4.5; Impact 2, Frequency 1).
-- A class is accepted if its superclass inherits two methods with one signature from a class file, such as `put(T)` with `T` as `String` and `put(String)`, although JLS 25 §8.4.8.4 forbids both classes. A bridge can then make one method run in place of the other. No compiler writes such a superclass from one version of its sources, and the JLS defines no result for the program (Impact 5, Frequency 1).
-- A class is accepted if its superclass comes from a class file and inherits two methods with one erasure and different signatures (JLS 25 §8.4.8.3), as `class D extends C<Integer>` with `class C<T extends Number> extends B<T> implements G<Number>`, where `B` and `G` declare `m(T)`. The reference compiler writes `D`, but refuses a subclass that names the interface again (Impact 3, Frequency 1).
+- A class is accepted if its superclass inherits two methods with one signature from a class file, such as `put(T)` with `T` as `String` and `put(String)`, although JLS 25 §8.4.8.4 forbids both classes. If two different classes declare the methods, and the source class implements an interface with `put(T)`, its bridge makes `put(String)` run in place of `put(T)`. The reference compiler does the same, and does not write such a superclass from one version of its sources: a class above it must have got the second method later. The JLS defines no result for the program (Impact 5, Frequency 1).
+- A class is accepted if its superclass comes from a class file and inherits two methods with one erasure and different signatures (JLS 25 §8.4.8.3), as `class D extends C<Integer>` with `class C<T extends Number> extends B<T> implements G<Number>`, where `B` and `G` declare `m(T)`. The reference compiler writes `D`, but refuses a subclass that names the interface again (Impact 2, Frequency 1).
 - Five kinds of invalid types are accepted, without a wrong call: a class that extends the raw type `B` and declares `m(Object)`, where `B<U> extends A<String>` overrides `A.m(T)` with `m(String)`; an `abstract` class whose interface method has the erased parameters of a method with package access that it does not inherit but can access (JLS 25 §8.4.8.3); an `abstract` class with two `default` methods with one signature, if its superclass has both and an `abstract` method that the class does not inherit from it (§8.4.8.4); an `abstract` class with a `protected` `abstract` method of its superclass beside a `public` one of an interface with the same signature (§8.4.8.3); and a class or interface with a method whose erased parameters are those of a `static` method of a superinterface (§8.4.8.3; Impact 2, Frequency 1).
 - Creating an instance of a class initializes a superinterface that has a `private` instance method or a bridge method and no `default` one, as with the reference compiler. An interface gets a bridge if a method narrows an inherited result. The JVM does so for every method that is neither `abstract` nor `static` (JVMS 25 §5.5), but JLS 25 §12.4.1 names only `default` methods. Only initializers and static methods of the interface can use such a `private` method (Impact 4, Frequency 1).
-- A call through a class or interface of the class path does not check the class of the object. If that is a class file that is older than its supertypes, or that inherits a method with package access beside a `default` one, the call can run another method or fail with `IllegalAccessError`, as in `q.I i = new q.X(); i.m();`. The reference compiler accepts it too (Impact 8, Frequency 1).
+- A call through a class or interface of the class path does not check the class file of the object. If its class inherits a method with package access beside a `default` one, the call fails with `IllegalAccessError`, as in `q.I i = new q.X(); i.m();`, although the program is valid. The reference compiler writes such a class file from one version of its sources (Impact 8, Frequency 1). If the class file is older than its supertypes and lacks a bridge, the call runs the method of the supertype instead of the one that overrides it (Impact 5, Frequency 1). In both cases the call is the one that JLS 25 §13.1 requires, and the reference compiler accepts the program too.
 - Two inherited methods with results such as `List<? extends S>`, whose type arguments differ after the type arguments of the supertypes are put in, return `NJS1001`, also where one result can replace the other (Impact 4, Frequency 1).
 - A class returns `NJS1001` where it needs the methods with a name of which it cannot be decided whether a class file inherits them. The cause can be a type parameter in an argument of an enclosing class, as in `Outer<T>.Base`. Every class inside `Outer<T>` that extends its inner class `Base` has this supertype. Other causes are a `Signature` that leaves out parameters, a missing class file of an enclosing class, a `private` method of an interface with the signature of an inherited one, a raw supertype that reaches one interface with different types, or a malformed or very large signature. A subclass of such a class file needs the answer if the two methods have different erased parameters, because the JVM could run the wrong one (Impact 4, Frequency 1).
 - The methods with a name are decided again for each class from the top of its hierarchy down. In a program of 1,000 classes in chains of 20 that all override one method, each class repeats the decisions of up to 19 others (Impact 1, Frequency 1).
@@ -395,8 +403,8 @@ Affected scope and observable limit: the following uses of `extends` and `implem
 - A synthetic method in a class file that does more than cast its parameters and its result and call a method with its name is not followed, for example one that boxes or unboxes a value. A source class returns `NJS1001` if the JVM finds such a method for one that the class has (Impact 4, Frequency 2).
 - A class returns `NJS1001` if a method with package access that a superclass from a class file does not inherit leaves open which methods with that name it has, also for a call that needs only the others (Impact 4, Frequency 1).
 - Two parameterizations of one interface in class files are not reported if the first path to it has an unknown type argument, such as `Outer<T>.Base` or one from a malformed `Signature`. So the error can depend on the order of the interfaces in the clause (JLS 25 §8.1.5; Impact 2, Frequency 1).
-- A source class with the full name of a JDK class in a package that is not exported can be taken for that class if a JDK class extends the latter, as `jdk.jfr.Event` extends `jdk.internal.event.Event`: a valid program is refused, or an invalid assignment accepted (Impact 3, Frequency 1).
-- A class returns `NJS1001` if it has a method of an interface with the signature of two methods with package access in superclasses of another package, one of which overrides the other: `abstract class C extends p.B implements I`, where `p.B` and its superclass `p.A` declare `void m()` and `I` has `m()`. So does a class that is not `abstract` and has a `default` method with another result type (Impact 5, Frequency 1).
+- A source class with the full name of a JDK class in a package that is not exported can be taken for that class if a JDK class extends the latter, as `jdk.jfr.Event` extends `jdk.internal.event.Event`: a valid program is refused, or an invalid assignment accepted (Impact 4, Frequency 1).
+- A class returns `NJS1001` if it has a method of an interface with the signature of two methods with package access in superclasses of another package, one of which overrides the other: `abstract class C extends p.B implements I`, where `p.B` and its superclass `p.A` declare `void m()` and `I` has `m()`. So does a class that is not `abstract` and has a `default` method with another result type (Impact 4, Frequency 1).
 - A class is accepted although it does not load if a superclass from a class file overrides a method that became `final` after that class file was compiled. The JVM throws `IncompatibleClassChangeError`, also with the reference compiler (Impact 8, Frequency 1).
 - The time grows faster than the square of the depth of a hierarchy: 1,000 classes that each extend the previous one take 2.2 s, and 3,000 take more than 30 s (Impact 7, Frequency 1).
 
@@ -406,7 +414,7 @@ Mitigation: hierarchies in practice are far below 100 classes deep. For the impo
 
 ## Classes inside inaccessible classes
 
-Affected scope and observable limit: a member class counts as accessible by its own access modifier, also if a class that encloses it is not accessible. So `p.A.x().v` is accepted in another package if `x()` returns a `public` member class of a class with package access in `A`. By the text of JLS 25 §6.6.1 the inner class is not accessible either. The reference compiler accepts the program too (Impact 4, Frequency 1).
+Affected scope and observable limit: a member class counts as accessible by its own access modifier, also if a class that encloses it is not accessible. So `p.A.x().v` is accepted in another package if `x()` returns a `public` member class of a class with package access in `A`. By the text of JLS 25 §6.6.1 the inner class is not accessible either. The reference compiler accepts the program too (Impact 2, Frequency 1).
 
 Evidence: executed reproducer with both compilers. The frequency is an estimate over supported compilations.
 
@@ -422,7 +430,7 @@ Mitigation: the order is deterministic and does not depend on the order of the f
 
 ## Assignment in the message of `assert true` refused before a clause that assigns too
 
-Affected scope and observable limit: an assignment in the message of an assertion counts for the clauses of an enclosing `try` statement, because the clause runs after it if the assertion fails. This also holds for the condition `true`, whose message never runs: `final int x; try { assert true : (x = 1); } catch (Error e) { x = 2; }` returns `NJS0001`, although JLS 25 §16.2.8 and §16.2.15 permit it (Impact 2, Frequency 1).
+Affected scope and observable limit: an assignment in the message of an assertion counts for the clauses of an enclosing `try` statement, because the clause runs after it if the assertion fails. This also holds for the condition `true`, whose message never runs: `final int x; try { assert true : (x = 1); } catch (Error e) { x = 2; }` returns `NJS0001`, although JLS 25 §16.2.8 and §16.2.15 permit it (Impact 4, Frequency 1).
 
 Evidence: compared with pinned GraalVM CE `25.0.2`, which accepts the program. The frequency is an estimate over supported programs.
 
@@ -543,13 +551,23 @@ Evidence: compared class files with pinned GraalVM CE `25.0.2`. The frequency is
 
 Mitigation: the result is that of the reference compiler. Remove when the parameter is marked.
 
+## Enclosing instance of a local class marked as mandated
+
+Affected scope and observable limit: the constructor of a local or anonymous class has a parameter for the enclosing instance with the flag `mandated`. JLS 25 §13.1 asks for that flag only for an inner member class that is not `private`. An anonymous class whose superclass is an inner class declares only the instance for that superclass (§15.9.5.1). The parameter for the enclosing instance of a local or anonymous class should therefore be `synthetic`. `Parameter.isImplicit()` returns `true` (Impact 1, Frequency 1).
+
+Evidence: executed program with a local class; pinned GraalVM CE `25.0.2` gives the same answer. The frequency is an estimate over supported programs, which must inspect that constructor by reflection.
+
+Mitigation: the result is that of the reference compiler. Remove when the flags follow the kind of the parameter.
+
 ## Captured value that no object has
 
 Affected scope and observable limit: a local class that uses a variable of a method cannot be created in a default method of a local interface in that method, nor can a `static` member there create a `static` class that needs the value: `static void f(int p) { class X { int g() { return p; } } interface I { default X x() { return new X(); } } }`. JLS 25 §15.9.2 permits both, and the program returns `NJS1001` (Impact 4, Frequency 1).
 
-Evidence: static trace, and executed programs with pinned GraalVM CE `25.0.2`, which writes wrong class files for them. The frequency is an estimate over supported programs.
+`static` code also cannot create an inner class of another local class, as in `x.new In()` or `x.new In() { }`, if `In` uses the variable: `void f(int p) { class X { class In { int g() { return p; } } } class Y { static int h(X x) { return x.new In().g(); } } }`. The program is valid and returns `NJS1001`. Here an object has the value, namely `x`, so the message, which says that no object has it, is wrong. The cause is that each class inside `X` gets its own copy of the value from the code that creates the object (Impact 4, Frequency 1).
 
-Mitigation: a parameter or field of the program can carry the value. Remove when the specification says which value counts there.
+Evidence: static trace, and executed programs with pinned GraalVM CE `25.0.2`, which writes wrong class files for them, for `x.new In()` one that fails with `VerifyError`. The frequencies are estimates over supported programs.
+
+Mitigation: a parameter or field of the program can carry the value, and a method of `X` can create the `In`. Remove the second case when the value is read from the qualifier, and the first when the specification says which value counts there.
 
 ## Captured value of an object created in an object of another iteration
 
@@ -604,6 +622,14 @@ Evidence: `fixtures/exceptions/InterfaceAssertions.java` covers the behavior wit
 A read of the field initializes the interface, which the helper class avoids. An assertion in an instance method, which can run before that initialization, is therefore refused if the interface has a field whose value is not constant (Impact 5, Frequency 1).
 
 Mitigation: classes and interfaces share the code for the field and the statement. Remove when `desugar` can emit classes of its own, and the status moves to one.
+
+## Assertion status that changes between two classes
+
+Affected scope and observable limit: each class with an assertion asks for the status of its top-level class when it is initialized. If the program calls `setClassAssertionStatus` in between, two classes nested in one top-level class can have different statuses. JLS 25 §14.10 says that the status is determined no later than the first initialization of the top-level class or of a class nested in it, and cannot change after that. An assertion can so run or not against the text of the JLS, as with the reference compiler (Impact 2, Frequency 1).
+
+Evidence: executed program; both compilers behave alike. The frequency is an estimate over supported programs, which must change the status at run time.
+
+Mitigation: results match the reference compiler. Remove when one class holds the status for a top-level class.
 
 ## Unnamed hanging program and dot files in the harness
 

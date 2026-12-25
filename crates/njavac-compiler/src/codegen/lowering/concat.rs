@@ -14,7 +14,7 @@ const MAKE_CONCAT_WITH_CONSTANTS: &str = "makeConcatWithConstants";
 const MAKE_CONCAT_BSM_DESC: &str = "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;";
 
 /// Whether an operand of type `ty` becomes a `String` as soon as it is evaluated,
-/// so that a later operand cannot change its text (JLS 25 §15.18.1).
+/// so that a later operand cannot change its text.
 fn needs_string_conversion(ty: Type) -> bool {
     ty.is_reference() && !ty.is_string()
 }

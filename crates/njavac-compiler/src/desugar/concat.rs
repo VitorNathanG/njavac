@@ -20,7 +20,7 @@ pub(crate) struct ConcatCall {
     /// the target of `+=`, or the result of the call before this one.
     pub(crate) appends: bool,
     /// The operands that follow, in evaluation order. Each is converted to its text before the
-    /// next one is evaluated (JLS 25 §15.18.1).
+    /// next one is evaluated.
     pub(crate) operands: Vec<ExprId>,
     /// The text of the result. `\u0001` stands for the next operand, and `\u0002` for the next
     /// constant.

@@ -410,8 +410,8 @@ fn constructor<'a>(
     steps.push(Step::Statements(statements));
     let mut parameter_flags = Vec::new();
     if outer.is_some() {
-        // Only the constructors of a class that is not private declare it implicitly (JLS 25
-        // §8.8.1, §13.1).
+        // Only the constructors of an inner member class that is not private declare it
+        // implicitly (JLS 25 §8.8.1, §13.1). Local and anonymous classes get the same flag.
         let origin = if class.visibility == Visibility::Private {
             ACC_SYNTHETIC
         } else {
