@@ -395,7 +395,7 @@ Mitigation: both compilers select the same method. Remove when the specification
 
 Affected scope and observable limit: if exactly one of several methods with the selected signature is neither `abstract` nor `default`, a call has only the result and the exceptions of that method (JLS 25 §15.12.2.5). Class files that were compiled against different versions of each other can have such methods with equal erased parameters. A call that needs the result of the `abstract` one is then refused.
 
-Evidence: static trace. Impact 4: a program is refused. Frequency 1 (estimate over supported compilations): one version of the sources does not give such class files.
+Evidence: static trace. Impact 4: a program is refused. Frequency 1 (estimate over supported compilations): one version of the sources gives such class files only for a class that inherits both methods, which JLS 25 §8.4.8.4 forbids and the reference compiler accepts.
 
 Mitigation: no wrong class file is written. Remove when the behavior of the reference compiler for such class files is compared.
 
@@ -435,11 +435,14 @@ Affected scope and observable limit: a member of a value with wildcards can have
 - A `switch` without constants over such a value, as in `switch (strs.get()) { default: }` for a `Box<? extends String>` (§14.11) (Impact 2, Frequency 1).
 - An argument whose type is a type variable for a signature polymorphic method such as `VarHandle.set` (Impact 4, Frequency 1).
 - A call whose result is a type variable, if an argument needs an unchecked conversion (Impact 4, Frequency 1).
-- A call for which several inherited methods have one signature, if only some of the results are type variables, or if the results are intersection types and the type arguments do not tell which is a subtype of the others (Impact 4, Frequency 1).
+- A call for which several inherited methods have override-equivalent signatures, if only some of the results are type variables, as for `T same(T)` and `Object same(Object)` and a value with `? super Object`, or if the results are intersection types and the type arguments do not tell which is a subtype of the others (Impact 4, Frequency 1).
 - A member of a `?:` if neither operand is `null` and the type of one has `? super` or mentions a type variable, such as `(c ? sup : sup).get()` for a `Box<? super Integer>`. Its type arguments are not known (Impact 4, Frequency 1).
 - A method, field, or inner class that is selected from such a value, if the bound is a class of the source with a `private` member of the name. The type variable does not have that member (§4.4), so only a call of another method with the name is valid (Impact 4, Frequency 1).
 
-A call returns `NJS0001` as ambiguous, although it is valid, if two methods that a class inherits have one erased signature, one has the parameter `T` and the other one the type that is both bounds of the type variable. An example is `put("a")` for a `Both<? super Object>` with `interface Both<T> extends PutOf<T>, PutObject` and the methods `put(T)` and `put(Object)`. The signatures are override-equivalent (JLS 25 §8.4.2, §15.12.2.5), but only equal parameters are taken as such (Impact 4, Frequency 1). Remove this paragraph when the comparison asks for override-equivalent signatures.
+Three kinds of ambiguous calls (JLS 25 §15.12.2.5) are accepted if several methods with override-equivalent signatures fit best. The class file is valid, and the call runs the method that the object has for the descriptor (Impact 2, Frequency 1 each):
+- Two of the methods are concrete, which needs class files of different versions.
+- The results are different type variables, as for `V w(T)` and `U w(Object)`. They are compared by their bounds.
+- For no method is it certain that its result can take the place of the others, but for one it is not known, as for `List<Object> w(T)` and `List<? super Object> w(Object)`.
 
 Class files of different versions can give a lower bound that is not within the bound of the type parameter. A call with a parameter of that type, and an assignment of a value other than `null` to a field of that type, return `NJS1001`, too. This stays, because the class that the reference compiler writes for such a call fails verification (Impact 1, Frequency 1).
 
@@ -449,9 +452,9 @@ An addition such as `strs.get() + 1`, `strs.v += 1`, a `switch` with constants o
 
 A numeric, equality, or logical operator, an index, an array dimension, and a condition accept such a value if the bound is a wrapper class, as in `ints.get() + 1`. So do `++`, `--`, and compound assignments to a field with such a type, if the boxed result is a subtype of the type variable. JLS 25 §5.6 and §15 name only unboxing there, which a type variable does not have (§5.1.8). The reference compiler accepts them, too, except `v++` and `v--` on a field of a class that declares it with such a bound, per `CapturedIncrement` in [Known `javac` Bugs](JAVAC-BUGS.md) (Impact 2, Frequency 2).
 
-Evidence: executed comparisons with both compilers, and compiler tests, but only a static trace for bounds that are inaccessible classes of the JDK, too large, or without a class file. The frequencies are estimates over supported compilations.
+Evidence: executed comparisons with both compilers, and compiler tests, but only a static trace for the three kinds of ambiguous calls, and for bounds that are inaccessible classes of the JDK, too large, or without a class file. The frequencies are estimates over supported compilations.
 
-Mitigation: no wrong class file is written, and a cast to the class, as in `(Integer) ints.get()`, gives the value a type without a type variable where its member is accepted. Remove the first five items when the bounds of a capture are complete, the sixth when casts compare type arguments, the seventh when a value of an inaccessible class can be passed on without a cast, that on `?:` when a `?:` has the type of JLS 25 §15.25.3, and the others when the source can declare type variables. Remove the paragraph on operators when the specification permits unboxing there, or when both compilers refuse it.
+Mitigation: no wrong class file is written, and a cast to the class, as in `(Integer) ints.get()`, gives the value a type without a type variable where its member is accepted. Remove the first five items when the bounds of a capture are complete, the sixth when casts compare type arguments, the seventh when a value of an inaccessible class can be passed on without a cast, that on `?:` when a `?:` has the type of JLS 25 §15.25.3, and the others when the source can declare type variables. Remove an item on ambiguous calls when such a call returns `NJS0001`. Remove the paragraph on operators when the specification permits unboxing there, or when both compilers refuse it.
 
 ## Conversions and comparisons between parameterizations not refused
 

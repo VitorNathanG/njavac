@@ -555,7 +555,7 @@ fn a_value_without_one_type_is_refused() {
     // Only one of the inherited methods has a type variable as its result.
     unsupported(
         &library,
-        "several declarations with one signature in a call of method `m` is unsupported",
+        "several methods with equivalent signatures in a call of method `m` is unsupported",
         &["Object o = u.mixed().m();"],
     );
     unsupported(

@@ -883,7 +883,7 @@ public class BoundAsWildcard {
 }
 ```
 
-- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and `java -Xverify:all BoundAsWildcard` prints `List<Q<? extends Number>>`.
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and `java -Xverify:all BoundAsWildcard` prints `List<Q<? extends Number>>`. It also takes the methods `m(Q<?>)` and `m(Q<? extends Number>)` of two interfaces as one signature, so that a class can inherit both and a call of `m` is accepted. `njavac` returns `NJS0001` for the call, because it is ambiguous (§15.12.2.5).
 - Required `njavac` behavior: select `over(Object)`, and reject the call of `only` with `NJS0001`.
 - Current `njavac` status: such a call returns `NJS1001`, verified by compiler tests with classes from class files.
 
@@ -945,6 +945,82 @@ public class NestedNullOperand {
 - Required `njavac` behavior: reject `UnboxedNullOperand.java` with `NJS0001`, and print `1` and `null` for `NestedNullOperand.java`.
 - The same classification changes the method that a call selects: `select(n == 0 ? 1 : n == 1 ? null : (Integer) 1)` with `select(int)` and `select(Integer)` selects `select(int)` under `javac`, although a reference conditional with a `null` operand does not convert to `int` (§15.12.2.2, §15.12.2.3).
 - Current `njavac` status: implemented (`UnboxedNullOperand.java`, `NestedNullOperand.java`, and `NullOperandOfArgument.java` in `corpus/divergences/`).
+
+#### Method Preferred by Its Result Without a Subsignature (JLS 25 §15.12.2.5, §8.4.2)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: if all maximally specific methods are `abstract` or `default` and have override-equivalent signatures, one can be selected only if its signature is a subsignature of that of each other one, and its result can take the place of theirs (JLS 25 §15.12.2.5). A signature is a subsignature of another one if both are equal, or if it is the erasure of the other one (§8.4.2). For a value with `? super Object`, `name(Object)` is a subsignature of `name(T)`, but not the other way round. The result `Object` cannot take the place of `String`: it is no subtype, and not the erasure (§8.4.5).
+- Minimal reproducers (`ResultWithoutSubsignature.java` and `RawResultOfSubsignature.java`, with one library class):
+
+```java
+package preferred;
+
+import java.util.ArrayList;
+import java.util.List;
+
+public class Named {
+    public interface Typed<T> {
+        String name(T item);
+
+        List<String> names(T item);
+    }
+
+    public interface Plain {
+        Object name(Object item);
+
+        @SuppressWarnings("rawtypes")
+        List names(Object item);
+    }
+
+    public interface Both<T> extends Typed<T>, Plain {}
+
+    static class All implements Both<Object> {
+        public String name(Object item) {
+            return "name";
+        }
+
+        public List<String> names(Object item) {
+            return new ArrayList<String>(List.of("name"));
+        }
+    }
+
+    public static Both<? super Object> of() {
+        return new All();
+    }
+}
+```
+
+```java
+import preferred.Named;
+
+public class ResultWithoutSubsignature {
+    static void name() {
+        Named.of().name("a");
+    }
+}
+```
+
+```java
+import preferred.Named;
+
+public class RawResultOfSubsignature {
+    static String kind(Object value) {
+        return "Object";
+    }
+
+    static String kind(String value) {
+        return "String";
+    }
+
+    public static void main(String[] args) {
+        System.out.println(kind(Named.of().names("a").get(0)));
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` accepts `ResultWithoutSubsignature.java`, and the call has the type `String`. `RawResultOfSubsignature.java` compiles and prints `String`, because the call has the type `List<String>` of `names(T)`. It also accepts `List<T> name(T)` beside `List<?> name(Object)`.
+- Required `njavac` behavior: reject `ResultWithoutSubsignature.java` as ambiguous with `NJS0001`. In `RawResultOfSubsignature.java`, select `names(Object)`, whose raw result `List` can take the place of `List<String>` (§8.4.5), and print `Object`.
+- Current `njavac` status: implemented (`ResultWithoutSubsignature` and `RawResultOfSubsignature` in `corpus/divergences/`).
 
 #### Lower Bound Compared in Place of a Captured Type Variable (JLS 25 §15.12.2.5, §4.10.2, §4.5.2)
 

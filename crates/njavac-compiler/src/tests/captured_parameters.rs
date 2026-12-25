@@ -412,3 +412,125 @@ fn a_lower_bound_counts_beside_a_bound_that_mentions_only_its_variable() {
         ],
     );
 }
+
+/// Interfaces whose methods have signatures of which one can be the erasure of the other.
+const INHERITED: &str = "
+    class Wide : java/lang/Exception
+    class Narrow : Wide
+    interface List = <E:{O}>{O}
+      abstract get(){O} = ()TE;
+    interface PutOf = <T:{O}>{O}
+      abstract put({O})V throws Narrow = (TT;)V
+    interface PutObject
+      abstract put({O})V throws Wide
+      abstract put(J)V
+    interface AlsoPut = <T:{O}>{O}
+      abstract put({O})V throws Wide = (TT;)V
+    interface Three : - PutOf PutObject AlsoPut = <T:{O}>{O}LPutOf<TT;>;LPutObject;LAlsoPut<TT;>;
+    interface NumOf = <T:Ljava/lang/Number;>{O}
+      abstract num(Ljava/lang/Number;)V = (TT;)V
+    interface NumNumber
+      abstract num(Ljava/lang/Number;)V
+      abstract put(Ljava/lang/Number;)V
+    interface Num : - NumOf NumNumber PutOf = <T:Ljava/lang/Number;>{O}LNumOf<TT;>;LNumNumber;LPutOf<TT;>;
+    interface ArrayOf = <T:{O}>{O}
+      abstract array([{O})V = ([TT;)V
+      abstract varargs any([{O})V = ([TT;)V
+    interface ArrayObject
+      abstract array([{O})V
+      abstract varargs any([{O})V
+    interface Arrays : - ArrayOf ArrayObject = <T:{O}>{O}LArrayOf<TT;>;LArrayObject;
+    abstract class Concrete = <T:{O}U:{O}>{O}
+      m({O}{O})V = (TT;TU;)V
+      abstract m({O}{S})V
+    interface One = <T:{O}>{O}
+      abstract one({O})V = (TT;)V
+      abstract two({O}{O})V = (TT;TT;)V
+      abstract text({O}LList;)V = (TT;LList<{S}>;)V
+    interface OneObject = <T:{O}>{O}
+      abstract one({O})V
+      abstract two({O}{O})V = (TT;{O})V
+      abstract text({O}LList;)V = ({O}LList<{S}>;)V
+    interface Other = <T:{O}>{O}
+      abstract one({O})V = (TT;)V
+    interface Ones : - One Other OneObject = <A:{O}B:{O}>{O}LOne<TA;>;LOther<TB;>;LOneObject<TA;>;
+    interface ListOf = <T::LList<{S}>;>{O}
+      abstract list(LList;)V = (TT;)V
+    interface ListText
+      abstract list(LList;)V = (LList<{S}>;)V
+    interface Lists : - ListOf ListText = <T::LList<{S}>;>{O}LListOf<TT;>;LListText;
+    interface ResultOf = <T:{O}>{O}
+      abstract narrow({O}){S} = (TT;){S}
+      abstract wide({O}){O} = (TT;){O}
+      abstract raw({O})LList; = (TT;)LList<{S}>;
+      abstract same({O}){O} = (TT;)TT;
+    interface ResultObject
+      abstract narrow({O}){O}
+      abstract wide({O}){S}
+      abstract raw({O})LList;
+      abstract same({O}){O}
+    interface Results : - ResultOf ResultObject = <T:{O}>{O}LResultOf<TT;>;LResultObject;
+    class Use
+      three()LThree; = ()LThree<-{O}>;
+      num()LNum; = ()LNum<-Ljava/lang/Number;>;
+      arrays()LArrays; = ()LArrays<-{O}>;
+      concrete()LConcrete; = ()LConcrete<-{O}{S}>;
+      ones()LOnes; = ()LOnes<-{O}-{O}>;
+      lists()LLists; = ()LLists<-LList<{S}>;>;
+      strings()LList; = ()LList<{S}>;
+      results()LResults; = ()LResults<-{O}>;";
+
+#[test]
+fn a_call_that_fits_override_equivalent_signatures_selects_one_or_is_ambiguous() {
+    let (_root, library) = class_path(INHERITED);
+    let method = |code: &str| {
+        format!(
+            "class X {{ void o(Object o) {{}} void o(String s) {{}} \
+             void f(Use u) throws Narrow {{ {code} }} }}"
+        )
+    };
+    for (code, descriptor) in [
+        // The call throws only what each of the methods permits.
+        ("u.three().put(\"\");", "(Ljava/lang/Object;)V"),
+        ("u.num().num(null);", "(Ljava/lang/Number;)V"),
+        ("u.arrays().array(null);", "([Ljava/lang/Object;)V"),
+        ("u.arrays().any(\"\", 1);", "([Ljava/lang/Object;)V"),
+        // The only concrete method counts, whatever its descriptor is.
+        (
+            "u.concrete().m(1, \"\");",
+            "(Ljava/lang/Object;Ljava/lang/Object;)V",
+        ),
+        ("o(u.results().wide(1));", "(Ljava/lang/String;)V"),
+        // Only the signature with `Object` is a subsignature of the other one.
+        ("o(u.results().raw(1).get());", "(Ljava/lang/Object;)V"),
+    ] {
+        let found = references(&library, &method(code));
+        let last = found.last().unwrap();
+        assert!(last.ends_with(descriptor), "{code}: {last}");
+    }
+    for call in [
+        // The descriptors differ.
+        "num().put(null)",
+        // Two of the three signatures have different type variables.
+        "ones().one(null)",
+        // Only one parameter has the erasure of the other one.
+        "ones().two(null, null)",
+        // The second parameter does not have the erasure of the other one.
+        "ones().text(null, null)",
+        // The erasure of the type variable is the raw type.
+        "lists().list(u.strings())",
+        // The other signature is no subsignature, and `Object` cannot take the place of `String`.
+        "results().narrow(1)",
+    ] {
+        let (code, message) = refusal(&library, &method(&format!("u.{call};")));
+        assert_eq!(code, SemanticError, "{call}: {message}");
+        assert!(message.contains("is ambiguous"), "{call}: {message}");
+    }
+    // Only one of the results is a type variable.
+    let (code, message) = refusal(&library, &method("u.results().same(1);"));
+    assert_eq!(code, UnsupportedSemantic, "{message}");
+    assert!(
+        message.contains("several methods with equivalent"),
+        "{message}"
+    );
+}

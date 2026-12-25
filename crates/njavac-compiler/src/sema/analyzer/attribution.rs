@@ -2099,18 +2099,15 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 format!("no suitable overload found for {callee}"),
             )
             .into()),
-            // Imports can give equal signatures of different classes.
-            Err(OverloadError::SameParameters(first, second))
-                if candidates[first].owner() == candidates[second].owner() =>
-            {
-                let parameters = candidates[first].parameters();
-                candidates.retain(|it| {
-                    it.parameters() == parameters
-                        && (phase != Phase::VariableArity || it.is_variable_arity())
-                });
-                // Type arguments can make different parameters equal. Without exactly one concrete
-                // method, one is the most specific only if the declared parameters have equal
-                // erasures (JLS 25 §15.12.2.5).
+            Err(OverloadError::OverrideEquivalent(best)) => {
+                let best = candidates
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(it, _)| best.contains(it));
+                let mut candidates: Vec<_> = best.map(|(_, candidate)| candidate).collect();
+                // Type arguments can make different signatures equivalent. Without exactly one
+                // concrete method, one is the most specific only if the declared parameters have
+                // equal erasures (JLS 25 §15.12.2.5).
                 if let Some(concrete) = self.only_concrete(&candidates)? {
                     let method = candidates.swap_remove(concrete);
                     self.require_accessible_component(&method, phase, callee)?;
@@ -2124,7 +2121,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     return Err(ambiguous().into());
                 }
                 match preferred_candidate(classes, &candidates)? {
-                    Some((preferred, result)) => {
+                    Ok((preferred, result)) => {
                         let method = candidates.swap_remove(preferred);
                         self.require_accessible_component(&method, phase, callee)?;
                         Ok(Chosen {
@@ -2135,15 +2132,16 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                             conversion: Relation::Subtype,
                         })
                     }
-                    None => Err(unsupported("several declarations with one signature").into()),
+                    Err(OverloadError::Undecided) => {
+                        Err(unsupported("several methods with equivalent signatures").into())
+                    }
+                    Err(_) => Err(ambiguous().into()),
                 }
             }
             Err(OverloadError::Undecided) => {
                 Err(unsupported("a generic or inaccessible type").into())
             }
-            Err(OverloadError::SameParameters(..) | OverloadError::Ambiguous) => {
-                Err(ambiguous().into())
-            }
+            Err(OverloadError::Ambiguous) => Err(ambiguous().into()),
         }
     }
 
@@ -2310,8 +2308,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             true
         };
         let is_abstract = chosen.method.is_abstract();
-        // The class can have several methods with one signature, of which the call selects one
-        // (JLS 25 §15.12.2.5).
+        // The class can have several methods with override-equivalent signatures, of which the
+        // call selects one (JLS 25 §15.12.2.5).
         let is_alternative = |it: JvmMethod<'_>| {
             let mut others = chosen.others.iter();
             others.any(|other| self.is_method(other, &types[it.owner].record, it.method))
@@ -3412,15 +3410,24 @@ impl MethodCandidate<'_> {
         self.parameter(self.parameter_count() - 1)
     }
 
-    fn parameters(&self) -> Vec<ParameterType> {
-        (0..self.parameter_count())
-            .map(|it| self.parameter(it))
-            .collect()
-    }
-
     fn has_parameters_of(&self, other: &Self) -> bool {
         self.parameter_count() == other.parameter_count()
             && (0..self.parameter_count()).all(|it| self.parameter(it) == other.parameter(it))
+    }
+
+    /// Whether one of the signatures is a subsignature of the other (JLS 25 §8.4.2). Both have one
+    /// name and no type parameters.
+    fn is_override_equivalent(&self, other: &Self) -> bool {
+        self.is_subsignature_of(other) || other.is_subsignature_of(self)
+    }
+
+    /// Whether the signature is that of `other` or its erasure (JLS 25 §8.4.2).
+    fn is_subsignature_of(&self, other: &Self) -> bool {
+        let is_erased =
+            |it| self.parameter(it) == ParameterType::Type(other.parameter(it).erasure());
+        self.has_parameters_of(other)
+            || self.parameter_count() == other.parameter_count()
+                && (0..self.parameter_count()).all(is_erased)
     }
 
     pub(super) fn owner(&self) -> ClassType {
@@ -3797,7 +3804,8 @@ impl ResultUse {
 /// The method that a call selects.
 struct Chosen<'c> {
     method: MethodCandidate<'c>,
-    /// The other abstract and default methods with its signature that the class inherits.
+    /// The other abstract and default methods of the class whose signatures are
+    /// override-equivalent to its own.
     others: Vec<MethodCandidate<'c>>,
     phase: Phase,
     /// The type of the call, if the results of `others` have a part in it.
@@ -3902,15 +3910,15 @@ impl<'c> Chosen<'c> {
     }
 }
 
-/// The position of the candidate whose result can take the place of those of all others,
-/// which have its parameters, and the type of the call (JLS 25 §15.12.2.5). If it is not known
-/// which candidate that is, the type covers the results of all that it can be. Nothing if a
-/// candidate is `static`, a result is not known, none can take the place of the others, or only
-/// some are type variables, which can differ from their bounds.
+/// The position of the candidate whose signature is a subsignature of those of all others and
+/// whose result can take the place of theirs, and the type of the call (JLS 25 §15.12.2.5). If it
+/// is not known which candidate that is, the type covers the results of all that it can be. The
+/// call is ambiguous if there is none. It is undecided if a candidate is `static`, a result is not
+/// known, or only some are type variables, which can differ from their bounds.
 fn preferred_candidate(
     classes: &ClassTable<'_>,
     candidates: &[MethodCandidate<'_>],
-) -> Result<Option<(usize, ValueType)>, LibraryError> {
+) -> Result<Result<(usize, ValueType), OverloadError>, LibraryError> {
     let mut variables = 0;
     let mut results = Vec::with_capacity(candidates.len());
     for candidate in candidates {
@@ -3919,14 +3927,14 @@ fn preferred_candidate(
             MethodCandidate::Library { method, view, .. } => result_type(classes, method, *view)?,
         };
         let Some(result) = result.filter(|_| !candidate.is_static()) else {
-            return Ok(None);
+            return Ok(Err(OverloadError::Undecided));
         };
         variables += usize::from(result.is_variable);
         results.push(result.ty);
     }
     let is_variable = variables > 0;
     if is_variable && variables < results.len() {
-        return Ok(None);
+        return Ok(Err(OverloadError::Undecided));
     }
     let mut possible = Vec::new();
     'results: for (position, &result) in results.iter().enumerate() {
@@ -3934,6 +3942,9 @@ fn preferred_candidate(
         for (other_position, &other) in results.iter().enumerate() {
             if other_position == position {
                 continue;
+            }
+            if !candidates[position].is_subsignature_of(&candidates[other_position]) {
+                continue 'results;
             }
             // A raw result converts to one with type arguments (§8.4.5).
             let found = if other.is_reference() {
@@ -3955,12 +3966,12 @@ fn preferred_candidate(
                 ty: result,
                 is_variable,
             };
-            return Ok(Some((position, value)));
+            return Ok(Ok((position, value)));
         }
         possible.push(position);
     }
     let Some((&first, others)) = possible.split_first() else {
-        return Ok(None);
+        return Ok(Err(OverloadError::Ambiguous));
     };
     // Each possible result is a subtype of the others, so all have one erasure.
     let result = results[first];
@@ -3975,21 +3986,21 @@ fn preferred_candidate(
         .any(|&it| results[it].intersection().is_some())
     {
         // No type covers intersection types with different type arguments.
-        return Ok(None);
+        return Ok(Err(OverloadError::Undecided));
     } else if possible.iter().all(has_arguments) {
         TypeArguments::Given
     } else {
         TypeArguments::Perhaps
     };
     let ty = result.with_arguments(arguments);
-    Ok(Some((first, ValueType { ty, is_variable })))
+    Ok(Ok((first, ValueType { ty, is_variable })))
 }
 
 enum OverloadError {
     NoneApplicable,
-    /// The candidates at these positions are the most specific ones and have the same
-    /// parameter types.
-    SameParameters(usize, usize),
+    /// The candidates at these positions are the most specific ones. One class has them, and their
+    /// signatures are override-equivalent.
+    OverrideEquivalent(Vec<usize>),
     Ambiguous,
     /// The class files leave open which candidate is the most specific one.
     Undecided,
@@ -4038,14 +4049,23 @@ fn most_specific(
             best.push(position);
         }
     }
-    let has_same = |a: usize, b: usize| candidates[a].has_parameters_of(&candidates[b]);
-    Ok(match best[..] {
-        [position] => Ok(position),
-        [first, second, ..] if best.iter().all(|&it| has_same(it, first)) => {
-            Err(OverloadError::SameParameters(first, second))
-        }
-        _ => Err(OverloadError::Ambiguous),
-    })
+    if let [position] = best[..] {
+        return Ok(Ok(position));
+    }
+    let are_equivalent = !best.is_empty()
+        && best.iter().enumerate().all(|(count, &it)| {
+            let candidate = &candidates[it];
+            best[..count].iter().all(|&other| {
+                let other = &candidates[other];
+                // Imports can give equal signatures of different classes.
+                candidate.owner() == other.owner() && candidate.is_override_equivalent(other)
+            })
+        });
+    Ok(Err(if are_equivalent {
+        OverloadError::OverrideEquivalent(best)
+    } else {
+        OverloadError::Ambiguous
+    }))
 }
 
 /// Whether an expression is `this` without a class name, parenthesized or not.

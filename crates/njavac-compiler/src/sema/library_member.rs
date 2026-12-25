@@ -574,6 +574,12 @@ impl ParameterType {
         }
     }
 
+    /// The erasure of the type (JLS 25 §4.6), as a type without type arguments. That of a type
+    /// variable fits the descriptor.
+    pub(super) fn erasure(&self) -> SourceType {
+        self.target().with_arguments(TypeArguments::None)
+    }
+
     /// The type of the components of the parameter, which is an array.
     pub(super) fn component(&self) -> Self {
         match self {

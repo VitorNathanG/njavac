@@ -204,7 +204,7 @@ fn parameter_for(results: &[&str], use_: &str) -> Result<String, String> {
     );
     if compile(&library, &[&source]).is_err() {
         let (code, message) = refusal(&library, &source);
-        assert_eq!(code, UnsupportedSemantic, "{results:?}: {message}");
+        assert_eq!(code, SemanticError, "{results:?}: {message}");
         return Err(message);
     }
     let found = references(&library, &source);
@@ -216,8 +216,7 @@ fn parameter_for(results: &[&str], use_: &str) -> Result<String, String> {
 fn the_type_of_a_call_covers_the_result_of_each_method_that_can_be_preferred() {
     let text = Ok("(Ljava/lang/String;)V".to_owned());
     let object = Ok("(Ljava/lang/Object;)V".to_owned());
-    let conflict = "several declarations with one signature in a call of method `m` is unsupported";
-    let conflict = Err(conflict.to_owned());
+    let conflict = Err("reference to method `m` is ambiguous".to_owned());
     for (results, use_, expected) in [
         // A subtype of all others is preferred, also over a raw type.
         (&["LList<{S}>;", "LList;"][..], ".get()", &text),
