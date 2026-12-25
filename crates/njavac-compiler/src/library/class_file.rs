@@ -59,6 +59,7 @@ pub(crate) struct ClassFileRecord {
     pub(crate) signature: Option<ClassSignature>,
     pub(crate) fields: Vec<FieldRecord>,
     pub(crate) methods: Vec<MethodRecord>,
+    pub(crate) method_names: MethodNames,
     /// The synthetic methods, which source code cannot name but the JVM finds.
     pub(crate) synthetic: Vec<MethodRecord>,
     /// The bridges of a source class, once they are known.
@@ -71,6 +72,20 @@ pub(crate) struct ClassFileRecord {
     pub(crate) permitted: Vec<String>,
     pub(crate) preview: bool,
 }
+
+/// The positions of the methods of a class, sorted by the names of the methods and then by
+/// declaration. They are found when the class is first searched for a method.
+#[derive(Debug, Default)]
+pub(crate) struct MethodNames(OnceLock<Vec<usize>>);
+
+impl PartialEq for MethodNames {
+    /// The methods decide the positions.
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for MethodNames {}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct FieldRecord {
@@ -270,13 +285,42 @@ pub(crate) enum ConstantRecord {
 }
 
 impl ClassFileRecord {
+    /// The methods named `name` and their positions, in the order of the declarations.
+    pub(crate) fn methods_named(
+        &self,
+        name: &str,
+    ) -> impl Iterator<Item = (usize, &MethodRecord)> + Clone + use<'_> {
+        let positions = self.method_names.0.get_or_init(|| {
+            let mut positions: Vec<usize> = (0..self.methods.len()).collect();
+            positions.sort_by_key(|&it| &self.methods[it].name);
+            positions
+        });
+        let name_of = |it: usize| self.methods[it].name.as_str();
+        let start = positions.partition_point(|&it| name_of(it) < name);
+        let count = positions[start..].partition_point(|&it| name_of(it) == name);
+        let positions = positions[start..start + count].iter();
+        positions.map(|&it| (it, &self.methods[it]))
+    }
+
+    /// The method that the JVM finds in the class for `name` and `descriptor`.
+    pub(crate) fn jvm_method(&self, name: &str, descriptor: &str) -> Option<&MethodRecord> {
+        let mut declared = self.methods_named(name).map(|(_, method)| method);
+        let declared = declared.find(|it| it.descriptor == descriptor);
+        declared.or_else(|| {
+            let mut others = self.undeclared_methods();
+            others.find(|it| it.name == name && it.descriptor == descriptor)
+        })
+    }
+
     /// Every method that the JVM can find in the class.
     pub(crate) fn jvm_methods(&self) -> impl Iterator<Item = &MethodRecord> {
+        self.methods.iter().chain(self.undeclared_methods())
+    }
+
+    /// The synthetic methods and the bridges of a source class.
+    fn undeclared_methods(&self) -> impl Iterator<Item = &MethodRecord> {
         let source_bridges = self.source_bridges.get().into_iter().flatten();
-        self.methods
-            .iter()
-            .chain(&self.synthetic)
-            .chain(source_bridges)
+        self.synthetic.iter().chain(source_bridges)
     }
 
     /// A source class whose members are not known yet.
@@ -296,6 +340,7 @@ impl ClassFileRecord {
             signature: None,
             fields: Vec::new(),
             methods: Vec::new(),
+            method_names: MethodNames::default(),
             synthetic: Vec::new(),
             source_bridges: OnceLock::new(),
             inner_classes: nesting.inner_classes,
@@ -668,6 +713,7 @@ pub(super) fn read_class(file: &[u8], origin: Origin) -> Decoded<ClassFileRecord
         signature: None,
         fields,
         methods,
+        method_names: MethodNames::default(),
         synthetic,
         source_bridges: OnceLock::new(),
         inner_classes: Vec::new(),

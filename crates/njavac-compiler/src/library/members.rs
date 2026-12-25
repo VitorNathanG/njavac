@@ -170,10 +170,10 @@ pub(crate) struct NamedMethods<'t> {
 /// The methods named `name` that the class at the start of `types` has, or nothing if this
 /// cannot be decided. They are in the order of the types and then of the declarations.
 pub(crate) fn methods<'t>(types: &'t [Supertype], name: &str) -> Option<Vec<Member<'t>>> {
-    let mut declaring = types.iter().enumerate().filter(|(_, ty)| {
-        let mut methods = ty.record.methods.iter();
-        methods.any(|it| it.name == name)
-    });
+    let mut declaring = types
+        .iter()
+        .enumerate()
+        .filter(|(_, ty)| ty.record.methods_named(name).next().is_some());
     let (first, second) = (declaring.next(), declaring.next());
     if second.is_some() {
         return NamedMethods::new(types, name).members();
@@ -198,15 +198,13 @@ fn declared<'t>(
     ty: &'t Supertype,
     owner: usize,
     name: &str,
-) -> impl Iterator<Item = Member<'t>> + Clone {
-    let methods = ty.record.methods.iter().enumerate();
-    methods
-        .filter(move |(_, it)| it.name == name)
-        .map(move |(position, method)| Member {
-            owner,
-            position,
-            method,
-        })
+) -> impl Iterator<Item = Member<'t>> + Clone + use<'t> {
+    let methods = ty.record.methods_named(name);
+    methods.map(move |(position, method)| Member {
+        owner,
+        position,
+        method,
+    })
 }
 
 /// Whether the access of a method of `owner` lets `subclass` inherit it from a direct supertype

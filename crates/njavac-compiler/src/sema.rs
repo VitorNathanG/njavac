@@ -1293,6 +1293,7 @@ fn analyze_once<'l>(
     let class_scopes = scopes_of_bodies(program, &classes, &scopes, &bodies);
     for (position, (class, scope)) in program.classes.iter().zip(class_scopes).enumerate() {
         if superclasses.leaves_out(position) {
+            classes.leave_out(classes.at(position));
             all_members.push(ClassMembers::empty(classes.at(position)));
             continue;
         }
@@ -1313,7 +1314,8 @@ fn analyze_once<'l>(
     let mut bridges: Vec<Option<Vec<Bridge>>> = Vec::new();
     bridges.resize_with(program.classes.len(), || None);
     for own in &all_members {
-        // A class that is left out has no known supertypes.
+        // The methods of `Object` are checked with the headers, and a class that is left out has
+        // no known supertypes.
         if !classes.has_supertypes(own.id) {
             continue;
         }
@@ -1604,32 +1606,14 @@ fn scopes_of_bodies<'a>(
     scopes.collect()
 }
 
-/// The members of the source classes that can be among the supertypes of others or have
-/// inherited members.
+/// The fields and methods of each source class for the search of members by class record.
 fn recorded_members(
     classes: &ClassTable<'_>,
     all_members: &[ClassMembers<'_>],
     fields: &[FieldInfo],
 ) -> Vec<SourceMembers> {
-    let mut is_recorded = vec![classes.has_class_path(); all_members.len()];
-    for class in all_members.iter().map(|members| members.id) {
-        // A field of a class obscures a member class.
-        if classes.has_member_classes(class) {
-            is_recorded[class.index()] = true;
-        }
-        if classes.has_supertypes(class) {
-            is_recorded[class.index()] = true;
-            let parents = classes.parents(class);
-            for parent in parents.interfaces.iter().chain([&parents.superclass]) {
-                if let ClassType::Source(parent) = parent {
-                    is_recorded[parent.index()] = true;
-                }
-            }
-        }
-    }
-    let recorded = all_members.iter().zip(is_recorded);
-    let recorded = recorded.filter_map(|(members, is_recorded)| is_recorded.then_some(members));
-    recorded
+    all_members
+        .iter()
         .map(|members| {
             let fields = fields[members.fields.clone()].iter().map(|field| {
                 let mut descriptor = String::new();

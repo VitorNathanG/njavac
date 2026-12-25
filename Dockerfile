@@ -2,9 +2,10 @@
 #
 # Deterministic build and execution environments for njavac.
 #
-# Shared stages isolate the reference JDK from the Rust build. Final targets
-# then add only the capabilities needed by deterministic Rust tests, fixture
-# acceptance, verification, or benchmarking.
+# Shared stages isolate the reference JDK from the Rust build. The Rust tests get
+# only its classes, which the compiler reads. Final targets then add only the
+# capabilities needed by deterministic Rust tests, fixture acceptance,
+# verification, or benchmarking.
 #
 # Caching:
 #   * cargo registry + target/ -> cache mounts, so dependency and incremental
@@ -86,6 +87,8 @@ RUN --mount=type=cache,id=njavac-cargo-home,target=/cargo-home \
 
 FROM rust-src AS test
 COPY fixtures ./fixtures
+COPY --from=jdk-fetch /opt/graalvm/lib/modules /opt/graalvm/lib/modules
+ENV JAVA_HOME=/opt/graalvm
 RUN --mount=type=cache,id=njavac-cargo-home,target=/cargo-home \
     --mount=type=cache,id=njavac-target-test,target=/src/target,sharing=locked \
     cargo test --locked --workspace --lib --bins --tests \

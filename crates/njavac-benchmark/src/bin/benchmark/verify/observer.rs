@@ -1928,8 +1928,6 @@ fn mutate_replace_stack_map(
 
 #[cfg(test)]
 mod tests {
-    use njavac::Library;
-
     use super::{
         ClassLayout, mutate_append_line_table, mutate_missing_phantom_long, write_u16, write_u32,
     };
@@ -1939,7 +1937,10 @@ mod tests {
         njavac::compile(
             source,
             "Probe.java",
-            &Library::missing("the program needs none"),
+            &njavac::library_of(
+                Some(std::env::var_os("JAVA_HOME").expect("the tests need JAVA_HOME")),
+                "no JDK",
+            ),
         )
         .unwrap()
         .remove(0)

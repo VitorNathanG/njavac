@@ -1968,9 +1968,15 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             MethodCandidate::Library { method, .. } => std::ptr::eq(*method, found),
             MethodCandidate::Declared { header, .. } => {
                 let class = self.class.all.source_class(record);
-                let headers = class.map(|it| &self.class.all.of(it).method_headers);
-                let mut headers = headers.into_iter().flatten();
-                headers.any(|it| std::ptr::eq(it, *header))
+                class.is_some_and(|it| {
+                    let members = self.class.all.of(it);
+                    let mut named = members
+                        .methods_by_name
+                        .get(header.name.as_str())
+                        .into_iter()
+                        .flatten();
+                    named.any(|it| std::ptr::eq(&members.method_headers[it.index()], *header))
+                })
             }
             MethodCandidate::Inherited(_) => false,
         }

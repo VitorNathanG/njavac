@@ -654,8 +654,7 @@ fn duration_ns(duration: Duration) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        Fixture, Library, OwnedTempRoot, instrumented_preflight, load_fixtures,
-        parse_allocation_profile,
+        Fixture, OwnedTempRoot, instrumented_preflight, load_fixtures, parse_allocation_profile,
     };
 
     const PHASES: &str = "phase\tlex\t1\t2\t2\nphase\tparse\t1\t2\t2\nphase\tsemantic_analysis\t1\t2\t2\nphase\tdesugaring\t1\t2\t2\nphase\tcodegen_planning\t1\t2\t2\nphase\tclassfile_serialization_and_plan_drop\t1\t2\t2\nphase\tanalysis_and_syntax_drop\t1\t2\t2\nphase\tresult_bytes_drop\t1\t2\t2\n";
@@ -679,7 +678,10 @@ mod tests {
 
     #[test]
     fn timing_observer_preflight_matches_ordinary_output() {
-        let library = Library::missing("the program needs none");
+        let library = njavac::library_of(
+            Some(std::env::var_os("JAVA_HOME").expect("the tests need JAVA_HOME")),
+            "no JDK",
+        );
         let temp = OwnedTempRoot::new("preflight").unwrap();
         let path = temp.path().join("X.java");
         std::fs::write(&path, "public class X {}\n").unwrap();

@@ -26,9 +26,9 @@ impl Sources {
         Self(directory)
     }
 
-    /// Run the command in this directory without a JDK.
+    /// Run the command in this directory with the JDK of the tests.
     fn run<A: AsRef<OsStr>>(&self, args: &[A]) -> Output {
-        self.run_with_home(None, args)
+        self.run_with_home(Some(&jdk()), args)
     }
 
     fn run_with_home<A: AsRef<OsStr>>(&self, home: Option<&OsStr>, args: &[A]) -> Output {
@@ -66,6 +66,11 @@ impl Drop for Sources {
     }
 }
 
+/// The directory of the JDK of the tests.
+fn jdk() -> OsString {
+    std::env::var_os("JAVA_HOME").expect("the tests need JAVA_HOME")
+}
+
 /// The class `name` of `files` compiled together.
 fn class_bytes(files: &[(&str, &str)], name: &str) -> Vec<u8> {
     let units: Vec<_> = files
@@ -75,7 +80,7 @@ fn class_bytes(files: &[(&str, &str)], name: &str) -> Vec<u8> {
             source_file,
         })
         .collect();
-    njavac::compile_units(&units, &njavac::library_of(None, NO_JDK))
+    njavac::compile_units(&units, &njavac::library_of(Some(jdk()), NO_JDK))
         .unwrap()
         .into_iter()
         .flat_map(|unit| unit.classes)
@@ -226,7 +231,6 @@ fn a_failed_write_stops_the_run() {
         .args(["-c", "trap '' XFSZ; ulimit -f 16; exec \"$0\" \"$@\""])
         .arg(env!("CARGO_BIN_EXE_njavac"))
         .args(["-d", "out", "One.java", "Four.java"])
-        .env_remove("JAVA_HOME")
         .current_dir(&sources.0)
         .output()
         .unwrap();
@@ -368,15 +372,17 @@ fn paths_need_not_be_utf_8() {
     let user = OsString::from("User.java");
     let system = OsString::from("--system");
     let home = unusual("home");
+    let link = unusual("jdk");
+    std::os::unix::fs::symlink(jdk(), sources.0.join(&link)).unwrap();
 
     let args = [
         system.clone(),
-        home.clone(),
+        link.clone(),
         "-d".into(),
         unusual("out"),
         plain.clone(),
     ];
-    let output = sources.run_with_home(Some(&home), &args);
+    let output = sources.run_with_home(Some(&link), &args);
     assert!(output.status.success(), "{output:?}");
     assert!(sources.0.join(unusual("out")).join("Plain.class").is_file());
 
@@ -435,7 +441,7 @@ fn the_last_class_path_wins_over_the_environment() {
         assert!(sources.run(&[source]).status.success());
     }
     let run = |variable: Option<&str>, args: &[&str]| {
-        let mut command = sources.command(None);
+        let mut command = sources.command(Some(&jdk()));
         if let Some(variable) = variable {
             command.env("CLASSPATH", variable);
         }

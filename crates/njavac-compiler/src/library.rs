@@ -28,7 +28,7 @@ pub(crate) use class_file::{
     ACC_ABSTRACT, ACC_BRIDGE, ACC_FINAL, ACC_INTERFACE, ACC_MANDATED, ACC_NATIVE, ACC_PRIVATE,
     ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, ACC_SYNCHRONIZED, ACC_SYNTHETIC, ACC_VARARGS,
     BridgeCall, ClassFileRecord, ConstantRecord, DeclaredException, FieldRecord, InnerClassRecord,
-    MethodRecord, Nesting, Origin, SearchStart,
+    MethodNames, MethodRecord, Nesting, Origin, SearchStart,
 };
 pub(crate) use dispatch::JvmMethod;
 pub(crate) use generic::any_holds;

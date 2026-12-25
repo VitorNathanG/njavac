@@ -59,9 +59,6 @@ impl Drop for Root {
 pub(super) fn jdk() -> Library {
     let mut classes = standard_classes();
     classes.push(ClassSpec::new(PUBLIC, "request/Other"));
-    let object = ClassSpec::new(PUBLIC, "java/lang/Object");
-    let object = object.method(PROTECTED, "clone", "()Ljava/lang/Object;");
-    classes.push(object.method(PRIVATE, "wait0", "(J)V"));
     for name in ["logging/internal/Other", "logging/internal/Other$In"] {
         classes.push(ClassSpec::new(PUBLIC, name).inner(
             PUBLIC | STATIC,

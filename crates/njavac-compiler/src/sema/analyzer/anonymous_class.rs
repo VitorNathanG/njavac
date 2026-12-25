@@ -51,7 +51,7 @@ impl MethodAnalyzer<'_, '_, '_> {
         if let Some(qualifier) = new_object.qualifier {
             let unknown_before = self.expr_facts.superclasses.unknown_count();
             let superclass = self.resolve_inner_class(qualifier, name, exprs)?;
-            if !classes.has_supertypes(class) {
+            if classes.is_left_out(class) {
                 let found = &mut self.expr_facts.superclasses;
                 found.add(position, superclass.internal_name(classes), unknown_before);
                 for &arg in args {

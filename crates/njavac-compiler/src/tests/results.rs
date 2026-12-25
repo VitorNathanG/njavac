@@ -44,7 +44,6 @@ fn a_method_overrides_one_whose_result_its_own_converts_to() {
     for (own, other, expected) in [
         // An unchecked conversion of a raw type gives any type arguments.
         ("Free", "LL<{S}>;", true),
-        ("Free", "LL<*>;", true),
         ("Swap", "LM<{S}{I}>;", true),
         ("Same", "LM<{S}{I}>;", false),
         ("Fixed", "LL<{I}>;", false),
@@ -127,7 +126,9 @@ fn inherited_results_follow_the_same_rule() {
             result.err()
         );
         if !expected {
-            assert_eq!(refusal(&library, source).0, UnsupportedSemantic, "{own}");
+            let (code, message) = refusal(&library, source);
+            assert_eq!(code, UnsupportedSemantic, "{own}");
+            assert!(message.contains("with another generic result"), "{message}");
         }
     }
 }

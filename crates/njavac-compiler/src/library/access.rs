@@ -1,7 +1,8 @@
 //! Which members of a class some code can use (JLS 25 §6.6).
 
 use super::{
-    ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, ClassFileRecord, Origin, Supertype,
+    ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, ClassFileRecord, JAVA_LANG_OBJECT, Origin,
+    Supertype,
 };
 
 /// How code selects a member.
@@ -113,7 +114,10 @@ impl<'a> Access<'a> {
 
     /// Whether the code is in the body of a class with a supertype other than `Object`.
     pub(crate) fn is_in_subclass(self) -> bool {
-        self.bodies.iter().any(|body| !body.supertypes.is_empty())
+        self.bodies.iter().any(|body| {
+            let mut supertypes = body.supertypes.iter().skip(1);
+            supertypes.any(|it| it.record.name != JAVA_LANG_OBJECT)
+        })
     }
 
     /// Whether the selected member belongs to the class of `body` or a subclass of it (JLS 25

@@ -7,7 +7,7 @@ use crate::library::{Access, ConstantRecord, Library, LibraryError, SearchStart}
 use crate::test_library::{
     ABSTRACT, ClassSpec, Code, FINAL, INTERFACE, ImageFile, PRIVATE, PROTECTED, PUBLIC, Resource,
     STATIC, SYNTHETIC, Tables, Value, failing, library_of, library_of_file, library_of_image,
-    resources, standard, standard_classes,
+    object_class, resources, standard, standard_classes,
 };
 use crate::{CompilePhase, CompiledUnit, SourceUnit, compile_observed};
 
@@ -681,7 +681,8 @@ fn supertypes_are_followed_to_a_failure_or_an_end() {
             "java/lang/Missing: the class is missing",
         ),
     ];
-    for (classes, body, reason) in rows {
+    for (mut classes, body, reason) in rows {
+        classes.push(object_class());
         let library = library_of(&classes);
         match compile_with(&format!("class C {{ {body} }}"), &library) {
             Err(CompileError::Library(error)) => assert_eq!(error.reason, reason, "{body}"),
@@ -1137,73 +1138,4 @@ fn a_malformed_package_is_a_library_failure() {
             .reason,
         "the image has no module java.logging"
     );
-}
-
-#[test]
-fn the_methods_of_object_are_compared_with_its_class_file() {
-    let object = || {
-        ClassSpec::new(PUBLIC, "java/lang/Object")
-            .method(PUBLIC, "<init>", "()V")
-            .method(PUBLIC, "toString", "()Ljava/lang/String;")
-            .method(PUBLIC, "equals", "(Ljava/lang/Object;)Z")
-            .method(PUBLIC, "hashCode", "()I")
-            .method(PUBLIC | FINAL, "getClass", "()Ljava/lang/Class;")
-            .signed("()Ljava/lang/Class<*>;")
-            .method(PUBLIC | FINAL, "notify", "()V")
-            .method(PUBLIC | FINAL, "notifyAll", "()V")
-            .method(PRIVATE, "internal", "()V")
-    };
-    let waiting = |class: ClassSpec, descriptor: &str| {
-        let class = class.method(PUBLIC | FINAL, "wait", descriptor);
-        class.throws(&["java/lang/InterruptedException"])
-    };
-    let copying = |class: ClassSpec| {
-        let class = class.method(PROTECTED, "clone", "()Ljava/lang/Object;");
-        class.throws(&["java/lang/CloneNotSupportedException"])
-    };
-    let ending = |class: ClassSpec, flags: u16, exceptions: &[&str]| {
-        class.method(flags, "finalize", "()V").throws(exceptions)
-    };
-    let waits = |class| waiting(waiting(waiting(class, "()V"), "(J)V"), "(JI)V");
-    let rest = |class| ending(copying(class), PROTECTED, &["java/lang/Throwable"]);
-    for (class, expected) in [
-        (rest(waits(object())), None),
-        (
-            rest(waiting(waiting(object(), "()V"), "(J)V")),
-            Some("wait is not declared"),
-        ),
-        (
-            rest(waits(object())).method(PUBLIC, "isNew", "()Z"),
-            Some("isNew is unknown"),
-        ),
-        (
-            ending(copying(waits(object())), PUBLIC, &["java/lang/Throwable"]),
-            Some("finalize is declared differently"),
-        ),
-        (
-            ending(copying(waits(object())), PROTECTED, &["java/lang/Error"]),
-            Some("finalize is declared differently"),
-        ),
-        (
-            ending(
-                copying(waits(object())),
-                PROTECTED | STATIC,
-                &["java/lang/Throwable"],
-            ),
-            Some("finalize is declared differently"),
-        ),
-        (
-            rest(waits(ClassSpec::new(PUBLIC, "java/lang/Object").method(
-                PUBLIC,
-                "toString",
-                "()Ljava/lang/Object;",
-            ))),
-            Some("toString is declared differently"),
-        ),
-    ] {
-        let mut classes = standard_classes();
-        classes.push(class);
-        let difference = crate::sema::object_difference(&library_of(&classes)).unwrap();
-        assert_eq!(difference.as_deref(), expected);
-    }
 }

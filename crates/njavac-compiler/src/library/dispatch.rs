@@ -44,8 +44,7 @@ impl<'t> JvmMethod<'t> {
         name: &str,
         descriptor: &str,
     ) -> Option<Self> {
-        let mut methods = types[owner].record.jvm_methods();
-        let method = methods.find(|it| it.name == name && it.descriptor == descriptor)?;
+        let method = types[owner].record.jvm_method(name, descriptor)?;
         Some(Self { owner, method })
     }
 

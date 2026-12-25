@@ -868,6 +868,33 @@ pub(crate) fn source_error(error: CompileError) -> Diagnostic {
     }
 }
 
+/// `Object` with the methods of the JDK, without `native`.
+pub(crate) fn object_class() -> ClassSpec {
+    let constant = PUBLIC | FINAL;
+    let interrupted = &["java/lang/InterruptedException"];
+    ClassSpec::new(PUBLIC, JAVA_LANG_OBJECT)
+        .method(PUBLIC, "<init>", "()V")
+        .method(constant, "getClass", "()Ljava/lang/Class;")
+        .signed("()Ljava/lang/Class<*>;")
+        .method(PUBLIC, "hashCode", "()I")
+        .method(PUBLIC, "equals", "(Ljava/lang/Object;)Z")
+        .method(PROTECTED, "clone", "()Ljava/lang/Object;")
+        .throws(&["java/lang/CloneNotSupportedException"])
+        .method(PUBLIC, "toString", "()Ljava/lang/String;")
+        .method(constant, "notify", "()V")
+        .method(constant, "notifyAll", "()V")
+        .method(constant, "wait", "()V")
+        .throws(interrupted)
+        .method(constant, "wait", "(J)V")
+        .throws(interrupted)
+        .method(PRIVATE, "wait0", "(J)V")
+        .throws(interrupted)
+        .method(constant, "wait", "(JI)V")
+        .throws(interrupted)
+        .method(PROTECTED, "finalize", "()V")
+        .throws(&["java/lang/Throwable"])
+}
+
 /// Some classes of the JDK, with a part of their members.
 pub(crate) fn standard_classes() -> Vec<ClassSpec> {
     let interface = |name: &str| ClassSpec::new(PUBLIC_INTERFACE, name);
@@ -906,6 +933,7 @@ pub(crate) fn standard_classes() -> Vec<ClassSpec> {
             .method(PUBLIC, "longValue", "()J")
     };
     vec![
+        object_class(),
         interface("java/io/Serializable"),
         interface("java/lang/Cloneable"),
         interface("java/lang/AutoCloseable")

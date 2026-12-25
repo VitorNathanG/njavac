@@ -17,7 +17,7 @@
 //! item, `while` or `do` condition, and expression carries a 1-based source line
 //! so codegen can build the `LineNumberTable` from source positions.
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::collections::hash_map::Entry;
 use std::num::NonZeroU8;
 use std::ops::Range;
@@ -28,8 +28,8 @@ use crate::java_string::JavaString;
 use crate::library::{
     ACC_ABSTRACT, ACC_FINAL, ACC_INTERFACE, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC,
     Access, Body, ClassFileRecord, FieldRecord, Hierarchy, InnerClassRecord, JAVA_LANG_OBJECT,
-    JAVA_LANG_STRING, Library, LibraryClassId, LibraryError, MethodRecord, Nesting, Origin,
-    SourceClasses, Supertype, UsedClasses,
+    JAVA_LANG_STRING, Library, LibraryClassId, LibraryError, MethodNames, MethodRecord, Nesting,
+    Origin, SourceClasses, Supertype, UsedClasses,
 };
 use crate::span::{Anchor, Span};
 
@@ -1015,6 +1015,7 @@ struct ClassEntry {
     /// The declarations, made when they are first needed.
     record: OnceCell<Arc<ClassFileRecord>>,
     hierarchy: OnceCell<Hierarchy>,
+    is_left_out: Cell<bool>,
 }
 
 impl ClassEntry {
@@ -1088,11 +1089,9 @@ pub fn join_package(package: &str, name: &str) -> String {
 
 #[cfg(test)]
 impl Default for ClassTable<'static> {
-    /// A table without a library.
+    /// A table with the standard library of the tests.
     fn default() -> Self {
-        static MISSING: std::sync::LazyLock<Library> =
-            std::sync::LazyLock::new(|| Library::missing("this test has no library"));
-        Self::new(&MISSING)
+        Self::new(crate::test_library::standard())
     }
 }
 
@@ -1228,14 +1227,19 @@ impl<'l> ClassTable<'l> {
         }
     }
 
-    /// Whether the class has a supertype other than `Object`.
+    /// Whether the class has a resolved supertype other than `Object`.
     pub(crate) fn has_supertypes(&self, class: ClassId) -> bool {
         *self.parents(class) != Parents::NONE
     }
 
-    /// Whether class files can have source classes as supertypes.
-    pub(crate) fn has_class_path(&self) -> bool {
-        self.library.library().has_class_path()
+    /// Record that the superclass of the anonymous class, or of one around it, is not known.
+    pub(crate) fn leave_out(&self, class: ClassId) {
+        self.entries[class.index()].is_left_out.set(true);
+    }
+
+    /// Whether the analysis takes place without the class, because its superclass is not known.
+    pub(crate) fn is_left_out(&self, class: ClassId) -> bool {
+        self.entries[class.index()].is_left_out.get()
     }
 
     /// Add the members to the declarations of source classes. The supertypes that were
@@ -1257,6 +1261,7 @@ impl<'l> ClassTable<'l> {
             let record = record.expect("the table alone has the record");
             record.fields = fields;
             record.methods = methods;
+            record.method_names = MethodNames::default();
         }
     }
 
@@ -1433,6 +1438,7 @@ impl<'l> ClassTable<'l> {
             parents: OnceCell::new(),
             record: OnceCell::new(),
             hierarchy: OnceCell::new(),
+            is_left_out: Cell::new(false),
         });
         Ok(id)
     }

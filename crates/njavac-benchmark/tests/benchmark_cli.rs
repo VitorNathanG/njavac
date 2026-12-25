@@ -25,12 +25,15 @@ fn test_directory(name: &str) -> PathBuf {
     path
 }
 
-fn no_library() -> njavac::Library {
-    njavac::Library::missing("the program needs none")
+fn library() -> njavac::Library {
+    njavac::library_of(
+        Some(std::env::var_os("JAVA_HOME").expect("the tests need JAVA_HOME")),
+        "no JDK",
+    )
 }
 
 fn compile_one(source: &str, source_file: &str) -> Vec<u8> {
-    let mut classes = njavac::compile(source, source_file, &no_library()).unwrap();
+    let mut classes = njavac::compile(source, source_file, &library()).unwrap();
     assert_eq!(classes.len(), 1);
     classes.remove(0).bytes
 }
@@ -77,7 +80,7 @@ fn a_report_measures_every_class_in_new_directories() {
         source,
         source_file,
     });
-    let classes: Vec<_> = njavac::compile_units(&units, &no_library())
+    let classes: Vec<_> = njavac::compile_units(&units, &library())
         .unwrap()
         .into_iter()
         .flat_map(|unit| unit.classes)
