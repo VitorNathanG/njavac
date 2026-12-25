@@ -299,6 +299,83 @@ pub(crate) fn class_for_exception(
     is_same.then(|| Arc::clone(first))
 }
 
+/// Whether it is certain that a value of the class type `ty`, or of an array of it, is one of
+/// `other` by subtyping or by an unchecked conversion (JLS 25 §4.10.2, §5.1.9). `types` are the
+/// class of `ty` and its supertypes, and the one at `position` is the class of `other`, which is
+/// another one with type arguments. Both types have as many dimensions.
+pub(crate) fn certainly_converts(
+    types: &[Supertype],
+    ty: &GenericType,
+    position: usize,
+    other: &GenericType,
+) -> bool {
+    let (Some(own_levels), Some(other_levels)) = (ty.arguments(), other.arguments()) else {
+        return false;
+    };
+    let scope = &types[0].scope;
+    let is_raw = own_levels.is_empty() && scope.has_raw_type();
+    let itself = if own_levels.is_empty() {
+        scope.named(&types[0].record, true)
+    } else {
+        let Some(own_arguments) = arguments_in_scope(&types[0], own_levels) else {
+            return false;
+        };
+        let names = scope.levels.iter().flat_map(|(_, parameters)| parameters);
+        let names = names.map(|it| Arc::clone(&it.name));
+        let own_types = own_arguments.into_iter().map(|it| match it {
+            TypeArgument::Exact(ty) => ty.clone(),
+            TypeArgument::Unbounded | TypeArgument::Extends(_) | TypeArgument::Super(_) => {
+                GenericType::UNKNOWN
+            }
+        });
+        Link::Typed(names.zip(own_types).collect())
+    };
+    let links = ways(types, itself).swap_remove(position);
+    let [Link::Typed(seen)] = &links[..] else {
+        return false;
+    };
+    let Some(other_arguments) = arguments_in_scope(&types[position], other_levels) else {
+        return false;
+    };
+    if is_raw {
+        // Type arguments can be chosen that give each one of the other type.
+        let is_free = |ty: &GenericType| {
+            let mut parameters = scope.levels.iter().flat_map(|(_, parameters)| parameters);
+            let GenericElement::Variable { name, .. } = &ty.element else {
+                return false;
+            };
+            let parameter = parameters.find(|it| it.name == *name);
+            ty.dims == 0 && parameter.is_some_and(|it| it.bounds.iter().all(GenericType::is_object))
+        };
+        let mut chosen = seen.iter().enumerate();
+        return chosen
+            .all(|(at, (_, ty))| is_free(ty) && seen[..at].iter().all(|(_, other)| other != ty));
+    }
+    let mut pairs = seen.iter().zip(other_arguments);
+    pairs.all(|((_, ty), argument)| argument.certainly_contains(&TypeArgument::Exact(ty.clone())))
+}
+
+/// The type arguments `levels` of a type of `class` for each type parameter in its scope. Nothing
+/// if the numbers differ, as for class files of different versions.
+fn arguments_in_scope<'a>(
+    class: &Supertype,
+    levels: &'a [LevelArguments],
+) -> Option<Vec<&'a TypeArgument>> {
+    let scope = &class.scope;
+    if scope.missing.is_some() || scope.levels.len() != levels.len() {
+        return None;
+    }
+    let mut arguments = Vec::new();
+    for (name, parameters) in &scope.levels {
+        let level = levels.iter().find(|it| it.name_length == name.len())?;
+        if level.arguments.len() != parameters.len() {
+            return None;
+        }
+        arguments.extend(&level.arguments);
+    }
+    Some(arguments)
+}
+
 /// The type parameters in scope in a class (JLS 25 §6.3).
 #[derive(Debug, Default)]
 pub(super) struct Scope {

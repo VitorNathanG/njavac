@@ -114,7 +114,30 @@ impl GenericType {
         }
     }
 
-    fn is_object(&self) -> bool {
+    /// Whether it is certain that each type argument is contained in that of `other`, which has
+    /// the same erasure (JLS 25 §4.5.1).
+    pub(crate) fn has_contained_arguments(&self, other: &Self) -> bool {
+        let (Some(own), Some(other)) = (self.arguments(), other.arguments()) else {
+            return false;
+        };
+        let is_contained = |(a, b): (&LevelArguments, &LevelArguments)| {
+            let mut pairs = a.arguments.iter().zip(&b.arguments);
+            a.name_length == b.name_length
+                && a.arguments.len() == b.arguments.len()
+                && pairs.all(|(a, b)| b.certainly_contains(a))
+        };
+        own.len() == other.len() && own.iter().zip(other).all(is_contained)
+    }
+
+    /// The type arguments of a class type or of the element of an array, if they are known.
+    pub(super) fn arguments(&self) -> Option<&[LevelArguments]> {
+        match &self.element {
+            GenericElement::Class { arguments, .. } => arguments.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn is_object(&self) -> bool {
         matches!(&self.element, GenericElement::Class { name, .. } if **name == *JAVA_LANG_OBJECT)
             && self.dims == 0
     }
@@ -360,6 +383,11 @@ impl GenericType {
 }
 
 impl TypeArgument {
+    /// Whether it is certain that this argument contains `other` (JLS 25 §4.5.1).
+    pub(super) fn certainly_contains(&self, other: &Self) -> bool {
+        matches!(self, Self::Unbounded) || self.equals(other) == Some(true)
+    }
+
     pub(super) fn extending(bound: GenericType) -> Self {
         if bound.is_object() {
             Self::Unbounded

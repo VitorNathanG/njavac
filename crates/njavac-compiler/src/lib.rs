@@ -213,6 +213,7 @@ mod tests {
     mod polymorphic_calls;
     mod raw_types;
     mod resources;
+    mod results;
     mod source_interfaces;
     mod static_imports;
     mod synchronized;

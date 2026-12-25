@@ -2,10 +2,10 @@
 //! superclass inherits (JLS 25 §8.4.8.3, §8.4.8.4, §9.4.1), its bridges for those of the
 //! superclass, and the check that the JVM runs the methods that a class has.
 
-use super::library_member::{thrown_exceptions, to_type, unpermitted_exception};
+use super::library_member::{thrown_exceptions, unpermitted_exception};
 use super::member::undecided_methods;
 use super::overriding::{
-    Bridge, erased_exceptions, invocation, overridden_result, parameters_of, used_exceptions,
+    Bridge, erased_exceptions, has_result_for, invocation, parameters_of, used_exceptions,
 };
 use super::subtyping::is_erased_subtype;
 use super::{CONSTRUCTOR_NAME, CallReceiver};
@@ -21,7 +21,7 @@ use std::cell::LazyCell;
 use std::ops::Deref;
 
 /// Whether something holds, if that is certain.
-type Certain = Option<bool>;
+pub(super) type Certain = Option<bool>;
 
 struct Inheritance<'a> {
     class: &'a Class,
@@ -596,7 +596,7 @@ impl<'a> Inheritance<'a> {
         if member.method.flags & ACC_PUBLIC == 0 {
             return refuse("has weaker access than the method");
         }
-        match self.has_result_for(named, member, other)? {
+        match has_result_for(self.classes, named, member, other)? {
             Some(true) => {}
             Some(false) => return refuse("has another result than the method"),
             None => {
@@ -611,41 +611,6 @@ impl<'a> Inheritance<'a> {
             return refuse("throws a checked exception that is not permitted by the method");
         }
         Ok(())
-    }
-
-    /// Whether the result of `member` can take the place of that of `other` (JLS 25
-    /// §8.4.5).
-    fn has_result_for(
-        &self,
-        named: &NamedMethods<'_>,
-        member: &Member<'_>,
-        other: &Member<'_>,
-    ) -> SemaResult<Certain> {
-        let is_void = |it: &Member<'_>| it.method.signature.result.is_none();
-        if is_void(member) || is_void(other) {
-            return Ok(Some(is_void(member) && is_void(other)));
-        }
-        let (Some(own), Some(other)) = (named.result(member), named.result(other)) else {
-            return Ok(None);
-        };
-        // Only the erasure can take the place of a type parameter of the method itself.
-        if other.ty.is_of_method()
-            && (own.erased != other.erased
-                || own.is_of_generic && own.ty.equals(&other.ty) != Some(true))
-        {
-            return Ok(None);
-        }
-        if own.erased == other.erased {
-            let is_certain = own.ty.equals(&other.ty) == Some(true)
-                || !own.ty.has_arguments()
-                || !other.ty.has_arguments();
-            return Ok(is_certain.then_some(true));
-        }
-        Ok(overridden_result(
-            self.classes,
-            to_type(self.classes, &own.erased)?,
-            &other,
-        )?)
     }
 
     /// Check the inherited methods with one signature of which none overrides the others
@@ -698,7 +663,7 @@ impl<'a> Inheritance<'a> {
             for a in &equal {
                 let mut replaces_all = true;
                 for b in &equal {
-                    let replaces = self.has_result_for(named, a, b)?;
+                    let replaces = has_result_for(self.classes, named, a, b)?;
                     is_certain &= replaces.is_some();
                     replaces_all &= replaces == Some(true);
                 }

@@ -2,7 +2,7 @@
 //! bridge methods that a class needs.
 
 use super::inheritance::{
-    check_inherited_methods, check_run_methods, check_type_arguments, names_of_interfaces,
+    Certain, check_inherited_methods, check_run_methods, check_type_arguments, names_of_interfaces,
     overrides, repeated_names,
 };
 use super::library_member::{
@@ -17,8 +17,8 @@ use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::{
     ACC_ABSTRACT, ACC_FINAL, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, BridgeCall,
-    ClassFileRecord, LibraryError, Member, MethodRecord, NamedMethods, Origin, SearchStart,
-    SeenType, Supertype, is_overridable, is_supertype, methods,
+    ClassFileRecord, Element, LibraryError, Member, MethodRecord, NamedMethods, Origin,
+    SearchStart, SeenType, Supertype, certainly_converts, is_overridable, is_supertype, methods,
 };
 use crate::span::Span;
 
@@ -119,7 +119,7 @@ pub(super) fn check_methods(
                 if !is_direct {
                     continue;
                 }
-                check_override(classes, header, own, ty, named, &member, span)?;
+                check_override(classes, header, &own_member, ty, named, &member, span)?;
                 if !own.is_static() && !descriptors.contains(&other.descriptor.as_str()) {
                     descriptors.push(&other.descriptor);
                     let class = ClassType::Source(id);
@@ -283,13 +283,13 @@ fn has_signature_of(
 fn check_override(
     classes: &ClassTable<'_>,
     header: &MethodHeader,
-    own: &MethodRecord,
+    own_member: &Member<'_>,
     ty: &Supertype,
     named: &NamedMethods<'_>,
     member: &Member<'_>,
     span: Span,
 ) -> SemaResult<()> {
-    let other = member.method;
+    let (own, other) = (own_member.method, member.method);
     let refuse = |problem: &str| {
         let class = ty.record.source_name();
         let message = format!("method `{}` {problem} of `{class}`", own.name);
@@ -310,36 +310,69 @@ fn check_override(
     if unpermitted_exception(classes, &header.exceptions, &permitted)?.is_some() {
         return refuse("throws a checked exception that is not permitted by the method");
     }
-    let result = match (&own.signature.result, &other.signature.result) {
-        (None, None) => return Ok(()),
-        (Some(result), Some(_)) => result,
-        _ => return refuse("has another result than the method"),
-    };
-    match named.result(member) {
-        Some(known) if known.erased == result.erased => Ok(()),
-        // Only the erasure can take the place of a type parameter of the method itself.
-        Some(known) if known.ty.is_of_method() => Err(unsupported_override(own, span)),
-        Some(known) => match overridden_result(classes, header.return_type, &known)? {
-            Some(true) => Ok(()),
-            Some(false) => refuse("has another result than the method"),
-            None => Err(unsupported_override(own, span)),
-        },
+    match has_result_for(classes, named, own_member, member)? {
+        Some(true) => Ok(()),
+        Some(false) => refuse("has another result than the method"),
         None => Err(unsupported_override(own, span)),
     }
 }
 
-/// Whether a method with the result `result` can override one with another erased result, if
-/// that is certain. A class can be a subtype of another parameterization.
-pub(super) fn overridden_result(
+/// Whether the result of `member` can take the place of that of `other`, whose signature is
+/// override-equivalent, in the class of `named` (JLS 25 §8.4.5).
+pub(super) fn has_result_for(
     classes: &ClassTable<'_>,
-    result: Type,
-    other: &SeenType,
-) -> Result<Option<bool>, LibraryError> {
-    let erased = to_type(classes, &other.erased)?;
-    if !(erased.is_reference() && is_erased_subtype(classes, result, erased)?) {
-        return Ok(Some(false));
+    named: &NamedMethods<'_>,
+    member: &Member<'_>,
+    other: &Member<'_>,
+) -> Result<Certain, LibraryError> {
+    let is_void = |it: &Member<'_>| it.method.signature.result.is_none();
+    if is_void(member) || is_void(other) {
+        return Ok(Some(is_void(member) && is_void(other)));
     }
-    Ok((!other.ty.has_arguments()).then_some(true))
+    let (Some(own), Some(other)) = (named.result(member), named.result(other)) else {
+        return Ok(None);
+    };
+    let has_equal_erasure = own.erased == other.erased;
+    // Only the erasure can take the place of a type parameter of the method itself.
+    if other.ty.is_of_method() {
+        let is_erasure = has_equal_erasure && !own.is_of_generic && !own.ty.has_arguments();
+        let is_equal = own.ty.equals(&other.ty) == Some(true);
+        return Ok((is_equal || is_erasure).then_some(true));
+    }
+    if !has_equal_erasure {
+        let erased = to_type(classes, &other.erased)?;
+        let is_subtype = erased.is_reference()
+            && is_erased_subtype(classes, to_type(classes, &own.erased)?, erased)?;
+        if !is_subtype {
+            // The erasure of a type parameter is that of its first bound only.
+            return Ok((!own.ty.is_of_method()).then_some(false));
+        }
+    }
+    let is_certain = if !other.ty.has_arguments() {
+        true
+    } else if has_equal_erasure {
+        !own.ty.has_arguments() || own.ty.has_contained_arguments(&other.ty)
+    } else {
+        converts_with_arguments(classes, &own, &other)?
+    };
+    Ok(is_certain.then_some(true))
+}
+
+/// Whether it is certain that `own` converts to `other`, which has type arguments. Its erasure
+/// is a proper subtype of that of `other`.
+fn converts_with_arguments(
+    classes: &ClassTable<'_>,
+    own: &SeenType,
+    other: &SeenType,
+) -> Result<bool, LibraryError> {
+    let (Element::Class(name), Element::Class(class)) =
+        (&own.erased.element, &other.erased.element)
+    else {
+        return Ok(false);
+    };
+    let types = classes.supertypes(classes.class_type(name)?)?;
+    let position = types.iter().position(|it| *it.record.name == **class);
+    Ok(position.is_some_and(|it| certainly_converts(types, &own.ty, it, &other.ty)))
 }
 
 fn access_rank(flags: u16) -> u8 {

@@ -3308,6 +3308,35 @@ class ErasedThrows extends Calm {
 - Required `njavac` behavior: accept these classes.
 - Current `njavac` status: accepts such a class if `Step` and `Calm` come from class files, verified by compiler tests. Generic declarations in the source are unsupported.
 
+### Override Accepted Although Its Result Type Has No Unchecked Conversion to the Overridden One (JLS 25 §8.4.5, §5.1.9)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: JLS 25 §8.4.5 permits a result type that is a subtype of the overridden one, or that an unchecked conversion turns into such a subtype. That conversion (JLS 25 §5.1.9) starts from the raw type of a generic class. A class without type parameters whose superclass is raw is no raw type (JLS 25 §4.8). A raw type whose class gives fixed type arguments to its supertype converts only to types whose arguments contain these. For a type parameter of the overridden method, §8.4.5 permits only its erasure to a method without type parameters.
+- Minimal reproducer (`RawSuperclassResult.java`):
+
+```java
+import java.util.HashSet;
+import java.util.Properties;
+
+public class RawSuperclassResult {
+    static class Names extends HashSet { }
+
+    static class Table extends Properties {
+        public Names keySet() {
+            return new Names();
+        }
+    }
+
+    public static void main(String[] args) {
+        System.out.println(new Table().keySet().size());
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` accepts `Table.keySet`, which overrides a method with the result `Set<Object>`, with an unchecked warning, and `main` prints `0`. It also accepts the raw type of `Fixed<T> extends ArrayList<String>` for `List<Integer>`, and that of `Same<A, B> extends HashMap<A, A>` for `Map<String, Integer>`. It accepts `String m()` for `<T> T m()` and `List<String> m()` for `<T extends List<Integer>> T m()`.
+- Required `njavac` behavior: reject these methods.
+- Current `njavac` status: returns `NJS1001` for each of them, verified by compiler tests with classes from class files. A source class cannot extend a generic class.
+
 ## Paired JDK `25.0.2` Runtime, Reflection, CLI, and Spec-Gap Divergences
 
 Items below are not classified as standalone JLS 25 / JVMS 25 `javac` bytecode-legality violations: they involve core-library reflection bugs paired with JVMS-permitted classfile layouts, CLI-flag asymmetries outside JLS, compiler convention gaps, diagnostic wording defects, or literal-text JLS specification gaps.

@@ -354,7 +354,7 @@ These valid programs return `NJS1001`:
 - a call or an override of `m`, or a class that inherits it, where class files leave open which methods named `m` a class inherits, for example because a `Signature` omits parameters or the class file of an enclosing class is missing (see [Known Issues](KNOWN-ISSUES.md));
 - preview classes and members, a library member class whose binary name a source class has, such as `A$S`, and a class file with the binary name of a source member or local class. A class file whose supertype has the binary name of a local or anonymous source class, or of one inside it, is an error of the class path;
 - `extends` and `implements` with a type that has type parameters or with a sealed one that permits the class;
-- a method that overrides one whose result is a type parameter of the overridden method, unless its own result is the erasure of that; and a method whose result type is a subclass of the parameterized result type of the method that it overrides;
+- a method that overrides or implements one with a parameterized result type, if it is not certain that its own result type is a subtype or converts to it without a check, as for a class with a bounded type parameter, or a result with another bound than the first one of a type parameter;
 - outside an [assignment or argument](#boxing-and-unboxing), `?:` over two types of which neither converts to the other and that share an interface that their common superclass does not implement; `==` and `!=` if one type converts to the other and neither operand has the wider one as a raw type, as with two class literals; and `switch` over a library type other than `Byte`, `Short`, `Character`, and `Integer`.
 
 ## Arrays

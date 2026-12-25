@@ -1,0 +1,164 @@
+use super::class_path::{compile, references};
+use super::library_members::{class_path, refusal};
+use crate::diagnostic::DiagnosticCode::{SemanticError, UnsupportedSemantic};
+
+/// `L` has one type parameter and `M` has two. The other classes give them types.
+const TYPES: &str = "
+    interface L = <E:{O}>{O}
+    interface M = <K:{O}V:{O}>{O}
+    class Free : - L = <T:{O}>{O}LL<TT;>;
+    class Swap : - M = <A:{O}B:{O}>{O}LM<TB;TA;>;
+    class Same : - M = <A:{O}B:{O}>{O}LM<TA;TA;>;
+    class Fixed : - L = <T:{O}>{O}LL<{S}>;
+    class Bound : - L = <T:{O}:Ljava/lang/Runnable;>{O}LL<TT;>;
+    class Rows : - L = <T:{O}>{O}LL<[TT;>;
+    class OfRaw : Free
+    class Text : Free = LFree<{S}>;
+    class Outer = <X:{O}>{O}
+    class Outer$In : - L = <T:{O}>{O}LL<TT;>;
+    static class Outer$Nested : - L = <T:{O}>{O}LL<TT;>;
+    class Outer$Two : - L = <T:{O}>{O}LL<TT;>;
+    interface OneWay : - L = <T:{O}U:{O}>{O}LL<TT;>;
+    class Ways : - L OneWay = <T:{O}U:{O}>{O}LL<TU;>;LOneWay<TT;TU;>;
+    interface Was
+    class OfWas : - Was = <T:{O}>{O}LWas;";
+
+/// Whether a class can override a method whose result has the signature `other` by one whose
+/// result is `own`.
+fn overrides(own: &str, erased: &str, other: &str) -> bool {
+    let classes = format!("{TYPES}\n class Base\n m(){erased} = (){other}");
+    let (_root, library) = class_path(&classes);
+    let source = format!("class X extends Base {{ public {own} m() {{ return null; }} }}");
+    match compile(&library, &[&source]) {
+        Ok(_) => true,
+        Err(_) => {
+            let message = "overriding the generic method `m` is unsupported".to_owned();
+            assert_eq!(refusal(&library, &source), (UnsupportedSemantic, message));
+            false
+        }
+    }
+}
+
+#[test]
+fn a_method_overrides_one_whose_result_its_own_converts_to() {
+    for (own, other, expected) in [
+        // An unchecked conversion of a raw type gives any type arguments.
+        ("Free", "LL<{S}>;", true),
+        ("Free", "LL<*>;", true),
+        ("Swap", "LM<{S}{I}>;", true),
+        ("Same", "LM<{S}{I}>;", false),
+        ("Fixed", "LL<{I}>;", false),
+        ("Bound", "LL<{S}>;", false),
+        ("Rows", "LL<{S}>;", false),
+        ("Ways", "LL<{S}>;", false),
+        ("OfWas", "LWas<{S}>;", false),
+        // A class without type parameters has no raw type.
+        ("OfRaw", "LL<{S}>;", false),
+        ("Text", "LL<{S}>;", true),
+        ("Text", "LL<*>;", true),
+        ("Text", "LL<{I}>;", false),
+        ("Text", "LL<+{C}>;", false),
+        ("Text", "LFree<{S}>;", true),
+    ] {
+        let erased = format!("{};", other.split('<').next().unwrap());
+        assert_eq!(
+            overrides(own, &erased, other),
+            expected,
+            "{own} for {other}"
+        );
+    }
+    assert!(overrides("Free[]", "[LL;", "[LL<{S}>;"));
+}
+
+#[test]
+fn inherited_results_follow_the_same_rule() {
+    let inherited = |erased: &str, own: &str, other: &str| {
+        class_path(&format!(
+            "{TYPES}
+             class A
+               m(){erased} = {own}
+             interface I
+               abstract m()LL; = {other}"
+        ))
+    };
+    let source = "class X extends A implements I { }";
+    for (erased, own, other, expected) in [
+        ("LFree;", "()LFree;", "()LL<{S}>;", true),
+        ("LFree;", "()LFree<{S}>;", "()LL<{S}>;", true),
+        ("LFree;", "()LFree<{I}>;", "()LL<{S}>;", false),
+        ("LFree;", "()LFree<+{S}>;", "()LL<{S}>;", false),
+        ("LFree;", "()LFree<*>;", "()LL<*>;", true),
+        ("LL;", "()LL<{S}>;", "()LL<*>;", true),
+        ("LL;", "()LL<+{S}>;", "()LL<{S}>;", false),
+        ("LOuter$Two;", "()LOuter<{I}>.Two<{S}>;", "()LL<{S}>;", true),
+        (
+            "LOuter$Two;",
+            "()LOuter<{I}>.Two<{S}>;",
+            "()LL<{I}>;",
+            false,
+        ),
+        // The other result is that of the second bound.
+        (
+            "Ljava/lang/Number;",
+            "<T:Ljava/lang/Number;:LL<{I}>;>()TT;",
+            "<T:Ljava/lang/Number;:LL<{I}>;>()LL<{I}>;",
+            false,
+        ),
+        // Only an inner class has a raw type because of its enclosing class.
+        ("LOuter$Nested;", "()LOuter$Nested;", "()LL<{S}>;", true),
+        ("LOuter$In;", "()LOuter$In;", "()LL<{S}>;", false),
+        // A type parameter is no raw type.
+        (
+            "LFree;",
+            "<T:LFree<{I}>;>()TT;",
+            "<T:LFree<{I}>;>()LL<{S}>;",
+            false,
+        ),
+        // Only the erasure of a type parameter of the other method replaces it.
+        ("LL;", "()LL;", "<T::LL<{I}>;>()TT;", true),
+        ("LL;", "()LL<{S}>;", "<T::LL<{I}>;>()TT;", false),
+    ] {
+        let (_root, library) = inherited(erased, own, other);
+        let result = compile(&library, &[source]);
+        assert_eq!(
+            result.is_ok(),
+            expected,
+            "{own} for {other}: {:?}",
+            result.err()
+        );
+        if !expected {
+            assert_eq!(refusal(&library, source).0, UnsupportedSemantic, "{own}");
+        }
+    }
+}
+
+#[test]
+fn equal_classes_are_compared_without_their_supertypes() {
+    let (_root, library) = class_path(
+        "interface L : - Gone = <E:{O}>{O}LGone;
+         interface J
+           abstract m()LL; = ()LL<{S}>;
+         interface K
+           abstract m()LL; = ()LL<*>;",
+    );
+    compile(&library, &["abstract class X implements J, K { }"]).unwrap();
+}
+
+#[test]
+fn one_of_several_inherited_results_replaces_the_others() {
+    let (_root, library) = class_path(&format!(
+        "{TYPES}
+         class Other : - L = <T:{{O}}>{{O}}LL<TT;>;
+         interface I
+           abstract m()LL; = ()LL<{{S}}>;
+         interface J
+           abstract m()LFree;
+         interface K
+           abstract m()LOther;"
+    ));
+    let source = "abstract class X implements I, J { static void f(X x) { x.m(); } }";
+    assert_eq!(references(&library, source), ["virtual X.m:()LFree;"]);
+    let (code, message) = refusal(&library, "abstract class X implements I, J, K { }");
+    assert_eq!(code, SemanticError);
+    assert!(message.contains("have incompatible results"), "{message}");
+}
