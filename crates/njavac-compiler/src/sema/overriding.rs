@@ -122,6 +122,7 @@ pub(super) fn check_methods(
         if class.is_interface() {
             check_default_method(classes, own, span)?;
         }
+        let mut has_overridden = false;
         let first_bridge = bridges.len();
         let mut bridged: Vec<&str> = Vec::new();
         let mut overloaded: Vec<(&MethodRecord, bool)> = Vec::new();
@@ -160,12 +161,27 @@ pub(super) fn check_methods(
                     continue;
                 }
                 check_override(classes, header, &own_member, ty, named, &member, span)?;
+                has_overridden |= !own.is_static();
                 let is_new =
                     own.descriptor != other.descriptor && !bridged.contains(&&*other.descriptor);
                 if !own.is_static() && is_new {
                     bridged.push(&other.descriptor);
                     bridges.push(Bridge::new(classes, id, other, own, CallReceiver::This)?);
                 }
+            }
+        }
+        // JLS 25 §9.6.4.4
+        if let Some(annotation) = header.override_annotation {
+            let problem = if own.is_static() {
+                Some("is static and cannot override a method")
+            } else if !has_overridden {
+                Some("does not override a method")
+            } else {
+                None
+            };
+            if let Some(problem) = problem {
+                let message = format!("method `{}` {problem}", own.name);
+                return Err(Diagnostic::semantic(annotation, message).into());
             }
         }
         // A bridge also replaces an unrelated method with its descriptor (JLS 25 §8.4.8.3).

@@ -116,6 +116,7 @@ pub enum TokenKind {
     Comma,      // ,
     Dot,        // .
     Ellipsis,   // ...
+    At,         // @
     Question,   // ?
     Colon,      // :
     ColonColon, // ::
@@ -236,6 +237,7 @@ impl fmt::Display for TokenKind {
             Self::Comma => ",",
             Self::Dot => ".",
             Self::Ellipsis => "...",
+            Self::At => "@",
             Self::Question => "?",
             Self::Colon => ":",
             Self::ColonColon => "::",

@@ -1521,6 +1521,7 @@ mod tests {
                 has_assertion: false,
                 members: vec![ClassMember::Method(MethodDecl {
                     span: Span::new(0, 80),
+                    annotations: Vec::new(),
                     modifiers: MethodModifiers::public_static(),
                     name: Name {
                         text: "main".into(),

@@ -13,7 +13,7 @@ use crate::test_library::{
 };
 
 /// Class files in the packages `p` and `g`.
-fn class_files() -> (Root, Library) {
+pub(super) fn class_files() -> (Root, Library) {
     let open = |name: &str| ClassSpec::new(PUBLIC, name).method(PUBLIC, "<init>", "()V");
     let interface = |name: &str| ClassSpec::new(PUBLIC | INTERFACE | ABSTRACT, name);
     let nest = |class: ClassSpec, flags: u16, name: &str| nest_in("p/Outer", class, flags, name);

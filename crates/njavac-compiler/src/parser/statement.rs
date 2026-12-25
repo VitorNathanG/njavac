@@ -3,7 +3,6 @@ use crate::ast::{
     CatchClause, ClassPlace, ConstructorCallee, ExprId, ExprKind, ForCond, ForExpr, ForInit,
     ForStmt, LocalDecl, LocalDeclId, LocalDeclarator, LocalKind, Name, Resource, Stmt, StmtKind,
     SwitchForm, SwitchGroup, SwitchLabel, Synchronized, TryResource,
-    validate_no_duplicate_or_conflicting_access,
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::lexer::{Token, TokenKind};
@@ -167,25 +166,25 @@ impl Parser {
         ))
     }
 
-    /// Whether modifiers of any kind and then `class` or `interface` follow.
+    /// Whether an annotation or a class follows, perhaps after keywords of any kind.
     fn starts_local_class(&self) -> bool {
         let mut offset = 0;
         while member_modifier_kind(self.peek_kind(offset)).is_some() {
             offset += 1;
         }
-        matches!(
-            self.peek_kind(offset),
-            TokenKind::Class | TokenKind::Interface
-        )
+        match self.peek_kind(offset) {
+            TokenKind::Class | TokenKind::Interface => true,
+            TokenKind::At => matches!(self.peek_kind(offset + 1), TokenKind::Ident(_)),
+            _ => false,
+        }
     }
 
     #[inline(never)]
     fn local_class(&mut self) -> CompileResult<StmtKind> {
         let start = self.span();
-        let modifiers = self.scan_member_modifiers();
-        validate_no_duplicate_or_conflicting_access(&modifiers)
-            .map_err(|(span, message)| Diagnostic::parse(span, message))?;
-        let position = self.class(start, &modifiers, ClassPlace::InBlock)?;
+        let modifiers = self.modifiers()?;
+        modifiers.refuse_annotations()?;
+        let position = self.class(start, &modifiers.keywords, ClassPlace::InBlock)?;
         let member = self.member.as_mut();
         member.expect("a statement is in a member").last_local = Some(position);
         Ok(StmtKind::LocalClass(position))
@@ -716,7 +715,9 @@ impl Parser {
     }
 
     fn is_switch_pattern_label(&self) -> bool {
-        TypeLookahead::new(&self.tokens, self.pos).match_switch_pattern_label()
+        let has_annotation =
+            matches!(self.peek(), TokenKind::Final) && matches!(self.peek_kind(1), TokenKind::At);
+        has_annotation || TypeLookahead::new(&self.tokens, self.pos).match_switch_pattern_label()
     }
 
     /// Whether `null` or `null, default` and a separator follow.

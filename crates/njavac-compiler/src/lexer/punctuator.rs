@@ -71,12 +71,7 @@ impl Lexer<'_> {
             Some(b'^') => self.if_eq(TokenKind::CaretEq, TokenKind::Caret),
             Some(b'<') => self.less(),
             Some(b'>') => self.greater(),
-            Some(b'@') => {
-                return Err(Diagnostic::unsupported_syntax(
-                    self.span_from(start),
-                    "unsupported Java punctuator: @",
-                ));
-            }
+            Some(b'@') => TokenKind::At,
             _ => {
                 self.pos = start;
                 return Err(self.unexpected_character());

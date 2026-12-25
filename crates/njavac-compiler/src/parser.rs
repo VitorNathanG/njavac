@@ -9,7 +9,8 @@
 //! `while`, `do-while`, basic `for`, labeled statements, `break`/`continue`,
 //! `return`, `throw`, `try` with `catch` and `finally`, `switch`, `this()` and `super()`
 //! calls, and statement expressions (method calls, object creation, assignments,
-//! compound assignments, and `++`/`--`).
+//! compound assignments, and `++`/`--`). Annotations without elements can stand among the
+//! modifiers of a method.
 //!
 //! Expression precedence (loosest to tightest):
 //!
@@ -21,18 +22,19 @@ mod expression;
 mod statement;
 
 use crate::ast::{
-    ArrayInit, ArrayInitArena, ArrayInitId, Class, ClassKind, ClassMember, ClassModifiers,
-    ClassPlace, ConstructorDecl, ExprArena, ExprId, ExprKind, FieldDecl, FieldDeclarator,
-    FieldModifiers, Import, InitializerBlock, LocalKind, LocalPlace, MethodBody, MethodDecl,
-    MethodKind, MethodModifiers, Modifier, ModifierKind, Name, Param, PrimitiveType, Program,
-    QualifiedName, ReturnTypeSyntax, TypeBase, TypeSyntax, Unit, VarInit, Visibility,
+    Annotation, ArrayInit, ArrayInitArena, ArrayInitId, Class, ClassKind, ClassMember,
+    ClassModifiers, ClassPlace, ConstructorDecl, ExprArena, ExprId, ExprKind, FieldDecl,
+    FieldDeclarator, FieldModifiers, Import, InitializerBlock, LocalKind, LocalPlace, MethodBody,
+    MethodDecl, MethodKind, MethodModifiers, Modifier, ModifierKind, Name, Param, PrimitiveType,
+    Program, QualifiedName, ReturnTypeSyntax, TypeBase, TypeSyntax, Unit, VarInit, Visibility,
     validate_constructor_modifiers, validate_no_duplicate_or_conflicting_access,
 };
-use crate::diagnostic::{CompileResult, Diagnostic, UnitDiagnostic};
+use crate::diagnostic::{CompileResult, Diagnostic, DiagnosticCode, UnitDiagnostic};
 use crate::lexer::{Token, TokenKind};
 use crate::span::{Anchor, Span};
 
 const UNSUPPORTED_MODIFIER: &str = "`sealed`, `non-sealed`, and `strictfp` types are unsupported";
+const UNSUPPORTED_ANNOTATION: &str = "an annotation is supported only on a method";
 
 /// Parse the token streams of source units (as produced by `lexer::lex`).
 pub fn parse(units: Vec<Vec<Token>>) -> Result<Program, UnitDiagnostic> {
@@ -52,6 +54,7 @@ pub fn parse(units: Vec<Vec<Token>>) -> Result<Program, UnitDiagnostic> {
         parser.tokens = tokens;
         parser.pos = 0;
         let parsed = parser.compilation_unit();
+        let parsed = parsed.map_err(|error| parser.unsupported_annotation(error));
         parsed_units.push(parsed.map_err(|diagnostic| diagnostic.in_unit(unit))?);
     }
     Ok(Program {
@@ -74,6 +77,25 @@ struct Parser {
     classes: Vec<Class>,
     /// The class member that is being parsed.
     member: Option<MemberPlace>,
+}
+
+/// The keywords and the annotations before a declaration, each in the order of the text.
+struct Modifiers {
+    keywords: Vec<Modifier>,
+    annotations: Vec<Annotation>,
+}
+
+impl Modifiers {
+    /// Refuse annotations on a declaration that is no method.
+    fn refuse_annotations(&self) -> CompileResult<()> {
+        match self.annotations.first() {
+            Some(annotation) => Err(Diagnostic::unsupported_syntax(
+                annotation.span,
+                UNSUPPORTED_ANNOTATION,
+            )),
+            None => Ok(()),
+        }
+    }
 }
 
 /// The place of a class member, whose body can declare local classes.
@@ -142,6 +164,18 @@ impl Parser {
     fn missing(&self, expected: impl std::fmt::Display) -> Diagnostic {
         let span = Span::empty(self.previous_span().end);
         Diagnostic::parse(span, format!("expected {expected}, found {}", self.peek()))
+    }
+
+    /// The refusal of an annotation in place of `error`, if that is about an `@`, at which the
+    /// parser then stopped.
+    fn unsupported_annotation(&self, error: Diagnostic) -> Diagnostic {
+        let is_about_annotation = matches!(self.peek(), TokenKind::At)
+            && (error.span == self.span() || error.span == self.missing(TokenKind::At).span);
+        if error.code != DiagnosticCode::ParseError || !is_about_annotation {
+            return error;
+        }
+        let message = format!("{}; {UNSUPPORTED_ANNOTATION}", error.message);
+        Diagnostic::unsupported_syntax(self.span(), message)
     }
 
     /// Consume an identifier as a source-level name occurrence.
@@ -261,19 +295,20 @@ impl Parser {
 
     fn top_level_class(&mut self) -> CompileResult<()> {
         let start = self.span();
-        let modifiers = self.scan_member_modifiers();
-        validate_no_duplicate_or_conflicting_access(&modifiers)
-            .map_err(|(s, m)| Diagnostic::parse(s, m))?;
+        let modifiers = self.modifiers()?;
+        modifiers.refuse_annotations()?;
         self.refuse_sealed_class()?;
-        self.class(start, &modifiers, ClassPlace::TopLevel)?;
+        self.class(start, &modifiers.keywords, ClassPlace::TopLevel)?;
         Ok(())
     }
 
     /// Refuse the modifiers `sealed` and `non-sealed`. Their words are names elsewhere.
     fn refuse_sealed_class(&self) -> CompileResult<()> {
         let next = self.peek_kind(1);
-        let is_declaration = matches!(next, TokenKind::Class | TokenKind::Interface)
-            || member_modifier_kind(next).is_some();
+        let is_declaration = matches!(
+            next,
+            TokenKind::Class | TokenKind::Interface | TokenKind::At
+        ) || member_modifier_kind(next).is_some();
         let is_sealed = self.is_at_word("sealed") && is_declaration
             || self.is_at_word("non") && matches!(next, TokenKind::Minus);
         if is_sealed {
@@ -444,14 +479,54 @@ impl Parser {
         Ok(position)
     }
 
-    fn scan_member_modifiers(&mut self) -> Vec<Modifier> {
-        let mut modifiers = Vec::new();
-        while let Some(kind) = member_modifier_kind(self.peek()) {
-            let span = self.span();
-            self.bump();
-            modifiers.push(Modifier { kind, span });
+    // modifiers -> { keyword | annotation }
+    fn modifiers(&mut self) -> CompileResult<Modifiers> {
+        let mut keywords = Vec::new();
+        let mut annotations = Vec::new();
+        loop {
+            if let Some(kind) = member_modifier_kind(self.peek()) {
+                let span = self.span();
+                self.bump();
+                keywords.push(Modifier { kind, span });
+            } else if matches!(self.peek(), TokenKind::At)
+                && !matches!(self.peek_kind(1), TokenKind::Interface)
+            {
+                annotations.push(self.annotation()?);
+            } else {
+                break;
+            }
         }
-        modifiers
+        validate_no_duplicate_or_conflicting_access(&keywords)
+            .map_err(|(s, m)| Diagnostic::parse(s, m))?;
+        Ok(Modifiers {
+            keywords,
+            annotations,
+        })
+    }
+
+    // annotation -> `@` name [ `(` `)` ]
+    fn annotation(&mut self) -> CompileResult<Annotation> {
+        let start = self.span();
+        self.bump();
+        if !matches!(self.peek(), TokenKind::Ident(_)) {
+            let message = format!("expected a name after `@`, found {}", self.peek());
+            return Err(Diagnostic::parse(start, message));
+        }
+        let first = self.expect_name()?;
+        let name = self.qualified_name(first)?;
+        check_type_name(&name.name)?;
+        if matches!(self.peek(), TokenKind::LParen) {
+            if !matches!(self.peek_kind(1), TokenKind::RParen) {
+                return Err(Diagnostic::unsupported_syntax(
+                    self.span(),
+                    "the elements of an annotation are unsupported",
+                ));
+            }
+            self.bump();
+            self.bump();
+        }
+        let span = start.join(self.previous_span());
+        Ok(Annotation { span, name })
     }
 
     /// Whether a block and not a `;` follows the header of a method.
@@ -468,9 +543,7 @@ impl Parser {
     fn class_member(&mut self, position: usize) -> CompileResult<Option<ClassMember>> {
         let start = self.span();
         let line = self.line();
-        let modifiers = self.scan_member_modifiers();
-        validate_no_duplicate_or_conflicting_access(&modifiers)
-            .map_err(|(s, m)| Diagnostic::parse(s, m))?;
+        let modifiers = self.modifiers()?;
         self.refuse_sealed_class()?;
         if matches!(self.peek(), TokenKind::Class | TokenKind::Interface) {
             let place = if self.classes[position].is_interface() {
@@ -478,10 +551,11 @@ impl Parser {
             } else {
                 ClassPlace::InClass
             };
-            self.class(start, &modifiers, place)?;
+            modifiers.refuse_annotations()?;
+            self.class(start, &modifiers.keywords, place)?;
             return Ok(None);
         }
-        self.simple_member(position, start, line, &modifiers)
+        self.simple_member(position, start, line, modifiers)
             .map(Some)
     }
 
@@ -492,9 +566,10 @@ impl Parser {
         position: usize,
         start: Span,
         line: u32,
-        modifiers: &[Modifier],
+        modifiers: Modifiers,
     ) -> CompileResult<ClassMember> {
         let class = self.classes[position].kind;
+        let keywords = modifiers.keywords.as_slice();
         match self.peek() {
             TokenKind::LBrace if class == ClassKind::Interface => {
                 return Err(Diagnostic::parse(
@@ -503,7 +578,8 @@ impl Parser {
                 ));
             }
             TokenKind::LBrace => {
-                let member = match modifiers {
+                modifiers.refuse_annotations()?;
+                let member = match keywords {
                     [] => ClassMember::InstanceInit,
                     [modifier] if modifier.kind == ModifierKind::Static => ClassMember::StaticInit,
                     [modifier, ..] => {
@@ -554,7 +630,8 @@ impl Parser {
                     && *ident == self.classes[position].name
                     && matches!(self.peek_kind(1), TokenKind::LParen) =>
             {
-                let visibility = validate_constructor_modifiers(modifiers)
+                modifiers.refuse_annotations()?;
+                let visibility = validate_constructor_modifiers(keywords)
                     .map_err(|(s, m)| Diagnostic::parse(s, m))?;
                 return self.constructor(visibility).map(ClassMember::Constructor);
             }
@@ -581,10 +658,10 @@ impl Parser {
             }
             let throws = self.throws_clause()?;
             let (method_mods, kind) = if class == ClassKind::Interface {
-                MethodModifiers::of_interface(modifiers)
+                MethodModifiers::of_interface(keywords)
             } else {
                 let has_body = self.has_method_body()?;
-                MethodModifiers::validate(modifiers, has_body, class, name.span)
+                MethodModifiers::validate(keywords, has_body, class, name.span)
             }
             .map_err(|(s, m)| Diagnostic::parse(s, m))?;
 
@@ -606,6 +683,7 @@ impl Parser {
             let span = start.join(self.previous_span());
             return Ok(ClassMember::Method(MethodDecl {
                 span,
+                annotations: modifiers.annotations,
                 modifiers: method_mods,
                 return_type,
                 name,
@@ -615,6 +693,7 @@ impl Parser {
             }));
         }
 
+        modifiers.refuse_annotations()?;
         let ty = match return_type {
             ReturnTypeSyntax::Void(span) => {
                 return Err(Diagnostic::parse(span, "field cannot have type `void`"));
@@ -622,9 +701,9 @@ impl Parser {
             ReturnTypeSyntax::Type(ty) => ty,
         };
         let field_mods = if class == ClassKind::Interface {
-            FieldModifiers::of_interface(modifiers)
+            FieldModifiers::of_interface(keywords)
         } else {
-            FieldModifiers::validate(modifiers)
+            FieldModifiers::validate(keywords)
         };
         let field_mods = field_mods.map_err(|(s, m)| Diagnostic::parse(s, m))?;
         let mut declarators = Vec::new();

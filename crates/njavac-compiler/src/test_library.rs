@@ -20,6 +20,7 @@ pub(crate) const NATIVE: u16 = 0x0100;
 pub(crate) const INTERFACE: u16 = 0x0200;
 pub(crate) const ABSTRACT: u16 = 0x0400;
 pub(crate) const SYNTHETIC: u16 = 0x1000;
+const ANNOTATION: u16 = 0x2000;
 const PUBLIC_INTERFACE: u16 = PUBLIC | INTERFACE | ABSTRACT;
 
 /// The value of a `ConstantValue` attribute.
@@ -946,6 +947,8 @@ pub(crate) fn standard_classes() -> Vec<ClassSpec> {
             .method(PUBLIC | ABSTRACT, "close", "()V")
             .throws(&["java/io/IOException"]),
         interface("java/lang/Appendable"),
+        ClassSpec::new(PUBLIC_INTERFACE | ANNOTATION, "java/lang/Deprecated"),
+        ClassSpec::new(PUBLIC_INTERFACE | ANNOTATION, "java/lang/Override"),
         interface("java/lang/Runnable").method(PUBLIC | ABSTRACT, "run", "()V"),
         interface("java/lang/CharSequence")
             .method(PUBLIC | ABSTRACT, "length", "()I")

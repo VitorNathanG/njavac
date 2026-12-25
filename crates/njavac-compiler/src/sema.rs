@@ -58,10 +58,10 @@ use std::cell::OnceCell;
 use std::ops::Range;
 
 use crate::ast::{
-    ArrayElement, ArrayInitArena, ArrayInitId, ArrayType, BinOp, Class, ClassId, ClassMember,
-    ClassTable, ClassTableError, ClassType, ClassUse, CmpOp, ExprArena, ExprId, ExprKind,
-    IntersectionId, LocalContext, LocalDeclId, LocalKind, LocalScope, MethodBody, Name, Param,
-    PrimitiveType, Program, QualifiedName, ReturnTypeSyntax, SourceMembers, Type, TypeBase,
+    Annotation, ArrayElement, ArrayInitArena, ArrayInitId, ArrayType, BinOp, Class, ClassId,
+    ClassMember, ClassTable, ClassTableError, ClassType, ClassUse, CmpOp, ExprArena, ExprId,
+    ExprKind, IntersectionId, LocalContext, LocalDeclId, LocalKind, LocalScope, MethodBody, Name,
+    Param, PrimitiveType, Program, QualifiedName, ReturnTypeSyntax, SourceMembers, Type, TypeBase,
     TypeSyntax, UnaryOp, Unit, VarInit, Visibility, join_package,
 };
 use crate::diagnostic::{CompileError, Diagnostic, SemaError, SemaResult};
@@ -245,6 +245,8 @@ pub struct MethodHeader {
     pub(crate) descriptor: String,
     /// The binary names of the classes of the `throws` clause.
     pub(crate) exceptions: Vec<String>,
+    /// The place of `@Override`.
+    override_annotation: Option<Span>,
 }
 
 impl MethodHeader {
@@ -2191,6 +2193,27 @@ fn resolve_exception(name: &QualifiedName, scope: Scope<'_>) -> SemaResult<Class
     Ok(class)
 }
 
+/// The place of `@Override` among the annotations of a method. Others are unsupported.
+fn find_override(annotations: &[Annotation], scope: Scope<'_>) -> SemaResult<Option<Span>> {
+    let mut place = None;
+    for Annotation { span, name } in annotations {
+        let class = scope.resolve_class(name, name.span())?;
+        let record = scope.classes.record(class)?;
+        if !record.is_annotation_interface() {
+            let message = format!("`{}` is not an annotation interface", record.source_name());
+            return Err(Diagnostic::semantic(*span, message).into());
+        }
+        if *record.name != *"java/lang/Override" {
+            let message = format!("the annotation `{}` is unsupported", record.source_name());
+            return Err(Diagnostic::unsupported_semantic(*span, message).into());
+        }
+        if place.replace(*span).is_some() {
+            return Err(Diagnostic::semantic(*span, "repeated annotation `Override`").into());
+        }
+    }
+    Ok(place)
+}
+
 /// The types that a descriptor has for `types`.
 fn erasures(classes: &ClassTable<'_>, types: &[SourceType]) -> Vec<Type> {
     types.iter().map(|it| it.erasure(classes)).collect()
@@ -2245,6 +2268,7 @@ fn constructor_header(
         return_type: Type::Void,
         source_return_type: SourceType::Void,
         exceptions,
+        override_annotation: None,
     }
 }
 
@@ -2382,6 +2406,7 @@ fn collect_class_headers<'a>(
                     MethodBody::Abstract => Implementation::Abstract,
                 };
 
+                let override_annotation = find_override(&method.annotations, scope)?;
                 let return_type = match &method.return_type {
                     ReturnTypeSyntax::Void(_) => SourceType::Void,
                     ReturnTypeSyntax::Type(ty) => resolve_declared_type(ty, 0, scope)?,
@@ -2408,6 +2433,7 @@ fn collect_class_headers<'a>(
                     source_return_type: return_type,
                     descriptor,
                     exceptions: resolve_exceptions(&method.throws, scope)?,
+                    override_annotation,
                 });
             }
             ClassMember::StaticInit(_) | ClassMember::InstanceInit(_) => {
@@ -3740,6 +3766,7 @@ mod tests {
         let mk_method = |name: &str, local, e1, t1: PrimitiveType, call_expr| {
             let decl = MethodDecl {
                 span: Span::new(0, 80),
+                annotations: Vec::new(),
                 modifiers: MethodModifiers::public_static(),
                 return_type: ReturnTypeSyntax::Void(Span::new(0, 4)),
                 name: Name {
@@ -3799,6 +3826,7 @@ mod tests {
                 source_return_type: SourceType::Void,
                 descriptor: "()V".into(),
                 exceptions: Vec::new(),
+                override_annotation: None,
             };
             (decl, header)
         };

@@ -196,6 +196,13 @@ impl Parser {
     //          | primitive_type ('[' ']')* '.' 'class' | 'void' '.' 'class'
     // where '.' follows 'super'
     fn primary(&mut self) -> CompileResult<ExprId> {
+        // The parser stops before an `@`, so that the error can tell what is unsupported.
+        if matches!(self.peek(), TokenKind::At) {
+            return Err(Diagnostic::parse(
+                self.span(),
+                "expected an expression, found `@`",
+            ));
+        }
         let token = self.bump();
         let anchor = token.anchor();
         let expr = match token.kind {

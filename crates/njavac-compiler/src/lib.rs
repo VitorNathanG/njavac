@@ -184,6 +184,7 @@ fn emit(plans: Vec<ClassPlan>, unit_count: usize) -> Result<Vec<CompiledUnit>, C
 #[cfg(test)]
 mod tests {
     mod accessors;
+    mod annotations;
     mod anonymous_classes;
     mod archives;
     mod arrays;
@@ -291,7 +292,7 @@ mod tests {
 
     #[test]
     fn observer_reports_well_formed_error_prefixes() {
-        assert_eq!(observed("@"), vec![CompilePhase::Lex]);
+        assert_eq!(observed("`"), vec![CompilePhase::Lex]);
         assert_eq!(
             observed("public"),
             vec![CompilePhase::Lex, CompilePhase::Parse]

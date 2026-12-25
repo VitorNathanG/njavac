@@ -845,10 +845,18 @@ pub enum MethodBody {
     Abstract,
 }
 
+/// `@Name` or `@Name()`.
+#[derive(Debug)]
+pub struct Annotation {
+    pub span: Span,
+    pub name: QualifiedName,
+}
+
 /// A method declaration inside a class body.
 #[derive(Debug)]
 pub struct MethodDecl {
     pub span: Span,
+    pub annotations: Vec<Annotation>,
     pub modifiers: MethodModifiers,
     pub return_type: ReturnTypeSyntax,
     pub name: Name,

@@ -27,6 +27,7 @@ pub(crate) const ACC_NATIVE: u16 = 0x0100;
 pub(crate) const ACC_INTERFACE: u16 = 0x0200;
 pub(crate) const ACC_ABSTRACT: u16 = 0x0400;
 pub(crate) const ACC_SYNTHETIC: u16 = 0x1000;
+const ACC_ANNOTATION: u16 = 0x2000;
 pub(crate) const ACC_MANDATED: u16 = 0x8000;
 const MAGIC: u32 = 0xcafe_babe;
 /// The major version of the class files of JDK 25.
@@ -402,6 +403,10 @@ impl ClassFileRecord {
 
     pub(crate) fn is_interface(&self) -> bool {
         self.flags & ACC_INTERFACE != 0
+    }
+
+    pub(crate) fn is_annotation_interface(&self) -> bool {
+        self.is_interface() && self.flags & ACC_ANNOTATION != 0
     }
 
     pub(crate) fn is_public_top_level(&self) -> bool {
