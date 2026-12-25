@@ -141,6 +141,9 @@ impl<'a, 'm> Gen<'a, 'm> {
                 self.emitter.free_locals_from(first_free);
                 Ok(())
             }
+            StmtKind::EnhancedFor(statement) => {
+                self.gen_enhanced_for(stmt.span, statement, immediate_label)
+            }
             StmtKind::Do {
                 body,
                 cond,
@@ -661,7 +664,7 @@ impl<'a, 'm> Gen<'a, 'm> {
         self.emit_constructor_call(constructor)
     }
 
-    fn emit_iinc(&mut self, slot: u16, delta: i32) -> Result<bool, CodegenError> {
+    pub(super) fn emit_iinc(&mut self, slot: u16, delta: i32) -> Result<bool, CodegenError> {
         if slot <= 0xff && (-128..=127).contains(&delta) {
             self.emitter.emit(Instruction::Iinc {
                 slot: slot as u8,
@@ -903,7 +906,7 @@ impl<'a, 'm> Gen<'a, 'm> {
     }
 
     /// Convert the value on top of the stack. The calls that box and unbox are at `line`.
-    fn emit_use_conversion(
+    pub(super) fn emit_use_conversion(
         &mut self,
         conversion: UseConversion,
         line: u32,

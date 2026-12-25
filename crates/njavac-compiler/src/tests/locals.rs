@@ -109,6 +109,17 @@ fn a_continue_target_has_the_locals_of_the_for_header() {
             3,
             &["int", "int long", "int long", "int", "int"],
         ),
+        (
+            "for (long x : new int[1]) { if (b) continue; n++; } int t = 1; if (b) n = t;",
+            5,
+            &[
+                "[I int int",
+                "[I int int long",
+                "[I int int",
+                "[I int int",
+                "int",
+            ],
+        ),
     ] {
         assert_locals("", body, max_locals, frames);
     }
@@ -212,6 +223,16 @@ fn a_body_has_at_most_65535_slots() {
         (
             format!("static void f() {{ if (false) {{ {full} int x; }} }}"),
             format!("static void f() {{ if (false) {{ }} else {{ {one_free} long ¦x; }} }}"),
+        ),
+        (
+            format!(
+                "static {{ {} for (int x : new int[0]) {{ }} }}",
+                declarations(65_531)
+            ),
+            format!(
+                "static {{ {} for (int ¦x : new int[0]) {{ }} }}",
+                declarations(65_532)
+            ),
         ),
     ] {
         compile(&format!("class C {{ {accepted} }}"), "C.java").expect("65,535 slots");

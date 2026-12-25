@@ -196,6 +196,7 @@ mod tests {
     mod classes;
     mod concat;
     mod desugar;
+    mod enhanced_for;
     mod exceptions;
     mod finally_clauses;
     mod inheritance;
@@ -2075,6 +2076,7 @@ public class LoopLines {
             // Unbraced local declarations and malformed loop/switch shapes.
             "while (true) int x = 1;",
             "for (;;) int x = 1;",
+            "for (int x : args) int y = 1;",
             "do int x = 1; while (false);",
             "L: int x = 1;",
             "do {} while (false)",
@@ -2230,19 +2232,11 @@ public class LoopLines {
             "final int _ = 1;",
             "int a = 1, _ = 2;",
             "for (int _ = 0; ; ) {}",
-            "for (int x : arr) {}",
-            "for (int var : arr) {}",
             "for (int _ : arr) {}",
             "for (int[] _ : arr) {}",
-            "for (final int x : arr) {}",
-            "for (int[] a : m) {}",
-            "for (int x[] : arr) {}",
-            "for (String s : args) {}",
-            "for (final String s : args) {}",
             "for (var x : args) {}",
             "for (var _ : arr) {}",
             "for (final var x : args) {}",
-            "for (var.Inner x : arr) {}",
             "for (Outer<A>.Inner<B> x : list) {}",
             "for (List<String> x : list) {}",
             "for (Map<String, Integer> x : list) {}",

@@ -756,6 +756,27 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok(SourceType::class(wrapper))
     }
 
+    /// The conversion of a value of the type `source` to `target` as in a loose invocation
+    /// context (JLS 25 §5.3), or None if the types do not permit it.
+    pub(super) fn loose_conversion(
+        &self,
+        source: SourceType,
+        target: SourceType,
+    ) -> Result<Option<LooseConversion>, LibraryError> {
+        if !is_loosely_applicable(self.class.classes, source, target)? {
+            return Ok(None);
+        }
+        Ok(Some(if let Some(target) = target.as_primitive() {
+            LooseConversion::Value(self.conversion_to_primitive(source, target))
+        } else if let Some(primitive) = source.as_primitive() {
+            let wrapper = self.wrapper(primitive)?;
+            let value = Conversion::identity(primitive);
+            LooseConversion::Value(UseConversion::Boxing { value, wrapper })
+        } else {
+            LooseConversion::Reference
+        }))
+    }
+
     /// The type of the value of an operand of type `ty`, which is unboxed if that is a wrapper
     /// class (JLS 25 §5.1.8).
     fn value_type(&self, ty: SourceType) -> SourceType {
@@ -774,16 +795,21 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// Convert the value of `expr`, whose type `ty` is primitive or a wrapper class, to
     /// `target`.
     fn convert_operand(&mut self, expr: ExprId, ty: SourceType, target: PrimitiveType) {
+        let conversion = self.conversion_to_primitive(ty, target);
+        self.expr_facts.record_use_conversion(expr, conversion);
+    }
+
+    /// The conversion to `target` of a value whose type `ty` is primitive or a wrapper class.
+    fn conversion_to_primitive(&self, ty: SourceType, target: PrimitiveType) -> UseConversion {
         let value = Conversion::new(self.value_type(ty).primitive(), target);
-        let conversion = match ty.as_class() {
+        match ty.as_class() {
             None => UseConversion::Primitive(value),
             Some(wrapper) => UseConversion::Unboxing {
                 wrapper: wrapper.class,
                 value,
                 is_checked: false,
             },
-        };
-        self.expr_facts.record_use_conversion(expr, conversion);
+        }
     }
 
     /// Validate an operand of which the context needs a primitive value.
@@ -2934,15 +2960,18 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             }
             return Ok(());
         }
-        Err(Diagnostic::semantic(
-            exprs.span(expr),
-            format!(
-                "cannot assign `{}` to `{}`",
-                source.source_name(self.class.classes),
-                target.source_name(self.class.classes)
-            ),
-        )
-        .into())
+        Err(self.not_assignable(source, target, exprs.span(expr)).into())
+    }
+
+    pub(super) fn not_assignable(
+        &self,
+        source: SourceType,
+        target: SourceType,
+        span: Span,
+    ) -> Diagnostic {
+        let source = source.source_name(self.class.classes);
+        let target = target.source_name(self.class.classes);
+        Diagnostic::semantic(span, format!("cannot assign `{source}` to `{target}`"))
     }
 
     /// Convert `expr`, of the type `source`, as in a loose invocation context if the types
@@ -2954,15 +2983,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         expr: ExprId,
         exprs: &ExprArena,
     ) -> Result<bool, LibraryError> {
-        if !is_loosely_applicable(self.class.classes, source, target)? {
-            return Ok(false);
-        }
-        if let Some(target) = target.as_primitive() {
-            self.convert_operand(expr, source, target);
-        } else if let Some(value) = source.as_primitive() {
-            self.box_value(expr, value, value)?;
-        } else {
-            self.accept_wider(expr, target.erasure(self.class.classes), exprs)?;
+        match self.loose_conversion(source, target)? {
+            None => return Ok(false),
+            Some(LooseConversion::Value(conversion)) => {
+                self.expr_facts.record_use_conversion(expr, conversion)
+            }
+            Some(LooseConversion::Reference) => {
+                self.accept_wider(expr, target.erasure(self.class.classes), exprs)?;
+            }
         }
         Ok(true)
     }
@@ -3138,6 +3166,13 @@ enum QualifiedSuper {
     Class(ClassId),
     /// The current object as one of this direct superinterface.
     Interface(ClassType),
+}
+
+/// What a loose invocation context does with a value.
+pub(super) enum LooseConversion {
+    /// It stays a reference.
+    Reference,
+    Value(UseConversion),
 }
 
 /// The context of an expression that takes its type from it if it is a reference conditional

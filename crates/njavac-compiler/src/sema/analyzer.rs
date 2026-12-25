@@ -3,6 +3,7 @@ mod anonymous_class;
 mod assertions;
 mod attribution;
 mod enclosing;
+mod enhanced_for;
 mod exceptions;
 mod intersections;
 mod local_class;
@@ -38,8 +39,8 @@ use super::{
     ASSERTIONS_DISABLED, Arguments, CallReceiver, ClassContext, ClosedResource, ConstructorCall,
     ConstructorId, ConstructorInfo, EnclosingInstance, ExprFacts, FieldAccess, FieldId, Finality,
     LibraryFieldId, LocalId, LocalInfo, MemberOrder, MethodHeader, MethodInfo, ResolvedCall,
-    ResolvedInvocation, ResolvedVar, SourceType, SwitchDispatch, SwitchPlan, fits_integral_target,
-    java_string_hash, resolve_declared_type,
+    ResolvedInvocation, ResolvedVar, SourceType, SwitchDispatch, SwitchPlan, UseConversion,
+    fits_integral_target, java_string_hash, resolve_declared_type,
 };
 
 /// Dense active-scope index for DA/DU tracking. Indices `0..blank_final_count`
@@ -242,7 +243,8 @@ fn merge_jump(jumps: &mut Vec<(Jump, DaDuState)>, jump: Jump, state: DaDuState) 
 struct LoopState<'m> {
     /// Label attached directly to this loop (`L: while (...)`), never a chained outer label.
     immediate_label: Option<&'m str>,
-    /// Active vars at the loop header (before `while`/`do`, or after `for` `init`).
+    /// Active vars at the loop header (before `while`/`do`, or after the declarations in
+    /// the header of a `for`).
     continue_active_base: usize,
     /// Single `dep_from` value shared by every non-vacuous state inside this loop.
     entry_dep: usize,
@@ -278,7 +280,7 @@ enum ControlTargetKind<'m> {
 
 struct ControlTarget<'m> {
     kind: ControlTargetKind<'m>,
-    /// Active vars before this statement (`For` captures this before `enter_scope()`).
+    /// Active vars before this statement (a `for` takes this before it enters its scope).
     break_active_base: usize,
     break_state: Option<DaDuState>,
 }
@@ -654,6 +656,7 @@ struct MethodAnalyzer<'a, 'c, 'm> {
     handlers: Vec<Handler<'m>>,
     caught_classes: FxHashMap<LocalDeclId, Vec<ClassType>>,
     closed_resources: FxHashMap<LocalDeclId, ClosedResource>,
+    element_conversions: FxHashMap<LocalDeclId, UseConversion>,
     /// By the condition.
     assertion_errors: FxHashMap<ExprId, ResolvedInvocation>,
     live_assertion: Option<Span>,
@@ -700,6 +703,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             handlers: Vec::new(),
             caught_classes: FxHashMap::default(),
             closed_resources: FxHashMap::default(),
+            element_conversions: FxHashMap::default(),
             assertion_errors: FxHashMap::default(),
             live_assertion: None,
             flow: DaDuState::entry(),
@@ -717,6 +721,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             switch_plans: self.switch_plans,
             caught_classes: self.caught_classes,
             closed_resources: self.closed_resources,
+            element_conversions: self.element_conversions,
             outer_variables: self.outer_variables,
             assertion_errors: self.assertion_errors,
             live_assertion: self.live_assertion,
@@ -2085,6 +2090,10 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     has_for_scope: true,
                 })?;
                 Ok(const_bool != Some(true) || has_jls_break)
+            }
+            StmtKind::EnhancedFor(statement) => {
+                self.validate_enhanced_for(statement, immediate_label, exprs)?;
+                Ok(true)
             }
             StmtKind::Do { body, cond, .. } => {
                 let active_base = self.active_vars.len();

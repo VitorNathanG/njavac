@@ -9,7 +9,8 @@ fn token_lines(before: &str, code: &str, after: &str, method: &str) -> String {
     let source = format!(
         "public class L {{ static final boolean T = true; static int f; static boolean e; \
          static int g(int x) {{ return x; }} static boolean b() {{ return e; }} \
-         static String q(String x) {{ return x; }} {before}\n{}\n{after} }}",
+         static String q(String x) {{ return x; }} \
+         static Integer[] h(int[] x) {{ return null; }} {before}\n{}\n{after} }}",
         code.split(' ').collect::<Vec<_>>().join("\n"),
     );
     let bytes = compile(&source, "L.java")
@@ -233,6 +234,14 @@ fn loop_conditions_and_switch_selectors_have_their_own_lines() {
         (
             "for ( ; d ; ) f ++ ;",
             "3:d 1d 99 | 6:f b2 04 60 b3 a7 | 9:} b1",
+        ),
+        (
+            "for ( long x : h ( a ) ) f ++ ;",
+            "5:h 19 | 6:( b8 | 5:h 3a 19 be 36 03 36 15 15 a2 19 15 32 b6 85 37 | 10:f b2 04 60 b3 | 5:h 84 a7 | 13:} b1",
+        ),
+        (
+            "for ( int x : a ) return ;",
+            "5:a 19 3a 19 be 36 03 36 15 15 a2 19 15 2e 36 | 7:return b1 | 9:} b1",
         ),
         (
             "for ( ; ( d ) ; ) f ++ ;",

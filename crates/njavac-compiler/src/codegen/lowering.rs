@@ -4,6 +4,7 @@ mod body;
 mod concat;
 mod condition;
 mod emit;
+mod enhanced_for;
 mod exceptions;
 mod generated;
 mod resources;

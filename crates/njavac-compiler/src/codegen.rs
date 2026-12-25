@@ -555,9 +555,9 @@ mod test_decoder {
 #[cfg(test)]
 mod tests {
     use super::instruction::{
-        DUP, DUP2, GETSTATIC, GOTO, GOTO_W, ICONST_0, ICONST_1, ICONST_3, IDIV, IF_ICMPGE,
-        IF_ICMPLT, IF_ICMPNE, IFEQ, IFNE, IINC, INVOKEVIRTUAL, ISTORE, ISTORE_0, LOOKUPSWITCH,
-        RETURN, TABLESWITCH,
+        ARRAYLENGTH, DUP, DUP2, GETSTATIC, GOTO, GOTO_W, ICONST_0, ICONST_1, ICONST_3, IDIV,
+        IF_ICMPGE, IF_ICMPLT, IF_ICMPNE, IFEQ, IFNE, IINC, INVOKEVIRTUAL, ISTORE, ISTORE_0,
+        LOOKUPSWITCH, RETURN, TABLESWITCH,
     };
     use super::{ClassPlan, DecodedInsn, decode_instructions_with_pc, plan};
     use crate::classfile::{Attribute, CodeAttribute, StackMapTable, VerificationType};
@@ -889,6 +889,10 @@ mod tests {
             (
                 "int a = 1; int b = 2; if (a < b) {} else { switch (a) {} }",
                 LOOKUPSWITCH,
+            ),
+            (
+                "int a = 1; int b = 2; int[] v = null; if (a < b) {} else { for (int x : v) {} }",
+                ARRAYLENGTH,
             ),
             ("int a = 1; int b = 2; if (a < b) {} else return;", RETURN),
         ] {

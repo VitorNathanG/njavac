@@ -949,6 +949,7 @@ pub(crate) fn standard_classes() -> Vec<ClassSpec> {
         interface("java/lang/Appendable"),
         ClassSpec::new(PUBLIC_INTERFACE | ANNOTATION, "java/lang/Deprecated"),
         ClassSpec::new(PUBLIC_INTERFACE | ANNOTATION, "java/lang/Override"),
+        interface("java/lang/Iterable"),
         interface("java/lang/Runnable").method(PUBLIC | ABSTRACT, "run", "()V"),
         interface("java/lang/CharSequence")
             .method(PUBLIC | ABSTRACT, "length", "()I")

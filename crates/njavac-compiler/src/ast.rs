@@ -2127,8 +2127,9 @@ pub struct LocalDeclarator {
     pub init: Option<VarInit>,
 }
 
-/// Parser-assigned identity of one [`LocalDeclarator`], [`CatchClause`], or [`TryResource`] of
-/// the program. A resource that is a declaration has the identity of its declarator.
+/// Parser-assigned identity of one [`LocalDeclarator`], [`CatchClause`], [`TryResource`], or
+/// [`EnhancedFor`] of the program. A resource that is a declaration has the identity of its
+/// declarator.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct LocalDeclId(pub u32);
 
@@ -2227,6 +2228,19 @@ pub struct SwitchGroup {
     pub stmts: Vec<Stmt>,
 }
 
+/// A loop over the elements of an array.
+#[derive(Debug)]
+pub struct EnhancedFor {
+    /// Identifies the variable.
+    pub id: LocalDeclId,
+    pub is_final: bool,
+    /// With the bracket pairs after the name.
+    pub ty: TypeSyntax,
+    pub name: Name,
+    pub array: ExprId,
+    pub body: Stmt,
+}
+
 /// `catch ([final] <class> {| <class>} name) { stmt* }`
 #[derive(Debug)]
 pub struct CatchClause {
@@ -2281,6 +2295,8 @@ pub enum StmtKind {
     },
     /// `for (init; cond; update) <body>`
     For(Box<ForStmt>),
+    /// `for ([final] <ty> name : array) <body>`
+    EnhancedFor(Box<EnhancedFor>),
     /// `label: <body>`
     Labeled { label: Name, body: Box<Stmt> },
     /// `break [label];`
@@ -2334,7 +2350,10 @@ impl StmtKind {
     pub fn is_loop(&self) -> bool {
         matches!(
             self,
-            StmtKind::While { .. } | StmtKind::Do { .. } | StmtKind::For(_)
+            StmtKind::While { .. }
+                | StmtKind::Do { .. }
+                | StmtKind::For(_)
+                | StmtKind::EnhancedFor(_)
         )
     }
 }

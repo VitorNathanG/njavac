@@ -1,8 +1,8 @@
 use super::{Parser, is_primitive_type, is_valid_type_ident, member_modifier_kind};
 use crate::ast::{
-    CatchClause, ClassPlace, ConstructorCallee, ExprId, ExprKind, ForCond, ForExpr, ForInit,
-    ForStmt, LocalDecl, LocalDeclId, LocalDeclarator, LocalKind, Name, Resource, Stmt, StmtKind,
-    SwitchForm, SwitchGroup, SwitchLabel, Synchronized, TryResource,
+    CatchClause, ClassPlace, ConstructorCallee, EnhancedFor, ExprId, ExprKind, ForCond, ForExpr,
+    ForInit, ForStmt, LocalDecl, LocalDeclId, LocalDeclarator, LocalKind, Name, Resource, Stmt,
+    StmtKind, SwitchForm, SwitchGroup, SwitchLabel, Synchronized, TryResource,
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::lexer::{Token, TokenKind};
@@ -429,16 +429,12 @@ impl Parser {
         })
     }
 
-    // `for (<for_init>; [<cond>]; [<update>]) <body>`
+    // `for (<for_init>; [<cond>]; [<update>]) <body>`, or an enhanced `for`
     fn for_statement(&mut self) -> CompileResult<StmtKind> {
-        let for_span = self.span();
         self.expect(&TokenKind::For)?;
         self.expect(&TokenKind::LParen)?;
         if self.is_enhanced_for_header() {
-            return Err(Diagnostic::unsupported_syntax(
-                for_span,
-                "enhanced for statement is unsupported",
-            ));
+            return self.enhanced_for();
         }
 
         let init = match self.peek() {
@@ -487,6 +483,45 @@ impl Parser {
             init,
             cond,
             update,
+            body,
+        })))
+    }
+
+    // `[final] <ty> name []* : <array>) <body>`
+    fn enhanced_for(&mut self) -> CompileResult<StmtKind> {
+        let is_final = matches!(self.peek(), TokenKind::Final);
+        if is_final {
+            self.bump();
+        }
+        if matches!(self.peek(), TokenKind::Ident(name) if name == "var")
+            && !matches!(self.peek_kind(1), TokenKind::Dot)
+        {
+            return Err(Diagnostic::unsupported_syntax(
+                self.span(),
+                "`var` in an enhanced `for` is unsupported",
+            ));
+        }
+        let mut ty = self.parse_type_syntax()?;
+        if matches!(self.peek(), TokenKind::Underscore) {
+            return Err(Diagnostic::unsupported_syntax(
+                self.span(),
+                "unnamed local variable (_) is unsupported",
+            ));
+        }
+        let name = self.expect_name()?;
+        let dims = self.parse_array_dims()?;
+        ty.add_dims(dims, self.previous_span());
+        self.expect(&TokenKind::Colon)?;
+        let id = self.next_local_decl_id();
+        let array = self.expression()?;
+        self.expect(&TokenKind::RParen)?;
+        let body = self.sub_statement()?;
+        Ok(StmtKind::EnhancedFor(Box::new(EnhancedFor {
+            id,
+            is_final,
+            ty,
+            name,
+            array,
             body,
         })))
     }

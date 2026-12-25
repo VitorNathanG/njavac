@@ -345,6 +345,7 @@ fn stmt_emits_code(stmt: &Stmt, analysis: &Analysis) -> bool {
         | StmtKind::Throw { .. }
         | StmtKind::Break { .. }
         | StmtKind::Continue { .. }
+        | StmtKind::EnhancedFor(_)
         | StmtKind::Switch { .. } => true,
         StmtKind::Labeled { body, .. } => stmt_emits_code(body, analysis),
         StmtKind::While { cond, .. } => analysis.boolean_flow(*cond).code_free() != Some(false),

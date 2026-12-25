@@ -841,6 +841,9 @@ pub struct MethodInfo {
     /// The classes that each `catch` clause catches, by its parameter.
     caught_classes: FxHashMap<LocalDeclId, Vec<ClassType>>,
     closed_resources: FxHashMap<LocalDeclId, ClosedResource>,
+    /// How the elements of the array of an enhanced `for` become values of its variable, if
+    /// they change.
+    element_conversions: FxHashMap<LocalDeclId, UseConversion>,
     /// The locals that are in scope at a local class, in the order of their declarations.
     outer_variables: Vec<(VariableId, LocalId)>,
     /// The constructor that each `assert` statement calls, by its condition.
@@ -1107,6 +1110,10 @@ impl MethodInfo {
     /// The classes that the `catch` clause with `parameter` catches.
     pub(crate) fn caught_classes(&self, parameter: LocalDeclId) -> &[ClassType] {
         &self.caught_classes[&parameter]
+    }
+
+    pub(crate) fn element_conversion(&self, variable: LocalDeclId) -> Option<UseConversion> {
+        self.element_conversions.get(&variable).copied()
     }
 
     pub(crate) fn closed_resource(&self, resource: LocalDeclId) -> &ClosedResource {

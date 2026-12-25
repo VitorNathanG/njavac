@@ -246,6 +246,7 @@ fn annotations_are_unsupported_elsewhere() {
                     "class X { void m(¦@Deprecated int x) { } }",
                     "class X { void m(final ¦@Deprecated int x) { } }",
                     "class X { void m() { for (final ¦@Deprecated int i = 0; ; ) { } } }",
+                    "class X { void m(int[] a) { for (final ¦@Deprecated int x : a) { } } }",
                     "class X { void m() { try { } catch (¦@Deprecated RuntimeException e) { } } }",
                     "class X { boolean m(Object o) { return o instanceof ¦@Deprecated X; } }",
                     "class X { Object o = new ¦@Deprecated X(); }",
