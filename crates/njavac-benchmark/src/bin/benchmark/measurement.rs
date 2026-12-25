@@ -84,7 +84,7 @@ pub(super) fn load_fixtures(
 }
 
 impl Workload {
-    /// The workload of a report, which needs a fixture of one file.
+    /// The workload of a report, which needs a fixture of one file and has none with a library.
     pub(super) fn new(fixtures: Vec<LoadedFixture>) -> Result<Self, String> {
         let has_one_file = |loaded: &LoadedFixture| loaded.fixture.files.len() == 1;
         let startup_index = fixtures

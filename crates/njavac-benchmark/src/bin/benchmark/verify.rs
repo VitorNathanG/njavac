@@ -24,7 +24,7 @@ fn compile_reference(
 ) -> Result<ClassSet, String> {
     let file = write_source(directory, name, source)?;
     observer
-        .compile(name, &[&file])?
+        .compile(name, &[&file], None)?
         .map_err(|refusal| format!("{name}: reference compilation refused: {refusal}"))
 }
 

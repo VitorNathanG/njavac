@@ -7,11 +7,11 @@
 // candidate). Opcode 1 (OBSERVE_CANDIDATE) sends the same, with an empty reference set
 // if there is none, and returns only the observation of the candidate. After one with
 // the status TIMED_OUT or EXITED the JVM ends, so none follows it. Opcode 2 (COMPILE)
-// sends an int count and framed source paths, and returns int 1 and a class set, or
-// int 0, framed UTF-8 diagnostics,
-// and the framed file name and int line of the first error. A first error without a
-// position has an empty name and line 0, and a crash of the compiler an empty name and
-// line -1.
+// sends the framed directory of the class path, which is empty if there is none, and an
+// int count and framed source paths. It returns int 1 and a class set, or int 0, framed
+// UTF-8 diagnostics, and the framed file name and int line of the first error. A first
+// error without a position has an empty name and line 0, and a crash of the compiler an
+// empty name and line -1.
 //
 // The candidate must have the classes of the reference, with the same access flags,
 // supertypes, fields, methods with their exceptions and the flags of their parameters,
@@ -70,6 +70,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
@@ -197,11 +198,12 @@ public final class Observe {
 
                 send(runCandidate(name, referenceSet, candidateSet, timeoutMs), out);
             } else if (opcode == COMPILE) {
+                String classPath = readString(in);
                 String[] sources = new String[in.readInt()];
                 for (int i = 0; i < sources.length; i++) {
                     sources[i] = readString(in);
                 }
-                compileReference(sources, out);
+                compileReference(classPath, sources, out);
                 out.flush();
             } else {
                 throw new IOException("unknown observer request opcode: " + opcode);
@@ -1342,10 +1344,11 @@ public final class Observe {
         return classes;
     }
 
-    private static void compileReference(String[] sources, DataOutputStream out) throws IOException {
+    private static void compileReference(String classPath, String[] sources, DataOutputStream out)
+            throws IOException {
         StringWriter text = new StringWriter();
         DiagnosticCollector<JavaFileObject> diagnostics = new DiagnosticCollector<>();
-        TreeMap<String, ByteArrayOutputStream> classes = compile(sources, text, diagnostics);
+        TreeMap<String, ByteArrayOutputStream> classes = compile(classPath, sources, text, diagnostics);
         if (classes == null) {
             String file = "";
             int line = 0;
@@ -1378,15 +1381,18 @@ public final class Observe {
         }
     }
 
-    /** Returns null if the compilation fails, with the reason in {@code diagnostics} or, for a
-     *  crash of the compiler, in {@code text}. */
+    /** The compiler finds other classes only in the JDK and in the directory {@code classPath},
+     *  if that is not empty. Returns null if the compilation fails, with the reason in
+     *  {@code diagnostics} or, for a crash of the compiler, in {@code text}. */
     private static TreeMap<String, ByteArrayOutputStream> compile(
+            String classPath,
             String[] sources,
             StringWriter text,
             DiagnosticCollector<JavaFileObject> diagnostics) {
         JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
         try (MemoryFileManager files =
                 new MemoryFileManager(compiler.getStandardFileManager(null, null, null))) {
+            files.setClassPath(classPath);
             boolean compiled = compiler.getTask(
                             text,
                             files,
@@ -1404,7 +1410,7 @@ public final class Observe {
         return null;
     }
 
-    /** Keeps the emitted classes in memory, and finds no class or source outside the JDK. */
+    /** Keeps the emitted classes in memory. */
     private static final class MemoryFileManager
             extends ForwardingJavaFileManager<StandardJavaFileManager> {
         private final TreeMap<String, ByteArrayOutputStream> classes = new TreeMap<>();
@@ -1413,18 +1419,14 @@ public final class Observe {
             super(files);
         }
 
-        Iterable<? extends JavaFileObject> sources(String[] sources) {
-            return fileManager.getJavaFileObjects(sources);
+        /** An empty list hides the class path of this JVM. */
+        void setClassPath(String directory) throws IOException {
+            List<Path> directories = directory.isEmpty() ? List.of() : List.of(Path.of(directory));
+            fileManager.setLocationFromPaths(StandardLocation.CLASS_PATH, directories);
         }
 
-        @Override
-        public Iterable<JavaFileObject> list(
-                Location location, String packageName, Set<JavaFileObject.Kind> kinds, boolean recurse)
-                throws IOException {
-            if (location == StandardLocation.CLASS_PATH) {
-                return List.of();
-            }
-            return super.list(location, packageName, kinds, recurse);
+        Iterable<? extends JavaFileObject> sources(String[] sources) {
+            return fileManager.getJavaFileObjects(sources);
         }
 
         @Override

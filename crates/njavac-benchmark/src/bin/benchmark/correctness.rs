@@ -178,14 +178,16 @@ impl<'a> LazyObserver<'a> {
         Ok(self.worker.as_mut().expect("observer initialized"))
     }
 
-    /// Compile `sources` together with the reference compiler.
+    /// Compile `sources` together with the reference compiler, which finds other classes only
+    /// in the JDK and in the directory `class_path`.
     pub(super) fn compile(
         &mut self,
         name: &str,
         sources: &[&Path],
+        class_path: Option<&Path>,
     ) -> Result<Result<ClassSet, Refusal>, String> {
         self.worker_mut(name)?
-            .compile(sources)
+            .compile(sources, class_path)
             .map_err(|error| format!("reference compiler failed for {name}: {error}"))
     }
 
@@ -232,6 +234,60 @@ impl<'a> LazyObserver<'a> {
     ) -> Result<Observation, String> {
         self.observe_candidate(name, &ClassSet::from_iter([(name, candidate)]))
     }
+}
+
+/// The compiled library of a fixture.
+pub(super) struct ClassPath {
+    pub directory: PathBuf,
+    classes: ClassSet,
+}
+
+impl ClassPath {
+    /// Compile the library of `fixture`, if it has one, with the reference compiler, and
+    /// write its classes to a directory below `root`. The inner error is a failure of this
+    /// fixture. The outer one is a broken observer.
+    pub(super) fn prepare(
+        observer: &mut LazyObserver<'_>,
+        root: &Path,
+        fixture: &Fixture,
+    ) -> Result<Result<Option<Self>, String>, String> {
+        if fixture.class_path.is_empty() {
+            return Ok(Ok(None));
+        }
+        let sources: Vec<&Path> = fixture.class_path.iter().map(PathBuf::as_path).collect();
+        let classes = match observer.compile(&fixture.name, &sources, None)? {
+            Ok(classes) => classes,
+            Err(refusal) => {
+                return Ok(Err(format!(
+                    "reference compilation of the library refused: {}",
+                    refusal.diagnostics.trim()
+                )));
+            }
+        };
+        let directory = root.join("class-path").join(&fixture.name);
+        for (name, bytes) in classes.iter() {
+            let path = directory.join(format!("{}.class", name.replace('.', "/")));
+            path.parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::write(&path, bytes))
+                .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+        }
+        Ok(Ok(Some(Self { directory, classes })))
+    }
+}
+
+/// The classes that a program needs at run time: those that a compiler emitted, and those of
+/// its library. No class may be in both.
+pub(super) fn with_library(
+    emitted: &ClassSet,
+    class_path: Option<&ClassPath>,
+) -> Result<ClassSet, String> {
+    let library = class_path.map(|it| &it.classes);
+    let library = || library.into_iter().flat_map(ClassSet::iter);
+    if let Some((name, _)) = library().find(|(name, _)| emitted.get(name).is_some()) {
+        return Err(format!("class {name} is in the program and in its library"));
+    }
+    Ok(emitted.iter().chain(library()).collect())
 }
 
 pub(super) fn correctness(
@@ -303,8 +359,8 @@ pub(super) fn correctness(
     ))
 }
 
-/// Refuse a class that hides one of `java.lang` from the other fixtures, which one
-/// command of the performance report compiles together.
+/// Refuse a class that hides one of `java.lang` from the other fixtures. One command of the
+/// performance report compiles all fixtures without a library together.
 pub(crate) fn reject_library_names<'n>(
     library: &Library,
     names: impl IntoIterator<Item = &'n str>,
@@ -323,10 +379,10 @@ pub(crate) fn reject_library_names<'n>(
 }
 
 /// Record the classes of `fixture` and the first names of their packages. The
-/// performance report compiles all fixtures with one command, where two classes cannot
-/// have the same name, where the classes of a package see each other, where a class can
-/// obscure a package, and where a class with a name of `java.lang` hides it from every
-/// fixture.
+/// performance report compiles all fixtures without a library with one command, where two
+/// classes cannot have the same name, where the classes of a package see each other, where a
+/// class can obscure a package, and where a class with a name of `java.lang` hides it from
+/// every fixture.
 pub(super) fn claim_class_names<'a>(
     declared: &mut BTreeMap<String, &'a Path>,
     fixture: &'a Path,
@@ -359,21 +415,31 @@ fn check_fixture(
     fixture: &Fixture,
 ) -> Result<Result<ClassSet, String>, String> {
     let base = &fixture.name;
-    let candidate = match compile_candidate(njavac, temp_root, fixture) {
+    let class_path = match ClassPath::prepare(observer, temp_root, fixture)? {
+        Ok(class_path) => class_path,
+        Err(detail) => return Ok(Err(detail)),
+    };
+    let class_path = class_path.as_ref();
+    let candidate = match compile_candidate(njavac, temp_root, fixture, class_path) {
         Ok(candidate) => candidate,
         Err(detail) => return Ok(Err(detail)),
     };
     let sources: Vec<&Path> = fixture.files.iter().map(PathBuf::as_path).collect();
-    let reference = match observer.compile(base, &sources)? {
-        Ok(reference) => reference,
-        Err(refusal) => {
-            return Ok(Err(format!(
-                "reference compilation refused: {}",
-                refusal.diagnostics.trim()
-            )));
-        }
+    let reference =
+        match observer.compile(base, &sources, class_path.map(|it| it.directory.as_path()))? {
+            Ok(reference) => reference,
+            Err(refusal) => {
+                return Ok(Err(format!(
+                    "reference compilation refused: {}",
+                    refusal.diagnostics.trim()
+                )));
+            }
+        };
+    let complete = |classes| with_library(classes, class_path);
+    let pair = match (complete(&reference), complete(&candidate)) {
+        (Ok(reference), Ok(candidate)) => observer.observe_pair(base, &reference, &candidate)?,
+        (Err(detail), _) | (_, Err(detail)) => return Ok(Err(detail)),
     };
-    let pair = observer.observe_pair(base, &reference, &candidate)?;
     Ok(match behavior_problem(&pair) {
         Some(detail) => Err(detail),
         None => Ok(candidate),
@@ -386,6 +452,7 @@ pub(super) fn compile_candidate(
     njavac: &str,
     temp_root: &Path,
     fixture: &Fixture,
+    class_path: Option<&ClassPath>,
 ) -> Result<ClassSet, String> {
     let compile = |run: &str, files: &mut dyn Iterator<Item = &PathBuf>| {
         let directory = temp_root.join(run).join(&fixture.name);
@@ -396,6 +463,9 @@ pub(super) fn compile_candidate(
             OsString::from("-d"),
             directory.as_os_str().into(),
         ];
+        if let Some(class_path) = class_path {
+            command.extend(["-cp".into(), class_path.directory.as_os_str().into()]);
+        }
         command.extend(files.map(OsString::from));
         run_checked(&command, "njavac compilation")?;
         read_classes(&directory)
@@ -568,10 +638,10 @@ fn run_checked(command: &[OsString], context: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        behavior_problem, first_byte_diff, observation_problem, run_chunked,
-        run_chunked_with_workers, split_balanced,
+        ClassPath, behavior_problem, first_byte_diff, observation_problem, run_chunked,
+        run_chunked_with_workers, split_balanced, with_library,
     };
-    use njavac_observe::{Observation, ObservationPair, OutputEvidence, Termination};
+    use njavac_observe::{ClassSet, Observation, ObservationPair, OutputEvidence, Termination};
 
     fn output(bytes: &[u8]) -> OutputEvidence {
         OutputEvidence {
@@ -589,6 +659,17 @@ mod tests {
             stderr: output(b""),
             detail: detail.to_string(),
         }
+    }
+
+    #[test]
+    fn a_program_and_its_library_share_no_class() {
+        let classes: ClassSet = [("a.B", b"library".as_slice())].into_iter().collect();
+        let library = ClassPath {
+            directory: "unused".into(),
+            classes: classes.clone(),
+        };
+        let error = with_library(&classes, Some(&library)).unwrap_err();
+        assert_eq!(error, "class a.B is in the program and in its library");
     }
 
     #[test]

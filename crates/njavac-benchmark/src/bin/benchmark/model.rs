@@ -737,7 +737,7 @@ fn metric_contract() -> Vec<MetricDefinition> {
     use MetricRole::{Derived, Diagnostic, Invariant, Primary, Secondary};
     [
         ("metadata.generated_at_unix_seconds", Diagnostic, "s_since_unix_epoch", "report generation time"),
-        ("workload.files", Diagnostic, "count", "number of source files of all fixtures"),
+        ("workload.files", Diagnostic, "count", "number of source files of all fixtures without a library"),
         ("workload.source_bytes", Diagnostic, "bytes", "sum of UTF-8 source byte lengths"),
         ("workload.physical_lines", Diagnostic, "count", "newline-delimited physical source lines"),
         ("workload.nonblank_lines", Diagnostic, "count", "physical lines containing non-whitespace text"),

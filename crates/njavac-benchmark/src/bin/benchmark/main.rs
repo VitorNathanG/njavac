@@ -360,7 +360,9 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<(), AppError> {
         AppError::Runtime(format!("cannot create {}: {error}", out_dir.display()))
     })?;
     let context = report::collect_context(&config).map_err(AppError::Runtime)?;
-    let workload = measurement::load_fixtures(&fixtures, &config.library)
+    let measured = without_library(&fixtures);
+    println!("workload: {}", describe_selection(&measured, &fixtures));
+    let workload = measurement::load_fixtures(&measured, &config.library)
         .and_then(measurement::Workload::new)
         .map_err(AppError::Runtime)?;
     let measurements = measurement::run(&config, &workload, out_dir).map_err(AppError::Runtime)?;
@@ -375,16 +377,32 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<(), AppError> {
     report::print_and_publish(&document, config.json_path.as_deref()).map_err(AppError::Runtime)
 }
 
+/// The fixtures that can be compiled in this process, or together with one command, where
+/// there is no class path.
+fn without_library(fixtures: &[Fixture]) -> Vec<Fixture> {
+    let fixtures = fixtures.iter().filter(|it| it.class_path.is_empty());
+    fixtures.cloned().collect()
+}
+
+fn describe_selection(selected: &[Fixture], all: &[Fixture]) -> String {
+    let selected = selected.len();
+    match all.len() - selected {
+        0 => format!("{selected} fixtures"),
+        others => format!("{selected} fixtures, without {others} with a library"),
+    }
+}
+
 fn verify_instrumentation(
     config: &Config,
     fixtures: &[Fixture],
     verbose: bool,
 ) -> Result<String, String> {
-    let loaded = measurement::load_fixtures(fixtures, &config.library)?;
+    let verified = without_library(fixtures);
+    let loaded = measurement::load_fixtures(&verified, &config.library)?;
     measurement::instrumented_preflight(&loaded, &config.library, verbose)?;
     let output = Command::new(&config.alloc_helper)
         .arg("--verify-only")
-        .args(fixtures.iter().map(|fixture| &fixture.path))
+        .args(verified.iter().map(|fixture| &fixture.path))
         .output()
         .map_err(|error| format!("cannot run allocation instrumentation verification: {error}"))?;
     if !output.status.success() {
@@ -394,7 +412,7 @@ fn verify_instrumentation(
             String::from_utf8_lossy(&output.stderr).trim(),
         ));
     }
-    let summary = format!("passed for {} fixtures", fixtures.len());
+    let summary = format!("passed for {}", describe_selection(&verified, fixtures));
     if verbose {
         println!("instrumentation verification {summary}");
     }
@@ -536,7 +554,7 @@ fn print_help() {
          MODES:\n  (default)                 controlled performance/resource report; no correctness gate\n  FIXTURE                   focused behavioral correctness only; no report\n  --no-performance          complete live behavioral correctness only; no report\n  --corpus [PATH]           programs that the compilers refuse or treat differently, from the directory corpus\n  --verify-all              run correctness, corpus, observer, boundaries, and instrumentation in parallel\n  --verify-instrumentation  deterministic observer/helper equivalence check\n  --verify-observer         persistent JVM observer self-verification\n  --verify-boundaries       generated boundary-program verification (javac-matched and candidate-only)\n\n\
          PERFORMANCE CONTROLS (complete report mode only):\n  --samples N             measured samples (default: 5; positive)\n  --warmup N              untimed warm-ups (default: 2; may be zero)\n  --rounds N              hot and phase corpus rounds/sample (default: 100; positive)\n  --allocation-rounds N   allocation corpus rounds (default: 1; positive)\n  --json PATH             atomically publish a no-clobber JSON report\n\n\
          PATHS:\n  --fixtures DIR          fixture root (default: fixtures)\n  --out-dir DIR           parent of the temporary class output of the performance report (default: /tmp/njavac-benchmark)\n  --javac PATH            reference compiler of the performance report, also compared with --java by --verify-observer\n  --java PATH             reference JVM and compiler for correctness and verification (default: JAVA, or the java beside --javac)\n  --observer PATH         behavior observer source or compiled class directory (default: NJAVAC_OBSERVER or tools/Observe.java)\n  --njavac PATH           candidate compiler\n  --alloc-helper PATH     allocation helper\n\n\
-         INTERACTIONS AND STATUS:\n  --no-performance, --corpus, --verify-all, --verify-instrumentation, --verify-observer, and --verify-boundaries are mutually exclusive.\n  FIXTURE is a .java file, or a directory that contains a .java file with its own name and compiles as one program. It selects one fixture for live behavioral correctness (with or without --no-performance) and cannot be combined with any --verify-* mode.\n  --json and explicit performance controls require performance-report mode.\n  Usage errors exit 2; correctness, verification, measurement, and publication failures exit 1."
+         INTERACTIONS AND STATUS:\n  --no-performance, --corpus, --verify-all, --verify-instrumentation, --verify-observer, and --verify-boundaries are mutually exclusive.\n  FIXTURE is a .java file, or a directory that contains a .java file with its own name and compiles as one program. A directory class-path in it has the sources of a library, which the reference compiler compiles first. FIXTURE selects one fixture for live behavioral correctness (with or without --no-performance) and cannot be combined with any --verify-* mode.\n  --json and explicit performance controls require performance-report mode.\n  Usage errors exit 2; correctness, verification, measurement, and publication failures exit 1."
     );
 }
 
@@ -629,6 +647,9 @@ mod tests {
             "group/Pair/Other.java",
             "group/Pair/a/b/Pair.java",
             "group/Pair/a/Third.java",
+            "group/Pair/class-path/a/Lib.java",
+            "group/Pair/class-path/base.java",
+            "group/Pair/class-path/class-path/Pair.java",
             "group/Pair/notes.txt",
             "Two.java",
         ] {
@@ -645,16 +666,23 @@ mod tests {
                 root.join("group/Pair/a/Third.java"),
                 root.join("group/Pair/a/b/Pair.java"),
             ],
+            class_path: vec![
+                root.join("group/Pair/class-path/a/Lib.java"),
+                root.join("group/Pair/class-path/base.java"),
+                root.join("group/Pair/class-path/class-path/Pair.java"),
+            ],
         };
         let one = Fixture {
             path: root.join("group/One.java"),
             name: "One".into(),
             files: vec![root.join("group/One.java")],
+            class_path: Vec::new(),
         };
         let two = Fixture {
             path: root.join("Two.java"),
             name: "Two".into(),
             files: vec![root.join("Two.java")],
+            class_path: Vec::new(),
         };
         assert_eq!(
             discover(root).unwrap(),
@@ -670,6 +698,27 @@ mod tests {
             assert!(refused(file).contains("belongs to the directory fixture"));
         }
         assert!(refused("group/Pair/notes.txt").contains("no such fixture"));
+        for path in [
+            "group/Pair/class-path",
+            "group/Pair/class-path/a/Lib.java",
+            "group/Pair/class-path/class-path/Pair.java",
+        ] {
+            let detail = refused(path);
+            assert!(
+                detail.contains("belongs to the class path of the fixture")
+                    && detail.ends_with("group/Pair"),
+                "{detail}"
+            );
+        }
+        for misplaced in ["group/class-path", "group/Pair/a/class-path"] {
+            let path = root.join(misplaced);
+            std::fs::create_dir(&path).unwrap();
+            let detail = discover(root).unwrap_err();
+            assert!(detail.contains("is not directly in the directory of a fixture"));
+            assert!(detail.contains(misplaced), "{detail}");
+            assert!(refused(misplaced).ends_with("belongs to a class path without a fixture"));
+            std::fs::remove_dir(path).unwrap();
+        }
     }
 
     #[test]
@@ -695,6 +744,7 @@ mod tests {
             path: path.into(),
             name: "Same".into(),
             files: Vec::new(),
+            class_path: Vec::new(),
         };
         let error =
             reject_duplicate_names(&[fixture("a/Same.java"), fixture("b/Same")]).unwrap_err();

@@ -173,6 +173,8 @@ fn only_a_report_needs_a_fixture_of_one_file() {
             ("Pair/Part.java", "class Part {}"),
             ("Two/Part.java", "class Part {}"),
             ("Two/Two.java", "class Two {}"),
+            ("Linked/Linked.java", "class Linked { Part part; }"),
+            ("Linked/class-path/Part.java", "public class Part {}"),
         ],
     );
     let compiler = script(&directory, "compiler", "echo scripted");
@@ -196,6 +198,11 @@ fn only_a_report_needs_a_fixture_of_one_file() {
     };
     let output = run(&["--verify-instrumentation"]);
     assert!(output.status.success(), "{output:?}");
+    let selection = "2 fixtures, without 1 with a library";
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains(selection),
+        "{output:?}"
+    );
 
     let output = run(&["--json", report.to_str().unwrap()]);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
@@ -204,6 +211,8 @@ fn only_a_report_needs_a_fixture_of_one_file() {
         stderr.contains("no fixture of one file for the minimal input"),
         "{stderr}"
     );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains(selection), "{stdout}");
     assert!(!report.exists());
     std::fs::remove_dir_all(directory).unwrap();
 }
@@ -316,6 +325,7 @@ serve() {{
   printf '{ready}'
   while opcode=$(dd bs=1 count=1 2>/dev/null | od -An -tu1) && [ -n "$opcode" ]; do
     if [ $opcode -eq 2 ]; then
+      frame >/dev/null
       number >/dev/null
       source=$(frame)
       reply compile "$(basename "$source" .java)" || exit 1
@@ -390,7 +400,9 @@ fn live_focused_correctness_produces_no_report() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let mut expected_req = vec![2u8, 0, 0, 0, 1];
+    let mut expected_req = vec![2u8];
+    encode_frame(&mut expected_req, b"");
+    expected_req.extend(1i32.to_be_bytes());
     encode_frame(&mut expected_req, source.to_str().unwrap().as_bytes());
     expected_req.push(0);
     encode_frame(&mut expected_req, b"Empty");
@@ -865,6 +877,66 @@ fn the_corpus_reports_each_unexpected_result_of_a_compiler() {
     let missing = run(&["corpus/refused/Missing.java"]);
     assert_eq!(missing.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&missing.stderr).contains("no case of the corpus"));
+
+    // The observations of both compilers get the class of the library.
+    write_tree(
+        &directory,
+        &[
+            ("corpus/divergences/Linked/Linked.java", ""),
+            ("corpus/divergences/Linked/Linked.out", ""),
+            ("corpus/divergences/Linked/class-path/a/Part.java", ""),
+        ],
+    );
+    let capture = directory.join("requests.bin");
+    let java = Replies::new(&directory, "linked")
+        .compiled("default", &[("Linked", b"reference")])
+        .compiled("Part", &[("a.Part", b"library")])
+        .java(
+            &directory,
+            "linked-java",
+            &source_worker(&observer),
+            Some(&capture),
+        );
+    let njavac = script(
+        &directory,
+        "linked-njavac",
+        "[ \"$3 $(cat \"$4/a/Part.class\") $5\" = \"-cp library corpus/divergences/Linked/Linked.java\" ] \
+         && printf candidate > \"$2/Linked.class\"",
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_benchmark"))
+        .current_dir(&directory)
+        .args(["--corpus", "corpus/divergences/Linked"])
+        .args(["--javac", "/usr/bin/true"])
+        .arg("--njavac")
+        .arg(&njavac)
+        .arg("--java")
+        .arg(&java)
+        .arg("--observer")
+        .arg(&observer)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("the reference compiler gives the stated output, too"),
+        "{stderr}"
+    );
+    let requests = std::fs::read(&capture).unwrap();
+    for emitted in [b"candidate".as_slice(), b"reference"] {
+        let mut observation = vec![1u8];
+        encode_frame(&mut observation, b"Linked");
+        encode_class_set(&mut observation, &[]);
+        encode_class_set(
+            &mut observation,
+            &[("Linked", emitted), ("a.Part", b"library")],
+        );
+        assert!(
+            requests
+                .windows(observation.len())
+                .any(|it| it == observation),
+            "{}",
+            String::from_utf8_lossy(&requests)
+        );
+    }
     std::fs::remove_dir_all(directory).unwrap();
 }
 
@@ -1090,6 +1162,14 @@ fn verify_modes_enforce_cwd_independence_lazy_spawn_and_verify_all_aggregation()
     let class_file = directory.join("Empty.class");
     std::fs::write(&class_file, &class_bytes).unwrap();
     let copy_njavac = copy_compiler(&directory, "copy-njavac", &class_file);
+    let linked = fixtures_dir.join("Client");
+    write_tree(
+        &linked,
+        &[
+            ("Client.java", "class Client { Part part; }"),
+            ("class-path/Part.java", "public class Part {}"),
+        ],
+    );
     let output = Command::new(env!("CARGO_BIN_EXE_benchmark"))
         .arg("--verify-all")
         .arg("--fixtures")
@@ -1121,6 +1201,13 @@ fn verify_modes_enforce_cwd_independence_lazy_spawn_and_verify_all_aggregation()
             "{mode}: {stderr}"
         );
     }
+    assert!(
+        stderr.contains(
+            "2/2 fixtures failed correctness. First failure: Client: reference compilation of the library refused: reference-sentinel"
+        ),
+        "{stderr}"
+    );
+    std::fs::remove_dir_all(linked).unwrap();
 
     // A fixture that passes is checked for a name of `java.lang`, which needs a JDK.
     let matching_java = Replies::new(&directory, "matching")

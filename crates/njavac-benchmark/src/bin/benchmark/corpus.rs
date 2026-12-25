@@ -8,7 +8,8 @@ use njavac_observe::{ClassSet, Observation, Refusal, SourcePosition, Termination
 
 use super::Config;
 use super::correctness::{
-    LazyObserver, OwnedTempRoot, compile_candidate, observation_problem, run_chunked,
+    ClassPath, LazyObserver, OwnedTempRoot, compile_candidate, observation_problem, run_chunked,
+    with_library,
 };
 use super::fixture::{Fixture, discover};
 
@@ -143,7 +144,7 @@ fn load(root: &Path) -> Result<Vec<Case>, String> {
             return Err(format!("no program under {}", directory.display()));
         }
         for fixture in fixtures {
-            owned.extend(fixture.files.iter().cloned());
+            owned.extend(fixture.files.iter().chain(&fixture.class_path).cloned());
             let output = output_path(&fixture);
             let output = if kind == Kind::Divergence && output.exists() {
                 let text = std::fs::read(&output)
@@ -282,12 +283,24 @@ fn check(
         Ok(expected) => expected,
         Err(detail) => return Ok(Err(detail.clone())),
     };
-    let candidate = match run_candidate(njavac, directory, fixture) {
+    let class_path = match ClassPath::prepare(observer, directory, fixture)? {
+        Ok(class_path) => class_path,
+        Err(detail) => return Ok(Err(detail)),
+    };
+    let class_path = class_path.as_ref();
+    let candidate = match run_candidate(njavac, directory, fixture, class_path) {
         Ok(candidate) => candidate,
         Err(detail) => return Ok(Err(detail)),
     };
     let sources: Vec<&Path> = fixture.files.iter().map(PathBuf::as_path).collect();
-    let reference = observer.compile(&fixture.name, &sources)?;
+    let library = class_path.map(|it| it.directory.as_path());
+    let reference = match observer.compile(&fixture.name, &sources, library)? {
+        Ok(classes) => match with_library(&classes, class_path) {
+            Ok(classes) => Ok(classes),
+            Err(detail) => return Ok(Err(detail)),
+        },
+        Err(refusal) => Err(refusal),
+    };
     if let Err(detail) = compilation_result(expected, &candidate, &reference) {
         return Ok(Err(detail));
     }
@@ -323,22 +336,31 @@ fn check(
     Ok(Ok(format!("reference compiler: {}", detail.trim_end())))
 }
 
-/// The classes of `njavac`, or its error with the text.
+/// The classes of `njavac` with those of the library, or its error with the text.
 type Candidate = Result<ClassSet, (CandidateError, String)>;
 
 /// Compile `fixture`. The error is a behavior that no case permits.
-fn run_candidate(njavac: &str, directory: &Path, fixture: &Fixture) -> Result<Candidate, String> {
+fn run_candidate(
+    njavac: &str,
+    directory: &Path,
+    fixture: &Fixture,
+    class_path: Option<&ClassPath>,
+) -> Result<Candidate, String> {
     let classes = directory.join("probe");
     std::fs::create_dir_all(&classes)
         .map_err(|error| format!("cannot create {}: {error}", classes.display()))?;
-    let output = Command::new(njavac)
-        .arg("-d")
-        .arg(&classes)
+    let mut command = Command::new(njavac);
+    command.arg("-d").arg(&classes);
+    if let Some(class_path) = class_path {
+        command.arg("-cp").arg(&class_path.directory);
+    }
+    let output = command
         .args(&fixture.files)
         .output()
         .map_err(|error| format!("njavac could not start: {error}"))?;
     if output.status.success() {
-        return compile_candidate(njavac, directory, fixture).map(Ok);
+        let classes = compile_candidate(njavac, directory, fixture, class_path)?;
+        return with_library(&classes, class_path).map(Ok);
     }
     let text = String::from_utf8_lossy(&output.stderr);
     if output.status.code() != Some(1) {
@@ -640,6 +662,7 @@ mod tests {
         write("divergences/Pair/Pair.java", "");
         write("divergences/Pair/p/B.java", "x // javac: error");
         write("divergences/Pair/Pair.out", "text\n");
+        write("divergences/Pair/class-path/q/C.java", "x // javac: error");
         let cases = load(root).unwrap();
         let paths: Vec<_> = cases
             .iter()

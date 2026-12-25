@@ -194,14 +194,26 @@ impl ObserveWorker {
         })
     }
 
-    /// Compile `sources` together with the reference compiler.
-    pub fn compile(&mut self, sources: &[&Path]) -> std::io::Result<Result<ClassSet, Refusal>> {
-        let sources: Option<Vec<&str>> = sources.iter().map(|source| source.to_str()).collect();
-        let sources = sources.ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "non-utf8 source path")
-        })?;
+    /// Compile `sources` together with the reference compiler, which finds other classes only
+    /// in the JDK and in the directory `class_path`.
+    pub fn compile(
+        &mut self,
+        sources: &[&Path],
+        class_path: Option<&Path>,
+    ) -> std::io::Result<Result<ClassSet, Refusal>> {
+        let text = |path: &Path| {
+            path.to_str().map(str::to_owned).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "non-utf8 path")
+            })
+        };
+        let sources: Vec<String> = sources
+            .iter()
+            .map(|path| text(path))
+            .collect::<Result<_, _>>()?;
+        let class_path = class_path.map_or(Ok(String::new()), text)?;
         let process = self.ensure_running()?;
         process.stdin.write_all(&[OP_COMPILE])?;
+        write_frame(&mut process.stdin, class_path.as_bytes())?;
         write_count(&mut process.stdin, sources.len())?;
         for source in sources {
             write_frame(&mut process.stdin, source.as_bytes())?;

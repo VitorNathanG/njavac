@@ -79,6 +79,25 @@ COMPILE_OBSERVE_SH = obs_ver="$$("$$JAVA_HOME/bin/javac" -fullversion 2>&1)"; \
 	fi; \
 	printf "%s" "$$obs_dir" > "$$logs/obs_dir"
 
+# Replace the only argument, a source file or a directory, by the arguments for a compiler. The
+# library of a directory, in class-path directly in it, is compiled to $$d/class-path first. One
+# at a deeper place stops the command.
+SELECT_SOURCES_SH = mkdir "$$d/classes" "$$d/class-path"; \
+	if [ -d "$$1" ]; then \
+	  IFS="$$(printf "\n\t")"; root="$$(realpath --relative-to=. "$$1")"; library="$$root/class-path"; \
+	  case "/$$root/" in */class-path/*) library=;; esac; \
+	  if [ -n "$$library" ]; then \
+	    other="$$(find "$$root" -path "$$library" -prune -o -type d -name class-path -print)"; \
+	    if [ -n "$$other" ]; then echo "select one program: $$other is a library in $$root" >&2; exit 2; fi; \
+	  fi; \
+	  if [ -d "$$library" ]; then \
+	    "$$JAVA_HOME/bin/javac" -d "$$d/class-path" $$(find "$$library" -name "*.java" | LC_ALL=C sort); \
+	    set -- -cp "$$d/class-path" $$(find "$$root" -path "$$library" -prune -o -name "*.java" -print | LC_ALL=C sort); \
+	  else \
+	    set -- $$(find "$$root" -name "*.java" | LC_ALL=C sort); \
+	  fi; \
+	fi
+
 # Build the harness and run it in the mode $(1), for FILE if there is one.
 define RUN_HARNESS
 	@$(DEV_RUN_RO) sh -eu -c ' \
@@ -177,8 +196,8 @@ probe: dev-image  ## disassemble a .java or a directory with reference javac: ma
 	@test -n '$(subst ','\'',$(FILE))' || { echo "usage: make probe FILE=<file.java or directory>"; exit 2; }
 	@$(DEV_RUN_RO) sh -eu -c ' \
 	  d=$$(mktemp -d); trap "rm -rf \"$$d\"" EXIT; \
-	  if [ -d "$$1" ]; then IFS="$$(printf "\n\t")"; set -- $$(find "$$1" -name "*.java" | LC_ALL=C sort); fi; \
-	  "$$JAVA_HOME/bin/javac" -d "$$d" "$$@" && find "$$d" -name "*.class" -exec "$$JAVA_HOME/bin/javap" -v -p {} + \
+	  $(SELECT_SOURCES_SH); \
+	  "$$JAVA_HOME/bin/javac" -d "$$d/classes" "$$@" && find "$$d/classes" -name "*.class" -exec "$$JAVA_HOME/bin/javap" -v -p {} + \
 	' _ '$(subst ','\'',$(FILE))'
 
 inspect: dev-image  ## compile a .java or a directory with njavac and inspect via javap: make inspect FILE=Probe.java
@@ -191,8 +210,8 @@ inspect: dev-image  ## compile a .java or a directory with njavac and inspect vi
 	    && cp /target/dev/debug/njavac "$$logs/bin/") >"$$logs/inspect.log" 2>&1; then \
 	    cat "$$logs/inspect.log" >&2; exit 1; \
 	  fi; \
-	  if [ -d "$$1" ]; then IFS="$$(printf "\n\t")"; set -- $$(find "$$1" -name "*.java" | LC_ALL=C sort); fi; \
-	  "$$logs/bin/njavac" -d "$$d" "$$@" && find "$$d" -name "*.class" -exec "$$JAVA_HOME/bin/javap" -v -p {} + \
+	  $(SELECT_SOURCES_SH); \
+	  "$$logs/bin/njavac" -d "$$d/classes" "$$@" && find "$$d/classes" -name "*.class" -exec "$$JAVA_HOME/bin/javap" -v -p {} + \
 	' _ '$(subst ','\'',$(FILE))'
 
 benchmark-help: image  ## show benchmark modes, Make controls, and in-image binary help

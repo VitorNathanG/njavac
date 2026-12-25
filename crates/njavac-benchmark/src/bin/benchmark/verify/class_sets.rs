@@ -387,7 +387,7 @@ fn verify_packages(observer: &mut LazyObserver<'_>, directory: &Path) -> Result<
     }
     let files: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
     let program = observer
-        .compile("p.Main", &files)?
+        .compile("p.Main", &files, None)?
         .map_err(|diagnostics| format!("program with packages was refused: {diagnostics}"))?;
     let names: Vec<&str> = program.iter().map(|(name, _)| name).collect();
     require(
@@ -800,7 +800,7 @@ fn verify_reference_compilation(
         ),
     ] {
         let file = write_source(directory, "SetLeak", source)?;
-        let result = observer.compile("SetLeak", &[&file])?;
+        let result = observer.compile("SetLeak", &[&file], None)?;
         require(
             matches!(&result, Err(refusal) if refusal.diagnostics.contains(expected)
                 && refusal.position.as_ref().is_some_and(|it| it.file == file && it.line == line)
@@ -808,15 +808,29 @@ fn verify_reference_compilation(
             || format!("{source:?} was not refused with {expected:?}: {result:?}"),
         )?;
     }
+    // A class path counts for one request.
+    let library = directory.join("SetLibrary");
+    create_directory(&library)?;
+    let base = class(program, "SetBase")?;
+    std::fs::write(library.join("SetBase.class"), base)
+        .map_err(|error| format!("cannot write the library: {error}"))?;
+    let file = write_source(directory, "SetLinked", "class SetLinked { SetBase b; }")?;
+    for class_path in [Some(library.as_path()), None] {
+        let result = observer.compile("SetLinked", &[&file], class_path)?;
+        let has_library = class_path.is_some();
+        require(result.is_ok() == has_library, || {
+            format!("compilation with the class path {class_path:?}: {result:?}")
+        })?;
+    }
     let crashing = "class SetCrash { int f(int[] a) { return (true ? null : a).length; } }";
     let file = write_source(directory, "SetCrash", crashing)?;
-    let result = observer.compile("SetCrash", &[&file])?;
+    let result = observer.compile("SetCrash", &[&file], None)?;
     require(
         matches!(&result, Err(refusal) if refusal.position.is_none()
             && refusal.crashed && refusal.diagnostics.contains("AssertionError")),
         || format!("crash of the reference compiler was not reported: {result:?}"),
     )?;
-    let result = observer.compile("SetMissing", &[&directory.join("SetMissing.java")])?;
+    let result = observer.compile("SetMissing", &[&directory.join("SetMissing.java")], None)?;
     require(
         matches!(&result, Err(refusal) if refusal.position.is_none()
             && !refusal.crashed && refusal.diagnostics.contains("SetMissing.java")),
