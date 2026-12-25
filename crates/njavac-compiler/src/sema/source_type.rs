@@ -184,10 +184,6 @@ impl SourceType {
         self == SourceType::Primitive(PrimitiveType::Boolean)
     }
 
-    pub(super) fn is_object(self) -> bool {
-        self == SourceType::object()
-    }
-
     pub(super) fn is_string(self) -> bool {
         self == SourceType::string()
     }

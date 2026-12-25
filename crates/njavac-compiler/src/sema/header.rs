@@ -436,9 +436,7 @@ impl Headers<'_> {
             }
             return Ok(());
         }
-        let Some(record) = self.classes.record(parent)? else {
-            return Ok(());
-        };
+        let record = self.classes.record(parent)?;
         let entries = &record.inner_classes;
         let outer_of = |name: &str| {
             let entry = entries.iter().find(|it| it.class == name)?;
@@ -459,9 +457,7 @@ impl Headers<'_> {
             return Ok(vec![class]);
         }
         let mut found = Vec::new();
-        let Some(record) = self.classes.record(class)? else {
-            return Ok(found);
-        };
+        let record = self.classes.record(class)?;
         // The JDK extends no class of a program.
         if record.origin == Origin::Jdk {
             return Ok(found);
@@ -593,7 +589,7 @@ impl Headers<'_> {
         let record = match parent {
             // Its record needs its supertypes.
             ClassType::Source(_) => None,
-            _ => self.classes.record(parent)?,
+            _ => Some(self.classes.record(parent)?),
         };
         let is_interface = match parent {
             ClassType::Source(source) => self.classes.is_interface(source),

@@ -80,9 +80,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             None => access,
         };
         let host = self.permitting_class(access, |access| {
-            if let MethodCandidate::Inherited(_) = method {
-                return Ok(access.permits_protected_of_object());
-            }
             let members = self.class.all;
             let found =
                 members.find_methods(ClassUse::named(class), &callee.name.text, None, access)?;

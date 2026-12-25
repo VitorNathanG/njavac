@@ -25,7 +25,8 @@ pub(crate) struct Supertype {
 }
 
 /// How many different types a class can have for one of its supertypes, or for a method. More
-/// types of a supertype count as not known, and so do all types of a method that has more. Each class on the ways to it can double the number.
+/// types of a supertype count as not known, and so do all types of a method that has more. Each
+/// class on the ways to it can double the number.
 pub(super) const MAX_WAYS: usize = 8;
 
 /// The type that a class has for one of its supertypes.
@@ -83,8 +84,9 @@ pub(crate) struct SourceClasses<'f> {
     pub(crate) is_in_local: &'f dyn Fn(&str) -> bool,
 }
 
-/// The class and its supertypes, each once and before its own supertypes, without
-/// `Object`.
+/// The class and its supertypes, each once and before its own supertypes. The last one is
+/// `Object`. For an interface it has the implicit members of an interface that has no direct
+/// superinterface (JLS 25 §9.2). The interfaces of a class do not have it as a parent.
 pub(super) fn supertypes(
     library: &Library,
     class: &Arc<ClassFileRecord>,
@@ -105,11 +107,8 @@ pub(super) fn supertypes(
             Some(_) if visit.next == 0 => Kind::Class,
             _ => Kind::Interface,
         };
-        let is_jdk = visit.record.origin == Origin::Jdk;
-        let Some(name) = direct_supertypes(&visit.record)
-            .nth(visit.next)
-            .map(str::to_owned)
-        else {
+        let subtype = Arc::clone(&visit.record);
+        let Some(name) = direct_supertypes(&subtype).nth(visit.next) else {
             finished.extend(open.pop().map(|visit| visit.record));
             continue;
         };
@@ -117,29 +116,37 @@ pub(super) fn supertypes(
         if name == JAVA_LANG_OBJECT && kind == Kind::Class {
             continue;
         }
-        if visit.record.origin == Origin::ClassPath && (source.is_in_local)(&name) {
-            return Err(library.local_supertype(&visit.record.name, &name));
+        if subtype.origin == Origin::ClassPath && (source.is_in_local)(name) {
+            return Err(library.local_supertype(&subtype.name, name));
         }
         // The JDK extends no class of a program, also if one has the same name.
-        let own = if is_jdk {
+        let own = if subtype.origin == Origin::Jdk {
             None
         } else {
-            (source.record_of)(&name)
+            (source.record_of)(name)
         };
         let record = match own {
             Some(record) => record,
-            None => library.require(&name)?,
+            None => library.require(name)?,
         };
         library.check_kind(&record, kind)?;
         if finished.iter().any(|it| it.name == name) {
             continue;
         }
         if open.iter().any(|it| it.record.name == name) {
-            return Err(library.error_of(&name, format!("{name}: the class is its own supertype")));
+            return Err(library.error_of(name, format!("{name}: the class is its own supertype")));
         }
         open.push(Visit { record, next: 0 });
     }
     finished.reverse();
+    if class.name != JAVA_LANG_OBJECT {
+        let object = if class.is_interface() {
+            library.object_of_interfaces()?
+        } else {
+            library.object()?
+        };
+        finished.push(Arc::clone(object));
+    }
 
     let mut types: Vec<Supertype> = finished
         .into_iter()
@@ -156,7 +163,13 @@ pub(super) fn supertypes(
     for position in 0..types.len() {
         let record = Arc::clone(&types[position].record);
         let declared = record.signature.as_ref();
+        // The class file of an interface has `Object` as the superclass.
+        let has_superclass =
+            !record.is_interface() || class.is_interface() && record.interfaces.is_empty();
         for (nth, name) in direct_supertypes(&record).enumerate() {
+            if nth == 0 && !has_superclass {
+                continue;
+            }
             let Some(parent) = types.iter().position(|it| it.record.name == name) else {
                 continue;
             };
@@ -536,7 +549,7 @@ pub(crate) fn conflicting_supertype(types: &[Supertype]) -> Option<&Supertype> {
     conflicting.map(|(ty, _)| ty)
 }
 
-/// For each direct supertype of the class at the start of `types`, without `Object`, whether
+/// For each direct supertype of the class at the start of `types`, whether
 /// it is or has the supertype at each position.
 pub(crate) fn types_above_parents(types: &[Supertype]) -> Vec<Vec<bool>> {
     let above = |&parent: &usize| {

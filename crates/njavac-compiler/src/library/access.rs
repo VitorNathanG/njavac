@@ -21,7 +21,7 @@ pub(crate) enum Selection<'a> {
 pub(crate) struct Body<'a> {
     /// The binary name of the class.
     pub(crate) name: &'a str,
-    /// The class and its supertypes, or nothing if it has no supertype other than `Object`.
+    /// The class and its supertypes.
     pub(crate) supertypes: &'a [Supertype],
     pub(crate) is_interface: bool,
 }
@@ -71,7 +71,9 @@ impl<'a> Access<'a> {
             || class.origin != Origin::Jdk && class.package() == self.package
             || flags & ACC_PROTECTED != 0
                 && self.bodies.iter().any(|body| {
-                    body.has_supertype(&class.name)
+                    // An interface is no subclass of a class.
+                    !body.is_interface
+                        && body.has_supertype(&class.name)
                         && (flags & ACC_STATIC != 0 || self.selects_instance_of(body))
                 })
     }
@@ -92,19 +94,6 @@ impl<'a> Access<'a> {
         flags & ACC_PUBLIC != 0
             || origin != Origin::Jdk && package == self.package
             || flags & ACC_PROTECTED != 0 && self.is_subclass_of(outer)
-    }
-
-    /// Whether the code can use the `protected` methods of `Object` that a selected class has.
-    pub(crate) fn permits_protected_of_object(self) -> bool {
-        match self.selection {
-            Selection::Own => true,
-            Selection::Through(_) => {
-                // An interface is no subclass of `Object`.
-                let mut classes = self.bodies.iter().filter(|it| !it.is_interface);
-                classes.any(|it| self.selects_instance_of(it))
-            }
-            Selection::New => false,
-        }
     }
 
     /// Whether the code is in the body of a class with the supertype `name`.

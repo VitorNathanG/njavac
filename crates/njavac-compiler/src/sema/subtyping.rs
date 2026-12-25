@@ -113,9 +113,7 @@ pub(super) fn is_perhaps_raw(
     let Some(class) = class_of(ty) else {
         return Ok(false);
     };
-    let Some(record) = classes.record(class)? else {
-        return Ok(false);
-    };
+    let record = classes.record(class)?;
     let library = classes.library().library();
     library.is_in_generic_class(record, &|name| classes.find(name).is_some())
 }
@@ -140,7 +138,7 @@ fn view(
 ) -> Result<View, LibraryError> {
     let hierarchy = class_of(ty).map(|it| classes.hierarchy(it)).transpose()?;
     let name = &classes.library().record(class).name;
-    Ok(hierarchy.flatten().map_or(View::NotRaw, |it| {
+    Ok(hierarchy.map_or(View::NotRaw, |it| {
         let position = it.types.iter().position(|it| it.record.name == *name);
         let has_arguments = ty.arguments().are_given();
         position.map_or(View::NotRaw, |position| it.view(has_arguments, position))
@@ -311,11 +309,8 @@ impl Disjointness<'_, '_> {
             return Ok(false);
         }
         let (record_a, record_b) = (classes.record(a)?, classes.record(b)?);
-        let is_interface =
-            |record: Option<&ClassFileRecord>| record.is_some_and(ClassFileRecord::is_interface);
-        let is_final =
-            |record: Option<&ClassFileRecord>| record.is_some_and(|it| it.flags & ACC_FINAL != 0);
-        let are_disjoint = !is_interface(record_a) && !is_interface(record_b)
+        let is_final = |record: &ClassFileRecord| record.flags & ACC_FINAL != 0;
+        let are_disjoint = !record_a.is_interface() && !record_b.is_interface()
             || is_final(record_a)
             || is_final(record_b)
             || self.is_each_permitted_disjoint(record_a, b)?
@@ -326,13 +321,8 @@ impl Disjointness<'_, '_> {
 
     /// Whether `sealed` is sealed and each of its permitted types is disjoint from
     /// `other`. One that is missing or that the source declares is not.
-    fn is_each_permitted_disjoint(
-        &mut self,
-        sealed: Option<&ClassFileRecord>,
-        other: ClassType,
-    ) -> Answer {
-        let permitted = sealed.map_or(&[][..], |it| it.permitted.as_slice());
-        for name in permitted {
+    fn is_each_permitted_disjoint(&mut self, sealed: &ClassFileRecord, other: ClassType) -> Answer {
+        for name in &sealed.permitted {
             if self.classes.find(name).is_some() {
                 return Ok(false);
             }
@@ -343,7 +333,7 @@ impl Disjointness<'_, '_> {
                 return Ok(false);
             }
         }
-        Ok(!permitted.is_empty())
+        Ok(!sealed.permitted.is_empty())
     }
 }
 
@@ -536,24 +526,17 @@ pub(crate) fn common_superclass(
             superclass = Some(record);
         }
     }
-    let class = match superclass {
-        Some(record) => classes.class_type(&record.name)?,
-        None => ClassType::Object,
-    };
+    let superclass = superclass.expect("every class is an `Object`");
+    let class = classes.class_type(&superclass.name)?;
     for interface in interfaces {
         if !has_supertype(classes, class, interface)? {
             return Ok(None);
         }
     }
-    let is_supported = match superclass {
-        Some(record) if record.origin == Origin::Jdk => {
-            let library = classes.library().library();
-            library.is_accessible(&record.name, Access::outside(""))?
-        }
-        _ => true,
-    };
-    let is_generic = superclass.is_some_and(|it| it.is_generic());
-    Ok((is_supported && !is_generic).then_some(class))
+    let library = classes.library().library();
+    let is_supported = superclass.origin != Origin::Jdk
+        || library.is_accessible(&superclass.name, Access::outside(""))?;
+    Ok((is_supported && !superclass.is_generic()).then_some(class))
 }
 
 /// Add `extra` array dimensions around a reference type.

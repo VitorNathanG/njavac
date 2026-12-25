@@ -3,68 +3,19 @@
 use std::borrow::Cow;
 use std::num::NonZeroU8;
 
-use super::analyzer::{OBJECT_METHODS, ObjectMethodCall};
 use super::constants::{CompileConstant, PrimitiveConstant};
 use super::subtyping::{is_class_subtype, is_reference_subtype};
-use super::{CONSTRUCTOR_NAME, SourceType, TypeArguments};
+use super::{SourceType, TypeArguments};
 use crate::ast::{ArrayElement, ClassTable, ClassType, PrimitiveType, Type};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::java_string::JavaString;
 use crate::library::{
-    ACC_ABSTRACT, ACC_FINAL, ACC_NATIVE, ACC_PROTECTED, ACC_PUBLIC, ACC_SYNTHETIC, Access,
-    ClassFileRecord, ConstantRecord, Element, ErasedType, FieldRecord, InnerClassRecord,
-    JAVA_LANG_OBJECT, JAVA_LANG_STRING, JAVA_LANG_THROWABLE, Library, LibraryError, MethodRecord,
-    MethodSignature, Origin, Primitive, Supertype, TypeUse, class_for_exception, is_inherited,
+    ACC_ABSTRACT, ACC_FINAL, ACC_NATIVE, ACC_SYNTHETIC, Access, ClassFileRecord, ConstantRecord,
+    Element, ErasedType, FieldRecord, InnerClassRecord, JAVA_LANG_OBJECT, JAVA_LANG_STRING,
+    JAVA_LANG_THROWABLE, LibraryError, MethodRecord, MethodSignature, Origin, Primitive, Supertype,
+    TypeUse, class_for_exception, is_inherited,
 };
 use crate::span::Span;
-
-/// The first difference between the methods of `Object` that this compiler knows and
-/// those that the library declares.
-pub fn object_difference(library: &Library) -> Result<Option<String>, LibraryError> {
-    let classes = &ClassTable::new(library);
-    let record = library.require(JAVA_LANG_OBJECT)?;
-    let mut declared: Vec<_> = record
-        .methods
-        .iter()
-        .filter(|method| {
-            method.flags & (ACC_PUBLIC | ACC_PROTECTED) != 0 && method.name != CONSTRUCTOR_NAME
-        })
-        .collect();
-    for expected in &OBJECT_METHODS {
-        let mut position = None;
-        for (index, method) in declared.iter().enumerate() {
-            if method.name == expected.name
-                && parameter_types(classes, method, false)?.as_deref() == Some(expected.params)
-            {
-                position = Some(index);
-            }
-        }
-        let Some(position) = position else {
-            return Ok(Some(format!("{} is not declared", expected.name)));
-        };
-        let method = declared.swap_remove(position);
-        let has_known_result = match expected.call {
-            ObjectMethodCall::Supported { return_type } => {
-                result_type(classes, method, false)? == Some(return_type)
-            }
-            ObjectMethodCall::Unsupported => true,
-        };
-        let is_equal = method.signature.result.is_none() == expected.is_void
-            && (method.flags & ACC_PROTECTED != 0) == expected.is_protected
-            && !method.is_static()
-            && has_known_result
-            && method
-                .exceptions
-                .iter()
-                .map(|it| it.class.as_str())
-                .eq(expected.exceptions.iter().copied());
-        if !is_equal {
-            return Ok(Some(format!("{} is declared differently", expected.name)));
-        }
-    }
-    let unknown = declared.first();
-    Ok(unknown.map(|method| format!("{} is unknown", method.name)))
-}
 
 /// The type that `erased` describes, also if code cannot use it.
 pub(super) fn to_type(classes: &ClassTable<'_>, erased: &ErasedType) -> Result<Type, LibraryError> {
@@ -264,9 +215,7 @@ pub(super) fn declared_member<'t>(
             (own, is_usable)
         }));
     }
-    let Some(record) = classes.record(class)? else {
-        return Ok(None);
-    };
+    let record = classes.record(class)?;
     let own = declared_class(record, name);
     Ok(own.map(|own| (own, permits_member_class(record, own, access))))
 }
@@ -332,24 +281,6 @@ fn constant(ty: SourceType, value: &ConstantRecord) -> Option<CompileConstant> {
     Some(CompileConstant::Primitive(
         primitive.convert(ty.as_primitive()?),
     ))
-}
-
-/// Whether the interface method `method` has the parameters of a `public` method of
-/// `Object`. A class then has that one instead, or one that a superclass declares
-/// (JLS 25 §8.4.8), and each interface has such a method anyway (§9.2).
-pub(super) fn redeclares_object_method(
-    classes: &ClassTable<'_>,
-    method: &MethodRecord,
-) -> Result<bool, LibraryError> {
-    for known in &OBJECT_METHODS {
-        if known.name == method.name
-            && !known.is_protected
-            && parameter_types(classes, method, false)?.as_deref() == Some(known.params)
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 impl MethodRecord {
@@ -458,22 +389,20 @@ fn is_known_subclass(
     Ok(is_subclass.unwrap_or(false))
 }
 
-/// The name of the first checked exception of a method that another one, which declares the
+/// Whether a method with `exceptions` has a checked one that another method, which declares the
 /// exceptions `permitted`, does not permit (JLS 25 §8.4.8.3).
-pub(super) fn unpermitted_exception(
+pub(super) fn has_unpermitted_exception(
     classes: &ClassTable<'_>,
     exceptions: &[impl AsRef<str>],
     permitted: &[impl AsRef<str>],
-) -> Result<Option<String>, LibraryError> {
+) -> Result<bool, LibraryError> {
     for name in exceptions.iter().map(AsRef::as_ref) {
         let exception = classes.class_type(name)?;
         if is_checked(classes, exception)? && !is_permitted(classes, exception, permitted)? {
-            let record = classes.record(exception)?;
-            let name = record.map_or_else(|| name.replace('/', "."), |it| it.source_name());
-            return Ok(Some(name));
+            return Ok(true);
         }
     }
-    Ok(None)
+    Ok(false)
 }
 
 /// Whether one of the classes `permitted` is `exception` or a superclass.

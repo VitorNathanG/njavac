@@ -581,7 +581,7 @@ fn methods_of_interfaces_are_implemented() {
             ),
             (
                 SemanticError,
-                "method `clone` of `java.lang.Object` has weaker access than the method of `l.Copy`",
+                "the inherited method `clone` of `java.lang.Object` has weaker access than the method of `l.Copy`",
                 &[
                     "class ¦X implements l.Copy {}",
                     "abstract class ¦X implements l.Copy {}",
@@ -590,7 +590,7 @@ fn methods_of_interfaces_are_implemented() {
             ),
             (
                 SemanticError,
-                "method `finalize` of `java.lang.Object` has weaker access than the method of `l.End`",
+                "the inherited method `finalize` of `java.lang.Object` has weaker access than the method of `l.End`",
                 &["abstract class ¦X implements l.End {}"],
             ),
             (

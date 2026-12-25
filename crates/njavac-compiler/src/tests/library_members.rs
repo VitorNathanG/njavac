@@ -1280,9 +1280,10 @@ fn a_method_with_the_descriptor_of_the_selected_one_can_be_found_first() {
         OTHER_METHOD.replace("`m`", "`access$000`"),
     );
     assert_eq!(refusal(&library, source), expected);
-    // `Object` declares a protected method with the descriptor.
+    // The class has the method of `Object`, and not that of the interface.
     let source = "class X { void f(Cloned c) { c.clone(); } }";
-    let expected = (UnsupportedSemantic, NOT_INHERITED.replace("`m`", "`clone`"));
+    let expected = "method `clone` has protected access in `java.lang.Object`";
+    let expected = (SemanticError, expected.to_owned());
     assert_eq!(refusal(&library, source), expected);
 }
 

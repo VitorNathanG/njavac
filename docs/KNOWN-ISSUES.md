@@ -161,7 +161,6 @@ Mitigation: the message names the class or the file. Revisit when adding multi-e
 ## Internal names and misleading codes in diagnostics
 
 Affected scope and observable limit: some refusals are correct but describe the problem in the wrong terms:
-- `int x = o.notify()` returns `NJS1001`, because `notify` is unsupported, although a `void` value is not valid there (Impact 2, Frequency 1).
 - `switch (null) { default: ... }` returns `NJS0001` although the reference compiler accepts it (Impact 2, Frequency 1).
 - ``cannot assign `String` to `String` `` names both types alike if one is a source class `String` of the unnamed package (Impact 1, Frequency 1).
 - `try (Q _ = a, r = b) { }` returns `NJP1001` for the unnamed variable, although a resource with two variables is not valid Java (Impact 1, Frequency 1).

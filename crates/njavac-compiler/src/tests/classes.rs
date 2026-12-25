@@ -349,7 +349,7 @@ fn source_classes_hide_the_implicitly_imported_ones_in_every_class() {
         ),
         (
             SemanticError,
-            "return type is not compatible with `java.lang.Object.toString()`",
+            "method `toString` has another result than the method of `java.lang.Object`",
             &["class A { public String ¦toString() { return null; } } class String {}"],
         ),
     ]);

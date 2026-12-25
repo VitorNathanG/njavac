@@ -7,8 +7,6 @@ mod exceptions;
 mod local_class;
 mod resources;
 
-pub(super) use attribution::{OBJECT_METHODS, ObjectMethodCall};
-
 use attribution::{PolyContext, ResultUse};
 use exceptions::{Handler, TryBlock, innermost_finally};
 
@@ -1109,8 +1107,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 let id = self.expr_facts.library_field_id(field);
                 let target = ActiveTarget::LibraryField(id, ty);
                 let own = self.class.classes.record(owner)?;
-                let is_inherited =
-                    !own.is_some_and(|it| it.fields.iter().any(|it| std::ptr::eq(it, record)));
+                let is_inherited = !own.fields.iter().any(|it| std::ptr::eq(it, record));
                 (
                     target,
                     ResolvedVar::LibraryField { id, access },

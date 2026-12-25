@@ -178,13 +178,8 @@ fn check_file(
     }
 }
 
-/// Check the refusals, and that the compiler knows the methods of `Object`.
+/// Check the refusals.
 pub(super) fn verify_library_names(library: &Library) -> Result<(), String> {
-    if let Some(difference) =
-        njavac_compiler::sema::object_difference(library).map_err(|error| error.to_string())?
-    {
-        return Err(format!("java.lang.Object: {difference}"));
-    }
     for name in UNKNOWN_NAMES {
         let body = format!("{name} v = null;");
         check_refusal(library, &body, DiagnosticCode::SemanticError)?;

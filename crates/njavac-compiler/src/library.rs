@@ -86,6 +86,8 @@ pub struct Library {
     opened: OnceLock<Result<Opened, String>>,
     class_path: ClassPath,
     classes: Known<Option<Arc<ClassFileRecord>>, LibraryError>,
+    object: OnceLock<Arc<ClassFileRecord>>,
+    object_of_interfaces: OnceLock<Arc<ClassFileRecord>>,
 }
 
 type Lookup<T, E = String> = Result<T, E>;
@@ -200,6 +202,8 @@ impl Library {
             opened: OnceLock::new(),
             class_path: ClassPath::default(),
             classes: Known::default(),
+            object: OnceLock::new(),
+            object_of_interfaces: OnceLock::new(),
         }
     }
 
@@ -314,7 +318,23 @@ impl Library {
         Ok(class.is_some_and(|class| class.is_public_top_level()))
     }
 
-    /// The class and its supertypes, without `Object`.
+    /// The class `Object`, which every class has as a supertype.
+    pub(crate) fn object(&self) -> Result<&Arc<ClassFileRecord>, LibraryError> {
+        if let Some(known) = self.object.get() {
+            return Ok(known);
+        }
+        let found = self.require(JAVA_LANG_OBJECT)?;
+        Ok(self.object.get_or_init(|| found))
+    }
+
+    /// The members of `Object` that an interface without direct superinterfaces has.
+    fn object_of_interfaces(&self) -> Result<&Arc<ClassFileRecord>, LibraryError> {
+        let object = self.object()?;
+        let of_interfaces = &self.object_of_interfaces;
+        Ok(of_interfaces.get_or_init(|| Arc::new(object.members_of_interfaces())))
+    }
+
+    /// The class and its supertypes, of which `Object` is the last one.
     pub(crate) fn supertypes(
         &self,
         class: &Arc<ClassFileRecord>,

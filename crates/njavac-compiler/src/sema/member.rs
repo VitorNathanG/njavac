@@ -1,14 +1,13 @@
 //! The fields and methods that classes have, declared or inherited (JLS 25 §8.2).
 
 use super::capture::{Environment, VisibleVariable};
-use super::library_member::redeclares_object_method;
 use super::scope::Scope;
 use super::{ClassMembers, ClassUse, FieldId, FieldInfo, MethodHeader};
 use crate::ast::{ClassId, ClassTable, ClassType, Name};
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::library::{
-    ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, ClassFileRecord, FieldRecord, LibraryError,
-    MethodRecord, Origin, Supertype, View, is_inherited,
+    ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, ClassFileRecord, FieldRecord, JAVA_LANG_OBJECT,
+    LibraryError, MethodRecord, Origin, Supertype, View, is_inherited,
 };
 use crate::span::Span;
 
@@ -63,6 +62,8 @@ pub(super) enum FoundMethod<'a> {
         /// Whether it has erased types and no type parameters, as a member of a raw type
         /// (JLS 25 §4.8).
         is_erased: bool,
+        /// Whether the class `Object` declares it, and not an interface implicitly.
+        is_of_object: bool,
     },
 }
 
@@ -208,12 +209,12 @@ impl<'a> Members<'a> {
     fn sees_raw(self, class: ClassUse, position: usize) -> Result<bool, LibraryError> {
         // A class without type parameters is not raw itself, also if a supertype is missing.
         let record = self.classes.record(class.class)?;
-        if position == 0 && record.is_some_and(|it| !it.is_generic()) {
+        if position == 0 && !record.is_generic() {
             return Ok(false);
         }
         let has_arguments = class.arguments.are_given();
         let hierarchy = self.classes.hierarchy(class.class)?;
-        Ok(hierarchy.is_some_and(|it| it.view(has_arguments, position) == View::Raw))
+        Ok(hierarchy.view(has_arguments, position) == View::Raw)
     }
 
     /// `field`, which the class at `position` of the hierarchy of `class` declares.
@@ -228,20 +229,26 @@ impl<'a> Members<'a> {
         Ok(FoundField::Library { field, is_erased })
     }
 
-    /// `method`, which the class at `position` of the hierarchy of `class` declares. One with
+    /// `method` of `declaring`, the class at `position` of the hierarchy of `class`. One with
     /// parameters that its signature leaves out has erased types only if they are known: as the
     /// constructor of an inner class.
     pub(super) fn library_method(
         self,
         class: ClassUse,
         position: usize,
+        declaring: &ClassFileRecord,
         method: &'a MethodRecord,
     ) -> Result<FoundMethod<'a>, LibraryError> {
         let is_erased = !method.signature.is_erased()
             && !method.is_static()
             && (!method.signature.omits_parameters || method.takes_enclosing)
             && self.sees_raw(class, position)?;
-        Ok(FoundMethod::Library { method, is_erased })
+        let is_of_object = declaring.name == JAVA_LANG_OBJECT && !declaring.is_interface();
+        Ok(FoundMethod::Library {
+            method,
+            is_erased,
+            is_of_object,
+        })
     }
 
     /// The fields `name` of `class` that code with `access` can use. The supertypes are
@@ -264,9 +271,7 @@ impl<'a> Members<'a> {
             }
             _ => None,
         };
-        let Some(record) = self.classes.record(class)? else {
-            return Ok(found);
-        };
+        let record = self.classes.record(class)?;
         if let Some(field) = own_field {
             let flags = self.fields[field.index()].flags();
             found.add(record, flags, FoundField::Source(field), access);
@@ -354,22 +359,7 @@ impl<'a> Members<'a> {
         let accepts =
             |method: FoundMethod<'_>| argument_count.is_none_or(|count| method.accepts(count));
         let mut found = Found::nothing();
-        if let ClassType::Source(id) = class
-            && !self.classes.has_supertypes(id)
-            && let Some(record) = self.classes.record(class)?
-        {
-            let members = self.of(id);
-            for method in members.methods_by_name.get(name).into_iter().flatten() {
-                let method = FoundMethod::Source(&members.method_headers[method.index()]);
-                if accepts(method) {
-                    found.add(record, method.flags(), method, access);
-                }
-            }
-            return Ok(found);
-        }
-        let Some(hierarchy) = self.classes.hierarchy(class)? else {
-            return Ok(found);
-        };
+        let hierarchy = self.classes.hierarchy(class)?;
         let Some(members) = hierarchy.methods(name) else {
             found.is_undecided = true;
             return Ok(found);
@@ -381,11 +371,9 @@ impl<'a> Members<'a> {
             let flags = record.flags;
             let method = match self.source_class(class) {
                 Some(class) => FoundMethod::Source(&self.of(class).method_headers[member.position]),
-                None => self.library_method(searched, member.owner, record)?,
+                None => self.library_method(searched, member.owner, class, record)?,
             };
-            if accepts(method)
-                && !(class.is_interface() && redeclares_object_method(self.classes, record)?)
-            {
+            if accepts(method) {
                 found.add(class, flags, method, access);
             }
         }

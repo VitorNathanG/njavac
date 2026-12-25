@@ -60,7 +60,7 @@ pub(crate) struct ClassSignature {
     pub(crate) supertypes: Vec<Vec<LevelArguments>>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MethodSignature {
     pub(crate) type_parameters: Vec<TypeParameter>,
     pub(crate) parameters: Vec<TypeUse>,

@@ -326,7 +326,7 @@ fn methods_of_an_interface_are_checked_against_the_inherited_ones() {
         "interface I extends J, K {} interface J { Object m(); } interface K { String m(); }",
         "interface I extends J, K { void m(); } interface J { default void m() {} } interface K { default void m() {} }",
         "interface I { String toString(); boolean equals(Object o); int hashCode(); }",
-        // Those of `Object` are no members of an interface.
+        // `clone()` and `finalize()` of `Object` are no members of an interface.
         "interface J extends I {} interface I { int clone(); int finalize(); }",
         "import static p.U.*; interface I { Object A = clone(1); } | package p; public class U { public static Object clone(int a) { return null; } }",
         "class X implements I { public Object clone() { return null; } } interface I { Object clone(); }",
@@ -399,17 +399,17 @@ fn methods_of_an_interface_are_checked_against_the_inherited_ones() {
             ),
             (
                 SemanticError,
-                "cannot override final method `notify` in java.lang.Object",
+                "method `notify` cannot override the final method of `java.lang.Object`",
                 &["interface I { void ¦notify(); }"],
             ),
             (
                 SemanticError,
-                "return type is not compatible with `java.lang.Object.toString()`",
+                "method `toString` has another result than the method of `java.lang.Object`",
                 &["interface I { Object ¦toString(); }"],
             ),
             (
                 SemanticError,
-                "method `finalize` of `java.lang.Object` has weaker access than the method of `J`",
+                "the inherited method `finalize` of `java.lang.Object` has weaker access than the method of `J`",
                 &["abstract class ¦X implements J {} interface J { void finalize(); }"],
             ),
             (
@@ -535,7 +535,7 @@ fn members_of_interfaces_are_used() {
             ),
             (
                 SemanticError,
-                "method `clone` has protected access in `java.lang.Object`",
+                "cannot find method `clone` with 0 argument(s)",
                 &[
                     "interface I { I A = null; Object B = A.¦clone(); }",
                     "class X implements I { Object f(I i) { return i.¦clone(); } } interface I {}",

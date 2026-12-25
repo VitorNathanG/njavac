@@ -31,7 +31,7 @@ pub(crate) struct MemberPosition {
 /// The methods with one name that a class has, or nothing if this cannot be decided.
 type KnownMethods = Option<Rc<[MemberPosition]>>;
 
-/// A class with its supertypes, and its methods with each name that was looked up.
+/// A class with its supertypes, and its methods with the names that were looked up.
 #[derive(Debug)]
 pub(crate) struct Hierarchy {
     pub(crate) types: Vec<Supertype>,
@@ -71,8 +71,11 @@ impl Hierarchy {
                 })
                 .collect()
         });
-        let mut methods = self.methods.borrow_mut();
-        methods.insert(name.to_owned(), found.clone());
+        // The search in a class and `Object` is short, unless both declare the name.
+        if self.types.len() > 2 {
+            let mut methods = self.methods.borrow_mut();
+            methods.insert(name.to_owned(), found.clone());
+        }
         found
     }
 }
@@ -170,20 +173,20 @@ pub(crate) struct NamedMethods<'t> {
 /// The methods named `name` that the class at the start of `types` has, or nothing if this
 /// cannot be decided. They are in the order of the types and then of the declarations.
 pub(crate) fn methods<'t>(types: &'t [Supertype], name: &str) -> Option<Vec<Member<'t>>> {
-    let mut declaring = types
-        .iter()
-        .enumerate()
-        .filter(|(_, ty)| ty.record.methods_named(name).next().is_some());
+    let mut declaring = types.iter().enumerate().filter_map(|(owner, ty)| {
+        let methods = declared(ty, owner, name);
+        methods.clone().next()?;
+        Some((owner, ty, methods))
+    });
     let (first, second) = (declaring.next(), declaring.next());
     if second.is_some() {
         return NamedMethods::new(types, name).members();
     }
     // The methods of one class do not replace each other, unless its type arguments make
     // their signatures equal.
-    let Some((owner, ty)) = first else {
+    let Some((owner, ty, methods)) = first else {
         return Some(Vec::new());
     };
-    let methods = declared(ty, owner, name);
     if ty.scope.has_raw_type() && methods.clone().any(|it| !it.method.signature.is_erased()) {
         return NamedMethods::new(types, name).members();
     }

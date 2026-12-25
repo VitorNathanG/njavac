@@ -8,9 +8,9 @@ use std::fmt;
 
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::{
-    ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, Access, ClassFileRecord, DeclaredException,
-    JAVA_LANG_CLASS, JAVA_LANG_OBJECT, JAVA_LANG_THROWABLE, JvmMethod, LibraryError, Member,
-    MethodRecord, NamedMethods, Origin, Selection, Supertype, is_inherited, is_supertype,
+    ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, ClassFileRecord, DeclaredException,
+    JAVA_LANG_CLASS, JvmMethod, LibraryError, Member, MethodRecord, NamedMethods, Origin,
+    Selection, Supertype, is_inherited, is_supertype,
 };
 use crate::span::Span;
 
@@ -390,10 +390,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if chosen.method.is_private() {
             return Ok(());
         }
-        let Some(descriptor) = chosen.method.descriptor() else {
-            // An interface has the public methods of `Object` as abstract ones (§9.2).
-            return Err(abstract_super_call(callee).into());
-        };
+        let descriptor = chosen.method.descriptor();
         let classes = self.class.classes;
         let types = classes.supertypes(ClassType::Source(self.class.this_class()))?;
         let position = position_of(classes, types, interface)?;
@@ -1551,31 +1548,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if found.is_undecided {
             return Err(undecided_methods(&name.text, name.span));
         }
-        let mut candidates = Candidates {
+        Ok(Candidates {
             usable: self.candidates_of(class, found.usable)?,
             denied: found.denied,
-        };
-        // An interface has only the public methods of `Object` (JLS 25 §9.2).
-        let has_protected =
-            access.permits_protected_of_object() && !is_interface(self.class.classes, class);
-        let declared_count = candidates.usable.len();
-        for method in OBJECT_METHODS.iter() {
-            let is_overridden = candidates.usable[..declared_count]
-                .iter()
-                .any(|it| !it.is_undecidable() && it.params() == method.params);
-            if method.name != name.text || method.params.len() != argument_count || is_overridden {
-                continue;
-            }
-            if method.is_protected && !has_protected {
-                candidates.denied.get_or_insert_with(|| Denied {
-                    access: "protected",
-                    class: "java.lang.Object".to_owned(),
-                });
-            } else {
-                candidates.usable.push(MethodCandidate::Inherited(method));
-            }
-        }
-        Ok(candidates)
+        })
     }
 
     /// `methods` as members of `owner`.
@@ -1588,8 +1564,17 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         for method in methods {
             candidates.push(match method {
                 FoundMethod::Source(header) => MethodCandidate::Declared { owner, header },
-                FoundMethod::Library { method, is_erased } => MethodCandidate::Library {
-                    owner,
+                FoundMethod::Library {
+                    method,
+                    is_erased,
+                    is_of_object,
+                } => MethodCandidate::Library {
+                    // JLS 25 §13.1
+                    owner: if is_of_object {
+                        ClassType::Object
+                    } else {
+                        owner
+                    },
                     method,
                     is_erased,
                     params: parameter_types(self.class.classes, method, is_erased)?,
@@ -1612,16 +1597,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok(None)
     }
 
-    /// Whether `class`, whose body contains the code, has a method `name`. An interface has
-    /// only the public methods of `Object` (JLS 25 §9.2).
+    /// Whether `class`, whose body contains the code, has a method `name`.
     fn has_method(&self, id: ClassId, name: &str) -> SemaResult<bool> {
         let class = ClassType::Source(id);
-        let is_interface = is_interface(self.class.classes, class);
-        if self.class.all.of(id).methods_by_name.contains_key(name)
-            || OBJECT_METHODS
-                .iter()
-                .any(|method| method.name == name && !(is_interface && method.is_protected))
-        {
+        let record = self.class.classes.record(class)?;
+        if record.methods_named(name).next().is_some() {
             return Ok(true);
         }
         let access = self.scope.access;
@@ -1957,6 +1937,12 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         })
     }
 
+    /// Whether `header`, which is in the list of one class, is in that of `class`.
+    fn declares(&self, class: ClassId, header: &MethodHeader) -> bool {
+        let headers = &self.class.all.of(class).method_headers;
+        headers.as_ptr_range().contains(&std::ptr::from_ref(header))
+    }
+
     /// Whether `candidate` is the method `found` of `record`, which has its name and descriptor.
     fn is_method(
         &self,
@@ -1968,17 +1954,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             MethodCandidate::Library { method, .. } => std::ptr::eq(*method, found),
             MethodCandidate::Declared { header, .. } => {
                 let class = self.class.all.source_class(record);
-                class.is_some_and(|it| {
-                    let members = self.class.all.of(it);
-                    let mut named = members
-                        .methods_by_name
-                        .get(header.name.as_str())
-                        .into_iter()
-                        .flatten();
-                    named.any(|it| std::ptr::eq(&members.method_headers[it.index()], *header))
-                })
+                class.is_some_and(|it| self.declares(it, header))
             }
-            MethodCandidate::Inherited(_) => false,
         }
     }
 
@@ -1994,24 +1971,30 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         chosen: &Chosen<'_>,
     ) -> SemaResult<()> {
         let classes = self.class.classes;
-        let Some(descriptor) = chosen.method.descriptor() else {
-            return Ok(());
-        };
-        let class = chosen.method.owner();
-        if let ClassType::Source(id) = class
-            && !classes.has_supertypes(id)
+        // The JVM finds a method of the class itself first.
+        if let MethodCandidate::Declared {
+            owner: ClassType::Source(owner),
+            header,
+        } = chosen.method
+            && self.declares(owner, header)
         {
             return Ok(());
         }
+        let descriptor = chosen.method.descriptor();
+        let class = chosen.method.owner();
+        let record = classes.record(class)?;
         // The classes of the JDK are of one version.
-        let Some(record) = classes.record(class)?.filter(|it| it.origin != Origin::Jdk) else {
+        if record.origin == Origin::Jdk {
             return Ok(());
-        };
+        }
         let types = classes.supertypes(class)?;
         let is_interface = |owner: usize| types[owner].record.is_interface();
         let is_chosen =
             |it: JvmMethod<'_>| self.is_method(&chosen.method, &types[it.owner].record, it.method);
         let found = JvmMethod::find(types, &name.text, descriptor);
+        if found.is_some_and(is_chosen) {
+            return Ok(());
+        }
         let is_usable = if record.is_interface() {
             true
         } else if let Some(it) = found.filter(|it| !is_interface(it.owner)) {
@@ -2020,14 +2003,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let access = self.method_access(qualifier)?;
             let innermost = access.bodies.len().checked_sub(1);
             let access = innermost.map_or(access, |it| access.of_body(it));
-            is_chosen(it) || is_inherited(types, it.owner, flags) && access.permits(class, flags)
+            is_inherited(types, it.owner, flags) && access.permits(class, flags)
         } else {
-            // A method of `Object` comes before those of interfaces.
-            let object = classes.library().library().require(JAVA_LANG_OBJECT)?;
-            !object.methods.iter().any(|it| {
-                let is_public = it.flags & ACC_PUBLIC != 0;
-                !is_public && it.name == name.text && it.descriptor == descriptor
-            })
+            true
         };
         let is_abstract = chosen.method.is_abstract();
         // The class can have several methods with one signature, of which the call selects one
@@ -2043,7 +2021,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         };
         let is_same = is_usable
             && match found {
-                _ if chosen.method.is_static() => found.is_some_and(is_chosen),
+                _ if chosen.method.is_static() => false,
                 None => is_abstract,
                 // A bridge can pass the call on.
                 Some(it) => {
@@ -2266,6 +2244,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 return Err(missing_instance(callee, "from a static context").into());
             }
         };
+        if chosen.method.is_get_class() {
+            return Err(Diagnostic::unsupported_semantic(
+                name.span,
+                format!("`java.lang.Object` {callee} is unsupported"),
+            )
+            .into());
+        }
         let classes = self.class.classes;
         self.check_resolution(qualifier, name, &chosen)?;
         self.check_exceptions(&chosen, callee)?;
@@ -2294,31 +2279,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     (invocation, arg_types.arguments(), result)
                 }
             }
-            MethodCandidate::Inherited(method) => match method.call {
-                ObjectMethodCall::Supported { return_type } => {
-                    // Each interface has the public methods of `Object` (JLS 25 §9.2).
-                    let owner = if is_interface(classes, class) {
-                        class
-                    } else {
-                        ClassType::Object
-                    };
-                    let invocation = ResolvedInvocation::new(
-                        classes,
-                        owner,
-                        method.name,
-                        erasures(method.params),
-                        return_type.erasure(),
-                    );
-                    (invocation, arg_types.arguments(), return_type)
-                }
-                ObjectMethodCall::Unsupported => {
-                    return Err(Diagnostic::unsupported_semantic(
-                        name.span,
-                        format!("`java.lang.Object` {callee} is unsupported"),
-                    )
-                    .into());
-                }
-            },
         };
         let call = ResolvedCall::new(receiver, invocation, arguments);
         let call = self.through_accessor(host, call, is_static, is_super)?;
@@ -2389,7 +2349,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     ) -> SemaResult<ResolvedCall> {
         let classes = self.class.classes;
         let record = classes.record(class)?;
-        let record = record.expect("a class of the library has a class file");
         require_instantiable(record, name, caller)?;
         let constructors = record
             .methods
@@ -2398,10 +2357,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let mut found = Found::nothing();
         let access = self.constructor_access(caller);
         for constructor in constructors {
-            let method = self
-                .class
-                .all
-                .library_method(ClassUse::named(class), 0, constructor)?;
+            let method =
+                self.class
+                    .all
+                    .library_method(ClassUse::named(class), 0, record, constructor)?;
             found.add(record, constructor.flags, method, access);
         }
         let outer = classes.enclosing_instance(class)?;
@@ -2481,7 +2440,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let headers = &self.class.all.of(class).constructor_headers;
         let owner = ClassType::Source(class);
         let record = self.class.classes.record(owner)?;
-        let record = record.expect("a source class has a record");
         require_instantiable(record, name, caller)?;
         let mut found = Found::nothing();
         let access = self.constructor_access(caller);
@@ -2875,7 +2833,7 @@ fn position_of(
     class: ClassType,
 ) -> Result<Option<usize>, LibraryError> {
     let record = classes.record(class)?;
-    Ok(record.and_then(|record| types.iter().position(|it| it.record.name == record.name)))
+    Ok(types.iter().position(|it| it.record.name == record.name))
 }
 
 fn missing_instance(callee: Callee<'_>, problem: &str) -> Diagnostic {
@@ -2966,7 +2924,8 @@ pub(super) enum MethodCandidate<'c> {
         owner: ClassType,
         header: &'c MethodHeader,
     },
-    /// A method of a class file, selected from the type `owner`.
+    /// A method of a class file, selected from the type `owner`, or a method of the class `Object`
+    /// with that class as the `owner`.
     Library {
         owner: ClassType,
         method: &'c MethodRecord,
@@ -2975,7 +2934,6 @@ pub(super) enum MethodCandidate<'c> {
         /// Nothing if a parameter is inaccessible, or generic and not erased.
         params: Option<Vec<SourceType>>,
     },
-    Inherited(&'static ObjectMethod),
 }
 
 impl MethodCandidate<'_> {
@@ -2984,7 +2942,6 @@ impl MethodCandidate<'_> {
         match self {
             MethodCandidate::Declared { header, .. } => &header.source_params,
             MethodCandidate::Library { params, .. } => params.as_deref().unwrap_or_default(),
-            MethodCandidate::Inherited(method) => method.params,
         }
     }
 
@@ -2993,16 +2950,13 @@ impl MethodCandidate<'_> {
             MethodCandidate::Declared { owner, .. } | MethodCandidate::Library { owner, .. } => {
                 *owner
             }
-            MethodCandidate::Inherited(_) => ClassType::Object,
         }
     }
 
-    /// The descriptor of a method that a class other than `Object` declares.
-    fn descriptor(&self) -> Option<&str> {
+    fn descriptor(&self) -> &str {
         match self {
-            MethodCandidate::Declared { header, .. } => Some(&header.descriptor),
-            MethodCandidate::Library { method, .. } => Some(&method.descriptor),
-            MethodCandidate::Inherited(_) => None,
+            MethodCandidate::Declared { header, .. } => &header.descriptor,
+            MethodCandidate::Library { method, .. } => &method.descriptor,
         }
     }
 
@@ -3026,8 +2980,16 @@ impl MethodCandidate<'_> {
         match self {
             MethodCandidate::Declared { header, .. } => header.visibility == Visibility::Protected,
             MethodCandidate::Library { method, .. } => method.flags & ACC_PROTECTED != 0,
-            MethodCandidate::Inherited(method) => method.is_protected,
         }
+    }
+
+    /// Whether this is the method `getClass()` of `Object`, which no class or interface can
+    /// declare itself.
+    fn is_get_class(&self) -> bool {
+        let MethodCandidate::Library { method, .. } = self else {
+            return false;
+        };
+        method.name == "getClass" && method.signature.parameters.is_empty()
     }
 
     fn is_undecidable(&self) -> bool {
@@ -3038,7 +3000,6 @@ impl MethodCandidate<'_> {
         match self {
             MethodCandidate::Declared { header, .. } => header.is_variable_arity,
             MethodCandidate::Library { method, .. } => method.is_variable_arity(),
-            MethodCandidate::Inherited(_) => false,
         }
     }
 
@@ -3050,7 +3011,6 @@ impl MethodCandidate<'_> {
             MethodCandidate::Library { method, .. } => {
                 method.is_potentially_applicable(argument_count)
             }
-            MethodCandidate::Inherited(method) => method.params.len() == argument_count,
         }
     }
 
@@ -3129,7 +3089,6 @@ impl MethodCandidate<'_> {
         match self {
             MethodCandidate::Declared { header, .. } => header.is_abstract,
             MethodCandidate::Library { method, .. } => method.is_abstract(),
-            MethodCandidate::Inherited(_) => false,
         }
     }
 
@@ -3159,10 +3118,6 @@ impl MethodCandidate<'_> {
                 let names = method.exceptions.iter();
                 names.map(|it| Cow::Borrowed(it.class.as_str())).collect()
             }
-            MethodCandidate::Inherited(method) => {
-                let names = method.exceptions.iter();
-                names.map(|&it| Cow::Borrowed(it)).collect()
-            }
         })
     }
 
@@ -3170,7 +3125,6 @@ impl MethodCandidate<'_> {
         match self {
             MethodCandidate::Declared { header, .. } => header.visibility == Visibility::Private,
             MethodCandidate::Library { method, .. } => method.flags & ACC_PRIVATE != 0,
-            MethodCandidate::Inherited(_) => false,
         }
     }
 
@@ -3178,7 +3132,6 @@ impl MethodCandidate<'_> {
         match self {
             MethodCandidate::Declared { header, .. } => header.is_static,
             MethodCandidate::Library { method, .. } => method.is_static(),
-            MethodCandidate::Inherited(_) => false,
         }
     }
 
@@ -3187,7 +3140,7 @@ impl MethodCandidate<'_> {
             return Ok(false);
         };
         let owner = classes.record(*owner)?;
-        Ok(owner.is_some_and(|it| is_signature_polymorphic(it, method)))
+        Ok(is_signature_polymorphic(owner, method))
     }
 }
 
@@ -3347,7 +3300,6 @@ fn preferred_candidate(
             MethodCandidate::Library {
                 method, is_erased, ..
             } => result_type(classes, method, *is_erased)?,
-            MethodCandidate::Inherited(_) => None,
         };
         let Some(result) = result.filter(|_| !candidate.is_static()) else {
             return Ok(None);
@@ -3405,105 +3357,6 @@ fn substitutable_result(
     }
     Ok(found)
 }
-
-/// An instance method of `java.lang.Object`.
-pub(in crate::sema) struct ObjectMethod {
-    pub(in crate::sema) name: &'static str,
-    pub(in crate::sema) params: &'static [SourceType],
-    pub(in crate::sema) is_void: bool,
-    /// Whether the method is `protected`. Then a class can call it only through
-    /// its own type.
-    pub(in crate::sema) is_protected: bool,
-    /// The binary names of the exceptions that the method declares.
-    pub(in crate::sema) exceptions: &'static [&'static str],
-    pub(in crate::sema) call: ObjectMethodCall,
-}
-
-pub(in crate::sema) enum ObjectMethodCall {
-    Supported { return_type: SourceType },
-    Unsupported,
-}
-
-impl ObjectMethod {
-    const fn supported(
-        name: &'static str,
-        params: &'static [SourceType],
-        return_type: SourceType,
-    ) -> Self {
-        Self {
-            name,
-            params,
-            is_void: false,
-            is_protected: false,
-            exceptions: &[],
-            call: ObjectMethodCall::Supported { return_type },
-        }
-    }
-
-    const fn unsupported(name: &'static str, is_void: bool) -> Self {
-        Self {
-            name,
-            params: &[],
-            is_void,
-            is_protected: false,
-            exceptions: &[],
-            call: ObjectMethodCall::Unsupported,
-        }
-    }
-
-    const fn wait(params: &'static [SourceType]) -> Self {
-        Self {
-            name: "wait",
-            params,
-            is_void: true,
-            is_protected: false,
-            exceptions: &["java/lang/InterruptedException"],
-            call: ObjectMethodCall::Supported {
-                return_type: SourceType::Void,
-            },
-        }
-    }
-
-    const fn protected(
-        name: &'static str,
-        return_type: SourceType,
-        exceptions: &'static [&'static str],
-    ) -> Self {
-        Self {
-            name,
-            params: &[],
-            is_void: matches!(return_type, SourceType::Void),
-            is_protected: true,
-            exceptions,
-            call: ObjectMethodCall::Supported { return_type },
-        }
-    }
-}
-
-pub(in crate::sema) static OBJECT_METHODS: [ObjectMethod; 11] = [
-    ObjectMethod::supported("toString", &[], SourceType::class(ClassType::String)),
-    ObjectMethod::supported(
-        "equals",
-        &[SourceType::class(ClassType::Object)],
-        SourceType::Primitive(PrimitiveType::Boolean),
-    ),
-    ObjectMethod::supported("hashCode", &[], SourceType::Primitive(PrimitiveType::Int)),
-    ObjectMethod::unsupported("getClass", false),
-    ObjectMethod::unsupported("notify", true),
-    ObjectMethod::unsupported("notifyAll", true),
-    ObjectMethod::wait(&[]),
-    ObjectMethod::wait(&[SourceType::Primitive(PrimitiveType::Long)]),
-    ObjectMethod::wait(&[
-        SourceType::Primitive(PrimitiveType::Long),
-        SourceType::Primitive(PrimitiveType::Int),
-    ]),
-    ObjectMethod::protected(
-        "clone",
-        SourceType::class(ClassType::Object),
-        &["java/lang/CloneNotSupportedException"],
-    ),
-    ObjectMethod::protected("finalize", SourceType::Void, &[JAVA_LANG_THROWABLE]),
-];
 
 enum OverloadError {
     NoneApplicable,

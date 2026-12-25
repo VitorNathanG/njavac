@@ -3407,8 +3407,6 @@ public class MethodOps {
             "static transient int x;",
             "static strictfp void f() {}",
             "static native void f();",
-            "public String clone() { return \"\"; }",
-            "protected Negative clone() { return this; }",
         ] {
             assert_code(
                 &format!("public class Negative {{ {member} }}"),

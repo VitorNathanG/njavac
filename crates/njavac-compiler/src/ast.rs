@@ -990,6 +990,8 @@ pub struct ClassTable<'l> {
     /// The packages of the source units, and those that contain them.
     packages: FxHashMap<String, PackageKind>,
     library: UsedClasses<'l>,
+    /// The class `Object` alone.
+    object: OnceCell<Hierarchy>,
 }
 
 #[derive(Debug)]
@@ -1111,6 +1113,7 @@ impl<'l> ClassTable<'l> {
             by_name: FxHashMap::default(),
             packages: FxHashMap::default(),
             library: UsedClasses::new(library),
+            object: OnceCell::new(),
         }
     }
 
@@ -1118,14 +1121,14 @@ impl<'l> ClassTable<'l> {
         &self.library
     }
 
-    /// The class itself and then each of its supertypes once, without `Object`. The type
-    /// of a conditional expression that is no class has none.
+    /// The class itself and then each of its supertypes once, of which `Object` is the last one.
+    /// The type of a conditional expression that is no class has those of `Object`.
     pub(crate) fn supertypes(&self, class: ClassType) -> Result<&[Supertype], LibraryError> {
-        Ok(self.hierarchy(class)?.map_or(&[], |it| &it.types))
+        Ok(&self.hierarchy(class)?.types)
     }
 
-    /// The class with its supertypes, or nothing where `supertypes` gives none.
-    pub(crate) fn hierarchy(&self, class: ClassType) -> Result<Option<&Hierarchy>, LibraryError> {
+    /// The class with its supertypes, as `supertypes` gives them.
+    pub(crate) fn hierarchy(&self, class: ClassType) -> Result<&Hierarchy, LibraryError> {
         let source = SourceClasses {
             has: &|name| self.find(name).is_some(),
             record_of: &|name| {
@@ -1135,38 +1138,42 @@ impl<'l> ClassTable<'l> {
             is_in_local: &|name| self.find(name).is_some_and(|it| self.is_in_local(it)),
         };
         match class {
-            ClassType::Library(class) => self.library.hierarchy(class, source).map(Some),
+            ClassType::Library(class) => self.library.hierarchy(class, source),
             ClassType::String => {
                 let class = self.library.require(JAVA_LANG_STRING)?;
-                self.library.hierarchy(class, source).map(Some)
+                self.library.hierarchy(class, source)
             }
             ClassType::Source(class) => {
                 let entry = &self.entries[class.index()];
                 if let Some(known) = entry.hierarchy.get() {
-                    return Ok(Some(known));
+                    return Ok(known);
                 }
                 let library = self.library.library();
                 let found = library.supertypes(self.source_record(class), source)?;
-                Ok(Some(entry.hierarchy.get_or_init(|| Hierarchy::new(found))))
+                Ok(entry.hierarchy.get_or_init(|| Hierarchy::new(found)))
             }
             ClassType::Object | ClassType::Serializable | ClassType::CloneableSerializable => {
-                Ok(None)
+                if let Some(known) = self.object.get() {
+                    return Ok(known);
+                }
+                let library = self.library.library();
+                let found = library.supertypes(library.object()?, source)?;
+                Ok(self.object.get_or_init(|| Hierarchy::new(found)))
             }
         }
     }
 
-    /// The declarations of a class, or nothing for `Object` and for the type of a
-    /// conditional expression that is no class.
-    pub(crate) fn record(
-        &self,
-        class: ClassType,
-    ) -> Result<Option<&ClassFileRecord>, LibraryError> {
+    /// The declarations of a class. The type of a conditional expression that is no class has
+    /// those of `Object`.
+    pub(crate) fn record(&self, class: ClassType) -> Result<&ClassFileRecord, LibraryError> {
         let library = &self.library;
         Ok(match class {
-            ClassType::Library(class) => Some(library.record(class)),
-            ClassType::String => Some(library.record(library.require(JAVA_LANG_STRING)?)),
-            ClassType::Source(class) => Some(self.source_record(class)),
-            ClassType::Object | ClassType::Serializable | ClassType::CloneableSerializable => None,
+            ClassType::Library(class) => library.record(class),
+            ClassType::String => library.record(library.require(JAVA_LANG_STRING)?),
+            ClassType::Source(class) => self.source_record(class),
+            ClassType::Object | ClassType::Serializable | ClassType::CloneableSerializable => {
+                library.library().object()?
+            }
         })
     }
 
@@ -1489,7 +1496,7 @@ impl<'l> ClassTable<'l> {
         if let ClassType::Source(class) = class {
             return Ok(self.instance_outer(class).map(ClassType::Source));
         }
-        let outer = self.record(class)?.and_then(|it| it.enclosing_instance());
+        let outer = self.record(class)?.enclosing_instance();
         outer.map(|it| self.class_type(it)).transpose()
     }
 
@@ -1571,11 +1578,7 @@ impl<'l> ClassTable<'l> {
             bodies.push(Body {
                 name: self.internal_name(class),
                 is_interface: self.is_interface(class),
-                supertypes: if self.has_supertypes(class) {
-                    self.supertypes(ClassType::Source(class))?
-                } else {
-                    &[]
-                },
+                supertypes: self.supertypes(ClassType::Source(class))?,
             });
             next = self.outer(class);
         }

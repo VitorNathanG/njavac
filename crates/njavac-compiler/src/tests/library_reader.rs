@@ -7,7 +7,7 @@ use crate::library::{Access, ConstantRecord, Library, LibraryError, SearchStart}
 use crate::test_library::{
     ABSTRACT, ClassSpec, Code, FINAL, INTERFACE, ImageFile, PRIVATE, PROTECTED, PUBLIC, Resource,
     STATIC, SYNTHETIC, Tables, Value, failing, library_of, library_of_file, library_of_image,
-    object_class, resources, standard, standard_classes,
+    object_class, resources, source_error, standard, standard_classes,
 };
 use crate::{CompilePhase, CompiledUnit, SourceUnit, compile_observed};
 
@@ -745,6 +745,7 @@ fn a_class_that_encloses_itself_is_listed_once() {
     let library = library_of(&[
         ClassSpec::new(PUBLIC, name).inner(PUBLIC, name, Some(name), Some("Own")),
         ClassSpec::new(PUBLIC, "java/lang/Sample").extends(name),
+        object_class(),
     ]);
     assert!(compile_with("class C { Sample s; }", &library).is_ok());
 }
@@ -848,6 +849,7 @@ fn interfaces_with_many_paths_between_them_are_searched_once() {
         }
     }
     classes.extend(["A", "B"].map(|side| interface(format!("java/lang/{side}64"), &[])));
+    classes.push(object_class());
     let library = library_of(&classes);
     compile_with("class C { int f(Both b) { return b.greet(); } }", &library).unwrap();
 }
@@ -888,70 +890,87 @@ fn nesting_is_limited() {
 
 #[test]
 fn a_library_failure_does_not_hide_an_earlier_error() {
-    let fails = |source: &str| {
+    let missing = ClassSpec::new(PUBLIC, "java/lang/Sample").extends("java/lang/Missing");
+    let broken = library_of(&[missing, object_class()]);
+    let fails = |source: &str, library: &Library| {
         let mut recorder = Recorder::default();
         let unit = SourceUnit {
             source,
             source_file: "C.java",
         };
-        let error = compile_observed(&[unit], failing(), &mut recorder).unwrap_err();
+        let error = compile_observed(&[unit], library, &mut recorder).unwrap_err();
         for events in recorder.0.chunks(2) {
             assert_eq!(events, [(true, events[0].1), (false, events[0].1)]);
         }
         (error, recorder.0.last().unwrap().1)
     };
-    let needs_library = "int f() { return Math.max(1, 2); }";
     for (source, code, phase) in [
         ("'", DiagnosticCode::LexicalError, CompilePhase::Lex),
         ("class C {", DiagnosticCode::ParseError, CompilePhase::Parse),
         (
-            "class C { int f() { return 1; } int f() { return Math.max(1, 2); } }",
+            "class C { int f() { return 1; } int f() { return Sample.x; } }",
             DiagnosticCode::SemanticError,
             CompilePhase::Sema,
         ),
     ] {
-        let (error, last) = fails(source);
+        let (error, last) = fails(source, &broken);
         let CompileError::Source(error) = error else {
             panic!("{source}: {error}", error = error.render(&[]));
         };
         assert_eq!((error.diagnostic.code, last), (code, phase), "{source}");
     }
-    let (error, last) = fails(&format!("class C {{ {needs_library} }}"));
-    assert!(matches!(error, CompileError::Library(_)));
-    assert_eq!(last, CompilePhase::Sema);
+    for (source, library, reason) in [
+        (
+            "class C { int f() { return Sample.x; } }",
+            &broken,
+            "java/lang/Missing: the class is missing",
+        ),
+        ("class C {}", failing(), "no JDK"),
+    ] {
+        let (error, last) = fails(source, library);
+        let CompileError::Library(error) = error else {
+            panic!("{source}: {error}", error = error.render(&[]));
+        };
+        assert_eq!(
+            (&*error.reason, last),
+            (reason, CompilePhase::Sema),
+            "{source}"
+        );
+    }
 }
 
 #[test]
-fn programs_without_library_classes_do_not_read_it() {
-    let source = "class C { Object o = new Object(); String s = \"a\" + 1; int[] a = {1, 2}; \
-        C() { super(); } \
-        public boolean equals(Object other) { return this == other; } \
-        public int hashCode() { return a.hashCode(); } \
-        static Object id(Object x) { return x; } \
-        int f(C c, String t) { \
-            id(c); id(t); id(a); id(new C[1]); \
-            c.toString(); c.equals(t); a.clone(); o.hashCode(); \
-            Object p = f(c, t) > 1 ? t : a; p = p == null ? c : o; \
-            o += t; t += c; t = t + a + c + 'x'; \
-            switch (t) { case \"b\": return 1; default: } \
-            for (int i = 0; i < a.length; i++) { if (t == s) { break; } } \
-            return a[0]; } }";
-    assert!(compile_with(source, failing()).is_ok());
-    for refused in [
-        "int f() { return Object.x; }",
-        "void f() { Object.toString(); }",
-    ] {
-        let result = compile_with(&format!("class C {{ {refused} }}"), failing());
-        assert!(matches!(result, Err(CompileError::Source(_))), "{refused}");
+fn a_program_with_a_class_needs_the_library() {
+    assert!(compile_with(";", failing()).is_ok());
+    let without_object = library_of(&[ClassSpec::new(PUBLIC, "java/lang/Sample")]);
+    for source in ["class C {}", "interface I {}"] {
+        for (library, reason) in [
+            (failing(), "no JDK"),
+            (&without_object, "java/lang/Object: the class is missing"),
+        ] {
+            match compile_with(source, library) {
+                Err(CompileError::Library(error)) => assert_eq!(error.reason, reason, "{source}"),
+                other => panic!("{source}: {other:?}"),
+            }
+        }
     }
-    for reading in [
-        "Math m;",
-        "int f(String s) { return s.length(); }",
-        "Object f() { return new String(); }",
-    ] {
-        let result = compile_with(&format!("class C {{ {reading} }}"), failing());
-        assert!(matches!(result, Err(CompileError::Library(_))), "{reading}");
-    }
+}
+
+#[test]
+fn the_class_file_of_object_gives_its_methods() {
+    let object = ClassSpec::new(PUBLIC, "java/lang/Object")
+        .method(PUBLIC, "<init>", "()V")
+        .method(PUBLIC, "greet", "()V");
+    let library = library_of(&[object]);
+    assert!(compile_with("class C { void f() { greet(); } }", &library).is_ok());
+    let error =
+        source_error(compile_with("class C { void f() { notify(); } }", &library).unwrap_err());
+    assert_eq!(error.code, DiagnosticCode::SemanticError);
+    assert!(
+        error.message.starts_with("cannot find method"),
+        "{}",
+        error.message
+    );
 }
 
 #[test]

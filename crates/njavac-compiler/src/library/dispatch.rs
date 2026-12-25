@@ -1,7 +1,9 @@
 //! The method that the JVM finds for a name and a descriptor (JVMS 25 §5.4.3.3, §5.4.6).
 
 use super::hierarchy::{is_overridable, is_supertype};
-use super::{ACC_PRIVATE, ACC_STATIC, MethodRecord, SearchStart, Supertype, direct_supertypes};
+use super::{
+    ACC_PRIVATE, ACC_PUBLIC, ACC_STATIC, MethodRecord, SearchStart, Supertype, direct_supertypes,
+};
 
 /// More bridges than one call runs in class files that a compiler wrote.
 const MAX_BRIDGES: usize = 255;
@@ -29,7 +31,11 @@ impl<'t> JvmMethod<'t> {
     ) -> Option<Self> {
         let declared = |owner| Self::declared(types, owner, name, descriptor);
         let of_class = if types[start].record.is_interface() {
-            declared(start)
+            // An interface finds the public methods of `Object` before those of superinterfaces.
+            declared(start).or_else(|| {
+                let of_object = declared(types.len() - 1);
+                of_object.filter(|it| it.method.flags & (ACC_PUBLIC | ACC_STATIC) == ACC_PUBLIC)
+            })
         } else {
             // The superclasses are in order.
             let mut classes = (start..types.len()).filter(|&it| !types[it].record.is_interface());

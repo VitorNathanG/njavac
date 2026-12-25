@@ -99,7 +99,7 @@ pub(crate) struct FieldRecord {
     pub(crate) preview: bool,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MethodRecord {
     pub(crate) flags: u16,
     pub(crate) name: String,
@@ -285,6 +285,36 @@ pub(crate) enum ConstantRecord {
 }
 
 impl ClassFileRecord {
+    /// The members that an interface without direct superinterfaces implicitly declares, where
+    /// this is the class `Object` (JLS 25 §9.2).
+    pub(super) fn members_of_interfaces(&self) -> Self {
+        let methods = self
+            .methods
+            .iter()
+            .filter(|it| it.flags & ACC_PUBLIC != 0 && !it.is_static() && it.name != "<init>");
+        let methods = methods.map(|it| MethodRecord {
+            flags: it.flags | ACC_ABSTRACT,
+            ..it.clone()
+        });
+        Self {
+            origin: self.origin,
+            flags: ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT,
+            name: self.name.clone(),
+            superclass: None,
+            interfaces: Vec::new(),
+            signature: None,
+            fields: Vec::new(),
+            methods: methods.collect(),
+            method_names: MethodNames::default(),
+            synthetic: Vec::new(),
+            source_bridges: OnceLock::new(),
+            inner_classes: Vec::new(),
+            top_level: None,
+            permitted: Vec::new(),
+            preview: false,
+        }
+    }
+
     /// The methods named `name` and their positions, in the order of the declarations.
     pub(crate) fn methods_named(
         &self,
@@ -297,7 +327,8 @@ impl ClassFileRecord {
         });
         let name_of = |it: usize| self.methods[it].name.as_str();
         let start = positions.partition_point(|&it| name_of(it) < name);
-        let count = positions[start..].partition_point(|&it| name_of(it) == name);
+        let named = positions[start..].iter();
+        let count = named.take_while(|&&it| name_of(it) == name).count();
         let positions = positions[start..start + count].iter();
         positions.map(|&it| (it, &self.methods[it]))
     }
@@ -318,7 +349,7 @@ impl ClassFileRecord {
     }
 
     /// The synthetic methods and the bridges of a source class.
-    fn undeclared_methods(&self) -> impl Iterator<Item = &MethodRecord> {
+    pub(crate) fn undeclared_methods(&self) -> impl Iterator<Item = &MethodRecord> {
         let source_bridges = self.source_bridges.get().into_iter().flatten();
         self.synthetic.iter().chain(source_bridges)
     }

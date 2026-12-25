@@ -4,8 +4,8 @@
 //! Declares the classes in the order of the program (JLS 25 §7.6), resolves the package
 //! and the imports of each unit (JLS 25 §7.4, §7.5), then the superclasses and
 //! superinterfaces (JLS 25 §8.1.4, §8.1.5, §9.1.3), collects the field, constructor, and
-//! method headers of all classes in that order (validating duplicate members, `Object`
-//! hiding/override rules, and the JVMS 25 §4.3.3 255 parameter-slot limit), checks them
+//! method headers of all classes in that order (validating duplicate members and
+//! the JVMS 25 §4.3.3 255 parameter-slot limit), checks them
 //! against the inherited members (JLS 25 §8.4.8), pre-resolves acyclic `final`
 //! `ConstantValue` expressions, validates field initialization (JLS 25 §8.3.3 forward
 //! references and §16.8 and §16.9 blank `final` DA/DU), analyzes the instance field
@@ -45,7 +45,6 @@ pub(crate) use accessor::{
 pub(crate) use constants::{
     BooleanFlow, CompileConstant, PrimitiveConstant, compile_constant_to_utf16,
 };
-pub use library_member::object_difference;
 pub(crate) use overriding::Bridge;
 
 use constants::{
@@ -74,12 +73,10 @@ use crate::library::{
 };
 use crate::span::Span;
 use accessor::{Accessors, NAME_PREFIX};
-use analyzer::{AnalyzedConstructor, OBJECT_METHODS};
+use analyzer::AnalyzedConstructor;
 use capture::{AnonymousCreation, Captures, Environment, OuterVariable};
 pub(crate) use capture::{CapturedVariable, VariableId};
-use library_member::{
-    LibraryField, erased_signature, erased_type, is_throwable, library_field, unpermitted_exception,
-};
+use library_member::{LibraryField, erased_signature, erased_type, is_throwable, library_field};
 use member::{FoundField, Members, NamedVariable};
 use qualified::{FoundSuperclasses, QualifiedSuperclasses};
 use scope::{Scope, UnitScope};
@@ -107,16 +104,6 @@ impl LocalId {
 pub struct FieldId(usize);
 
 impl FieldId {
-    pub(crate) fn index(self) -> usize {
-        self.0
-    }
-}
-
-/// Stable identity of one method declared in its class.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct MethodId(usize);
-
-impl MethodId {
     pub(crate) fn index(self) -> usize {
         self.0
     }
@@ -1314,9 +1301,8 @@ fn analyze_once<'l>(
     let mut bridges: Vec<Option<Vec<Bridge>>> = Vec::new();
     bridges.resize_with(program.classes.len(), || None);
     for own in &all_members {
-        // The methods of `Object` are checked with the headers, and a class that is left out has
-        // no known supertypes.
-        if !classes.has_supertypes(own.id) {
+        // Its supertypes are not known.
+        if classes.is_left_out(own.id) {
             continue;
         }
         // The check of a class needs the bridges of its supertypes, which come after it.
@@ -2060,7 +2046,6 @@ pub(super) struct ClassMembers<'a> {
     /// the bodies.
     constructor_headers: Vec<MethodHeader>,
     method_headers: Vec<MethodHeader>,
-    methods_by_name: FxHashMap<&'a str, Vec<MethodId>>,
     /// The order of each initializer block, static or not.
     initializer_block_orders: Vec<MemberOrder>,
 }
@@ -2205,7 +2190,6 @@ impl ClassMembers<'_> {
             field_by_name: FxHashMap::default(),
             constructor_headers: Vec::new(),
             method_headers: Vec::new(),
-            methods_by_name: FxHashMap::default(),
             initializer_block_orders: Vec::new(),
         }
     }
@@ -2267,7 +2251,6 @@ fn collect_class_headers<'a>(
     let mut field_by_name: FxHashMap<&str, FieldId> = FxHashMap::default();
     let mut constructor_headers = Vec::new();
     let mut method_headers = Vec::new();
-    let mut methods_by_name: FxHashMap<&str, Vec<MethodId>> = FxHashMap::default();
     let mut initializer_block_orders = Vec::new();
     let mut next_order = 0usize;
 
@@ -2353,7 +2336,6 @@ fn collect_class_headers<'a>(
                 let result = return_type.erasure();
                 let descriptor = method_descriptor(classes, None, &erased, &[], result);
 
-                let id = MethodId(method_headers.len());
                 method_headers.push(MethodHeader {
                     name: method.name.text.clone(),
                     visibility: method.modifiers.visibility(),
@@ -2371,10 +2353,6 @@ fn collect_class_headers<'a>(
                     descriptor,
                     exceptions: resolve_exceptions(&method.throws, scope)?,
                 });
-                methods_by_name
-                    .entry(method.name.text.as_str())
-                    .or_default()
-                    .push(id);
             }
             ClassMember::StaticInit(_) | ClassMember::InstanceInit(_) => {
                 initializer_block_orders.push(MemberOrder(next_order));
@@ -2383,7 +2361,7 @@ fn collect_class_headers<'a>(
         }
     }
 
-    check_signatures(classes, class, &constructor_headers, &method_headers)?;
+    check_signatures(class, &constructor_headers, &method_headers)?;
 
     if constructor_headers.is_empty() && !class.is_interface() && !class.is_anonymous() {
         // JLS 25 §8.8.9.
@@ -2403,16 +2381,13 @@ fn collect_class_headers<'a>(
         field_by_name,
         constructor_headers,
         method_headers,
-        methods_by_name,
         initializer_block_orders,
     })
 }
 
 /// Check that no two constructors or methods have equal signatures (JLS 25 §8.4.2,
-/// §8.8.2), and the rules on the methods of `Object`. The headers are in the order of
-/// their declarations.
+/// §8.8.2). The headers are in the order of their declarations.
 fn check_signatures(
-    classes: &ClassTable<'_>,
     class: &Class,
     constructors: &[MethodHeader],
     methods: &[MethodHeader],
@@ -2435,7 +2410,6 @@ fn check_signatures(
             }
             ClassMember::Method(method) => {
                 let header = methods.next().expect("each method has a header");
-                validate_object_method_rules(classes, class, header, method.name.span)?;
                 if !seen_methods.insert((&header.name, &header.params)) {
                     return Err(Diagnostic::semantic(
                         method.name.span,
@@ -2475,84 +2449,6 @@ fn resolve_type(
     let dims = u8::try_from(dims)
         .map_err(|_| Diagnostic::codegen(span, "array type exceeds JVM 255-dimension limit"))?;
     Ok(SourceType::with_dims(element, dims))
-}
-
-/// Check a method that hides or overrides one of `Object` (JLS 25 §8.4.3.3, §8.4.8, §9.2).
-fn validate_object_method_rules(
-    classes: &ClassTable<'_>,
-    class: &Class,
-    method: &MethodHeader,
-    span: Span,
-) -> SemaResult<()> {
-    const INT: SourceType = SourceType::Primitive(PrimitiveType::Int);
-    const LONG: SourceType = SourceType::Primitive(PrimitiveType::Long);
-    let name = method.name.as_str();
-    let error = |message| Err(Diagnostic::semantic(span, message).into());
-    let result = method.source_return_type;
-    let is_default = class.is_interface()
-        && !(method.is_static || method.is_abstract || method.visibility == Visibility::Private);
-    // The parameters as a message writes them, whether the method is `protected` in
-    // `Object`, and whether its result fits. A `final` method has nothing to compare.
-    let overridden = match (name, method.source_params.as_slice()) {
-        ("getClass" | "notify" | "notifyAll" | "wait", []) | ("wait", [LONG] | [LONG, INT]) => None,
-        ("toString", []) => Some(("", false, result.is_string())),
-        ("hashCode", []) => Some(("", false, result == INT)),
-        ("equals", [parameter]) if parameter.is_object() => {
-            Some(("Object", false, result.is_boolean()))
-        }
-        // An interface has only the public methods of `Object` (JLS 25 §9.2).
-        ("clone" | "finalize", []) if class.is_interface() && !is_default => return Ok(()),
-        ("clone", []) => Some(("", true, result.is_reference())),
-        ("finalize", []) => Some(("", true, result.is_void())),
-        _ => return Ok(()),
-    };
-    if method.is_static {
-        return error(format!(
-            "static method `{name}` cannot hide instance method in java.lang.Object"
-        ));
-    }
-    let Some((parameters, is_protected, fits)) = overridden else {
-        return error(format!(
-            "cannot override final method `{name}` in java.lang.Object"
-        ));
-    };
-    // Any class has the method of its superclass instead (§9.4.1.2).
-    if is_default {
-        return error(format!(
-            "default method `{name}` cannot override the method of java.lang.Object"
-        ));
-    }
-    let is_visible = match method.visibility {
-        Visibility::Public => true,
-        Visibility::Protected => is_protected,
-        Visibility::PackagePrivate | Visibility::Private => false,
-    };
-    if !is_visible {
-        return error(format!(
-            "attempting to assign weaker access privileges for `{name}`"
-        ));
-    }
-    if !fits {
-        return error(format!(
-            "return type is not compatible with `java.lang.Object.{name}({parameters})`"
-        ));
-    }
-    let mut known = OBJECT_METHODS.iter();
-    let known = known.find(|it| it.name == name);
-    let permitted = known.expect("the method has a name of `Object`").exceptions;
-    if let Some(exception) = unpermitted_exception(classes, &method.exceptions, permitted)? {
-        return error(format!(
-            "`{exception}` is not permitted by the method `{name}` of `java.lang.Object`"
-        ));
-    }
-    if name == "clone" && !result.is_object() {
-        return Err(Diagnostic::unsupported_semantic(
-            span,
-            "`clone` with a return type other than `Object` is unsupported",
-        )
-        .into());
-    }
-    Ok(())
 }
 
 /// Typed, acyclic constant resolver for the `NonBlankFinal` fields of the class of `context`,

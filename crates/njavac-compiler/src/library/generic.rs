@@ -435,7 +435,7 @@ pub(super) enum MemberTypes {
     Unreadable,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct GenericSignature {
     /// The bounds of each type parameter.
     pub(super) bounds: Vec<Vec<GenericType>>,

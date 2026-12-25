@@ -177,7 +177,7 @@ impl MethodAnalyzer<'_, '_, '_> {
         let simple_name = match inner {
             ClassType::Source(inner) => classes.simple_name(inner),
             _ => {
-                let own = classes.record(inner)?.and_then(|it| it.own_inner_class());
+                let own = classes.record(inner)?.own_inner_class();
                 let name = own.and_then(|it| it.name.as_deref());
                 name.expect("the source names the class")
             }

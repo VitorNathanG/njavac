@@ -6,8 +6,7 @@ use super::inheritance::{
     overrides, repeated_names,
 };
 use super::library_member::{
-    erased_parameters, erased_signature, is_abstract, redeclares_object_method, to_type,
-    unpermitted_exception,
+    erased_parameters, erased_signature, has_unpermitted_exception, is_abstract, to_type,
 };
 use super::member::{Members, undecided_methods};
 use super::subtyping::is_erased_subtype;
@@ -88,12 +87,14 @@ pub(super) fn check_methods(
             position: own_position,
             method: own,
         };
+        if class.is_interface() {
+            check_default_method(classes, own, span)?;
+        }
         let first_bridge = bridges.len();
-        let mut descriptors = vec![own.descriptor.as_str()];
+        let mut bridged: Vec<&str> = Vec::new();
         let mut overloaded: Vec<&MethodRecord> = Vec::new();
         for (owner, ty) in types.iter().enumerate().skip(1) {
-            let methods = ty.record.methods.iter().enumerate();
-            for (position, other) in methods.filter(|(_, it)| it.name == own.name) {
+            for (position, other) in ty.record.methods_named(&own.name) {
                 let named = names.entry(&own.name);
                 let named = &*named.or_insert_with(|| NamedMethods::new(types, &own.name));
                 if !named.is_decided() {
@@ -120,8 +121,10 @@ pub(super) fn check_methods(
                     continue;
                 }
                 check_override(classes, header, &own_member, ty, named, &member, span)?;
-                if !own.is_static() && !descriptors.contains(&other.descriptor.as_str()) {
-                    descriptors.push(&other.descriptor);
+                let is_new =
+                    own.descriptor != other.descriptor && !bridged.contains(&&*other.descriptor);
+                if !own.is_static() && is_new {
+                    bridged.push(&other.descriptor);
                     let class = ClassType::Source(id);
                     bridges.push(Bridge {
                         access: own.flags & ACCESS,
@@ -150,7 +153,7 @@ pub(super) fn check_methods(
     // A superclass that is not abstract leaves nothing open.
     let superclass = classes.record(classes.superclass(id))?;
     let inherits_open_methods =
-        !classes.parents(id).interfaces.is_empty() || superclass.is_some_and(is_abstract);
+        !classes.parents(id).interfaces.is_empty() || is_abstract(superclass);
     if inherits_open_methods {
         check_inherited_methods(class, id, classes, types, &mut names, &mut bridges)?;
         check_abstract_methods(class, classes, id, types)?;
@@ -185,19 +188,48 @@ pub(super) fn check_methods(
     Ok(bridges)
 }
 
+/// Check that a method of an interface is no `default` one with the signature of a method of
+/// `Object`, which each class has instead (JLS 25 §9.4.1.2).
+fn check_default_method(
+    classes: &ClassTable<'_>,
+    own: &MethodRecord,
+    span: Span,
+) -> SemaResult<()> {
+    if own.flags & (ACC_ABSTRACT | ACC_STATIC | ACC_PRIVATE) != 0 {
+        return Ok(());
+    }
+    let object = classes.record(ClassType::Object)?;
+    let is_replaced = object.methods_named(&own.name).any(|(_, it)| {
+        it.flags & ACC_PRIVATE == 0
+            && parameters_of(&it.descriptor) == parameters_of(&own.descriptor)
+    });
+    if is_replaced {
+        let message = format!(
+            "default method `{}` cannot override the method of java.lang.Object",
+            own.name
+        );
+        return Err(Diagnostic::semantic(span, message).into());
+    }
+    Ok(())
+}
+
 /// Check that no method or bridge of the class overrides a `final` one of a superclass, for which
-/// the JVM refuses to load the class (JVMS 25 §5.3.5). The language does not see synthetic
-/// methods.
+/// the JVM refuses to load the class (JVMS 25 §5.3.5). Two methods that the source and the class
+/// files declare were compared before, so one of the two is a synthetic method or a bridge.
 fn check_final_methods(class: &Class, types: &[Supertype]) -> SemaResult<()> {
     let is_instance = |it: &&MethodRecord| it.flags & (ACC_STATIC | ACC_PRIVATE) == 0;
+    let has_bridges = types[0].record.undeclared_methods().next().is_some();
     let superclasses = types.iter().enumerate().skip(1);
     for (owner, ty) in superclasses.filter(|(_, ty)| !ty.record.is_interface()) {
-        let methods = ty.record.jvm_methods().filter(is_instance);
+        let declared = ty.record.methods.iter().filter(|_| has_bridges);
+        let methods = declared
+            .chain(ty.record.undeclared_methods())
+            .filter(is_instance);
         let fixed = methods
             .filter(|it| it.flags & ACC_FINAL != 0 && is_overridable(types, owner, it.flags, 0));
         for method in fixed {
-            let mut own = types[0].record.jvm_methods().filter(is_instance);
-            if own.any(|it| it.name == method.name && it.descriptor == method.descriptor) {
+            let own = types[0].record.jvm_method(&method.name, &method.descriptor);
+            if own.as_ref().is_some_and(is_instance) {
                 let message = format!(
                     "overriding the final method `{}` of `{}` only in the JVM is unsupported",
                     method.name,
@@ -219,8 +251,7 @@ fn is_overridden_by_member(
 ) -> bool {
     let mut supertypes = types[..other.owner].iter().enumerate().skip(1);
     supertypes.any(|(owner, ty)| {
-        let methods = ty.record.methods.iter().enumerate();
-        let mut methods = methods.filter(|(_, it)| it.name == other.method.name);
+        let mut methods = ty.record.methods_named(&other.method.name);
         methods.any(|(position, method)| {
             let member = Member {
                 owner,
@@ -307,7 +338,7 @@ fn check_override(
         return refuse("has weaker access than the method");
     }
     let permitted = erased_exceptions(other);
-    if unpermitted_exception(classes, &header.exceptions, &permitted)?.is_some() {
+    if has_unpermitted_exception(classes, &header.exceptions, &permitted)? {
         return refuse("throws a checked exception that is not permitted by the method");
     }
     match has_result_for(classes, named, own_member, member)? {
@@ -397,12 +428,12 @@ fn check_abstract_methods(
     }
     // A superclass that is not abstract implements all methods of its supertypes.
     let superclass = classes.record(classes.superclass(id))?;
-    let closed = superclass
-        .filter(|it| !is_abstract(it))
-        .and_then(|superclass| {
-            let mut positions = types.iter();
-            positions.position(|it| it.record.name == superclass.name)
-        });
+    let closed = if is_abstract(superclass) {
+        None
+    } else {
+        let mut supertypes = types.iter();
+        supertypes.position(|it| it.record.name == superclass.name)
+    };
     let mut names: FxHashSet<&str> = FxHashSet::default();
     for method in types.iter().flat_map(|ty| &ty.record.methods) {
         if !method.is_abstract() || !names.insert(&method.name) {
@@ -417,7 +448,6 @@ fn check_abstract_methods(
                 || closed
                     .is_some_and(|it| it == member.owner || is_supertype(types, member.owner, it))
                 || has_implementation(types, member.owner, member.method)
-                || owner.is_interface() && redeclares_object_method(classes, member.method)?
             {
                 continue;
             }

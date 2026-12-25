@@ -417,12 +417,9 @@ fn a_static_import_ignores_the_types_of_methods_that_do_not_accept_the_arguments
 fn the_jdk_is_not_asked_for_classes_of_the_unnamed_package() {
     let root = Root::with(&[ClassSpec::new(PUBLIC, "Plain")]);
     let library = Library::missing("no JDK").with_class_path(vec![root.0.join("d")]);
-    let library = &library;
-    assert!(compile(library, &["class X { Plain p; }"]).is_ok());
-    assert_eq!(
-        library_failure(library, "class X { Absent p; }"),
-        (None, "no JDK".to_owned())
-    );
+    assert!(library.find("Plain").is_ok_and(|it| it.is_some()));
+    let error = library.find("Absent").expect_err("the JDK is asked");
+    assert_eq!((error.path, &*error.reason), (None, "no JDK"));
 }
 
 #[test]
@@ -597,5 +594,55 @@ fn an_inaccessible_generic_method_does_not_replace_an_accessible_one() {
             assert_eq!(error.diagnostic.message, expected);
         }
         other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_method_of_object_can_come_between_a_class_file_and_its_interface() {
+    let interface = |name: &str| ClassSpec::new(PUBLIC | INTERFACE | ABSTRACT, name);
+    let object = "()Ljava/lang/Object;";
+    let root = Root::with(&[
+        interface("p/Copy").method(PUBLIC | ABSTRACT, "clone", object),
+        ClassSpec::new(PUBLIC, "p/Old")
+            .implements(&["p/Copy"])
+            .method(PUBLIC, "<init>", "()V"),
+        ClassSpec::new(PUBLIC, "p/New")
+            .implements(&["p/Copy"])
+            .method(PUBLIC, "<init>", "()V")
+            .method(PUBLIC, "clone", object),
+    ]);
+    let library = root.library(&["d"]);
+    assert!(compile(&library, &["class X extends p.New {}"]).is_ok());
+    match compile(&library, &["class X extends p.Old {}"]) {
+        Err(CompileError::Source(error)) => {
+            let diagnostic = error.diagnostic;
+            assert_eq!(diagnostic.code, UnsupportedSemantic);
+            let reason = "for which the JVM finds another method with its descriptor";
+            assert!(
+                diagnostic.message.contains(reason),
+                "{}",
+                diagnostic.message
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_generic_method_can_overload_one_of_object() {
+    let interface = |name: &str| ClassSpec::new(PUBLIC | INTERFACE | ABSTRACT, name);
+    let numbers = interface("p/Numbers")
+        .signed("<T:Ljava/lang/Number;>Ljava/lang/Object;")
+        .method(PUBLIC | ABSTRACT, "equals", "(Ljava/lang/Number;)Z")
+        .signed("(TT;)Z");
+    let known = interface("p/Known")
+        .implements(&["p/Numbers"])
+        .signed("Ljava/lang/Object;Lp/Numbers<Ljava/lang/Integer;>;");
+    let raw = interface("p/Raw").implements(&["p/Numbers"]);
+    let root = Root::with(&[numbers, known, raw]);
+    let library = root.library(&["d"]);
+    for class in ["Known", "Raw"] {
+        let source = format!("abstract class X implements p.{class} {{}}");
+        assert!(compile(&library, &[&source]).is_ok(), "{class}");
     }
 }

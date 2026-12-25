@@ -268,8 +268,6 @@ fn links_between_old_class_files_are_replaced() {
     }
 }
 
-/// A program that needs a class of the JDK, and one that needs none.
-const USER: (&str, &str) = ("User.java", "class User { Math math; }\n");
 const PLAIN: (&str, &str) = (
     "Plain.java",
     "class Plain { Object f(String s) { return s + 1; } }\n",
@@ -294,43 +292,41 @@ fn assert_usage(output: &Output, message: &str) {
 }
 
 #[test]
-fn only_a_program_that_uses_the_jdk_needs_one() {
-    let sources = Sources::new(&[USER, PLAIN, ("out/User.class", "old"), ("empty/x", "")]);
+fn a_program_with_a_class_needs_a_jdk() {
+    let files = [PLAIN, ("Empty.java", ";\n"), ("out/Plain.class", "old")];
+    let sources = Sources::new(&files);
     for home in [None, Some(OsStr::new("")), Some(OsStr::new("absent"))] {
-        let output = sources.run_with_home(home, &["-d", "out", "Plain.java"]);
+        let output = sources.run_with_home(home, &["-d", "out", "Empty.java"]);
         assert!(output.status.success(), "{output:?}");
         let message = match home {
             Some(home) if !home.is_empty() => "absent/lib/modules: ",
             _ => NO_JDK,
         };
-        let output = sources.run_with_home(home, &["-d", "out", "Plain.java", "User.java"]);
+        let output = sources.run_with_home(home, &["-d", "out", "Plain.java"]);
         assert_refused(&output, &[message]);
-        assert_eq!(sources.class_files("out"), ["Plain.class", "User.class"]);
-        assert_eq!(sources.read("out/User.class"), b"old");
-        let output = sources.run_with_home(home, &["-d", "empty", "Plain.java", "User.java"]);
-        assert_refused(&output, &[message]);
-        assert!(sources.class_files("empty").is_empty());
+        assert_eq!(sources.class_files("out"), ["Plain.class"]);
+        assert_eq!(sources.read("out/Plain.class"), b"old");
     }
 }
 
 #[test]
 fn the_last_system_option_wins_over_the_environment() {
-    let sources = Sources::new(&[USER, ("text/lib/modules", &"no image ".repeat(20))]);
+    let sources = Sources::new(&[PLAIN, ("text/lib/modules", &"no image ".repeat(20))]);
     let home = Some(OsStr::new("home"));
     for (args, message) in [
         (
-            &["--system", "first", "User.java"][..],
+            &["--system", "first", "Plain.java"][..],
             "first/lib/modules: ",
         ),
         (
-            &["--system", "first", "User.java", "--system", "last"],
+            &["--system", "first", "Plain.java", "--system", "last"],
             "last/lib/modules: ",
         ),
         (
-            &["--system", "text", "User.java"],
+            &["--system", "text", "Plain.java"],
             "text/lib/modules: the file is not a JDK image",
         ),
-        (&["User.java"], "home/lib/modules: "),
+        (&["Plain.java"], "home/lib/modules: "),
     ] {
         assert_refused(&sources.run_with_home(home, args), &[message]);
     }
@@ -367,9 +363,8 @@ fn wrong_arguments_are_usage_errors() {
 
 #[test]
 fn paths_need_not_be_utf_8() {
-    let sources = Sources::new(&[PLAIN, USER]);
+    let sources = Sources::new(&[PLAIN]);
     let plain = OsString::from("Plain.java");
-    let user = OsString::from("User.java");
     let system = OsString::from("--system");
     let home = unusual("home");
     let link = unusual("jdk");
@@ -387,8 +382,8 @@ fn paths_need_not_be_utf_8() {
     assert!(sources.0.join(unusual("out")).join("Plain.class").is_file());
 
     for output in [
-        sources.run(&[system, home.clone(), user.clone()]),
-        sources.run_with_home(Some(&home), &[user]),
+        sources.run(&[system, home.clone(), plain.clone()]),
+        sources.run_with_home(Some(&home), std::slice::from_ref(&plain)),
     ] {
         assert_eq!(output.status.code(), Some(1));
         let stderr = String::from_utf8_lossy(&output.stderr);

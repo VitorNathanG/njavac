@@ -169,7 +169,7 @@ impl MethodAnalyzer<'_, '_, '_> {
                 let call =
                     self.select_library_constructor(superclass, name, args, caller, exprs)?;
                 let record = classes.record(superclass)?;
-                let mut methods = record.into_iter().flat_map(|it| &it.methods);
+                let mut methods = record.methods.iter();
                 let selected = methods.find(|it| {
                     it.name == CONSTRUCTOR_NAME && it.descriptor == call.invocation().descriptor()
                 });

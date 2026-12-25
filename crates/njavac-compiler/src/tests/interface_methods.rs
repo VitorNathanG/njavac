@@ -127,6 +127,8 @@ fn methods_with_a_body_are_checked_against_others() {
     let (_root, library) = class_files();
     for program in [
         "interface I { static Object clone() { return null; } private void finalize() {} }",
+        // The method of `Object` is `private`.
+        "interface I { default void wait0(long a) {} }",
         "interface I { static void m() {} private void n() {} void o(); } interface J extends I { default int m() { return 1; } int n(); private void o(int a) {} }",
         "interface I { default void m() {} } interface J extends I { void m(); } abstract class X implements J {}",
         "interface I { private void m() {} static void n() {} } class X implements I { private int m() { return 1; } int n() { return 1; } }",
@@ -166,12 +168,17 @@ fn methods_with_a_body_are_checked_against_others() {
             ),
             (
                 SemanticError,
-                "attempting to assign weaker access privileges for `hashCode`",
+                "default method `wait` cannot override the method of java.lang.Object",
+                &["interface I { default void ¦wait(long a) {} }"],
+            ),
+            (
+                SemanticError,
+                "method `hashCode` has weaker access than the method of `java.lang.Object`",
                 &["interface I { private int ¦hashCode() { return 1; } }"],
             ),
             (
                 SemanticError,
-                "static method `hashCode` cannot hide instance method in java.lang.Object",
+                "method `hashCode` is static and cannot hide the instance method of `java.lang.Object`",
                 &["interface I { static int ¦hashCode() { return 1; } }"],
             ),
             (

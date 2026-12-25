@@ -1,8 +1,12 @@
+use super::class_path::{self, references};
 use super::{DecodedFrame, DecodedFullClass, DecodedMethod, compile, decode_full_class};
 use crate::classfile::VerificationType;
 use crate::codegen::decode_instructions_with_pc;
 use crate::diagnostic::DiagnosticCode::{
     self, CodegenError, ParseError, SemanticError, UnsupportedSemantic, UnsupportedSyntax,
+};
+use crate::test_library::{
+    ABSTRACT, ClassSpec, INTERFACE, PUBLIC, library_of, source_error, standard, standard_classes,
 };
 
 const GETSTATIC: u8 = 0xb2;
@@ -635,6 +639,10 @@ fn inherited_object_methods_take_part_in_overload_resolution() {
                 &["static int hashCode(int x) { return hashCode(); }"],
             ),
             (
+                "void expression cannot be used as a value",
+                &["void f(Negative c) { int x = c.notify(); }"],
+            ),
+            (
                 "cannot find method `equals` with 2 argument(s)",
                 &["boolean equals(String c) { return equals(new Negative(), 1); }"],
             ),
@@ -653,31 +661,18 @@ fn inherited_object_methods_take_part_in_overload_resolution() {
     );
     assert_rejections(
         UnsupportedSemantic,
-        &[
-            (
-                "`java.lang.Object` method `notify` is unsupported",
-                &[
-                    "void f(Negative c) { c.notify(); }",
-                    "void f(Negative c) { int x = c.notify(); }",
-                    "void f(String o) { o.notify(); }",
-                ],
-            ),
-            (
-                "`java.lang.Object` method `getClass` is unsupported",
-                &["void f(Negative c) { Object o = c.getClass(); }"],
-            ),
-            (
-                "`java.lang.Object` method `notifyAll` is unsupported",
-                &["void f(Object o) { o.notifyAll(); }"],
-            ),
-        ],
+        &[(
+            "`java.lang.Object` method `getClass` is unsupported",
+            &["void f(Negative c) { Object o = c.getClass(); }"],
+        )],
     );
     let class = compile_body(
         "boolean equals(String s) { return s == null; } \
          static boolean f(C c) { return c.equals(null); } \
          static boolean g(C c) { return c.equals(c); } \
          static boolean h(String s) { return s.equals(s); } \
-         void wait(int x) { wait(1); }",
+         void wait(int x) { wait(1); } \
+         static int getClass(int x) { return x; } static int i(C c) { return c.getClass(1); }",
     );
     let invoked = |name: &str, descriptor: &str| {
         let code = &method(&class, name, descriptor).code;
@@ -698,20 +693,87 @@ fn inherited_object_methods_take_part_in_overload_resolution() {
 }
 
 #[test]
+fn calls_of_object_methods_name_the_class_or_the_interface() {
+    for (source, expected) in [
+        (
+            "class C { void f(C c) { c.notify(); } }",
+            "virtual java/lang/Object.notify:()V",
+        ),
+        (
+            "class C { void f(I i) { i.notifyAll(); } } interface I {}",
+            "interface I.notifyAll:()V",
+        ),
+        (
+            "class C { void f(String s) { s.notify(); } }",
+            "virtual java/lang/Object.notify:()V",
+        ),
+        (
+            "class C { void f(int[] a) { a.notify(); } }",
+            "virtual java/lang/Object.notify:()V",
+        ),
+        (
+            "class C { void f(boolean b, int[] a, String[] s) { (b ? a : s).notify(); } }",
+            "virtual java/lang/Object.notify:()V",
+        ),
+        (
+            "class C { void f(I i) { i.toString(); } } \
+             interface I extends A, B {} interface A {} interface B { String toString(); }",
+            "interface I.toString:()Ljava/lang/String;",
+        ),
+    ] {
+        assert_eq!(references(standard(), source), [expected], "{source}");
+    }
+    let interface = |name: &str| ClassSpec::new(PUBLIC | INTERFACE | ABSTRACT, name);
+    let mut classes = standard_classes();
+    classes.extend([
+        interface("java/lang/Empty"),
+        interface("java/lang/Named").method(PUBLIC | ABSTRACT, "toString", "()Ljava/lang/String;"),
+        interface("java/lang/Joined").implements(&["java/lang/Empty", "java/lang/Named"]),
+    ]);
+    assert_eq!(
+        references(
+            &library_of(&classes),
+            "class C { void f(Joined i) { i.toString(); } }"
+        ),
+        ["interface java/lang/Joined.toString:()Ljava/lang/String;"]
+    );
+}
+
+#[test]
+fn clone_can_have_a_more_specific_result() {
+    const BRIDGE: u16 = 0x1000 | 0x40;
+    for (result, descriptor) in [("C", "()LC;"), ("int[]", "()[I")] {
+        let class = compile_body(&format!(
+            "protected {result} clone() throws CloneNotSupportedException {{ return null; }}"
+        ));
+        assert_eq!(method(&class, "clone", descriptor).access_flags, 0x4);
+        let bridge = method(&class, "clone", "()Ljava/lang/Object;");
+        assert_eq!(bridge.access_flags, BRIDGE | 0x4);
+        let exceptions = bridge.exceptions.as_deref().unwrap_or_default();
+        assert_eq!(exceptions, ["java/lang/CloneNotSupportedException"]);
+    }
+    let message = "method `clone` has another result than the method of `java.lang.Object`";
+    assert_rejections(
+        SemanticError,
+        &[(message, &["public int clone() { return 0; }"])],
+    );
+}
+
+#[test]
 fn overrides_keep_the_result_and_the_access_of_object_methods() {
     assert_rejections(
         SemanticError,
         &[
             (
-                "attempting to assign weaker access privileges for `toString`",
+                "method `toString` has weaker access than the method of `java.lang.Object`",
                 &["protected String toString() { return null; }"],
             ),
             (
-                "attempting to assign weaker access privileges for `clone`",
+                "method `clone` has weaker access than the method of `java.lang.Object`",
                 &["Negative clone() { return null; }"],
             ),
             (
-                "static method `clone` cannot hide instance method in java.lang.Object",
+                "method `clone` is static and cannot hide the instance method of `java.lang.Object`",
                 &["public static Negative clone() { return null; }"],
             ),
         ],
@@ -723,6 +785,14 @@ fn overrides_keep_the_result_and_the_access_of_object_methods() {
     ] {
         compile_body(body);
     }
+    // The superclass permits less than `Object`.
+    let source = "class X extends Y { public String toString() { return null; } } \
+                  class Y { public final String toString() { return null; } }";
+    let error = source_error(class_path::compile(standard(), &[source]).unwrap_err());
+    assert_eq!(
+        error.message,
+        "method `toString` cannot override the final method of `Y`"
+    );
 }
 
 #[test]

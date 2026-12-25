@@ -301,8 +301,11 @@ fn array_type_and_conversion_negatives() {
             "static void f(int[] a) {} static void f(int a[]) {}",
             "duplicate method signature `f`",
         ),
-        ("public int hashCode()[] { return null; }", "return type"),
-        ("public String toString()[] { return null; }", "return type"),
+        ("public int hashCode()[] { return null; }", "another result"),
+        (
+            "public String toString()[] { return null; }",
+            "another result",
+        ),
         ("int clone()[] { return null; }", "weaker access"),
         (
             "static void f(int[] a) {} static void f(String[] a) {} static void g() { f(null); }",
@@ -372,18 +375,7 @@ fn array_definite_assignment_and_forward_reference_negatives() {
 #[test]
 fn array_unsupported_semantics() {
     for (file, source) in [
-        (
-            "Negative.java",
-            member("public int clone()[] { return null; }"),
-        ),
-        (
-            "Negative.java",
-            member("protected int clone()[] { return null; }"),
-        ),
         ("Negative.java", with_locals("a.getClass();")),
-        ("Negative.java", with_locals("a.notify();")),
-        ("Negative.java", with_locals("a.notifyAll();")),
-        ("Negative.java", with_locals("Object x = a.notify();")),
         (
             "Negative.java",
             with_locals("switch (a) { default: break; }"),

@@ -2,7 +2,7 @@
 //! superclass inherits (JLS 25 §8.4.8.3, §8.4.8.4, §9.4.1), its bridges for those of the
 //! superclass, and the check that the JVM runs the methods that a class has.
 
-use super::library_member::{thrown_exceptions, unpermitted_exception};
+use super::library_member::{has_unpermitted_exception, thrown_exceptions};
 use super::member::undecided_methods;
 use super::overriding::{
     Bridge, erased_exceptions, has_result_for, invocation, parameters_of, used_exceptions,
@@ -13,9 +13,9 @@ use crate::ast::{ArrayElement, Class, ClassId, ClassKind, ClassTable, ClassType,
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::{
-    ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, Access, ErasedType, JvmMethod,
-    LibraryError, Member, NamedMethods, Selection, Supertype, any_holds, conflicting_supertype,
-    is_overridable, is_supertype, types_above_parents,
+    ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, Access, ErasedType, JAVA_LANG_OBJECT,
+    JvmMethod, LibraryError, Member, NamedMethods, Selection, Supertype, any_holds,
+    conflicting_supertype, is_overridable, is_supertype, types_above_parents,
 };
 use std::cell::LazyCell;
 use std::ops::Deref;
@@ -32,8 +32,6 @@ struct Inheritance<'a> {
     /// For each direct supertype, whether it is or has the supertype at each position. The
     /// methods of one direct supertype were checked together before.
     above_parents: Vec<Vec<bool>>,
-    /// The entry of the superclass, if it is not `Object`.
-    superclass: Option<usize>,
 }
 
 /// Check the methods that `class` inherits. Add the bridges for those of the superclass that
@@ -68,6 +66,9 @@ pub(super) fn check_run_methods<'t>(
     checked: &[&'t str],
     names: &mut FxHashMap<&'t str, NamedMethods<'t>>,
 ) -> SemaResult<()> {
+    if checked.is_empty() {
+        return Ok(());
+    }
     let inheritance = Inheritance::new(class, id, classes, types);
     for &name in checked {
         let named = names
@@ -92,12 +93,14 @@ pub(super) fn repeated_names(types: &[Supertype]) -> Vec<&str> {
     names
 }
 
-/// The names of the instance methods of the interfaces in `types`.
+/// The names of the instance methods that the interfaces in `types` declare. The implicit ones
+/// conflict with no others.
 pub(super) fn names_of_interfaces(types: &[Supertype]) -> Vec<&str> {
     let mut known: FxHashSet<&str> = FxHashSet::default();
-    let interfaces = types.iter().filter(|it| it.record.is_interface());
+    let interfaces = types.iter().map(|it| &it.record);
+    let interfaces = interfaces.filter(|it| it.is_interface() && it.name != JAVA_LANG_OBJECT);
     interfaces
-        .flat_map(|it| &it.record.methods)
+        .flat_map(|it| &it.methods)
         .filter(|it| it.flags & (ACC_STATIC | ACC_PRIVATE) == 0)
         .map(|it| it.name.as_str())
         .filter(|it| known.insert(it))
@@ -193,14 +196,12 @@ impl<'a> Inheritance<'a> {
         classes: &'a ClassTable<'a>,
         types: &'a [Supertype],
     ) -> Self {
-        let has_superclass = classes.superclass(id) != ClassType::Object;
         Self {
             class,
             id,
             classes,
             types,
             above_parents: types_above_parents(types),
-            superclass: has_superclass.then_some(0),
         }
     }
 
@@ -225,11 +226,6 @@ impl<'a> Inheritance<'a> {
         self.above_parents.iter().any(|above| above[a] && above[b])
     }
 
-    fn is_new(&self, owner: usize) -> bool {
-        self.superclass
-            .is_none_or(|entry| !self.above_parents[entry][owner])
-    }
-
     fn check(
         &self,
         name: &str,
@@ -245,9 +241,6 @@ impl<'a> Inheritance<'a> {
             .filter(|it| self.is_interface(it.owner) && !it.method.is_static())
             .collect();
         self.check_erasures(named, &members, &of_interfaces, &declared)?;
-        if !self.class.is_interface() {
-            self.check_object_method(name, &members, &of_interfaces)?;
-        }
         for member in &members {
             let is_implementation = member.owner != 0
                 && !self.is_interface(member.owner)
@@ -549,33 +542,6 @@ impl<'a> Inheritance<'a> {
         })
     }
 
-    /// `Object` has `clone` and `finalize` with `protected` access, so they implement no
-    /// method of an interface.
-    fn check_object_method(
-        &self,
-        name: &str,
-        members: &[Member<'_>],
-        of_interfaces: &[Member<'_>],
-    ) -> SemaResult<()> {
-        let has_parameters = |it: &&Member<'_>| !it.method.signature.parameters.is_empty();
-        let is_declared = || {
-            let mut members = members.iter().filter(|it| !has_parameters(it));
-            members.any(|it| !self.is_interface(it.owner))
-        };
-        let mut of_interfaces = of_interfaces.iter().filter(|it| !has_parameters(it));
-        let other = of_interfaces.find(|it| self.is_new(it.owner));
-        let Some(other) = other.filter(|_| matches!(name, "clone" | "finalize")) else {
-            return Ok(());
-        };
-        if is_declared() {
-            return Ok(());
-        }
-        let owner = self.name_of(other.owner);
-        Err(self.refuse(format!(
-            "method `{name}` of `java.lang.Object` has weaker access than the method of `{owner}`"
-        )))
-    }
-
     /// Check that the inherited `member` of a superclass can override `other`.
     fn check_implementation(
         &self,
@@ -606,8 +572,7 @@ impl<'a> Inheritance<'a> {
             }
         }
         let thrown = thrown_exceptions(self.classes, self.types, member.owner, member.method)?;
-        if unpermitted_exception(self.classes, &thrown, &erased_exceptions(other.method))?.is_some()
-        {
+        if has_unpermitted_exception(self.classes, &thrown, &erased_exceptions(other.method))? {
             return refuse("throws a checked exception that is not permitted by the method");
         }
         Ok(())

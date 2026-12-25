@@ -559,7 +559,10 @@ fn names_follow_scopes_and_imports() {
         (
             UnsupportedSemantic,
             "`java.lang.Object` method `getClass` is unsupported",
-            &["void f(Sub s) { s.¦getClass(); }"],
+            &[
+                "void f(Sub s) { s.¦getClass(); }",
+                "void f(Low l) { l.¦getClass(); }",
+            ],
         ),
         // Only a field can follow an expression.
         (
@@ -689,10 +692,12 @@ fn members_that_cannot_be_selected_are_refused() {
         (
             SemanticError,
             "method `clone` has protected access in `java.lang.Object`",
-            &[
-                "void f(Sub s) { s.¦clone(); }",
-                "void f(Low l) { l.¦clone(); }",
-            ],
+            &["void f(Sub s) { s.¦clone(); }"],
+        ),
+        (
+            SemanticError,
+            "cannot find method `clone` with 0 argument(s)",
+            &["void f(Low l) { l.¦clone(); }"],
         ),
         (
             SemanticError,

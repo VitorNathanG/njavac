@@ -410,7 +410,7 @@ fn headers_compare_types_and_not_spellings() {
         ),
         (
             SemanticError,
-            "static method `equals` cannot hide instance method in java.lang.Object",
+            "method `equals` is static and cannot hide the instance method of `java.lang.Object`",
             &["class A { static boolean ¦equals(java.lang.Object o) { return true; } }"],
         ),
     ]);
@@ -426,7 +426,7 @@ fn headers_compare_types_and_not_spellings() {
     assert_eq!(
         (&*error.message, error.span.start),
         (
-            "return type is not compatible with `java.lang.Object.toString()`",
+            "method `toString` has another result than the method of `java.lang.Object`",
             start
         )
     );
@@ -712,7 +712,7 @@ fn errors_follow_the_steps_and_then_the_units() {
 }
 
 #[test]
-fn only_packages_and_imports_need_the_library() {
+fn packages_and_imports_need_the_library() {
     let run = |files: &[&str]| {
         let units: Vec<_> = files
             .iter()
@@ -723,19 +723,7 @@ fn only_packages_and_imports_need_the_library() {
             .collect();
         compile_units(&units, failing())
     };
-    assert!(
-        run(&[
-            "class A { B b = new B(); Object o = \"\" + b; int m = Math.max; }",
-            "class B {} class Math { static int max; } class a { static int b; }",
-            "class C { int f() { return a.b; } }",
-        ])
-        .is_ok()
-    );
-    for source in [
-        "package p;",
-        "import java.util.*;",
-        "class A { java.lang.String s; }",
-    ] {
+    for source in ["package p;", "import java.util.*;"] {
         let result = run(&[source]);
         assert!(matches!(result, Err(CompileError::Library(_))), "{source}");
     }

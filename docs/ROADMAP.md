@@ -8,7 +8,7 @@ JLS 25 and JVMS 25 are normative; confirmed reference GraalVM CE `25.0.2` `javac
 
 ```mermaid
 flowchart TD
-    Structure["Object in the hierarchy, override relation, bridge rule"] --> Arguments["Type arguments of library classes, intersections, capture"]
+    Structure["Override relation, bridge rule"] --> Arguments["Type arguments of library classes, intersections, capture"]
     Arguments --> Declarations["Type arguments in the source, generic declarations, enhanced for"]
     Declarations --> Generics["Compatibility check, Core JLS 18 Inference, var"]
     Generics --> Enums["Enums and SwitchBootstraps.enumSwitch"]
@@ -37,7 +37,6 @@ Such an entry names the code that goes away with it, and is complete only when t
 
 ### Structure for Generics
 
-- `java.lang.Object` as a class of the hierarchy: its class file gives its methods, and the member algorithm has the implicit members of interfaces (JLS 9.2). It replaces `OBJECT_METHODS`, `validate_object_method_rules`, `redeclares_object_method`, `check_object_method`, and `object_difference`, and removes the refusals of `notify`, `notifyAll`, and `clone` with a more specific result.
 - One relation for overriding (JLS 8.4.8.1, 9.4.1.1): each class keeps the pairs of overriding and overridden methods. It replaces the repeated decisions in `replaces_any`, `is_overridden_by_member`, `takes_place`, and `has_implementation`. The checks of inherited methods (JLS 8.4.8.3, 8.4.8.4) then apply to every class.
 - Bridges from one rule: a class gets a bridge for each descriptor under which the JVM does not reach the method that the language selects. It replaces the generators in `check_methods`, `add_bridge`, the flag `casts_result`, and the refusals of `check_run_methods` that a bridge can prevent. Bridges for access that only reflection shows stay separate.
 - Captured variables: a class inside a local class reads the value through the object that has it where the creating code has none, in place of the refusal in `has_value` for `x.new In()`.
@@ -51,7 +50,7 @@ Such an entry names the code that goes away with it, and is complete only when t
 - Superclass of an anonymous class with type arguments: the constructor that the overload selection chooses gives its parameter types, in place of the second computation in `select_anonymous_superclass`, which assumes that each type is known without type arguments. It comes before the calls that make such constructors selectable.
 - Known type arguments on values: members of types with exact type arguments (JLS 4.5.2) and of raw types (JLS 4.8), unchecked conversion (JLS 5.1.9) with the erased result of a call (JLS 15.12.2.6), thrown types, equal signatures (JLS 15.12.2.5), where `has_result_for` replaces `substitutable_result` and the call keeps the type arguments of the chosen result, the array of a call with variable arity (JLS 15.12.4.2), and the classification of `?:` (JLS 15.25). `sema` records a cast where the use requires a type that the erasure does not have. The generic APIs of the JDK (`List<T>`, `Map<K,V>`, `Comparable<T>`, `Iterable<T>`) are read from `lib/modules`. It replaces `sees_raw` and the candidates of `is_undecidable`. A type is raw or has arguments, never perhaps one of both.
 - Capture and containment (JLS 4.5.1, 5.1.10), with GLB, for members, conversions, and overload selection on types with wildcards. Capture applies to array accesses per `ArrayAccessCapture`, and the paired entry on simple expression names (JLS 6.5.6.1) in [Known `javac` Bugs](JAVAC-BUGS.md) is reconciled. The parameters of the constructor of an inner class, whose signature leaves out some of the descriptor, are matched here.
-- Casts, `instanceof`, `==`, `?:`, class literals, and `getClass()` with type arguments (JLS 4.3.2, 5.5, 15.8.2, 15.21.3, 15.25), with recursive LUB (`lub`, `mec`, `lcta`; JLS 4.10.4), and with narrowing reference conversion plus unboxing on captured and parameterized operands (per `CapUnbox` in [Known `javac` Bugs](JAVAC-BUGS.md)).
+- Casts, `instanceof`, `==`, `?:`, class literals, and `getClass()` with type arguments (JLS 4.3.2, 5.5, 15.8.2, 15.21.3, 15.25), with recursive LUB (`lub`, `mec`, `lcta`; JLS 4.10.4), and with narrowing reference conversion plus unboxing on captured and parameterized operands (per `CapUnbox` in [Known `javac` Bugs](JAVAC-BUGS.md)). It replaces `is_get_class`.
 - Inner classes of generic library classes: they have the type arguments of their enclosing instance (JLS 4.8, 6.5.5). This replaces `View::Undecided` for inner classes that the source names, and a source class that extends one names the arguments of the enclosing class. `TypeArguments::Unknown` then stands only for class files that do not tell the arguments.
 - Imports by name: signatures with type arguments decide which imported method is hidden (JLS 6.4.1). They replace `is_perhaps_raw` and the refusal in `imported_candidates`.
 

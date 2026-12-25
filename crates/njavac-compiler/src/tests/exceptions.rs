@@ -256,13 +256,13 @@ fn an_overriding_method_throws_what_the_other_one_permits() {
             "interface X extends Y { void ¦m() throws E; } interface Y { void m(); }",
         ],
     );
-    let of_object = |exception: &str, name: &str, programs: &[&str]| {
-        let message =
-            format!("`{exception}` is not permitted by the method `{name}` of `java.lang.Object`");
+    let of_object = |name: &str, programs: &[&str]| {
+        let message = format!(
+            "method `{name}` throws a checked exception that is not permitted by the method of `java.lang.Object`"
+        );
         refuse_all(&library, &message, programs);
     };
     of_object(
-        "E",
         "toString",
         &[
             "class X { public String ¦toString() throws E { return null; } }",
@@ -270,7 +270,6 @@ fn an_overriding_method_throws_what_the_other_one_permits() {
         ],
     );
     of_object(
-        "java.lang.Exception",
         "clone",
         &["class X { protected Object ¦clone() throws Exception { return null; } }"],
     );
