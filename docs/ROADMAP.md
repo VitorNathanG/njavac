@@ -24,7 +24,6 @@ Lower the typed AST directly to symbolic JVM instructions and class bytes, witho
 
 ## Common forms
 
-- Check decimal floating-point rounding for `float` and `double`. Reject infinity and nonzero literals rounding to zero with `NJL0001`. Preserve representable subnormals.
 - Add hexadecimal floating-point literals. Accept `0x1p-149f` and `0x1p-1074`; reject `0x1p-150f` and `0x1p-1075` under the same rule.
 - Use Unicode 16.0 `Character.isJavaIdentifierStart` and `isJavaIdentifierPart` tables. Check supplementary characters, ignorable characters in name equality and keyword classification separately (JDK-8399079). Treat an ignorable character in a keyword per `IgnKw` and `IgnKwId`.
 - Accept comma-separated constants and arrow rules in statements (JEP 361). Allow statement expressions, blocks with legal `break`, and `throw`. Reject a bare value as a statement arm. Reject a switch block that mixes arrow rules and statement groups.

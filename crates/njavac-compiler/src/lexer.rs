@@ -16,6 +16,7 @@
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::span::Span;
 
+mod floating_point;
 mod literal;
 mod punctuator;
 mod text_block;

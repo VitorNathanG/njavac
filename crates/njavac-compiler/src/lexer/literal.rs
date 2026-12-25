@@ -1,3 +1,4 @@
+use super::floating_point::{Decimal, written_exponent};
 use super::{Lexer, TokenKind, ascii_byte, format_unit};
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::java_string::JavaString;
@@ -167,72 +168,67 @@ impl Lexer<'_> {
                 .map_err(|message| Diagnostic::lexical(self.span_from(start), message));
         }
 
-        // Decimal / octal integer, or floating point.
-        let mut text = String::new();
-        let mut is_float = false;
-        self.digits(start, 10, &mut text)?;
-        // A `.` directly after unsuffixed decimal digits is always a decimal point.
-        if self.peek() == Some(u16::from(b'.')) {
-            is_float = true;
-            text.push('.');
+        let mut whole = String::new();
+        self.digits(start, 10, &mut whole)?;
+        let mut fraction = String::new();
+        // A `.` directly after the digits is always a decimal point.
+        let has_point = self.peek() == Some(u16::from(b'.'));
+        if has_point {
             self.bump();
-            self.digits(start, 10, &mut text)?;
+            self.digits(start, 10, &mut fraction)?;
         }
-        // Exponent.
-        if matches!(self.peek().and_then(ascii_byte), Some(b'e' | b'E')) {
-            is_float = true;
-            text.push('e');
-            self.bump();
-            if matches!(self.peek().and_then(ascii_byte), Some(b'+' | b'-')) {
-                text.push(self.bump() as u8 as char);
-            }
-            let before = text.len();
-            self.digits(start, 10, &mut text)?;
-            if text.len() == before {
-                return Err(Diagnostic::lexical(
-                    self.span_from(start),
-                    "exponent without a digit",
-                ));
-            }
-        }
-        // Type suffix.
-        match self.peek().and_then(ascii_byte) {
-            Some(b'L' | b'l') if !is_float => {
-                self.bump();
-                let parsed = if is_octal(&text) {
-                    long_from_str(&text, 8).map(TokenKind::LongLit)
-                } else {
-                    decimal_long_from_str(&text)
-                };
-                return parsed
-                    .map_err(|message| Diagnostic::lexical(self.span_from(start), message));
-            }
-            Some(b'f' | b'F') => {
-                self.bump();
-                return text.parse().map(TokenKind::FloatLit).map_err(|_| {
-                    Diagnostic::lexical(self.span_from(start), "malformed float literal")
-                });
-            }
-            Some(b'd' | b'D') => {
-                self.bump();
-                return text.parse().map(TokenKind::DoubleLit).map_err(|_| {
-                    Diagnostic::lexical(self.span_from(start), "malformed double literal")
-                });
-            }
-            _ => {}
-        }
-        if is_float {
-            text.parse()
-                .map(TokenKind::DoubleLit)
-                .map_err(|_| Diagnostic::lexical(self.span_from(start), "malformed double literal"))
-        } else if is_octal(&text) {
-            int_from_str(&text, 8)
-                .map(TokenKind::IntLit)
-                .map_err(|message| Diagnostic::lexical(self.span_from(start), message))
+        let has_exponent = matches!(self.peek().and_then(ascii_byte), Some(b'e' | b'E'));
+        let exponent = if has_exponent {
+            self.exponent(start)?
         } else {
-            decimal_int_from_str(&text)
-                .map_err(|message| Diagnostic::lexical(self.span_from(start), message))
+            0
+        };
+        let suffix = self.peek().and_then(ascii_byte);
+        let has_type = matches!(suffix, Some(b'f' | b'F' | b'd' | b'D'));
+        if has_point || has_exponent || has_type {
+            if has_type {
+                self.bump();
+            }
+            let decimal = Decimal::new(&whole, &fraction, exponent);
+            let value = if matches!(suffix, Some(b'f' | b'F')) {
+                decimal.value().map(TokenKind::FloatLit)
+            } else {
+                decimal.value().map(TokenKind::DoubleLit)
+            };
+            return value.map_err(|message| Diagnostic::lexical(self.span_from(start), message));
         }
+        let value = if matches!(suffix, Some(b'L' | b'l')) {
+            self.bump();
+            if is_octal(&whole) {
+                long_from_str(&whole, 8).map(TokenKind::LongLit)
+            } else {
+                decimal_long_from_str(&whole)
+            }
+        } else if is_octal(&whole) {
+            int_from_str(&whole, 8).map(TokenKind::IntLit)
+        } else {
+            decimal_int_from_str(&whole)
+        };
+        value.map_err(|message| Diagnostic::lexical(self.span_from(start), message))
+    }
+
+    /// Read the exponent of a floating-point literal, with the letter before it.
+    fn exponent(&mut self, start: usize) -> CompileResult<i64> {
+        self.bump();
+        let sign = self.peek().and_then(ascii_byte);
+        if matches!(sign, Some(b'+' | b'-')) {
+            self.bump();
+        }
+        let mut digits = String::new();
+        self.digits(start, 10, &mut digits)?;
+        if digits.is_empty() {
+            return Err(Diagnostic::lexical(
+                self.span_from(start),
+                "exponent without a digit",
+            ));
+        }
+        let size = written_exponent(&digits);
+        Ok(if sign == Some(b'-') { -size } else { size })
     }
 
     /// Append the digits of a sequence to `text`, without the underscores between them. The

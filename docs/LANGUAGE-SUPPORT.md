@@ -2,7 +2,7 @@
 
 This document specifies the currently implemented Java 25 subset of `njavac` on the path to a complete Java 25 compiler (excluding JSR 269 annotation processing and `--enable-preview` preview features). A program is within contract when it is valid Java 25 under JLS 25, satisfies every structural, statement, expression, literal, and size limit below, and is accepted by the Docker-pinned reference `javac` except for confirmed reference `javac` bugs and JLS-first divergences recorded in [Known `javac` Bugs](JAVAC-BUGS.md). See [Manifesto and Architecture](MANIFESTO.md) for the compatibility contract.
 
-Acceptance by `njavac` alone does not establish support. Known overly broad acceptances outside contract include floating-point literals that overflow or underflow, beyond JLS 25 §3.10.1 decimal minimum-magnitude bounds, which are enforced.
+Acceptance by `njavac` alone does not establish support.
 
 ## Compilation-Unit Shape and Members
 
@@ -470,7 +470,7 @@ public class Check {
 ## Literals and Text Limits
 
 - Integers: decimal, hexadecimal (`0x`/`0X`), octal (leading `0`), and binary (`0b`/`0B`) with underscores between digits and optional `L`/`l`, which is accepted only after an integer literal. Decimal minimum-magnitude literals (`2147483648` and `9223372036854775808L`) follow JLS 25 §3.10.1 and are accepted only as the immediate unparenthesized operand of unary `-` (not followed by postfix `++`/`--`, `[`, or `.`), returning `NJL0001` elsewhere; unsigned bit patterns above signed maximum apply only to hexadecimal, octal, and binary integer literals (such as `0xFFFFFFFF`).
-- Floating point: decimal literals with optional `.`, exponent (`e`/`E` with optional sign), `f`/`F`/`d`/`D` suffix (default `double`), and underscores between digits. Hexadecimal floating literals are unsupported. Special IEEE-754 values (`NaN`, infinities, `-0.0`, `+0.0`) are reachable through folding; `NaN` values are canonicalized in the constant pool while `-0.0` remains distinct from `+0.0`.
+- Floating point: decimal literals with optional `.`, exponent (`e`/`E` with optional sign), `f`/`F`/`d`/`D` suffix (default `double`), and underscores between digits. The value is rounded once to the type of the literal; a literal other than zero that rounds to zero or infinity returns `NJL0001` (JLS 25 §3.10.2). Hexadecimal floating literals are unsupported. Special IEEE-754 values (`NaN`, infinities, `-0.0`, `+0.0`) are reachable through folding; `NaN` values are canonicalized in the constant pool while `-0.0` remains distinct from `+0.0`.
 - Booleans and `null`: `true`, `false`, and `null` (JLS 25 §3.10.8).
 - Text blocks (JLS 25 §3.10.6): three double quotes, optional spaces, tabs or form feeds, and a line terminator open one, and the next three double quotes without an escape close it. Line terminators become LF, then the common indentation and the white space at the end of each line are removed as by `String.stripIndent`, then escapes are interpreted. They are those of string literals and a backslash before a line terminator, which joins the lines. A text block is a constant like a string literal.
 - Class literals: `String.class`, `int[].class`, `void.class` (JLS 25 §15.8.2). The type is `Class` with a type argument that the compiler does not know, so `==` and `!=` between two literals return `NJS1001`, although `Integer.class == int.class` is valid Java. A literal does not initialize the class and is no constant expression.

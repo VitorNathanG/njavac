@@ -1,5 +1,6 @@
 use super::compile;
 use crate::diagnostic::DiagnosticCode::LexicalError;
+use crate::lexer::{TokenKind, lex};
 
 /// Check the error for each literal, whose place is the whole literal.
 fn assert_rejections(rows: &[(&str, &[&str])]) {
@@ -35,4 +36,25 @@ fn digits_can_have_underscores_only_between_them() {
         ("binary number without a digit", &["0B"]),
         ("exponent without a digit", &["1e", "1.5E+"]),
     ]);
+}
+
+#[test]
+fn a_literal_cannot_round_to_infinity_or_zero() {
+    assert_rejections(&[
+        (
+            "floating-point number too large",
+            &["3.4028235677973367e38f", "1.7976931348623159e308"],
+        ),
+        (
+            "floating-point number too small",
+            &["7.006492321624085e-46f", "2.4703282292062327e-324"],
+        ),
+    ]);
+}
+
+#[test]
+fn digits_can_balance_an_exponent_of_any_size() {
+    let source = format!("0.{}1e700001", "0".repeat(700_000));
+    let tokens = lex(&source).expect("the value is 1");
+    assert_eq!(tokens[0].kind, TokenKind::DoubleLit(1.0));
 }
