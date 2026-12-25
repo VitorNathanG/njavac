@@ -6,8 +6,8 @@ use super::attribution::{Callee, MethodCandidate};
 use crate::ast::{ClassId, ClassMember, ClassType, ExprId, Name};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::{
-    ACC_ABSTRACT, ACC_PROTECTED, ACC_STATIC, Access, LibraryError, MethodRecord, SERIALIZABLE,
-    Selection, Supertype, is_supertype,
+    ACC_ABSTRACT, ACC_PROTECTED, ACC_STATIC, Access, ClassFileRecord, LibraryError, MethodRecord,
+    Origin, SERIALIZABLE, Selection, Supertype, is_supertype,
 };
 use crate::sema::accessor::{AccessedMember, FieldUse};
 use crate::sema::member::FoundField;
@@ -187,9 +187,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         member: StaticMember<'c>,
         callee: Callee<'_>,
     ) -> SemaResult<()> {
-        if self.is_after_start_of_initialization(host)?
-            || !self.runs_other_initializer(host, member)?
-        {
+        if self.runs_with_instance(host)? || !self.runs_other_initializer(host, member)? {
             return Ok(());
         }
         let message = format!(
@@ -199,29 +197,16 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Err(Diagnostic::unsupported_semantic(callee.name.span, message).into())
     }
 
-    /// Whether the code can only run after the initialization of `host` has begun: with an
-    /// instance of it, or in a class that a body of `host` declares. An object that is read from
-    /// a stream can run its code earlier, and has no enclosing instance then. The arguments of a
-    /// constructor call can be evaluated before the constructor checks the instance.
-    fn is_after_start_of_initialization(&self, host: ClassId) -> SemaResult<bool> {
-        if self.reaches_instance(host) && !self.early_construction {
-            for class in self.reached_classes().take_while(|&it| it != host) {
-                if self.is_serializable(class)? {
-                    return Ok(false);
-                }
-            }
-            return Ok(true);
-        }
-        let classes = self.class.classes;
-        let mut around = self.scope.enclosing_classes();
-        let member = around.find(|&it| classes.outer(it) == Some(host));
-        if member.is_none_or(|it| classes.local_scope(it).is_none()) {
+    /// Whether the code only runs with an instance of `host`, so after its initialization has
+    /// begun. An object that is read from a stream can run its code earlier, and has no enclosing
+    /// instance then. The arguments of a constructor call can be evaluated before the constructor
+    /// checks the instance. Reflection can run other code of a local class at any time.
+    fn runs_with_instance(&self, host: ClassId) -> SemaResult<bool> {
+        if !self.reaches_instance(host) || self.early_construction {
             return Ok(false);
         }
-        for class in self.class.all.declared {
-            let is_inside = std::iter::successors(classes.outer(class.id), |&it| classes.outer(it))
-                .any(|it| it == host);
-            if is_inside && self.is_serializable(class.id)? {
+        for class in self.reached_classes().take_while(|&it| it != host) {
+            if self.is_serializable(class)? {
                 return Ok(false);
             }
         }
@@ -237,7 +222,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok(types.iter().any(|it| it.record.name == SERIALIZABLE))
     }
 
-    /// Whether the initialization of `host` runs an initializer that the initialization of the
+    /// Whether the initialization of `host` can run an initializer that the initialization of the
     /// class with `member` does not run (JVMS 25 §5.5).
     fn runs_other_initializer(&self, host: ClassId, member: StaticMember<'c>) -> SemaResult<bool> {
         let types = self.class.classes.supertypes(ClassType::Source(host))?;
@@ -264,34 +249,37 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let declaring = declaring.expect("the class inherits the member");
         for (position, ty) in types.iter().enumerate() {
             let is_shared = position == declaring || is_supertype(types, position, declaring);
-            if !is_shared
-                && (!ty.record.is_interface() || self.has_code(ty))
-                && self.has_initializer(ty)
-            {
+            if is_shared {
+                continue;
+            }
+            if self.can_run_initializer(&ty.record) {
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
-    /// Whether the class file of an interface has a method that is neither abstract nor static.
-    fn has_code(&self, interface: &Supertype) -> bool {
-        let record = &interface.record;
-        let mut methods = record.methods.iter().chain(&record.synthetic);
-        methods.any(|it| it.flags & (ACC_ABSTRACT | ACC_STATIC) == 0)
-            || self
-                .class
-                .all
-                .source_class(record)
-                .is_some_and(|it| !self.class.bridges[it.index()].is_empty())
+    /// Whether the initialization of a subclass can run an initializer of the class or interface
+    /// with `record`. That of an interface runs if it has a method that is neither abstract nor
+    /// static. A class of the class path can get one after the compilation (JLS 25 §13.4.25), and
+    /// an interface can get one and such a method (§13.5.6, §13.5.7).
+    fn can_run_initializer(&self, record: &ClassFileRecord) -> bool {
+        if record.origin == Origin::ClassPath {
+            return true;
+        }
+        let mut methods = record.jvm_methods();
+        let has_code =
+            !record.is_interface() || methods.any(|it| it.flags & (ACC_ABSTRACT | ACC_STATIC) == 0);
+        has_code
+            && match self.class.all.source_class(record) {
+                Some(class) => self.has_initializer(class),
+                None => record.methods.iter().any(|it| it.name == "<clinit>"),
+            }
     }
 
     /// Whether the class file has an initializer. Even one that only stores literals is visible
     /// if the initialization of a superclass reads or writes the fields.
-    fn has_initializer(&self, ty: &Supertype) -> bool {
-        let Some(class) = self.class.all.source_class(&ty.record) else {
-            return ty.record.methods.iter().any(|it| it.name == "<clinit>");
-        };
+    fn has_initializer(&self, class: ClassId) -> bool {
         let fields = &self.class.fields[self.class.all.of(class).fields.clone()];
         let source = &self.class.source_classes[class.index()];
         let mut initialized = fields.iter().filter(|it| it.is_static && it.init.is_some());

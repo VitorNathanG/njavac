@@ -313,9 +313,9 @@ Mitigation: no wrong class file is written. Remove when the thrown type variable
 
 ## Type arguments of an inherited inner class not known
 
-Affected scope and observable limit: if `Sub` extends `Outer<String>`, a type that the source writes as `Sub.Inner` is `Outer<String>.Inner`, and `Outer.Inner` is a raw type (JLS 25 §4.8). Overload selection treats both as one type. For methods whose parameters differ in this way, an ambiguous call can be accepted, and one through two static imports on demand can be refused as ambiguous (Impact 4, Frequency 1). An import by name also shadows the method with the other type that is imported on demand, although their signatures differ (§6.4.1; Impact 5, Frequency 1); the reference compiler calls the same method there. Frequencies are estimates over supported compilations: one or two classes must declare such a pair of methods.
+Affected scope and observable limit: if `Sub` extends `Outer<String>`, a type that the source writes as `Sub.Inner` is `Outer<String>.Inner`, and `Outer.Inner` is a raw type (JLS 25 §4.8). Overload selection treats both as one type. For methods whose parameters differ in this way, an ambiguous call can be accepted (Impact 2, Frequency 1), and a valid one through two static imports of the same kind can be refused with `NJS0001` as ambiguous (Impact 4, Frequency 1). An override with such a parameter is accepted if the method of the superclass has the raw type and the other one does not, although their signatures differ (§8.4.2, §8.4.8.3; Impact 2, Frequency 1). If the source declares one of two such methods, a call for which an import by name would shadow the one imported on demand returns `NJS1001`, although the signatures can differ (§6.4.1), and also if another method is the only one that accepts the arguments (Impact 4, Frequency 1). If the class file of a class around the inner class is missing, such a call ends with the error for the missing class (Impact 4, Frequency 1). Frequencies are estimates over supported compilations: one or two classes must declare such a pair of methods.
 
-Evidence: executed reproducers with both compilers for the ambiguous call and the import by name, and a static trace for the two imports on demand.
+Evidence: executed reproducers with both compilers, and a static trace for two imports by name and for the override.
 
 Mitigation: the call names a method that exists and accepts the arguments. The members of both types that mention a type variable are refused. Remove when the source types keep their type arguments.
 
@@ -467,15 +467,15 @@ Mitigation: JLS 25 §13.1 leaves synthetic methods open, and the other frames an
 
 ## Protected `static` members used during the initialization of an enclosing class
 
-Affected scope and observable limit: code of a nested class that uses a `protected static` member of another package through its enclosing class `C` calls a `static` method of `C`. JLS 25 §12.4.1 does not involve `C` there. If another thread initializes `C`, the call waits for it, which is a deadlock if that initialization waits for the thread of the call. This holds for a `C` without an initializer too, if its superclass has one (Impact 9, Frequency 1). After an initialization of `C` that failed, the call throws `NoClassDefFoundError` (Impact 8, Frequency 1). If reflection runs code of a local class in `C` before `C` is initialized, the call initializes `C` early (Impact 3, Frequency 1).
+Affected scope and observable limit: code of a nested class that uses a `protected static` member of another package through its enclosing class `C` calls a `static` method of `C`. JLS 25 §12.4.1 does not involve `C` there. If another thread initializes `C`, the call waits for it, which is a deadlock if that initialization waits for the thread of the call. This holds for a `C` without an initializer too, if its superclass has one (Impact 9, Frequency 1). After an initialization of `C` that failed, the call throws `NoClassDefFoundError` (Impact 8, Frequency 1).
 
-The check for an initializer sees the class files of the compilation. If a class or interface of a library between `C` and the declaring class gets its first static initializer later, which JLS 25 §13.4.25 permits, the program runs it early (Impact 5, Frequency 1).
+Some uses that are safe return `NJS1001`: in the arguments of `super(...)`, in code that never runs, in a local class without an instance of `C`, with an empty `static { }` or an `assert` that a constant excludes in `C`, and with a supertype of `C` from the class path that is no supertype of the declaring class, because it can get an initializer later (JLS 25 §13.4.25; Impact 4, Frequency 1).
 
-Some uses that are safe return `NJS1001`: in the arguments of `super(...)`, in code that never runs, and with an empty `static { }` or an `assert` that a constant excludes in `C` (Impact 4, Frequency 1).
+The check sees the classes of the compilation. If only some of them are replaced later, the call can run an initializer early: a superclass of `C` from another source file gets one and only that file is compiled again, the member moves to a superclass of the class that declared it, or a superclass of the nested class from the class path becomes `Serializable` and an object of the nested class is read from a stream (Impact 5, Frequency 1).
 
 Evidence: JVMS 25 §5.5 and the class files. The reference compiler has the same defects for all its accessors. The frequencies are estimates over supported programs.
 
-Mitigation: a program for which the early initialization itself is visible returns `NJS1001`, and instance members are not affected. Remove when `desugar` can emit classes of its own, and a synthetic subclass of the declaring class has the method.
+Mitigation: a program for which the early initialization itself is visible with the classes of the compilation returns `NJS1001`, and instance members are not affected. Remove when `desugar` can emit classes of its own, and a synthetic subclass of the declaring class has the method.
 
 ## `C.super` in constructor call arguments accepted as in `javac`
 

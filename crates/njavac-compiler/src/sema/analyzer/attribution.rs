@@ -26,7 +26,8 @@ use super::super::member::{Denied, Found, FoundMethod, undecided_methods};
 use super::super::overriding::invocation;
 use super::super::subtyping::{
     Support, conditional_reference_type, is_castable, is_interface, is_loosely_applicable,
-    is_reference_subtype, is_strict_applicable, is_subtype, reference_comparison, unboxed_type,
+    is_perhaps_raw, is_reference_subtype, is_strict_applicable, is_subtype, reference_comparison,
+    unboxed_type,
 };
 use super::super::{
     Arguments, BinaryExpressionFacts, BoxConversion, CONSTRUCTOR_NAME, CallReceiver, ClassUse,
@@ -1667,15 +1668,35 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             });
             let methods = self.candidates_of(owner, methods)?;
             for method in methods {
-                let is_repeated = candidates.iter().any(|known| known.is_same(&method));
-                let is_shadowed = candidates[..by_name].iter().any(|known| {
+                if candidates.iter().any(|known| known.is_same(&method)) {
+                    continue;
+                }
+                let is_in_class_file =
+                    |it: &MethodCandidate<'_>| matches!(it, MethodCandidate::Library { .. });
+                let shadowing = candidates[..by_name].iter().filter(|known| {
                     !is_by_name
                         && !known.is_undecidable()
                         && !method.is_undecidable()
                         && known.params() == method.params()
                 });
-                if !is_repeated && !is_shadowed {
+                let shadowing: Vec<_> = shadowing.map(is_in_class_file).collect();
+                if shadowing.is_empty() {
                     candidates.push(method);
+                    continue;
+                }
+                // Class files tell the type arguments, so that two such methods with equal
+                // parameters have one signature.
+                if is_in_class_file(&method) && shadowing.contains(&true) {
+                    continue;
+                }
+                for &parameter in method.params() {
+                    if is_perhaps_raw(self.class.classes, parameter)? {
+                        let message = format!(
+                            "imported methods `{}` whose parameters can differ in the type arguments of an enclosing class are unsupported",
+                            name.text
+                        );
+                        return Err(Diagnostic::unsupported_semantic(name.span, message).into());
+                    }
                 }
             }
             if is_by_name {

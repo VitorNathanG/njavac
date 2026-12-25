@@ -103,21 +103,42 @@ pub(super) fn is_reference_subtype(
     is_erased_subtype(classes, sub.erasure(), sup.erasure())
 }
 
-/// How `ty`, or its element, sees `class`, which is its class or a supertype of it.
-fn view(
+/// Whether it is not known if `ty`, which the source names, or its element is raw or has type
+/// arguments: the name of an inner class of a generic class can stand for both (JLS 25 §4.8).
+/// The supertypes of the class are not needed, and their files can be missing.
+pub(super) fn is_perhaps_raw(
     classes: &ClassTable<'_>,
     ty: SourceType,
-    class: LibraryClassId,
-) -> Result<View, LibraryError> {
-    let of_type = match ty {
+) -> Result<bool, LibraryError> {
+    let Some(class) = class_of(ty) else {
+        return Ok(false);
+    };
+    let Some(record) = classes.record(class)? else {
+        return Ok(false);
+    };
+    let library = classes.library().library();
+    library.is_in_generic_class(record, &|name| classes.find(name).is_some())
+}
+
+/// The class of `ty` or of its element.
+fn class_of(ty: SourceType) -> Option<ClassType> {
+    match ty {
         SourceType::Class(class, _) => Some(class),
         SourceType::Array(array) => match array.element() {
             ArrayElement::Class(class) => Some(class),
             ArrayElement::Primitive(_) => None,
         },
         SourceType::Void | SourceType::Null | SourceType::Primitive(_) => None,
-    };
-    let hierarchy = of_type.map(|it| classes.hierarchy(it)).transpose()?;
+    }
+}
+
+/// How `ty`, or its element, sees `class`, which is its class or a supertype of it.
+fn view(
+    classes: &ClassTable<'_>,
+    ty: SourceType,
+    class: LibraryClassId,
+) -> Result<View, LibraryError> {
+    let hierarchy = class_of(ty).map(|it| classes.hierarchy(it)).transpose()?;
     let name = &classes.library().record(class).name;
     Ok(hierarchy.flatten().map_or(View::NotRaw, |it| {
         let position = it.types.iter().position(|it| it.record.name == *name);

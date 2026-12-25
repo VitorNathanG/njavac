@@ -1565,7 +1565,7 @@ public class AccessorInitialization {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: the accessor is a `static` method of `Host`, whose call initializes `Host` (JVMS 25 §5.5), so the program prints `initialized` before `no object`. A `static` member of `Base` used in `Nested` has the same effect. If the initializer of `Base` reads a `static` field of `Host`, it finds the default value instead of the one that the initializer of `Host` stores.
 - Required `njavac` behavior: print only `no object`, and initialize only `Base` for a `static` member.
-- Current `njavac` status: implemented for instance members (`corpus/divergences/AccessorInitialization`). The use of a `static` member returns `NJS1001` where the initialization runs an initializer and may not have begun (`corpus/unsupported/ProtectedStaticInitialization`).
+- Current `njavac` status: implemented for instance members (`corpus/divergences/AccessorInitialization`). The use of a `static` member returns `NJS1001` where the initialization can run an initializer, now or with a later version of the class path, and may not have begun (`corpus/unsupported/ProtectedStaticInitialization`).
 
 #### Field of a Superclass Conflicts With the Synthetic Field of an Inner Class (JLS 25 §3.8, §8.3)
 

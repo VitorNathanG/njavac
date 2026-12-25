@@ -70,6 +70,11 @@ pub(super) fn jdk() -> Library {
             Some("In"),
         ));
     }
+    // Both have code, but only one has an initializer, of which the JVM ignores the other flags.
+    let interface =
+        |name: &str| ClassSpec::new(PUBLIC | INTERFACE | ABSTRACT, name).method(PUBLIC, "d", "()V");
+    classes.push(interface("java/util/Quiet"));
+    classes.push(interface("java/util/Loud").method(STATIC | SYNTHETIC, "<clinit>", "()V"));
     crate::test_library::library_of_image(&Tables::new(&resources(&classes)).encode())
 }
 

@@ -14,9 +14,7 @@ const BRIDGE: u16 = 0x0040;
 
 fn class_files() -> (Root, Library) {
     let open = |name: &str| ClassSpec::new(PUBLIC, name).method(PUBLIC, "<init>", "()V");
-    let interface = |name: &str| {
-        ClassSpec::new(PUBLIC | INTERFACE | ABSTRACT, name).method(STATIC, "<clinit>", "()V")
-    };
+    let interface = |name: &str| ClassSpec::new(PUBLIC | INTERFACE | ABSTRACT, name);
     let root = Root::with(&[
         open("l/Base")
             .field(PROTECTED, "f", "I")
@@ -45,17 +43,7 @@ fn class_files() -> (Root, Library) {
         open("l/Open")
             .field(PROTECTED, "v", "I")
             .constant(Value::Int(4)),
-        open("l/Loud")
-            .extends("l/Base")
-            .method(STATIC, "<clinit>", "()V"),
-        // The JVM ignores the other flags of an initializer.
-        open("l/Hidden")
-            .extends("l/Base")
-            .method(STATIC | SYNTHETIC, "<clinit>", "()V"),
-        interface("l/Abstract").method(PUBLIC | ABSTRACT, "a", "()V"),
         interface("l/Default").method(PUBLIC, "d", "()V"),
-        interface("l/Bridge").method(PUBLIC | BRIDGE | SYNTHETIC, "b", "()Ljava/lang/Object;"),
-        interface("l/Private").method(PRIVATE, "p", "()V"),
         interface("l/Static").method(PUBLIC | STATIC, "s", "()V"),
     ]);
     let library = root.library(&["d"]);
@@ -379,17 +367,10 @@ fn a_static_accessor_is_refused_where_it_can_run_an_initializer() {
     let refused = [
         programs("l.Base", "static { }", ""),
         programs("l.Base", &format!("static Object o = run(); {run}"), ""),
-        programs("l.Base", "static int[] o = { 1 };", ""),
         // The initialization of the superclass can read the field, or call the method.
         programs("l.Base", "static int o = 1;", ""),
-        programs("l.Base", "static Object o = null;", ""),
         programs("l.Base", "static void g(int a) { assert a > 0; }", ""),
-        programs("l.Loud", "", ""),
-        programs("l.Hidden", "", ""),
         programs("Y", "", "class Y extends l.Base { static { } }"),
-        programs("l.Base implements l.Default", "", ""),
-        programs("l.Base implements l.Private", "", ""),
-        programs("l.Base implements l.Bridge", "", ""),
         programs(
             "l.Base implements I",
             "",
@@ -401,14 +382,18 @@ fn a_static_accessor_is_refused_where_it_can_run_an_initializer() {
             "public String t() { return null; }",
             &format!("interface I extends J {{ Object o = Y.run(); String t(); }} interface J {{ Object t(); }} class Y {{ {run} }}"),
         ),
-        "class X extends l.Base { static { } static class N { void g() { new Object() { int h() { return ¦s; } }; } } }".to_owned(),
+        programs("l.Base implements java.util.Loud", "", ""),
+        // A class or interface of the class path can get an initializer and a method later.
+        programs("l.Quiet", "", ""),
+        programs("l.Base implements l.Static", "", ""),
+        // Reflection can run the code of a local class first.
+        "class X extends l.Base { static Object o = new Object() { int h() { return ¦s; } }; }".to_owned(),
+        "class X extends l.Base { static { } void g() { class L { static int h() { return ¦s; } } } }".to_owned(),
         // The argument is evaluated before the check of the enclosing instance.
         "class X extends l.Base { static { } class N { N(int a) {} N() { this(¦s); } } }".to_owned(),
         // An object that is read from a stream can run the code.
         "class X extends l.Base { static { } class N implements java.io.Serializable { int f() { return ¦s; } } }".to_owned(),
         "class X extends l.Base { static { } class M implements java.io.Serializable { class N { int f() { return ¦s; } } } }".to_owned(),
-        "class X extends l.Base { static { } static void g() { class L implements java.io.Serializable { int h() { return ¦s; } } } }".to_owned(),
-        "class X extends l.Base { static { } static void g() { class L { static int h() { return ¦s; } } class K implements java.io.Serializable { int h() { return L.h(); } } } }".to_owned(),
     ];
     refuse(
         &library,
@@ -429,28 +414,27 @@ fn a_static_accessor_is_refused_where_it_can_run_an_initializer() {
     );
     let accepted = [
         programs("l.Base", "", ""),
-        programs("l.Quiet", "", ""),
         programs(
             "l.Base",
             "static int a; static final int E = 1 + 2; int e = a; { a = 2; } void g() { new Object() { void h() { assert a > 0; } }; }",
             "",
         ),
-        programs("l.Base implements l.Abstract", "public void a() {}", ""),
-        programs("l.Base implements l.Static", "", ""),
         programs("l.Shared implements l.Default", "", ""),
+        programs("l.Base implements java.util.Quiet", "", ""),
         programs(
             "l.Base implements I",
             "",
-            &format!("interface I {{ Object o = Y.run(); static void d() {{}} }} class Y {{ {run} }}"),
+            &format!(
+                "interface I {{ Object o = Y.run(); static void d() {{}} }} class Y {{ {run} }}"
+            ),
         ),
         // The initialization has begun.
         "class X extends l.Base { static { } class N { int f() { return ¦s; } } }".to_owned(),
-        "class X extends l.Base { static { } class N { int f() { return ¦s; } } class M implements java.io.Serializable {} }".to_owned(),
-        "class X extends l.Base { static Object o = new Object() { int h() { return ¦s; } }; }".to_owned(),
-        "class X extends l.Base { static { } static void g() { interface L { static int h() { return ¦s; } } } }".to_owned(),
-        "class X extends l.Base { static { } static void g() { class L { static class M { int h() { return ¦s; } } } } }".to_owned(),
+        "class X extends l.Base { static { } void g() { class L { int h() { return ¦s; } } } }"
+            .to_owned(),
         // The use of an instance member initializes nothing.
-        "class X extends l.Base { static { } static class N { int f(X x) { return x.¦f; } } }".to_owned(),
+        "class X extends l.Base { static { } static class N { int f(X x) { return x.¦f; } } }"
+            .to_owned(),
     ];
     for program in accepted {
         accept(&library, &program.replace('¦', ""));

@@ -1,6 +1,8 @@
 //! Members of raw types (JLS 25 §4.8).
 
 use super::class_path::{Root, compile, references};
+use super::inheritance::{accept, refuse};
+use super::library_rules::references_of;
 use crate::diagnostic::DiagnosticCode::{self, SemanticError, UnsupportedSemantic};
 use crate::test_library::{ABSTRACT, ClassSpec, INTERFACE, PUBLIC, STATIC, VARARGS, source_error};
 
@@ -79,7 +81,9 @@ fn classes() -> Root {
             .field(PUBLIC, "gone", "Lp/Gone$In;")
             .method(PUBLIC, "all", bases)
             .signed(&format!("()[{typed}")),
-        class("p/Plain").inner(PUBLIC, "p/Plain$Box", Some("p/Plain"), Some("Box")),
+        class("p/Plain")
+            .inner(PUBLIC, "p/Plain$Box", Some("p/Plain"), Some("Box"))
+            .inner(PUBLIC, "p/Plain$Broken", Some("p/Plain"), Some("Broken")),
         class("p/Plain$Box")
             .signed(&generic)
             .inner(PUBLIC, "p/Plain$Box", Some("p/Plain"), Some("Box"))
@@ -101,6 +105,15 @@ fn classes() -> Root {
             .extends("p/Base")
             .signed("Lp/Base<TT;>;")
             .inner(PUBLIC, "p/Outer$Within", Some("p/Outer"), Some("Within")),
+        class("p/D")
+            .extends("p/Outer")
+            .signed("Lp/Outer<Ljava/lang/String;>;"),
+        class("p/Plain$Broken").extends("p/Missing").inner(
+            PUBLIC,
+            "p/Plain$Broken",
+            Some("p/Plain"),
+            Some("Broken"),
+        ),
         interface("p/Value")
             .signed(&generic)
             .method(PUBLIC | ABSTRACT, "value", &getter)
@@ -114,10 +127,13 @@ fn classes() -> Root {
             .signed(&format!(
                 "<T:Ljava/lang/Number;>{OBJECT}Lp/Value<TT;>;Lp/NumberValue<TT;>;"
             )),
-        class("p/ByName").method(PUBLIC | STATIC, "open", "(Lp/Base;)V"),
+        class("p/ByName")
+            .method(PUBLIC | STATIC, "open", "(Lp/Base;)V")
+            .method(PUBLIC | STATIC, "m", "(ILp/Outer$In;)V"),
         class("p/OnDemand")
             .method(PUBLIC | STATIC, "open", "(Lp/Base;)V")
-            .signed("(Lp/Base<*>;)V"),
+            .signed("(Lp/Base<*>;)V")
+            .method(PUBLIC | STATIC, "m", "(ILp/Outer$In;)V"),
         class("p/Gone$In")
             .signed(&generic)
             .inner(PUBLIC, "p/Gone$In", Some("p/Gone"), Some("In"))
@@ -417,6 +433,62 @@ fn members_of_types_with_arguments_are_refused() {
             let error = source_error(compile(&library, &[&source]).expect_err(body));
             assert_eq!((error.code, &*error.message), (*code, *message), "{body}");
         }
+    }
+}
+
+/// `D.In` has the type arguments of `Outer<String>` if `D` extends it, and `Outer.In` is raw.
+#[test]
+fn a_call_is_refused_if_an_import_by_name_may_hide_another_signature() {
+    let root = classes();
+    let library = root.library(&["d"]);
+    let program = |[by_name, on_demand]: [&str; 2]| {
+        format!(
+            "package q; import static q.A.m; import static q.B.*; \
+             class A {{ static void m(int a, {by_name} x) {{}} }} \
+             class B {{ static void m(int a, {on_demand} x) {{}} }} \
+             class X {{ void f({on_demand} x) {{ ¦m(1, x); }} }}"
+        )
+    };
+    let message = "imported methods `m` whose parameters can differ in the type arguments of an enclosing class are unsupported";
+    let with_class_file = |imports: &str, body: &str| {
+        format!(
+            "package q; {imports} import static p.OnDemand.*; \
+             class A {{ static void m(int a, p.D.In x) {{}} static void m() {{}} }} \
+             class X {{ void f(p.Outer.In x) {{ {body} }} }}"
+        )
+    };
+    let refused = [
+        program(["p.Outer.In", "p.D.In"]),
+        program(["p.Outer.In[]", "p.D.In[]"]),
+        with_class_file("import static q.A.m;", "¦m(1, x);"),
+    ];
+    let refused = refused.each_ref().map(String::as_str);
+    refuse(&library, &[(UnsupportedSemantic, message, &refused)]);
+    // Two class files tell that the signatures are equal, also after a method of the source.
+    for (imports, body, expected) in [
+        (
+            "import static p.ByName.m;",
+            "m(1, x);",
+            "static p/ByName.m:",
+        ),
+        (
+            "import static q.A.m; import static p.ByName.m;",
+            "m();",
+            "static q/A.m:",
+        ),
+    ] {
+        let classes = accept(&library, &with_class_file(imports, body));
+        let found = references_of(classes.last().unwrap());
+        assert!(found[0].starts_with(expected), "{imports} {found:?}");
+    }
+    for parameter in ["p.Plain.Box", "p.Plain.Broken"] {
+        let program = program([parameter; 2]).replace('¦', "");
+        let classes = accept(&library, &program);
+        let caller = classes.last().unwrap();
+        let [called] = &references_of(caller)[..] else {
+            panic!("{parameter}: one call");
+        };
+        assert!(called.starts_with("static q/A.m:"), "{called}");
     }
 }
 

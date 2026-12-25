@@ -1480,7 +1480,6 @@ fn analyze_once<'l>(
             all: members,
             array_inits: &program.array_inits,
             fields: &fields,
-            bridges: &bridges,
             source_classes: &program.classes,
             scopes: &class_scopes,
             environment: None,
@@ -2089,8 +2088,6 @@ pub(super) struct ClassContext<'a> {
     pub(super) array_inits: &'a ArrayInitArena,
     /// The fields of every class.
     pub(super) fields: &'a [FieldInfo],
-    /// The bridges of every class.
-    bridges: &'a [Vec<Bridge>],
     /// The declaration and the scope of the body of every class.
     source_classes: &'a [Class],
     scopes: &'a [Scope<'a>],
@@ -4067,7 +4064,6 @@ mod tests {
                 fields: &[],
             },
             fields: &[],
-            bridges: &[],
             array_inits: &crate::ast::ArrayInitArena::default(),
             source_classes: &[],
             scopes: &[],

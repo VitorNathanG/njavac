@@ -2446,7 +2446,6 @@ mod tests {
                 fields: &[],
             },
             fields: &[],
-            bridges: &[],
             array_inits,
             source_classes: &[],
             scopes: &[],
