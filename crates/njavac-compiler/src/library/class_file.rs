@@ -1,5 +1,6 @@
 //! Decoding of the declarations in a class file (JVMS 25 §4).
 
+use super::generic::{GenericElement, GenericType};
 use super::signature::{
     ClassSignature, Element, ErasedType, MethodSignature, ParsedMethod, Primitive, TypeUse,
     parse_class, parse_field, parse_method,
@@ -120,7 +121,7 @@ pub(crate) struct DeclaredException {
     /// The binary name of the class, or of the erasure of the type parameter.
     pub(crate) class: String,
     /// The type parameter of a class that the declaration of an instance method names.
-    pub(super) parameter: Option<Arc<str>>,
+    parameter: Option<Arc<str>>,
 }
 
 /// The method with its own name that a bridge calls with its own arguments.
@@ -150,9 +151,12 @@ impl DeclaredException {
         }
     }
 
-    /// Whether the type arguments of a class can give the exception another class.
-    pub(crate) fn has_parameter(&self) -> bool {
-        self.parameter.is_some()
+    /// The type parameter of a class that the declaration of an instance method names. The type
+    /// arguments of the class can give it another class.
+    pub(crate) fn type_parameter(&self) -> Option<GenericType> {
+        let name = Arc::clone(self.parameter.as_ref()?);
+        let element = GenericElement::Named(name);
+        Some(GenericType { element, dims: 0 })
     }
 }
 

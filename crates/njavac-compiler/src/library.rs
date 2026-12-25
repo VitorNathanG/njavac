@@ -33,9 +33,8 @@ pub(crate) use class_file::{
 pub(crate) use dispatch::JvmMethod;
 pub(crate) use generic::{GenericType, LevelArguments, Substitution, any_holds, are_contained};
 pub(crate) use hierarchy::{
-    SeenSupertype, SourceClasses, Supertype, View, certainly_converts, class_for_exception,
-    conflicting_supertype, direct_supertypes, is_inherited, is_overridable, is_supertype,
-    types_of_parameters,
+    SeenSupertype, SourceClasses, Supertype, View, certainly_converts, conflicting_supertype,
+    direct_supertypes, is_inherited, is_overridable, is_supertype, types_of_parameters,
 };
 #[cfg(test)]
 pub(crate) use inflate::{checksum, inflate};

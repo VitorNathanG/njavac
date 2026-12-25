@@ -15,8 +15,7 @@ use crate::library::{
     ACC_ABSTRACT, ACC_FINAL, ACC_NATIVE, ACC_SYNTHETIC, Access, ClassFileRecord, ConstantRecord,
     Element, ErasedType, FieldRecord, GenericType, InnerClassRecord, JAVA_LANG_OBJECT,
     JAVA_LANG_STRING, JAVA_LANG_THROWABLE, LibraryError, MethodRecord, MethodSignature, Origin,
-    Primitive, Substitution, Supertype, TypeUse, View, class_for_exception, is_inherited,
-    types_of_parameters,
+    Primitive, Substitution, Supertype, TypeUse, View, is_inherited, types_of_parameters,
 };
 use crate::span::Span;
 
@@ -468,27 +467,63 @@ pub(super) fn result_type(
     }
 }
 
-/// The binary names of the exceptions that `method`, which the type at `position` declares, throws
-/// as a member of the class at the start of `types` (JLS 25 §8.2). One that the class files leave
-/// open counts as the erasure of its declaration, as in a raw type.
+/// The binary names of the exceptions that `method` throws as a member of the type `receiver`
+/// (JLS 25 §8.2). One that the type or the class files leave open counts as the erasure of its
+/// declaration, as in a raw type.
 pub(super) fn thrown_exceptions<'m>(
     classes: &ClassTable<'_>,
-    types: &[Supertype],
-    position: usize,
+    receiver: ClassUse,
     method: &'m MethodRecord,
 ) -> Result<Vec<Cow<'m, str>>, LibraryError> {
     let mut thrown = Vec::with_capacity(method.exceptions.len());
     for exception in &method.exceptions {
-        let class = class_for_exception(types, position, exception);
+        let class = match exception.type_parameter() {
+            Some(parameter) => thrown_class(classes, receiver, method, &parameter)?,
+            None => None,
+        };
         let erased = Cow::Borrowed(exception.class.as_str());
         thrown.push(match class {
-            Some(class) if is_known_subclass(classes, &class, &erased)? => {
-                Cow::Owned(class.to_string())
-            }
+            Some(class) if is_known_subclass(classes, &class, &erased)? => Cow::Owned(class),
             _ => erased,
         });
     }
     Ok(thrown)
+}
+
+/// The class that `parameter`, which the declaration of `method` throws, has in a method of the
+/// type `receiver`, if it is known. It need not be an exception if the class files come from
+/// different versions of the source.
+fn thrown_class(
+    classes: &ClassTable<'_>,
+    receiver: ClassUse,
+    method: &MethodRecord,
+    parameter: &GenericType,
+) -> Result<Option<String>, LibraryError> {
+    let position = declaring_position(classes.supertypes(receiver.class)?, method);
+    let (view, seen) = classes.seen(receiver, position)?;
+    if view != View::NotRaw {
+        return Ok(None);
+    }
+    let view = MemberView {
+        view,
+        substitution: seen.substitution.as_ref(),
+        receiver,
+    };
+    let class = view.substitute(classes, parameter)?.erasure(&[]);
+    Ok(class.and_then(|it| match it.element {
+        Element::Class(name) if it.dims == 0 => Some(name.to_string()),
+        Element::Class(_) | Element::Primitive(_) => None,
+    }))
+}
+
+/// The position of the class in `types` that declares `method`, a method of the first one.
+pub(super) fn declaring_position(types: &[Supertype], method: &MethodRecord) -> usize {
+    let is_declaring = |ty: &Supertype| {
+        let mut methods = ty.record.methods.iter();
+        methods.any(|it| std::ptr::eq(it, method))
+    };
+    let position = types.iter().position(is_declaring);
+    position.expect("the owner has the method")
 }
 
 /// Whether the class `name` is `superclass` or a subclass. Class files of different versions can

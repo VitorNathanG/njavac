@@ -6,7 +6,7 @@ use super::library_member::{has_unpermitted_exception, thrown_exceptions};
 use super::member::undecided_methods;
 use super::overriding::{Bridge, erased_exceptions, has_result_for, parameters_of};
 use super::{CONSTRUCTOR_NAME, CallReceiver};
-use crate::ast::{ArrayElement, Class, ClassId, ClassKind, ClassTable, ClassType, Type};
+use crate::ast::{ArrayElement, Class, ClassId, ClassKind, ClassTable, ClassType, ClassUse, Type};
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::{
@@ -528,7 +528,8 @@ impl<'a> Inheritance<'a> {
                 )));
             }
         }
-        let thrown = thrown_exceptions(self.classes, self.types, member.owner, member.method)?;
+        let class = ClassUse::named(ClassType::Source(self.id));
+        let thrown = thrown_exceptions(self.classes, class, member.method)?;
         if has_unpermitted_exception(self.classes, &thrown, &erased_exceptions(other.method))? {
             return refuse("throws a checked exception that is not permitted by the method");
         }

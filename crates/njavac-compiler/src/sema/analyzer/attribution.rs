@@ -8,9 +8,9 @@ use std::fmt;
 
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::library::{
-    ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, CLONEABLE, ClassFileRecord, DeclaredException,
-    JAVA_LANG_CLASS, JAVA_LANG_OBJECT, JvmMethod, LibraryError, Member, MethodRecord, NamedMethods,
-    Origin, SERIALIZABLE, Selection, Supertype, View, are_contained, is_inherited, is_supertype,
+    ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, CLONEABLE, ClassFileRecord, JAVA_LANG_CLASS,
+    JAVA_LANG_OBJECT, JvmMethod, LibraryError, Member, MethodRecord, NamedMethods, Origin,
+    SERIALIZABLE, Selection, Supertype, View, are_contained, is_inherited, is_supertype,
 };
 use crate::span::Span;
 
@@ -20,8 +20,8 @@ use super::super::constants::{
     eval_constant,
 };
 use super::super::library_member::{
-    MemberView, erased_parameters, is_abstract, is_permitted, is_signature_polymorphic,
-    parameter_types, result_type, thrown_exceptions,
+    MemberView, declaring_position, erased_parameters, is_abstract, is_permitted,
+    is_signature_polymorphic, parameter_types, result_type, thrown_exceptions,
 };
 use super::super::member::{Denied, Found, FoundMethod, undecided_methods};
 use super::super::overriding::invocation;
@@ -2398,7 +2398,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
         let classes = self.class.classes;
         self.check_resolution(qualifier, name, &chosen)?;
-        self.check_exceptions(&chosen, callee)?;
+        self.check_exceptions(&chosen, qualifier.searched(class), callee)?;
         let is_polymorphic = chosen.method.is_signature_polymorphic(classes)?;
         let call_type = chosen.result;
         let is_unchecked = chosen.is_unchecked;
@@ -2546,7 +2546,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             name,
         };
         let (chosen, arg_types) = self.select_candidate(candidates, callee, args, exprs)?;
-        self.check_exceptions(&chosen, callee)?;
+        self.check_exceptions(&chosen, ClassUse::named(class), callee)?;
         let MethodCandidate::Library {
             method,
             params: Some(params),
@@ -2578,8 +2578,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// Check that the analyzed code may throw the exceptions of a call (JLS 25 §11.2.1).
     /// Outside `resolve_method_call`, whose stack frame repeats for nested calls.
     #[inline(never)]
-    fn check_exceptions(&mut self, chosen: &Chosen<'_>, callee: Callee<'_>) -> SemaResult<()> {
-        for exception in chosen.exceptions(self.class.classes)? {
+    fn check_exceptions(
+        &mut self,
+        chosen: &Chosen<'_>,
+        receiver: ClassUse,
+        callee: Callee<'_>,
+    ) -> SemaResult<()> {
+        for exception in chosen.exceptions(self.class.classes, receiver)? {
             self.check_exception(exception, callee.name.span, &callee)?;
         }
         Ok(())
@@ -2626,7 +2631,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             name,
         };
         let (chosen, arg_types) = self.select_candidate(candidates, callee, args, exprs)?;
-        self.check_exceptions(&chosen, callee)?;
+        self.check_exceptions(&chosen, ClassUse::named(owner), callee)?;
         let user = match caller {
             ConstructorCaller::AnonymousClass(class) => (class, false),
             _ => (self.class.this_class(), !self.has_this),
@@ -3372,28 +3377,19 @@ impl MethodCandidate<'_> {
         }
     }
 
-    /// The binary names of the exceptions that the method throws as a member of its owner.
-    fn exceptions(&self, classes: &ClassTable<'_>) -> Result<Vec<Cow<'_, str>>, LibraryError> {
-        Ok(match self {
+    /// The binary names of the exceptions that the method throws as a member of `receiver`.
+    fn exceptions(
+        &self,
+        classes: &ClassTable<'_>,
+        receiver: ClassUse,
+    ) -> Result<Vec<Cow<'_, str>>, LibraryError> {
+        match self {
             MethodCandidate::Declared { header, .. } => {
                 let names = header.exceptions.iter();
-                names.map(|it| Cow::Borrowed(it.as_str())).collect()
+                Ok(names.map(|it| Cow::Borrowed(it.as_str())).collect())
             }
-            MethodCandidate::Library { owner, method, .. }
-                if method
-                    .exceptions
-                    .iter()
-                    .any(DeclaredException::has_parameter) =>
-            {
-                let types = classes.supertypes(*owner)?;
-                let position = declaring_position(types, method);
-                thrown_exceptions(classes, types, position, method)?
-            }
-            MethodCandidate::Library { method, .. } => {
-                let names = method.exceptions.iter();
-                names.map(|it| Cow::Borrowed(it.class.as_str())).collect()
-            }
-        })
+            MethodCandidate::Library { method, .. } => thrown_exceptions(classes, receiver, method),
+        }
     }
 
     fn is_private(&self) -> bool {
@@ -3417,16 +3413,6 @@ impl MethodCandidate<'_> {
         let owner = classes.record(*owner)?;
         Ok(is_signature_polymorphic(owner, method))
     }
-}
-
-/// The position of the class in `types` that declares `method`, a method of the first one.
-fn declaring_position(types: &[Supertype], method: &MethodRecord) -> usize {
-    let is_declaring = |ty: &Supertype| {
-        let mut methods = ty.record.methods.iter();
-        methods.any(|it| std::ptr::eq(it, method))
-    };
-    let position = types.iter().position(is_declaring);
-    position.expect("the owner has the method")
 }
 
 /// An expression whose value an argument can have.
@@ -3588,15 +3574,19 @@ impl<'c> Chosen<'c> {
 
     /// The exceptions that the call can throw. One of several inherited methods throws what
     /// each of them permits (JLS 25 §15.12.2.5).
-    fn exceptions(&self, classes: &ClassTable<'_>) -> Result<Vec<ClassType>, LibraryError> {
+    fn exceptions(
+        &self,
+        classes: &ClassTable<'_>,
+        receiver: ClassUse,
+    ) -> Result<Vec<ClassType>, LibraryError> {
         let mut thrown = Vec::new();
-        let first = self.method.exceptions(classes)?;
+        let first = self.method.exceptions(classes, receiver)?;
         if first.is_empty() {
             return Ok(thrown);
         }
         let mut clauses = vec![first];
         for other in &self.others {
-            clauses.push(other.exceptions(classes)?);
+            clauses.push(other.exceptions(classes, receiver)?);
         }
         for (position, clause) in clauses.iter().enumerate() {
             'exceptions: for name in clause {

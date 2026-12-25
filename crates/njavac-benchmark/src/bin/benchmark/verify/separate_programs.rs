@@ -210,11 +210,22 @@ public class Cells {
     public interface One { Cell<String> cell(); }
     public interface AnyOne extends Any, One {}
     public interface OneAny extends One, Any {}
+    public static class Step<X extends Exception> implements AutoCloseable {
+        private final X failure;
+        public Step(X failure) { this.failure = failure; }
+        public String run(java.util.List<?> list) throws X {
+            if (list != null) throw failure;
+            return "ran ";
+        }
+        public void close() throws X { }
+    }
     public static class Outer<T> { public class In { public Cell<String> own = new Cell<String>().fill("in"); } }
     @SuppressWarnings({"unchecked", "rawtypes"})
     public static class Of {
         public Cell<String> text = new Cell<>();
         public Cell<Integer> count = new Cell<>();
+        public final Step<RuntimeException> quiet = new Step<>(new RuntimeException("quiet "));
+        public final Step<java.io.IOException> loud = new Step<>(new java.io.IOException("loud "));
         public Cell<Cell<String>> nested = new Cell<>();
         public Turned<String, Integer> pair = new Turned<>();
         public Listed<String> listed = new Listed<>();
@@ -629,9 +640,16 @@ class Values {
             default: return null;
         }
     }
+    static String steps(Of of) {
+        String text = of.quiet.run(null);
+        try (of.quiet) { text += of.loud.run(new java.util.ArrayList()); }
+        catch (java.io.IOException e) { text += e.getMessage(); }
+        try { return text + of.quiet.run(new java.util.ArrayList()); }
+        catch (RuntimeException e) { return text + e.getMessage(); }
+    }
     static String all() {
         Of of = new Of("x");
-        String text = of.exact.m("a") + of.generic.m("a") + over(of.pair.first) + over(of.pair.second)
+        String text = steps(of) + of.exact.m("a") + of.generic.m("a") + over(of.pair.first) + over(of.pair.second)
             + over(of.in.own.get()) + of.in.own.get().length()
             + of.numbers.remove(0) + of.numbers.contains(7) + of.numbers.add(9) + (of.numbers.get(0) + 1)
             + of.map.get("k").get(1) + of.map.keySet().iterator().next().length()

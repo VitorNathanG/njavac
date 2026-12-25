@@ -7,11 +7,13 @@ use crate::library::Library;
 const UNREPORTED: &str = "unreported checked exception thrown by method `m`";
 const NEVER_THROWN: &str = "the `try` block never throws `IOException`";
 
-/// `A` throws its type parameter, and the other classes give it a class.
+/// `A` throws its type parameter, most other classes give it a class, and the methods of `V` return
+/// values with type arguments.
 const CLASSES: &str = "
     class A = <X:Ljava/lang/Exception;>{O}
       m()V throws java/lang/Exception = ()V^TX;
       two()V throws java/io/IOException,java/lang/Exception = ()V^Ljava/io/IOException;^TX;
+      take(LA;)V throws java/lang/Exception = (LA<*>;)V^TX;
       hidden()V throws java/lang/Exception = <X:Ljava/lang/Exception;>()V^TX;
       cut(I)V throws java/lang/Exception = ()V^TX;
       left()V throws java/lang/Exception,java/lang/Error = ()V^TX;
@@ -24,6 +26,7 @@ const CLASSES: &str = "
     class Fixed : Generic = LGeneric<{S}>;
     class AboveB : B = <T:{O}>LB;
     class Other : A = LA<{S}>;
+    class Array : A = LA<[Ljava/lang/RuntimeException;>;
     class Missing : A = LA<LGone;>;
     class Count : A = LA<Ljava/lang/RuntimeException;{S}>;
     class Lost : Gone = <X:Ljava/lang/Exception;>LGone;
@@ -46,7 +49,19 @@ const CLASSES: &str = "
     class Text : Taker = LTaker<{S}Ljava/lang/RuntimeException;>;
     class Closed : - java/lang/AutoCloseable = <X:Ljava/lang/Exception;>{O}Ljava/lang/AutoCloseable;
       close()V throws java/lang/Exception = ()V^TX;
-    class Quiet : Closed = LClosed<Ljava/lang/RuntimeException;>;";
+    class Quiet : Closed = LClosed<Ljava/lang/RuntimeException;>;
+    class V
+      runs()[LA; = ()[LA<Ljava/lang/RuntimeException;>;
+      io()LA; = ()LA<Ljava/io/IOException;>;
+      run()LA; = ()LA<Ljava/lang/RuntimeException;>;
+      wild()LA; = ()LA<+Ljava/io/IOException;>;
+      any()LA; = ()LA<*>;
+      sup()LA; = ()LA<-Ljava/io/IOException;>;
+      generic()LGeneric; = ()LGeneric<{S}>;
+      passIo()LPass; = ()LPass<Ljava/io/IOException;>;
+      passRun()LPass; = ()LPass<Ljava/lang/RuntimeException;>;
+      made(LA;)LA; = (LA<*>;)LA<Ljava/lang/RuntimeException;>;
+      low(LA;)LAboveB; = (LA<*>;)LAboveB<{S}>;";
 
 fn check(library: &Library, source: &str, expected: Option<&str>) {
     match expected {
@@ -80,6 +95,7 @@ fn a_call_throws_the_class_that_the_type_argument_gives() {
         ("AboveB", "a.m()", None),
         // The class files leave the exception open or do not fit together.
         ("Missing", "a.m()", Some(UNREPORTED)),
+        ("Array", "a.m()", Some(UNREPORTED)),
         ("Count", "a.m()", Some(UNREPORTED)),
         ("Twice", "a.m()", Some(UNREPORTED)),
         // One of two inherited methods permits less than the other.
@@ -134,6 +150,50 @@ fn thrown_types_reach_each_kind_of_call_and_catch_clauses() {
             Some("unreported"),
         ),
     ] {
+        check(&library, &source, expected);
+    }
+}
+
+#[test]
+fn a_value_throws_what_its_type_arguments_give() {
+    let (_root, library) = library();
+    let handler = |exception: &str| format!("catch ({exception} e) {{ }}");
+    let io = &handler("java.io.IOException");
+    let interrupted_and_io = &format!("{} {io}", handler("InterruptedException"));
+    for (call, handlers, expected) in [
+        ("v.run().m()", "", None),
+        ("v.runs()[0].m()", "", None),
+        ("(c ? v.run() : v.run()).m()", "", None),
+        ("v.generic().m()", "", None),
+        ("v.passRun().m()", "", None),
+        ("v.io().m()", "", Some(UNREPORTED)),
+        ("v.io().m()", io, None),
+        ("v.passIo().m()", io, None),
+        (
+            "v.io().m()",
+            interrupted_and_io,
+            Some("the `try` block never throws `InterruptedException`"),
+        ),
+        ("v.run().m()", io, Some(NEVER_THROWN)),
+        // A wildcard does not tell the class.
+        ("v.wild().m()", io, Some(UNREPORTED)),
+        ("v.any().m()", io, Some(UNREPORTED)),
+        ("v.sup().m()", io, Some(UNREPORTED)),
+        // An unchecked conversion of an argument keeps the class, which has no type arguments.
+        ("v.run().take(raw)", "", None),
+        ("v.io().take(raw)", io, None),
+        // It erases the type of a call, so that the value is raw.
+        ("v.made(raw).m()", "", Some(UNREPORTED)),
+        ("v.made(v.run()).m()", "", None),
+        // `B` has the type argument also below a raw type.
+        ("v.low(raw).m()", "", None),
+    ] {
+        let code = if handlers.is_empty() {
+            format!("{call};")
+        } else {
+            format!("try {{ {call}; }} {handlers}")
+        };
+        let source = format!("class X {{ void f(boolean c, V v, A raw) {{ {code} }} }}");
         check(&library, &source, expected);
     }
 }
