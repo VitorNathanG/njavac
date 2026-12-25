@@ -4,17 +4,14 @@
 
 use super::library_member::{has_unpermitted_exception, thrown_exceptions};
 use super::member::undecided_methods;
-use super::overriding::{
-    Bridge, erased_exceptions, has_result_for, invocation, parameters_of, used_exceptions,
-};
-use super::subtyping::is_erased_subtype;
+use super::overriding::{Bridge, erased_exceptions, has_result_for, parameters_of};
 use super::{CONSTRUCTOR_NAME, CallReceiver};
 use crate::ast::{ArrayElement, Class, ClassId, ClassKind, ClassTable, ClassType, Type};
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::{
     ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, Access, ErasedType, JAVA_LANG_OBJECT,
-    JvmMethod, LibraryError, Member, NamedMethods, Selection, Supertype, any_holds,
+    JvmMethod, LibraryError, Member, NamedMethods, Origin, Selection, Supertype, any_holds,
     conflicting_supertype, is_supertype,
 };
 use std::cell::LazyCell;
@@ -204,7 +201,7 @@ impl<'a> Inheritance<'a> {
                     && !self.overrides_above(named, member, other)
                 {
                     self.check_implementation(named, member, other)?;
-                    self.add_bridge(named, member, other, bridges)?;
+                    self.add_bridge(member, other, bridges)?;
                 }
             }
         }
@@ -229,12 +226,20 @@ impl<'a> Inheritance<'a> {
     /// Check for each method with the name that the JVM runs the one that the language selects.
     fn check_run(&self, name: &str, named: &NamedMethods<'_>) -> SemaResult<()> {
         let declared = self.declared_methods(name);
+        let is_concrete = !matches!(self.class.kind, ClassKind::Abstract | ClassKind::Interface);
         for method in declared.iter().filter(|it| !it.method.is_static()) {
             let Some(run) = self.dynamic_method(named, method, &declared) else {
                 return Err(undecided_methods(name, self.class.name_span));
             };
-            // An abstract method is implemented in a subclass, which is checked itself.
-            if !run.method.is_abstract() && !self.runs(&run, method) {
+            // A subclass implements an abstract method and is checked itself. Below a class file,
+            // also a class that is not abstract can lack an implementation. A bridge of the source
+            // may not stand in for it; those of class files are as another compiler wrote them.
+            let is_bridge = |it: JvmMethod<'_>| {
+                self.types[it.owner].record.origin == Origin::Source && it.method.call.is_some()
+            };
+            let is_checked = !run.method.is_abstract()
+                || is_concrete && self.selected(method).is_some_and(is_bridge);
+            if is_checked && !self.runs(&run, method) {
                 self.check_other_run(&run, method)?;
             }
         }
@@ -607,7 +612,6 @@ impl<'a> Inheritance<'a> {
     /// superclass has it.
     fn add_bridge(
         &self,
-        named: &NamedMethods<'_>,
         member: &Member<'_>,
         other: &Member<'_>,
         bridges: &mut Vec<Bridge>,
@@ -621,36 +625,10 @@ impl<'a> Inheritance<'a> {
         {
             return Ok(());
         }
-        let package = self.types[0].record.package();
-        let is_replaced = self.types.iter().enumerate().skip(1).any(|(owner, ty)| {
-            let mut methods = ty.record.methods.iter().enumerate();
-            let access = ACC_PUBLIC | ACC_PROTECTED | ACC_PRIVATE | ACC_STATIC;
-            !ty.record.is_interface()
-                && ty.record.package() == package
-                && methods.any(|(position, method)| {
-                    let other = Member {
-                        owner,
-                        position,
-                        method,
-                    };
-                    method.name == *name
-                        && method.descriptor == *descriptor
-                        && method.flags & access == 0
-                        && named.overrides(0, member, &other) != Some(true)
-                })
-        });
-        if is_replaced {
-            return Err(self.unsupported(format!(
-                "a bridge for the inherited method `{name}` that overrides one with package access is unsupported"
-            )));
-        }
         let classes = self.classes;
-        let method = invocation(classes, ClassType::Source(self.id), other.method)?;
-        let target = invocation(classes, classes.superclass(self.id), member.method)?;
-        let (result, target_result) = (method.return_type(), target.return_type());
-        let casts_result = !result.is_void()
-            && result != target_result
-            && !is_erased_subtype(classes, target_result, result)?;
+        let receiver = CallReceiver::Super;
+        let bridge = Bridge::new(classes, self.id, other.method, member.method, receiver)?;
+        let (method, target) = (&bridge.method, &bridge.target);
         let parameters = method
             .parameter_types()
             .iter()
@@ -659,7 +637,7 @@ impl<'a> Inheritance<'a> {
             .filter(|(a, b)| a != b)
             .map(|(_, &b)| b)
             .collect();
-        casts.extend(casts_result.then_some(result));
+        casts.extend(bridge.casts_result.then_some(method.return_type()));
         for ty in casts {
             if !self.is_accessible(ty)? {
                 return Err(self.unsupported(format!(
@@ -667,14 +645,7 @@ impl<'a> Inheritance<'a> {
                 )));
             }
         }
-        bridges.push(Bridge {
-            access: ACC_PUBLIC,
-            method,
-            target,
-            casts_result,
-            receiver: CallReceiver::Super,
-            exceptions: used_exceptions(self.classes, other.method)?,
-        });
+        bridges.push(bridge);
         Ok(())
     }
 

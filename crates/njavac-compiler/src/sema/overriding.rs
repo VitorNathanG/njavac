@@ -39,6 +39,37 @@ pub(crate) struct Bridge {
 }
 
 impl Bridge {
+    /// The bridge of the class `id` with the name and descriptor of `overridden` that calls
+    /// `target`, a method that the class declares or, for `Super`, inherits.
+    pub(super) fn new(
+        classes: &ClassTable<'_>,
+        id: ClassId,
+        overridden: &MethodRecord,
+        target: &MethodRecord,
+        receiver: CallReceiver,
+    ) -> Result<Self, LibraryError> {
+        let class = ClassType::Source(id);
+        let owner = match receiver {
+            CallReceiver::Super => classes.superclass(id),
+            _ => class,
+        };
+        let access = target.flags & ACCESS;
+        let method = invocation(classes, class, overridden)?;
+        let target = invocation(classes, owner, target)?;
+        let (result, target_result) = (method.return_type(), target.return_type());
+        let casts_result = !result.is_void()
+            && result != target_result
+            && !is_erased_subtype(classes, target_result, result)?;
+        Ok(Self {
+            access,
+            method,
+            target,
+            casts_result,
+            receiver,
+            exceptions: used_exceptions(classes, overridden)?,
+        })
+    }
+
     /// The method as the JVM finds it in `class`.
     fn record(&self, classes: &ClassTable<'_>, class: &str) -> MethodRecord {
         let start = match self.receiver {
@@ -133,15 +164,7 @@ pub(super) fn check_methods(
                     own.descriptor != other.descriptor && !bridged.contains(&&*other.descriptor);
                 if !own.is_static() && is_new {
                     bridged.push(&other.descriptor);
-                    let class = ClassType::Source(id);
-                    bridges.push(Bridge {
-                        access: own.flags & ACCESS,
-                        method: invocation(classes, class, other)?,
-                        target: invocation(classes, class, own)?,
-                        casts_result: false,
-                        receiver: CallReceiver::This,
-                        exceptions: used_exceptions(classes, other)?,
-                    });
+                    bridges.push(Bridge::new(classes, id, other, own, CallReceiver::This)?);
                 }
             }
         }
@@ -520,14 +543,13 @@ fn add_access_bridges(
                 .iter()
                 .any(|it| (it.owner, it.position) == (owner, position))
             {
-                bridges.push(Bridge {
-                    access: ACC_PUBLIC,
-                    method: invocation(classes, ClassType::Source(id), method)?,
-                    target: invocation(classes, classes.superclass(id), method)?,
-                    casts_result: false,
-                    receiver: CallReceiver::Super,
-                    exceptions: used_exceptions(classes, method)?,
-                });
+                bridges.push(Bridge::new(
+                    classes,
+                    id,
+                    method,
+                    method,
+                    CallReceiver::Super,
+                )?);
             }
         }
     }
@@ -535,7 +557,7 @@ fn add_access_bridges(
 }
 
 /// The exceptions that `method` declares, as classes that a class file names.
-pub(super) fn used_exceptions(
+fn used_exceptions(
     classes: &ClassTable<'_>,
     method: &MethodRecord,
 ) -> Result<Vec<String>, LibraryError> {

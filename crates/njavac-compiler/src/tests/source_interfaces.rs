@@ -640,19 +640,7 @@ fn methods_that_the_jvm_would_not_find_are_refused() {
         "package q; public abstract class X extends p.Y implements p.I {} | package p; public class Y { void m() {} static void f(q.X x) { x.¦m(); } } | package p; public interface I { void m(); }".to_owned(),
     ];
     let programs = programs.each_ref().map(String::as_str);
-    refuse(
-        &library,
-        &[
-            (UnsupportedSemantic, call, &programs),
-            (
-                UnsupportedSemantic,
-                "a bridge for the inherited method `m` that overrides one with package access is unsupported",
-                &[
-                    "package p; public class ¦X extends q.Y implements I {} | package p; interface I { Object m(); } | package q; public class Y extends p.Z { public String m() { return null; } } | package p; public class Z { Object m() { return null; } }",
-                ],
-            ),
-        ],
-    );
+    refuse(&library, &[(UnsupportedSemantic, call, &programs)]);
     accept(
         &library,
         &format!(

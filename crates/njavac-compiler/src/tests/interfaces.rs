@@ -1209,7 +1209,7 @@ fn methods_that_the_jvm_would_not_find_are_refused() {
             ),
             (
                 UnsupportedSemantic,
-                "a bridge for the inherited method `put` that overrides one with package access is unsupported",
+                "inheriting the method `put` of `p.Z` for which the JVM finds another method with its descriptor is unsupported",
                 // `Y.put` overloads the method with package access.
                 &[
                     "package p; public class ¦X extends q.W implements l.Strings {} | package q; public class W extends p.Y {} | package p; public class Y extends Z { public String put(String s) { return s; } } | package p; public class Z { String put(Object o) { return null; } }",
@@ -1222,7 +1222,7 @@ fn methods_that_the_jvm_would_not_find_are_refused() {
             ),
             (
                 UnsupportedSemantic,
-                "a bridge for the inherited method `m` that overrides one with package access is unsupported",
+                "inheriting the method `m` of `p.Z` for which the JVM finds another method with its descriptor is unsupported",
                 &[
                     "package p; public class ¦X extends q.Y implements l.Obj {} | package q; public class Y extends p.Z { public String m() { return null; } } | package p; public class Z { Object m() { return null; } }",
                 ],

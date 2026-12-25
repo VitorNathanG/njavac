@@ -1,5 +1,5 @@
 use super::class_path::{Root, compile, references};
-use super::inheritance::nest_in;
+use super::inheritance::{accept, method, nest_in, refuse};
 use crate::diagnostic::CompileError;
 use crate::diagnostic::DiagnosticCode::{self, SemanticError, UnsupportedSemantic};
 use crate::library::Library;
@@ -985,6 +985,103 @@ fn inherited_methods_are_compared_with_each_other() {
         assert_eq!(code, SemanticError, "{source}: {message}");
         assert!(message.contains(expected), "{source}: {message}");
     }
+}
+
+#[test]
+fn a_bridge_casts_a_result_that_is_outside_the_bound() {
+    // `T` got its bound after `J` was compiled.
+    let (_root, library) = class_path(
+        "interface I = <T::Ljava/lang/Runnable;>{O}
+           abstract get()Ljava/lang/Runnable; = ()TT;
+         interface J : - I = {O}LI<{S}>;",
+    );
+    let source = "class X implements J { public String get() { return null; } }";
+    let class = &accept(&library, source)[0];
+    let code = &method(class, "get", "()Ljava/lang/Runnable;").code;
+    let cast = u16::from_be_bytes([code[5], code[6]]);
+    assert_eq!((code[4], code[7]), (0xc0, 0xb0));
+    assert_eq!(class.pool.class_name(cast), "java/lang/Runnable");
+}
+
+#[test]
+fn a_bridge_stands_in_for_no_method_with_package_access() {
+    // `B.m` does not override `A.m`, but a bridge in the package of `A` does so in the JVM.
+    let (_root, library) = class_path(
+        "abstract class p/A
+           package abstract m(){O}
+         abstract class q/B : p/A
+           m(){S}
+         class p/C : q/B
+         interface p/K
+           abstract m(){O}",
+    );
+    let source = "package p; abstract class X extends q.B implements K { }";
+    compile(&library, &[source]).unwrap();
+    let missing = "class `X` does not implement the abstract method `m` of `p.A`";
+    let other = "inheriting the method `m` of `p.A` for which the JVM finds another method with its descriptor is unsupported";
+    for (source, code, message) in [
+        (
+            "package p; class X extends q.B implements K { }",
+            SemanticError,
+            missing,
+        ),
+        (
+            "package p; class X extends C implements K { }",
+            UnsupportedSemantic,
+            other,
+        ),
+    ] {
+        let expected = (code, message.to_owned());
+        assert_eq!(refusal(&library, source), expected, "{source}");
+    }
+    // The bridge of `S` may not run for an object of `X` either.
+    let (_root, library) = class_path(
+        "abstract class p/A
+           package abstract m(){O}
+         abstract class q/B : p/A
+           m(){S}
+         abstract class p/S : q/B
+         class p/D : p/S
+         class p/F : q/B p/K
+           bridge m(){O} > (){S}
+         interface p/K
+           abstract m(){O}",
+    );
+    let program = "package p; class ¦X extends D { } | package p; public abstract class S extends q.B implements K { }";
+    refuse(&library, &[(UnsupportedSemantic, other, &[program])]);
+    accept(&library, "package p; class X extends F { }");
+    // This bridge leads to the abstract method that the class file does not implement.
+    let program = "package p; class X extends D { } | package p; public abstract class S implements K { public abstract String m(); }";
+    accept(&library, program);
+}
+
+#[test]
+fn a_bridge_replaces_a_method_that_only_a_superclass_overrides() {
+    let (_root, library) = class_path(
+        "class p/A = <T:{O}>{O}
+           package m({O}){O} = (TT;){O}
+         class q/M : p/A = <T:{O}>Lp/A<TT;>;
+         class p/B : q/M = <U:{O}>Lq/M<{S}>;
+           m({S}){S}
+         class p/R : p/B
+         interface p/I = <T:{O}>{O}
+           abstract m({O}){O} = (TT;){O}
+         interface p/J : - p/I = {O}Lp/I<{S}>;",
+    );
+    compile(&library, &["package p; class X extends R implements J { }"]).unwrap();
+    // Whether `P.m` overrides `Base.m` is unknown, but with one erasure it must.
+    let (_root, library) = class_path(
+        "class p/Outer = <T:{O}>{O}
+         class p/Outer$Base
+           package m({O}){O} = (TT;){O}
+         class q/M : p/Outer$Base = <T:{O}>Lp/Outer<TT;>.Base;
+         class p/P : q/M = Lq/M<{O}>;
+           m({O}){S}
+         interface p/I
+           abstract m({O}){O}",
+    );
+    let source = "package p; class X extends P implements I { }";
+    compile(&library, &[source]).unwrap();
 }
 
 #[test]
