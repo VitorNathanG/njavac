@@ -1,4 +1,4 @@
-use super::floating_point::{Decimal, written_exponent};
+use super::floating_point::{Base, Number, written_exponent};
 use super::{Lexer, TokenKind, ascii_byte, format_unit};
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::java_string::JavaString;
@@ -148,66 +148,72 @@ impl Lexer<'_> {
         if radix != 10 {
             self.bump();
             self.bump();
-            let mut digits = String::new();
-            self.digits(start, radix, &mut digits)?;
-            if digits.is_empty() {
-                let base = if radix == 16 { "hexadecimal" } else { "binary" };
-                return Err(Diagnostic::lexical(
-                    self.span_from(start),
-                    format!("{base} number without a digit"),
-                ));
-            }
-            if matches!(self.peek().and_then(ascii_byte), Some(b'L' | b'l')) {
-                self.bump();
-                return long_from_str(&digits, radix)
-                    .map(TokenKind::LongLit)
-                    .map_err(|message| Diagnostic::lexical(self.span_from(start), message));
-            }
-            return int_from_str(&digits, radix)
-                .map(TokenKind::IntLit)
-                .map_err(|message| Diagnostic::lexical(self.span_from(start), message));
         }
-
         let mut whole = String::new();
-        self.digits(start, 10, &mut whole)?;
+        self.digits(start, radix, &mut whole)?;
         let mut fraction = String::new();
-        // A `.` directly after the digits is always a decimal point.
-        let has_point = self.peek() == Some(u16::from(b'.'));
+        // A `.` directly after decimal or hexadecimal digits is a point of the number.
+        let has_point = radix != 2 && self.peek() == Some(u16::from(b'.'));
         if has_point {
             self.bump();
-            self.digits(start, 10, &mut fraction)?;
+            self.digits(start, radix, &mut fraction)?;
         }
-        let has_exponent = matches!(self.peek().and_then(ascii_byte), Some(b'e' | b'E'));
+        if whole.is_empty() && fraction.is_empty() {
+            let base = if radix == 16 { "hexadecimal" } else { "binary" };
+            return Err(Diagnostic::lexical(
+                self.span_from(start),
+                format!("{base} number without a digit"),
+            ));
+        }
+        let has_exponent = match self.peek().and_then(ascii_byte) {
+            Some(b'e' | b'E') => radix == 10,
+            Some(b'p' | b'P') => radix == 16,
+            _ => false,
+        };
         let exponent = if has_exponent {
             self.exponent(start)?
+        } else if radix == 16 && has_point {
+            return Err(Diagnostic::lexical(
+                self.span_from(start),
+                "hexadecimal floating-point literal without an exponent",
+            ));
         } else {
             0
         };
         let suffix = self.peek().and_then(ascii_byte);
-        let has_type = matches!(suffix, Some(b'f' | b'F' | b'd' | b'D'));
+        let has_type =
+            (radix == 10 || has_exponent) && matches!(suffix, Some(b'f' | b'F' | b'd' | b'D'));
         if has_point || has_exponent || has_type {
             if has_type {
                 self.bump();
             }
-            let decimal = Decimal::new(&whole, &fraction, exponent);
-            let value = if matches!(suffix, Some(b'f' | b'F')) {
-                decimal.value().map(TokenKind::FloatLit)
+            let base = if radix == 16 {
+                Base::Hexadecimal
             } else {
-                decimal.value().map(TokenKind::DoubleLit)
+                Base::Decimal
+            };
+            let number = Number::new(base, &whole, &fraction, exponent);
+            let value = if matches!(suffix, Some(b'f' | b'F')) {
+                number.value().map(TokenKind::FloatLit)
+            } else {
+                number.value().map(TokenKind::DoubleLit)
             };
             return value.map_err(|message| Diagnostic::lexical(self.span_from(start), message));
         }
-        let value = if matches!(suffix, Some(b'L' | b'l')) {
-            self.bump();
-            if is_octal(&whole) {
-                long_from_str(&whole, 8).map(TokenKind::LongLit)
-            } else {
-                decimal_long_from_str(&whole)
-            }
-        } else if is_octal(&whole) {
-            int_from_str(&whole, 8).map(TokenKind::IntLit)
+        let radix = if radix == 10 && is_octal(&whole) {
+            8
         } else {
-            decimal_int_from_str(&whole)
+            radix
+        };
+        let is_long = matches!(suffix, Some(b'L' | b'l'));
+        if is_long {
+            self.bump();
+        }
+        let value = match (radix, is_long) {
+            (10, true) => decimal_long_from_str(&whole),
+            (10, false) => decimal_int_from_str(&whole),
+            (_, true) => long_from_str(&whole, radix).map(TokenKind::LongLit),
+            (_, false) => int_from_str(&whole, radix).map(TokenKind::IntLit),
         };
         value.map_err(|message| Diagnostic::lexical(self.span_from(start), message))
     }

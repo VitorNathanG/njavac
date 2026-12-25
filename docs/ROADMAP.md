@@ -24,7 +24,6 @@ Lower the typed AST directly to symbolic JVM instructions and class bytes, witho
 
 ## Common forms
 
-- Add hexadecimal floating-point literals. Accept `0x1p-149f` and `0x1p-1074`; reject `0x1p-150f` and `0x1p-1075` under the same rule.
 - Use Unicode 16.0 `Character.isJavaIdentifierStart` and `isJavaIdentifierPart` tables. Check supplementary characters, ignorable characters in name equality and keyword classification separately (JDK-8399079). Treat an ignorable character in a keyword per `IgnKw` and `IgnKwId`.
 - Accept comma-separated constants and arrow rules in statements (JEP 361). Allow statement expressions, blocks with legal `break`, and `throw`. Reject a bare value as a statement arm. Reject a switch block that mixes arrow rules and statement groups.
 - Accept `@Override` on methods (JLS 9.6.4.4) as the only annotation, resolved as a name, so that a source class `Override` is not taken for it. In an interface, accept it on a method that is override-equivalent to a `public` method of `Object`, such as `hashCode()`, and reject it on `clone()`. Reject it on a `static` method and on one whose only candidate in a supertype is `private`, or has package access in another package. Accept `@java.lang.Override` and `@Override()`. Reject `@Override` on any other declaration, a repeated one and one with an element, with `NJS0001`. Every other annotation keeps its structured refusal, which the entry on binary annotation interfaces removes.

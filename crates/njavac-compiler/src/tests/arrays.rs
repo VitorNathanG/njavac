@@ -206,7 +206,6 @@ fn array_type_and_conversion_negatives() {
         ("Negative.sf.x = 1;", "cannot assign to member `x`"),
         ("Negative.missing = 1;", "cannot find symbol `missing`"),
         ("int x = Negative.missing;", "cannot find symbol `missing`"),
-        ("int x = 0x1.fp3;", NO_MEMBER),
         ("int x = a.foo;", NO_MEMBER),
         ("int x = \"a\".x;", "cannot find symbol `x`"),
         ("int x = null.x;", NO_MEMBER),
