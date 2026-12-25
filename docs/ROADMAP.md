@@ -8,7 +8,7 @@ JLS 25 and JVMS 25 are normative; confirmed reference GraalVM CE `25.0.2` `javac
 
 ```mermaid
 flowchart TD
-    Structure["Captured variables"] --> Arguments["Type arguments of library classes, intersections, capture"]
+    Arguments["Type arguments of library classes, intersections, capture"]
     Arguments --> Declarations["Type arguments in the source, generic declarations, enhanced for"]
     Declarations --> Generics["Compatibility check, Core JLS 18 Inference, var"]
     Generics --> Enums["Enums and SwitchBootstraps.enumSwitch"]
@@ -34,11 +34,6 @@ Execute one cohesive milestone per cycle in strict JLS/JVMS dependency order. Ev
 The order of this document is the order of work: the milestones from top to bottom, and the entries of each milestone from top to bottom. An entry that replaces a temporary structure comes before the first feature that needs the new one.
 
 Such an entry names the code that goes away with it, and is complete only when that code is deleted in the same change. A new path beside the old one does not count. If the output must not change, the class files of `fixtures/` and `corpus/` before and after the change are compared. A new temporary check needs an entry here with the code to delete, and its observable limit in [Known Issues](KNOWN-ISSUES.md).
-
-### Structure for Generics
-
-- Captured variables: a class inside a local class reads the value through the object that has it where the creating code has none, in place of the refusal in `has_value` for `x.new In()`.
-- Exit criteria: the named code is deleted, the entries on it in [Known Issues](KNOWN-ISSUES.md) are removed, and the class files change only where an entry permits it.
 
 ### Generics, Wildcards, Core JLS 18 Inference, Enhanced `for`, and Local `var`
 
@@ -71,6 +66,7 @@ Such an entry names the code that goes away with it, and is complete only when t
 - Headers of anonymous and local classes: they are resolved when the analysis reaches the declaration (JLS 15.9.5), in place of `QualifiedSuperclasses` and the repeated analysis in `analyze_passes`.
 - Core JLS 18 type inference: constraint formulas, reduction, incorporation, resolution (including `throws`-bound inference for generic `throws E`), unchecked invocation fallback, chained poly calls, standalone conditional expressions over classes that share only an interface, as in `(cond ? new A() : new B()).m()`, which need intersection types, explicit type witnesses on methods (`obj.<T>m(...)`) and constructors (`new <T>C(...)`, `expr.new <T>Inner(...)`, `<T>this(...)`, `<T>super(...)`, `expr.<T>super(...)`), diamond `<>`, JEP 213 diamond on anonymous classes (with denotability checks), and call-site generic varargs heap-pollution tracking honoring external `@SafeVarargs` suppression (with warning emission wired when `DiagnosticSink` lands).
 - Local variable type inference (`var`, JEP 286): contextual keyword `var`, upward projection (JLS 4.10.5) eliminating non-denotable captured wildcards while keeping anonymous/intersection types locally, `var` in locals, enhanced `for`, and `try-with-resources`, and all JLS restrictions.
+- Captured variables: code that does not have the value of a variable reads it from the qualifier in `x.new In()`, in place of the refusal in `has_value`.
 
 #### Completion of the Milestone
 

@@ -553,11 +553,11 @@ Evidence: executed program with a local class; pinned GraalVM CE `25.0.2` gives 
 
 Mitigation: the result is that of the reference compiler. Remove when the flags follow the kind of the parameter.
 
-## Captured value that no object has
+## Captured value that the code does not have
 
 Affected scope and observable limit: a local class that uses a variable of a method cannot be created in a default method of a local interface in that method, nor can a `static` member there create a `static` class that needs the value: `static void f(int p) { class X { int g() { return p; } } interface I { default X x() { return new X(); } } }`. JLS 25 §15.9.2 permits both, and the program returns `NJS1001` (Impact 4, Frequency 1).
 
-`static` code also cannot create an inner class of another local class, as in `x.new In()` or `x.new In() { }`, if `In` uses the variable: `void f(int p) { class X { class In { int g() { return p; } } } class Y { static int h(X x) { return x.new In().g(); } } }`. The program is valid and returns `NJS1001`. Here an object has the value, namely `x`, so the message, which says that no object has it, is wrong. The cause is that each class inside `X` gets its own copy of the value from the code that creates the object (Impact 4, Frequency 1).
+`static` code also cannot create an inner class of another local class, as in `x.new In()` or `x.new In() { }`, if `In` uses the variable: `void f(int p) { class X { class In { int g() { return p; } } } class Y { static int h(X x) { return x.new In().g(); } } }`. The program is valid and returns `NJS1001`. Here the object `x` has the value. The cause is that each class inside `X` gets its own copy of the value from the code that creates the object (Impact 4, Frequency 1).
 
 Evidence: static trace, and executed programs with pinned GraalVM CE `25.0.2`, which writes wrong class files for them, for `x.new In()` one that fails with `VerifyError`. The frequencies are estimates over supported programs.
 

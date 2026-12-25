@@ -216,7 +216,7 @@ impl Captures {
         id: VariableId,
     ) -> Diagnostic {
         let message = format!(
-            "calling a constructor of `{}` where no object has the value of the variable `{}`, which the class uses, is unsupported",
+            "calling a constructor of `{}` in code that does not have the value of the variable `{}`, which the class uses, is unsupported",
             classes.source_name(creation.created),
             self.variable(id).name
         );

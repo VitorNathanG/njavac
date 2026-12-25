@@ -698,7 +698,7 @@ fn an_object_of_a_local_class_needs_the_context_of_the_declaration() {
             ),
             (
                 UnsupportedSemantic,
-                "calling a constructor of `X` where no object has the value of the variable `p`, which the class uses, is unsupported",
+                "calling a constructor of `X` in code that does not have the value of the variable `p`, which the class uses, is unsupported",
                 &[
                     "class A { static void f(int p) { class X { int g() { return p; } } interface Y { default void h() { new ¦X(); } } } }",
                     "class A { static void f(int p) { class X { int g() { return p; } } interface Y { default void h() { class ¦Z extends X {} } } } }",
@@ -706,14 +706,14 @@ fn an_object_of_a_local_class_needs_the_context_of_the_declaration() {
             ),
             (
                 UnsupportedSemantic,
-                "calling a constructor of `<anonymous Z>` where no object has the value of the variable `p`, which the class uses, is unsupported",
+                "calling a constructor of `<anonymous Z>` in code that does not have the value of the variable `p`, which the class uses, is unsupported",
                 &[
                     "class A { static void f(int p) { class X { int g() { return p; } } class Y { static class Z { void h() { new X(); } } static void k() { new ¦Z() {}; } } } }",
                 ],
             ),
             (
                 UnsupportedSemantic,
-                "calling a constructor of `Y.Z` where no object has the value of the variable `p`, which the class uses, is unsupported",
+                "calling a constructor of `Y.Z` in code that does not have the value of the variable `p`, which the class uses, is unsupported",
                 &[
                     "class A { static void f(int p) { class X { int g() { return p; } } class Y { static class Z { void h() { new X(); } } static void k() { new ¦Z(); } } } }",
                     "class A { static void f(int p) { class X { int g() { return p; } } class Y { static class Z { void h() { new X(); } } static Object k = new ¦Z(); } } }",
@@ -725,21 +725,21 @@ fn an_object_of_a_local_class_needs_the_context_of_the_declaration() {
             // The object that needs the value is created in the static method.
             (
                 UnsupportedSemantic,
-                "calling a constructor of `W` where no object has the value of the variable `p`, which the class uses, is unsupported",
+                "calling a constructor of `W` in code that does not have the value of the variable `p`, which the class uses, is unsupported",
                 &[
                     "class A { static void f(int p) { class X { int g() { return p; } } class Y { static class Z { void h() { new X(); } } static void k() { class W { void m() { new Z(); } } new ¦W(); } } } }",
                 ],
             ),
             (
                 UnsupportedSemantic,
-                "calling a constructor of `<anonymous In>` where no object has the value of the variable `p`, which the class uses, is unsupported",
+                "calling a constructor of `<anonymous In>` in code that does not have the value of the variable `p`, which the class uses, is unsupported",
                 &[
                     "class A { void f(int p) { class X { class In { int g() { return p; } } } class Y { static void h(X x) { x.new ¦In() {}; } } } }",
                 ],
             ),
             (
                 UnsupportedSemantic,
-                "calling a constructor of `X.In` where no object has the value of the variable `p`, which the class uses, is unsupported",
+                "calling a constructor of `X.In` in code that does not have the value of the variable `p`, which the class uses, is unsupported",
                 &[
                     "class A { void f(int p) { class X { class In { int g() { return p; } } } class Y { static void h(X x) { x.new ¦In(); } } } }",
                 ],
