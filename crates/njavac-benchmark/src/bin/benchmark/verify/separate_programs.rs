@@ -234,6 +234,7 @@ public class Cells {
             public Made(CharSequence value) { by = "text "; }
         }
     }
+    public static class Num<T extends Number> { }
     @SuppressWarnings("rawtypes")
     public static class RawOuter extends Outer {}
     public static class TextOuter extends Outer<String> {}
@@ -254,6 +255,9 @@ public class Cells {
         public OneBare oneBare = () -> listed;
         public java.util.List<Integer> numbers = new java.util.ArrayList<>(java.util.List.of(5, 6, 7));
         public java.util.Map<String, java.util.List<Integer>> map = new java.util.TreeMap<>(java.util.Map.of("k", numbers));
+        public java.util.List<Num<?>> bounded = new java.util.ArrayList<>();
+        public Num<?>[] array = { };
+        public java.util.Comparator<Num<? extends Number>> order = (a, b) -> 0;
         public Of(Object value) {
             text.fill(value);
             count.fill(value);
@@ -265,6 +269,10 @@ public class Cells {
         public Cell<String>[] cells() { return new Cell[] { text }; }
         public Cell<String> same(Cell<?> cell) { return text; }
         public Cell<String> typed(Cell<String> cell) { return text; }
+        public String bound(java.util.List<? extends Num<? extends Number>> l) { return "bounded "; }
+        public String bound(Num<? extends Number>[] a) { return "array "; }
+        public String bound(java.util.Comparator<? super Num<?>> c) { return "order "; }
+        public String bound(Object o) { return "object "; }
         public String kind(Object value) { return "object "; }
         public String kind(java.util.List<Integer> list) { return "numbers "; }
         public String kind(java.util.Collection<? extends CharSequence> texts) { return "texts "; }
@@ -686,6 +694,7 @@ class Values {
             + of.kind(of.numbers) + of.kind(of.map.keySet()) + of.kind(of.map) + of.kind(of.listed.get())
             + of.sum(of.numbers, of.map.get("n")) + over(of.typed(of.text).get()) + over(of.typed(new s.Cell()).get())
             + (of.numbers.isEmpty() ? new Left() : new Right()).mark() + (of.numbers.isEmpty() ? new Right() : new Left()).mark()
+            + of.bound(of.bounded) + of.bound(of.array) + of.bound(of.order)
             + System.getenv().getOrDefault("no such variable", "none").length()
             + Thread.getAllStackTraces().keySet().iterator().next().getName().isEmpty();
         Object[] values = {"x", 7, new StringBuilder("sb"), null};

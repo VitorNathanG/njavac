@@ -28,6 +28,7 @@ const CLASSES: &str = "
       abstract box(LList;)V = (LList<LPair<TT;TT;>;>;)V
     class Bag
       <init>(LList;)V = (LList<{S}>;)V
+    class Num = <T:Ljava/lang/Number;>{O}
     interface Mark
     interface One
       abstract m(LList;)LList; = (LList<{S}>;)LList<{S}>;
@@ -54,6 +55,7 @@ const CLASSES: &str = "
       typed()LHolder; = ()LHolder<{S}>;
       large()LLarge; = ()LLarge<{S}>;
       local()LList; = ()LList<LX$1Own;>;
+      number()LNum; = ()LNum<*>;
     class Take
       static text(LList;)LList; = (LList<{S}>;)LList<{S}>;
       static upper(LList;)LList; = (LList<+{C}>;)LList<{S}>;
@@ -78,6 +80,8 @@ const CLASSES: &str = "
       static mixed(LList;LList;)V = (LList<{S}>;LList<+{C}>;)V
       static same(Ljava/lang/Comparable;)V = (Ljava/lang/Comparable<{I}>;)V
       static differs(Ljava/lang/Comparable;)V = (Ljava/lang/Comparable<{S}>;)V
+      static bound({O})V
+      static bound(LNum;)V = (LNum<+Ljava/lang/Number;>;)V
       static marks(LList;)V = (LList<+LMark;>;)V";
 
 const PROGRAM: &str = "class X {
@@ -104,6 +108,9 @@ fn type_arguments_select_the_method() {
         ("Take.box(u.mid());", list),
         ("Take.box(u.ints());", object),
         ("Take.box(c ? u.strings() : u.ints());", object),
+        // A wildcard has the bound of its type parameter, which is `Object` for a list.
+        ("Take.bound(u.number());", "(LNum;)V"),
+        ("u.typed().add(u.any());", object),
         ("Take.same(1);", "(Ljava/lang/Comparable;)V"),
         // A method that applies without boxing comes first.
         ("Take.wide(1);", "(J)V"),
@@ -166,15 +173,15 @@ fn other_type_arguments_are_refused() {
         ("u.map().put(\"a\", u.strings());", SemanticError, no_method),
         ("u.strings().put(u.ints());", SemanticError, no_method),
         // One argument is certainly wrong, whatever the other one is.
-        ("Take.mix(u.any(), u.ints());", SemanticError, no_method),
-        ("Take.mixed(u.ints(), u.any());", SemanticError, no_method),
+        ("Take.mix(u.ints(), u.lower());", SemanticError, no_method),
+        ("Take.mixed(u.lower(), u.ints());", SemanticError, no_method),
         (
-            "Take.mix(u.any(), u.strings());",
+            "Take.mix(u.strings(), u.lower());",
             UnsupportedSemantic,
             undecided,
         ),
         (
-            "Take.mixed(u.strings(), u.any());",
+            "Take.mixed(u.lower(), u.strings());",
             UnsupportedSemantic,
             undecided,
         ),

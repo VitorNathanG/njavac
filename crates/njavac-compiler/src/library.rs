@@ -36,8 +36,8 @@ pub(crate) use generic::{
 };
 pub(crate) use hierarchy::{
     SeenSupertype, SourceClasses, Supertype, View, arguments_in_scope, arguments_of_supertype,
-    certainly_converts, conflicting_supertype, direct_supertypes, is_inherited, is_overridable,
-    is_supertype, types_of_parameters,
+    bounds_of_parameter, certainly_converts, conflicting_supertype, direct_supertypes,
+    is_inherited, is_overridable, is_supertype, types_of_parameters,
 };
 #[cfg(test)]
 pub(crate) use inflate::{checksum, inflate};

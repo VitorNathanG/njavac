@@ -827,6 +827,32 @@ public class SuperObjectAsObject {
 - Required `njavac` behavior: select `over(Object)`, and reject the call of `nested` with `NJS0001`.
 - Current `njavac` status: where the types are equal but for `? super`, the call returns `NJS1001`, verified by compiler tests with classes from class files.
 
+#### `?` Taken as the Type Argument `? extends B` With the Bound of the Type Parameter (JLS 25 §4.5.1, §4.10.2)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: with `class Q<T extends Number>`, `Q<?>` and `Q<? extends Number>` are subtypes of each other through capture (JLS 25 §4.10.2), but they are not the same type. Only the type `X` itself is contained in the type argument `X` (§4.5.1), so `List<Q<?>>` is no subtype of `List<Q<? extends Number>>`.
+- Minimal reproducer (`BoundAsWildcard.java`):
+
+```java
+import java.util.*;
+
+public class BoundAsWildcard {
+    static class Q<T extends Number> { }
+    static String over(Object o) { return "Object"; }
+    static String over(List<Q<? extends Number>> l) { return "List<Q<? extends Number>>"; }
+    static void only(List<Q<? extends Number>> l) { }
+    static void test(List<Q<?>> l) {
+        System.out.println(over(l));
+        only(l);
+    }
+    public static void main(String[] args) { test(null); }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and `java -Xverify:all BoundAsWildcard` prints `List<Q<? extends Number>>`.
+- Required `njavac` behavior: select `over(Object)`, and reject the call of `only` with `NJS0001`.
+- Current `njavac` status: such a call returns `NJS1001`, verified by compiler tests with classes from class files.
+
 #### Members Above a Non-Generic Superclass of a Raw Type Erased (JLS 25 §4.8)
 
 - OpenJDK JBS: None confirmed.

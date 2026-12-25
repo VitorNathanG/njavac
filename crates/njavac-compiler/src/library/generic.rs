@@ -288,7 +288,7 @@ impl GenericType {
     }
 
     /// Like `substitute`, or nothing if this takes more than `left`.
-    pub(super) fn produce(&self, substitution: &Substitution, left: &mut usize) -> Option<Self> {
+    pub(crate) fn produce(&self, substitution: &Substitution, left: &mut usize) -> Option<Self> {
         let element = match &self.element {
             GenericElement::Named(name) | GenericElement::Variable { name, .. } => {
                 let found = substitution.iter().find(|(it, _)| it == name);

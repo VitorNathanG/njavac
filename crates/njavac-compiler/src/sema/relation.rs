@@ -5,8 +5,8 @@ use super::library_member::{can_be_in_class_file, declared_type};
 use super::subtyping::{class_of, is_reference_subtype, parts};
 use crate::ast::{ClassTable, ClassType, ClassUse, TypeArguments};
 use crate::library::{
-    GenericElement, GenericType, LevelArguments, LibraryError, TypeArgument, View, all_hold,
-    arguments_in_scope, arguments_of_supertype,
+    GenericElement, GenericType, LevelArguments, LibraryError, Substitution, TypeArgument, View,
+    all_hold, any_holds, arguments_in_scope, arguments_of_supertype, bounds_of_parameter,
 };
 
 /// How many types one question can compare and produce. The supertypes of a class can have ever
@@ -217,8 +217,18 @@ impl Question<'_, '_> {
             let Some(from_levels) = from.list else {
                 return Ok(None);
             };
-            let pairs = paired(from_levels, to_levels);
-            return Ok(pairs.and_then(|it| all_hold(it.map(|(a, b)| self.contains(b, a)))));
+            let Some(pairs) = paired(from_levels, to_levels) else {
+                return Ok(None);
+            };
+            let classes = self.classes;
+            let answers = pairs.enumerate().map(|(nth, (own, other))| {
+                let bounds = || {
+                    let types = classes.supertypes(from.class).ok()?;
+                    bounds_of_parameter(&types[0], from_levels, nth)
+                };
+                self.contains(other, own, &bounds)
+            });
+            return Ok(all_hold(answers));
         };
         let types = self.classes.supertypes(from.class)?;
         let given = from.with_arguments(TypeArguments::Given);
@@ -229,12 +239,21 @@ impl Question<'_, '_> {
             return Ok(None);
         };
         let pairs = own.iter().zip(others);
-        Ok(all_hold(pairs.map(|(a, b)| self.contains(b, a))))
+        Ok(all_hold(pairs.map(|((own, bounds), other)| {
+            self.contains(other, own, &|| Some(*bounds))
+        })))
     }
 
     /// Whether the type argument `argument` contains `other` (JLS 25 §4.5.1). A wildcard as
-    /// `other` stands for the type variable of its capture (§5.1.10).
-    fn contains(&mut self, argument: &TypeArgument, other: &TypeArgument) -> Option<bool> {
+    /// `other` stands for the type variable of its capture (§5.1.10). `bounds` gives those of the
+    /// type parameter for which it was written. This can read class files, and gives nothing if
+    /// one is missing or damaged.
+    fn contains<'b>(
+        &mut self,
+        argument: &TypeArgument,
+        other: &TypeArgument,
+        bounds: &dyn Fn() -> Option<&'b [GenericType]>,
+    ) -> Option<bool> {
         use TypeArgument::{Exact, Extends, Super, Unbounded};
         match (argument, other) {
             (Unbounded, _) => Some(true),
@@ -242,11 +261,22 @@ impl Question<'_, '_> {
             (Exact(_), Extends(_) | Unbounded) | (Super(_), Extends(_) | Unbounded) => Some(false),
             (Exact(ty), Super(bound)) => self.is_only_type_above(bound, ty),
             (Extends(bound), Exact(other)) => self.is_subtype(other, bound),
-            // The type variable also has the bound of the type parameter.
-            (Extends(bound), Extends(other)) => self.is_subtype(other, bound).filter(|it| *it),
-            (Extends(_), Unbounded | Super(_)) => None,
+            (Extends(bound), Extends(other)) => match self.is_subtype(other, bound) {
+                Some(true) => Some(true),
+                found => any_holds([found, self.has_subtype(bounds(), bound)]),
+            },
+            (Extends(bound), Unbounded | Super(_)) => self.has_subtype(bounds(), bound),
             (Super(bound), Exact(other) | Super(other)) => self.is_subtype(bound, other),
         }
+    }
+
+    /// Whether one of the bounds of a type parameter is a subtype of `ty`, so that a type variable
+    /// with these bounds is one (JLS 25 §4.10.2). The type parameters in them are not known.
+    fn has_subtype(&mut self, bounds: Option<&[GenericType]>, ty: &GenericType) -> Option<bool> {
+        any_holds(bounds?.iter().map(|bound| {
+            let bound = bound.produce(&Substitution::new(), &mut self.work)?;
+            self.is_subtype(&bound, ty)
+        }))
     }
 
     /// Whether `? super` with this bound is `ty`. The reference compiler takes both as one type if
@@ -403,6 +433,19 @@ mod tests {
         class Swap : - N = <A:{O}B:{O}>{O}LN<TB;TA;>;
         class TwoWays : - Coll List = {O}LColl<{I}>;LList<{S}>;
         class Deep : - N = <X:{O}>{O}LN<LN<-LDeep<LDeep<TX;>;>;-LDeep<LDeep<TX;>;>;>;LN<-LDeep<LDeep<TX;>;>;-LDeep<LDeep<TX;>;>;>;>;
+        class Num = <T:Ljava/lang/Number;>{O}
+        class Two = <T:Ljava/lang/Number;:{C}>{O}
+        class Recs : - Coll = <T::Ljava/lang/Comparable<TT;>;>{O}LColl<TT;>;
+        class Par = <A:Ljava/lang/Number;B:TA;>{O}
+        class Lists = <T::LList<{S}>;>{O}
+        class Flip : - N = <A:Ljava/lang/Number;B::{C}>{O}LN<TB;TA;>;
+        class Wide : Num = <T:{O}>LNum<TT;>;
+        class Out = <A:Ljava/lang/Number;B::{C}>{O}
+        class Out$In = <U::LList<*>;>{O}
+        class Broken : gone/Base = <T:{O}>Lgone/Base;
+        class Far = <T:LGone;>{O}
+        class Sink = <T:{O}U::LList<-LColl<+TT;>;>;>{O}
+        class Loop = <T::Ljava/lang/Comparable<-LLoop<+Ljava/lang/Comparable<-LLoop<*>;>;>;>;>{O}
         class Use";
 
     /// The library with a class `Use` that has one method for each of `pairs` of signatures, and
@@ -463,9 +506,9 @@ mod tests {
             ("LList<{S}>;", "LList<+{C}>;", Subtype),
             ("LList<{I}>;", "LList<+{C}>;", No),
             ("LList<+{S}>;", "LList<+{C}>;", Subtype),
-            ("LList<+{I}>;", "LList<+{C}>;", Undecided),
-            ("LList<*>;", "LList<+{C}>;", Undecided),
-            ("LList<-{S}>;", "LList<+{C}>;", Undecided),
+            ("LList<+{I}>;", "LList<+{C}>;", No),
+            ("LList<*>;", "LList<+{C}>;", No),
+            ("LList<-{S}>;", "LList<+{C}>;", No),
             ("LList<{C}>;", "LList<-{S}>;", Subtype),
             ("LList<{I}>;", "LList<-{S}>;", No),
             ("LList<+{C}>;", "LList<-{S}>;", No),
@@ -473,6 +516,56 @@ mod tests {
             ("LList<-{S}>;", "LList<-{S}>;", Subtype),
             ("LList<-{C}>;", "LList<-{S}>;", Subtype),
             ("LList<-{S}>;", "LList<-{C}>;", No),
+            // A wildcard also has the bounds of the type parameter.
+            ("LNum<*>;", "LNum<+Ljava/lang/Number;>;", Subtype),
+            ("LNum<-{I}>;", "LNum<+Ljava/lang/Number;>;", Subtype),
+            ("LNum<+{C}>;", "LNum<+Ljava/lang/Number;>;", Subtype),
+            ("LNum<*>;", "LNum<+Ljava/io/Serializable;>;", Subtype),
+            ("LNum<*>;", "LNum<+{I}>;", No),
+            ("LTwo<*>;", "LTwo<+Ljava/lang/Number;>;", Subtype),
+            ("LTwo<*>;", "LTwo<+{C}>;", Subtype),
+            ("LTwo<*>;", "LTwo<+{S}>;", No),
+            ("LLists<*>;", "LLists<+LColl<+{C}>;>;", Subtype),
+            ("LLists<+LList<*>;>;", "LLists<+LList<{S}>;>;", Subtype),
+            ("LLists<*>;", "LLists<+LList<{I}>;>;", No),
+            // Type parameters in a bound are not known.
+            ("LRecs<*>;", "LRecs<+Ljava/lang/Comparable<*>;>;", Subtype),
+            (
+                "LRecs<*>;",
+                "LRecs<+Ljava/lang/Comparable<{I}>;>;",
+                Undecided,
+            ),
+            ("LRecs<*>;", "LRecs<+{I}>;", No),
+            ("LPar<**>;", "LPar<*+{I}>;", Undecided),
+            ("LSink<{O}*>;", "LSink<{O}+LList<-LColl<*>;>;>;", Undecided),
+            // The bounds are those of the class that names the wildcard.
+            ("LFlip<**>;", "LN<+{C}+Ljava/lang/Number;>;", Subtype),
+            ("LFlip<**>;", "LN<+Ljava/lang/Number;*>;", No),
+            ("LWide<*>;", "LNum<+Ljava/lang/Number;>;", No),
+            (
+                "LOut<**>.In<*>;",
+                "LOut<+Ljava/lang/Number;+{C}>.In<+LList<*>;>;",
+                Subtype,
+            ),
+            ("LOut<**>.In<*>;", "LOut<+{C}*>.In<*>;", No),
+            // Each nested type and each element of an array is captured.
+            (
+                "LList<LNum<*>;>;",
+                "LList<+LNum<+Ljava/lang/Number;>;>;",
+                Subtype,
+            ),
+            (
+                "LList<LNum<+Ljava/lang/Number;>;>;",
+                "LList<-LNum<*>;>;",
+                Subtype,
+            ),
+            ("[LNum<*>;", "[LNum<+Ljava/lang/Number;>;", Subtype),
+            // The bound repeats the question.
+            (
+                "LLoop<*>;",
+                "LLoop<+Ljava/lang/Comparable<-LLoop<*>;>;>;",
+                Undecided,
+            ),
             // Equal types inside an argument.
             ("LList<LList<{S}>;>;", "LList<LList<{S}>;>;", Subtype),
             ("LList<LList<{S}>;>;", "LList<LList<*>;>;", No),
@@ -555,6 +648,13 @@ mod tests {
             ("LList<LGone;>;", "LList<{S}>;", No),
             ("LList<LGone;>;", "LList<+{C}>;", Undecided),
             ("LList<LLost;>;", "LList<+{C}>;", Undecided),
+            // The bounds are needed only if that of the wildcard is no subtype.
+            ("LBroken<{S}>;", "LBroken<{S}>;", Subtype),
+            ("LBroken<+{S}>;", "LBroken<+{C}>;", Subtype),
+            ("LBroken<*>;", "LBroken<+{C}>;", Undecided),
+            ("LFar<+{S}>;", "LFar<+{C}>;", Subtype),
+            ("LFar<*>;", "LFar<+{C}>;", Undecided),
+            ("LNum<**>;", "LNum<+Ljava/lang/Number;*>;", Undecided),
             // The class has two larger types as supertypes in each step.
             (
                 "LDeep<{S}>;",
@@ -618,11 +718,12 @@ mod tests {
     #[test]
     fn one_part_of_an_intersection_is_enough() {
         let raw = "LRawNames;";
+        let integers = "LColl<+Ljava/lang/Comparable<{I}>;>;";
         let rows: &[(&str, &str, &str, Relation)] = &[
             (raw, "LNames;", "LColl<{S}>;", Subtype),
             (raw, "LNames;", "LColl<{I}>;", Unchecked),
-            (raw, "LList<*>;", "LColl<+{C}>;", Either),
-            ("LNames;", "LList<*>;", "LColl<+{I}>;", Undecided),
+            (raw, "LRecs<*>;", integers, Either),
+            ("LNames;", "LRecs<*>;", integers, Undecided),
             ("LNames;", "LList<{I}>;", "LColl<{C}>;", No),
         ];
         let pairs: Vec<_> = rows

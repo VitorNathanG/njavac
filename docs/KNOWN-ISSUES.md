@@ -370,15 +370,16 @@ Mitigation: no wrong class file is written, and a variable for the value gives i
 ## Calls whose type arguments are not compared to the end
 
 Affected scope and observable limit: these valid calls return `NJS1001`:
-- The value has a wildcard, and the bound of the type parameter or the capture of the wildcard decides, as for a `Q<?>` and a parameter `Q<? extends Number>` with `class Q<T extends Number>` (Impact 4, Frequency 2).
-- A type argument, or one of its supertypes, is a class whose file is missing or damaged, and the types are not equal (Impact 4, Frequency 1).
-- The comparison visits more than 4,096 types or 50 supertypes inside each other, as for some recursive type arguments with `? super`, or a type has more than 1,024 types as arguments (Impact 4, Frequency 1).
+- The value has a wildcard, and a type parameter in the bound of its type parameter decides, as for a `P<?, ?>` and a parameter `P<?, ? extends Number>` with `class P<A extends Number, B extends A>` (Impact 4, Frequency 1).
+- The value has a wildcard inside a type argument, and the parameter has the bound of the type parameter there, as for a `List<Q<?>>` and the parameters `List<Q<? extends Number>>` and `Object` of two methods, with `class Q<T extends Number>`. Only the second method applies (JLS 25 §4.5.1), and the reference compiler selects the first, per `BoundAsWildcard` in [Known `javac` Bugs](JAVAC-BUGS.md) (Impact 4, Frequency 1).
+- The file of a class that the comparison needs is missing or damaged, and the types are not equal. That is the class of a type argument, one of its supertypes, or, for a value with a wildcard, a bound of the type parameter or a supertype of the class of the value (Impact 4, Frequency 1).
+- The comparison visits more than 4,096 types or 50 supertypes inside each other, as for some recursive type arguments or bounds with `? super`, or a type has more than 1,024 types as arguments (Impact 4, Frequency 1).
 - The program uses more than 65,535 different lists of type arguments, counting those of all parameters of the methods that it names. Then also a member of a later value can be refused (Impact 4, Frequency 1).
 - The call selects a `default` method, the class has an `abstract` one with equal erased parameters, and the class files do not tell whether both have one signature, as for a parameter `Outer<T>.In` (Impact 4, Frequency 1).
 
-Evidence: compiler tests for the first three items, but not for the limit of 50 supertypes, and a static trace for the rest. Frequencies are estimates over supported compilations.
+Evidence: compiler tests for the first four items, but not for a damaged file, and a static trace for the rest. Frequencies are estimates over supported compilations.
 
-Mitigation: no wrong class file is written. In the first two items, and if the comparison visits too many types, an argument of the raw type is accepted. Remove the first item with capture, the second when a class without a readable file can be compared, the third and fourth when these limits are gone, and the last when the comparison of signatures covers the type arguments of enclosing classes.
+Mitigation: no wrong class file is written. In the first three items, and if the comparison visits too many types, an argument of the raw type is accepted. Remove the first item with captured type variables, the second when it is decided whether such types are equal, the third when a class without a readable file can be compared, the fourth and fifth when these limits are gone, and the last when the comparison of signatures covers the type arguments of enclosing classes.
 
 ## Conversions of raw types that JLS 25 leaves out
 
