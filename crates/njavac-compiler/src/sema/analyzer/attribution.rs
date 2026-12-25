@@ -3,13 +3,14 @@ use crate::ast::{
     Name, NewArrayExpr, NewArrayKind, NewObjectExpr, PrimitiveType, QualifiedName,
     ReturnTypeSyntax, Type, TypeSyntax, UnaryOp, Visibility,
 };
+use std::borrow::Cow;
 use std::fmt;
 
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::{
-    ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, Access, ClassFileRecord, JAVA_LANG_CLASS,
-    JAVA_LANG_OBJECT, JAVA_LANG_THROWABLE, JvmMethod, LibraryError, Member, MethodRecord,
-    NamedMethods, Origin, Selection, Supertype, is_inherited, is_supertype,
+    ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, Access, ClassFileRecord, DeclaredException,
+    JAVA_LANG_CLASS, JAVA_LANG_OBJECT, JAVA_LANG_THROWABLE, JvmMethod, LibraryError, Member,
+    MethodRecord, NamedMethods, Origin, Selection, Supertype, is_inherited, is_supertype,
 };
 use crate::span::Span;
 
@@ -20,7 +21,7 @@ use super::super::constants::{
 };
 use super::super::library_member::{
     erased_parameters, is_abstract, is_permitted, is_signature_polymorphic, parameter_types,
-    result_type,
+    result_type, thrown_exceptions,
 };
 use super::super::member::{Denied, Found, FoundMethod, undecided_methods};
 use super::super::overriding::invocation;
@@ -3126,13 +3127,37 @@ impl MethodCandidate<'_> {
         }
     }
 
-    /// The binary names of the exceptions that the method declares.
-    fn exceptions(&self) -> Vec<&str> {
-        match self {
-            MethodCandidate::Declared { header, .. } => as_strs(&header.exceptions),
-            MethodCandidate::Library { method, .. } => as_strs(&method.exceptions),
-            MethodCandidate::Inherited(method) => method.exceptions.to_vec(),
-        }
+    /// The binary names of the exceptions that the method throws as a member of its owner.
+    fn exceptions(&self, classes: &ClassTable<'_>) -> Result<Vec<Cow<'_, str>>, LibraryError> {
+        Ok(match self {
+            MethodCandidate::Declared { header, .. } => {
+                let names = header.exceptions.iter();
+                names.map(|it| Cow::Borrowed(it.as_str())).collect()
+            }
+            MethodCandidate::Library { owner, method, .. }
+                if method
+                    .exceptions
+                    .iter()
+                    .any(DeclaredException::has_parameter) =>
+            {
+                let types = classes.supertypes(*owner)?;
+                let is_declaring = |ty: &Supertype| {
+                    let mut methods = ty.record.methods.iter();
+                    methods.any(|it| std::ptr::eq(it, *method))
+                };
+                let position = types.iter().position(is_declaring);
+                let position = position.expect("the owner has the method");
+                thrown_exceptions(classes, types, position, method)?
+            }
+            MethodCandidate::Library { method, .. } => {
+                let names = method.exceptions.iter();
+                names.map(|it| Cow::Borrowed(it.class.as_str())).collect()
+            }
+            MethodCandidate::Inherited(method) => {
+                let names = method.exceptions.iter();
+                names.map(|&it| Cow::Borrowed(it)).collect()
+            }
+        })
     }
 
     fn is_private(&self) -> bool {
@@ -3280,13 +3305,14 @@ impl Chosen<'_> {
     /// each of them permits (JLS 25 §15.12.2.5).
     fn exceptions(&self, classes: &ClassTable<'_>) -> Result<Vec<ClassType>, LibraryError> {
         let mut thrown = Vec::new();
-        if self.method.exceptions().is_empty() {
+        let first = self.method.exceptions(classes)?;
+        if first.is_empty() {
             return Ok(thrown);
         }
-        let clauses: Vec<_> = std::iter::once(&self.method)
-            .chain(&self.others)
-            .map(MethodCandidate::exceptions)
-            .collect();
+        let mut clauses = vec![first];
+        for other in &self.others {
+            clauses.push(other.exceptions(classes)?);
+        }
         for (position, clause) in clauses.iter().enumerate() {
             'exceptions: for name in clause {
                 let exception = classes.class_type(name)?;
@@ -3300,10 +3326,6 @@ impl Chosen<'_> {
         }
         Ok(thrown)
     }
-}
-
-fn as_strs(names: &[String]) -> Vec<&str> {
-    names.iter().map(String::as_str).collect()
 }
 
 /// The position of the candidate whose result can take the place of those of all others,

@@ -1,10 +1,11 @@
 //! What the declarations in class files mean for a program.
 
+use std::borrow::Cow;
 use std::num::NonZeroU8;
 
 use super::analyzer::{OBJECT_METHODS, ObjectMethodCall};
 use super::constants::{CompileConstant, PrimitiveConstant};
-use super::subtyping::is_reference_subtype;
+use super::subtyping::{is_class_subtype, is_reference_subtype};
 use super::{CONSTRUCTOR_NAME, SourceType, TypeArguments};
 use crate::ast::{ArrayElement, ClassTable, ClassType, PrimitiveType, Type};
 use crate::diagnostic::{Diagnostic, SemaResult};
@@ -13,7 +14,7 @@ use crate::library::{
     ACC_ABSTRACT, ACC_FINAL, ACC_NATIVE, ACC_PROTECTED, ACC_PUBLIC, ACC_SYNTHETIC, Access,
     ClassFileRecord, ConstantRecord, Element, ErasedType, FieldRecord, InnerClassRecord,
     JAVA_LANG_OBJECT, JAVA_LANG_STRING, JAVA_LANG_THROWABLE, Library, LibraryError, MethodRecord,
-    Origin, Primitive, Supertype, TypeUse, is_inherited,
+    MethodSignature, Origin, Primitive, Supertype, TypeUse, class_for_exception, is_inherited,
 };
 use crate::span::Span;
 
@@ -52,7 +53,11 @@ pub fn object_difference(library: &Library) -> Result<Option<String>, LibraryErr
             && (method.flags & ACC_PROTECTED != 0) == expected.is_protected
             && !method.is_static()
             && has_known_result
-            && method.exceptions == expected.exceptions;
+            && method
+                .exceptions
+                .iter()
+                .map(|it| it.class.as_str())
+                .eq(expected.exceptions.iter().copied());
         if !is_equal {
             return Ok(Some(format!("{} is declared differently", expected.name)));
         }
@@ -66,6 +71,47 @@ pub(super) fn to_type(classes: &ClassTable<'_>, erased: &ErasedType) -> Result<T
     let element = element(classes, &erased.element)?;
     Ok(NonZeroU8::new(erased.dims)
         .map_or_else(|| element.into(), |dims| Type::array(element, dims)))
+}
+
+/// How library declarations write the type `ty` of a field or parameter.
+pub(super) fn erased_type(classes: &ClassTable<'_>, ty: Type) -> ErasedType {
+    let primitive = |ty: PrimitiveType| {
+        Element::Primitive(match ty {
+            PrimitiveType::Boolean => Primitive::Boolean,
+            PrimitiveType::Byte => Primitive::Byte,
+            PrimitiveType::Short => Primitive::Short,
+            PrimitiveType::Char => Primitive::Char,
+            PrimitiveType::Int => Primitive::Int,
+            PrimitiveType::Long => Primitive::Long,
+            PrimitiveType::Float => Primitive::Float,
+            PrimitiveType::Double => Primitive::Double,
+        })
+    };
+    let class = |ty: ClassType| Element::Class(ty.internal_name(classes).into());
+    let (element, dims) = match ty {
+        Type::Primitive(ty) => (primitive(ty), 0),
+        Type::Class(ty) => (class(ty), 0),
+        Type::Array(array) => {
+            let element = match array.element() {
+                ArrayElement::Primitive(ty) => primitive(ty),
+                ArrayElement::Class(ty) => class(ty),
+            };
+            (element, array.dims())
+        }
+        Type::Void | Type::Null => unreachable!("no field or parameter has the type"),
+    };
+    ErasedType { element, dims }
+}
+
+/// The signature of a method with these types.
+pub(super) fn erased_signature(
+    classes: &ClassTable<'_>,
+    params: &[Type],
+    result: Type,
+) -> MethodSignature {
+    let params = params.iter().map(|&it| erased_type(classes, it));
+    let result = (result != Type::Void).then(|| erased_type(classes, result));
+    MethodSignature::erased(params.collect(), result)
 }
 
 /// The erasure of a declared type, as a type of the source language.
@@ -376,14 +422,50 @@ pub(super) fn result_type(
     }
 }
 
+/// The binary names of the exceptions that `method`, which the type at `position` declares, throws
+/// as a member of the class at the start of `types` (JLS 25 §8.2). One that the class files leave
+/// open counts as the erasure of its declaration, as in a raw type.
+pub(super) fn thrown_exceptions<'m>(
+    classes: &ClassTable<'_>,
+    types: &[Supertype],
+    position: usize,
+    method: &'m MethodRecord,
+) -> Result<Vec<Cow<'m, str>>, LibraryError> {
+    let mut thrown = Vec::with_capacity(method.exceptions.len());
+    for exception in &method.exceptions {
+        let class = class_for_exception(types, position, exception);
+        let erased = Cow::Borrowed(exception.class.as_str());
+        thrown.push(match class {
+            Some(class) if is_known_subclass(classes, &class, &erased)? => {
+                Cow::Owned(class.to_string())
+            }
+            _ => erased,
+        });
+    }
+    Ok(thrown)
+}
+
+/// Whether the class `name` is `superclass` or a subclass. Class files of different versions can
+/// name another class or one that is missing.
+fn is_known_subclass(
+    classes: &ClassTable<'_>,
+    name: &str,
+    superclass: &str,
+) -> Result<bool, LibraryError> {
+    let superclass = classes.class_type(superclass)?;
+    let class = classes.class_type(name);
+    let is_subclass = class.and_then(|it| is_class_subtype(classes, it, superclass));
+    Ok(is_subclass.unwrap_or(false))
+}
+
 /// The name of the first checked exception of a method that another one, which declares the
 /// exceptions `permitted`, does not permit (JLS 25 §8.4.8.3).
 pub(super) fn unpermitted_exception(
     classes: &ClassTable<'_>,
-    exceptions: &[String],
+    exceptions: &[impl AsRef<str>],
     permitted: &[impl AsRef<str>],
 ) -> Result<Option<String>, LibraryError> {
-    for name in exceptions {
+    for name in exceptions.iter().map(AsRef::as_ref) {
         let exception = classes.class_type(name)?;
         if is_checked(classes, exception)? && !is_permitted(classes, exception, permitted)? {
             let record = classes.record(exception)?;

@@ -7,7 +7,7 @@ use crate::correctness::OwnedTempRoot;
 
 /// Files that only the reference compiler can compile. `p.Leaf` extends a class of another
 /// package, which extends one of its own.
-const HIERARCHY: [(&str, &str); 12] = [
+const HIERARCHY: [(&str, &str); 14] = [
     (
         "p/Base.java",
         r#"package p;
@@ -132,6 +132,19 @@ public interface Label {
     (
         "p/Value.java",
         "package p; public class Value<T> { protected T value; public T get() { return value; } }\n",
+    ),
+    (
+        "p/Step.java",
+        r#"package p;
+public class Step<X extends Exception> {
+    protected String text = "step";
+    public String run() throws X { return text; }
+}
+"#,
+    ),
+    (
+        "p/Calm.java",
+        "package p; public class Calm extends Step<IllegalStateException> {}\n",
     ),
     (
         "p/Word.java",
@@ -308,9 +321,13 @@ public class Card extends Plain implements p.Badge {
     }
     public static String all() {
         Low low = new Low();
-        return all(new Card(), new Card(), new Card()) + all(low, low, low) + all(new Other(), low, low);
+        return Walk.all(new Walk()) + all(new Card(), new Card(), new Card()) + all(low, low, low) + all(new Other(), low, low);
     }
 }
+class Walk extends p.Calm implements Runner {
+    static String all(Runner runner) { return runner.run() + new p.Calm().run(); }
+}
+interface Runner { String run(); }
 class Low extends Card {
     public String label() { return "low"; }
 }

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use super::class_file::MAX_NESTING;
+use super::class_file::{DeclaredException, MAX_NESTING};
 use super::generic::{
     GenericElement, GenericType, LevelArguments, Substitution, TypeArgument, all_equal,
 };
@@ -24,8 +24,8 @@ pub(crate) struct Supertype {
     pub(super) scope: Scope,
 }
 
-/// How many different types a class can have for one of its supertypes, or for a method, before
-/// others count as not known. Each class on the ways to it can double the number.
+/// How many different types a class can have for one of its supertypes, or for a method. More
+/// types of a supertype count as not known, and so do all types of a method that has more. Each class on the ways to it can double the number.
 pub(super) const MAX_WAYS: usize = 8;
 
 /// The type that a class has for one of its supertypes.
@@ -270,6 +270,33 @@ pub(super) fn views_of(types: &[Supertype], has_arguments: bool) -> Vec<View> {
     };
     let itself = types[0].scope.named(&types[0].record, has_arguments);
     ways(types, itself).into_iter().map(view).collect()
+}
+
+/// The class that takes the place of the one of `exception`, which an instance method of the type
+/// at `position` declares, in the class at the start of `types`, if the class files tell one. A
+/// class that has type parameters counts as its raw type. The class need not be an exception if
+/// the class files come from different versions of the source.
+pub(crate) fn class_for_exception(
+    types: &[Supertype],
+    position: usize,
+    exception: &DeclaredException,
+) -> Option<Arc<str>> {
+    let parameter = exception.parameter.as_ref()?;
+    let itself = types[0].scope.named(&types[0].record, false);
+    let ways = ways(types, itself).swap_remove(position);
+    let mut classes = ways.iter().map(|way| {
+        let Link::Typed(substitution) = way else {
+            return None;
+        };
+        let (_, ty) = substitution.iter().find(|(it, _)| it == parameter)?;
+        match &ty.element {
+            GenericElement::Class { name, .. } if ty.dims == 0 => Some(name),
+            _ => None,
+        }
+    });
+    let first = classes.next().flatten()?;
+    let is_same = classes.all(|it| it == Some(first));
+    is_same.then(|| Arc::clone(first))
 }
 
 /// The type parameters in scope in a class (JLS 25 §6.3).

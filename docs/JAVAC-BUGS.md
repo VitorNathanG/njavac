@@ -3279,6 +3279,35 @@ interface DefObjectProtected {
 - Required `njavac` behavior: reject `default` overrides of `protected` `Object.clone()` and `Object.finalize()` under JLS 25 §9.4.1.2.
 - Current `njavac` status: rejects both methods as required, verified by compiler tests.
 
+### Override Refused Although the Erased `throws` Clause Permits Its Exception (JLS 25 §8.4.8.3)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: JLS 25 §8.4.8.3 compares each checked exception of the overriding method with the erasure of the `throws` clause of the overridden declaration. If only the clause without erasure lacks a supertype, it requires an unchecked warning and no error. The rule names the declaration and not its type as a member of the superclass, which may be an oversight of the text: a checked exception can then leave a call that seems to throw none.
+- Minimal reproducer (`ErasedThrows.java`):
+
+```java
+class Step<X extends Exception> {
+    void run() throws X {}
+}
+
+class Calm extends Step<RuntimeException> {}
+
+class ErasedThrows extends Calm {
+    void run() throws Exception {
+        throw new Exception("not declared by the call");
+    }
+
+    public static void main(String[] args) {
+        Calm calm = new ErasedThrows();
+        calm.run();
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` refuses `ErasedThrows.run` with "overridden method does not throw Exception". It also refuses a class that declares or inherits such a method for an interface `K extends J<RuntimeException>`, where `J<X extends Exception>` declares `void m() throws X`.
+- Required `njavac` behavior: accept these classes.
+- Current `njavac` status: accepts such a class if `Step` and `Calm` come from class files, verified by compiler tests. Generic declarations in the source are unsupported.
+
 ## Paired JDK `25.0.2` Runtime, Reflection, CLI, and Spec-Gap Divergences
 
 Items below are not classified as standalone JLS 25 / JVMS 25 `javac` bytecode-legality violations: they involve core-library reflection bugs paired with JVMS-permitted classfile layouts, CLI-flag asymmetries outside JLS, compiler convention gaps, diagnostic wording defects, or literal-text JLS specification gaps.

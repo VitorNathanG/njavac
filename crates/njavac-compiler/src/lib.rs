@@ -216,6 +216,7 @@ mod tests {
     mod source_interfaces;
     mod static_imports;
     mod synchronized;
+    mod thrown_types;
     mod units;
 
     use super::{CompileObserver, CompilePhase, CompiledClass, SourceUnit, compile_observed};

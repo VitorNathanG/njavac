@@ -310,13 +310,13 @@ Evidence: static trace; time and memory are estimates. Frequencies are estimates
 
 Mitigation: the user chooses the JDK and the class path, and none of these cases is known in the output of a compiler. Remove when signatures are checked against the class file and the work per class is bounded.
 
-## `throws` with a type parameter read as its bound
+## `throws` with a type parameter of a generic class read as its bound
 
-Affected scope and observable limit: for `class A<X extends Exception> { void m() throws X }` and `class B extends A<RuntimeException>`, both read from class files, the valid call `new B().m()` returns `NJS0001` where `Exception` is not permitted, because the method counts as throwing `Exception` (JLS 25 §8.2, §11.2). So does a class that implements an interface method with such an inherited one (§8.4.8.3). In the other direction, `class C extends B { public void m() throws Exception {} }` is accepted, although `B.m` throws only `RuntimeException`; a call through `C` still counts as throwing `Exception`. So is a `catch` clause for a checked exception around `new B().m()`, which cannot throw one (§11.2.3).
+Affected scope and observable limit: a value whose class has type parameters counts as one of a raw type when the exceptions of a call are found, because the compiler does not keep its type arguments. For `class A<X extends Exception> { void m() throws X }` and a field `A<IOException> a` of a class file, the call `a.m()` counts as throwing `Exception`, so a handler for `IOException` alone is not enough (JLS 25 §8.2, §11.2.1). The same applies to a field of the type `R<String>` with `class R<T> extends A<RuntimeException>`, and to the constructor of an inner class that throws a type parameter of its enclosing class. A `catch` clause around such a call can also be accepted although nothing in the block throws its class (§11.2.3). For `<E extends X> void m() throws E` in `A`, `E` counts as the erasure of its bound also below `A<RuntimeException>`, so a class that inherits this method for one of an interface without a `throws` clause is refused (§8.4.8.3).
 
-Evidence: executed reproducer with both compilers. Impact 4: a valid program is refused. Frequency 2 (estimate over supported compilations): few classes have a type parameter for an exception. For the accepted override and `catch` clause: Impact 2, Frequency 1.
+Evidence: executed reproducers with both compilers for the two fields, and a static trace for the others. Impact 4: a valid program is refused. Frequency 1 (estimate over supported compilations): few classes have a type parameter for an exception, and most subclasses without type parameters are decided. For the accepted `catch` clause: Impact 2, Frequency 1.
 
-Mitigation: no wrong class file is written. Remove when the thrown type variables of a signature are replaced by the type arguments.
+Mitigation: no wrong class file is written. Remove the values and `catch` clauses when values keep their type arguments, the constructors when inner classes have those of their enclosing instance, and the type parameter of a method when its bounds are those of the class that inherits it.
 
 ## Type arguments of an inherited inner class not known
 

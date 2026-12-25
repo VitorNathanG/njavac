@@ -27,19 +27,19 @@ pub(crate) use access::{Access, Body, Selection};
 pub(crate) use class_file::{
     ACC_ABSTRACT, ACC_BRIDGE, ACC_FINAL, ACC_INTERFACE, ACC_MANDATED, ACC_NATIVE, ACC_PRIVATE,
     ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, ACC_SYNCHRONIZED, ACC_SYNTHETIC, ACC_VARARGS,
-    BridgeCall, ClassFileRecord, ConstantRecord, FieldRecord, InnerClassRecord, MethodRecord,
-    Nesting, Origin, SearchStart,
+    BridgeCall, ClassFileRecord, ConstantRecord, DeclaredException, FieldRecord, InnerClassRecord,
+    MethodRecord, Nesting, Origin, SearchStart,
 };
 pub(crate) use dispatch::JvmMethod;
 pub(crate) use generic::any_holds;
 pub(crate) use hierarchy::{
-    SourceClasses, Supertype, View, conflicting_supertype, direct_supertypes, is_inherited,
-    is_overridable, is_supertype, types_above_parents,
+    SourceClasses, Supertype, View, class_for_exception, conflicting_supertype, direct_supertypes,
+    is_inherited, is_overridable, is_supertype, types_above_parents,
 };
 #[cfg(test)]
 pub(crate) use inflate::{checksum, inflate};
 pub(crate) use members::{Hierarchy, Member, NamedMethods, SeenType, methods};
-pub(crate) use signature::{Element, ErasedType, Primitive, TypeUse};
+pub(crate) use signature::{Element, ErasedType, MethodSignature, Primitive, TypeUse};
 pub use used::LibraryClassId;
 pub(crate) use used::UsedClasses;
 

@@ -116,10 +116,8 @@ fn a_class_file_keeps_its_declarations() {
     let [method] = class.methods.as_slice() else {
         panic!("expected one method");
     };
-    assert_eq!(
-        method.exceptions,
-        ["java/lang/Exception", "java/lang/Error"]
-    );
+    let exceptions: Vec<_> = method.exceptions.iter().map(|it| &*it.class).collect();
+    assert_eq!(exceptions, ["java/lang/Exception", "java/lang/Error"]);
     assert!(!method.signature.type_parameters.is_empty());
     assert!(method.signature.result.as_ref().unwrap().mentions_variable);
     let has_arguments: Vec<_> = method

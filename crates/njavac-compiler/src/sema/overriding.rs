@@ -6,7 +6,8 @@ use super::inheritance::{
     overrides, repeated_names,
 };
 use super::library_member::{
-    erased_parameters, is_abstract, redeclares_object_method, to_type, unpermitted_exception,
+    erased_parameters, erased_signature, is_abstract, redeclares_object_method, to_type,
+    unpermitted_exception,
 };
 use super::member::{Members, undecided_methods};
 use super::subtyping::is_erased_subtype;
@@ -39,7 +40,7 @@ pub(crate) struct Bridge {
 
 impl Bridge {
     /// The method as the JVM finds it in `class`.
-    fn record(&self, class: &str) -> MethodRecord {
+    fn record(&self, classes: &ClassTable<'_>, class: &str) -> MethodRecord {
         let start = match self.receiver {
             CallReceiver::Super => SearchStart::Superclass,
             _ => SearchStart::Object(class.to_owned()),
@@ -47,7 +48,18 @@ impl Bridge {
         let descriptor = self.target.descriptor().to_owned();
         let call = BridgeCall { start, descriptor };
         let (name, descriptor) = (self.method.member(), self.method.descriptor());
-        MethodRecord::bridge(self.access, name.to_owned(), descriptor.to_owned(), call)
+        let signature = erased_signature(
+            classes,
+            self.method.parameter_types(),
+            self.method.return_type(),
+        );
+        MethodRecord::bridge(
+            self.access,
+            name.to_owned(),
+            descriptor.to_owned(),
+            signature,
+            call,
+        )
     }
 }
 
@@ -147,7 +159,9 @@ pub(super) fn check_methods(
     if class.visibility == Visibility::Public {
         add_access_bridges(classes, id, class.name_span, types, &mut bridges)?;
     }
-    let known = bridges.iter().map(|it| it.record(&types[0].record.name));
+    let known = bridges
+        .iter()
+        .map(|it| it.record(classes, &types[0].record.name));
     let known = types[0].record.source_bridges.set(known.collect());
     known.expect("a class is checked once");
     check_final_methods(class, types)?;
@@ -292,7 +306,8 @@ fn check_override(
     if access_rank(own.flags) < access_rank(other.flags) {
         return refuse("has weaker access than the method");
     }
-    if unpermitted_exception(classes, &own.exceptions, &other.exceptions)?.is_some() {
+    let permitted = erased_exceptions(other);
+    if unpermitted_exception(classes, &header.exceptions, &permitted)?.is_some() {
         return refuse("throws a checked exception that is not permitted by the method");
     }
     let result = match (&own.signature.result, &other.signature.result) {
@@ -464,10 +479,18 @@ pub(super) fn used_exceptions(
     classes: &ClassTable<'_>,
     method: &MethodRecord,
 ) -> Result<Vec<String>, LibraryError> {
-    for name in &method.exceptions {
+    let names = erased_exceptions(method);
+    for name in &names {
         classes.class_type(name)?;
     }
-    Ok(method.exceptions.clone())
+    Ok(names.into_iter().map(str::to_owned).collect())
+}
+
+/// The erasure of the `throws` clause of `method`, which decides what a method that overrides it
+/// can declare (JLS 25 §8.4.8.3).
+pub(super) fn erased_exceptions(method: &MethodRecord) -> Vec<&str> {
+    let exceptions = method.exceptions.iter();
+    exceptions.map(|it| it.class.as_str()).collect()
 }
 
 /// The call of `method` as a member of `owner`.

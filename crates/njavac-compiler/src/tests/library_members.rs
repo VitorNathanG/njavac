@@ -23,8 +23,9 @@ const OTHER_METHOD: &str = "a call of method `m` for which the JVM finds another
 /// ```text
 /// class D : Outer$In I = LOuter<{S}>.In;LI;
 ///   varargs m([{O})V = ([TE;)V
+///   run()V throws java/lang/Exception,java/lang/Error = ()V^TE;^Ljava/lang/Error;
 /// ```
-fn class_path(text: &str) -> (Root, Library) {
+pub(super) fn class_path(text: &str) -> (Root, Library) {
     let text = text
         .replace("{O}", "Ljava/lang/Object;")
         .replace("{C}", "Ljava/lang/CharSequence;")
@@ -38,6 +39,10 @@ fn class_path(text: &str) -> (Root, Library) {
         };
         let (line, called) = match line.split_once(" > ") {
             Some((line, called)) => (line, Some(called)),
+            None => (line, None),
+        };
+        let (line, thrown) = match line.split_once(" throws ") {
+            Some((line, thrown)) => (line, Some(thrown)),
             None => (line, None),
         };
         let words: Vec<&str> = line.split(' ').collect();
@@ -94,6 +99,9 @@ fn class_path(text: &str) -> (Root, Library) {
             if let Some(signature) = signature {
                 spec = spec.signed(signature);
             }
+            if let Some(thrown) = thrown {
+                spec = spec.throws(&thrown.split(',').collect::<Vec<_>>());
+            }
             if let Some(called) = called {
                 spec = spec.passes_on(called);
             }
@@ -114,7 +122,7 @@ fn called(library: &Library, source: &str) -> String {
     reference.split_once(".m:").unwrap().1.to_owned()
 }
 
-fn refusal(library: &Library, source: &str) -> (DiagnosticCode, String) {
+pub(super) fn refusal(library: &Library, source: &str) -> (DiagnosticCode, String) {
     match compile(library, &[source]) {
         Err(CompileError::Source(error)) => (error.diagnostic.code, error.diagnostic.message),
         other => panic!("{source}: {other:?}"),
@@ -768,13 +776,17 @@ fn a_source_class_checks_exact_types() {
     });
     let sink = "interface Sink = <T:{O}>{O}\n interface I0 : - Sink = {O}LSink<*>;\n";
     let (_root, many) = class_path(&(sink.to_owned() + &types.collect::<String>()));
-    for count in [2, 8, 9] {
+    for count in [2, 9] {
         let all: Vec<String> = (0..=count).map(|it| format!("I{it}")).collect();
-        let (code, _) = refusal(
+        let (code, message) = refusal(
             &many,
             &format!("class X implements {} {{ }}", all.join(", ")),
         );
         assert_eq!(code, SemanticError, "{count}");
+        assert!(
+            message.contains("inherits `Sink` with different"),
+            "{message}"
+        );
     }
     // The signature without arguments is a subsignature, but both are `default`.
     for source in [

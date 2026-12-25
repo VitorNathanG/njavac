@@ -8,7 +8,7 @@ JLS 25 and JVMS 25 are normative; confirmed reference GraalVM CE `25.0.2` `javac
 
 ```mermaid
 flowchart TD
-    Structure["Declaration model, override relation, bridge rule"] --> Arguments["Type arguments of library classes, intersections, capture"]
+    Structure["Rule on results, Object in the hierarchy, override relation, bridge rule"] --> Arguments["Type arguments of library classes, intersections, capture"]
     Arguments --> Declarations["Type arguments in the source, generic declarations, enhanced for"]
     Declarations --> Generics["Compatibility check, Core JLS 18 Inference, var"]
     Generics --> Enums["Enums and SwitchBootstraps.enumSwitch"]
@@ -37,7 +37,7 @@ Such an entry names the code that goes away with it, and is complete only when t
 
 ### Structure for Generics
 
-- One model of declarations: typed signatures with thrown types (JLS 8.2) are filled from the source and from class files, and descriptors are derived from them. It replaces `recorded_members`, which passes source methods through descriptors, and the three partial tests for return-type-substitutable (JLS 8.4.5).
+- Return-type-substitutable (JLS 8.4.5): one function decides it for results as members of a class. It replaces the three partial tests `overridden_result`, `has_result_for`, and `substitutable_result`.
 - `java.lang.Object` as a class of the hierarchy: its class file gives its methods, and the member algorithm has the implicit members of interfaces (JLS 9.2). It replaces `OBJECT_METHODS`, `validate_object_method_rules`, `redeclares_object_method`, `check_object_method`, and `object_difference`, and removes the refusals of `notify`, `notifyAll`, and `clone` with a more specific result.
 - One relation for overriding (JLS 8.4.8.1, 9.4.1.1): each class keeps the pairs of overriding and overridden methods. It replaces the repeated decisions in `replaces_any`, `is_overridden_by_member`, `takes_place`, and `has_implementation`. The checks of inherited methods (JLS 8.4.8.3, 8.4.8.4) then apply to every class.
 - Bridges from one rule: a class gets a bridge for each descriptor under which the JVM does not reach the method that the language selects. It replaces the generators in `check_methods`, `add_bridge`, the flag `casts_result`, and the refusals of `check_run_methods` that a bridge can prevent. Bridges for access that only reflection shows stay separate.

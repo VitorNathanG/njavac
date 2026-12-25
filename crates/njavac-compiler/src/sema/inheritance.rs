@@ -2,9 +2,11 @@
 //! superclass inherits (JLS 25 §8.4.8.3, §8.4.8.4, §9.4.1), its bridges for those of the
 //! superclass, and the check that the JVM runs the methods that a class has.
 
-use super::library_member::{to_type, unpermitted_exception};
+use super::library_member::{thrown_exceptions, to_type, unpermitted_exception};
 use super::member::undecided_methods;
-use super::overriding::{Bridge, invocation, overridden_result, parameters_of, used_exceptions};
+use super::overriding::{
+    Bridge, erased_exceptions, invocation, overridden_result, parameters_of, used_exceptions,
+};
 use super::subtyping::is_erased_subtype;
 use super::{CONSTRUCTOR_NAME, CallReceiver};
 use crate::ast::{ArrayElement, Class, ClassId, ClassKind, ClassTable, ClassType, Type};
@@ -603,8 +605,9 @@ impl<'a> Inheritance<'a> {
                 )));
             }
         }
-        let permitted = &other.method.exceptions;
-        if unpermitted_exception(self.classes, &member.method.exceptions, permitted)?.is_some() {
+        let thrown = thrown_exceptions(self.classes, self.types, member.owner, member.method)?;
+        if unpermitted_exception(self.classes, &thrown, &erased_exceptions(other.method))?.is_some()
+        {
             return refuse("throws a checked exception that is not permitted by the method");
         }
         Ok(())

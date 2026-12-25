@@ -1,12 +1,12 @@
 //! Decoding of the declarations in a class file (JVMS 25 §4).
 
 use super::signature::{
-    ClassSignature, Element, ErasedType, MethodSignature, Primitive, TypeUse, parse_class,
-    parse_field, parse_method,
+    ClassSignature, Element, ErasedType, MethodSignature, ParsedMethod, Primitive, TypeUse,
+    parse_class, parse_field, parse_method,
 };
 use std::cell::Cell;
 use std::collections::HashSet;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use super::{CLONEABLE, JAVA_LANG_OBJECT, JAVA_LANG_STRING, SERIALIZABLE};
 
@@ -93,10 +93,19 @@ pub(crate) struct MethodRecord {
     /// Whether `descriptor` begins with the enclosing instance of an inner class, which
     /// `signature` does not have.
     pub(crate) takes_enclosing: bool,
-    pub(crate) exceptions: Vec<String>,
+    pub(crate) exceptions: Vec<DeclaredException>,
     /// Known for a bridge that only calls another method.
     pub(crate) call: Option<BridgeCall>,
     pub(crate) preview: bool,
+}
+
+/// An exception that a method declares (JLS 25 §8.4.6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DeclaredException {
+    /// The binary name of the class, or of the erasure of the type parameter.
+    pub(crate) class: String,
+    /// The type parameter of a class that the declaration of an instance method names.
+    pub(super) parameter: Option<Arc<str>>,
 }
 
 /// The method with its own name that a bridge calls with its own arguments.
@@ -118,13 +127,27 @@ pub(crate) enum SearchStart {
     Interface(String),
 }
 
+impl DeclaredException {
+    pub(crate) fn of_class(class: String) -> Self {
+        Self {
+            class,
+            parameter: None,
+        }
+    }
+
+    /// Whether the type arguments of a class can give the exception another class.
+    pub(crate) fn has_parameter(&self) -> bool {
+        self.parameter.is_some()
+    }
+}
+
 impl FieldRecord {
-    /// A field that the source declares with a valid descriptor.
-    pub(crate) fn declared(flags: u16, name: String, descriptor: String) -> Self {
+    /// A field that the source declares with the type that `descriptor` has.
+    pub(crate) fn declared(flags: u16, name: String, descriptor: String, ty: ErasedType) -> Self {
         Self {
             flags,
             name,
-            ty: parse_field(&descriptor, None).expect("the descriptor is valid"),
+            ty: TypeUse::erased(ty),
             descriptor,
             constant: None,
             preview: false,
@@ -137,18 +160,18 @@ impl FieldRecord {
 }
 
 impl MethodRecord {
-    /// A method that the source declares with a valid descriptor.
+    /// A method that the source declares with the types that `descriptor` has.
     pub(crate) fn declared(
         flags: u16,
         name: String,
         descriptor: String,
-        exceptions: Vec<String>,
+        signature: MethodSignature,
+        exceptions: Vec<DeclaredException>,
     ) -> Self {
-        let signature = parse_method(&descriptor, None, flags & ACC_STATIC != 0);
         Self {
             flags,
             name,
-            signature: signature.expect("the descriptor is valid"),
+            signature,
             takes_enclosing: false,
             descriptor,
             exceptions,
@@ -158,11 +181,17 @@ impl MethodRecord {
     }
 
     /// A bridge of a source class.
-    pub(crate) fn bridge(access: u16, name: String, descriptor: String, call: BridgeCall) -> Self {
+    pub(crate) fn bridge(
+        access: u16,
+        name: String,
+        descriptor: String,
+        signature: MethodSignature,
+        call: BridgeCall,
+    ) -> Self {
         let flags = access | ACC_SYNTHETIC | ACC_BRIDGE;
         Self {
             call: Some(call),
-            ..Self::declared(flags, name, descriptor, Vec::new())
+            ..Self::declared(flags, name, descriptor, signature, Vec::new())
         }
     }
 
@@ -761,13 +790,24 @@ fn read_method<'a>(
         None => None,
     };
     let is_static = flags & ACC_STATIC != 0;
-    let signature = parse_method(&descriptor, signature.as_deref(), is_static)?;
+    let ParsedMethod { signature, thrown } =
+        parse_method(&descriptor, signature.as_deref(), is_static)?;
     if name == "<init>" && (is_static || signature.result.is_some()) {
         return malformed("constructor");
     }
     // The JVM ignores the other flags of an initializer (JVMS 25 §4.6).
     if name == "<clinit>" {
         flags &= ACC_STATIC;
+    }
+    let exceptions = exceptions.into_iter().map(DeclaredException::of_class);
+    let mut exceptions: Vec<DeclaredException> = exceptions.collect();
+    // A signature can leave the thrown types out. No subclass inherits a constructor, and a
+    // static method keeps its types in each class.
+    let is_inherited = !is_static && name != "<init>";
+    if is_inherited && thrown.len() == exceptions.len() {
+        for (exception, parameter) in exceptions.iter_mut().zip(thrown) {
+            exception.parameter = parameter;
+        }
     }
     Ok(MethodRecord {
         flags,
@@ -796,7 +836,7 @@ fn read_bridge_call(
     let mut code = attribute.sized()?;
     // A handler can change the result.
     let has_handlers = attribute.u2()? != 0;
-    let signature = parse_method(descriptor, None, false)?;
+    let signature = parse_method(descriptor, None, false)?.signature;
     if has_handlers || !code.skip_load(OperandKind::Reference, 0)? {
         return Ok(None);
     }

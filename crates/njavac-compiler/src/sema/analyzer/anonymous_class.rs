@@ -8,6 +8,7 @@ use crate::ast::{
 };
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::sema::library_member::{is_checked, parameter_types};
+use crate::sema::overriding::erased_exceptions;
 use crate::sema::subtyping::is_class_subtype;
 use crate::sema::{
     Arguments, CONSTRUCTOR_NAME, CallReceiver, DirectAttribution, EnclosingInstance, ResolvedCall,
@@ -157,7 +158,11 @@ impl MethodAnalyzer<'_, '_, '_> {
                     call,
                     params,
                     selected.is_variable_arity,
-                    &selected.exceptions,
+                    selected
+                        .exceptions
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>(),
                 )
             }
             _ => {
@@ -175,11 +180,11 @@ impl MethodAnalyzer<'_, '_, '_> {
                     call,
                     params,
                     selected.is_variable_arity(),
-                    &selected.exceptions,
+                    erased_exceptions(selected),
                 )
             }
         };
-        let exceptions = exceptions.iter().map(|it| classes.class_type(it));
+        let exceptions = exceptions.into_iter().map(|it| classes.class_type(it));
         let exceptions = exceptions.collect::<Result<_, _>>()?;
         Ok(SuperclassConstructor {
             params,

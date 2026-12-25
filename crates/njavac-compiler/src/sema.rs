@@ -68,16 +68,18 @@ use crate::diagnostic::{CompileError, Diagnostic, SemaError, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::java_string::JavaString;
 use crate::library::{
-    ACC_ABSTRACT, ACC_FINAL, ACC_STATIC, ACC_SYNCHRONIZED, ACC_VARARGS, Access, Body, FieldRecord,
-    JAVA_LANG_CLASS, Library, LibraryError, MethodRecord, Origin, SERIALIZABLE, Selection,
-    Supertype,
+    ACC_ABSTRACT, ACC_FINAL, ACC_STATIC, ACC_SYNCHRONIZED, ACC_VARARGS, Access, Body,
+    DeclaredException, FieldRecord, JAVA_LANG_CLASS, Library, LibraryError, MethodRecord, Origin,
+    SERIALIZABLE, Selection, Supertype,
 };
 use crate::span::Span;
 use accessor::{Accessors, NAME_PREFIX};
 use analyzer::{AnalyzedConstructor, OBJECT_METHODS};
 use capture::{AnonymousCreation, Captures, Environment, OuterVariable};
 pub(crate) use capture::{CapturedVariable, VariableId};
-use library_member::{LibraryField, is_throwable, library_field, unpermitted_exception};
+use library_member::{
+    LibraryField, erased_signature, erased_type, is_throwable, library_field, unpermitted_exception,
+};
 use member::{FoundField, Members, NamedVariable};
 use qualified::{FoundSuperclasses, QualifiedSuperclasses};
 use scope::{Scope, UnitScope};
@@ -1632,11 +1634,15 @@ fn recorded_members(
             let fields = fields[members.fields.clone()].iter().map(|field| {
                 let mut descriptor = String::new();
                 field.ty.write_descriptor(classes, &mut descriptor);
-                FieldRecord::declared(field.flags(), field.name.clone(), descriptor)
+                let ty = erased_type(classes, field.ty);
+                FieldRecord::declared(field.flags(), field.name.clone(), descriptor, ty)
             });
             let methods = members.method_headers.iter().map(|header| {
                 let (name, descriptor) = (header.name.clone(), header.descriptor.clone());
-                MethodRecord::declared(header.flags(), name, descriptor, header.exceptions.clone())
+                let signature = erased_signature(classes, &header.params, header.return_type);
+                let exceptions = header.exceptions.iter().cloned();
+                let exceptions = exceptions.map(DeclaredException::of_class).collect();
+                MethodRecord::declared(header.flags(), name, descriptor, signature, exceptions)
             });
             SourceMembers {
                 class: members.id,

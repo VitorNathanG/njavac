@@ -70,7 +70,24 @@ pub(crate) struct MethodSignature {
     pub(crate) omits_parameters: bool,
 }
 
+/// The types of a method in a class file.
+pub(super) struct ParsedMethod {
+    pub(super) signature: MethodSignature,
+    /// For each thrown type of the signature its name, if it is a type parameter of a class.
+    pub(super) thrown: Vec<Option<Arc<str>>>,
+}
+
 impl MethodSignature {
+    /// The signature of a method whose types have no type arguments and type variables.
+    pub(crate) fn erased(parameters: Vec<ErasedType>, result: Option<ErasedType>) -> Self {
+        Self {
+            type_parameters: Vec::new(),
+            parameters: parameters.into_iter().map(TypeUse::erased).collect(),
+            result: result.map(TypeUse::erased),
+            omits_parameters: false,
+        }
+    }
+
     /// Tell the type parameters of the method, which hide those of classes, from the others.
     fn bind(&mut self) {
         let parameters = self.type_parameters.iter();
@@ -97,6 +114,15 @@ impl MethodSignature {
 }
 
 impl TypeUse {
+    pub(crate) fn erased(erased: ErasedType) -> Self {
+        Self {
+            erased,
+            generic: None,
+            mentions_variable: false,
+            has_type_argument: false,
+        }
+    }
+
     pub(super) fn to_generic(&self) -> GenericType {
         match &self.generic {
             Some(generic) => (**generic).clone(),
@@ -192,15 +218,10 @@ impl<'a> Parser<'a> {
             };
             dims = more;
         }
-        let mut ty = TypeUse {
-            erased: ErasedType {
-                dims,
-                ..ErasedType::object()
-            },
-            generic: None,
-            mentions_variable: false,
-            has_type_argument: false,
-        };
+        let mut ty = TypeUse::erased(ErasedType {
+            dims,
+            ..ErasedType::object()
+        });
         let mut element = None;
         if self.eat('L') {
             let name = self.name()?.to_owned();
@@ -331,12 +352,7 @@ pub(super) fn parse_class(signature: &str) -> Decoded<ClassSignature> {
     loop {
         parser.expect('L')?;
         let name = parser.name()?.to_owned();
-        let mut supertype = TypeUse {
-            erased: ErasedType::object(),
-            generic: None,
-            mentions_variable: false,
-            has_type_argument: false,
-        };
+        let mut supertype = TypeUse::erased(ErasedType::object());
         let (_, levels) = parser.levels(name, 0, &mut supertype)?;
         supertypes.push(levels);
         if parser.text.is_empty() {
@@ -368,8 +384,9 @@ pub(super) fn parse_method(
     descriptor: &str,
     signature: Option<&str>,
     is_static: bool,
-) -> Decoded<MethodSignature> {
-    let erased = method(descriptor, Form::Descriptor)?;
+) -> Decoded<ParsedMethod> {
+    let parsed = method(descriptor, Form::Descriptor)?;
+    let erased = &parsed.signature;
     let units = erased.parameters.iter().map(|it| match it.erased {
         ErasedType {
             element: Element::Primitive(Primitive::Long | Primitive::Double),
@@ -381,9 +398,13 @@ pub(super) fn parse_method(
         return malformed();
     }
     let Some(signature) = signature else {
-        return Ok(erased);
+        return Ok(parsed);
     };
-    let mut generic = method(signature, Form::Signature)?;
+    let erased = parsed.signature;
+    let ParsedMethod {
+        signature: mut generic,
+        thrown,
+    } = method(signature, Form::Signature)?;
     generic.omits_parameters = generic.parameters.len() != erased.parameters.len();
     generic.parameters = if !generic.omits_parameters {
         std::iter::zip(generic.parameters, erased.parameters)
@@ -406,7 +427,10 @@ pub(super) fn parse_method(
         (None, None) => None,
         _ => return malformed(),
     };
-    Ok(generic)
+    Ok(ParsedMethod {
+        signature: generic,
+        thrown,
+    })
 }
 
 fn with_erasure(generic: TypeUse, erased: ErasedType) -> Decoded<TypeUse> {
@@ -422,7 +446,7 @@ fn with_erasure(generic: TypeUse, erased: ErasedType) -> Decoded<TypeUse> {
     Ok(TypeUse { erased, ..generic })
 }
 
-fn method(text: &str, form: Form) -> Decoded<MethodSignature> {
+fn method(text: &str, form: Form) -> Decoded<ParsedMethod> {
     let mut parser = Parser { text, form };
     let type_parameters = if parser.is_signature() {
         parser.type_parameters()?
@@ -439,8 +463,21 @@ fn method(text: &str, form: Form) -> Decoded<MethodSignature> {
     } else {
         Some(parser.ty(0)?)
     };
+    let mut thrown = Vec::new();
     while parser.is_signature() && parser.eat('^') {
-        parser.ty(0)?;
+        let ty = parser.ty(0)?;
+        let element = ty.generic.filter(|it| it.dims == 0).map(|it| it.element);
+        thrown.push(match element {
+            // A type parameter of the method hides one of a class.
+            Some(GenericElement::Named(name))
+                if type_parameters
+                    .iter()
+                    .all(|it: &TypeParameter| it.name != name) =>
+            {
+                Some(name)
+            }
+            _ => None,
+        });
     }
     parser.end()?;
     let mut signature = MethodSignature {
@@ -450,7 +487,7 @@ fn method(text: &str, form: Form) -> Decoded<MethodSignature> {
         omits_parameters: false,
     };
     signature.bind();
-    Ok(signature)
+    Ok(ParsedMethod { signature, thrown })
 }
 
 #[cfg(test)]
