@@ -758,6 +758,24 @@ fn a_source_class_checks_exact_types() {
         let expected = (SemanticError, expected.to_owned());
         assert_eq!(refusal(&library, source), expected, "{source}");
     }
+    // Each interface has another type for `Sink`. That of the first one is not known.
+    let types = (1..=9).map(|dims| {
+        let dims = "[".repeat(dims);
+        format!(
+            "interface I{} : - Sink = {{O}}LSink<{dims}{{S}}>;\n",
+            dims.len()
+        )
+    });
+    let sink = "interface Sink = <T:{O}>{O}\n interface I0 : - Sink = {O}LSink<*>;\n";
+    let (_root, many) = class_path(&(sink.to_owned() + &types.collect::<String>()));
+    for count in [2, 8, 9] {
+        let all: Vec<String> = (0..=count).map(|it| format!("I{it}")).collect();
+        let (code, _) = refusal(
+            &many,
+            &format!("class X implements {} {{ }}", all.join(", ")),
+        );
+        assert_eq!(code, SemanticError, "{count}");
+    }
     // The signature without arguments is a subsignature, but both are `default`.
     for source in [
         "class X implements Texts, Lists { }",
@@ -820,6 +838,49 @@ fn a_static_class_keeps_the_arguments_of_a_nested_superclass() {
     );
     let source = "class X { void f(D d) { d.m(\"\"); } }";
     assert_eq!(called(&library, source), "(Ljava/lang/String;)V");
+}
+
+#[test]
+fn a_supertype_with_unknown_arguments_is_neither_raw_nor_typed() {
+    let (_root, library) = class_path(
+        "interface Sink = <T:{O}>{O}
+           abstract m({O})V = (TT;)V
+           size()I
+         class Wrong : - Sink = {O}LSink<{S}{S}>;
+           m({S})V
+           size()I
+         class Below : Wrong
+         interface OfString : - Sink = {O}LSink<{S}>;
+         interface OfRaw : - Sink
+         abstract class Many : - Sink = {O}LSink<{S}{S}>;
+         class Outer = <T:{O}>{O}
+         class Outer$In
+           m({O})V = (TT;)V
+         class Raw : Outer$In
+         class Typed : Outer$In = LOuter<{S}>.In;",
+    );
+    // Whether `m` of `Wrong` implements that of `Sink` depends on the arguments.
+    for source in [
+        "class X { void f(Wrong w) { w.m(\"\"); } }",
+        "class X extends Below { }",
+    ] {
+        let expected = (UnsupportedSemantic, UNDECIDED.to_owned());
+        assert_eq!(refusal(&library, source), expected, "{source}");
+    }
+    for source in [
+        "class X { int f(Below b) { return b.size(); } }",
+        // No certain contradiction.
+        "abstract class X extends Many implements OfString { }",
+        "abstract class X extends Many implements OfRaw { }",
+    ] {
+        compile(&library, &[source]).unwrap_or_else(|error| panic!("{source}: {error:?}"));
+    }
+    // The class file tells how it names the inner class.
+    let source = "class X { void f(Raw r) { r.m(\"\"); } }";
+    assert_eq!(called(&library, source), "(Ljava/lang/Object;)V");
+    let source = "class X { void f(Typed t) { t.m(\"\"); } }";
+    let expected = (UnsupportedSemantic, GENERIC.to_owned());
+    assert_eq!(refusal(&library, source), expected);
 }
 
 #[test]

@@ -8,7 +8,7 @@ JLS 25 and JVMS 25 are normative; confirmed reference GraalVM CE `25.0.2` `javac
 
 ```mermaid
 flowchart TD
-    Structure["Supertype walk, declaration model, override relation, bridge rule"] --> Arguments["Type arguments of library classes, intersections, capture"]
+    Structure["Declaration model, override relation, bridge rule"] --> Arguments["Type arguments of library classes, intersections, capture"]
     Arguments --> Declarations["Type arguments in the source, generic declarations, enhanced for"]
     Declarations --> Generics["Compatibility check, Core JLS 18 Inference, var"]
     Generics --> Enums["Enums and SwitchBootstraps.enumSwitch"]
@@ -37,7 +37,6 @@ Such an entry names the code that goes away with it, and is complete only when t
 
 ### Structure for Generics
 
-- One walk over supertypes (JLS 4.10.2): it returns all ways to a supertype, and the users combine them. It replaces the separate walks in `views_of`, `NamedMethods::inherited`, and `conflicting_supertype`, which treat a wrong number of type arguments differently.
 - One model of declarations: typed signatures with thrown types (JLS 8.2) are filled from the source and from class files, and descriptors are derived from them. It replaces `recorded_members`, which passes source methods through descriptors, and the three partial tests for return-type-substitutable (JLS 8.4.5).
 - `java.lang.Object` as a class of the hierarchy: its class file gives its methods, and the member algorithm has the implicit members of interfaces (JLS 9.2). It replaces `OBJECT_METHODS`, `validate_object_method_rules`, `redeclares_object_method`, `check_object_method`, and `object_difference`, and removes the refusals of `notify`, `notifyAll`, and `clone` with a more specific result.
 - One relation for overriding (JLS 8.4.8.1, 9.4.1.1): each class keeps the pairs of overriding and overridden methods. It replaces the repeated decisions in `replaces_any`, `is_overridden_by_member`, `takes_place`, and `has_implementation`. The checks of inherited methods (JLS 8.4.8.3, 8.4.8.4) then apply to every class.
@@ -50,7 +49,7 @@ Such an entry names the code that goes away with it, and is complete only when t
 #### Type Arguments of Library Classes
 
 - Real type arguments: an interned table of types with arguments, type variables, and intersections, in place of `TypeArguments::Unknown`, `sees_raw`, and the candidates of `is_undecidable`. A type is raw or has arguments (JLS 4.8), never perhaps one of both. The generic APIs of the JDK (`List<T>`, `Map<K,V>`, `Comparable<T>`, `Iterable<T>`) are read from `lib/modules` into it.
-- Inner classes of generic library classes: they have the type arguments of their enclosing instance (JLS 4.8, 6.5.5). This replaces `View::Undecided` for class files that are not missing.
+- Inner classes of generic library classes: they have the type arguments of their enclosing instance (JLS 4.8, 6.5.5). This replaces `View::Undecided` for inner classes that the source names, and a source class that extends one names the arguments of the enclosing class.
 - Superclass of an anonymous class with type arguments: `select_anonymous_superclass` assumes that each parameter type is known without them, and panics otherwise. It comes before the calls, which make such constructors selectable.
 - Intersection types and bounds: intersection types (JLS 4.9) replace the invented classes `ClassType::Serializable` and `ClassType::CloneableSerializable`. Complete GLB and recursive LUB (`lub`, `mec`, `lcta`; JLS 4.10.4, 5.1.10) are in the same entry, because capture conversion and `?:` need them.
 - Members and calls with known type arguments: members of raw types (JLS 4.8), wildcard containment (JLS 4.5.1), unchecked conversion (JLS 5.1.9), and capture conversion (JLS 5.1.10, applied on value-position array accesses per `ArrayAccessCapture` while reconciling simple expression-name capture per the paired JLS 25 §6.5.6.1 entry in [Known `javac` Bugs](JAVAC-BUGS.md)). Overload selection uses the arguments, also those of the constructor of an inner class, whose signature leaves out parameters of the descriptor. `sema` records a cast where the use requires a type that the erasure does not have.

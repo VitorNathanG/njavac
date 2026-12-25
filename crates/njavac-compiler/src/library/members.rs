@@ -5,14 +5,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::generic::{GenericSignature, GenericType, MemberTypes, Substitution, any_holds};
-use super::hierarchy::{Link, Scope, Supertype, View, is_inherited, views_of};
+use super::hierarchy::{Link, MAX_WAYS, Scope, Supertype, View, is_inherited, views_of};
 use super::signature::{ErasedType, MethodSignature};
 use super::{ACC_ABSTRACT, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ClassFileRecord, MethodRecord};
 use crate::fxhash::FxHashMap;
-
-/// How many more types than one a method can have on the ways to its class. Each class can
-/// double the number.
-const MAX_WAYS: usize = 8;
 
 /// A method and the position of the type that declares it.
 #[derive(Clone, Copy)]
@@ -109,7 +105,7 @@ struct Seen<'t> {
 
 /// The different types that a method has on the ways to its class. There is more than one
 /// only for class files that no source describes, and below raw types.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Ways {
     first: MemberTypes,
     others: Vec<MemberTypes>,
@@ -133,7 +129,7 @@ impl Ways {
             if self.iter().any(|it| *it == types) {
                 continue;
             }
-            if self.others.len() == MAX_WAYS {
+            if self.iter().count() == MAX_WAYS {
                 *self = Self::one(MemberTypes::Unreadable);
                 return;
             }
@@ -295,6 +291,16 @@ fn is_subsignature(
 }
 
 impl<'t> Seen<'t> {
+    /// The types of the method in a class that has the type `link` for the one that sees it.
+    fn in_subtype(&self, link: &Link) -> Ways {
+        match link {
+            Link::Raw => self.raw.clone(),
+            Link::Typed(substitution) => self.types.substitute(substitution),
+            Link::NotKnown if self.types == self.raw => self.types.clone(),
+            Link::NotKnown => Ways::one(MemberTypes::Unreadable),
+        }
+    }
+
     /// Whether the signature is a subsignature of that of `other` in the same class. Nothing
     /// if the ways to the methods give different answers.
     fn is_subsignature_of(&self, other: &Self) -> Option<bool> {
@@ -355,13 +361,10 @@ impl<'t> NamedMethods<'t> {
         let class = &self.types[position];
         let mut inherited: Vec<Seen<'t>> = Vec::new();
         for (&parent, link) in class.parents.iter().zip(&class.links) {
+            let of_raw = link.through(&self.types[parent], &Link::Raw);
             // One supertype sees each method once.
             let of_others = inherited.len();
             for seen in &self.seen[parent] {
-                let types = match link {
-                    Link::Raw | Link::WrongNumber => seen.raw.clone(),
-                    Link::Typed(substitution) => seen.types.substitute(substitution),
-                };
                 let owner = &self.types[seen.member.owner].record;
                 let is_inherited = is_inheritable(owner, seen.member.method, &class.record);
                 let found = Seen {
@@ -370,12 +373,8 @@ impl<'t> NamedMethods<'t> {
                         Status::Member if !is_inherited => Status::NotInherited,
                         status => status,
                     },
-                    raw: if self.types[parent].scope.has_raw_type() {
-                        seen.raw.clone()
-                    } else {
-                        types.clone()
-                    },
-                    types,
+                    types: seen.in_subtype(link),
+                    raw: seen.in_subtype(&of_raw),
                 };
                 let mut known = inherited[..of_others].iter_mut();
                 match known.find(|it| it.member.is_same(&found.member)) {

@@ -24,16 +24,53 @@ pub(crate) struct Supertype {
     pub(super) scope: Scope,
 }
 
-/// How a class names a direct supertype.
-#[derive(Debug)]
+/// How many different types a class can have for one of its supertypes, or for a method, before
+/// others count as not known. Each class on the ways to it can double the number.
+pub(super) const MAX_WAYS: usize = 8;
+
+/// The type that a class has for one of its supertypes.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Link {
     Raw,
-    /// With a number of type arguments that the supertype does not have, which only a class file
-    /// can write that was compiled against another version of it. Its methods are inherited as those
-    /// of a raw type, but it is not known whether it is one.
-    WrongNumber,
-    /// With these types for the type parameters in scope in the supertype.
+    /// With these types for the type parameters in scope in the supertype, or without type
+    /// parameters.
     Typed(Substitution),
+    /// The name of an inner class of a generic class does not tell its type arguments, or a class
+    /// file gives a number of them that the supertype does not have, because it was compiled
+    /// against another version of it.
+    NotKnown,
+}
+
+impl Link {
+    /// The type that a class has for `supertype`, if a type of the class names it in this way
+    /// and the class has the type `subtype` for that one.
+    pub(super) fn through(&self, supertype: &Supertype, subtype: &Self) -> Self {
+        if !supertype.scope.has_raw_type() {
+            return Self::Typed(Substitution::new());
+        }
+        match (self, subtype) {
+            // The supertypes of a raw type are erased (JLS 25 §4.8).
+            (Self::Raw, _) | (_, Self::Raw) => Self::Raw,
+            (Self::NotKnown, _) | (_, Self::NotKnown) => Self::NotKnown,
+            (Self::Typed(own), Self::Typed(subtype)) => {
+                let own = own.iter();
+                let own = own.map(|(name, ty)| (Arc::clone(name), ty.substitute(subtype)));
+                Self::Typed(own.collect())
+            }
+        }
+    }
+
+    /// Whether both are one type, if the known parts decide this.
+    fn equals(&self, other: &Self) -> Option<bool> {
+        match (self, other) {
+            (Self::NotKnown, _) | (_, Self::NotKnown) => None,
+            (Self::Raw, Self::Raw) => Some(true),
+            (Self::Raw, Self::Typed(_)) | (Self::Typed(_), Self::Raw) => Some(false),
+            (Self::Typed(own), Self::Typed(other)) => {
+                all_equal(own, other, |(_, a), (_, b)| a.equals(b))
+            }
+        }
+    }
 }
 
 /// The source classes by their binary names. They take the place of those of the library.
@@ -134,7 +171,8 @@ pub(super) fn supertypes(
 }
 
 /// How a class with the type parameters `own` in scope names a direct supertype with
-/// `arguments`.
+/// `arguments`. A class file also has those of enclosing classes, and no source class extends an
+/// inner class of a generic class.
 fn link(
     library: &Library,
     supertype: &Supertype,
@@ -155,7 +193,7 @@ fn link(
             return Ok(if arguments.is_empty() {
                 Link::Raw
             } else {
-                Link::WrongNumber
+                Link::NotKnown
             });
         }
         let is_outer = **class != *record.name;
@@ -187,37 +225,51 @@ pub(crate) enum View {
     Undecided,
 }
 
-/// How a type of the class at the start of `types` sees each of `types`. It is raw if the class
-/// has type parameters and `has_arguments` does not hold.
-pub(super) fn views_of(types: &[Supertype], has_arguments: bool) -> Vec<View> {
-    let mut views: Vec<Option<View>> = vec![None; types.len()];
-    let itself = if has_arguments {
-        View::NotRaw
-    } else {
-        View::Raw
-    };
-    views[0] = Some(types[0].scope.restrict(&types[0].record, itself));
+/// The different types that the class at the start of `types` has for each of `types` on the ways
+/// to it (JLS 25 §4.10.2), if it has the type `itself`.
+fn ways(types: &[Supertype], itself: Link) -> Vec<Vec<Link>> {
+    let mut ways: Vec<Vec<Link>> = types.iter().map(|_| Vec::new()).collect();
+    ways[0].push(itself);
     for (position, ty) in types.iter().enumerate() {
-        let view = views[position].expect("a subtype comes before each supertype");
+        // A subtype comes before each supertype.
+        let (known, above) = ways.split_at_mut(position + 1);
         for (&parent, link) in ty.parents.iter().zip(&ty.links) {
-            let supertype = &types[parent];
-            let found = match (link, view) {
-                (Link::Raw, _) => View::Raw,
-                (Link::Typed(_), view) => view,
-                (Link::WrongNumber, _) => View::Undecided,
-            };
-            let found = supertype.scope.restrict(&supertype.record, found);
-            // Two ways to the type can differ.
-            let known = views[parent].get_or_insert(found);
-            if *known != found {
-                *known = View::Undecided;
+            let of_parent = &mut above[parent - position - 1];
+            for subtype in &known[position] {
+                let found = link.through(&types[parent], subtype);
+                if of_parent.contains(&found) {
+                    continue;
+                }
+                if of_parent.len() < MAX_WAYS {
+                    of_parent.push(found);
+                } else if !of_parent.contains(&Link::NotKnown) {
+                    of_parent.push(Link::NotKnown);
+                }
             }
         }
     }
-    let known = views.into_iter();
-    known
-        .map(|it| it.expect("each type is a supertype of the first one"))
-        .collect()
+    ways
+}
+
+/// How a type of the class at the start of `types` sees each of `types`. It is raw if the class
+/// has type parameters and `has_arguments` does not hold.
+pub(super) fn views_of(types: &[Supertype], has_arguments: bool) -> Vec<View> {
+    let view = |ways: Vec<Link>| {
+        let mut views = ways.iter().map(|it| match it {
+            Link::Raw => View::Raw,
+            Link::Typed(_) => View::NotRaw,
+            Link::NotKnown => View::Undecided,
+        });
+        let first = views.next().expect("there is a way to each supertype");
+        // Two ways to the type can differ.
+        if views.all(|it| it == first) {
+            first
+        } else {
+            View::Undecided
+        }
+    };
+    let itself = types[0].scope.named(&types[0].record, has_arguments);
+    ways(types, itself).into_iter().map(view).collect()
 }
 
 /// The type parameters in scope in a class (JLS 25 §6.3).
@@ -270,17 +322,16 @@ impl Scope {
         !self.levels.is_empty() || self.missing.is_some()
     }
 
-    /// How a type sees `class`, which has this scope, if the way to it gives `view`. The name of
-    /// an inner class of a generic class does not tell whether it is raw: `D.In` has the type
-    /// arguments of `C` if `D` extends `C<String>`, which declares `In`.
-    fn restrict(&self, class: &ClassFileRecord, view: View) -> View {
+    /// The type that the source names as `class`, which has this scope, with or without type
+    /// arguments. Those of enclosing classes are not known.
+    fn named(&self, class: &ClassFileRecord, has_arguments: bool) -> Link {
         let is_own = |(level, _): &(Arc<str>, _)| **level == *class.name;
         if self.missing.is_some() || !self.levels.iter().all(is_own) {
-            View::Undecided
-        } else if self.levels.is_empty() {
-            View::NotRaw
+            Link::NotKnown
+        } else if self.levels.is_empty() || has_arguments {
+            Link::Typed(self.types.clone())
         } else {
-            view
+            Link::Raw
         }
     }
 
@@ -371,45 +422,14 @@ pub(super) fn is_in_generic_class(
 /// A supertype that others give different type arguments, or of which one names the raw type
 /// (JLS 25 §8.1.5).
 pub(crate) fn conflicting_supertype(types: &[Supertype]) -> Option<&Supertype> {
-    // The first way to each type.
-    let mut uses: Vec<Option<Link>> = types.iter().map(|_| None).collect();
-    uses[0] = Some(Link::Typed(types[0].scope.types.clone()));
-    for (position, ty) in types.iter().enumerate() {
-        let used = uses[position].take();
-        let used = used.expect("a subtype comes before each supertype");
-        for (&parent, link) in ty.parents.iter().zip(&ty.links) {
-            let supertype = &types[parent];
-            let found = match (link, &used) {
-                (Link::Raw | Link::WrongNumber, _) => Link::Raw,
-                (Link::Typed(_), Link::Raw | Link::WrongNumber)
-                    if supertype.scope.has_raw_type() =>
-                {
-                    Link::Raw
-                }
-                (Link::Typed(link), Link::Raw | Link::WrongNumber) => Link::Typed(link.clone()),
-                (Link::Typed(link), Link::Typed(used)) => {
-                    let link = link.iter();
-                    let link = link.map(|(name, ty)| (Arc::clone(name), ty.substitute(used)));
-                    Link::Typed(link.collect())
-                }
-            };
-            let Some(known) = &uses[parent] else {
-                uses[parent] = Some(found);
-                continue;
-            };
-            let is_equal = match (known, &found) {
-                (Link::Raw, Link::Raw) => Some(true),
-                (Link::Typed(known), Link::Typed(found)) => {
-                    all_equal(known, found, |(_, a), (_, b)| a.equals(b))
-                }
-                _ => Some(false),
-            };
-            if supertype.record.is_generic() && is_equal == Some(false) {
-                return Some(supertype);
-            }
-        }
-    }
-    None
+    let ways = ways(types, Link::Typed(types[0].scope.types.clone()));
+    let differs = |ways: &Vec<Link>| {
+        let mut pairs = ways.iter().enumerate();
+        pairs.any(|(index, a)| ways[..index].iter().any(|b| a.equals(b) == Some(false)))
+    };
+    let mut supertypes = types.iter().zip(&ways);
+    let conflicting = supertypes.find(|(ty, ways)| ty.record.is_generic() && differs(ways));
+    conflicting.map(|(ty, _)| ty)
 }
 
 /// For each direct supertype of the class at the start of `types`, without `Object`, whether
