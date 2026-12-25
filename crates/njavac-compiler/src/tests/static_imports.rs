@@ -47,18 +47,18 @@ fn the_syntax_of_static_imports() {
     refuse(&[
         (
             ParseError,
-            "expected Dot, found Semicolon",
+            "expected `.`, found `;`",
             &["import static F1¦;"],
         ),
         (
             ParseError,
-            "expected identifier, found Star",
-            &["import static ¦*;"],
+            "expected identifier, found `*`",
+            &["import static¦ *;"],
         ),
         (
             ParseError,
-            "expected identifier, found Static",
-            &["import static ¦static p.F1.x;"],
+            "expected identifier, found `static`",
+            &["import static¦ static p.F1.x;"],
         ),
         (
             ParseError,
@@ -238,7 +238,7 @@ fn imported_fields_behave_like_those_of_their_class() {
             UnsupportedSemantic,
             "a switch over this type is unsupported",
             &["import static java.util.logging.Level.*; class C { \
-               void f(Object o) { ¦switch (o) { case INFO: default: } } }"],
+               void f(Object o) { switch (¦o) { case INFO: default: } } }"],
         ),
     ]);
     assert_refused(

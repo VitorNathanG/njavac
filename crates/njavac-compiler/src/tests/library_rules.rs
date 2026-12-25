@@ -842,22 +842,22 @@ fn members_that_cannot_be_selected_are_refused() {
         (
             SemanticError,
             "cannot assign a value to final variable `BOTH`",
-            &["void f() { ¦Left.BOTH = 1; }"],
+            &["void f() { Left¦.BOTH = 1; }"],
         ),
         (
             SemanticError,
             "cannot assign a value to final variable `out`",
-            &["void f() { ¦System.out = null; }"],
+            &["void f() { System¦.out = null; }"],
         ),
         (
             SemanticError,
             "cannot assign a value to final variable `limit`",
-            &["void f(Sub s) { ¦s.limit = 1; }"],
+            &["void f(Sub s) { s¦.limit = 1; }"],
         ),
         (
             SemanticError,
             "cannot assign a value to final variable `PI`",
-            &["void f() { ¦Math.PI += 1; }", "void f() { ¦Math.PI++; }"],
+            &["void f() { Math¦.PI += 1; }", "void f() { Math¦.PI++; }"],
         ),
     ]);
 }
@@ -1005,24 +1005,24 @@ fn boxing_and_unboxing_follow_the_context() {
         (
             SemanticError,
             "cannot assign `int` to `Long`",
-            &["void f() { Long ¦l = 1; }"],
+            &["void f() { Long l = ¦1; }"],
         ),
         (
             SemanticError,
             "cannot assign `char` to `Integer`",
-            &["void f() { Integer ¦i = 'a'; }"],
+            &["void f() { Integer i = ¦'a'; }"],
         ),
         (
             SemanticError,
             "cannot assign `Integer` to `byte`",
-            &["void f() { final Integer k = 5; byte ¦b = k; }"],
+            &["void f() { final Integer k = 5; byte b = ¦k; }"],
         ),
         (
             SemanticError,
             "incompatible types: `int` cannot be converted to `Byte`",
             &[
-                "void f() { Object ¦o = (Byte) 1; }",
-                "void f(Byte b) { ¦b += 1; }",
+                "void f() { Object o = (Byte) ¦1; }",
+                "void f(Byte b) { b += ¦1; }",
             ],
         ),
         (
@@ -1034,76 +1034,76 @@ fn boxing_and_unboxing_follow_the_context() {
             SemanticError,
             "cannot assign `int` to `Byte`",
             &[
-                "void f() { Byte ¦b = 128; }",
-                "void f(int i) { Byte ¦b = i; }",
+                "void f() { Byte b = ¦128; }",
+                "void f(int i) { Byte b = ¦i; }",
             ],
         ),
         (
             SemanticError,
             "cannot assign `Long` to `int`",
-            &["void f(Long l) { int ¦i = l; }"],
+            &["void f(Long l) { int i = ¦l; }"],
         ),
         (
             SemanticError,
             "cannot assign `Object` to `int`",
-            &["void f(Object o) { int ¦i = o; }"],
+            &["void f(Object o) { int i = ¦o; }"],
         ),
         (
             SemanticError,
             "cannot assign `null` to `int`",
-            &["void f(boolean b, Integer i) { int ¦x = b ? i : null; }"],
+            &["void f(boolean b, Integer i) { int x = b ? i : ¦null; }"],
         ),
         (
             SemanticError,
             "cannot assign `int[]` to `int`",
             &[
-                "void f(boolean b, int[] i, long[] l) { int ¦x = b ? i : l; }",
-                "static int[] a; static final int ¦N = true ? 1 : a;",
+                "void f(boolean b, int[] i, long[] l) { int x = b ? ¦i : l; }",
+                "static int[] a; static final int N = true ? 1 : ¦a;",
             ],
         ),
         (
             SemanticError,
             "cannot assign `int` to `String`",
-            &["static final String ¦S = true ? \"a\" : 1;"],
+            &["static final String S = true ? \"a\" : ¦1;"],
         ),
         (
             SemanticError,
             "incompatible types: `int` cannot be converted to `Long`",
-            &["void f(int i) { Object ¦o = (Long) i; }"],
+            &["void f(int i) { Object o = (Long) ¦i; }"],
         ),
         (
             SemanticError,
             "incompatible types: `Integer` cannot be converted to `short`",
-            &["void f(Integer i) { short ¦s = (short) i; }"],
+            &["void f(Integer i) { short s = (short) ¦i; }"],
         ),
         (
             SemanticError,
             "incompatible types: `String` cannot be converted to `int`",
-            &["void f(String s) { int ¦i = (int) s; }"],
+            &["void f(String s) { int i = (int) ¦s; }"],
         ),
         (
             SemanticError,
             "incompatible types: `null` cannot be converted to `int`",
-            &["void f() { int ¦i = (int) null; }"],
+            &["void f() { int i = (int) ¦null; }"],
         ),
         (
             SemanticError,
             "invalid equality operands",
             &[
-                "boolean f(Object o) { ¦return o == 1; }",
-                "boolean f(Boolean b) { ¦return b == 1; }",
-                "boolean f() { ¦return null == 1; }",
+                "boolean f(Object o) { return o ¦== 1; }",
+                "boolean f(Boolean b) { return b ¦== 1; }",
+                "boolean f() { return null ¦== 1; }",
             ],
         ),
         (
             SemanticError,
             "switch case constant for an `Integer` must have type int",
-            &["void f(Integer i) { switch (i) { ¦case 'a': } }"],
+            &["void f(Integer i) { switch (i) { case ¦'a': } }"],
         ),
         (
             SemanticError,
             "if condition requires boolean operands",
-            &["void f(Integer i) { ¦if (i) {} }"],
+            &["void f(Integer i) { if (¦i) {} }"],
         ),
     ]);
 }
@@ -1129,64 +1129,64 @@ fn reference_conversions_follow_the_class_files() {
         (
             SemanticError,
             "cannot assign `int` to `Integer`",
-            &["void f() { Integer ¦i = 1; } } class Integer {"],
+            &["void f() { Integer i = ¦1; } } class Integer {"],
         ),
         (
             SemanticError,
             "increment/decrement operator requires numeric operands",
-            &["void f(StringBuilder s) { ¦s++; }"],
+            &["void f(StringBuilder s) { s¦++; }"],
         ),
         (
             SemanticError,
             "invalid compound assignment operands",
             &[
-                "void f(StringBuilder s) { ¦s -= 1; }",
-                "void f(StringBuilder s) { ¦s += \"b\"; }",
-                "void f(Integer[] a) { ¦a += \"b\"; }",
-                "void f(CharSequence s, Object o) { ¦s += o; }",
-                "void f(CharSequence s) { ¦s += 1; }",
-                "void f(CharSequence s) { ¦s -= \"a\"; }",
-                "void f(Object o, Integer i) { ¦o += i; }",
-                "void f(Integer i) { ¦i += \"a\"; }",
+                "void f(StringBuilder s) { s ¦-= 1; }",
+                "void f(StringBuilder s) { s ¦+= \"b\"; }",
+                "void f(Integer[] a) { a ¦+= \"b\"; }",
+                "void f(CharSequence s, Object o) { s ¦+= o; }",
+                "void f(CharSequence s) { s ¦+= 1; }",
+                "void f(CharSequence s) { s ¦-= \"a\"; }",
+                "void f(Object o, Integer i) { o ¦+= i; }",
+                "void f(Integer i) { i ¦+= \"a\"; }",
             ],
         ),
         (
             SemanticError,
             "cannot assign `Number` to `Integer`",
-            &["void f(Number n) { Integer ¦i = n; }"],
+            &["void f(Number n) { Integer i = ¦n; }"],
         ),
         (
             SemanticError,
             "cannot assign `int` to `StringBuilder`",
-            &["void f() { StringBuilder ¦s = 1; }"],
+            &["void f() { StringBuilder s = ¦1; }"],
         ),
         (
             UnsupportedSemantic,
             "this comparison of library types is unsupported",
-            &["boolean f() { ¦return Integer.TYPE == Long.TYPE; }"],
+            &["boolean f() { return Integer.TYPE ¦== Long.TYPE; }"],
         ),
         (
             SemanticError,
             "incomparable types: `Integer` and `Long`",
-            &["boolean f(Integer i, Long l) { ¦return i == l; }"],
+            &["boolean f(Integer i, Long l) { return i ¦== l; }"],
         ),
         (
             UnsupportedSemantic,
             "a conditional expression over unrelated types is unsupported",
             &[
-                "Object f(boolean b, int[] i, Long l) { ¦return (Object) (b ? i : l); }",
-                "void f(boolean b, int[] i, long[] l, Half h) { Object ¦o = (Object) (b ? b ? i : l : h); }",
+                "Object f(boolean b, int[] i, Long l) { return (Object) (b ¦? i : l); }",
+                "void f(boolean b, int[] i, long[] l, Half h) { Object o = (Object) (b ¦? b ? i : l : h); }",
             ],
         ),
         (
             UnsupportedSemantic,
             "a switch over this type is unsupported",
             &[
-                "void f(Long i) { ¦switch (i) { default: } }",
-                "void f(Thread t) { ¦switch (t.getState()) {} }",
-                "void f(Thread t) { ¦switch (t.getState()) { case NEW: break; default: } }",
-                "void f(Object o) { ¦switch (o) { case Sub.NONE: } }",
-                "void f(boolean b) { ¦switch (b ? \"a\" : new int[1]) { case Sub.NONE: } }",
+                "void f(Long i) { switch (¦i) { default: } }",
+                "void f(Thread t) { switch (t.getState¦()) {} }",
+                "void f(Thread t) { switch (t.getState¦()) { case NEW: break; default: } }",
+                "void f(Object o) { switch (¦o) { case Sub.NONE: } }",
+                "void f(boolean b) { switch (b ¦? \"a\" : new int[1]) { case Sub.NONE: } }",
             ],
         ),
     ]);
@@ -1242,20 +1242,20 @@ fn constants_replace_reads() {
         (
             SemanticError,
             "cannot assign `int` to `byte`",
-            &["byte f(Values v) { ¦return v.each; }"],
+            &["byte f(Values v) { return v¦.each; }"],
         ),
         (
             SemanticError,
             "switch case label must be a constant expression",
             &[
-                "void f(int x) { switch (x) { ¦case Values.open: } }",
-                "void f(int x, Values v) { switch (x) { ¦case v.B: } }",
+                "void f(int x) { switch (x) { case Values¦.open: } }",
+                "void f(int x, Values v) { switch (x) { case v¦.B: } }",
             ],
         ),
         (
             SemanticError,
             "duplicate case label `-3`",
-            &["void f(int x) { switch (x) { case Values.B: ¦case -3: } }"],
+            &["void f(int x) { switch (x) { case Values.B: case ¦-3: } }"],
         ),
     ]);
 }

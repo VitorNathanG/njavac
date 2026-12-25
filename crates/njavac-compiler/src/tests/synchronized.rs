@@ -20,28 +20,25 @@ fn a_synchronized_statement_locks_a_reference() {
         &library,
         "`synchronized` requires a value of a reference type",
         &[
-            "void m() { ¦synchronized (1) { } }",
-            "void m(boolean b) { ¦synchronized (b) { } }",
-            "void m() { ¦synchronized (null) { } }",
+            "void m() { synchronized (¦1) { } }",
+            "void m(boolean b) { synchronized (¦b) { } }",
+            "void m() { synchronized (¦null) { } }",
         ],
     );
     refuse_members(
         &library,
         "void expression cannot be used as a value",
-        &["void m() { ¦synchronized (m()) { } }"],
+        &["void m() { synchronized (m¦()) { } }"],
     );
     let refused = |message: &str, statement: &str| {
         let program = format!("class X {{ void m(Object o) {{ {statement} }} }}");
         refuse(&library, &[(ParseError, message, &[&program])]);
     };
-    refused("expected LBrace, found Semicolon", "synchronized (o)¦;");
-    refused("expected LParen, found LBrace", "synchronized ¦{ }");
-    refused(
-        "unexpected token in expression: RParen",
-        "synchronized (¦) { }",
-    );
-    refused("expected LParen, found Class", "synchronized ¦class L { }");
-    refused("expected LParen, found Colon", "synchronized¦: { }");
+    refused("expected `{`, found `;`", "synchronized (o)¦;");
+    refused("expected `(`, found `{`", "synchronized¦ { }");
+    refused("expected an expression, found `)`", "synchronized (¦) { }");
+    refused("expected `(`, found `class`", "synchronized¦ class L { }");
+    refused("expected `(`, found `:`", "synchronized¦: { }");
     refused(
         "`synchronized` cannot be used as an identifier",
         "int ¦synchronized = 1;",

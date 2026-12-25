@@ -94,13 +94,13 @@ fn the_syntax_of_interfaces_is_checked() {
             ),
             (
                 ParseError,
-                "expected LBrace, found Ident(\"implements\")",
-                &["interface I ¦implements Runnable {}"],
+                "expected `{`, found `implements`",
+                &["interface I¦ implements Runnable {}"],
             ),
             (
                 ParseError,
-                "expected LBrace, found Ident(\"permits\")",
-                &["interface I ¦permits J {}"],
+                "expected `{`, found `permits`",
+                &["interface I¦ permits J {}"],
             ),
             (
                 ParseError,
@@ -159,10 +159,10 @@ fn the_syntax_of_interfaces_is_checked() {
             ),
             (
                 ParseError,
-                "expected Semicolon, found LBrace",
+                "expected `;`, found `{`",
                 &[
-                    "interface I { void m() ¦{} }",
-                    "interface I { abstract void m() ¦{} }",
+                    "interface I { void m()¦ {} }",
+                    "interface I { abstract void m()¦ {} }",
                 ],
             ),
             (
@@ -172,7 +172,7 @@ fn the_syntax_of_interfaces_is_checked() {
             ),
             (
                 ParseError,
-                "expected identifier, found LParen",
+                "expected identifier, found `(`",
                 &["interface I { I¦(); }", "interface I { public I¦() {} }"],
             ),
             (
@@ -544,7 +544,7 @@ fn members_of_interfaces_are_used() {
             (
                 SemanticError,
                 "`this` cannot be referenced from a static context",
-                &["interface I { Object ¦A = this; }"],
+                &["interface I { Object A = ¦this; }"],
             ),
             (
                 SemanticError,
@@ -622,9 +622,9 @@ fn values_convert_between_classes_and_interfaces() {
             UnsupportedSemantic,
             "a conditional expression over unrelated types is unsupported",
             &[
-                "class X { I f(boolean c, A a, B b) { ¦return (I) (c ? a : b); } } interface I {} class A implements I {} class B implements I {}",
-                "class X { Object f(boolean c, I i, O o) { ¦return (Object) (c ? i : o); } } interface I {} class O {}",
-                "class X { Object f(boolean c, I i, int[] a) { ¦return (Object) (c ? i : a); } } interface I {}",
+                "class X { I f(boolean c, A a, B b) { return (I) (c ¦? a : b); } } interface I {} class A implements I {} class B implements I {}",
+                "class X { Object f(boolean c, I i, O o) { return (Object) (c ¦? i : o); } } interface I {} class O {}",
+                "class X { Object f(boolean c, I i, int[] a) { return (Object) (c ¦? i : a); } } interface I {}",
             ],
         )],
     );

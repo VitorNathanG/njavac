@@ -123,7 +123,7 @@ fn static_contexts_have_no_current_object() {
                 &["void f() { int this = 1; }", "void f(Negative this) {}"],
             ),
             (
-                "expected identifier, found Lt",
+                "expected identifier, found `<`",
                 &["void f() { this.<String>f(); }"],
             ),
         ],
@@ -143,14 +143,11 @@ fn constructor_declarations_and_calls_are_checked() {
                 "modifier `synchronized` not allowed on constructor",
                 &["synchronized Negative() {}"],
             ),
-            ("expected LBrace, found Semicolon", &["Negative();"]),
+            ("expected `{`, found `;`", &["Negative();"]),
+            ("expected `;`, found `}`", &["Negative() { super() }"]),
+            ("expected identifier, found `(`", &["Other() {}"]),
             (
-                "expected Semicolon, found RBrace",
-                &["Negative() { super() }"],
-            ),
-            ("expected identifier, found LParen", &["Other() {}"]),
-            (
-                "unexpected token in expression: Lt",
+                "expected an expression, found `<`",
                 &["Negative(int a) {} Negative() { <String>this(1); }"],
             ),
             (
@@ -329,7 +326,7 @@ fn object_creation_selects_a_constructor() {
     assert_rejections(
         ParseError,
         &[(
-            "expected a type, found Lt",
+            "expected a type, found `<`",
             &["void f() { new <String>Negative(); }"],
         )],
     );
@@ -610,13 +607,6 @@ fn inherited_object_methods_take_part_in_overload_resolution() {
                 &["void f() { finalize(); }"],
             ),
             (
-                "void expression cannot be used as a value",
-                &[
-                    "void f(Negative c) { int x = c.notify(); }",
-                    "void f(Negative c) { boolean b = c.notifyAll(); }",
-                ],
-            ),
-            (
                 "cannot find method `toString` with 1 argument(s)",
                 &[
                     "void f(Negative c) { c.toString(1); }",
@@ -668,6 +658,7 @@ fn inherited_object_methods_take_part_in_overload_resolution() {
                 "`java.lang.Object` method `notify` is unsupported",
                 &[
                     "void f(Negative c) { c.notify(); }",
+                    "void f(Negative c) { int x = c.notify(); }",
                     "void f(String o) { o.notify(); }",
                 ],
             ),

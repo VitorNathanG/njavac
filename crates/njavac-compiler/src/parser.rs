@@ -30,7 +30,7 @@ use crate::ast::{
 };
 use crate::diagnostic::{CompileResult, Diagnostic, UnitDiagnostic};
 use crate::lexer::{Token, TokenKind};
-use crate::span::Span;
+use crate::span::{Anchor, Span};
 
 const UNSUPPORTED_MODIFIER: &str = "`sealed`, `non-sealed`, and `strictfp` types are unsupported";
 
@@ -88,8 +88,8 @@ struct MemberPlace {
 }
 
 impl Parser {
-    fn expr(&mut self, kind: ExprKind, line: u32) -> ExprId {
-        self.exprs.alloc(kind, line)
+    fn expr(&mut self, kind: ExprKind, anchor: Anchor) -> ExprId {
+        self.exprs.alloc(kind, anchor)
     }
     fn peek(&self) -> &TokenKind {
         &self.tokens[self.pos].kind
@@ -102,6 +102,11 @@ impl Parser {
 
     fn span(&self) -> Span {
         self.tokens[self.pos].span
+    }
+
+    /// The current token as the anchor of an expression.
+    fn anchor(&self) -> Anchor {
+        self.tokens[self.pos].anchor()
     }
 
     fn previous_span(&self) -> Span {
@@ -128,11 +133,15 @@ impl Parser {
             self.bump();
             Ok(())
         } else {
-            Err(Diagnostic::parse(
-                self.span(),
-                format!("expected {:?}, found {:?}", expected, self.peek()),
-            ))
+            Err(self.missing(expected))
         }
+    }
+
+    /// The error for something that is not there. It belongs after the previous token, which can
+    /// be on an earlier line than the next one.
+    fn missing(&self, expected: impl std::fmt::Display) -> Diagnostic {
+        let span = Span::empty(self.previous_span().end);
+        Diagnostic::parse(span, format!("expected {expected}, found {}", self.peek()))
     }
 
     /// Consume an identifier as a source-level name occurrence.
@@ -156,10 +165,7 @@ impl Parser {
             };
             Ok((name, token.span))
         } else {
-            Err(Diagnostic::parse(
-                self.span(),
-                format!("expected identifier, found {:?}", self.peek()),
-            ))
+            Err(self.missing("identifier"))
         }
     }
 
@@ -307,11 +313,14 @@ impl Parser {
         }
         let line = self.line();
         let is_interface = self.is_at_word("interface");
-        if is_interface {
-            self.bump();
-        } else {
-            self.expect(&TokenKind::Class)?;
+        if !is_interface && !matches!(self.peek(), TokenKind::Class) {
+            // Another word can stand in the place of `class`, perhaps as the first of the file.
+            return Err(Diagnostic::parse(
+                self.span(),
+                format!("expected `class`, found {}", self.peek()),
+            ));
         }
+        self.bump();
         let ClassModifiers {
             visibility,
             is_static,
@@ -421,7 +430,7 @@ impl Parser {
         self.classes.push(class);
         let mut members = Vec::new();
         self.skip_semicolons();
-        while !matches!(self.peek(), TokenKind::RBrace) {
+        while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
             self.member = Some(MemberPlace {
                 class: position,
                 position: members.len(),
@@ -456,10 +465,7 @@ impl Parser {
         match self.peek() {
             TokenKind::LBrace => Ok(true),
             TokenKind::Semicolon => Ok(false),
-            other => Err(Diagnostic::parse(
-                self.span(),
-                format!("expected '{{' or ';', found {other:?}"),
-            )),
+            _ => Err(self.missing("`{` or `;`")),
         }
     }
 
@@ -702,7 +708,7 @@ impl Parser {
 
     fn parse_braced_body(&mut self) -> CompileResult<(Vec<crate::ast::Stmt>, u32)> {
         self.expect(&TokenKind::LBrace)?;
-        let stmts = self.local_scope(|it| matches!(it, TokenKind::RBrace))?;
+        let stmts = self.local_scope(|it| matches!(it, TokenKind::RBrace | TokenKind::Eof))?;
         let close_line = self.line();
         self.expect(&TokenKind::RBrace)?;
         Ok((stmts, close_line))
@@ -750,7 +756,7 @@ impl Parser {
         if !matches!(self.peek(), TokenKind::Ident(_)) {
             return Err(Diagnostic::parse(
                 self.span(),
-                format!("expected a type, found {:?}", self.peek()),
+                format!("expected a type, found {}", self.peek()),
             ));
         }
         let first = self.expect_name()?;
@@ -803,7 +809,7 @@ impl Parser {
         if matches!(self.peek(), TokenKind::Comma) {
             self.bump();
         } else {
-            while !matches!(self.peek(), TokenKind::RBrace) {
+            while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
                 elements.push(self.var_initializer()?);
                 if !matches!(self.peek(), TokenKind::Comma) {
                     break;
@@ -840,7 +846,7 @@ impl Parser {
                 return Err(Diagnostic::parse(
                     self.span(),
                     format!(
-                        "expected `)` after a variable arity parameter, found {:?}",
+                        "expected `)` after a variable arity parameter, found {}",
                         self.peek()
                     ),
                 ));
@@ -869,7 +875,7 @@ impl Parser {
         let Some(ty) = primitive_type_of(self.peek()) else {
             return Err(Diagnostic::parse(
                 self.span(),
-                format!("expected a type, found {:?}", self.peek()),
+                format!("expected a type, found {}", self.peek()),
             ));
         };
         self.bump();

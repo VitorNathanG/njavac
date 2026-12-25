@@ -68,7 +68,7 @@ Mitigation: deterministic refusal via `NJC0001`; all accepted layouts remain str
 
 ## Bare-CR line and column displacement in rendered diagnostics
 
-Affected scope and observable limit: `lexer.rs` tracks CR, LF, and CRLF line terminators for `LineNumberTable`, whereas diagnostic rendering in `crates/njavac-compiler/src/diagnostic.rs` splits and counts source lines only on LF. Source files using standalone CR (`\r`) report diagnostic line numbers on an earlier line with inflated byte columns. Emitted bytecode and `LineNumberTable` are unaffected.
+Affected scope and observable limit: `lexer.rs` tracks CR, LF, and CRLF line terminators for `LineNumberTable`, whereas diagnostic rendering in `crates/njavac-compiler/src/diagnostic.rs` splits and counts source lines only on LF. Source files using standalone CR (`\r`) report diagnostic line numbers on an earlier line with inflated columns. Emitted bytecode and `LineNumberTable` are unaffected.
 
 Evidence: static inspection of `crates/njavac-compiler/src/lexer.rs` versus `crates/njavac-compiler/src/diagnostic.rs`. Impact 3: misreported line and column in error output. Frequency 2 (estimate over supported compilations): affects only standalone-CR source files that trigger diagnostics.
 
@@ -148,30 +148,29 @@ Mitigation: a relative path from inside the affected directory works when the fi
 ## Imprecise diagnostic positions
 
 Affected scope and observable limit: accept and reject decisions are correct, but the reported position is not always at the error:
-- A type error inside a multi-line statement is reported at the start of the statement, because `validate_expr` in `crates/njavac-compiler/src/sema/analyzer/attribution.rs` receives the statement or declarator span. An error in a `do ... while` condition is therefore reported at `do`, a whole loop body away (Impact 3, Frequency 3).
-- `z += a` or `z++` on an unassigned local is reported at the start of the enclosing statement instead of at `z` (Impact 1, Frequency 2).
-- A missing `;` or closing delimiter is reported at the next token, which can be several lines below, because `expect` in `crates/njavac-compiler/src/parser.rs` uses the span of the token found (Impact 2, Frequency 4).
-- The caret line is padded with one space per byte, so it is misaligned on tab-indented lines and after non-ASCII text, where the printed column is also too large. The cause is `Diagnostic::render` in `crates/njavac-compiler/src/diagnostic.rs` (Impact 2, Frequency 4).
 - A class that depends on itself can be reported at a member class that is not on the cycle, if another class imports that member class and extends it (Impact 2, Frequency 1).
+- A missing operand or type is reported at the next token, which can be on a later line (Impact 2, Frequency 1).
+- A limit of the class file is reported at the statement or declarator, not at the expression that exceeds it (Impact 2, Frequency 1).
+- The caret line counts each character as one column, so it is misaligned after wide and combining characters (Impact 1, Frequency 1).
 - A source file that is not valid UTF-8 is refused without a line or column (Impact 2, Frequency 1).
 
 Evidence: executed reproducers comparing both compilers' output. Frequencies are estimates over compilations of supported programs, including failed ones.
 
-Mitigation: single-line statements report the correct line. Revisit when adding multi-error recovery. Remove each item once a negative test pins the exact line and column.
+Mitigation: the message names the class or the file. Revisit when adding multi-error recovery. Remove each item once a negative test pins the exact position.
 
 ## Internal names and misleading codes in diagnostics
 
 Affected scope and observable limit: some refusals are correct but describe the problem in the wrong terms:
-- Messages print tokens as Rust `Debug` values, such as `expected Semicolon, found StringLit(JavaString([108, 105, 116]))` (Impact 2, Frequency 5).
+- `int x = o.notify()` returns `NJS1001`, because `notify` is unsupported, although a `void` value is not valid there (Impact 2, Frequency 1).
 - `switch (null) { default: ... }` returns `NJS0001` although the reference compiler accepts it (Impact 2, Frequency 1).
 - ``cannot assign `String` to `String` `` names both types alike if one is a source class `String` of the unnamed package (Impact 1, Frequency 1).
 - `try (Q _ = a, r = b) { }` returns `NJP1001` for the unnamed variable, although a resource with two variables is not valid Java (Impact 1, Frequency 1).
 - Errors of `this(...)`, `super(...)`, and implicit constructor calls name the class with its package, and those of `new` as the source does (Impact 1, Frequency 1).
 - A library class whose own name contains `$` is written with `.` in its place in some messages, such as `q.A.B` for a top-level class `q.A$B` (Impact 1, Frequency 1).
 
-Evidence: executed reproducers; `{:?}` formatting in `crates/njavac-compiler/src/parser.rs` and `crates/njavac-compiler/src/parser/`. Frequencies are estimates over compilations of supported programs, including failed ones.
+Evidence: executed reproducers. Frequencies are estimates over compilations of supported programs, including failed ones.
 
-Mitigation: every case is refused before class-file emission. Revisit when adding multi-error recovery. Remove when tokens print in Java spelling and unsupported forms return `NJS1001` or `NJP1001` with the name of the missing feature.
+Mitigation: every case is refused before class-file emission. Revisit when adding multi-error recovery. Remove when each class is named as the source names it and unsupported forms return `NJS1001` or `NJP1001` with the name of the missing feature.
 
 ## Array types above 255 dimensions and calls above 255 slots refused in unreachable code
 

@@ -266,12 +266,12 @@ fn a_name_in_parentheses_is_a_type_only_before_an_operand() {
         (
             SemanticError,
             "incompatible types: `int` cannot be converted to `Object`",
-            &["boolean ¦x = i instanceof Object;"],
+            &["boolean x = ¦i instanceof Object;"],
         ),
         (
             SemanticError,
             "incompatible types: `int` cannot be converted to `String`",
-            &["Object ¦x = (String) i;"],
+            &["Object x = (String) ¦i;"],
         ),
         (
             SemanticError,

@@ -233,8 +233,6 @@ fn array_type_and_conversion_negatives() {
         ("o.clone();", PROTECTED),
         ("s.clone();", PROTECTED),
         ("o.clone(1);", NO_METHOD),
-        ("Object x = a.notify();", VOID),
-        ("Object x = a.notifyAll();", VOID),
         ("a.equals(v());", VOID),
         ("if (a[0]) {}", "boolean"),
         ("int x = a - n;", "arithmetic operator"),
@@ -385,6 +383,7 @@ fn array_unsupported_semantics() {
         ("Negative.java", with_locals("a.getClass();")),
         ("Negative.java", with_locals("a.notify();")),
         ("Negative.java", with_locals("a.notifyAll();")),
+        ("Negative.java", with_locals("Object x = a.notify();")),
         (
             "Negative.java",
             with_locals("switch (a) { default: break; }"),

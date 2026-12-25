@@ -818,8 +818,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         self.mode = AnalyzerMode::Initializer {
                             current_order: field.member_order,
                         };
-                        let conversion =
-                            self.validate_var_init(init, field.source_type, decl.span, exprs)?;
+                        let conversion = self.validate_var_init(init, field.source_type, exprs)?;
                         self.expr_facts.field_conversions[field.id.index()] = Some(conversion);
                     }
                 }
@@ -923,7 +922,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             EnclosingInstance::Current(outer)
         });
         let caller = ConstructorCaller::Constructor;
-        let (id, call) = self.select_constructor(class, &name, args, caller, span, exprs)?;
+        let (id, call) = self.select_constructor(class, &name, args, caller, exprs)?;
         for field in self.class.own_fields() {
             self.require_field_unassigned(field.id, span)?;
         }
@@ -957,14 +956,12 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             ClassType::Object => Err(object_takes_no_arguments(span).into()),
             ClassType::Source(source) => {
                 let name = self.class_name_at(class, span);
-                let (_, call) =
-                    self.select_constructor(source, &name, args, caller, span, exprs)?;
+                let (_, call) = self.select_constructor(source, &name, args, caller, exprs)?;
                 Ok(call.with_enclosing(enclosing))
             }
             _ => {
                 let name = self.class_name_at(class, span);
-                let call =
-                    self.select_library_constructor(class, &name, args, caller, span, exprs)?;
+                let call = self.select_library_constructor(class, &name, args, caller, exprs)?;
                 Ok(call.with_enclosing(enclosing))
             }
         }
@@ -1543,7 +1540,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             let local = self.declare(&item.name, target, finality)?;
             self.expr_facts.record_local(item.id, local.id);
             if let Some(init) = item.init {
-                let conversion = self.validate_var_init(init, target, item.span, exprs)?;
+                let conversion = self.validate_var_init(init, target, exprs)?;
                 let constant = match init {
                     VarInit::Expr(expr) if decl.is_final => {
                         match (target, self.expr_facts.expr_constant(expr)) {
@@ -1572,11 +1569,10 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         &mut self,
         init: VarInit,
         target: SourceType,
-        span: Span,
         exprs: &ExprArena,
     ) -> SemaResult<ValueConversion> {
         match init {
-            VarInit::Expr(expr) => self.validate_assigned(expr, target, span, exprs),
+            VarInit::Expr(expr) => self.validate_assigned(expr, target, exprs),
             VarInit::ArrayInit(id) => {
                 self.validate_array_init(id, target, exprs)?;
                 Ok(ValueConversion::Reference)
@@ -1601,7 +1597,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         let component = array.component_type();
         let mut element_conversions = Vec::with_capacity(init.elements.len());
         for &element in &init.elements {
-            element_conversions.push(self.validate_var_init(element, component, init.span, exprs)?);
+            element_conversions.push(self.validate_var_init(element, component, exprs)?);
         }
         self.expr_facts.record_array_init(
             id,
@@ -1613,26 +1609,20 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         Ok(())
     }
 
-    fn validate_stmt_expr(
-        &mut self,
-        expr: ExprId,
-        span: Span,
-        exprs: &ExprArena,
-    ) -> SemaResult<()> {
+    fn validate_stmt_expr(&mut self, expr: ExprId, exprs: &ExprArena) -> SemaResult<()> {
         match &exprs[expr] {
             ExprKind::Call { target, args } => {
-                let _ =
-                    self.validate_call(expr, *target, args, span, exprs, ResultUse::Discarded)?;
+                let _ = self.validate_call(expr, *target, args, exprs, ResultUse::Discarded)?;
                 Ok(())
             }
             ExprKind::NewObject(_)
             | ExprKind::Assign { .. }
             | ExprKind::CompoundAssign { .. }
             | ExprKind::Update { .. } => {
-                let _ = self.validate_expr_value(expr, span, exprs)?;
+                let _ = self.validate_expr_value(expr, exprs)?;
                 Ok(())
             }
-            _ => Err(Diagnostic::semantic(span, "not a statement expression").into()),
+            _ => Err(Diagnostic::semantic(exprs.span(expr), "not a statement expression").into()),
         }
     }
 
@@ -1836,7 +1826,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 Ok(true)
             }
             StmtKind::Expr(expr) => {
-                self.validate_stmt_expr(*expr, stmt.span, exprs)?;
+                self.validate_stmt_expr(*expr, exprs)?;
                 Ok(true)
             }
             StmtKind::ConstructorCall { .. } => Err(Diagnostic::semantic(
@@ -1860,9 +1850,9 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         let return_type = *return_type;
                         match (return_type.is_void(), expr) {
                             (true, None) => {}
-                            (true, Some(_)) => {
+                            (true, Some(value)) => {
                                 return Err(Diagnostic::semantic(
-                                    stmt.span,
+                                    exprs.span(*value),
                                     "cannot return a value from a void method",
                                 )
                                 .into());
@@ -1875,12 +1865,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                                 .into());
                             }
                             (false, Some(expr_id)) => {
-                                let conv = self.validate_assigned(
-                                    *expr_id,
-                                    return_type,
-                                    stmt.span,
-                                    exprs,
-                                )?;
+                                let conv = self.validate_assigned(*expr_id, return_type, exprs)?;
                                 let previous = self.return_conversions.insert(*expr_id, conv);
                                 assert!(
                                     previous.is_none(),
@@ -1898,9 +1883,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             StmtKind::Try { block, catches } => self.validate_try(block, catches, exprs),
             StmtKind::TryFinally { block, finally } => self.validate_finally(block, finally, exprs),
             StmtKind::TryResource(statement) => self.validate_try_resource(statement, exprs),
-            StmtKind::Synchronized(statement) => {
-                self.validate_synchronized(statement, stmt.span, exprs)
-            }
+            StmtKind::Synchronized(statement) => self.validate_synchronized(statement, exprs),
             StmtKind::Assert { condition, message } => {
                 self.validate_assert(*condition, *message, stmt.span, exprs)?;
                 Ok(true)
@@ -1915,7 +1898,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 then_branch,
                 else_branch,
             } => {
-                let cond_bool = self.validate_condition(*cond, stmt.span, exprs, "if condition")?;
+                let cond_bool = self.validate_condition(*cond, exprs, "if condition")?;
 
                 let taken = self.expr_facts.boolean_flow(*cond).code_free();
                 let is_omitted = self.is_omitted;
@@ -2058,8 +2041,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 let active_base = self.active_vars.len();
                 self.push_loop(immediate_label, active_base, active_base);
 
-                let cond_bool =
-                    self.validate_condition(*cond, stmt.span, exprs, "while condition")?;
+                let cond_bool = self.validate_condition(*cond, exprs, "while condition")?;
                 let const_bool = self.const_bool_value(*cond);
 
                 self.flow = cond_bool.when_true;
@@ -2086,22 +2068,22 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     ForInit::LocalDecl(decl) => self.validate_local_decl(decl, exprs)?,
                     ForInit::Exprs(init_exprs) => {
                         for item in init_exprs {
-                            self.validate_stmt_expr(item.expr, item.span, exprs)?;
+                            self.validate_stmt_expr(item.expr, exprs)?;
                         }
                     }
                 }
                 let continue_active_base = self.active_vars.len();
                 self.push_loop(immediate_label, break_active_base, continue_active_base);
 
-                let (cond_when_true, cond_when_false, const_bool) =
-                    if let Some(cond) = &for_stmt.cond {
-                        let cond_bool =
-                            self.validate_condition(cond.expr, cond.span, exprs, "for condition")?;
-                        let const_bool = self.const_bool_value(cond.expr);
-                        (cond_bool.when_true, cond_bool.when_false, const_bool)
-                    } else {
-                        (self.flow.clone(), self.vacuous(), Some(true))
-                    };
+                let (cond_when_true, cond_when_false, const_bool) = if let Some(cond) =
+                    &for_stmt.cond
+                {
+                    let cond_bool = self.validate_condition(cond.expr, exprs, "for condition")?;
+                    let const_bool = self.const_bool_value(cond.expr);
+                    (cond_bool.when_true, cond_bool.when_false, const_bool)
+                } else {
+                    (self.flow.clone(), self.vacuous(), Some(true))
+                };
 
                 self.flow = cond_when_true;
                 let _ = self.validate_stmt(&for_stmt.body, exprs, const_bool != Some(false))?;
@@ -2113,7 +2095,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
 
                 self.flow = after_body_and_cont;
                 for item in &for_stmt.update {
-                    self.validate_stmt_expr(item.expr, item.span, exprs)?;
+                    self.validate_stmt_expr(item.expr, exprs)?;
                 }
                 self.flow.truncate_above(continue_active_base);
                 let du_back_edge = self.flow.du.clone();
@@ -2138,8 +2120,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 before_cond.truncate_above(active_base);
 
                 self.flow = before_cond;
-                let cond_bool =
-                    self.validate_condition(*cond, stmt.span, exprs, "do-while condition")?;
+                let cond_bool = self.validate_condition(*cond, exprs, "do-while condition")?;
                 let const_bool = self.const_bool_value(*cond);
                 let du_back_edge = cond_bool.when_true.du;
 
@@ -2160,7 +2141,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     String,
                 }
 
-                let declared_ty = self.validate_expr_value(*selector, stmt.span, exprs)?;
+                let declared_ty = self.validate_expr_value(*selector, exprs)?;
                 let selector_ty = match unboxed_type(self.class.classes, declared_ty) {
                     Some(
                         PrimitiveType::Byte
@@ -2174,7 +2155,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     SwitchSelector::String
                 } else if self.is_unsupported_selector(selector_ty, groups, exprs)? {
                     return Err(Diagnostic::unsupported_semantic(
-                        stmt.span,
+                        exprs.span(*selector),
                         "a switch over this type is unsupported",
                     )
                     .into());
@@ -2211,7 +2192,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         .into());
                     }
                     return Err(Diagnostic::unsupported_semantic(
-                        stmt.span,
+                        exprs.span(*selector),
                         "reference-type switch is unsupported",
                     )
                     .into());
@@ -2227,7 +2208,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     SwitchSelector::Integral(selector_prim)
                 } else {
                     return Err(Diagnostic::semantic(
-                        stmt.span,
+                        exprs.span(*selector),
                         "switch selector must have type byte, short, char, int, or String",
                     )
                     .into());
@@ -2256,9 +2237,10 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 for (group_idx, group) in groups.iter().enumerate() {
                     for label in &group.labels {
                         match label {
-                            SwitchLabel::Case { expr, span } => {
+                            SwitchLabel::Case { expr, .. } => {
+                                let span = exprs.span(*expr);
                                 self.flow = after_selector.clone();
-                                let case_ty = self.validate_expr_value(*expr, *span, exprs)?;
+                                let case_ty = self.validate_expr_value(*expr, exprs)?;
                                 match selector_kind {
                                     SwitchSelector::Integral(selector_prim) => {
                                         if !matches!(
@@ -2271,7 +2253,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                                             )
                                         ) {
                                             return Err(Diagnostic::semantic(
-                                                *span,
+                                                span,
                                                 "switch case label must be an integral constant expression",
                                             ).into());
                                         }
@@ -2281,7 +2263,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                                             .and_then(PrimitiveConstant::as_int_value)
                                         else {
                                             return Err(Diagnostic::semantic(
-                                                *span,
+                                                span,
                                                 "switch case label must be a constant expression",
                                             )
                                             .into());
@@ -2293,19 +2275,19 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                                             || case_ty == selector_ty;
                                         if !is_convertible {
                                             return Err(Diagnostic::semantic(
-                                                *span,
+                                                span,
                                                 "switch case constant for an `Integer` must have type int",
                                             ).into());
                                         }
                                         if !fits_integral_target(selector_prim, val) {
                                             return Err(Diagnostic::semantic(
-                                                *span,
+                                                span,
                                                 "switch case constant is out of range for selector type",
                                             ).into());
                                         }
                                         if seen_int_cases.insert(val, group_idx).is_some() {
                                             return Err(Diagnostic::semantic(
-                                                *span,
+                                                span,
                                                 format!("duplicate case label `{val}`"),
                                             )
                                             .into());
@@ -2314,7 +2296,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                                     SwitchSelector::String => {
                                         if !case_ty.is_string() {
                                             return Err(Diagnostic::semantic(
-                                                *span,
+                                                span,
                                                 "switch case label must be a String constant expression",
                                             ).into());
                                         }
@@ -2322,7 +2304,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                                             self.expr_facts.expr_constant(*expr)
                                         else {
                                             return Err(Diagnostic::semantic(
-                                                *span,
+                                                span,
                                                 "switch case label must be a constant expression",
                                             )
                                             .into());
@@ -2330,7 +2312,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                                         let val = val.clone();
                                         if !seen_string_cases.insert(val.clone()) {
                                             return Err(Diagnostic::semantic(
-                                                *span,
+                                                span,
                                                 "duplicate case label",
                                             )
                                             .into());

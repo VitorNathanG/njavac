@@ -18,11 +18,11 @@ impl MethodAnalyzer<'_, '_, '_> {
         exprs: &ExprArena,
     ) -> SemaResult<()> {
         let before = self.flow.clone();
-        let state = self.validate_condition(condition, span, exprs, "assertion")?;
+        let state = self.validate_condition(condition, exprs, "assertion")?;
         let mut parameters = Vec::new();
         if let Some(message) = message {
             self.flow = state.when_false;
-            let ty = self.validate_expr_value(message, span, exprs)?;
+            let ty = self.validate_expr_value(message, exprs)?;
             parameters.push(message_parameter(ty));
         }
         // The statement does not complete after the message, and a disabled one evaluates

@@ -1455,17 +1455,17 @@ mod tests {
             ReturnTypeSyntax, Stmt, StmtKind, Type, TypeBase, TypeSyntax,
         };
         use crate::sema::PrimitiveConstant;
-        use crate::span::Span;
+        use crate::span::{Anchor, Span};
 
         // Allocate statement 2's call expression before statement 1's initializer.
         let mut exprs = ExprArena::default();
-        let arg = exprs.alloc(ExprKind::IntLit(0), 1);
+        let arg = exprs.alloc(ExprKind::IntLit(0), Anchor::NONE);
         let sys = exprs.alloc(
             ExprKind::Name(Name {
                 text: "System".into(),
                 span: Span::new(10, 16),
             }),
-            1,
+            Anchor::NONE,
         );
         let out = exprs.alloc(
             ExprKind::Select {
@@ -1475,7 +1475,7 @@ mod tests {
                     span: Span::new(17, 20),
                 },
             },
-            1,
+            Anchor::NONE,
         );
         let prn = exprs.alloc(
             ExprKind::Select {
@@ -1485,16 +1485,16 @@ mod tests {
                     span: Span::new(21, 28),
                 },
             },
-            1,
+            Anchor::NONE,
         );
         let call_expr = exprs.alloc(
             ExprKind::Call {
                 target: prn,
                 args: vec![arg],
             },
-            1,
+            Anchor::NONE,
         );
-        let init_expr = exprs.alloc(ExprKind::IntLit(1), 1);
+        let init_expr = exprs.alloc(ExprKind::IntLit(1), Anchor::NONE);
         assert!(call_expr.index() < init_expr.index());
 
         let program = crate::ast::Program {

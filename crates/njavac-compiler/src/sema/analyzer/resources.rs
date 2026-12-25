@@ -27,11 +27,15 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
                 let local = self.expr_facts.declared_locals[statement.id.0 as usize];
                 self.local_type(local.expect("the resource is declared"))
             }
-            Resource::Variable(expr) => self.validate_expr_value(*expr, statement.span, exprs)?,
+            Resource::Variable(expr) => self.validate_expr_value(*expr, exprs)?,
         };
-        self.validate_close(statement, ty, exprs)?;
+        let span = match statement.resource {
+            Resource::Declaration(_) => statement.span,
+            Resource::Variable(expr) => exprs.span(expr),
+        };
+        self.validate_close(statement, ty, span, exprs)?;
         if let Resource::Variable(expr) = statement.resource {
-            self.require_final_resource(expr, statement.span)?;
+            self.require_final_resource(expr, span)?;
         }
         // Closing assigns nothing, so each way out of the block keeps its state.
         let completes = self.validate_block(&statement.block, exprs)?;
@@ -44,6 +48,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         &mut self,
         statement: &TryResource,
         ty: SourceType,
+        span: Span,
         exprs: &ExprArena,
     ) -> SemaResult<()> {
         let classes = self.class.classes;
@@ -53,18 +58,17 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
                 "a resource of type `{}` is not an `AutoCloseable`",
                 ty.source_name(classes)
             );
-            return Err(Diagnostic::semantic(statement.span, message).into());
+            return Err(Diagnostic::semantic(span, message).into());
         }
         let name = Name {
             text: "close".to_owned(),
-            span: statement.span,
+            span,
         };
         self.require_accessible_type(ty, &name)?;
         let (call, _) = self.resolve_method_call(
             MethodQualifier::Expression(ty),
             &name,
             &[],
-            statement.span,
             exprs,
             ResultUse::Discarded,
         )?;

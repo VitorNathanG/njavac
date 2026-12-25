@@ -70,7 +70,7 @@ fn class_declarations_are_checked_in_textual_order() {
         ),
         (
             ParseError,
-            "expected Class, found RBrace",
+            "expected `class`, found `}`",
             &["class A {} ¦}"],
         ),
     ]);
@@ -108,9 +108,9 @@ fn the_first_error_follows_the_order_of_the_steps() {
             "cannot assign `boolean` to `int`",
             &[
                 // The bodies of a class, with its constructor cycles, come before the next class.
-                "class A { int ¦x = true; } class B { int y = false; }",
+                "class A { int x = ¦true; } class B { int y = false; }",
                 // A bad initializer that a constant of an earlier class names.
-                "class A { static final int K = B.K; } class B { static final int ¦K = true; }",
+                "class A { static final int K = B.K; } class B { static final int K = ¦true; }",
             ],
         ),
         (
@@ -220,9 +220,9 @@ fn rules_on_fields_of_the_current_class_do_not_cover_other_classes() {
             SemanticError,
             final_x,
             &[
-                "class A { A(B b) { ¦b.x = 1; } } class B { final int x; B() { x = 1; } }",
-                "class A { static { ¦B.x = 1; } } class B { static final int x; static { x = 1; } }",
-                "class A { static void f() { ¦B.x += 1; } } class B { static final int x = 1; }",
+                "class A { A(B b) { b¦.x = 1; } } class B { final int x; B() { x = 1; } }",
+                "class A { static { B¦.x = 1; } } class B { static final int x; static { x = 1; } }",
+                "class A { static void f() { B¦.x += 1; } } class B { static final int x = 1; }",
             ],
         ),
         (
@@ -258,44 +258,44 @@ fn different_classes_do_not_convert_to_each_other() {
             SemanticError,
             "cannot assign `String` to `int`",
             &[
-                "class A { void f(C B) { int ¦x = B.k; } } class B { static int k; } class C { String k; }",
+                "class A { void f(C B) { int x = B¦.k; } } class B { static int k; } class C { String k; }",
             ],
         ),
         (
             SemanticError,
             "cannot assign `B` to `A`",
-            &["class A { void f(B b) { A ¦a = b; } } class B {}"],
+            &["class A { void f(B b) { A a = ¦b; } } class B {}"],
         ),
         (
             SemanticError,
             "cannot assign `B[]` to `A[]`",
-            &["class A { void f(B[] b) { A[] ¦a = b; } } class B {}"],
+            &["class A { void f(B[] b) { A[] a = ¦b; } } class B {}"],
         ),
         (
             SemanticError,
             "incomparable types: `A` and `B`",
-            &["class A { boolean f(B b) { ¦return this == b; } } class B {}"],
+            &["class A { boolean f(B b) { return this ¦== b; } } class B {}"],
         ),
         (
             SemanticError,
             "incomparable types: `A[]` and `B[]`",
-            &["class A { boolean f(A[] a, B[] b) { ¦return a != b; } } class B {}"],
+            &["class A { boolean f(A[] a, B[] b) { return a ¦!= b; } } class B {}"],
         ),
         (
             SemanticError,
             "cannot assign `B` to `A`",
-            &["class A { void f(boolean c, B b) { A ¦a = c ? this : b; } } class B {}"],
+            &["class A { void f(boolean c, B b) { A a = c ? this : ¦b; } } class B {}"],
         ),
         (
             SemanticError,
             "cannot assign `B[]` to `A[]`",
-            &["class A { void f(boolean c, A[] a, B[] b) { ¦a = c ? a : b; } } class B {}"],
+            &["class A { void f(boolean c, A[] a, B[] b) { a = c ? a : ¦b; } } class B {}"],
         ),
         (
             SemanticError,
             "cannot assign `B[]` to `Object[][]`",
             &[
-                "class A { void f(boolean c, A[][] a, B[] b) { Object[][] ¦o = c ? a : b; } } class B {}",
+                "class A { void f(boolean c, A[][] a, B[] b) { Object[][] o = c ? a : ¦b; } } class B {}",
             ],
         ),
     ]);
@@ -313,11 +313,11 @@ fn a_constant_of_another_class_is_selected_through_the_class_name() {
             SemanticError,
             "cannot assign `int` to `byte`",
             &[
-                "class A { byte ¦b = B.K; } class B { static final int K = B.K; }",
-                "class A { static final int K = B.K; byte ¦b = K; } class B { static final int K = A.K; }",
-                "class A { byte ¦b = new B().K; } class B { static final int K = 1; }",
+                "class A { byte b = B¦.K; } class B { static final int K = B.K; }",
+                "class A { static final int K = B.K; byte b = ¦K; } class B { static final int K = A.K; }",
+                "class A { byte b = new B()¦.K; } class B { static final int K = 1; }",
                 // `B` is a field of `A`, not the class.
-                "class A { static C B; static final int K = B.K; byte ¦b = K; } class B { static final int K = 1; } class C { static final int K = 1; }",
+                "class A { static C B; static final int K = B.K; byte b = ¦K; } class B { static final int K = 1; } class C { static final int K = 1; }",
             ],
         ),
         (
@@ -345,7 +345,7 @@ fn source_classes_hide_the_implicitly_imported_ones_in_every_class() {
         (
             SemanticError,
             "cannot assign `String` to `String`",
-            &["class A { String ¦s = \"\"; } class String {}"],
+            &["class A { String s = ¦\"\"; } class String {}"],
         ),
         (
             SemanticError,

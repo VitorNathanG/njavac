@@ -48,24 +48,20 @@ fn a_resource_is_a_declaration_a_variable_or_a_field() {
     );
     refused(
         ParseError,
-        "unexpected token in expression: RParen",
+        "expected an expression, found `)`",
         &["try (¦) { }"],
     );
     refused(
         ParseError,
-        "unexpected token in expression: Semicolon",
+        "expected an expression, found `;`",
         &["try (¦;) { }", "try (q;¦;) { }"],
     );
     refused(
         ParseError,
-        "expected Semicolon, found RParen",
+        "expected `;`, found `)`",
         &["for (int _ = 1¦) { }", "int _ = 1¦);"],
     );
-    refused(
-        ParseError,
-        "expected LBrace, found Semicolon",
-        &["try (q)¦;"],
-    );
+    refused(ParseError, "expected `{`, found `;`", &["try (q)¦;"]);
     refused(
         UnsupportedSyntax,
         "unnamed local variable (_) is unsupported",
@@ -111,12 +107,12 @@ fn a_resource_can_be_a_final_field_of_a_class_file() {
             (
                 SemanticError,
                 "a field that is a resource must be `final`",
-                &["class X { void m() throws Exception { try (¦p.A.open) { } } }"],
+                &["class X { void m() throws Exception { try (p.A¦.open) { } } }"],
             ),
             (
                 SemanticError,
                 "cannot select `close` from a value of type `p.Hidden`, which is not public in its package",
-                &["class X { void m() throws Exception { try (¦p.A.hidden) { } } }"],
+                &["class X { void m() throws Exception { try (p.A¦.hidden) { } } }"],
             ),
         ],
     );
@@ -227,7 +223,7 @@ fn a_variable_that_is_a_resource_is_effectively_final() {
         "a field that is a resource must be `final`",
         &[
             "Q q; void m() { try (¦q) { } }",
-            "void m(Q p) { try (¦p.q) { } }",
+            "void m(Q p) { try (p¦.q) { } }",
         ],
     );
     refuse_members(

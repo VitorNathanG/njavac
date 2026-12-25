@@ -28,3 +28,21 @@ impl Span {
         Self::new(start, end)
     }
 }
+
+/// The token that stands for an expression in stack traces and diagnostics: an infix or postfix
+/// operator, `?`, `[`, `.`, `new`, or the `(` of a call, and otherwise the first token.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Anchor {
+    /// The 1-based source line.
+    pub(crate) line: u32,
+    pub(crate) span: Span,
+}
+
+#[cfg(test)]
+impl Anchor {
+    /// The anchor of an expression that no source contains.
+    pub(crate) const NONE: Self = Self {
+        line: 1,
+        span: Span { start: 0, end: 0 },
+    };
+}

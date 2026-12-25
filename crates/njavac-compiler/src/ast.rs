@@ -31,7 +31,7 @@ use crate::library::{
     JAVA_LANG_STRING, Library, LibraryClassId, LibraryError, MethodRecord, Nesting, Origin,
     SourceClasses, Supertype, UsedClasses,
 };
-use crate::span::Span;
+use crate::span::{Anchor, Span};
 
 /// One source-level name occurrence.
 #[derive(Clone, Debug)]
@@ -2148,23 +2148,25 @@ pub struct ExprRange(std::ops::Range<usize>);
 #[derive(Default, Debug)]
 pub struct ExprArena {
     nodes: Vec<ExprKind>,
-    lines: Vec<u32>,
+    anchors: Vec<Anchor>,
 }
 
 impl ExprArena {
-    /// Add a node. `line` is the source line of the token that anchors it in
-    /// stack traces: an infix or postfix operator, `?`, `[`, `.`, or the `(` of
-    /// a call, and otherwise the first token of the expression.
-    pub(crate) fn alloc(&mut self, kind: ExprKind, line: u32) -> ExprId {
+    pub(crate) fn alloc(&mut self, kind: ExprKind, anchor: Anchor) -> ExprId {
         let id = ExprId(self.nodes.len());
         self.nodes.push(kind);
-        self.lines.push(line);
+        self.anchors.push(anchor);
         id
     }
 
-    /// The source line of the token that anchors `id` in stack traces.
+    /// The source line of `id` in stack traces.
     pub(crate) fn line(&self, id: ExprId) -> u32 {
-        self.lines[id.index()]
+        self.anchors[id.index()].line
+    }
+
+    /// The position of `id` in diagnostics.
+    pub(crate) fn span(&self, id: ExprId) -> Span {
+        self.anchors[id.index()].span
     }
 
     pub(crate) fn identity(&self) -> (usize, usize) {

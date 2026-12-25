@@ -1,5 +1,7 @@
+use std::fmt;
+
 use crate::java_string::JavaString;
-use crate::span::Span;
+use crate::span::{Anchor, Span};
 
 /// A single lexical token plus the 1-based source line it starts on.
 #[derive(Debug, PartialEq)]
@@ -9,6 +11,15 @@ pub struct Token {
     pub line: u32,
     /// Half-open byte range in the original source text.
     pub span: Span,
+}
+
+impl Token {
+    pub(crate) fn anchor(&self) -> Anchor {
+        Anchor {
+            line: self.line,
+            span: self.span,
+        }
+    }
 }
 
 /// The lexical categories of the supported subset.
@@ -123,4 +134,100 @@ pub enum TokenKind {
 
     /// End of input.
     Eof,
+}
+
+/// The token as in source, or what kind of token it is if it has no fixed text.
+impl fmt::Display for TokenKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = match self {
+            Self::Ident(name) => name,
+            Self::IntLit(_) | Self::IntMinMag => return f.write_str("an `int` literal"),
+            Self::LongLit(_) | Self::LongMinMag => return f.write_str("a `long` literal"),
+            Self::FloatLit(_) => return f.write_str("a `float` literal"),
+            Self::DoubleLit(_) => return f.write_str("a `double` literal"),
+            Self::CharLit(_) => return f.write_str("a `char` literal"),
+            Self::StringLit(_) => return f.write_str("a string literal"),
+            Self::Eof => return f.write_str("the end of the file"),
+            Self::Public => "public",
+            Self::Private => "private",
+            Self::Protected => "protected",
+            Self::Class => "class",
+            Self::Static => "static",
+            Self::Void => "void",
+            Self::Int => "int",
+            Self::Long => "long",
+            Self::Float => "float",
+            Self::Double => "double",
+            Self::Boolean => "boolean",
+            Self::Char => "char",
+            Self::Byte => "byte",
+            Self::Short => "short",
+            Self::True => "true",
+            Self::False => "false",
+            Self::Null => "null",
+            Self::If => "if",
+            Self::Else => "else",
+            Self::Final => "final",
+            Self::While => "while",
+            Self::For => "for",
+            Self::Do => "do",
+            Self::Break => "break",
+            Self::Continue => "continue",
+            Self::Switch => "switch",
+            Self::Case => "case",
+            Self::Default => "default",
+            Self::Return => "return",
+            Self::New => "new",
+            Self::LBrace => "{",
+            Self::RBrace => "}",
+            Self::LParen => "(",
+            Self::RParen => ")",
+            Self::LBracket => "[",
+            Self::RBracket => "]",
+            Self::Semicolon => ";",
+            Self::Comma => ",",
+            Self::Dot => ".",
+            Self::Ellipsis => "...",
+            Self::Question => "?",
+            Self::Colon => ":",
+            Self::ColonColon => "::",
+            Self::Arrow => "->",
+            Self::Assign => "=",
+            Self::Plus => "+",
+            Self::Minus => "-",
+            Self::Star => "*",
+            Self::Slash => "/",
+            Self::Percent => "%",
+            Self::Amp => "&",
+            Self::Pipe => "|",
+            Self::Caret => "^",
+            Self::Tilde => "~",
+            Self::Bang => "!",
+            Self::AmpAmp => "&&",
+            Self::PipePipe => "||",
+            Self::Shl => "<<",
+            Self::Shr => ">>",
+            Self::UShr => ">>>",
+            Self::Lt => "<",
+            Self::Gt => ">",
+            Self::Le => "<=",
+            Self::Ge => ">=",
+            Self::EqEq => "==",
+            Self::NotEq => "!=",
+            Self::PlusPlus => "++",
+            Self::MinusMinus => "--",
+            Self::PlusEq => "+=",
+            Self::MinusEq => "-=",
+            Self::StarEq => "*=",
+            Self::SlashEq => "/=",
+            Self::PercentEq => "%=",
+            Self::AmpEq => "&=",
+            Self::PipeEq => "|=",
+            Self::CaretEq => "^=",
+            Self::ShlEq => "<<=",
+            Self::ShrEq => ">>=",
+            Self::UShrEq => ">>>=",
+        };
+        write!(f, "`{text}`")
+    }
 }

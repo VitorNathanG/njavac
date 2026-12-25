@@ -72,7 +72,7 @@ The files of one command are compiled together as one program. An input with the
 | `NJS1001` | `UnsupportedSemantic` | `Unsupported` | Parsed Java shape not modeled by semantic analysis |
 | `NJC1001` | `UnsupportedCodegen` | `Unsupported` | Attributed shape refused by the current backend |
 
-Diagnostics are rendered with byte-based column and caret positions. Crossing permanent JVMS hard limits (`code_length`, `constant_pool_count`, Modified UTF-8 length, `max_stack`, `max_locals`, table counts, and attribute lengths) returns a structured `NJC0001` diagnostic rather than panicking, wrapping, or truncating silently; internal compiler contradictions remain panics.
+Diagnostics are rendered with column and caret positions that count characters. Crossing permanent JVMS hard limits (`code_length`, `constant_pool_count`, Modified UTF-8 length, `max_stack`, `max_locals`, table counts, and attribute lengths) returns a structured `NJC0001` diagnostic rather than panicking, wrapping, or truncating silently; internal compiler contradictions remain panics.
 
 ## Verification Model
 

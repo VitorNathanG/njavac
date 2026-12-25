@@ -123,10 +123,9 @@ impl MethodAnalyzer<'_, '_, '_> {
         &mut self,
         qualifier: ExprId,
         name: &Name,
-        span: Span,
         exprs: &ExprArena,
     ) -> SemaResult<ClassType> {
-        let ty = self.validate_expr_value(qualifier, span, exprs)?;
+        let ty = self.validate_expr_value(qualifier, exprs)?;
         self.require_accessible_type(ty, name)?;
         let member = match ty {
             SourceType::Class(class, _) => self.scope.member_class(class, name)?,
@@ -216,7 +215,8 @@ impl MethodAnalyzer<'_, '_, '_> {
             let innermost = classes.outer(self.class.this_class());
             return self.implicit_instance(superclass, innermost, &name);
         };
-        let ty = self.validate_expr_value(qualifier, span, exprs)?;
+        let span = exprs.span(qualifier);
+        let ty = self.validate_expr_value(qualifier, exprs)?;
         let name = self.class_name_at(superclass, span);
         let Some(outer) = classes.enclosing_instance(superclass)? else {
             let message = format!("`{}` takes no enclosing instance", name.text);

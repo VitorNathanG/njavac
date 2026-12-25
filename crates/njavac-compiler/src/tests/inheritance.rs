@@ -559,8 +559,8 @@ fn members_need_access_and_inheritance() {
                 SemanticError,
                 "`super` cannot be referenced from a static context",
                 &[
-                    "class X extends Y { static int f() { ¦return super.s; } } class Y { static int s; }",
-                    "class X extends Y { static int f() { ¦return super.m(); } } class Y { int m() { return 1; } }",
+                    "class X extends Y { static int f() { return ¦super.s; } } class Y { static int s; }",
+                    "class X extends Y { static int f() { return ¦super.m(); } } class Y { int m() { return 1; } }",
                 ],
             ),
             (
@@ -705,14 +705,14 @@ fn a_constructor_calls_one_of_the_superclass() {
                 SemanticError,
                 "`super` cannot be referenced before the constructor call returns",
                 &[
-                    "class X extends Y { X() { ¦super(super.m()); } } class Y { int m() { return 1; } Y(int a) {} }",
-                    "class X extends Y { X() { ¦super(super.a); } } class Y { int a; Y(int a) {} }",
+                    "class X extends Y { X() { super(¦super.m()); } } class Y { int m() { return 1; } Y(int a) {} }",
+                    "class X extends Y { X() { super(¦super.a); } } class Y { int a; Y(int a) {} }",
                 ],
             ),
             (
                 SemanticError,
                 "`this` cannot be referenced before the constructor call returns",
-                &["class X extends Y { X() { ¦super(this); } } class Y { Y(Object a) {} }"],
+                &["class X extends Y { X() { super(¦this); } } class Y { Y(Object a) {} }"],
             ),
             (
                 UnsupportedSemantic,
@@ -756,14 +756,14 @@ fn inherited_constants_are_constants_by_their_simple_and_class_names() {
                 SemanticError,
                 "switch case label must be a constant expression",
                 &[
-                    "class X extends Y { void f(int a) { switch (a) { ¦case super.K: } } } class Y { static final int K = 5; }",
+                    "class X extends Y { void f(int a) { switch (a) { case super¦.K: } } } class Y { static final int K = 5; }",
                 ],
             ),
             (
                 SemanticError,
                 "cannot assign `int` to `byte`",
                 &[
-                    "class X extends Y { void f() { byte ¦b = super.K; } } class Y { static final int K = 5; }",
+                    "class X extends Y { void f() { byte b = super¦.K; } } class Y { static final int K = 5; }",
                 ],
             ),
         ],
@@ -972,10 +972,10 @@ fn types_follow_the_superclasses() {
         );
     }
     for body in [
-        "Object f(boolean b, G g, H h) { ¦return (Object) (b ? g : h); }",
-        "Object f(boolean b, g.Text t, g.Raw r) { ¦return (Object) (b ? t : r); }",
-        "Object f(boolean b, E e, String s) { ¦return (Object) (b ? e : s); }",
-        "Object f(boolean b, G e, int[] s) { ¦return (Object) (b ? e : s); }",
+        "Object f(boolean b, G g, H h) { return (Object) (b ¦? g : h); }",
+        "Object f(boolean b, g.Text t, g.Raw r) { return (Object) (b ¦? t : r); }",
+        "Object f(boolean b, E e, String s) { return (Object) (b ¦? e : s); }",
+        "Object f(boolean b, G e, int[] s) { return (Object) (b ¦? e : s); }",
     ] {
         let message = "a conditional expression over unrelated types is unsupported";
         let program = format!("class X {{ {body} }} {family}");
@@ -987,7 +987,7 @@ fn types_follow_the_superclasses() {
         &[(
             SemanticError,
             "incompatible types: `Runnable` cannot be converted to `X`",
-            &["final class X { X f(Runnable r) { ¦return (X) r; } }"],
+            &["final class X { X f(Runnable r) { return (X) ¦r; } }"],
         )],
     );
 }

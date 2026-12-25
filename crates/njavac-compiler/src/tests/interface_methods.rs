@@ -86,7 +86,7 @@ fn modifiers_and_bodies_must_fit() {
             ),
             (
                 ParseError,
-                "expected LBrace, found Semicolon",
+                "expected `{`, found `;`",
                 &[
                     "interface I { default void m()¦; }",
                     "interface I { static void m()¦; }",
@@ -371,14 +371,14 @@ fn bodies_in_interfaces_are_checked() {
             (
                 SemanticError,
                 "`this` cannot be referenced from a static context",
-                &["interface I { static Object f() { ¦return this; } }"],
+                &["interface I { static Object f() { return ¦this; } }"],
             ),
             (
                 SemanticError,
                 "`super` needs the name of a superinterface in an interface",
                 &[
                     "interface I { default void f() { ¦super.hashCode(); } }",
-                    "interface I extends J { default int f() { ¦return super.A; } } interface J { int A = 1; }",
+                    "interface I extends J { default int f() { return ¦super.A; } } interface J { int A = 1; }",
                 ],
             ),
             (
@@ -443,11 +443,11 @@ fn super_names_a_direct_superinterface() {
         "class X implements J, K { public String m() { J.super.¦m(); return null; } } interface J extends L {} interface K extends L { String m(); } interface L { default Object m() { return null; } }".to_owned(),
     ];
     let static_context = [
-        with_i("class X implements I { static void f() { ¦I.super.m(); } }"),
-        with_i("class X implements I { static int ¦a = I.super.m(); }"),
+        with_i("class X implements I { static void f() { I¦.super.m(); } }"),
+        with_i("class X implements I { static int a = I¦.super.m(); }"),
     ];
     let early = [with_i(
-        "class X implements I { X(int a) {} X() { ¦this(I.super.m()); } }",
+        "class X implements I { X(int a) {} X() { this(I¦.super.m()); } }",
     )];
     let field = [
         "class X implements I { int f() { return I.super.¦A; } } interface I { int A = 1; }",
@@ -530,7 +530,7 @@ fn super_names_a_direct_superinterface() {
             ),
             (
                 ParseError,
-                "expected Dot, found Semicolon",
+                "expected `.`, found `;`",
                 &["class X { Object f() { return I.super¦; } }"],
             ),
             (

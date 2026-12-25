@@ -43,7 +43,7 @@ fn a_class_literal_is_a_primary_that_starts_with_a_type() {
         ],
     );
     refused(
-        "expected Dot, found Semicolon",
+        "expected `.`, found `;`",
         &[
             "Object o = X[]¦;",
             "Object o = int[]¦;",
@@ -51,18 +51,15 @@ fn a_class_literal_is_a_primary_that_starts_with_a_type() {
         ],
     );
     refused(
-        "expected Class, found Ident(\"x\")",
+        "expected `class`, found `x`",
         &["int.¦x = 1;", "X[].¦x();", "void.¦x();"],
     );
     refused(
-        "expected RBracket, found IntLit(1)",
+        "expected `]`, found an `int` literal",
         &["Object o = int[¦1].class;"],
     );
-    refused(
-        "expected Dot, found LBracket",
-        &["Object o = void¦[].class;"],
-    );
-    refused("unexpected token in expression: Int", &["Object o = ¦int;"]);
+    refused("expected `.`, found `[`", &["Object o = void¦[].class;"]);
+    refused("expected an expression, found `int`", &["Object o = ¦int;"]);
     refused(
         "`var` cannot be used as a type name",
         &["Object o = ¦var.class;", "Object o = X.¦var[].class;"],
@@ -91,12 +88,12 @@ fn a_class_literal_names_a_type_and_is_no_variable() {
     refuse_members(
         &library,
         "incompatible types: `Class` cannot be converted to `String`",
-        &["void m() { Object ¦o = (String) X.class; }"],
+        &["void m() { Object o = (String) X¦.class; }"],
     );
     refuse_members(
         &library,
         "left-hand side must be a variable",
-        &["void m() { ¦X.class = null; }"],
+        &["void m() { X¦.class = null; }"],
     );
     let brackets = "[]".repeat(256);
     let program = format!("class X {{ Object m() {{ return ¦int{brackets}.class; }} }}");

@@ -1280,7 +1280,7 @@ fn a_class_is_converted_to_its_interfaces() {
             UnsupportedSemantic,
             "a conditional expression over unrelated types is unsupported",
             &[
-                "class X { Object f(boolean c, A a, B b) { ¦return (Object) (c ? a : b); } } class A implements Runnable { public void run() {} } class B implements Runnable { public void run() {} }",
+                "class X { Object f(boolean c, A a, B b) { return (Object) (c ¦? a : b); } } class A implements Runnable { public void run() {} } class B implements Runnable { public void run() {} }",
             ],
         )],
     );

@@ -583,17 +583,9 @@ impl Parser {
                                     "comma-separated switch case label is unsupported",
                                 ));
                             }
-                            return Err(Diagnostic::parse(
-                                self.span(),
-                                format!("expected Colon, found {:?}", self.peek()),
-                            ));
+                            return Err(self.missing(&TokenKind::Colon));
                         }
-                        other => {
-                            return Err(Diagnostic::parse(
-                                self.span(),
-                                format!("expected Colon, found {:?}", other),
-                            ));
-                        }
+                        _ => return Err(self.missing(&TokenKind::Colon)),
                     }
                 } else {
                     self.bump(); // default
@@ -609,22 +601,14 @@ impl Parser {
                                 "switch arrow rule is unsupported",
                             ));
                         }
-                        other => {
-                            return Err(Diagnostic::parse(
-                                self.span(),
-                                format!("expected Colon, found {:?}", other),
-                            ));
-                        }
+                        _ => return Err(self.missing(&TokenKind::Colon)),
                     }
                 }
             }
             if labels.is_empty() {
                 return Err(Diagnostic::parse(
                     self.span(),
-                    format!(
-                        "expected 'case', 'default', or '}}', found {:?}",
-                        self.peek()
-                    ),
+                    format!("expected `case`, `default`, or `}}`, found {}", self.peek()),
                 ));
             }
             let stmts = self.local_scope(|it| {

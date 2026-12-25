@@ -3468,6 +3468,7 @@ mod tests {
     use super::{
         ClassMembers, Conversion, ExpressionAttribution, MethodHeader, SourceType, analyze,
     };
+    use crate::span::Anchor;
     use crate::test_library::standard;
 
     fn primitive_conversion(
@@ -3936,7 +3937,7 @@ mod tests {
                     text: "System".into(),
                     span: Span::new(base, base + 6),
                 }),
-                1,
+                Anchor::NONE,
             );
             let out = arena.alloc(
                 ExprKind::Select {
@@ -3946,7 +3947,7 @@ mod tests {
                         span: Span::new(base + 7, base + 10),
                     },
                 },
-                1,
+                Anchor::NONE,
             );
             let prn = arena.alloc(
                 ExprKind::Select {
@@ -3956,14 +3957,14 @@ mod tests {
                         span: Span::new(base + 11, base + 18),
                     },
                 },
-                1,
+                Anchor::NONE,
             );
             arena.alloc(
                 ExprKind::Call {
                     target: prn,
                     args: vec![arg],
                 },
-                1,
+                Anchor::NONE,
             )
         };
 
@@ -4034,11 +4035,11 @@ mod tests {
         };
 
         let mut shared_exprs = ExprArena::default();
-        let m1_call_arg = shared_exprs.alloc(ExprKind::BoolLit(true), 1);
+        let m1_call_arg = shared_exprs.alloc(ExprKind::BoolLit(true), Anchor::NONE);
         let m1_call = alloc_println(&mut shared_exprs, m1_call_arg, 200);
-        let m2_first = shared_exprs.alloc(ExprKind::IntLit(10), 1);
-        let m1_first = shared_exprs.alloc(ExprKind::LongLit(20), 1);
-        let m2_call_arg = shared_exprs.alloc(ExprKind::DoubleLit(3.5), 1);
+        let m2_first = shared_exprs.alloc(ExprKind::IntLit(10), Anchor::NONE);
+        let m1_first = shared_exprs.alloc(ExprKind::LongLit(20), Anchor::NONE);
+        let m2_call_arg = shared_exprs.alloc(ExprKind::DoubleLit(3.5), Anchor::NONE);
         let m2_call = alloc_println(&mut shared_exprs, m2_call_arg, 100);
         assert!(m1_call.index() < m1_first.index());
         assert!(m2_first.index() < m1_first.index());
@@ -4116,15 +4117,15 @@ mod tests {
 
     fn revisit_fixture() -> (crate::ast::ExprId, super::ExprFacts) {
         let mut exprs = crate::ast::ExprArena::default();
-        let expr = exprs.alloc(ExprKind::IntLit(0), 1);
+        let expr = exprs.alloc(ExprKind::IntLit(0), Anchor::NONE);
         (expr, super::ExprFacts::new(exprs.len(), 0, 0, 1, 0))
     }
 
     #[test]
     fn expr_facts_revisit_deduplicates_identical_entries() {
         let mut exprs = crate::ast::ExprArena::default();
-        let call_expr = exprs.alloc(ExprKind::IntLit(0), 1);
-        let leaf_expr = exprs.alloc(ExprKind::IntLit(1), 1);
+        let call_expr = exprs.alloc(ExprKind::IntLit(0), Anchor::NONE);
+        let leaf_expr = exprs.alloc(ExprKind::IntLit(1), Anchor::NONE);
         let mut facts = super::ExprFacts::new(exprs.len(), 0, 0, 1, 0);
         let int_call = || call_with(PrimitiveType::Int);
 

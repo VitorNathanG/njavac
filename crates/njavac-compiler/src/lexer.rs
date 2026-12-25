@@ -434,6 +434,20 @@ mod tests {
     use crate::java_string::JavaString;
 
     #[test]
+    fn a_token_is_displayed_as_in_source() {
+        let source = "public private protected class static void int long float double boolean char \
+                      byte short true false null if else final while for do break continue switch \
+                      case default return new name { } ( ) [ ] ; , . ... ? : :: -> = + - * / % & | \
+                      ^ ~ ! && || << >> >>> < > <= >= == != ++ -- += -= *= /= %= &= |= ^= <<= >>= \
+                      >>>=";
+        let tokens = lex(source).unwrap();
+        let displayed: Vec<_> = tokens.iter().map(|it| it.kind.to_string()).collect();
+        let expected = source.split_whitespace().map(|it| format!("`{it}`"));
+        let expected: Vec<_> = expected.chain(["the end of the file".to_owned()]).collect();
+        assert_eq!(displayed, expected);
+    }
+
+    #[test]
     fn prelex_sub_form_feed_physical_lines_and_fast_path_equivalence() {
         // Trailing raw SUB (0x1A) and escaped \u001a are consumed cleanly as EOF.
         for src in ["int x = 1;\x1a", "int x = 1;\\u001a"] {

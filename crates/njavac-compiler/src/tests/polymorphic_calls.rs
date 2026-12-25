@@ -219,12 +219,12 @@ fn other_calls_follow_the_ordinary_rules() {
             (
                 SemanticError,
                 "cannot assign `Object` to `int`",
-                &[&row("¦n = v.get();")],
+                &[&row("n = v.get¦();")],
             ),
             (
                 SemanticError,
                 "void expression cannot be used as a value",
-                &[&row("¦v.set(none());"), &row("Object ¦o = v.set(1);")],
+                &[&row("v.set(none¦());"), &row("Object o = v.set¦(1);")],
             ),
             (
                 SemanticError,

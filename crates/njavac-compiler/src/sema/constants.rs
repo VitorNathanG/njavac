@@ -900,12 +900,12 @@ mod tests {
 
     use super::*;
     use crate::ast::Name;
-    use crate::span::Span;
+    use crate::span::{Anchor, Span};
 
     #[test]
     fn constant_evaluation_composes_immediate_child_facts() {
         let mut exprs = ExprArena::default();
-        let mut alloc = |kind| exprs.alloc(kind, 1);
+        let mut alloc = |kind| exprs.alloc(kind, Anchor::NONE);
         let one = alloc(ExprKind::IntLit(1));
         let two = alloc(ExprKind::IntLit(2));
         let sum = alloc(ExprKind::Binary {
@@ -951,7 +951,7 @@ mod tests {
         let s = |v: &str| Value(CompileConstant::String(JavaString::from(v)));
 
         let mut exprs = ExprArena::default();
-        let mut alloc = |kind| exprs.alloc(kind, 1);
+        let mut alloc = |kind| exprs.alloc(kind, Anchor::NONE);
         let c = alloc(ExprKind::BoolLit(true));
         let l = alloc(ExprKind::IntLit(0));
         let r = alloc(ExprKind::IntLit(0));
@@ -1524,7 +1524,7 @@ mod tests {
 
         // CharLit preserves Char; UnaryOp::Plus promotes Char to Int.
         let mut exprs = ExprArena::default();
-        let mut alloc = |kind| exprs.alloc(kind, 1);
+        let mut alloc = |kind| exprs.alloc(kind, Anchor::NONE);
         let ch = alloc(ExprKind::CharLit(b'A' as u16));
         let plus_ch = alloc(ExprKind::Unary {
             op: UnaryOp::Plus,
@@ -1656,7 +1656,7 @@ mod tests {
     #[test]
     fn boolean_flow_composes_code_free_always_and_dynamic_children() {
         let mut exprs = ExprArena::default();
-        let mut alloc = |kind| exprs.alloc(kind, 1);
+        let mut alloc = |kind| exprs.alloc(kind, Anchor::NONE);
         let cond = alloc(ExprKind::BoolLit(true));
         let left = alloc(ExprKind::BoolLit(false));
         let right = alloc(ExprKind::BoolLit(true));

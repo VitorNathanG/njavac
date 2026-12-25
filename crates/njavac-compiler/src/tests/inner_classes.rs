@@ -591,7 +591,7 @@ fn qualifiers_and_member_names_are_checked() {
             (
                 SemanticError,
                 "the enclosing instance of `A.In` must be a `A`, not a `X`",
-                &["class A { class In {} } class X extends A.In { X(X a) { ¦a.super(); } }"],
+                &["class A { class In {} } class X extends A.In { X a; X(X b) { b¦.a.super(); } }"],
             ),
             (
                 SemanticError,
@@ -609,7 +609,7 @@ fn qualifiers_and_member_names_are_checked() {
                 &[
                     "class A { final int x = 1; class B { void f() { ¦x = 2; } } }",
                     "class A { final int x; A() { x = 1; } class B { B() { ¦x = 2; } } }",
-                    "class A { final int x; A() { ¦A.this.x = 1; } }",
+                    "class A { final int x; A() { A.this¦.x = 1; } }",
                 ],
             ),
             (
@@ -629,22 +629,22 @@ fn qualifiers_and_member_names_are_checked() {
             ),
             (
                 ParseError,
-                "expected LParen, found Dot",
+                "expected `(`, found `.`",
                 &["class A { class In {} void f(A a) { a.new A¦.In(); } }"],
             ),
             (
                 ParseError,
-                "expected LParen, found LBracket",
+                "expected `(`, found `[`",
                 &["class A { class In {} void f(A a) { a.new In¦[1]; } }"],
             ),
             (
                 ParseError,
-                "expected identifier, found Int",
-                &["class A { class In {} void f(A a) { a.new ¦int[1]; } }"],
+                "expected identifier, found `int`",
+                &["class A { class In {} void f(A a) { a.new¦ int[1]; } }"],
             ),
             (
                 ParseError,
-                "expected Semicolon, found Dot",
+                "expected `;`, found `.`",
                 &[
                     "class A { class In {} class B extends In { B() { super¦.super(); } } }",
                     "class A { class In {} class B extends In { B(A a, A b) { b = a¦.super(); } } }",
@@ -653,12 +653,12 @@ fn qualifiers_and_member_names_are_checked() {
             (
                 SemanticError,
                 "left-hand side must be a variable",
-                &["class A { class B { void f() { ¦A.this = null; } } }"],
+                &["class A { class B { void f() { A¦.this = null; } } }"],
             ),
             (
                 SemanticError,
                 "cannot assign `int` to `byte`",
-                &["class A { final int K = 1; class B { byte f() { ¦return A.this.K; } } }"],
+                &["class A { final int K = 1; class B { byte f() { return A.this¦.K; } } }"],
             ),
             (
                 ParseError,

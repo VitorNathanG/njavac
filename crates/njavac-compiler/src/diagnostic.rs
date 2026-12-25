@@ -196,19 +196,24 @@ impl Diagnostic {
             .iter()
             .position(|&b| b == b'\n')
             .map_or(bytes.len(), |i| start + i);
+        let is_after_cr = line_end > start && bytes[line_end - 1] == b'\r';
+        let line_end = line_end - usize::from(is_after_cr);
         let line = bytes[..start].iter().filter(|&&b| b == b'\n').count() + 1;
-        let column = start - line_start + 1;
-        let underline_end = self.span.end.max(start + 1).min(line_end.max(start + 1));
-        let underline_len = underline_end - start;
+        let underline_end = self.span.end.clamp(start, line_end.max(start));
         let source_line = String::from_utf8_lossy(&bytes[line_start..line_end]);
+        let before = String::from_utf8_lossy(&bytes[line_start..start]);
+        let underlined = String::from_utf8_lossy(&bytes[start..underline_end]);
+        // A tab is as wide in the line of the caret as in the one above it.
+        let keep_tab = |it| if it == '\t' { '\t' } else { ' ' };
 
         format!(
-            "{file}:{line}:{column}: {}[{}]: {}\n{source_line}\n{}{}",
+            "{file}:{line}:{}: {}[{}]: {}\n{source_line}\n{}{}",
+            before.chars().count() + 1,
             self.severity.as_str(),
             self.code,
             self.message,
-            " ".repeat(column - 1),
-            "^".repeat(underline_len),
+            before.chars().map(keep_tab).collect::<String>(),
+            "^".repeat(underlined.chars().count().max(1)),
         )
     }
 }
@@ -216,6 +221,33 @@ impl Diagnostic {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_caret_line_counts_characters_and_keeps_tabs() {
+        let render = |source: &str, marked: &str| {
+            let start = source.find(marked).unwrap();
+            let span = Span::new(start, start + marked.len());
+            Diagnostic::parse(span, "m").render("X.java", source)
+        };
+        for (source, marked, expected) in [
+            (
+                "a\n\t\tint é;",
+                "é",
+                "X.java:2:7: error[NJP0001]: m\n\t\tint é;\n\t\t    ^",
+            ),
+            (
+                "/* 😀é */ xéx",
+                "xéx",
+                "X.java:1:10: error[NJP0001]: m\n/* 😀é */ xéx\n         ^^^",
+            ),
+            // Only the first line is underlined, and an empty position has a caret.
+            ("ab\nc", "b\nc", "X.java:1:2: error[NJP0001]: m\nab\n ^"),
+            ("ab\r\nc", "b\r\nc", "X.java:1:2: error[NJP0001]: m\nab\n ^"),
+            ("ab\nc", "\n", "X.java:1:3: error[NJP0001]: m\nab\n  ^"),
+        ] {
+            assert_eq!(render(source, marked), expected);
+        }
+    }
 
     #[test]
     fn diagnostic_codes_pin_strings_and_error_kinds() {

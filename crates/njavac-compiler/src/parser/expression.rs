@@ -9,7 +9,7 @@ use crate::ast::{
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::lexer::TokenKind;
-use crate::span::Span;
+use crate::span::{Anchor, Span};
 
 impl Parser {
     pub(super) fn expression(&mut self) -> CompileResult<ExprId> {
@@ -19,16 +19,16 @@ impl Parser {
     // assignment -> conditional ( ('=' | op=) assignment )?
     fn assignment(&mut self) -> CompileResult<ExprId> {
         let target = self.conditional()?;
-        let line = self.line();
+        let anchor = self.anchor();
         if matches!(self.peek(), TokenKind::Assign) {
             self.bump();
             let value = self.assignment()?;
-            return Ok(self.expr(ExprKind::Assign { target, value }, line));
+            return Ok(self.expr(ExprKind::Assign { target, value }, anchor));
         }
         if let Some(op) = compound_op(self.peek()) {
             self.bump();
             let value = self.assignment()?;
-            return Ok(self.expr(ExprKind::CompoundAssign { op, target, value }, line));
+            return Ok(self.expr(ExprKind::CompoundAssign { op, target, value }, anchor));
         }
         Ok(target)
     }
@@ -36,7 +36,7 @@ impl Parser {
     // conditional -> expression_bp(0) ( '?' expression ':' conditional )?
     pub(super) fn conditional(&mut self) -> CompileResult<ExprId> {
         let cond = self.expression_bp(0)?;
-        let line = self.line();
+        let anchor = self.anchor();
         if matches!(self.peek(), TokenKind::Question) {
             self.bump();
             let then_expr = self.expression()?;
@@ -48,7 +48,7 @@ impl Parser {
                     then_expr,
                     else_expr,
                 },
-                line,
+                anchor,
             ));
         }
         Ok(cond)
@@ -62,14 +62,14 @@ impl Parser {
             if left_bp < min_bp {
                 break;
             }
-            let line = self.bump().line;
+            let anchor = self.bump().anchor();
             let InfixOp::Value(op) = op else {
-                left = self.instance_of(left, line)?;
+                left = self.instance_of(left, anchor)?;
                 continue;
             };
             let right = self.expression_bp(right_bp)?;
             let kind = op.apply(left, right);
-            left = self.expr(kind, line);
+            left = self.expr(kind, anchor);
         }
         Ok(left)
     }
@@ -77,7 +77,7 @@ impl Parser {
     // instance_of -> expression 'instanceof' type
     // Kept apart from `expression_bp` so other operators do not pay for its frame.
     #[inline(never)]
-    fn instance_of(&mut self, expr: ExprId, line: u32) -> CompileResult<ExprId> {
+    fn instance_of(&mut self, expr: ExprId, anchor: Anchor) -> CompileResult<ExprId> {
         let pattern = |span| {
             let message = "a pattern after `instanceof` is unsupported";
             Err(Diagnostic::unsupported_syntax(span, message))
@@ -98,7 +98,7 @@ impl Parser {
             ));
         }
         let ty = Box::new(ty);
-        Ok(self.expr(ExprKind::InstanceOf { expr, ty }, line))
+        Ok(self.expr(ExprKind::InstanceOf { expr, ty }, anchor))
     }
 
     // unary -> '+' unary | '-' (MinMag | unary) | '~' unary | '!' unary
@@ -114,7 +114,7 @@ impl Parser {
             TokenKind::LParen if self.is_cast() => return self.cast(),
             _ => return self.postfix(),
         };
-        let line = self.bump().line;
+        let anchor = self.bump().anchor();
         if matches!(op, UnaryOp::Neg)
             && !matches!(
                 self.peek_kind(1),
@@ -128,31 +128,31 @@ impl Parser {
             };
             if let Some(minimum) = minimum {
                 self.bump();
-                return Ok(self.expr(minimum, line));
+                return Ok(self.expr(minimum, anchor));
             }
         }
         let expr = self.unary()?;
-        Ok(self.expr(ExprKind::Unary { op, expr }, line))
+        Ok(self.expr(ExprKind::Unary { op, expr }, anchor))
     }
 
     fn prefix_update(&mut self, op: UpdateOp) -> CompileResult<ExprId> {
-        let line = self.bump().line;
+        let anchor = self.bump().anchor();
         let target = self.unary()?;
         let form = UpdateForm::Prefix;
-        Ok(self.expr(ExprKind::Update { op, form, target }, line))
+        Ok(self.expr(ExprKind::Update { op, form, target }, anchor))
     }
 
     fn cast(&mut self) -> CompileResult<ExprId> {
-        let line = self.bump().line;
+        let anchor = self.bump().anchor();
         if matches!(self.peek_kind(1), TokenKind::RParen) && is_primitive_type(self.peek()) {
             let ty = self.primitive_type()?;
             self.expect(&TokenKind::RParen)?;
             let expr = self.unary()?;
-            return Ok(self.expr(ExprKind::Cast { ty, expr }, line));
+            return Ok(self.expr(ExprKind::Cast { ty, expr }, anchor));
         }
         let ty = self.reference_cast_type()?;
         let expr = self.unary()?;
-        Ok(self.expr(ExprKind::ReferenceCast { ty, expr }, line))
+        Ok(self.expr(ExprKind::ReferenceCast { ty, expr }, anchor))
     }
 
     // Kept apart from `cast`, whose frame repeats for nested casts.
@@ -175,14 +175,14 @@ impl Parser {
                 TokenKind::MinusMinus => UpdateOp::Dec,
                 _ => break,
             };
-            let line = self.bump().line;
+            let anchor = self.bump().anchor();
             expr = self.expr(
                 ExprKind::Update {
                     op,
                     form: UpdateForm::Postfix,
                     target: expr,
                 },
-                line,
+                anchor,
             );
         }
         Ok(expr)
@@ -199,26 +199,27 @@ impl Parser {
     //          | primitive_type ('[' ']')* '.' 'class' | 'void' '.' 'class'
     fn primary(&mut self) -> CompileResult<ExprId> {
         let token = self.bump();
+        let anchor = token.anchor();
         let expr = match token.kind {
-            TokenKind::IntLit(v) => self.expr(ExprKind::IntLit(v), token.line),
-            TokenKind::LongLit(v) => self.expr(ExprKind::LongLit(v), token.line),
+            TokenKind::IntLit(v) => self.expr(ExprKind::IntLit(v), anchor),
+            TokenKind::LongLit(v) => self.expr(ExprKind::LongLit(v), anchor),
             TokenKind::IntMinMag => {
                 return Err(Diagnostic::lexical(token.span, "integer number too large"));
             }
             TokenKind::LongMinMag => {
                 return Err(Diagnostic::lexical(token.span, "long number too large"));
             }
-            TokenKind::FloatLit(v) => self.expr(ExprKind::FloatLit(v), token.line),
-            TokenKind::DoubleLit(v) => self.expr(ExprKind::DoubleLit(v), token.line),
-            TokenKind::CharLit(v) => self.expr(ExprKind::CharLit(v), token.line),
-            TokenKind::True => self.expr(ExprKind::BoolLit(true), token.line),
-            TokenKind::False => self.expr(ExprKind::BoolLit(false), token.line),
-            TokenKind::Null => self.expr(ExprKind::NullLit, token.line),
-            TokenKind::StringLit(s) => self.expr(ExprKind::StringLit(s), token.line),
+            TokenKind::FloatLit(v) => self.expr(ExprKind::FloatLit(v), anchor),
+            TokenKind::DoubleLit(v) => self.expr(ExprKind::DoubleLit(v), anchor),
+            TokenKind::CharLit(v) => self.expr(ExprKind::CharLit(v), anchor),
+            TokenKind::True => self.expr(ExprKind::BoolLit(true), anchor),
+            TokenKind::False => self.expr(ExprKind::BoolLit(false), anchor),
+            TokenKind::Null => self.expr(ExprKind::NullLit, anchor),
+            TokenKind::StringLit(s) => self.expr(ExprKind::StringLit(s), anchor),
             TokenKind::LParen => {
                 let inner = self.expression()?;
                 self.expect(&TokenKind::RParen)?;
-                self.expr(ExprKind::Paren(inner), token.line)
+                self.expr(ExprKind::Paren(inner), anchor)
             }
             TokenKind::Switch if matches!(self.peek(), TokenKind::LParen) => {
                 return Err(Diagnostic::unsupported_syntax(
@@ -231,23 +232,23 @@ impl Parser {
                     text: name,
                     span: token.span,
                 },
-                token.line,
+                anchor,
             )?,
-            TokenKind::New => self.creation(token.line)?,
+            TokenKind::New => self.creation(anchor)?,
             TokenKind::Void => {
                 let ty = ReturnTypeSyntax::Void(token.span);
-                self.class_literal(ty, token.line)?
+                self.class_literal(ty, anchor)?
             }
             other => {
                 if let Some(ty) = primitive_type_of(&other)
                     && matches!(self.peek(), TokenKind::Dot | TokenKind::LBracket)
                 {
                     let base = TypeBase::Primitive(ty);
-                    return self.class_literal_of_type(base, token.span, token.line);
+                    return self.class_literal_of_type(base, token.span, anchor);
                 }
                 return Err(Diagnostic::parse(
                     token.span,
-                    format!("unexpected token in expression: {:?}", other),
+                    format!("expected an expression, found {other}"),
                 ));
             }
         };
@@ -257,12 +258,12 @@ impl Parser {
     // named_primary -> 'this' | 'super' | name [args], where '.' follows 'super'
     // Kept apart from `primary` so other operands do not pay for its frame.
     #[inline(never)]
-    fn named_primary(&mut self, name: Name, line: u32) -> CompileResult<ExprId> {
+    fn named_primary(&mut self, name: Name, anchor: Anchor) -> CompileResult<ExprId> {
         if name.text == "this" {
-            return Ok(self.expr(ExprKind::This(None), line));
+            return Ok(self.expr(ExprKind::This(None), anchor));
         }
         if name.text == "super" && matches!(self.peek(), TokenKind::Dot) {
-            return Ok(self.expr(ExprKind::Super(None), line));
+            return Ok(self.expr(ExprKind::Super(None), anchor));
         }
         if is_disallowed_ident(&name.text) {
             return Err(Diagnostic::parse(
@@ -277,7 +278,7 @@ impl Parser {
                 "a method `yield` can be called only with a qualifier",
             ));
         }
-        let target = self.expr(ExprKind::Name(name), line);
+        let target = self.expr(ExprKind::Name(name), anchor);
         self.optional_call(target)
     }
 
@@ -288,19 +289,19 @@ impl Parser {
     #[inline(never)]
     fn access_suffixes(&mut self, mut expr: ExprId) -> CompileResult<ExprId> {
         loop {
-            let line = self.line();
+            let anchor = self.anchor();
             match self.peek() {
                 TokenKind::LBracket if matches!(self.peek_kind(1), TokenKind::RBracket) => {
-                    expr = self.named_class_literal(expr, line)?;
+                    expr = self.named_class_literal(expr, anchor)?;
                 }
                 TokenKind::Dot if matches!(self.peek_kind(1), TokenKind::Class) => {
-                    expr = self.named_class_literal(expr, line)?;
+                    expr = self.named_class_literal(expr, anchor)?;
                 }
                 TokenKind::LBracket => {
                     self.bump();
                     let index = self.expression()?;
                     self.expect(&TokenKind::RBracket)?;
-                    expr = self.expr(ExprKind::Index { array: expr, index }, line);
+                    expr = self.expr(ExprKind::Index { array: expr, index }, anchor);
                 }
                 TokenKind::Dot if self.is_super_at(1, &TokenKind::LParen) => return Ok(expr),
                 TokenKind::Dot => {
@@ -311,7 +312,7 @@ impl Parser {
                     }
                     if matches!(self.peek(), TokenKind::Ident(name) if name == "this" || name == "super")
                     {
-                        expr = self.qualified_keyword(expr, line)?;
+                        expr = self.qualified_keyword(expr, anchor)?;
                         continue;
                     }
                     let name = self.expect_name()?;
@@ -320,7 +321,7 @@ impl Parser {
                             qualifier: expr,
                             name,
                         },
-                        line,
+                        anchor,
                     );
                     expr = self.optional_call(target)?;
                 }
@@ -331,7 +332,7 @@ impl Parser {
 
     /// Parse what follows the name of the class or interface in a class literal, which was
     /// parsed as the expression `name`.
-    fn named_class_literal(&mut self, name: ExprId, line: u32) -> CompileResult<ExprId> {
+    fn named_class_literal(&mut self, name: ExprId, anchor: Anchor) -> CompileResult<ExprId> {
         let Some(name) = self.dotted_name(name) else {
             return Err(Diagnostic::parse(
                 self.span(),
@@ -341,7 +342,7 @@ impl Parser {
         check_type_name(&name.name)?;
         let first = name.qualifier.first().unwrap_or(&name.name);
         let span = first.span.join(name.name.span);
-        self.class_literal_of_type(TypeBase::Named(name), span, line)
+        self.class_literal_of_type(TypeBase::Named(name), span, anchor)
     }
 
     #[inline(never)]
@@ -349,7 +350,7 @@ impl Parser {
         &mut self,
         base: TypeBase,
         span: Span,
-        line: u32,
+        anchor: Anchor,
     ) -> CompileResult<ExprId> {
         let mut ty = TypeSyntax {
             base,
@@ -358,13 +359,13 @@ impl Parser {
         };
         let dims = self.parse_array_dims()?;
         ty.add_dims(dims, self.previous_span());
-        self.class_literal(ReturnTypeSyntax::Type(ty), line)
+        self.class_literal(ReturnTypeSyntax::Type(ty), anchor)
     }
 
-    fn class_literal(&mut self, ty: ReturnTypeSyntax, line: u32) -> CompileResult<ExprId> {
+    fn class_literal(&mut self, ty: ReturnTypeSyntax, anchor: Anchor) -> CompileResult<ExprId> {
         self.expect(&TokenKind::Dot)?;
         self.expect(&TokenKind::Class)?;
-        Ok(self.expr(ExprKind::ClassLiteral(Box::new(ty)), line))
+        Ok(self.expr(ExprKind::ClassLiteral(Box::new(ty)), anchor))
     }
 
     /// Whether `super` and then `next` follow after `skipped` tokens.
@@ -391,7 +392,7 @@ impl Parser {
 
     /// Parse `this` of `C.this`, or `super` of `I.super.m()`, where `qualifier` is the name.
     #[inline(never)]
-    fn qualified_keyword(&mut self, qualifier: ExprId, line: u32) -> CompileResult<ExprId> {
+    fn qualified_keyword(&mut self, qualifier: ExprId, anchor: Anchor) -> CompileResult<ExprId> {
         if self.is_super_at(0, &TokenKind::ColonColon) {
             return Err(Diagnostic::unsupported_syntax(
                 self.span(),
@@ -408,15 +409,12 @@ impl Parser {
         let is_this = self.is_at_word("this");
         self.bump();
         if is_this {
-            return Ok(self.expr(ExprKind::This(name), line));
+            return Ok(self.expr(ExprKind::This(name), anchor));
         }
         if !matches!(self.peek(), TokenKind::Dot) {
-            return Err(Diagnostic::parse(
-                self.span(),
-                format!("expected Dot, found {:?}", self.peek()),
-            ));
+            return Err(self.missing(&TokenKind::Dot));
         }
-        Ok(self.expr(ExprKind::Super(name), line))
+        Ok(self.expr(ExprKind::Super(name), anchor))
     }
 
     /// Parse `new In(args)` of `qualifier.new In(args)`, and the body if there is one.
@@ -428,7 +426,7 @@ impl Parser {
                 "`super` cannot precede `.new`",
             ));
         }
-        let line = self.line();
+        let anchor = self.anchor();
         self.bump();
         let name = self.expect_name()?;
         check_type_name(&name)?;
@@ -436,7 +434,7 @@ impl Parser {
             qualifier: Vec::new(),
             name,
         };
-        self.new_object(Some(qualifier), class, line)
+        self.new_object(Some(qualifier), class, anchor)
     }
 
     /// Parse the arguments of an object creation expression, and the body if there is one.
@@ -444,7 +442,7 @@ impl Parser {
         &mut self,
         qualifier: Option<ExprId>,
         class: QualifiedName,
-        line: u32,
+        anchor: Anchor,
     ) -> CompileResult<ExprId> {
         let args = self.arguments()?;
         let body = match self.peek() {
@@ -457,7 +455,7 @@ impl Parser {
             args,
             body,
         });
-        Ok(self.expr(ExprKind::NewObject(new_object), line))
+        Ok(self.expr(ExprKind::NewObject(new_object), anchor))
     }
 
     /// `expr` as a name of one or more identifiers, or `None` if it is something else.
@@ -487,9 +485,9 @@ impl Parser {
         if !matches!(self.peek(), TokenKind::LParen) {
             return Ok(target);
         }
-        let line = self.line();
+        let anchor = self.anchor();
         let args = self.arguments()?;
-        Ok(self.expr(ExprKind::Call { target, args }, line))
+        Ok(self.expr(ExprKind::Call { target, args }, anchor))
     }
 
     // arguments -> '(' [ expression (',' expression)* ] ')'
@@ -511,21 +509,18 @@ impl Parser {
     // array_creation -> 'new' type ( ('[' expression ']')+ ('[' ']')* | ('[' ']')+ array_initializer )
     // Kept apart from `primary` so other operands do not pay for its frame.
     #[inline(never)]
-    fn creation(&mut self, line: u32) -> CompileResult<ExprId> {
+    fn creation(&mut self, anchor: Anchor) -> CompileResult<ExprId> {
         let start = self.span();
         let base = self.parse_type_base()?;
         let base_span = start.join(self.previous_span());
         let base = match base {
             TypeBase::Named(class) if matches!(self.peek(), TokenKind::LParen) => {
-                return self.new_object(None, class, line);
+                return self.new_object(None, class, anchor);
             }
             base => base,
         };
         if !matches!(self.peek(), TokenKind::LBracket) {
-            return Err(Diagnostic::parse(
-                self.span(),
-                format!("expected LBracket, found {:?}", self.peek()),
-            ));
+            return Err(self.missing(&TokenKind::LBracket));
         }
 
         let kind = if matches!(self.peek_kind(1), TokenKind::RBracket) {
@@ -559,7 +554,7 @@ impl Parser {
                 base_span,
                 kind,
             })),
-            line,
+            anchor,
         ))
     }
 }

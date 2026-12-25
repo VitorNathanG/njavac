@@ -43,7 +43,7 @@ fn a_unit_is_a_package_then_imports_then_classes() {
     refuse(&[
         (
             ParseError,
-            "expected Class, found Ident(\"import\")",
+            "expected `class`, found `import`",
             &[
                 "package p;; ¦import p.F1;",
                 "import p.F1;; ¦import p.F1;",
@@ -53,7 +53,7 @@ fn a_unit_is_a_package_then_imports_then_classes() {
         ),
         (
             ParseError,
-            "expected Class, found Ident(\"package\")",
+            "expected `class`, found `package`",
             &[
                 "; ¦package a;",
                 "import p.F1; ¦package a;",
@@ -62,7 +62,7 @@ fn a_unit_is_a_package_then_imports_then_classes() {
         ),
         (
             ParseError,
-            "expected Dot, found Semicolon",
+            "expected `.`, found `;`",
             &["import F1¦;", "import module¦;"],
         ),
         (
@@ -70,11 +70,7 @@ fn a_unit_is_a_package_then_imports_then_classes() {
             "`var` cannot be used as a type name",
             &["import p.¦var;", "class A { p.¦var x; }"],
         ),
-        (
-            ParseError,
-            "expected Semicolon, found Dot",
-            &["import p.*¦.q;"],
-        ),
+        (ParseError, "expected `;`, found `.`", &["import p.*¦.q;"]),
         (
             UnsupportedSyntax,
             "`import module` is unsupported",
@@ -675,7 +671,7 @@ fn array_and_conditional_types_convert_to_their_interfaces() {
     refuse(&[(
         SemanticError,
         "cannot assign `String` to `Cloneable`",
-        &["class A { void f(boolean c, int[] x) { Cloneable ¦k = c ? \"a\" : x; } }"],
+        &["class A { void f(boolean c, int[] x) { Cloneable k = c ? ¦\"a\" : x; } }"],
     )]);
 }
 

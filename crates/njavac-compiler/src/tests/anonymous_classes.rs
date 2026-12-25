@@ -319,13 +319,13 @@ fn the_expression_has_the_type_of_the_class() {
             (
                 SemanticError,
                 "cannot assign `<anonymous Object>` to `Runnable`",
-                &["class A { Runnable f() { ¦return new Object() { public void run() {} }; } }"],
+                &["class A { Runnable f() { return ¦new Object() { public void run() {} }; } }"],
             ),
             (
                 UnsupportedSemantic,
                 "a conditional expression over unrelated types is unsupported",
                 &[
-                    "class A { Object f(boolean b) { ¦return (Object) (b ? new Runnable() { public void run() {} } : new Runnable() { public void run() {} }); } }",
+                    "class A { Object f(boolean b) { return (Object) (b ¦? new Runnable() { public void run() {} } : new Runnable() { public void run() {} }); } }",
                 ],
             ),
         ],
@@ -385,7 +385,7 @@ fn declarations_are_checked() {
             ),
             (
                 ParseError,
-                "expected identifier, found LParen",
+                "expected identifier, found `(`",
                 &["class A { Object f = new Object() { Object¦() {} }; }"],
             ),
         ],

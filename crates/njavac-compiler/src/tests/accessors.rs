@@ -334,7 +334,7 @@ fn a_final_field_behind_an_accessor_can_be_a_resource() {
         &[(
             SemanticError,
             "a field that is a resource must be `final`",
-            &["class X extends l.Base { static class N { void f(X x) { try (¦x.q) { } } } }"],
+            &["class X extends l.Base { static class N { void f(X x) { try (x¦.q) { } } } }"],
         )],
     );
 }

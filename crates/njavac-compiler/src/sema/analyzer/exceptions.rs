@@ -86,12 +86,16 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
     pub(super) fn validate_throw(
         &mut self,
         expr: ExprId,
-        span: Span,
+        statement: Span,
         exprs: &ExprArena,
     ) -> SemaResult<()> {
-        let ty = self.validate_expr_value(expr, span, exprs)?;
+        let ty = self.validate_expr_value(expr, exprs)?;
         if !is_throwable(self.class.classes, ty)? {
-            return Err(Diagnostic::semantic(span, "the thrown value is not a `Throwable`").into());
+            return Err(Diagnostic::semantic(
+                exprs.span(expr),
+                "the thrown value is not a `Throwable`",
+            )
+            .into());
         }
         let thrown = match (self.rethrown(expr, exprs), ty) {
             (Some(rethrown), _) => rethrown,
@@ -99,7 +103,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
             (None, _) => Vec::new(),
         };
         for exception in thrown {
-            self.check_exception(exception, span, &"`throw`")?;
+            self.check_exception(exception, statement, &"`throw`")?;
         }
         Ok(())
     }
@@ -109,13 +113,12 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
     pub(super) fn validate_synchronized(
         &mut self,
         statement: &'m Synchronized,
-        span: Span,
         exprs: &ExprArena,
     ) -> SemaResult<bool> {
-        let ty = self.validate_expr_value(statement.object, span, exprs)?;
+        let ty = self.validate_expr_value(statement.object, exprs)?;
         if !matches!(ty, SourceType::Class(_, _) | SourceType::Array(_)) {
             let message = "`synchronized` requires a value of a reference type";
-            return Err(Diagnostic::semantic(span, message).into());
+            return Err(Diagnostic::semantic(exprs.span(statement.object), message).into());
         }
         // The code catches and throws values of this type.
         self.class.classes.class_type(JAVA_LANG_THROWABLE)?;

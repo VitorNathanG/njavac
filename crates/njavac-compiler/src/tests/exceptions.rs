@@ -110,11 +110,11 @@ fn only_throwables_are_thrown() {
         &library,
         "the thrown value is not a `Throwable`",
         &[
-            "class X { void f() { ¦throw 1; } }",
-            "class X { void f() { ¦throw \"\"; } }",
-            "class X { void f(Object o) { ¦throw o; } }",
-            "class X { void f(E[] o) { ¦throw o; } }",
-            "class X { void f(Runnable o) { ¦throw o; } }",
+            "class X { void f() { throw ¦1; } }",
+            "class X { void f() { throw ¦\"\"; } }",
+            "class X { void f(Object o) { throw ¦o; } }",
+            "class X { void f(E[] o) { throw ¦o; } }",
+            "class X { void f(Runnable o) { throw ¦o; } }",
         ],
     );
     let clause = |name: &str, programs: &[&str]| {
@@ -150,7 +150,7 @@ fn only_throwables_are_thrown() {
             ),
             (
                 ParseError,
-                "expected a type, found LBrace",
+                "expected a type, found `{`",
                 &[
                     "class X { void f() throws ¦{} }",
                     "class X { void f() throws E, ¦{} }",
@@ -158,13 +158,13 @@ fn only_throwables_are_thrown() {
             ),
             (
                 ParseError,
-                "expected a type, found Int",
+                "expected a type, found `int`",
                 &["class X { void f() throws ¦int {} }"],
             ),
             (
                 ParseError,
-                "expected '{' or ';', found LBracket",
-                &["class X { void f() throws E¦[] {} }"],
+                "expected `{` or `;`, found `[`",
+                &["class X { void f() throws E¦ [] {} }"],
             ),
         ],
     );
@@ -520,12 +520,12 @@ fn a_try_statement_has_clauses_with_one_parameter_each() {
     );
     refused(
         ParseError,
-        "expected a type, found Final",
+        "expected a type, found `final`",
         &["try { } catch (final ¦final Error x) { }"],
     );
     refused(
         ParseError,
-        "expected a type, found Static",
+        "expected a type, found `static`",
         &["try { } catch (¦static Error x) { }"],
     );
     refused(
@@ -535,7 +535,7 @@ fn a_try_statement_has_clauses_with_one_parameter_each() {
     );
     refused(
         ParseError,
-        "expected a type, found Int",
+        "expected a type, found `int`",
         &[
             "try { } catch (¦int x) { }",
             "try { } catch (Error|¦int x) { }",
@@ -543,22 +543,22 @@ fn a_try_statement_has_clauses_with_one_parameter_each() {
     );
     refused(
         ParseError,
-        "expected identifier, found RParen",
+        "expected identifier, found `)`",
         &["try { } catch (Error¦) { }"],
     );
     refused(
         ParseError,
-        "expected identifier, found LBracket",
+        "expected identifier, found `[`",
         &["try { } catch (Error¦[] x) { }"],
     );
     refused(
         ParseError,
-        "expected RParen, found LBracket",
+        "expected `)`, found `[`",
         &["try { } catch (Error x¦[]) { }"],
     );
     refused(
         ParseError,
-        "expected LBrace, found Semicolon",
+        "expected `{`, found `;`",
         &["try¦;", "try { } catch (Error x)¦;"],
     );
     refused(
@@ -573,7 +573,7 @@ fn a_try_statement_has_clauses_with_one_parameter_each() {
     );
     refused(
         ParseError,
-        "expected LBrace, found Semicolon",
+        "expected `{`, found `;`",
         &["try { } finally¦;"],
     );
 }

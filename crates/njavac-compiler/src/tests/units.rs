@@ -53,6 +53,95 @@ pub(super) fn assert_refused(code: DiagnosticCode, message: &str, marked: &[&str
 }
 
 #[test]
+fn a_diagnostic_points_at_the_token_that_stands_for_the_expression() {
+    for (message, body) in [
+        (
+            "do-while condition requires boolean operands",
+            "do {\n f(1);\n } while (\n ¦1);",
+        ),
+        (
+            "void expression cannot be used as a value",
+            "int x = 1 +\n g()\n + v¦();",
+        ),
+        (
+            "cannot assign `String` to `int`",
+            "int x = b\n ? 1\n : ¦\"a\";",
+        ),
+        (
+            "cannot assign `long` to `int`",
+            "int x = g()\n ¦+ 2L * g();",
+        ),
+        (
+            "arithmetic operator requires numeric operands",
+            "int x = 3 * (g() - 1 ¦/ b);",
+        ),
+        (
+            "local `z` might not have been initialized",
+            "int z; f(1, ¦z += 1);",
+        ),
+        (
+            "local `z` might not have been initialized",
+            "int z; f(--(¦z));",
+        ),
+        (
+            "array index must have type byte, short, char, or int",
+            "int x = a[g()] + a[¦2L];",
+        ),
+        (
+            "array dimension must have type byte, short, char, or int",
+            "a = new int[g()] == a ? a : new int[¦2L];",
+        ),
+        ("array required for indexing", "int x = a[0]¦[1];"),
+        ("unary `-` requires numeric operands", "int x = 1 - ¦-b;"),
+        ("invalid primitive cast", "int x = 1 + (int) ¦b;"),
+    ] {
+        let source = format!(
+            "class C {{ static void v() {{}} static int g() {{ return 1; }} \
+             static void f(int... x) {{}} static void m(boolean b, int[] a) {{ {body} }} }}"
+        );
+        assert_refused(SemanticError, message, &[&source]);
+    }
+}
+
+#[test]
+fn a_missing_token_is_reported_after_the_previous_one() {
+    for (message, source) in [
+        (
+            "expected `;`, found `}`",
+            "class A { int f() { return 1¦ // One.\n } }",
+        ),
+        (
+            "expected `}`, found the end of the file",
+            "class A { void f() { f();¦\n // End.\n",
+        ),
+        (
+            "expected `}`, found the end of the file",
+            "class A { void f() { f(); }¦\n\n",
+        ),
+        (
+            "expected identifier, found `}`",
+            "class A { void f() { this.¦\n } }",
+        ),
+        (
+            "expected `{` or `;`, found `return`",
+            "class A { int f()¦\n return 1; }",
+        ),
+        ("expected `{`, found the end of the file", "class A¦\n"),
+        (
+            "expected `}`, found the end of the file",
+            "class A { int[] a = { 1,¦\n",
+        ),
+        (
+            "expected `:`, found `return`",
+            "class A { void f(int i) { switch (i) { case 1¦\n return; } } }",
+        ),
+        ("expected `class`, found `clas`", "¦clas A {}"),
+    ] {
+        assert_refused(ParseError, message, &[source]);
+    }
+}
+
+#[test]
 fn a_diagnostic_names_the_unit_that_it_is_about() {
     assert_refused(
         SemanticError,
@@ -96,7 +185,7 @@ fn the_first_error_follows_the_steps_and_then_the_units() {
     assert_refused(
         SemanticError,
         "cannot assign `boolean` to `int`",
-        &["class A { int ¦x = true; }", "class B { int y = true; }"],
+        &["class A { int x = ¦true; }", "class B { int y = true; }"],
     );
     assert_refused(
         SemanticError,
@@ -119,7 +208,7 @@ fn the_first_error_follows_the_steps_and_then_the_units() {
     );
     assert_refused(
         ParseError,
-        "expected Class, found RBrace",
+        "expected `class`, found `}`",
         &["class A {} class A {}", "class B {} ¦}", "class C {} }"],
     );
     assert_refused(

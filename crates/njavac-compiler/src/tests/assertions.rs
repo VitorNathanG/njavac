@@ -41,17 +41,17 @@ fn an_assertion_has_a_boolean_condition_and_a_message_with_a_value() {
         &library,
         "assertion requires boolean operands",
         &[
-            "void m() { ¦assert 1; }",
-            "void m() { ¦assert \"a\" : 1; }",
-            "void m() { ¦assert null; }",
+            "void m() { assert ¦1; }",
+            "void m() { assert ¦\"a\" : 1; }",
+            "void m() { assert ¦null; }",
         ],
     );
     refuse_members(
         &library,
         "void expression cannot be used as a value",
         &[
-            "void m() { ¦assert m(); }",
-            "void m() { ¦assert false : m(); }",
+            "void m() { assert m¦(); }",
+            "void m() { assert false : m¦(); }",
         ],
     );
     accept(&library, "class X { void m(Boolean b) { assert b : 1; } }");
@@ -64,11 +64,11 @@ fn an_assertion_has_a_boolean_condition_and_a_message_with_a_value() {
         refuse(&library, &[(ParseError, message, &programs)]);
     };
     refused(
-        "unexpected token in expression: Semicolon",
+        "expected an expression, found `;`",
         &["assert ¦;", "assert b : ¦;"],
     );
-    refused("expected Semicolon, found Colon", &["assert b : 1 ¦: 2;"]);
-    refused("expected Semicolon, found RBrace", &["assert b ¦}"]);
+    refused("expected `;`, found `:`", &["assert b : 1¦ : 2;"]);
+    refused("expected `;`, found `}`", &["assert b¦ }"]);
 }
 
 #[test]
@@ -100,7 +100,7 @@ fn an_assertion_assigns_no_variable_after_it() {
         &[
             "void m() { final int x; assert (x = 1) > 0; ¦x = 2; }",
             "void m(boolean b) { final int x; assert b && (x = 1) > 0; ¦x = 2; }",
-            "void m(boolean b) { final int x; ¦assert b || (x = 1) > 0 : (x = 2); }",
+            "void m(boolean b) { final int x; assert b || (x = 1) > 0 : (¦x = 2); }",
             "void m(boolean b) { final int x; try { assert b : (x = 1); } catch (Error e) { ¦x = 2; } }",
             "void m(boolean b) { final int x; try { assert b : (x = 1); } finally { ¦x = 2; } }",
         ],
