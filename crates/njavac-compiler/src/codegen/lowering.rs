@@ -5,6 +5,7 @@ mod concat;
 mod condition;
 mod emit;
 mod exceptions;
+mod generated;
 mod resources;
 mod synchronized;
 mod variable;
@@ -12,21 +13,19 @@ mod variable;
 #[cfg(test)]
 pub(super) use concat::concat_operand_spec;
 
-use crate::ast::{
-    ArrayInitArena, ClassType, ExprArena, ExprId, LocalDeclId, Program, Stmt, Type, VarInit,
-};
+use crate::ast::{ArrayInitArena, ClassType, ExprArena, LocalDeclId, Program, Stmt, Type, VarInit};
 use crate::classfile::{
     Attribute, BootstrapMethod, ClassfileError, CodeAttribute, ConstantPool, Method as CfMethod,
     TableKind,
 };
 use crate::desugar::{
-    Body, BodyKind, ConstructorArguments, End, Initializer, LoweredClass, LoweredMethod, Step,
+    Body, BodyKind, ConstructorArguments, ConstructorCallStatement, End, GeneratedField,
+    Initializer, LoweredClass, LoweredMethod, Parameter, Statement,
 };
 use crate::diagnostic::CompileResult;
 use crate::fxhash::FxHashMap;
 use crate::sema::{
-    Accessor, AccessorOperation, Analysis, Bridge, CallReceiver, EnclosingInstance, FieldInfo,
-    MethodInfo, ResolvedCall, ResolvedInvocation, all_parameter_types,
+    Analysis, EnclosingInstance, FieldInfo, MethodInfo, ResolvedInvocation, all_parameter_types,
 };
 use crate::span::Span;
 
@@ -144,38 +143,13 @@ fn gen_body(
     let into_diagnostic = |err: CodegenError| err.into_diagnostic(body.span);
 
     let mut initializer_line = None;
-    for step in &body.steps {
+    for statement in &body.statements {
         if !g.emitter.is_reachable() {
             break;
         }
-        match step {
-            Step::OuterInstance { line } => {
-                g.mark_line(*line);
-                g.gen_outer_instance().map_err(into_diagnostic)?;
-            }
-            Step::CapturedVariables { line } => {
-                g.mark_line(*line);
-                g.gen_captured_variables().map_err(into_diagnostic)?;
-            }
-            Step::ConstructorCall {
-                call,
-                qualifier,
-                args,
-                line,
-                paren_line,
-                span,
-            } => {
-                g.mark_line(*line);
-                g.gen_constructor_call(call, *qualifier, args, *paren_line)
-                    .map_err(|err| err.into_diagnostic(*span))?;
-            }
-            Step::InstanceInitializers => g.gen_instance_initializers()?,
-            Step::AssertionStatus { query, line } => {
-                g.mark_line(*line);
-                g.gen_assertion_status(query).map_err(into_diagnostic)?;
-                initializer_line = Some(*line);
-            }
-            Step::StaticInitializer(initializer) => {
+        match statement {
+            Statement::Source(stmts) => g.gen_stmts(stmts)?,
+            Statement::StaticInitializer(initializer) => {
                 let before = g.emitter.instruction_count();
                 g.gen_initializer(initializer)?;
                 if g.emitter.instruction_count() > before {
@@ -185,14 +159,16 @@ fn gen_body(
                     });
                 }
             }
-            Step::Statements(stmts) => g.gen_stmts(stmts)?,
-            Step::Access { accessor, line } => {
-                g.mark_line(*line);
-                g.gen_access(accessor).map_err(into_diagnostic)?;
+            Statement::InstanceInitializers => g.gen_instance_initializers()?,
+            Statement::ConstructorCall(call) => {
+                g.mark_line(call.line);
+                g.gen_constructor_call(call, body)
+                    .map_err(|err| err.into_diagnostic(call.span))?;
             }
-            Step::Forward { bridge, line } => {
+            Statement::Generated { line, operation } => {
                 g.mark_line(*line);
-                g.gen_forward(bridge).map_err(into_diagnostic)?;
+                g.gen_operation(operation, body).map_err(into_diagnostic)?;
+                initializer_line = Some(*line);
             }
         }
     }
@@ -278,6 +254,7 @@ struct Gen<'a, 'm> {
     return_type: Type,
     this_class: ClassType,
     instance_initializers: &'m [Initializer<'m>],
+    generated_fields: &'m [GeneratedField<'m>],
     /// The analysis of the instance initializers.
     instance_init: &'m MethodInfo,
     analysis: &'m Analysis<'m>,
@@ -326,6 +303,7 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
             return_type: body.return_type,
             this_class: source.this_class(),
             instance_initializers: &source.lowered.instance_initializers,
+            generated_fields: &source.lowered.generated_fields,
             instance_init: &source.lowered.info.instance_init,
             analysis: source.analysis,
             info,
@@ -357,139 +335,38 @@ impl<'a, 'm: 'a> Gen<'a, 'm> {
         Ok(code)
     }
 
-    /// Check that the enclosing instance is not null, and store it in the field for it, if
-    /// the class has one.
-    fn gen_outer_instance(&mut self) -> Result<(), CodegenError> {
-        let ClassType::Source(class) = self.this_class else {
-            unreachable!("the emitted class is one of the source")
-        };
-        let outer = self.analysis.classes().instance_outer(class);
-        let outer = outer.expect("the class is an inner class");
-        self.emit_instance(outer)?;
-        self.emit_null_check()?;
-        if let Some(field) = self.outer_field(class, outer) {
-            self.emit_this()?;
-            self.emit_instance(outer)?;
-            self.emit_put(field)?;
-        }
-        Ok(())
-    }
-
-    /// Store the captured variables of the class in the fields for them.
-    fn gen_captured_variables(&mut self) -> Result<(), CodegenError> {
-        for variable in self.captured_variables() {
-            self.emit_this()?;
-            self.emit_captured(variable.id)?;
-            self.emit_put(self.captured_field(variable))?;
-        }
-        Ok(())
-    }
-
-    /// Call the constructor that initializes `this`.
+    /// Call the constructor that initializes `this` in `body`.
     fn gen_constructor_call(
         &mut self,
-        call: &ResolvedCall,
-        qualifier: Option<ExprId>,
-        args: &ConstructorArguments<'_>,
-        paren_line: Option<u32>,
+        statement: &ConstructorCallStatement<'_>,
+        body: &Body<'_>,
     ) -> Result<(), CodegenError> {
+        let call = statement.call;
         self.emit_this()?;
         match call.enclosing() {
             Some(EnclosingInstance::Current(class)) => self.emit_instance(class)?,
             Some(EnclosingInstance::Qualifier) => {
+                let qualifier = statement.qualifier;
                 self.gen_enclosing_qualifier(qualifier.expect("the call has a qualifier"))?
             }
             Some(EnclosingInstance::Parameter) => {
-                let outer = call.invocation().outer();
-                let outer = outer.expect("the superclass is an inner class");
-                self.emit_parameter(0, Type::Class(outer))?;
+                self.emit_parameter(Parameter::Declared(0), body)?
             }
             None => {}
         }
-        match args {
+        match &statement.args {
             ConstructorArguments::Expressions(args) => self.gen_arguments(call, args)?,
-            ConstructorArguments::Parameters => {
-                let first = usize::from(call.enclosing() == Some(EnclosingInstance::Parameter));
-                for (index, &ty) in call.invocation().parameter_types().iter().enumerate() {
-                    self.emit_parameter(first + index, ty)?;
+            ConstructorArguments::Parameters(range) => {
+                for index in range.clone() {
+                    self.emit_parameter(Parameter::Declared(index), body)?;
                 }
                 self.emit_captured_arguments(call.invocation())?;
             }
         }
-        if let Some(line) = paren_line {
+        if let Some(line) = statement.paren_line {
             self.mark_line(line);
         }
         self.emit_constructor_call(call.invocation())
-    }
-
-    /// Load the declared parameter at `index` of a method whose body the source does not have.
-    fn emit_parameter(&mut self, index: usize, ty: Type) -> Result<(), CodegenError> {
-        let slot = self.slots[index].expect("a parameter has a slot");
-        self.emit_load(slot, ty)
-    }
-
-    /// Call the target of `bridge` with the parameters, and return its result.
-    fn gen_forward(&mut self, bridge: &Bridge) -> Result<(), CodegenError> {
-        let Bridge { method, target, .. } = bridge;
-        self.emit_this()?;
-        let parameters = method.parameter_types().iter();
-        for (index, (&ty, &expected)) in parameters.zip(target.parameter_types()).enumerate() {
-            self.emit_parameter(index, ty)?;
-            if ty != expected {
-                self.emit_check_cast(expected)?;
-            }
-        }
-        let opcode = match bridge.receiver {
-            CallReceiver::Super => INVOKESPECIAL,
-            _ if target.has_interface_owner() => INVOKEINTERFACE,
-            _ => INVOKEVIRTUAL,
-        };
-        self.emit_method_call(opcode, target)?;
-        if bridge.casts_result {
-            self.emit_check_cast(method.return_type())?;
-        }
-        self.emit_return(method.return_type())
-    }
-
-    /// Perform the operation of `accessor` with the parameters, and return its result.
-    fn gen_access(&mut self, accessor: &Accessor) -> Result<(), CodegenError> {
-        if !accessor.is_static {
-            self.emit_this()?;
-        }
-        if let Some(class) = accessor.cast {
-            self.emit_check_cast(Type::Class(class))?;
-        }
-        let parameters = accessor.method.parameter_types().iter();
-        for (index, &ty) in parameters.enumerate() {
-            self.emit_parameter(index, ty)?;
-        }
-        match &accessor.operation {
-            AccessorOperation::Read(variable) => {
-                self.emit_get_field(SelectedField::of(*variable).0)?;
-            }
-            AccessorOperation::Write(variable) => {
-                self.emit_put_field(SelectedField::of(*variable).0)?;
-            }
-            AccessorOperation::Call { method, is_super } => {
-                let opcode = if *is_super {
-                    INVOKESPECIAL
-                } else if accessor.is_static {
-                    INVOKESTATIC
-                } else {
-                    INVOKEVIRTUAL
-                };
-                self.emit_method_call(opcode, method)?;
-            }
-        }
-        self.emit_return(accessor.method.return_type())
-    }
-
-    fn emit_return(&mut self, ty: Type) -> Result<(), CodegenError> {
-        if ty.is_void() {
-            self.emit_op(RETURN)
-        } else {
-            self.emit_return_value(ty)
-        }
     }
 }
 

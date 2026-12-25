@@ -799,7 +799,7 @@ fn bridges_call_the_method_with_the_other_descriptor() {
     let y = "class Y { Object m(int a, long b) { return null; } }";
     for (program, expected) in [
         (
-            format!("class X extends Y {{ protected String m(int a, long b) {{ return null; }} }} {y}"),
+            format!("class X extends Y {{ protected final String m(int a, long b) {{ return null; }} }} {y}"),
             &["4 m(IJ)Ljava/lang/Object; -> virtual X.m(IJ)Ljava/lang/String;"][..],
         ),
         (

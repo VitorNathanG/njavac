@@ -235,6 +235,20 @@ fn the_code_tests_the_field_and_then_the_condition() {
 }
 
 #[test]
+fn a_nested_class_has_the_status_of_the_top_level_class() {
+    let source = "class A { static class B { static class C { void m() { assert false; } } } }";
+    let classes = accept(&jdk(), source);
+    assert_eq!(
+        member_operands(&classes[2], "<clinit>"),
+        [
+            "A",
+            "java/lang/Class.desiredAssertionStatus()Z",
+            "A$B$C.$assertionsDisabled:Z"
+        ]
+    );
+}
+
+#[test]
 fn an_assertion_does_not_initialize_an_interface() {
     let library = jdk();
     accept(

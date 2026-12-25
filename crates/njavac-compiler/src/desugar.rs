@@ -1,29 +1,31 @@
-//! The methods of each class file, with those that the source does not declare, and the
-//! synthetic field for assertions.
+//! The methods of each class file, with those that the source does not declare, and the fields
+//! that the compiler adds.
 //!
 //! This stage applies the rules of the Java language about which methods a class file has
 //! and what they contain: implicit constructors, instance initializers in constructors,
-//! `<clinit>`, bridge methods, and accessors. A body is a list of steps over the syntax tree
-//! and its analysis, so that the next stage emits all methods in one way. The next stage also
-//! asks this one for the calls that compute a string concatenation when it reaches it. This
-//! stage knows no instructions, local slots, or reachability of bytecode, and reports no errors.
+//! `<clinit>`, bridge methods, and accessors. A body is a list of statements: those of the
+//! source, which stay in the syntax tree, and generated ones. The next stage also asks this
+//! one for the calls that compute a string concatenation when it reaches it. This stage knows
+//! no instructions, local slots, or reachability of bytecode, and reports no errors.
 
 mod boxing;
 mod concat;
+mod generated;
 
 pub(crate) use boxing::{boxing_call, unboxing_call};
 pub(crate) use concat::{ConcatCall, concat_calls};
+pub(crate) use generated::{Field, GeneratedField, Operation, Parameter, Target, Value};
+
+use std::ops::Range;
 
 use crate::ast::{
     Class, ClassId, ClassMember, ConstructorDecl, ExprId, FieldDecl, InitializerBlock, MethodBody,
     MethodDecl, Program, Stmt, StmtKind, Type, VarInit, Visibility,
 };
-use crate::library::{
-    ACC_BRIDGE, ACC_FINAL, ACC_MANDATED, ACC_PRIVATE, ACC_PUBLIC, ACC_STATIC, ACC_SYNTHETIC,
-};
+use crate::library::{ACC_BRIDGE, ACC_FINAL, ACC_MANDATED, ACC_PRIVATE, ACC_STATIC, ACC_SYNTHETIC};
 use crate::sema::{
-    Accessor, Analysis, Bridge, ClassAnalysis, ConstructorCall, ConstructorInfo, FieldInfo,
-    MethodHeader, MethodInfo, ResolvedCall, ResolvedInvocation,
+    Accessor, Analysis, Bridge, ClassAnalysis, ConstructorCall, ConstructorInfo, EnclosingInstance,
+    FieldInfo, MethodHeader, MethodInfo, ResolvedCall, ResolvedInvocation,
 };
 use crate::span::Span;
 
@@ -31,10 +33,10 @@ use crate::span::Span;
 pub struct LoweredClass<'a> {
     pub(crate) class: &'a Class,
     pub(crate) info: &'a ClassAnalysis,
-    /// What [`Step::InstanceInitializers`] runs, in textual order.
+    /// What [`Statement::InstanceInitializers`] runs, in textual order.
     pub(crate) instance_initializers: Vec<Initializer<'a>>,
-    /// The flags of the field that tells whether assertions are disabled, if the class has it.
-    pub(crate) assertion_field: Option<u16>,
+    /// In the order of the class file, after the fields of the source.
+    pub(crate) generated_fields: Vec<GeneratedField<'a>>,
     /// For a local or anonymous class.
     pub(crate) enclosing_method: Option<EnclosingMethod<'a>>,
     /// In the order of the class file.
@@ -76,7 +78,7 @@ pub(crate) struct Body<'a> {
     pub(crate) info: Option<&'a MethodInfo>,
     /// The position of errors about the whole method.
     pub(crate) span: Span,
-    pub(crate) steps: Vec<Step<'a>>,
+    pub(crate) statements: Vec<Statement<'a>>,
     pub(crate) end: End,
 }
 
@@ -87,56 +89,38 @@ pub(crate) enum BodyKind {
     Constructor,
 }
 
-pub(crate) enum Step<'a> {
-    /// Check that the enclosing instance, a parameter, is not null, and store it in the field
-    /// for it, if the class has one.
-    OuterInstance {
-        line: u32,
-    },
-    /// Store the captured variables, which are parameters, in the fields for them.
-    CapturedVariables {
-        line: u32,
-    },
-    /// Call the constructor that initializes `this`.
-    ConstructorCall {
-        call: &'a ResolvedCall,
-        /// The enclosing instance in `qualifier.super(args)`.
-        qualifier: Option<ExprId>,
-        args: ConstructorArguments<'a>,
-        line: u32,
-        /// The line of the opening parenthesis, if the source has the call.
-        paren_line: Option<u32>,
-        /// The position of errors about the call.
-        span: Span,
-    },
+pub(crate) enum Statement<'a> {
+    /// Statements of the source in the scope of the method.
+    Source(&'a [Stmt]),
+    StaticInitializer(Initializer<'a>),
     /// Run the instance initializers of the class.
     InstanceInitializers,
-    /// Set the field that tells whether assertions are disabled (JLS 25 §14.10).
-    AssertionStatus {
-        /// `Class.desiredAssertionStatus`.
-        query: &'a ResolvedInvocation,
+    ConstructorCall(ConstructorCallStatement<'a>),
+    /// Errors about it have the position of the method.
+    Generated {
         line: u32,
+        operation: Operation<'a>,
     },
-    StaticInitializer(Initializer<'a>),
-    /// Statements in the scope of the method.
-    Statements(&'a [Stmt]),
-    /// Perform the operation of an accessor with the parameters, and return its result.
-    Access {
-        accessor: &'a Accessor,
-        line: u32,
-    },
-    /// Call the target of a bridge with the arguments of the method, and return its result.
-    Forward {
-        bridge: &'a Bridge,
-        line: u32,
-    },
+}
+
+/// The call of the constructor that initializes `this`.
+pub(crate) struct ConstructorCallStatement<'a> {
+    pub(crate) call: &'a ResolvedCall,
+    /// The enclosing instance in `qualifier.super(args)`.
+    pub(crate) qualifier: Option<ExprId>,
+    pub(crate) args: ConstructorArguments<'a>,
+    pub(crate) line: u32,
+    /// The line of the opening parenthesis, if the source has the call.
+    pub(crate) paren_line: Option<u32>,
+    /// The position of errors about the call.
+    pub(crate) span: Span,
 }
 
 pub(crate) enum ConstructorArguments<'a> {
     Expressions(&'a [ExprId]),
-    /// The parameters of the constructor of an anonymous class that take the arguments of the
-    /// creation expression (JLS 25 §15.9.5.1).
-    Parameters,
+    /// The declared parameters of the constructor of an anonymous class that take the arguments
+    /// of the creation expression (JLS 25 §15.9.5.1). The captured variables follow them.
+    Parameters(Range<usize>),
 }
 
 pub(crate) enum Initializer<'a> {
@@ -150,7 +134,7 @@ pub(crate) enum Initializer<'a> {
     Block(&'a InitializerBlock),
 }
 
-/// What follows the steps of a body.
+/// What follows the statements of a body.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum End {
     /// A return if the end can be reached, at this line or else at that of the code before it.
@@ -160,7 +144,7 @@ pub(crate) enum End {
     /// if the assertion status is set. Without any code, the class file does not have the
     /// method.
     ReturnAfterInitializers,
-    /// Nothing, because the steps return.
+    /// Nothing, because the statements return.
     Unreachable,
 }
 
@@ -216,13 +200,16 @@ fn desugar_class<'a>(
     let mut static_initializers = Vec::new();
     if let Some(query) = &info.assertion_status {
         let line = class.line;
-        static_initializers.push(Step::AssertionStatus { query, line });
+        let outermost = analysis.classes().outermost(info.id);
+        let operation = generated::determine_assertion_status(class, outermost, query);
+        static_initializers.push(Statement::Generated { line, operation });
     }
 
     let is_constructor = |member| matches!(member, &ClassMember::Constructor(_));
     if !class.is_interface() && !class.members.iter().any(is_constructor) {
-        let info = constructors.next().expect("implicit constructor analysis");
-        methods.push(implicit_constructor(class, info));
+        let constructor = constructors.next();
+        let constructor = constructor.expect("implicit constructor analysis");
+        methods.push(implicit_constructor(class, info, constructor));
     }
     for member in &class.members {
         match member {
@@ -231,20 +218,21 @@ fn desugar_class<'a>(
                     if !field.is_static {
                         instance_initializers.push(initializer);
                     } else if field.constant_value().is_none() {
-                        static_initializers.push(Step::StaticInitializer(initializer));
+                        static_initializers.push(Statement::StaticInitializer(initializer));
                     }
                 }
             }
             ClassMember::Constructor(decl) => {
-                let info = constructors.next().expect("declared constructor analysis");
-                methods.push(declared_constructor(class, decl, info));
+                let constructor = constructors.next();
+                let constructor = constructor.expect("declared constructor analysis");
+                methods.push(declared_constructor(class, info, decl, constructor));
             }
             ClassMember::Method(decl) => {
                 let (header, info) = bodies.next().expect("method analysis");
                 methods.push(declared_method(decl, header, info));
             }
             ClassMember::StaticInit(block) => {
-                static_initializers.push(Step::StaticInitializer(Initializer::Block(block)));
+                static_initializers.push(Statement::StaticInitializer(Initializer::Block(block)));
             }
             ClassMember::InstanceInit(block) => {
                 instance_initializers.push(Initializer::Block(block));
@@ -274,7 +262,7 @@ fn desugar_class<'a>(
                 return_type: Type::Void,
                 info: info.clinit.as_ref(),
                 span: class.name_span,
-                steps: static_initializers,
+                statements: static_initializers,
                 end: End::ReturnAfterInitializers,
             }),
         });
@@ -283,11 +271,7 @@ fn desugar_class<'a>(
         class,
         info,
         instance_initializers,
-        // An interface has only public fields (JVMS 25 §4.5).
-        assertion_field: info.assertion_status.is_some().then(|| {
-            let access = ACC_STATIC | ACC_FINAL | ACC_SYNTHETIC;
-            access | if class.is_interface() { ACC_PUBLIC } else { 0 }
-        }),
+        generated_fields: generated::generated_fields(class, info, analysis),
         enclosing_method: None,
         methods,
     }
@@ -316,12 +300,19 @@ fn field_initializers<'a>(
 }
 
 /// The constructor of a class that declares none (JLS 25 §8.8.9, §15.9.5.1).
-fn implicit_constructor<'a>(class: &'a Class, info: &'a ConstructorInfo) -> LoweredMethod<'a> {
-    let call = Step::ConstructorCall {
-        call: info.call.resolved(),
+fn implicit_constructor<'a>(
+    class: &'a Class,
+    class_info: &'a ClassAnalysis,
+    info: &'a ConstructorInfo,
+) -> LoweredMethod<'a> {
+    let call = info.call.resolved();
+    let call = ConstructorCallStatement {
+        call,
         qualifier: None,
         args: if class.is_anonymous() {
-            ConstructorArguments::Parameters
+            // The one before them is the qualifier of the creation expression.
+            let has_qualifier = call.enclosing() == Some(EnclosingInstance::Parameter);
+            ConstructorArguments::Parameters(usize::from(has_qualifier)..info.header.params.len())
         } else {
             ConstructorArguments::Expressions(&[])
         },
@@ -329,11 +320,12 @@ fn implicit_constructor<'a>(class: &'a Class, info: &'a ConstructorInfo) -> Lowe
         paren_line: None,
         span: class.name_span,
     };
-    constructor(class, None, info, call, &[])
+    constructor(class, class_info, None, info, call, &[])
 }
 
 fn declared_constructor<'a>(
     class: &'a Class,
+    class_info: &'a ClassAnalysis,
     decl: &'a ConstructorDecl,
     info: &'a ConstructorInfo,
 ) -> LoweredMethod<'a> {
@@ -353,7 +345,7 @@ fn declared_constructor<'a>(
             },
             statements @ ..,
         ] => {
-            let call = Step::ConstructorCall {
+            let call = ConstructorCallStatement {
                 call: resolved,
                 qualifier: *qualifier,
                 args: ConstructorArguments::Expressions(args),
@@ -365,7 +357,7 @@ fn declared_constructor<'a>(
         }
         // The implicit `super()` (JLS 25 §8.8.7).
         statements => {
-            let call = Step::ConstructorCall {
+            let call = ConstructorCallStatement {
                 call: resolved,
                 qualifier: None,
                 args: ConstructorArguments::Expressions(&[]),
@@ -376,38 +368,38 @@ fn declared_constructor<'a>(
             (call, statements)
         }
     };
-    constructor(class, Some(decl), info, call, statements)
+    constructor(class, class_info, Some(decl), info, call, statements)
 }
 
-/// The constructor `decl`, or the implicit one, which consists of `call` and `statements`. The
+/// The constructor `decl`, or the implicit one, which consists of `call` and `source`. The
 /// instance initializers follow only the call of a superclass constructor (JLS 25 §12.5).
 fn constructor<'a>(
     class: &'a Class,
+    class_info: &'a ClassAnalysis,
     decl: Option<&'a ConstructorDecl>,
     info: &'a ConstructorInfo,
-    call: Step<'a>,
-    statements: &'a [Stmt],
+    call: ConstructorCallStatement<'a>,
+    source: &'a [Stmt],
 ) -> LoweredMethod<'a> {
     let outer = info.header.outer;
     let calls_superclass = matches!(info.call, ConstructorCall::Super(_));
-    let mut steps = Vec::with_capacity(5);
+    let mut statements = Vec::new();
     if calls_superclass {
-        let Step::ConstructorCall { line, .. } = call else {
-            unreachable!("a constructor begins with a constructor call")
-        };
-        if outer.is_some() {
-            steps.push(Step::OuterInstance { line });
+        let line = call.line;
+        let generated = |operation| Statement::Generated { line, operation };
+        if let Some(outer) = outer {
+            let operations = generated::keep_outer_instance(class_info, outer);
+            statements.extend(operations.map(generated));
         }
         // A method that overrides one which the superclass constructor calls can read them.
-        if !info.header.captured.is_empty() {
-            steps.push(Step::CapturedVariables { line });
-        }
+        let operations = generated::keep_captured_variables(class_info);
+        statements.extend(operations.map(generated));
     }
-    steps.push(call);
+    statements.push(Statement::ConstructorCall(call));
     if calls_superclass {
-        steps.push(Step::InstanceInitializers);
+        statements.push(Statement::InstanceInitializers);
     }
-    steps.push(Step::Statements(statements));
+    statements.push(Statement::Source(source));
     let mut parameter_flags = Vec::new();
     if outer.is_some() {
         // Only the constructors of an inner member class that is not private declare it
@@ -436,7 +428,7 @@ fn constructor<'a>(
         return_type: Type::Void,
         info: Some(&info.body),
         span: decl.map_or(class.name_span, |decl| decl.name_span),
-        steps,
+        statements,
         end: End::Return(decl.map(|decl| decl.close_line)),
     };
     LoweredMethod {
@@ -465,7 +457,7 @@ fn declared_method<'a>(
             return_type: header.return_type,
             info: Some(info),
             span: decl.name.span,
-            steps: vec![Step::Statements(stmts)],
+            statements: vec![Statement::Source(stmts)],
             end: if header.return_type.is_void() {
                 End::Return(Some(*close_line))
             } else {
@@ -488,57 +480,58 @@ fn method<'a>(header: &'a MethodHeader, body: Option<Body<'a>>) -> LoweredMethod
     }
 }
 
-/// A bridge method. Its only line is that of the class.
 fn bridge_method<'a>(class: &'a Class, bridge: &'a Bridge) -> LoweredMethod<'a> {
+    let access = bridge.access | ACC_BRIDGE;
+    let operation = generated::forward(bridge);
     LoweredMethod {
-        access: bridge.access | ACC_BRIDGE | ACC_SYNTHETIC,
-        name: bridge.method.member(),
-        descriptor: bridge.method.descriptor(),
         exceptions: &bridge.exceptions,
-        parameter_flags: Vec::new(),
-        body: Some(Body {
-            kind: BodyKind::Instance,
-            outer: None,
-            parameters: bridge.method.parameter_types(),
-            captured: &[],
-            return_type: bridge.method.return_type(),
-            info: None,
-            span: class.name_span,
-            steps: vec![Step::Forward {
-                bridge,
-                line: class.line,
-            }],
-            end: End::Unreachable,
-        }),
+        ..synthetic_method(class, access, &bridge.method, operation)
     }
 }
 
-/// An accessor. Its only line is that of the class.
 fn accessor_method<'a>(class: &'a Class, accessor: &'a Accessor) -> LoweredMethod<'a> {
-    let (access, kind) = if accessor.is_static {
-        (ACC_STATIC, BodyKind::Static)
+    let access = if accessor.is_static {
+        ACC_STATIC
     } else {
-        (ACC_PRIVATE, BodyKind::Instance)
+        ACC_PRIVATE
+    };
+    synthetic_method(class, access, &accessor.method, generated::access(accessor))
+}
+
+/// A method that consists of `operation`. Its only line is that of the class.
+fn synthetic_method<'a>(
+    class: &'a Class,
+    access: u16,
+    method: &'a ResolvedInvocation,
+    operation: Operation<'a>,
+) -> LoweredMethod<'a> {
+    let end = match operation {
+        Operation::Return(_) => End::Unreachable,
+        Operation::Assign { .. } | Operation::CheckNotNull(_) => End::Return(None),
     };
     LoweredMethod {
         access: access | ACC_SYNTHETIC,
-        name: accessor.method.member(),
-        descriptor: accessor.method.descriptor(),
+        name: method.member(),
+        descriptor: method.descriptor(),
         exceptions: &[],
         parameter_flags: Vec::new(),
         body: Some(Body {
-            kind,
+            kind: if access & ACC_STATIC != 0 {
+                BodyKind::Static
+            } else {
+                BodyKind::Instance
+            },
             outer: None,
-            parameters: accessor.method.parameter_types(),
+            parameters: method.parameter_types(),
             captured: &[],
-            return_type: accessor.method.return_type(),
+            return_type: method.return_type(),
             info: None,
             span: class.name_span,
-            steps: vec![Step::Access {
-                accessor,
+            statements: vec![Statement::Generated {
                 line: class.line,
+                operation,
             }],
-            end: End::Unreachable,
+            end,
         }),
     }
 }

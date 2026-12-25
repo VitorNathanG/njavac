@@ -1,7 +1,7 @@
 //! Code generation: lowered classes -> the bytes of each class, via the `classfile` backend.
 //!
 //! This stage consumes attributed semantic facts (types, conversions, constants,
-//! and boolean outcome flows) and emits the steps of each lowered method directly to symbolic JVM
+//! and boolean outcome flows) and emits each lowered method directly as symbolic JVM
 //! instructions and line metadata. It allocates the local slots, and derives the
 //! types of locals and operand stacks, reachability, and stack-map frames from the
 //! instructions that it emits.
@@ -21,15 +21,15 @@ mod stack;
 use std::fmt;
 use std::rc::Rc;
 
-use crate::ast::{ClassType, Program, Type};
+use crate::ast::Program;
 use crate::classfile::{
     Attribute, ClassFile, ClassfileError, ConstantPool, ConstantValueEntry, Field, InnerClass,
     NestedClasses,
 };
 use crate::desugar::{EnclosingMethod, LoweredClass};
 use crate::diagnostic::{CompileResult, Diagnostic, UnitDiagnostic};
-use crate::library::{ACC_FINAL, ACC_SYNTHETIC, InnerClassRecord};
-use crate::sema::{ASSERTIONS_DISABLED, Analysis, CompileConstant, PrimitiveConstant};
+use crate::library::InnerClassRecord;
+use crate::sema::{Analysis, CompileConstant, PrimitiveConstant};
 use crate::span::Span;
 
 use lowering::ClassSource;
@@ -199,27 +199,12 @@ fn plan_class(
         fields.push(cf_field);
     }
 
-    if let Some(access_flags) = lowered.assertion_field {
-        let name = ASSERTIONS_DISABLED.to_owned();
-        fields.push(Field::new(access_flags, name, "Z".to_owned()));
-    }
-
-    if let Some(name) = &info.outer_field {
-        let outer = analysis.classes().instance_outer(info.id);
-        let outer = outer.expect("the class is an inner class");
+    for field in &lowered.generated_fields {
         let mut descriptor = String::new();
-        Type::Class(ClassType::Source(outer)).write_descriptor(analysis.classes(), &mut descriptor);
-        let access_flags = ACC_FINAL | ACC_SYNTHETIC;
-        fields.push(Field::new(access_flags, name.clone(), descriptor));
-    }
-
-    for variable in &info.captured {
-        let mut descriptor = String::new();
-        variable
+        field
             .ty
             .write_descriptor(analysis.classes(), &mut descriptor);
-        let access_flags = ACC_FINAL | ACC_SYNTHETIC;
-        fields.push(Field::new(access_flags, variable.field.clone(), descriptor));
+        fields.push(Field::new(field.flags, field.name.to_owned(), descriptor));
     }
 
     let mut methods = Vec::with_capacity(lowered.methods.len());

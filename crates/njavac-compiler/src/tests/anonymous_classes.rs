@@ -121,7 +121,7 @@ fn the_constructor_passes_its_parameters_to_the_superclass() {
         1,
         &[],
         &[
-            "0x0 <init>(LC;IJI)V [8010, 0, 0, 1010] at `C`:4: outer instance @4, captured variables @4, call `C`:4 @4 (None) with the parameters, initializers, 0 statements; return None",
+            "0x0 <init>(LC;IJI)V [8010, 0, 0, 1010] at `C`:4: check Outer @4, val$q = Captured(0) @4, call `C`:4 @4 (None) with parameters 0..2, initializers, 0 statements; return None",
             "0x0 g()I at `g`:4: 1 statements; unreachable",
         ],
     );

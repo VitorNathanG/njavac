@@ -1,11 +1,10 @@
-//! `assert` statements and the field that tells whether they are disabled.
+//! `assert` statements.
 
 use super::super::CodegenError;
 use super::super::instruction::*;
-use super::super::stack::StackValue;
 use super::Gen;
-use crate::ast::{ClassType, ExprId, PrimitiveType, Type};
-use crate::sema::{ASSERTIONS_DISABLED, BooleanFlow, ResolvedInvocation};
+use crate::ast::{ExprId, Type};
+use crate::sema::{ASSERTIONS_DISABLED, BooleanFlow};
 
 impl Gen<'_, '_> {
     pub(super) fn gen_assert(
@@ -20,11 +19,10 @@ impl Gen<'_, '_> {
         let flow = self.analysis.boolean_flow(condition);
         self.mark_line(line);
         let end = self.new_label();
-        let field = self.assertions_disabled()?;
-        self.emitter.emit(Emission::get_static(
-            field,
-            super::stack_value(PrimitiveType::Boolean.into()),
-        ))?;
+        let mut fields = self.generated_fields.iter();
+        let field = fields.find(|it| it.name == ASSERTIONS_DISABLED);
+        let field = field.expect("the class has the field, which is read");
+        self.emit_get(self.generated_field(*field))?;
         self.emit_cond_branch(IFNE, end)?;
         match flow {
             BooleanFlow::CodeFree(_) => {}
@@ -46,33 +44,5 @@ impl Gen<'_, '_> {
         }
         self.place_label(end);
         Ok(())
-    }
-
-    /// Set the field to `!C.class.desiredAssertionStatus()` for the top-level class `C` that
-    /// encloses this one (JLS 25 §14.10).
-    pub(super) fn gen_assertion_status(
-        &mut self,
-        desired_status: &ResolvedInvocation,
-    ) -> Result<(), CodegenError> {
-        let classes = self.analysis.classes();
-        let this_class = self.this_class.as_source();
-        let this_class = this_class.expect("the class is of the source");
-        let outermost = ClassType::Source(classes.outermost(this_class));
-        let class = self.class_index(Type::Class(outermost))?;
-        self.emit_ldc(class, StackValue::Class(desired_status.owner()))?;
-        self.emit_method_call(INVOKEVIRTUAL, desired_status)?;
-        self.emit_op(ICONST_1)?;
-        self.emit_op(IXOR)?;
-        let field = self.assertions_disabled()?;
-        self.emitter.emit(Emission::put_static(
-            field,
-            super::stack_value(PrimitiveType::Boolean.into()),
-        ))?;
-        Ok(())
-    }
-
-    fn assertions_disabled(&mut self) -> Result<u16, CodegenError> {
-        let class = self.this_class.internal_name(self.analysis.classes());
-        Ok(self.lowering.cp.fieldref(class, ASSERTIONS_DISABLED, "Z")?)
     }
 }

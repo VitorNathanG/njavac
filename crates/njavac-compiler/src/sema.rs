@@ -930,11 +930,6 @@ impl ResolvedInvocation {
         self.owner
     }
 
-    /// The class of the enclosing instance that the constructor of an inner class takes.
-    pub(crate) fn outer(&self) -> Option<ClassType> {
-        self.outer
-    }
-
     pub(crate) fn has_interface_owner(&self) -> bool {
         self.has_interface_owner
     }

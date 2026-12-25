@@ -222,7 +222,7 @@ impl<'m> Gen<'_, 'm> {
 
     /// The field with the enclosing instance of the inner class `class`, which has the class
     /// `outer`, if there is such a field.
-    pub(super) fn outer_field(&self, class: ClassId, outer: ClassId) -> Option<FieldReference<'m>> {
+    fn outer_field(&self, class: ClassId, outer: ClassId) -> Option<FieldReference<'m>> {
         let info = &self.analysis.class_analyses()[class.index()];
         Some(FieldReference {
             owner: ClassType::Source(class),
@@ -260,7 +260,7 @@ impl<'m> Gen<'_, 'm> {
     }
 
     /// The variables that the emitted class captures.
-    pub(super) fn captured_variables(&self) -> &'m [CapturedVariable] {
+    fn captured_variables(&self) -> &'m [CapturedVariable] {
         let ClassType::Source(class) = self.this_class else {
             unreachable!("the emitted class is one of the source")
         };
@@ -268,7 +268,7 @@ impl<'m> Gen<'_, 'm> {
     }
 
     /// The field of the emitted class for `variable`.
-    pub(super) fn captured_field(&self, variable: &'m CapturedVariable) -> FieldReference<'m> {
+    fn captured_field(&self, variable: &'m CapturedVariable) -> FieldReference<'m> {
         FieldReference {
             owner: self.this_class,
             name: &variable.field,
@@ -370,7 +370,7 @@ impl<'m> Gen<'_, 'm> {
         self.emit_get(self.field_reference(field))
     }
 
-    fn emit_get(&mut self, field: FieldReference<'_>) -> Result<(), CodegenError> {
+    pub(super) fn emit_get(&mut self, field: FieldReference<'_>) -> Result<(), CodegenError> {
         let index = self.fieldref(field)?;
         let value = stack_value(field.ty);
         self.emitter.emit(if field.is_static {

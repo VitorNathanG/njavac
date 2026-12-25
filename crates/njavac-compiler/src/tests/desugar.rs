@@ -1,6 +1,7 @@
 use crate::ast::StmtKind;
 use crate::desugar::{
-    BodyKind, ConstructorArguments, End, Initializer, LoweredMethod, Step, desugar,
+    BodyKind, ConstructorArguments, ConstructorCallStatement, End, Field, Initializer,
+    LoweredMethod, Operation, Statement, Value, desugar,
 };
 use crate::sema::EnclosingInstance;
 use crate::span::Span;
@@ -32,26 +33,26 @@ impl Printer<'_> {
         }
     }
 
-    fn step(&self, step: &Step<'_>) -> String {
-        match step {
-            Step::AssertionStatus { line, .. } => format!("assertion status @{line}"),
-            Step::OuterInstance { line } => format!("outer instance @{line}"),
-            Step::CapturedVariables { line } => format!("captured variables @{line}"),
-            Step::ConstructorCall {
+    fn statement(&self, statement: &Statement<'_>) -> String {
+        match statement {
+            Statement::ConstructorCall(ConstructorCallStatement {
                 call,
                 qualifier,
                 args,
                 line,
                 paren_line,
                 span,
-            } => {
+            }) => {
                 let parameters = call.invocation().parameter_types().len();
                 let arguments = match args {
                     ConstructorArguments::Expressions(args) => {
                         assert_eq!(parameters, args.len());
-                        ""
+                        String::new()
                     }
-                    ConstructorArguments::Parameters => " with the parameters",
+                    ConstructorArguments::Parameters(range) => {
+                        assert_eq!(parameters, range.len());
+                        format!(" with parameters {range:?}")
+                    }
                 };
                 assert_eq!(
                     call.enclosing() == Some(EnclosingInstance::Qualifier),
@@ -60,19 +61,29 @@ impl Printer<'_> {
                 let text = self.text(*span);
                 format!("call {text} @{line} ({paren_line:?}){arguments}")
             }
-            Step::InstanceInitializers => "initializers".to_owned(),
-            Step::StaticInitializer(it) => self.initializer(it),
-            Step::Statements(stmts) => {
+            Statement::InstanceInitializers => "initializers".to_owned(),
+            Statement::StaticInitializer(it) => self.initializer(it),
+            Statement::Source(stmts) => {
                 let is_call = |kind: &StmtKind| matches!(kind, StmtKind::ConstructorCall { .. });
                 assert!(!stmts.iter().any(|it| is_call(&it.kind)));
                 format!("{} statements", stmts.len())
             }
-            Step::Access { accessor, line } => {
-                format!("access {} @{line}", accessor.method.descriptor())
+            Statement::Generated { line, operation } => {
+                format!("{} @{line}", Self::operation(operation))
             }
-            Step::Forward { bridge, line } => {
-                format!("forward {} @{line}", bridge.target.descriptor())
-            }
+        }
+    }
+
+    /// Shows the operations of constructors.
+    fn operation(operation: &Operation<'_>) -> String {
+        match operation {
+            Operation::CheckNotNull(Value::Parameter(parameter)) => format!("check {parameter:?}"),
+            Operation::Assign {
+                object: Some(Value::This),
+                field: Field::Generated(field),
+                value: Value::Parameter(parameter),
+            } => format!("{} = {parameter:?}", field.name),
+            _ => panic!("no constructor has the operation"),
         }
     }
 
@@ -95,14 +106,15 @@ impl Printer<'_> {
         };
         assert_eq!(body.kind == BodyKind::Constructor, *name == "<init>");
         assert_eq!(body.kind == BodyKind::Static, access & 0x0008 != 0);
-        let steps: Vec<_> = body.steps.iter().map(|it| self.step(it)).collect();
+        let statements = body.statements.iter().map(|it| self.statement(it));
+        let statements: Vec<_> = statements.collect();
         let end = match body.end {
             End::Return(line) => format!("return {line:?}"),
             End::ReturnAfterInitializers => "return after initializers".to_owned(),
             End::Unreachable => "unreachable".to_owned(),
         };
-        let steps = steps.join(", ");
-        format!("{head} at {}: {steps}; {end}", self.text(body.span))
+        let statements = statements.join(", ");
+        format!("{head} at {}: {statements}; {end}", self.text(body.span))
     }
 }
 
@@ -214,23 +226,6 @@ fn static_initializers_keep_their_order_without_constants() {
 }
 
 #[test]
-fn a_bridge_has_only_the_access_of_its_target() {
-    assert_lowered(
-        "abstract class C extends D {
- public final String f() { return null; } protected abstract String g(); }
-class D { Object f() { return null; } Object g() { return null; } }",
-        &[],
-        &[
-            "0x0 <init>()V at `C`:1: call `C`:1 @1 (None), initializers, 0 statements; return None",
-            "0x11 f()Ljava/lang/String; at `f`:2: 1 statements; unreachable",
-            "0x404 g()Ljava/lang/String;",
-            "0x1041 f()Ljava/lang/Object; at `C`:1: forward ()Ljava/lang/String; @1; unreachable",
-            "0x1044 g()Ljava/lang/Object; at `C`:1: forward ()Ljava/lang/String; @1; unreachable",
-        ],
-    );
-}
-
-#[test]
 fn constructors_of_an_inner_class_take_and_keep_the_enclosing_instance() {
     let source = "class C {
  class In {
@@ -247,7 +242,7 @@ fn constructors_of_an_inner_class_take_and_keep_the_enclosing_instance() {
         1,
         &[],
         &[
-            "0x0 <init>(LC;IJ)V [8010, 10, 0] at `In`:3: outer instance @3, call `In`:3 @3 (None), initializers, 0 statements; return Some(3)",
+            "0x0 <init>(LC;IJ)V [8010, 10, 0] at `In`:3: check Outer @3, call `In`:3 @3 (None), initializers, 0 statements; return Some(3)",
             "0x0 <init>(LC;)V [8010] at `In`:4: call `this(1, 2);`:4 @4 (Some(4)), 0 statements; return Some(4)",
         ],
     );
@@ -256,7 +251,7 @@ fn constructors_of_an_inner_class_take_and_keep_the_enclosing_instance() {
         2,
         &[],
         &[
-            "0x0 <init>(LC;LC;)V [1010, 0] at `Sub`:7: outer instance @8, call `c.super();`:8 @8 (Some(8)), initializers, 0 statements; return Some(8)",
+            "0x0 <init>(LC;LC;)V [1010, 0] at `Sub`:7: check Outer @8, call `c.super();`:8 @8 (Some(8)), initializers, 0 statements; return Some(8)",
         ],
     );
 }
