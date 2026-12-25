@@ -2,7 +2,7 @@ use super::{Parser, is_primitive_type, is_valid_type_ident, member_modifier_kind
 use crate::ast::{
     CatchClause, ClassPlace, ConstructorCallee, ExprId, ExprKind, ForCond, ForExpr, ForInit,
     ForStmt, LocalDecl, LocalDeclId, LocalDeclarator, LocalKind, Name, Resource, Stmt, StmtKind,
-    SwitchGroup, SwitchLabel, Synchronized, TryResource,
+    SwitchForm, SwitchGroup, SwitchLabel, Synchronized, TryResource,
     validate_no_duplicate_or_conflicting_access,
 };
 use crate::diagnostic::{CompileResult, Diagnostic};
@@ -30,8 +30,8 @@ impl Parser {
         Ok(stmts)
     }
 
-    /// A single statement inside an unbraced `if`/`else`, loop, or labeled body
-    /// (forbids local declarations).
+    /// A statement that is the body of an `if`, `else`, loop, or label, or the block or `throw`
+    /// of a `switch` rule. It cannot be a local declaration.
     fn sub_statement(&mut self) -> CompileResult<Stmt> {
         self.statement_inner(false)
     }
@@ -511,7 +511,7 @@ impl Parser {
         Ok(label)
     }
 
-    // `switch (selector) { <switch_group>* }`
+    // `switch (selector) { <group>* }` or `switch (selector) { <rule>* }`
     fn switch_statement(&mut self) -> CompileResult<StmtKind> {
         self.expect(&TokenKind::Switch)?;
         self.expect(&TokenKind::LParen)?;
@@ -519,85 +519,15 @@ impl Parser {
         self.expect(&TokenKind::RParen)?;
         self.expect(&TokenKind::LBrace)?;
 
+        let mut form = None;
         let mut groups = Vec::new();
         while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
             let mut labels = Vec::new();
             while matches!(self.peek(), TokenKind::Case | TokenKind::Default) {
-                let allow_arrow = groups.is_empty() && labels.is_empty();
-                let label_start = self.span();
-                if matches!(self.peek(), TokenKind::Case) {
-                    self.bump();
-                    if self.is_switch_pattern_label(allow_arrow) {
-                        return Err(Diagnostic::unsupported_syntax(
-                            label_start,
-                            "switch pattern label is unsupported",
-                        ));
-                    }
-                    if self.is_switch_null_label(allow_arrow) {
-                        return Err(Diagnostic::unsupported_syntax(
-                            label_start,
-                            "switch null label is unsupported",
-                        ));
-                    }
-                    let expr = self.conditional()?;
-                    match self.peek() {
-                        TokenKind::Colon => {
-                            self.bump();
-                            let span = label_start.join(self.previous_span());
-                            labels.push(SwitchLabel::Case { expr, span });
-                        }
-                        TokenKind::Arrow if allow_arrow => {
-                            return Err(Diagnostic::unsupported_syntax(
-                                self.span(),
-                                "switch arrow rule is unsupported",
-                            ));
-                        }
-                        TokenKind::Comma => {
-                            if matches!(self.exprs[expr], ExprKind::NullLit) {
-                                return Err(Diagnostic::parse(
-                                    self.span(),
-                                    "cannot combine `null` with constant case labels",
-                                ));
-                            }
-                            let comma_span = self.span();
-                            while matches!(self.peek(), TokenKind::Comma) {
-                                self.bump();
-                                let item = self.conditional()?;
-                                if matches!(self.exprs[item], ExprKind::NullLit) {
-                                    return Err(Diagnostic::parse(
-                                        self.previous_span(),
-                                        "cannot combine `null` with constant case labels",
-                                    ));
-                                }
-                            }
-                            if matches!(self.peek(), TokenKind::Colon)
-                                || (allow_arrow && matches!(self.peek(), TokenKind::Arrow))
-                            {
-                                return Err(Diagnostic::unsupported_syntax(
-                                    comma_span,
-                                    "comma-separated switch case label is unsupported",
-                                ));
-                            }
-                            return Err(self.missing(&TokenKind::Colon));
-                        }
-                        _ => return Err(self.missing(&TokenKind::Colon)),
-                    }
-                } else {
-                    self.bump(); // default
-                    match self.peek() {
-                        TokenKind::Colon => {
-                            self.bump();
-                            let span = label_start.join(self.previous_span());
-                            labels.push(SwitchLabel::Default { span });
-                        }
-                        TokenKind::Arrow if allow_arrow => {
-                            return Err(Diagnostic::unsupported_syntax(
-                                self.span(),
-                                "switch arrow rule is unsupported",
-                            ));
-                        }
-                        _ => return Err(self.missing(&TokenKind::Colon)),
-                    }
+                self.switch_label(&mut labels)?;
+                self.switch_separator(&mut form)?;
+                if form == Some(SwitchForm::Rules) {
+                    break;
                 }
             }
             if labels.is_empty() {
@@ -606,16 +536,84 @@ impl Parser {
                     format!("expected `case`, `default`, or `}}`, found {}", self.peek()),
                 ));
             }
-            let stmts = self.local_scope(|it| {
-                matches!(
-                    it,
-                    TokenKind::Case | TokenKind::Default | TokenKind::RBrace | TokenKind::Eof
-                )
-            })?;
+            let stmts = if form == Some(SwitchForm::Rules) {
+                vec![self.switch_rule_body()?]
+            } else {
+                self.local_scope(|it| {
+                    matches!(
+                        it,
+                        TokenKind::Case | TokenKind::Default | TokenKind::RBrace | TokenKind::Eof
+                    )
+                })?
+            };
             groups.push(SwitchGroup { labels, stmts });
         }
         self.expect(&TokenKind::RBrace)?;
-        Ok(StmtKind::Switch { selector, groups })
+        Ok(StmtKind::Switch {
+            selector,
+            form: form.unwrap_or(SwitchForm::Groups),
+            groups,
+        })
+    }
+
+    /// `default` or `case <const> {, <const>}`, which has a label for each constant.
+    fn switch_label(&mut self, labels: &mut Vec<SwitchLabel>) -> CompileResult<()> {
+        let start = self.span();
+        if matches!(self.bump().kind, TokenKind::Default) {
+            labels.push(SwitchLabel::Default(start));
+            return Ok(());
+        }
+        let unsupported = if self.is_switch_pattern_label() {
+            Some("switch pattern label is unsupported")
+        } else if self.is_switch_null_label() {
+            Some("switch null label is unsupported")
+        } else {
+            None
+        };
+        if let Some(message) = unsupported {
+            return Err(Diagnostic::unsupported_syntax(start, message));
+        }
+        labels.push(SwitchLabel::Case(self.conditional()?));
+        while matches!(self.peek(), TokenKind::Comma) {
+            self.bump();
+            labels.push(SwitchLabel::Case(self.conditional()?));
+        }
+        Ok(())
+    }
+
+    /// The `:` or `->` after a label. The first one gives the block its form.
+    fn switch_separator(&mut self, form: &mut Option<SwitchForm>) -> CompileResult<()> {
+        let found = match self.peek() {
+            TokenKind::Colon => SwitchForm::Groups,
+            TokenKind::Arrow => SwitchForm::Rules,
+            _ if *form == Some(SwitchForm::Rules) => return Err(self.missing(&TokenKind::Arrow)),
+            _ => return Err(self.missing(&TokenKind::Colon)),
+        };
+        if *form.get_or_insert(found) != found {
+            return Err(Diagnostic::parse(
+                self.span(),
+                "a `switch` cannot have both `:` and `->` after its labels",
+            ));
+        }
+        self.bump();
+        Ok(())
+    }
+
+    /// `{ <stmt>* }`, `throw <expr>;`, or `<expr>;`
+    fn switch_rule_body(&mut self) -> CompileResult<Stmt> {
+        if matches!(self.peek(), TokenKind::LBrace | TokenKind::Throw) {
+            return self.sub_statement();
+        }
+        self.check_local_decl(!self.starts_local_decl())?;
+        let line = self.line();
+        let start = self.span();
+        let expr = self.expression()?;
+        self.expect(&TokenKind::Semicolon)?;
+        Ok(Stmt {
+            span: start.join(self.previous_span()),
+            line,
+            kind: StmtKind::Expr(expr),
+        })
     }
 
     fn starts_local_decl(&self) -> bool {
@@ -717,24 +715,19 @@ impl Parser {
         TypeLookahead::new(&self.tokens, self.pos).match_enhanced_for_header()
     }
 
-    fn is_switch_pattern_label(&self, allow_arrow: bool) -> bool {
-        TypeLookahead::new(&self.tokens, self.pos).match_switch_pattern_label(allow_arrow)
+    fn is_switch_pattern_label(&self) -> bool {
+        TypeLookahead::new(&self.tokens, self.pos).match_switch_pattern_label()
     }
 
-    fn is_switch_null_label(&self, allow_arrow: bool) -> bool {
-        if !matches!(self.peek(), TokenKind::Null) {
-            return false;
-        }
-        match self.peek_kind(1) {
-            TokenKind::Colon => true,
-            TokenKind::Arrow => allow_arrow,
-            TokenKind::Comma => {
-                matches!(self.peek_kind(2), TokenKind::Default)
-                    && (matches!(self.peek_kind(3), TokenKind::Colon)
-                        || (allow_arrow && matches!(self.peek_kind(3), TokenKind::Arrow)))
-            }
-            _ => false,
-        }
+    /// Whether `null` or `null, default` and a separator follow.
+    fn is_switch_null_label(&self) -> bool {
+        let is_separator =
+            |offset| matches!(self.peek_kind(offset), TokenKind::Colon | TokenKind::Arrow);
+        matches!(self.peek(), TokenKind::Null)
+            && (is_separator(1)
+                || matches!(self.peek_kind(1), TokenKind::Comma)
+                    && matches!(self.peek_kind(2), TokenKind::Default)
+                    && is_separator(3))
     }
 }
 
@@ -939,7 +932,7 @@ impl<'a> TypeLookahead<'a> {
         matches!(self.peek(), Some(TokenKind::Colon))
     }
 
-    fn match_switch_pattern_label(&mut self, allow_arrow: bool) -> bool {
+    fn match_switch_pattern_label(&mut self) -> bool {
         if !self.match_pattern(PatternContext::Case) {
             return false;
         }
@@ -950,8 +943,7 @@ impl<'a> TypeLookahead<'a> {
             }
         }
         match self.peek() {
-            Some(TokenKind::Colon) => true,
-            Some(TokenKind::Arrow) => allow_arrow,
+            Some(TokenKind::Colon | TokenKind::Arrow) => true,
             Some(TokenKind::Ident(s)) if s == "when" => {
                 self.bump();
                 self.peek().is_some_and(can_start_java_expr)

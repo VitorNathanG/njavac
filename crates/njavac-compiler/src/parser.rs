@@ -7,7 +7,7 @@
 //! multi-declarator primitive, reference, and array local declarations (optionally
 //! `final`), `if`/`else`,
 //! `while`, `do-while`, basic `for`, labeled statements, `break`/`continue`,
-//! `return`, `throw`, `try` with `catch` and `finally`, classic `switch`, `this()` and `super()`
+//! `return`, `throw`, `try` with `catch` and `finally`, `switch`, `this()` and `super()`
 //! calls, and statement expressions (method calls, object creation, assignments,
 //! compound assignments, and `++`/`--`).
 //!

@@ -816,7 +816,7 @@ pub(crate) enum SwitchDispatch {
 /// Resolved dispatch table for one `switch`.
 pub(crate) struct SwitchPlan {
     pub(crate) dispatch: SwitchDispatch,
-    /// Index of the `SwitchGroup` carrying `default:`, if present.
+    /// Index of the `SwitchGroup` carrying `default`, if present.
     pub(crate) default_group: Option<usize>,
 }
 

@@ -1,8 +1,7 @@
-public class CaseList {
+public class ValueAsRule {
     public static void main(String[] args) {
         switch (args.length) {
-            case 0, 1: // error: NJP1001
-                break;
+            case 1 -> 5; // error: NJS0001
         }
     }
 }

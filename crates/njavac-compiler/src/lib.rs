@@ -222,6 +222,7 @@ mod tests {
     mod results;
     mod source_interfaces;
     mod static_imports;
+    mod switch_blocks;
     mod synchronized;
     mod text_blocks;
     mod thrown_types;
@@ -2080,19 +2081,6 @@ public class LoopLines {
             "case 1: ;",
             "default: ;",
             "switch (1) { case default: break; }",
-            // Mixed colon and arrow switch labels inside the same switch block (same-group and cross-group).
-            "switch (1) { case 1: case 2 -> {} }",
-            "switch (1) { case 1: default -> {} }",
-            "switch (1) { case 1: case 2, 3 -> {} }",
-            "switch (1) { case 1: case null -> {} }",
-            "switch (1) { case 1: case null, default -> {} }",
-            "switch (1) { case 1: case String s -> {} }",
-            "switch (1) { case 1: break; case 2 -> {} }",
-            "switch (1) { case 1: break; default -> {} }",
-            "switch (1) { case 1: break; case 2, 3 -> {} }",
-            "switch (1) { case 1: break; case null -> {} }",
-            "switch (1) { case 1: break; case null, default -> {} }",
-            "switch (1) { case 1: break; case String s -> {} }",
             // Unparenthesized assignments in case labels.
             "int x = 0; switch (1) { case x = 1: break; }",
             "switch (1) { case 1 = 2: break; }",
@@ -2196,7 +2184,6 @@ public class LoopLines {
             "switch (1) { case null(): break; }",
             "switch (1) { case String null: break; }",
             "switch (1) { case Point(null a): break; }",
-            "switch (1) { case null, 1: break; }",
             "switch (1) { case null :: break; }",
             "switch (1) { case null, default :: break; }",
             "switch (1) { case new x: break; }",
@@ -2209,7 +2196,6 @@ public class LoopLines {
             "switch (1) { case 1, : break; }",
             "switch (1) { case 1, ; break; }",
             "switch (1) { case 1, default: break; }",
-            "switch (1) { case 1, null: break; }",
             "switch (1) { case 1, String _: break; }",
             "switch (1) { case 1, String s: break; }",
             "switch (1) { case 1, 2 :: break; }",
@@ -2237,7 +2223,7 @@ public class LoopLines {
             assert_code(&wrap_main(body), DiagnosticCode::ParseError);
         }
 
-        // NJP1001 unsupported valid Java 25 syntax matrix.
+        // NJP1001 matrix of unsupported Java 25 syntax.
         for body in [
             "int _ = 1;",
             "final int _ = 1;",
@@ -2267,16 +2253,14 @@ public class LoopLines {
             "for (List<?> x : list) {}",
             "for (List<? extends Number> x : list) {}",
             "for (List<? super Number> x : list) {}",
-            "switch (1) { case 1 -> {} }",
-            "switch (1) { default -> {} }",
-            "switch (1) { case 1, 2: break; }",
-            "switch (1) { case 1, 2, 3: break; }",
-            "switch (1) { case 1, 2 -> {} }",
             "switch (1) { case null: break; }",
             "switch (1) { case null, default: break; }",
             "switch (1) { case null -> {} }",
             "switch (1) { case null, default -> {} }",
             "switch (1) { case String s: break; }",
+            // A pattern or `null` label is reported before the wrong separator.
+            "switch (1) { case 1: case String s -> {} }",
+            "switch (1) { case 1 -> {} case null: break; }",
             "switch (1) { case String s -> {} }",
             "switch (1) { case String _: break; }",
             "switch (1) { case java.lang.String s: break; }",
@@ -2606,6 +2590,7 @@ public class LoopLines {
             "final int v; v = 1; switch (1) { case v: break; }",
             "switch (1) { case 1: final int K = 2; break; case K: break; }",
             "switch (1) { case 1L: break; }",
+            "switch (1) { case null, 1: break; }",
             "switch (1) { case true: break; }",
             "byte b = 0; switch (b) { case 128: break; }",
             "byte b = 0; switch (b) { case -129: break; }",

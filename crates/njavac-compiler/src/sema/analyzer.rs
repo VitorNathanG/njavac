@@ -18,8 +18,8 @@ use std::collections::BTreeMap;
 use crate::ast::{
     ArrayInitId, Class, ClassId, ClassMember, ClassType, ClassUse, ConstructorCallee,
     ConstructorDecl, ExprArena, ExprId, ExprKind, ForInit, LocalDecl, LocalDeclId, MethodBody,
-    MethodDecl, Name, Param, PrimitiveType, Stmt, StmtKind, SwitchGroup, SwitchLabel, Type,
-    VarInit,
+    MethodDecl, Name, Param, PrimitiveType, Stmt, StmtKind, SwitchForm, SwitchGroup, SwitchLabel,
+    Type, VarInit,
 };
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
@@ -1273,7 +1273,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             return Ok(false);
         }
         for label in groups.iter().flat_map(|group| &group.labels) {
-            let SwitchLabel::Case { expr, .. } = label else {
+            let SwitchLabel::Case(expr) = label else {
                 continue;
             };
             let can_be_enum_constant = match &exprs[exprs.unwrap_parens(*expr)] {
@@ -2113,7 +2113,11 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         || has_jls_break,
                 )
             }
-            StmtKind::Switch { selector, groups } => {
+            StmtKind::Switch {
+                selector,
+                form,
+                groups,
+            } => {
                 #[derive(Clone, Copy)]
                 enum SwitchSelector {
                     Integral(PrimitiveType),
@@ -2144,14 +2148,14 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     for group in groups {
                         for label in &group.labels {
                             match label {
-                                SwitchLabel::Case { span, .. } => {
+                                SwitchLabel::Case(expr) => {
                                     return Err(Diagnostic::semantic(
-                                        *span,
+                                        exprs.span(*expr),
                                         "incompatible switch case label for reference selector",
                                     )
                                     .into());
                                 }
-                                SwitchLabel::Default { span } => {
+                                SwitchLabel::Default(span) => {
                                     default_count += 1;
                                     if default_count > 1 {
                                         return Err(Diagnostic::semantic(
@@ -2209,15 +2213,19 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 let mut seen_string_buckets: BTreeMap<i32, Vec<(JavaString, usize)>> =
                     BTreeMap::new();
                 let mut default_group: Option<usize> = None;
-                let mut fallthrough = self.vacuous();
+                // The state after the block and whether it can complete normally: for groups after
+                // the last one, and for rules after all of them.
+                let (mut exit, mut completes) = match form {
+                    SwitchForm::Groups => (after_selector.clone(), true),
+                    SwitchForm::Rules => (self.vacuous(), false),
+                };
                 let mut direct_entry = after_selector.clone();
                 let mut direct_entry_du_end = before_switch_active_base;
-                let mut last_group_completes = true;
 
                 for (group_idx, group) in groups.iter().enumerate() {
                     for label in &group.labels {
                         match label {
-                            SwitchLabel::Case { expr, .. } => {
+                            SwitchLabel::Case(expr) => {
                                 let span = exprs.span(*expr);
                                 self.flow = after_selector.clone();
                                 let case_ty = self.validate_expr_value(*expr, exprs)?;
@@ -2305,7 +2313,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                                     }
                                 }
                             }
-                            SwitchLabel::Default { span } => {
+                            SwitchLabel::Default(span) => {
                                 if default_group.is_some() {
                                     return Err(Diagnostic::semantic(
                                         *span,
@@ -2323,7 +2331,10 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                         direct_entry.du.insert(ActiveIndex(i));
                     }
                     direct_entry_du_end = self.active_vars.len();
-                    self.flow = intersect(fallthrough, &direct_entry);
+                    self.flow = match form {
+                        SwitchForm::Groups => intersect(exit.clone(), &direct_entry),
+                        SwitchForm::Rules => direct_entry.clone(),
+                    };
 
                     let mut group_jls_reachable = true;
                     let local_class = self.scope.local_class;
@@ -2332,12 +2343,21 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                             self.validate_stmt(inner, exprs, group_jls_reachable)?;
                     }
                     self.scope.local_class = local_class;
-                    fallthrough = self.flow.clone();
-                    last_group_completes = group_jls_reachable;
+                    match form {
+                        SwitchForm::Groups => {
+                            exit = self.flow.clone();
+                            completes = group_jls_reachable;
+                        }
+                        SwitchForm::Rules => {
+                            exit = intersect(exit, &self.flow);
+                            completes |= group_jls_reachable;
+                        }
+                    }
                 }
 
                 let target = self.control_stack.pop().expect("control_stack underflow");
                 let has_jls_break = target.break_state.is_some();
+                self.flow = exit;
                 self.exit_scope();
 
                 let mut exit = self.flow.clone();
@@ -2371,7 +2391,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                     stmt.span
                 );
 
-                Ok(default_group.is_none() || last_group_completes || has_jls_break)
+                Ok(default_group.is_none() || completes || has_jls_break)
             }
         }
     }

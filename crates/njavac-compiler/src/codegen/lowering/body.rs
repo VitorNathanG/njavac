@@ -1,6 +1,6 @@
 use crate::ast::{
     BinOp, ClassType, ExprId, ExprKind, ForExpr, ForInit, LocalDecl, NewObjectExpr, PrimitiveType,
-    Stmt, StmtKind, SwitchGroup, Type, UnaryOp, UpdateForm, UpdateOp,
+    Stmt, StmtKind, SwitchForm, SwitchGroup, Type, UnaryOp, UpdateForm, UpdateOp,
 };
 use crate::diagnostic::CompileResult;
 use crate::library::JAVA_LANG_STRING;
@@ -146,9 +146,11 @@ impl<'a, 'm> Gen<'a, 'm> {
                 cond,
                 cond_line,
             } => self.gen_do(stmt.span, body, *cond, *cond_line, immediate_label),
-            StmtKind::Switch { selector, groups } => {
-                self.gen_switch(stmt.span, stmt.line, *selector, groups)
-            }
+            StmtKind::Switch {
+                selector,
+                form,
+                groups,
+            } => self.gen_switch(stmt, *selector, *form, groups),
         }
     }
 
@@ -354,11 +356,12 @@ impl<'a, 'm> Gen<'a, 'm> {
 
     fn gen_switch(
         &mut self,
-        stmt_span: Span,
-        line: u32,
+        stmt: &Stmt,
         selector: ExprId,
+        form: SwitchForm,
         groups: &'m [SwitchGroup],
     ) -> CompileResult<()> {
+        let (stmt_span, line) = (stmt.span, stmt.line);
         let info = self.info;
         let plan = info.switch_plan(selector);
 
@@ -494,6 +497,11 @@ impl<'a, 'm> Gen<'a, 'm> {
             self.place_label(group_labels[idx]);
             for inner in &group.stmts {
                 self.gen_stmt(inner)?;
+            }
+            let is_last = idx + 1 == groups.len();
+            if form == SwitchForm::Rules && !is_last && self.emitter.is_reachable() {
+                self.emit_goto(end_label)
+                    .map_err(|err| err.into_diagnostic(stmt_span))?;
             }
         }
         self.finish_switch(first_free, end_label);

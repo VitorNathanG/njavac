@@ -4,7 +4,7 @@
 //! `static` members, holding constructors, methods, fields, and initializer blocks in textual declaration order.
 //! Bodies hold blocks, empty statements, multi-declarator local declarations (optionally `final`),
 //! `if`/`else`, `while`, `do-while`, basic `for`, labeled statements,
-//! `break`/`continue`, `return`, `throw`, `try` with `catch` and `finally`, classic `switch`, constructor calls, and
+//! `break`/`continue`, `return`, `throw`, `try` with `catch` and `finally`, `switch`, constructor calls, and
 //! statement expressions (calls, object creation, assignments, compound assignments, and
 //! `++`/`--`). Expressions are typed across the eight primitives, `Object`,
 //! `String`, the source classes, the classes of the library, their arrays, and
@@ -2195,14 +2195,24 @@ pub struct ForStmt {
     pub body: Box<Stmt>,
 }
 
-/// One `case <const>:` or `default:` label inside a classic `switch` block.
-#[derive(Debug)]
-pub enum SwitchLabel {
-    Case { expr: ExprId, span: Span },
-    Default { span: Span },
+/// What the block of a `switch` consists of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwitchForm {
+    /// Statements after labels with `:`. A group runs into the next one.
+    Groups,
+    /// Labels with `->`, each before one expression statement, block, or `throw` statement.
+    Rules,
 }
 
-/// Consecutive switch labels followed by zero or more block statements.
+/// One constant of a `case` label, or `default`.
+#[derive(Debug)]
+pub enum SwitchLabel {
+    Case(ExprId),
+    Default(Span),
+}
+
+/// The labels of a rule or of a statement group, and its statements. Only the last group can have
+/// none.
 #[derive(Debug)]
 pub struct SwitchGroup {
     pub labels: Vec<SwitchLabel>,
@@ -2289,6 +2299,7 @@ pub enum StmtKind {
     /// `switch (selector) { group* }`
     Switch {
         selector: ExprId,
+        form: SwitchForm,
         groups: Vec<SwitchGroup>,
     },
     /// `this(args);`, `super(args);`, or `qualifier.super(args);`. `paren_line` is the line of the `(`.
