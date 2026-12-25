@@ -1,8 +1,5 @@
 use super::statement::TypeLookahead;
-use super::{
-    Parser, check_type_name, is_disallowed_ident, is_primitive_type, is_reserved_word,
-    primitive_type_of,
-};
+use super::{Parser, check_type_name, is_primitive_type, primitive_type_of};
 use crate::ast::{
     BinOp, CmpOp, ExprId, ExprKind, LogOp, Name, NewArrayExpr, NewArrayKind, NewObjectExpr,
     QualifiedName, ReturnTypeSyntax, TypeBase, TypeSyntax, UnaryOp, UpdateForm, UpdateOp,
@@ -88,7 +85,7 @@ impl Parser {
         let ty = self.parse_type_syntax()?;
         match self.peek() {
             TokenKind::LParen => return pattern(self.span()),
-            TokenKind::Ident(name) if !is_reserved_word(name) => return pattern(self.span()),
+            TokenKind::Ident(_) | TokenKind::Underscore => return pattern(self.span()),
             _ => {}
         }
         if ty.dims == 0 && matches!(ty.base, TypeBase::Primitive(_)) {
@@ -195,8 +192,9 @@ impl Parser {
             || TypeLookahead::new(&self.tokens, self.pos + 1).match_reference_cast()
     }
 
-    // primary -> literal | '(' expression ')' | name [args] | 'this' | creation
+    // primary -> literal | '(' expression ')' | name [args] | 'this' | 'super' | creation
     //          | primitive_type ('[' ']')* '.' 'class' | 'void' '.' 'class'
+    // where '.' follows 'super'
     fn primary(&mut self) -> CompileResult<ExprId> {
         let token = self.bump();
         let anchor = token.anchor();
@@ -227,6 +225,10 @@ impl Parser {
                     "switch expression is unsupported",
                 ));
             }
+            TokenKind::This => self.expr(ExprKind::This(None), anchor),
+            TokenKind::Super if matches!(self.peek(), TokenKind::Dot) => {
+                self.expr(ExprKind::Super(None), anchor)
+            }
             TokenKind::Ident(name) => self.named_primary(
                 Name {
                     text: name,
@@ -255,22 +257,10 @@ impl Parser {
         Ok(expr)
     }
 
-    // named_primary -> 'this' | 'super' | name [args], where '.' follows 'super'
+    // named_primary -> name [args]
     // Kept apart from `primary` so other operands do not pay for its frame.
     #[inline(never)]
     fn named_primary(&mut self, name: Name, anchor: Anchor) -> CompileResult<ExprId> {
-        if name.text == "this" {
-            return Ok(self.expr(ExprKind::This(None), anchor));
-        }
-        if name.text == "super" && matches!(self.peek(), TokenKind::Dot) {
-            return Ok(self.expr(ExprKind::Super(None), anchor));
-        }
-        if is_disallowed_ident(&name.text) {
-            return Err(Diagnostic::parse(
-                name.span,
-                format!("unexpected keyword in expression: `{}`", name.text),
-            ));
-        }
         if name.text == "yield" && matches!(self.peek(), TokenKind::LParen) {
             // JLS 25 §3.8, §15.12
             return Err(Diagnostic::parse(
@@ -310,8 +300,7 @@ impl Parser {
                         expr = self.qualified_creation(expr)?;
                         continue;
                     }
-                    if matches!(self.peek(), TokenKind::Ident(name) if name == "this" || name == "super")
-                    {
+                    if matches!(self.peek(), TokenKind::This | TokenKind::Super) {
                         expr = self.qualified_keyword(expr, anchor)?;
                         continue;
                     }
@@ -370,8 +359,7 @@ impl Parser {
 
     /// Whether `super` and then `next` follow after `skipped` tokens.
     fn is_super_at(&self, skipped: usize, next: &TokenKind) -> bool {
-        matches!(self.peek_kind(skipped), TokenKind::Ident(name) if name == "super")
-            && self.peek_kind(skipped + 1) == next
+        matches!(self.peek_kind(skipped), TokenKind::Super) && self.peek_kind(skipped + 1) == next
     }
 
     /// Whether `expr` is a name or primary, to which a `.` after it belongs.
@@ -406,7 +394,7 @@ impl Parser {
             ));
         };
         let name = Some(Box::new(name));
-        let is_this = self.is_at_word("this");
+        let is_this = matches!(self.peek(), TokenKind::This);
         self.bump();
         if is_this {
             return Ok(self.expr(ExprKind::This(name), anchor));
@@ -622,9 +610,7 @@ fn infix_binding_power(kind: &TokenKind) -> Option<(InfixOp, u8, u8)> {
         TokenKind::Star => (ValueOp::Binary(BinOp::Mul), 10),
         TokenKind::Slash => (ValueOp::Binary(BinOp::Div), 10),
         TokenKind::Percent => (ValueOp::Binary(BinOp::Rem), 10),
-        TokenKind::Ident(name) if name == "instanceof" => {
-            return Some((InfixOp::InstanceOf, 7, 8));
-        }
+        TokenKind::InstanceOf => return Some((InfixOp::InstanceOf, 7, 8)),
         _ => return None,
     };
     Some((InfixOp::Value(op), precedence, precedence + 1))

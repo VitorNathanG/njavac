@@ -253,6 +253,7 @@ fn a_name_in_parentheses_is_a_type_only_before_an_operand() {
             "a pattern after `instanceof` is unsupported",
             &[
                 "boolean x = o instanceof String ¦s;",
+                "boolean x = o instanceof String ¦_;",
                 "boolean x = o instanceof ¦final String s;",
                 "boolean x = o instanceof Point¦(int a);",
                 "boolean x = i instanceof int ¦j;",
@@ -276,7 +277,7 @@ fn a_name_in_parentheses_is_a_type_only_before_an_operand() {
         (
             SemanticError,
             "not a statement expression",
-            &["¦(Object) o;"],
+            &["¦(Object) o;", "o ¦instanceof String;"],
         ),
         (
             SemanticError,

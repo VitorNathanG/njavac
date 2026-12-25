@@ -573,7 +573,7 @@ fn members_need_access_and_inheritance() {
             ),
             (
                 ParseError,
-                "unexpected keyword in expression: `super`",
+                "expected an expression, found `super`",
                 &["class X { Object f() { return ¦super; } }"],
             ),
             // An inherited method hides the imported ones, whatever its parameters are.

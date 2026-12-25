@@ -1,7 +1,4 @@
-use super::{
-    Parser, is_disallowed_ident, is_primitive_type, is_reserved_word, is_valid_type_ident,
-    member_modifier_kind,
-};
+use super::{Parser, is_primitive_type, is_valid_type_ident, member_modifier_kind};
 use crate::ast::{
     CatchClause, ClassPlace, ConstructorCallee, ExprId, ExprKind, ForCond, ForExpr, ForInit,
     ForStmt, LocalDecl, LocalDeclId, LocalDeclarator, LocalKind, Name, Resource, Stmt, StmtKind,
@@ -76,14 +73,14 @@ impl Parser {
                 StmtKind::Return { expr }
             }
             TokenKind::Switch => self.switch_statement()?,
-            TokenKind::Ident(name) if name == "throw" => {
+            TokenKind::Throw => {
                 self.bump();
                 let expr = self.expression()?;
                 self.expect(&TokenKind::Semicolon)?;
                 StmtKind::Throw { expr }
             }
-            TokenKind::Ident(name) if name == "try" => self.try_statement()?,
-            TokenKind::Ident(name) if name == "assert" => {
+            TokenKind::Try => self.try_statement()?,
+            TokenKind::Assert => {
                 self.bump();
                 let member = self.member.expect("the code is in a member");
                 self.classes[member.class].has_assertion = true;
@@ -97,7 +94,7 @@ impl Parser {
                 self.expect(&TokenKind::Semicolon)?;
                 StmtKind::Assert { condition, message }
             }
-            TokenKind::Ident(name) if name == "synchronized" => {
+            TokenKind::Synchronized => {
                 self.bump();
                 self.expect(&TokenKind::LParen)?;
                 let object = self.expression()?;
@@ -109,11 +106,10 @@ impl Parser {
                     close_line,
                 }))
             }
-            TokenKind::Ident(name)
-                if matches!(name.as_str(), "this" | "super")
-                    && matches!(self.peek_kind(1), TokenKind::LParen) =>
+            keyword @ (TokenKind::This | TokenKind::Super)
+                if matches!(self.peek_kind(1), TokenKind::LParen) =>
             {
-                let callee = if name == "this" {
+                let callee = if matches!(keyword, TokenKind::This) {
                     ConstructorCallee::This
                 } else {
                     ConstructorCallee::Super
@@ -177,11 +173,10 @@ impl Parser {
         while member_modifier_kind(self.peek_kind(offset)).is_some() {
             offset += 1;
         }
-        match self.peek_kind(offset) {
-            TokenKind::Class => true,
-            TokenKind::Ident(word) => word == "interface",
-            _ => false,
-        }
+        matches!(
+            self.peek_kind(offset),
+            TokenKind::Class | TokenKind::Interface
+        )
     }
 
     #[inline(never)]
@@ -262,10 +257,10 @@ impl Parser {
             }];
         }
         let mut catches = Vec::new();
-        while matches!(self.peek(), TokenKind::Ident(name) if name == "catch") {
+        while matches!(self.peek(), TokenKind::Catch) {
             catches.push(self.catch_clause()?);
         }
-        if matches!(self.peek(), TokenKind::Ident(name) if name == "finally") {
+        if matches!(self.peek(), TokenKind::Finally) {
             let block = if catches.is_empty() {
                 block
             } else {
@@ -358,7 +353,7 @@ impl Parser {
             self.bump();
             classes.push(self.type_name()?);
         }
-        if matches!(self.peek(), TokenKind::Ident(name) if name == "_") {
+        if matches!(self.peek(), TokenKind::Underscore) {
             return Err(Diagnostic::unsupported_syntax(
                 self.span(),
                 "unnamed exception parameter (_) is unsupported",
@@ -630,7 +625,7 @@ impl Parser {
             kind if is_primitive_type(kind) => {
                 !matches!(self.peek_kind(self.after_brackets(1)), TokenKind::Dot)
             }
-            TokenKind::Ident(name) if !is_disallowed_ident(name) => {
+            TokenKind::Ident(_) => {
                 let mut offset = 1;
                 while matches!(self.peek_kind(offset), TokenKind::Dot)
                     && matches!(self.peek_kind(offset + 1), TokenKind::Ident(_))
@@ -639,7 +634,7 @@ impl Parser {
                 }
                 matches!(
                     self.peek_kind(self.after_brackets(offset)),
-                    TokenKind::Ident(_)
+                    TokenKind::Ident(_) | TokenKind::Underscore
                 )
             }
             _ => false,
@@ -674,7 +669,7 @@ impl Parser {
         let mut declarators = Vec::new();
         let mut unnamed_span: Option<Span> = None;
         loop {
-            if matches!(self.peek(), TokenKind::Ident(s) if s == "_")
+            if matches!(self.peek(), TokenKind::Underscore)
                 && matches!(self.peek_kind(1), TokenKind::Assign)
             {
                 let span = self.span();
@@ -827,11 +822,7 @@ impl<'a> TypeLookahead<'a> {
                 return false;
             };
             let valid_type = is_valid_type_ident(seg);
-            if saw_type_args {
-                if !valid_type {
-                    return false;
-                }
-            } else if is_disallowed_ident(seg) {
+            if saw_type_args && !valid_type {
                 return false;
             }
             self.bump();
@@ -869,7 +860,7 @@ impl<'a> TypeLookahead<'a> {
     fn match_type_argument(&mut self) -> bool {
         if matches!(self.peek(), Some(TokenKind::Question)) {
             self.bump();
-            if matches!(self.peek(), Some(TokenKind::Ident(s)) if s == "extends" || s == "super") {
+            if matches!(self.peek(), Some(TokenKind::Extends | TokenKind::Super)) {
                 self.bump();
                 return self.match_reference_type();
             }
@@ -910,13 +901,11 @@ impl<'a> TypeLookahead<'a> {
     }
 
     fn consume_var_ident(&mut self) -> Option<bool> {
-        let TokenKind::Ident(var) = self.peek()? else {
-            return None;
+        let is_unnamed = match self.peek()? {
+            TokenKind::Ident(_) => false,
+            TokenKind::Underscore => true,
+            _ => return None,
         };
-        if is_reserved_word(var) {
-            return None;
-        }
-        let is_unnamed = var == "_";
         self.bump();
         Some(is_unnamed)
     }
@@ -998,7 +987,7 @@ impl<'a> TypeLookahead<'a> {
 
     fn match_pattern(&mut self, context: PatternContext) -> bool {
         if context == PatternContext::Component
-            && matches!(self.peek(), Some(TokenKind::Ident(s)) if s == "_")
+            && matches!(self.peek(), Some(TokenKind::Underscore))
         {
             self.bump();
             return true;
@@ -1062,6 +1051,8 @@ fn can_start_java_expr(tok: &TokenKind) -> bool {
             | TokenKind::Switch
             | TokenKind::New
             | TokenKind::Void
+            | TokenKind::This
+            | TokenKind::Super
+            | TokenKind::Ident(_)
     ) || is_primitive_type(tok)
-        || matches!(tok, TokenKind::Ident(s) if !is_disallowed_ident(s) || matches!(s.as_str(), "this" | "super"))
 }

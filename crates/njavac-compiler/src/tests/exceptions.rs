@@ -512,7 +512,7 @@ fn a_try_statement_has_clauses_with_one_parameter_each() {
     );
     refused(
         ParseError,
-        "unexpected keyword in expression: `catch`",
+        "expected an expression, found `catch`",
         &["¦catch (Error x) { }", "{ } ¦catch (Error x) { }"],
     );
     refused(
@@ -560,12 +560,12 @@ fn a_try_statement_has_clauses_with_one_parameter_each() {
     );
     refused(
         ParseError,
-        "unexpected keyword in expression: `catch`",
+        "expected an expression, found `catch`",
         &["try { } finally { } ¦catch (Error x) { }"],
     );
     refused(
         ParseError,
-        "unexpected keyword in expression: `finally`",
+        "expected an expression, found `finally`",
         &["¦finally { }", "try { } finally { } ¦finally { }"],
     );
     refused(

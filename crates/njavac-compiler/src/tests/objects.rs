@@ -123,7 +123,7 @@ fn static_contexts_have_no_current_object() {
         ParseError,
         &[
             (
-                "`this` cannot be used as an identifier",
+                "expected identifier, found `this`",
                 &["void f() { int this = 1; }", "void f(Negative this) {}"],
             ),
             (
@@ -155,7 +155,7 @@ fn constructor_declarations_and_calls_are_checked() {
                 &["Negative(int a) {} Negative() { <String>this(1); }"],
             ),
             (
-                "unexpected keyword in expression: `super`",
+                "expected an expression, found `super`",
                 &["Negative() { int x = super(); }"],
             ),
             (

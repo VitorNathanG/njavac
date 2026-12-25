@@ -40,8 +40,8 @@ fn a_synchronized_statement_locks_a_reference() {
     refused("expected `(`, found `class`", "synchronized¦ class L { }");
     refused("expected `(`, found `:`", "synchronized¦: { }");
     refused(
-        "`synchronized` cannot be used as an identifier",
-        "int ¦synchronized = 1;",
+        "expected identifier, found `synchronized`",
+        "int¦ synchronized = 1;",
     );
 }
 

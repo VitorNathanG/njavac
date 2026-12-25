@@ -67,6 +67,11 @@ fn a_unit_is_a_package_then_imports_then_classes() {
         ),
         (
             ParseError,
+            "expected `.`, found `enum`",
+            &["import module¦ enum.a;"],
+        ),
+        (
+            ParseError,
             "`var` cannot be used as a type name",
             &["import p.¦var;", "class A { p.¦var x; }"],
         ),

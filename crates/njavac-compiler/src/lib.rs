@@ -1974,7 +1974,7 @@ public class LoopLines {
 
     #[test]
     fn loops_labels_and_switch_syntax_and_unsupported_boundaries() {
-        // Promoted keywords, reserved keywords, null, _, and restricted TypeIdentifiers as class names.
+        // Reserved words, `null`, and restricted type identifiers as class names.
         for name in [
             "while", "for", "do", "break", "continue", "switch", "case", "default", "goto",
             "const", "null", "_", "var", "record", "sealed", "permits", "yield",
@@ -2035,7 +2035,7 @@ public class LoopLines {
 
         // NJP0001 parse-error matrix across loops, labels, switch, unnamed locals, and reserved words.
         for body in [
-            // Promoted keywords in identifier or expression positions.
+            // Reserved words in identifier or expression positions.
             "int while = 1;",
             "int for = 1;",
             "int do = 1;",
@@ -2056,7 +2056,7 @@ public class LoopLines {
             "int x = ->;",
             "int x = ::;",
             "switch (1) { case switch: break; }",
-            // Reserved keywords, null, and _ in identifier or label positions.
+            // Reserved words and `null` in identifier or label positions.
             "for (int return = 0; ; ) {}",
             "for (int null = 0; ; ) {}",
             "return: ;",

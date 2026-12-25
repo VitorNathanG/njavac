@@ -398,6 +398,30 @@ fn keyword_kind(text: &str) -> Option<TokenKind> {
         "default" => TokenKind::Default,
         "return" => TokenKind::Return,
         "new" => TokenKind::New,
+        "abstract" => TokenKind::Abstract,
+        "assert" => TokenKind::Assert,
+        "catch" => TokenKind::Catch,
+        "const" => TokenKind::Const,
+        "enum" => TokenKind::Enum,
+        "extends" => TokenKind::Extends,
+        "finally" => TokenKind::Finally,
+        "goto" => TokenKind::Goto,
+        "implements" => TokenKind::Implements,
+        "import" => TokenKind::Import,
+        "instanceof" => TokenKind::InstanceOf,
+        "interface" => TokenKind::Interface,
+        "native" => TokenKind::Native,
+        "package" => TokenKind::Package,
+        "strictfp" => TokenKind::Strictfp,
+        "super" => TokenKind::Super,
+        "synchronized" => TokenKind::Synchronized,
+        "this" => TokenKind::This,
+        "throw" => TokenKind::Throw,
+        "throws" => TokenKind::Throws,
+        "transient" => TokenKind::Transient,
+        "try" => TokenKind::Try,
+        "volatile" => TokenKind::Volatile,
+        "_" => TokenKind::Underscore,
         _ => return None,
     })
 }
@@ -435,11 +459,14 @@ mod tests {
 
     #[test]
     fn a_token_is_displayed_as_in_source() {
-        let source = "public private protected class static void int long float double boolean char \
-                      byte short true false null if else final while for do break continue switch \
-                      case default return new name { } ( ) [ ] ; , . ... ? : :: -> = + - * / % & | \
-                      ^ ~ ! && || << >> >>> < > <= >= == != ++ -- += -= *= /= %= &= |= ^= <<= >>= \
-                      >>>=";
+        let source = "public private protected class static void int long float double \
+                      boolean char byte short true false null if else final while for do \
+                      break continue switch case default return new abstract assert catch \
+                      const enum extends finally goto implements import instanceof \
+                      interface native package strictfp super synchronized this throw \
+                      throws transient try volatile _ name { } ( ) [ ] ; , . ... ? : :: -> \
+                      = + - * / % & | ^ ~ ! && || << >> >>> < > <= >= == != ++ -- += -= *= \
+                      /= %= &= |= ^= <<= >>= >>>=";
         let tokens = lex(source).unwrap();
         let displayed: Vec<_> = tokens.iter().map(|it| it.kind.to_string()).collect();
         let expected = source.split_whitespace().map(|it| format!("`{it}`"));

@@ -152,13 +152,7 @@ impl Parser {
 
     /// Consume an identifier, returning its name and source span.
     fn expect_ident_spanned(&mut self) -> CompileResult<(String, Span)> {
-        if let TokenKind::Ident(name) = self.peek() {
-            if is_disallowed_ident(name) {
-                return Err(Diagnostic::parse(
-                    self.span(),
-                    format!("`{name}` cannot be used as an identifier"),
-                ));
-            }
+        if matches!(self.peek(), TokenKind::Ident(_)) {
             let token = self.bump();
             let TokenKind::Ident(name) = token.kind else {
                 unreachable!()
@@ -171,7 +165,7 @@ impl Parser {
 
     // compilation unit -> [ `package` name `;` ] { import } { class | `;` }
     fn compilation_unit(&mut self) -> CompileResult<Unit> {
-        let package = if self.is_at_word("package") {
+        let package = if matches!(self.peek(), TokenKind::Package) {
             self.bump();
             let first = self.expect_name()?;
             let name = self.qualified_name(first)?;
@@ -181,7 +175,7 @@ impl Parser {
             None
         };
         let mut imports = Vec::new();
-        while self.is_at_word("import") {
+        while matches!(self.peek(), TokenKind::Import) {
             imports.push(self.import()?);
         }
         let first_class = self.classes.len();
@@ -278,8 +272,7 @@ impl Parser {
     /// Refuse the modifiers `sealed` and `non-sealed`. Their words are names elsewhere.
     fn refuse_sealed_class(&self) -> CompileResult<()> {
         let next = self.peek_kind(1);
-        let is_declaration = matches!(next, TokenKind::Class)
-            || matches!(next, TokenKind::Ident(word) if word == "interface")
+        let is_declaration = matches!(next, TokenKind::Class | TokenKind::Interface)
             || member_modifier_kind(next).is_some();
         let is_sealed = self.is_at_word("sealed") && is_declaration
             || self.is_at_word("non") && matches!(next, TokenKind::Minus);
@@ -312,7 +305,7 @@ impl Parser {
             ));
         }
         let line = self.line();
-        let is_interface = self.is_at_word("interface");
+        let is_interface = matches!(self.peek(), TokenKind::Interface);
         if !is_interface && !matches!(self.peek(), TokenKind::Class) {
             // Another word can stand in the place of `class`, perhaps as the first of the file.
             return Err(Diagnostic::parse(
@@ -340,18 +333,19 @@ impl Parser {
                 "type parameters are unsupported",
             ));
         }
-        let superclass = if !is_interface && self.is_at_word("extends") {
+        let superclass = if !is_interface && matches!(self.peek(), TokenKind::Extends) {
             self.bump();
             Some(self.type_name()?)
         } else {
             None
         };
         let mut interfaces = Vec::new();
-        if self.is_at_word(if is_interface {
-            "extends"
-        } else {
-            "implements"
-        }) {
+        let has_interfaces = match self.peek() {
+            TokenKind::Extends => is_interface,
+            TokenKind::Implements => !is_interface,
+            _ => false,
+        };
+        if has_interfaces {
             self.bump();
             interfaces.push(self.type_name()?);
             while matches!(self.peek(), TokenKind::Comma) {
@@ -478,7 +472,7 @@ impl Parser {
         validate_no_duplicate_or_conflicting_access(&modifiers)
             .map_err(|(s, m)| Diagnostic::parse(s, m))?;
         self.refuse_sealed_class()?;
-        if matches!(self.peek(), TokenKind::Class) || self.is_at_word("interface") {
+        if matches!(self.peek(), TokenKind::Class | TokenKind::Interface) {
             let place = if self.classes[position].is_interface() {
                 ClassPlace::InInterface
             } else {
@@ -527,7 +521,7 @@ impl Parser {
                     body,
                 }));
             }
-            TokenKind::Ident(kw) if kw == "enum" => {
+            TokenKind::Enum => {
                 return Err(Diagnostic::unsupported_syntax(
                     self.span(),
                     "nested enum declaration is unsupported",
@@ -695,7 +689,7 @@ impl Parser {
     // throws_clause -> [ 'throws' type_name (',' type_name)* ]
     fn throws_clause(&mut self) -> CompileResult<Vec<QualifiedName>> {
         let mut classes = Vec::new();
-        if matches!(self.peek(), TokenKind::Ident(name) if name == "throws") {
+        if matches!(self.peek(), TokenKind::Throws) {
             self.bump();
             classes.push(self.type_name()?);
             while matches!(self.peek(), TokenKind::Comma) {
@@ -925,56 +919,17 @@ fn member_modifier_kind(k: &TokenKind) -> Option<ModifierKind> {
         TokenKind::Static => Some(ModifierKind::Static),
         TokenKind::Final => Some(ModifierKind::Final),
         TokenKind::Default => Some(ModifierKind::Default),
-        TokenKind::Ident(s) => match s.as_str() {
-            "abstract" => Some(ModifierKind::Abstract),
-            "native" => Some(ModifierKind::Native),
-            "synchronized" => Some(ModifierKind::Synchronized),
-            "strictfp" => Some(ModifierKind::Strictfp),
-            "transient" => Some(ModifierKind::Transient),
-            "volatile" => Some(ModifierKind::Volatile),
-            _ => None,
-        },
+        TokenKind::Abstract => Some(ModifierKind::Abstract),
+        TokenKind::Native => Some(ModifierKind::Native),
+        TokenKind::Synchronized => Some(ModifierKind::Synchronized),
+        TokenKind::Strictfp => Some(ModifierKind::Strictfp),
+        TokenKind::Transient => Some(ModifierKind::Transient),
+        TokenKind::Volatile => Some(ModifierKind::Volatile),
         _ => None,
     }
 }
 
-/// Unpromoted JLS 25 reserved keywords.
-fn is_reserved_word(name: &str) -> bool {
-    matches!(
-        name,
-        "abstract"
-            | "assert"
-            | "catch"
-            | "const"
-            | "enum"
-            | "extends"
-            | "finally"
-            | "goto"
-            | "implements"
-            | "import"
-            | "instanceof"
-            | "interface"
-            | "native"
-            | "package"
-            | "strictfp"
-            | "super"
-            | "synchronized"
-            | "this"
-            | "throw"
-            | "throws"
-            | "transient"
-            | "try"
-            | "volatile"
-    )
-}
-
-/// Identifiers forbidden in general identifier positions (reserved words and `_`).
-fn is_disallowed_ident(name: &str) -> bool {
-    is_reserved_word(name) || name == "_"
-}
-
-/// JLS 25 `TypeIdentifier`: excludes disallowed identifiers and contextual
-/// type-restricted keywords.
+/// Whether the identifier can name a type (JLS 25 §3.8).
 fn is_valid_type_ident(name: &str) -> bool {
-    !is_disallowed_ident(name) && !matches!(name, "permits" | "record" | "sealed" | "var" | "yield")
+    !matches!(name, "permits" | "record" | "sealed" | "var" | "yield")
 }
