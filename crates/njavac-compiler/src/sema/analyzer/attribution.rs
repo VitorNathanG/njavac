@@ -20,10 +20,11 @@ use super::super::constants::{
     eval_constant,
 };
 use super::super::library_member::{
-    MemberView, ParameterType, ValueType, declaring_position, erased_parameters, is_abstract,
-    is_permitted, is_signature_polymorphic, parameter_types, result_type, thrown_exceptions,
+    LowerBound, MemberView, ParameterType, ValueType, declaring_position, erased_parameters,
+    is_abstract, is_permitted, is_signature_polymorphic, lower_bound_of_field, parameter_types,
+    result_type, thrown_exceptions,
 };
-use super::super::member::{Denied, Found, FoundMethod, undecided_methods};
+use super::super::member::{Denied, Found, FoundField, FoundMethod, undecided_methods};
 use super::super::overriding::invocation;
 use super::super::relation::{Relation, is_parameter_subtype, relation};
 use super::super::subtyping::{
@@ -34,15 +35,15 @@ use super::super::subtyping::{
 use super::super::{
     Arguments, ArrayType, CONSTRUCTOR_NAME, CallReceiver, ConditionalKind, ConstructorId,
     Conversion, DirectAttribution, EnclosingInstance, ExprFacts, FieldAccess, Implementation,
-    MemberValue, MethodHeader, ResolvedCall, ResolvedInvocation, ResolvedVar, SourceType,
-    UseConversion, binary_promote, conditional_numeric_type, erasures,
+    LibraryFieldId, MemberValue, MethodHeader, ResolvedCall, ResolvedInvocation, ResolvedVar,
+    SourceType, UseConversion, binary_promote, conditional_numeric_type, erasures,
     is_implicit_constant_narrowing, is_integral, is_numeric, primitive_widens_to, resolve_type,
     select_chain_root, unary_promote,
 };
 use super::type_variables::MemberKind;
 use super::{
-    ActiveTarget, BoolFlowState, ConstructorCaller, DaDuState, MethodAnalyzer, NamedVariable,
-    OuterTarget, intersect, object_takes_no_arguments, unknown_symbol,
+    ActiveTarget, BoolFlowState, ConstructorCaller, DaDuState, FieldType, MethodAnalyzer,
+    NamedVariable, OuterTarget, intersect, object_takes_no_arguments, unknown_symbol,
 };
 
 impl<'c> MethodAnalyzer<'_, 'c, '_> {
@@ -246,10 +247,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let access = FieldAccess::Expression;
             let target =
                 self.resolve_member_field(expr, receiver, name, access, !is_this, usage)?;
-            if self.is_of_type_variable(expr, exprs) {
-                let message = format!("an assignment to field `{}` is unsupported", name.text);
-                return Err(Diagnostic::unsupported_semantic(name.span, message).into());
-            }
             if is_own
                 && self.early_construction
                 && let Some(NamedVariable::Field(_, field)) = self.class.variable_in_scope(name)?
@@ -334,7 +331,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             .into());
         }
         let host = self.field_host(class, field, name, access, permission)?;
-        let target = self.record_field(expr, field, class, access, name, is_qualified)?;
+        let mut target = self.record_field(expr, field, class, access, name, is_qualified)?;
+        if usage == FieldUse::Assign
+            && let ActiveTarget::LibraryField(_, FieldType::Variable { upper, lower }) = &mut target
+            && let FoundField::Library { field, view } = field
+        {
+            *lower = lower_bound_of_field(self.class.classes, field, *upper, view)?;
+        }
         if let Some(host) = host {
             self.use_field_accessors(host, expr, usage)?;
         }
@@ -1482,7 +1485,12 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let var = self.resolve_target(target, exprs, FieldUse::Assign)?;
         self.require_target_writable(var, span)?;
         let target_ty = self.target_type(var);
-        self.validate_assigned(value, target_ty, exprs)?;
+        if let ActiveTarget::LibraryField(id, FieldType::Variable { upper, lower }) = var {
+            self.convert_to_variable(id, value, upper, lower, exprs)?;
+            self.record_variable_type(expr);
+        } else {
+            self.validate_assigned(value, target_ty, exprs)?;
+        }
         if let Some(declared) = self.declared_field_type(var) {
             self.accept_wider(value, declared, exprs)?;
         }
@@ -1492,6 +1500,71 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.mark_target_assigned(var);
         let constant = self.record_expr_facts(expr, exprs, target_ty, DirectAttribution::Leaf);
         Ok(self.finish_leaf_expr(target_ty, constant))
+    }
+
+    /// Validate and convert `value`, which is assigned to `field`, whose type is a type variable
+    /// with these bounds (JLS 25 §5.2). The conversions are those of an argument: constants are
+    /// narrowed only for a primitive type or a wrapper class.
+    #[inline(never)]
+    fn convert_to_variable(
+        &mut self,
+        field: LibraryFieldId,
+        value: ExprId,
+        upper: SourceType,
+        lower: Option<LowerBound>,
+        exprs: &ExprArena,
+    ) -> SemaResult<()> {
+        self.validate_argument(value, exprs)?;
+        let mut operands = Vec::new();
+        self.add_operands(0, value, exprs, &mut operands);
+        let classes = self.class.classes;
+        let mut is_decided = true;
+        for operand in &operands {
+            let converts = match lower {
+                Some(lower) => converts_to_variable(classes, operand.ty, lower, Phase::Loose)?,
+                None => (operand.ty == SourceType::Null).then_some(true),
+            };
+            match converts {
+                Some(true) => {}
+                Some(false) => {
+                    let ty = operand.ty.source_name(classes);
+                    let message = format!(
+                        "cannot assign `{ty}` to a field whose type is a type variable of a wildcard"
+                    );
+                    return Err(Diagnostic::semantic(exprs.span(operand.expr), message).into());
+                }
+                None => is_decided = false,
+            }
+        }
+        if !is_decided {
+            return Err(self.unsupported_assignment(field, exprs.span(value)).into());
+        }
+        for operand in &operands {
+            let is_converted = self.convert_loosely(upper, operand.ty, operand.expr, exprs)?;
+            assert!(
+                is_converted,
+                "the lower bound is a subtype of the upper bounds"
+            );
+        }
+        self.set_conditional_type(value, upper, exprs);
+        Ok(())
+    }
+
+    /// Whether a `String` can be cast to a type variable with the upper bounds `upper` (JLS 25
+    /// §5.1.6.1). Nothing if that depends on the type arguments of a bound.
+    fn is_string_castable(&self, upper: SourceType) -> Result<Option<bool>, LibraryError> {
+        let classes = self.class.classes;
+        let string = SourceType::string();
+        if !is_reference_subtype(classes, string, upper)? {
+            return Ok(Some(false));
+        }
+        Ok((relation(classes, string, upper)? == Relation::Subtype).then_some(true))
+    }
+
+    fn unsupported_assignment(&self, field: LibraryFieldId, span: Span) -> Diagnostic {
+        let name = &self.expr_facts.library_field(field).name;
+        let message = format!("an assignment to field `{name}` is unsupported");
+        Diagnostic::unsupported_semantic(span, message)
     }
 
     fn validate_compound_assign(
@@ -1508,10 +1581,28 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.require_target_assigned(var, span)?;
         let target_ty = self.target_type(var);
         let source_ty = self.validate_expr_value(value, exprs)?;
-        let is_concat = op == BinOp::Add
-            && (target_ty.is_string()
-                || self.is_string_operand(value, source_ty, exprs)
-                    && is_strict_applicable(self.class.classes, source_ty, target_ty)?);
+        let is_string = op == BinOp::Add && self.is_string_operand(value, source_ty, exprs);
+        let is_concat =
+            if let ActiveTarget::LibraryField(id, FieldType::Variable { upper, .. }) = var {
+                let castable = if is_string {
+                    self.is_string_castable(upper)?
+                } else {
+                    None
+                };
+                match castable {
+                    Some(true) => {}
+                    Some(false) => {
+                        let span = exprs.span(value);
+                        return Err(self.incompatible(source_ty, upper, span).into());
+                    }
+                    None => return Err(self.unsupported_assignment(id, span).into()),
+                }
+                self.record_variable_type(expr);
+                true
+            } else {
+                op == BinOp::Add && target_ty.is_string()
+                    || is_string && is_strict_applicable(self.class.classes, source_ty, target_ty)?
+            };
         let attribution = if is_concat {
             if !source_ty.is_string() {
                 self.accept_wider(value, Type::object(), exprs)?;
@@ -1552,6 +1643,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let var = self.resolve_target(target, exprs, FieldUse::Update)?;
         self.require_target_writable(var, span)?;
         self.require_target_assigned(var, span)?;
+        if let ActiveTarget::LibraryField(id, FieldType::Variable { .. }) = var {
+            return Err(self.unsupported_assignment(id, span).into());
+        }
         let target_ty = self.target_type(var);
         let value_ty = self.value_type(target_ty);
         self.require_numeric(value_ty, exprs.span(expr), "increment/decrement operator")?;
@@ -3017,7 +3111,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     ) -> SemaResult<()> {
         if let ActiveTarget::LibraryField(id, ty) = target {
             let declared = self.expr_facts.library_field(id).ty;
-            self.record_member_value(expr, declared, ty, span)?;
+            self.record_member_value(expr, declared, ty.of_value(), span)?;
         }
         Ok(())
     }
@@ -3415,13 +3509,9 @@ impl MethodCandidate<'_> {
                 ParameterType::Type(param) => {
                     argument_relation(classes, operand.ty, param, phase)?.converts()
                 }
-                // No unchecked conversion ends at a type variable (JLS 25 §5.1.9).
-                ParameterType::Variable(variable) => match variable.lower {
-                    Some(lower) => {
-                        argument_relation(classes, operand.ty, lower, phase)?.is_subtype()
-                    }
-                    None => Some(operand.ty == SourceType::Null),
-                },
+                ParameterType::Variable(variable) => {
+                    converts_to_variable(classes, operand.ty, variable.lower, phase)?
+                }
             };
             match fits {
                 Some(true) => {}
@@ -3460,10 +3550,7 @@ impl MethodCandidate<'_> {
                     relation(classes, from.upper, to)?.is_subtype()
                 }
                 (ParameterType::Type(from), ParameterType::Variable(to)) if from.is_reference() => {
-                    match to.lower {
-                        Some(lower) => relation(classes, from, lower)?.is_subtype(),
-                        None => Some(false),
-                    }
+                    to.lower.has_subtype(classes, from)?
                 }
                 _ => Some(false),
             };
@@ -3578,6 +3665,22 @@ struct Operand {
     /// The operand, with parentheses around it.
     expr: ExprId,
     ty: SourceType,
+}
+
+/// Whether a value of type `from` converts in `phase` to a type variable with the lower bound
+/// `lower`. No unchecked conversion ends at a type variable (JLS 25 §5.1.9). Nothing if type
+/// arguments leave it open.
+fn converts_to_variable(
+    classes: &ClassTable<'_>,
+    from: SourceType,
+    lower: LowerBound,
+    phase: Phase,
+) -> Result<Option<bool>, LibraryError> {
+    match lower {
+        _ if from == SourceType::Null => Ok(Some(true)),
+        LowerBound::Null => Ok(Some(false)),
+        LowerBound::Type(lower) => Ok(argument_relation(classes, from, lower, phase)?.is_subtype()),
+    }
 }
 
 /// How an argument of type `from` converts to the parameter type `to` in `phase` (JLS 25 §5.3).

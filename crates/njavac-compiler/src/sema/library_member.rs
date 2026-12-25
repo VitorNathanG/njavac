@@ -5,7 +5,7 @@ use std::num::NonZeroU8;
 
 use super::SourceType;
 use super::constants::{CompileConstant, PrimitiveConstant};
-use super::relation::{bounds_of_value, erasure_of_variable, lower_bound};
+use super::relation::{bounds_of_value, erasure_of_variable, lower_bound, relation};
 use super::subtyping::{
     class_of, intersection_of, is_class_subtype, is_erased_subtype, is_interface,
     is_reference_subtype,
@@ -585,7 +585,10 @@ impl ParameterType {
                 ParameterType::Variable(Box::new(VariableParameter {
                     ty,
                     upper: component_type(variable.upper),
-                    lower: variable.lower.map(component_type),
+                    lower: match variable.lower {
+                        LowerBound::Type(lower) => LowerBound::Type(component_type(lower)),
+                        LowerBound::Null => LowerBound::Null,
+                    },
                     erasure: component_type(variable.erasure),
                 }))
             }
@@ -606,6 +609,28 @@ fn component_type(ty: SourceType) -> SourceType {
     array.component_type()
 }
 
+/// The lower bound of a type variable of a capture, or of an array of one (JLS 25 §5.1.10).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum LowerBound {
+    Null,
+    Type(SourceType),
+}
+
+impl LowerBound {
+    /// Whether the reference type `ty`, which is not the null type, is a subtype of the type
+    /// variable. Nothing if it is not known.
+    pub(super) fn has_subtype(
+        self,
+        classes: &ClassTable<'_>,
+        ty: SourceType,
+    ) -> Result<Option<bool>, LibraryError> {
+        match self {
+            LowerBound::Null => Ok(Some(false)),
+            LowerBound::Type(lower) => Ok(relation(classes, ty, lower)?.is_subtype()),
+        }
+    }
+}
+
 /// A parameter whose type is a type variable of the capture of the receiver, or an array of one.
 #[derive(Clone, Debug)]
 pub(super) struct VariableParameter {
@@ -616,8 +641,8 @@ pub(super) struct VariableParameter {
     pub(super) ty: GenericType,
     /// The upper bounds as one type, with the dimensions of the array.
     pub(super) upper: SourceType,
-    /// The lower bound, with the dimensions of the array, unless it is the null type.
-    pub(super) lower: Option<SourceType>,
+    /// The lower bound, with the dimensions of the array.
+    pub(super) lower: LowerBound,
     /// The erasure of the variable, with the dimensions of the array.
     erasure: SourceType,
 }
@@ -631,9 +656,52 @@ impl PartialEq for VariableParameter {
 
 impl Eq for VariableParameter {}
 
+/// The lower bound of `ty`, a captured type variable or an array of one, with the upper bounds
+/// `upper`. A member with the declared type `declared` has the type `ty`. Nothing if the
+/// bound is another type variable or an array of one, or if values within it do not have the type
+/// `upper`, as class files of different versions can have it.
+fn lower_bound_of_variable(
+    classes: &ClassTable<'_>,
+    declared: &TypeUse,
+    ty: &GenericType,
+    upper: SourceType,
+    view: MemberView<'_>,
+) -> Result<Option<LowerBound>, LibraryError> {
+    let GenericElement::Captured(capture, position) = &ty.element else {
+        unreachable!("the type is a captured type variable")
+    };
+    let Some(mut lower) = lower_bound(classes, capture, *position) else {
+        return Ok(Some(LowerBound::Null));
+    };
+    let Some(dims) = lower.dims.checked_add(ty.dims) else {
+        return Ok(None);
+    };
+    lower.dims = dims;
+    Ok(match known_type(classes, declared, Some(&lower), view)? {
+        Some(lower) if is_reference_subtype(classes, lower, upper)? => {
+            Some(LowerBound::Type(lower))
+        }
+        _ => None,
+    })
+}
+
+/// The lower bound of the type of `field`, a captured type variable with the upper bounds
+/// `upper`, or nothing if the bound is not known.
+#[inline(never)]
+pub(super) fn lower_bound_of_field(
+    classes: &ClassTable<'_>,
+    field: &FieldRecord,
+    upper: SourceType,
+    view: MemberView<'_>,
+) -> Result<Option<LowerBound>, LibraryError> {
+    let ty = type_of_parameter(classes, &field.ty, view)?;
+    let ty = ty.expect("the type of the field is a type variable");
+    lower_bound_of_variable(classes, &field.ty, &ty, upper, view)
+}
+
 /// The type of the parameter `declared` that a receiver gives as `ty`, a captured type variable or
-/// an array of one. Nothing if the bounds do not give the types of the values, or if values within
-/// the lower bound do not have the declared type, as class files of different versions can have it.
+/// an array of one. Nothing if the bounds do not give the types of the values, or if the lower
+/// bound is not known.
 #[inline(never)]
 fn variable_parameter(
     classes: &ClassTable<'_>,
@@ -648,32 +716,17 @@ fn variable_parameter(
     let Some(bounds) = bounds_of_variable(classes, declared, dims, capture, *position)? else {
         return Ok(None);
     };
-    let lower = match lower_bound(classes, capture, *position) {
-        None => None,
-        Some(mut lower) => {
-            let Some(all_dims) = lower.dims.checked_add(dims) else {
-                return Ok(None);
-            };
-            lower.dims = all_dims;
-            let Some(lower) = known_type(classes, declared, Some(&lower), view)? else {
-                return Ok(None);
-            };
-            Some(lower)
-        }
-    };
-    let declared = declared_type(classes, &declared.erased)?;
-    let Some(erasure) = erasure_of_variable(classes, declared, dims, capture, *position)? else {
+    let declared_ty = declared_type(classes, &declared.erased)?;
+    let Some(erasure) = erasure_of_variable(classes, declared_ty, dims, capture, *position)? else {
         return Ok(None);
     };
     let mut upper = type_of_bounds(classes, bounds)?;
     for _ in 0..dims {
         upper = SourceType::array_of(upper);
     }
-    if let Some(lower) = lower
-        && !is_reference_subtype(classes, lower, upper)?
-    {
+    let Some(lower) = lower_bound_of_variable(classes, declared, &ty, upper, view)? else {
         return Ok(None);
-    }
+    };
     Ok(Some(ParameterType::Variable(Box::new(VariableParameter {
         ty,
         upper,

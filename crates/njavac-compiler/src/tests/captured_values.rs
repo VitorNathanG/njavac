@@ -48,6 +48,15 @@ const CLASSES: &str = "
       field v Ljava/lang/Number; = TT;
       get()Ljava/lang/Number; = ()TT;
       list()LList; = ()LList<TT;>;
+    class NumBox : Box = <T:Ljava/lang/Number;>LBox<TT;>;
+    class Holder = <T:{O}>{O}
+      field box LBox; = LBox<TT;>;
+    class Sorted = <T::Ljava/lang/Comparable<TT;>;>{O}
+      field v Ljava/lang/Comparable; = TT;
+    class Chars = <T::Ljava/lang/CharSequence;:Ljava/lang/Comparable<{S}>;>{O}
+      field v Ljava/lang/CharSequence; = TT;
+    class SortedRight = <A:{O}B::Ljava/lang/Comparable<TA;>;:LRight;>{O}
+      field v Ljava/lang/Comparable; = TB;
     class Lefts = <T::LLeft;>{O}
       get()LLeft; = ()TT;
     class Both = <T::LLeft;:LRight;>{O}
@@ -119,6 +128,18 @@ const CLASSES: &str = "
       flags()LBox; = ()LBox<+Ljava/lang/Boolean;>;
       shorts()LBox; = ()LBox<+Ljava/lang/Short;>;
       sup()LBox; = ()LBox<-{I}>;
+      supByte()LBox; = ()LBox<-Ljava/lang/Byte;>;
+      supList()LBox; = ()LBox<-LList<{S}>;>;
+      supGone()LBox; = ()LBox<-LGone;>;
+      texts()LBox; = ()LBox<+Ljava/lang/CharSequence;>;
+      sameTexts()LBox; = ()LBox<+Ljava/lang/Comparable<{S}>;>;
+      rights()LBox; = ()LBox<+LRight;>;
+      box()LBox; = ()LBox<{I}>;
+      numBox()LNumBox; = ()LNumBox<-{I}>;
+      holder()LHolder; = ()LHolder<-{I}>;
+      sorted()LSorted; = ()LSorted<*>;
+      chars()LChars; = ()LChars<*>;
+      sortedRight()LSortedRight; = ()LSortedRight<**>;
       own()LBox; = ()LBox<+LX;>;
       arrays()LBox; = ()LBox<+[{I}>;
       supArrays()LBox; = ()LBox<-[{I}>;
@@ -471,6 +492,12 @@ fn a_value_is_cast_to_its_type() {
         ("int i = u.things().get().left();", &["Thing"]),
         ("int i = u.things().get().own();", &["Thing"]),
         ("boolean b = u.flags().get();", &["java/lang/Boolean"]),
+        // The field has the type `Object` in its class file.
+        ("u.numBox().v = u.box().v;", &[]),
+        (
+            "u.numBox().v = c ? u.box().v : null;",
+            &["java/lang/Number"],
+        ),
         ("String s = \"a\" + u.strs().get();", &["java/lang/String"]),
         (
             "String s = \"a\"; s += u.strs().get();",
@@ -526,6 +553,8 @@ fn a_type_variable_is_not_its_bound() {
             "Object o = u.fixedText().get() + 1;",
             "Object o = (c ? null : u.strs().get()) + 1;",
             "Object o = u.strs().get(); o += u.strs().get();",
+            "Object o = (u.strs().v = null) + 1;",
+            "Object o = (u.strs().v += \"a\") + 1;",
         ],
     );
     unsupported(
@@ -544,12 +573,106 @@ fn a_type_variable_is_not_its_bound() {
         &library,
         "an assignment to field `v` is unsupported",
         &[
-            "u.ints().v = 1;",
             "u.ints().v++;",
             "u.ints().v += 1;",
-            "u.strs().v += \"a\";",
+            // `String` as a bound does not make the addition a concatenation.
+            "u.strs().v += 1;",
+            "u.any().v += u.strs().v;",
         ],
     );
+}
+
+#[test]
+fn a_field_takes_the_values_within_the_lower_bound() {
+    let (_root, library) = library();
+    accepted(
+        &library,
+        &[
+            "u.sup().v = integer;",
+            "u.supList().v = u.strings();",
+            "u.holder().box.v = 1;",
+            // The field has the type `Number` in its class file.
+            "u.numSup().v = c ? (d ? 1 : null) : null;",
+        ],
+    );
+    for code in [
+        "u.ints().v = 1;",
+        "u.sup().v = u.sup().v;",
+        // A constant is narrowed only for a primitive type or a wrapper class.
+        "u.supByte().v = 1;",
+        // No unchecked conversion ends at a type variable.
+        "u.supList().v = raw;",
+        "u.sup().v = c ? integer : \"a\";",
+        // It is open whether the first operand is raw, but the second one does not fit.
+        "u.supList().v = c ? (d ? raws : u.all())[0] : integer;",
+    ] {
+        let (code_found, message) = refusal(&library, &in_method(code));
+        assert_eq!(code_found, SemanticError, "{code}: {message}");
+        assert!(
+            message.contains("whose type is a type variable"),
+            "{message}"
+        );
+    }
+    let (code, message) = refusal(&library, &in_method("u.any().last = integer;"));
+    assert_eq!(code, SemanticError, "{message}");
+    assert!(message.contains("final variable `last`"), "{message}");
+    unsupported(
+        &library,
+        "a value of the inaccessible type `p.Hidden` is unsupported",
+        &["u.hidden().v = null;"],
+    );
+    // The lower bound is another type variable, or the value can have a raw type.
+    unsupported(
+        &library,
+        "an assignment to field `v` is unsupported",
+        &[
+            "u.ints().sup().v = integer;",
+            "u.supList().v = (d ? raws : u.all())[0];",
+        ],
+    );
+    accepted(
+        &library,
+        &[
+            "u.ints().sup().v = null;",
+            "Object o = u.ints().sup().v;",
+            "Object o = u.supGone().v;",
+            "u.supGone().v += \"a\";",
+        ],
+    );
+    check(&[
+        ("u.sup().v = 1", "{I}", No),
+        ("u.ints().v = null", "{I}", Yes),
+    ]);
+}
+
+#[test]
+fn a_concatenation_is_cast_to_the_type_variable_of_the_field() {
+    let (_root, library) = library();
+    accepted(
+        &library,
+        &[
+            "u.any().v += \"a\";",
+            "u.sup().v += \"a\";",
+            "u.sameTexts().v += \"a\";",
+            "u.chars().v += \"a\";",
+        ],
+    );
+    for code in ["u.rights().v += \"a\";", "u.sortedRight().v += \"a\";"] {
+        let (code_found, message) = refusal(&library, &in_method(code));
+        assert_eq!(code_found, SemanticError, "{code}: {message}");
+        assert!(message.contains("incompatible types"), "{message}");
+    }
+    // Only the type arguments speak against the cast.
+    unsupported(
+        &library,
+        "an assignment to field `v` is unsupported",
+        &["u.sorted().v += \"a\";"],
+    );
+    check(&[
+        ("u.texts().v += \"a\"", "Ljava/lang/CharSequence;", Yes),
+        ("u.texts().v += \"a\"", "{S}", No),
+        ("u.strs().v += \"a\"", "{S}", Yes),
+    ]);
 }
 
 #[test]

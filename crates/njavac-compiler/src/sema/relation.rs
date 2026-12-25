@@ -245,10 +245,7 @@ pub(super) fn is_parameter_subtype(
             }));
         }
     }
-    match to.lower {
-        Some(lower) => Ok(relation(classes, from.upper, lower)?.is_subtype()),
-        None => Ok(Some(false)),
-    }
+    to.lower.has_subtype(classes, from.upper)
 }
 
 /// A class with the type arguments of a type that names it.
