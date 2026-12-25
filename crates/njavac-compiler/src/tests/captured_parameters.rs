@@ -84,7 +84,42 @@ const CLASSES: &str = "
     class Pair = <A:{O}B:Ljava/lang/Number;>{O}
       m({O})V = (TA;)V
       m(Ljava/lang/Number;)V = (TB;)V
+    class Day : - Cmp = {O}LCmp<LDay;>;
+    class Late : Day
+    class Order = <T::LCmp<TT;>;>{O}
+      field v LCmp; = TT;
+      get()LCmp; = ()TT;
+      put(LCmp;)V = (TT;)V
+      put({O})V
+      same(LCmp;)V = (LCmp<TT;>;)V
+      same({O})V
+      below(LCmp;)V = (LCmp<-TT;>;)V
+      below({O})V
+      peers()LPeers; = ()LPeers<-TT;>;
+      upper()LOrder; = ()LOrder<-TT;>;
+    class Peers = <W:{O}>{O}
+      with(LCmp;)V = (LCmp<+TW;>;)V
+      with({O})V
+    class Wide = <T::LCmp<-TT;>;>{O}
+      put(LCmp;)V = (TT;)V
+      put({O})V
+    class Chain = <A:TB;B::LCmp<TB;>;>{O}
+      below(LCmp;)V = (LCmp<-TA;>;)V
+      below({O})V
+    class Beside = <A:{O}B::LCmp<TB;>;>{O}
+      put(LCmp;)V = (TB;)V
+      put({O})V
+    class Par = <A:{O}B:TA;>{O}
+      only({O})V = (TA;)V
     class Use
+      day()LDay;
+      late()LLate;
+      order()LOrder; = ()LOrder<-LDay;>;
+      orderLate()LOrder; = ()LOrder<-LLate;>;
+      wideLate()LWide; = ()LWide<-LLate;>;
+      chain()LChain; = ()LChain<*-LDay;>;
+      beside()LBeside; = ()LBeside<*-LDay;>;
+      parSup()LPar; = ()LPar<*-{I}>;
       sup()LBox; = ()LBox<-{I}>;
       ext()LBox; = ()LBox<+Ljava/lang/Number;>;
       ints()LBox; = ()LBox<+{I}>;
@@ -100,7 +135,6 @@ const CLASSES: &str = "
       numSup()LNum; = ()LNum<-{I}>;
       numText()LNum; = ()LNum<-{S}>;
       sorted()LSorted; = ()LSorted<+LRuns;>;
-      sortedSup()LSorted; = ()LSorted<-{S}>;
       rawNames()LLists; = ()LLists<-LRawNames;>;
       meet()LMeet; = ()LMeet<*>;
       three()LThree; = ()LThree<***>;
@@ -313,8 +347,6 @@ fn parameters_with_unknown_bounds_are_refused() {
             // The lower bound does not have the type in the descriptor.
             "u.numText().set(\"\")",
             "u.numText().any(\"\")",
-            // The bound of the type parameter mentions the type variable.
-            "u.sortedSup().set(null)",
             // The lower bound is a type variable of another capture, or an array of one.
             "u.ext().sup().set(null)",
             "u.ext().supArray().set(null)",
@@ -322,6 +354,61 @@ fn parameters_with_unknown_bounds_are_refused() {
             "u.meet().get().set(null)",
             // The value can have a raw type.
             "u.strings().set((c ? raws : u.strsArray())[0])",
+        ],
+    );
+}
+
+#[test]
+fn a_lower_bound_counts_beside_a_bound_that_mentions_only_its_variable() {
+    let (_root, library) = library();
+    let own = "LCmp;";
+    select(
+        &library,
+        &[
+            ("u.order().put(u.day())", own),
+            ("u.order().put(u.late())", own),
+            ("u.order().put(null)", own),
+            ("u.order().put(integer)", OBJECT),
+            // The value has the type of the bounds, which is not below the lower bound.
+            ("u.order().put(u.order().get())", OBJECT),
+            ("u.wideLate().put(u.late())", own),
+            ("u.beside().put(u.day())", own),
+            // Only a subclass of the lower bound has the bounds of the type variable.
+            ("u.orderLate().same(u.day())", OBJECT),
+            ("u.orderLate().peers().with(u.day())", OBJECT),
+        ],
+    );
+    for code in [
+        "Cmp value = u.order().get();",
+        "Cmp value = u.order().v;",
+        "u.order().v = u.late();",
+        "u.order().v = null;",
+    ] {
+        references(&library, &in_method(code));
+    }
+    let (code, message) = refusal(&library, &in_method("u.order().v = integer;"));
+    assert_eq!(code, SemanticError, "{message}");
+    // The lower bound mentions a type variable.
+    let (code, message) = refusal(&library, &in_method("Cmp value = u.order().upper().get();"));
+    assert_eq!(code, UnsupportedSemantic, "{message}");
+    assert!(
+        message.contains("the result or declaration of method"),
+        "{message}"
+    );
+    refuse(
+        &library,
+        UnsupportedSemantic,
+        "a generic or inaccessible type in a call of method",
+        &[
+            // The argument is a subtype of the type variable, and so of its bounds.
+            "u.orderLate().same(u.late())",
+            "u.order().below(u.late())",
+            // It is a `Cmp` of the second type variable, which is above the first one.
+            "u.chain().below(u.day())",
+            // The type variable is in the capture of the receiver.
+            "u.orderLate().peers().with(u.late())",
+            // The bound mentions another type parameter.
+            "u.parSup().only(integer)",
         ],
     );
 }

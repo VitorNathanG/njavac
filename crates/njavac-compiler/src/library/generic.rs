@@ -242,14 +242,31 @@ impl GenericType {
         self.has_element(&|it| matches!(it, GenericElement::Captured(..)))
     }
 
+    /// Whether the type variable of a capture for which `holds` is in the type, or in a type whose
+    /// capture gives one in it.
+    pub(crate) fn has_variable_of(&self, holds: &dyn Fn(&Capture) -> bool) -> bool {
+        self.has_element(&|it| match it {
+            GenericElement::Captured(capture, _) => {
+                holds(capture) || has_variable_of(&capture.arguments, holds)
+            }
+            _ => false,
+        })
+    }
+
     /// Whether each part of the type is known and none is a type parameter or a type variable.
     pub(super) fn is_closed(&self) -> bool {
+        self.is_closed_except_for(None)
+    }
+
+    /// `is_closed`, but the type parameter `name` can be in the type.
+    pub(super) fn is_closed_except_for(&self, name: Option<&str>) -> bool {
         !self.has_element(&|it| match it {
             GenericElement::Primitive(_) => false,
             GenericElement::Class { arguments, .. } => arguments.is_none(),
-            GenericElement::Named(_)
-            | GenericElement::Variable { .. }
-            | GenericElement::OfMethod(_)
+            GenericElement::Named(it) | GenericElement::Variable { name: it, .. } => {
+                Some(&**it) != name
+            }
+            GenericElement::OfMethod(_)
             | GenericElement::Captured(..)
             | GenericElement::Unknown => true,
         })
@@ -458,6 +475,12 @@ impl GenericType {
             (a, b) => Some(a == b),
         }
     }
+}
+
+/// `GenericType::has_variable_of` for a type in the type arguments.
+pub(crate) fn has_variable_of(levels: &[LevelArguments], holds: &dyn Fn(&Capture) -> bool) -> bool {
+    let mut all = levels.iter().flat_map(|it| &it.arguments);
+    all.any(|it| it.bound().is_some_and(|it| it.has_variable_of(holds)))
 }
 
 impl TypeArgument {

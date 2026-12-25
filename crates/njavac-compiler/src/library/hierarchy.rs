@@ -358,22 +358,20 @@ pub(crate) fn certainly_converts(
 
 /// The types that a type of `class` with the type arguments `levels` gives the type parameters in
 /// its scope. For a wildcard this is the type variable of the capture `id` (JLS 25 §5.1.10), or an
-/// unknown type if the capture is not simple. Nothing if the numbers differ, as for class files of
-/// different versions.
+/// unknown type if the capture tells more of several type variables. Nothing if the numbers differ,
+/// as for class files of different versions.
 pub(crate) fn types_of_parameters(
     class: &Supertype,
     levels: &[LevelArguments],
     id: CaptureId,
 ) -> Option<Substitution> {
     let arguments = arguments_in_scope(class, levels)?;
-    let is_simple = is_simple_capture(Some(class), levels);
+    let is_known = has_known_variables(class, levels);
     let mut capture = None;
     let arguments = arguments.into_iter().enumerate();
     let types = arguments.map(|(position, argument)| match argument {
-        TypeArgument::Exact(ty) if is_simple || !ty.has_captured_variable() => ty.clone(),
-        TypeArgument::Unbounded | TypeArgument::Extends(_) | TypeArgument::Super(_)
-            if is_simple =>
-        {
+        TypeArgument::Exact(ty) if is_known || !ty.has_captured_variable() => ty.clone(),
+        TypeArgument::Unbounded | TypeArgument::Extends(_) | TypeArgument::Super(_) if is_known => {
             let capture = capture.get_or_insert_with(|| {
                 Arc::new(Capture {
                     id,
@@ -399,6 +397,25 @@ pub(crate) fn types_of_parameters(
 /// subtype of the first variable of `Par<?, ? super Integer>`. If `class` or a part of the types is
 /// not known, it can do so.
 pub(crate) fn is_simple_capture(class: Option<&Supertype>, levels: &[LevelArguments]) -> bool {
+    lower_bounds_allow(class, levels, |_, bound| bound.is_closed())
+}
+
+/// Whether the type variables in the capture of a type of `class` with the type arguments `levels`
+/// are known. No lower bound that counts has a type variable, and the bounds of its type parameter
+/// mention no other one, as with `T extends Comparable<T>`.
+fn has_known_variables(class: &Supertype, levels: &[LevelArguments]) -> bool {
+    lower_bounds_allow(Some(class), levels, |own, bound| {
+        bound.is_closed_except_for(Some(own))
+    })
+}
+
+/// Whether the bounds of each type parameter with an argument `? super L` are `Object`, or `L` has
+/// no type variable and `holds` for the name of the type parameter and each bound.
+fn lower_bounds_allow(
+    class: Option<&Supertype>,
+    levels: &[LevelArguments],
+    holds: fn(&str, &GenericType) -> bool,
+) -> bool {
     let mut arguments = levels.iter().flat_map(|it| &it.arguments);
     if !arguments.any(|it| matches!(it, TypeArgument::Super(_))) {
         return true;
@@ -413,7 +430,11 @@ pub(crate) fn is_simple_capture(class: Option<&Supertype>, levels: &[LevelArgume
     pairs.all(|(argument, parameter)| {
         !matches!(argument, TypeArgument::Super(_))
             || parameter.bounds.iter().all(GenericType::is_object)
-            || argument.is_closed() && parameter.bounds.iter().all(GenericType::is_closed)
+            || argument.is_closed()
+                && parameter
+                    .bounds
+                    .iter()
+                    .all(|bound| holds(&parameter.name, bound))
     })
 }
 

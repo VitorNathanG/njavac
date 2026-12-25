@@ -32,6 +32,14 @@ public class Source {
         return new Numbers<Integer>();
     }
 
+    public static Ordered<? super String> ordered() {
+        return new Ordered<String>("a");
+    }
+
+    public static Constants<? super Thread.State> states() {
+        return new Constants<Thread.State>();
+    }
+
     public static Chain<?, ?, ?> chain() {
         return new Chain<Object, Number, Integer>();
     }

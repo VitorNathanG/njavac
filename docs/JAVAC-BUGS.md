@@ -803,7 +803,7 @@ public class SuperObjectAsObject {
 - Required `njavac` behavior: select `over(Object)` and `put(Object)`, and reject the call of `nested` with `NJS0001`.
 - Current `njavac` status: implemented for the type variables of two captures, verified by compiler tests and a corpus program. Where the types are equal but for `? super`, as in `SuperObjectAsObject.java`, the call returns `NJS1001`, verified by compiler tests with classes from class files.
 
-#### Lower Bound of One Captured Type Variable Not Used for Another One (JLS 25 §4.10.2, §5.1.10)
+#### Lower Bound of a Captured Type Variable Not Used With Its Bounds (JLS 25 §4.10.2, §5.1.10)
 
 - OpenJDK JBS: None confirmed.
 - Specification rule: a type variable is a direct supertype of its lower bound, and a subtype of the types in its bound (JLS 25 §4.10.2). The capture of `Pair<?, ? super List<Integer>>` with `class Pair<A, B extends List<A>>` has a second type variable above `List<Integer>` and below `List<A>`, where `A` is the first type variable (§5.1.10). `List<Integer>` is therefore a subtype of `List<A>`.
@@ -829,7 +829,8 @@ public class LowerBoundInCapture {
 ```
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and `java -Xverify:all LowerBoundInCapture` prints `Object`. It rejects `pair.only(new ArrayList<Integer>())` with `error: incompatible types: ArrayList<Integer> cannot be converted to List<CAP#1>`.
-- Required `njavac` behavior: select `take(List<A>)`, and accept the call of `only`.
+- Same behavior with one type variable: for a `Sorted<? super String>` with `class Sorted<T extends Comparable<T>>`, `String` is a subtype of `T` and so of `Comparable<T>`, but `javac` selects `same(Object)` and not `same(Comparable<T>)` for `same("x")`.
+- Required `njavac` behavior: select `take(List<A>)` and `same(Comparable<T>)`, and accept the call of `only`.
 - Current `njavac` status: such a call returns `NJS1001`, verified by compiler tests with classes from class files.
 
 #### Bound of a Wildcard Not Used Beside a Captured Type Variable (JLS 25 §4.10.2, §5.1.10)

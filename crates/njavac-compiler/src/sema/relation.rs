@@ -7,7 +7,8 @@ use crate::ast::{ClassTable, ClassType, ClassUse, TypeArguments};
 use crate::library::{
     Capture, CaptureId, GenericElement, GenericType, LevelArguments, LibraryError, Substitution,
     Supertype, TypeArgument, View, all_hold, any_holds, arguments_in_scope, arguments_of_supertype,
-    bounds_of_parameter, is_simple_capture, position_in_scope, types_of_parameters,
+    bounds_of_parameter, has_variable_of, is_simple_capture, position_in_scope,
+    types_of_parameters,
 };
 
 /// How many types one question can compare and produce. The supertypes of a class can have ever
@@ -330,7 +331,7 @@ impl<'c, 'l> Question<'c, 'l> {
             None => classes.own_view(seen)?,
             Some(position) => classes.seen(seen, position)?.0,
         };
-        Ok(match view {
+        let relation = match view {
             View::Raw if to.arguments == TypeArguments::Perhaps => Relation::Either,
             View::Raw => Relation::Unchecked,
             View::NotRaw => match self.has_contained_arguments(from, position, to)? {
@@ -342,7 +343,36 @@ impl<'c, 'l> Question<'c, 'l> {
                 Some(true) => Relation::Either,
                 Some(false) | None => Relation::Undecided,
             },
+        };
+        Ok(match relation {
+            Relation::No if self.can_be_below_variable(from, to) => Relation::Undecided,
+            _ => relation,
         })
+    }
+
+    /// Whether `from` can be a subtype of the lower bound of a type variable in `to` whose capture
+    /// is not simple. It is then one of the upper bounds, too, which the type arguments of `from`
+    /// do not tell.
+    fn can_be_below_variable(&self, from: Use<'_>, to: Use<'_>) -> bool {
+        let is_above = |capture: &Capture| {
+            let mut all = capture.arguments.iter().flat_map(|it| &it.arguments);
+            !is_simple_capture(self.captured_class(capture), &capture.arguments)
+                && all.any(|it| match it {
+                    TypeArgument::Super(lower) => self.can_be_subclass(from.class, lower),
+                    _ => false,
+                })
+        };
+        has_variable_of(to.list.unwrap_or_default(), &is_above)
+    }
+
+    /// Whether `class` is a subclass of the class of `ty`, or this is not known.
+    fn can_be_subclass(&self, class: ClassType, ty: &GenericType) -> bool {
+        match erased(self.classes, ty) {
+            Ok(Some(ty)) => {
+                is_reference_subtype(self.classes, SourceType::class(class), ty) != Ok(false)
+            }
+            Ok(None) | Err(_) => true,
+        }
     }
 
     /// Whether the type `from`, if it is not raw, has type arguments for the class `to` that those
