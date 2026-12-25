@@ -51,8 +51,8 @@ impl Hierarchy {
         }
     }
 
-    /// How a type of the class sees the one at `position`. It is raw if the class has type
-    /// parameters and `has_arguments` does not hold.
+    /// How a type of the class sees the one at `position`. It is raw if the class or one of its
+    /// enclosing instances has type parameters and `has_arguments` does not hold.
     pub(crate) fn seen(&self, has_arguments: bool, position: usize) -> &SeenSupertype {
         let views = &self.views[usize::from(has_arguments)];
         &views.get_or_init(|| views_of(&self.types, has_arguments))[position]

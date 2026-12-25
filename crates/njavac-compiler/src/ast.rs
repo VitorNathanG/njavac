@@ -1191,8 +1191,7 @@ impl<'l> ClassTable<'l> {
     /// Whether a type of `class` can be raw or have type arguments (JLS 25 §4.8). Its supertypes
     /// are not needed.
     pub(crate) fn has_raw_type(&self, class: ClassType) -> Result<bool, LibraryError> {
-        let library = self.library.library();
-        library.has_raw_type(self.record(class)?, &|name| self.find(name).is_some())
+        Ok(self.own_view(ClassUse::named(class))? != View::NotRaw)
     }
 
     /// How the type `ty` sees its own class. The supertypes are not needed.
@@ -1200,10 +1199,11 @@ impl<'l> ClassTable<'l> {
         Ok(match ty.arguments {
             TypeArguments::Given | TypeArguments::Known(_) => View::NotRaw,
             TypeArguments::Perhaps => View::Undecided,
-            TypeArguments::None if self.record(ty.class)?.is_generic() => View::Raw,
-            // The name does not tell the type arguments of an enclosing class.
-            TypeArguments::None if self.has_raw_type(ty.class)? => View::Undecided,
-            TypeArguments::None => View::NotRaw,
+            TypeArguments::None => {
+                let library = self.library.library();
+                let is_source = |name: &str| self.find(name).is_some();
+                library.view_without_arguments(self.record(ty.class)?, &is_source)?
+            }
         })
     }
 
@@ -1779,8 +1779,8 @@ pub enum ClassType {
 /// [`ClassTable::has_raw_type`] does not hold has none.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum TypeArguments {
-    /// The class has no type parameters, or its name was written without type arguments, which
-    /// makes the type raw (JLS 25 §4.8) unless it is an inner class of a generic one.
+    /// The type is raw (JLS 25 §4.8), or neither the class nor one of its enclosing instances
+    /// has type parameters. If the class file of one is missing, it is not known which.
     None,
     /// The type has type arguments, which are not known.
     Given,

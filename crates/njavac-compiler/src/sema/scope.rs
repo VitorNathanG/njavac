@@ -6,12 +6,12 @@ use super::library_member::{declared_member, member_classes, member_classes_amon
 use super::member::{Members, has_recorded_field};
 use super::static_import::StaticImport;
 use crate::ast::{
-    Class, ClassId, ClassTable, ClassType, ExprArena, ExprId, ExprKind, Import, Name,
-    QualifiedName, Unit, join_package,
+    Class, ClassId, ClassTable, ClassType, ClassUse, ExprArena, ExprId, ExprKind, Import, Name,
+    QualifiedName, TypeArguments, Unit, join_package,
 };
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::fxhash::FxHashMap;
-use crate::library::{ACC_STATIC, Access, Body, InnerClassRecord, Library, Selection};
+use crate::library::{ACC_STATIC, Access, Body, InnerClassRecord, Library, Selection, View};
 use crate::span::Span;
 
 const JAVA_LANG: &str = "java/lang";
@@ -444,19 +444,91 @@ impl<'a> Scope<'a> {
     }
 
     /// The member class `name` of `class` (JLS 25 §6.5.5.2).
-    pub(super) fn member_class(
-        self,
-        class: ClassType,
-        name: &Name,
-    ) -> SemaResult<Option<ClassType>> {
+    fn member_class(self, class: ClassType, name: &Name) -> SemaResult<Option<ClassType>> {
         if let Some(header) = self.header {
             header.require_qualifier(class)?;
         }
         match member_classes(self.classes, class, &name.text, self.access)?[..] {
             [] => Ok(None),
-            [member] => self.member_type(member, &name.text, name.span).map(Some),
+            [member] => self
+                .named_member(class, member, &name.text, name.span)
+                .map(Some),
             _ => Err(ambiguous(name.span, &name.text)),
         }
+    }
+
+    /// The type of the member class `name` that an object of the type `owner` can create
+    /// (JLS 25 §15.9.1).
+    pub(super) fn created_member(
+        self,
+        owner: ClassUse,
+        name: &Name,
+    ) -> SemaResult<Option<ClassUse>> {
+        match member_classes(self.classes, owner.class, &name.text, self.access)?[..] {
+            [] => Ok(None),
+            [member] => {
+                let class = self.member_type(member, &name.text, name.span)?;
+                self.member_use(owner, member, class).map(Some)
+            }
+            _ => Err(ambiguous(name.span, &name.text)),
+        }
+    }
+
+    /// The type that `class`, which `member` describes, has as a member of `owner`. An inner
+    /// class has the type arguments that `owner` gives to its enclosing class (JLS 25 §4.8, §8.5),
+    /// unless its own are left out, which makes it raw.
+    fn member_use(
+        self,
+        owner: ClassUse,
+        member: &InnerClassRecord,
+        class: ClassType,
+    ) -> SemaResult<ClassUse> {
+        let raw = ClassUse::named(class);
+        if self.classes.record(class)?.is_generic() || !self.classes.has_raw_type(class)? {
+            return Ok(raw);
+        }
+        let outer = member.outer.as_deref();
+        // The class files of the supertypes can be missing.
+        let view = if outer == Some(owner.class.internal_name(self.classes)) {
+            self.classes.own_view(owner)?
+        } else {
+            let mut types = self.classes.supertypes(owner.class)?.iter();
+            let position = types.position(|it| outer == Some(it.record.name.as_str()));
+            let position = position.expect("a class around the member is a supertype");
+            self.classes.seen(owner, position)?.0
+        };
+        Ok(match view {
+            View::Raw => raw,
+            View::NotRaw | View::Undecided => ClassUse {
+                class,
+                arguments: TypeArguments::Perhaps,
+            },
+        })
+    }
+
+    /// The class of the entry `member` that the name `name` selects in `owner`, which has no type
+    /// arguments. No type of the source has some, not even from its enclosing class.
+    fn named_member(
+        self,
+        owner: ClassType,
+        member: &InnerClassRecord,
+        name: &str,
+        span: Span,
+    ) -> SemaResult<ClassType> {
+        let class = self.member_type(member, name, span)?;
+        // The supertypes are not complete while headers are resolved. There no class can extend an
+        // inner class of a generic class, and only a `static` class or an interface can follow
+        // its name.
+        if self.header.is_none()
+            && self
+                .member_use(ClassUse::named(owner), member, class)?
+                .arguments
+                != TypeArguments::None
+        {
+            let message = "a type with type arguments from its enclosing class is unsupported";
+            return Err(Diagnostic::unsupported_semantic(span, message).into());
+        }
+        Ok(class)
     }
 
     /// The member classes `name` that an import of the members of `class` gives.
@@ -598,7 +670,7 @@ impl<'a> Scope<'a> {
             let class = ClassType::Source(class);
             match member_classes(self.classes, class, name, self.access)?[..] {
                 [] => {}
-                [member] => return self.member_type(member, name, span).map(Some),
+                [member] => return self.named_member(class, member, name, span).map(Some),
                 _ => return Err(ambiguous(span, name)),
             }
         }
@@ -635,18 +707,23 @@ impl<'a> Scope<'a> {
             }
         }
         let mut members = Vec::new();
+        let mut owners = Vec::new();
         for &class in &self.unit.on_demand_classes {
             members.extend(self.imported_member_classes(class, name)?);
+            owners.resize(members.len(), class);
         }
         for import in self.unit.static_imports(name, false) {
             members.extend(self.static_member_classes(import.class, name)?);
         }
         if let Some(class) = self.only_member(&members, name, span)? {
-            return if matches!(found, PackageMember::Missing) {
-                Ok(Some(class))
-            } else {
-                Err(ambiguous(span, name))
-            };
+            if !matches!(found, PackageMember::Missing) {
+                return Err(ambiguous(span, name));
+            }
+            // The static imports after these give no inner class.
+            for (&owner, member) in owners.iter().zip(&members) {
+                self.named_member(owner, member, name, span)?;
+            }
+            return Ok(Some(class));
         }
         match found {
             PackageMember::Missing | PackageMember::Inaccessible => Ok(None),

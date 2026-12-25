@@ -125,21 +125,6 @@ pub(super) fn is_reference_subtype(
     is_erased_subtype(classes, sub.erasure(classes), sup.erasure(classes))
 }
 
-/// Whether it is not known if `ty`, which the source names, or its element is raw or has type
-/// arguments: the name of an inner class of a generic class can stand for both (JLS 25 §4.8).
-/// The supertypes of the class are not needed, and their files can be missing.
-pub(super) fn is_perhaps_raw(
-    classes: &ClassTable<'_>,
-    ty: SourceType,
-) -> Result<bool, LibraryError> {
-    let Some(class) = class_of(ty) else {
-        return Ok(false);
-    };
-    let record = classes.record(class)?;
-    let library = classes.library().library();
-    library.is_in_generic_class(record, &|name| classes.find(name).is_some())
-}
-
 /// The class of `ty` or of its element. An intersection has several.
 pub(super) fn class_of(ty: SourceType) -> Option<ClassType> {
     match ty {

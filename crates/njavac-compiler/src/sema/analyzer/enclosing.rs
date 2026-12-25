@@ -2,7 +2,7 @@
 //! constructor of an inner class takes (JLS 25 §8.1.3).
 
 use super::{ActiveTarget, MethodAnalyzer, unknown_symbol};
-use crate::ast::{ClassId, ClassType, ExprArena, ExprId, ExprKind, Name, QualifiedName};
+use crate::ast::{ClassId, ClassType, ClassUse, ExprArena, ExprId, ExprKind, Name, QualifiedName};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::InnerClassRecord;
 use crate::sema::library_member::member_classes;
@@ -117,22 +117,27 @@ impl MethodAnalyzer<'_, '_, '_> {
         Ok(class == ClassType::Source(self.class.this_class()))
     }
 
-    /// The inner class that `name` denotes in `qualifier.new name()` (JLS 25 §15.9.1).
+    /// The type of the object that `qualifier.new name()` creates (JLS 25 §15.9.1).
     #[inline(never)]
     pub(super) fn resolve_inner_class(
         &mut self,
         qualifier: ExprId,
         name: &Name,
         exprs: &ExprArena,
-    ) -> SemaResult<ClassType> {
+    ) -> SemaResult<ClassUse> {
         let ty = self.validate_expr_value(qualifier, exprs)?;
         self.require_accessible_type(ty, name)?;
         let member = match ty.as_class() {
-            Some(it) => self.scope.member_class(it.class, name)?,
+            Some(it) => self.scope.created_member(it, name)?,
             None => None,
         };
         let member = member.ok_or_else(|| unknown_symbol(name))?;
-        if self.class.classes.enclosing_instance(member)?.is_none() {
+        if self
+            .class
+            .classes
+            .enclosing_instance(member.class)?
+            .is_none()
+        {
             let message = format!("`{}` is static and takes no enclosing instance", name.text);
             return Err(Diagnostic::semantic(name.span, message).into());
         }

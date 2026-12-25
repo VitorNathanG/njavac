@@ -219,7 +219,17 @@ public class Cells {
         }
         public void close() throws X { }
     }
-    public static class Outer<T> { public class In { public Cell<String> own = new Cell<String>().fill("in"); } }
+    public static class Outer<T> { public class In { public Cell<String> own = new Cell<String>().fill("in"); }
+        // The first constructor is the better one for `Outer<String>`, and the second for the raw type.
+        public class Made {
+            public final String by;
+            public Made(T value) { by = "variable "; }
+            public Made(CharSequence value) { by = "text "; }
+        }
+    }
+    @SuppressWarnings("rawtypes")
+    public static class RawOuter extends Outer {}
+    public static class TextOuter extends Outer<String> {}
     @SuppressWarnings({"unchecked", "rawtypes"})
     public static class Of {
         public Cell<String> text = new Cell<>();
@@ -618,6 +628,8 @@ class Values {
     static String over(Object o) { return "object "; }
     static String over(String o) { return "text "; }
     static String over(Integer o) { return "count "; }
+    static String take(Outer.In o) { return "inner "; }
+    static String take(Object o) { return "object "; }
     static String use(int kind, Object wrong) {
         boolean c = kind >= 0;
         Of of = new Of(wrong);
@@ -651,6 +663,8 @@ class Values {
         Of of = new Of("x");
         String text = steps(of) + of.exact.m("a") + of.generic.m("a") + over(of.pair.first) + over(of.pair.second)
             + over(of.in.own.get()) + of.in.own.get().length()
+            + over(new Outer().new In().own.get()) + take(of.in) + take(new TextOuter().new In())
+            + new Outer().new Made("x").by + new RawOuter().new Made("x").by
             + of.numbers.remove(0) + of.numbers.contains(7) + of.numbers.add(9) + (of.numbers.get(0) + 1)
             + of.map.get("k").get(1) + of.map.keySet().iterator().next().length()
             + of.map.entrySet().iterator().next().getValue().size() + of.map.containsKey("z") + of.map.size()

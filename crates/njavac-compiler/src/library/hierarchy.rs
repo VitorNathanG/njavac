@@ -36,9 +36,9 @@ pub(super) enum Link {
     /// With these types for the type parameters in scope in the supertype, or without type
     /// parameters.
     Typed(Substitution),
-    /// The name of an inner class of a generic class does not tell its type arguments, or a class
-    /// file gives a number of them that the supertype does not have, because it was compiled
-    /// against another version of it.
+    /// The type arguments of an enclosing class are not known, the class file of one is missing,
+    /// or a class file gives a number of them that the supertype does not have, because it was
+    /// compiled against another version of it.
     NotKnown,
 }
 
@@ -274,7 +274,7 @@ fn ways(types: &[Supertype], itself: Link) -> Vec<Vec<Link>> {
 }
 
 /// How a type of the class at the start of `types` sees each of `types`. It is raw if the class
-/// has type parameters and `has_arguments` does not hold.
+/// or one of its enclosing instances has type parameters and `has_arguments` does not hold.
 pub(super) fn views_of(types: &[Supertype], has_arguments: bool) -> Vec<SeenSupertype> {
     let seen = |mut ways: Vec<Link>| {
         let mut views = ways.iter().map(|it| match it {
@@ -442,8 +442,7 @@ impl Scope {
     /// enclosing classes are not known.
     fn named(&self, class: &ClassFileRecord, has_arguments: bool) -> Link {
         let is_own = |(level, _): &(Arc<str>, _)| **level == *class.name;
-        if !has_arguments && self.levels.iter().any(is_own) {
-            // Without its own type arguments, the type is raw, whatever is around the class.
+        if !has_arguments && !self.levels.is_empty() {
             Link::Raw
         } else if self.missing.is_some() || !self.levels.iter().all(is_own) {
             Link::NotKnown
@@ -526,20 +525,27 @@ fn enclosing_file(class: &ClassFileRecord, is_source: &dyn Fn(&str) -> bool) -> 
     (!is_replaced).then(|| name.to_owned())
 }
 
-/// Whether `class` or one of its enclosing instances has type parameters, or the class file of
-/// one is missing. `is_source` knows the binary names of the source classes.
-pub(super) fn has_raw_type(
+/// How a type of `class` without type arguments sees its class (JLS 25 §4.8). `is_source` knows
+/// the binary names of the source classes.
+pub(super) fn view_without_arguments(
     library: &Library,
     class: &ClassFileRecord,
     is_source: &dyn Fn(&str) -> bool,
-) -> Result<bool, LibraryError> {
+) -> Result<View, LibraryError> {
     if class.is_generic() {
-        return Ok(true);
+        return Ok(View::Raw);
     }
     if class.enclosing_instance().is_none() {
-        return Ok(false);
+        return Ok(View::NotRaw);
     }
-    Ok(Scope::of(library, class, is_source)?.has_raw_type())
+    let scope = Scope::of(library, class, is_source)?;
+    Ok(if !scope.levels.is_empty() {
+        View::Raw
+    } else if scope.missing.is_some() {
+        View::Undecided
+    } else {
+        View::NotRaw
+    })
 }
 
 /// Whether an inner class is a member of a class with type parameters, directly or through

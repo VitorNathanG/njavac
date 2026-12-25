@@ -343,15 +343,16 @@ impl Library {
         hierarchy::supertypes(self, class, source)
     }
 
-    /// Whether a type of `class` can be raw (JLS 25 §4.8): the class or one of its enclosing
-    /// instances has type parameters, or the class file of one is missing. `is_source` knows the
-    /// binary names of the source classes.
-    pub(crate) fn has_raw_type(
+    /// How a type of `class` without type arguments sees its class (JLS 25 §4.8): as raw if the
+    /// class or one of its enclosing instances has type parameters. It is not decided if none is
+    /// known to have some and the class file of one is missing. `is_source` knows the binary names
+    /// of the source classes.
+    pub(crate) fn view_without_arguments(
         &self,
         class: &ClassFileRecord,
         is_source: &dyn Fn(&str) -> bool,
-    ) -> Result<bool, LibraryError> {
-        hierarchy::has_raw_type(self, class, is_source)
+    ) -> Result<View, LibraryError> {
+        hierarchy::view_without_arguments(self, class, is_source)
     }
 
     /// Whether an inner class is a member of a class with type parameters, directly or through

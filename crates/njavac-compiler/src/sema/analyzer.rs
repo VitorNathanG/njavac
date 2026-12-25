@@ -14,9 +14,10 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use crate::ast::{
-    ArrayInitId, Class, ClassId, ClassMember, ClassType, ConstructorCallee, ConstructorDecl,
-    ExprArena, ExprId, ExprKind, ForInit, LocalDecl, LocalDeclId, MethodBody, MethodDecl, Name,
-    Param, PrimitiveType, Stmt, StmtKind, SwitchGroup, SwitchLabel, Type, VarInit,
+    ArrayInitId, Class, ClassId, ClassMember, ClassType, ClassUse, ConstructorCallee,
+    ConstructorDecl, ExprArena, ExprId, ExprKind, ForInit, LocalDecl, LocalDeclId, MethodBody,
+    MethodDecl, Name, Param, PrimitiveType, Stmt, StmtKind, SwitchGroup, SwitchLabel, Type,
+    VarInit,
 };
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
@@ -955,6 +956,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             }
             _ => {
                 let name = self.class_name_at(class, span);
+                let class = ClassUse::named(class);
                 let (_, _, call) =
                     self.select_library_constructor(class, &name, args, caller, exprs)?;
                 Ok(call.with_enclosing(enclosing))

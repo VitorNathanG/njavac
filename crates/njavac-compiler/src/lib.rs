@@ -197,6 +197,7 @@ mod tests {
     mod exceptions;
     mod finally_clauses;
     mod inheritance;
+    mod inner_class_names;
     mod inner_classes;
     mod interface_methods;
     mod interfaces;

@@ -332,13 +332,21 @@ Evidence: executed comparison for the operands of `?:`, and a static trace for t
 
 Mitigation: programs without unchecked casts are not affected. Remove an item when the class files check the same type.
 
-## Type arguments of an inherited inner class not known
+## Inner classes that a subclass of a generic class names
 
-Affected scope and observable limit: if `Sub` extends `Outer<String>`, a type that the source writes as `Sub.Inner` is `Outer<String>.Inner`, and `Outer.Inner` is a raw type (JLS 25 §4.8). Overload selection treats both as one type. For methods whose parameters differ in this way, an ambiguous call can be accepted (Impact 2, Frequency 1), and a valid one through two static imports of the same kind can be refused with `NJS0001` as ambiguous (Impact 4, Frequency 1). An override with such a parameter is accepted if the method of the superclass has the raw type and the other one does not, although their signatures differ (§8.4.2, §8.4.8.3; Impact 2, Frequency 1). If the source declares one of two such methods, a call for which an import by name would shadow the one imported on demand returns `NJS1001`, although the signatures can differ (§6.4.1), and also if another method is the only one that accepts the arguments (Impact 4, Frequency 1). If the class file of a class around the inner class is missing, such a call ends with the error for the missing class (Impact 4, Frequency 1). Frequencies are estimates over supported compilations: one or two classes must declare such a pair of methods.
+Affected scope and observable limit: if `Sub` extends `Outer<String>`, the name `Sub.Inner` of an inner class of `Outer<T>` is the type `Outer<String>.Inner` (JLS 25 §4.8, §8.5). The compiler has no types with type arguments in the source, so these valid programs return `NJS1001`:
 
-Evidence: executed reproducers with both compilers, and a static trace for two imports by name and for the override.
+- Each use of such a name as a type, also as `Inner` in a subclass of `Sub` or after `import p.Sub.*;`, even beside `import p.Outer.*;`, and before a dot, as in `Sub.Inner.make()` (Impact 4, Frequency 1). `Outer.Inner` names the raw type instead, unless only `Sub` is accessible.
+- `new Inner()` in a subclass of `Sub`, and `e.new Inner(x)` for an `e` of the type `Sub` or `Outer<String>` if a constructor that could be selected has a parameter whose type is a type parameter of `Outer` (Impact 4, Frequency 1).
 
-Mitigation: the call names a method that exists and accepts the arguments. Members of both types whose own type is a type variable, or an array of one, are refused, and so are members that need the type arguments of a result or field such as `List<String> names`. Remove when the source types keep their type arguments.
+These invalid programs are accepted (Impact 2, Frequency 1):
+
+- `Sub.Gen` for an inner class `Gen<S>` with type parameters of its own. The type would need type arguments for `S`. The reference compiler takes it as a raw type too.
+- A name such as `Sub.Inner.Nested` in `extends` or `implements`, where `Nested` is a `static` class or an interface. A type with type arguments cannot stand before it (§4.5.2, §6.5.5.2).
+
+Evidence: executed reproducers with both compilers, and a static trace for `implements`. Frequencies are estimates over supported compilations.
+
+Mitigation: no wrong class file is written. Remove when the source types have type arguments.
 
 ## `?` in a parameter of an inner class constructor not distinguished
 
@@ -350,7 +358,7 @@ Mitigation: the constructor that is called exists and accepts the arguments. Rem
 
 ## Values that can have a raw type
 
-Affected scope and observable limit: a value can have a raw type or one with type arguments, without the compiler knowing which. That is the result of a call with a raw argument for a parameter such as `List<?>`, whose type JLS 25 §15.12.2.6 erases, and a `?:` with one raw operand. The type of an inner class of a generic class can be in the same state, also for a value of the type `Outer<String>.In` when it is seen as a supertype. For such values, these valid programs return `NJS1001`:
+Affected scope and observable limit: a value can have a raw type or one with type arguments, without the compiler knowing which. That is the result of a call with a raw argument for a parameter such as `List<?>`, whose type JLS 25 §15.12.2.6 erases, and a `?:` with one raw operand. So is an object that `e.new In()` creates if `e` has type arguments for the enclosing class of `In`, and a value of the type `Outer<String>.In` can be in the same state when it is seen as a supertype. For such values, these valid programs return `NJS1001`:
 - A member whose type depends on the answer, such as `h.pick(new ArrayList()).get(0)` with a method `List<String> pick(List<?> l)`, also in nested calls. The reference compiler keeps the type arguments (Impact 4, Frequency 2).
 - A field, result, or parameter whose type is a type parameter of a generic supertype, such as `get()` for a value of the class `D<T> extends Base<String>`. A call is refused if one of its candidates has such a parameter (Impact 4, Frequency 1).
 - A call with candidates of different classes that have parameters such as `List<?>`, also where the raw type and the other one select the same method (Impact 4, Frequency 1).

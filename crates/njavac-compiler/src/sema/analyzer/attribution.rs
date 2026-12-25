@@ -27,8 +27,8 @@ use super::super::member::{Denied, Found, FoundMethod, undecided_methods};
 use super::super::overriding::invocation;
 use super::super::subtyping::{
     Support, class_of, is_castable, is_erased_subtype, is_interface, is_loosely_applicable,
-    is_perhaps_raw, is_reference_subtype, is_strict_applicable, is_subtype, least_upper_bound,
-    library_class, reference_comparison, unboxed_type, view,
+    is_reference_subtype, is_strict_applicable, is_subtype, least_upper_bound, library_class,
+    reference_comparison, unboxed_type, view,
 };
 use super::super::{
     Arguments, ArrayType, CONSTRUCTOR_NAME, CallReceiver, ConditionalKind, ConstructorId,
@@ -1732,32 +1732,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             });
             let methods = self.candidates_of(owner, methods)?;
             for method in methods {
-                let is_in_class_file =
-                    |it: &MethodCandidate<'_>| matches!(it, MethodCandidate::Library { .. });
-                let shadowing = candidates[..by_name].iter().filter(|known| {
+                let is_shadowed = candidates[..by_name].iter().any(|known| {
                     !is_by_name
                         && !known.is_undecidable()
                         && !method.is_undecidable()
                         && known.params() == method.params()
                 });
-                let shadowing: Vec<_> = shadowing.map(is_in_class_file).collect();
-                if shadowing.is_empty() {
+                if !is_shadowed {
                     candidates.push(method);
-                    continue;
-                }
-                // Class files tell the type arguments, so that two such methods with equal
-                // parameters have one signature.
-                if is_in_class_file(&method) && shadowing.contains(&true) {
-                    continue;
-                }
-                for &parameter in method.params() {
-                    if is_perhaps_raw(self.class.classes, parameter)? {
-                        let message = format!(
-                            "imported methods `{}` whose parameters can differ in the type arguments of an enclosing class are unsupported",
-                            name.text
-                        );
-                        return Err(Diagnostic::unsupported_semantic(name.span, message).into());
-                    }
                 }
             }
             if is_by_name {
@@ -2497,19 +2479,20 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Err(Diagnostic::semantic(callee.name.span, message).into())
     }
 
-    /// Select a constructor of a library class for `new` or `super(args)`. Return its declaration,
-    /// its parameter types and the call.
+    /// Select a constructor of the library class of `ty` for `new` or `super(args)`. Return its
+    /// declaration, its parameter types and the call.
     /// Outside `validate_new_object`, whose stack frame repeats for nested creations.
     #[inline(never)]
     pub(super) fn select_library_constructor(
         &mut self,
-        class: ClassType,
+        ty: ClassUse,
         name: &Name,
         args: &[ExprId],
         caller: ConstructorCaller,
         exprs: &ExprArena,
     ) -> SemaResult<(&'c MethodRecord, Vec<SourceType>, ResolvedCall)> {
         let classes = self.class.classes;
+        let class = ty.class;
         let record = classes.record(class)?;
         require_instantiable(record, name, caller)?;
         let constructors = record
@@ -2519,10 +2502,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let mut found = Found::nothing();
         let access = self.constructor_access(caller);
         for constructor in constructors {
-            let method =
-                self.class
-                    .all
-                    .library_method(ClassUse::named(class), 0, record, constructor)?;
+            let method = self.class.all.library_method(ty, 0, record, constructor)?;
             found.add(record, constructor.flags, method, access);
         }
         let outer = classes.enclosing_instance(class)?;
@@ -2546,7 +2526,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             name,
         };
         let (chosen, arg_types) = self.select_candidate(candidates, callee, args, exprs)?;
-        self.check_exceptions(&chosen, ClassUse::named(class), callee)?;
+        self.check_exceptions(&chosen, ty, callee)?;
         let MethodCandidate::Library {
             method,
             params: Some(params),
@@ -2663,10 +2643,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
         let class = &new_object.class;
         let name = &class.name;
-        let class_type = match new_object.qualifier {
+        let created = match new_object.qualifier {
             Some(qualifier) => self.resolve_inner_class(qualifier, name, exprs)?,
-            None => self.scope.resolve_class(class, class.span())?,
+            None => ClassUse::named(self.scope.resolve_class(class, class.span())?),
         };
+        let class_type = created.class;
         let enclosing = match new_object.qualifier {
             Some(_) => Some(EnclosingInstance::Qualifier),
             None => {
@@ -2694,11 +2675,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 let args = &new_object.args;
                 let caller = ConstructorCaller::Creation;
                 let (_, _, call) =
-                    self.select_library_constructor(class_type, name, args, caller, exprs)?;
+                    self.select_library_constructor(created, name, args, caller, exprs)?;
                 call
             }
         };
-        let ty = SourceType::class(class_type);
+        let ty = SourceType::class(class_type).with_arguments(created.arguments);
         self.record_call(expr, ty, call.with_enclosing(enclosing), exprs);
         Ok(ty)
     }

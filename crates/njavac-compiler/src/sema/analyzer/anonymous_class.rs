@@ -4,7 +4,8 @@ use std::cell::RefCell;
 
 use super::{AnonymousCreation, ConstructorCaller, MethodAnalyzer, object_takes_no_arguments};
 use crate::ast::{
-    ClassId, ClassType, ExprArena, ExprId, LocalContext, Name, NewObjectExpr, Type, Visibility,
+    ClassId, ClassType, ClassUse, ExprArena, ExprId, LocalContext, Name, NewObjectExpr, Type,
+    Visibility,
 };
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::sema::library_member::is_checked;
@@ -50,7 +51,7 @@ impl MethodAnalyzer<'_, '_, '_> {
         let mut qualifier_type = None;
         if let Some(qualifier) = new_object.qualifier {
             let unknown_before = self.expr_facts.superclasses.unknown_count();
-            let superclass = self.resolve_inner_class(qualifier, name, exprs)?;
+            let superclass = self.resolve_inner_class(qualifier, name, exprs)?.class;
             if classes.is_left_out(class) {
                 let found = &mut self.expr_facts.superclasses;
                 found.add(position, superclass.internal_name(classes), unknown_before);
@@ -166,8 +167,9 @@ impl MethodAnalyzer<'_, '_, '_> {
                 )
             }
             _ => {
+                let superclass_type = ClassUse::named(superclass);
                 let (selected, params, call) =
-                    self.select_library_constructor(superclass, name, args, caller, exprs)?;
+                    self.select_library_constructor(superclass_type, name, args, caller, exprs)?;
                 (
                     call,
                     params,

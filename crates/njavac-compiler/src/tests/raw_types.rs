@@ -1,7 +1,7 @@
 //! Members of raw types (JLS 25 §4.8).
 
 use super::class_path::{Root, compile, references};
-use super::inheritance::{accept, refuse};
+use super::inheritance::accept;
 use super::library_rules::references_of;
 use crate::diagnostic::DiagnosticCode::{self, SemanticError, UnsupportedSemantic};
 use crate::test_library::{ABSTRACT, ClassSpec, INTERFACE, PUBLIC, STATIC, VARARGS, source_error};
@@ -153,7 +153,7 @@ fn classes() -> Root {
             .inner(PUBLIC, "p/Outer$In", Some("p/Outer"), Some("In"))
             .method(PUBLIC, "get", &getter)
             .signed("()TT;"),
-        // It is not known how `Within` sees `Base`.
+        // It is not known how a `Within` with type arguments sees `Base`.
         class("p/Outer$Within")
             .extends("p/Base")
             .signed("Lp/Base<TT;>;")
@@ -464,6 +464,8 @@ fn values_have_type_arguments_if_they_are_certainly_not_raw() {
         "p.Outer.In i) { over(i.get());",
         "p.User u) { over(u.gone.get());",
         "p.RawChild r) { over(r.names().get());",
+        "p.Outer.Within w) { over(w.names().get());",
+        "p.Outer.Within w) { over(w.own.get());",
     ] {
         assert_eq!(selected(body), Some(format!("({OBJECT})V")), "{body}");
     }
@@ -472,7 +474,7 @@ fn values_have_type_arguments_if_they_are_certainly_not_raw() {
         "p.Base b) { p.Make.base(b).names();",
         "p.Broken b) { p.Make.broken(b).names();",
         "p.Plain.Broken b) { b.own.names();",
-        "p.Outer.Within w) { w.names().names();",
+        "p.User u) { u.within.names().names();",
         "p.User u) { u.typed.set(null);",
         "p.Base b, p.Child c) { p.Make.two(b).take(c);",
     ] {
@@ -496,8 +498,6 @@ fn members_of_types_that_can_be_raw_are_refused() {
                 "boolean c, p.Base b, p.Mid m) { (c ? m : b).get();",
                 "boolean c, p.Base b, p.User u) { (c ? u.typed : b).get();",
                 "p.Base b) { p.Make.direct(b).get();",
-                "p.Outer.Within w) { w.names().get();",
-                "p.Outer.Within w) { w.own.get();",
                 // The argument can need an unchecked conversion.
                 "p.Base b) { p.Make.base(b).get();",
                 "p.Base b) { p.Make.base(p.Make.base(b)).get();",
@@ -548,18 +548,18 @@ fn members_of_types_that_can_be_raw_are_refused() {
                 "p.User u) { boolean b = u.all() == u.all();",
             ],
         ),
-        (
-            UnsupportedSemantic,
-            "a generic or inaccessible type in a call of method `within` is unsupported",
-            &["p.Outer.Within w) { p.Calls.within(w);"],
-        ),
         // The type parameter for the exception is erased to its bound.
         (
             SemanticError,
             "unreported checked exception thrown by method `run`",
             &["p.Base b) { b.run();"],
         ),
-        // The raw `Base` is no subtype of `Base<?>`.
+        // The raw `Base` is no subtype of `Base<?>`, and neither is the raw `Within`.
+        (
+            SemanticError,
+            "reference to method `within` is ambiguous",
+            &["p.Outer.Within w) { p.Calls.within(w);"],
+        ),
         (
             SemanticError,
             "reference to method `none` is ambiguous",
@@ -577,9 +577,9 @@ fn members_of_types_that_can_be_raw_are_refused() {
     }
 }
 
-/// `D.In` has the type arguments of `Outer<String>` if `D` extends it, and `Outer.In` is raw.
+/// `Outer.In` and `D.In` are raw, because `In` has type parameters itself.
 #[test]
-fn a_call_is_refused_if_an_import_by_name_may_hide_another_signature() {
+fn an_import_by_name_hides_a_method_with_the_same_raw_parameters() {
     let root = classes();
     let library = root.library(&["d"]);
     let program = |[by_name, on_demand]: [&str; 2]| {
@@ -587,10 +587,9 @@ fn a_call_is_refused_if_an_import_by_name_may_hide_another_signature() {
             "package q; import static q.A.m; import static q.B.*; \
              class A {{ static void m(int a, {by_name} x) {{}} }} \
              class B {{ static void m(int a, {on_demand} x) {{}} }} \
-             class X {{ void f({on_demand} x) {{ ¦m(1, x); }} }}"
+             class X {{ void f({on_demand} x) {{ m(1, x); }} }}"
         )
     };
-    let message = "imported methods `m` whose parameters can differ in the type arguments of an enclosing class are unsupported";
     let with_class_file = |imports: &str, body: &str| {
         format!(
             "package q; {imports} import static p.OnDemand.*; \
@@ -598,38 +597,23 @@ fn a_call_is_refused_if_an_import_by_name_may_hide_another_signature() {
              class X {{ void f(p.Outer.In x) {{ {body} }} }}"
         )
     };
-    let refused = [
-        program(["p.Outer.In", "p.D.In"]),
-        program(["p.Outer.In[]", "p.D.In[]"]),
-        with_class_file("import static q.A.m;", "¦m(1, x);"),
-    ];
-    let refused = refused.each_ref().map(String::as_str);
-    refuse(&library, &[(UnsupportedSemantic, message, &refused)]);
-    // Two class files tell that the signatures are equal, also after a method of the source.
-    for (imports, body, expected) in [
+    let by_name = "import static q.A.m;";
+    let by_names = "import static q.A.m; import static p.ByName.m;";
+    for (program, expected) in [
+        (program(["p.Outer.In", "p.D.In"]), "static q/A.m:"),
+        (program(["p.Outer.Within"; 2]), "static q/A.m:"),
+        (with_class_file(by_name, "m(1, x);"), "static q/A.m:"),
         (
-            "import static p.ByName.m;",
-            "m(1, x);",
+            with_class_file("import static p.ByName.m;", "m(1, x);"),
             "static p/ByName.m:",
         ),
-        (
-            "import static q.A.m; import static p.ByName.m;",
-            "m();",
-            "static q/A.m:",
-        ),
+        (with_class_file(by_names, "m();"), "static q/A.m:"),
     ] {
-        let classes = accept(&library, &with_class_file(imports, body));
-        let found = references_of(classes.last().unwrap());
-        assert!(found[0].starts_with(expected), "{imports} {found:?}");
-    }
-    for parameter in ["p.Plain.Box", "p.Plain.Broken"] {
-        let program = program([parameter; 2]).replace('¦', "");
         let classes = accept(&library, &program);
-        let caller = classes.last().unwrap();
-        let [called] = &references_of(caller)[..] else {
-            panic!("{parameter}: one call");
+        let [called] = &references_of(classes.last().unwrap())[..] else {
+            panic!("{program}: one call");
         };
-        assert!(called.starts_with("static q/A.m:"), "{called}");
+        assert!(called.starts_with(expected), "{program}: {called}");
     }
 }
 

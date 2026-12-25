@@ -273,6 +273,44 @@ class InheritedOnDemand {
 - Required `njavac` behavior: accept the program and print `null`. A name that an inherited member class and another import on demand give is ambiguous where it is used (`NJS0001`), such as `Double` with `import java.awt.Point.*;`.
 - Current `njavac` status: implemented.
 
+#### Imported Inner Class Takes Type Arguments From a Superclass That Does Not Pass It On (JLS 25 §4.8, §8.5)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: under JLS 25 §8.5 a class inherits only the member classes of its superclass that are accessible to its code. A class of another package does not inherit one with package access, and neither do its subclasses. The name `In` then comes from the import of `p.Outer.In`, and is the raw type (§4.8), because it is no inherited member of the class that uses it.
+- Minimal reproducer (`p/Outer.java`, `q/D.java`, `p/ImportedInner.java`):
+
+```java
+// p/Outer.java
+package p;
+public class Outer<T> {
+    class In {}
+    static Outer<Integer>.In in() { return new Outer<Integer>().new In(); }
+}
+```
+
+```java
+// q/D.java
+package q;
+public class D extends p.Outer<String> {}
+```
+
+```java
+// p/ImportedInner.java
+package p;
+import p.Outer.In;
+public class ImportedInner extends q.D {
+    static String t(In x) { return "raw"; }
+    static String t(Object x) { return "typed"; }
+    public static void main(String[] args) {
+        System.out.println(t(Outer.in()));
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0` and the program prints `typed`, because `In` is taken as `Outer<String>.In`. Without `extends q.D` it prints `raw`.
+- Required `njavac` behavior: `In` is the raw type, so the program prints `raw`.
+- Current `njavac` status: implemented for an `Outer` from the class path; generic classes in the source are not supported yet.
+
 #### Applicable Method Imported by Name Hides Better Overloads Imported on Demand (JLS 25 §6.4.1, §15.12.1, §15.12.2.5)
 
 - OpenJDK JBS: None confirmed.

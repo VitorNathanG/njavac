@@ -15,10 +15,11 @@ const ERASED: &str = "has the erased parameters of a method of";
 const OTHER_METHOD: &str = "a call of method `m` for which the JVM finds another method with its descriptor is unsupported";
 
 /// A class path from lines such as these, where `-` is `Object`, the types after `=` are
-/// signatures, and a class with `$` in its name is a member class. A class or method is `public`
-/// unless it is `package` or `private`, and a method has a body unless it is `abstract`. `bridge`
-/// makes it synthetic, and it calls the method with the descriptor after `>`. `{O}`, `{C}`,
-/// `{S}`, and `{I}` stand for `Object`, `CharSequence`, `String`, and `Integer`:
+/// signatures, and a class with `$` in its name is a member class, which the class before it
+/// declares. Its constructor takes the enclosing instance unless it is `static`. A class or method
+/// is `public` unless it is `package` or `private`, and a method has a body unless it is
+/// `abstract`. `bridge` makes it synthetic, and it calls the method with the descriptor after `>`.
+/// `{O}`, `{C}`, `{S}`, and `{I}` stand for `Object`, `CharSequence`, `String`, and `Integer`:
 ///
 /// ```text
 /// class D : Outer$In I = LOuter<{S}>.In;LI;
@@ -62,6 +63,10 @@ pub(super) fn class_path(text: &str) -> (Root, Library) {
                 let is_static = words[0] == "static";
                 let flags = PUBLIC | if is_static { STATIC } else { 0 };
                 spec = nest_in(outer, spec, flags, simple);
+                if let Some(at) = classes.iter().position(|it| it.name == outer) {
+                    let declaring = classes.remove(at);
+                    classes.insert(at, nest_in(outer, declaring, flags, simple));
+                }
             }
             // A colon comes before the supertypes.
             if let Some((superclass, interfaces)) = words.get(at + 3..).and_then(<[_]>::split_first)
@@ -75,7 +80,10 @@ pub(super) fn class_path(text: &str) -> (Root, Library) {
                 spec = spec.signed(signature);
             }
             if words[at] == "class" {
-                spec = spec.method(PUBLIC, "<init>", "()V");
+                let enclosing = name.rsplit_once('$').filter(|_| words[0] != "static");
+                let parameter = enclosing.map(|(outer, _)| format!("L{outer};"));
+                let descriptor = format!("({})V", parameter.unwrap_or_default());
+                spec = spec.method(PUBLIC, "<init>", &descriptor);
             }
             classes.push(spec);
         } else {
