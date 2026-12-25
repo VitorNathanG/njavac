@@ -5,16 +5,18 @@ use std::num::NonZeroU8;
 
 use super::SourceType;
 use super::constants::{CompileConstant, PrimitiveConstant};
-use super::subtyping::{is_class_subtype, is_erased_subtype, is_reference_subtype};
-use crate::ast::{ArrayElement, ClassTable, ClassType, PrimitiveType, Type, TypeArguments};
+use super::subtyping::{class_of, is_class_subtype, is_erased_subtype, is_reference_subtype};
+use crate::ast::{
+    ArrayElement, ClassTable, ClassType, ClassUse, PrimitiveType, Type, TypeArguments,
+};
 use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::java_string::JavaString;
 use crate::library::{
     ACC_ABSTRACT, ACC_FINAL, ACC_NATIVE, ACC_SYNTHETIC, Access, ClassFileRecord, ConstantRecord,
     Element, ErasedType, FieldRecord, GenericType, InnerClassRecord, JAVA_LANG_OBJECT,
     JAVA_LANG_STRING, JAVA_LANG_THROWABLE, LibraryError, MethodRecord, MethodSignature, Origin,
-    Primitive, SeenSupertype, Substitution, Supertype, TypeUse, View, class_for_exception,
-    is_inherited,
+    Primitive, Substitution, Supertype, TypeUse, View, class_for_exception, is_inherited,
+    types_of_parameters,
 };
 use crate::span::Span;
 
@@ -88,20 +90,54 @@ fn element(classes: &ClassTable<'_>, element: &Element) -> Result<ArrayElement, 
     })
 }
 
-/// How the class that has a member sees the one that declares it, if the types in the declaration
-/// depend on this and it is known.
+/// How the type that has a member sees the class that declares it.
 #[derive(Clone, Copy)]
-pub(super) struct MemberView<'a>(pub(super) Option<&'a SeenSupertype>);
+pub(super) struct MemberView<'a> {
+    pub(super) view: View,
+    /// The types that the class of the receiver gives the type parameters of the declaring one,
+    /// if they are known. They can name type parameters of the class of the receiver.
+    pub(super) substitution: Option<&'a Substitution>,
+    pub(super) receiver: ClassUse,
+}
 
-impl<'a> MemberView<'a> {
+impl MemberView<'_> {
+    /// That of a member whose types do not depend on the receiver.
+    pub(super) const DECLARED: Self = Self {
+        view: View::NotRaw,
+        substitution: None,
+        receiver: ClassUse {
+            class: ClassType::Object,
+            arguments: TypeArguments::None,
+        },
+    };
+
     /// Whether the member has erased types and no type parameters (JLS 25 §4.8).
     fn is_raw(self) -> bool {
-        self.0.is_some_and(|it| it.view == View::Raw)
+        self.view == View::Raw
     }
 
-    /// The types for the type parameters of the declaring class.
-    fn substitution(self) -> Option<&'a Substitution> {
-        self.0?.substitution.as_ref()
+    /// The declared type `ty` in the type of the receiver, which is not raw (JLS 25 §4.5.2). A
+    /// type parameter without a known type becomes an unknown type.
+    fn substitute(
+        self,
+        classes: &ClassTable<'_>,
+        ty: &GenericType,
+    ) -> Result<GenericType, LibraryError> {
+        let nothing = Substitution::new();
+        let mut ty = ty.clone();
+        ty.forget_outer_parameters();
+        let ty = ty.substitute(self.substitution.unwrap_or(&nothing));
+        if !ty.has_type_parameter() {
+            return Ok(ty);
+        }
+        let own_types = match self.receiver.arguments {
+            TypeArguments::Known(id) => {
+                let class = &classes.supertypes(self.receiver.class)?[0];
+                types_of_parameters(class, &classes.arguments(id))
+            }
+            TypeArguments::None | TypeArguments::Given | TypeArguments::Perhaps => None,
+        };
+        Ok(ty.substitute(&own_types.unwrap_or(nothing)))
     }
 }
 
@@ -128,8 +164,8 @@ fn is_supported_element(classes: &ClassTable<'_>, ty: &Element) -> Result<bool, 
     })
 }
 
-/// The type of a member that is used (JLS 25 §4.5.2). Nothing for an inaccessible type of the JDK,
-/// or for a type variable whose type is not known.
+/// The type of a member that is used (JLS 25 §4.5.2), without its type arguments. Nothing for an
+/// inaccessible type of the JDK, or for a type variable whose type is not known.
 fn used_type(
     classes: &ClassTable<'_>,
     ty: &TypeUse,
@@ -137,10 +173,7 @@ fn used_type(
 ) -> Result<Option<SourceType>, LibraryError> {
     let substituted = match &ty.generic {
         Some(generic) if generic.is_of_parameter() && !view.is_raw() => {
-            let Some(substitution) = view.substitution() else {
-                return Ok(None);
-            };
-            let found = substituted_type(classes, ty, generic, substitution)?;
+            let found = substituted_type(classes, ty, generic, view)?;
             let Some(found) = found else {
                 return Ok(None);
             };
@@ -156,34 +189,59 @@ fn used_type(
         return Ok(None);
     }
     let erasure = declared_type(classes, erased)?;
-    Ok(Some(if has_arguments {
-        erasure.with_arguments(TypeArguments::Unknown)
+    let class = class_of(erasure).filter(|_| has_arguments);
+    let can_have_arguments = class.map(|it| classes.has_raw_type(it)).transpose()?;
+    Ok(Some(if can_have_arguments == Some(true) {
+        erasure.with_arguments(match view.view {
+            View::Undecided => TypeArguments::Perhaps,
+            View::Raw | View::NotRaw => TypeArguments::Given,
+        })
     } else {
         erasure
     }))
 }
 
-/// The erasure of the type that `substitution` gives for `generic`, the type variable or array of
-/// one that `declared` names, and whether it has type arguments. Nothing if it is not known or
-/// not within its bound, as class files of different versions can have it.
+/// The erasure of the type that `view` gives for `generic`, the type variable or array of one that
+/// `declared` names, and whether it has type arguments. Nothing if it is not known or not within
+/// its bound, as class files of different versions can have it.
 // Few members have such a type, and each candidate of a call needs the function that calls this.
 #[inline(never)]
 fn substituted_type(
     classes: &ClassTable<'_>,
     declared: &TypeUse,
     generic: &GenericType,
-    substitution: &Substitution,
+    view: MemberView<'_>,
 ) -> Result<Option<(ErasedType, bool)>, LibraryError> {
-    let ty = generic.substitute(substitution);
-    if ty.is_of_parameter() {
+    if view.view == View::Undecided {
         return Ok(None);
     }
+    let ty = view.substitute(classes, generic)?;
     let Some(erased) = ty.erasure(&[]) else {
         return Ok(None);
     };
     let bound = to_type(classes, &declared.erased)?;
     let is_in_bound = is_erased_subtype(classes, to_type(classes, &erased)?, bound)?;
     Ok(is_in_bound.then(|| (erased, ty.has_arguments())))
+}
+
+/// The type of the value of a member, which `used_type` gives without its type arguments.
+fn value_type(
+    classes: &ClassTable<'_>,
+    ty: &TypeUse,
+    view: MemberView<'_>,
+) -> Result<Option<SourceType>, LibraryError> {
+    let used = used_type(classes, ty, view)?;
+    let (Some(used), Some(generic)) = (used, &ty.generic) else {
+        return Ok(used);
+    };
+    if used.arguments() != TypeArguments::Given {
+        return Ok(Some(used));
+    }
+    let substituted = view.substitute(classes, generic)?;
+    let arguments = substituted.arguments().map(<[_]>::to_vec);
+    Ok(Some(arguments.map_or(used, |it| {
+        used.with_arguments(classes.add_arguments(it))
+    })))
 }
 
 /// A field that an expression selects. `owner` is the class that the reference in
@@ -207,7 +265,7 @@ pub(super) fn library_field(
     view: MemberView<'_>,
     span: Span,
 ) -> SemaResult<(LibraryField, SourceType)> {
-    let ty = used_type(classes, &field.ty, view)?.filter(|_| !field.preview);
+    let ty = value_type(classes, &field.ty, view)?.filter(|_| !field.preview);
     let Some(ty) = ty else {
         return Err(Diagnostic::unsupported_semantic(
             span,
@@ -376,8 +434,8 @@ pub(super) fn parameter_types(
             }
             let is_of_parameter = ty.generic.as_ref().is_some_and(|it| it.is_of_parameter());
             let used = used_type(classes, ty, view)?;
-            // The arguments that a supertype gives are not known.
-            Ok(used.filter(|it| !(is_of_parameter && it.arguments().are_given())))
+            // No rule compares the type arguments that the parameter then has.
+            Ok(used.filter(|it| !is_of_parameter || it.arguments() == TypeArguments::None))
         })
         .collect()
 }
@@ -406,7 +464,7 @@ pub(super) fn result_type(
     }
     match &method.signature.result {
         None => Ok(Some(SourceType::Void)),
-        Some(ty) => used_type(classes, ty, view),
+        Some(ty) => value_type(classes, ty, view),
     }
 }
 

@@ -311,11 +311,11 @@ Mitigation: the user chooses the JDK and the class path, and none of these cases
 
 ## `throws` with a type parameter of a generic class read as its bound
 
-Affected scope and observable limit: a value whose class has type parameters counts as one of a raw type when the exceptions of a call are found, because the compiler does not keep its type arguments. For `class A<X extends Exception> { void m() throws X }` and a field `A<IOException> a` of a class file, the call `a.m()` counts as throwing `Exception`, so a handler for `IOException` alone is not enough (JLS 25 §8.2, §11.2.1). The same applies to a field of the type `R<String>` with `class R<T> extends A<RuntimeException>`, and to the constructor of an inner class that throws a type parameter of its enclosing class. A `catch` clause around such a call can also be accepted although nothing in the block throws its class (§11.2.3). For `<E extends X> void m() throws E` in `A`, `E` counts as the erasure of its bound also below `A<RuntimeException>`, so a class that inherits this method for one of an interface without a `throws` clause is refused (§8.4.8.3).
+Affected scope and observable limit: a value whose class has type parameters counts as one of a raw type when the exceptions of a call are found. For `class A<X extends Exception> { void m() throws X }` and a field `A<IOException> a` of a class file, the call `a.m()` counts as throwing `Exception`, so a handler for `IOException` alone is not enough (JLS 25 §8.2, §11.2.1). The same applies to a field of the type `R<String>` with `class R<T> extends A<RuntimeException>`, and to the constructor of an inner class that throws a type parameter of its enclosing class. A `catch` clause around such a call can also be accepted although nothing in the block throws its class (§11.2.3). For `<E extends X> void m() throws E` in `A`, `E` counts as the erasure of its bound also below `A<RuntimeException>`, so a class that inherits this method for one of an interface without a `throws` clause is refused (§8.4.8.3).
 
 Evidence: executed reproducers with both compilers for the two fields, and a static trace for the others. Impact 4: a valid program is refused. Frequency 1 (estimate over supported compilations): few classes have a type parameter for an exception, and most subclasses without type parameters are decided. For the accepted `catch` clause: Impact 2, Frequency 1.
 
-Mitigation: no wrong class file is written. Remove the values and `catch` clauses when values keep their type arguments, the constructors when inner classes have those of their enclosing instance, and the type parameter of a method when its bounds are those of the class that inherits it.
+Mitigation: no wrong class file is written. Remove the values and `catch` clauses when thrown types follow from the type arguments of the receiver, the constructors when inner classes have those of their enclosing instance, and the type parameter of a method when its bounds are those of the class that inherits it.
 
 ## Checks of values that do not have their declared type
 
@@ -331,7 +331,7 @@ Affected scope and observable limit: if `Sub` extends `Outer<String>`, a type th
 
 Evidence: executed reproducers with both compilers, and a static trace for two imports by name and for the override.
 
-Mitigation: the call names a method that exists and accepts the arguments. Members of both types whose own type is a type variable, or an array of one, are refused. Remove when the source types keep their type arguments.
+Mitigation: the call names a method that exists and accepts the arguments. Members of both types whose own type is a type variable, or an array of one, are refused, and so are members that need the type arguments of a result or field such as `List<String> names`. Remove when the source types keep their type arguments.
 
 ## `?` in a parameter of an inner class constructor not distinguished
 
@@ -341,13 +341,24 @@ Evidence: executed reproducer with both compilers.
 
 Mitigation: the constructor that is called exists and accepts the arguments. Remove when the types of such a signature are matched with the parameters of the descriptor.
 
-## Result after an unchecked conversion of an argument
+## Values that can have a raw type
 
-Affected scope and observable limit: if a raw type is passed for a parameter such as `List<?>`, JLS 25 §15.12.2.6 erases the type of the result. `h.pick(new ArrayList()).get(0)` with a method `List<String> pick(List<?> l)` returns `NJS1001` instead. The reference compiler keeps the type arguments of the result. Impact 4: a valid program is refused, and a variable for the result avoids it. Frequency 2 (estimate over supported compilations).
+Affected scope and observable limit: a value can have a raw type or one with type arguments, without the compiler knowing which. That is the result of a call with a raw argument for a parameter such as `List<?>`, whose type JLS 25 §15.12.2.6 erases, and a `?:` with one raw operand. The type of an inner class of a generic class can be in the same state, also for a value of the type `Outer<String>.In` when it is seen as a supertype. For such values, these valid programs return `NJS1001`:
+- A member whose type depends on the answer, such as `h.pick(new ArrayList()).get(0)` with a method `List<String> pick(List<?> l)`, also in nested calls. The reference compiler keeps the type arguments (Impact 4, Frequency 2).
+- A field, result, or parameter whose type is a type parameter of a generic supertype, such as `get()` for a value of the class `D<T> extends Base<String>`. A call is refused if one of its candidates has such a parameter (Impact 4, Frequency 1).
+- A call with candidates of different classes that have parameters such as `List<?>`, also where the raw type and the other one select the same method (Impact 4, Frequency 1).
 
-Evidence: executed reproducer with both compilers.
+Evidence: executed reproducers with both compilers for the first two items and for one call of the third. Frequencies are estimates over supported compilations.
 
-Mitigation: no wrong class file is written. Remove when the applicability of a method tells whether it needs an unchecked conversion.
+Mitigation: no wrong class file is written, and a variable for the value gives it the raw type. Remove the results and `?:` when the applicability of a method tells whether it needs an unchecked conversion, and the inner classes when they have the type arguments of their enclosing instance.
+
+## Concrete method beside an abstract one with its signature
+
+Affected scope and observable limit: if exactly one of several methods with the selected signature is neither `abstract` nor `default`, a call has only the result and the exceptions of that method (JLS 25 §15.12.2.5). Class files that were compiled against different versions of each other can have such methods with equal erased parameters. A call that needs the result of the `abstract` one is then refused.
+
+Evidence: static trace. Impact 4: a program is refused. Frequency 1 (estimate over supported compilations): one version of the sources does not give such class files.
+
+Mitigation: no wrong class file is written. Remove when the behavior of the reference compiler for such class files is compared.
 
 ## Length and `clone()` of arrays with an inaccessible common superclass
 
@@ -359,7 +370,7 @@ Mitigation: assign the conditional to a variable of an array type first. Remove 
 
 ## Conversions and comparisons between parameterizations not refused
 
-Affected scope and observable limit: the compiler does not keep the type arguments of a library value. JLS 25 §5.5 and §15.21.3 refuse a cast, `instanceof`, or `==` between types with provably distinct parameterizations of one generic class, such as from a value of the type `Comparable<String>` to `Integer`, or `==` of a `List<String>` and a `Set<Integer>`. They are accepted, and the program behaves as after a cast through `Object` (Impact 2, Frequency 1). Also a value can be assigned or passed to another parameterization, such as `Integer.class` to a library field of the type `Class<String>` (§5.2; Impact 2, Frequency 1). `==` is also accepted if one operand has the wider type as a raw type, but type arguments of a common supertype above it are distinct (Impact 2, Frequency 1). `==` with an intersection type is accepted if one operand is a subtype of the other after erasure (Impact 2, Frequency 1). `==` of other types stays refused if one type is a subtype of a generic one that neither operand has as a raw type.
+Affected scope and observable limit: the compiler keeps the type arguments of a library value, but does not compare them. JLS 25 §5.5 and §15.21.3 refuse a cast, `instanceof`, or `==` between types with provably distinct parameterizations of one generic class, such as from a value of the type `Comparable<String>` to `Integer`, or `==` of a `List<String>` and a `Set<Integer>`. They are accepted, and the program behaves as after a cast through `Object` (Impact 2, Frequency 1). Also a value can be assigned or passed to another parameterization, such as `Integer.class` to a library field of the type `Class<String>`, or an element of the type `List<Integer>` to a field of the type `List<String>` (§5.2; Impact 2, Frequency 1). `==` is also accepted if one operand has the wider type as a raw type, but type arguments of a common supertype above it are distinct (Impact 2, Frequency 1). `==` with an intersection type is accepted if one operand is a subtype of the other after erasure (Impact 2, Frequency 1). `==` of other types stays refused if one type is a subtype of a generic one that neither operand has as a raw type.
 
 Evidence: `is_castable` and the subtype test in `crates/njavac-compiler/src/sema/subtyping.rs` compare erased types. The frequencies are estimates over supported programs.
 
@@ -381,7 +392,7 @@ Mitigation: the last two end the compilation with the reason, and the first two 
 
 Affected scope and observable limit: three uses of a class path differ from the reference compiler or the specification:
 - On a file system that ignores case, the directory `p` also answers for a package `P`, so `import P.*;` is accepted. A class found there is refused, because its file declares another name (Impact 3, Frequency 1). A source class `a.Order` is refused as a clash if the class path has a package `a.order` (Impact 5, Frequency 2).
-- If a class has a superclass whose own superclass is missing, a field that the first superclass declares is refused with the missing class as the reason (Impact 4, Frequency 1). So is a method with the first class as its result, if it overrides one whose erased result is another type; the reference compiler ends with an internal error there (Impact 4, Frequency 1). If a class with type parameters has a missing superclass, so are its own fields and constructors whose types have type arguments, such as `List<String> names`, and a comparison such as `(c ? a : b) == null` with two operands of the class (Impact 4, Frequency 1). So is every simple name after an import of the member classes on demand of such a class, unless a class of the package or an import by name gives it (Impact 4, Frequency 1). In the opposite direction, a string concatenation, a `?:` over classes without type parameters, and an unused static import on demand are accepted although a superclass is missing (Impact 1, Frequency 1).
+- If a class has a superclass whose own superclass is missing, a field that the first superclass declares is refused with the missing class as the reason (Impact 4, Frequency 1). So is a method with the first class as its result, if it overrides one whose erased result is another type; the reference compiler ends with an internal error there (Impact 4, Frequency 1). If a class with type parameters has a missing superclass, so are its own fields and methods whose types have type arguments, such as `List<String> names`, on a value that has type arguments itself (Impact 4, Frequency 1). So is every simple name after an import of the member classes on demand of such a class, unless a class of the package or an import by name gives it (Impact 4, Frequency 1). In the opposite direction, a string concatenation, a `?:` whose operands have one type or classes without type parameters, and an unused static import on demand are accepted although a superclass is missing (Impact 1, Frequency 1).
 - An expression can name a class whose name is no valid type identifier, such as `p.A.record.k` with a member class `record`, although JLS 25 §6.5.2 does not count it (Impact 2, Frequency 1).
 
 Evidence: executed reproducers for the missing superclasses, and static traces for the others. Frequencies are estimates over supported compilations.

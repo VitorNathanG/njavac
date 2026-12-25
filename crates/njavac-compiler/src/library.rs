@@ -31,10 +31,11 @@ pub(crate) use class_file::{
     MethodNames, MethodRecord, Nesting, Origin, SearchStart,
 };
 pub(crate) use dispatch::JvmMethod;
-pub(crate) use generic::{GenericType, Substitution, any_holds};
+pub(crate) use generic::{GenericType, LevelArguments, Substitution, any_holds, are_contained};
 pub(crate) use hierarchy::{
     SeenSupertype, SourceClasses, Supertype, View, certainly_converts, class_for_exception,
     conflicting_supertype, direct_supertypes, is_inherited, is_overridable, is_supertype,
+    types_of_parameters,
 };
 #[cfg(test)]
 pub(crate) use inflate::{checksum, inflate};
@@ -341,6 +342,17 @@ impl Library {
         source: SourceClasses<'_>,
     ) -> Result<Vec<Supertype>, LibraryError> {
         hierarchy::supertypes(self, class, source)
+    }
+
+    /// Whether a type of `class` can be raw (JLS 25 §4.8): the class or one of its enclosing
+    /// instances has type parameters, or the class file of one is missing. `is_source` knows the
+    /// binary names of the source classes.
+    pub(crate) fn has_raw_type(
+        &self,
+        class: &ClassFileRecord,
+        is_source: &dyn Fn(&str) -> bool,
+    ) -> Result<bool, LibraryError> {
+        hierarchy::has_raw_type(self, class, is_source)
     }
 
     /// Whether an inner class is a member of a class with type parameters, directly or through

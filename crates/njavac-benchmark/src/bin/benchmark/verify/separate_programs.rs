@@ -196,6 +196,46 @@ public class Cells {
     public static class Two<A, B> { public A first; public B second; }
     public static class Turned<A, B> extends Two<B, A> {}
     public static class Pair extends Turned<String, Integer> {}
+    public static class Listed<T> extends Cell<java.util.List<T>> {}
+    // Of two methods with one signature for `String`, one is concrete.
+    public static abstract class Exact<T> {
+        public abstract String m(T value);
+        public String m(String value) { return "exact"; }
+    }
+    public static abstract class Generic<T> {
+        public String m(T value) { return "generic"; }
+        public abstract String m(String value);
+    }
+    public interface Any { Cell<?> cell(); }
+    public interface One { Cell<String> cell(); }
+    public interface AnyOne extends Any, One {}
+    public interface OneAny extends One, Any {}
+    public static class Outer<T> { public class In { public Cell<String> own = new Cell<String>().fill("in"); } }
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    public static class Of {
+        public Cell<String> text = new Cell<>();
+        public Cell<Integer> count = new Cell<>();
+        public Cell<Cell<String>> nested = new Cell<>();
+        public Turned<String, Integer> pair = new Turned<>();
+        public Listed<String> listed = new Listed<>();
+        public Outer<String>.In in = new Outer<String>().new In();
+        public Exact<String> exact = new Exact<>() { public String m(String value) { return "exact " + value; } };
+        public Generic<String> generic = new Generic<>() { public String m(String value) { return "generic " + value; } };
+        public AnyOne anyOne = () -> text;
+        public OneAny oneAny = () -> text;
+        public java.util.List<Integer> numbers = new java.util.ArrayList<>(java.util.List.of(5, 6, 7));
+        public java.util.Map<String, java.util.List<Integer>> map = new java.util.TreeMap<>(java.util.Map.of("k", numbers));
+        public Of(Object value) {
+            text.fill(value);
+            count.fill(value);
+            nested.fill(text);
+            listed.fill(new java.util.ArrayList<>(java.util.Arrays.asList(value)));
+            pair.first = 1;
+            pair.second = "second";
+        }
+        public Cell<String>[] cells() { return new Cell[] { text }; }
+        public Cell<String> same(Cell<?> cell) { return text; }
+    }
 }
 "#,
     ),
@@ -268,7 +308,7 @@ public class Tree {
 ];
 
 /// Files that use the others.
-const USERS: [(&str, &str); 8] = [
+const USERS: [(&str, &str); 9] = [
     (
         "Main.java",
         r#"import static r.Counter.half;
@@ -292,6 +332,7 @@ class Main {
         System.out.println(hidden + " " + leaf.NAME + " " + kind(4) + kind(5) + kind(6));
         System.out.println(java.lang.Math.max(1, 2) + " " + p.Inside.all() + " " + r.Near.own() + r.Roof.all() + q.Score.all() + r.Card.all());
         System.out.println(Contents.all());
+        System.out.println(Values.all());
         System.out.println(q.Villa.all());
         Nested.Item item = new Item().grow();
         Shape shape = leaf;
@@ -553,6 +594,59 @@ class Contents extends Text {
                 try { found = use(k, values[v]); if (found == null) return text; }
                 catch (Throwable e) { found = e instanceof ClassCastException ? "CCE" : "" + e.getMessage(); }
                 text += " " + trace + found;
+            }
+        }
+    }
+}
+"#,
+    ),
+    (
+        "Values.java",
+        r#"import s.Cells.*;
+class Values {
+    static String over(Object o) { return "object "; }
+    static String over(String o) { return "text "; }
+    static String over(Integer o) { return "count "; }
+    static String use(int kind, Object wrong) {
+        boolean c = kind >= 0;
+        Of of = new Of(wrong);
+        switch (kind) {
+            case 0: return over(of.text.get()) + over(of.text.value);
+            case 1: return "" + of.text.get().length();
+            case 2: Object o = of.text.get(); return "kept";
+            case 3: return "" + (of.count.get() + 1);
+            case 4: of.count.value++; return "" + of.count.value;
+            case 5: of.text.value += "b"; return of.text.value;
+            case 6: return over(of.nested.get().get());
+            case 7: Object n = of.nested.get().get(); return "kept";
+            case 8: return "" + of.cells()[0].get().length();
+            case 9: return over(of.listed.get().get(0));
+            case 10: return "" + (c ? of.text : of.nested.get()).get().length();
+            case 11: return of.text.put(of.text.get()) + of.text.pick("a") + of.text.all("a", "b");
+            case 12: return over(of.same(of.count).get());
+            case 13: return "" + (of.text.get() == null) + (of.count.get() == null);
+            case 14: return "" + of.anyOne.cell().get().length() + of.oneAny.cell().get().length();
+            default: return null;
+        }
+    }
+    static String all() {
+        Of of = new Of("x");
+        String text = of.exact.m("a") + of.generic.m("a") + over(of.pair.first) + over(of.pair.second)
+            + over(of.in.own.get()) + of.in.own.get().length()
+            + of.numbers.remove(0) + of.numbers.contains(7) + of.numbers.add(9) + (of.numbers.get(0) + 1)
+            + of.map.get("k").get(1) + of.map.keySet().iterator().next().length()
+            + of.map.entrySet().iterator().next().getValue().size() + of.map.containsKey("z") + of.map.size()
+            + System.getenv().getOrDefault("no such variable", "none").length()
+            + Thread.getAllStackTraces().keySet().iterator().next().getName().isEmpty();
+        Object[] values = {"x", 7, new StringBuilder("sb"), null};
+        for (int k = 0; ; k++) {
+            text += "\n" + k;
+            for (int v = 0; v < values.length; v++) {
+                String found;
+                try { found = use(k, values[v]); if (found == null) return text; }
+                catch (ClassCastException e) { found = "CCE"; }
+                catch (NullPointerException e) { found = "NPE"; }
+                text += " " + found;
             }
         }
     }

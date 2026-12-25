@@ -28,8 +28,8 @@ use crate::java_string::JavaString;
 use crate::library::{
     ACC_ABSTRACT, ACC_FINAL, ACC_INTERFACE, ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC,
     Access, Body, ClassFileRecord, FieldRecord, Hierarchy, InnerClassRecord, JAVA_LANG_OBJECT,
-    JAVA_LANG_STRING, Library, LibraryClassId, LibraryError, MethodNames, MethodRecord, Nesting,
-    Origin, SourceClasses, Supertype, UsedClasses,
+    JAVA_LANG_STRING, LevelArguments, Library, LibraryClassId, LibraryError, MethodNames,
+    MethodRecord, Nesting, Origin, SeenSupertype, SourceClasses, Supertype, UsedClasses, View,
 };
 use crate::span::{Anchor, Span};
 
@@ -992,14 +992,43 @@ pub struct ClassTable<'l> {
     library: UsedClasses<'l>,
     /// The class `Object` alone.
     object: OnceCell<Hierarchy>,
-    intersections: RefCell<Intersections>,
+    intersections: RefCell<Interned<Intersection>>,
+    arguments: RefCell<Interned<Vec<LevelArguments>>>,
 }
 
-/// The different intersection types of one compilation, in the order of their first use.
-#[derive(Debug, Default)]
-struct Intersections {
-    types: Vec<Arc<Intersection>>,
-    ids: FxHashMap<Arc<Intersection>, IntersectionId>,
+/// The different values of one kind in a compilation, in the order of their first use.
+#[derive(Debug)]
+struct Interned<T> {
+    values: Vec<Arc<T>>,
+    ids: FxHashMap<Arc<T>, InternedId>,
+}
+
+impl<T> Default for Interned<T> {
+    fn default() -> Self {
+        Self {
+            values: Vec::new(),
+            ids: FxHashMap::default(),
+        }
+    }
+}
+
+impl<T: Eq + std::hash::Hash> Interned<T> {
+    fn get(&self, id: InternedId) -> Arc<T> {
+        Arc::clone(&self.values[usize::from(u16::from_ne_bytes(id.0))])
+    }
+
+    /// The identifier of `value`, which is the same for equal ones. Nothing for a new value if
+    /// there are too many.
+    fn add(&mut self, value: T) -> Option<InternedId> {
+        if let Some(&id) = self.ids.get(&value) {
+            return Some(id);
+        }
+        let id = InternedId(u16::try_from(self.values.len()).ok()?.to_ne_bytes());
+        let value = Arc::new(value);
+        self.values.push(Arc::clone(&value));
+        self.ids.insert(value, id);
+        Some(id)
+    }
 }
 
 #[derive(Debug)]
@@ -1123,6 +1152,7 @@ impl<'l> ClassTable<'l> {
             library: UsedClasses::new(library),
             object: OnceCell::new(),
             intersections: RefCell::default(),
+            arguments: RefCell::default(),
         }
     }
 
@@ -1131,7 +1161,7 @@ impl<'l> ClassTable<'l> {
     }
 
     pub(crate) fn intersection(&self, id: IntersectionId) -> Arc<Intersection> {
-        Arc::clone(&self.intersections.borrow().types[id.index()])
+        self.intersections.borrow().get(id.0)
     }
 
     /// The identifier of an intersection type, which is the same for equal ones.
@@ -1139,19 +1169,62 @@ impl<'l> ClassTable<'l> {
         &self,
         intersection: Intersection,
     ) -> Result<IntersectionId, LibraryError> {
-        let mut known = self.intersections.borrow_mut();
-        if let Some(&id) = known.ids.get(&intersection) {
-            return Ok(id);
-        }
-        let Ok(index) = u16::try_from(known.types.len()) else {
+        let id = self.intersections.borrow_mut().add(intersection);
+        id.map(IntersectionId).ok_or_else(|| {
             let reason = "the program uses too many intersection types";
-            return Err(self.library.library().error(reason.to_owned()));
-        };
-        let id = IntersectionId(index.to_ne_bytes());
-        let intersection = Arc::new(intersection);
-        known.types.push(Arc::clone(&intersection));
-        known.ids.insert(intersection, id);
-        Ok(id)
+            self.library.library().error(reason.to_owned())
+        })
+    }
+
+    pub(crate) fn arguments(&self, id: ArgumentsId) -> Arc<Vec<LevelArguments>> {
+        self.arguments.borrow().get(id.0)
+    }
+
+    /// The type arguments `arguments`. Too many different ones count as not known.
+    pub(crate) fn add_arguments(&self, arguments: Vec<LevelArguments>) -> TypeArguments {
+        let id = self.arguments.borrow_mut().add(arguments);
+        id.map_or(TypeArguments::Given, |id| {
+            TypeArguments::Known(ArgumentsId(id))
+        })
+    }
+
+    /// Whether a type of `class` can be raw or have type arguments (JLS 25 §4.8). Its supertypes
+    /// are not needed.
+    pub(crate) fn has_raw_type(&self, class: ClassType) -> Result<bool, LibraryError> {
+        let library = self.library.library();
+        library.has_raw_type(self.record(class)?, &|name| self.find(name).is_some())
+    }
+
+    /// How the type `ty` sees its own class. The supertypes are not needed.
+    pub(crate) fn own_view(&self, ty: ClassUse) -> Result<View, LibraryError> {
+        Ok(match ty.arguments {
+            TypeArguments::Given | TypeArguments::Known(_) => View::NotRaw,
+            TypeArguments::Perhaps => View::Undecided,
+            TypeArguments::None if self.record(ty.class)?.is_generic() => View::Raw,
+            // The name does not tell the type arguments of an enclosing class.
+            TypeArguments::None if self.has_raw_type(ty.class)? => View::Undecided,
+            TypeArguments::None => View::NotRaw,
+        })
+    }
+
+    /// How the type `ty` sees the one at `position` of the hierarchy of its class (JLS 25 §4.8,
+    /// §4.10.2), and the types that it then gives the type parameters.
+    pub(crate) fn seen(
+        &self,
+        ty: ClassUse,
+        position: usize,
+    ) -> Result<(View, &SeenSupertype), LibraryError> {
+        let hierarchy = self.hierarchy(ty.class)?;
+        let raw = || hierarchy.seen(false, position);
+        let with_arguments = || hierarchy.seen(true, position);
+        Ok(match ty.arguments {
+            TypeArguments::None => (raw().view, raw()),
+            TypeArguments::Given | TypeArguments::Known(_) => {
+                (with_arguments().view, with_arguments())
+            }
+            TypeArguments::Perhaps if raw().view == with_arguments().view => (raw().view, raw()),
+            TypeArguments::Perhaps => (View::Undecided, raw()),
+        })
     }
 
     /// The class itself and then each of its supertypes once, of which `Object` is the last one.
@@ -1702,24 +1775,19 @@ pub enum ClassType {
     Library(LibraryClassId),
 }
 
-/// Whether a type has or can have type arguments (JLS 25 §4.5). Which ones is not known.
+/// What is certain about the type arguments of a type (JLS 25 §4.5). A class for which
+/// [`ClassTable::has_raw_type`] does not hold has none.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum TypeArguments {
     /// The class has no type parameters, or its name was written without type arguments, which
     /// makes the type raw (JLS 25 §4.8) unless it is an inner class of a generic one.
     None,
-    Unknown,
-}
-
-impl TypeArguments {
-    /// Whether the type has type arguments. Without them, it is raw if its class has type
-    /// parameters.
-    pub(crate) fn are_given(self) -> bool {
-        match self {
-            TypeArguments::None => false,
-            TypeArguments::Unknown => true,
-        }
-    }
+    /// The type has type arguments, which are not known.
+    Given,
+    /// The type has these type arguments, of which parts can be unknown.
+    Known(ArgumentsId),
+    /// The type is raw or has type arguments.
+    Perhaps,
 }
 
 /// A class or interface with the type arguments of the type that names it.
@@ -1755,16 +1823,17 @@ impl Intersection {
     }
 }
 
-/// Identity of an intersection type in the [`ClassTable`] that issued it. Stored as bytes so
-/// that it does not raise the alignment of the types that hold it.
+/// Stored as bytes so that it does not raise the alignment of the types that hold it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) struct IntersectionId([u8; 2]);
+struct InternedId([u8; 2]);
 
-impl IntersectionId {
-    fn index(self) -> usize {
-        usize::from(u16::from_ne_bytes(self.0))
-    }
-}
+/// Identity of an intersection type in the [`ClassTable`] that issued it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct IntersectionId(InternedId);
+
+/// Identity of a list of type arguments in the [`ClassTable`] that issued it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct ArgumentsId(InternedId);
 
 impl ClassType {
     pub fn as_source(self) -> Option<ClassId> {
@@ -2566,4 +2635,20 @@ pub enum CmpOp {
     Ge, // >=
     Eq, // ==
     Ne, // !=
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Interned;
+
+    #[test]
+    fn equal_values_have_one_identifier_also_in_a_full_table() {
+        let mut table = Interned::default();
+        let ids: Vec<_> = (0..=65_535).map(|it| table.add(it)).collect();
+        assert!(ids.iter().all(Option::is_some));
+        assert_eq!(table.add(65_536), None);
+        assert_eq!(table.add(7), ids[7]);
+        assert_eq!(*table.get(ids[7].unwrap()), 7);
+        assert_ne!(ids[7], ids[8]);
+    }
 }

@@ -7,9 +7,7 @@ use std::sync::Arc;
 use super::generic::{
     GenericSignature, GenericType, MemberTypes, Substitution, all_hold, any_holds,
 };
-use super::hierarchy::{
-    Link, MAX_WAYS, Scope, SeenSupertype, Supertype, View, is_inherited, views_of,
-};
+use super::hierarchy::{Link, MAX_WAYS, Scope, SeenSupertype, Supertype, is_inherited, views_of};
 use super::signature::{ErasedType, MethodSignature};
 use super::{ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, ClassFileRecord, MethodRecord};
 use crate::fxhash::FxHashMap;
@@ -58,10 +56,6 @@ impl Hierarchy {
     pub(crate) fn seen(&self, has_arguments: bool, position: usize) -> &SeenSupertype {
         let views = &self.views[usize::from(has_arguments)];
         &views.get_or_init(|| views_of(&self.types, has_arguments))[position]
-    }
-
-    pub(crate) fn view(&self, has_arguments: bool, position: usize) -> View {
-        self.seen(has_arguments, position).view
     }
 
     /// The methods named `name` that the class has, in the order of the types and then of the
@@ -149,14 +143,19 @@ impl Ways {
     }
 
     fn substitute(&self, substitution: &Substitution) -> Self {
-        let mut ways = self.iter().map(|types| match types {
-            MemberTypes::Generic(signature) if !substitution.is_empty() => {
+        if substitution.is_empty() {
+            return self.clone();
+        }
+        let substitute = |types: &MemberTypes| match types {
+            MemberTypes::Generic(signature) => {
                 MemberTypes::Generic(Arc::new(signature.substitute(substitution)))
             }
             types => types.clone(),
-        });
-        let mut substituted = Self::one(ways.next().expect("there is one way"));
-        ways.for_each(|it| substituted.add(Self::one(it)));
+        };
+        let mut substituted = Self::one(substitute(&self.first));
+        for types in &self.others {
+            substituted.add(Self::one(substitute(types)));
+        }
         substituted
     }
 }

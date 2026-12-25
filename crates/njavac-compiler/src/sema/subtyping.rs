@@ -141,7 +141,7 @@ pub(super) fn is_perhaps_raw(
 }
 
 /// The class of `ty` or of its element. An intersection has several.
-fn class_of(ty: SourceType) -> Option<ClassType> {
+pub(super) fn class_of(ty: SourceType) -> Option<ClassType> {
     match ty {
         SourceType::Class(class, _) => Some(class),
         SourceType::Array(array) => match array.element() {
@@ -157,7 +157,7 @@ fn class_of(ty: SourceType) -> Option<ClassType> {
 
 /// How `ty`, or its element, sees `class`, which is its class or a supertype of it. The parts of
 /// an intersection that have the class must agree.
-fn view(
+pub(super) fn view(
     classes: &ClassTable<'_>,
     ty: SourceType,
     class: LibraryClassId,
@@ -177,45 +177,51 @@ fn view(
         }
         return Ok(seen.unwrap_or(View::NotRaw));
     }
-    let hierarchy = class_of(ty).map(|it| classes.hierarchy(it)).transpose()?;
+    let Some(own_class) = class_of(ty) else {
+        return Ok(View::NotRaw);
+    };
+    let ty = ClassUse {
+        class: own_class,
+        arguments: ty.arguments(),
+    };
+    if own_class == ClassType::Library(class) {
+        return classes.own_view(ty);
+    }
     let name = &classes.library().record(class).name;
-    Ok(hierarchy.map_or(View::NotRaw, |it| {
-        let position = it.types.iter().position(|it| it.record.name == *name);
-        let has_arguments = ty.arguments().are_given();
-        position.map_or(View::NotRaw, |position| it.view(has_arguments, position))
-    }))
+    let mut supertypes = classes.supertypes(own_class)?.iter();
+    let position = supertypes.position(|it| it.record.name == *name);
+    let view = position.map(|it| classes.seen(ty, it)).transpose()?;
+    Ok(view.map_or(View::NotRaw, |(view, _)| view))
 }
 
 /// Reference subtyping (JLS 25 §4.10.2, §4.10.3) that tells raw types from those with type
-/// arguments: `List<?>` is a subtype of `List`, and not the reverse. Nothing if the class files
-/// leave it open. Whether two types have different type arguments is not known.
+/// arguments: `List<?>` is a subtype of `List`, and not the reverse. Nothing if it is not certain
+/// which of them the types are. Different type arguments are not compared.
 pub(super) fn is_subtype(
     classes: &ClassTable<'_>,
     sub: SourceType,
     sup: SourceType,
 ) -> Result<Option<bool>, LibraryError> {
-    if sub == sup {
-        return Ok(Some(true));
-    }
     if !is_reference_subtype(classes, sub, sup)? {
         return Ok(Some(false));
     }
-    let class = match sup.arguments() {
-        TypeArguments::None => None,
-        TypeArguments::Unknown => library_class(sup),
+    let is_perhaps_raw = match sup.arguments() {
+        TypeArguments::None => return Ok(Some(true)),
+        TypeArguments::Given | TypeArguments::Known(_) => false,
+        TypeArguments::Perhaps => true,
     };
-    let Some(class) = class else {
+    let Some(class) = library_class(sup) else {
         return Ok(Some(true));
     };
     Ok(match view(classes, sub, class)? {
-        View::Raw => Some(false),
         View::NotRaw => Some(true),
-        View::Undecided => None,
+        View::Raw if !is_perhaps_raw => Some(false),
+        View::Raw | View::Undecided => None,
     })
 }
 
 /// The class of the library that `ty` is or has as array element.
-fn library_class(ty: SourceType) -> Option<LibraryClassId> {
+pub(super) fn library_class(ty: SourceType) -> Option<LibraryClassId> {
     match class_of(ty)? {
         ClassType::Library(class) => Some(class),
         ClassType::Object | ClassType::String | ClassType::Source(_) => None,
@@ -462,8 +468,11 @@ pub(crate) fn least_upper_bound(
 ) -> Result<Option<SourceType>, LibraryError> {
     let mut types = types.to_vec();
     types.retain(|&it| it != SourceType::Null);
-    if types.is_empty() {
+    let Some(&first) = types.first() else {
         return Ok(Some(SourceType::Null));
+    };
+    if types.iter().all(|&it| it == first) {
+        return Ok(Some(first));
     }
     // The parts of an intersection have the type arguments that only its own operands gave them.
     let single = types.iter().filter(|it| it.intersection().is_none());
@@ -517,22 +526,31 @@ pub(crate) fn least_upper_bound(
     Ok(Some(SourceType::Intersection(id)))
 }
 
-/// `ty`, which all `types` have as a supertype after erasure, as they see it: raw only if each of
-/// them sees a raw type.
+/// `ty`, which all `types` have as a supertype after erasure, as they see it: raw if each of them
+/// sees a raw type, and with type arguments if none does.
 fn with_common_arguments(
     classes: &ClassTable<'_>,
     ty: SourceType,
     types: &[SourceType],
 ) -> Result<SourceType, LibraryError> {
-    let Some(class) = generic_class(classes, ty) else {
+    let Some(class) = library_class(ty) else {
         return Ok(ty);
     };
-    for &it in types {
-        if view(classes, it, class)? != View::Raw {
-            return Ok(ty.with_arguments(TypeArguments::Unknown));
-        }
+    if !classes.has_raw_type(ClassType::Library(class))? {
+        return Ok(ty);
     }
-    Ok(ty.with_arguments(TypeArguments::None))
+    let mut views = Vec::with_capacity(types.len());
+    for &it in types {
+        views.push(view(classes, it, class)?);
+    }
+    let all_are = |view: View| views.iter().all(|&it| it == view);
+    Ok(ty.with_arguments(if all_are(View::Raw) {
+        TypeArguments::None
+    } else if all_are(View::NotRaw) {
+        TypeArguments::Given
+    } else {
+        TypeArguments::Perhaps
+    }))
 }
 
 /// The erased classes and interfaces that are supertypes of all `types`.

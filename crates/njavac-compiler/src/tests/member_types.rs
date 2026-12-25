@@ -6,7 +6,7 @@ use super::inheritance::{accept, refuse};
 use super::library_rules::{method_references, references_and_arrays, references_of};
 use crate::diagnostic::DiagnosticCode::{SemanticError, UnsupportedSemantic};
 use crate::library::Library;
-use crate::test_library::{ABSTRACT, ClassSpec, INTERFACE, PROTECTED, PUBLIC, VARARGS};
+use crate::test_library::{ABSTRACT, ClassSpec, INTERFACE, PROTECTED, PUBLIC, STATIC, VARARGS};
 
 const OBJECT: &str = "Ljava/lang/Object;";
 
@@ -70,6 +70,32 @@ fn classes() -> Root {
         sub("p/OfLocal", "LX$1Own;"),
         sub("p/OfShown", "Lp/Shown;"),
         sub("p/OfText", "Lp/Base<Ljava/lang/String;>;"),
+        // The type parameter is an argument of another type.
+        class("p/Nest")
+            .extends("p/Base")
+            .signed(&format!("<T:{OBJECT}>Lp/Base<Lp/Base<TT;>;>;")),
+        class("p/RawBase")
+            .extends("p/Base")
+            .signed(&format!("<T:{OBJECT}>Lp/Base;")),
+        class("p/Values")
+            .field(PUBLIC, "text", "Lp/Base;")
+            .signed(&of(text))
+            .field(PUBLIC, "num", "Lp/Base;")
+            .signed(&of("Ljava/lang/Integer;"))
+            .field(PUBLIC, "swap", "Lp/Swap;")
+            .signed("Lp/Swap<Ljava/lang/String;Ljava/lang/Integer;>;")
+            .field(PUBLIC, "nest", "Lp/Nest;")
+            .signed(&format!("Lp/Nest<{text}>;"))
+            .field(PUBLIC, "raw", "Lp/RawBase;")
+            .signed(&format!("Lp/RawBase<{text}>;"))
+            .field(PUBLIC, "wild", "Lp/Base;")
+            .signed("Lp/Base<+Ljava/lang/CharSequence;>;")
+            .field(PUBLIC, "other", "Lp/Base;")
+            .signed(&format!("Lp/Base<{text}{text}>;"))
+            .field(PUBLIC, "bound", "Lp/Bound;")
+            .signed(&format!("Lp/Bound<{text}>;"))
+            .field(PUBLIC, "missing", "Lp/Base;")
+            .signed("Lp/Base<Lgone/Class;>;"),
         sub("p/OfAny", "Lp/Base<*>;"),
         sub("p/OfRaw", "Lp/Base;"),
         sub("p/OfMissing", "Lgone/Class;").method(PUBLIC, "<init>", "()V"),
@@ -307,6 +333,34 @@ fn members_have_the_types_that_the_class_gives_to_its_supertypes() {
             vec!["java/lang/String"],
         ),
         ("p.Text t) { Object o = t.bases();", vec![]),
+        // The value has type arguments itself.
+        (
+            "p.OfText t) { t.get().get().length();",
+            vec!["p/Base", "java/lang/String"],
+        ),
+        (
+            "p.Text t) { t.bases().get().length();",
+            vec!["java/lang/String"],
+        ),
+        (
+            "p.Values x) { D.over(x.swap.a); D.over(x.swap.b); int i = x.swap.a;",
+            vec!["java/lang/String", "java/lang/Integer"],
+        ),
+        (
+            "p.Values x) { D.over(x.nest.get().get());",
+            vec!["p/Base", "java/lang/String"],
+        ),
+        ("p.Values x) { D.over(x.raw.get());", vec![]),
+        ("p.Values x) { x.num.v++;", vec!["java/lang/Integer"]),
+        ("p.Values x) { x.text.v += \"a\"; x.text.v = \"b\";", vec![]),
+        (
+            "p.Values x) { int i = x.text.a[0].length();",
+            vec!["[Ljava/lang/String;"],
+        ),
+        (
+            "p.Values x) { x.other.bases(); x.wild.bases(); x.missing.bases();",
+            vec![],
+        ),
     ] {
         assert_eq!(casts(&library, code), expected, "{code}");
     }
@@ -348,8 +402,10 @@ fn members_without_a_known_type_are_refused() {
             // One way to `Get` is raw.
             "p.Mixed m) { m.¦get();",
             "p.Outside o) { o.¦get();",
-            "p.OfText t) { t.get().¦get();",
-            "p.Text t) { t.bases().¦get();",
+            "p.Values x) { x.wild.¦get();",
+            "p.Values x) { x.wild.bases().¦get();",
+            "p.Values x) { x.other.¦get();",
+            "p.Values x) { x.bound.¦get();",
         ],
     );
     let local = "class X { void f(p.OfLocal o) { class Own {} o.¦get(); } }";
@@ -363,7 +419,7 @@ fn members_without_a_known_type_are_refused() {
     );
     refused(
         "the type of field `v` is unsupported",
-        &["p.OfText t) { Object o = t.v.¦v;"],
+        &["p.Values x) { Object o = x.wild.¦v;"],
     );
     refused(
         "a value of the inaccessible type `p.Hidden` is unsupported here",
@@ -377,7 +433,7 @@ fn members_without_a_known_type_are_refused() {
         &[
             "p.OfText t, p.Base b) { t.¦set(b);",
             "p.OfAny t, p.Base b) { t.¦set(b);",
-            "p.Text t) { t.bases().¦set(\"a\");",
+            "p.Values x) { x.wild.¦set(\"a\");",
         ],
     );
     refused(
@@ -412,8 +468,16 @@ fn with_one_signature() -> Root {
             .signed(&format!("(TT;){result}"))
     };
     let mixed = format!("{}Lp/Exact;", of_text("p/Generic"));
+    let returning = |name: &str, parameters: &str, result: &str| {
+        let class = result.split(['<', ';']).next().unwrap();
+        let descriptor = format!("(){class};");
+        let spec = interface(name).signed(&format!("{parameters}{OBJECT}"));
+        spec.method(abstracts, "r", &descriptor)
+            .signed(&format!("(){result}"))
+    };
+    let both = |name: &str, supertypes: &[&str]| interface(name).implements(supertypes);
     Root::with(&[
-        exact(generic(class("p/A"), abstracts), PUBLIC),
+        exact(generic(class("p/A"), abstracts), PUBLIC).throws(&["java/lang/Exception"]),
         sub("p/ExactIsConcrete", "p/A"),
         exact(generic(class("p/B"), PUBLIC), abstracts),
         sub("p/GenericIsConcrete", "p/B"),
@@ -443,6 +507,71 @@ fn with_one_signature() -> Root {
         result("p/Narrow", "Ljava/lang/String;"),
         extending("p/WideFirst", &["p/Wide", "p/Narrow"]),
         extending("p/NarrowFirst", &["p/Narrow", "p/Wide"]),
+        class("p/G")
+            .extends("p/F")
+            .implements(&["p/Default"])
+            .signed(&format!("<T:{OBJECT}>Lp/F<TT;>;Lp/Default;")),
+        exact(generic(interface("p/H"), abstracts), PUBLIC | STATIC),
+        class("p/Typed")
+            .field(PUBLIC, "a", "Lp/A;")
+            .signed(&of_text("p/A"))
+            .field(PUBLIC, "b", "Lp/B;")
+            .signed(&of_text("p/B"))
+            .field(PUBLIC, "d", "Lp/D;")
+            .signed(&of_text("p/D"))
+            .field(PUBLIC, "e", "Lp/E;")
+            .signed(&of_text("p/E"))
+            .field(PUBLIC, "g", "Lp/G;")
+            .signed(&of_text("p/G"))
+            .field(PUBLIC, "h", "Lp/H;")
+            .signed(&of_text("p/H"))
+            .method(PUBLIC | STATIC, "made", "(Lp/Box;)Lp/Made;")
+            .signed("(Lp/Box<*>;)Lp/Made<Ljava/lang/Integer;>;"),
+        interface("p/Box")
+            .signed(&parameter)
+            .method(abstracts, "get", &format!("(){OBJECT}"))
+            .signed("()TT;"),
+        interface("p/TextBox")
+            .implements(&["p/Box"])
+            .signed(&format!("{OBJECT}{}", of_text("p/Box"))),
+        returning("p/AnyBox", "", "Lp/Box<*>;"),
+        returning("p/OneBox", "", "Lp/Box<Ljava/lang/String;>;"),
+        returning("p/OwnBox", "", "Lp/TextBox;"),
+        both("p/AnyOne", &["p/AnyBox", "p/OneBox"]),
+        both("p/OneAny", &["p/OneBox", "p/AnyBox"]),
+        both("p/OneOwn", &["p/OneBox", "p/OwnBox"]),
+        both("p/OwnOne", &["p/OwnBox", "p/OneBox"]),
+        returning(
+            "p/Ordered",
+            "",
+            "Ljava/lang/Comparable<Ljava/lang/String;>;",
+        ),
+        returning("p/Name", "", "Ljava/lang/String;"),
+        both("p/OrderedName", &["p/Ordered", "p/Name"]),
+        both("p/NameOrdered", &["p/Name", "p/Ordered"]),
+        class("p/Around").signed(&parameter).inner(
+            PUBLIC,
+            "p/Around$In",
+            Some("p/Around"),
+            Some("In"),
+        ),
+        class("p/Around$In").inner(PUBLIC, "p/Around$In", Some("p/Around"), Some("In")),
+        interface("p/AnyIn")
+            .method(abstracts, "r", "()Lp/Around$In;")
+            .signed("()Lp/Around<*>.In;"),
+        interface("p/OneIn")
+            .method(abstracts, "r", "()Lp/Around$In;")
+            .signed("()Lp/Around<Ljava/lang/String;>.In;"),
+        both("p/Ins", &["p/AnyIn", "p/OneIn"]),
+        returning("p/AnyOf", &format!("<T:{OBJECT}>"), "Lp/Box<*>;"),
+        returning(
+            "p/OneOf",
+            &format!("<T:{OBJECT}>"),
+            "Lp/Box<Ljava/lang/String;>;",
+        ),
+        interface("p/Made")
+            .implements(&["p/AnyOf", "p/OneOf"])
+            .signed(&format!("{parameter}Lp/AnyOf<TT;>;Lp/OneOf<TT;>;")),
         // Two methods of a class file can differ only in their results.
         class("p/Results")
             .method(PUBLIC, "m", &format!("(Ljava/lang/String;){OBJECT}"))
@@ -455,7 +584,10 @@ fn a_call_with_equal_parameters_selects_one_method_or_is_ambiguous() {
     let root = with_one_signature();
     let library = root.library(&["d"]);
     for (code, expected) in [
-        ("p.ExactIsConcrete x) { x.m(\"\");", "(Ljava/lang/String;)V"),
+        (
+            "p.ExactIsConcrete x) throws Exception { x.m(\"\");",
+            "(Ljava/lang/String;)V",
+        ),
         (
             "p.GenericIsConcrete x) { x.m(\"\");",
             "(Ljava/lang/Object;)V",
@@ -473,9 +605,30 @@ fn a_call_with_equal_parameters_selects_one_method_or_is_ambiguous() {
             "p.Results x) { x.m(\"\").length();",
             "(Ljava/lang/String;)Ljava/lang/String;",
         ),
+        // The class has both methods, and only the value tells that their parameters are equal.
+        (
+            "p.Typed x) throws Exception { x.a.m(\"\");",
+            "(Ljava/lang/String;)V",
+        ),
+        ("p.Typed x) { x.b.m(\"\");", "(Ljava/lang/Object;)V"),
+        // The most exact result, in both orders.
+        ("p.AnyOne x) { x.r().get().length();", "()Lp/Box;"),
+        ("p.OneAny x) { x.r().get().length();", "()Lp/Box;"),
+        ("p.OneOwn x) { x.r().get().length();", "()Lp/TextBox;"),
+        ("p.OwnOne x) { x.r().get().length();", "()Lp/TextBox;"),
+        (
+            "p.OrderedName x) { String s = x.r() + 1;",
+            "()Ljava/lang/String;",
+        ),
+        (
+            "p.NameOrdered x) { String s = x.r() + 1;",
+            "()Ljava/lang/String;",
+        ),
+        ("p.Ins x) { Object o = x.r();", "()Lp/Around$In;"),
     ] {
         let found = references(&library, code);
-        let (_, descriptor) = found[0].split_once(':').unwrap();
+        let mut calls = found.iter().filter(|it| !it.starts_with("getfield"));
+        let (_, descriptor) = calls.next().unwrap().split_once(':').unwrap();
         assert_eq!(descriptor, expected, "{code}");
     }
     let classes = ["BothConcrete", "BothAbstract", "OfTwo", "BesideDefault"];
@@ -485,8 +638,36 @@ fn a_call_with_equal_parameters_selects_one_method_or_is_ambiguous() {
         "interface I { void m(String s); } interface J extends p.OfText, I {} \
          class X { void f(J x) { x.¦m(\"\"); } }",
     );
+    let fields = ["d", "e", "g"];
+    let of_values =
+        fields.map(|it| format!("class X {{ void f(p.Typed x) {{ x.{it}.¦m(\"\"); }} }}"));
+    sources.extend(of_values.iter().map(String::as_str));
     let message = "reference to method `m` is ambiguous";
-    refuse(&library, &[(SemanticError, message, &sources)]);
+    refuse(
+        &library,
+        &[
+            (SemanticError, message, &sources),
+            (
+                SemanticError,
+                "unreported checked exception thrown by method `m`",
+                &["class X { void f(p.Typed x) { x.a.¦m(\"\"); } }"],
+            ),
+            // The static method is the only concrete one.
+            (
+                SemanticError,
+                "static method `m` of an interface can be called only through its name",
+                &["class X { void f(p.Typed x) { x.h.¦m(\"\"); } }"],
+            ),
+            // The receiver can be raw.
+            (
+                UnsupportedSemantic,
+                "the result or declaration of method `get` is unsupported",
+                &["class X { void f(p.Box b) { p.Typed.made(b).r().¦get(); } }"],
+            ),
+        ],
+    );
+    let source = "class X { void f(p.Box b) { p.Typed.made(b).r().hashCode(); } }";
+    accept(&library, source);
 }
 
 #[test]

@@ -10,7 +10,7 @@ use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::library::{
     ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, CLONEABLE, ClassFileRecord, DeclaredException,
     JAVA_LANG_CLASS, JAVA_LANG_OBJECT, JvmMethod, LibraryError, Member, MethodRecord, NamedMethods,
-    Origin, SERIALIZABLE, Selection, Supertype, is_inherited, is_supertype,
+    Origin, SERIALIZABLE, Selection, Supertype, View, are_contained, is_inherited, is_supertype,
 };
 use crate::span::Span;
 
@@ -26,9 +26,9 @@ use super::super::library_member::{
 use super::super::member::{Denied, Found, FoundMethod, undecided_methods};
 use super::super::overriding::invocation;
 use super::super::subtyping::{
-    Support, is_castable, is_erased_subtype, is_interface, is_loosely_applicable, is_perhaps_raw,
-    is_reference_subtype, is_strict_applicable, is_subtype, least_upper_bound,
-    reference_comparison, unboxed_type,
+    Support, class_of, is_castable, is_erased_subtype, is_interface, is_loosely_applicable,
+    is_perhaps_raw, is_reference_subtype, is_strict_applicable, is_subtype, least_upper_bound,
+    library_class, reference_comparison, unboxed_type, view,
 };
 use super::super::{
     Arguments, ArrayType, CONSTRUCTOR_NAME, CallReceiver, ConditionalKind, ConstructorId,
@@ -675,7 +675,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             ReturnTypeSyntax::Type(ty) => resolve_type(&ty.base, ty.dims, ty.span, self.scope)?,
         };
         let class = self.class.classes.class_type(JAVA_LANG_CLASS)?;
-        let class = SourceType::Class(class, TypeArguments::Unknown);
+        let class = SourceType::Class(class, TypeArguments::Given);
         self.record_expr_facts(
             expr,
             exprs,
@@ -1799,8 +1799,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         for (position, &arg) in args.iter().enumerate() {
             self.add_operands(position, arg, exprs, &mut operands);
         }
-        let chosen = self.select_overload(candidates, callee, &operands)?;
-        self.convert_arguments(&chosen, args, &operands, &mut arg_types, exprs)?;
+        let mut chosen = self.select_overload(candidates, callee, &operands)?;
+        chosen.is_unchecked =
+            self.convert_arguments(&chosen, args, &operands, &mut arg_types, exprs)?;
         let arg_types = ArgumentTypes {
             types: arg_types,
             array: chosen.created_array(self.class.classes),
@@ -1833,8 +1834,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         operands.push(Operand { position, expr, ty });
     }
 
-    /// Convert the arguments for the chosen method. Reference conditional expressions among
-    /// them get their type, also in `types`.
+    /// Convert the arguments for the chosen method, and tell whether one of the conversions can be
+    /// unchecked. Reference conditional expressions among them get their type, also in `types`.
     /// Outside `select_candidate`, whose stack frame repeats for nested calls.
     #[inline(never)]
     fn convert_arguments(
@@ -1844,8 +1845,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         operands: &[Operand],
         types: &mut [SourceType],
         exprs: &ExprArena,
-    ) -> SemaResult<()> {
+    ) -> SemaResult<bool> {
         let classes = self.class.classes;
+        let mut is_unchecked = false;
         let is_polymorphic = chosen.method.is_signature_polymorphic(classes)?;
         for operands in operands.chunk_by(|a, b| a.position == b.position) {
             let position = operands[0].position;
@@ -1873,13 +1875,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             for operand in operands {
                 let is_converted = self.convert_loosely(param, operand.ty, operand.expr, exprs)?;
                 assert!(is_converted, "the argument converts to the parameter");
+                is_unchecked = is_unchecked || can_be_unchecked(classes, operand.ty, param)?;
             }
             if is_conditional {
                 self.set_conditional_type(arg, param, exprs);
                 types[position] = param;
             }
         }
-        Ok(())
+        Ok(is_unchecked)
     }
 
     /// Give a reference conditional expression, the parentheses around it, and those among its
@@ -1931,12 +1934,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if let [candidate] = &candidates[..]
             && candidate.is_signature_polymorphic(classes)?
         {
-            return Ok(Chosen {
-                method: candidates.swap_remove(0),
-                others: Vec::new(),
-                phase: Phase::Strict,
-                result: None,
-            });
+            return Ok(Chosen::only(candidates.swap_remove(0), Phase::Strict));
         }
         let mut phase = Phase::Strict;
         let mut selected = most_specific(classes, &candidates, operands, phase)?;
@@ -1951,12 +1949,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             Ok(chosen) => {
                 let method = candidates.swap_remove(chosen);
                 self.require_accessible_component(&method, phase, callee)?;
-                Ok(Chosen {
-                    method,
-                    others: Vec::new(),
-                    phase,
-                    result: None,
-                })
+                Ok(Chosen::only(method, phase))
             }
             Err(OverloadError::NoneApplicable) => Err(Diagnostic::semantic(
                 callee.name.span,
@@ -1972,10 +1965,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     it.params() == parameters
                         && (phase != Phase::VariableArity || it.is_variable_arity())
                 });
-                // The type arguments of a supertype can make different parameters equal, but one of
-                // the methods is the most specific only if the declared ones have equal erasures
-                // (JLS 25 §15.12.2.5). The class has no `abstract` or `default` method with the
-                // signature of a concrete one.
+                // Type arguments can make different parameters equal. Without exactly one concrete
+                // method, one is the most specific only if the declared parameters have equal
+                // erasures (JLS 25 §15.12.2.5).
+                if let Some(concrete) = self.only_concrete(&candidates)? {
+                    let method = candidates.swap_remove(concrete);
+                    self.require_accessible_component(&method, phase, callee)?;
+                    return Ok(Chosen::only(method, phase));
+                }
                 let erased = candidates[0].parameter_descriptors();
                 if candidates
                     .iter()
@@ -1992,6 +1989,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                             others: candidates,
                             phase,
                             result: Some(result),
+                            is_unchecked: false,
                         })
                     }
                     None => Err(unsupported("several declarations with one signature").into()),
@@ -2004,6 +2002,50 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 Err(ambiguous().into())
             }
         }
+    }
+
+    /// The position of the only one of `candidates` that is neither `abstract` nor `default`, if
+    /// there is exactly one.
+    #[inline(never)]
+    fn only_concrete(
+        &self,
+        candidates: &[MethodCandidate<'_>],
+    ) -> Result<Option<usize>, LibraryError> {
+        let mut found = None;
+        for (position, candidate) in candidates.iter().enumerate() {
+            let (types, declaring) = self.declaring_type(candidate)?;
+            let is_default = types[declaring].record.is_interface()
+                && !candidate.is_static()
+                && !candidate.is_private();
+            if candidate.is_abstract() || is_default {
+                continue;
+            }
+            if found.is_some() {
+                return Ok(None);
+            }
+            found = Some(position);
+        }
+        Ok(found)
+    }
+
+    /// The hierarchy of the owner of `candidate`, and the position of the class that declares it.
+    fn declaring_type(
+        &self,
+        candidate: &MethodCandidate<'_>,
+    ) -> Result<(&'c [Supertype], usize), LibraryError> {
+        let types = self.class.classes.supertypes(candidate.owner())?;
+        let position = match candidate {
+            MethodCandidate::Library { method, .. } => declaring_position(types, method),
+            MethodCandidate::Declared { header, .. } => {
+                let mut types = types.iter();
+                let position = types.position(|it| {
+                    let class = self.class.all.source_class(&it.record);
+                    class.is_some_and(|it| self.declares(it, header))
+                });
+                position.expect("the owner has the method")
+            }
+        };
+        Ok((types, position))
     }
 
     /// Outside `resolve_method_call`, whose stack frame repeats for nested calls.
@@ -2359,6 +2401,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.check_exceptions(&chosen, callee)?;
         let is_polymorphic = chosen.method.is_signature_polymorphic(classes)?;
         let call_type = chosen.result;
+        let is_unchecked = chosen.is_unchecked;
         let (invocation, arguments, result) = match chosen.method {
             MethodCandidate::Declared { owner, header } => {
                 let call =
@@ -2368,7 +2411,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             }
             MethodCandidate::Library { owner, method, .. } => {
                 let result = library_result.expect("the result of a library method is known");
-                let result = call_type.unwrap_or(result);
+                let mut result = call_type.unwrap_or(result);
+                if is_unchecked && result.arguments() != TypeArguments::None {
+                    // The call has the erased type (JLS 25 §15.12.2.6) if the conversion is needed.
+                    result = result.with_arguments(TypeArguments::Perhaps);
+                }
                 if is_polymorphic {
                     let params = self.polymorphic_parameters(callee, &arg_types.types)?;
                     let result = result_use.of_polymorphic(result);
@@ -3272,7 +3319,17 @@ impl MethodCandidate<'_> {
         for position in 0..count {
             let from = self.parameter_type(position, phase);
             let to = other.parameter_type(position, phase);
-            let is_as_specific = if from.is_reference() && to.is_reference() {
+            let is_as_specific = if from.arguments() == TypeArguments::Perhaps
+                && to.arguments() == TypeArguments::Perhaps
+                && self.is_declared_beside(classes, other)?
+            {
+                // Both parameters are raw, or none is.
+                let given = |ty: SourceType| ty.with_arguments(TypeArguments::Given);
+                match is_subtype(classes, given(from), given(to))? {
+                    Some(false) if is_reference_subtype(classes, from, to)? => None,
+                    answer => answer,
+                }
+            } else if from.is_reference() && to.is_reference() {
                 is_subtype(classes, from, to)?
             } else {
                 Some(is_strict_applicable(classes, from, to)?)
@@ -3284,6 +3341,28 @@ impl MethodCandidate<'_> {
             }
         }
         Ok(is_decided.then_some(true))
+    }
+
+    /// Whether one class declares this method and `other`.
+    #[inline(never)]
+    fn is_declared_beside(
+        &self,
+        classes: &ClassTable<'_>,
+        other: &Self,
+    ) -> Result<bool, LibraryError> {
+        let (
+            MethodCandidate::Library { owner, method, .. },
+            MethodCandidate::Library { method: other, .. },
+        ) = (self, other)
+        else {
+            return Ok(false);
+        };
+        let types = classes.supertypes(*owner)?;
+        let mut methods = types[declaring_position(types, method)]
+            .record
+            .methods
+            .iter();
+        Ok(methods.any(|it| std::ptr::eq(it, *other)))
     }
 
     fn is_abstract(&self) -> bool {
@@ -3307,12 +3386,7 @@ impl MethodCandidate<'_> {
                     .any(DeclaredException::has_parameter) =>
             {
                 let types = classes.supertypes(*owner)?;
-                let is_declaring = |ty: &Supertype| {
-                    let mut methods = ty.record.methods.iter();
-                    methods.any(|it| std::ptr::eq(it, *method))
-                };
-                let position = types.iter().position(is_declaring);
-                let position = position.expect("the owner has the method");
+                let position = declaring_position(types, method);
                 thrown_exceptions(classes, types, position, method)?
             }
             MethodCandidate::Library { method, .. } => {
@@ -3345,6 +3419,16 @@ impl MethodCandidate<'_> {
     }
 }
 
+/// The position of the class in `types` that declares `method`, a method of the first one.
+fn declaring_position(types: &[Supertype], method: &MethodRecord) -> usize {
+    let is_declaring = |ty: &Supertype| {
+        let mut methods = ty.record.methods.iter();
+        methods.any(|it| std::ptr::eq(it, method))
+    };
+    let position = types.iter().position(is_declaring);
+    position.expect("the owner has the method")
+}
+
 /// An expression whose value an argument can have.
 struct Operand {
     /// The position of the argument.
@@ -3352,6 +3436,21 @@ struct Operand {
     /// The operand, with parentheses around it.
     expr: ExprId,
     ty: SourceType,
+}
+
+/// Whether the conversion of an argument of type `from` to the parameter type `to` can be an
+/// unchecked one (JLS 25 §5.1.9).
+fn can_be_unchecked(
+    classes: &ClassTable<'_>,
+    from: SourceType,
+    to: SourceType,
+) -> Result<bool, LibraryError> {
+    if to.arguments() == TypeArguments::None {
+        return Ok(false);
+    }
+    let class = library_class(to);
+    let seen = class.map(|it| view(classes, from, it)).transpose()?;
+    Ok(seen.is_some_and(|it| it != View::NotRaw))
 }
 
 /// The number of the arguments that have these operands. Each has at least one.
@@ -3409,6 +3508,8 @@ struct Chosen<'c> {
     phase: Phase,
     /// The type of the call, if the results of `others` have a part in it.
     result: Option<SourceType>,
+    /// Whether an unchecked conversion was or could have been needed for the arguments.
+    is_unchecked: bool,
 }
 
 /// How the arguments of a call are matched with the parameters of a method.
@@ -3456,7 +3557,17 @@ fn variable_arity_type(parameters: &[SourceType], position: usize) -> SourceType
     }
 }
 
-impl Chosen<'_> {
+impl<'c> Chosen<'c> {
+    fn only(method: MethodCandidate<'c>, phase: Phase) -> Self {
+        Self {
+            method,
+            others: Vec::new(),
+            phase,
+            result: None,
+            is_unchecked: false,
+        }
+    }
+
     /// The type of the array that a call with variable arity creates (JLS 25 §15.12.4.2). The
     /// one in the descriptor can have wider elements.
     fn created_array(&self, classes: &ClassTable<'_>) -> Option<ArrayType> {
@@ -3519,36 +3630,66 @@ fn preferred_candidate(
         };
         results.push(result);
     }
-    match substitutable_result(&results, |a, b| is_subtype(classes, a, b))? {
-        Substitutable::At(position) => return Ok(Some((position, results[position]))),
-        Substitutable::None => {}
-        Substitutable::Undecided => return Ok(None),
+    // Members of one receiver: if one of them can be raw, the type of the call can be so too.
+    let given = |ty: SourceType| match ty.arguments() {
+        TypeArguments::Perhaps => ty.with_arguments(TypeArguments::Given),
+        TypeArguments::None | TypeArguments::Given | TypeArguments::Known(_) => ty,
+    };
+    let accepted =
+        match substitutable_results(&results, |a, b| is_subtype(classes, given(a), given(b)))? {
+            Some(accepted) => accepted,
+            None => return Ok(None),
+        };
+    if let [first, ..] = accepted[..] {
+        let is_contained = |a: SourceType, b: SourceType| match (a.arguments(), b.arguments()) {
+            _ if a == b => true,
+            (TypeArguments::Known(a), TypeArguments::Known(b)) => {
+                are_contained(&classes.arguments(a), &classes.arguments(b))
+            }
+            _ => false,
+        };
+        let mut positions = accepted.iter().copied();
+        let exact = positions.find(|&it| {
+            let mut others = accepted.iter();
+            others.all(|&other| is_contained(results[it], results[other]))
+        });
+        let (position, result) = match exact {
+            Some(position) => (position, results[position]),
+            None => (first, results[first].with_arguments(TypeArguments::Given)),
+        };
+        let is_perhaps = |it: &usize| results[*it].arguments() == TypeArguments::Perhaps;
+        let result = if accepted.iter().any(is_perhaps) {
+            result.with_arguments(TypeArguments::Perhaps)
+        } else {
+            result
+        };
+        return Ok(Some((position, result)));
     }
     // An unchecked conversion makes a raw result substitutable for one with type arguments
     // (§8.4.5). The arguments can then remain in the type of the call.
     let erased = |a, b| is_reference_subtype(classes, a, b).map(Some);
-    Ok(match substitutable_result(&results, erased)? {
-        Substitutable::At(position) => {
-            let result = results[position].with_arguments(TypeArguments::Unknown);
-            Some((position, result))
-        }
-        Substitutable::None | Substitutable::Undecided => None,
-    })
+    let accepted = substitutable_results(&results, erased)?.unwrap_or_default();
+    let Some(&position) = accepted.first() else {
+        return Ok(None);
+    };
+    let result = results[position];
+    let has_raw_type = class_of(result).map(|it| classes.has_raw_type(it));
+    let result = if has_raw_type.transpose()? == Some(true) {
+        result.with_arguments(TypeArguments::Perhaps)
+    } else {
+        result
+    };
+    Ok(Some((position, result)))
 }
 
-/// The first result that can take the place of all others.
-enum Substitutable {
-    At(usize),
-    None,
-    /// The class files leave it open.
-    Undecided,
-}
-
-fn substitutable_result(
+/// The positions of the results that can take the place of all others. Nothing if there is none
+/// and the class files leave it open for one.
+fn substitutable_results(
     results: &[SourceType],
     is_subtype: impl Fn(SourceType, SourceType) -> Result<Option<bool>, LibraryError>,
-) -> Result<Substitutable, LibraryError> {
-    let mut found = Substitutable::None;
+) -> Result<Option<Vec<usize>>, LibraryError> {
+    let mut found = Vec::new();
+    let mut is_open = false;
     'results: for (position, &result) in results.iter().enumerate() {
         let mut is_decided = true;
         for &other in results {
@@ -3564,11 +3705,12 @@ fn substitutable_result(
             }
         }
         if is_decided {
-            return Ok(Substitutable::At(position));
+            found.push(position);
+        } else {
+            is_open = true;
         }
-        found = Substitutable::Undecided;
     }
-    Ok(found)
+    Ok((!found.is_empty() || !is_open).then_some(found))
 }
 
 enum OverloadError {

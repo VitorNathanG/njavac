@@ -8,13 +8,13 @@ use super::signature::{Element, ErasedType, Primitive};
 /// How many types and wildcards a substitution can produce for one type.
 const MAX_PRODUCED: usize = 1024;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct GenericType {
     pub(crate) element: GenericElement,
     pub(crate) dims: u8,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum GenericElement {
     Primitive(Primitive),
     Class {
@@ -37,7 +37,7 @@ pub(crate) enum GenericElement {
 }
 
 /// The type arguments of a class or of one that encloses it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct LevelArguments {
     /// The length of the binary name of the class, with which that of the whole type begins.
     pub(crate) name_length: usize,
@@ -45,7 +45,7 @@ pub(crate) struct LevelArguments {
 }
 
 /// A type argument (JLS 25 §4.5.1).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum TypeArgument {
     Exact(GenericType),
     /// `?`, also with the bound `Object`.
@@ -89,6 +89,18 @@ pub(super) fn all_equal<T>(
     all_hold(a.iter().zip(b).map(|(a, b)| is_equal(a, b)))
 }
 
+/// Whether it is certain that each type argument `own` is contained in that of `other`, which
+/// belongs to the same class (JLS 25 §4.5.1).
+pub(crate) fn are_contained(own: &[LevelArguments], other: &[LevelArguments]) -> bool {
+    let is_contained = |(a, b): (&LevelArguments, &LevelArguments)| {
+        let mut pairs = a.arguments.iter().zip(&b.arguments);
+        a.name_length == b.name_length
+            && a.arguments.len() == b.arguments.len()
+            && pairs.all(|(a, b)| b.certainly_contains(a))
+    };
+    own.len() == other.len() && own.iter().zip(other).all(is_contained)
+}
+
 impl GenericType {
     pub(super) const UNKNOWN: Self = Self::unknown(0);
 
@@ -120,17 +132,11 @@ impl GenericType {
         let (Some(own), Some(other)) = (self.arguments(), other.arguments()) else {
             return false;
         };
-        let is_contained = |(a, b): (&LevelArguments, &LevelArguments)| {
-            let mut pairs = a.arguments.iter().zip(&b.arguments);
-            a.name_length == b.name_length
-                && a.arguments.len() == b.arguments.len()
-                && pairs.all(|(a, b)| b.certainly_contains(a))
-        };
-        own.len() == other.len() && own.iter().zip(other).all(is_contained)
+        are_contained(own, other)
     }
 
     /// The type arguments of a class type or of the element of an array, if they are known.
-    pub(super) fn arguments(&self) -> Option<&[LevelArguments]> {
+    pub(crate) fn arguments(&self) -> Option<&[LevelArguments]> {
         match &self.element {
             GenericElement::Class { arguments, .. } => arguments.as_deref(),
             _ => None,
@@ -193,7 +199,7 @@ impl GenericType {
     }
 
     /// Whether a type parameter is anywhere in the type.
-    pub(super) fn has_type_parameter(&self) -> bool {
+    pub(crate) fn has_type_parameter(&self) -> bool {
         let arguments = match &self.element {
             GenericElement::Named(_)
             | GenericElement::Variable { .. }
@@ -214,7 +220,7 @@ impl GenericType {
     /// class file also has the arguments that the source leaves out, as in `Outer<T>.Base` for
     /// `Base`. Such a `T` can belong to another class than the one that names the type, and
     /// nothing tells it from a `T` in scope.
-    pub(super) fn forget_outer_parameters(&mut self) {
+    pub(crate) fn forget_outer_parameters(&mut self) {
         let GenericElement::Class {
             name,
             arguments: Some(levels),
@@ -436,7 +442,7 @@ impl TypeArgument {
 }
 
 /// The types of a method as a member of a class.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum MemberTypes {
     /// Those of the descriptor, and no type parameters.
     Erased,
@@ -445,7 +451,7 @@ pub(super) enum MemberTypes {
     Unreadable,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct GenericSignature {
     /// The bounds of each type parameter.
     pub(super) bounds: Vec<Vec<GenericType>>,

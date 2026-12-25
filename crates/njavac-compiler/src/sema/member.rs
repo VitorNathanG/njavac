@@ -8,7 +8,7 @@ use crate::ast::{ClassId, ClassTable, ClassType, ClassUse, Name};
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::library::{
     ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, ClassFileRecord, FieldRecord, JAVA_LANG_OBJECT,
-    LibraryError, MethodRecord, Origin, Supertype, is_inherited,
+    LibraryError, MethodRecord, Origin, Supertype, View, is_inherited,
 };
 use crate::span::Span;
 
@@ -205,14 +205,25 @@ impl<'a> Members<'a> {
 
     /// How a type of `class` sees the members of the one at `position` of its hierarchy.
     fn member_view(self, class: ClassUse, position: usize) -> Result<MemberView<'a>, LibraryError> {
-        // A class without type parameters is not raw itself, also if a supertype is missing.
-        let record = self.classes.record(class.class)?;
-        if position == 0 && !record.is_generic() {
-            return Ok(MemberView(None));
+        let classes = self.classes;
+        // The supertypes can be missing, and only the type parameters of the class itself need
+        // them.
+        let own_view = (position == 0).then(|| classes.own_view(class));
+        let own_view = own_view.transpose()?;
+        if let Some(view) = own_view
+            && (view != View::NotRaw || !classes.record(class.class)?.is_generic())
+        {
+            return Ok(MemberView {
+                view,
+                ..MemberView::DECLARED
+            });
         }
-        let has_arguments = class.arguments.are_given();
-        let hierarchy = self.classes.hierarchy(class.class)?;
-        Ok(MemberView(Some(hierarchy.seen(has_arguments, position))))
+        let (view, seen) = classes.seen(class, position)?;
+        Ok(MemberView {
+            view: own_view.unwrap_or(view),
+            substitution: seen.substitution.as_ref(),
+            receiver: class,
+        })
     }
 
     /// `field`, which the class at `position` of the hierarchy of `class` declares.
@@ -225,7 +236,7 @@ impl<'a> Members<'a> {
         let view = if field.ty.generic.is_some() && !field.is_static() {
             self.member_view(class, position)?
         } else {
-            MemberView(None)
+            MemberView::DECLARED
         };
         Ok(FoundField::Library { field, view })
     }
@@ -246,7 +257,7 @@ impl<'a> Members<'a> {
         let view = if has_view {
             self.member_view(class, position)?
         } else {
-            MemberView(None)
+            MemberView::DECLARED
         };
         let is_of_object = declaring.name == JAVA_LANG_OBJECT && !declaring.is_interface();
         Ok(FoundMethod::Library {

@@ -6,7 +6,7 @@ use super::JAVA_LANG_OBJECT;
 use super::class_file::MAX_NESTING;
 use super::generic::{GenericElement, GenericType, LevelArguments, TypeArgument};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Primitive {
     Boolean,
     Byte,
@@ -19,7 +19,7 @@ pub(crate) enum Primitive {
 }
 
 /// The element type of an erased type.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Element {
     Primitive(Primitive),
     /// The binary name with slashes.
@@ -27,7 +27,7 @@ pub(crate) enum Element {
 }
 
 /// A type as descriptors express it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ErasedType {
     pub(crate) element: Element,
     pub(crate) dims: u8,

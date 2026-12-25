@@ -344,18 +344,10 @@ pub(crate) fn certainly_converts(
     let itself = if own_levels.is_empty() {
         scope.named(&types[0].record, true)
     } else {
-        let Some(own_arguments) = arguments_in_scope(&types[0], own_levels) else {
+        let Some(own_types) = types_of_parameters(&types[0], own_levels) else {
             return false;
         };
-        let names = scope.levels.iter().flat_map(|(_, parameters)| parameters);
-        let names = names.map(|it| Arc::clone(&it.name));
-        let own_types = own_arguments.into_iter().map(|it| match it {
-            TypeArgument::Exact(ty) => ty.clone(),
-            TypeArgument::Unbounded | TypeArgument::Extends(_) | TypeArgument::Super(_) => {
-                GenericType::UNKNOWN
-            }
-        });
-        Link::Typed(names.zip(own_types).collect())
+        Link::Typed(own_types)
     };
     let links = ways(types, itself).swap_remove(position);
     let [Link::Typed(seen)] = &links[..] else {
@@ -380,6 +372,26 @@ pub(crate) fn certainly_converts(
     }
     let mut pairs = seen.iter().zip(other_arguments);
     pairs.all(|((_, ty), argument)| argument.certainly_contains(&TypeArgument::Exact(ty.clone())))
+}
+
+/// The types that a type of `class` with the type arguments `levels` gives the type parameters in
+/// its scope. That of a parameter with a wildcard is not known. Nothing if the numbers differ, as
+/// for class files of different versions.
+pub(crate) fn types_of_parameters(
+    class: &Supertype,
+    levels: &[LevelArguments],
+) -> Option<Substitution> {
+    let arguments = arguments_in_scope(class, levels)?;
+    let parameters = class.scope.levels.iter();
+    let parameters = parameters.flat_map(|(_, parameters)| parameters);
+    let types = arguments.into_iter().map(|it| match it {
+        TypeArgument::Exact(ty) => ty.clone(),
+        TypeArgument::Unbounded | TypeArgument::Extends(_) | TypeArgument::Super(_) => {
+            GenericType::UNKNOWN
+        }
+    });
+    let names = parameters.map(|it| Arc::clone(&it.name));
+    Some(names.zip(types).collect())
 }
 
 /// The type arguments `levels` of a type of `class` for each type parameter in its scope. Nothing
@@ -453,16 +465,17 @@ impl Scope {
         !self.levels.is_empty() || self.missing.is_some()
     }
 
-    /// The type that the source names as `class`, which has this scope, with or without type
-    /// arguments. Those of enclosing classes are not known.
+    /// The type of `class`, which has this scope, with or without type arguments. Those of
+    /// enclosing classes are not known.
     fn named(&self, class: &ClassFileRecord, has_arguments: bool) -> Link {
         let is_own = |(level, _): &(Arc<str>, _)| **level == *class.name;
-        if self.missing.is_some() || !self.levels.iter().all(is_own) {
-            Link::NotKnown
-        } else if self.levels.is_empty() || has_arguments {
-            Link::Typed(self.types.clone())
-        } else {
+        if !has_arguments && self.levels.iter().any(is_own) {
+            // Without its own type arguments, the type is raw, whatever is around the class.
             Link::Raw
+        } else if self.missing.is_some() || !self.levels.iter().all(is_own) {
+            Link::NotKnown
+        } else {
+            Link::Typed(self.types.clone())
         }
     }
 
@@ -538,6 +551,22 @@ fn enclosing_file(class: &ClassFileRecord, is_source: &dyn Fn(&str) -> bool) -> 
     let name = class.enclosing_instance()?;
     let is_replaced = class.origin != Origin::Jdk && is_source(name);
     (!is_replaced).then(|| name.to_owned())
+}
+
+/// Whether `class` or one of its enclosing instances has type parameters, or the class file of
+/// one is missing. `is_source` knows the binary names of the source classes.
+pub(super) fn has_raw_type(
+    library: &Library,
+    class: &ClassFileRecord,
+    is_source: &dyn Fn(&str) -> bool,
+) -> Result<bool, LibraryError> {
+    if class.is_generic() {
+        return Ok(true);
+    }
+    if class.enclosing_instance().is_none() {
+        return Ok(false);
+    }
+    Ok(Scope::of(library, class, is_source)?.has_raw_type())
 }
 
 /// Whether an inner class is a member of a class with type parameters, directly or through

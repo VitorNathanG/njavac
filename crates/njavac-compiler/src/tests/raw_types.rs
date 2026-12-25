@@ -79,8 +79,61 @@ fn classes() -> Root {
             .field(PUBLIC, "typed", "Lp/Base;")
             .signed(typed)
             .field(PUBLIC, "gone", "Lp/Gone$In;")
+            .field(PUBLIC, "within", "Lp/Outer$Within;")
+            .signed("Lp/Outer<Ljava/lang/String;>.Within;")
+            .field(PUBLIC, "low", "Lp/Low;")
+            .signed("Lp/Low<Ljava/lang/Integer;>;")
+            .field(PUBLIC, "text", "Lp/Low;")
+            .signed("Lp/Low<Ljava/lang/String;>;")
             .method(PUBLIC, "all", bases)
             .signed(&format!("()[{typed}")),
+        // The raw type sees a raw `Base`.
+        class("p/Direct")
+            .extends("p/Base")
+            .signed(&format!("{parameter}{typed}")),
+        interface("p/X").signed(&generic),
+        interface("p/Y"),
+        class("p/WithText")
+            .implements(&["p/X", "p/Y"])
+            .signed(&format!("{OBJECT}Lp/X<Ljava/lang/String;>;Lp/Y;")),
+        class("p/WithRaw").implements(&["p/X", "p/Y"]),
+        // The class of the parameter has a missing superclass.
+        class("p/Broken").extends("gone/Class").signed(&generic),
+        class("p/Make")
+            .method(PUBLIC | STATIC, "low", "(Lp/Base;)Lp/Low;")
+            .signed("(Lp/Base<*>;)Lp/Low<Ljava/lang/Integer;>;")
+            .method(PUBLIC | STATIC, "direct", "(Lp/Base;)Lp/Direct;")
+            .signed("(Lp/Base<*>;)Lp/Direct<Ljava/lang/Integer;>;")
+            .method(PUBLIC | STATIC, "results", "(Lp/Base;)Lp/Results;")
+            .signed("(Lp/Base<*>;)Lp/Results<Ljava/lang/Integer;>;")
+            .method(PUBLIC | STATIC, "two", "(Lp/Base;)Lp/TwoLists;")
+            .signed("(Lp/Base<*>;)Lp/TwoLists<Ljava/lang/Integer;>;")
+            .method(PUBLIC | STATIC, "base", "(Lp/Base;)Lp/Base;")
+            .signed(&format!("(Lp/Base<*>;){typed}"))
+            .method(PUBLIC | STATIC, "array", "([Lp/Base;)Lp/Base;")
+            .signed(&format!("([Lp/Base<*>;){typed}"))
+            .method(PUBLIC | STATIC | VARARGS, "many", "([Lp/Base;)Lp/Base;")
+            .signed(&format!("([Lp/Base<*>;){typed}"))
+            .method(PUBLIC | STATIC, "x", "(Lp/X;)Lp/Base;")
+            .signed(&format!("(Lp/X<*>;){typed}"))
+            .method(PUBLIC | STATIC, "broken", "(Lp/Broken;)Lp/Base;")
+            .signed(&format!("(Lp/Broken<*>;){typed}"))
+            .method(PUBLIC | STATIC, "literal", "(Ljava/lang/Class;)Lp/Base;")
+            .signed(&format!("(Ljava/lang/Class<*>;){typed}")),
+        // Two overloads of one class are raw together.
+        interface("p/TwoLists")
+            .signed(&generic)
+            .method(PUBLIC | ABSTRACT, "take", "(Lp/Base;)V")
+            .signed("(Lp/Base<*>;)V")
+            .method(PUBLIC | ABSTRACT, "take", "(Lp/Child;)V")
+            .signed("(Lp/Child<*>;)V")
+            .method(PUBLIC | ABSTRACT, "take", "(Lp/OverRaw;)V")
+            .signed("(Lp/OverRaw<*>;)V"),
+        // `OverRaw<?>` is no subtype of `Base<?>`, but the raw types are subtypes.
+        class("p/OverRaw")
+            .extends("p/Base")
+            .signed(&format!("{parameter}Lp/Base;")),
+        class("p/BesideLow").extends("p/Mid"),
         class("p/Plain")
             .inner(PUBLIC, "p/Plain$Box", Some("p/Plain"), Some("Box"))
             .inner(PUBLIC, "p/Plain$Broken", Some("p/Plain"), Some("Broken")),
@@ -104,16 +157,23 @@ fn classes() -> Root {
         class("p/Outer$Within")
             .extends("p/Base")
             .signed("Lp/Base<TT;>;")
+            .field(PUBLIC, "own", "Lp/Base;")
+            .signed(typed)
+            .field(PUBLIC, "of", OBJECT)
+            .signed("TT;")
             .inner(PUBLIC, "p/Outer$Within", Some("p/Outer"), Some("Within")),
+        // The class names the type argument of the enclosing one.
+        class("p/OfWithin")
+            .extends("p/Outer$Within")
+            .signed("Lp/Outer<Ljava/lang/String;>.Within;"),
         class("p/D")
             .extends("p/Outer")
             .signed("Lp/Outer<Ljava/lang/String;>;"),
-        class("p/Plain$Broken").extends("p/Missing").inner(
-            PUBLIC,
-            "p/Plain$Broken",
-            Some("p/Plain"),
-            Some("Broken"),
-        ),
+        class("p/Plain$Broken")
+            .extends("p/Missing")
+            .inner(PUBLIC, "p/Plain$Broken", Some("p/Plain"), Some("Broken"))
+            .field(PUBLIC, "own", "Lp/Base;")
+            .signed(typed),
         interface("p/Value")
             .signed(&generic)
             .method(PUBLIC | ABSTRACT, "value", &getter)
@@ -354,8 +414,75 @@ fn members_of_raw_types_have_erased_types() {
     );
 }
 
+/// The overload for String is selected only if the type of the value is known.
 #[test]
-fn members_of_types_with_arguments_are_refused() {
+fn values_have_type_arguments_if_they_are_certainly_not_raw() {
+    let root = classes();
+    let library = root.library(&["d"]);
+    let selected = |body: &str| {
+        let source = format!(
+            "class X {{ static void f({body} }} \
+             static void over(Object o) {{}} static void over(String s) {{}} }}"
+        );
+        let found = references(&library, &source);
+        let call = found.last().expect("a call").clone();
+        call.strip_prefix("static X.over:").map(str::to_owned)
+    };
+    for body in [
+        "p.User u) { over(u.typed.get());",
+        "p.User u, p.Base b) { over((u.typed = b).get());",
+        "p.User u) { over(u.all()[0].get());",
+        "p.User u) { over(u.all().clone()[0].get());",
+        "p.User u) { over(u.typed.names().get());",
+        // A static member of a raw type keeps its type.
+        ") { over(p.Base.made().get());",
+        ") { over(p.Base.first.get());",
+        // `Mid` keeps the argument for `Base`, whether `Low` is raw or not.
+        "p.Low l) { over(l.next.get());",
+        "p.Base b) { over(p.Make.low(b).get());",
+        "boolean c, p.User u) { over((c ? u.low : u.text).get());",
+        "p.User u) { over(u.within.own.get());",
+        "p.OfWithin w) { over(w.get());",
+        // No unchecked conversion.
+        "p.User u) { over(p.Make.base(u.typed).get());",
+        "p.User u) { over(p.Make.array(u.all()).get());",
+        "p.User u, p.Mid m) { over(p.Make.many(u.typed, m, null).get());",
+        ") { over(p.Make.base(null).get());",
+        ") { over(p.Make.literal(String.class).get());",
+        "p.WithText t) { over(p.Make.x(t).get());",
+        "boolean c, p.User u) { over(p.Make.base(c ? u.typed : null).get());",
+        // Conditional expressions.
+        "boolean c, p.User u) { over((c ? u.typed : p.Base.first).get());",
+        "boolean c, p.User u) { over((c ? u.typed : null).get());",
+        "boolean c, p.Low l, p.BesideLow o) { over((c ? l : o).names().get());",
+    ] {
+        let expected = Some("(Ljava/lang/String;)V".to_owned());
+        assert_eq!(selected(body), expected, "{body}");
+    }
+    for body in [
+        // The class has type parameters itself, so its name alone is the raw type.
+        "p.Outer.In i) { over(i.get());",
+        "p.User u) { over(u.gone.get());",
+        "p.RawChild r) { over(r.names().get());",
+    ] {
+        assert_eq!(selected(body), Some(format!("({OBJECT})V")), "{body}");
+    }
+    // Nothing depends on arguments that are not known.
+    for body in [
+        "p.Base b) { p.Make.base(b).names();",
+        "p.Broken b) { p.Make.broken(b).names();",
+        "p.Plain.Broken b) { b.own.names();",
+        "p.Outer.Within w) { w.names().names();",
+        "p.User u) { u.typed.set(null);",
+        "p.Base b, p.Child c) { p.Make.two(b).take(c);",
+    ] {
+        let source = format!("class X {{ void f({body} }} }}");
+        references(&library, &source);
+    }
+}
+
+#[test]
+fn members_of_types_that_can_be_raw_are_refused() {
     let get = "the result or declaration of method `get` is unsupported";
     let set = "a generic or inaccessible type in a call of method `set` is unsupported";
     let read = "the result or declaration of method `read` is unsupported";
@@ -365,20 +492,22 @@ fn members_of_types_with_arguments_are_refused() {
             UnsupportedSemantic,
             get,
             &[
-                "p.User u) { u.typed.get();",
-                "p.User u, p.Base b) { (u.typed = b).get();",
-                "p.User u) { u.all()[0].get();",
-                "p.User u) { u.all().clone()[0].get();",
-                // A static member of a raw type keeps its type.
-                ") { p.Base.made().get();",
-                ") { p.Base.first.get();",
-                "p.Low l) { l.next.get();",
                 "boolean c, p.Base b, p.Mid m) { (c ? b : m).get();",
                 "boolean c, p.Base b, p.Mid m) { (c ? m : b).get();",
                 "boolean c, p.Base b, p.User u) { (c ? u.typed : b).get();",
-                // It is not known whether these are raw.
-                "p.Outer.In i) { i.get();",
-                "p.User u) { u.gone.get();",
+                "p.Base b) { p.Make.direct(b).get();",
+                "p.Outer.Within w) { w.names().get();",
+                "p.Outer.Within w) { w.own.get();",
+                // The argument can need an unchecked conversion.
+                "p.Base b) { p.Make.base(b).get();",
+                "p.Base b) { p.Make.base(p.Make.base(b)).get();",
+                "p.Base b) { p.Make.direct(b).names().get();",
+                "boolean c, p.User u, p.Base b) { p.Make.base(c ? u.typed : b).get();",
+                "p.Base[] b) { p.Make.array(b).get();",
+                "p.Base[] b) { p.Make.many(b).get();",
+                "p.User u, p.Base b) { p.Make.many(u.typed, b).get();",
+                "p.Broken b) { p.Make.broken(b).get();",
+                "boolean c, p.WithText[] t, p.WithRaw[] r) { p.Make.x((c ? t : r)[0]).get();",
                 // The result can have the argument of the other method.
                 "p.AB x) { x.m().get();",
                 "p.BA x) { x.m().get();",
@@ -387,7 +516,23 @@ fn members_of_types_with_arguments_are_refused() {
         (
             UnsupportedSemantic,
             set,
-            &["p.User u) { u.typed.set(null);"],
+            &["p.Base b) { p.Make.direct(b).set(\"a\");"],
+        ),
+        (
+            UnsupportedSemantic,
+            "the type of field `of` is unsupported",
+            &["p.User u) { Object o = u.within.of;"],
+        ),
+        // Raw `Results` has other parameters for the method of `Numbers`.
+        (
+            UnsupportedSemantic,
+            "a generic or inaccessible type in a call of method `n` is unsupported",
+            &["p.Base b) { p.Make.results(b).n(b);"],
+        ),
+        (
+            UnsupportedSemantic,
+            "a generic or inaccessible type in a call of method `take` is unsupported",
+            &["p.Base b, p.OverRaw o) { p.Make.two(b).take(o);"],
         ),
         (UnsupportedSemantic, read, &["p.Twice t) { t.read();"]),
         (
