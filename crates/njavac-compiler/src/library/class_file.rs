@@ -17,8 +17,12 @@ pub(crate) const ACC_PROTECTED: u16 = 0x0004;
 pub(crate) const ACC_STATIC: u16 = 0x0008;
 pub(crate) const ACC_FINAL: u16 = 0x0010;
 pub(crate) const ACC_SYNCHRONIZED: u16 = 0x0020;
+/// Of a method. The same bit of a field is `ACC_VOLATILE`.
 pub(crate) const ACC_BRIDGE: u16 = 0x0040;
+pub(crate) const ACC_VOLATILE: u16 = 0x0040;
+/// Of a method. The same bit of a field is `ACC_TRANSIENT`.
 pub(crate) const ACC_VARARGS: u16 = 0x0080;
+pub(crate) const ACC_TRANSIENT: u16 = 0x0080;
 pub(crate) const ACC_NATIVE: u16 = 0x0100;
 pub(crate) const ACC_INTERFACE: u16 = 0x0200;
 pub(crate) const ACC_ABSTRACT: u16 = 0x0400;

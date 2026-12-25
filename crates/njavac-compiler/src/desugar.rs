@@ -58,7 +58,7 @@ pub(crate) struct LoweredMethod<'a> {
     /// The flags of the parameters, if one has flags that the class file must tell: for a
     /// constructor of an inner class, whose first parameter the source does not declare.
     pub(crate) parameter_flags: Vec<u16>,
-    /// None for an abstract method.
+    /// None for an abstract or native method.
     pub(crate) body: Option<Body<'a>>,
 }
 
@@ -472,8 +472,7 @@ fn declared_method<'a>(
                 End::Unreachable
             },
         }),
-        MethodBody::Abstract => None,
-        MethodBody::Native => unreachable!("native method passed the analysis"),
+        MethodBody::Native | MethodBody::Abstract => None,
     };
     method(header, body)
 }

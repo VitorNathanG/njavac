@@ -360,17 +360,6 @@ fn field_modifiers_are_checked() {
             &["volatile final int x = 1;"],
         )],
     );
-    assert_rejections(
-        UnsupportedSemantic,
-        &[(
-            "transient and volatile field modifiers are unsupported",
-            &[
-                "transient int x;",
-                "volatile int x;",
-                "transient final int x = 1;",
-            ],
-        )],
-    );
 }
 
 #[test]
@@ -803,8 +792,10 @@ fn overrides_keep_the_result_and_the_access_of_object_methods() {
 fn members_have_exactly_their_declared_flags() {
     let class = compile_body(
         "int a; public int b; protected int c; private static int d; \
+         transient int e, f; static volatile int g; private transient volatile int h; \
          C() {} public C(int x) {} protected C(long x) {} private C(double x) {} \
-         void m() {} private final void n() {} public void main(String[] a) {}",
+         void m() {} private final void n() {} public void main(String[] a) {} \
+         native int o(long x); private static final synchronized native void p(int... x);",
     );
     let fields: Vec<_> = class
         .fields
@@ -823,7 +814,11 @@ fn members_have_exactly_their_declared_flags() {
             ("a", "I", 0),
             ("b", "I", 1),
             ("c", "I", 4),
-            ("d", "I", 0x000a)
+            ("d", "I", 0x000a),
+            ("e", "I", 0x0080),
+            ("f", "I", 0x0080),
+            ("g", "I", 0x0048),
+            ("h", "I", 0x00c2),
         ]
     );
     let methods: Vec<_> = class
@@ -848,6 +843,8 @@ fn members_have_exactly_their_declared_flags() {
             ("m", "()V", 0, 1),
             ("n", "()V", 0x0012, 1),
             ("main", "([Ljava/lang/String;)V", 1, 2),
+            ("o", "(J)I", 0x0100, 0),
+            ("p", "([I)V", 0x01ba, 0),
         ]
     );
     assert_eq!(method(&compile_body(""), "<init>", "()V").access_flags, 1);

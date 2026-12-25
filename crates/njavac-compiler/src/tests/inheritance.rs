@@ -1395,6 +1395,11 @@ fn abstract_methods_need_an_implementation() {
             ),
             (
                 ParseError,
+                "native methods cannot have a body",
+                &["class X { static ¦native void m() {} }"],
+            ),
+            (
+                ParseError,
                 "missing method body, or declare `abstract` or `native`",
                 &["abstract class X { void ¦m(); }"],
             ),

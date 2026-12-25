@@ -577,8 +577,7 @@ pub(super) fn analyze_method(
                 jls_reachable = analyzer.validate_stmt(stmt, exprs, jls_reachable)?;
             }
         }
-        MethodBody::Abstract => return analyzer.finish(),
-        MethodBody::Native => unreachable!("native method reached analyzer"),
+        MethodBody::Native | MethodBody::Abstract => return analyzer.finish(),
     }
     if !header.return_type.is_void() && jls_reachable {
         return Err(Diagnostic::semantic(method.span, "missing return statement").into());

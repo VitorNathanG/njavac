@@ -33,10 +33,11 @@ use super::super::subtyping::{
 };
 use super::super::{
     Arguments, ArrayType, CONSTRUCTOR_NAME, CallReceiver, ConditionalKind, ConstructorId,
-    Conversion, DirectAttribution, EnclosingInstance, ExprFacts, FieldAccess, MemberValue,
-    MethodHeader, ResolvedCall, ResolvedInvocation, ResolvedVar, SourceType, UseConversion,
-    binary_promote, conditional_numeric_type, erasures, is_implicit_constant_narrowing,
-    is_integral, is_numeric, primitive_widens_to, resolve_type, select_chain_root, unary_promote,
+    Conversion, DirectAttribution, EnclosingInstance, ExprFacts, FieldAccess, Implementation,
+    MemberValue, MethodHeader, ResolvedCall, ResolvedInvocation, ResolvedVar, SourceType,
+    UseConversion, binary_promote, conditional_numeric_type, erasures,
+    is_implicit_constant_narrowing, is_integral, is_numeric, primitive_widens_to, resolve_type,
+    select_chain_root, unary_promote,
 };
 use super::type_variables::MemberKind;
 use super::{
@@ -3413,7 +3414,9 @@ impl MethodCandidate<'_> {
 
     fn is_abstract(&self) -> bool {
         match self {
-            MethodCandidate::Declared { header, .. } => header.is_abstract,
+            MethodCandidate::Declared { header, .. } => {
+                header.implementation == Implementation::Abstract
+            }
             MethodCandidate::Library { method, .. } => method.is_abstract(),
         }
     }

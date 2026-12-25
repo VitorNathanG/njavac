@@ -68,9 +68,9 @@ use crate::diagnostic::{CompileError, Diagnostic, SemaError, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::java_string::JavaString;
 use crate::library::{
-    ACC_ABSTRACT, ACC_FINAL, ACC_STATIC, ACC_SYNCHRONIZED, ACC_VARARGS, Access, Body,
-    DeclaredException, FieldRecord, JAVA_LANG_CLASS, Library, LibraryError, MethodRecord, Origin,
-    SERIALIZABLE, Selection, Supertype,
+    ACC_ABSTRACT, ACC_FINAL, ACC_NATIVE, ACC_STATIC, ACC_SYNCHRONIZED, ACC_TRANSIENT, ACC_VARARGS,
+    ACC_VOLATILE, Access, Body, DeclaredException, FieldRecord, JAVA_LANG_CLASS, Library,
+    LibraryError, MethodRecord, Origin, SERIALIZABLE, Selection, Supertype,
 };
 use crate::span::Span;
 use accessor::{Accessors, NAME_PREFIX};
@@ -174,6 +174,8 @@ pub struct FieldInfo {
     pub(crate) declaration: Span,
     pub(crate) visibility: Visibility,
     pub(crate) finality: Finality,
+    is_transient: bool,
+    is_volatile: bool,
     /// The erasure of the declared type.
     pub(crate) ty: Type,
     source_type: SourceType,
@@ -190,7 +192,11 @@ impl FieldInfo {
 
     /// The access flags in the class file.
     pub(crate) fn flags(&self) -> u16 {
+        let transient_flag = if self.is_transient { ACC_TRANSIENT } else { 0 };
+        let volatile_flag = if self.is_volatile { ACC_VOLATILE } else { 0 };
         member_flags(self.visibility, self.is_static, self.is_final())
+            | transient_flag
+            | volatile_flag
     }
 
     pub(crate) fn constant_value(&self) -> Option<&CompileConstant> {
@@ -205,15 +211,24 @@ fn member_flags(visibility: Visibility, is_static: bool, is_final: bool) -> u16 
     visibility.flags() | static_flag | final_flag
 }
 
+/// How a method is implemented, if it is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Implementation {
+    /// The code of its body.
+    Code,
+    Native,
+    Abstract,
+}
+
 /// Resolved header for one method or constructor. A constructor is named
-/// `<init>`, returns `void`, and is neither static, final, nor abstract.
+/// `<init>`, returns `void`, has code, and is neither static nor final.
 pub struct MethodHeader {
     pub(crate) name: String,
     pub(crate) visibility: Visibility,
     pub(crate) is_static: bool,
     pub(crate) is_final: bool,
     pub(crate) is_synchronized: bool,
-    pub(crate) is_abstract: bool,
+    pub(crate) implementation: Implementation,
     pub(crate) is_variable_arity: bool,
     /// The class of the enclosing instance that a constructor of an inner class takes before
     /// its declared parameters (JLS 25 §13.1).
@@ -250,7 +265,11 @@ impl MethodHeader {
 
     /// The access flags in the class file.
     pub(crate) fn flags(&self) -> u16 {
-        let abstract_flag = if self.is_abstract { ACC_ABSTRACT } else { 0 };
+        let implementation_flag = match self.implementation {
+            Implementation::Code => 0,
+            Implementation::Native => ACC_NATIVE,
+            Implementation::Abstract => ACC_ABSTRACT,
+        };
         let synchronized_flag = if self.is_synchronized {
             ACC_SYNCHRONIZED
         } else {
@@ -264,7 +283,7 @@ impl MethodHeader {
         member_flags(self.visibility, self.is_static, self.is_final)
             | synchronized_flag
             | variable_arity_flag
-            | abstract_flag
+            | implementation_flag
     }
 }
 
@@ -2210,7 +2229,7 @@ fn constructor_header(
         is_static: false,
         is_final: false,
         is_synchronized: false,
-        is_abstract: false,
+        implementation: Implementation::Code,
         is_variable_arity,
         descriptor: method_descriptor(
             classes,
@@ -2305,13 +2324,6 @@ fn collect_class_headers<'a>(
     for member in &class.members {
         match member {
             ClassMember::Field(field) => {
-                if field.modifiers.is_transient() || field.modifiers.is_volatile() {
-                    return Err(Diagnostic::unsupported_semantic(
-                        field.span,
-                        "transient and volatile field modifiers are unsupported",
-                    )
-                    .into());
-                }
                 for decl in &field.declarators {
                     let ty = resolve_declared_type(&field.ty, decl.extra_dims, scope)?;
                     let id = FieldId(fields.len());
@@ -2330,6 +2342,8 @@ fn collect_class_headers<'a>(
                         declaration: decl.name.span,
                         visibility: field.modifiers.visibility(),
                         finality,
+                        is_transient: field.modifiers.is_transient(),
+                        is_volatile: field.modifiers.is_volatile(),
                         ty: ty.erasure(classes),
                         source_type: ty,
                         member_order,
@@ -2351,14 +2365,7 @@ fn collect_class_headers<'a>(
                 ));
             }
             ClassMember::Method(method) => {
-                match &method.body {
-                    MethodBody::Native => {
-                        return Err(Diagnostic::unsupported_semantic(
-                            method.span,
-                            "native methods are unsupported",
-                        )
-                        .into());
-                    }
+                let implementation = match &method.body {
                     MethodBody::Block {
                         is_strictfp: true, ..
                     } => {
@@ -2370,9 +2377,10 @@ fn collect_class_headers<'a>(
                     }
                     MethodBody::Block {
                         is_strictfp: false, ..
-                    }
-                    | MethodBody::Abstract => {}
-                }
+                    } => Implementation::Code,
+                    MethodBody::Native => Implementation::Native,
+                    MethodBody::Abstract => Implementation::Abstract,
+                };
 
                 let return_type = match &method.return_type {
                     ReturnTypeSyntax::Void(_) => SourceType::Void,
@@ -2390,7 +2398,7 @@ fn collect_class_headers<'a>(
                     is_static: method.modifiers.is_static(),
                     is_final: method.modifiers.is_final(),
                     is_synchronized: method.modifiers.is_synchronized(),
-                    is_abstract: matches!(method.body, MethodBody::Abstract),
+                    implementation,
                     is_variable_arity: has_variable_arity(&method.params),
                     outer: None,
                     params: erased,
@@ -3253,8 +3261,8 @@ mod tests {
     use super::source_type::SourceElement;
     use super::subtyping::{Support, least_upper_bound};
     use super::{
-        ClassMembers, Conversion, ExpressionAttribution, MethodHeader, SourceType, UseConversion,
-        analyze,
+        ClassMembers, Conversion, ExpressionAttribution, Implementation, MethodHeader, SourceType,
+        UseConversion, analyze,
     };
     use crate::span::Anchor;
     use crate::test_library::standard;
@@ -3781,7 +3789,7 @@ mod tests {
                 is_static: true,
                 is_final: false,
                 is_synchronized: false,
-                is_abstract: false,
+                implementation: Implementation::Code,
                 is_variable_arity: false,
                 outer: None,
                 params: Vec::new(),

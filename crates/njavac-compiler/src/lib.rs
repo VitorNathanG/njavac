@@ -3370,7 +3370,7 @@ public class MethodOps {
             "static synchronized int x;",
             "static volatile void f() {}",
             "static transient void f() {}",
-            "static native void f() { try {} }",
+            "static native void f() {}",
             "static native strictfp void f();",
             "static void f();",
             "static void[] f() {}",
@@ -3405,14 +3405,7 @@ public class MethodOps {
         }
 
         // Unsupported valid member semantics -> NJS1001.
-        for member in [
-            "strictfp void f() {}",
-            "native void f();",
-            "static volatile int x;",
-            "static transient int x;",
-            "static strictfp void f() {}",
-            "static native void f();",
-        ] {
+        for member in ["strictfp void f() {}", "static strictfp void f() {}"] {
             assert_code(
                 &format!("public class Negative {{ {member} }}"),
                 DiagnosticCode::UnsupportedSemantic,

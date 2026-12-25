@@ -24,7 +24,6 @@ Lower the typed AST directly to symbolic JVM instructions and class bytes, witho
 
 ## Common forms
 
-- Support `native`, `volatile` and `transient`. Check flags and the absence of `Code` on native methods; reject conflicting modifiers and native bodies.
 - Decode text blocks (JEP 378): normalize line endings, strip incidental whitespace, then interpret escapes including line continuation and `\s`. Compare actual characters and the 65,535-byte inclusive Modified UTF-8 boundary, including the ASCII divergence.
 - Validate digit sequences (JLS 3.10.1–2). Keep `0_7` and `0__7`; reject misplaced underscores and empty hexadecimal, binary or exponent parts with `NJL0001`.
 - Check decimal floating-point rounding for `float` and `double`. Reject infinity and nonzero literals rounding to zero with `NJL0001`. Preserve representable subnormals.
