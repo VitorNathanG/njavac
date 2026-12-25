@@ -21,10 +21,12 @@ const CLASSES: &str = "
     class p/Outer$Mid
     class p/Outer$Mid$Deep
     static class p/Outer$Fixed
+    package class p/Outer$Near
     class p/Outer$Choice
       <init>(Lp/Outer;{O})V = (TT;)V
       <init>(Lp/Outer;{C})V
     class p/D : p/Outer = Lp/Outer<{S}>;
+    class q/D : p/Outer = Lp/Outer<{S}>;
     class p/R : p/Outer
     class p/LowD : p/D = <T:{O}>Lp/D;
     class p/GenD : p/Outer = <T:{O}>Lp/Outer<{S}>;
@@ -86,6 +88,9 @@ fn names_of_raw_types_and_static_classes_are_accepted() {
     }
     accept(&library, "import p.Outer.*; class X { void f(In x) {} }");
     accept(&library, "class X extends p.D.In.Nested {}");
+    // `q.D` does not inherit a class with package access.
+    let imported = "package p; import p.Outer.Near; class X extends q.D { void f(Near x) {} }";
+    accept(&library, imported);
 }
 
 #[test]

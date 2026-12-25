@@ -210,6 +210,10 @@ public class Cells {
     public interface One { Cell<String> cell(); }
     public interface AnyOne extends Any, One {}
     public interface OneAny extends One, Any {}
+    @SuppressWarnings("rawtypes")
+    public interface Bare { Listed cell(); }
+    // The raw result is the only one that converts to the other.
+    public interface OneBare extends One, Bare {}
     public static class Step<X extends Exception> implements AutoCloseable {
         private final X failure;
         public Step(X failure) { this.failure = failure; }
@@ -244,6 +248,7 @@ public class Cells {
         public Generic<String> generic = new Generic<>() { public String m(String value) { return "generic " + value; } };
         public AnyOne anyOne = () -> text;
         public OneAny oneAny = () -> text;
+        public OneBare oneBare = () -> listed;
         public java.util.List<Integer> numbers = new java.util.ArrayList<>(java.util.List.of(5, 6, 7));
         public java.util.Map<String, java.util.List<Integer>> map = new java.util.TreeMap<>(java.util.Map.of("k", numbers));
         public Of(Object value) {
@@ -664,7 +669,7 @@ class Values {
         String text = steps(of) + of.exact.m("a") + of.generic.m("a") + over(of.pair.first) + over(of.pair.second)
             + over(of.in.own.get()) + of.in.own.get().length()
             + over(new Outer().new In().own.get()) + take(of.in) + take(new TextOuter().new In())
-            + new Outer().new Made("x").by + new RawOuter().new Made("x").by
+            + over(of.oneBare.cell().get()) + new Outer().new Made("x").by + new RawOuter().new Made("x").by
             + of.numbers.remove(0) + of.numbers.contains(7) + of.numbers.add(9) + (of.numbers.get(0) + 1)
             + of.map.get("k").get(1) + of.map.keySet().iterator().next().length()
             + of.map.entrySet().iterator().next().getValue().size() + of.map.containsKey("z") + of.map.size()

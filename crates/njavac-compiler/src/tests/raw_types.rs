@@ -464,6 +464,9 @@ fn values_have_type_arguments_if_they_are_certainly_not_raw() {
         "p.Outer.In i) { over(i.get());",
         "p.User u) { over(u.gone.get());",
         "p.RawChild r) { over(r.names().get());",
+        // The raw `Child` converts to `Base<String>`, but not the other way round.
+        "p.AB x) { over(x.m().get());",
+        "p.BA x) { over(x.m().get());",
         "p.Outer.Within w) { over(w.names().get());",
         "p.Outer.Within w) { over(w.own.get());",
     ] {
@@ -508,9 +511,6 @@ fn members_of_types_that_can_be_raw_are_refused() {
                 "p.User u, p.Base b) { p.Make.many(u.typed, b).get();",
                 "p.Broken b) { p.Make.broken(b).get();",
                 "boolean c, p.WithText[] t, p.WithRaw[] r) { p.Make.x((c ? t : r)[0]).get();",
-                // The result can have the argument of the other method.
-                "p.AB x) { x.m().get();",
-                "p.BA x) { x.m().get();",
             ],
         ),
         (

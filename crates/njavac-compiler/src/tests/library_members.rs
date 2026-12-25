@@ -61,7 +61,7 @@ pub(super) fn class_path(text: &str) -> (Root, Library) {
             let mut spec = ClassSpec::new(flags, name);
             if let Some((outer, simple)) = name.rsplit_once('$') {
                 let is_static = words[0] == "static";
-                let flags = PUBLIC | if is_static { STATIC } else { 0 };
+                let flags = flags & PUBLIC | if is_static { STATIC } else { 0 };
                 spec = nest_in(outer, spec, flags, simple);
                 if let Some(at) = classes.iter().position(|it| it.name == outer) {
                     let declaring = classes.remove(at);

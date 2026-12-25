@@ -358,14 +358,14 @@ Mitigation: the constructor that is called exists and accepts the arguments. Rem
 
 ## Values that can have a raw type
 
-Affected scope and observable limit: a value can have a raw type or one with type arguments, without the compiler knowing which. That is the result of a call with a raw argument for a parameter such as `List<?>`, whose type JLS 25 §15.12.2.6 erases, and a `?:` with one raw operand. So is an object that `e.new In()` creates if `e` has type arguments for the enclosing class of `In`, and a value of the type `Outer<String>.In` can be in the same state when it is seen as a supertype. For such values, these valid programs return `NJS1001`:
+Affected scope and observable limit: a value can have a raw type or one with type arguments, without the compiler knowing which. That is the result of a call with a raw argument for a parameter such as `List<?>`, whose type JLS 25 §15.12.2.6 erases, and a `?:` with one raw operand. So is an object that `e.new In()` creates if `e` has type arguments for the enclosing class of `In`, and a value of the type `Outer<String>.In` can be in the same state when it is seen as a supertype. So can the result of a call for which several `abstract` or `default` methods have one signature, if it is not certain which result is a subtype of all others (§15.12.2.5), as for `List<String>`, the raw `List`, and `Collection<Integer>`. For `List<String>`, `List<?>`, and `Collection<String>`, the result has type arguments that are not known. For such values, these valid programs return `NJS1001`:
 - A member whose type depends on the answer, such as `h.pick(new ArrayList()).get(0)` with a method `List<String> pick(List<?> l)`, also in nested calls. The reference compiler keeps the type arguments (Impact 4, Frequency 2).
 - A field, result, or parameter whose type is a type parameter of a generic supertype, such as `get()` for a value of the class `D<T> extends Base<String>`. A call is refused if one of its candidates has such a parameter (Impact 4, Frequency 1).
 - A call with candidates of different classes that have parameters such as `List<?>`, also where the raw type and the other one select the same method (Impact 4, Frequency 1).
 
 Evidence: executed reproducers with both compilers for the first two items and for one call of the third. Frequencies are estimates over supported compilations.
 
-Mitigation: no wrong class file is written, and a variable for the value gives it the raw type. Remove the results and `?:` when the applicability of a method tells whether it needs an unchecked conversion, and the inner classes when they have the type arguments of their enclosing instance.
+Mitigation: no wrong class file is written, and a variable for the value gives it the raw type. Remove the results and `?:` when the applicability of a method tells whether it needs an unchecked conversion, those of methods with one signature when capture and the comparison of type arguments through supertypes tell which result counts, and the inner classes when they have the type arguments of their enclosing instance.
 
 ## Concrete method beside an abstract one with its signature
 

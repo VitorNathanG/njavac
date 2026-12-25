@@ -163,3 +163,86 @@ fn one_of_several_inherited_results_replaces_the_others() {
     assert_eq!(code, SemanticError);
     assert!(message.contains("have incompatible results"), "{message}");
 }
+
+/// Results of methods without parameters. `K` has a type parameter and extends one interface for
+/// each method.
+const RESULTS: &str = "
+    interface Coll = <E:{O}>{O}
+      abstract get(){O} = ()TE;
+    interface List : - Coll = <E:{O}>{O}LColl<TE;>;
+    interface Map = <A:{O}B:{O}>{O}
+      abstract key(){O} = ()TA;
+    interface Hash : - Map = <A:{O}B:{O}>{O}LMap<TA;TB;>;
+    interface G = <E:{O}>{O}
+      abstract names()LList; = ()LList<{S}>;
+    interface Rows : - Coll = <E:{O}>{O}LColl<LList<TE;>;>;
+    class Use
+      k()LK; = ()LK<*>;";
+
+/// The descriptor of `o(Object)` or `o(String)` for the argument `u.k().m()` followed by `use_`,
+/// where the methods `m` have the results `results`, or the message for a refused call.
+fn parameter_for(results: &[&str], use_: &str) -> Result<String, String> {
+    let mut classes = RESULTS.to_owned();
+    let (mut names, mut supertypes) = (String::new(), String::new());
+    for (position, result) in results.iter().enumerate() {
+        let erased = match result.split_once('<') {
+            Some((class, _)) => format!("{class};"),
+            None => (*result).to_owned(),
+        };
+        classes += &format!(
+            "\n interface I{position} = <T:{{O}}>{{O}}\n abstract m(){erased} = (){result}"
+        );
+        names += &format!(" I{position}");
+        supertypes += &format!("LI{position}<TT;>;");
+    }
+    classes += &format!("\n interface K : -{names} = <T:{{O}}>{{O}}{supertypes}");
+    let (_root, library) = class_path(&classes);
+    let source = format!(
+        "class X {{ void o(Object x) {{}} void o(String x) {{}} \
+         void f(Use u) {{ o(u.k().m(){use_}); }} }}"
+    );
+    if compile(&library, &[&source]).is_err() {
+        let (code, message) = refusal(&library, &source);
+        assert_eq!(code, UnsupportedSemantic, "{results:?}: {message}");
+        return Err(message);
+    }
+    let found = references(&library, &source);
+    let (_, descriptor) = found.last().unwrap().split_once("X.o:").unwrap();
+    Ok(descriptor.to_owned())
+}
+
+#[test]
+fn the_type_of_a_call_covers_the_result_of_each_method_that_can_be_preferred() {
+    let text = Ok("(Ljava/lang/String;)V".to_owned());
+    let unknown = Err("the result or declaration of method `get` is unsupported".to_owned());
+    let conflict = "several declarations with one signature in a call of method `m` is unsupported";
+    let conflict = Err(conflict.to_owned());
+    for (results, use_, expected) in [
+        // A subtype of all others is preferred, also over a raw type.
+        (&["LList<{S}>;", "LList;"][..], ".get()", &text),
+        (&["LList;", "LList<{S}>;"], ".get()", &text),
+        (&["[LList;", "[LList<{S}>;"], "[0].get()", &text),
+        // `List<String>` is no `Coll<Integer>`, to which the raw type converts.
+        (
+            &["LList<{S}>;", "LList;", "LColl<{I}>;"],
+            ".get()",
+            &unknown,
+        ),
+        // It is not known whether `T` is `String`.
+        (&["LG<TT;>;", "LG;", "LG<{S}>;"], ".names().get()", &unknown),
+        (&["LG;", "LG<TT;>;", "LG<{S}>;"], ".names().get()", &unknown),
+        (&["LG<TT;>;", "LG<{S}>;"], ".names().get()", &text),
+        // The results are one type, or one is possible.
+        (&["LMap<{S}TT;>;", "LMap<{S}TT;>;"], ".key()", &text),
+        (&["LHash<{S}TT;>;", "LMap<{S}TT;>;"], ".key()", &text),
+        // `Rows<String>` is a `Coll<List<String>>`.
+        (
+            &["LRows<{S}>;", "LRows;", "LColl<{S}>;"],
+            ".get()",
+            &unknown,
+        ),
+        (&["LList;", "LMap;"], "", &conflict),
+    ] {
+        assert_eq!(parameter_for(results, use_), *expected, "{results:?}");
+    }
+}

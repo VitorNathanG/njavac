@@ -26,7 +26,7 @@ use super::super::library_member::{
 use super::super::member::{Denied, Found, FoundMethod, undecided_methods};
 use super::super::overriding::invocation;
 use super::super::subtyping::{
-    Support, class_of, is_castable, is_erased_subtype, is_interface, is_loosely_applicable,
+    Support, is_castable, is_erased_subtype, is_interface, is_loosely_applicable,
     is_reference_subtype, is_strict_applicable, is_subtype, least_upper_bound, library_class,
     reference_comparison, unboxed_type, view,
 };
@@ -3585,7 +3585,9 @@ impl<'c> Chosen<'c> {
 }
 
 /// The position of the candidate whose result can take the place of those of all others,
-/// which have its parameters, and the type of the call (JLS 25 §15.12.2.5).
+/// which have its parameters, and the type of the call (JLS 25 §15.12.2.5). If it is not known
+/// which candidate that is, the type covers the results of all that it can be. Nothing if a
+/// candidate is `static`, a result is not known, or none can take the place of the others.
 fn preferred_candidate(
     classes: &ClassTable<'_>,
     candidates: &[MethodCandidate<'_>],
@@ -3601,87 +3603,60 @@ fn preferred_candidate(
         };
         results.push(result);
     }
-    // Members of one receiver: if one of them can be raw, the type of the call can be so too.
-    let given = |ty: SourceType| match ty.arguments() {
-        TypeArguments::Perhaps => ty.with_arguments(TypeArguments::Given),
-        TypeArguments::None | TypeArguments::Given | TypeArguments::Known(_) => ty,
-    };
-    let accepted =
-        match substitutable_results(&results, |a, b| is_subtype(classes, given(a), given(b)))? {
-            Some(accepted) => accepted,
-            None => return Ok(None),
-        };
-    if let [first, ..] = accepted[..] {
-        let is_contained = |a: SourceType, b: SourceType| match (a.arguments(), b.arguments()) {
-            _ if a == b => true,
-            (TypeArguments::Known(a), TypeArguments::Known(b)) => {
-                are_contained(&classes.arguments(a), &classes.arguments(b))
+    let mut possible = Vec::new();
+    'results: for (position, &result) in results.iter().enumerate() {
+        let mut is_certain = true;
+        for (other_position, &other) in results.iter().enumerate() {
+            if other_position == position {
+                continue;
             }
-            _ => false,
-        };
-        let mut positions = accepted.iter().copied();
-        let exact = positions.find(|&it| {
-            let mut others = accepted.iter();
-            others.all(|&other| is_contained(results[it], results[other]))
-        });
-        let (position, result) = match exact {
-            Some(position) => (position, results[position]),
-            None => (first, results[first].with_arguments(TypeArguments::Given)),
-        };
-        let is_perhaps = |it: &usize| results[*it].arguments() == TypeArguments::Perhaps;
-        let result = if accepted.iter().any(is_perhaps) {
-            result.with_arguments(TypeArguments::Perhaps)
-        } else {
-            result
-        };
-        return Ok(Some((position, result)));
+            // A raw result converts to one with type arguments (§8.4.5).
+            let is_substitutable = if other.is_reference() {
+                is_reference_subtype(classes, result, other)?
+            } else {
+                result == other
+            };
+            if !is_substitutable {
+                continue 'results;
+            }
+            is_certain &= is_certain_subtype(classes, result, other);
+        }
+        if is_certain {
+            return Ok(Some((position, result)));
+        }
+        possible.push(position);
     }
-    // An unchecked conversion makes a raw result substitutable for one with type arguments
-    // (§8.4.5). The arguments can then remain in the type of the call.
-    let erased = |a, b| is_reference_subtype(classes, a, b).map(Some);
-    let accepted = substitutable_results(&results, erased)?.unwrap_or_default();
-    let Some(&position) = accepted.first() else {
+    let Some((&first, others)) = possible.split_first() else {
         return Ok(None);
     };
-    let result = results[position];
-    let has_raw_type = class_of(result).map(|it| classes.has_raw_type(it));
-    let result = if has_raw_type.transpose()? == Some(true) {
-        result.with_arguments(TypeArguments::Perhaps)
-    } else {
-        result
+    // Each possible result is a subtype of the others, so all have one erasure.
+    let result = results[first];
+    let has_arguments = |it: &usize| {
+        let arguments = results[*it].arguments();
+        matches!(arguments, TypeArguments::Given | TypeArguments::Known(_))
     };
-    Ok(Some((position, result)))
+    let arguments = if others.iter().all(|&it| results[it] == result) {
+        result.arguments()
+    } else if possible.iter().all(has_arguments) {
+        TypeArguments::Given
+    } else {
+        TypeArguments::Perhaps
+    };
+    Ok(Some((first, result.with_arguments(arguments))))
 }
 
-/// The positions of the results that can take the place of all others. Nothing if there is none
-/// and the class files leave it open for one.
-fn substitutable_results(
-    results: &[SourceType],
-    is_subtype: impl Fn(SourceType, SourceType) -> Result<Option<bool>, LibraryError>,
-) -> Result<Option<Vec<usize>>, LibraryError> {
-    let mut found = Vec::new();
-    let mut is_open = false;
-    'results: for (position, &result) in results.iter().enumerate() {
-        let mut is_decided = true;
-        for &other in results {
-            let is_substitutable = if other.is_reference() {
-                is_subtype(result, other)?
-            } else {
-                Some(result == other)
-            };
-            match is_substitutable {
-                Some(true) => {}
-                Some(false) => continue 'results,
-                None => is_decided = false,
-            }
+/// Whether `ty`, whose erasure is a subtype of that of `other`, is certainly a subtype of `other`
+/// (JLS 25 §4.10.2).
+fn is_certain_subtype(classes: &ClassTable<'_>, ty: SourceType, other: SourceType) -> bool {
+    let erased = |it: SourceType| it.with_arguments(TypeArguments::None);
+    match (ty.arguments(), other.arguments()) {
+        (_, TypeArguments::None) => true,
+        (TypeArguments::Known(own), TypeArguments::Known(others)) => {
+            erased(ty) == erased(other)
+                && are_contained(&classes.arguments(own), &classes.arguments(others))
         }
-        if is_decided {
-            found.push(position);
-        } else {
-            is_open = true;
-        }
+        _ => false,
     }
-    Ok((!found.is_empty() || !is_open).then_some(found))
 }
 
 enum OverloadError {
