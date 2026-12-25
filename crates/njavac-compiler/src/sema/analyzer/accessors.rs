@@ -285,10 +285,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             || initialized.any(|it| it.constant_value().is_none())
     }
 
-    /// The permission for a member of the type `ty` that only a subclass can use.
+    /// The permission for a field of the type `object`, which `access` selects.
     pub(super) fn field_permission(
         &self,
-        class: ClassType,
+        object: SourceType,
         access: FieldAccess,
     ) -> Result<Access<'c>, LibraryError> {
         let permission = self.scope.access;
@@ -297,7 +297,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if is_super || !permission.is_in_subclass() {
             Ok(permission)
         } else {
-            self.class.access_through(SourceType::class(class))
+            self.class.access_through(object)
         }
     }
 }

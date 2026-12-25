@@ -343,7 +343,18 @@ impl Library {
         class: &Arc<ClassFileRecord>,
         source: SourceClasses<'_>,
     ) -> Result<Vec<Supertype>, LibraryError> {
-        hierarchy::supertypes(self, class, source)
+        hierarchy::supertypes(self, class, source, None)
+    }
+
+    /// The class and its supertypes, where the class names its direct supertypes as `views` tells:
+    /// first the superclass and then the interfaces.
+    pub(crate) fn supertypes_with_views(
+        &self,
+        class: &Arc<ClassFileRecord>,
+        source: SourceClasses<'_>,
+        views: &[View],
+    ) -> Result<Vec<Supertype>, LibraryError> {
+        hierarchy::supertypes(self, class, source, Some(views))
     }
 
     /// How a type of `class` without type arguments sees its class (JLS 25 §4.8): as raw if the

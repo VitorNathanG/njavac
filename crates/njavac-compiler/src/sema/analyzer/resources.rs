@@ -64,10 +64,9 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
             text: "close".to_owned(),
             span,
         };
-        let receiver = self.method_receiver(ty, &name)?;
-        self.require_accessible_type(receiver, &name)?;
+        self.require_accessible_type(ty, &name)?;
         let (call, _) = self.resolve_method_call(
-            MethodQualifier::Expression(receiver),
+            MethodQualifier::Expression(ty),
             &name,
             &[],
             exprs,

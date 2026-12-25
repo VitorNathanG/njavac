@@ -494,6 +494,41 @@ public class MrefOwner {
 - Required `njavac` behavior: emit `REF_invokeVirtual` (`Methodref`) with qualifying owner `s1/C` per JLS 25 §13.1 (checking serializable enum method-reference compatibility, which triggered the `JDK-8300623` revert of `JDK-8295975`).
 - Current `njavac` status: affects Lambdas and Method References in [Roadmap](ROADMAP.md).
 
+#### Private Field Read Through an Intersection Type (JLS 25 §4.9, §8.2, §8.3)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: the type of the `?:` is `Base & Second`, whose members are those of a class that extends `Base` and implements `Second` (JLS 25 §4.9). That class does not inherit the `private` field of `Base` (§8.2), but it inherits the field of `First` through `Second` (§8.3).
+- Minimal reproducer (`HiddenFieldOfIntersection.java`):
+
+```java
+public class HiddenFieldOfIntersection {
+    interface First {
+        String NAME = "first".trim();
+    }
+
+    interface Second extends First {
+    }
+
+    static class Base implements First {
+        private static String NAME = "base";
+    }
+
+    static class Left extends Base implements Second {
+    }
+
+    static class Right extends Base implements Second {
+    }
+
+    public static void main(String[] args) {
+        System.out.println((args.length == 0 ? new Left() : new Right()).NAME);
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0` and emits `getstatic` for `Base.NAME`. The JVM finds the `private` field, so the program prints `base`.
+- Required `njavac` behavior: read the field through `Second`, so that the program prints `first`.
+- Current `njavac` status: implemented (`corpus/divergences/HiddenFieldOfIntersection.java`).
+
 #### `provides` Accepts an `enum` Class as the Service Type (JLS 25 §7.7.4)
 
 - OpenJDK JBS: None confirmed.
@@ -3447,6 +3482,71 @@ public class RawSuperclassResult {
 - Required `njavac` behavior: reject these methods.
 - Current `njavac` status: returns `NJS1001` for each of them, verified by compiler tests with classes from class files. A source class cannot extend a generic class.
 
+### Member of an Intersection Type With an Inaccessible Part Fails (JLS 25 §4.9, §6.6.1, §13.1, §15.12.4.3)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: the interface that the type `Hidden & Public` induces has the method `text()` of `Open` (JLS 25 §4.9). §6.6.1 does not say when an intersection type is accessible, on which the access to its members depends. §13.1 makes the first type the qualifying one, but §4.10.4 gives the types of a least upper bound no order. `javac` takes `Hidden`, which is not accessible here (§15.12.4.3).
+- Minimal reproducer (`IntersectionWithInaccessiblePart.java` and `p/*.java`):
+
+```java
+public class IntersectionWithInaccessiblePart {
+    public static void main(String[] args) {
+        System.out.println((args.length == 0 ? new p.Left() : new p.Right()).text());
+    }
+}
+```
+
+```java
+package p;
+public interface Open { default String text() { return "open"; } }
+interface Hidden extends Open {}
+public interface Public extends Open {}
+public class Left implements Hidden, Public {}
+public class Right implements Hidden, Public {}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0` and names `p.Hidden`, so the call throws `IllegalAccessError`. It does the same for a `public` method or field of a class with package access that `Left` and `Right` extend. It refuses a method that `Hidden` itself declares.
+- Required `njavac` behavior: name a part that is accessible, so that the program prints `open`, and refuse a member that only inaccessible parts have.
+- Current `njavac` status: implemented (`corpus/divergences/IntersectionWithInaccessiblePart`).
+
+### Interface Method Called Beside a `protected` Method of the Class of an Intersection Type (JLS 25 §4.9, §6.6.2.1, §8.4.8)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: the class that `Base & Copied` induces (JLS 25 §4.9) inherits `clone()` of `Object`, and so not the one of `Copied`, which has the same signature (§8.4.8). The method is `protected`, and the code cannot use it (§6.6.2.1). As a declaration, the induced class would break §8.4.8.3, for which §4.9 has no rule.
+- Minimal reproducer (`CloneOfIntersection.java`):
+
+```java
+public class CloneOfIntersection {
+    interface Copied {
+        Object clone();
+    }
+
+    static class Base {
+    }
+
+    static class Left extends Base implements Copied {
+        public Object clone() {
+            return "left";
+        }
+    }
+
+    static class Right extends Base implements Copied {
+        public Object clone() {
+            return "right";
+        }
+    }
+
+    public static void main(String[] args) {
+        Object copy = (args.length == 0 ? new Left() : new Right()).clone();
+        System.out.println(copy);
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, calls `Copied.clone()`, and the program prints `left`. It treats `finalize()` in the same way.
+- Required `njavac` behavior: refuse the call (`NJS0001`).
+- Current `njavac` status: implemented (`corpus/divergences/CloneOfIntersection.java`).
+
 ## Paired JDK `25.0.2` Runtime, Reflection, CLI, and Spec-Gap Divergences
 
 Items below are not classified as standalone JLS 25 / JVMS 25 `javac` bytecode-legality violations: they involve core-library reflection bugs paired with JVMS-permitted classfile layouts, CLI-flag asymmetries outside JLS, compiler convention gaps, diagnostic wording defects, or literal-text JLS specification gaps.
@@ -3475,13 +3575,14 @@ Items below are not classified as standalone JLS 25 / JVMS 25 `javac` bytecode-l
 - Qualified `C.this.x`, `((C) this).x`, and `C.X` bypassing blank-`final` DA (`JDK-8193904`, reported open spec gap in JLS 25 §16): matches literal JLS 25 §16 wording restricting DA tracking to simple names and `this.field`; `njavac` follows literal JLS 25 §16.
 - Early-construction `this.staticField = expr` accepted (no confirmed standalone `javac` JBS ID; related to specification issue `JDK-8373719`, "Clarify rules for this/super field accesses in early construction"): `javac 25.0.2` accepts `this.staticField = 2; super();` (distinct from `PrologueSuperStatic`'s `super.f = 2` rejection under §15.11.2); published JLS 25 §15.8.3 allows `this` as the qualifier of a field access that is the target of a simple assignment, whether the field is static or not; `njavac` matches `javac 25.0.2`, and the resolution of `JDK-8373719` remains pending (see Verification Limits).
 - Type of a `?:` over array types whose component types have an intersection as their least upper bound, such as `int[][]` and `long[][]` (JLS 25 §4.9, §4.10.4, §15.25.3): the literal least-upper-bound rules produce an intersection of array types (`Cloneable[]` and `Serializable[]`), for which §4.9 requires a compile-time error because neither is a subtype of the other. `javac 25.0.2` accepts the expression: it takes the least upper bound of the component types, one dimension at a time, and gives an array of `Object & Serializable & Cloneable`; `njavac` matches `javac 25.0.2`.
+- Qualifying type of a member of an intersection type (JLS 25 §13.1 spec defect): the text names the erasure of the first type of `V1 & … & Vn` for each field, and for each method that `Object` does not declare. For a method that only another type has, the JVM would then find no method (JVMS 25 §5.4.3.3, §5.4.3.4). `njavac` names a type of the intersection that has the member, and so does `javac` apart from the entries above.
 - Implicit constructor of a class whose superclass constructor has a `throws` clause with only unchecked exceptions, as in `class B extends A {}` with `A() throws RuntimeException {}`: JLS 25 §8.8.9 literally requires a superclass constructor without a `throws` clause, although an explicit `B() {}` with the same call is valid. `javac 25.0.2` accepts the class and refuses it only for a checked exception; `njavac` matches `javac 25.0.2`.
 - Diagnostic-only quirks: unnamed-module cross-package `sealed` `permits` error swaps subclass/superclass names; `--source 8` with `import module java.base;` emits cascading `imported module not found` after the unsupported-feature error; escaped `\u000d\u000a` and `\u000a\u000d` do not advance diagnostic line numbers identically to raw `CRLF` and raw `LF` followed by `CR`; `njavac` does not replicate `javac` diagnostic-text errors and maps diagnostics and `LineNumberTable` via physical source byte spans.
 
 ## Verification Limits
 
 - All minimal reproducers in the first two sections are verified against the pinned GraalVM CE `25.0.2` Docker image via `javac`, `javap`, and `java -Xverify:all`; supplementary controls, variant sweeps, and paired observations in the third section were verified empirically against the same pinned image.
-- Direct verification against the published Oracle JLS 25 / JVMS 25 specification text and official OpenJDK JBS issue records remains pending across all entries except published Oracle JLS 25 §15.29 (covering `ShortCircuitDivZero` and the §15.29 constant-expression rules in `LongUshrConst` and `BoolCastDa`), §4.9 (covering the `?:` over array types), §8.4.8.3, §9.2, §9.4.1.2, and §15.12.3 (covering interface methods, `I.super.m()`, and signature polymorphic calls), §5.3, §15.12.2.2 to §15.12.2.5, §15.25, and §15.25.3 (covering `?:` arguments and variable arity), and §15.8.3 (covering early-construction `this.staticField = expr`; other cited JLS/JVMS clauses and OpenJDK JBS records remain pending, and cited JBS open/closed statuses and fix versions are point-in-time summaries subject to change).
+- Direct verification against the published Oracle JLS 25 / JVMS 25 specification text and official OpenJDK JBS issue records remains pending across all entries except published Oracle JLS 25 §15.29 (covering `ShortCircuitDivZero` and the §15.29 constant-expression rules in `LongUshrConst` and `BoolCastDa`), §4.9 (covering the `?:` over array types and the members of intersection types), §8.2, §8.3, §8.4.8, and §13.1 (covering these members), §8.4.8.3, §9.2, §9.4.1.2, and §15.12.3 (covering interface methods, `I.super.m()`, and signature polymorphic calls), §5.3, §15.12.2.2 to §15.12.2.5, §15.25, and §15.25.3 (covering `?:` arguments and variable arity), and §15.8.3 (covering early-construction `this.staticField = expr`; other cited JLS/JVMS clauses and OpenJDK JBS records remain pending, and cited JBS open/closed statuses and fix versions are point-in-time summaries subject to change).
 - Polarity-pending clauses, javadocs, and JBS resolutions needing direct official verification:
   - JLS 25 and JVMS 25 clauses: JLS 25 §4.5.1 / §4.7 / §15.10.1 (`? extends Object` reifiability and generic array creation), §4.12.4 (dead-branch assignments and effectively-final status), §5.1.6.2 and §5.5 (narrowing reference conversion from `Object` and raw types to `G<? extends U>` matching `G`'s declared upper bound `U`), §5.1.8 and §15.25.1–§15.25.2 (wrapper-bounded type variables in `?:`), §5.3 / §15.28.1 (boxing in poly `switch` arguments of signature polymorphic calls, and `switch` arguments of the null type), §6.5.6.1 and §14.11.1 (normative three-context list versus right-hand-side gloss for simple expression-name capture conversion in standalone `?:` / `switch` operands and simple-name wildcard `switch` selectors), §7.7.2 (`package-info.java`-only `exports`), §8.9.1 / §8.9.2 (qualified static field forward references in enum constant arguments), §9.6.4.2 and JVMS 25 §4.7.20.1 (binary retention and `localvar_target` representation of unnamed pattern `LOCAL_VARIABLE` type annotations; `catch` `EXCEPTION_PARAMETER` `0x42` is unconditionally required), §15.13.3 / §15.27.2 (void-targeted `@PolymorphicSignature` method references versus expression lambdas), and §16.1.6 (`finally` updates on exiting `yield` across `switch` expression types).
   - OpenJDK JBS and JDK javadoc records: `JDK-8347912` (`package-info.java`-only `exports`), `JDK-8294461` / `JDK-8299849` (dead-branch effectively-final assignments), `JDK-8373719` (early-construction `this`/`super` field-access specification clarification), `JDK-8396674` (automatic module JAR containing an unnamed-package class), and JDK 25 `SwitchBootstraps.typeSwitch` `invocationName` javadoc (distinct from confirmed `JDK-8363917` on `SwitchBootstraps.enumSwitch`).

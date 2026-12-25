@@ -361,8 +361,9 @@ Affected scope and observable limit: a value can have a raw type or one with typ
 - A member whose type depends on the answer, such as `(c ? map : System.getenv()).get("a")` with a raw `map` (Impact 4, Frequency 2).
 - A field, result, or parameter whose type is a type parameter of a generic supertype, such as `get()` for a value of the class `D<T> extends Base<String>`. A call is refused if one of its candidates has such a parameter, or one such as `List<String>` (Impact 4, Frequency 1).
 - A call with candidates of different classes that have parameters such as `List<?>`, also where the raw type and the other one select the same method (Impact 4, Frequency 1).
+- A call on an intersection type for which it is open whether an interface method and one of the class have the same signature. That is so for `toArray()` on a raw and a typed subclass of `ArrayList` that share another interface, and for two methods of the name with as many parameters that differ only where a type argument stands, whatever the number of arguments (Impact 4, Frequency 1).
 
-Evidence: executed reproducers with both compilers for the first two items and for one call of the third. Frequencies are estimates over supported compilations.
+Evidence: executed reproducers with both compilers for the first two items and for one call of the third, a test for `toArray()`, and a static trace for the other call of the last. Frequencies are estimates over supported compilations.
 
 Mitigation: no wrong class file is written, and a variable for the value gives it the raw type. Remove `?:` and the results of calls with such arguments when a `?:` has the type of JLS 25 §15.25.3, those of methods with one signature when capture tells which result counts, and the inner classes when they have the type arguments of their enclosing instance.
 
@@ -400,13 +401,26 @@ Evidence: static trace. Impact 4: a program is refused. Frequency 1 (estimate ov
 
 Mitigation: no wrong class file is written. Remove when the behavior of the reference compiler for such class files is compared.
 
+## Member calls refused on intersection types
+
+Affected scope and observable limit: a `?:` or the parameter of a `catch` clause can have an intersection type (JLS 25 §4.9). These valid uses of such a value are refused:
+- A method of an interface whose descriptor a class above the operands has too, if the code cannot use that one because it has package access in another package, or is `protected` and `abstract`. The call returns `NJS1001`, as for a value of a single `abstract` class. A `protected` method with a body replaces that of the interface, so such a call is invalid (see [Known `javac` Bugs](JAVAC-BUGS.md)).
+- A method that an inaccessible interface declares as `default` and an accessible one as `abstract` or `default`. The call returns `NJS1001`, because the inaccessible one is no candidate, but the JVM takes both into account.
+- A `public` method of a class with package access in another package, also if an accessible interface declares it or it overrides one of `Object`, such as `toString()`. The call returns `NJS0001`, because the class of the intersection, which has the method, is not accessible. The class file of the reference compiler names this class, and the call throws an `IllegalAccessError`.
+- A `default` method that the class of the intersection inherits beside a `private` method of a superclass with its descriptor, although another part has it too. The reference names the class, in which the JVM finds the `private` one, and the call returns `NJS1001`.
+- `(c ? a : b).new In()`, and `(c ? a : b).super()` with the enclosing instance of a superclass, return `NJS1001`. The reference compiler refuses the first one, too, although the class of the intersection can have the member class `In`.
+
+Evidence: compiler tests for each item, except for the `protected` method, two `default` methods, and the methods that the class shares with an interface or `Object`, which are static traces. Impact 4: avoidable refusal. Frequency 1 (estimate over supported compilations): each needs an unusual pair of supertypes or an unassigned conditional as an enclosing instance.
+
+Mitigation: no wrong class file is written, and a variable of the interface type, or of the class for the last item, accepts the value. Remove an item when the program compiles.
+
 ## Length and `clone()` of arrays with an inaccessible common superclass
 
 Affected scope and observable limit: for two public classes of a package that share a superclass and an interface, of which the superclass is not public, `(c ? new A[1] : new B[1]).length` returns `NJS0001` in another package. The same holds for `clone()`. The reference compiler accepts the length.
 
 Evidence: executed reproducer for the length; `is_accessible_type` in `crates/njavac-compiler/src/sema.rs` asks for the class of the intersection. Impact 4: avoidable refusal with the code for an invalid program. Frequency 1 (estimate over supported compilations): needs such a superclass and a member of the array of an unassigned conditional.
 
-Mitigation: assign the conditional to a variable of an array type first. Remove when the access of an intersection type is decided for its members.
+Mitigation: assign the conditional to a variable of an array type first. Remove when an array can be used if a part of the intersection type of its elements is accessible.
 
 ## Conversions and comparisons between parameterizations not refused
 

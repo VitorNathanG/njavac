@@ -117,6 +117,20 @@ impl MethodAnalyzer<'_, '_, '_> {
         Ok(class == ClassType::Source(self.class.this_class()))
     }
 
+    /// Check that a value of type `ty` can be the enclosing instance of an object of the class
+    /// `name`.
+    fn require_enclosing_type(&self, ty: SourceType, name: &Name) -> SemaResult<()> {
+        if let SourceType::Intersection(_) = ty {
+            let message = format!(
+                "using `{}` of a value of type `{}` is unsupported",
+                name.text,
+                ty.source_name(self.class.classes)
+            );
+            return Err(Diagnostic::unsupported_semantic(name.span, message).into());
+        }
+        self.require_accessible_type(ty, name)
+    }
+
     /// The type of the object that `qualifier.new name()` creates (JLS 25 §15.9.1).
     #[inline(never)]
     pub(super) fn resolve_inner_class(
@@ -126,7 +140,7 @@ impl MethodAnalyzer<'_, '_, '_> {
         exprs: &ExprArena,
     ) -> SemaResult<ClassUse> {
         let ty = self.validate_expr_value(qualifier, exprs)?;
-        self.require_accessible_type(ty, name)?;
+        self.require_enclosing_type(ty, name)?;
         let member = match ty.as_class() {
             Some(it) => self.scope.created_member(it, name)?,
             None => None,
@@ -227,7 +241,7 @@ impl MethodAnalyzer<'_, '_, '_> {
             let message = format!("`{}` takes no enclosing instance", name.text);
             return Err(Diagnostic::semantic(span, message).into());
         };
-        self.require_accessible_type(ty, &name)?;
+        self.require_enclosing_type(ty, &name)?;
         let outer = SourceType::class(outer);
         if ty.as_class().is_none() || !is_reference_subtype(classes, ty, outer)? {
             let message = format!(

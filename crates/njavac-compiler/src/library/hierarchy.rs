@@ -86,11 +86,13 @@ pub(crate) struct SourceClasses<'f> {
 
 /// The class and its supertypes, each once and before its own supertypes. The last one is
 /// `Object`. For an interface it has the implicit members of an interface that has no direct
-/// superinterface (JLS 25 §9.2). The interfaces of a class do not have it as a parent.
+/// superinterface (JLS 25 §9.2). The interfaces of a class do not have it as a parent. `views`, if
+/// given, tells how the class names each direct supertype, in place of its signature.
 pub(super) fn supertypes(
     library: &Library,
     class: &Arc<ClassFileRecord>,
     source: SourceClasses<'_>,
+    views: Option<&[View]>,
 ) -> Result<Vec<Supertype>, LibraryError> {
     struct Visit {
         record: Arc<ClassFileRecord>,
@@ -173,9 +175,14 @@ pub(super) fn supertypes(
             let Some(parent) = types.iter().position(|it| it.record.name == name) else {
                 continue;
             };
-            let arguments = declared.and_then(|it| it.supertypes.get(nth));
-            let arguments = arguments.map_or(&[][..], |it| it.as_slice());
-            let link = link(library, &types[parent], arguments, &types[position].scope)?;
+            let link = match views {
+                Some(views) if position == 0 => types[parent].scope.seen_as(views[nth]),
+                _ => {
+                    let arguments = declared.and_then(|it| it.supertypes.get(nth));
+                    let arguments = arguments.map_or(&[][..], |it| it.as_slice());
+                    link(library, &types[parent], arguments, &types[position].scope)?
+                }
+            };
             types[position].parents.push(parent);
             types[position].links.push(link);
         }
@@ -479,6 +486,18 @@ impl Scope {
             Link::NotKnown
         } else {
             Link::Typed(self.types.clone())
+        }
+    }
+
+    /// The type of the class with this scope, of which only `view` is known.
+    fn seen_as(&self, view: View) -> Link {
+        match view {
+            View::Raw => Link::Raw,
+            View::NotRaw if self.missing.is_none() => {
+                let names = self.types.iter().map(|(name, _)| Arc::clone(name));
+                Link::Typed(names.map(|name| (name, GenericType::UNKNOWN)).collect())
+            }
+            View::NotRaw | View::Undecided => Link::NotKnown,
         }
     }
 

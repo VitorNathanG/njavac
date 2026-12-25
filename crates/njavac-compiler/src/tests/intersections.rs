@@ -5,12 +5,13 @@ use super::inheritance::{accept, refuse};
 use super::library_rules::references_of;
 use crate::diagnostic::DiagnosticCode::{SemanticError, UnsupportedSemantic};
 use crate::library::Library;
+use crate::test_library::class_files::class_path;
 use crate::test_library::{
     ABSTRACT, ClassSpec, FINAL, INTERFACE, PUBLIC, library_of, standard_classes,
 };
 
-const FAMILY: &str = "interface I { void i(); static void s() {} } interface J { boolean equals(K o); } \
-     interface K extends J {} class S { int n; int m(Object o) { return 1; } int m(S s) { return 2; } \
+const FAMILY: &str = "interface I { void i(); } interface J {} \
+     interface K extends J {} class S { int m(Object o) { return 1; } int m(S s) { return 2; } \
      private int own(String s) { return 1; } int own(Object o) { return 2; } public boolean equals(S s) { return true; } } \
      abstract class A extends S implements I, K {} abstract class B extends S implements I, K {} \
      abstract class C implements I {} abstract class D implements I {} abstract class E implements I, K {} \
@@ -226,8 +227,8 @@ fn a_value_converts_by_the_parts_of_its_type() {
 fn a_call_finds_the_methods_of_the_class() {
     let library = library();
     let program = with_family(
-        "void f(boolean c, A a, B b, G g, H h) { (c ? a : b).m(a); (c ? g : h).m(\"x\"); (c ? g : h).equals(g); (c ? a : b).hashCode(); (c ? g : h).own(1); }"
-    ).replace("private int own(String s) { return 1; } ", "");
+        "void f(boolean c, A a, B b, G g, H h) { (c ? a : b).m(a); (c ? g : h).m(\"x\"); (c ? g : h).equals(g); (c ? a : b).hashCode(); (c ? g : h).own(\"x\"); }",
+    );
     assert_eq!(
         references_of(&accept(&library, &program)[0]),
         [
@@ -235,7 +236,7 @@ fn a_call_finds_the_methods_of_the_class() {
             "virtual S.m:(Ljava/lang/Object;)I",
             "virtual S.equals:(LS;)Z",
             "virtual java/lang/Object.hashCode:()I",
-            "static java/lang/Integer.valueOf:(I)Ljava/lang/Integer;",
+            // The private method is no member.
             "virtual S.own:(Ljava/lang/Object;)I",
         ]
     );
@@ -253,56 +254,12 @@ fn a_call_finds_the_methods_of_the_class() {
          static int f(boolean c, A a, B b) { return (c ? a : b).m(); } } \
          | package p; public class S { protected int m() { return 1; } }",
     );
-    for (name, bound, member) in [
-        (
-            "i",
-            "S & I & K",
-            "void f(boolean c, A a, B b) { (c ? a : b).¦i(); }",
-        ),
-        (
-            "s",
-            "S & I & K",
-            "void f(boolean c, A a, B b) { (c ? a : b).¦s(); }",
-        ),
-        // A superinterface of one of the parts declares it.
-        (
-            "equals",
-            "S & I & K",
-            "void f(boolean c, A a, B b) { (c ? a : b).¦equals(a); }",
-        ),
-        // A private method is no member of the type.
-        (
-            "own",
-            "S & Runnable",
-            "void f(boolean c, G a, H b) { (c ? a : b).¦own(1); }",
-        ),
-        (
-            "compareTo",
-            "java.io.Serializable & Comparable",
-            "void f(boolean c) { (c ? 1 : \"a\").¦compareTo(null); }",
-        ),
-        (
-            "n",
-            "S & I & K",
-            "int f(boolean c, A a, B b) { return (c ? a : b).¦n; }",
-        ),
-        (
-            "n",
-            "S & I & K",
-            "void f(boolean c, A a, B b) { (c ? a : b).¦n = 1; }",
-        ),
-        (
-            "In",
-            "S & I & K",
-            "void f(boolean c, A a, B b) { (c ? a : b).new ¦In(); }",
-        ),
-    ] {
-        let message = format!("using `{name}` of a value of type `{bound}` is unsupported");
-        refuse(
-            &library,
-            &[(UnsupportedSemantic, &message, &[&with_family(member)])],
-        );
-    }
+    let created = with_family("void f(boolean c, A a, B b) { (c ? a : b).new ¦In(); }");
+    let message = "using `In` of a value of type `S & I & K` is unsupported";
+    refuse(&library, &[(UnsupportedSemantic, message, &[&created])]);
+    let enclosing = "class X extends S.In { X(boolean c, A a, B b) { ¦(c ? a : b).super(); } } class S { class In {} } interface I {} class A extends S implements I {} class B extends S implements I {}";
+    let message = "using `S.In` of a value of type `S & I` is unsupported";
+    refuse(&library, &[(UnsupportedSemantic, message, &[enclosing])]);
     let switch = "class X { void f(boolean c) { switch (c ¦? 1 : \"a\") { default: } } }";
     let message = "a switch over this type is unsupported";
     refuse(&library, &[(UnsupportedSemantic, message, &[switch])]);
@@ -319,7 +276,7 @@ fn an_exception_parameter_has_the_bound_of_the_alternatives() {
         )
     };
     for body in [
-        "Exception e = x; I i = x; Object o = x; x.hashCode();",
+        "Exception e = x; I i = x; Object o = x; x.hashCode(); x.i();",
         "class In { I i = x; }",
     ] {
         accept(&library, &program(body));
@@ -337,14 +294,10 @@ fn an_exception_parameter_has_the_bound_of_the_alternatives() {
     refuse(
         &library,
         &[
+            // The interface declares the exception, but not the classes of the values.
             (
-                UnsupportedSemantic,
-                &format!("using `i` of a value of type `{bound}` is unsupported"),
-                &[&program("x.¦i();")],
-            ),
-            (
-                UnsupportedSemantic,
-                &format!("using `close` of a value of type `{bound}` is unsupported"),
+                SemanticError,
+                "unreported checked exception thrown by method `close`",
                 &[&program("try (¦x) { }")],
             ),
             (
@@ -361,4 +314,496 @@ fn an_exception_parameter_has_the_bound_of_the_alternatives() {
             ),
         ],
     );
+}
+
+/// `A` and `B` have a class and interfaces in common, and `U` and `V` only interfaces.
+const MEMBERS: &str = "interface I { int K = 1; void who(); void i(); void t() throws Exception; void over(Object o); static void s() {} } \
+     interface J { int K = 2; void j(); void over(String s); boolean equals(Object o); } \
+     interface L extends J {} interface P { default void p() {} } \
+     class S { static int K; int n; public void who() {} public void m() {} public void t() {} private void p() {} } \
+     abstract class A extends S implements I, L, P {} abstract class B extends S implements I, L, P {} \
+     abstract class U implements I, J {} abstract class V implements I, J {}";
+
+/// The references of `body`, in which `a` and `b` have the classes `A` and `B` of `classes`.
+fn references(library: &Library, body: &str, classes: &str) -> Vec<String> {
+    let program = format!("class X {{ void f(boolean c, A a, B b) {{ {body} }} }} {classes}");
+    references_of(&accept(library, &program)[0])
+}
+
+#[test]
+fn a_reference_names_the_part_that_has_the_member() {
+    let library = library();
+    for (body, expected) in [
+        ("(c ? a : b).who();", "virtual S.who:()V"),
+        ("(c ? a : b).m();", "virtual S.m:()V"),
+        // The method of the class throws nothing.
+        ("(c ? a : b).t();", "virtual S.t:()V"),
+        ("(c ? a : b).i();", "interface I.i:()V"),
+        // A superinterface of the part declares it.
+        ("(c ? a : b).j();", "interface L.j:()V"),
+        // The private method of the class is no member.
+        ("(c ? a : b).p();", "interface P.p:()V"),
+        (
+            "(c ? a : b).over(\"x\");",
+            "interface L.over:(Ljava/lang/String;)V",
+        ),
+        (
+            "(c ? a : b).over(a);",
+            "interface I.over:(Ljava/lang/Object;)V",
+        ),
+        ("int i = (c ? a : b).n;", "getfield S.n:I"),
+        ("(c ? a : b).n = 1;", "putfield S.n:I"),
+    ] {
+        assert_eq!(references(&library, body, MEMBERS), [expected], "{body}");
+    }
+    assert_eq!(
+        references(&library, "(c ? a : b).n += 2;", MEMBERS),
+        ["getfield S.n:I", "putfield S.n:I"]
+    );
+    let only_interfaces = "class X { void f(boolean c, U u, V v) { (c ? u : v).equals(u); (c ? u : v).hashCode(); } }";
+    let program = format!("{only_interfaces} {MEMBERS}");
+    assert_eq!(
+        references_of(&accept(&library, &program)[0]),
+        [
+            "virtual java/lang/Object.equals:(Ljava/lang/Object;)Z",
+            "virtual java/lang/Object.hashCode:()I",
+        ]
+    );
+    let program = |body: &str| {
+        format!("class X {{ void f(boolean c, A a, B b, U u, V v) {{ {body} }} }} {MEMBERS}")
+    };
+    refuse(
+        &library,
+        &[
+            (
+                SemanticError,
+                "reference to `K` is ambiguous",
+                &[
+                    &program("int k = (c ? a : b).¦K;"),
+                    &program("int k = (c ? u : v).¦K;"),
+                ],
+            ),
+            (
+                SemanticError,
+                "cannot find method `s` with 0 argument(s)",
+                &[&program("(c ? a : b).¦s();")],
+            ),
+            (
+                SemanticError,
+                "unreported checked exception thrown by method `t`",
+                &[&program("(c ? u : v).¦t();")],
+            ),
+            (
+                SemanticError,
+                "method `clone` has protected access in `java.lang.Object`",
+                &[
+                    "class X { void f(boolean c, A a, B b) { (c ? a : b).¦clone(); } } interface N { Object clone(); } class S {} abstract class A extends S implements N { public abstract Object clone(); } abstract class B extends S implements N { public abstract Object clone(); }",
+                ],
+            ),
+            (
+                UnsupportedSemantic,
+                "a generic or inaccessible type in a call of method `compareTo` is unsupported",
+                &["class X { void f(boolean c) { (c ? 1 : \"a\").¦compareTo(null); } }"],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_field_that_hides_another_one_is_not_named() {
+    let library = library();
+    let body = "void f(boolean c, A a, B b) { Object o = (c ? a : b).K; }";
+    // The type has the field of `I` through `J`, because it does not inherit that of `S`.
+    for (program, expected) in [
+        (
+            format!(
+                "class X {{ {body} static class S implements I {{ private static int[] K = {{2}}; }} \
+                 static class A extends S implements J {{}} static class B extends S implements J {{}} }} \
+                 interface I {{ int[] K = {{1}}; }} interface J extends I {{}}"
+            ),
+            "getstatic J.K:[I",
+        ),
+        (
+            format!(
+                "package q; class X {{ {body} }} interface J extends p.I {{}} \
+                 class A extends p.S implements J {{}} class B extends p.S implements J {{}} \
+                 | package p; public interface I {{ int[] K = {{1}}; }} \
+                 | package p; public class S implements I {{ static int[] K = {{2}}; }}"
+            ),
+            "getstatic q/J.K:[I",
+        ),
+    ] {
+        assert_eq!(references_of(&accept(&library, &program)[0]), [expected]);
+    }
+}
+
+#[test]
+fn parts_with_one_signature_are_one_method() {
+    let library = library();
+    let values = "abstract class A extends S implements I, J { public abstract String m(); } abstract class B extends S implements I, J { public abstract String m(); }";
+    for (body, classes, expected) in [
+        // The result of the interface can take the place of the other one.
+        (
+            "String s = (c ? a : b).m();",
+            "abstract class S { abstract Object m(); } interface I { String m(); } interface J {}",
+            "interface I.m:()Ljava/lang/String;",
+        ),
+        (
+            "String s = (c ? a : b).m();",
+            "class S {} interface I { Object m(); } interface J { String m(); }",
+            "interface J.m:()Ljava/lang/String;",
+        ),
+        // Only one of the clauses permits the exception.
+        (
+            "(c ? a : b).m();",
+            "class S {} interface I { String m() throws Exception; } interface J { String m(); }",
+            "interface J.m:()Ljava/lang/String;",
+        ),
+        (
+            "(c ? a : b).m();",
+            "class S {} interface I { String m(); } interface J { String m() throws Exception; }",
+            "interface J.m:()Ljava/lang/String;",
+        ),
+        // The class of each value has its own method.
+        (
+            "(c ? a : b).m();",
+            "class S {} interface I { default String m() { return null; } } interface J { default String m() { return null; } }",
+            "interface J.m:()Ljava/lang/String;",
+        ),
+        (
+            "(c ? a : b).toString();",
+            "abstract class S { public abstract String toString(); } interface I {} interface J {}",
+            "virtual S.toString:()Ljava/lang/String;",
+        ),
+        (
+            "(c ? a : b).toString();",
+            "abstract class S { public abstract String toString(); } interface I { String toString(); } interface J {}",
+            "interface I.toString:()Ljava/lang/String;",
+        ),
+    ] {
+        let classes = format!("{values} {classes}");
+        assert_eq!(
+            references(&library, body, &classes),
+            [expected],
+            "{classes}"
+        );
+    }
+    let (_root, library) = class_path(
+        "class S
+         interface I = <X:Ljava/lang/Exception;>{O}
+           abstract m()V throws java/lang/Exception = ()V^TX;
+           abstract n()V throws java/lang/Exception = ()V^TX;
+         interface J
+           abstract m()V
+         class A : S I J = LS;LI<Ljava/lang/Exception;>;LJ;
+           m()V
+           n()V
+         class B : S I J = LS;LI<Ljava/lang/Exception;>;LJ;
+           m()V
+           n()V",
+    );
+    assert_eq!(
+        references(&library, "(c ? a : b).m();", ""),
+        ["interface J.m:()V"]
+    );
+    let message = "unreported checked exception thrown by method `n`";
+    let program = "class X { void f(boolean c, A a, B b) { (c ? a : b).¦n(); } }";
+    refuse(&library, &[(SemanticError, message, &[program])]);
+}
+
+#[test]
+fn a_part_that_is_not_accessible_is_not_named() {
+    let library = library();
+    // The names give both orders.
+    for (hidden, open) in [("H", "O"), ("O", "H")] {
+        let program = |body: &str| {
+            format!(
+                "package q; class X {{ void f(boolean c, p.A a, p.B b) {{ {body} }} }} \
+                 | package p; public abstract class A implements {hidden}, {open} {{}} | package p; public abstract class B implements {hidden}, {open} {{}} \
+                 | package p; interface {hidden} extends T {{ Object K = \"\"; int H = 1; void both(); void t(); void over(String s); String toString(); void hidden(); }} \
+                 | package p; public interface {open} extends T {{ Object K = \"\"; void both(); void over(Object o); }} \
+                 | package p; public interface T {{ void t(); void u(); }}"
+            )
+        };
+        for (body, expected) in [
+            ("(c ? a : b).u();", format!("interface p/{open}.u:()V")),
+            (
+                "Object o = (c ? a : b).K;",
+                format!("getstatic p/{open}.K:Ljava/lang/Object;"),
+            ),
+            (
+                "(c ? a : b).both();",
+                format!("interface p/{open}.both:()V"),
+            ),
+            (
+                "(c ? a : b).over(\"x\");",
+                format!("interface p/{open}.over:(Ljava/lang/Object;)V"),
+            ),
+            (
+                "(c ? a : b).toString();",
+                "virtual java/lang/Object.toString:()Ljava/lang/String;".to_owned(),
+            ),
+            (
+                "(c ? a : b).hashCode();",
+                "virtual java/lang/Object.hashCode:()I".to_owned(),
+            ),
+        ] {
+            let classes = accept(&library, &program(body));
+            assert_eq!(references_of(&classes[0]), [expected], "{body}");
+        }
+        let method =
+            format!("method `hidden` is a member of `p.{hidden}`, which is not accessible");
+        // The method of the interface overrides the one that the other interface inherits.
+        let overriding = format!("method `t` is a member of `p.{hidden}`, which is not accessible");
+        let field = format!("field `H` is a member of `p.{hidden}`, which is not accessible");
+        refuse(
+            &library,
+            &[
+                (
+                    SemanticError,
+                    &method,
+                    &[&program("(c ? a : b).¦hidden();")],
+                ),
+                (SemanticError, &overriding, &[&program("(c ? a : b).¦t();")]),
+                (
+                    SemanticError,
+                    &field,
+                    &[&program("int k = (c ? a : b).¦H;")],
+                ),
+            ],
+        );
+    }
+    let class = "package q; class X { void f(boolean c, p.A a, p.B b) { (c ? a : b).¦m(); } } \
+         | package p; public class A extends S implements I {} | package p; public class B extends S implements I {} \
+         | package p; class S { public void m() {} } | package p; public interface I {}";
+    let message = "method `m` is a member of `p.S`, which is not accessible";
+    refuse(&library, &[(SemanticError, message, &[class])]);
+}
+
+#[test]
+fn members_with_less_access_depend_on_the_place() {
+    let library = library();
+    let values = "| package p; public class A extends S implements q.I {} | package p; public class B extends S implements q.I {}";
+    // Both packages use the same type in one program.
+    let program = format!(
+        "package p; class X {{ void f(boolean c, A a, B b) {{ (c ? a : b).near(); }} }} \
+         | package q; class Y {{ void f(boolean c, p.A a, p.B b) {{ (c ? a : b).¦near(); }} }} \
+         | package p; public class S {{ void near() {{}} }} | package q; public interface I {{}} {values}"
+    );
+    let message = "cannot find method `near` with 0 argument(s)";
+    refuse(&library, &[(SemanticError, message, &[&program])]);
+    let near = program.replace("(c ? a : b).¦near();", "");
+    assert_eq!(
+        references_of(&accept(&library, &near)[0]),
+        ["virtual p/S.near:()V"]
+    );
+    // The JVM selects the method of the class, although the code cannot use it.
+    let (_root, library) = class_path(
+        "class p/S
+           package m()V
+           package s()V
+           package d()V
+         interface p/I
+           m()V
+         class p/A : p/S p/I q/J java/util/Loud
+         class p/B : p/S p/I q/J java/util/Loud",
+    );
+    let source = "| package q; public interface J { default void s() {} }";
+    let message = |name: &str| {
+        format!(
+            "a call of method `{name}` of an interface beside one of a superclass that is not inherited or accessible is unsupported"
+        )
+    };
+    let program = |name: &str| {
+        format!(
+            "package r; class X {{ void f(boolean c, p.A a, p.B b) {{ (c ? a : b).¦{name}(); }} }} {source}"
+        )
+    };
+    refuse(
+        &library,
+        &[
+            (UnsupportedSemantic, &message("m"), &[&program("m")]),
+            (UnsupportedSemantic, &message("s"), &[&program("s")]),
+            (UnsupportedSemantic, &message("d"), &[&program("d")]),
+        ],
+    );
+}
+
+#[test]
+fn a_subclass_uses_protected_members_of_the_class() {
+    let library = library();
+    let program = |superclass: &str, place: &str| {
+        format!(
+            "package q; class X extends p.S {{ {place} }} class Z extends p.S {{}} class A extends {superclass} implements I {{}} class B extends {superclass} implements I {{}} interface I {{}} \
+             | package p; public class S {{ protected int n; protected void m() {{}} }}"
+        )
+    };
+    let body = "void f(boolean c, A a, B b) { (c ? a : b).m(); (c ? a : b).n = 1; }";
+    assert_eq!(
+        references_of(&accept(&library, &program("X", body))[0]),
+        ["virtual q/X.m:()V", "putfield q/X.n:I"]
+    );
+    // An accessor of the subclass uses them.
+    let classes = accept(&library, &program("X", &format!("class In {{ {body} }}")));
+    let inner = classes.iter().find(|it| it.this_class == "q/X$In");
+    assert_eq!(
+        references_of(inner.expect("the class is written")),
+        ["virtual q/X.access$0:()V", "virtual q/X.access$1:(I)V"]
+    );
+    let use_of = |call: &str| program("Z", &format!("void f(boolean c, A a, B b) {{ {call} }}"));
+    let message = |member: &str| format!("{member} has protected access in `p.S`");
+    refuse(
+        &library,
+        &[
+            (
+                SemanticError,
+                &message("method `m`"),
+                &[&use_of("(c ? a : b).¦m();")],
+            ),
+            (
+                SemanticError,
+                &message("field `n`"),
+                &[&use_of("(c ? a : b).¦n = 1;")],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn unknown_type_arguments_give_no_erased_types() {
+    let (_root, library) = class_path(
+        "interface Tag
+         class Outer = <T:{O}>{O}
+         class Outer$In
+           get(){O} = ()TT;
+         class InText : Outer$In Tag = LOuter<{S}>.In;LTag;
+         class InNumber : Outer$In Tag = LOuter<{S}>.In;LTag;
+         interface G = <T:{O}>{O}
+           abstract get(){O} = ()TT;
+           abstract put({O})V = (TT;)V
+           abstract all(LG;)V = (LG<*>;)V
+           abstract size()I
+         class S
+         class Text : S G = LS;LG<{S}>;
+         class Words : S G = LS;LG<{S}>;
+         class Number : S G = LS;LG<{I}>;
+         class Raw : S G
+         class OtherRaw : S G
+         class Common : - G = {O}LG<{S}>;
+         class First : Common Tag
+         class Second : Common Tag",
+    );
+    let program = |classes: [&str; 2], body: &str| {
+        let [a, b] = classes;
+        format!("class X {{ void f(boolean c, {a} a, {b} b) {{ {body} }} }}")
+    };
+    let get = "(c ? a : b).¦get();";
+    let message = "the result or declaration of method `get` is unsupported";
+    let put = "a generic or inaccessible type in a call of method `put` is unsupported";
+    for classes in [["Text", "Words"], ["Text", "Number"], ["Text", "Raw"]] {
+        for body in ["(c ? a : b).size();", "(c ? a : b).all(null);"] {
+            accept(&library, &program(classes, body));
+        }
+        let program = |body: &str| program(classes, body);
+        refuse(
+            &library,
+            &[
+                (UnsupportedSemantic, message, &[&program(get)]),
+                (
+                    UnsupportedSemantic,
+                    put,
+                    &[&program("(c ? a : b).¦put(null);")],
+                ),
+            ],
+        );
+    }
+    let inner = program(["InText", "InNumber"], get);
+    refuse(&library, &[(UnsupportedSemantic, message, &[&inner])]);
+    // The class of the intersection itself names the type arguments.
+    let common = program(
+        ["First", "Second"],
+        "String s = (c ? a : b).get(); (c ? a : b).put(s);",
+    );
+    accept(&library, &common);
+    let raw = program(
+        ["Raw", "OtherRaw"],
+        "Object o = (c ? a : b).get(); (c ? a : b).put(1);",
+    );
+    accept(&library, &raw);
+}
+
+#[test]
+fn a_call_does_not_run_another_method_with_the_descriptor() {
+    // The interfaces got their methods after the classes were compiled.
+    let (_root, library) = class_path(
+        "interface List = <E:{O}>{O}
+         interface I
+           varargs m([LList;)V
+           n({O})V
+         class C
+           m([LList;)V = ([LList<{I}>;)V
+         class A : C I
+         class B : C I
+         class G = <T:{O}>{O}
+           n({O})V = (TT;)V
+         class D : G = LG<{S}>;
+         class E : D I
+         class F : D I",
+    );
+    for (name, call) in [
+        (
+            "m",
+            "void f(boolean c, A a, B b, List x) { (c ? a : b).¦m(x, x); }",
+        ),
+        (
+            "n",
+            "void f(boolean c, E a, F b) { (c ? a : b).¦n(new Object()); }",
+        ),
+    ] {
+        let message = format!(
+            "a call of method `{name}` for which the JVM finds another method with its descriptor is unsupported"
+        );
+        let program = format!("class X {{ {call} }}");
+        refuse(&library, &[(UnsupportedSemantic, &message, &[&program])]);
+    }
+}
+
+#[test]
+fn some_valid_calls_are_refused() {
+    let beside = "a call of method `p` of an interface beside one of a superclass that is not inherited or accessible is unsupported";
+    let another = "a call of method `z` for which the JVM finds another method with its descriptor is unsupported";
+    let library = library();
+    // The class has the method of `P`, but the JVM finds the private one of `S` in it.
+    let hidden = "class X { void f(boolean c, A a, B b) { (c ? a : b).¦p(); } } interface P { default void p() {} } interface J extends P {} \
+         class S { private void p() {} } class T extends S implements P {} class A extends T implements J {} class B extends T implements J {}";
+    let inaccessible = "package q; class X { void f(boolean c, p.A a, p.B b) { (c ? a : b).¦z(); } } \
+         | package p; interface Hid { default void z() {} } | package p; public interface Pub { void z(); } \
+         | package p; public abstract class A implements Hid, Pub { public abstract void z(); } \
+         | package p; public abstract class B implements Hid, Pub { public abstract void z(); }";
+    refuse(
+        &library,
+        &[
+            (UnsupportedSemantic, beside, &[hidden]),
+            (UnsupportedSemantic, another, &[inaccessible]),
+        ],
+    );
+    let (_root, library) = class_path(
+        "interface Tag
+         interface Coll = <E:{O}>{O}
+           to(LTag;)[{O} = <T:{O}>(LTag;)[TT;
+         class List : - Coll = <E:{O}>{O}LColl<TE;>;
+           to()[{O}
+           to([{O})[{O} = <T:{O}>([TT;)[TT;
+           all(LColl;)Z = (LColl<*>;)Z
+         class Raw : List Tag
+         class Texts : List Tag = LList<{S}>;LTag;
+         class Numbers : List Tag = LList<{I}>;LTag;",
+    );
+    accept(
+        &library,
+        "class X { void f(boolean c, Texts a, Numbers b) { Object[] o = (c ? a : b).to(); boolean d = (c ? a : b).all(a); } }",
+    );
+    let message = "class files that leave open which methods `to` a class inherits are unsupported";
+    let program = "class X { void f(boolean c, Raw a, Texts b) { (c ? a : b).¦to(); } }";
+    refuse(&library, &[(UnsupportedSemantic, message, &[program])]);
 }

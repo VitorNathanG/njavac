@@ -367,11 +367,12 @@ A `?:` outside an [assignment or argument](#boxing-and-unboxing) and the paramet
 
 - If all types convert to one of them, that is the bound. The bound of other arrays of references is an array of the bound of their components. Otherwise it consists of the most specific class and interfaces that all types share. If that is more than one, it is an intersection type (§4.9), such as `Serializable & Comparable`.
 - An intersection converts to each of its parts and to their supertypes. A cast, `instanceof`, or `==` accepts it if it accepts each part. It can be thrown, concatenated, and used in `synchronized`. An element of an array of it accepts the values that convert to every part, so `(c ? new Integer[1] : new String[1])[0] = 5` compiles.
-- A method call searches the class of the intersection, which is `Object` if the types share no other one.
+- The members of an intersection are those of an empty class of the package of the code that extends its class and implements its interfaces, or of an empty interface if the class is `Object` (§4.9). A member that only an inaccessible one of these types has cannot be used.
+- A reference in the class file names the class of the intersection or the first interface, in the order of the binary names, that has the member and is accessible. It names `Object` for a method that `Object` declares and, if the types share no other class, for each method with the name and descriptor of a `public` method of `Object`.
 - `NJS1001` is returned for a bound that is none of the operands and whose class, or only interface, is one of the JDK that is not accessible, as for `StringBuilder` and `StringBuffer`.
 - `NJS1001` is also returned for these uses of an intersection:
-  - its fields and member classes;
-  - a call of a method if one of its interfaces has a method with this name, or if its class declares a `private` one;
+  - a member whose type names a type parameter of a class or interface of the intersection, unless that one is raw in all operands. A class without type parameters, such as one that extends `ArrayList<String>`, gives the members that it inherits known types;
+  - its member classes, as in `(c ? a : b).new In()`, and its use as the enclosing instance of a superclass;
   - `switch`;
   - an argument of a signature polymorphic method, except for the bound of two arrays.
 

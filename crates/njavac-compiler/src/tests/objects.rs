@@ -623,8 +623,12 @@ fn inherited_object_methods_take_part_in_overload_resolution() {
                     "void f(Object o) { o.finalize(); }",
                     "void f(int[] o) { o.finalize(); }",
                     "void f(String o) { o.finalize(); }",
-                    "void f(boolean b, int[] a, String[] s) { (b ? a : s).finalize(); }",
                 ],
+            ),
+            // The type induces an interface, which has only the public methods of `Object`.
+            (
+                "cannot find method `finalize` with 0 argument(s)",
+                &["void f(boolean b, int[] a, String[] s) { (b ? a : s).finalize(); }"],
             ),
             (
                 "cannot find method `missing` with 0 argument(s)",

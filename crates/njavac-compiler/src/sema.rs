@@ -60,9 +60,9 @@ use std::ops::Range;
 use crate::ast::{
     ArrayElement, ArrayInitArena, ArrayInitId, ArrayType, BinOp, Class, ClassId, ClassMember,
     ClassTable, ClassTableError, ClassType, ClassUse, CmpOp, ExprArena, ExprId, ExprKind,
-    LocalContext, LocalDeclId, LocalKind, LocalScope, MethodBody, Name, Param, PrimitiveType,
-    Program, QualifiedName, ReturnTypeSyntax, SourceMembers, Type, TypeBase, TypeSyntax, UnaryOp,
-    Unit, VarInit, Visibility, join_package,
+    IntersectionId, LocalContext, LocalDeclId, LocalKind, LocalScope, MethodBody, Name, Param,
+    PrimitiveType, Program, QualifiedName, ReturnTypeSyntax, SourceMembers, Type, TypeBase,
+    TypeSyntax, UnaryOp, Unit, VarInit, Visibility, join_package,
 };
 use crate::diagnostic::{CompileError, Diagnostic, SemaError, SemaResult};
 use crate::fxhash::{FxHashMap, FxHashSet};
@@ -2028,9 +2028,24 @@ impl<'a> ClassContext<'a> {
         self.all.imported_field(self.scope, name)
     }
 
+    /// The class in which a member of a value of type `ty` is searched, if it can have members
+    /// that a class declares: for an intersection the one that it induces.
+    fn searched_class(&self, ty: SourceType) -> Result<Option<ClassUse>, LibraryError> {
+        match ty {
+            SourceType::Intersection(id) => self.induced_type(id).map(Some),
+            _ => Ok(ty.as_class()),
+        }
+    }
+
+    /// The class or interface that an intersection type induces in the package of the code.
+    fn induced_type(&self, id: IntersectionId) -> Result<ClassUse, LibraryError> {
+        let class = self.classes.induced_type(id, self.scope.access.package)?;
+        Ok(ClassUse::named(class))
+    }
+
     /// How a value of type `ty` selects a member (JLS 25 §6.6.2.1).
     fn access_through(&self, ty: SourceType) -> Result<Access<'a>, LibraryError> {
-        let types = match ty.as_class() {
+        let types = match self.searched_class(ty)? {
             Some(it) => self.classes.supertypes(it.class)?,
             None => &[],
         };

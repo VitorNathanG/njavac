@@ -993,6 +993,8 @@ pub struct ClassTable<'l> {
     /// The class `Object` alone.
     object: OnceCell<Hierarchy>,
     intersections: RefCell<Interned<Intersection>>,
+    /// The class or interface that an intersection type induces in a package.
+    induced: RefCell<FxHashMap<(IntersectionId, String), ClassType>>,
     arguments: RefCell<Interned<Vec<LevelArguments>>>,
 }
 
@@ -1152,6 +1154,7 @@ impl<'l> ClassTable<'l> {
             library: UsedClasses::new(library),
             object: OnceCell::new(),
             intersections: RefCell::default(),
+            induced: RefCell::default(),
             arguments: RefCell::default(),
         }
     }
@@ -1174,6 +1177,44 @@ impl<'l> ClassTable<'l> {
             let reason = "the program uses too many intersection types";
             self.library.library().error(reason.to_owned())
         })
+    }
+
+    /// The class or interface that the intersection type induces in `package` (JLS 25 §4.9). It has
+    /// the parts as its direct supertypes and declares nothing. No name finds it.
+    pub(crate) fn induced_type(
+        &self,
+        id: IntersectionId,
+        package: &str,
+    ) -> Result<ClassType, LibraryError> {
+        let key = (id, package.to_owned());
+        if let Some(&known) = self.induced.borrow().get(&key) {
+            return Ok(known);
+        }
+        let intersection = self.intersection(id);
+        let mut views = Vec::with_capacity(1 + intersection.interfaces.len());
+        for part in intersection.parts() {
+            views.push(self.own_view(part)?);
+        }
+        // No class has such a name (JVMS 25 §4.2.2).
+        let name = join_package(package, ";");
+        let name_of = |part: &ClassUse| part.class.internal_name(self).to_owned();
+        let is_interface = intersection.class.class == ClassType::Object;
+        let record = Arc::new(ClassFileRecord::declared(
+            name.clone(),
+            if is_interface { ACC_INTERFACE } else { 0 },
+            name_of(&intersection.class),
+            intersection.interfaces.iter().map(name_of).collect(),
+            Nesting {
+                top_level: name,
+                inner_classes: Vec::new(),
+            },
+        ));
+        let library = self.library.library();
+        let types = self.with_sources(|it| library.supertypes_with_views(&record, it, &views))?;
+        let class = self.library.add_unnamed(record, Hierarchy::new(types))?;
+        let class = ClassType::Library(class);
+        self.induced.borrow_mut().insert(key, class);
+        Ok(class)
     }
 
     pub(crate) fn arguments(&self, id: ArgumentsId) -> Arc<Vec<LevelArguments>> {
@@ -1232,21 +1273,25 @@ impl<'l> ClassTable<'l> {
         Ok(&self.hierarchy(class)?.types)
     }
 
-    /// The class with its supertypes, as `supertypes` gives them.
-    pub(crate) fn hierarchy(&self, class: ClassType) -> Result<&Hierarchy, LibraryError> {
-        let source = SourceClasses {
+    /// What `search` gives for the source classes.
+    fn with_sources<T>(&self, search: impl FnOnce(SourceClasses<'_>) -> T) -> T {
+        search(SourceClasses {
             has: &|name| self.find(name).is_some(),
             record_of: &|name| {
                 let class = self.find(name)?;
                 Some(Arc::clone(self.source_record(class)))
             },
             is_in_local: &|name| self.find(name).is_some_and(|it| self.is_in_local(it)),
-        };
+        })
+    }
+
+    /// The class with its supertypes, as `supertypes` gives them.
+    pub(crate) fn hierarchy(&self, class: ClassType) -> Result<&Hierarchy, LibraryError> {
         match class {
-            ClassType::Library(class) => self.library.hierarchy(class, source),
+            ClassType::Library(class) => self.with_sources(|it| self.library.hierarchy(class, it)),
             ClassType::String => {
                 let class = self.library.require(JAVA_LANG_STRING)?;
-                self.library.hierarchy(class, source)
+                self.with_sources(|it| self.library.hierarchy(class, it))
             }
             ClassType::Source(class) => {
                 let entry = &self.entries[class.index()];
@@ -1254,7 +1299,8 @@ impl<'l> ClassTable<'l> {
                     return Ok(known);
                 }
                 let library = self.library.library();
-                let found = library.supertypes(self.source_record(class), source)?;
+                let record = self.source_record(class);
+                let found = self.with_sources(|it| library.supertypes(record, it))?;
                 Ok(entry.hierarchy.get_or_init(|| Hierarchy::new(found)))
             }
             ClassType::Object => {
@@ -1262,7 +1308,8 @@ impl<'l> ClassTable<'l> {
                     return Ok(known);
                 }
                 let library = self.library.library();
-                let found = library.supertypes(library.object()?, source)?;
+                let object = library.object()?;
+                let found = self.with_sources(|it| library.supertypes(object, it))?;
                 Ok(self.object.get_or_init(|| Hierarchy::new(found)))
             }
         }
@@ -1354,6 +1401,10 @@ impl<'l> ClassTable<'l> {
     /// Add the members to the declarations of source classes. The supertypes that were
     /// found before are forgotten, because they lack them.
     pub(crate) fn set_members(&mut self, members: Vec<SourceMembers>) {
+        assert!(
+            self.induced.get_mut().is_empty(),
+            "the hierarchy of an induced type cannot be found again"
+        );
         self.library.clear_hierarchies();
         for entry in &mut self.entries {
             entry.hierarchy.take();
@@ -1771,7 +1822,8 @@ pub enum ClassType {
     String,
     /// A class declared in source.
     Source(ClassId),
-    /// A class or interface of the library other than `Object` and `String`.
+    /// A class or interface of the library other than `Object` and `String`, or one that an
+    /// intersection type induces.
     Library(LibraryClassId),
 }
 

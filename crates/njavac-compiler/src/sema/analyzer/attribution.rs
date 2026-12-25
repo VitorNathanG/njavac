@@ -6,7 +6,7 @@ use crate::ast::{
 use std::borrow::Cow;
 use std::fmt;
 
-use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
+use crate::diagnostic::{Diagnostic, SemaResult};
 use crate::library::{
     ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, CLONEABLE, ClassFileRecord, JAVA_LANG_CLASS,
     JAVA_LANG_OBJECT, JvmMethod, LibraryError, Member, MethodRecord, NamedMethods, Origin,
@@ -213,7 +213,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             && part == qualifier
         {
             let access = FieldAccess::Direct;
-            let class = ClassUse::named(class);
+            let class = SourceType::class(class);
             return self.resolve_member_field(expr, class, name, access, true, usage);
         }
         if let ExprKind::Super(interface) = &exprs[qualifier] {
@@ -235,9 +235,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.early_construction = early_construction;
         let receiver = receiver?;
         self.require_accessible_type(receiver, name)?;
-        if let Some(class) = receiver.as_class() {
+        if receiver.is_class_or_intersection() {
             let access = FieldAccess::Expression;
-            let target = self.resolve_member_field(expr, class, name, access, !is_this, usage)?;
+            let target =
+                self.resolve_member_field(expr, receiver, name, access, !is_this, usage)?;
             if is_own
                 && self.early_construction
                 && let Some(NamedVariable::Field(_, field)) = self.class.variable_in_scope(name)?
@@ -270,52 +271,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
     }
 
-    fn unsupported_member(&self, ty: SourceType, name: &Name) -> SemaError {
-        let ty = ty.source_name(self.class.classes);
-        let message = format!(
-            "using `{}` of a value of type `{ty}` is unsupported",
-            name.text
-        );
-        Diagnostic::unsupported_semantic(name.span, message).into()
-    }
-
-    /// The type in which a call on a value of type `ty` searches the method `name`. For an
-    /// intersection (JLS 25 §4.9) that is its class, if no interface has a method with the name.
-    pub(super) fn method_receiver(&self, ty: SourceType, name: &Name) -> SemaResult<SourceType> {
-        let SourceType::Intersection(id) = ty else {
-            return Ok(ty);
-        };
-        let classes = self.class.classes;
-        let intersection = classes.intersection(id);
-        let has_method = |record: &ClassFileRecord, flags| {
-            let mut methods = record.methods.iter();
-            methods.any(|it| it.name == name.text && it.flags & flags == flags)
-        };
-        for interface in &intersection.interfaces {
-            let types = classes.supertypes(interface.class)?;
-            // The last one has the methods that each interface declares implicitly.
-            let (_, declaring) = types
-                .split_last()
-                .expect("a class is a supertype of itself");
-            if declaring.iter().any(|it| has_method(&it.record, 0)) {
-                return Err(self.unsupported_member(ty, name));
-            }
-        }
-        let ClassUse { class, arguments } = intersection.class;
-        // A `private` method is no member of the intersection, but would be found in the class. Only
-        // source code can use one.
-        if class.as_source().is_some() && has_method(classes.record(class)?, ACC_PRIVATE) {
-            return Err(self.unsupported_member(ty, name));
-        }
-        Ok(SourceType::Class(class, arguments))
-    }
-
-    /// Check that members of a value of type `ty` can be used (JLS 25 §6.6.1).
+    /// Check that members of a value of type `ty` can be used (JLS 25 §6.6.1). For an intersection
+    /// that depends on the part that has the member.
     pub(super) fn require_accessible_type(&self, ty: SourceType, name: &Name) -> SemaResult<()> {
-        if let SourceType::Intersection(_) = ty {
-            return Err(self.unsupported_member(ty, name));
-        }
-        if self.class.is_accessible_type(ty)? {
+        if matches!(ty, SourceType::Intersection(_)) || self.class.is_accessible_type(ty)? {
             return Ok(());
         }
         Err(Diagnostic::semantic(
@@ -329,21 +288,30 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         .into())
     }
 
-    /// Resolve `name` in `expr` as a field of `class`, which `access` selects.
+    /// Resolve `name` in `expr` as a field of the type `object`, which `access` selects.
     /// `is_qualified` tells whether anything but `this` qualifies the name.
     fn resolve_member_field(
         &mut self,
         expr: ExprId,
-        searched: ClassUse,
+        object: SourceType,
         name: &Name,
         access: FieldAccess,
         is_qualified: bool,
         usage: FieldUse,
     ) -> SemaResult<ActiveTarget> {
-        let class = searched.class;
-        let permission = self.field_permission(class, access)?;
-        let field = self.class.all.find_field(searched, name, permission)?;
-        let field = field.ok_or_else(|| unknown_symbol(name))?;
+        let searched = self.class.searched_class(object)?;
+        let searched = searched.expect("a field is selected from a class");
+        let permission = self.field_permission(object, access)?;
+        let members = self.class.all;
+        let mut found = members.find_fields(searched, &name.text, permission)?;
+        if let SourceType::Intersection(id) = object {
+            self.retain_accessible_fields(id, &mut found, name, permission)?;
+        }
+        let field = found.only(name)?.ok_or_else(|| unknown_symbol(name))?;
+        let class = match object {
+            SourceType::Intersection(id) => self.part_for_field(id, field, name, permission)?,
+            _ => searched.class,
+        };
         if access == FieldAccess::Direct && !self.class.all.is_static(field) {
             return Err(Diagnostic::semantic(
                 name.span,
@@ -386,7 +354,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let superclass = self.class.classes.superclass(object);
             (superclass, FieldAccess::EnclosingSuper(object))
         };
-        self.resolve_member_field(expr, ClassUse::named(class), name, access, true, usage)
+        self.resolve_member_field(expr, SourceType::class(class), name, access, true, usage)
     }
 
     /// What `name` denotes in `name.super`: a class around the code, of which it has an instance,
@@ -932,7 +900,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let target = match (class, &exprs[base]) {
                 (Some((class, _)), _) => self.resolve_member_field(
                     step,
-                    ClassUse::named(class),
+                    SourceType::class(class),
                     name,
                     FieldAccess::Direct,
                     true,
@@ -958,20 +926,20 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             if let ExprKind::Select { name, .. } = &exprs[step] {
                 self.require_accessible_type(ty, name)?;
             }
-            ty = match (&exprs[step], ty.as_class()) {
-                (ExprKind::Select { qualifier, name }, Some(class)) => {
+            ty = match &exprs[step] {
+                ExprKind::Select { qualifier, name } if ty.is_class_or_intersection() => {
                     let is_this = is_this(exprs, *qualifier);
                     let access = FieldAccess::Expression;
                     let usage = FieldUse::Read;
                     let target =
-                        self.resolve_member_field(step, class, name, access, !is_this, usage)?;
+                        self.resolve_member_field(step, ty, name, access, !is_this, usage)?;
                     self.require_target_assigned(target, name.span)?;
                     self.record_field_value(step, target, name.span)?;
                     let field_ty = self.target_type(target);
                     self.record_expr_facts(step, exprs, field_ty, DirectAttribution::Leaf);
                     field_ty
                 }
-                (ExprKind::Select { name, .. }, None) => {
+                ExprKind::Select { name, .. } => {
                     if !ty.is_array() || name.text != "length" {
                         return Err(Diagnostic::semantic(
                             name.span,
@@ -983,7 +951,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     self.record_expr_facts(step, exprs, length, DirectAttribution::ArrayLength);
                     length
                 }
-                (ExprKind::Index { index, .. }, _) => self.apply_index(step, ty, *index, exprs)?,
+                ExprKind::Index { index, .. } => self.apply_index(step, ty, *index, exprs)?,
                 _ => unreachable!("chain steps are selections and array accesses"),
             };
         }
@@ -2025,18 +1993,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         candidate: &MethodCandidate<'_>,
     ) -> Result<(&'c [Supertype], usize), LibraryError> {
         let types = self.class.classes.supertypes(candidate.owner())?;
-        let position = match candidate {
-            MethodCandidate::Library { method, .. } => declaring_position(types, method),
-            MethodCandidate::Declared { header, .. } => {
-                let mut types = types.iter();
-                let position = types.position(|it| {
-                    let class = self.class.all.source_class(&it.record);
-                    class.is_some_and(|it| self.declares(it, header))
-                });
-                position.expect("the owner has the method")
-            }
-        };
-        Ok((types, position))
+        Ok((types, self.member_of(types, candidate).owner))
     }
 
     /// Outside `resolve_method_call`, whose stack frame repeats for nested calls.
@@ -2050,7 +2007,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     ) -> SemaResult<Candidates<'c>> {
         let access = self.method_access(qualifier)?;
         let class = qualifier.searched(class);
-        self.method_candidates(class, name, argument_count, access)
+        let mut candidates = self.method_candidates(class, name, argument_count, access)?;
+        if let MethodQualifier::Expression(SourceType::Intersection(id)) = qualifier {
+            self.retain_accessible_methods(id, &mut candidates, name, access)?;
+        }
+        Ok(candidates)
     }
 
     fn method_access(&self, qualifier: MethodQualifier) -> SemaResult<Access<'c>> {
@@ -2090,7 +2051,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
 
     /// Check that the JVM runs the method that the call selects. In class files that were
     /// compiled against other versions of each other, it can find another one with the
-    /// descriptor, also one that the class does not inherit or the code cannot use.
+    /// descriptor, also one that the class does not inherit or the code cannot use. `part` is the
+    /// class that the reference names if the type of the object is an intersection.
     /// Outside `resolve_method_call`, whose stack frame repeats for nested calls.
     #[inline(never)]
     fn check_resolution(
@@ -2098,35 +2060,62 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         qualifier: MethodQualifier,
         name: &Name,
         chosen: &Chosen<'_>,
+        part: Option<ClassType>,
+    ) -> SemaResult<()> {
+        let owner = chosen.method.owner();
+        self.check_found_method(qualifier, name, chosen, part.unwrap_or(owner), None)?;
+        match part {
+            // The JVM selects the method in the class of the object (JVMS 25 §5.4.6).
+            Some(part) if part != ClassType::Object => {
+                self.check_found_method(qualifier, name, chosen, owner, Some(part))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Check the method that the JVM finds in `class`, which a reference names. If `selected_from`
+    /// is present, `class` is the one that an intersection type induces instead, and the JVM selects
+    /// the method in it after it has resolved a reference to that part.
+    fn check_found_method(
+        &self,
+        qualifier: MethodQualifier,
+        name: &Name,
+        chosen: &Chosen<'_>,
+        class: ClassType,
+        selected_from: Option<ClassType>,
     ) -> SemaResult<()> {
         let classes = self.class.classes;
         // The JVM finds a method of the class itself first.
-        if let MethodCandidate::Declared {
-            owner: ClassType::Source(owner),
-            header,
-        } = chosen.method
-            && self.declares(owner, header)
+        if let (MethodCandidate::Declared { header, .. }, ClassType::Source(class)) =
+            (&chosen.method, class)
+            && self.declares(class, header)
         {
             return Ok(());
         }
         let descriptor = chosen.method.descriptor();
-        let class = chosen.method.owner();
         let record = classes.record(class)?;
         // The classes of the JDK are of one version.
         if record.origin == Origin::Jdk {
             return Ok(());
         }
         let types = classes.supertypes(class)?;
-        let is_interface = |owner: usize| types[owner].record.is_interface();
+        let is_of_interface = |owner: usize| types[owner].record.is_interface();
         let is_chosen =
             |it: JvmMethod<'_>| self.is_method(&chosen.method, &types[it.owner].record, it.method);
-        let found = JvmMethod::find(types, &name.text, descriptor);
+        let found = match selected_from {
+            // The selection leaves out the private and static methods of classes.
+            Some(part) if is_interface(classes, part) => {
+                let Member { owner, method, .. } = self.member_of(types, &chosen.method);
+                JvmMethod { owner, method }.selected(types)
+            }
+            _ => JvmMethod::find(types, &name.text, descriptor),
+        };
         if found.is_some_and(is_chosen) {
             return Ok(());
         }
         let is_usable = if record.is_interface() {
             true
-        } else if let Some(it) = found.filter(|it| !is_interface(it.owner)) {
+        } else if let Some(it) = found.filter(|it| !is_of_interface(it.owner)) {
             let (class, flags) = (&types[it.owner].record, it.method.flags);
             // An accessor is chosen for the selected method, so the code calls another one itself.
             let access = self.method_access(qualifier)?;
@@ -2151,7 +2140,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let is_same = is_usable
             && match found {
                 _ if chosen.method.is_static() => false,
-                None => is_abstract,
+                // Without one among several `default` methods, the class of the object has its own.
+                None => is_abstract || selected_from.is_some() && !chosen.others.is_empty(),
                 // A bridge can pass the call on.
                 Some(it) => {
                     let path = it.path(types);
@@ -2173,7 +2163,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         {
             return Ok(());
         }
-        let message = if !is_usable && is_interface(self.member_of(types, &chosen.method).owner) {
+        let message = if !is_usable && is_of_interface(self.member_of(types, &chosen.method).owner)
+        {
             format!(
                 "a call of method `{}` of an interface beside one of a superclass that is not inherited or accessible is unsupported",
                 name.text
@@ -2261,11 +2252,11 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             | MethodQualifier::Expression(SourceType::Class(class, _)) => class,
             // The members of an array are those of `Object`, apart from its own.
             MethodQualifier::Expression(SourceType::Array(_)) => ClassType::Object,
+            MethodQualifier::Expression(SourceType::Intersection(id)) => {
+                self.class.induced_type(id)?.class
+            }
             MethodQualifier::Expression(
-                SourceType::Void
-                | SourceType::Null
-                | SourceType::Primitive(_)
-                | SourceType::Intersection(_),
+                SourceType::Void | SourceType::Null | SourceType::Primitive(_),
             ) => unreachable!("a method is called on a class or array"),
         };
         let candidates = if is_imported {
@@ -2281,6 +2272,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             name,
         };
         let (chosen, arg_types) = self.select_candidate(candidates, callee, args, exprs)?;
+        let part = match qualifier {
+            MethodQualifier::Expression(SourceType::Intersection(id)) => {
+                let access = self.method_access(qualifier)?;
+                Some(self.part_for_method(id, &chosen.method, name, access)?)
+            }
+            _ => None,
+        };
 
         let enclosing = match (qualifier, class) {
             (MethodQualifier::None, ClassType::Source(class))
@@ -2308,6 +2306,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             None
         } else {
             let access = self.method_access(qualifier)?;
+            let class = part.unwrap_or(class);
             self.method_host(class, callee, &chosen.method, enclosing, access)?
         };
         if let MethodQualifier::SuperOf(interface) = qualifier {
@@ -2381,19 +2380,20 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             .into());
         }
         let classes = self.class.classes;
-        self.check_resolution(qualifier, name, &chosen)?;
+        self.check_resolution(qualifier, name, &chosen, part)?;
         self.check_exceptions(&chosen, qualifier.searched(class), callee)?;
         let is_polymorphic = chosen.method.is_signature_polymorphic(classes)?;
+        let owner = part.unwrap_or(chosen.method.owner());
         let call_type = chosen.result;
         let conversion = chosen.conversion;
         let (invocation, arguments, result) = match chosen.method {
-            MethodCandidate::Declared { owner, header } => {
+            MethodCandidate::Declared { header, .. } => {
                 let call =
                     ResolvedCall::declared(classes, owner, receiver, header, arg_types.arguments());
                 let call = self.through_accessor(host, call, is_static, is_super)?;
                 return Ok((call, call_type.unwrap_or(header.source_return_type)));
             }
-            MethodCandidate::Library { owner, method, .. } => {
+            MethodCandidate::Library { method, .. } => {
                 let result = library_result.expect("the result of a library method is known");
                 let mut result = call_type.unwrap_or(result);
                 // An unchecked conversion erases the type of the call (JLS 25 §15.12.2.6).
@@ -2743,7 +2743,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
 
         let receiver = self.validate_expr_value(qualifier, exprs)?;
-        let receiver = self.method_receiver(receiver, method_name)?;
         self.require_accessible_type(receiver, method_name)?;
         if receiver.is_array() && method_name.text == "clone" && args.is_empty() {
             self.record_expr_facts(expr, exprs, receiver, DirectAttribution::ArrayClone);
@@ -3129,10 +3128,10 @@ impl MethodQualifier {
 }
 
 /// The methods or constructors that a call can select, whatever the types are.
-struct Candidates<'c> {
-    usable: Vec<MethodCandidate<'c>>,
+pub(super) struct Candidates<'c> {
+    pub(super) usable: Vec<MethodCandidate<'c>>,
     /// If there is none, a method or constructor that the code cannot use.
-    denied: Option<Denied>,
+    pub(super) denied: Option<Denied>,
 }
 
 /// Outside `select_candidate`, whose stack frame repeats for nested calls.
@@ -3146,7 +3145,7 @@ fn usable_candidates<'c>(
         return Ok(candidates.usable);
     }
     let message = match candidates.denied {
-        Some(Denied { access, class }) => format!("{callee} has {access} access in `{class}`"),
+        Some(denied) => denied.message(callee),
         None => format!("cannot find {callee} with {argument_count} argument(s)"),
     };
     Err(Diagnostic::semantic(callee.name.span, message).into())
@@ -3179,7 +3178,7 @@ impl MethodCandidate<'_> {
         }
     }
 
-    fn owner(&self) -> ClassType {
+    pub(super) fn owner(&self) -> ClassType {
         match self {
             MethodCandidate::Declared { owner, .. } | MethodCandidate::Library { owner, .. } => {
                 *owner
@@ -3187,14 +3186,14 @@ impl MethodCandidate<'_> {
         }
     }
 
-    fn name(&self) -> &str {
+    pub(super) fn name(&self) -> &str {
         match self {
             MethodCandidate::Declared { header, .. } => &header.name,
             MethodCandidate::Library { method, .. } => &method.name,
         }
     }
 
-    fn descriptor(&self) -> &str {
+    pub(super) fn descriptor(&self) -> &str {
         match self {
             MethodCandidate::Declared { header, .. } => &header.descriptor,
             MethodCandidate::Library { method, .. } => &method.descriptor,

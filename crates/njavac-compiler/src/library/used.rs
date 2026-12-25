@@ -29,7 +29,8 @@ const FIRST_BLOCK_BITS: u32 = 3;
 const BLOCK_COUNT: usize = (u16::BITS - FIRST_BLOCK_BITS + 1) as usize;
 
 /// The classes in the order of their first use. An entry never moves, so that names
-/// can be borrowed while more classes are added.
+/// can be borrowed while more classes are added. The types that intersection types induce are also
+/// here, but no name finds them.
 #[derive(Debug)]
 pub(crate) struct UsedClasses<'l> {
     library: &'l Library,
@@ -61,7 +62,23 @@ impl<'l> UsedClasses<'l> {
             return Ok(Some(id));
         }
         let record = self.library.find(name)?;
-        record.map(|record| self.add(record)).transpose()
+        record
+            .map(|record| {
+                let name = record.name.clone();
+                let id = self.add(record, OnceCell::new())?;
+                self.by_name.borrow_mut().insert(name, id);
+                Ok(id)
+            })
+            .transpose()
+    }
+
+    /// Add a class that no name finds, with its hierarchy.
+    pub(crate) fn add_unnamed(
+        &self,
+        record: Arc<ClassFileRecord>,
+        hierarchy: Hierarchy,
+    ) -> Result<LibraryClassId, LibraryError> {
+        self.add(record, OnceCell::from(hierarchy))
     }
 
     /// The class with the binary name `name` if it is on the class path.
@@ -75,7 +92,11 @@ impl<'l> UsedClasses<'l> {
         self.find(name)
     }
 
-    fn add(&self, record: Arc<ClassFileRecord>) -> Result<LibraryClassId, LibraryError> {
+    fn add(
+        &self,
+        record: Arc<ClassFileRecord>,
+        hierarchy: OnceCell<Hierarchy>,
+    ) -> Result<LibraryClassId, LibraryError> {
         let index = self.len.get();
         let Some(next) = index.checked_add(1) else {
             return Err(self
@@ -84,7 +105,6 @@ impl<'l> UsedClasses<'l> {
         };
         self.len.set(next);
         let id = LibraryClassId(index.to_ne_bytes());
-        self.by_name.borrow_mut().insert(record.name.clone(), id);
         let (block, position) = locate(id.index());
         let entries = self.blocks[block].get_or_init(|| {
             (0..1usize << (block as u32 + FIRST_BLOCK_BITS))
@@ -92,10 +112,7 @@ impl<'l> UsedClasses<'l> {
                 .collect()
         });
         entries[position]
-            .set(UsedClass {
-                record,
-                hierarchy: OnceCell::new(),
-            })
+            .set(UsedClass { record, hierarchy })
             .expect("each index is used once");
         Ok(id)
     }

@@ -4,6 +4,7 @@ mod assertions;
 mod attribution;
 mod enclosing;
 mod exceptions;
+mod intersections;
 mod local_class;
 mod resources;
 

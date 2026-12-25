@@ -224,7 +224,11 @@ fn array_type_and_conversion_negatives() {
         ("(1).toString();", NOT_REFERENCE),
         ("null.toString();", NOT_REFERENCE),
         ("n.g();", NOT_REFERENCE),
-        ("(c ? a : la).clone();", PROTECTED),
+        ("(c ? a : la).clone();", "cannot find method `clone`"),
+        (
+            "int x = (c ? a : la).length;",
+            "cannot find symbol `length`",
+        ),
         ("(c ? \"a\" : new int[0]).clone();", NO_METHOD),
         ("o.clone();", PROTECTED),
         ("s.clone();", PROTECTED),
@@ -372,7 +376,6 @@ fn array_definite_assignment_and_forward_reference_negatives() {
 fn array_unsupported_semantics() {
     for (file, source) in [
         ("Negative.java", with_locals("a.getClass();")),
-        ("Negative.java", with_locals("int x = (c ? a : la).length;")),
         (
             "Negative.java",
             with_locals("switch (a) { default: break; }"),

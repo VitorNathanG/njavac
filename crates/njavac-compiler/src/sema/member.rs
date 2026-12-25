@@ -122,7 +122,7 @@ impl<T> Found<T> {
             self.usable.push(member);
             self.denied = None;
         } else if self.usable.is_empty() {
-            self.denied.get_or_insert_with(|| Denied {
+            self.denied.get_or_insert_with(|| Denied::Member {
                 access: access_name(flags),
                 class: class.source_name(),
             });
@@ -138,10 +138,39 @@ pub(super) fn undecided_methods(name: &str, span: Span) -> SemaError {
     Diagnostic::unsupported_semantic(span, message).into()
 }
 
-/// The access of a member that keeps code from using it, and the class that declares it.
-pub(super) struct Denied {
-    pub(super) access: &'static str,
-    pub(super) class: String,
+/// Why code cannot use a member.
+pub(super) enum Denied {
+    /// The access of the member, and the class that declares it.
+    Member { access: &'static str, class: String },
+    /// No class that has the member is accessible. This is one of them.
+    Class(String),
+}
+
+impl Denied {
+    /// The message for the use of `member`.
+    pub(super) fn message(&self, member: impl std::fmt::Display) -> String {
+        match self {
+            Denied::Member { access, class } => {
+                format!("{member} has {access} access in `{class}`")
+            }
+            Denied::Class(class) => {
+                format!("{member} is a member of `{class}`, which is not accessible")
+            }
+        }
+    }
+}
+
+impl<'a> Found<FoundField<'a>> {
+    /// The field `name`, if there is one.
+    pub(super) fn only(self, name: &Name) -> SemaResult<Option<FoundField<'a>>> {
+        let message = match (&self.usable[..], self.denied) {
+            (&[field], _) => return Ok(Some(field)),
+            ([], None) => return Ok(None),
+            ([], Some(denied)) => denied.message(format_args!("field `{}`", name.text)),
+            _ => format!("reference to `{}` is ambiguous", name.text),
+        };
+        Err(Diagnostic::semantic(name.span, message).into())
+    }
 }
 
 fn access_name(flags: u16) -> &'static str {
@@ -193,14 +222,11 @@ impl<'a> Members<'a> {
         &self.declared[class.index()]
     }
 
-    /// The source class that `record` describes, or nothing for one of the library.
+    /// The source class that `record` describes, or nothing for one of the library and for one that
+    /// an intersection type induces.
     pub(super) fn source_class(self, record: &ClassFileRecord) -> Option<ClassId> {
         let is_source = record.origin == Origin::Source;
-        is_source.then(|| {
-            self.classes
-                .find(&record.name)
-                .expect("the class is declared")
-        })
+        is_source.then(|| self.classes.find(&record.name)).flatten()
     }
 
     /// How a type of `class` sees the members of the one at `position` of its hierarchy.
@@ -321,16 +347,7 @@ impl<'a> Members<'a> {
         name: &Name,
         access: Access<'_>,
     ) -> SemaResult<Option<FoundField<'a>>> {
-        let found = self.find_fields(class, &name.text, access)?;
-        let message = match (&found.usable[..], found.denied) {
-            (&[field], _) => return Ok(Some(field)),
-            ([], None) => return Ok(None),
-            ([], Some(Denied { access, class })) => {
-                format!("field `{}` has {access} access in `{class}`", name.text)
-            }
-            _ => format!("reference to `{}` is ambiguous", name.text),
-        };
-        Err(Diagnostic::semantic(name.span, message).into())
+        self.find_fields(class, &name.text, access)?.only(name)
     }
 
     /// The variable that the simple name `name` denotes in the innermost possible class around

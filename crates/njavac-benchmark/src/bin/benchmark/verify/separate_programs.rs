@@ -193,6 +193,9 @@ public class Cells {
         public void close() { System.out.print("closed "); }
         public String toString() { return "door"; }
     }
+    public interface Marked { default String mark() { return "mark "; } }
+    public static class Left extends Cell<String> implements Marked {}
+    public static class Right extends Cell<Integer> implements Marked { public String mark() { return "right "; } }
     public static class Two<A, B> { public A first; public B second; }
     public static class Turned<A, B> extends Two<B, A> {}
     public static class Pair extends Turned<String, Integer> {}
@@ -682,6 +685,7 @@ class Values {
             + of.numbers.addAll(of.numbers) + of.numbers.addAll(new java.util.ArrayList()) + of.numbers.size()
             + of.kind(of.numbers) + of.kind(of.map.keySet()) + of.kind(of.map) + of.kind(of.listed.get())
             + of.sum(of.numbers, of.map.get("n")) + over(of.typed(of.text).get()) + over(of.typed(new s.Cell()).get())
+            + (of.numbers.isEmpty() ? new Left() : new Right()).mark() + (of.numbers.isEmpty() ? new Right() : new Left()).mark()
             + System.getenv().getOrDefault("no such variable", "none").length()
             + Thread.getAllStackTraces().keySet().iterator().next().getName().isEmpty();
         Object[] values = {"x", 7, new StringBuilder("sb"), null};

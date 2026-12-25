@@ -168,6 +168,11 @@ impl SourceType {
         }
     }
 
+    /// Whether the members of the type are those of a class or interface.
+    pub(super) fn is_class_or_intersection(self) -> bool {
+        matches!(self, SourceType::Class(..) | SourceType::Intersection(_))
+    }
+
     /// The class or interface that the type names, with its type arguments.
     pub(super) fn as_class(self) -> Option<ClassUse> {
         match self {
