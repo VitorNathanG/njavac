@@ -78,7 +78,7 @@ pub enum TokenKind {
     DoubleLit(f64),
     /// A character literal, as its UTF-16 code unit.
     CharLit(u16),
-    /// A string literal decoded to UTF-16 code units.
+    /// A string literal or text block, decoded to UTF-16 code units.
     StringLit(JavaString),
 
     // Punctuation / operators.

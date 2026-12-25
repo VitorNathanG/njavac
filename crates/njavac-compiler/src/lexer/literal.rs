@@ -83,10 +83,10 @@ impl Lexer<'_> {
         Ok(TokenKind::CharLit(unit))
     }
 
-    /// Decode a string or character literal escape (JLS 25 §3.10.7), the
+    /// Decode an escape that stands for a character (JLS 25 §3.10.7), the
     /// backslash already consumed. Handles simple escapes, `\s`, and octal
     /// `\0`..`\377`; `\uXXXX` escapes are translated before tokenization.
-    fn decode_escape(&mut self) -> CompileResult<u16> {
+    pub(super) fn decode_escape(&mut self) -> CompileResult<u16> {
         let start = self.pos.saturating_sub(1);
         let e = match self.peek() {
             None => {

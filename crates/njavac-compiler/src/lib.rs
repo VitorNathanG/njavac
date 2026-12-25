@@ -222,6 +222,7 @@ mod tests {
     mod source_interfaces;
     mod static_imports;
     mod synchronized;
+    mod text_blocks;
     mod thrown_types;
     mod units;
 

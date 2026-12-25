@@ -8,8 +8,8 @@
 //!
 //! Every token carries its 1-based physical source line for `LineNumberTable`
 //! and a byte `Span` aligned to valid UTF-8 boundaries in the original source.
-//! Character literals decode to a single UTF-16 code unit; string literals
-//! decode to lossless UTF-16 `JavaString` payloads. Decimal minimum-magnitude
+//! Character literals decode to a single UTF-16 code unit; string literals and
+//! text blocks decode to lossless UTF-16 `JavaString` payloads. Decimal minimum-magnitude
 //! integer literals (`IntMinMag`/`LongMinMag`) remain distinct so the parser
 //! accepts them only as the immediate operand of unary `-`.
 
@@ -18,6 +18,7 @@ use crate::span::Span;
 
 mod literal;
 mod punctuator;
+mod text_block;
 mod token;
 
 pub use token::{Token, TokenKind};
@@ -268,7 +269,9 @@ impl Lexer<'_> {
                 Some(u) => u,
             };
 
-            let kind = if u == u16::from(b'"') {
+            let kind = if self.is_at_text_block_delimiter() {
+                self.text_block()?
+            } else if u == u16::from(b'"') {
                 self.string_literal()?
             } else if u == u16::from(b'\'') {
                 self.char_literal()?
@@ -483,7 +486,8 @@ mod tests {
 
         // SourceBuf::Ascii fast path and SourceBuf::Translated match token-for-token
         // across LF, CRLF, bare CR, repeated CR, and form feed.
-        let ascii_src = "public class X {\r\n    String\x0cs = \"hi\";\r    Object o = null;\r\r    int k = 1;\n}\n";
+        let ascii_src = "public class X {\r\n    String\x0cs = \"hi\";\r    Object o = null;\r\r    int k = 1;\n    \
+                         String t = \"\"\" \t\x0c\r\n  a\r   b \\\r\n  c\n  \\\r  d\"\"\"; int l;}\n";
         let translated_src = format!("{ascii_src}/* \\u0041 */");
         let ascii_toks = lex(ascii_src).unwrap();
         let trans_toks = lex(&translated_src).unwrap();
@@ -496,5 +500,13 @@ mod tests {
             assert_eq!(a.span, t.span);
             assert_eq!(a.line, t.line);
         }
+
+        // A text block has the line of its opening quotes, and its line terminators count.
+        let block = ascii_toks
+            .iter()
+            .position(|it| it.kind == TokenKind::StringLit(JavaString::from("a\n b c\nd")));
+        let block = block.expect("the text block is decoded");
+        assert_eq!(ascii_toks[block].line, 6);
+        assert_eq!(ascii_toks[block + 1].line, 11);
     }
 }

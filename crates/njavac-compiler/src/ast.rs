@@ -2565,7 +2565,7 @@ pub enum ExprKind {
     /// A character literal (`'a'`), stored as its UTF-16 code unit. Its static
     /// type is `char`; it loads by magnitude like an `int`.
     CharLit(u16),
-    /// A string literal decoded to lossless UTF-16 code units.
+    /// A string literal or text block, decoded to lossless UTF-16 code units.
     StringLit(JavaString),
     /// A class literal `Type.class` or `void.class`.
     ClassLiteral(Box<ReturnTypeSyntax>),

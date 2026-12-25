@@ -81,7 +81,7 @@ Affected scope and observable limit: the reference compiler folds and rewrites s
 - `!` over a folded operand that is not a constant expression, as in `(!(true || c)) ? a : b`;
 - a constant `long >>> long`, which only `njavac` folds, as in `(1L >>> 1L == 0) ? a : b`, or a condition that uses a constant variable initialized with one;
 - `==` or `!=` with one operand of the null type and the other of the null type or a constant `String`, as in `null == null ? a : b`;
-- a `+` chain with adjacent string literals. In `c ? "none" : "first " +` / `"second " +` / `a[i]`, the reference trace names the third line and `njavac` names the second;
+- a `+` chain with adjacent string literals or text blocks. In `c ? "none" : "first " +` / `"second " +` / `a[i]`, the reference trace names the third line and `njavac` names the second;
 - a compound assignment to a local variable or field whose right side applies a unary operator, `++`, `--`, or another compound assignment to the same variable, or to the same field of any object, as in `c ? (x /= -x) : 0`;
 - a condition that is a constant field selected through an expression, as in `this.K ? a : b`, which only the reference compiler folds after it evaluates the qualifier;
 - a condition or `switch` selector of a wrapper class that starts on another line than the `(` before it, and a field or array element in parentheses as the variable of `++`, `--`, or a compound assignment. For a null `flag` in `if (` / `flag)`, the reference trace names the first line and `njavac` names the second;

@@ -46,7 +46,7 @@ public class SurrBsStr {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0` and `java -Xverify:all SurrBsStr` prints `len=2 c0=d800 c1=a` instead of length `7`. The same parity shift corrupts text blocks, falsely rejects `"\uD800\\\u005c\u005c"` (`error: illegal escape character` and `unclosed string literal`) and `"\uD800\\\u006e"` (`error: illegal escape character`), and breaks line comments carrying trailing text such as `// \uD800\\u000a class Bad {` (leaking `class Bad {` onto a new line with `error: reached end of file while parsing`). Controls `"\uD7FF\\u006e"` and `"\uDC00\\u006e"` retain length `7`.
 - Required `njavac` behavior: track raw backslash parity uniformly after high-surrogate escapes (so `SurrBsStr` produces length `7`).
-- Current `njavac` status: implemented in `crates/njavac-compiler/src/lexer.rs` across full JLS 25 §3.3 pre-lex Unicode escape translation (resetting raw backslash parity unconditionally after decoded escapes, including high surrogates), verified by compiler tests and the live `-Xverify:all` `JlsFirstUnicodeSurrogateBackslash` boundary check; text blocks will inherit the same pre-lex pass when Common forms lands in [Roadmap](ROADMAP.md).
+- Current `njavac` status: implemented in `crates/njavac-compiler/src/lexer.rs` across full JLS 25 §3.3 pre-lex Unicode escape translation (resetting raw backslash parity unconditionally after decoded escapes, including high surrogates), verified by compiler tests and the live `-Xverify:all` `JlsFirstUnicodeSurrogateBackslash` boundary check. Text blocks go through the same pass.
 
 #### Supplementary Ignorable Characters Not Ignored in Identifier Equality (JLS 25 §3.8)
 
@@ -130,7 +130,7 @@ public class Ascii65534Plus1 {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: both fail with `error: constant string too long` (exit `1`), as does a 65,535-`a` text block. Controls with 65,534 ASCII `a` characters and 65,535-byte multi-byte Modified UTF-8 strings (21,845 U+4E00 chars or 32,767 `\u0000` plus `"a"`) compile, emit `CONSTANT_Utf8_info` with `length = 65535`, and run cleanly; 65,536-byte Modified UTF-8 fails with `error: UTF8 representation for string ... is too long for the constant pool`.
 - Required `njavac` behavior: enforce the exact 65,535 Modified UTF-8 byte boundary (accept 65,535-byte ASCII constant strings, concatenations, and text blocks; reject 65,536 bytes or more).
-- Current `njavac` status: 65,535-byte ASCII constant string literals, constant string concatenations, and `static final String` `ConstantValue` fields are implemented and verified in `njavac` (accepting 65,535 Modified UTF-8 bytes and rejecting 65,536+ bytes with `NJC0001`, verified by classfile/compiler unit tests and live `-Xverify:all` boundary checks `AsciiString65535`, `AsciiConstantValue65535`, and `AsciiConcat65535`); text blocks inherit `classfile`'s 65,535-byte Modified UTF-8 limit when Common forms lands in [Roadmap](ROADMAP.md).
+- Current `njavac` status: 65,535-byte ASCII constant string literals, constant string concatenations, and `static final String` `ConstantValue` fields are implemented and verified in `njavac` (accepting 65,535 Modified UTF-8 bytes and rejecting 65,536+ bytes with `NJC0001`, verified by classfile/compiler unit tests and live `-Xverify:all` boundary checks `AsciiString65535`, `AsciiConstantValue65535`, and `AsciiConcat65535`). A text block has the same limit, because it is a string literal after the lexer.
 
 ### Constant Expressions and Conversions
 
