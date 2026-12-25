@@ -39,8 +39,8 @@ pub(crate) struct TypeUse {
     pub(crate) erased: ErasedType,
     /// The type, if it mentions a type variable or has type arguments.
     pub(crate) generic: Option<Box<GenericType>>,
-    /// Whether the type has a type argument other than `?`. In a signature that leaves parameters
-    /// out, whether the type of any parameter has one or is a type variable.
+    /// Whether the type has a type argument other than `?`. If the parameters of the signature are
+    /// unmatched, whether the type of any of them has one or is a type variable.
     pub(crate) has_type_argument: bool,
 }
 
@@ -65,8 +65,9 @@ pub(crate) struct MethodSignature {
     pub(crate) parameters: Vec<TypeUse>,
     /// `None` for `void`.
     pub(crate) result: Option<TypeUse>,
-    /// Whether the signature leaves out parameters of the descriptor, which `parameters` has.
-    pub(crate) omits_parameters: bool,
+    /// The parameters of the signature, if they are not matched with those of the descriptor.
+    /// `parameters` then has the erased types of the descriptor.
+    pub(crate) unmatched: Option<Vec<TypeUse>>,
 }
 
 /// The types of a method in a class file.
@@ -83,7 +84,7 @@ impl MethodSignature {
             type_parameters: Vec::new(),
             parameters: parameters.into_iter().map(TypeUse::erased).collect(),
             result: result.map(TypeUse::erased),
-            omits_parameters: false,
+            unmatched: None,
         }
     }
 
@@ -103,11 +104,28 @@ impl MethodSignature {
             .for_each(bind);
     }
 
+    /// Match the parameters that are still unmatched with `parameters`, from which one that the
+    /// source does not declare is removed. If they do not agree, the types stay unknown.
+    pub(super) fn match_parameters(&mut self) {
+        let Some(declared) = &self.unmatched else {
+            return;
+        };
+        if declared.len() != self.parameters.len() {
+            return;
+        }
+        let pairs = std::iter::zip(declared, &self.parameters);
+        let matched = pairs.map(|(it, own)| with_erasure(it.clone(), own.erased.clone()));
+        if let Ok(parameters) = matched.collect() {
+            self.parameters = parameters;
+            self.unmatched = None;
+        }
+    }
+
     /// Whether the types are those of the descriptor.
     pub(crate) fn is_erased(&self) -> bool {
         let mut types = self.parameters.iter().chain(&self.result);
         self.type_parameters.is_empty()
-            && !self.omits_parameters
+            && self.unmatched.is_none()
             && types.all(|it| it.generic.is_none())
     }
 }
@@ -401,8 +419,7 @@ pub(super) fn parse_method(
         signature: mut generic,
         thrown,
     } = method(signature, Form::Signature)?;
-    generic.omits_parameters = generic.parameters.len() != erased.parameters.len();
-    generic.parameters = if !generic.omits_parameters {
+    generic.parameters = if generic.parameters.len() == erased.parameters.len() {
         std::iter::zip(generic.parameters, erased.parameters)
             .map(|(generic, erased)| with_erasure(generic, erased.erased))
             .collect::<Decoded<_>>()?
@@ -416,6 +433,7 @@ pub(super) fn parse_method(
             has_type_argument,
             ..erased
         };
+        generic.unmatched = Some(generic.parameters);
         erased.parameters.into_iter().map(with_marks).collect()
     };
     generic.result = match (generic.result, erased.result) {
@@ -480,7 +498,7 @@ fn method(text: &str, form: Form) -> Decoded<ParsedMethod> {
         type_parameters,
         parameters,
         result,
-        omits_parameters: false,
+        unmatched: None,
     };
     signature.bind();
     Ok(ParsedMethod { signature, thrown })

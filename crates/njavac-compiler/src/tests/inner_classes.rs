@@ -694,7 +694,6 @@ fn inner_class_files() -> (Root, Library) {
             "Last" => member(class, PUBLIC | FINAL, "l/Room", name),
             _ => member(class, PUBLIC, "l/Room", name),
         });
-    let list = "Ljava/util/List<Ljava/lang/String;>;";
     let inner = |name: &str| {
         let class = ClassSpec::new(PUBLIC, &format!("l/Room${name}"));
         member(class, PUBLIC, "l/Room", name)
@@ -706,8 +705,6 @@ fn inner_class_files() -> (Root, Library) {
             .method(PUBLIC, "<init>", "(Ll/Room;Ll/Room;)V")
             .method(PUBLIC, "<init>", "(Ll/Room;IJ)V")
             .throws(&["java/io/IOException"])
-            .method(PUBLIC, "<init>", "(Ll/Room;ILjava/util/List;I)V")
-            .signed(&format!("(I{list}I)V"))
             .method(PROTECTED, "<init>", "(Ll/Room;Ljava/lang/String;)V"),
         member(open("l/Room$Fixed"), PUBLIC | STATIC, "l/Room", "Fixed"),
         // A signature that has the enclosing instance too.
@@ -927,11 +924,6 @@ fn uses_of_inner_classes_of_class_files_are_checked() {
                 SemanticError,
                 "the enclosing instance of `l.Room.In` must be a `l.Room`, not a `Object`",
                 &["class X extends l.Room.In { X(Object o) { ¦o.super(); } }"],
-            ),
-            (
-                UnsupportedSemantic,
-                "a generic or inaccessible type in a call of constructor `In` is unsupported",
-                &["class X { void f(l.Room o) { o.new ¦In(1, null, 1); } }"],
             ),
             // A constructor without the enclosing instance stays a candidate.
             (

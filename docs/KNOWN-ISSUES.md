@@ -337,34 +337,29 @@ Mitigation: programs without unchecked casts are not affected. Remove an item wh
 Affected scope and observable limit: if `Sub` extends `Outer<String>`, the name `Sub.Inner` of an inner class of `Outer<T>` is the type `Outer<String>.Inner` (JLS 25 §4.8, §8.5). The compiler has no types with type arguments in the source, so these valid programs return `NJS1001`:
 
 - Each use of such a name as a type, also as `Inner` in a subclass of `Sub` or after `import p.Sub.*;`, even beside `import p.Outer.*;`, and before a dot, as in `Sub.Inner.make()` (Impact 4, Frequency 1). `Outer.Inner` names the raw type instead, unless only `Sub` is accessible.
-- `new Inner()` in a subclass of `Sub`, and `e.new Inner(x)` for an `e` of the type `Sub` or `Outer<String>` if a constructor that could be selected has a parameter whose type is a type parameter of `Outer` (Impact 4, Frequency 1).
+- `new Inner()` in a subclass of `Sub`, and `e.new Inner(x)` for an `e` of the type `Sub` or `Outer<String>` if a constructor that could be selected has a parameter whose type is a type parameter of `Outer` or has type arguments other than `?` (Impact 4, Frequency 1).
+- `e.new Inner(x)` for such an `e` if one constructor has the parameter `List<?>`, another one the raw `List`, and a third one is the most specific (Impact 4, Frequency 1). Without a third one the call is ambiguous, and returns `NJS1001` instead of `NJS0001` (Impact 1, Frequency 1).
 
 These invalid programs are accepted (Impact 2, Frequency 1):
 
 - `Sub.Gen` for an inner class `Gen<S>` with type parameters of its own. The type would need type arguments for `S`. The reference compiler takes it as a raw type too.
+- `e.new Gen(x)` without type arguments for an `e` of the type `Outer<String>`. The reference compiler refuses it.
 - A name such as `Sub.Inner.Nested` in `extends` or `implements`, where `Nested` is a `static` class or an interface. A type with type arguments cannot stand before it (§4.5.2, §6.5.5.2).
 
 Evidence: executed reproducers with both compilers, and a static trace for `implements`. Frequencies are estimates over supported compilations.
 
-Mitigation: no wrong class file is written. Remove when the source types have type arguments.
-
-## `?` in a parameter of an inner class constructor not distinguished
-
-Affected scope and observable limit: the constructor of an inner class can have a signature in its class file that leaves out the enclosing instance. Its parameter types are then read without their type arguments, so overload selection treats `List` and `List<?>` as one type. With the constructors `In(List<?>, Object)` and `In(List, String)`, the call `o.new In(new ArrayList(), "x")` is accepted, although it is ambiguous (JLS 25 §15.12.2.5). Impact 2: an invalid program is accepted. Frequency 1 (estimate over supported compilations): one inner class must declare such a pair.
-
-Evidence: executed reproducer with both compilers.
-
-Mitigation: the constructor that is called exists and accepts the arguments. Remove when the types of such a signature are matched with the parameters of the descriptor.
+Mitigation: no wrong class file is written. Remove the items on `e.new` when an inner class has the type arguments of its enclosing instance, and the others when the source types have type arguments.
 
 ## Values that can have a raw type
 
 Affected scope and observable limit: a value can have a raw type or one with type arguments, without the compiler knowing which. That is a `?:` with one raw operand, and the result of a call to which such a value is passed for a parameter with type arguments (JLS 25 §15.12.2.6). So is an object that `e.new In()` creates if `e` has type arguments for the enclosing class of `In`, and a value of the type `Outer<String>.In` can be in the same state when it is seen as a supertype. So can the result of a call for which several `abstract` or `default` methods have one signature, if it is not certain which result is a subtype of all others (§15.12.2.5), as for `List<T>`, the raw `List`, and `List<String>` where the type arguments of the value do not tell what `T` is. For such values, these valid programs return `NJS1001`:
 - A member whose type depends on the answer, such as `(c ? map : System.getenv()).get("a")` with a raw `map` (Impact 4, Frequency 2).
 - A field, result, or parameter whose type is a type parameter of a generic supertype, such as `get()` for a value of the class `D<T> extends Base<String>`. A call is refused if one of its candidates has such a parameter, or one such as `List<String>` (Impact 4, Frequency 1).
+- `e.new In(x)` if one constructor has the parameter `List<?>` and another one the raw `List` (Impact 4, Frequency 1). The reference compiler reports an ambiguity there.
 - A call with candidates of different classes that have parameters such as `List<?>`, also where the raw type and the other one select the same method (Impact 4, Frequency 1).
 - A call on an intersection type for which it is open whether an interface method and one of the class have the same signature. That is so for `toArray()` on a raw and a typed subclass of `ArrayList` that share another interface, and for two methods of the name with as many parameters that differ only where a type argument stands, whatever the number of arguments (Impact 4, Frequency 1).
 
-Evidence: executed reproducers with both compilers for the first two items and for one call of the third, a test for `toArray()`, and a static trace for the other call of the last. Frequencies are estimates over supported compilations.
+Evidence: executed reproducers with both compilers for the first three items and for one call of the fourth, a test for `toArray()`, and a static trace for the other call of the last. Frequencies are estimates over supported compilations.
 
 Mitigation: no wrong class file is written, and a variable for the value gives it the raw type. Remove `?:` and the results of calls with such arguments when a `?:` has the type of JLS 25 §15.25.3, those of methods with one signature when the type arguments of each value are known, and the inner classes when they have the type arguments of their enclosing instance.
 

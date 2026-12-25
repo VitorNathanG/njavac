@@ -866,9 +866,7 @@ mod tests {
         let types = methods.map(|method| {
             let types = parameter_types(&classes, method, MemberView::DECLARED).unwrap();
             let types = types.expect("the types are known");
-            let [Some(from), Some(to)] =
-                types.iter().map(ParameterType::as_type).collect::<Vec<_>>()[..]
-            else {
+            let [ParameterType::Type(from), ParameterType::Type(to)] = types[..] else {
                 panic!("{}: two parameters", method.name);
             };
             (from, to)

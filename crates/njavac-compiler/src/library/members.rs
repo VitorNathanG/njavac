@@ -253,7 +253,7 @@ fn declared_types(signature: &MethodSignature, scope: &Scope) -> MemberTypes {
     if signature.is_erased() {
         return MemberTypes::Erased;
     }
-    if signature.omits_parameters {
+    if signature.unmatched.is_some() {
         return MemberTypes::Unreadable;
     }
     let of_method = &*signature.type_parameters;

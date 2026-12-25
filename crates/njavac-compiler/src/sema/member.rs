@@ -267,9 +267,7 @@ impl<'a> Members<'a> {
         Ok(FoundField::Library { field, view })
     }
 
-    /// `method` of `declaring`, the class at `position` of the hierarchy of `class`. One with
-    /// parameters that its signature leaves out has erased types only if they are known: as the
-    /// constructor of an inner class.
+    /// `method` of `declaring`, the class at `position` of the hierarchy of `class`.
     pub(super) fn library_method(
         self,
         class: ClassUse,
@@ -277,9 +275,10 @@ impl<'a> Members<'a> {
         declaring: &ClassFileRecord,
         method: &'a MethodRecord,
     ) -> Result<FoundMethod<'a>, LibraryError> {
+        // Unmatched parameters stay unknown in a raw type too.
         let has_view = !method.signature.is_erased()
             && !method.is_static()
-            && (!method.signature.omits_parameters || method.takes_enclosing);
+            && method.signature.unmatched.is_none();
         let view = if has_view {
             self.member_view(class, position)?
         } else {

@@ -1,10 +1,11 @@
-//! Names of inner classes of generic classes, and the objects that `e.new In()` creates.
+//! Names of inner classes of generic classes, the objects that `e.new In()` creates, and the
+//! parameters of the constructors.
 
 use super::class_path::compile;
 use super::inheritance::{accept, refuse};
 use super::library_members::refusal;
 use super::library_rules::references_of;
-use crate::diagnostic::DiagnosticCode::UnsupportedSemantic;
+use crate::diagnostic::DiagnosticCode::{SemanticError, UnsupportedSemantic};
 use crate::library::Library;
 use crate::test_library::class_files::class_path;
 
@@ -155,4 +156,94 @@ fn creating_a_declared_inner_class_needs_no_supertype() {
     let (_root, library) = class_path(CLASSES);
     let source = "class X { void f(p.Half o) { o.new In(); } }";
     compile(&library, &[source]).unwrap_or_else(|error| panic!("{error:?}"));
+}
+
+/// The signatures leave out the enclosing instance, except that of the second constructor of
+/// `Self`. Those of `Odd` do not agree with the descriptors.
+const CONSTRUCTORS: &str = "
+    abstract interface p/Coll = <T:{O}>{O}
+    class p/List : java/lang/Object p/Coll = <T:{O}>{O}Lp/Coll<TT;>;
+    class p/Plain
+    class p/Plain$Self
+      <init>(Lp/Plain;Lp/Plain;Lp/List;)V = (Lp/Plain;Lp/List<{S}>;)V
+      <init>(Lp/Plain;Lp/List;)V = (Lp/Plain;Lp/List<{S}>;)V
+    class p/Plain$Odd
+      <init>(Lp/Plain;Lp/List;I)V = (Lp/List<{S}>;)V
+      <init>(Lp/Plain;Lp/List;)V = (Lp/Set<{S}>;)V
+      size()I
+    class p/Num = <T:Ljava/lang/Number;>{O}
+    class p/Num$Tee
+      <init>(Lp/Num;Ljava/lang/Number;)V = (TT;)V
+    class p/Num$Pair
+      <init>(Lp/Num;Lp/List;{O})V = (Lp/List<*>;{O})V
+      <init>(Lp/Num;Lp/List;{S})V
+    class p/Num$Orphan : gone/Base
+      <init>(Lp/Num;Lp/List;)V = (Lp/List<*>;)V
+      <init>(Lp/Num;Lp/Coll;)V = (Lp/Coll<*>;)V
+    class p/Num$Odd
+      <init>(Lp/Num;Lp/List;I)V = (Lp/List<{S}>;)V
+    class p/Use
+      strings()Lp/List; = ()Lp/List<{S}>;
+      ints()Lp/List; = ()Lp/List<{I}>;
+      raw()Lp/List;
+      num()Lp/Num; = ()Lp/Num<{I}>;";
+
+#[test]
+fn a_constructor_has_the_parameter_types_of_its_signature() {
+    let (_root, library) = class_path(CONSTRUCTORS);
+    let program =
+        |body: &str| format!("class X {{ void f(p.Use u, p.Plain o, p.Num raw) {{ {body} }} }}");
+    for (body, descriptor) in [
+        (
+            "o.new Self(o, u.strings());",
+            "p/Plain$Self.<init>:(Lp/Plain;Lp/Plain;Lp/List;)V",
+        ),
+        (
+            "o.new Self(u.strings());",
+            "p/Plain$Self.<init>:(Lp/Plain;Lp/List;)V",
+        ),
+        // The class file of the superclass is missing.
+        (
+            "u.num().new Orphan(u.raw());",
+            "p/Num$Orphan.<init>:(Lp/Num;Lp/List;)V",
+        ),
+        // The raw type has the erasure of the bound.
+        (
+            "raw.new Tee(1.5);",
+            "p/Num$Tee.<init>:(Lp/Num;Ljava/lang/Number;)V",
+        ),
+        (
+            "raw.new Pair(u.raw(), \"\");",
+            "p/Num$Pair.<init>:(Lp/Num;Lp/List;Ljava/lang/String;)V",
+        ),
+    ] {
+        let found = used(&library, &program(body));
+        assert_eq!(found.last().unwrap(), &format!("special {descriptor}"));
+    }
+    accept(
+        &library,
+        "class X { int f(p.Plain.Odd o) { return o.size(); } }",
+    );
+    for (body, class) in [
+        ("o.new Self(o, u.ints());", "Self"),
+        ("o.new Self(u.ints());", "Self"),
+        ("raw.new Tee(\"\");", "Tee"),
+    ] {
+        let message = format!("no suitable overload found for constructor `{class}`");
+        let expected = (SemanticError, message);
+        assert_eq!(refusal(&library, &program(body)), expected, "{body}");
+    }
+    for (body, class) in [
+        ("o.new Odd(u.strings(), 1);", "Odd"),
+        ("o.new Odd(u.strings());", "Odd"),
+        ("raw.new Odd(u.strings(), 1);", "Odd"),
+        // The types of a class in a type with type arguments are not known.
+        ("u.num().new Pair(u.raw(), \"\");", "Pair"),
+    ] {
+        let message = format!(
+            "a generic or inaccessible type in a call of constructor `{class}` is unsupported"
+        );
+        let expected = (UnsupportedSemantic, message);
+        assert_eq!(refusal(&library, &program(body)), expected, "{body}");
+    }
 }

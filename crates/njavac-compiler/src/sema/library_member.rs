@@ -594,14 +594,6 @@ impl ParameterType {
             }
         }
     }
-
-    /// The type, if it is no type variable of a capture and no array of one.
-    pub(super) fn as_type(&self) -> Option<SourceType> {
-        match self {
-            ParameterType::Type(ty) => Some(*ty),
-            ParameterType::Variable(_) => None,
-        }
-    }
 }
 
 fn component_type(ty: SourceType) -> SourceType {

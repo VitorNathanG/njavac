@@ -799,6 +799,8 @@ pub(super) fn read_class(file: &[u8], origin: Origin) -> Decoded<ClassFileRecord
             if is_outer {
                 parameters.remove(0);
                 constructor.takes_enclosing = true;
+                // A signature need not have the parameter (JVMS 25 §4.7.9.1).
+                constructor.signature.match_parameters();
             }
         }
     }

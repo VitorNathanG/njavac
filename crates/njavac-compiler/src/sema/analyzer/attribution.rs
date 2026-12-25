@@ -2689,7 +2689,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Select a constructor of the library class of `ty` for `new` or `super(args)`. Return its
-    /// declaration, its parameter types and the call.
+    /// declaration, the types to which arguments convert, and the call.
     /// Outside `validate_new_object`, whose stack frame repeats for nested creations.
     #[inline(never)]
     pub(super) fn select_library_constructor(
@@ -2751,8 +2751,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             )
             .into());
         }
-        let params: Option<Vec<_>> = params.iter().map(ParameterType::as_type).collect();
-        let params = params.expect("the class of a constructor has no wildcards");
+        let params = params.iter().map(ParameterType::target).collect();
         let arguments = arg_types.arguments();
         let invocation = ResolvedInvocation::with_outer(
             classes,
@@ -3630,6 +3629,10 @@ impl MethodCandidate<'_> {
         };
         if method.is_static() != other.is_static() {
             return Ok(false);
+        }
+        // No class inherits a constructor.
+        if method.name == CONSTRUCTOR_NAME {
+            return Ok(true);
         }
         let types = classes.supertypes(*owner)?;
         let mut methods = types[declaring_position(types, method)]
