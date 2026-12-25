@@ -212,6 +212,7 @@ mod tests {
     mod member_classes;
     mod member_types;
     mod nested_classes;
+    mod numbers;
     mod objects;
     mod packages;
     mod parameters;
@@ -1159,7 +1160,8 @@ mod tests {
             "int x = 0x1_0000_0000;",
             "long x = 18446744073709551616L;",
             "long x = 0x1_0000_0000_0000_0000L;",
-            "double d = 1.0e;",
+            "int x = 08;",
+            "int x = 0400_0000_0000;",
         ] {
             assert_code(&wrap_main(body), DiagnosticCode::LexicalError);
         }

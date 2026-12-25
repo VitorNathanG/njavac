@@ -24,7 +24,6 @@ Lower the typed AST directly to symbolic JVM instructions and class bytes, witho
 
 ## Common forms
 
-- Validate digit sequences (JLS 3.10.1–2). Keep `0_7` and `0__7`; reject misplaced underscores and empty hexadecimal, binary or exponent parts with `NJL0001`.
 - Check decimal floating-point rounding for `float` and `double`. Reject infinity and nonzero literals rounding to zero with `NJL0001`. Preserve representable subnormals.
 - Add hexadecimal floating-point literals. Accept `0x1p-149f` and `0x1p-1074`; reject `0x1p-150f` and `0x1p-1075` under the same rule.
 - Use Unicode 16.0 `Character.isJavaIdentifierStart` and `isJavaIdentifierPart` tables. Check supplementary characters, ignorable characters in name equality and keyword classification separately (JDK-8399079). Treat an ignorable character in a keyword per `IgnKw` and `IgnKwId`.

@@ -12,5 +12,9 @@ public class RtLitUnderscores {
         System.out.println(d);
         System.out.println(h);
         System.out.println(b);
+        System.out.println(0_7 + 0__17 + 0_0);
+        System.out.println(0_9.5 + 0_8f + 1__0.0__1 + 1e1_0 + .5_0e-0_1);
+        System.out.println(0X1__f + 0xe+1);
+        System.out.println(0B1__0L + 0__10L + 1__0L);
     }
 }

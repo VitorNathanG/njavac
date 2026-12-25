@@ -406,12 +406,8 @@ pub(super) fn ascii_byte(u: u16) -> Option<u8> {
     (u <= 0x7F).then_some(u as u8)
 }
 
-pub(super) fn is_ascii_digit(u: u16) -> bool {
+fn is_ascii_digit(u: u16) -> bool {
     ascii_byte(u).is_some_and(|b| b.is_ascii_digit())
-}
-
-pub(super) fn is_ascii_hexdigit(u: u16) -> bool {
-    ascii_byte(u).is_some_and(|b| b.is_ascii_hexdigit())
 }
 
 fn is_ident_start(u: u16) -> bool {

@@ -1,4 +1,4 @@
-use super::{Lexer, TokenKind, ascii_byte, format_unit, is_ascii_digit, is_ascii_hexdigit};
+use super::{Lexer, TokenKind, ascii_byte, format_unit};
 use crate::diagnostic::{CompileResult, Diagnostic};
 use crate::java_string::JavaString;
 
@@ -139,31 +139,22 @@ impl Lexer<'_> {
     /// `IntMinMag` or `LongMinMag` for unary `-` folding in the parser.
     pub(super) fn number(&mut self) -> CompileResult<TokenKind> {
         let start = self.pos;
-        // Hex / binary integer prefixes: 0x.. / 0b.. (never floating in the subset).
-        if self.peek() == Some(u16::from(b'0'))
-            && matches!(
-                self.peek2().and_then(ascii_byte),
-                Some(b'x' | b'X' | b'b' | b'B')
-            )
-        {
-            self.bump(); // 0
-            let radix: u32 = if matches!(ascii_byte(self.bump()), Some(b'x' | b'X')) {
-                16
-            } else {
-                2
-            };
+        let radix = match self.peek2().and_then(ascii_byte) {
+            Some(b'x' | b'X') if self.peek() == Some(u16::from(b'0')) => 16,
+            Some(b'b' | b'B') if self.peek() == Some(u16::from(b'0')) => 2,
+            _ => 10,
+        };
+        if radix != 10 {
+            self.bump();
+            self.bump();
             let mut digits = String::new();
-            while let Some(c) = self.peek() {
-                if c == u16::from(b'_') {
-                    self.bump();
-                } else if (radix == 16 && is_ascii_hexdigit(c))
-                    || (radix == 2 && (c == u16::from(b'0') || c == u16::from(b'1')))
-                {
-                    digits.push(c as u8 as char);
-                    self.bump();
-                } else {
-                    break;
-                }
+            self.digits(start, radix, &mut digits)?;
+            if digits.is_empty() {
+                let base = if radix == 16 { "hexadecimal" } else { "binary" };
+                return Err(Diagnostic::lexical(
+                    self.span_from(start),
+                    format!("{base} number without a digit"),
+                ));
             }
             if matches!(self.peek().and_then(ascii_byte), Some(b'L' | b'l')) {
                 self.bump();
@@ -179,31 +170,13 @@ impl Lexer<'_> {
         // Decimal / octal integer, or floating point.
         let mut text = String::new();
         let mut is_float = false;
-        while let Some(c) = self.peek() {
-            if c == u16::from(b'_') {
-                self.bump();
-            } else if is_ascii_digit(c) {
-                text.push(c as u8 as char);
-                self.bump();
-            } else {
-                break;
-            }
-        }
+        self.digits(start, 10, &mut text)?;
         // A `.` directly after unsuffixed decimal digits is always a decimal point.
         if self.peek() == Some(u16::from(b'.')) {
             is_float = true;
             text.push('.');
             self.bump();
-            while let Some(c) = self.peek() {
-                if c == u16::from(b'_') {
-                    self.bump();
-                } else if is_ascii_digit(c) {
-                    text.push(c as u8 as char);
-                    self.bump();
-                } else {
-                    break;
-                }
-            }
+            self.digits(start, 10, &mut text)?;
         }
         // Exponent.
         if matches!(self.peek().and_then(ascii_byte), Some(b'e' | b'E')) {
@@ -213,15 +186,13 @@ impl Lexer<'_> {
             if matches!(self.peek().and_then(ascii_byte), Some(b'+' | b'-')) {
                 text.push(self.bump() as u8 as char);
             }
-            while let Some(c) = self.peek() {
-                if c == u16::from(b'_') {
-                    self.bump();
-                } else if is_ascii_digit(c) {
-                    text.push(c as u8 as char);
-                    self.bump();
-                } else {
-                    break;
-                }
+            let before = text.len();
+            self.digits(start, 10, &mut text)?;
+            if text.len() == before {
+                return Err(Diagnostic::lexical(
+                    self.span_from(start),
+                    "exponent without a digit",
+                ));
             }
         }
         // Type suffix.
@@ -262,6 +233,30 @@ impl Lexer<'_> {
             decimal_int_from_str(&text)
                 .map_err(|message| Diagnostic::lexical(self.span_from(start), message))
         }
+    }
+
+    /// Append the digits of a sequence to `text`, without the underscores between them. The
+    /// sequence can be empty, but it cannot begin or end with an underscore (JLS 25 §3.10.1).
+    fn digits(&mut self, start: usize, radix: u32, text: &mut String) -> CompileResult<()> {
+        let underscore = Some(b'_');
+        let starts_with_underscore = self.peek().and_then(ascii_byte) == underscore;
+        let mut last = None;
+        while let Some(next) = self.peek().and_then(ascii_byte) {
+            if char::from(next).is_digit(radix) {
+                text.push(char::from(next));
+            } else if Some(next) != underscore {
+                break;
+            }
+            last = Some(next);
+            self.bump();
+        }
+        if starts_with_underscore || last == underscore {
+            return Err(Diagnostic::lexical(
+                self.span_from(start),
+                "illegal underscore",
+            ));
+        }
+        Ok(())
     }
 }
 
