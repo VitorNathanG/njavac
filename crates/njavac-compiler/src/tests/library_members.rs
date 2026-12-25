@@ -888,6 +888,106 @@ fn a_method_overrides_from_the_class_that_shows_it() {
 }
 
 #[test]
+fn a_class_checks_what_no_direct_supertype_has() {
+    let clash = "class A = <T:{O}>{O}
+           m({O})V = (TT;)V
+         interface G = <T:{O}>{O}
+           m({O})V = (TT;)V
+         class C : A G = <T:{O}>LA<TT;>;LG<{S}>;
+         class D : C = LC<{C}>;";
+    // `R` is raw, and its method keeps a parameter that the one of the interface loses.
+    let raw = "interface I = <T:{O}>{O}
+           abstract m({O})V = (TT;)V
+         class B : - I = <U:{O}>{O}LI<{S}>;
+           m({S})V
+           bridge m({O})V > ({S})V
+         class R : B";
+    let generic_result = "class Box = <T:{O}>{O}
+         interface I
+           abstract m()LBox; = ()LBox<+{C}>;
+         class D : - I
+           m()LBox; = ()LBox<{S}>;";
+    // `C` has both methods, although that of `J` overrides that of `K`.
+    let two_raw_ways = "interface K = <T:{O}>{O}
+           abstract m({O})V = (TT;)V
+         interface J : - K = <U:{O}>{O}LK<{S}>;
+           abstract m({S})V
+           bridge m({O})V > ({S})V
+         interface Below : - J
+         abstract class A : - K
+         abstract class C : A Below";
+    let unreadable = "interface I
+           abstract m([{S}I)V = ([{S})V
+         abstract class D : - I
+           m([{S}I)V";
+    for (classes, source, is_accepted) in [
+        (clash, "abstract class X extends D { }", false),
+        (raw, "class X extends R { }", true),
+        (
+            generic_result,
+            "class X extends D implements Cloneable { }",
+            true,
+        ),
+        (two_raw_ways, "abstract class X extends C { }", true),
+        (unreadable, "abstract class X extends D { }", true),
+    ] {
+        let (_root, library) = class_path(classes);
+        if is_accepted {
+            compile(&library, &[source]).unwrap_or_else(|error| panic!("{source}: {error:?}"));
+        } else {
+            let message = format!("`m` of `A` {ERASED} `G` that it does not override");
+            assert_eq!(
+                refusal(&library, source),
+                (SemanticError, message),
+                "{source}"
+            );
+        }
+    }
+}
+
+#[test]
+fn inherited_methods_are_compared_with_each_other() {
+    // The `static` method hides that of the interface (JLS 25 §8.4.8.2).
+    let hidden = "class A
+           static m()V
+         interface I
+           m()V
+         class D : A I";
+    // The signature of `B.m` is equivalent to the two others, which are not to each other.
+    let through_third = "interface Collection
+         interface List : - Collection = <T:{O}>{O}LCollection;
+         interface I = <T:{O}>{O}
+           m({O})V = (TT;)V
+         interface A : - I = {O}LI<LList<{S}>;>;
+         interface B
+           abstract m(LList;)V
+         interface J = <T:LCollection;>{O}
+           abstract m(LCollection;)V = (TT;)V
+         interface C : - J = {O}LJ<LList<{C}>;>;";
+    let is_static = "the inherited method `m` of `A` is static and cannot hide the instance method";
+    let second_default = "inherits a default method `m` and another one from";
+    for (classes, source, expected) in [
+        (hidden, "class X extends D { }", is_static),
+        (hidden, "abstract class X extends D { }", is_static),
+        (
+            through_third,
+            "abstract class X implements A, B, C { }",
+            second_default,
+        ),
+        (
+            through_third,
+            "abstract class X implements A, C, B { }",
+            second_default,
+        ),
+    ] {
+        let (_root, library) = class_path(classes);
+        let (code, message) = refusal(&library, source);
+        assert_eq!(code, SemanticError, "{source}: {message}");
+        assert!(message.contains(expected), "{source}: {message}");
+    }
+}
+
+#[test]
 fn an_error_that_needs_an_unknown_signature_is_unsupported() {
     // Whether the method of `B` overrides that of `A`, which has the erasure of that of `I`, is
     // unknown.

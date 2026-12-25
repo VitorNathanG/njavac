@@ -549,23 +549,6 @@ pub(crate) fn conflicting_supertype(types: &[Supertype]) -> Option<&Supertype> {
     conflicting.map(|(ty, _)| ty)
 }
 
-/// For each direct supertype of the class at the start of `types`, whether
-/// it is or has the supertype at each position.
-pub(crate) fn types_above_parents(types: &[Supertype]) -> Vec<Vec<bool>> {
-    let above = |&parent: &usize| {
-        let mut reached = vec![false; types.len()];
-        reached[parent] = true;
-        for position in parent..types.len() {
-            if reached[position] {
-                let parents = &types[position].parents;
-                parents.iter().for_each(|&parent| reached[parent] = true);
-            }
-        }
-        reached
-    };
-    types[0].parents.iter().map(above).collect()
-}
-
 /// The superclass and then the superinterfaces.
 pub(crate) fn direct_supertypes(record: &ClassFileRecord) -> impl Iterator<Item = &str> {
     let interfaces = record.interfaces.iter().map(String::as_str);

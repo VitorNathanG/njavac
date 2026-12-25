@@ -1,6 +1,6 @@
-//! The rules on the methods that a class or interface with superinterfaces or an abstract
-//! superclass inherits (JLS 25 §8.4.8.3, §8.4.8.4, §9.4.1), its bridges for those of the
-//! superclass, and the check that the JVM runs the methods that a class has.
+//! The rules on the methods that a class or interface inherits (JLS 25 §8.4.8.3, §8.4.8.4,
+//! §9.4.1), its bridges for those of the superclass, and the check that the JVM runs the
+//! methods that a class has.
 
 use super::library_member::{has_unpermitted_exception, thrown_exceptions};
 use super::member::undecided_methods;
@@ -15,7 +15,7 @@ use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::library::{
     ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, Access, ErasedType, JAVA_LANG_OBJECT,
     JvmMethod, LibraryError, Member, NamedMethods, Selection, Supertype, any_holds,
-    conflicting_supertype, is_supertype, types_above_parents,
+    conflicting_supertype, is_supertype,
 };
 use std::cell::LazyCell;
 use std::ops::Deref;
@@ -29,9 +29,6 @@ struct Inheritance<'a> {
     classes: &'a ClassTable<'a>,
     /// The class and its supertypes.
     types: &'a [Supertype],
-    /// For each direct supertype, whether it is or has the supertype at each position. The
-    /// methods of one direct supertype were checked together before.
-    above_parents: Vec<Vec<bool>>,
 }
 
 /// Check the methods that `class` inherits. Add the bridges for those of the superclass that
@@ -144,7 +141,6 @@ impl<'a> Inheritance<'a> {
             id,
             classes,
             types,
-            above_parents: types_above_parents(types),
         }
     }
 
@@ -164,9 +160,15 @@ impl<'a> Inheritance<'a> {
         self.types[owner].record.is_interface()
     }
 
-    /// Whether one direct supertype has both types.
-    fn is_checked_before(&self, a: usize, b: usize) -> bool {
-        self.above_parents.iter().any(|above| above[a] && above[b])
+    /// Whether `member` overrides `other` already from a direct supertype.
+    fn overrides_above(
+        &self,
+        named: &NamedMethods<'_>,
+        member: &Member<'_>,
+        other: &Member<'_>,
+    ) -> bool {
+        let mut parents = self.types[0].parents.iter();
+        parents.any(|&it| named.overrides(it, member, other) == Some(true))
     }
 
     fn check(
@@ -176,21 +178,30 @@ impl<'a> Inheritance<'a> {
         bridges: &mut Vec<Bridge>,
     ) -> SemaResult<()> {
         let Some(members) = named.members() else {
-            return Err(undecided_methods(name, self.class.name_span));
+            // A class that names no interface has the methods of its superclass. Whether it
+            // lacks an implementation, or the JVM runs another method, is checked separately.
+            return if self.types[0].record.interfaces.is_empty() {
+                Ok(())
+            } else {
+                Err(undecided_methods(name, self.class.name_span))
+            };
         };
         let declared = self.declared_methods(name);
         let of_interfaces = declared.iter().copied();
         let of_interfaces: Vec<Member<'_>> = of_interfaces
             .filter(|it| self.is_interface(it.owner) && !it.method.is_static())
             .collect();
-        self.check_erasures(named, &members, &of_interfaces, &declared)?;
+        // Without generic signatures, methods with one erasure have one signature.
+        if declared.iter().any(|it| !it.method.signature.is_erased()) {
+            self.check_erasures(named, &members, &of_interfaces, &declared)?;
+        }
         for member in &members {
             let is_implementation = member.owner != 0
                 && !self.is_interface(member.owner)
                 && !member.method.is_abstract();
             for other in of_interfaces.iter().filter(|_| is_implementation) {
-                if !self.is_checked_before(member.owner, other.owner)
-                    && named.is_subsignature(member, other) == Some(true)
+                if named.is_subsignature(member, other) == Some(true)
+                    && !self.overrides_above(named, member, other)
                 {
                     self.check_implementation(named, member, other)?;
                     self.add_bridge(named, member, other, bridges)?;
@@ -204,8 +215,8 @@ impl<'a> Inheritance<'a> {
     fn declared_methods(&self, name: &str) -> Vec<Member<'_>> {
         let mut declared = Vec::new();
         for (owner, ty) in self.types.iter().enumerate() {
-            let methods = ty.record.methods.iter().enumerate();
-            let methods = methods.filter(|(_, it)| it.name == name && it.flags & ACC_PRIVATE == 0);
+            let methods = ty.record.methods_named(name);
+            let methods = methods.filter(|(_, it)| it.flags & ACC_PRIVATE == 0);
             declared.extend(methods.map(|(position, method)| Member {
                 owner,
                 position,
@@ -440,7 +451,7 @@ impl<'a> Inheritance<'a> {
         other: &Member<'_>,
         others: &impl Deref<Target = Vec<(Vec<ErasedType>, bool)>>,
     ) -> SemaResult<()> {
-        if self.is_checked_before(member.owner, other.owner) {
+        if member.is_same(other) {
             return Ok(());
         }
         // An implementation must have a subsignature. For other methods, one of the two must
@@ -462,6 +473,13 @@ impl<'a> Inheritance<'a> {
             equal.map(|((_, is_first), (_, is_second))| (*is_first && *is_second).then_some(true)),
         );
         if is_replaced == Some(false) && has_signature.is_some() {
+            return Ok(());
+        }
+        // Below a raw type, the signatures can differ although one method overrides the other.
+        let is_pair = [(member, other), (other, member)]
+            .iter()
+            .any(|(a, b)| named.overrides_in_any(a, b) == Some(true));
+        if is_pair {
             return Ok(());
         }
         let (name, owner) = (&member.method.name, self.name_of(member.owner));
@@ -524,19 +542,18 @@ impl<'a> Inheritance<'a> {
             it.owner != 0 && !it.method.is_static() && (is_interface(it) || it.method.is_abstract())
         };
         let members: Vec<&Member<'_>> = members.iter().filter(is_candidate).collect();
-        for (position, &first) in members.iter().enumerate() {
+        // Two methods can both be equivalent to a third one and not to each other, so each method
+        // has a group of its own.
+        for &first in &members {
             let is_equal = |it: &&&Member<'_>| named.is_equivalent(first, it) == Some(true);
-            if members[..position].iter().any(|it| is_equal(&it)) {
-                continue;
-            }
-            let equal: Vec<_> = members[position..]
-                .iter()
-                .filter(is_equal)
-                .copied()
-                .collect();
+            let equal: Vec<_> = members.iter().filter(is_equal).copied().collect();
+            let are_equal_above = |a: &Member<'_>, b: &Member<'_>| {
+                let mut parents = self.types[0].parents.iter();
+                parents.any(|&it| named.are_equivalent_members_in(it, a, b) == Some(true))
+            };
             let is_new = |a: &Member<'_>| {
                 let mut equal = equal.iter();
-                equal.any(|b| !self.is_checked_before(a.owner, b.owner))
+                equal.any(|b| !a.is_same(b) && !are_equal_above(a, b))
             };
             if !equal.iter().any(|it| is_new(it)) {
                 continue;

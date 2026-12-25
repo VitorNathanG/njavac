@@ -162,12 +162,15 @@ pub(super) fn check_methods(
             return Err(Diagnostic::semantic(span, message).into());
         }
     }
-    // A superclass that is not abstract leaves nothing open.
     let superclass = classes.record(classes.superclass(id))?;
-    let inherits_open_methods =
-        !classes.parents(id).interfaces.is_empty() || is_abstract(superclass);
-    if inherits_open_methods {
+    let names_interfaces = !classes.parents(id).interfaces.is_empty();
+    // A class that only extends one of the source has nothing that was not checked there.
+    if names_interfaces || superclass.origin != Origin::Source {
         check_inherited_methods(class, id, classes, types, &mut names, &mut bridges)?;
+    }
+    // A superclass that is not abstract leaves nothing open.
+    let inherits_open_methods = names_interfaces || is_abstract(superclass);
+    if inherits_open_methods {
         check_abstract_methods(class, classes, id, types, &mut names)?;
     }
     let first_access_bridge = bridges.len();

@@ -2188,7 +2188,7 @@ public class ErasureClashDefault {
 
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac -Xlint:all` exits `0` with zero warnings and emits no bridge method on `B`; `java -Xverify:all ErasureClashDefault` throws `java.lang.ClassCastException: class java.lang.Integer cannot be cast to class java.lang.String`. Variants also trigger generic-parameter `ClassCastException`, uncaught checked `IOException`, `IllegalAccessError` (protected/package-private `A.m`), and dispatch divergence on covariant `A.m`. Controls removing `default` or declaring `m(Object)` directly in `B` reject properly.
 - Required `njavac` behavior: reject with `NJS0001` per JLS 25 §8.4.8.3.
-- Current `njavac` status: returns `NJP1001` for `B`, because `implements` takes no type arguments yet. A class that inherits `I<String>` through an interface of the class path returns `NJS0001` as required, verified by compiler tests. The rest is planned with Generics in [Roadmap](ROADMAP.md).
+- Current `njavac` status: returns `NJP1001` for `B`, because `implements` takes no type arguments yet. A class that inherits `I<String>` through an interface of the class path, or both methods from a superclass of the class path, returns `NJS0001` as required, verified by compiler tests. The rest is planned with Generics in [Roadmap](ROADMAP.md).
 
 #### Superclass `private` Method Erroneously Rejected Against Interface Method When a Supertype Is Raw (JLS 25 §8.4.8, §8.4.8.1)
 
@@ -3307,6 +3307,30 @@ class ErasedThrows extends Calm {
 - Observed pinned GraalVM CE `25.0.2` behavior: `javac` refuses `ErasedThrows.run` with "overridden method does not throw Exception". It also refuses a class that declares or inherits such a method for an interface `K extends J<RuntimeException>`, where `J<X extends Exception>` declares `void m() throws X`.
 - Required `njavac` behavior: accept these classes.
 - Current `njavac` status: accepts such a class if `Step` and `Calm` come from class files, verified by compiler tests. Generic declarations in the source are unsupported.
+
+### Raw Superclass Whose Method Implements a Parameterized Interface (JLS 25 §4.8, §8.4.8.3)
+
+- OpenJDK JBS: None confirmed.
+- Specification rule: the supertypes of the raw type `Named` are erased (JLS 25 §4.8), so `RawComparable` has `compareTo(Object)` of the raw `Comparable` as the inherited method of the interface. The signature of `compareTo(String)` is no subsignature of it, while the erasure of `Comparable.compareTo(T)`, which it overrides from `Named`, is the same. Taken literally, JLS 25 §8.4.8.3 forbids the class. This seems to be an oversight of the text, because the method implements that of the interface already.
+- Minimal reproducer (`RawComparable.java`):
+
+```java
+class Named<U> implements Comparable<String> {
+    public int compareTo(String other) {
+        return 1;
+    }
+}
+
+class RawComparable extends Named {
+    public static void main(String[] args) {
+        System.out.println(new RawComparable().compareTo("a"));
+    }
+}
+```
+
+- Observed pinned GraalVM CE `25.0.2` behavior: `javac` exits `0`, and `java -Xverify:all RawComparable` prints `1`.
+- Required `njavac` behavior: accept the class. Two methods clash only if neither overrides the other from the class or one of its supertypes.
+- Current `njavac` status: accepts a class below such a class file, verified by compiler tests. Raw and generic classes of the source are unsupported.
 
 ### Override Accepted Although Its Result Type Has No Unchecked Conversion to the Overridden One (JLS 25 §8.4.5, §5.1.9)
 

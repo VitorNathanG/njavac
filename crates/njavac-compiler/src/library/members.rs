@@ -498,17 +498,26 @@ impl<'t> NamedMethods<'t> {
     /// Whether the first type or one of its supertypes has both methods, and their signatures are
     /// override-equivalent there.
     pub(crate) fn are_equivalent_members(&self, a: &Member<'_>, b: &Member<'_>) -> Option<bool> {
-        any_holds(self.seen.iter().map(|seen| {
-            let find = |member: &Member<'_>| {
-                let mut seen = seen.iter();
-                seen.find(|it| it.member.is_same(member) && it.is_member != Some(false))
-            };
-            let Some((a, b)) = find(a).zip(find(b)) else {
-                return Some(false);
-            };
-            let is_equivalent = any_holds([a.is_subsignature_of(b), b.is_subsignature_of(a)]);
-            all_hold([a.is_member, b.is_member, is_equivalent])
-        }))
+        any_holds((0..self.types.len()).map(|it| self.are_equivalent_members_in(it, a, b)))
+    }
+
+    /// Whether the type at `position` has both methods, and their signatures are
+    /// override-equivalent there.
+    pub(crate) fn are_equivalent_members_in(
+        &self,
+        position: usize,
+        a: &Member<'_>,
+        b: &Member<'_>,
+    ) -> Option<bool> {
+        let find = |member: &Member<'_>| {
+            let mut seen = self.seen[position].iter();
+            seen.find(|it| it.member.is_same(member) && it.is_member != Some(false))
+        };
+        let Some((a, b)) = find(a).zip(find(b)) else {
+            return Some(false);
+        };
+        let is_equivalent = any_holds([a.is_subsignature_of(b), b.is_subsignature_of(a)]);
+        all_hold([a.is_member, b.is_member, is_equivalent])
     }
 
     /// `other` as the type at `position` sees it, if a method can override it from there.

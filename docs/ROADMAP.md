@@ -8,7 +8,7 @@ JLS 25 and JVMS 25 are normative; confirmed reference GraalVM CE `25.0.2` `javac
 
 ```mermaid
 flowchart TD
-    Structure["Checks of inherited methods, bridge rule"] --> Arguments["Type arguments of library classes, intersections, capture"]
+    Structure["Bridge rule"] --> Arguments["Type arguments of library classes, intersections, capture"]
     Arguments --> Declarations["Type arguments in the source, generic declarations, enhanced for"]
     Declarations --> Generics["Compatibility check, Core JLS 18 Inference, var"]
     Generics --> Enums["Enums and SwitchBootstraps.enumSwitch"]
@@ -37,7 +37,6 @@ Such an entry names the code that goes away with it, and is complete only when t
 
 ### Structure for Generics
 
-- The checks of inherited methods (JLS 8.4.8.3, 8.4.8.4) for every class, also for one that names no interface or only gives its superclass new type arguments. They use the relation between overriding and overridden methods, and replace `is_checked_before`.
 - Bridges from one rule: a class gets a bridge for each descriptor under which the JVM does not reach the method that the language selects. It replaces the generators in `check_methods`, `add_bridge`, the flag `casts_result`, and the refusals of `check_run_methods` that a bridge can prevent. Bridges for access that only reflection shows stay separate.
 - Captured variables: a class inside a local class reads the value through the object that has it where the creating code has none, in place of the refusal in `has_value` for `x.new In()`.
 - Exit criteria: the named code is deleted, the entries on it in [Known Issues](KNOWN-ISSUES.md) are removed, and the class files change only where an entry permits it.
@@ -58,6 +57,7 @@ Such an entry names the code that goes away with it, and is complete only when t
 
 - Roles of constructor parameters: enclosing instance, instance for the superclass, declared, and captured. Descriptor, slots, flags (JLS 13.1), and `Signature` follow from the list. Enums and records use it too.
 - Generic declarations and type algebra (JLS 4.4–4.10): class/interface/method/constructor type parameters, multiple bounds (`<T extends C & I1 & I2>`), parameterized types including nested `Outer<A>.Inner<B>` (preserving enclosing parameterization on inner classes of bounded type variables per `RawInnerSigErr` / `RawInnerSigOk` / `JDK-8357653` in [Known `javac` Bugs](JAVAC-BUGS.md)), wildcards (`?`, `? extends T`, `? super T`) and raw types as the source writes them, casts of type-variable operands, F-bounded recursion, general intersection type casts (`(A & B) expr` per JLS 15.16 emitting `CHECKCAST` per component with JLS 5.5 disjointness checks), reifiability and exception-type checks (JLS 4.7/15.10.1 rejecting generic array creation while reconciling `? extends Object` equivalence and non-`Object` bounded wildcards per `BoundedWildcardReif` and the paired `? extends Object` entry in [Known `javac` Bugs](JAVAC-BUGS.md), JLS 8.1.2 rejecting generic `Throwable` subclasses, JLS 14.20 rejecting type variables in `catch` clauses, and JLS 15.20.2 rejecting unchecked or provably-disjoint `instanceof` tests while permitting safe non-reifiable tests such as `List<String> instanceof ArrayList<String>`), type variables in `throws` clauses (`<E extends Throwable> void f() throws E`, JLS 8.4.6 and 11.2.2), erasure clash checks, and forbidding dual parameterization of the same generic interface. The common type of the alternatives of a `catch` clause (JLS 14.20) becomes an intersection where one is needed.
+- Checks of inherited methods (JLS 8.4.8.3, 8.4.8.4) for a class that names no interface and extends a generic class of the source, with type arguments or raw. They remove the condition on the origin of the superclass in `check_methods` and the early return for undecided names in `Inheritance::check`.
 - Erasure and binary metadata: erasure to leftmost bound, casts from the erasure of type variables that the source declares, which `sema` records as the conversion of a use, and generic bridge methods in `desugar`, generalizing `+=` string compound assignment to compatible type variables via casting conversion (`(T) String` per JLS 15.26.2), and full JVMS 4.7.9 `Signature` writing (`.` separator for parameterized inner classes, `ThrowsSignature` `^TE;`, omitting synthetic constructor parameters `this$0`, `$enum$name`/`$enum$ordinal`, and captured `val$x`).
 
 #### Enhanced `for` and Generated Code
