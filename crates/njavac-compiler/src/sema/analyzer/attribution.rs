@@ -2395,7 +2395,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Err(Diagnostic::semantic(callee.name.span, message).into())
     }
 
-    /// Select a constructor of a library class for `new` or `super(args)`.
+    /// Select a constructor of a library class for `new` or `super(args)`. Return its declaration,
+    /// its parameter types and the call.
     /// Outside `validate_new_object`, whose stack frame repeats for nested creations.
     #[inline(never)]
     pub(super) fn select_library_constructor(
@@ -2405,7 +2406,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         args: &[ExprId],
         caller: ConstructorCaller,
         exprs: &ExprArena,
-    ) -> SemaResult<ResolvedCall> {
+    ) -> SemaResult<(&'c MethodRecord, Vec<SourceType>, ResolvedCall)> {
         let classes = self.class.classes;
         let record = classes.record(class)?;
         require_instantiable(record, name, caller)?;
@@ -2444,8 +2445,13 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         };
         let (chosen, arg_types) = self.select_candidate(candidates, callee, args, exprs)?;
         self.check_exceptions(&chosen, callee)?;
-        let MethodCandidate::Library { method, .. } = chosen.method else {
-            unreachable!("the candidates are constructors of a library class")
+        let MethodCandidate::Library {
+            method,
+            params: Some(params),
+            ..
+        } = chosen.method
+        else {
+            unreachable!("the candidates with known parameters are constructors of a library class")
         };
         if method.preview {
             return Err(Diagnostic::unsupported_semantic(
@@ -2463,7 +2469,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             erased_parameters(classes, method)?,
             Type::Void,
         );
-        Ok(ResolvedCall::new(caller.receiver(), invocation, arguments))
+        let call = ResolvedCall::new(caller.receiver(), invocation, arguments);
+        Ok((method, params, call))
     }
 
     /// Check that the analyzed code may throw the exceptions of a call (JLS 25 §11.2.1).
@@ -2579,7 +2586,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             ClassType::String | ClassType::Library(_) => {
                 let args = &new_object.args;
                 let caller = ConstructorCaller::Creation;
-                self.select_library_constructor(class_type, name, args, caller, exprs)?
+                let (_, _, call) =
+                    self.select_library_constructor(class_type, name, args, caller, exprs)?;
+                call
             }
         };
         let ty = SourceType::class(class_type);

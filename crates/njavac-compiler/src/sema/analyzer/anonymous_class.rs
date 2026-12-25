@@ -7,7 +7,7 @@ use crate::ast::{
     ClassId, ClassType, ExprArena, ExprId, LocalContext, Name, NewObjectExpr, Type, Visibility,
 };
 use crate::diagnostic::{Diagnostic, SemaResult};
-use crate::sema::library_member::{is_checked, parameter_types};
+use crate::sema::library_member::is_checked;
 use crate::sema::overriding::erased_exceptions;
 use crate::sema::subtyping::is_class_subtype;
 use crate::sema::{
@@ -166,16 +166,8 @@ impl MethodAnalyzer<'_, '_, '_> {
                 )
             }
             _ => {
-                let call =
+                let (selected, params, call) =
                     self.select_library_constructor(superclass, name, args, caller, exprs)?;
-                let record = classes.record(superclass)?;
-                let mut methods = record.methods.iter();
-                let selected = methods.find(|it| {
-                    it.name == CONSTRUCTOR_NAME && it.descriptor == call.invocation().descriptor()
-                });
-                let selected = selected.expect("the class has the selected constructor");
-                let params = parameter_types(classes, selected, false)?;
-                let params = params.expect("a selected constructor has known parameters");
                 (
                     call,
                     params,
