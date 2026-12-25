@@ -1101,10 +1101,10 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             }
             FoundField::Library {
                 field: record,
-                is_erased,
+                view,
             } => {
                 let classes = self.class.classes;
-                let (field, ty) = library_field(classes, owner, record, is_erased, name.span)?;
+                let (field, ty) = library_field(classes, owner, record, view, name.span)?;
                 let id = self.expr_facts.library_field_id(field);
                 let target = ActiveTarget::LibraryField(id, ty);
                 let own = self.class.classes.record(owner)?;
@@ -1298,6 +1298,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         match self.resolve_outer_name(expr, name, FieldUse::Read)? {
             OuterTarget::Field(target) => {
                 self.require_target_assigned(target, name.span)?;
+                self.record_field_value(expr, target, name.span)?;
                 Ok(self.target_type(target))
             }
             OuterTarget::Variable(class, variable) => {

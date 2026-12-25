@@ -57,7 +57,7 @@ pub(crate) enum TypeArgument {
 }
 
 /// The type for each type parameter in scope, the innermost first.
-pub(super) type Substitution = Vec<(Arc<str>, GenericType)>;
+pub(crate) type Substitution = Vec<(Arc<str>, GenericType)>;
 
 /// Whether all parts hold, where a part without an answer matters only if no part fails.
 pub(super) fn all_hold(answers: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
@@ -158,7 +158,7 @@ impl GenericType {
 
     /// The erasure (JLS 25 §4.6) in a method whose type parameters have `bounds`, if it is
     /// known.
-    pub(super) fn erasure(&self, bounds: &[Vec<GenericType>]) -> Option<ErasedType> {
+    pub(crate) fn erasure(&self, bounds: &[Vec<GenericType>]) -> Option<ErasedType> {
         let mut ty = self;
         // The bounds of malformed signatures can form a cycle.
         let mut dims = 0u8;
@@ -180,6 +180,16 @@ impl GenericType {
             return Some(ErasedType { element, dims });
         }
         None
+    }
+
+    /// Whether the type is a type parameter or an array of one.
+    pub(crate) fn is_of_parameter(&self) -> bool {
+        matches!(
+            self.element,
+            GenericElement::Named(_)
+                | GenericElement::Variable { .. }
+                | GenericElement::OfMethod(_)
+        )
     }
 
     /// Whether a type parameter is anywhere in the type.
@@ -256,7 +266,7 @@ impl GenericType {
 
     /// The type after the types of `substitution` are put in place of the type parameters, all
     /// at the same time.
-    pub(super) fn substitute(&self, substitution: &Substitution) -> Self {
+    pub(crate) fn substitute(&self, substitution: &Substitution) -> Self {
         let mut left = MAX_PRODUCED;
         self.produce(substitution, &mut left)
             .unwrap_or_else(|| match &self.element {

@@ -1,13 +1,14 @@
 //! The fields and methods that classes have, declared or inherited (JLS 25 §8.2).
 
 use super::capture::{Environment, VisibleVariable};
+use super::library_member::MemberView;
 use super::scope::Scope;
 use super::{ClassMembers, FieldId, FieldInfo, MethodHeader};
 use crate::ast::{ClassId, ClassTable, ClassType, ClassUse, Name};
 use crate::diagnostic::{Diagnostic, SemaError, SemaResult};
 use crate::library::{
     ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, Access, ClassFileRecord, FieldRecord, JAVA_LANG_OBJECT,
-    LibraryError, MethodRecord, Origin, Supertype, View, is_inherited,
+    LibraryError, MethodRecord, Origin, Supertype, is_inherited,
 };
 use crate::span::Span;
 
@@ -26,8 +27,7 @@ pub(super) enum FoundField<'a> {
     Source(FieldId),
     Library {
         field: &'a FieldRecord,
-        /// Whether it has an erased type, as a member of a raw type (JLS 25 §4.8).
-        is_erased: bool,
+        view: MemberView<'a>,
     },
 }
 
@@ -59,9 +59,7 @@ pub(super) enum FoundMethod<'a> {
     Source(&'a MethodHeader),
     Library {
         method: &'a MethodRecord,
-        /// Whether it has erased types and no type parameters, as a member of a raw type
-        /// (JLS 25 §4.8).
-        is_erased: bool,
+        view: MemberView<'a>,
         /// Whether the class `Object` declares it, and not an interface implicitly.
         is_of_object: bool,
     },
@@ -205,16 +203,16 @@ impl<'a> Members<'a> {
         })
     }
 
-    /// Whether a type of `class` sees the one at `position` of its hierarchy raw.
-    fn sees_raw(self, class: ClassUse, position: usize) -> Result<bool, LibraryError> {
+    /// How a type of `class` sees the members of the one at `position` of its hierarchy.
+    fn member_view(self, class: ClassUse, position: usize) -> Result<MemberView<'a>, LibraryError> {
         // A class without type parameters is not raw itself, also if a supertype is missing.
         let record = self.classes.record(class.class)?;
         if position == 0 && !record.is_generic() {
-            return Ok(false);
+            return Ok(MemberView(None));
         }
         let has_arguments = class.arguments.are_given();
         let hierarchy = self.classes.hierarchy(class.class)?;
-        Ok(hierarchy.view(has_arguments, position) == View::Raw)
+        Ok(MemberView(Some(hierarchy.seen(has_arguments, position))))
     }
 
     /// `field`, which the class at `position` of the hierarchy of `class` declares.
@@ -224,9 +222,12 @@ impl<'a> Members<'a> {
         position: usize,
         field: &'a FieldRecord,
     ) -> Result<FoundField<'a>, LibraryError> {
-        let is_erased =
-            field.ty.generic.is_some() && !field.is_static() && self.sees_raw(class, position)?;
-        Ok(FoundField::Library { field, is_erased })
+        let view = if field.ty.generic.is_some() && !field.is_static() {
+            self.member_view(class, position)?
+        } else {
+            MemberView(None)
+        };
+        Ok(FoundField::Library { field, view })
     }
 
     /// `method` of `declaring`, the class at `position` of the hierarchy of `class`. One with
@@ -239,14 +240,18 @@ impl<'a> Members<'a> {
         declaring: &ClassFileRecord,
         method: &'a MethodRecord,
     ) -> Result<FoundMethod<'a>, LibraryError> {
-        let is_erased = !method.signature.is_erased()
+        let has_view = !method.signature.is_erased()
             && !method.is_static()
-            && (!method.signature.omits_parameters || method.takes_enclosing)
-            && self.sees_raw(class, position)?;
+            && (!method.signature.omits_parameters || method.takes_enclosing);
+        let view = if has_view {
+            self.member_view(class, position)?
+        } else {
+            MemberView(None)
+        };
         let is_of_object = declaring.name == JAVA_LANG_OBJECT && !declaring.is_interface();
         Ok(FoundMethod::Library {
             method,
-            is_erased,
+            view,
             is_of_object,
         })
     }

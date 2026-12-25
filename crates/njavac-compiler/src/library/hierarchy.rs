@@ -238,6 +238,15 @@ pub(crate) enum View {
     Undecided,
 }
 
+/// How a type sees one of its supertypes.
+#[derive(Debug)]
+pub(crate) struct SeenSupertype {
+    pub(crate) view: View,
+    /// The types for the type parameters in scope in the supertype, if it is not raw and all ways
+    /// to it give the same.
+    pub(crate) substitution: Option<Substitution>,
+}
+
 /// The different types that the class at the start of `types` has for each of `types` on the ways
 /// to it (JLS 25 §4.10.2), if it has the type `itself`.
 fn ways(types: &[Supertype], itself: Link) -> Vec<Vec<Link>> {
@@ -266,8 +275,8 @@ fn ways(types: &[Supertype], itself: Link) -> Vec<Vec<Link>> {
 
 /// How a type of the class at the start of `types` sees each of `types`. It is raw if the class
 /// has type parameters and `has_arguments` does not hold.
-pub(super) fn views_of(types: &[Supertype], has_arguments: bool) -> Vec<View> {
-    let view = |ways: Vec<Link>| {
+pub(super) fn views_of(types: &[Supertype], has_arguments: bool) -> Vec<SeenSupertype> {
+    let seen = |mut ways: Vec<Link>| {
         let mut views = ways.iter().map(|it| match it {
             Link::Raw => View::Raw,
             Link::Typed(_) => View::NotRaw,
@@ -275,14 +284,19 @@ pub(super) fn views_of(types: &[Supertype], has_arguments: bool) -> Vec<View> {
         });
         let first = views.next().expect("there is a way to each supertype");
         // Two ways to the type can differ.
-        if views.all(|it| it == first) {
+        let view = if views.all(|it| it == first) {
             first
         } else {
             View::Undecided
-        }
+        };
+        let substitution = match ways.pop() {
+            Some(Link::Typed(substitution)) if ways.is_empty() => Some(substitution),
+            _ => None,
+        };
+        SeenSupertype { view, substitution }
     };
     let itself = types[0].scope.named(&types[0].record, has_arguments);
-    ways(types, itself).into_iter().map(view).collect()
+    ways(types, itself).into_iter().map(seen).collect()
 }
 
 /// The class that takes the place of the one of `exception`, which an instance method of the type

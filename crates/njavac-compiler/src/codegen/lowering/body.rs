@@ -702,11 +702,12 @@ impl<'a, 'm> Gen<'a, 'm> {
         target: VariableTarget,
         keeps_value: bool,
     ) -> Result<(), CodegenError> {
+        let expr = self.exprs.unwrap_parens(expr);
         self.emit_target_load(target)?;
+        self.emit_member_cast(expr)?;
         if keeps_value {
             self.emit_target_dup(target)?;
         }
-        let expr = self.exprs.unwrap_parens(expr);
         match self.analysis.use_conversion(expr) {
             Some(conversion) => self.emit_use_conversion(conversion, self.exprs.first_line(expr)),
             None => Ok(()),
@@ -935,7 +936,17 @@ impl<'a, 'm> Gen<'a, 'm> {
         if let Some(primitive) = ty.as_primitive() {
             self.gen_primitive(expr, Conversion::identity(primitive))
         } else {
-            self.gen_nonconst(expr)
+            self.gen_nonconst(expr)?;
+            self.emit_member_cast(expr)
+        }
+    }
+
+    /// Cast the reference on top of the stack, which the call or field `expr` gives, as `expr`
+    /// and its use require it.
+    fn emit_member_cast(&mut self, expr: ExprId) -> Result<(), CodegenError> {
+        match self.analysis.member_cast(expr) {
+            Some(ty) => self.emit_check_cast(ty),
+            None => Ok(()),
         }
     }
 

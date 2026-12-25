@@ -317,13 +317,21 @@ Evidence: executed reproducers with both compilers for the two fields, and a sta
 
 Mitigation: no wrong class file is written. Remove the values and `catch` clauses when values keep their type arguments, the constructors when inner classes have those of their enclosing instance, and the type parameter of a method when its bounds are those of the class that inherits it.
 
+## Checks of values that do not have their declared type
+
+Affected scope and observable limit: a value from a class file can have another class than its type says, after an unchecked cast in the class that stores it (heap pollution, JLS 25 §4.12.2). The specification permits a `ClassCastException` where such a value is used, but does not say at which uses. `njavac` throws it where the reference compiler does, with two differences. An operand of a `?:` whose type is an intersection is checked against its own type, and by the reference compiler against the first part of the intersection. A field that is a resource, as in `try (this.value)`, is checked against its own type, and by the reference compiler only against `AutoCloseable`.
+
+Evidence: executed comparison for the operands of `?:`, and a static trace for the resource. Impact 2: an exception for a value that is wrong already. Frequency 1 (estimate over supported compilations).
+
+Mitigation: programs without unchecked casts are not affected. Remove an item when the class files check the same type.
+
 ## Type arguments of an inherited inner class not known
 
 Affected scope and observable limit: if `Sub` extends `Outer<String>`, a type that the source writes as `Sub.Inner` is `Outer<String>.Inner`, and `Outer.Inner` is a raw type (JLS 25 §4.8). Overload selection treats both as one type. For methods whose parameters differ in this way, an ambiguous call can be accepted (Impact 2, Frequency 1), and a valid one through two static imports of the same kind can be refused with `NJS0001` as ambiguous (Impact 4, Frequency 1). An override with such a parameter is accepted if the method of the superclass has the raw type and the other one does not, although their signatures differ (§8.4.2, §8.4.8.3; Impact 2, Frequency 1). If the source declares one of two such methods, a call for which an import by name would shadow the one imported on demand returns `NJS1001`, although the signatures can differ (§6.4.1), and also if another method is the only one that accepts the arguments (Impact 4, Frequency 1). If the class file of a class around the inner class is missing, such a call ends with the error for the missing class (Impact 4, Frequency 1). Frequencies are estimates over supported compilations: one or two classes must declare such a pair of methods.
 
 Evidence: executed reproducers with both compilers, and a static trace for two imports by name and for the override.
 
-Mitigation: the call names a method that exists and accepts the arguments. The members of both types that mention a type variable are refused. Remove when the source types keep their type arguments.
+Mitigation: the call names a method that exists and accepts the arguments. Members of both types whose own type is a type variable, or an array of one, are refused. Remove when the source types keep their type arguments.
 
 ## `?` in a parameter of an inner class constructor not distinguished
 

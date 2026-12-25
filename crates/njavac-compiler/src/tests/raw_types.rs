@@ -372,10 +372,6 @@ fn members_of_types_with_arguments_are_refused() {
                 // A static member of a raw type keeps its type.
                 ") { p.Base.made().get();",
                 ") { p.Base.first.get();",
-                // A class without type parameters keeps the argument for its superclass, also
-                // below a raw type.
-                "p.Mid m) { m.get();",
-                "p.Low l) { l.get();",
                 "p.Low l) { l.next.get();",
                 "boolean c, p.Base b, p.Mid m) { (c ? b : m).get();",
                 "boolean c, p.Base b, p.Mid m) { (c ? m : b).get();",

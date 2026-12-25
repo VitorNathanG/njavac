@@ -7,7 +7,7 @@ use crate::correctness::OwnedTempRoot;
 
 /// Files that only the reference compiler can compile. `p.Leaf` extends a class of another
 /// package, which extends one of its own.
-const HIERARCHY: [(&str, &str); 14] = [
+const HIERARCHY: [(&str, &str); 16] = [
     (
         "p/Base.java",
         r#"package p;
@@ -150,6 +150,49 @@ public class Step<X extends Exception> {
         "p/Word.java",
         "package p; public class Word extends Value<String> { public Word() { value = \"word\"; } }\n",
     ),
+    (
+        "s/Cell.java",
+        r#"package s;
+public class Cell<T> {
+    public T value;
+    public T[] values;
+    public T get() { return value; }
+    protected T held;
+    protected T kept() { return value; }
+    public T of(Cell<?> other) { return value; }
+    // The value need not have the type `T`.
+    @SuppressWarnings("unchecked")
+    public Cell<T> fill(Object value) {
+        this.value = (T) value;
+        this.held = (T) value;
+        this.values = (T[]) new Object[] { value };
+        return this;
+    }
+}
+"#,
+    ),
+    (
+        "s/Cells.java",
+        r#"package s;
+public class Cells {
+    public static class Text extends Cell<String> {}
+    public static class Chars extends Cell<CharSequence> {}
+    public static class Job extends Cell<Runnable> {}
+    public static class Count extends Cell<Integer> {}
+    public static class Size extends Cell<Number> {}
+    public static class Fault extends Cell<RuntimeException> {}
+    public static class Gate extends Cell<Door> {}
+    public static class Door implements AutoCloseable {
+        public class Key { public String toString() { return "key"; } }
+        public void close() { System.out.print("closed "); }
+        public String toString() { return "door"; }
+    }
+    public static class Two<A, B> { public A first; public B second; }
+    public static class Turned<A, B> extends Two<B, A> {}
+    public static class Pair extends Turned<String, Integer> {}
+}
+"#,
+    ),
 ];
 
 /// A class whose subclass is a class file while the class itself is in the source.
@@ -219,7 +262,7 @@ public class Tree {
 ];
 
 /// Files that use the others.
-const USERS: [(&str, &str); 7] = [
+const USERS: [(&str, &str); 8] = [
     (
         "Main.java",
         r#"import static r.Counter.half;
@@ -242,6 +285,7 @@ class Main {
         Object hidden = leaf.hidden;
         System.out.println(hidden + " " + leaf.NAME + " " + kind(4) + kind(5) + kind(6));
         System.out.println(java.lang.Math.max(1, 2) + " " + p.Inside.all() + " " + r.Near.own() + r.Roof.all() + q.Score.all() + r.Card.all());
+        System.out.println(Contents.all());
         System.out.println(q.Villa.all());
         Nested.Item item = new Item().grow();
         Shape shape = leaf;
@@ -372,6 +416,122 @@ public class Villa extends p.House {
         "r/Near.java",
         "package r; public class Near { public static int own() { return Counter.own(); } }\n",
     ),
+    (
+        "Contents.java",
+        r#"import s.Cells.*;
+class Contents extends Text {
+    static Runnable job;
+    static String trace = "";
+    static Object made(Object o) { return o; }
+    static String over(Object o) { return "object"; }
+    static String over(String o) { return "text"; }
+    static void run(Runnable r) {}
+    static void many(Runnable... r) {}
+    static void any(Object... o) {}
+    static int next() { trace += "next "; return 0; }
+    static void two(String a, int b) {}
+    static Runnable result(Job j) { return j.get(); }
+    static class Task implements Runnable {
+        public void run() {}
+        public String toString() { return "task"; }
+    }
+    static class Lock extends Door.Key { Lock(Gate g) { g.value.super(); } }
+    class Inner { int length() { return kept().length() + Contents.this.value.length() + Contents.super.get().length() + held.length(); } }
+    int length() { return get().length() + value.length() + super.kept().length() + new Inner().length(); }
+
+    static String use(int kind, Object wrong) throws Throwable {
+        boolean c = kind >= 0;
+        Text t = new Text(); t.fill(wrong);
+        Chars q = new Chars(); q.fill(wrong);
+        Job j = new Job(); j.fill(wrong);
+        Count n = new Count(); n.fill(wrong);
+        Size z = new Size(); z.fill(wrong);
+        Fault f = new Fault(); f.fill(wrong);
+        Gate g = new Gate(); g.fill(wrong);
+        String s = "s";
+        switch (kind) {
+            case 0: return "" + t.get().hashCode();
+            case 1: return "" + (t.value).length();
+            case 2: Runnable a = j.get(); return "kept";
+            case 3: job = j.get(); return "kept";
+            case 4: Runnable[] b = new Runnable[1]; b[0] = j.value; return "kept";
+            case 5: Runnable[] d = {(j.get())}; return "kept";
+            case 6: run(j.get()); return "kept";
+            case 7: many(j.get(), null); return "kept";
+            case 8: return "" + (result(j) == null);
+            case 9: j.get().run(); return "run";
+            case 10: return over(t.get()) + over(j.get());
+            case 11: return "a" + t.get();
+            case 12: int i = n.get(); return "" + i;
+            case 13: synchronized (t.get()) { return "held"; }
+            case 14: Object e = (Runnable) j.get(); return "cast";
+            case 15: s += t.value; return s;
+            case 16: return t.get().valueOf(1);
+            case 17: n.value++; return "" + n.value;
+            case 18: return "" + (n.value++).intValue();
+            case 19: n.value += 1; return "" + n.value;
+            case 20: if (n.get() > 1) return "more"; return "less";
+            case 21: throw f.get();
+            case 22: switch (t.get()) { case "x": return "x"; default: return "other"; }
+            case 23: try (Door o = g.get()) { return "open"; }
+            case 24: return "" + (g.get().new Key() != null);
+            case 25: return "" + (new Lock(g) != null);
+            case 26: t.value = c ? t.get() : "x"; return "kept";
+            case 27: two(t.get(), next()); return "two";
+            case 28: String m = (t.value = t.get()); return "kept";
+            case 29: return "" + (c ? t.get() : "x");
+            case 30: return "" + ((c ? j.get() : null) == null);
+            case 31: Object h = t.values[0]; return "kept";
+            case 32: return "" + t.values.length;
+            case 33: t.values[0] = null; return "kept";
+            case 34: return "" + t.of(j).length();
+            case 35: Object o1 = t.get(); return "kept";
+            case 36: t.get(); return "kept";
+            case 37: return "" + (t.get() == null) + (t.get() instanceof String);
+            case 38: return "a" + (made(j.get()) == wrong);
+            case 39: return "a" + n.get();
+            case 40: t.value += "b"; return "" + (made(t.value) == wrong);
+            case 41: q.value += "b"; return "" + (made(q.value) == wrong);
+            case 42: Object o2 = c ? t.get() : "x"; return "kept";
+            case 43: Object o3 = (Object) t.get(); return "kept";
+            case 44: j.value = j.get(); return "kept";
+            case 45: Object o4 = (t.value = t.get()); return "kept";
+            case 46: Object o5 = j.values; return "kept";
+            case 47: any(t.get(), 1); return "kept";
+            case 48: Object o6 = (Comparable) z.get(); return "kept";
+            case 49: return "" + (int) z.get();
+            case 50: try (AutoCloseable o = g.get()) { return "open"; }
+            case 51: return "" + new Contents().filled(wrong).length();
+            case 52: Object o7 = c ? t.get() : 1; return "kept";
+            case 53: assert t.get() == null : t.get(); return "kept";
+            case 54: return "" + (int) java.lang.invoke.MethodHandles.lookup().findVirtual(String.class, "length", java.lang.invoke.MethodType.methodType(int.class)).invokeExact(t.get());
+            case 55: return "" + new Text() { int size() { return kept().length() + held.length(); } Text filled(Object o) { fill(o); return this; } public String toString() { return "" + size(); } }.filled(wrong);
+            case 56: return "" + java.util.stream.IntStream.range(0, 4).unordered().sum();
+            default: return null;
+        }
+    }
+    Contents filled(Object wrong) { fill(wrong); return this; }
+
+    static String all() {
+        Pair p = new Pair();
+        p.first = 4;
+        p.second = "second";
+        String text = p.first + 1 + p.second.length() + over(p.second) + over(p.first);
+        Object[] values = {"x", 7, new RuntimeException("fault"), new Door(), new Task(), new StringBuilder("sb")};
+        for (int k = 0; ; k++) {
+            text += "\n" + k;
+            for (int v = 0; v < values.length; v++) {
+                trace = "";
+                String found;
+                try { found = use(k, values[v]); if (found == null) return text; }
+                catch (Throwable e) { found = e instanceof ClassCastException ? "CCE" : "" + e.getMessage(); }
+                text += " " + trace + found;
+            }
+        }
+    }
+}
+"#,
+    ),
 ];
 
 fn paths<const N: usize>(files: &[(&'static str, &str); N]) -> [&'static str; N] {
@@ -452,7 +612,7 @@ pub(super) fn verify_separate_programs(java: &str, njavac: &str) -> Result<(), S
     run(root, njavac, &[users, &paths(&USERS), &[GROUND.0]])?;
 
     let execute = |class_path| {
-        let options = &["-Xverify:all", "-cp", class_path, "Main"];
+        let options = &["-Xverify:all", "-ea", "-cp", class_path, "Main"];
         run(root, java, &[options])
     };
     let expected = execute("reference-users:main.jar")?;

@@ -367,6 +367,16 @@ impl UseConversion {
     }
 }
 
+/// The reference that a call or a field with a type variable in its declaration gives (JLS 25
+/// §15.5).
+#[derive(Clone, Copy)]
+struct MemberValue {
+    /// Its type in the descriptor.
+    declared: Type,
+    /// The type to which it is cast. The type of the expression, unless a use needs less.
+    cast: Option<Type>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ExpressionAttribution {
     Missing,
@@ -414,6 +424,9 @@ struct ExprFacts {
     attributions: Vec<ExpressionAttribution>,
     constants: Vec<Option<ConstantFact>>,
     boolean_flows: Vec<Option<BooleanFlow>>,
+    /// The values of members whose type is not that of the descriptor, by the expression without
+    /// parentheses. Their cast comes before the conversion of the use.
+    member_values: FxHashMap<ExprId, MemberValue>,
     /// The conversion of each value that does not stay as it is, by the expression.
     use_conversions: FxHashMap<ExprId, UseConversion>,
     /// That of the result which a compound assignment, `++`, or `--` stores, by the assignment.
@@ -446,6 +459,7 @@ impl ExprFacts {
             attributions: vec![ExpressionAttribution::Missing; expr_count],
             constants: vec![None; expr_count],
             boolean_flows: vec![None; expr_count],
+            member_values: FxHashMap::default(),
             use_conversions: FxHashMap::default(),
             store_conversions: FxHashMap::default(),
             variables: vec![None; expr_count],
@@ -2027,7 +2041,12 @@ impl<'a> ClassContext<'a> {
 
     /// Whether the analyzed class can use the members of a value of type `ty`.
     fn is_accessible_type(&self, ty: SourceType) -> Result<bool, LibraryError> {
-        let class = match ty.erasure(self.classes) {
+        self.is_accessible_erasure(ty.erasure(self.classes))
+    }
+
+    /// Whether the analyzed class can use the class `ty`, or that of the elements of an array.
+    fn is_accessible_erasure(&self, ty: Type) -> Result<bool, LibraryError> {
+        let class = match ty {
             Type::Class(class) => Some(class),
             Type::Array(array) => match array.element() {
                 ArrayElement::Class(class) => Some(class),
@@ -2558,8 +2577,8 @@ fn resolve_constant_values(
         ) -> Option<(SourceType, ConstantFact)> {
             let (ty, constant) = match field {
                 FoundField::Source(id) => (self.fields[id.0].source_type, self.resolve_field(id)),
-                FoundField::Library { field, is_erased } => {
-                    let field = library_field(self.classes, owner, field, is_erased, span);
+                FoundField::Library { field, view } => {
+                    let field = library_field(self.classes, owner, field, view, span);
                     let (field, ty) = self.found(field)?;
                     (ty, field.constant)
                 }
@@ -2987,6 +3006,11 @@ impl<'l> Analysis<'l> {
 
     pub fn expr_type(&self, expr: ExprId) -> Type {
         self.expr_facts.expr_type(expr).erasure(self.classes())
+    }
+
+    /// The type to which the reference that the call or field `expr` gives is cast.
+    pub(crate) fn member_cast(&self, expr: ExprId) -> Option<Type> {
+        self.expr_facts.member_values.get(&expr)?.cast
     }
 
     /// The conversion that the use of `expr` requires, if its value does not stay as it is.

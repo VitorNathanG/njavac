@@ -7,7 +7,9 @@ use std::sync::Arc;
 use super::generic::{
     GenericSignature, GenericType, MemberTypes, Substitution, all_hold, any_holds,
 };
-use super::hierarchy::{Link, MAX_WAYS, Scope, Supertype, View, is_inherited, views_of};
+use super::hierarchy::{
+    Link, MAX_WAYS, Scope, SeenSupertype, Supertype, View, is_inherited, views_of,
+};
 use super::signature::{ErasedType, MethodSignature};
 use super::{ACC_PRIVATE, ACC_PROTECTED, ACC_PUBLIC, ACC_STATIC, ClassFileRecord, MethodRecord};
 use crate::fxhash::FxHashMap;
@@ -38,7 +40,7 @@ type KnownMethods = Option<Rc<[MemberPosition]>>;
 pub(crate) struct Hierarchy {
     pub(crate) types: Vec<Supertype>,
     /// How the raw type of the class sees each of them, and how one with type arguments does.
-    views: [OnceCell<Vec<View>>; 2],
+    views: [OnceCell<Vec<SeenSupertype>>; 2],
     methods: RefCell<FxHashMap<String, KnownMethods>>,
 }
 
@@ -53,9 +55,13 @@ impl Hierarchy {
 
     /// How a type of the class sees the one at `position`. It is raw if the class has type
     /// parameters and `has_arguments` does not hold.
-    pub(crate) fn view(&self, has_arguments: bool, position: usize) -> View {
+    pub(crate) fn seen(&self, has_arguments: bool, position: usize) -> &SeenSupertype {
         let views = &self.views[usize::from(has_arguments)];
-        views.get_or_init(|| views_of(&self.types, has_arguments))[position]
+        &views.get_or_init(|| views_of(&self.types, has_arguments))[position]
+    }
+
+    pub(crate) fn view(&self, has_arguments: bool, position: usize) -> View {
+        self.seen(has_arguments, position).view
     }
 
     /// The methods named `name` that the class has, in the order of the types and then of the

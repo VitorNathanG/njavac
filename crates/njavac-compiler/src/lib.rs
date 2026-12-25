@@ -208,6 +208,7 @@ mod tests {
     mod local_classes;
     mod locals;
     mod member_classes;
+    mod member_types;
     mod nested_classes;
     mod objects;
     mod packages;
