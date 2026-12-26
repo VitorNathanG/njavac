@@ -2,14 +2,15 @@
 
 use super::generic::{GenericElement, GenericType};
 use super::signature::{
-    ClassSignature, Element, ErasedType, MethodSignature, ParsedMethod, Primitive, TypeParameter,
-    TypeUse, parse_class, parse_field, parse_method,
+    ClassSignature, Element, ErasedType, MethodSignature, ParsedMethod, TypeParameter, TypeUse,
+    parse_class, parse_field, parse_method,
 };
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
 use super::{CLONEABLE, JAVA_LANG_OBJECT, JAVA_LANG_STRING, SERIALIZABLE};
+use crate::primitive::PrimitiveType;
 
 pub(crate) const ACC_PUBLIC: u16 = 0x0001;
 pub(crate) const ACC_PRIVATE: u16 = 0x0002;
@@ -1024,14 +1025,14 @@ impl OperandKind {
         match (&ty.element, ty.dims) {
             (Element::Class(_), _) | (_, 1..) => Self::Reference,
             (Element::Primitive(primitive), 0) => match primitive {
-                Primitive::Long => Self::Long,
-                Primitive::Float => Self::Float,
-                Primitive::Double => Self::Double,
-                Primitive::Boolean
-                | Primitive::Byte
-                | Primitive::Short
-                | Primitive::Char
-                | Primitive::Int => Self::Int,
+                PrimitiveType::Long => Self::Long,
+                PrimitiveType::Float => Self::Float,
+                PrimitiveType::Double => Self::Double,
+                PrimitiveType::Boolean
+                | PrimitiveType::Byte
+                | PrimitiveType::Short
+                | PrimitiveType::Char
+                | PrimitiveType::Int => Self::Int,
             },
         }
     }

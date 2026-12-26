@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use super::JAVA_LANG_OBJECT;
-use super::signature::{Element, ErasedType, Primitive};
+use super::signature::{Element, ErasedType};
+use crate::primitive::PrimitiveType;
 
 /// How many types and wildcards a substitution can produce for one type.
 const MAX_PRODUCED: usize = 1024;
@@ -16,7 +17,7 @@ pub(crate) struct GenericType {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum GenericElement {
-    Primitive(Primitive),
+    Primitive(PrimitiveType),
     Class {
         /// The binary name with slashes.
         name: Arc<str>,

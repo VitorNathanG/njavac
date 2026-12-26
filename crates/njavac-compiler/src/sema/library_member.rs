@@ -16,10 +16,9 @@ use crate::library::{
     ACC_ABSTRACT, ACC_FINAL, ACC_NATIVE, ACC_SYNTHETIC, Access, Capture, CaptureId,
     ClassFileRecord, ConstantRecord, Element, ErasedType, FieldRecord, GenericElement, GenericType,
     InnerClassRecord, JAVA_LANG_OBJECT, JAVA_LANG_STRING, JAVA_LANG_THROWABLE, LibraryError,
-    MethodRecord, MethodSignature, Origin, Primitive, Substitution, Supertype, TypeUse, View,
-    is_inherited, types_of_parameters,
+    MethodRecord, MethodSignature, Origin, Substitution, Supertype, TypeUse, View, is_inherited,
+    types_of_parameters,
 };
-use crate::primitive::PrimitiveType;
 use crate::span::Span;
 use crate::types::{ArrayElement, ClassId, ClassTable, ClassType, ClassUse, Type, TypeArguments};
 
@@ -32,25 +31,13 @@ pub(super) fn to_type(classes: &ClassTable<'_>, erased: &ErasedType) -> Result<T
 
 /// How library declarations write the type `ty` of a field or parameter.
 pub(super) fn erased_type(classes: &ClassTable<'_>, ty: Type) -> ErasedType {
-    let primitive = |ty: PrimitiveType| {
-        Element::Primitive(match ty {
-            PrimitiveType::Boolean => Primitive::Boolean,
-            PrimitiveType::Byte => Primitive::Byte,
-            PrimitiveType::Short => Primitive::Short,
-            PrimitiveType::Char => Primitive::Char,
-            PrimitiveType::Int => Primitive::Int,
-            PrimitiveType::Long => Primitive::Long,
-            PrimitiveType::Float => Primitive::Float,
-            PrimitiveType::Double => Primitive::Double,
-        })
-    };
     let class = |ty: ClassType| Element::Class(ty.internal_name(classes).into());
     let (element, dims) = match ty {
-        Type::Primitive(ty) => (primitive(ty), 0),
+        Type::Primitive(ty) => (Element::Primitive(ty), 0),
         Type::Class(ty) => (class(ty), 0),
         Type::Array(array) => {
             let element = match array.element() {
-                ArrayElement::Primitive(ty) => primitive(ty),
+                ArrayElement::Primitive(ty) => Element::Primitive(ty),
                 ArrayElement::Class(ty) => class(ty),
             };
             (element, array.dims())
@@ -82,16 +69,7 @@ pub(super) fn declared_type(
 
 fn element(classes: &ClassTable<'_>, element: &Element) -> Result<ArrayElement, LibraryError> {
     Ok(match element {
-        Element::Primitive(primitive) => ArrayElement::Primitive(match primitive {
-            Primitive::Boolean => PrimitiveType::Boolean,
-            Primitive::Byte => PrimitiveType::Byte,
-            Primitive::Short => PrimitiveType::Short,
-            Primitive::Char => PrimitiveType::Char,
-            Primitive::Int => PrimitiveType::Int,
-            Primitive::Long => PrimitiveType::Long,
-            Primitive::Float => PrimitiveType::Float,
-            Primitive::Double => PrimitiveType::Double,
-        }),
+        Element::Primitive(primitive) => ArrayElement::Primitive(*primitive),
         Element::Class(name) => ArrayElement::Class(classes.class_type(name)?),
     })
 }

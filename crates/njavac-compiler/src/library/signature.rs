@@ -5,23 +5,12 @@ use std::sync::Arc;
 use super::JAVA_LANG_OBJECT;
 use super::class_file::MAX_NESTING;
 use super::generic::{GenericElement, GenericType, LevelArguments, TypeArgument};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Primitive {
-    Boolean,
-    Byte,
-    Short,
-    Char,
-    Int,
-    Long,
-    Float,
-    Double,
-}
+use crate::primitive::PrimitiveType;
 
 /// The element type of an erased type.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Element {
-    Primitive(Primitive),
+    Primitive(PrimitiveType),
     /// The binary name with slashes.
     Class(Arc<str>),
 }
@@ -270,14 +259,14 @@ impl<'a> Parser<'a> {
             self.expect(';')?;
         } else {
             let primitive = match self.text.as_bytes().first() {
-                Some(b'Z') => Primitive::Boolean,
-                Some(b'B') => Primitive::Byte,
-                Some(b'S') => Primitive::Short,
-                Some(b'C') => Primitive::Char,
-                Some(b'I') => Primitive::Int,
-                Some(b'J') => Primitive::Long,
-                Some(b'F') => Primitive::Float,
-                Some(b'D') => Primitive::Double,
+                Some(b'Z') => PrimitiveType::Boolean,
+                Some(b'B') => PrimitiveType::Byte,
+                Some(b'S') => PrimitiveType::Short,
+                Some(b'C') => PrimitiveType::Char,
+                Some(b'I') => PrimitiveType::Int,
+                Some(b'J') => PrimitiveType::Long,
+                Some(b'F') => PrimitiveType::Float,
+                Some(b'D') => PrimitiveType::Double,
                 _ => return malformed(),
             };
             self.text = &self.text[1..];
@@ -421,9 +410,9 @@ pub(super) fn parse_method(
     let erased = &parsed.signature;
     let units = erased.parameters.iter().map(|it| match it.erased {
         ErasedType {
-            element: Element::Primitive(Primitive::Long | Primitive::Double),
+            element: Element::Primitive(primitive),
             dims: 0,
-        } => 2,
+        } => usize::from(primitive.width()),
         _ => 1,
     });
     if units.sum::<usize>() + usize::from(!is_static) > MAX_PARAMETER_UNITS {

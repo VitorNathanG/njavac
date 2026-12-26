@@ -1,7 +1,6 @@
-//! The primitive types (JLS 25 §4.2).
+//! The primitive types.
 
-/// A primitive Java type. This copyable leaf keeps numeric promotion and opcode
-/// selection cheap without creating a second semantic type universe.
+/// A primitive type (JLS 25 §4.2).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum PrimitiveType {
     Int,
