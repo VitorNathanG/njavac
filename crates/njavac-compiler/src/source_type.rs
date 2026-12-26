@@ -254,8 +254,11 @@ pub(crate) struct TypeTable {
     /// What is known about each list of type arguments, by the indices of their identifiers.
     facts: RefCell<Vec<Facts>>,
     variables: RefCell<Interned<Variable, 3>>,
-    /// The types of the upper bounds of the type variables that expressions have.
+    /// The types of the upper bounds of the type variables that expressions and parameters have.
     upper_types: RefCell<FxHashMap<TypeVariableId, SourceType>>,
+    /// The known lower bounds of the type variables to which values convert, `None` for the null
+    /// type.
+    lower_types: RefCell<FxHashMap<TypeVariableId, Option<SourceType>>>,
     /// Whether a list of type arguments or a type variable had no place.
     lacks_arguments: Cell<bool>,
     /// The number of the next capture of an expression.
@@ -435,27 +438,48 @@ impl TypeTable {
         })
     }
 
-    /// Record `upper` as the type of the upper bounds of the type variable `ty`, the type of an
-    /// expression.
+    /// Record `upper` as the type of the upper bounds of the type variable that `ty` is or has as
+    /// array element.
     pub(crate) fn set_upper_type(&self, ty: SourceType, upper: UpperType) {
-        let SourceType::Variable(id) = ty else {
-            unreachable!("the type is a type variable")
-        };
-        let known = self.upper_types.borrow_mut().insert(id, upper.ty());
+        let mut types = self.upper_types.borrow_mut();
+        let known = types.insert(ty.type_variable(), upper.ty());
         assert!(
             known.is_none_or(|it| it == upper.ty()),
             "a type variable has the same bounds each time"
         );
     }
 
-    /// The type of the upper bounds of the type variable `ty`.
+    /// The type of the upper bounds of `ty`, a type variable or an array of one.
     #[cold]
     pub(crate) fn upper_type(&self, ty: SourceType) -> UpperType {
-        let SourceType::Variable(id) = ty else {
-            unreachable!("no expression has the type")
-        };
-        let known = self.upper_types.borrow().get(&id).copied();
-        UpperType(known.expect("the type variable is the type of an expression"))
+        let known = self.upper_types.borrow().get(&ty.type_variable()).copied();
+        let upper = UpperType(known.expect("an expression or a parameter has the type"));
+        let array = upper.array(ty.dims());
+        array.expect("the array has as many dimensions as that of the type variable")
+    }
+
+    /// Record `lower` as the lower bound of `ty`, a type variable or an array of one, or nothing
+    /// as that of the null type.
+    pub(crate) fn set_lower_type(&self, ty: SourceType, lower: Option<SourceType>) {
+        let lower = lower.map(|it| {
+            let (element, dims) = it.element();
+            SourceType::with_dims(element, dims - ty.dims())
+        });
+        let known = self
+            .lower_types
+            .borrow_mut()
+            .insert(ty.type_variable(), lower);
+        assert!(
+            known.is_none_or(|it| it == lower),
+            "a type variable has the same lower bound each time"
+        );
+    }
+
+    /// The lower bound of `ty`, a type variable or an array of one: nothing for the null type.
+    pub(crate) fn lower_type(&self, ty: SourceType) -> Result<Option<SourceType>, Unknown> {
+        let known = self.lower_types.borrow().get(&ty.type_variable()).copied();
+        let lower = known.ok_or(Unknown::LowerBound)?;
+        lower.map(|it| it.array(ty.dims())).transpose()
     }
 
     /// Whether a list of type arguments or a type variable had no place. The analysis can then have
@@ -627,6 +651,14 @@ impl SourceType {
     /// Whether the type has type arguments or could have some.
     pub(crate) fn has_arguments(self) -> bool {
         self.element().0 == SourceElement::Unknown || self.arguments() != TypeArguments::None
+    }
+
+    /// The type variable that the type is or has as array element.
+    fn type_variable(self) -> TypeVariableId {
+        match self.element().0 {
+            SourceElement::Variable(id) => id,
+            _ => unreachable!("the type is a type variable or an array of one"),
+        }
     }
 
     /// Whether the type is a type variable. An expression has only one of a capture.

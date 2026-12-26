@@ -260,7 +260,7 @@ impl SourceType {
                         ArrayElement::Class(intersection_class(classes, id))
                     }
                     SourceElement::Variable(_) | SourceElement::Unknown => {
-                        unreachable!("no expression has the type")
+                        return classes.upper(self).ty().erasure(classes);
                     }
                 };
                 Type::Array(ArrayType::new(element, array.dims()))

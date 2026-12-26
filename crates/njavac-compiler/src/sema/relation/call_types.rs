@@ -8,17 +8,16 @@
 
 use std::cell::OnceCell;
 
-use super::{MAX_WORK, Question, Relation, erased, known_class, relation_in};
+use super::{MAX_WORK, Question, Relation, erased, has_variable_bound, known_class, relation_in};
 use crate::fxhash::FxHashSet;
 use crate::library::{LibraryError, arguments_in_scope, bounds_of_parameter};
-use crate::sema::library_member::LowerBound;
 use crate::sema::primitive_widens_to;
 use crate::sema::subtyping::{
     class_of, is_loosely_applicable, is_reference_subtype, is_strict_applicable, parts,
     unboxed_type,
 };
 use crate::source_type::{
-    Capture, CaptureId, Certain, SourceType, TypeArgument, TypeArguments, Unknown, UpperType,
+    Capture, CaptureId, SourceType, TypeArgument, TypeArguments, Unknown, UpperType, any_holds,
     arguments_of,
 };
 use crate::types::ClassTable;
@@ -54,7 +53,12 @@ impl<'c, 'l> CallTypes<'c, 'l> {
     ) -> Self {
         Self {
             classes,
-            captured: Some(types.filter(|&it| can_have_wildcards(it)).collect()),
+            captured: Some(
+                types
+                    .map(|it| classes.upper(it).ty())
+                    .filter(|&it| can_have_wildcards(it))
+                    .collect(),
+            ),
             pairs: OnceCell::new(),
         }
     }
@@ -68,14 +72,17 @@ impl<'c, 'l> CallTypes<'c, 'l> {
         }
     }
 
-    /// How the reference or `null` type `from` converts to the reference type `to`.
+    /// How the reference or `null` type `from` converts to the reference type `to`. Either can be a
+    /// type variable.
     pub(in crate::sema) fn relation(
         &self,
         from: SourceType,
         to: SourceType,
     ) -> Result<Relation, LibraryError> {
+        let Some(to_upper) = UpperType::of(to) else {
+            return self.relation_to_variable(from, to);
+        };
         // The last step of a path leads to one part of an intersection type.
-        let to_upper = UpperType::of_target(to);
         if let Some(parts) = parts(self.classes, to_upper) {
             let mut found = Relation::Subtype;
             for part in parts {
@@ -83,10 +90,44 @@ impl<'c, 'l> CallTypes<'c, 'l> {
             }
             return Ok(found);
         }
-        let from_upper = self.classes.upper(from);
+        let from = self.classes.upper(from);
         let pairs = || self.pairs_for(from);
-        let found = relation_in(self.classes, from_upper, to_upper, &pairs)?;
-        Ok(self.with_paths(found, from, to))
+        let found = relation_in(self.classes, from, to_upper, &pairs)?;
+        Ok(self.with_paths(found, from, to_upper))
+    }
+
+    /// `relation` to a type variable or an array of one. No unchecked conversion ends there (JLS 25
+    /// §5.1.9).
+    #[inline(never)]
+    fn relation_to_variable(
+        &self,
+        from: SourceType,
+        to: SourceType,
+    ) -> Result<Relation, LibraryError> {
+        if from == SourceType::Null {
+            return Ok(Relation::Subtype);
+        }
+        let is_below_lower_bound = match self.classes.types().lower_type(to) {
+            Ok(Some(lower)) => self.relation(from, lower)?.is_subtype(),
+            Ok(None) => {
+                let from = self.classes.upper(from);
+                let pairs = self.pairs_for(from);
+                let has_path = pairs
+                    .is_some_and(|it| it.has_path(self.classes, End::Type(from), End::Variable));
+                if has_path {
+                    Err(Unknown::LowerBound)
+                } else {
+                    Ok(false)
+                }
+            }
+            Err(reason) => Err(reason),
+        };
+        let has_bound = has_variable_bound(self.classes, from, to);
+        Ok(match any_holds([has_bound, is_below_lower_bound]) {
+            Ok(true) => Relation::Subtype,
+            Ok(false) => Relation::No,
+            Err(reason) => Relation::Undecided(reason),
+        })
     }
 
     /// How an argument of type `from` converts to the parameter type `to` in `phase` (JLS 25
@@ -98,24 +139,24 @@ impl<'c, 'l> CallTypes<'c, 'l> {
         phase: Phase,
     ) -> Result<Relation, LibraryError> {
         let classes = self.classes;
-        if to.arguments() != TypeArguments::None {
+        let without_arguments =
+            UpperType::of(to).filter(|it| it.arguments() == TypeArguments::None);
+        let Some(to) = without_arguments else {
             return match self.boxed(from, phase)? {
                 Some(from) => self.relation(from, to),
                 None => Ok(Relation::No),
             };
-        }
-        let (from_upper, to_upper) = (classes.upper(from), UpperType::of_target(to));
+        };
+        let from_upper = classes.upper(from);
         let converts = match phase {
-            Phase::Strict => is_strict_applicable(classes, from_upper, to_upper)?,
-            Phase::Loose | Phase::VariableArity => {
-                is_loosely_applicable(classes, from_upper, to_upper)?
-            }
+            Phase::Strict => is_strict_applicable(classes, from_upper, to)?,
+            Phase::Loose | Phase::VariableArity => is_loosely_applicable(classes, from_upper, to)?,
         };
         if converts {
             return Ok(Relation::Subtype);
         }
         // This saves the search for the wrapper class.
-        if !self.can_have_path(from) {
+        if !self.can_have_path(from_upper) {
             return Ok(Relation::No);
         }
         // No conversion unboxes after boxing.
@@ -124,56 +165,9 @@ impl<'c, 'l> CallTypes<'c, 'l> {
             return Ok(Relation::No);
         }
         Ok(match self.boxed(from, phase)? {
-            Some(from) => self.with_paths(Relation::No, from, to),
+            Some(from) => self.with_paths(Relation::No, classes.upper(from), to),
             None => Relation::No,
         })
-    }
-
-    /// Whether an argument of type `from` converts in `phase` to a type variable with the lower
-    /// bound `lower`. No unchecked conversion ends at a type variable (JLS 25 §5.1.9).
-    pub(in crate::sema) fn converts_to_variable(
-        &self,
-        from: SourceType,
-        lower: LowerBound,
-        phase: Phase,
-    ) -> Result<Certain, LibraryError> {
-        if from == SourceType::Null {
-            return Ok(Ok(true));
-        }
-        match lower {
-            LowerBound::Type(lower) => Ok(self.argument_relation(from, lower, phase)?.is_subtype()),
-            LowerBound::Null => match self.boxed(from, phase)? {
-                Some(from) => self.is_below_variable(from, lower),
-                None => Ok(Ok(false)),
-            },
-        }
-    }
-
-    /// Whether the reference type `ty`, which is not the null type, is a subtype of a type variable
-    /// with the lower bound `lower`.
-    pub(in crate::sema) fn is_below_variable(
-        &self,
-        ty: SourceType,
-        lower: LowerBound,
-    ) -> Result<Certain, LibraryError> {
-        match lower {
-            LowerBound::Type(lower) => Ok(self.relation(ty, lower)?.is_subtype()),
-            LowerBound::Null => {
-                let pairs = self.pairs_for(ty);
-                let has_path = pairs.is_some_and(|it| {
-                    it.has_path(
-                        self.classes,
-                        End::Type(self.classes.upper(ty)),
-                        End::Variable,
-                    )
-                });
-                Ok(if has_path {
-                    Err(Unknown::LowerBound)
-                } else {
-                    Ok(false)
-                })
-            }
-        }
     }
 
     /// The reference type that an argument of type `from` has in `phase`. Nothing for a primitive
@@ -190,18 +184,17 @@ impl<'c, 'l> CallTypes<'c, 'l> {
     }
 
     /// The answer `found` for `from` and `to`, or a weaker one if a path between them can change it.
-    fn with_paths(&self, found: Relation, from: SourceType, to: SourceType) -> Relation {
+    fn with_paths(&self, found: Relation, from: UpperType, to: UpperType) -> Relation {
         let changed = match found {
             Relation::No => Relation::Undecided(Unknown::LowerBound),
             Relation::Unchecked => Relation::Either(Unknown::LowerBound),
             Relation::Subtype | Relation::Either(_) | Relation::Undecided(_) => return found,
         };
-        if from == SourceType::Null || !self.can_have_path(from) {
+        if from == UpperType::NULL || !self.can_have_path(from) {
             return found;
         }
         let pairs = self.pairs_for(from);
-        let from = End::Type(self.classes.upper(from));
-        let to = End::Type(UpperType::of_target(to));
+        let (from, to) = (End::Type(from), End::Type(to));
         if pairs.is_some_and(|it| it.has_path(self.classes, from, to)) {
             changed
         } else {
@@ -210,13 +203,14 @@ impl<'c, 'l> CallTypes<'c, 'l> {
     }
 
     /// Whether there can be a pair for a question with `from` on the left. Most calls have none.
-    fn can_have_path(&self, from: SourceType) -> bool {
+    fn can_have_path(&self, from: UpperType) -> bool {
         let captured = self.captured.as_ref();
-        captured.is_some_and(|it| !it.is_empty() || can_have_wildcards(from))
+        captured.is_some_and(|it| !it.is_empty() || can_have_wildcards(from.ty()))
     }
 
     /// The pairs for a question with `from` on the left. Nothing outside a call.
-    fn pairs_for(&self, from: SourceType) -> Option<Pairs> {
+    fn pairs_for(&self, from: UpperType) -> Option<Pairs> {
+        let from = from.ty();
         let captured = self.captured.as_ref()?;
         let of_call = self.pairs.get_or_init(|| {
             let mut pairs = Pairs::new(Vec::new());

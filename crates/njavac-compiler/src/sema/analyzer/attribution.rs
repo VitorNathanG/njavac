@@ -5,7 +5,7 @@ use crate::ast::{
 use crate::primitive::PrimitiveType;
 use crate::source_type::{
     Certain, ClassId, ClassType, ClassUse, IntersectionId, JAVA_LANG_OBJECT, SourceType,
-    TypeArguments, Unknown, UpperType, all_hold, known_if,
+    TypeArguments, Unknown, UpperType, all_hold,
 };
 use crate::types::{ClassTable, Type};
 use std::borrow::Cow;
@@ -25,13 +25,13 @@ use super::super::constants::{
     eval_constant,
 };
 use super::super::library_member::{
-    LowerBound, MemberView, NoType, ParameterType, declared_type, declaring_position,
-    erased_parameters, is_abstract, is_permitted, is_signature_polymorphic, lower_bound_of_field,
-    parameter_types, result_type, thrown_exceptions,
+    MemberView, NoType, Parameter, declared_type, declaring_position, erased_parameters,
+    find_lower_bound, is_abstract, is_permitted, is_signature_polymorphic, parameter_types,
+    result_type, thrown_exceptions,
 };
 use super::super::member::{Denied, Found, FoundField, FoundMethod, undecided_methods};
 use super::super::overriding::invocation;
-use super::super::relation::{CallTypes, Phase, Relation, is_parameter_subtype, relation};
+use super::super::relation::{CallTypes, Phase, Relation, relation};
 use super::super::subtyping::{
     Support, boxed_value, is_castable, is_erased_subtype, is_interface, is_loosely_applicable,
     is_reference_subtype, is_strict_applicable, least_upper_bound, reference_comparison,
@@ -47,8 +47,8 @@ use super::super::{
 };
 use super::type_variables::{MemberKind, require_no_type_variable};
 use super::{
-    ActiveTarget, BoolFlowState, ConstructorCaller, DaDuState, FieldType, MethodAnalyzer,
-    NamedVariable, OuterTarget, intersect, object_takes_no_arguments, unknown_symbol,
+    ActiveTarget, BoolFlowState, ConstructorCaller, DaDuState, MethodAnalyzer, NamedVariable,
+    OuterTarget, intersect, object_takes_no_arguments, unknown_symbol,
 };
 
 impl<'c> MethodAnalyzer<'_, 'c, '_> {
@@ -332,18 +332,19 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             .into());
         }
         let host = self.field_host(class, field, name, access, permission)?;
-        let mut target = self.record_field(expr, field, class, access, name, is_qualified)?;
-        if let ActiveTarget::LibraryField(_, FieldType::Variable { ty, lower }) = &mut target
+        let target = self.record_field(expr, field, class, access, name, is_qualified)?;
+        if let ActiveTarget::LibraryField(_, ty) = target
+            && ty.is_type_variable()
             && let FoundField::Library { field, view } = field
             && match usage {
                 FieldUse::Read => false,
                 FieldUse::Assign => true,
                 // A numeric or boolean result must be within the lower bound. That of a
                 // concatenation is cast to the upper bounds instead.
-                FieldUse::Update => boxed_value(self.class.classes, *ty).is_some(),
+                FieldUse::Update => boxed_value(self.class.classes, ty).is_some(),
             }
         {
-            *lower = lower_bound_of_field(self.class.classes, field, *ty, view)?;
+            find_lower_bound(self.class.classes, field, ty, view)?;
         }
         if let Some(host) = host {
             self.use_field_accessors(host, expr, usage)?;
@@ -1498,8 +1499,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let var = self.resolve_target(target, exprs, FieldUse::Assign)?;
         self.require_target_writable(var, span)?;
         let target_ty = self.target_type(var);
-        if let ActiveTarget::LibraryField(id, FieldType::Variable { ty, lower }) = var {
-            self.convert_to_variable(id, value, ty, lower, exprs)?;
+        if let ActiveTarget::LibraryField(id, ty) = var
+            && ty.is_type_variable()
+        {
+            self.validate_assigned_to_variable(value, id, ty, exprs)?;
         } else {
             self.validate_assigned(value, target_ty, exprs)?;
         }
@@ -1515,15 +1518,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Validate and convert `value`, which is assigned to `field`, whose type is the type variable
-    /// `ty` with the lower bound `lower` (JLS 25 §5.2). The conversions are those of an argument:
-    /// constants are narrowed only for a primitive type or a wrapper class.
+    /// `ty` (JLS 25 §5.2). The conversions are those of an argument: constants are narrowed only
+    /// for a primitive type or a wrapper class.
     #[inline(never)]
-    fn convert_to_variable(
+    fn validate_assigned_to_variable(
         &mut self,
-        field: LibraryFieldId,
         value: ExprId,
+        field: LibraryFieldId,
         ty: SourceType,
-        lower: Option<LowerBound>,
         exprs: &ExprArena,
     ) -> SemaResult<()> {
         self.validate_argument(value, exprs)?;
@@ -1532,11 +1534,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let types = CallTypes::outside_call(self.class.classes);
         let mut is_decided = true;
         for operand in &operands {
-            let converts = match lower {
-                Some(lower) => types.converts_to_variable(operand.ty, lower, Phase::Loose)?,
-                None => known_if(operand.ty == SourceType::Null, true),
-            };
-            match converts {
+            let found = types.argument_relation(operand.ty, ty, Phase::Loose)?;
+            match found.is_subtype() {
                 Ok(true) => {}
                 Ok(false) => {
                     let span = exprs.span(operand.expr);
@@ -1579,16 +1578,15 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     /// of it, can store its boxed result (JLS 25 §5.5, §15.15.1). If the type of `target` is a type
     /// variable, the result has the wrapper class that bounds it.
     fn require_storable_result(&self, target: ActiveTarget, span: Span) -> SemaResult<()> {
-        let ActiveTarget::LibraryField(id, FieldType::Variable { ty, lower }) = target else {
+        let ActiveTarget::LibraryField(id, ty) = target else {
             return Ok(());
         };
+        if !ty.is_type_variable() {
+            return Ok(());
+        }
         let upper = self.class.classes.upper(ty).ty();
         let types = CallTypes::outside_call(self.class.classes);
-        let is_storable = match lower {
-            Some(lower) => types.is_below_variable(upper, lower)?,
-            None => Err(Unknown::TypeArguments),
-        };
-        match is_storable {
+        match types.relation(upper, ty)?.is_subtype() {
             Ok(true) => Ok(()),
             Ok(false) => Err(self.not_within_variable(upper, span).into()),
             Err(_) => Err(self.unsupported_assignment(id, span).into()),
@@ -1623,7 +1621,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let target_ty = self.target_type(var);
         let source_ty = self.validate_expr_value(value, exprs)?;
         let is_string = op == BinOp::Add && source_ty == SourceType::string();
-        let is_concat = if let ActiveTarget::LibraryField(id, FieldType::Variable { ty, .. }) = var
+        let is_concat = if let ActiveTarget::LibraryField(id, ty) = var
+            && ty.is_type_variable()
         {
             if is_string {
                 match self.is_string_castable(ty)? {
@@ -1968,7 +1967,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         for (position, &arg) in args.iter().enumerate() {
             self.add_operands(position, arg, exprs, &mut operands);
         }
-        let receiver = receiver.map(|it| self.class.classes.upper(it).ty());
         let captured = receiver.into_iter().chain(operands.iter().map(|it| it.ty));
         let call = CallTypes::of_call(self.class.classes, captured);
         let chosen = self.select_overload(candidates, callee, &call, &operands)?;
@@ -1977,7 +1975,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Add the operands of the argument `expr` at `position`: those of a reference conditional
-    /// expression, or else the argument. The type of a type variable is that of its bounds.
+    /// expression, or else the argument.
     fn add_operands(
         &self,
         position: usize,
@@ -1998,7 +1996,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             return;
         }
         let ty = self.expr_facts.expr_type(expr);
-        let ty = self.class.classes.upper(ty).ty();
         operands.push(Operand { position, expr, ty });
     }
 
@@ -2020,10 +2017,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let arg = args[position];
             let is_conditional = operands.len() > 1;
             let param = match (is_polymorphic, is_conditional) {
-                (false, _) => chosen
-                    .method
-                    .parameter_type(position, chosen.phase)
-                    .target(),
+                (false, _) => chosen.method.parameter_for(position, chosen.phase).target,
                 // The parameter has the type of the argument (JLS 25 §15.12.3).
                 (true, false) => continue,
                 // The type of a poly expression is its target type (§15.25.3): that of the
@@ -2715,7 +2709,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if phase != Phase::VariableArity {
             return Ok(());
         }
-        let component = method.last_parameter().component().target();
+        let component = method.last_parameter().component().target;
         if self.class.is_accessible_type(component)? {
             return Ok(());
         }
@@ -2790,7 +2784,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if method.preview {
             return Err(preview_member(callee).into());
         }
-        let params = params.iter().map(ParameterType::target).collect();
+        let params = params.iter().map(|it| it.target).collect();
         let arguments = arg_types.arguments();
         let invocation = ResolvedInvocation::with_outer(
             classes,
@@ -3188,7 +3182,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     ) -> SemaResult<()> {
         if let ActiveTarget::LibraryField(id, ty) = target {
             let declared = self.expr_facts.library_field(id).ty;
-            self.record_member_value(expr, declared, ty.of_value(), span)?;
+            self.record_member_value(expr, declared, ty, span)?;
         }
         Ok(())
     }
@@ -3452,7 +3446,7 @@ pub(super) enum MethodCandidate<'c> {
         view: MemberView<'c>,
         /// If the type of a parameter is missing, it can be known that the method is not
         /// applicable, but never that it is.
-        params: Result<Vec<ParameterType>, NoType>,
+        params: Result<Vec<Parameter>, NoType>,
     },
 }
 
@@ -3467,19 +3461,17 @@ impl MethodCandidate<'_> {
         }
     }
 
-    /// The type of the parameter at `position`, which is known.
-    fn parameter(&self, position: usize) -> ParameterType {
+    /// The parameter at `position`, whose type is known.
+    fn parameter(&self, position: usize) -> Parameter {
         match self {
-            MethodCandidate::Declared { header, .. } => {
-                ParameterType::Type(header.source_params[position])
-            }
+            MethodCandidate::Declared { header, .. } => header.source_params[position].into(),
             MethodCandidate::Library { params, .. } => {
-                params.as_ref().expect("the parameters are known")[position].clone()
+                params.as_ref().expect("the parameters are known")[position]
             }
         }
     }
 
-    fn last_parameter(&self) -> ParameterType {
+    fn last_parameter(&self) -> Parameter {
         self.parameter(self.parameter_count() - 1)
     }
 
@@ -3496,8 +3488,7 @@ impl MethodCandidate<'_> {
 
     /// Whether the signature is that of `other` or its erasure (JLS 25 §8.4.2).
     fn is_subsignature_of(&self, other: &Self) -> bool {
-        let is_erased =
-            |it| self.parameter(it) == ParameterType::Type(other.parameter(it).erasure());
+        let is_erased = |it| self.parameter(it).ty == other.parameter(it).erasure();
         self.has_parameters_of(other)
             || self.parameter_count() == other.parameter_count()
                 && (0..self.parameter_count()).all(is_erased)
@@ -3589,8 +3580,8 @@ impl MethodCandidate<'_> {
         }
     }
 
-    /// The type of the parameter for the argument at `position`.
-    fn parameter_type(&self, position: usize, phase: Phase) -> ParameterType {
+    /// The parameter for the argument at `position`.
+    fn parameter_for(&self, position: usize, phase: Phase) -> Parameter {
         // One with variable arity takes any number of arguments (JLS 25 §15.12.2.4).
         if phase == Phase::VariableArity && position + 1 >= self.parameter_count() {
             self.last_parameter().component()
@@ -3634,16 +3625,8 @@ impl MethodCandidate<'_> {
         }
         let mut all = Relation::Subtype;
         for operand in operands {
-            let found = match self.parameter_type(operand.position, phase) {
-                ParameterType::Type(param) => call.argument_relation(operand.ty, param, phase)?,
-                ParameterType::Variable(variable) => {
-                    match call.converts_to_variable(operand.ty, variable.lower, phase)? {
-                        Ok(true) => Relation::Subtype,
-                        Ok(false) => Relation::No,
-                        Err(reason) => Relation::Undecided(reason),
-                    }
-                }
-            };
+            let param = self.parameter_for(operand.position, phase);
+            let found = call.argument_relation(operand.ty, param.ty, phase)?;
             all = all.and(found);
             if all == Relation::No {
                 break;
@@ -3667,23 +3650,9 @@ impl MethodCandidate<'_> {
         }
         let mut found = Ok(true);
         for position in 0..count {
-            let from = self.parameter_type(position, phase);
-            let to = other.parameter_type(position, phase);
-            let is_as_specific = match (from, to) {
-                (ParameterType::Type(from), ParameterType::Type(to)) => {
-                    self.is_type_as_specific(classes, call, other, from, to)?
-                }
-                (ParameterType::Variable(from), ParameterType::Variable(to)) => {
-                    is_parameter_subtype(classes, call, &from, &to)?
-                }
-                (ParameterType::Variable(from), ParameterType::Type(to)) if to.is_reference() => {
-                    call.relation(from.upper, to)?.is_subtype()
-                }
-                (ParameterType::Type(from), ParameterType::Variable(to)) if from.is_reference() => {
-                    call.is_below_variable(from, to.lower)?
-                }
-                _ => Ok(false),
-            };
+            let from = self.parameter_for(position, phase).ty;
+            let to = other.parameter_for(position, phase).ty;
+            let is_as_specific = self.is_type_as_specific(classes, call, other, from, to)?;
             found = all_hold([found, is_as_specific]);
             if found == Ok(false) {
                 break;
@@ -3702,7 +3671,10 @@ impl MethodCandidate<'_> {
         to: SourceType,
     ) -> Result<Certain, LibraryError> {
         if !from.is_reference() || !to.is_reference() {
-            let to = UpperType::of_target(to);
+            // No primitive type is a subtype of a type variable.
+            let Some(to) = UpperType::of(to) else {
+                return Ok(Ok(false));
+            };
             return is_strict_applicable(classes, classes.upper(from), to).map(Ok);
         }
         // Both parameters of one class are raw, or none is.
@@ -3832,13 +3804,13 @@ fn is_excluded_by_erasure(
         };
         // Without the class files that the comparison needs, it has no answer.
         let relation = declared_type(classes, erased).and_then(|erased| {
-            let param = ParameterType::Type(erased);
+            let param = Parameter::from(erased);
             let param = if is_component {
                 param.component()
             } else {
                 param
             };
-            call.argument_relation(operand.ty, param.target(), phase)
+            call.argument_relation(operand.ty, param.ty, phase)
         });
         relation.is_ok_and(|it| it.converts() == Ok(false))
     })
@@ -3946,7 +3918,7 @@ impl<'c> Chosen<'c> {
         if self.phase != Phase::VariableArity {
             return None;
         }
-        let last = self.method.last_parameter().target();
+        let last = self.method.last_parameter().target;
         match last.erasure(classes) {
             Type::Array(array) => Some(array),
             _ => unreachable!("a variable arity parameter is an array"),

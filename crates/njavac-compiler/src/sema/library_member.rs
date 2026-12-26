@@ -570,82 +570,49 @@ pub(super) fn erased_parameters(
     parameters.map(|it| to_type(classes, &it.erased)).collect()
 }
 
-/// The type of a parameter of a method that a receiver has.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum ParameterType {
-    Type(SourceType),
-    Variable(Box<VariableParameter>),
-}
-
-impl ParameterType {
-    /// The type to which an argument converts, and which the array of a call with variable arity
-    /// has. For a type variable that is its erasure (JLS 25 §5.3, §15.12.4.2), without type
-    /// arguments: the argument is a subtype of the lower bound, so no conversion is unchecked.
-    pub(super) fn target(&self) -> SourceType {
-        match self {
-            ParameterType::Type(ty) => *ty,
-            ParameterType::Variable(variable) => variable.erasure,
-        }
-    }
-
-    /// The erasure of the type (JLS 25 §4.6), as a type without type arguments. That of a type
-    /// variable fits the descriptor.
-    pub(super) fn erasure(&self) -> SourceType {
-        self.target().with_arguments(TypeArguments::None)
-    }
-
-    /// The type of the components of the parameter, which is an array.
-    pub(super) fn component(&self) -> Self {
-        match self {
-            ParameterType::Type(ty) => ParameterType::Type(component_type(*ty)),
-            ParameterType::Variable(variable) => {
-                ParameterType::Variable(Box::new(VariableParameter {
-                    ty: component_type(variable.ty),
-                    upper: component_type(variable.upper),
-                    lower: match variable.lower {
-                        LowerBound::Type(lower) => LowerBound::Type(component_type(lower)),
-                        LowerBound::Null => LowerBound::Null,
-                    },
-                    erasure: component_type(variable.erasure),
-                }))
-            }
-        }
-    }
-}
-
-fn component_type(ty: SourceType) -> SourceType {
-    let array = ty.as_array().expect("the type is an array");
-    array.component_type()
-}
-
-/// The lower bound of a type variable of a capture, or of an array of one (JLS 25 §5.1.10).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum LowerBound {
-    Null,
-    Type(SourceType),
-}
-
-/// A parameter whose type is a type variable of the capture of the receiver, or an array of one.
-#[derive(Clone, Debug)]
-pub(super) struct VariableParameter {
-    /// The variable, or the array of it.
+/// A parameter of a method that a receiver has.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Parameter {
     pub(super) ty: SourceType,
-    /// The upper bounds as one type, with the dimensions of the array.
-    pub(super) upper: SourceType,
-    /// The lower bound, with the dimensions of the array.
-    pub(super) lower: LowerBound,
-    /// The erasure of the variable, with the dimensions of the array.
-    erasure: SourceType,
+    /// The type to which an argument converts, and which the array of a call with variable arity
+    /// has. For a type variable that is its erasure (JLS 25 §5.3, §15.12.4.2), which fits the
+    /// descriptor, without type arguments: the argument is a subtype of the lower bound, so no
+    /// conversion is unchecked.
+    pub(super) target: SourceType,
 }
 
-impl PartialEq for VariableParameter {
+impl From<SourceType> for Parameter {
+    /// A parameter whose type is no type variable of a capture.
+    fn from(ty: SourceType) -> Self {
+        Self { ty, target: ty }
+    }
+}
+
+impl PartialEq for Parameter {
     /// Whether both have one type, also if the descriptors differ.
     fn eq(&self, other: &Self) -> bool {
         self.ty == other.ty
     }
 }
 
-impl Eq for VariableParameter {}
+impl Parameter {
+    /// The erasure of the type (JLS 25 §4.6), as a type without type arguments.
+    pub(super) fn erasure(self) -> SourceType {
+        self.target.with_arguments(TypeArguments::None)
+    }
+
+    /// The parameter for each component of this one, which is an array.
+    pub(super) fn component(self) -> Self {
+        let component = |ty: SourceType| {
+            let array = ty.as_array().expect("the type is an array");
+            array.component_type()
+        };
+        Self {
+            ty: component(self.ty),
+            target: component(self.target),
+        }
+    }
+}
 
 /// The lower bound of `ty`, a captured type variable or an array of one, with the upper bounds
 /// `upper`. A member with the declared type `declared` has the type `ty`. The bound can be another
@@ -657,11 +624,11 @@ fn lower_bound_of_variable(
     ty: SourceType,
     upper: UpperType,
     view: MemberView<'_>,
-) -> Result<LowerBound, TypeError> {
+) -> Result<Option<SourceType>, TypeError> {
     let captured = classes.types().captured_variable(ty);
     let (capture, position) = captured.expect("the type is a captured type variable");
     let Some(lower) = lower_bound(classes, &capture, position)? else {
-        return Ok(LowerBound::Null);
+        return Ok(None);
     };
     let lower = lower.array(ty.dims())?;
     let is_within_upper = |lower| is_reference_subtype(classes, classes.upper(lower), upper);
@@ -670,20 +637,22 @@ fn lower_bound_of_variable(
         Ok(_) | Err(NoType::Unknown(_)) => return Err(Unknown::LowerBound.into()),
         Err(reason) => return Err(reason.into()),
     };
-    Ok(LowerBound::Type(lower))
+    Ok(Some(lower))
 }
 
-/// The lower bound of the type `ty` of `field`, a captured type variable, or nothing if the bound
-/// is not known.
+/// Record the lower bound of the type `ty` of `field`, a captured type variable, if it is known.
 #[inline(never)]
-pub(super) fn lower_bound_of_field(
+pub(super) fn find_lower_bound(
     classes: &ClassTable<'_>,
     field: &FieldRecord,
     ty: SourceType,
     view: MemberView<'_>,
-) -> Result<Option<LowerBound>, LibraryError> {
+) -> Result<(), LibraryError> {
     let lower = lower_bound_of_variable(classes, &field.ty, ty, classes.upper(ty), view);
-    Ok(type_or_reason(lower)?.ok())
+    if let Ok(lower) = type_or_reason(lower)? {
+        classes.types().set_lower_type(ty, lower);
+    }
+    Ok(())
 }
 
 /// The type of the parameter `declared` that a receiver gives as `ty`, a captured type variable or
@@ -694,21 +663,18 @@ fn variable_parameter(
     declared: &TypeUse,
     ty: SourceType,
     view: MemberView<'_>,
-) -> Result<ParameterType, TypeError> {
+) -> Result<Parameter, TypeError> {
     let captured = classes.types().captured_variable(ty);
     let (capture, position) = captured.expect("the type is a captured type variable");
     let dims = ty.dims();
     let bounds = bounds_of_variable(classes, declared, dims, &capture, position)?;
     let declared_ty = classes.upper(declared_type(classes, &declared.erased)?);
-    let erasure = erasure_of_variable(classes, declared_ty, dims, &capture, position)?;
-    let upper = type_of_bounds(classes, bounds)?.array(dims)?;
-    let lower = lower_bound_of_variable(classes, declared, ty, upper, view)?;
-    Ok(ParameterType::Variable(Box::new(VariableParameter {
-        ty,
-        upper: upper.ty(),
-        lower,
-        erasure,
-    })))
+    let target = erasure_of_variable(classes, declared_ty, dims, &capture, position)?;
+    let upper = type_of_bounds(classes, bounds)?;
+    let lower = lower_bound_of_variable(classes, declared, ty, upper.array(dims)?, view)?;
+    classes.types().set_upper_type(ty, upper);
+    classes.types().set_lower_type(ty, lower);
+    Ok(Parameter { ty, target })
 }
 
 /// The parameter types of `method`, or why the first one without a type has none. A type with `?`
@@ -717,7 +683,7 @@ pub(super) fn parameter_types(
     classes: &ClassTable<'_>,
     method: &MethodRecord,
     view: MemberView<'_>,
-) -> Result<Result<Vec<ParameterType>, NoType>, LibraryError> {
+) -> Result<Result<Vec<Parameter>, NoType>, LibraryError> {
     if !view.is_raw() && !method.signature.type_parameters.is_empty() {
         return Ok(Err(NoType::TypeParameters));
     }
@@ -735,13 +701,13 @@ fn parameter_type(
     classes: &ClassTable<'_>,
     ty: &TypeUse,
     view: MemberView<'_>,
-) -> Result<ParameterType, TypeError> {
+) -> Result<Parameter, TypeError> {
     let Some(generic) = ty.generic.as_ref().filter(|_| !view.is_raw()) else {
         // The signature can leave out parameters, so that type arguments are not known.
         if !view.is_raw() && ty.has_type_argument {
             return Err(Unknown::Mismatch.into());
         }
-        return Ok(ParameterType::Type(used_type(classes, ty, None, view)?));
+        return Ok(used_type(classes, ty, None, view)?.into());
     };
     if let View::Undecided(reason) = view.view
         && ty.has_type_argument
@@ -756,15 +722,13 @@ fn parameter_type(
     };
     let value = known_type(classes, ty, given, view)?;
     if value.arguments() != TypeArguments::Given {
-        return Ok(ParameterType::Type(value));
+        return Ok(value.into());
     }
     if ty.has_type_argument || generic.is_of_parameter() {
         return Err(Unknown::TypeArguments.into());
     }
     // The list with `?`, which the type has if it is not raw, is too long.
-    Ok(ParameterType::Type(
-        value.with_arguments(TypeArguments::Perhaps),
-    ))
+    Ok(value.with_arguments(TypeArguments::Perhaps).into())
 }
 
 /// Whether the types of a call of `method`, which `owner` declares, come from the call

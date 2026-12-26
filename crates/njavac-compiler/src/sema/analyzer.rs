@@ -34,7 +34,7 @@ use crate::types::Type;
 use super::accessor::FieldUse;
 use super::capture::{AnonymousCreation, Environment, OuterVariable, VariableId, VisibleVariable};
 use super::constants::{CompileConstant, PrimitiveConstant};
-use super::library_member::{LowerBound, library_field};
+use super::library_member::library_field;
 use super::member::{FoundField, NamedVariable};
 use super::scope;
 use super::static_import::ImportedField;
@@ -74,30 +74,9 @@ enum ActiveTarget {
         qualified: bool,
     },
     /// A field of a library class with its type here. It is always initialized.
-    LibraryField(LibraryFieldId, FieldType),
+    LibraryField(LibraryFieldId, SourceType),
     /// An array element of this type: never `final` and always initialized.
     ArrayElement(SourceType),
-}
-
-/// The type of a field of a library class as a member of a receiver.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum FieldType {
-    Known(SourceType),
-    /// A type variable of a capture.
-    Variable {
-        ty: SourceType,
-        /// Nothing if it is not known, and for a use that does not depend on it.
-        lower: Option<LowerBound>,
-    },
-}
-
-impl FieldType {
-    /// The type of the value of the field.
-    fn of_value(self) -> SourceType {
-        match self {
-            FieldType::Known(ty) | FieldType::Variable { ty, .. } => ty,
-        }
-    }
 }
 
 enum AnalyzerMode {
@@ -1154,13 +1133,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             } => {
                 let classes = self.class.classes;
                 let (field, ty) = library_field(classes, owner, record, view, name.span)?;
-                let field_type = if ty.is_type_variable() {
-                    FieldType::Variable { ty, lower: None }
-                } else {
-                    FieldType::Known(ty)
-                };
                 let id = self.expr_facts.library_field_id(field);
-                let target = ActiveTarget::LibraryField(id, field_type);
+                let target = ActiveTarget::LibraryField(id, ty);
                 let own = self.class.classes.record(owner)?;
                 let is_inherited = !own.fields.iter().any(|it| std::ptr::eq(it, record));
                 (
@@ -1365,8 +1339,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         match target {
             ActiveTarget::Local(local) => self.local_type(local.id),
             ActiveTarget::Field { id, .. } => self.class.fields[id.index()].source_type,
-            ActiveTarget::LibraryField(_, ty) => ty.of_value(),
-            ActiveTarget::ArrayElement(ty) => ty,
+            ActiveTarget::LibraryField(_, ty) | ActiveTarget::ArrayElement(ty) => ty,
         }
     }
 

@@ -4,7 +4,7 @@ mod call_types;
 
 use self::call_types::Pairs;
 pub(super) use self::call_types::{CallTypes, Phase};
-use super::library_member::{NoType, TypeError, VariableParameter};
+use super::library_member::{NoType, TypeError};
 use super::subtyping::{class_of, is_interface, is_reference_subtype, parts, unboxed_type};
 use crate::library::{
     LibraryError, Supertype, View, arguments_in_scope, arguments_of_supertype, bounds_of_parameter,
@@ -265,21 +265,15 @@ pub(super) fn lower_bound(
     })
 }
 
-/// Whether `from` is a subtype of `to` (JLS 25 §4.10.2, §4.10.3), for the types of two parameters
-/// that the methods of one receiver have.
-pub(super) fn is_parameter_subtype(
-    classes: &ClassTable<'_>,
-    call: &CallTypes<'_, '_>,
-    from: &VariableParameter,
-    to: &VariableParameter,
-) -> Result<Certain, LibraryError> {
+/// Whether bounds that are type variables lead from `from` to `to`, which is a type variable or an
+/// array of one, or both are one type (JLS 25 §4.10.2, §4.10.3).
+fn has_variable_bound(classes: &ClassTable<'_>, from: SourceType, to: SourceType) -> Certain {
     let mut question = Question::new(classes);
-    // The bounds of a variable can be other variables of the receiver.
-    let mut open = vec![from.ty];
+    let mut open = vec![from];
     let mut found = Ok(false);
     while let Some(ty) = open.pop() {
-        if ty == to.ty {
-            return Ok(Ok(true));
+        if ty == to {
+            return Ok(true);
         }
         if let Some((capture, position)) = classes.types().captured_variable(ty) {
             for bound in question.upper_bounds(&capture, position) {
@@ -290,8 +284,7 @@ pub(super) fn is_parameter_subtype(
             }
         }
     }
-    let is_below = call.is_below_variable(from.upper, to.lower)?;
-    Ok(any_holds([found, is_below]))
+    found
 }
 
 /// The type `ty`, or that of its elements, as one of the class `class`, which is its class or that
@@ -1088,7 +1081,7 @@ mod tests {
     use super::Question;
     use super::Relation::{self, Either, No, Subtype, Unchecked, Undecided};
     use crate::library::Library;
-    use crate::sema::library_member::{MemberView, ParameterType, parameter_types};
+    use crate::sema::library_member::{MemberView, parameter_types};
     use crate::source_type::Unknown::{
         ClassFile, Limit, LowerBound, Mismatch, TypeArguments as Arguments,
     };
@@ -1158,10 +1151,10 @@ mod tests {
         let types = methods.map(|method| {
             let types = parameter_types(&classes, method, MemberView::DECLARED).unwrap();
             let types = types.expect("the types are known");
-            let [ParameterType::Type(from), ParameterType::Type(to)] = types[..] else {
+            let [from, to] = types[..] else {
                 panic!("{}: two parameters", method.name);
             };
-            (from, to)
+            (from.ty, to.ty)
         });
         check(&classes, &types.collect::<Vec<_>>());
     }
