@@ -12,7 +12,7 @@ use crate::library::{
     SeenSupertype, SourceClasses, Supertype, TypeParameter, UsedClasses, View,
 };
 use crate::source_type::{
-    ArgumentsId, CaptureId, ClassId, ClassType, ClassUse, Interned, Intersection, IntersectionId,
+    ArgumentsId, CaptureId, ClassId, ClassType, ClassUse, Intersection, IntersectionId,
     JAVA_LANG_STRING, LevelArguments, SourceType, TypeArgument, TypeArguments, TypeTable, Unknown,
 };
 
@@ -30,7 +30,6 @@ pub struct ClassTable<'l> {
     object: OnceCell<Hierarchy>,
     /// The class or interface that an intersection type induces in a package.
     induced: RefCell<FxHashMap<(IntersectionId, String), Arc<InducedClass>>>,
-    arguments: RefCell<Interned<Vec<LevelArguments>>>,
 }
 
 #[derive(Debug)]
@@ -143,7 +142,6 @@ impl<'l> ClassTable<'l> {
             library: UsedClasses::new(library),
             object: OnceCell::new(),
             induced: RefCell::default(),
-            arguments: RefCell::default(),
         }
     }
 
@@ -261,7 +259,7 @@ impl<'l> ClassTable<'l> {
     }
 
     pub(crate) fn arguments(&self, id: ArgumentsId) -> Arc<Vec<LevelArguments>> {
-        self.arguments.borrow().get(id.0)
+        self.types.arguments(id)
     }
 
     /// The type arguments `arguments`, which have the same identifier as equal ones. Too many
@@ -270,12 +268,11 @@ impl<'l> ClassTable<'l> {
         &self,
         arguments: Vec<LevelArguments>,
     ) -> Result<TypeArguments, LibraryError> {
-        let id = self.arguments.borrow_mut().add(arguments);
-        id.map(|id| TypeArguments::Known(ArgumentsId(id)))
-            .ok_or_else(|| {
-                let reason = "the program uses too many type arguments";
-                self.library.library().error(reason.to_owned())
-            })
+        let id = self.types.add_arguments(arguments);
+        id.map(TypeArguments::Known).ok_or_else(|| {
+            let reason = "the program uses too many type arguments";
+            self.library.library().error(reason.to_owned())
+        })
     }
 
     /// The identity of the capture of `ty`, a type in which an expression selects members. Without

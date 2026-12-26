@@ -165,9 +165,9 @@ pub(crate) struct InternedId([u8; 2]);
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct IntersectionId(InternedId);
 
-/// Identity of a list of type arguments in the `ClassTable` that issued it.
+/// Identity of a list of type arguments in the `TypeTable` that issued it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) struct ArgumentsId(pub(crate) InternedId);
+pub(crate) struct ArgumentsId(InternedId);
 
 const FIRST_BLOCK_BITS: u32 = 3;
 /// Blocks of 8, 16, 32, and so on hold every index of 16 bits.
@@ -215,9 +215,9 @@ impl<T> Blocks<T> {
     }
 }
 
-/// Issues the identifiers of classes and intersection types in one analysis, and holds the number
-/// of the next capture. Binary names, which have slashes, find all classes but those that
-/// intersection types induce. No function reads a class file.
+/// Issues the identifiers of classes, intersection types and lists of type arguments in one
+/// analysis, and holds the number of the next capture. Binary names, which have slashes, find all
+/// classes but those that intersection types induce. No function reads a class file.
 #[derive(Debug, Default)]
 pub(crate) struct TypeTable {
     source_names: Vec<Arc<str>>,
@@ -228,6 +228,7 @@ pub(crate) struct TypeTable {
     /// Whether a name of the library had no place.
     lacks_place: Cell<bool>,
     intersections: RefCell<Interned<Intersection>>,
+    arguments: RefCell<Interned<Vec<LevelArguments>>>,
     /// The number of the next capture of an expression.
     next_capture: Cell<u32>,
 }
@@ -330,6 +331,17 @@ impl TypeTable {
     pub(crate) fn add_intersection(&self, intersection: Intersection) -> Option<IntersectionId> {
         let id = self.intersections.borrow_mut().add(intersection);
         id.map(IntersectionId)
+    }
+
+    pub(crate) fn arguments(&self, id: ArgumentsId) -> Arc<Vec<LevelArguments>> {
+        self.arguments.borrow().get(id.0)
+    }
+
+    /// The identifier of a list of type arguments, which is the same for equal ones. Nothing for a
+    /// new one if there are too many.
+    pub(crate) fn add_arguments(&self, arguments: Vec<LevelArguments>) -> Option<ArgumentsId> {
+        let id = self.arguments.borrow_mut().add(arguments);
+        id.map(ArgumentsId)
     }
 
     pub(crate) fn next_capture(&self) -> u32 {
