@@ -254,6 +254,8 @@ pub(crate) struct TypeTable {
     /// What is known about each list of type arguments, by the indices of their identifiers.
     facts: RefCell<Vec<Facts>>,
     variables: RefCell<Interned<Variable, 3>>,
+    /// The types of the upper bounds of the type variables that expressions have.
+    upper_types: RefCell<FxHashMap<TypeVariableId, SourceType>>,
     /// Whether a list of type arguments or a type variable had no place.
     lacks_arguments: Cell<bool>,
     /// The number of the next capture of an expression.
@@ -433,6 +435,29 @@ impl TypeTable {
         })
     }
 
+    /// Record `upper` as the type of the upper bounds of the type variable `ty`, the type of an
+    /// expression.
+    pub(crate) fn set_upper_type(&self, ty: SourceType, upper: UpperType) {
+        let SourceType::Variable(id) = ty else {
+            unreachable!("the type is a type variable")
+        };
+        let known = self.upper_types.borrow_mut().insert(id, upper.ty());
+        assert!(
+            known.is_none_or(|it| it == upper.ty()),
+            "a type variable has the same bounds each time"
+        );
+    }
+
+    /// The type of the upper bounds of the type variable `ty`.
+    #[cold]
+    pub(crate) fn upper_type(&self, ty: SourceType) -> UpperType {
+        let SourceType::Variable(id) = ty else {
+            unreachable!("no expression has the type")
+        };
+        let known = self.upper_types.borrow().get(&id).copied();
+        UpperType(known.expect("the type variable is the type of an expression"))
+    }
+
     /// Whether a list of type arguments or a type variable had no place. The analysis can then have
     /// a wrong result.
     pub(crate) fn lacks_arguments(&self) -> bool {
@@ -602,6 +627,20 @@ impl SourceType {
     /// Whether the type has type arguments or could have some.
     pub(crate) fn has_arguments(self) -> bool {
         self.element().0 == SourceElement::Unknown || self.arguments() != TypeArguments::None
+    }
+
+    /// Whether the type is a type variable. An expression has only one of a capture.
+    pub(crate) fn is_type_variable(self) -> bool {
+        matches!(self, SourceType::Variable(_))
+    }
+
+    /// The class or interface that the type itself names, which is not the bound of a type
+    /// variable.
+    pub(crate) fn own_class(self) -> Option<ClassUse> {
+        match self {
+            SourceType::Class(class, arguments) => Some(ClassUse { class, arguments }),
+            _ => None,
+        }
     }
 
     pub(crate) fn as_primitive(self) -> Option<PrimitiveType> {
@@ -776,10 +815,7 @@ impl UpperType {
 
     /// The class or interface that the type names, with its type arguments.
     pub(crate) fn as_class(self) -> Option<ClassUse> {
-        match self.0 {
-            SourceType::Class(class, arguments) => Some(ClassUse { class, arguments }),
-            _ => None,
-        }
+        self.0.own_class()
     }
 }
 

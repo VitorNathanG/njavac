@@ -300,29 +300,12 @@ fn known_type(
     })
 }
 
-/// The type of the value of a member.
-#[derive(Clone, Copy)]
-pub(super) struct ValueType {
-    pub(super) ty: SourceType,
-    /// Whether the value has a captured type variable as its type, of which `ty` has the bounds.
-    pub(super) is_variable: bool,
-}
-
-impl From<SourceType> for ValueType {
-    fn from(ty: SourceType) -> Self {
-        Self {
-            ty,
-            is_variable: false,
-        }
-    }
-}
-
 /// The type of the value of a member that an expression uses (JLS 25 §15.11.1, §15.12.3).
 fn value_type(
     classes: &ClassTable<'_>,
     ty: &TypeUse,
     view: MemberView<'_>,
-) -> Result<ValueType, TypeError> {
+) -> Result<SourceType, TypeError> {
     let given = type_of_parameter(classes, ty, view)?;
     if let Some(given) = given
         && let Some((capture, position)) = classes.types().captured_variable(given)
@@ -331,12 +314,11 @@ fn value_type(
             return Err(NoType::Unsupported.into());
         }
         let bounds = bounds_of_variable(classes, ty, 0, &capture, position)?;
-        return Ok(ValueType {
-            ty: type_of_bounds(classes, bounds)?,
-            is_variable: true,
-        });
+        let upper = type_of_bounds(classes, bounds)?;
+        classes.types().set_upper_type(given, upper);
+        return Ok(given);
     }
-    Ok(known_type(classes, ty, given, view)?.into())
+    known_type(classes, ty, given, view)
 }
 
 /// The upper bounds of a captured type variable, first that of its wildcard, without those of which
@@ -374,12 +356,12 @@ fn bounds_of_variable(
 fn type_of_bounds(
     classes: &ClassTable<'_>,
     bounds: Vec<ClassUse>,
-) -> Result<SourceType, LibraryError> {
-    Ok(if let [bound] = bounds[..] {
-        bound.into()
-    } else {
-        SourceType::Intersection(classes.add_intersection(intersection_of(classes, bounds))?)
-    })
+) -> Result<UpperType, LibraryError> {
+    if let [bound] = bounds[..] {
+        return Ok(bound.into());
+    }
+    let id = classes.add_intersection(intersection_of(classes, bounds))?;
+    Ok(classes.upper(SourceType::Intersection(id)))
 }
 
 /// The class type of a bound.
@@ -430,7 +412,7 @@ pub(super) fn library_field(
     field: &FieldRecord,
     view: MemberView<'_>,
     span: Span,
-) -> SemaResult<(LibraryField, ValueType)> {
+) -> SemaResult<(LibraryField, SourceType)> {
     let value = type_or_reason(value_type(classes, &field.ty, view))?;
     let refuse = |message| Err(Diagnostic::unsupported_semantic(span, message).into());
     let name = &field.name;
@@ -456,7 +438,7 @@ pub(super) fn library_field(
         constant: field
             .constant
             .as_ref()
-            .and_then(|constant_value| constant(value.ty, constant_value)),
+            .and_then(|constant_value| constant(value, constant_value)),
     };
     Ok((field, value))
 }
@@ -673,7 +655,7 @@ fn lower_bound_of_variable(
     classes: &ClassTable<'_>,
     declared: &TypeUse,
     ty: SourceType,
-    upper: SourceType,
+    upper: UpperType,
     view: MemberView<'_>,
 ) -> Result<LowerBound, TypeError> {
     let captured = classes.types().captured_variable(ty);
@@ -682,10 +664,7 @@ fn lower_bound_of_variable(
         return Ok(LowerBound::Null);
     };
     let lower = lower.array(ty.dims())?;
-    let is_within_upper = |lower| {
-        let (lower, upper) = (classes.upper(lower), classes.upper(upper));
-        is_reference_subtype(classes, lower, upper)
-    };
+    let is_within_upper = |lower| is_reference_subtype(classes, classes.upper(lower), upper);
     let lower = match type_or_reason(known_type(classes, declared, Some(lower), view))? {
         Ok(lower) if is_within_upper(lower)? => lower,
         Ok(_) | Err(NoType::Unknown(_)) => return Err(Unknown::LowerBound.into()),
@@ -694,18 +673,16 @@ fn lower_bound_of_variable(
     Ok(LowerBound::Type(lower))
 }
 
-/// The lower bound of the type of `field`, a captured type variable with the upper bounds
-/// `upper`, or nothing if the bound is not known.
+/// The lower bound of the type `ty` of `field`, a captured type variable, or nothing if the bound
+/// is not known.
 #[inline(never)]
 pub(super) fn lower_bound_of_field(
     classes: &ClassTable<'_>,
     field: &FieldRecord,
-    upper: SourceType,
+    ty: SourceType,
     view: MemberView<'_>,
 ) -> Result<Option<LowerBound>, LibraryError> {
-    let ty = type_of_parameter(classes, &field.ty, view)?;
-    let ty = ty.expect("the type of the field is a type variable");
-    let lower = lower_bound_of_variable(classes, &field.ty, ty, upper, view);
+    let lower = lower_bound_of_variable(classes, &field.ty, ty, classes.upper(ty), view);
     Ok(type_or_reason(lower)?.ok())
 }
 
@@ -728,7 +705,7 @@ fn variable_parameter(
     let lower = lower_bound_of_variable(classes, declared, ty, upper, view)?;
     Ok(ParameterType::Variable(Box::new(VariableParameter {
         ty,
-        upper,
+        upper: upper.ty(),
         lower,
         erasure,
     })))
@@ -808,9 +785,9 @@ pub(super) fn result_type(
     classes: &ClassTable<'_>,
     method: &MethodRecord,
     view: MemberView<'_>,
-) -> Result<Result<ValueType, NoType>, LibraryError> {
+) -> Result<Result<SourceType, NoType>, LibraryError> {
     match &method.signature.result {
-        None => Ok(Ok(SourceType::Void.into())),
+        None => Ok(Ok(SourceType::Void)),
         Some(ty) => type_or_reason(value_type(classes, ty, view)),
     }
 }

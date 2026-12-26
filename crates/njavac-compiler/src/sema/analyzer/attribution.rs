@@ -25,7 +25,7 @@ use super::super::constants::{
     eval_constant,
 };
 use super::super::library_member::{
-    LowerBound, MemberView, NoType, ParameterType, ValueType, declared_type, declaring_position,
+    LowerBound, MemberView, NoType, ParameterType, declared_type, declaring_position,
     erased_parameters, is_abstract, is_permitted, is_signature_polymorphic, lower_bound_of_field,
     parameter_types, result_type, thrown_exceptions,
 };
@@ -45,7 +45,7 @@ use super::super::{
     is_implicit_constant_narrowing, is_integral, is_numeric, primitive_widens_to, resolve_type,
     select_chain_root, unary_promote,
 };
-use super::type_variables::MemberKind;
+use super::type_variables::{MemberKind, require_no_type_variable};
 use super::{
     ActiveTarget, BoolFlowState, ConstructorCaller, DaDuState, FieldType, MethodAnalyzer,
     NamedVariable, OuterTarget, intersect, object_takes_no_arguments, unknown_symbol,
@@ -153,20 +153,16 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.expr_facts.record_call(expr, ty, call, constant, flow);
     }
 
-    /// Record the call of a method, whose expression has the type of `value`. Returns that.
+    /// Record the call of a method, whose expression has the type `ty`. Returns that.
     fn record_method_call(
         &mut self,
         expr: ExprId,
-        value: ValueType,
+        ty: SourceType,
         call: ResolvedCall,
         span: Span,
         result: ResultUse,
         exprs: &ExprArena,
     ) -> SemaResult<SourceType> {
-        let ty = value.ty;
-        if value.is_variable {
-            self.record_variable_type(expr);
-        }
         if !matches!(result, ResultUse::Discarded) {
             self.record_member_value(expr, call.invocation().return_type(), ty, span)?;
         }
@@ -248,7 +244,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let receiver = receiver?;
         let upper = self.class.classes.upper(receiver);
         self.require_accessible_type(upper, name)?;
-        self.require_no_private_member(qualifier, receiver, name, MemberKind::Field, exprs)?;
+        self.require_no_private_member(receiver, name, MemberKind::Field)?;
         if upper.is_class_or_intersection() {
             let access = FieldAccess::Expression;
             let target = self.resolve_member_field(expr, upper, name, access, !is_this, usage)?;
@@ -337,17 +333,17 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
         let host = self.field_host(class, field, name, access, permission)?;
         let mut target = self.record_field(expr, field, class, access, name, is_qualified)?;
-        if let ActiveTarget::LibraryField(_, FieldType::Variable { upper, lower }) = &mut target
+        if let ActiveTarget::LibraryField(_, FieldType::Variable { ty, lower }) = &mut target
             && let FoundField::Library { field, view } = field
             && match usage {
                 FieldUse::Read => false,
                 FieldUse::Assign => true,
                 // A numeric or boolean result must be within the lower bound. That of a
                 // concatenation is cast to the upper bounds instead.
-                FieldUse::Update => boxed_value(self.class.classes, *upper).is_some(),
+                FieldUse::Update => boxed_value(self.class.classes, *ty).is_some(),
             }
         {
-            *lower = lower_bound_of_field(self.class.classes, field, *upper, view)?;
+            *lower = lower_bound_of_field(self.class.classes, field, *ty, view)?;
         }
         if let Some(host) = host {
             self.use_field_accessors(host, expr, usage)?;
@@ -981,10 +977,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         };
         for &step in steps.iter().rev() {
             let upper = self.class.classes.upper(ty);
-            if let ExprKind::Select { qualifier, name } = &exprs[step] {
+            if let ExprKind::Select { name, .. } = &exprs[step] {
                 self.require_accessible_type(upper, name)?;
-                let kind = MemberKind::Field;
-                self.require_no_private_member(*qualifier, ty, name, kind, exprs)?;
+                self.require_no_private_member(ty, name, MemberKind::Field)?;
             }
             ty = match &exprs[step] {
                 ExprKind::Select { qualifier, name } if upper.is_class_or_intersection() => {
@@ -1214,9 +1209,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                         stack.pop().expect("missing right binary operand");
                     let (left_expr, left_ty, left_val, left_attr) =
                         stack.pop().expect("missing left binary operand");
-                    let is_concat = op == BinOp::Add
-                        && (self.is_string_operand(left_expr, left_ty, exprs)
-                            || self.is_string_operand(right_expr, right_ty, exprs));
+                    let is_concat =
+                        op == BinOp::Add && [left_ty, right_ty].contains(&SourceType::string());
                     let (ty, attribution) = if is_concat {
                         (SourceType::string(), DirectAttribution::StringConcat)
                     } else {
@@ -1418,7 +1412,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// The type of the primitive value of a boolean or numeric expression, which can have a
-    /// wrapper class as its type `ty` (JLS 25 §15.25).
+    /// wrapper class as its type `ty`, but not a type variable with one as its bound (JLS 25
+    /// §15.25).
     fn primitive_value(
         &self,
         expr: ExprId,
@@ -1427,11 +1422,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     ) -> Option<PrimitiveType> {
         let value = match ty.as_primitive() {
             Some(primitive) => primitive,
-            None => boxed_value(self.class.classes, ty)?.1,
+            None => unboxed_type(self.class.classes, ty.own_class()?.into())?,
         };
         // A reference conditional can have a primitive target.
-        let is_reference = self.expr_facts.is_reference_kind(exprs.unwrap_parens(expr))
-            || self.is_of_type_variable(expr, exprs);
+        let is_reference = self.expr_facts.is_reference_kind(exprs.unwrap_parens(expr));
         (!is_reference).then_some(value)
     }
 
@@ -1474,12 +1468,6 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         } else {
             ty
         };
-        let is_variable = |(arm, _): (ExprId, SourceType)| self.is_of_type_variable(arm, exprs);
-        if types[1] == UpperType::NULL && is_variable(arms[0])
-            || types[0] == UpperType::NULL && is_variable(arms[1])
-        {
-            self.record_variable_type(expr);
-        }
         for (arm, source) in arms {
             if let SourceType::Primitive(primitive) = source {
                 self.box_value(arm, primitive, primitive)?;
@@ -1488,7 +1476,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 self.accept_wider(arm, ty.ty().erasure(self.class.classes), exprs)?;
             }
         }
-        Ok(ty.ty())
+        Ok(match arms.map(|(_, ty)| ty) {
+            [variable, SourceType::Null] | [SourceType::Null, variable]
+                if variable.is_type_variable() =>
+            {
+                variable
+            }
+            _ => ty.ty(),
+        })
     }
 
     fn validate_assign(
@@ -1503,9 +1498,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let var = self.resolve_target(target, exprs, FieldUse::Assign)?;
         self.require_target_writable(var, span)?;
         let target_ty = self.target_type(var);
-        if let ActiveTarget::LibraryField(id, FieldType::Variable { upper, lower }) = var {
-            self.convert_to_variable(id, value, upper, lower, exprs)?;
-            self.record_variable_type(expr);
+        if let ActiveTarget::LibraryField(id, FieldType::Variable { ty, lower }) = var {
+            self.convert_to_variable(id, value, ty, lower, exprs)?;
         } else {
             self.validate_assigned(value, target_ty, exprs)?;
         }
@@ -1520,15 +1514,15 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         Ok(self.finish_leaf_expr(target_ty, constant))
     }
 
-    /// Validate and convert `value`, which is assigned to `field`, whose type is a type variable
-    /// with these bounds (JLS 25 §5.2). The conversions are those of an argument: constants are
-    /// narrowed only for a primitive type or a wrapper class.
+    /// Validate and convert `value`, which is assigned to `field`, whose type is the type variable
+    /// `ty` with the lower bound `lower` (JLS 25 §5.2). The conversions are those of an argument:
+    /// constants are narrowed only for a primitive type or a wrapper class.
     #[inline(never)]
     fn convert_to_variable(
         &mut self,
         field: LibraryFieldId,
         value: ExprId,
-        upper: SourceType,
+        ty: SourceType,
         lower: Option<LowerBound>,
         exprs: &ExprArena,
     ) -> SemaResult<()> {
@@ -1554,6 +1548,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         if !is_decided {
             return Err(self.unsupported_assignment(field, exprs.span(value)).into());
         }
+        let upper = self.class.classes.upper(ty).ty();
         for operand in &operands {
             let is_converted = self.convert_loosely(upper, operand.ty, operand.expr, exprs)?;
             assert!(
@@ -1561,16 +1556,15 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 "the lower bound is a subtype of the upper bounds"
             );
         }
-        self.set_conditional_type(value, upper, exprs);
+        self.set_conditional_type(value, ty, exprs);
         Ok(())
     }
 
-    /// Whether a `String` can be cast to a type variable with the upper bounds `upper` (JLS 25
-    /// §5.1.6.1).
-    fn is_string_castable(&self, upper: SourceType) -> Result<Certain, LibraryError> {
+    /// Whether a `String` can be cast to the type variable `ty` (JLS 25 §5.1.6.1).
+    fn is_string_castable(&self, ty: SourceType) -> Result<Certain, LibraryError> {
         let classes = self.class.classes;
         let string = UpperType::erased(ClassType::String);
-        let upper = classes.upper(upper);
+        let upper = classes.upper(ty);
         if !is_reference_subtype(classes, string, upper)? {
             return Ok(Ok(false));
         }
@@ -1581,30 +1575,24 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         })
     }
 
-    /// Check that `update`, a numeric compound assignment to `target` or an increment or decrement
+    /// Check that a numeric compound assignment to `target` or an increment or decrement
     /// of it, can store its boxed result (JLS 25 §5.5, §15.15.1). If the type of `target` is a type
-    /// variable, the result has the wrapper class that bounds it, and `update` is recorded as a
-    /// value of the type variable.
-    fn require_storable_result(
-        &mut self,
-        update: ExprId,
-        target: ActiveTarget,
-        span: Span,
-    ) -> SemaResult<()> {
-        let ActiveTarget::LibraryField(id, FieldType::Variable { upper, lower }) = target else {
+    /// variable, the result has the wrapper class that bounds it.
+    fn require_storable_result(&self, target: ActiveTarget, span: Span) -> SemaResult<()> {
+        let ActiveTarget::LibraryField(id, FieldType::Variable { ty, lower }) = target else {
             return Ok(());
         };
+        let upper = self.class.classes.upper(ty).ty();
         let types = CallTypes::outside_call(self.class.classes);
         let is_storable = match lower {
             Some(lower) => types.is_below_variable(upper, lower)?,
             None => Err(Unknown::TypeArguments),
         };
         match is_storable {
-            Ok(true) => self.record_variable_type(update),
-            Ok(false) => return Err(self.not_within_variable(upper, span).into()),
-            Err(_) => return Err(self.unsupported_assignment(id, span).into()),
+            Ok(true) => Ok(()),
+            Ok(false) => Err(self.not_within_variable(upper, span).into()),
+            Err(_) => Err(self.unsupported_assignment(id, span).into()),
         }
-        Ok(())
     }
 
     fn not_within_variable(&self, ty: SourceType, span: Span) -> Diagnostic {
@@ -1634,30 +1622,30 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.require_target_assigned(var, span)?;
         let target_ty = self.target_type(var);
         let source_ty = self.validate_expr_value(value, exprs)?;
-        let is_string = op == BinOp::Add && self.is_string_operand(value, source_ty, exprs);
-        let is_concat =
-            if let ActiveTarget::LibraryField(id, FieldType::Variable { upper, .. }) = var {
-                if is_string {
-                    match self.is_string_castable(upper)? {
-                        Ok(true) => self.record_variable_type(expr),
-                        Ok(false) => {
-                            let span = exprs.span(value);
-                            return Err(self.incompatible(source_ty, upper, span).into());
-                        }
-                        Err(_) => return Err(self.unsupported_assignment(id, span).into()),
+        let is_string = op == BinOp::Add && source_ty == SourceType::string();
+        let is_concat = if let ActiveTarget::LibraryField(id, FieldType::Variable { ty, .. }) = var
+        {
+            if is_string {
+                match self.is_string_castable(ty)? {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let span = exprs.span(value);
+                        return Err(self.incompatible(source_ty, ty, span).into());
                     }
+                    Err(_) => return Err(self.unsupported_assignment(id, span).into()),
                 }
-                is_string
-            } else {
-                let classes = self.class.classes;
-                op == BinOp::Add && target_ty == SourceType::string()
-                    || is_string
-                        && is_strict_applicable(
-                            classes,
-                            classes.upper(source_ty),
-                            UpperType::of_target(target_ty),
-                        )?
-            };
+            }
+            is_string
+        } else {
+            let classes = self.class.classes;
+            op == BinOp::Add && target_ty == SourceType::string()
+                || is_string
+                    && is_strict_applicable(
+                        classes,
+                        classes.upper(source_ty),
+                        UpperType::of_target(target_ty),
+                    )?
+        };
         let attribution = if is_concat {
             if !self.class.classes.upper(source_ty).is_string() {
                 self.accept_wider(value, Type::object(), exprs)?;
@@ -1677,7 +1665,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     .incompatible(promoted.into(), target_ty, exprs.span(value))
                     .into());
             }
-            self.require_storable_result(expr, var, span)?;
+            self.require_storable_result(var, span)?;
             self.convert_operand(value, source_ty, right_operand_type(op, promoted));
             self.convert_updated(expr, exprs.unwrap_parens(target), target_ty, promoted);
             DirectAttribution::Compound(promoted)
@@ -1702,7 +1690,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let target_ty = self.target_type(var);
         let value_ty = self.value_type(target_ty);
         self.require_numeric(value_ty, exprs.span(expr), "increment/decrement operator")?;
-        self.require_storable_result(expr, var, span)?;
+        self.require_storable_result(var, span)?;
         self.require_target_blank_final_unassigned(var, span)?;
         let promoted = unary_promote(value_ty.primitive());
         self.record_field_value(exprs.unwrap_parens(target), var, span)?;
@@ -1980,6 +1968,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         for (position, &arg) in args.iter().enumerate() {
             self.add_operands(position, arg, exprs, &mut operands);
         }
+        let receiver = receiver.map(|it| self.class.classes.upper(it).ty());
         let captured = receiver.into_iter().chain(operands.iter().map(|it| it.ty));
         let call = CallTypes::of_call(self.class.classes, captured);
         let chosen = self.select_overload(candidates, callee, &call, &operands)?;
@@ -1988,7 +1977,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     }
 
     /// Add the operands of the argument `expr` at `position`: those of a reference conditional
-    /// expression, or else the argument.
+    /// expression, or else the argument. The type of a type variable is that of its bounds.
     fn add_operands(
         &self,
         position: usize,
@@ -2009,6 +1998,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             return;
         }
         let ty = self.expr_facts.expr_type(expr);
+        let ty = self.class.classes.upper(ty).ty();
         operands.push(Operand { position, expr, ty });
     }
 
@@ -2455,7 +2445,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         args: &[ExprId],
         exprs: &ExprArena,
         result_use: ResultUse,
-    ) -> SemaResult<(ResolvedCall, ValueType)> {
+    ) -> SemaResult<(ResolvedCall, SourceType)> {
         let classes = self.class.classes;
         let this_class = self.class.this_class();
         let mut is_imported = false;
@@ -2626,21 +2616,20 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 let call =
                     ResolvedCall::declared(classes, owner, receiver, header, arg_types.arguments());
                 let call = self.through_accessor(host, call, is_static, is_super)?;
-                let value = call_type.unwrap_or(header.source_return_type.into());
+                let value = call_type.unwrap_or(header.source_return_type);
                 return Ok((call, value));
             }
             MethodCandidate::Library { method, .. } => {
                 let result = library_result.expect("the result of a library method is known");
-                let value = call_type.unwrap_or(result);
+                let mut result = call_type.unwrap_or(result);
                 let is_erased = matches!(conversion, Relation::Unchecked | Relation::Either(_));
-                if value.is_variable && is_erased {
+                if result.is_type_variable() && is_erased {
                     return Err(Diagnostic::unsupported_semantic(
                         name.span,
                         format!("the result of an unchecked call of {callee} is unsupported"),
                     )
                     .into());
                 }
-                let mut result = value.ty;
                 // An unchecked conversion erases the type of the call (JLS 25 §15.12.2.6).
                 if conversion == Relation::Unchecked {
                     result = result.with_arguments(TypeArguments::None);
@@ -2652,8 +2641,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 if is_polymorphic {
                     // The descriptor has the erasure of the type variable, which is that of its
                     // first bound and can differ from the type of the value (JLS 25 §15.12.3).
-                    for &arg in args {
-                        self.require_no_type_variable(arg, "this call with", exprs)?;
+                    for (&arg, &ty) in args.iter().zip(&arg_types.types) {
+                        require_no_type_variable(ty, exprs.span(arg), "this call with")?;
                     }
                     let params = self.polymorphic_parameters(callee, &arg_types.types)?;
                     let result = result_use.of_polymorphic(result);
@@ -2666,13 +2655,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                         erased,
                         result.erasure(self.class.classes),
                     );
-                    (invocation, arg_types.arguments(), result.into())
+                    (invocation, arg_types.arguments(), result)
                 } else {
                     let invocation = invocation(classes, owner, method)?;
-                    let result = ValueType {
-                        ty: result,
-                        ..value
-                    };
                     (invocation, arg_types.arguments(), result)
                 }
             }
@@ -3012,8 +2997,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
 
         let receiver = self.validate_expr_value(qualifier, exprs)?;
         self.require_accessible_type(self.class.classes.upper(receiver), method_name)?;
-        let kind = MemberKind::Method;
-        self.require_no_private_member(qualifier, receiver, method_name, kind, exprs)?;
+        self.require_no_private_member(receiver, method_name, MemberKind::Method)?;
         if receiver.is_array() && method_name.text == "clone" && args.is_empty() {
             self.record_expr_facts(expr, exprs, receiver, DirectAttribution::ArrayClone);
             return Ok(receiver);
@@ -3915,7 +3899,7 @@ struct Chosen<'c> {
     others: Vec<MethodCandidate<'c>>,
     phase: Phase,
     /// The type of the call, if the results of `others` have a part in it.
-    result: Option<ValueType>,
+    result: Option<SourceType>,
     /// Whether an argument needs an unchecked conversion, or can need one.
     conversion: Relation,
 }
@@ -4010,17 +3994,18 @@ impl<'c> Chosen<'c> {
 /// is not known which candidate that is, the type covers the results of all that it can be. The
 /// call is ambiguous if there is none. It is undecided if a candidate is `static` or a preview
 /// method, a result is not known, only some are type variables, which can differ from their bounds,
-/// or a lower bound of the call can give a result the place of another one.
+/// it can be more than one of several type variables, or a lower bound of the call can give a result
+/// the place of another one.
 fn preferred_candidate(
     classes: &ClassTable<'_>,
     call: &CallTypes<'_, '_>,
     candidates: &[MethodCandidate<'_>],
-) -> Result<Result<(usize, ValueType), NotPreferred>, LibraryError> {
+) -> Result<Result<(usize, SourceType), NotPreferred>, LibraryError> {
     let mut variables = 0;
     let mut results = Vec::with_capacity(candidates.len());
     for candidate in candidates {
         let result = match candidate {
-            MethodCandidate::Declared { header, .. } => Some(header.source_return_type.into()),
+            MethodCandidate::Declared { header, .. } => Some(header.source_return_type),
             MethodCandidate::Library { method, .. } if method.preview => None,
             MethodCandidate::Library { method, view, .. } => {
                 result_type(classes, method, *view)?.ok()
@@ -4029,11 +4014,10 @@ fn preferred_candidate(
         let Some(result) = result.filter(|_| !candidate.is_static()) else {
             return Ok(Err(NotPreferred::Undecided));
         };
-        variables += usize::from(result.is_variable);
-        results.push(result.ty);
+        variables += usize::from(result.is_type_variable());
+        results.push(result);
     }
-    let is_variable = variables > 0;
-    if is_variable && variables < results.len() {
+    if variables > 0 && variables < results.len() {
         return Ok(Err(NotPreferred::Undecided));
     }
     let mut possible = Vec::new();
@@ -4047,9 +4031,9 @@ fn preferred_candidate(
             if !candidates[position].is_subsignature_of(&candidates[other_position]) {
                 continue 'results;
             }
+            let (from, to) = (classes.upper(result), classes.upper(other));
             // A raw result converts to one with type arguments (§8.4.5).
             let found = if other.is_reference() {
-                let (from, to) = (classes.upper(result), classes.upper(other));
                 relation(classes, from, to)?
             } else if result == other {
                 Relation::Subtype
@@ -4059,19 +4043,15 @@ fn preferred_candidate(
             if found == Relation::No {
                 can_change |= result.is_reference()
                     && other.is_reference()
-                    && call.relation(result, other)? != Relation::No;
+                    && call.relation(from.ty(), to.ty())? != Relation::No;
                 continue 'results;
             }
             // A result that can be raw can have any type arguments.
-            let is_known = other.arguments() != TypeArguments::Perhaps;
+            let is_known = to.arguments() != TypeArguments::Perhaps;
             is_certain &= found == Relation::Subtype && is_known;
         }
         if is_certain {
-            let value = ValueType {
-                ty: result,
-                is_variable,
-            };
-            return Ok(Ok((position, value)));
+            return Ok(Ok((position, result)));
         }
         possible.push(position);
     }
@@ -4083,25 +4063,26 @@ fn preferred_candidate(
     };
     // Each possible result is a subtype of the others, so all have one erasure.
     let result = results[first];
-    let has_arguments = |it: &usize| {
-        let arguments = results[*it].arguments();
+    if others.iter().all(|&it| results[it] == result) {
+        return Ok(Ok((first, result)));
+    }
+    // No type covers different type variables, or intersection types with different type arguments.
+    let has_no_cover = |&it: &usize| {
+        results[it].is_type_variable() || classes.upper(results[it]).intersection().is_some()
+    };
+    if possible.iter().any(has_no_cover) {
+        return Ok(Err(NotPreferred::Undecided));
+    }
+    let has_arguments = |&it: &usize| {
+        let arguments = results[it].arguments();
         matches!(arguments, TypeArguments::Given | TypeArguments::Known(_))
     };
-    let arguments = if others.iter().all(|&it| results[it] == result) {
-        result.arguments()
-    } else if possible
-        .iter()
-        .any(|&it| classes.upper(results[it]).intersection().is_some())
-    {
-        // No type covers intersection types with different type arguments.
-        return Ok(Err(NotPreferred::Undecided));
-    } else if possible.iter().all(has_arguments) {
+    let arguments = if possible.iter().all(has_arguments) {
         TypeArguments::Given
     } else {
         TypeArguments::Perhaps
     };
-    let ty = result.with_arguments(arguments);
-    Ok(Ok((first, ValueType { ty, is_variable })))
+    Ok(Ok((first, result.with_arguments(arguments))))
 }
 
 /// Why none of several methods with equivalent signatures is preferred.

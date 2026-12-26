@@ -54,6 +54,7 @@ const CLASSES: &str = "
     class Num = <T:Ljava/lang/Number;>{O}
       field v Ljava/lang/Number; = TT;
       get()Ljava/lang/Number; = ()TT;
+      text(){S} = ()TT;
       list()LList; = ()LList<TT;>;
       eat(LList;)V = (LList<TT;>;)V
       eat({O})V
@@ -125,6 +126,7 @@ const CLASSES: &str = "
     interface Twice : - GetOf AlsoOf = <T:{O}>{O}LGetOf<TT;>;LAlsoOf<TT;>;
     interface Below : - AlsoOf GetOf = <A:Ljava/lang/Number;:LCmp<*>;B:TA;>{O}LAlsoOf<TB;>;LGetOf<TA;>;
     interface Above : - GetOf AlsoOf = <A:Ljava/lang/Number;:LCmp<*>;B:TA;>{O}LGetOf<TA;>;LAlsoOf<TB;>;
+    interface Halves : - GetOf AlsoOf = <A::LCmp<+LGone;>;B::LCmp<+LLostToo;>;>{O}LGetOf<TA;>;LAlsoOf<TB;>;
     interface Mixed : - GetOf GetText = <T:{O}>{O}LGetOf<TT;>;LGetText;
     class Use
       any()LBox; = ()LBox<*>;
@@ -139,6 +141,7 @@ const CLASSES: &str = "
       parInt()LPar; = ()LPar<+{I}*>;
       twice()LTwice; = ()LTwice<+{I}>;
       below()LBelow; = ()LBelow<*+LCmp<{S}>;>;
+      halves()LHalves; = ()LHalves<**>;
       above()LAbove; = ()LAbove<*+LCmp<{S}>;>;
       ownLeft()LLefts; = ()LLefts<+LX;>;
       resource()LBox; = ()LBox<+LR;>;
@@ -527,7 +530,8 @@ fn a_value_without_one_type_is_refused() {
     unsupported(
         &library,
         "a mismatch in the class files in the result of method",
-        &["u.moved().get();"],
+        // The same type variable is the type of a member that fits.
+        &["u.moved().get();", "u.num().get(); u.num().text();"],
     );
     // The bound of the type variable is an array of another one.
     unsupported(
@@ -540,11 +544,15 @@ fn a_value_without_one_type_is_refused() {
         "a value of the inaccessible type `p.Hidden` is unsupported",
         &["Object o = u.hidden().get();"],
     );
-    // Only one of the inherited methods has a type variable as its result.
     unsupported(
         &library,
         "several methods with equivalent signatures in a call of method `m` is unsupported",
-        &["Object o = u.mixed().m();"],
+        &[
+            // Only one of the inherited methods has a type variable as its result.
+            "Object o = u.mixed().m();",
+            // It is not known which of two type variables is below the other one.
+            "Object o = u.halves().m();",
+        ],
     );
     unsupported(
         &library,
@@ -621,6 +629,9 @@ fn a_type_variable_is_not_its_bound() {
             // The operands have one class without a target, too.
             "Object o = (c ? u.strs().get() : \"a\").length();",
             "String s = u.strs().get() + \"a\";",
+            "Object o = (c ? u.strs().get() : \"a\") + 1;",
+            "Object o = (c ? \"a\" : u.strs().get()) + 1;",
+            "Object o = c ? u.sup().get() : u.sup().get();",
         ],
     );
     unsupported(
@@ -664,6 +675,19 @@ fn a_type_variable_is_not_its_bound() {
             "switch ((c ? u.ints().get() : null)) { default: }",
         ],
     );
+}
+
+#[test]
+fn a_type_variable_has_the_name_of_its_bounds() {
+    let (_root, library) = library();
+    for (code, name) in [
+        ("Integer i = u.both().get();", "`Left & Right`"),
+        ("String s = c ? u.numInt().get() : null;", "`Integer`"),
+    ] {
+        let found = refusal(&library, &in_method(code));
+        assert_eq!(found.0, SemanticError, "{code}: {}", found.1);
+        assert!(found.1.contains(name), "{code}: {}", found.1);
+    }
 }
 
 #[test]

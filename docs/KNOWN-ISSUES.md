@@ -435,7 +435,7 @@ Mitigation: assign the conditional to a variable of an array type first. Remove 
 
 ## Values whose type is a type variable of a capture
 
-Affected scope and observable limit: a member of a value with wildcards can have a type variable as its type (JLS 25 §5.1.10), such as `get()` for a `Box<? extends Number>`. The value has the type of the bounds. These valid programs return `NJS1001`:
+Affected scope and observable limit: a member of a value with wildcards can have a type variable as its type (JLS 25 §5.1.10), such as `get()` for a `Box<? extends Number>`. The value has the members of the bounds. These valid programs return `NJS1001`:
 - A value whose type is an array of a type variable, such as `array()` for a `Box<? extends Integer>` with `T[] array()` (Impact 4, Frequency 1).
 - The value of a member, if two of the bounds have one generic supertype whose type arguments are not certainly equal, such as `get()` for a `Rec<? extends Integer>` with `class Rec<T extends Comparable<T>>` (Impact 4, Frequency 2).
 - The value of a member, if a bound is an array or an inaccessible class of the JDK, if there are several bounds and one is a wrapper class or they cannot be compared because a class file is missing or the types are too large, or if the type of the value has a `? super L` that tells more of several type variables, as described [above](#calls-whose-type-arguments-are-not-compared-to-the-end) (Impact 4, Frequency 1).
@@ -448,7 +448,7 @@ Affected scope and observable limit: a member of a value with wildcards can have
 - A `switch` without constants over such a value, as in `switch (strs.get()) { default: }` for a `Box<? extends String>` (§14.11) (Impact 2, Frequency 1).
 - An argument whose type is a type variable for a signature polymorphic method such as `VarHandle.set` (Impact 4, Frequency 1).
 - A call whose result is a type variable, if an argument needs an unchecked conversion (Impact 4, Frequency 1).
-- A call for which several inherited methods have override-equivalent signatures, if only some of the results are type variables, as for `T same(T)` and `Object same(Object)` and a value with `? super Object`, or if the results are intersection types and the type arguments do not tell which is a subtype of the others (Impact 4, Frequency 1).
+- A call for which several inherited methods have override-equivalent signatures, if only some of the results are type variables, as for `T same(T)` and `Object same(Object)` and a value with `? super Object`, or if the results are different type variables or intersection types and the type arguments do not tell which is a subtype of the others (Impact 4, Frequency 1).
 - A member of a `?:` if neither operand is `null` and the type of one has `? super` or mentions a type variable, such as `(c ? sup : sup).get()` for a `Box<? super Integer>`. Its type arguments are not known (Impact 4, Frequency 1).
 - A method, field, or inner class that is selected from such a value, if the bound is a class of the source with a `private` member of the name. The type variable does not have that member (§4.4), so only a call of another method with the name is valid (Impact 4, Frequency 1).
 

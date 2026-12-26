@@ -68,9 +68,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
             span,
         };
         self.require_accessible_type(upper, &name)?;
-        if let Resource::Variable(expr) = statement.resource {
-            self.require_no_private_member(expr, ty, &name, MemberKind::Method, exprs)?;
-        }
+        self.require_no_private_member(ty, &name, MemberKind::Method)?;
         let (call, _) = self.resolve_method_call(
             MethodQualifier::Expression(ty),
             &name,

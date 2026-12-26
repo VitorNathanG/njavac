@@ -156,7 +156,7 @@ impl<'l> ClassTable<'l> {
     /// The type of the class and the members that a value of the type `ty` has.
     #[inline]
     pub(crate) fn upper(&self, ty: SourceType) -> UpperType {
-        UpperType::of(ty).expect("no expression has the type")
+        UpperType::of(ty).unwrap_or_else(|| self.types.upper_type(ty))
     }
 
     pub(crate) fn intersection(&self, id: IntersectionId) -> Arc<Intersection> {

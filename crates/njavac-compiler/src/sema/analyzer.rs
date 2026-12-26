@@ -13,6 +13,7 @@ mod type_variables;
 
 use attribution::{PolyContext, ResultUse};
 use exceptions::{Handler, TryBlock, innermost_finally};
+use type_variables::require_no_type_variable;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -84,8 +85,7 @@ enum FieldType {
     Known(SourceType),
     /// A type variable of a capture.
     Variable {
-        /// The upper bounds as one type.
-        upper: SourceType,
+        ty: SourceType,
         /// Nothing if it is not known, and for a use that does not depend on it.
         lower: Option<LowerBound>,
     },
@@ -95,7 +95,7 @@ impl FieldType {
     /// The type of the value of the field.
     fn of_value(self) -> SourceType {
         match self {
-            FieldType::Known(ty) | FieldType::Variable { upper: ty, .. } => ty,
+            FieldType::Known(ty) | FieldType::Variable { ty, .. } => ty,
         }
     }
 }
@@ -1153,14 +1153,9 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 view,
             } => {
                 let classes = self.class.classes;
-                let (field, value) = library_field(classes, owner, record, view, name.span)?;
-                let ty = value.ty;
-                let field_type = if value.is_variable {
-                    self.record_variable_type(expr);
-                    FieldType::Variable {
-                        upper: ty,
-                        lower: None,
-                    }
+                let (field, ty) = library_field(classes, owner, record, view, name.span)?;
+                let field_type = if ty.is_type_variable() {
+                    FieldType::Variable { ty, lower: None }
                 } else {
                     FieldType::Known(ty)
                 };
@@ -2195,7 +2190,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 }
 
                 let declared_ty = self.validate_expr_value(*selector, exprs)?;
-                self.require_no_type_variable(*selector, "a switch over", exprs)?;
+                require_no_type_variable(declared_ty, exprs.span(*selector), "a switch over")?;
                 let selector_ty = match boxed_value(self.class.classes, declared_ty) {
                     Some((
                         _,

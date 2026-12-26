@@ -145,7 +145,7 @@ impl MethodAnalyzer<'_, '_, '_> {
         let ty = self.validate_expr_value(qualifier, exprs)?;
         let upper = self.class.classes.upper(ty);
         self.require_enclosing_type(upper, name)?;
-        self.require_no_private_member(qualifier, ty, name, MemberKind::Class, exprs)?;
+        self.require_no_private_member(ty, name, MemberKind::Class)?;
         let member = match upper.as_class() {
             Some(it) => self.scope.created_member(it, name)?,
             None => None,

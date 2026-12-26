@@ -250,7 +250,7 @@ impl SourceType {
             SourceType::Class(class, _) => Type::Class(class),
             SourceType::Intersection(id) => Type::Class(intersection_class(classes, id)),
             SourceType::Variable(_) | SourceType::Unknown => {
-                unreachable!("no expression has the type")
+                classes.upper(self).ty().erasure(classes)
             }
             SourceType::Array(array) => {
                 let element = match array.element() {

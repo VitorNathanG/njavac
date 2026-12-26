@@ -454,8 +454,6 @@ struct ExprFacts {
     /// The values of members whose type is not that of the descriptor, by the expression without
     /// parentheses. Their cast comes before the conversion of the use.
     member_values: FxHashMap<ExprId, MemberValue>,
-    /// The expressions without parentheses whose type is a captured type variable.
-    of_type_variables: FxHashSet<ExprId>,
     /// The conversion of each value that does not stay as it is, by the expression.
     use_conversions: FxHashMap<ExprId, UseConversion>,
     /// That of the result which a compound assignment, `++`, or `--` stores, by the assignment.
@@ -489,7 +487,6 @@ impl ExprFacts {
             constants: vec![None; expr_count],
             boolean_flows: vec![None; expr_count],
             member_values: FxHashMap::default(),
-            of_type_variables: FxHashSet::default(),
             use_conversions: FxHashMap::default(),
             store_conversions: FxHashMap::default(),
             variables: vec![None; expr_count],
@@ -2678,8 +2675,8 @@ fn resolve_constant_values(
                 FoundField::Source(id) => (self.fields[id.0].source_type, self.resolve_field(id)),
                 FoundField::Library { field, view } => {
                     let field = library_field(self.classes, owner, field, view, span);
-                    let (field, value) = self.found(field)?;
-                    (value.ty, field.constant)
+                    let (field, ty) = self.found(field)?;
+                    (ty, field.constant)
                 }
             };
             Some((
