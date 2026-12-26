@@ -45,7 +45,7 @@ impl<'a> Members<'a> {
             for import in scope.unit.static_imports(&name.text, is_by_name) {
                 let owner = import.class;
                 let fields = self
-                    .find_fields(ClassUse::named(owner), &name.text, access)?
+                    .find_fields(ClassUse::erased(owner), &name.text, access)?
                     .usable;
                 for field in fields.into_iter().filter(|&it| self.is_static(it)) {
                     if found.is_some_and(|found| !found.field.is_same(field)) {

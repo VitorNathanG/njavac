@@ -170,7 +170,7 @@ impl<'c, 'l> CallTypes<'c, 'l> {
             return Ok(None);
         }
         let wrapper = self.classes.class_type(primitive.wrapper_name())?;
-        Ok(Some(SourceType::class(wrapper)))
+        Ok(Some(SourceType::erased(wrapper)))
     }
 
     /// The answer `found` for `from` and `to`, or a weaker one if a path between them can change it.

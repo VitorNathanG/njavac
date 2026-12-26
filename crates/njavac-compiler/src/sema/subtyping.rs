@@ -370,7 +370,7 @@ pub(super) fn is_loosely_applicable(
     match (arg, param) {
         (SourceType::Primitive(value), SourceType::Class(_, _) | SourceType::Intersection(_)) => {
             let wrapper = classes.class_type(value.wrapper_name())?;
-            is_reference_subtype(classes, SourceType::class(wrapper), param)
+            is_reference_subtype(classes, SourceType::erased(wrapper), param)
         }
         (SourceType::Class(_, _), SourceType::Primitive(param)) => {
             Ok(unboxed_type(classes, arg).is_some_and(|it| primitive_widens_to(it, param)))
@@ -460,7 +460,7 @@ pub(crate) fn least_upper_bound(
             is_implied |= other != class && is_class_subtype(classes, other, class)?;
         }
         if !is_implied {
-            let part = with_common_arguments(classes, SourceType::class(class), &types)?;
+            let part = with_common_arguments(classes, SourceType::erased(class), &types)?;
             minimal.push(part.as_class().expect("each supertype is a class"));
         }
     }
@@ -472,7 +472,7 @@ pub(crate) fn least_upper_bound(
         return Ok(None);
     }
     if intersection.interfaces.is_empty() {
-        return Ok(Some(SourceType::Class(class.class, class.arguments)));
+        return Ok(Some(class.into()));
     }
     let id = classes.add_intersection(intersection)?;
     Ok(Some(SourceType::Intersection(id)))
@@ -485,7 +485,7 @@ pub(super) fn intersection_of(classes: &ClassTable<'_>, mut parts: Vec<ClassUse>
     let class = match (class, &*parts) {
         (Some(position), _) => parts.remove(position),
         (None, &[_]) => parts.remove(0),
-        (None, _) => ClassUse::named(ClassType::Object),
+        (None, _) => ClassUse::erased(ClassType::Object),
     };
     parts.sort_by_key(|it| it.class.internal_name(classes));
     Intersection {
@@ -518,7 +518,7 @@ pub(super) fn type_of_two_values(
     let intersection = classes.intersection(id);
     let part = |it: ClassUse| ClassUse {
         class: it.class,
-        arguments: without_variables(SourceType::Class(it.class, it.arguments)).arguments(),
+        arguments: without_variables(it.into()).arguments(),
     };
     let id = classes.add_intersection(Intersection {
         class: part(intersection.class),

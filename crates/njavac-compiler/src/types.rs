@@ -74,8 +74,9 @@ pub enum ClassType {
 /// [`ClassTable::has_raw_type`] does not hold has none.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum TypeArguments {
-    /// The type is raw (JLS 25 §4.8), or neither the class nor one of its enclosing instances
-    /// has type parameters. If the class file of one is missing, it is not known which.
+    /// The type is raw (JLS 25 §4.8) or an erasure (§4.6), or neither the class nor one of its
+    /// enclosing instances has type parameters. If the class file of one is missing, it is not
+    /// known which.
     None,
     /// The type has type arguments, which are not known.
     Given,
@@ -93,8 +94,9 @@ pub(crate) struct ClassUse {
 }
 
 impl ClassUse {
-    /// The class that a name without type arguments denotes, or that is around the code.
-    pub(crate) fn named(class: ClassType) -> Self {
+    /// The class without type arguments: the erasure of its types (JLS 25 §4.6), the only type of a
+    /// class without type parameters, or a class of which only the declaration matters.
+    pub(crate) fn erased(class: ClassType) -> Self {
         Self {
             class,
             arguments: TypeArguments::None,
@@ -202,11 +204,6 @@ impl ArrayType {
 
     pub fn dims(self) -> u8 {
         self.dims.get()
-    }
-
-    /// An array type with the same number of dimensions.
-    pub fn with_element(self, element: impl Into<ArrayElement>) -> Self {
-        Self::new(element.into(), self.dims)
     }
 
     /// The type of `a[i]` for an array `a` of this type.

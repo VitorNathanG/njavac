@@ -107,7 +107,7 @@ impl MethodAnalyzer<'_, '_, '_> {
             ));
         }
         self.use_instance(target);
-        Ok(SourceType::class(class))
+        Ok(self.class.classes.type_in_body(target).into())
     }
 
     /// Whether `expr` is `C.this` for the innermost class `C`, parenthesized or not.
@@ -247,7 +247,7 @@ impl MethodAnalyzer<'_, '_, '_> {
             return Err(Diagnostic::semantic(span, message).into());
         };
         self.require_enclosing_type(ty, &name)?;
-        let outer = SourceType::class(outer);
+        let outer = SourceType::erased(outer);
         if ty.as_class().is_none() || !is_reference_subtype(classes, ty, outer)? {
             let message = format!(
                 "the enclosing instance of `{}` must be a `{}`, not a `{}`",

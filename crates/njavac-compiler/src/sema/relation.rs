@@ -392,7 +392,7 @@ impl<'c, 'l> Question<'c, 'l> {
     fn can_be_subclass(&self, class: ClassType, ty: &GenericType) -> bool {
         match erased(self.classes, ty) {
             Ok(Some(ty)) => {
-                is_reference_subtype(self.classes, SourceType::class(class), ty) != Ok(false)
+                is_reference_subtype(self.classes, SourceType::erased(class), ty) != Ok(false)
             }
             Ok(None) | Err(_) => true,
         }

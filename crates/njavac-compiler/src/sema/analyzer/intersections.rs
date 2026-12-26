@@ -166,7 +166,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 continue;
             }
             let class = part.class;
-            if self.class.is_accessible_type(SourceType::class(class))? {
+            if self.class.is_accessible_type(SourceType::erased(class))? {
                 return Ok(Part {
                     class,
                     is_accessible: true,

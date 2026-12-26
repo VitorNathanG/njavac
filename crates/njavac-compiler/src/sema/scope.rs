@@ -1,6 +1,5 @@
 //! What the class names of a source unit refer to.
 
-use super::SourceType;
 use super::header::Header;
 use super::library_member::{declared_member, member_classes, member_classes_among};
 use super::member::{Members, has_recorded_field};
@@ -204,7 +203,7 @@ impl UnitScope {
                     name.span,
                     format!(
                         "`{}` has no accessible static member `{}`",
-                        SourceType::class(class).source_name(members.classes),
+                        class.source_name(members.classes),
                         name.text
                     ),
                 )
@@ -481,7 +480,7 @@ impl<'a> Scope<'a> {
         member: &InnerClassRecord,
         class: ClassType,
     ) -> SemaResult<ClassUse> {
-        let raw = ClassUse::named(class);
+        let raw = ClassUse::erased(class);
         if self.classes.record(class)?.is_generic() || !self.classes.has_raw_type(class)? {
             return Ok(raw);
         }
@@ -519,7 +518,7 @@ impl<'a> Scope<'a> {
         // its name.
         if self.header.is_none()
             && self
-                .member_use(ClassUse::named(owner), member, class)?
+                .member_use(ClassUse::erased(owner), member, class)?
                 .arguments
                 != TypeArguments::None
         {
@@ -804,6 +803,16 @@ impl<'a> Scope<'a> {
             class = member.ok_or_else(|| missing(name.span, &name.text))?;
         }
         Ok(class)
+    }
+
+    /// The type that the name of a class denotes where only a type can occur: a raw type if the
+    /// class is generic or an inner class of a raw type (JLS 25 §4.8).
+    pub(super) fn resolve_class_type(
+        self,
+        name: &QualifiedName,
+        span: Span,
+    ) -> SemaResult<ClassUse> {
+        Ok(ClassUse::erased(self.resolve_class(name, span)?))
     }
 
     /// The class that the longest possible part of the dotted name `chain` names, whose

@@ -369,11 +369,7 @@ impl<'a> Members<'a> {
         name: &Name,
     ) -> SemaResult<Option<NamedVariable<'a>>> {
         for class in scope.enclosing_classes() {
-            let found = self.find_field(
-                ClassUse::named(ClassType::Source(class)),
-                name,
-                scope.access,
-            )?;
+            let found = self.find_field(self.classes.type_in_body(class), name, scope.access)?;
             if let Some(field) = found {
                 return Ok(Some(NamedVariable::Field(class, field)));
             }
@@ -429,7 +425,7 @@ impl<'a> Members<'a> {
         name: &str,
         access: Access<'_>,
     ) -> Result<bool, LibraryError> {
-        let class = ClassUse::named(class);
+        let class = ClassUse::erased(class);
         let fields = self.find_fields(class, name, access)?;
         let methods = self.find_methods(class, name, None, access)?;
         Ok(methods.is_undecided

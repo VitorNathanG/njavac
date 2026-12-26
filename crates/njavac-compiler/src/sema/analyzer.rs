@@ -27,7 +27,7 @@ use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::java_string::JavaString;
 use crate::primitive::PrimitiveType;
 use crate::span::Span;
-use crate::types::{ClassId, ClassType, ClassUse, Type};
+use crate::types::{ClassId, ClassType, Type};
 
 use super::accessor::FieldUse;
 use super::capture::{AnonymousCreation, Environment, OuterVariable, VariableId, VisibleVariable};
@@ -776,7 +776,10 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
 
     /// The type of `this`.
     fn this_type(&self) -> SourceType {
-        SourceType::class(ClassType::Source(self.class.this_class()))
+        self.class
+            .classes
+            .type_in_body(self.class.this_class())
+            .into()
     }
 
     /// An analyzer for a constructor with this `throws` clause, before the constructor call.
@@ -936,7 +939,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
     /// The name of `class`, as if it occurred at `span`.
     fn class_name_at(&self, class: ClassType, span: Span) -> Name {
         Name {
-            text: SourceType::class(class).source_name(self.class.classes),
+            text: class.source_name(self.class.classes),
             span,
         }
     }
@@ -957,7 +960,8 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
             EnclosingInstance::Current(outer)
         });
         let caller = ConstructorCaller::Constructor;
-        let (id, call) = self.select_constructor(class, &name, args, caller, None, exprs)?;
+        let ty = self.class.classes.type_in_body(class);
+        let (id, call) = self.select_constructor(ty, &name, args, caller, None, exprs)?;
         for field in self.class.own_fields() {
             self.require_field_unassigned(field.id, span)?;
         }
@@ -976,7 +980,9 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         span: Span,
         exprs: &ExprArena,
     ) -> SemaResult<ResolvedCall> {
-        let class = self.class.classes.superclass(self.class.this_class());
+        let this_class = self.class.this_class();
+        let class = self.class.classes.superclass(this_class);
+        let ty = self.class.classes.declared_supertype(this_class, class);
         let caller = ConstructorCaller::Constructor;
         let (enclosing, qualifier) = self.superclass_instance(class, qualifier, span, exprs)?;
         match class {
@@ -989,17 +995,16 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
                 ))
             }
             ClassType::Object => Err(object_takes_no_arguments(span).into()),
-            ClassType::Source(source) => {
+            ClassType::Source(_) => {
                 let name = self.class_name_at(class, span);
                 let (_, call) =
-                    self.select_constructor(source, &name, args, caller, qualifier, exprs)?;
+                    self.select_constructor(ty, &name, args, caller, qualifier, exprs)?;
                 Ok(call.with_enclosing(enclosing))
             }
             _ => {
                 let name = self.class_name_at(class, span);
-                let class = ClassUse::named(class);
                 let (_, _, call) =
-                    self.select_library_constructor(class, &name, args, caller, qualifier, exprs)?;
+                    self.select_library_constructor(ty, &name, args, caller, qualifier, exprs)?;
                 Ok(call.with_enclosing(enclosing))
             }
         }
@@ -1202,7 +1207,7 @@ impl<'a, 'c, 'm> MethodAnalyzer<'a, 'c, 'm> {
         self.check_unqualified_field_context(class, field, name, is_simple_assign)?;
         let is_enclosing = class != self.class.this_class() && !self.class.all.is_static(field);
         let (access, permission) = if is_enclosing {
-            let through = self.class.access_through(SourceType::class(owner))?;
+            let through = self.class.access_through(SourceType::erased(owner))?;
             (FieldAccess::Enclosing(class), through)
         } else {
             (FieldAccess::Direct, self.scope.access)

@@ -235,7 +235,7 @@ impl<'l> ClassTable<'l> {
         induced: &InducedClass,
     ) -> Result<ClassUse, LibraryError> {
         if induced.captured.is_empty() {
-            return Ok(ClassUse::named(induced.class));
+            return Ok(ClassUse::erased(induced.class));
         }
         let capture = |part| Ok(self.induced_part(part)?.types(self.new_capture(part)));
         let intersection = self.intersection(id);
@@ -298,7 +298,7 @@ impl<'l> ClassTable<'l> {
     /// Whether a type of `class` can be raw or have type arguments (JLS 25 §4.8). Its supertypes
     /// are not needed.
     pub(crate) fn has_raw_type(&self, class: ClassType) -> Result<bool, LibraryError> {
-        Ok(self.own_view(ClassUse::named(class))? != View::NotRaw)
+        Ok(self.own_view(ClassUse::erased(class))? != View::NotRaw)
     }
 
     /// How the type `ty` sees its own class. The supertypes are not needed.
@@ -413,6 +413,24 @@ impl<'l> ClassTable<'l> {
 
     pub(crate) fn superclass(&self, class: ClassId) -> ClassType {
         self.parents(class).superclass
+    }
+
+    /// The type of `class` in its own body, and that of the creation of an anonymous class. Its type
+    /// arguments are the type parameters of the class and of those around it up to a static context
+    /// (JLS 25 §8.1.2, §15.8.3). No class of the source can declare some.
+    pub(crate) fn type_in_body(&self, class: ClassId) -> ClassUse {
+        ClassUse::erased(ClassType::Source(class))
+    }
+
+    /// The type with which `class` names its direct superclass or superinterface `supertype`, or
+    /// `Object` without a clause (JLS 25 §8.1.4, §8.1.5, §15.9.5). No clause can have type arguments.
+    pub(crate) fn declared_supertype(&self, class: ClassId, supertype: ClassType) -> ClassUse {
+        let parents = self.parents(class);
+        assert!(
+            parents.superclass == supertype || parents.interfaces.contains(&supertype),
+            "the class has the direct supertype"
+        );
+        ClassUse::erased(supertype)
     }
 
     /// Set the direct supertypes of a class whose supertypes nobody has asked for.

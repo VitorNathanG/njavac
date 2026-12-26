@@ -12,7 +12,7 @@ use crate::sema::{
     Arguments, CONSTRUCTOR_NAME, CallReceiver, DirectAttribution, EnclosingInstance, ResolvedCall,
     ResolvedInvocation, SourceType, constructor_header,
 };
-use crate::types::{ClassId, ClassType, ClassUse, LocalContext, Type};
+use crate::types::{ClassId, ClassType, LocalContext, Type};
 
 /// The constructor that the one of an anonymous class calls.
 struct SuperclassConstructor {
@@ -59,14 +59,14 @@ impl MethodAnalyzer<'_, '_, '_> {
                 for &arg in args {
                     self.validate_argument(arg, exprs)?;
                 }
-                let ty = SourceType::class(superclass);
+                let ty = SourceType::erased(superclass);
                 self.record_expr_facts(expr, exprs, ty, DirectAttribution::Leaf);
                 return Ok(ty);
             }
             assert_eq!(classes.superclass(class), superclass);
             let outer = classes.enclosing_instance(superclass)?;
             let outer = outer.expect("the superclass is an inner class");
-            outer_type = Some(SourceType::class(outer));
+            outer_type = Some(SourceType::erased(outer));
         }
         let selected =
             self.select_anonymous_superclass(class, name, args, qualifier_type, exprs)?;
@@ -116,7 +116,7 @@ impl MethodAnalyzer<'_, '_, '_> {
         let user = (this_class, !self.has_this);
         let captures = &mut self.expr_facts.captures;
         captures.add_creation(classes, user, class, name.span);
-        let ty = SourceType::class(class_type);
+        let ty = classes.type_in_body(class).into();
         self.record_call(expr, ty, call, exprs);
         Ok(ty)
     }
@@ -133,6 +133,7 @@ impl MethodAnalyzer<'_, '_, '_> {
     ) -> SemaResult<SuperclassConstructor> {
         let classes = self.class.classes;
         let superclass = classes.superclass(class);
+        let superclass_type = classes.declared_supertype(class, superclass);
         let caller = ConstructorCaller::AnonymousClass(class);
         let (call, params, is_variable_arity, exceptions) = match superclass {
             ClassType::Object => {
@@ -155,7 +156,7 @@ impl MethodAnalyzer<'_, '_, '_> {
             }
             ClassType::Source(source) => {
                 let (id, call) =
-                    self.select_constructor(source, name, args, caller, qualifier, exprs)?;
+                    self.select_constructor(superclass_type, name, args, caller, qualifier, exprs)?;
                 let headers = &self.class.all.of(source).constructor_headers;
                 let selected = &headers[id.0];
                 let params = selected.source_params.clone();
@@ -171,7 +172,6 @@ impl MethodAnalyzer<'_, '_, '_> {
                 )
             }
             _ => {
-                let superclass_type = ClassUse::named(superclass);
                 let (selected, params, call) = self.select_library_constructor(
                     superclass_type,
                     name,

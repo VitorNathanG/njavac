@@ -436,9 +436,9 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         caught: &[ClassType],
     ) -> SemaResult<SourceType> {
         if let [class] = *caught {
-            return Ok(SourceType::class(class));
+            return Ok(SourceType::erased(class));
         }
-        let types: Vec<_> = caught.iter().map(|&it| SourceType::class(it)).collect();
+        let types: Vec<_> = caught.iter().map(|&it| SourceType::erased(it)).collect();
         let bound = least_upper_bound(self.class.classes, &types)?;
         bound.ok_or_else(|| {
             let message =

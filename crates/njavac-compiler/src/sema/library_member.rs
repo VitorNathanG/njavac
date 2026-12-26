@@ -330,7 +330,7 @@ fn type_of_bounds(
     bounds: Vec<ClassUse>,
 ) -> Result<SourceType, LibraryError> {
     Ok(if let [bound] = bounds[..] {
-        SourceType::Class(bound.class, bound.arguments)
+        bound.into()
     } else {
         SourceType::Intersection(classes.add_intersection(intersection_of(classes, bounds))?)
     })
@@ -883,7 +883,7 @@ pub(super) fn is_permitted(
 pub(super) fn is_throwable(classes: &ClassTable<'_>, ty: SourceType) -> Result<bool, LibraryError> {
     let throwable = classes.class_type(JAVA_LANG_THROWABLE)?;
     Ok(ty.is_reference_or_null()
-        && is_reference_subtype(classes, ty, SourceType::class(throwable))?)
+        && is_reference_subtype(classes, ty, SourceType::erased(throwable))?)
 }
 
 /// Whether `exception` is a checked exception class (JLS 25 §11.1.1).

@@ -59,7 +59,7 @@ impl<'m> MethodAnalyzer<'_, '_, 'm> {
         let classes = self.class.classes;
         let span = exprs.span(expr);
         if ty.is_reference() && ty != SourceType::Null {
-            let iterable = SourceType::class(classes.class_type(JAVA_LANG_ITERABLE)?);
+            let iterable = SourceType::erased(classes.class_type(JAVA_LANG_ITERABLE)?);
             if is_reference_subtype(classes, ty, iterable)? {
                 let message = "an enhanced `for` over an `Iterable` is unsupported";
                 return Err(Diagnostic::unsupported_semantic(span, message).into());

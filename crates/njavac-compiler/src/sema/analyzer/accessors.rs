@@ -46,7 +46,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             _ => permission,
         };
         let host = self.permitting_class(permission, |access| {
-            let found = members.find_fields(ClassUse::named(class), &name.text, access)?;
+            let found = members.find_fields(ClassUse::erased(class), &name.text, access)?;
             Ok(found.usable.iter().any(|it| it.is_same(field)))
         })?;
         if let Some(host) = host
@@ -83,7 +83,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let host = self.permitting_class(access, |access| {
             let members = self.class.all;
             let found =
-                members.find_methods(ClassUse::named(class), &callee.name.text, None, access)?;
+                members.find_methods(ClassUse::erased(class), &callee.name.text, None, access)?;
             Ok(found.usable.into_iter().any(|it| method.is_same_method(it)))
         })?;
         let member = match method {

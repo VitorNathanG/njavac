@@ -75,7 +75,8 @@ use crate::primitive::PrimitiveType;
 use crate::span::Span;
 use crate::types::{
     ArrayElement, ArrayType, ClassId, ClassTable, ClassTableError, ClassType, ClassUse,
-    InducedClass, IntersectionId, LocalContext, LocalScope, SourceMembers, Type, join_package,
+    InducedClass, IntersectionId, LocalContext, LocalScope, SourceMembers, Type, TypeArguments,
+    join_package,
 };
 use accessor::{Accessors, NAME_PREFIX};
 use analyzer::AnalyzedConstructor;
@@ -2202,7 +2203,7 @@ fn resolve_exceptions(throws: &[QualifiedName], scope: Scope<'_>) -> SemaResult<
 /// The class of exceptions that `name` denotes.
 fn resolve_exception(name: &QualifiedName, scope: Scope<'_>) -> SemaResult<ClassType> {
     let class = scope.resolve_class(name, name.span())?;
-    if !is_throwable(scope.classes, SourceType::class(class))? {
+    if !is_throwable(scope.classes, SourceType::erased(class))? {
         let message = format!("`{}` is not a subclass of `Throwable`", name.name.text);
         return Err(Diagnostic::semantic(name.span(), message).into());
     }
@@ -2540,13 +2541,16 @@ fn resolve_type(
     span: Span,
     scope: Scope<'_>,
 ) -> SemaResult<SourceType> {
-    let element = match base {
-        TypeBase::Primitive(ty) => SourceElement::from(*ty),
-        TypeBase::Named(name) => scope.resolve_class(name, span)?.into(),
+    let (element, arguments) = match base {
+        TypeBase::Primitive(ty) => (SourceElement::from(*ty), TypeArguments::None),
+        TypeBase::Named(name) => {
+            let ty = scope.resolve_class_type(name, span)?;
+            (ty.class.into(), ty.arguments)
+        }
     };
     let dims = u8::try_from(dims)
         .map_err(|_| Diagnostic::codegen(span, "array type exceeds JVM 255-dimension limit"))?;
-    Ok(SourceType::with_dims(element, dims))
+    Ok(SourceType::with_dims(element, dims).with_arguments(arguments))
 }
 
 /// Typed, acyclic constant resolver for the `NonBlankFinal` fields of the class of `context`,
@@ -2855,7 +2859,7 @@ fn resolve_constant_values(
                     let owner = self.qualifier_class(*qualifier, user)?;
                     let access = self.scopes[user.index()].access;
                     let field = self.found(self.members.find_field(
-                        ClassUse::named(owner),
+                        ClassUse::erased(owner),
                         name,
                         access,
                     ))??;
@@ -3378,7 +3382,7 @@ mod tests {
             SourceType::with_dims(serializable_element, 0),
             SourceType::with_dims(common_element, 0),
         ];
-        let source = SourceType::class(source_class);
+        let source = SourceType::erased(source_class);
         let array = SourceType::with_dims;
         let int = SourceType::Primitive(PrimitiveType::Int);
 
@@ -3469,7 +3473,7 @@ mod tests {
         let serializables = |dims| array(serializable_element, dims);
         let cloneables = |dims| array(common_element, dims);
         let sources = |dims| array(source_class.into(), dims);
-        let source = SourceType::class(source_class);
+        let source = SourceType::erased(source_class);
         let [object, string, serializable, cloneable] = [
             SourceType::object(),
             SourceType::string(),
@@ -3540,7 +3544,7 @@ mod tests {
     fn equality_accepts_only_operands_that_a_cast_could_relate() {
         let (table, source_class) = table_with_class();
         let array = SourceType::with_dims;
-        let source = SourceType::class(source_class);
+        let source = SourceType::erased(source_class);
         let sources = |dims| array(source_class.into(), dims);
         let strings = |dims| array(ClassType::String.into(), dims);
         let [serializable, common] = array_supertypes(&table);

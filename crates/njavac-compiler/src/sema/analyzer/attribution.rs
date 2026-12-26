@@ -221,7 +221,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             && part == qualifier
         {
             let access = FieldAccess::Direct;
-            let class = SourceType::class(class);
+            let class = SourceType::erased(class);
             return self.resolve_member_field(expr, class, name, access, true, usage);
         }
         if let ExprKind::Super(interface) = &exprs[qualifier] {
@@ -375,7 +375,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let superclass = self.class.classes.superclass(object);
             (superclass, FieldAccess::EnclosingSuper(object))
         };
-        self.resolve_member_field(expr, SourceType::class(class), name, access, true, usage)
+        let class = self.class.classes.declared_supertype(object, class);
+        self.resolve_member_field(expr, class.into(), name, access, true, usage)
     }
 
     /// What `name` denotes in `name.super`: a class around the code, of which it has an instance,
@@ -684,7 +685,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let source = self.validate_cast_operand(inner, target, exprs)?;
         let source = match source {
             SourceType::Primitive(primitive) => {
-                let boxed = SourceType::class(self.wrapper(primitive)?);
+                let boxed = SourceType::erased(self.wrapper(primitive)?);
                 if !is_reference_subtype(self.class.classes, boxed, target)? {
                     return Err(self.incompatible(source, target, exprs.span(inner)).into());
                 }
@@ -763,7 +764,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let value = Conversion::new(source, primitive);
         let conversion = UseConversion::Boxing { value, wrapper };
         self.expr_facts.record_use_conversion(expr, conversion);
-        Ok(SourceType::class(wrapper))
+        Ok(SourceType::erased(wrapper))
     }
 
     /// The conversion of a value of the type `source` to `target` as in a loose invocation
@@ -853,7 +854,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         } else {
             let wrapper = self.wrapper(target)?;
             let is_null = source == SourceType::Null;
-            if is_null || !is_castable(classes, source, SourceType::class(wrapper))? {
+            if is_null || !is_castable(classes, source, SourceType::erased(wrapper))? {
                 return Err(incompatible().into());
             }
             (wrapper, target, true)
@@ -947,7 +948,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             let target = match (class, &exprs[base]) {
                 (Some((class, _)), _) => self.resolve_member_field(
                     step,
-                    SourceType::class(class),
+                    SourceType::erased(class),
                     name,
                     FieldAccess::Direct,
                     true,
@@ -1449,7 +1450,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let mut types = [SourceType::Null; 2];
         for (boxed, (_, ty)) in types.iter_mut().zip(arms) {
             *boxed = match ty {
-                SourceType::Primitive(primitive) => SourceType::class(self.wrapper(primitive)?),
+                SourceType::Primitive(primitive) => SourceType::erased(self.wrapper(primitive)?),
                 _ => ty,
             };
         }
@@ -1830,7 +1831,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             return Ok(true);
         }
         let access = self.scope.access;
-        let class = ClassUse::named(class);
+        let class = ClassUse::erased(class);
         let found = self.class.all.find_methods(class, name, None, access)?;
         Ok(found.is_undecided || !found.usable.is_empty())
     }
@@ -1902,7 +1903,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     fn static_methods(&self, owner: ClassType, name: &Name) -> SemaResult<Vec<FoundMethod<'c>>> {
         let access = Access::outside(self.scope.unit.package());
         let all = self.class.all;
-        let found = all.find_methods(ClassUse::named(owner), &name.text, None, access)?;
+        let found = all.find_methods(ClassUse::erased(owner), &name.text, None, access)?;
         if found.is_undecided {
             return Err(undecided_methods(&name.text, name.span));
         }
@@ -2224,7 +2225,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
     fn method_access(&self, qualifier: MethodQualifier) -> SemaResult<Access<'c>> {
         Ok(match qualifier {
             MethodQualifier::ClassName(class) => {
-                self.class.access_through(SourceType::class(class))?
+                self.class.access_through(SourceType::erased(class))?
             }
             MethodQualifier::Expression(ty) => self.class.access_through(ty)?,
             MethodQualifier::None
@@ -2438,6 +2439,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         exprs: &ExprArena,
         result_use: ResultUse,
     ) -> SemaResult<(ResolvedCall, ValueType)> {
+        let classes = self.class.classes;
         let this_class = self.class.this_class();
         let mut is_imported = false;
         // One capture of the type of a value serves the whole call.
@@ -2451,17 +2453,22 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                     Some(this_class)
                 };
                 is_imported = class.is_none() && self.scope.unit.has_static_imports();
-                ClassUse::named(ClassType::Source(class.unwrap_or(this_class)))
+                classes.type_in_body(class.unwrap_or(this_class))
             }
-            MethodQualifier::Super => ClassUse::named(self.class.classes.superclass(this_class)),
+            MethodQualifier::Super => {
+                classes.declared_supertype(this_class, classes.superclass(this_class))
+            }
             MethodQualifier::EnclosingSuper(object) => {
-                ClassUse::named(self.class.classes.superclass(object))
+                classes.declared_supertype(object, classes.superclass(object))
             }
-            MethodQualifier::SuperOf(class) | MethodQualifier::ClassName(class) => {
-                ClassUse::named(class)
+            MethodQualifier::SuperOf(interface) => {
+                classes.declared_supertype(this_class, interface)
             }
+            MethodQualifier::ClassName(class) => ClassUse::erased(class),
             // The members of an array are those of `Object`, apart from its own.
-            MethodQualifier::Expression(SourceType::Array(_)) => ClassUse::named(ClassType::Object),
+            MethodQualifier::Expression(SourceType::Array(_)) => {
+                ClassUse::erased(ClassType::Object)
+            }
             MethodQualifier::Expression(ty) => {
                 let searched = self.class.searched_class(ty)?;
                 searched.expect("a method is called on a class or array")
@@ -2675,7 +2682,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         let mut params = Vec::with_capacity(arg_types.len());
         for &ty in arg_types {
             let param = if ty == SourceType::Null {
-                SourceType::class(classes.class_type("java/lang/Void")?)
+                SourceType::erased(classes.class_type("java/lang/Void")?)
             } else {
                 let named = named_type(classes, ty)?;
                 named.ok_or_else(|| {
@@ -2827,19 +2834,22 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         }
     }
 
-    /// Validate the arguments and select a constructor of `class`. Return its identifier and the
-    /// call, still without the enclosing instance that one of an inner class takes.
+    /// Validate the arguments and select a constructor of the source class of `ty`. Return its
+    /// identifier and the call, still without the enclosing instance that one of an inner class takes.
     pub(super) fn select_constructor(
         &mut self,
-        class: ClassId,
+        ty: ClassUse,
         name: &Name,
         args: &[ExprId],
         caller: ConstructorCaller,
         qualifier: Option<SourceType>,
         exprs: &ExprArena,
     ) -> SemaResult<(ConstructorId, ResolvedCall)> {
+        let owner = ty.class;
+        let ClassType::Source(class) = owner else {
+            unreachable!("the class is declared in source");
+        };
         let headers = &self.class.all.of(class).constructor_headers;
-        let owner = ClassType::Source(class);
         let record = self.class.classes.record(owner)?;
         require_instantiable(record, name, caller)?;
         let mut found = Found::nothing();
@@ -2860,7 +2870,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         };
         let (chosen, arg_types) =
             self.select_candidate(candidates, callee, qualifier, args, exprs)?;
-        self.check_exceptions(&chosen, ClassUse::named(owner), callee)?;
+        self.check_exceptions(&chosen, ty, callee)?;
         let user = match caller {
             ConstructorCaller::AnonymousClass(class) => (class, false),
             _ => (self.class.this_class(), !self.has_this),
@@ -2898,8 +2908,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 (Some(ty), created)
             }
             None => {
-                let class = self.scope.resolve_class(class, class.span())?;
-                (None, ClassUse::named(class))
+                let created = self.scope.resolve_class_type(class, class.span())?;
+                (None, created)
             }
         };
         let class_type = created.class;
@@ -2911,9 +2921,9 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             }
         };
         let call = match class_type {
-            ClassType::Source(class) => {
+            ClassType::Source(_) => {
                 let (_, call) = self.select_constructor(
-                    class,
+                    created,
                     name,
                     &new_object.args,
                     ConstructorCaller::Creation,
@@ -2935,7 +2945,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 call
             }
         };
-        let ty = SourceType::class(class_type).with_arguments(created.arguments);
+        let ty = created.into();
         self.record_call(expr, ty, call.with_enclosing(enclosing), exprs);
         Ok(ty)
     }

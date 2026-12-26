@@ -52,8 +52,8 @@ impl SourceArray {
 }
 
 impl SourceType {
-    /// The type of a class without type parameters, or the raw type of another one.
-    pub(crate) const fn class(class: ClassType) -> Self {
+    /// The type of a class without type arguments, as [`ClassUse::erased`] gives it.
+    pub(crate) const fn erased(class: ClassType) -> Self {
         SourceType::Class(class, TypeArguments::None)
     }
 
@@ -82,14 +82,14 @@ impl SourceType {
     }
 
     pub(super) fn object() -> Self {
-        SourceType::class(ClassType::Object)
+        SourceType::erased(ClassType::Object)
     }
 
     pub(super) fn string() -> Self {
-        SourceType::class(ClassType::String)
+        SourceType::erased(ClassType::String)
     }
 
-    /// `element` itself if `dims` is zero, or an array of it.
+    /// `element` without type arguments if `dims` is zero, or an array of it.
     pub(crate) fn with_dims(element: SourceElement, dims: u8) -> Self {
         match (NonZeroU8::new(dims), element) {
             (Some(dims), _) => SourceType::Array(SourceArray {
@@ -98,7 +98,7 @@ impl SourceType {
                 dims,
             }),
             (None, SourceElement::Primitive(ty)) => SourceType::Primitive(ty),
-            (None, SourceElement::Class(class)) => SourceType::class(class),
+            (None, SourceElement::Class(class)) => SourceType::erased(class),
             (None, SourceElement::Intersection(id)) => SourceType::Intersection(id),
         }
     }
@@ -265,6 +265,12 @@ impl From<PrimitiveType> for SourceElement {
 impl From<ClassType> for SourceElement {
     fn from(value: ClassType) -> Self {
         SourceElement::Class(value)
+    }
+}
+
+impl From<ClassUse> for SourceType {
+    fn from(ty: ClassUse) -> Self {
+        SourceType::Class(ty.class, ty.arguments)
     }
 }
 

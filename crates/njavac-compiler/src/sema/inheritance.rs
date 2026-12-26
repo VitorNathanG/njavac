@@ -14,7 +14,7 @@ use crate::library::{
     JvmMethod, LibraryError, Member, NamedMethods, Origin, Selection, Supertype, any_holds,
     conflicting_supertype, is_supertype,
 };
-use crate::types::{ArrayElement, ClassId, ClassTable, ClassType, ClassUse, Type};
+use crate::types::{ArrayElement, ClassId, ClassTable, ClassType, Type};
 use std::cell::LazyCell;
 use std::ops::Deref;
 
@@ -529,7 +529,7 @@ impl<'a> Inheritance<'a> {
                 )));
             }
         }
-        let class = ClassUse::named(ClassType::Source(self.id));
+        let class = self.classes.type_in_body(self.id);
         let thrown = thrown_exceptions(self.classes, class, member.method)?;
         if has_unpermitted_exception(self.classes, &thrown, &erased_exceptions(other.method))? {
             return refuse("throws a checked exception that is not permitted by the method");
