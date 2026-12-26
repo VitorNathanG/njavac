@@ -198,6 +198,7 @@ mod tests {
     mod class_path;
     mod classes;
     mod concat;
+    mod declared_arguments;
     mod desugar;
     mod enhanced_for;
     mod evident_arguments;

@@ -927,6 +927,10 @@ fn nested_classes_in_the_constant_pool_are_listed() {
         listed("void f(Top t) { t.leaf().act(); t.middle().act(); }"),
         [entry(middle), entry(leaf)]
     );
+    // Only a stack map frame names the class.
+    let below_conditional = "static void g(Object o, int i) { }
+        void f(Top t, boolean c) { g(t.middle(), c ? 1 : 2); }";
+    assert_eq!(listed(below_conditional), [entry(middle)]);
 }
 
 #[test]

@@ -1594,6 +1594,29 @@ fn a_type_parameter_in_an_argument_of_an_enclosing_class_is_unknown() {
              class D : Outer$In I = LOuter<{I}>.In<{S}>;LI;",
         ),
         (
+            "array of a primitive type",
+            "class Outer = <T:{O}>{O}
+             class Outer$Base
+               m({O})V = (TT;)V
+               varargs m([{C})V
+             class Outer$In : Outer$Base = <T:{O}>LOuter<TT;>.Base;
+             class D : Outer$In J = LOuter<{I}>.In<[I>;LJ;
+             interface J
+               varargs m([I)V",
+        ),
+        (
+            "bound that can be `Object`",
+            "class p/Box = <E:{O}>{O}
+             class Outer = <T:{O}>{O}
+             class Outer$Base
+               m([Lp/Box;)V = ([Lp/Box<+TT;>;)V
+               varargs m([{C})V
+             class Outer$In : Outer$Base = <T:{O}>LOuter<TT;>.Base;
+             class D : Outer$In J = LOuter<{I}>.In<{S}>;LJ;
+             interface J
+               varargs m([Lp/Box;)V = ([Lp/Box<*>;)V",
+        ),
+        (
             "part of an argument",
             "class p/Box = <E:{O}>{O}
              class Outer = <T:{O}>{O}
