@@ -253,7 +253,7 @@ impl<'a> Members<'a> {
         let (view, seen) = classes.seen(class, position)?;
         Ok(MemberView {
             view: own_view.unwrap_or(view),
-            substitution: seen.substitution.as_ref().ok(),
+            substitution: seen.substitution.as_ref().map_err(|it| *it),
             receiver: Some((class, capture)),
         })
     }

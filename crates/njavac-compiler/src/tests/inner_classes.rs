@@ -928,13 +928,13 @@ fn uses_of_inner_classes_of_class_files_are_checked() {
             // A constructor without the enclosing instance stays a candidate.
             (
                 UnsupportedSemantic,
-                "a generic or inaccessible type in a call of constructor `Bare` is unsupported",
+                "a mismatch between class files in a call of constructor `Bare` is unsupported",
                 &["class X { void f(l.Room o) { o.new ¦Bare(1); } }"],
             ),
             // The type arguments of the enclosing class are not known.
             (
                 UnsupportedSemantic,
-                "a generic or inaccessible type in a call of constructor `Item` is unsupported",
+                "a type argument that leaves the selection open in a call of constructor `Item` is unsupported",
                 &["class X { void f(l.Words o) { o.new ¦Item(\"\"); } }"],
             ),
             (

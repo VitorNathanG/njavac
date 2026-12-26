@@ -30,6 +30,7 @@ const CLASSES: &str = "
       <init>(LList;)V = (LList<{S}>;)V
     class Num = <T:Ljava/lang/Number;>{O}
     interface Mark
+    class Loop = <T::Ljava/lang/Comparable<-LLoop<+Ljava/lang/Comparable<-LLoop<*>;>;>;>;>{O}
     interface One
       abstract m(LList;)LList; = (LList<{S}>;)LList<{S}>;
     interface Other
@@ -60,6 +61,7 @@ const CLASSES: &str = "
       large()LLarge; = ()LLarge<{S}>;
       local()LList; = ()LList<LX$1Own;>;
       number()LNum; = ()LNum<*>;
+      loop()LLoop; = ()LLoop<*>;
     class Take
       static text(LList;)LList; = (LList<{S}>;)LList<{S}>;
       static upper(LList;)LList; = (LList<+{C}>;)LList<{S}>;
@@ -86,7 +88,14 @@ const CLASSES: &str = "
       static differs(Ljava/lang/Comparable;)V = (Ljava/lang/Comparable<{S}>;)V
       static bound({O})V
       static bound(LNum;)V = (LNum<+Ljava/lang/Number;>;)V
-      static marks(LList;)V = (LList<+LMark;>;)V";
+      static marks(LList;)V = (LList<+LMark;>;)V
+      static loop(LLoop;)V = (LLoop<+Ljava/lang/Comparable<-LLoop<*>;>;>;)V
+      static loops(LList;)V = (LList<+LLoop<*>;>;)V
+      static loops(LColl;)V = (LColl<+LLoop<+Ljava/lang/Comparable<-LLoop<*>;>;>;>;)V
+      static localFirst(LX$1Own;)V
+      static localFirst({O})V = <T:{O}>(TT;)V
+      static genericFirst({O})V = <T:{O}>(TT;)V
+      static genericFirst(LX$1Own;)V";
 
 const PROGRAM: &str = "class X {
     static void o(Object x) { } static void o(String x) { }
@@ -166,7 +175,11 @@ fn other_type_arguments_are_refused() {
     let (_root, library) = class_path(CLASSES);
     let no_method = "no suitable overload found for";
     let is_ambiguous = "is ambiguous";
-    let undecided = "a generic or inaccessible type in a call of";
+    let lower_bound = "a lower bound that can change the selection in a call of";
+    let type_argument = "a type argument that leaves the selection open in a call of";
+    let mismatch = "a mismatch between class files in a call of";
+    let limit = "a type beyond a limit of the compiler in a call of";
+    let without_support = "a generic method or a type without support in a call of";
     for (body, code, reason) in [
         ("Take.text(u.ints());", SemanticError, no_method),
         ("Take.text(u.any());", SemanticError, no_method),
@@ -186,12 +199,12 @@ fn other_type_arguments_are_refused() {
         (
             "Take.mix(u.strings(), u.lower());",
             UnsupportedSemantic,
-            undecided,
+            lower_bound,
         ),
         (
             "Take.mixed(u.lower(), u.strings());",
             UnsupportedSemantic,
-            undecided,
+            lower_bound,
         ),
         // An unchecked conversion makes no method more specific.
         ("Take.two(raw);", SemanticError, is_ambiguous),
@@ -199,8 +212,12 @@ fn other_type_arguments_are_refused() {
         ("Take.spec(raw);", SemanticError, is_ambiguous),
         ("Take.spec(names);", SemanticError, is_ambiguous),
         // The type arguments of a class literal are not known.
-        ("Take.kind(String.class);", UnsupportedSemantic, undecided),
-        ("Take.text(u.lower());", UnsupportedSemantic, undecided),
+        (
+            "Take.kind(String.class);",
+            UnsupportedSemantic,
+            type_argument,
+        ),
+        ("Take.text(u.lower());", UnsupportedSemantic, lower_bound),
         // One of the two results can be raw.
         (
             "(c ? ofs : u.ofs()).r().get();",
@@ -212,20 +229,35 @@ fn other_type_arguments_are_refused() {
         (
             "(c ? h : u.typed()).text(u.ints());",
             UnsupportedSemantic,
-            undecided,
+            type_argument,
         ),
         // The parameter has too many types.
         (
             "u.large().next().next().next().next().next().next().next().next().next()\
              .box(u.ints());",
             UnsupportedSemantic,
-            undecided,
+            type_argument,
         ),
         // The class file does not mean the local class.
         (
             "class Own implements Mark { } Take.marks(u.local());",
             UnsupportedSemantic,
-            undecided,
+            mismatch,
+        ),
+        // The bound of the type parameter repeats the question.
+        ("Take.loop(u.loop());", UnsupportedSemantic, limit),
+        // Neither parameter type is known to be more specific.
+        ("Take.loops(null);", UnsupportedSemantic, limit),
+        // Neither method has parameter types, and the first one counts.
+        (
+            "class Own { } Take.localFirst(u.any());",
+            UnsupportedSemantic,
+            mismatch,
+        ),
+        (
+            "class Own { } Take.genericFirst(u.any());",
+            UnsupportedSemantic,
+            without_support,
         ),
     ] {
         let (found, message) = refusal(&library, &format!("{PROGRAM} {body} }} }}"));
@@ -290,6 +322,32 @@ fn a_method_that_can_only_hide_others_does_not_need_its_classes() {
     // A method that the call can select needs them.
     let source = "import static p.ByName.m; class X { void f(Object o) { m(null, o); } }";
     assert_eq!(library_failure(&library, source).0, Some(damaged));
+}
+
+#[test]
+fn the_first_method_without_an_answer_gives_the_reason() {
+    let (root, _library) = class_path(
+        "interface Coll = <E:{O}>{O}
+         interface List : - Coll = <E:{O}>{O}LColl<TE;>;
+         class Use
+           lower()LList; = ()LList<-{S}>;
+         class BoundFirst
+           static m(LList;)V = (LList<{S}>;)V
+           static m(LColl;)V = (LColl<+Lgone/C;>;)V
+         class FileFirst
+           static m(LColl;)V = (LColl<+Lgone/C;>;)V
+           static m(LList;)V = (LList<{S}>;)V",
+    );
+    root.write("d/gone/C.class", b"damaged");
+    let library = root.library(&["d"]);
+    for (class, reason) in [
+        ("BoundFirst", "a lower bound that can change the selection"),
+        ("FileFirst", "a missing or damaged class file"),
+    ] {
+        let source = format!("class X {{ void f(Use u) {{ {class}.m(u.lower()); }} }}");
+        let message = format!("{reason} in a call of method `m` is unsupported");
+        assert_eq!(refusal(&library, &source), (UnsupportedSemantic, message));
+    }
 }
 
 /// Class files of different versions can have both methods, of which neither implements the other.

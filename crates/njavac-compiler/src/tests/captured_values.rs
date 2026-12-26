@@ -205,13 +205,17 @@ enum Answer {
     Yes,
     /// The method with `Object` is selected.
     No,
-    /// It is not known whether the argument converts.
-    Refused,
+    /// It is not known whether the argument converts, for this reason.
+    Refused(&'static str),
     /// The type of the argument is not known.
     Untyped,
 }
 
 use Answer::{No, Refused, Untyped, Yes};
+
+const LOWER_BOUND: &str = "a lower bound that can change the selection";
+const TYPE_ARGUMENT: &str = "a type argument that leaves the selection open";
+const CLASS_FILE: &str = "a missing or damaged class file";
 
 /// Check for each row whether a method with a parameter of the type in the middle, which stands
 /// beside one with `Object`, accepts the value of the expression.
@@ -227,11 +231,13 @@ fn check(rows: &[(&str, &str, Answer)]) {
     let mut wrong = Vec::new();
     for (position, (value, ty, expected)) in rows.iter().enumerate() {
         let source = in_method(&format!("Take.over{position}({value});"));
-        let found = if matches!(expected, Refused | Untyped) {
+        let found = if matches!(expected, Refused(_) | Untyped) {
             let (code, message) = refusal(&library, &source);
             assert_eq!(code, UnsupportedSemantic, "{value}: {message}");
-            if message.contains(&format!("in a call of method `over{position}`")) {
-                Refused
+            let call = format!(" in a call of method `over{position}` is unsupported");
+            if let Some(reason) = message.strip_suffix(&call) {
+                let reasons = [LOWER_BOUND, TYPE_ARGUMENT, CLASS_FILE];
+                Refused(reasons.into_iter().find(|it| *it == reason).expect(reason))
             } else {
                 assert!(
                     message.contains("the result or declaration of"),
@@ -355,8 +361,8 @@ fn type_arguments_with_a_type_variable_are_compared_by_its_bounds() {
         ("u.sup().list()", "LList<Ljava/lang/Number;>;", No),
         // The reference compiler can take a variable and its lower bound as one type, so they are
         // not compared.
-        ("u.sup().list()", "LList<{I}>;", Refused),
-        ("u.supArrays().list()", "LList<[{I}>;", Refused),
+        ("u.sup().list()", "LList<{I}>;", Refused(LOWER_BOUND)),
+        ("u.supArrays().list()", "LList<[{I}>;", Refused(LOWER_BOUND)),
         ("u.supArrays().list()", "LList<[{S}>;", No),
         ("u.sup().list()", "LList<+Ljava/lang/Number;>;", No),
         ("u.numSup().list()", "LList<+Ljava/lang/Number;>;", Yes),
@@ -387,23 +393,47 @@ fn type_arguments_with_a_type_variable_are_compared_by_its_bounds() {
 fn a_capture_that_says_more_than_its_type_variables_has_no_answer() {
     check(&[
         // `Integer` is below the first variable.
-        ("u.parSup().firsts()", "LList<-{I}>;", Refused),
-        ("u.foo().par().firsts()", "LList<-{I}>;", Refused),
+        (
+            "u.parSup().firsts()",
+            "LList<-{I}>;",
+            Refused(TYPE_ARGUMENT),
+        ),
+        (
+            "u.foo().par().firsts()",
+            "LList<-{I}>;",
+            Refused(TYPE_ARGUMENT),
+        ),
         // The bound of the second type parameter names the first one.
-        ("u.foo().par().seconds()", "LList<-{I}>;", Refused),
-        ("u.parObject().seconds()", "LList<-{I}>;", Refused),
+        (
+            "u.foo().par().seconds()",
+            "LList<-{I}>;",
+            Refused(TYPE_ARGUMENT),
+        ),
+        (
+            "u.parObject().seconds()",
+            "LList<-{I}>;",
+            Refused(TYPE_ARGUMENT),
+        ),
         // The first type argument is below `Number`.
         (
             "u.foo().four().firsts()",
             "LList<+Ljava/lang/Number;>;",
-            Refused,
+            Refused(TYPE_ARGUMENT),
         ),
         ("u.foo().four().others()", "LList<{S}>;", Yes),
-        // The type argument of the enclosing class is not known.
-        ("u.outer().in()", "LOuter<*>.In<+{S}>;", Refused),
+        // The lower bound for the enclosing class is a type variable.
+        (
+            "u.outer().in()",
+            "LOuter<*>.In<+{S}>;",
+            Refused(LOWER_BOUND),
+        ),
         // The class file of the bound is missing.
         ("u.lost().list()", "LList<*>;", Yes),
-        ("u.lost().list()", "LList<+Ljava/lang/Number;>;", Refused),
+        (
+            "u.lost().list()",
+            "LList<+Ljava/lang/Number;>;",
+            Refused(CLASS_FILE),
+        ),
     ]);
 }
 
@@ -467,7 +497,7 @@ fn each_selection_of_a_member_has_its_own_type_variables() {
     // The lower bound of the second type variable is below the bound with the first one.
     unsupported(
         &library,
-        "a generic or inaccessible type in a call of method",
+        "a type argument that leaves the selection open in a call of method",
         &["u.pair().take(u.integers());"],
     );
     // The captured types double with each call.
@@ -506,9 +536,9 @@ fn the_captures_of_a_statement_do_not_count_for_the_next_one() {
         "class X {{ int[] f() {{ return new int[] {{ {} }}; }} }}",
         { each(&format!("{call}, ")) }
     );
-    let (code, message) = refusal(&library, &one_statement);
-    assert_eq!(code, UnsupportedSemantic, "{message}");
-    assert!(message.contains("in a call of method `m`"), "{message}");
+    let message = format!("{TYPE_ARGUMENT} in a call of method `m` is unsupported");
+    let expected = (UnsupportedSemantic, message);
+    assert_eq!(refusal(&library, &one_statement), expected);
 
     for program in [
         each(&format!("class X# {{ void f() {{ {call}; }} }} ")),
@@ -878,7 +908,11 @@ fn two_values_of_a_conditional_have_different_type_variables() {
         ),
         ("(c ? u.ints().list() : null).get()", "{I}", Yes),
         ("u.itself().get()", "LLeft;", Yes),
-        ("(c ? u.sup() : u.sup()).list()", "LList<-{I}>;", Refused),
+        (
+            "(c ? u.sup() : u.sup()).list()",
+            "LList<-{I}>;",
+            Refused(TYPE_ARGUMENT),
+        ),
         ("(c ? u.ints() : u.ints()).list()", "LList<+{I}>;", Yes),
         ("(c ? u.integers() : u.integers()).get()", "{I}", Yes),
         ("(c ? u.strs().get() : u.strs().get())", "{S}", Yes),

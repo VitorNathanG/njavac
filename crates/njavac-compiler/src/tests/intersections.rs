@@ -150,7 +150,8 @@ fn a_generic_part_is_raw_if_every_operand_has_it_raw() {
             ),
         ],
     );
-    let message = "a generic or inaccessible type in a call of method `put` is unsupported";
+    let message =
+        "a type argument that leaves the selection open in a call of method `put` is unsupported";
     refuse(&library, &[(UnsupportedSemantic, message, &typed)]);
 }
 
@@ -402,7 +403,7 @@ fn a_reference_names_the_part_that_has_the_member() {
             ),
             (
                 UnsupportedSemantic,
-                "a generic or inaccessible type in a call of method `compareTo` is unsupported",
+                "a type argument that leaves the selection open in a call of method `compareTo` is unsupported",
                 &["class X { void f(boolean c) { (c ? 1 : \"a\").¦compareTo(null); } }"],
             ),
         ],
@@ -699,7 +700,8 @@ fn unknown_type_arguments_give_no_erased_types() {
     };
     let get = "(c ? a : b).¦get();";
     let message = "the result or declaration of method `get` is unsupported";
-    let put = "a generic or inaccessible type in a call of method `put` is unsupported";
+    let put =
+        "a type argument that leaves the selection open in a call of method `put` is unsupported";
     for classes in [["Text", "Words"], ["Text", "Number"], ["Text", "Raw"]] {
         for body in ["(c ? a : b).size();", "(c ? a : b).all(null);"] {
             accept(&library, &program(classes, body));

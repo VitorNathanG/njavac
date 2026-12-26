@@ -22,7 +22,7 @@ use super::super::constants::{
     eval_constant,
 };
 use super::super::library_member::{
-    LowerBound, MemberView, ParameterType, ValueType, declared_type, declaring_position,
+    LowerBound, MemberView, NoType, ParameterType, ValueType, declared_type, declaring_position,
     erased_parameters, is_abstract, is_permitted, is_signature_polymorphic, lower_bound_of_field,
     parameter_types, result_type, thrown_exceptions,
 };
@@ -1890,8 +1890,8 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
             for method in methods {
                 let is_shadowed = candidates[..by_name].iter().any(|known| {
                     !is_by_name
-                        && !known.is_undecidable()
-                        && !method.is_undecidable()
+                        && known.missing_type().is_none()
+                        && method.missing_type().is_none()
                         && known.has_parameters_of(&method)
                 });
                 if !is_shadowed {
@@ -1955,10 +1955,10 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         types: &mut [SourceType],
         exprs: &ExprArena,
     ) -> SemaResult<Chosen<'c>> {
-        if candidates.iter().any(MethodCandidate::is_undecidable) {
+        if let Some(reason) = candidates.iter().find_map(MethodCandidate::missing_type) {
             let is_on_value = receiver.is_some() || callee.kind == CalleeKind::Constructor;
             if is_on_value || !self.are_evident(args, exprs) {
-                return Err(undecided_call(callee).into());
+                return Err(undecided_call(callee, reason).into());
             }
         }
         let mut operands = Vec::with_capacity(args.len());
@@ -2152,14 +2152,14 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                             conversion: best[preferred].1,
                         })
                     }
-                    Err(OverloadError::Undecided) => {
+                    Err(NotPreferred::Undecided) => {
                         let reason = "several methods with equivalent signatures";
                         Err(unsupported_call(callee, reason).into())
                     }
-                    Err(_) => Err(ambiguous().into()),
+                    Err(NotPreferred::Ambiguous) => Err(ambiguous().into()),
                 }
             }
-            Err(OverloadError::Undecided) => Err(undecided_call(callee).into()),
+            Err(OverloadError::Undecided(reason)) => Err(undecided_call(callee, reason).into()),
             Err(OverloadError::Ambiguous) => Err(ambiguous().into()),
         }
     }
@@ -2758,7 +2758,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
                 && outer.is_some()
                 && !method.takes_enclosing
             {
-                *params = None;
+                *params = Err(NoType::Unknown(Unknown::Mismatch));
             }
         }
         let candidates = Candidates {
@@ -2774,7 +2774,7 @@ impl<'c> MethodAnalyzer<'_, 'c, '_> {
         self.check_exceptions(&chosen, ty, callee)?;
         let MethodCandidate::Library {
             method,
-            params: Some(params),
+            params: Ok(params),
             ..
         } = chosen.method
         else {
@@ -3341,9 +3341,18 @@ fn unsupported_call(callee: Callee<'_>, reason: &str) -> Diagnostic {
     Diagnostic::unsupported_semantic(callee.name.span, message)
 }
 
-/// The refusal of a call for which it is not known whether a candidate is applicable.
-fn undecided_call(callee: Callee<'_>) -> Diagnostic {
-    unsupported_call(callee, "a generic or inaccessible type")
+/// The refusal of a call for which it is not known whether a candidate is applicable or more
+/// specific than another one.
+fn undecided_call(callee: Callee<'_>, reason: NoType) -> Diagnostic {
+    let reason = match reason {
+        NoType::Unsupported => "a generic method or a type without support",
+        NoType::Unknown(Unknown::ClassFile) => "a missing or damaged class file",
+        NoType::Unknown(Unknown::Mismatch) => "a mismatch between class files",
+        NoType::Unknown(Unknown::Limit) => "a type beyond a limit of the compiler",
+        NoType::Unknown(Unknown::LowerBound) => "a lower bound that can change the selection",
+        NoType::Unknown(Unknown::TypeArguments) => "a type argument that leaves the selection open",
+    };
+    unsupported_call(callee, reason)
 }
 
 fn missing_instance(callee: Callee<'_>, problem: &str) -> Diagnostic {
@@ -3435,9 +3444,9 @@ pub(super) enum MethodCandidate<'c> {
         owner: ClassType,
         method: &'c MethodRecord,
         view: MemberView<'c>,
-        /// Nothing if the type of a parameter is not known or not supported. It can then be known
-        /// that the method is not applicable, but never that it is.
-        params: Option<Vec<ParameterType>>,
+        /// If the type of a parameter is missing, it can be known that the method is not
+        /// applicable, but never that it is.
+        params: Result<Vec<ParameterType>, NoType>,
     },
 }
 
@@ -3548,8 +3557,12 @@ impl MethodCandidate<'_> {
         method.name == "getClass" && method.signature.parameters.is_empty()
     }
 
-    fn is_undecidable(&self) -> bool {
-        matches!(self, MethodCandidate::Library { params: None, .. })
+    /// Why the type of a parameter is missing, if one is.
+    fn missing_type(&self) -> Option<NoType> {
+        match self {
+            MethodCandidate::Declared { .. } => None,
+            MethodCandidate::Library { params, .. } => params.as_ref().err().copied(),
+        }
     }
 
     fn is_variable_arity(&self) -> bool {
@@ -3581,25 +3594,26 @@ impl MethodCandidate<'_> {
     }
 
     /// How the arguments convert to the parameters of this candidate in `phase`, all together. The
-    /// candidate is applicable if they convert.
+    /// candidate is applicable if they convert. If the type of a parameter is missing, only the
+    /// erased types can exclude it.
     fn applicability(
         &self,
         classes: &ClassTable<'_>,
         call: &CallTypes<'_, '_>,
         operands: &[Operand],
         phase: Phase,
-    ) -> Result<Relation, LibraryError> {
+    ) -> Result<Result<Relation, NoType>, LibraryError> {
         if let MethodCandidate::Library {
             method,
-            params: None,
+            params: Err(reason),
             ..
         } = self
         {
             let is_excluded = is_excluded_by_erasure(classes, method, call, operands, phase);
             return Ok(if is_excluded {
-                Relation::No
+                Ok(Relation::No)
             } else {
-                Relation::Undecided(Unknown::TypeArguments)
+                Err(*reason)
             });
         }
         let count = argument_count(operands);
@@ -3610,7 +3624,7 @@ impl MethodCandidate<'_> {
             }
         };
         if !fits {
-            return Ok(Relation::No);
+            return Ok(Ok(Relation::No));
         }
         let mut all = Relation::Subtype;
         for operand in operands {
@@ -3629,7 +3643,7 @@ impl MethodCandidate<'_> {
                 break;
             }
         }
-        Ok(all)
+        Ok(Ok(all))
     }
 
     /// Whether this candidate is more specific than `other`, or as specific, for `count`
@@ -3978,7 +3992,7 @@ fn preferred_candidate(
     classes: &ClassTable<'_>,
     call: &CallTypes<'_, '_>,
     candidates: &[MethodCandidate<'_>],
-) -> Result<Result<(usize, ValueType), OverloadError>, LibraryError> {
+) -> Result<Result<(usize, ValueType), NotPreferred>, LibraryError> {
     let mut variables = 0;
     let mut results = Vec::with_capacity(candidates.len());
     for candidate in candidates {
@@ -3987,14 +4001,14 @@ fn preferred_candidate(
             MethodCandidate::Library { method, view, .. } => result_type(classes, method, *view)?,
         };
         let Some(result) = result.filter(|_| !candidate.is_static()) else {
-            return Ok(Err(OverloadError::Undecided));
+            return Ok(Err(NotPreferred::Undecided));
         };
         variables += usize::from(result.is_variable);
         results.push(result.ty);
     }
     let is_variable = variables > 0;
     if is_variable && variables < results.len() {
-        return Ok(Err(OverloadError::Undecided));
+        return Ok(Err(NotPreferred::Undecided));
     }
     let mut possible = Vec::new();
     let mut can_change = false;
@@ -4035,10 +4049,10 @@ fn preferred_candidate(
         possible.push(position);
     }
     if can_change {
-        return Ok(Err(OverloadError::Undecided));
+        return Ok(Err(NotPreferred::Undecided));
     }
     let Some((&first, others)) = possible.split_first() else {
-        return Ok(Err(OverloadError::Ambiguous));
+        return Ok(Err(NotPreferred::Ambiguous));
     };
     // Each possible result is a subtype of the others, so all have one erasure.
     let result = results[first];
@@ -4053,7 +4067,7 @@ fn preferred_candidate(
         .any(|&it| results[it].intersection().is_some())
     {
         // No type covers intersection types with different type arguments.
-        return Ok(Err(OverloadError::Undecided));
+        return Ok(Err(NotPreferred::Undecided));
     } else if possible.iter().all(has_arguments) {
         TypeArguments::Given
     } else {
@@ -4063,6 +4077,13 @@ fn preferred_candidate(
     Ok(Ok((first, ValueType { ty, is_variable })))
 }
 
+/// Why none of several methods with equivalent signatures is preferred.
+enum NotPreferred {
+    Ambiguous,
+    /// It is not known which one is.
+    Undecided,
+}
+
 enum OverloadError {
     NoneApplicable,
     /// The candidates at these positions, in ascending order, are the most specific ones, and the
@@ -4070,8 +4091,8 @@ enum OverloadError {
     /// are override-equivalent.
     OverrideEquivalent(Vec<(usize, Relation)>),
     Ambiguous,
-    /// The class files leave open which candidate is the most specific one.
-    Undecided,
+    /// It is not known which candidate is the most specific one.
+    Undecided(NoType),
 }
 
 /// The position of the most specific candidate that is applicable in `phase`, the only one
@@ -4087,11 +4108,14 @@ fn most_specific(
 ) -> Result<Result<(usize, Relation), OverloadError>, LibraryError> {
     let mut applicable = Vec::new();
     for (position, candidate) in candidates.iter().enumerate() {
-        let conversion = candidate.applicability(classes, call, operands, phase)?;
+        let conversion = match candidate.applicability(classes, call, operands, phase)? {
+            Ok(conversion) => conversion,
+            Err(reason) => return Ok(Err(OverloadError::Undecided(reason))),
+        };
         match conversion.converts() {
             Ok(true) => applicable.push((position, conversion)),
             Ok(false) => {}
-            Err(_) => return Ok(Err(OverloadError::Undecided)),
+            Err(reason) => return Ok(Err(OverloadError::Undecided(NoType::Unknown(reason)))),
         }
     }
     match applicable[..] {
@@ -4110,11 +4134,18 @@ fn most_specific(
             if is_as_specific == Ok(true) {
                 continue;
             }
-            match other.is_more_specific(classes, call, candidate, count, phase)? {
-                Ok(false) => {}
-                Ok(true) if is_as_specific.is_ok() => is_maximal = false,
-                _ => return Ok(Err(OverloadError::Undecided)),
-            }
+            let is_less_specific =
+                other.is_more_specific(classes, call, candidate, count, phase)?;
+            let reason = match (is_as_specific, is_less_specific) {
+                (_, Ok(false)) => continue,
+                (Ok(_), Ok(true)) => {
+                    is_maximal = false;
+                    continue;
+                }
+                (Err(a), Err(b)) => a.min(b),
+                (Err(reason), Ok(true)) | (Ok(_), Err(reason)) => reason,
+            };
+            return Ok(Err(OverloadError::Undecided(NoType::Unknown(reason))));
         }
         if is_maximal {
             best.push((position, conversion));

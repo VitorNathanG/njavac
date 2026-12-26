@@ -134,7 +134,7 @@ fn a_created_object_has_the_type_arguments_of_its_enclosing_instance() {
         ),
         (
             "new p.Use().texts().new Choice(\"x\");",
-            "a generic or inaccessible type in a call of constructor `Choice` is unsupported",
+            "a type argument that leaves the selection open in a call of constructor `Choice` is unsupported",
         ),
         // It is not known whether the type is raw.
         (
@@ -143,7 +143,7 @@ fn a_created_object_has_the_type_arguments_of_its_enclosing_instance() {
         ),
         (
             "(this == null ? new p.Use().texts() : new p.Outer()).new Choice(\"x\");",
-            "a generic or inaccessible type in a call of constructor `Choice` is unsupported",
+            "a type argument that leaves the selection open in a call of constructor `Choice` is unsupported",
         ),
     ] {
         let expected = (UnsupportedSemantic, message.to_owned());
@@ -233,16 +233,16 @@ fn a_constructor_has_the_parameter_types_of_its_signature() {
         let expected = (SemanticError, message);
         assert_eq!(refusal(&library, &program(body)), expected, "{body}");
     }
-    for (body, class) in [
-        ("o.new Odd(u.strings(), 1);", "Odd"),
-        ("o.new Odd(u.strings());", "Odd"),
-        ("raw.new Odd(u.strings(), 1);", "Odd"),
+    let mismatch = "a mismatch between class files";
+    let type_argument = "a type argument that leaves the selection open";
+    for (body, class, reason) in [
+        ("o.new Odd(u.strings(), 1);", "Odd", mismatch),
+        ("o.new Odd(u.strings());", "Odd", mismatch),
+        ("raw.new Odd(u.strings(), 1);", "Odd", mismatch),
         // The types of a class in a type with type arguments are not known.
-        ("u.num().new Pair(u.raw(), \"\");", "Pair"),
+        ("u.num().new Pair(u.raw(), \"\");", "Pair", type_argument),
     ] {
-        let message = format!(
-            "a generic or inaccessible type in a call of constructor `{class}` is unsupported"
-        );
+        let message = format!("{reason} in a call of constructor `{class}` is unsupported");
         let expected = (UnsupportedSemantic, message);
         assert_eq!(refusal(&library, &program(body)), expected, "{body}");
     }

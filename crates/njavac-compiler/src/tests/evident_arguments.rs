@@ -88,15 +88,16 @@ fn select(rows: &[(&str, &str)]) {
 fn refuse(calls: &[&str]) {
     let (_root, library) = library();
     for call in calls {
-        assert_undecided(&library, &in_method(&format!("{call};")));
+        let reason = "a generic method or a type without support";
+        assert_undecided(&library, &in_method(&format!("{call};")), reason);
     }
 }
 
-fn assert_undecided(library: &Library, source: &str) {
+fn assert_undecided(library: &Library, source: &str, reason: &str) {
     let (code, message) = refusal(library, source);
     assert_eq!(code, UnsupportedSemantic, "{source}: {message}");
-    let expected = "a generic or inaccessible type in a call of";
-    assert!(message.starts_with(expected), "{source}: {message}");
+    let expected = format!("{reason} in a call of");
+    assert!(message.starts_with(&expected), "{source}: {message}");
 }
 
 #[test]
@@ -270,8 +271,11 @@ fn only_a_call_that_is_on_no_value_leaves_a_method_out() {
 fn the_bound_of_a_type_parameter_of_a_class_proves_nothing() {
     let (_root, library) = library();
     // The class files disagree: `Boolean` is outside the bound.
-    for call in ["set(true)", "sub(true)"] {
+    for (call, reason) in [
+        ("set(true)", "a mismatch between class files"),
+        ("sub(true)", "a generic method or a type without support"),
+    ] {
         let source = format!("class X extends Mid {{ void f() {{ {call}; }} }}");
-        assert_undecided(&library, &source);
+        assert_undecided(&library, &source, reason);
     }
 }

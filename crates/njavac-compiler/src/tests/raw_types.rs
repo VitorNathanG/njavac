@@ -491,7 +491,8 @@ fn values_have_type_arguments_if_they_are_certainly_not_raw() {
 #[test]
 fn members_of_types_that_can_be_raw_are_refused() {
     let get = "the result or declaration of method `get` is unsupported";
-    let set = "a generic or inaccessible type in a call of method `set` is unsupported";
+    let set =
+        "a type argument that leaves the selection open in a call of method `set` is unsupported";
     let read = "the result or declaration of method `read` is unsupported";
     let comparison = "this comparison of library types is unsupported";
     let rows: &[(DiagnosticCode, &str, &[&str])] = &[
@@ -522,18 +523,18 @@ fn members_of_types_that_can_be_raw_are_refused() {
         // Raw `Results` has other parameters for the method of `Numbers`.
         (
             UnsupportedSemantic,
-            "a generic or inaccessible type in a call of method `n` is unsupported",
+            "a type argument that leaves the selection open in a call of method `n` is unsupported",
             &["boolean c, p.Results r, p.Base b) { (c ? p.Make.results(null) : r).n(b);"],
         ),
         (
             UnsupportedSemantic,
-            "a generic or inaccessible type in a call of method `take` is unsupported",
+            "a type argument that leaves the selection open in a call of method `take` is unsupported",
             &["boolean c, p.TwoLists t, p.OverRaw o) { (c ? p.Make.two(null) : t).take(o);"],
         ),
         (UnsupportedSemantic, read, &["p.Twice t) { t.read();"]),
         (
             UnsupportedSemantic,
-            "a generic or inaccessible type in a call of method `of` is unsupported",
+            "a generic method or a type without support in a call of method `of` is unsupported",
             &[") { p.Base.of(\"x\");", "p.Base b) { b.of(\"x\");"],
         ),
         (

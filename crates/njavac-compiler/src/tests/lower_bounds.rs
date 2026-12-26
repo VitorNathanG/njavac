@@ -198,7 +198,7 @@ fn in_method(code: &str) -> String {
 fn refuse(library: &Library, source: &str) {
     let (code, message) = refusal(library, source);
     assert_eq!(code, UnsupportedSemantic, "{source}: {message}");
-    let expected = "a generic or inaccessible type in a call of";
+    let expected = "a lower bound that can change the selection in a call of";
     assert!(message.contains(expected), "{source}: {message}");
 }
 

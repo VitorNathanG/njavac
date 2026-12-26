@@ -5,7 +5,9 @@ mod call_types;
 use self::call_types::Pairs;
 pub(super) use self::call_types::{CallTypes, Phase};
 use super::SourceType;
-use super::library_member::{VariableParameter, can_be_in_class_file, declared_type};
+use super::library_member::{
+    NoType, TypeError, VariableParameter, can_be_in_class_file, declared_type,
+};
 use super::subtyping::{class_of, is_interface, is_reference_subtype, parts, unboxed_type};
 use crate::library::{
     Capture, CaptureId, Certain, ErasedType, GenericElement, GenericType, LevelArguments,
@@ -169,71 +171,66 @@ fn relation_to_arguments(
 }
 
 /// The bounds that give a value the type of a captured type variable (JLS 25 §4.4, §4.9): one, or
-/// several that an intersection type has. Nothing if they are not known or no intersection type
-/// can have them, or if one of several is a wrapper class, whose value would be unboxed.
+/// several that an intersection type has. No intersection type can have two classes, or bounds that
+/// give one supertype different type arguments. If one of several is a wrapper class, the value
+/// would be unboxed, which is unsupported.
 pub(super) fn bounds_of_value(
     classes: &ClassTable<'_>,
     capture: &Capture,
     position: usize,
-) -> Result<Option<Vec<GenericType>>, LibraryError> {
+) -> Result<Vec<GenericType>, TypeError> {
     let mut question = Question::new(classes);
-    let Ok(bounds) = question.least_bounds(capture, position) else {
-        return Ok(None);
-    };
+    let bounds = question.least_bounds(capture, position)?;
     if bounds.len() > 1 {
         let mut classes_among = 0;
         for bound in &bounds {
-            let Some(ty) = erased(classes, bound)?.ok().filter(|_| bound.dims == 0) else {
-                return Ok(None);
-            };
-            if unboxed_type(classes, ty).is_some() {
-                return Ok(None);
+            let ty = erased(classes, bound)??;
+            if bound.dims != 0 || unboxed_type(classes, ty).is_some() {
+                return Err(NoType::Unsupported.into());
             }
             let class = class_of(ty).expect("a bound is a class or interface");
             classes_among += usize::from(!classes.record(class)?.is_interface());
         }
         if classes_among > 1 {
-            return Ok(None);
+            return Err(NoType::Unsupported.into());
         }
     }
     for (at, bound) in bounds.iter().enumerate() {
         for other in &bounds[at + 1..] {
-            if question.agree_on_supertypes([bound, other])? != Ok(true) {
-                return Ok(None);
+            if !question.agree_on_supertypes([bound, other])?? {
+                return Err(NoType::Unsupported.into());
             }
         }
     }
-    Ok(Some(bounds))
+    Ok(bounds)
 }
 
 /// The erasure of a captured type variable, or of an array of it with `dims` dimensions, for a
 /// parameter with the type `declared` in the descriptor: that of the leftmost bound (JLS 25 §4.6).
 /// If the descriptor has a class of which that is no subtype, the next bound that is one counts,
-/// because the virtual machine takes no other array there. Nothing if the bounds are not known.
+/// because the virtual machine takes no other array there.
 pub(super) fn erasure_of_variable(
     classes: &ClassTable<'_>,
     declared: SourceType,
     dims: u8,
     capture: &Capture,
     position: usize,
-) -> Result<Option<SourceType>, LibraryError> {
-    let Ok(bounds) = Question::new(classes).written_bounds(capture, position) else {
-        return Ok(None);
-    };
+) -> Result<SourceType, TypeError> {
+    let bounds = Question::new(classes).written_bounds(capture, position)?;
     // Each reference passes for one of an interface (JVMS 25 §4.10.1.2).
     let takes_all = class_of(declared).is_some_and(|it| {
         is_interface(classes, it) && declared == SourceType::with_dims(it.into(), dims)
     });
     for bound in &bounds {
-        let Ok(SourceType::Class(class, _)) = erased(classes, bound)? else {
-            return Ok(None);
+        let SourceType::Class(class, _) = erased(classes, bound)?? else {
+            return Err(NoType::Unsupported.into());
         };
         let erasure = SourceType::with_dims(class.into(), dims);
         if takes_all || is_reference_subtype(classes, erasure, declared)? {
-            return Ok(Some(erasure));
+            return Ok(erasure);
         }
     }
-    Ok(None)
+    Err(Unknown::Mismatch.into())
 }
 
 /// The lower bound of a captured type variable, or nothing for the null type.
